@@ -57,7 +57,7 @@ trailer digest, entry count, declared sizes and each zlib stream with
 its Adler-32. It requires a 32 KiB window and no preset dictionary. It
 groups deltas by base offset or object ID, then walks from whole objects
 through their descendants. This resolves forward references and keeps
-only the active chain of reconstructed bodies. Every entry must resolve
+only active chains of reconstructed bodies. Every entry must resolve
 inside the pack. The verifier hashes the canonical type, size, NUL and
 body of each object. For a delta it writes the result directly after
 its canonical header. Only the body counts toward reconstruction
@@ -74,6 +74,18 @@ reconstructed object is limited to 64 MiB. Delta depth
 is capped at 64 with at most 256 MiB of results along one active path.
 All final object bodies together may total 8 GiB. These are data limits.
 Allow additional memory for allocator capacity, indexes and hash scratch.
+
+`Tip::verify_with` accepts a caller's scheduler. In a full pack with
+only offset deltas, each whole blob and all its descendants form an
+independent job unit. The verifier reads the delta sizes first and
+balances these units across at most eight workers by total body bytes.
+It reduces concurrency so the sum of peak active delta bodies fits
+256 MiB and whole-blob hash buffers hold at most 64 MiB of bodies in
+total. All workers share the caller's allocation policy and one 8 GiB
+body allowance. Packs with reference deltas resolve serially. The
+caller must finish every job before returning success. Missing results
+or a failed job abort verification. The verifier checks duplicates and
+reachability across all workers together.
 
 The snapshot must contain exactly the objects reachable from its tip.
 td-git records typed links while each reconstructed body is available.

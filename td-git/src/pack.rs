@@ -5,6 +5,8 @@ use td_alloc::{extend_from_slice_in, format_into, push_in, with_capacity_in, Res
 use td_std::vec::Vec;
 
 mod graph;
+mod parallel;
+pub use parallel::{Verified, Workers, MAX_WORKERS};
 mod index;
 mod snapshot;
 pub use index::{Index, Reader, RepoPath};
@@ -106,6 +108,7 @@ pub enum Error {
     NotFile,
     Unreachable,
     Cycle,
+    Worker,
 }
 
 impl From<td_alloc::Error> for Error {
@@ -451,6 +454,19 @@ fn copy_field(input: &mut &[u8], flags: u8, width: u32) -> Result<usize, Error> 
     Ok(value)
 }
 
+fn delta_length(input: &mut &[u8], base_len: usize) -> Result<usize, Error> {
+    // Git patch-delta rejects instruction streams shorter than four bytes.
+    if input.len() < 4 {
+        return Err(Error::Delta);
+    }
+    let first = byte(input)?;
+    if size(input, first, 7)? != base_len {
+        return Err(Error::Delta);
+    }
+    let first = byte(input)?;
+    size(input, first, 7)
+}
+
 fn reconstruct(
     admission: &impl Reservations,
     mut input: &[u8],
@@ -459,16 +475,7 @@ fn reconstruct(
     kind: Kind,
     out: &mut Vec<u8>,
 ) -> Result<usize, Error> {
-    // Git patch-delta rejects instruction streams shorter than four bytes.
-    if input.len() < 4 {
-        return Err(Error::Delta);
-    }
-    let first = byte(&mut input)?;
-    if size(&mut input, first, 7)? != base.len() {
-        return Err(Error::Delta);
-    }
-    let first = byte(&mut input)?;
-    let len = size(&mut input, first, 7)?;
+    let len = delta_length(&mut input, base.len())?;
     if len > available {
         return Err(Error::Limit);
     }
@@ -537,6 +544,15 @@ fn identify(
     begin_object(admission, scratch, kind, data.len())?;
     extend_from_slice_in(admission, scratch, data)?;
     Ok(hash(format, scratch))
+}
+
+fn children(entries: &[Entry], key: Base) -> Result<impl Iterator<Item = &Entry>, Error> {
+    let start = entries.partition_point(|e| e.base < key);
+    Ok(entries
+        .get(start..)
+        .ok_or(Error::Delta)?
+        .iter()
+        .take_while(move |e| e.base == key))
 }
 
 struct Resolver<'a, A, H> {
@@ -619,13 +635,7 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Resolver<'_, A, H> {
         )?;
 
         for key in [Base::Offset(offset), Base::Reference(id)] {
-            let start = entries.partition_point(|e| e.base < key);
-            for child in entries
-                .get(start..)
-                .ok_or(Error::Delta)?
-                .iter()
-                .take_while(|e| e.base == key)
-            {
+            for child in children(entries, key)? {
                 if depth == MAX_DEPTH {
                     return Err(Error::Limit);
                 }
@@ -688,6 +698,15 @@ impl Tip<'_> {
     ) -> Result<SnapshotIndex, Error> {
         let mut limits = Limits::default();
         let objects = self.verify_section(admission, section, tip, hash, None, &mut limits)?;
+        Self::collect_index(admission, tip, limits, objects)
+    }
+
+    fn collect_index(
+        admission: &impl Reservations,
+        tip: Id,
+        limits: Limits,
+        objects: Vec<Object>,
+    ) -> Result<SnapshotIndex, Error> {
         let mut index = SnapshotIndex {
             tip,
             limits,
@@ -894,38 +913,61 @@ impl Tip<'_> {
         base: Option<(&SnapshotIndex, Prior<'_>)>,
         limits: &mut Limits,
     ) -> Result<Vec<Object>, Error> {
+        let (resolver, entries) =
+            Resolver::prepare(admission, self.format, section, hash, graph, base, limits)?;
+        resolver.finish(&entries, base, limits, false)
+    }
+}
+
+impl<'a, A: Reservations, H: Fn(Format, &[u8]) -> Id> Resolver<'a, A, H> {
+    fn prepare(
+        admission: &'a A,
+        format: Format,
+        section: Section<'_>,
+        hash: H,
+        graph: Option<&'a mut graph::Graph>,
+        base: Option<(&SnapshotIndex, Prior<'_>)>,
+        limits: &mut Limits,
+    ) -> Result<(Self, Vec<Entry>), Error> {
         let split = base.map_or(12, |(_, old)| old.end);
-        let mut entries = entries(
-            admission,
-            self.format,
-            section,
-            split,
-            &mut limits.inflation,
-        )?;
+        let mut entries = entries(admission, format, section, split, &mut limits.inflation)?;
         if let Some((index, old)) = base {
-            index.add_bases(admission, self.format, old, &mut entries)?;
+            index.add_bases(admission, format, old, &mut entries)?;
         }
         entries.sort_unstable_by_key(|entry| entry.base);
         let count = entries.len();
-        let mut resolver = Resolver {
+        let resolver = Resolver {
             admission,
             graph,
             hash,
-            format: self.format,
+            format,
             scratch: Vec::new(),
             objects: with_capacity_in(admission, count)?,
             remaining: limits.remaining,
             split,
             old_remaining: MAX_RECONSTRUCTED - limits.remaining,
         };
-        for entry in &entries {
+        Ok((resolver, entries))
+    }
+
+    fn finish(
+        mut self,
+        entries: &[Entry],
+        base: Option<(&SnapshotIndex, Prior<'_>)>,
+        limits: &mut Limits,
+        blobs_done: bool,
+    ) -> Result<Vec<Object>, Error> {
+        for entry in entries {
             if let Base::Whole(kind) = entry.base {
-                resolver.visit(&entries, entry, kind, None, 0, MAX_CHAIN_BYTES)?;
+                if blobs_done && kind == Kind::Blob {
+                    continue;
+                }
+                self.visit(entries, entry, kind, None, 0, MAX_CHAIN_BYTES)?;
             }
         }
-        limits.remaining = resolver.remaining;
-        let mut objects = resolver.objects;
-        if objects.len() != count {
+        limits.remaining = self.remaining;
+        let mut objects = self.objects;
+        if objects.len() != entries.len() {
             return Err(Error::Delta);
         }
         objects.sort_unstable_by_key(|object| object.id);
@@ -938,7 +980,7 @@ impl Tip<'_> {
         if let Some((index, _)) = base {
             for object in &objects {
                 let record = index.find(object.id);
-                if object.offset < split {
+                if object.offset < self.split {
                     if !record.is_some_and(|r| r.offset == object.offset && r.kind == object.kind) {
                         return Err(Error::Index);
                     }
@@ -946,7 +988,7 @@ impl Tip<'_> {
                     return Err(Error::Duplicate);
                 }
             }
-            objects.retain(|object| object.offset >= split);
+            objects.retain(|object| object.offset >= self.split);
         }
         Ok(objects)
     }
@@ -965,7 +1007,7 @@ mod tests {
     };
 
     // A stored DEFLATE block inside a standard zlib stream.
-    fn stream(data: &[u8]) -> Vec<u8> {
+    pub(super) fn stream(data: &[u8]) -> Vec<u8> {
         let n = u16::try_from(data.len()).unwrap();
         let mut out = vec![0x78, 1, 1];
         out.extend(n.to_le_bytes());
