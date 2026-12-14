@@ -86,20 +86,12 @@ fn state(db: &mut Db<'_>, admission: &impl Reservations) -> Result<(Format, u64,
 
 const MAX_INCREMENTS: usize = 64;
 
-#[derive(Clone, Copy)]
-struct Envelope {
-    prefix: [u8; 12],
-    trailer: [u8; 32],
-    checksum: [u8; 32],
-}
-
 struct Head {
     id: Id,
     digest: [u8; 32],
     series: u64,
     parts: Vec<[u8; 32]>,
     bases: Vec<Id>,
-    envelope: Option<Envelope>,
 }
 
 fn bytes<const N: usize>(row: &Row<'_>, i: usize) -> Result<[u8; N], Failure> {
@@ -124,22 +116,6 @@ fn branch(
             series,
             parts: Vec::new(),
             bases: Vec::new(),
-            envelope: if series == 0 {
-                if !(3..=5).all(|i| matches!(row.get(i), Some(Value::Null))) {
-                    return Err(invalid().into());
-                }
-                None
-            } else {
-                let trailer = bytes::<32>(&row, 4)?;
-                if trailer.iter().skip(format.width()).any(|&b| b != 0) {
-                    return Err(invalid().into());
-                }
-                Some(Envelope {
-                    prefix: bytes(&row, 3)?,
-                    trailer,
-                    checksum: bytes(&row, 5)?,
-                })
-            },
         });
         Ok(())
     })?;
@@ -244,7 +220,7 @@ fn commit(db: &mut Db<'_>, previous: u64, changes: &[Edit<'_>]) -> Result<bool, 
         args: &guard,
     };
     let mut calls = [first; MAX_CHANGES + 1];
-    let mut args = [[Arg::Value(Value::Null); 13]; MAX_CHANGES];
+    let mut args = [[Arg::Value(Value::Null); 10]; MAX_CHANGES];
     let mut ids = [[[0u8; 64]; 2]; MAX_CHANGES];
     let publish = db.statement("publish")?;
     let extend = db.statement("extend")?;
@@ -260,8 +236,7 @@ fn commit(db: &mut Db<'_>, previous: u64, changes: &[Edit<'_>]) -> Result<bool, 
             Some(id) => format_into(old, format_args!("{id}")).map_err(|_| invalid())?,
             None => "-",
         };
-        let [g, i, name, prev, tip, digest, size, root, prior, series, prefix, trailer, checksum] =
-            fields;
+        let [g, i, name, prev, tip, digest, size, root, prior, series] = fields;
         *g = Arg::Value(Uint(generation));
         *i = Arg::Value(Uint(pos as u64));
         *name = Arg::Value(Text(c.name));
@@ -284,9 +259,6 @@ fn commit(db: &mut Db<'_>, previous: u64, changes: &[Edit<'_>]) -> Result<bool, 
                 } else {
                     extension.series
                 }));
-                *prefix = Arg::Value(Bytes(&extension.envelope.prefix));
-                *trailer = Arg::Value(Bytes(&extension.envelope.trailer));
-                *checksum = Arg::Value(Bytes(&extension.envelope.checksum));
                 CallIn {
                     statement: extend,
                     args: fields,

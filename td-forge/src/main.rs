@@ -392,7 +392,7 @@ fn run() -> Result<(), Failure> {
 }
 
 fn main() -> ExitCode {
-    match run() {
+    match timed("command", run) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             let mut err = io::stderr().lock();

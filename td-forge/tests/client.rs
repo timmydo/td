@@ -467,22 +467,39 @@ fn read_literal_paths_at_a_pinned_topic_tip() {
         read(&base, file, Some(b"\0binary\xff"));
         let root_pack = packs(root).pop().unwrap();
         let raw = fs::read(&root_pack).unwrap();
-        let mut damaged = raw.clone();
-        *damaged.last_mut().unwrap() ^= 1;
-        fs::write(&root_pack, &damaged).unwrap();
-        read(&base, file, Some(b"\0binary\xff"));
         let root_index = repo_entry(root, "verified-root-");
         let saved = fs::read(&root_index).unwrap();
+        // Damage the unrelated symlink blob without changing the framing.
+        let oid = git(root, &["rev-parse", "HEAD:link"]);
+        let algorithm = if format == "sha1" {
+            Format::Sha1
+        } else {
+            Format::Sha256
+        };
+        let oid = Id::from_hex(algorithm, oid.trim()).unwrap();
+        let pos = saved
+            .windows(algorithm.width())
+            .position(|w| w == oid.as_bytes())
+            .unwrap()
+            + algorithm.width()
+            + 1;
+        let offset = u32::from_be_bytes(*saved.get(pos..).unwrap().first_chunk().unwrap()) as usize;
+        let mut damaged = raw.clone();
+        *damaged.get_mut(offset).unwrap() = 0;
+        fs::write(&root_pack, &damaged).unwrap();
+        read(&base, file, Some(b"\0binary\xff"));
+        read(&base, OsStr::new("link"), None);
         fs::write(&root_index, b"broken").unwrap();
         read(&base, file, None);
         fs::write(&root_index, saved).unwrap();
+        let unrelated = damaged.clone();
         damaged
             .get_mut(12..raw.len() - base.trim().len() / 2)
             .unwrap()
             .fill(0);
         fs::write(&root_pack, damaged).unwrap();
         read(&base, file, None);
-        fs::write(&root_pack, raw).unwrap();
+        fs::write(&root_pack, unrelated).unwrap();
         git(
             root,
             &[
@@ -496,6 +513,19 @@ fn read_literal_paths_at_a_pinned_topic_tip() {
         git(root, &["add", "--chmod=+x", "tool"]);
         fs::write(root.join("sub/change"), b"new\n").unwrap();
         let tip = push("next");
+        assert!(!forge()
+            .args(["fsck", "repo", topic, tip.trim()])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        fs::write(&root_pack, raw).unwrap();
+        assert!(forge()
+            .args(["fsck", "repo", topic, tip.trim()])
+            .output()
+            .unwrap()
+            .status
+            .success());
         let batch = |id: &str, files: &[&OsStr]| {
             forge()
                 .args(["cat-paths", "repo", topic, id.trim()])

@@ -253,6 +253,160 @@ struct Section<'a> {
     count: usize,
 }
 
+type ReadAt<'a> = dyn Fn(usize, &mut [u8]) -> Result<(), Error> + 'a;
+
+#[derive(Clone, Copy)]
+struct Prior<'a> {
+    end: usize,
+    read: &'a ReadAt<'a>,
+}
+
+/// A received pack with a checked header and trailer.
+pub struct Increment<'a> {
+    tip: Tip<'a>,
+    extra: Section<'a>,
+}
+
+impl Increment<'_> {
+    fn base_section<'a>(&self, body: &'a [u8]) -> Result<Section<'a>, Error> {
+        let size = body
+            .len()
+            .checked_add(self.tip.format.width())
+            .ok_or(Error::Limit)?;
+        if size > self.base_limit() {
+            return Err(Error::Limit);
+        }
+        let (prefix, data) = body.split_first_chunk::<12>().ok_or(Error::Framing)?;
+        let count = self.tip.entry_count(prefix, size)?;
+        if count + self.extra.count > MAX_ENTRIES {
+            return Err(Error::Limit);
+        }
+        Ok(Section { data, count })
+    }
+
+    /// For a cache miss, verify the old closure from an authenticated
+    /// header and entries. The caller checks every raw file digest.
+    pub fn rebuild_index(
+        &self,
+        admission: &impl Reservations,
+        old: Id,
+        body: &[u8],
+        hash: impl Fn(Format, &[u8]) -> Id,
+    ) -> Result<SnapshotIndex, Error> {
+        if old.as_bytes().len() != self.tip.format.width() {
+            return Err(Error::Tip);
+        }
+        let base = self.base_section(body)?;
+        let mut index = self.tip.build_index(admission, base, old, &hash)?;
+        self.verify_memory(admission, &mut index, body, &hash)?;
+        Ok(index)
+    }
+
+    fn verify_memory(
+        &self,
+        admission: &impl Reservations,
+        index: &mut SnapshotIndex,
+        body: &[u8],
+        hash: &impl Fn(Format, &[u8]) -> Id,
+    ) -> Result<(), Error> {
+        let read = |at: usize, dst: &mut [u8]| {
+            dst.copy_from_slice(
+                body.get(at..)
+                    .and_then(|b| b.get(..dst.len()))
+                    .ok_or(Error::Read)?,
+            );
+            Ok(())
+        };
+        self.tip.verify_append(
+            admission,
+            index,
+            Prior {
+                end: body.len(),
+                read: &read,
+            },
+            self.extra,
+            hash,
+        )?;
+        Ok(())
+    }
+
+    /// Join the exact authenticated header and entries used for a
+    /// successful index extension. This only encodes the result.
+    pub fn checkpoint(
+        &self,
+        admission: &impl Reservations,
+        mut snapshot: Vec<u8>,
+        hash: impl Fn(Format, &[u8]) -> Id,
+    ) -> Result<Vec<u8>, Error> {
+        let count = (self.base_section(&snapshot)?.count + self.extra.count) as u32;
+        // Moving all entries together preserves OFS_DELTA distances.
+        td_alloc::reserve_vec_exact(
+            admission,
+            &mut snapshot,
+            self.extra.data.len() + self.tip.format.width(),
+        )?;
+        snapshot
+            .get_mut(8..12)
+            .ok_or(Error::Framing)?
+            .copy_from_slice(&count.to_be_bytes());
+        extend_from_slice_in(admission, &mut snapshot, self.extra.data)?;
+        let trailer = hash(self.tip.format, &snapshot);
+        if trailer.as_bytes().len() != self.tip.format.width() {
+            return Err(Error::Checksum);
+        }
+        extend_from_slice_in(admission, &mut snapshot, trailer.as_bytes())?;
+        Ok(snapshot)
+    }
+
+    pub fn base_limit(&self) -> usize {
+        MAX_PACK - self.extra.data.len()
+    }
+
+    /// Reuse only verifier output bound to the advertised closure.
+    /// Return None on a cache miss. Verify every old delta base read.
+    /// The hash callback must support SHA-256 even for SHA-1 repositories.
+    pub fn extend_index(
+        &self,
+        admission: &impl Reservations,
+        old: Id,
+        header: (&[u8; 12], usize),
+        cache: &CachedIndex,
+        read: &ReadAt<'_>,
+        hash: impl Fn(Format, &[u8]) -> Id,
+    ) -> Result<Option<SnapshotIndex>, Error> {
+        let (prefix, size) = header;
+        if old.as_bytes().len() != self.tip.format.width() {
+            return Err(Error::Tip);
+        }
+        let count = self.tip.entry_count(prefix, size)?;
+        if size > self.base_limit() || count + self.extra.count > MAX_ENTRIES {
+            return Err(Error::Limit);
+        }
+        let end = size - self.tip.format.width();
+        let mut index = match SnapshotIndex::decode(
+            admission,
+            old,
+            count,
+            end,
+            &cache.digest,
+            &cache.bytes,
+            &hash,
+        ) {
+            Ok(index) => index,
+            Err(Error::Allocation) => return Err(Error::Allocation),
+            Err(_) => return Ok(None),
+        };
+        self.tip.verify_append(
+            admission,
+            &mut index,
+            Prior { end, read },
+            self.extra,
+            &hash,
+        )?;
+        Ok(Some(index))
+    }
+}
+
 fn entries(
     admission: &impl Reservations,
     format: Format,
@@ -514,6 +668,7 @@ impl Tip<'_> {
             tip,
             limits,
             records: Vec::new(),
+            order: Vec::new(),
         };
         index.include(admission, objects)?;
         Ok(index)
@@ -525,7 +680,7 @@ impl Tip<'_> {
         section: Section<'_>,
         tip: Id,
         hash: &impl Fn(Format, &[u8]) -> Id,
-        base: Option<(&SnapshotIndex, Section<'_>)>,
+        base: Option<(&SnapshotIndex, Prior<'_>)>,
         limits: &mut Limits,
     ) -> Result<Vec<Object>, Error> {
         let mut graph = graph::Graph::with_prior_links(limits.links);
@@ -535,10 +690,46 @@ impl Tip<'_> {
         Ok(objects)
     }
 
+    /// Check the incoming envelope before opening any prior pack.
+    pub fn increment<'a>(
+        &'a self,
+        incoming: &'a [u8],
+        hash: impl Fn(Format, &[u8]) -> Id,
+    ) -> Result<Increment<'a>, Error> {
+        Ok(Increment {
+            tip: *self,
+            extra: self.section(incoming, &hash)?,
+        })
+    }
+
+    fn verify_append(
+        self,
+        admission: &impl Reservations,
+        index: &mut SnapshotIndex,
+        base: Prior<'_>,
+        extra: Section<'_>,
+        hash: &impl Fn(Format, &[u8]) -> Id,
+    ) -> Result<(), Error> {
+        let new = Id::from_hex(self.format, self.id).ok_or(Error::Tip)?;
+        let mut limits = index.limits;
+        let objects = self.verify_section(
+            admission,
+            extra,
+            new,
+            hash,
+            Some((index, base)),
+            &mut limits,
+        )?;
+        index.tip = new;
+        index.limits = limits;
+        index.include(admission, objects)?;
+        Ok(())
+    }
+
     /// Extend an immutable snapshot with a possibly thin pack. Check the
     /// incoming envelope before loading the old pack. The loader receives
-    /// its maximum size and must check the SHA-256 of the exact returned
-    /// bytes against trusted storage metadata before supplying a cache.
+    /// its maximum size and must authenticate the returned snapshot
+    /// against trusted storage metadata before supplying a cache.
     /// With a cache, `hash` must also support SHA-256 even for SHA-1 packs.
     pub fn extend_snapshot<E: From<Error>>(
         self,
@@ -573,36 +764,11 @@ impl Tip<'_> {
         if count > MAX_ENTRIES {
             return Err(Error::Limit);
         }
-        let count = count as u32;
-        let new = Id::from_hex(self.format, self.id).ok_or(Error::Tip)?;
         let mut index = self.verified_index(admission, old, base, &snapshot, cache, &hash)?;
-        let mut limits = index.limits;
-        let objects = self.verify_section(
-            admission,
-            extra,
-            new,
-            &hash,
-            Some((&index, base)),
-            &mut limits,
-        )?;
-        index.tip = new;
-        index.limits = limits;
-        index.include(admission, objects)?;
-        let split = 12 + base.data.len();
-        // Moving all entries together preserves OFS_DELTA distances.
-        td_alloc::reserve_vec_exact(admission, &mut snapshot, extra.data.len())?;
-        snapshot.truncate(split);
-        snapshot
-            .get_mut(8..12)
-            .ok_or(Error::Framing)?
-            .copy_from_slice(&count.to_be_bytes());
-        extend_from_slice_in(admission, &mut snapshot, extra.data)?;
-        let trailer = hash(self.format, &snapshot);
-        if trailer.as_bytes().len() != self.format.width() {
-            return Err(Error::Checksum);
-        }
-        extend_from_slice_in(admission, &mut snapshot, trailer.as_bytes())?;
-        Ok((snapshot, index))
+        snapshot.truncate(12 + base.data.len());
+        let update = Increment { tip: self, extra };
+        update.verify_memory(admission, &mut index, &snapshot, &hash)?;
+        Ok((update.checkpoint(admission, snapshot, hash)?, index))
     }
 
     fn verified_index(
@@ -615,9 +781,17 @@ impl Tip<'_> {
         hash: &impl Fn(Format, &[u8]) -> Id,
     ) -> Result<SnapshotIndex, Error> {
         if let Some(c) = cache {
-            // The loader checked the pack SHA-256. A matching cache
+            // The loader authenticated the snapshot. A matching cache
             // establishes that the Git trailer was verified too.
-            match SnapshotIndex::decode(admission, tip, section, &c.digest, &c.bytes, hash) {
+            match SnapshotIndex::decode(
+                admission,
+                tip,
+                section.count,
+                12 + section.data.len(),
+                &c.digest,
+                &c.bytes,
+                hash,
+            ) {
                 Ok(index) => return Ok(index),
                 Err(Error::Allocation) => return Err(Error::Allocation),
                 Err(_) => {}
@@ -693,10 +867,10 @@ impl Tip<'_> {
         section: Section<'_>,
         hash: &impl Fn(Format, &[u8]) -> Id,
         graph: Option<&mut graph::Graph>,
-        base: Option<(&SnapshotIndex, Section<'_>)>,
+        base: Option<(&SnapshotIndex, Prior<'_>)>,
         limits: &mut Limits,
     ) -> Result<Vec<Object>, Error> {
-        let split = 12 + base.map_or(0, |(_, old)| old.data.len());
+        let split = base.map_or(12, |(_, old)| old.end);
         let mut entries = entries(
             admission,
             self.format,
@@ -1022,6 +1196,120 @@ mod tests {
         assert_eq!(old_checksums.get(), 0);
         let rebuilt = TIP.snapshot_index(&a, &full, digest).unwrap();
         assert_eq!(encode(&fast), encode(&rebuilt));
+        let cached_base = CachedIndex {
+            bytes: encode(&index),
+            digest: [7; 32],
+        };
+        let update = TIP.increment(&incoming, digest).unwrap();
+        let body = base.get(..base.len() - 20).unwrap();
+        let cold = update.rebuild_index(&a, old, body, digest).unwrap();
+        assert_eq!(encode(&cold), encode(&rebuilt));
+        assert_eq!(update.checkpoint(&a, body.to_vec(), digest).unwrap(), full);
+        let check = |id, prefix: &[u8; 12], size, cache: &CachedIndex| {
+            update.extend_index(
+                &a,
+                id,
+                (prefix, size),
+                cache,
+                &|_, _| Err(Error::Read),
+                digest,
+            )
+        };
+        let prefix = base.first_chunk().unwrap();
+        for (id, header, size, error) in [
+            (Id::Sha256([2; 32]), prefix, base.len(), Error::Tip),
+            (old, &[0; 12], base.len(), Error::Framing),
+            (old, prefix, update.base_limit() + 1, Error::Limit),
+        ] {
+            assert_eq!(check(id, header, size, &cached_base).err(), Some(error));
+        }
+        let mut too_many = *prefix;
+        too_many
+            .last_chunk_mut::<4>()
+            .unwrap()
+            .copy_from_slice(&(MAX_ENTRIES as u32).to_be_bytes());
+        assert_eq!(
+            check(old, &too_many, update.base_limit(), &cached_base).err(),
+            Some(Error::Limit)
+        );
+        assert!(check(Id::Sha1([3; 20]), prefix, base.len(), &cached_base)
+            .unwrap()
+            .is_none());
+        // The test hash is constant, so the malformed ranks reach decode.
+        for i in 0..5 {
+            let mut bad = CachedIndex {
+                bytes: encode(&index),
+                digest: [7; 32],
+            };
+            let ranks = bad.bytes.len() - 32 - index.order.len() * 4;
+            match i {
+                0 => bad.digest = [4; 32],
+                1 => *bad.bytes.last_mut().unwrap() ^= 1,
+                2 => bad
+                    .bytes
+                    .get_mut(ranks..ranks + 4)
+                    .unwrap()
+                    .copy_from_slice(&1u32.to_be_bytes()),
+                3 => bad.bytes.copy_within(ranks..ranks + 4, ranks + 4),
+                _ => bad.bytes.get_mut(ranks..ranks + 4).unwrap().fill(255),
+            }
+            assert!(check(old, prefix, base.len(), &bad).unwrap().is_none());
+        }
+        let incremental = |a: &Alloc, read: &ReadAt<'_>| {
+            TIP.increment(&incoming, digest)?.extend_index(
+                a,
+                old,
+                (base.first_chunk().unwrap(), base.len()),
+                &cached_base,
+                read,
+                digest,
+            )
+        };
+        let calls = Cell::new(0);
+        let load_base = |at: usize, dst: &mut [u8]| {
+            assert!(at >= 12 + start && at + dst.len() <= base.len() - 20);
+            calls.set(calls.get() + 1);
+            dst.copy_from_slice(base.get(at..at + dst.len()).unwrap());
+            Ok(())
+        };
+        assert!((0..128).any(|n| {
+            calls.set(0);
+            match incremental(&Alloc::new(n), &load_base) {
+                Err(Error::Allocation) => false,
+                result => {
+                    assert_eq!(encode(&result.unwrap().unwrap()), encode(&rebuilt));
+                    assert_eq!(calls.get(), 3);
+                    true
+                }
+            }
+        }));
+        assert_eq!(
+            incremental(&a, &|_, _| Err(Error::Read)).err(),
+            Some(Error::Read)
+        );
+        // Extend the last old entry by one byte after its zlib stream.
+        assert_eq!(
+            update
+                .extend_index(
+                    &a,
+                    old,
+                    (prefix, base.len() + 1),
+                    &cached_base,
+                    &|at, dst| {
+                        dst.copy_from_slice(base.get(at..at + dst.len()).unwrap());
+                        Ok(())
+                    },
+                    digest
+                )
+                .err(),
+            Some(Error::Checksum)
+        );
+        assert!(incremental(&a, &|at, dst| {
+            load_base(at, dst)?;
+            *dst.last_mut().unwrap() ^= 1;
+            Ok(())
+        })
+        .is_err());
         let read = |a: &Alloc, path: &[u8]| {
             let path = RepoPath::new(path)?;
             TIP.reader(

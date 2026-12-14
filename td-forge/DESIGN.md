@@ -226,7 +226,7 @@ git clone --no-local --upload-pack="$forge upload-ref refs/heads/main" "file://$
   and error handling as `cat-paths`. This gives the trusted operator
   access to earlier versions, including deleted files.
 - `fsck REPO REF EXPECTED` checks the current tip against the given ID,
-  authenticates all raw files and the combined pack, and verifies the
+  authenticates all raw files, reconstructs the pack and verifies the
   complete Git closure without consulting the index. Success is silent.
   For periodic scrubbing run it for each pair from `show-ref`, refreshing
   the pair if the branch moved. This covers live snapshots only. Use
@@ -281,7 +281,7 @@ same export and copy procedure covers every revision.
 uses it alone. The first increment starts a series identified by its
 generation. A fork of a branch with increments starts an independent
 series identified by the fork generation. In one database transaction
-copy the envelope and at most 64 increment references, preserving their
+copy at most 64 increment references, preserving their
 original generations. Inherited increments therefore predate their
 series. Advancing or deleting either branch leaves the other intact.
 Forking trusts the existing metadata and neither copies nor revalidates
@@ -294,12 +294,12 @@ that restores the same commit cannot attach an update to different
 pack bytes. Read `increments` in generation order for that series,
 stopping at the event generation for a historical view.
 
-For a nonzero series, the branch and event carry the verified combined
-pack's 12-byte header, Git trailer (SHA-1 padded on the right with zeros
-to 32 bytes) and SHA-256. Strip each file's own header and trailer and
-stream its compressed entries between the combined header and unpadded
-trailer. Check both the individual file digests and the combined SHA-256
-before sending a full pack. A fetch pins at most 65 files. After 64 increments
+The ordered raw pack digests identify the snapshot. Derive the combined
+entry count from the pinned files. Send a standalone root unchanged.
+For a full transfer of a series, check every file against its SHA-256
+while assembling its compressed entries between a version 2 pack
+header and a fresh Git trailer. Buffer this pack (up to 256 MiB)
+before sending any pack bytes. A fetch pins at most 65 files. After 64 increments
 the next advance stores a complete pack and resets the series, as does
 any replacement through `update-refs`.
 
@@ -383,8 +383,15 @@ the next advance. None can authorize a ref update. These files may be
 removed, including those left after deletion or checkpointing. The
 cache has no collection policy yet.
 
+Bind the index to the exact ordered list of immutable packs. Start
+with 32 zero bytes. For the root and each increment in order, take
+SHA-256 of the previous value, the raw SHA-256 from the database,
+the file size as a big-endian u64, the 12-byte header and the raw
+Git trailer. Check these lengths and framing bytes on open. A hit
+does not authenticate unread entry bytes against storage decay.
+
 Version 2 begins with `tdgit`, two zero bytes and byte 2. Store the
-complete pack's SHA-256, the branch tip in its Git format, three
+final binding, the branch tip in its Git format, three
 big-endian u32s (remaining inflated bytes, remaining DEFLATE blocks,
 links used) and a big-endian u64 (remaining reconstructed bytes).
 For each pack entry in ascending object ID order store its raw ID,
@@ -437,8 +444,8 @@ The sender must close its write end after the pack, before waiting for
 status. An update may send only new
 objects, including thin packs whose reference deltas use objects in the
 advertised pack. No other branch supplies bases. Check the incoming
-header and trailer before reading the stored pack. Check the stored
-SHA-256 and enforce both counts and entry boundaries separately.
+header and trailer before reading the stored pack. Enforce both
+counts and entry boundaries separately.
 Offset deltas must point inside their own input. Apply the limits of
 a single snapshot across both sets of entries. Reject duplicate
 IDs, including a sender resending an object from the old snapshot.
@@ -447,15 +454,16 @@ Require the old commit in the stored input and the new commit in the
 incoming one. Exact closure from the new commit must include every old
 object. A commit can reach another commit only through parents, so even
 a forced push cannot replace history. Keep the compressed entries in
-order, append the new entries after the old ones and write a combined
-count and checksum. This preserves relative delta offsets.
+order and append new entries after old ones to preserve delta offsets.
 
-Check the raw files and combined pack on every advance. Pin and size
-the components before allocating. Assemble the old snapshot from the
-same reads that verify it. A matching trusted index establishes that
-the exact bytes covered by SHA-256 already passed the Git trailer check.
-On a miss recompute the old Git checksum and verify the old closure
-in full first. Always compute a fresh Git trailer for the result.
+Pin and size the components before allocating the pack. A matching
+trusted index establishes that this immutable series already passed
+verification. On a miss release the cache, check the raw SHA-256
+digests and verify the full old closure from the header and entries.
+Only a checkpoint needs a new Git trailer on push. At a checkpoint always
+verify all raw digests before publishing the new standalone pack.
+An indexed push can advance over damage to unrelated bytes. Schedule
+`fsck` to detect such damage.
 Resolve new entries with
 just the old bases needed by reference deltas, following both kinds
 of delta and decoding each shared ancestor once per resolution.
@@ -464,8 +472,9 @@ to the old snapshot. Apply the usual depth and chain byte limits
 through the old and new entries together. Match links into the old
 closure by ID and type. Reaching the old tip proves reachability of
 the entire old closure. Walk every new object from the new tip.
-The receiver still assembles and hashes the complete pack in memory
-and writes a complete index for each advance.
+Merge the two ID lists, remap old positions and sort only new entries
+by offset. The receiver still reads and rewrites a complete index.
+With a matching index only a checkpoint needs the complete pack.
 
 Thin pushes can extend a delta chain across revisions. If the combined
 depth would exceed 64, retry with `git push --no-thin` to keep the new
@@ -780,9 +789,10 @@ share host caches and load. Repeat on an idle host before drawing
 conclusions. `TD_FORGE_BENCH_ROUNDS` takes an odd count from 1 to 31
 and defaults to 3. Without an input repository the test skips the
 comparison. Set `TD_FORGE_TIMINGS=1` to also print forge stages in
-microseconds on stderr. Stages can nest (for example, the time to
-extend a snapshot includes loading the old state). Timings never gate
-a build.
+microseconds on stderr. These include receiving the pack from Git,
+verifying it, storing the pack, committing the ref and publishing
+the derived index. The `command` measurement includes these stages
+and waiting for the client. Timings never gate a build.
 
 ## Qualification
 

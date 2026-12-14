@@ -56,28 +56,46 @@ pub(super) struct Pack {
 pub(super) struct Extension {
     pub root: [u8; 32],
     pub series: u64,
-    pub envelope: Envelope,
 }
 
 struct Bodies(Vec<io::Take<File>>);
 
-struct Snapshot<'a> {
-    prefix: &'a [u8],
+struct Snapshot {
+    prefix: [u8; 12],
     bodies: Bodies,
-    trailer: &'a [u8],
+    width: usize,
+    binding: [u8; 32],
 }
 
-impl Read for Snapshot<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.prefix
-            .by_ref()
-            .chain(&mut self.bodies)
-            .chain(&mut self.trailer)
-            .read(buf)
-    }
+// Include framing so a changed size or trailer cannot seed a new index.
+fn bind(
+    prev: &[u8; 32],
+    digest: &[u8; 32],
+    size: u64,
+    prefix: &[u8; 12],
+    trailer: &[u8],
+) -> [u8; 32] {
+    let mut sha = Sha256::new();
+    sha.update(prev);
+    sha.update(digest);
+    sha.update(&size.to_be_bytes());
+    sha.update(prefix);
+    sha.update(trailer);
+    sha.finalize()
 }
 
-impl Snapshot<'_> {
+fn bind_pack(prev: &[u8; 32], pack: &Pack, bytes: &[u8], width: usize) -> io::Result<[u8; 32]> {
+    let start = bytes.len().checked_sub(width).ok_or_else(invalid)?;
+    Ok(bind(
+        prev,
+        &pack.digest,
+        pack.size,
+        bytes.first_chunk().ok_or_else(invalid)?,
+        bytes.get(start..).ok_or_else(invalid)?,
+    ))
+}
+
+impl Snapshot {
     fn read_at(&self, offset: usize, out: &mut [u8]) -> Result<(), pack::Error> {
         let start = self.prefix.len();
         let mut at = offset.checked_sub(start).ok_or(pack::Error::Read)?;
@@ -97,31 +115,8 @@ impl Snapshot<'_> {
         Err(pack::Error::Read)
     }
 
-    fn header(&self) -> io::Result<[u8; 12]> {
-        if let Some(prefix) = self.prefix.first_chunk() {
-            return Ok(*prefix);
-        }
-        let mut prefix = [0; 12];
-        self.bodies
-            .0
-            .last()
-            .ok_or_else(invalid)?
-            .get_ref()
-            .read_exact_at(&mut prefix, 0)?;
-        Ok(prefix)
-    }
-
-    fn verify_full(&mut self, head: &Head) -> Result<(), Failure> {
-        Objects::verify_snapshot(head, self, &mut io::sink())?;
-        for file in &mut self.bodies.0 {
-            file.get_mut()
-                .seek(io::SeekFrom::Start(self.prefix.len() as u64))?;
-        }
-        Ok(())
-    }
-
     fn verify_since(&mut self, head: &Head, base: usize) -> Result<(), Failure> {
-        if self.bodies.0.len() != 1 + head.parts.len() || head.envelope.is_none() {
+        if self.bodies.0.len() != 1 + head.parts.len() || head.parts.is_empty() {
             return Err(invalid().into());
         }
         let parts = head
@@ -133,7 +128,7 @@ impl Snapshot<'_> {
         for (file, digest) in files.iter_mut().zip(parts.iter().rev()) {
             let size = usize::try_from(file.limit())
                 .ok()
-                .and_then(|n| n.checked_add(self.prefix.len() + self.trailer.len()))
+                .and_then(|n| n.checked_add(self.prefix.len() + self.width))
                 .filter(|&n| n <= pack::MAX_PACK)
                 .ok_or_else(invalid)?;
             Objects::verify(file.get_mut(), digest, size, None, &mut io::sink())?;
@@ -248,10 +243,12 @@ impl Objects {
         admission: &impl Reservations,
         base: &Head,
         name: &str,
+        digest: [u8; 32],
     ) -> Result<pack::CachedIndex, Failure> {
-        let (slot, digest) = match &base.envelope {
-            None => (Slot::Root(&base.digest), base.digest),
-            Some(e) => (Slot::Branch(name), e.checksum),
+        let slot = if base.parts.is_empty() {
+            Slot::Root(&base.digest)
+        } else {
+            Slot::Branch(name)
         };
         let mut buf = [0; 128];
         let path = Path::new(
@@ -315,13 +312,13 @@ impl Objects {
         file: &mut File,
         digest: &[u8; 32],
         length: usize,
-        mut assembly: Option<(&mut Sha256, usize)>,
+        assembly: Option<usize>,
         out: &mut impl Write,
     ) -> Result<(), Failure> {
         let mut sha = Sha256::new();
         let mut buf = [0; 65536];
-        let (start, end) = match &assembly {
-            Some((_, width)) => (12, *width),
+        let (start, end) = match assembly {
+            Some(width) => (12, width),
             None => (0, 0),
         };
         let prefix = buf.get_mut(..start).ok_or_else(invalid)?;
@@ -333,9 +330,6 @@ impl Objects {
             let bytes = buf.get_mut(..n).ok_or_else(invalid)?;
             file.read_exact(bytes)?;
             sha.update(bytes);
-            if let Some((combined, _)) = &mut assembly {
-                combined.update(bytes);
-            }
             out.write_all(bytes)?;
             left -= n;
         }
@@ -349,97 +343,63 @@ impl Objects {
         Ok(())
     }
 
-    // Pin every component before advertising. Only entry bytes cross
-    // the boundary between the verified combined prefix and trailer.
-    fn pin<'a>(
+    // Keep every file pinned through negotiation or indexed lookups.
+    fn pin(
         &self,
         admission: &impl Reservations,
-        head: &'a Head,
+        head: &Head,
         limit: usize,
-    ) -> Result<(Snapshot<'a>, u64), Failure> {
-        if head.envelope.is_none() != head.parts.is_empty() {
-            return Err(invalid().into());
-        }
-        let (prefix, trailer): (&[u8], &[u8]) = match &head.envelope {
-            Some(e) => (
-                &e.prefix,
-                e.trailer
-                    .get(..head.id.as_bytes().len())
-                    .ok_or_else(invalid)?,
-            ),
-            None => (&[], &[]),
-        };
-        let mut size = prefix.len() + trailer.len();
+    ) -> Result<(Snapshot, u64), Failure> {
+        let width = head.id.as_bytes().len();
+        let mut size = 12 + width;
         if size > limit {
             return Err(pack::Error::Limit.into());
         }
         let mut files = td_alloc::with_capacity_in(admission, 1 + head.parts.len())
             .map_err(pack::Error::from)?;
+        let mut binding = [0; 32];
+        let mut count = 0u32;
+        let mut prefix = [0; 12];
         for digest in std::iter::once(&head.digest).chain(&head.parts) {
             let (file, raw) = self.open_pack(digest)?;
             let n = (raw as usize)
-                .checked_sub(prefix.len() + trailer.len())
+                .checked_sub(12 + width)
+                .filter(|&n| n != 0)
                 .ok_or_else(invalid)?;
             size = size
                 .checked_add(n)
                 .filter(|&size| size <= limit)
                 .ok_or(pack::Error::Limit)?;
+            file.read_exact_at(&mut prefix, 0)?;
+            let mut buf = [0; 32];
+            let trailer = buf.get_mut(..width).ok_or_else(invalid)?;
+            file.read_exact_at(trailer, raw - width as u64)?;
+            let entries = u32::from_be_bytes(*prefix.last_chunk().ok_or_else(invalid)?);
+            if !matches!(prefix, [b'P', b'A', b'C', b'K', 0, 0, 0, 2 | 3, ..]) || entries == 0 {
+                return Err(invalid().into());
+            }
+            count = count.checked_add(entries).ok_or_else(invalid)?;
+            binding = bind(&binding, digest, raw, &prefix, trailer);
             td_alloc::push_in(admission, &mut files, file.take(n as u64))
                 .map_err(pack::Error::from)?;
+        }
+        if !head.parts.is_empty() {
+            prefix = *b"PACK\0\0\0\x02\0\0\0\0";
+            prefix
+                .last_chunk_mut::<4>()
+                .ok_or_else(invalid)?
+                .copy_from_slice(&count.to_be_bytes());
         }
         files.reverse();
         Ok((
             Snapshot {
                 prefix,
+                binding,
+                width,
                 bodies: Bodies(files),
-                trailer,
             },
             size as u64,
         ))
-    }
-
-    fn verify_snapshot(
-        head: &Head,
-        snapshot: &mut Snapshot<'_>,
-        out: &mut impl Write,
-    ) -> Result<(), Failure> {
-        if snapshot.bodies.0.len() != 1 + head.parts.len()
-            || head.envelope.is_none() != head.parts.is_empty()
-        {
-            return Err(invalid().into());
-        }
-        let mut combined = Sha256::new();
-        combined.update(snapshot.prefix);
-        out.write_all(snapshot.prefix)?;
-        let digests = std::iter::once(&head.digest).chain(&head.parts);
-        for (file, digest) in snapshot.bodies.0.iter_mut().rev().zip(digests) {
-            let assembly = head
-                .envelope
-                .as_ref()
-                .map(|_| (&mut combined, snapshot.trailer.len()));
-            let length = file.limit() as usize;
-            Self::verify(file.get_mut(), digest, length, assembly, out)?;
-        }
-        if let Some(e) = &head.envelope {
-            combined.update(snapshot.trailer);
-            if combined.finalize() != e.checksum {
-                return Err(pack::Error::Checksum.into());
-            }
-        }
-        out.write_all(snapshot.trailer)?;
-        Ok(())
-    }
-
-    #[cfg(test)]
-    fn snapshot<'a>(
-        &self,
-        admission: &impl Reservations,
-        head: &'a Head,
-        limit: usize,
-    ) -> Result<(Snapshot<'a>, u64), Failure> {
-        let (mut snapshot, size) = self.pin(admission, head, limit)?;
-        snapshot.verify_full(head)?;
-        Ok((snapshot, size))
     }
 
     pub(super) fn load_snapshot(
@@ -452,20 +412,70 @@ impl Objects {
         Self::assemble(admission, head, &mut snapshot, size)
     }
 
-    fn assemble(
+    fn authenticated_body(
         admission: &impl Reservations,
         head: &Head,
-        snapshot: &mut Snapshot<'_>,
+        snapshot: &mut Snapshot,
         size: u64,
     ) -> Result<Vec<u8>, Failure> {
+        let len = (size as usize)
+            .checked_sub(snapshot.width)
+            .ok_or_else(invalid)?;
+        if snapshot.bodies.0.len() != 1 + head.parts.len() {
+            return Err(invalid().into());
+        }
         let mut bytes =
             td_alloc::filled_vec(admission, size as usize, 0).map_err(pack::Error::from)?;
+        bytes.truncate(len);
         let mut out = bytes.as_mut_slice();
-        Self::verify_snapshot(head, snapshot, &mut out)?;
+        out.write_all(&snapshot.prefix)?;
+        let digests = std::iter::once(&head.digest).chain(&head.parts);
+        for (file, digest) in snapshot.bodies.0.iter_mut().rev().zip(digests) {
+            let length = file.limit() as usize;
+            Self::verify(
+                file.get_mut(),
+                digest,
+                length,
+                Some(snapshot.width),
+                &mut out,
+            )?;
+        }
         if !out.is_empty() {
             return Err(invalid().into());
         }
         Ok(bytes)
+    }
+
+    fn assemble(
+        admission: &impl Reservations,
+        head: &Head,
+        snapshot: &mut Snapshot,
+        size: u64,
+    ) -> Result<Vec<u8>, Failure> {
+        if head.parts.is_empty() {
+            let mut bytes =
+                td_alloc::filled_vec(admission, size as usize, 0).map_err(pack::Error::from)?;
+            let file = snapshot.bodies.0.first_mut().ok_or_else(invalid)?;
+            Self::verify(
+                file.get_mut(),
+                &head.digest,
+                size as usize,
+                None,
+                &mut bytes.as_mut_slice(),
+            )?;
+            return Ok(bytes);
+        }
+        let mut body = Self::authenticated_body(admission, head, snapshot, size)?;
+        let trailer = hash(
+            match head.id {
+                Id::Sha1(_) => Format::Sha1,
+                Id::Sha256(_) => Format::Sha256,
+            },
+            &body,
+        );
+        td_alloc::extend_from_slice_in(admission, &mut body, trailer.as_bytes())
+            .map_err(pack::Error::from)?;
+        Ok(body)
     }
 
     pub fn install(
@@ -501,9 +511,10 @@ impl Objects {
         bytes: &[u8],
         index: pack::SnapshotIndex,
     ) -> Result<(Id, Pack), Failure> {
-        let (id, pack) = self.store_verified(tip, bytes)?;
+        let (id, pack) = timed("store-root", || self.store_verified(tip, bytes))?;
         // Index publication is optional. The next advance can rebuild it.
-        let bytes = index.encode(admission, &pack.digest, Sha256::digest)?;
+        let binding = bind_pack(&[0; 32], &pack, bytes, tip.format().width())?;
+        let bytes = index.encode(admission, &binding, Sha256::digest)?;
         let _ = self.save_index(Slot::Root(&pack.digest), &bytes);
         Ok((id, pack))
     }
@@ -515,10 +526,11 @@ impl Objects {
         tip: td_git::Tip<'_>,
         inspect: impl FnOnce(&mut pack::Reader<'_, A, fn(Format, &[u8]) -> Id>) -> Result<(), Failure>,
     ) -> Result<(), Failure> {
-        let (mut snapshot, size) = self.pin(admission, head, pack::MAX_PACK)?;
+        let (mut snapshot, size) =
+            timed("pin-inspect", || self.pin(admission, head, pack::MAX_PACK))?;
         let hash: fn(Format, &[u8]) -> Id = hash;
-        if let Some(cache) = self.cache(admission, head, tip.reference())? {
-            let prefix = snapshot.header()?;
+        if let Some(cache) = self.cache(admission, head, tip.reference(), snapshot.binding)? {
+            let prefix = snapshot.prefix;
             let read = |offset, dst: &mut [u8]| snapshot.read_at(offset, dst);
             if let Some(mut reader) = timed("indexed-reader", || {
                 tip.indexed_reader(admission, &prefix, size as usize, &cache, &read, hash)
@@ -538,26 +550,15 @@ impl Objects {
         admission: &impl Reservations,
         base: &Head,
         name: &str,
+        binding: [u8; 32],
     ) -> Result<Option<pack::CachedIndex>, Failure> {
-        match timed("read-index", || self.read_index(admission, base, name)) {
+        match timed("read-index", || {
+            self.read_index(admission, base, name, binding)
+        }) {
             Ok(cache) => Ok(Some(cache)),
             Err(Failure::Io(_)) => Ok(None),
             Err(e) => Err(e),
         }
-    }
-
-    fn verified_input(
-        &self,
-        admission: &impl Reservations,
-        base: &Head,
-        name: &str,
-        limit: usize,
-    ) -> Result<(Vec<u8>, Option<pack::CachedIndex>), Failure> {
-        let snapshot = timed("verify-and-assemble", || {
-            self.load_snapshot(admission, base, limit)
-        })?;
-        let cache = self.cache(admission, base, name)?;
-        Ok((snapshot, cache))
     }
 
     pub fn receive_pack(
@@ -573,38 +574,55 @@ impl Objects {
                 index: None,
             });
         };
-        let (bytes, index) = timed("extend", || {
-            tip.extend_snapshot(admission, base.id, incoming, hash, |limit| {
-                self.verified_input(admission, &base, tip.reference(), limit)
-            })
+        let update = tip.increment(incoming, hash)?;
+        let (mut snapshot, size) = timed("pin-base", || {
+            self.pin(admission, &base, update.base_limit())
         })?;
-        if base.parts.len() == MAX_INCREMENTS {
-            return Ok(Installed {
-                branch: self.store_root(admission, tip, &bytes, index)?,
-                index: None,
-            });
-        }
-        let width = tip.format().width();
-        let mut trailer = [0; 32];
-        let start = bytes.len().checked_sub(width).ok_or_else(invalid)?;
-        trailer
-            .get_mut(..width)
-            .ok_or_else(invalid)?
-            .copy_from_slice(bytes.get(start..).ok_or_else(invalid)?);
-        let envelope = Envelope {
-            prefix: *bytes.first_chunk().ok_or_else(invalid)?,
-            trailer,
-            checksum: timed("combined-sha256", || Sha256::digest(&bytes)),
+        let cache = self.cache(admission, &base, tip.reference(), snapshot.binding)?;
+        let checkpoint = base.parts.len() == MAX_INCREMENTS;
+        let fast = match cache {
+            Some(cache) => timed("extend-indexed", || {
+                update.extend_index(
+                    admission,
+                    base.id,
+                    (&snapshot.prefix, size as usize),
+                    &cache,
+                    &|at, dst| snapshot.read_at(at, dst),
+                    hash,
+                )
+            })?,
+            None => None,
         };
-        drop(bytes);
+        let index = match fast {
+            Some(index) if !checkpoint => index,
+            fast => {
+                let body = timed("authenticate-base", || {
+                    Self::authenticated_body(admission, &base, &mut snapshot, size)
+                })?;
+                let index = match fast {
+                    Some(index) => index,
+                    None => timed("rebuild-index", || {
+                        update.rebuild_index(admission, base.id, &body, hash)
+                    })?,
+                };
+                if checkpoint {
+                    let bytes = update.checkpoint(admission, body, hash)?;
+                    return Ok(Installed {
+                        branch: self.store_root(admission, tip, &bytes, index)?,
+                        index: None,
+                    });
+                }
+                index
+            }
+        };
+        let (id, mut pack) = timed("store-increment", || self.store_verified(tip, incoming))?;
+        let binding = bind_pack(&snapshot.binding, &pack, incoming, snapshot.width)?;
         let encoded = timed("encode-index", || {
-            index.encode(admission, &envelope.checksum, Sha256::digest)
+            index.encode(admission, &binding, Sha256::digest)
         })?;
-        let (id, mut pack) = self.store_verified(tip, incoming)?;
         pack.extension = Some(Extension {
             root: base.digest,
             series: base.series,
-            envelope,
         });
         Ok(Installed {
             branch: (id, pack),
@@ -668,7 +686,7 @@ impl Objects {
         let tip = td_git::Tip::from_ref(format, id, name).ok_or_else(invalid)?;
         let (mut snapshot, size) =
             timed("pin-upload", || self.pin(admission, head, pack::MAX_PACK))?;
-        if !tip.accepts_pack(&snapshot.header()?, size) {
+        if !tip.accepts_pack(&snapshot.prefix, size) {
             return Err(invalid().into());
         }
         match negotiate(tip, &head.bases, input, &mut out)? {
@@ -678,8 +696,19 @@ impl Objects {
                 snapshot.send_since(admission, tip, i, &mut out)
             }
             Transfer::Full => {
-                timed("verify-full", || snapshot.verify_full(head))?;
-                Ok(copy_exact(snapshot, size, &mut out)?)
+                if head.parts.is_empty() {
+                    let file = snapshot.bodies.0.first_mut().ok_or_else(invalid)?.get_mut();
+                    timed("verify-full", || {
+                        Self::verify(file, &head.digest, size as usize, None, &mut io::sink())
+                    })?;
+                    file.rewind()?;
+                    return Ok(copy_exact(file, size, &mut out)?);
+                }
+                let bytes = timed("assemble-full", || {
+                    Self::assemble(admission, head, &mut snapshot, size)
+                })?;
+                out.write_all(&bytes)?;
+                Ok(out.flush()?)
             }
         }
     }
@@ -705,13 +734,14 @@ mod tests {
         )
         .unwrap();
         let make = |size| Snapshot {
-            prefix: &[],
+            prefix: [0; 12],
             bodies: Bodies(
                 (0..3)
                     .map(|_| File::open(&path).unwrap().take(size))
                     .collect(),
             ),
-            trailer: &[],
+            binding: [0; 32],
+            width: 20,
         };
         let a = Alloc::UNLIMITED;
         let mut out = Vec::new();
@@ -744,13 +774,15 @@ mod tests {
             packs: File::open(dir.path()).unwrap(),
             root: File::open(dir.path()).unwrap(),
         };
+        let header = b"PACK\0\0\0\x02\0\0\0\x01";
         let save = |body: &[u8]| {
-            let raw = [&[0; 12][..], body, &[0; 20]].concat();
+            let raw = [header.as_slice(), body, &[0; 20]].concat();
             let digest = Sha256::digest(&raw);
             fs::write(dir.join(format!("{}", Hex(&digest))), raw).unwrap();
             digest
         };
-        let expected = [&[1; 12][..], b"base+more", &[2; 20]].concat();
+        let mut expected = b"PACK\0\0\0\x02\0\0\0\x02base+more".to_vec();
+        expected.extend_from_slice(hash(Format::Sha1, &expected).as_bytes());
         let size = expected.len();
         let mut head = Head {
             id: Id::Sha1([1; 20]),
@@ -758,40 +790,26 @@ mod tests {
             series: 1,
             parts: vec![save(b"+more")],
             bases: vec![Id::Sha1([2; 20])],
-            envelope: Some(Envelope {
-                prefix: [1; 12],
-                trailer: [2; 32],
-                checksum: Sha256::digest(&expected),
-            }),
         };
         let a = Alloc::UNLIMITED;
-        let envelope = head.envelope.take();
-        assert!(matches!(
-            objects.load_snapshot(&Alloc::new(0), &head, size),
-            Err(Failure::Io(_))
-        ));
-        head.envelope = envelope;
         assert!(matches!(
             objects.load_snapshot(&Alloc::new(0), &head, 31),
             Err(Failure::Pack(pack::Error::Limit))
         ));
         assert!(matches!(
-            objects.snapshot(&Alloc::new(0), &head, size),
+            objects.pin(&Alloc::new(0), &head, size),
             Err(Failure::Pack(pack::Error::Allocation))
         ));
         assert!(matches!(
-            objects.snapshot(&a, &head, size - 1),
+            objects.pin(&a, &head, size - 1),
             Err(Failure::Pack(pack::Error::Limit))
         ));
+        let binding = objects.pin(&a, &head, size).ok().unwrap().0.binding;
         head.parts.push(save(b"extra"));
-        assert!(matches!(
-            objects.load_snapshot(&a, &head, size + 5),
-            Err(Failure::Pack(pack::Error::Checksum))
-        ));
-        assert!(matches!(
-            objects.snapshot(&a, &head, size + 5),
-            Err(Failure::Pack(pack::Error::Checksum))
-        ));
+        assert_ne!(
+            binding,
+            objects.pin(&a, &head, size + 5).ok().unwrap().0.binding
+        );
         let _ = head.parts.pop();
         assert_eq!(
             objects.load_snapshot(&a, &head, size).ok().unwrap(),
@@ -811,21 +829,49 @@ mod tests {
             series: 0,
             parts: Vec::new(),
             bases: Vec::new(),
-            envelope: None,
         };
         let raw = objects.load_snapshot(&a, &standalone, size).ok().unwrap();
         let (mut single, _) = objects.pin(&a, &standalone, size).ok().unwrap();
-        assert_eq!(single.header().unwrap(), [0; 12]);
+        assert_eq!(single.prefix, *header);
+        let mut buf = [0; 4];
+        single.read_at(12, &mut buf).unwrap();
+        assert_eq!(&buf, b"base");
+        for bad in [11, 13, 16, usize::MAX] {
+            assert_eq!(single.read_at(bad, &mut buf), Err(pack::Error::Read));
+        }
         assert!(single.verify_since(&head, 0).is_err());
         let (mut all, _) = objects.pin(&a, &head, size).ok().unwrap();
-        assert_eq!(all.header().unwrap(), [1; 12]);
+        assert_eq!(all.prefix, *expected.first_chunk::<12>().unwrap());
         assert!(all.verify_since(&head, 1).is_err());
         assert!(all.verify_since(&head, 0).is_ok());
         assert_eq!(Sha256::digest(&raw), standalone.digest);
         let root = dir.join(format!("{}", Hex(&standalone.digest)));
+        for (field, value) in [(0, 0), (7, 4), (11, 0)] {
+            let mut bad = raw.clone();
+            *bad.get_mut(field).unwrap() = value;
+            fs::write(&root, bad).unwrap();
+            assert!(objects.pin(&a, &head, size).is_err());
+        }
+        let mut changed = raw.clone();
+        changed.get_mut(8..12).unwrap().fill(255);
+        fs::write(&root, &changed).unwrap();
+        assert!(objects.pin(&a, &head, size).is_err());
+        changed
+            .get_mut(8..12)
+            .unwrap()
+            .copy_from_slice(&2u32.to_be_bytes());
+        fs::write(&root, changed).unwrap();
+        assert_ne!(
+            binding,
+            objects.pin(&a, &head, size).ok().unwrap().0.binding
+        );
         let mut damaged = raw.clone();
         *damaged.last_mut().unwrap() ^= 1;
         fs::write(&root, &damaged).unwrap();
+        assert_ne!(
+            binding,
+            objects.pin(&a, &head, size).ok().unwrap().0.binding
+        );
         for h in [&standalone, &head] {
             assert!(matches!(
                 objects.load_snapshot(&a, h, size),
@@ -833,9 +879,8 @@ mod tests {
             ));
         }
         fs::write(&root, &raw).unwrap();
-        let (mut reader, n) = objects.snapshot(&a, &head, size).ok().unwrap();
+        let (mut reader, n) = objects.pin(&a, &head, size).ok().unwrap();
         assert_eq!(n, size as u64);
-        let mut buf = [0; 4];
         reader.read_at(12, &mut buf).unwrap();
         assert_eq!(&buf, b"base");
         reader.read_at(17, &mut buf).unwrap();
@@ -843,16 +888,8 @@ mod tests {
         for bad in [11, 13, 18, 21, usize::MAX] {
             assert_eq!(reader.read_at(bad, &mut buf), Err(pack::Error::Read));
         }
-        let mut actual = vec![0; 12];
-        reader.read_exact(&mut actual).unwrap();
-        assert_eq!(reader.read(&mut []).unwrap(), 0);
-        reader.read_to_end(&mut actual).unwrap();
-        assert_eq!(actual, expected);
-        let (mut reader, _) = objects.snapshot(&a, &head, size).ok().unwrap();
-        fs::write(dir.join(format!("{}", Hex(&head.digest))), []).unwrap();
-        assert_eq!(
-            reader.read_to_end(&mut Vec::new()).unwrap_err().kind(),
-            io::ErrorKind::UnexpectedEof
-        );
+        fs::write(&root, []).unwrap();
+        assert_eq!(reader.read_at(12, &mut buf), Err(pack::Error::Read));
+        assert!(Objects::assemble(&a, &head, &mut reader, n).is_err());
     }
 }

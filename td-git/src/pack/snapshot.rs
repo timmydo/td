@@ -34,10 +34,11 @@ pub struct SnapshotIndex {
     pub(super) tip: Id,
     pub(super) limits: Limits,
     pub(super) records: Vec<Record>,
+    pub(super) order: Vec<u32>,
 }
 
-/// Optional trusted verifier output and the independently checked
-/// SHA-256 of the complete pack supplied by the loader.
+/// Trusted verifier output and an independently supplied SHA-256
+/// binding to the immutable snapshot (see td-forge/DESIGN.md).
 pub struct CachedIndex {
     pub digest: [u8; 32],
     pub bytes: Vec<u8>,
@@ -175,18 +176,40 @@ impl SnapshotIndex {
         admission: &impl Reservations,
         objects: Vec<Object>,
     ) -> Result<(), Error> {
-        td_alloc::reserve_vec_exact(admission, &mut self.records, objects.len())?;
-        for Object {
-            id, kind, offset, ..
-        } in objects
-        {
-            push_in(admission, &mut self.records, Record { id, kind, offset })?;
+        // Both lists are sorted by ID. Old offsets precede every new
+        // offset, so only the new entries need a physical sort.
+        let mut records = with_capacity_in(admission, self.records.len() + objects.len())?;
+        let mut moved = with_capacity_in(admission, self.records.len())?;
+        let mut added = with_capacity_in(admission, objects.len())?;
+        let mut old = self.records.drain(..).peekable();
+        for object in objects {
+            while old.peek().is_some_and(|r| r.id < object.id) {
+                push_in(admission, &mut moved, records.len() as u32)?;
+                push_in(admission, &mut records, old.next().ok_or(Error::Index)?)?;
+            }
+            let Object {
+                id, kind, offset, ..
+            } = object;
+            push_in(admission, &mut added, (offset as u32, records.len() as u32))?;
+            push_in(admission, &mut records, Record { id, kind, offset })?;
         }
-        self.records.sort_unstable_by_key(|r| r.id);
+        for r in old {
+            push_in(admission, &mut moved, records.len() as u32)?;
+            push_in(admission, &mut records, r)?;
+        }
+        for i in &mut self.order {
+            *i = *moved.get(*i as usize).ok_or(Error::Index)?;
+        }
+        added.sort_unstable();
+        td_alloc::reserve_vec_exact(admission, &mut self.order, added.len())?;
+        for (_, i) in added {
+            push_in(admission, &mut self.order, i)?;
+        }
+        self.records = records;
         Ok(())
     }
 
-    /// Bind the verified closure to the SHA-256 of the complete pack.
+    /// Bind the verified closure to its immutable snapshot.
     pub fn encode(
         &self,
         admission: &impl Reservations,
@@ -208,9 +231,7 @@ impl SnapshotIndex {
             add(&(n as u32).to_be_bytes())?;
         }
         add(&self.limits.remaining.to_be_bytes())?;
-        let mut order = with_capacity_in(admission, self.records.len())?;
-        for (i, r) in self.records.iter().enumerate() {
-            push_in(admission, &mut order, (r.offset as u32, i as u32))?;
+        for r in &self.records {
             add(r.id.as_bytes())?;
             add(&[match r.kind {
                 Kind::Commit => 1,
@@ -220,8 +241,7 @@ impl SnapshotIndex {
             }])?;
             add(&(r.offset as u32).to_be_bytes())?;
         }
-        order.sort_unstable();
-        for (_, i) in order {
+        for i in &self.order {
             add(&i.to_be_bytes())?;
         }
         let checksum = sha256(&out);
@@ -232,29 +252,35 @@ impl SnapshotIndex {
     pub(super) fn decode(
         admission: &impl Reservations,
         tip: Id,
-        section: Section<'_>,
+        count: usize,
+        end: usize,
         digest: &[u8; 32],
         data: &[u8],
         hash: &impl Fn(Format, &[u8]) -> Id,
     ) -> Result<Self, Error> {
-        let view = View::open(
-            tip,
-            section.count,
-            12 + section.data.len(),
-            digest,
-            data,
-            hash,
-        )?;
-        let mut records = with_capacity_in::<Record>(admission, section.count)?;
-        for i in 0..section.count {
+        let view = View::open(tip, count, end, digest, data, hash)?;
+        let mut records = with_capacity_in::<Record>(admission, count)?;
+        for i in 0..count {
             let r = view.record(i)?;
             if records.last().is_some_and(|prev| prev.id >= r.id) {
                 return Err(Error::Index);
             }
             push_in(admission, &mut records, r)?;
         }
+        let mut order = with_capacity_in(admission, count)?;
+        let mut last = None;
+        for pos in view.order {
+            let i = u32::from_be_bytes(*pos);
+            let offset = records.get(i as usize).ok_or(Error::Index)?.offset;
+            if last.map_or(offset != 12, |prev| offset <= prev) {
+                return Err(Error::Index);
+            }
+            last = Some(offset);
+            push_in(admission, &mut order, i)?;
+        }
         Ok(Self {
             tip,
+            order,
             records,
             limits: view.limits,
         })
@@ -266,10 +292,12 @@ impl SnapshotIndex {
         &self,
         admission: &impl Reservations,
         format: Format,
-        section: Section<'_>,
+        source: Prior<'_>,
         entries: &mut Vec<Entry>,
     ) -> Result<(), Error> {
-        let mut offsets = Vec::new();
+        let mut seen = Vec::new();
+        let mut scratch = Vec::new();
+        let at = |i: &u32| self.records.get(*i as usize).map(|r| r.offset);
         // Any subset must fit the work charged to the original closure.
         let mut remaining = Inflation {
             bytes: MAX_INFLATED - self.limits.inflation.bytes,
@@ -282,25 +310,29 @@ impl SnapshotIndex {
             let Some(record) = self.find(id) else {
                 continue;
             };
-            if offsets.is_empty() {
-                td_alloc::reserve_vec_exact(admission, &mut offsets, self.records.len())?;
-                for r in &self.records {
-                    push_in(admission, &mut offsets, (r.offset, false))?;
-                }
-                offsets.sort_unstable();
+            if seen.is_empty() {
+                seen = td_alloc::filled_vec(admission, self.order.len(), false)?;
             }
             let mut offset = record.offset;
             loop {
-                let j = offsets
-                    .binary_search_by_key(&offset, |r| r.0)
+                let j = self
+                    .order
+                    .binary_search_by_key(&Some(offset), at)
                     .map_err(|_| Error::Index)?;
-                let (_, seen) = offsets.get_mut(j).ok_or(Error::Index)?;
-                if *seen {
+                let used = seen.get_mut(j).ok_or(Error::Index)?;
+                if *used {
                     break;
                 }
-                *seen = true;
-                let mut input = section.data.get(offset - 12..).ok_or(Error::Index)?;
+                *used = true;
+                let next = self.order.get(j + 1).and_then(at).unwrap_or(source.end);
+                let len = next.checked_sub(offset).ok_or(Error::Index)?;
+                td_alloc::resize_in(admission, &mut scratch, len, 0)?;
+                (source.read)(offset, &mut scratch)?;
+                let mut input = scratch.as_slice();
                 let (base, data) = entry(admission, format, &mut input, offset, &mut remaining)?;
+                if !input.is_empty() {
+                    return Err(Error::Checksum);
+                }
                 push_in(
                     admission,
                     entries,

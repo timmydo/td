@@ -29,8 +29,6 @@ impl<'a> RepoPath<'a> {
     }
 }
 
-type ReadAt<'a> = dyn Fn(usize, &mut [u8]) -> Result<(), Error> + 'a;
-
 enum Source<'a> {
     Memory(&'a [u8], Index),
     Pinned(&'a ReadAt<'a>, snapshot::View<'a>),
@@ -49,7 +47,7 @@ pub struct Reader<'a, A, H> {
 
 impl Tip<'_> {
     /// Read directly from pinned immutable files using trusted verifier
-    /// output and its pack digest from the same metadata snapshot.
+    /// output and its binding from the same metadata snapshot.
     /// Return None on a cache miss, never retry an object read failure.
     /// The hash callback must support SHA-256 even for SHA-1 repositories.
     pub fn indexed_reader<'a, A: Reservations, H: Fn(Format, &[u8]) -> Id>(
