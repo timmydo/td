@@ -121,7 +121,9 @@ pub(crate) fn receive(
         old,
         new: Some(new.branch),
     };
-    let outcome = timed("publish", || publish(admission, ready, format, &[edit]));
+    let outcome = timed("publish", || {
+        publish(admission, ready, format, Origin::Receive, &[edit])
+    });
     if outcome.is_ok() {
         if let Some(bytes) = new.index {
             timed("cache-branch", || objects.cache_branch(name, &bytes));

@@ -1,5 +1,7 @@
 //! The client and fixture writer are stock Git. Only the host preflight has it.
 #![allow(clippy::unwrap_used)]
+#[path = "support/inbox.rs"]
+mod inbox;
 #[path = "support/perf.rs"]
 mod perf;
 mod support;
@@ -62,6 +64,8 @@ fn commands_reject_device_paths() {
             "file",
         ],
         &["ref-log", "/dev/null"],
+        &["inbox", "/dev/null"],
+        &["submission-log", "/dev/null", "refs/heads/topic"],
         &[
             "cat-object",
             "/dev/null",
@@ -1282,6 +1286,11 @@ fn push_new_topic_then_advance_and_clone_it() {
             assert!(!git_output(root, args, db.run()).status.success());
         }
         assert_eq!(forge(&["ref-log", "repo"]), before);
+        assert_eq!(forge(&["inbox", "repo"]), "");
+        assert_eq!(
+            forge(&["submission-log", "repo", "refs/heads/work/topic"]),
+            ""
+        );
         git_run(root, &["push", RECEIVE, &url, topic], db.run());
         let initial = packs(root);
         let root_index = repo_entry(root, "verified-root-");
@@ -1562,6 +1571,18 @@ fn extend_a_topic_through_a_checkpoint() {
         .status()
         .unwrap()
         .success());
+    let read = |args: &[&str]| {
+        let output = Command::new(SERVER)
+            .env("TD_FORGE_RUN", db.run())
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert_eq!(read(&["inbox", "repo"]), format!("65 {topic} {id}"));
+    assert_eq!(read(&["submission-log", "repo", fork]), "");
     let copy = finish_fetch(hold_fetch(&db, root, fork), id.trim());
     let held = hold_fetch(&db, root, topic);
     let thin = hold_fetch(&db, root, fork);
@@ -1579,6 +1600,18 @@ fn extend_a_topic_through_a_checkpoint() {
         ],
         db.run(),
     );
+    let checkpoint = git(root, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        read(&["inbox", "repo"]),
+        format!("68 {fork} {checkpoint}67 {topic} {checkpoint}")
+    );
+    assert_eq!(
+        read(&["submission-log", "repo", fork]),
+        format!("68 {} {checkpoint}", id.trim())
+    );
+    let revisions = read(&["submission-log", "repo", topic]);
+    assert_eq!(revisions.lines().count(), 66);
+    assert!(revisions.ends_with(&format!("67 {} {checkpoint}", id.trim())));
     fs::remove_file(original).unwrap();
     let incremental = fetch_since(thin, id.trim(), initial.trim());
     assert_eq!(incremental.get(8..12).unwrap(), 64u32.to_be_bytes());
@@ -2436,4 +2469,14 @@ fn competing_creates_and_paged_history() {
     let history = success(&mut command("ref-log"));
     assert_eq!(history.lines().count(), 272);
     assert!(history.ends_with(&format!("17 refs/heads/b271 - {}", tip)));
+    let url = format!("file://{}/repo", root.display());
+    git_run(
+        root,
+        &["push", RECEIVE, &url, "HEAD:refs/heads/work/topic"],
+        db.run(),
+    );
+    assert_eq!(
+        success(&mut command("inbox")),
+        format!("18 refs/heads/work/topic {tip}")
+    );
 }

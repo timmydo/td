@@ -25,6 +25,7 @@ table branches {
     tip text(64),
     pack bytes(32),
     series u64 default 0,
+    submission u64 default 0,
     primary key (name),
     index by_pack (pack),
     foreign key (pack) references external_objects,
@@ -38,7 +39,10 @@ table events {
     new_tip text(64),
     pack bytes(32)?,
     series u64 default 0,
+    submitted bool default false,
     primary key (generation, position),
+    index by_topic (name) where submitted = true,
+    check (submitted = false or (generation > 0 and position = 0 and pack is not null)),
     index by_pack (pack),
     foreign key (pack) references external_objects,
 }
@@ -64,6 +68,17 @@ query heads() for forge {
     select name, tip from branches order by key limit 1025
 }
 
+query inbox() for forge {
+    select submission, name, tip from branches
+    where submission > 0 order by key limit 1025 scan 128
+}
+
+query submissions(name text(211), after u64) for forge {
+    select generation, old_tip, new_tip from events using by_topic
+    where name = $name and generation > $after and submitted = true
+    order by key limit 64 scan 129
+}
+
 query branch(name text(211)) for forge {
     select tip, pack, series from branches where name = $name
 }
@@ -85,13 +100,14 @@ command advance(previous u64) for forge {
 }
 
 command publish(g u64, pos u8, name text(211), old text(64), tip text(64),
-                pack bytes(32), size u64) for forge {
+                pack bytes(32), size u64, received bool) for forge {
     insert external_objects (digest, size) values ($pack, $size) on conflict ignore;
     require one external_objects where digest = $pack and size = $size else wrong_size;
-    insert branches (name, tip, pack) values ($name, $tip, $pack)
-        on conflict update set tip = $tip, pack = $pack, series = 0;
-    insert events (generation, position, name, old_tip, new_tip, pack)
-        values ($g, $pos, $name, $old, $tip, $pack);
+    insert branches (name, tip, pack, submission) values ($name, $tip, $pack, case when $received then $g else 0 end)
+        on conflict update set tip = $tip, pack = $pack, series = 0,
+            submission = case when $received then $g else 0 end;
+    insert events (generation, position, name, old_tip, new_tip, pack, submitted)
+        values ($g, $pos, $name, $old, $tip, $pack, $received);
 }
 
 command extend(g u64, pos u8, name text(211), old text(64), tip text(64),
@@ -101,9 +117,9 @@ command extend(g u64, pos u8, name text(211), old text(64), tip text(64),
     insert external_objects (digest, size) values ($pack, $size) on conflict ignore;
     require one external_objects where digest = $pack and size = $size else wrong_size;
     insert increments (series, generation, pack) values ($series, $g, $pack);
-    update branches set tip = $tip, series = $series where name = $name;
-    insert events (generation, position, name, old_tip, new_tip, pack, series)
-        values ($g, $pos, $name, $old, $tip, $root, $series);
+    update branches set tip = $tip, series = $series, submission = $g where name = $name;
+    insert events (generation, position, name, old_tip, new_tip, pack, series, submitted)
+        values ($g, $pos, $name, $old, $tip, $root, $series, true);
 }
 
 command fork(g u64, source text(211), tip text(64), name text(211), series u64) for forge {

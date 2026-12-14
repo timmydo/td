@@ -212,8 +212,24 @@ pub(super) fn fork(
     })
 }
 
-fn commit(db: &mut Db<'_>, previous: u64, changes: &[Edit<'_>]) -> Result<bool, Failure> {
+#[derive(Clone, Copy)]
+enum Origin {
+    Operator,
+    Receive,
+}
+
+fn commit(
+    db: &mut Db<'_>,
+    previous: u64,
+    origin: Origin,
+    changes: &[Edit<'_>],
+) -> Result<bool, Failure> {
     let generation = previous.checked_add(1).ok_or_else(invalid)?;
+    let received = match origin {
+        Origin::Operator => false,
+        Origin::Receive if matches!(changes, [c] if c.new.is_some()) => true,
+        Origin::Receive => return Err(invalid().into()),
+    };
     let guard = [Arg::Value(Uint(previous))];
     let first = CallIn {
         statement: db.statement("advance")?,
@@ -236,7 +252,7 @@ fn commit(db: &mut Db<'_>, previous: u64, changes: &[Edit<'_>]) -> Result<bool, 
             Some(id) => format_into(old, format_args!("{id}")).map_err(|_| invalid())?,
             None => "-",
         };
-        let [g, i, name, prev, tip, digest, size, root, prior, series] = fields;
+        let [g, i, name, prev, tip, digest, size, root_or_received, prior, series] = fields;
         *g = Arg::Value(Uint(generation));
         *i = Arg::Value(Uint(pos as u64));
         *name = Arg::Value(Text(c.name));
@@ -249,10 +265,10 @@ fn commit(db: &mut Db<'_>, previous: u64, changes: &[Edit<'_>]) -> Result<bool, 
             *size = Arg::Value(Uint(pack.size));
             if let Some(extension) = &pack.extension {
                 // Only receive-pack can start a series, one per generation.
-                if changes.len() != 1 {
+                if !received {
                     return Err(invalid().into());
                 }
-                *root = Arg::Value(Bytes(&extension.root));
+                *root_or_received = Arg::Value(Bytes(&extension.root));
                 *prior = Arg::Value(Uint(extension.series));
                 *series = Arg::Value(Uint(if extension.series == 0 {
                     generation
@@ -264,9 +280,10 @@ fn commit(db: &mut Db<'_>, previous: u64, changes: &[Edit<'_>]) -> Result<bool, 
                     args: fields,
                 }
             } else {
+                *root_or_received = Arg::Value(Value::Bool(received));
                 CallIn {
                     statement: publish,
-                    args: fields.get(..7).ok_or_else(invalid)?,
+                    args: fields.get(..8).ok_or_else(invalid)?,
                 }
             }
         } else {
@@ -340,13 +357,14 @@ pub(super) fn update(
                 .transpose()?,
         };
     }
-    publish(admission, ready, format, edits)
+    publish(admission, ready, format, Origin::Operator, edits)
 }
 
 fn publish(
     admission: &impl Reservations,
     ready: td_db_client::wire::Ready,
     format: Format,
+    origin: Origin,
     edits: &[Edit<'_>],
 ) -> Result<(), Failure> {
     connect(|db| {
@@ -359,12 +377,61 @@ fn publish(
                 return Err(invalid().into());
             }
             refs.check(edits)?;
-            if commit(db, generation, edits)? {
+            if commit(db, generation, origin, edits)? {
                 return Ok(());
             }
         }
         Err(io::Error::from(io::ErrorKind::WouldBlock).into())
     })
+}
+
+pub(super) fn submissions(
+    path: &Path,
+    topic: Option<&str>,
+    mut out: impl Write,
+) -> Result<(), Failure> {
+    if topic.is_some_and(|name| !valid_topic(name)) {
+        return Err(Failure::BadBranch);
+    }
+    connect(|db| {
+        Objects::open(path, &db.ready.store_id, false)?;
+        db.snapshot(|db| {
+            current(db)?;
+            if let Some(name) = topic {
+                let mut after = 0;
+                loop {
+                    let mut count = 0;
+                    let args = [Arg::Value(Text(name)), Arg::Value(Uint(after))];
+                    db.query("submissions", &args, |row| {
+                        count += 1;
+                        after = number(&row, 0)?;
+                        writeln!(out, "{after} {} {}", text(&row, 1)?, text(&row, 2)?)?;
+                        Ok(())
+                    })?;
+                    // The submissions limit spans all query continuations.
+                    if count < 64 {
+                        return Ok(());
+                    }
+                }
+            }
+            let mut count = 0;
+            db.query("inbox", &[], |row| {
+                if count == refs::MAX_BRANCHES {
+                    return Err(refs::Error::Limit.into());
+                }
+                count += 1;
+                writeln!(
+                    out,
+                    "{} {} {}",
+                    number(&row, 0)?,
+                    text(&row, 1)?,
+                    text(&row, 2)?
+                )?;
+                Ok(())
+            })
+        })
+    })?;
+    Ok(out.flush()?)
 }
 
 pub(super) fn list(path: &Path, history: bool, mut out: impl Write) -> Result<(), Failure> {

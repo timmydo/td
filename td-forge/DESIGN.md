@@ -599,6 +599,26 @@ the target. It provides no identity, durable reservation, revocation,
 session deadline or SHA-1 collision detection. Do not install it as
 an SSH forced command or give it to sandboxed contributors.
 
+### Local submission inbox
+
+`td-forge inbox REPO` lists one active submission per topic in branch
+name order. Each line holds `REVISION TOPIC TIP`. A successful
+`receive-pack` that changes a ref makes its ref transaction generation
+the new submission revision in the same commit, including at a pack
+checkpoint. A no-op push has no effect. Operator imports and forks
+do not submit anything. Replacing or deleting a branch with
+`update-refs` removes it from the inbox.
+
+`td-forge submission-log REPO TOPIC` lists all received revisions
+under that full ref name, oldest first, as `REVISION OLD TIP`.
+TOPIC follows the `receive-pack` naming rules. A new
+branch has `-` for OLD. Gaps are normal. Deletion preserves history,
+and resubmitting even the same tip creates a distinct revision.
+Both commands read one database snapshot. Discard partial output on
+error. Revision numbers are local to one repository history. Re-read
+after restoring a backup. These commands are private operator tools
+and make no assertion about authorship or readiness to land.
+
 ### Backing up a repository
 
 A complete logical backup consists of the export and the pack directory
