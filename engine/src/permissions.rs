@@ -589,15 +589,24 @@ impl PermissionPolicy {
         Ok(self)
     }
 
-    pub fn with_terminal(mut self) -> Result<PermissionPolicy, String> {
+    pub fn with_terminal(self) -> Result<PermissionPolicy, String> {
+        self.with_device(Device::Terminal)
+    }
+
+    pub fn with_dri(self) -> Result<PermissionPolicy, String> {
+        self.with_device(Device::Dri)
+    }
+
+    fn with_device(mut self, requested: Device) -> Result<PermissionPolicy, String> {
         if let Some(device) = self.device {
-            return Err(match device {
-                Device::Terminal => "duplicate tty device",
-                Device::Dri => "only one device may be requested",
+            return Err(match (device, requested) {
+                (Device::Terminal, Device::Terminal) => "duplicate tty device",
+                (Device::Dri, Device::Dri) => "duplicate dri device",
+                _ => "only one device may be requested",
             }
             .into());
         }
-        self.device = Some(Device::Terminal);
+        self.device = Some(requested);
         self.ensure_size()?;
         Ok(self)
     }
@@ -1873,7 +1882,25 @@ mod tests {
         assert!(parsed.dri());
         assert!(!parsed.terminal());
         assert_eq!(parsed.unhonoured_request(), None);
-        assert!(parsed.with_terminal().is_err());
+        let built = PermissionPolicy::new()
+            .with_socket(PermissionSocket::Wayland)
+            .unwrap()
+            .with_dri()
+            .unwrap();
+        assert_eq!(parsed, built);
+        assert_eq!(built.with_dri().unwrap_err(), "duplicate dri device");
+        assert_eq!(
+            PermissionPolicy::new()
+                .with_terminal()
+                .unwrap()
+                .with_dri()
+                .unwrap_err(),
+            "only one device may be requested"
+        );
+        assert_eq!(
+            parsed.with_terminal().unwrap_err(),
+            "only one device may be requested"
+        );
     }
 
     #[test]

@@ -390,8 +390,8 @@ The base Freedesktop 25.08 Platform carries glvnd's `libEGL`, a
 backend-less `libgbm`, `libva` and the Vulkan loader, but no driver.
 radeonsi, RADV, the gallium VA-API driver, an amdgpu-enabled libdrm and
 the LLVM they link live in the Platform's GL extension.
-`LIBGL_ALWAYS_SOFTWARE=1` is a no-op in today's jail: without an EGL
-vendor, Firefox falls back to its own Software WebRender.
+Without the extension there is no EGL vendor and Firefox falls back
+to its own Software WebRender.
 
 **The extension.** It is `runtime/org.freedesktop.Platform.GL.default/x86_64/25.08`,
 whose metadata names it `ExtensionOf` Platform 25.08. It carries Mesa
@@ -432,9 +432,8 @@ check. A Platform change requires a fresh check even when the driver
 commit stays the same. Firefox's Install and Check now request the
 driver on every machine after the Platform and Firefox succeed. A driver
 failure leaves both updated and reaches Software through the existing
-operation error. Launch never fetches it. The jail has the lease, mount
-and profile paths below. The render-node grant is still unavailable,
-so launches use the software profile. The driver is never a recipe
+operation error. Launch never fetches it. The jail mounts it only
+when the render-node grant takes effect. The driver is never a recipe
 input, and no td process loads it.
 
 **Mounts.** td-jail holds the extension's current generation just as
@@ -990,12 +989,11 @@ overwrite a frame on glass.
 
 ## Firefox
 
-- **Policy.** Firefox's recipe declares `devices=dri` and the GL
-  extension for its runtime from the grant's increment. The grant takes
-  effect only where "The render-node grant" allows. The software-profile
-  fallback is an exception to `applications/jail.md`'s rule that absent
-  grants are not a degraded launch mode. That increment records the
-  exception there.
+- **Policy.** Firefox's recipe requests `devices=dri`. Its Flathub
+  declaration selects the GL extension for its Platform. The installed
+  spec keeps the software override. Only a launch that passes both
+  checks in "The render-node grant" switches to the driver profile
+  (`applications/jail.md`).
 - **No prefs.** td sets no Firefox prefs: Firefox's own blocklist allows
   DMABUF and hardware decode on AMD with Mesa 24.2 or newer.
 - **Decode.** Decoding runs in Firefox's RDD process through its bundled

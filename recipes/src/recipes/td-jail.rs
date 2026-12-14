@@ -844,6 +844,7 @@ mod tests {
         );
 
         let firefox = crate::catalog::registry::firefox::recipe();
+        let runtime = firefox.flathub_runtime().expect("Firefox runtime");
         let firefox_name = firefox.name;
         let firefox_version = firefox.version;
         let firefox_declaration = firefox.application.expect("Firefox declaration");
@@ -857,19 +858,18 @@ mod tests {
                 ApplicationProvenance::Foreign,
             )
             .expect("Firefox manifest");
-        let firefox_spec = ApplicationSpec::compile(
-            &firefox_manifest,
-            "/td/store/0123456789abcdfghijklmnpqrsvwxyz-freedesktop-platform-25-08-25.08",
-            firefox_permissions,
-        )
-        .expect("Firefox spec")
-        .to_keyfile();
+        let firefox_spec =
+            ApplicationSpec::compile(&firefox_manifest, runtime, firefox_permissions)
+                .expect("Firefox spec")
+                .to_keyfile();
         target_authority::test_validate_spec_environment(
             &firefox_spec,
             td_engine::application_spec::APPLICATION_UID,
         )
         .expect("td-jail must accept the compiler-owned Firefox loader path");
+        assert!(firefox_spec.contains("devices=dri\n"));
         for altered in [
+            firefox_spec.replace("LIBGL_ALWAYS_SOFTWARE=1\n", ""),
             firefox_spec.replace("LD_LIBRARY_PATH=/app/lib:/app/lib/firefox\n", ""),
             firefox_spec.replace(
                 "LD_LIBRARY_PATH=/app/lib:/app/lib/firefox",
@@ -877,13 +877,14 @@ mod tests {
             ),
             firefox_spec.replace("name=firefox\n", "name=other\n"),
         ] {
+            assert_ne!(altered, firefox_spec);
             assert!(
                 target_authority::test_validate_spec_environment(
                     &altered,
                     td_engine::application_spec::APPLICATION_UID,
                 )
                 .is_err(),
-                "td-jail accepted a Firefox loader path outside its exact application/runtime policy"
+                "td-jail accepted an altered Firefox runtime profile"
             );
         }
         let package = "/td/store/0123456789abcdefghijklmnopqrstuv-td-jail-fixture-0.1";

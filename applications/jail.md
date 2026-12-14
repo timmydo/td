@@ -60,7 +60,9 @@ line to change. Sharing is direct access to td's network stack, not
 mediation. A shared-network launch binds td-netd's direct regular
 `/run/resolv.conf` read-only when it exists; an isolated launch never
 exposes it. Later landings fill the remaining named rows without making
-their absence a degraded launch mode.
+their absence a degraded launch mode. Firefox's conditional
+`devices=dri` request is the one exception. Before group assignment,
+an unsuccessful graphics probe selects the software profile.
 
 The bus is bound unconditionally and is deliberately not a `sockets=`
 permission. It is also the one row whose enclosing claim — that the
@@ -181,8 +183,8 @@ on a load-bearing bind is fatal, never degraded:
         nodev, executable. Stage 1 checks the source. Stage 2 checks
         the two mounts, their flags, the 64 KiB tmpfs limit, directory
         entries, modes and links and probes both mounts for write
-        refusal. A software launch
-        admits no mount there. No shipped recipe requests the grant yet.
+        refusal. A software launch admits no mount there. Only the
+        Flathub Firefox recipe requests the grant.
  8  /proc  mount point prepared by stage 1; after step 15, stage 2 mounts
         a fresh procfs for the namespace where it is PID 1, before the
         pivot while the old procfs is still fully visible (required by
@@ -703,8 +705,9 @@ commits, 64 digits each. This value is only for comparison at launch.
 Stage 1 accepts the comparison in `TD_FIREFOX_RENDER` only with the
 same explicit permission and exactly the primary and render groups.
 Without the comparison only the primary group is allowed. Stage 2
-inherits no launch environment. An unavailable driver permits a
-software launch before assigning the render group. With the grant
+inherits no launch environment. A different GPU driver, a missing
+or unassigned render node, a missing or stale GL extension or any
+other failed probe is logged at launch. With the grant
 the jail requires a driver lease and refuses a mismatch for retry
 before entering the user namespace.
 

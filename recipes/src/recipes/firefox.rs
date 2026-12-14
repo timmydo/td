@@ -17,10 +17,22 @@ const VERSION: &str = "stable";
 
 /// Flathub's Firefox, as a declaration alone: the package carries its
 /// manifest, spec and launcher row, the spec names the app and runtime refs
-/// in td-engine's Flathub table, and the account's td-app fetches, verifies
-/// and validates both at its first launch (applications/updates.md#flathub-applications). No byte
+/// in td-engine's Flathub table. Install and Check now fetch and validate
+/// the app, Platform and driver (applications/updates.md#flathub-applications). No byte
 /// of it is in the image, so the recipe has no source, no payload and no steps.
 pub fn recipe() -> Recipe {
+    let Ok(policy) = PermissionPolicy::new().with_dri() else {
+        return invalid_recipe("devices");
+    };
+    declaration(policy)
+}
+
+/// The host smoke test uses a store runtime without a Flathub driver.
+pub(super) fn store_fixture() -> Recipe {
+    declaration(PermissionPolicy::new())
+}
+
+fn declaration(policy: PermissionPolicy) -> Recipe {
     if dynamic_application_policy("firefox", RUNTIME).is_none() {
         return invalid_recipe("dynamic-policy");
     }
@@ -37,7 +49,7 @@ pub fn recipe() -> Recipe {
     else {
         return invalid_recipe("launcher");
     };
-    let Ok(permissions) = PermissionPolicy::new()
+    let Ok(permissions) = policy
         .with_network()
         .and_then(|value| value.with_socket(PermissionSocket::Wayland))
         .and_then(|value| value.with_socket(PermissionSocket::PulseAudio))
@@ -107,17 +119,43 @@ mod tests {
             ]
         );
         assert!(dynamic_application_policy("firefox", RUNTIME).is_some());
+        let manifest = declaration
+            .manifest(
+                &recipe.name,
+                &recipe.version,
+                td_engine::application::ApplicationProvenance::Foreign,
+            )
+            .unwrap();
+        let spec = td_engine::application_spec::ApplicationSpec::compile(
+            &manifest,
+            source.runtime.exact_ref,
+            recipe.application_permissions.unwrap(),
+        )
+        .unwrap();
+        assert!(spec.permissions().dri());
+        assert_eq!(spec.source(), Some(source.application));
+        assert!(spec
+            .environment()
+            .any(|row| row == ("LD_LIBRARY_PATH", "/app/lib:/app/lib/firefox")));
+        let fixture = store_fixture().application_permissions.unwrap();
+        assert_eq!(fixture.with_dri().unwrap(), *spec.permissions());
+        assert!(spec
+            .environment()
+            .any(|row| row == ("LIBGL_ALWAYS_SOFTWARE", "1")));
+        assert!(!spec
+            .to_keyfile()
+            .contains(td_engine::flathub_app::GL_LIBRARY_PATH));
     }
 
     #[test]
-    fn policy_is_wayland_pulse_network_handoff_bus_names_scaled_memory_and_four_cpus() {
+    fn policy_requests_conditional_dri_with_the_existing_desktop_and_resource_limits() {
         let policy = recipe()
             .application_permissions
             .expect("permission policy")
             .to_keyfile();
         assert_eq!(
             policy,
-            "format=3\n\n[Context]\nshared=network\nsockets=wayland;pulseaudio\n\n[Filesystem]\n~/Opened=ro\n\n[Session Bus Policy]\norg.mozilla.firefox=own\norg.mozilla.firefox.*=own\n\n[Resources]\nmemory-high=1073741824 25%\nmemory-max=1879048192 35%\npids-max=1024\ncpu-max=400000 100000\n"
+            "format=3\n\n[Context]\nshared=network\nsockets=wayland;pulseaudio\ndevices=dri\n\n[Filesystem]\n~/Opened=ro\n\n[Session Bus Policy]\norg.mozilla.firefox=own\norg.mozilla.firefox.*=own\n\n[Resources]\nmemory-high=1073741824 25%\nmemory-max=1879048192 35%\npids-max=1024\ncpu-max=400000 100000\n"
         );
     }
 

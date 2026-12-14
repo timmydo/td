@@ -625,14 +625,17 @@ the deterministic image writer restamps every node, so they are not artifact
 authority.
 
 Firefox's recipe declares the 25.08 platform policy, generates its
-manifest and launcher, and compiles its td policy: Wayland, shared
-network, its read-only `Opened` handoff directory, the bare
+manifest and launcher, and compiles its td policy with Wayland, PulseAudio,
+shared network, conditional `devices=dri`, its read-only `Opened` handoff
+directory, the bare
 `org.mozilla.firefox` bus name and the `org.mozilla.firefox.*` suffix
 grant for its remote-control name; its writable Downloads is the
 workload grant table's seed row, not a policy grant
 (`applications/jail.md#filesystem-grants`). X11, blanket devices,
-development access, audio, printing and smart cards remain absent. The
-runtime-major environment table forces `LIBGL_ALWAYS_SOFTWARE=1`;
+development access, printing and smart cards remain absent. The
+runtime-major environment table sets `LIBGL_ALWAYS_SOFTWARE=1`.
+Only an effective render-node grant removes that override and adds
+the leased GL extension (`applications/hardware-rendering.md`).
 Firefox's own declaration selects Wayland without using the obsolete
 `MOZ_WEBRENDER` switch. It also sets the upstream
 `MOZ_DISABLE_AUTO_SAFE_MODE=1` switch. An incomplete prior startup can
@@ -758,10 +761,11 @@ layout mismatch. State preparation also creates and stage 2 verifies writable
 mode-0700
 `$XDG_CACHE_HOME/tmp`, which the Firefox wrapper selects as `TMPDIR`.
 
-The permanent host acceptance test compiles Firefox's real declaration,
-permissions and runtime policy, then launches a source-built surrogate, a
-script run by static td-sh with static td-util beside it, under that exact
-spec through the real td-jail namespace, mount, broker-registration and
+The host test compiles Firefox's declaration against a stand-in store
+runtime. It omits just `devices=dri` from the permissions because the
+grant requires the Flathub refs. It launches a source-built surrogate,
+a script run by static td-sh with static td-util beside it, through
+the real td-jail namespace, mount, broker-registration and
 seccomp path. The surrogate enters through `/bin/sh`, checks the loader
 environment, all four aliases and cache tmp, proves cache tmp takes a rename
 before it shows the Pulse policy's fixed ancestors refuse one, and writes a
