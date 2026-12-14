@@ -45,6 +45,7 @@ pub mod keys;
 pub mod list_model;
 pub mod menus;
 pub mod messages;
+pub mod open;
 pub mod outbox;
 pub mod pointer;
 pub mod present;

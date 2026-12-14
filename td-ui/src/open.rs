@@ -6,9 +6,17 @@
 //! reaped on a thread of its own, so a slow browser never holds the
 //! window's loop.
 
-use std::fmt::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+pub use td_widgets::open::is_url;
+use td_widgets::open::{file_url_in, FileError};
+
+static STORAGE: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+
+fn message(args: std::fmt::Arguments<'_>) -> String {
+    td_alloc::format_in(&STORAGE, args).unwrap_or_default()
+}
 
 /// Where a command puts the link among its words.
 const PLACEHOLDER: &str = "{url}";
@@ -33,7 +41,7 @@ pub fn link_on(
     display: Option<&Path>,
 ) -> Result<String, String> {
     if !crate::links::whole(link) {
-        return Err(format!("not a link: {link}"));
+        return Err(message(format_args!("not a link: {link}")));
     }
     start(link, command, display)
 }
@@ -52,26 +60,9 @@ pub fn url(url: &str, command: Option<&str>) -> Result<String, String> {
 /// `link_on` tells it: td-term's OSC 8 links, whose URI the child named.
 pub fn url_on(url: &str, command: Option<&str>, display: Option<&Path>) -> Result<String, String> {
     if !is_url(url) {
-        return Err(format!("not a link: {url}"));
+        return Err(message(format_args!("not a link: {url}")));
     }
     start(url, command, display)
-}
-
-/// Whether `url` is one `url` opens: an `http://` or `https://` scheme in
-/// any case, at least one byte after it and that not a further `/`, and
-/// no whitespace, control character or backslash. A browser reads `\`
-/// as `/` and skips slashes after the scheme, so a URL holding either
-/// opens a host other than the one its text appears to name.
-pub fn is_url(url: &str) -> bool {
-    let rest = ["https://", "http://"].into_iter().find_map(|scheme| {
-        url.get(..scheme.len())
-            .filter(|head| head.eq_ignore_ascii_case(scheme))
-            .and_then(|_| url.get(scheme.len()..))
-    });
-    !rest.is_none_or(|rest| rest.is_empty() || rest.starts_with('/'))
-        && !url
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
 }
 
 /// Runs the browser, as `link` does, on a local file the program wrote
@@ -85,21 +76,13 @@ pub fn file(path: &Path, command: Option<&str>) -> Result<String, String> {
 /// percent-encoded: one word with no whitespace, and no option, since it
 /// starts with the scheme.
 fn file_url(path: &Path) -> Result<String, String> {
-    let text = path
-        .to_str()
-        .filter(|_| path.is_absolute())
-        .ok_or_else(|| format!("not an absolute UTF-8 path: {}", path.display()))?;
-    let mut url = String::with_capacity(text.len() + 7);
-    url.push_str("file://");
-    for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
-            url.push(char::from(byte));
-        } else {
-            // Writing to a String cannot fail.
-            let _ = write!(url, "%{byte:02X}");
-        }
-    }
-    Ok(url)
+    file_url_in(&STORAGE, path.as_os_str().as_bytes()).map_err(|why| match why {
+        FileError::Path => message(format_args!(
+            "not an absolute UTF-8 path: {}",
+            path.display()
+        )),
+        FileError::Storage => String::new(),
+    })
 }
 
 /// Starts the browser on `target`, a whole link or a file's URL.

@@ -3928,7 +3928,9 @@ OSC 8 links pass the same test (`open::is_url`) before they are ruled,
 shown or followed. `open::file` is the one other target: a local file
 the program wrote (td-news's digest), which must be an absolute UTF-8
 path and is given as a `file://` URL with every byte but an unreserved
-one or `/` percent-encoded. The portal's `OpenURI` refuses `file`
+one or `/` percent-encoded. The no_std `td_widgets::open` module validates
+listed URLs and builds file URLs from Unix path bytes, reserving the
+complete encoded size before writing. The portal's `OpenURI` refuses `file`
 (`applications/updates.md#opening-links-and-attachments`), so a program
 in a jail cannot open one this way. The browser is the program's
 configured command, else `BROWSER`, else `xdg-open`, split on whitespace
