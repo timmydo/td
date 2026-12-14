@@ -45,12 +45,13 @@ Wayland socket, the session bus socket of step 12, the fetch service's
 directory under `sockets=fetch`, the five persistent state directories, and
 either a read-back-up loopback interface in an otherwise-empty
 network namespace or the unchanged td network namespace selected by
-`shared=network`. It deliberately
-leaves `/sys`, `/var/lib`, `/var/cache`, `.flatpak-info`, extension
-mounts, and mutable permission overrides absent. It accepts exactly optional
+`shared=network`. The render grant adds the driver extension and the
+device view below. It leaves `/var/lib`, `/var/cache`, `.flatpak-info`
+and mutable permission overrides absent. It accepts exactly optional
 `shared=network`, `sockets=wayland`, `sockets=pulseaudio`
 (`applications/audio.md`), `sockets=fetch`
-(`applications/updates.md#td-mail-and-td-news`), `devices=tty`, the
+(`applications/updates.md#td-mail-and-td-news`), `devices=tty` or the
+conditional `devices=dri` for Flathub Firefox, the
 closed filesystem subset below, resource limits, and `[Session Bus
 Policy]` `own` entries, which it forwards to the broker at registration
 and does not itself act on; any other policy is refused, and the refusal
@@ -181,7 +182,7 @@ on a load-bearing bind is fatal, never degraded:
         the two mounts, their flags, the 64 KiB tmpfs limit, directory
         entries, modes and links and probes both mounts for write
         refusal. A software launch
-        admits no mount there. The grant is still unavailable.
+        admits no mount there. No shipped recipe requests the grant yet.
  8  /proc  mount point prepared by stage 1; after step 15, stage 2 mounts
         a fresh procfs for the namespace where it is PID 1, before the
         pivot while the old procfs is still fully visible (required by
@@ -231,8 +232,8 @@ on a load-bearing bind is fatal, never degraded:
         /dev/fd -> /proc/self/fd, stdin/stdout/stderr symlinks
         NO fb0, NO input/*, NO kmsg, NO disks, NO /dev/snd (the app's only
         route to sound is td-audio's socket — `applications/audio.md`)
-        `devices=dri` is still PARSED and REFUSED. The prepared
-        driver profile requires the selected amdgpu render node
+        With an effective `devices=dri` grant the Firefox driver
+        profile requires the selected amdgpu render node
         alone under /dev/dri. Stage 1 identifies it before entering
         the user namespace, checks the inode, rdev and 0660 mode on
         each side of the bind and sends the canonical device name
@@ -691,16 +692,21 @@ second profile. Stage 2 ties the exact library path to the mount plan,
 the Firefox entry, the standard application filter and a managed cgroup.
 
 The offline `td-jail --probe-firefox-gl` takes no operands and
-requires Firefox's application account. It checks the selected
+requires Firefox's application account and the installed Flathub
+spec's explicit `devices=dri` request. It checks the selected
 amdgpu render node (root, GID 983, mode 0660) without opening it
 and holds the two matching runtime selections just for this check.
 Its answer is 176 lowercase hexadecimal bytes without a newline.
 The first three 16-digit fields are the node's filesystem device,
 inode and device number. The last two are the Platform and driver
 commits, 64 digits each. This value is only for comparison at launch.
-It cannot grant a device. An unavailable driver permits a software
-launch before assigning the render group. With the grant the jail
-requires a driver lease and refuses a mismatch for retry.
+Stage 1 accepts the comparison in `TD_FIREFOX_RENDER` only with the
+same explicit permission and exactly the primary and render groups.
+Without the comparison only the primary group is allowed. Stage 2
+inherits no launch environment. An unavailable driver permits a
+software launch before assigning the render group. With the grant
+the jail requires a driver lease and refuses a mismatch for retry
+before entering the user namespace.
 
 ## The seccomp filter
 

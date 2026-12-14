@@ -534,14 +534,18 @@ impl EmbeddedFormat {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Device {
+    Terminal,
+    Dri,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PermissionPolicy {
     network: bool,
     sockets: BTreeSet<PermissionSocket>,
     allow_devel: bool,
-    /// `devices=tty`: the launch acquires the launcher's fresh terminal as
-    /// the application's controlling terminal (applications/jail.md).
-    terminal: bool,
+    device: Option<Device>,
     filesystems: BTreeMap<String, FilesystemPermission>,
     session_bus: BTreeMap<String, BusAccess>,
     resources: ResourceLimits,
@@ -586,10 +590,14 @@ impl PermissionPolicy {
     }
 
     pub fn with_terminal(mut self) -> Result<PermissionPolicy, String> {
-        if self.terminal {
-            return Err("duplicate tty device".into());
+        if let Some(device) = self.device {
+            return Err(match device {
+                Device::Terminal => "duplicate tty device",
+                Device::Dri => "only one device may be requested",
+            }
+            .into());
         }
-        self.terminal = true;
+        self.device = Some(Device::Terminal);
         self.ensure_size()?;
         Ok(self)
     }
@@ -705,7 +713,11 @@ impl PermissionPolicy {
     }
 
     pub fn terminal(&self) -> bool {
-        self.terminal
+        self.device == Some(Device::Terminal)
+    }
+
+    pub fn dri(&self) -> bool {
+        self.device == Some(Device::Dri)
     }
 
     pub fn filesystems(&self) -> impl Iterator<Item = (&str, FilesystemPermission)> {
@@ -731,6 +743,7 @@ impl PermissionPolicy {
     /// not say which line to change.
     ///
     /// What is honoured is shared network, Wayland, the td-audio Pulse socket,
+    /// the fetch socket, a terminal or the conditional Firefox render grant,
     /// filesystem entries, resource limits, and `[Session Bus Policy]` `own` entries —
     /// the last of which the broker consults when the application asks for
     /// the name. `see` and `talk` parse and are refused here: widening what a
@@ -748,9 +761,9 @@ impl PermissionPolicy {
             network: _,
             sockets,
             allow_devel,
-            // Honoured: stage 1 acquires the fresh terminal and reads it
-            // back, or refuses the launch (applications/jail.md).
-            terminal: _,
+            // Stage 1 acquires the terminal or checks the conditional
+            // Firefox render grant (applications/jail.md).
+            device: None | Some(Device::Terminal | Device::Dri),
             filesystems: _,
             session_bus,
             resources: _,
@@ -798,7 +811,7 @@ impl PermissionPolicy {
         )
         .number();
         let mut out = format!("format={format}\n");
-        if self.network || !self.sockets.is_empty() || self.allow_devel || self.terminal {
+        if self.network || !self.sockets.is_empty() || self.allow_devel || self.device.is_some() {
             out.push_str("\n[Context]\n");
             if self.network {
                 out.push_str("shared=network\n");
@@ -811,8 +824,11 @@ impl PermissionPolicy {
             if self.allow_devel {
                 out.push_str("features=allow-devel\n");
             }
-            if self.terminal {
-                out.push_str("devices=tty\n");
+            if let Some(device) = self.device {
+                out.push_str(match device {
+                    Device::Terminal => "devices=tty\n",
+                    Device::Dri => "devices=dri\n",
+                });
             }
         }
         if !self.filesystems.is_empty() {
@@ -1037,13 +1053,14 @@ fn apply_context(state: &mut ParseState, key: &str, value: &str) -> Result<(), S
                     return Err(format!("unknown application device {device:?}"));
                 }
             }
-            if devices.contains(&"dri") {
-                return Err(
-                    "devices=dri is recognized but unavailable until the hardware-rendering policy lands"
-                        .into(),
-                );
+            if devices.len() != 1 {
+                return Err("only one device may be requested".into());
             }
-            state.policy.terminal = devices.contains(&"tty");
+            state.policy.device = Some(if devices.contains(&"tty") {
+                Device::Terminal
+            } else {
+                Device::Dri
+            });
         }
         _ => return Err(format!("unknown [Context] key {key:?}")),
     }
@@ -1823,9 +1840,10 @@ mod tests {
             ("sockets=x11", "unknown application socket"),
             ("sockets=wayland;wayland", "duplicate value"),
             ("features=devel", "only `allow-devel'"),
-            ("devices=dri", "recognized but unavailable"),
             ("devices=dri;unknown", "unknown application device"),
-            ("devices=tty;dri", "recognized but unavailable"),
+            ("devices=tty;dri", "only one device"),
+            ("devices=dri;tty", "only one device"),
+            ("devices=dri;dri", "duplicate value"),
             ("devices=tty;tty", "duplicate value"),
             ("devices=all", "unknown application device"),
         ] {
@@ -1845,6 +1863,17 @@ mod tests {
             let got = error(&text);
             assert!(got.contains("duplicate [Context]"), "{key}: {got}");
         }
+    }
+
+    #[test]
+    fn dri_is_a_single_conditional_device() {
+        let text = "format=1\n\n[Context]\nsockets=wayland\ndevices=dri\n";
+        let parsed = PermissionPolicy::parse(text).unwrap();
+        assert_eq!(parsed.to_keyfile(), text);
+        assert!(parsed.dri());
+        assert!(!parsed.terminal());
+        assert_eq!(parsed.unhonoured_request(), None);
+        assert!(parsed.with_terminal().is_err());
     }
 
     #[test]

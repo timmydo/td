@@ -392,6 +392,16 @@ mod confinement {
             }
         };
         let eligibility = compact_body(&authority, "fn require_firefox_probe(");
+        assert!(eligibility.contains("status_id(&status,\"Gid:\")?!=uid"));
+        assert!(eligibility.contains(
+            "read_application_spec(\"firefox\",&target_config()?)?;if!spec.permissions.dri()"
+        ));
+        before(&resolve, &[
+            "let(render_probe,driver)=ifconfig.host_mode{(None,None)}else{letprobe=env::var_os(crate::workload_accounts::RENDER_PROBE_ENV);",
+            "render_driver(&spec,outside_identity,&status,probe.as_deref())?;(probe,driver)};",
+            "resolve_trees(name,&package,&spec,&config,outside_identity.0,driver)?",
+            "Ok(LaunchPlan{name:name.to_string(),render_probe,",
+        ]);
         assert!(eligibility.contains("require_application_account(\"firefox\")?;"));
         assert!(eligibility
             .contains("!crate::workload_accounts::application_groups_match(&status,uid,false)"));
@@ -414,6 +424,11 @@ mod confinement {
             &start,
             &[
                 "application.gl.as_ref().map(|_|RenderBind::acquire(admission)).transpose()?",
+                "require_render_owner(node.uid(),node.gid())?",
+                "Some(render_snapshot(&mutstorage,&node,&application.runtime_files,&gl.files",
+                "require_render_match(application.render_probe.as_deref(),current)?;",
+                "ManagedCgroup::create(",
+                "crate::bus::register(",
                 "sys::unshare_namespaces(",
                 "prepare_mount_plan(",
                 "&security_keys,render.as_ref(),",

@@ -427,6 +427,18 @@ impl ApplicationSpec {
     fn validate(&self) -> Result<(), String> {
         validate_application_identity(&self.name)?;
         let flathub = flathub_app::spec_source(&self.name, self.source.as_deref(), &self.runtime)?;
+        if self.permissions.dri()
+            && (flathub
+                .and_then(flathub_app::FlathubSource::driver)
+                .is_none()
+                || self
+                    .environment
+                    .get("LIBGL_ALWAYS_SOFTWARE")
+                    .map(String::as_str)
+                    != Some("1"))
+        {
+            return Err("devices=dri requires the declared Flathub Firefox profile".into());
+        }
         match flathub {
             None => validate_runtime_path(&self.runtime)?,
             // td-app validates the declared entry; this is what launches.
@@ -628,6 +640,8 @@ mod tests {
         let runtime = "/td/store/0123456789abcdfghijklmnpqrsvwxyz-empty-runtime-1";
         let spec = ApplicationSpec::compile(&manifest(), runtime, PermissionPolicy::new()).unwrap();
         assert_eq!(spec.name(), "ripgrep-seed");
+        let dri = PermissionPolicy::parse("format=1\n[Context]\ndevices=dri\n").unwrap();
+        assert!(ApplicationSpec::compile(&manifest(), runtime, dri).is_err());
         assert_eq!(spec.runtime(), runtime);
         assert_eq!(spec.entry(), "/app/bin/rg");
         let environment: BTreeMap<&str, &str> = spec.environment().collect();
@@ -939,6 +953,17 @@ mod tests {
         );
         // A store runtime carries no source, and a ref names no other.
         let store = "/td/store/0123456789abcdfghijklmnpqrsvwxyz-freedesktop-platform-25-08";
+        let dri = PermissionPolicy::parse("format=1\n[Context]\ndevices=dri\n").unwrap();
+        let gl =
+            ApplicationSpec::compile(&manifest, firefox.runtime.exact_ref, dri.clone()).unwrap();
+        assert_eq!(ApplicationSpec::parse(&gl.to_keyfile()).unwrap(), gl);
+        assert!(
+            ApplicationSpec::parse(&gl.to_keyfile().replace("LIBGL_ALWAYS_SOFTWARE=1\n", ""))
+                .is_err()
+        );
+        assert!(ApplicationSpec::compile(&manifest, store, dri)
+            .unwrap_err()
+            .contains("devices=dri"));
         assert_eq!(
             ApplicationSpec::compile(&manifest, store, PermissionPolicy::new())
                 .unwrap()

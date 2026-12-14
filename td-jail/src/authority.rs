@@ -162,6 +162,7 @@ pub(crate) struct LaunchPlan {
     pub(crate) package_files: PathBuf,
     pub(crate) runtime_files: PathBuf,
     pub(crate) gl: Option<crate::flathub::HeldGl>,
+    pub(crate) render_probe: Option<OsString>,
     pub(crate) ca_bundle: ResolvedFile,
     pub(crate) resolv_conf: Option<ResolvedFile>,
     pub(crate) timezone: Option<ResolvedTimezone>,
@@ -516,7 +517,17 @@ pub(crate) fn require_firefox_probe() -> io::Result<()> {
         || status_id(&status, "Gid:")? != uid
         || !crate::workload_accounts::application_groups_match(&status, uid, false)
     {
-        return Err(io::ErrorKind::PermissionDenied.into());
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unexpected Firefox probe credentials",
+        ));
+    }
+    let (_, spec) = read_application_spec("firefox", &target_config()?)?;
+    if !spec.permissions.dri() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Firefox has no devices=dri request",
+        ));
     }
     Ok(())
 }
@@ -609,6 +620,38 @@ where
     resolve_with_config(admission, name, arguments, outside, inside, config)
 }
 
+fn render_driver(
+    spec: &ParsedSpec,
+    (uid, gid): (u32, u32),
+    status: &str,
+    probe: Option<&OsStr>,
+) -> io::Result<Option<flathub_app::GlExtension>> {
+    use crate::workload_accounts::{application_groups_match, valid_render_probe};
+    if gid != uid
+        || status_id(status, "Uid:")? != uid
+        || status_id(status, "Gid:")? != gid
+        || !application_groups_match(status, uid, probe.is_some())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unexpected application credentials",
+        ));
+    }
+    let Some(value) = probe else {
+        return Ok(None);
+    };
+    if !spec.permissions.dri() || !valid_render_probe(value.as_bytes()) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "missing render permission or invalid graphics probe",
+        ));
+    }
+    spec.flathub
+        .and_then(FlathubSource::driver)
+        .map(Some)
+        .ok_or_else(|| io::ErrorKind::PermissionDenied.into())
+}
+
 fn resolve_with_config<I>(
     admission: &impl crate::allocation::Reservations,
     name: &str,
@@ -630,14 +673,20 @@ where
     let arguments = collect_arguments(admission, arguments)?;
     let (package, mut spec) = read_application_spec(name, &config)?;
 
-    // devices=dri is still refused. Only the render-node grant can
-    // supply the driver declaration, never the spec's environment.
+    let (render_probe, driver) = if config.host_mode {
+        (None, None)
+    } else {
+        let probe = env::var_os(crate::workload_accounts::RENDER_PROBE_ENV);
+        let status = read_bounded("/proc/self/status", MAX_STATUS_BYTES)?;
+        let driver = render_driver(&spec, outside_identity, &status, probe.as_deref())?;
+        (probe, driver)
+    };
     let ResolvedTrees {
         package_files,
         runtime_files,
         generation,
         gl,
-    } = resolve_trees(name, &package, &spec, &config, outside_identity.0, None)?;
+    } = resolve_trees(name, &package, &spec, &config, outside_identity.0, driver)?;
 
     let relative_entry = spec
         .entry
@@ -881,6 +930,7 @@ where
 
     Ok(LaunchPlan {
         name: name.to_string(),
+        render_probe,
         package_files,
         runtime_files,
         gl,
@@ -1572,6 +1622,14 @@ fn parse_spec(text: &str) -> io::Result<ParsedSpec> {
         .map_err(|error| invalid(format!("application spec permissions: {error}")))?;
     if permissions.to_keyfile() != permission_text {
         return Err(invalid("application spec permissions are not canonical"));
+    }
+    if permissions.dri()
+        && (flathub.and_then(FlathubSource::driver).is_none()
+            || environment.get("LIBGL_ALWAYS_SOFTWARE").map(String::as_str) != Some("1"))
+    {
+        return Err(invalid(
+            "devices=dri requires the declared Flathub Firefox profile",
+        ));
     }
     if let Some(unhonoured) = permissions.unhonoured_request() {
         return Err(invalid(format!(
@@ -6383,6 +6441,59 @@ mod tests {
         let firefox = "format=1\nname=firefox\nruntime=/td/store/0123456789abcdfghijklmnpqrsvwxyz-freedesktop-platform-25-08-25.08\nentry=/app/bin/firefox\n\n[Environment]\nDBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus\nFLATPAK_ID=org.mozilla.firefox\nHOME=/home/td\nLD_LIBRARY_PATH=/app/lib:/app/lib/firefox\nWAYLAND_DISPLAY=wayland-0\nXDG_RUNTIME_DIR=/run/user/1000\n\n[Context]\nshared=network\nsockets=wayland\n".replace(store, refs);
         let spec = parse_spec(&firefox).unwrap();
         assert_eq!(spec.flathub, flathub_app::flathub_source("firefox"));
+        let without_fallback = format!("{firefox}devices=dri\n");
+        assert!(parse_spec(&without_fallback).is_err());
+        let requested = without_fallback.replace(
+            "WAYLAND_DISPLAY=",
+            "LIBGL_ALWAYS_SOFTWARE=1\nWAYLAND_DISPLAY=",
+        );
+        assert!(parse_spec(&requested.replace(refs, store)).is_err());
+        let dri = parse_spec(&requested).unwrap();
+        let probe = "a".repeat(crate::workload_accounts::RENDER_PROBE_BYTES);
+        let value = Some(OsStr::new(&probe));
+        let uid = (65536, 65536);
+        let plain = "Groups: 65536\n";
+        let granted = "Groups:\t983 65536 \n";
+        let render_driver = |spec: &ParsedSpec, identity, groups: &str, probe: Option<&OsStr>| {
+            let status =
+                format!("Uid: 65536 65536 65536 65536\nGid: 65536 65536 65536 65536\n{groups}");
+            render_driver(spec, identity, &status, probe)
+        };
+        let other = parse_spec(&firefox.replace(refs, store)).unwrap();
+        assert!(render_driver(&other, uid, granted, value).is_err());
+        assert!(render_driver(&other, uid, plain, None).unwrap().is_none());
+        assert!(render_driver(&dri, (65536, 983), plain, None).is_err());
+        assert!(render_driver(&dri, (65537, 65537), "Groups: 65537", None).is_err());
+        for bad in ["", "Groups:", "Groups: 65536 1", "Groups: 983 65536"] {
+            assert!(render_driver(&dri, uid, bad, None).is_err());
+        }
+        for bad in [OsStr::new(""), OsStr::from_bytes(&[0xff; 176])] {
+            assert!(render_driver(&dri, uid, granted, Some(bad)).is_err());
+        }
+        assert_eq!(render_driver(&dri, uid, plain, None).unwrap(), None);
+        assert!(render_driver(&dri, uid, granted, value).unwrap().is_some());
+        assert!(render_driver(&spec, uid, granted, value).is_err());
+        assert!(render_driver(&dri, uid, granted, None).is_err());
+        assert!(render_driver(&dri, (65536, 983), granted, value).is_err());
+        for bad in [
+            plain,
+            "",
+            "Groups: 983",
+            "Groups: 983 65537",
+            "Groups: 65536 983",
+            "Groups: 983 983 65536",
+            "Groups: 983 65536 1",
+        ] {
+            assert!(render_driver(&dri, uid, bad, value).is_err());
+        }
+        for bad in [
+            "a".repeat(175),
+            "0".repeat(177),
+            "A".repeat(176),
+            "g".repeat(176),
+        ] {
+            assert!(render_driver(&dri, uid, granted, Some(OsStr::new(&bad))).is_err());
+        }
         assert_eq!(
             spec.loader_library_path.as_deref(),
             Some(FIREFOX_LIBRARY_PATH)
@@ -6391,6 +6502,7 @@ mod tests {
         let undeclared = "format=1\nname=mail\nsource=app/org.mozilla.firefox/x86_64/stable\nruntime=runtime/org.freedesktop.Platform/x86_64/25.08\nentry=/app/bin/mail\n\n[Environment]\nHOME=/home/td\nWAYLAND_DISPLAY=wayland-0\nXDG_RUNTIME_DIR=/run/user/1000\n\n[Context]\nshared=network\nsockets=wayland\n";
         for altered in [
             // Firefox's declaration names its app ref, so its spec must.
+            requested.replace("name=firefox", "name=mail"),
             firefox.replace("source=app/org.mozilla.firefox/x86_64/stable\n", ""),
             // Out of order.
             firefox.replace(refs, "runtime=runtime/org.freedesktop.Platform/x86_64/25.08\nsource=app/org.mozilla.firefox/x86_64/stable\n"),

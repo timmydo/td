@@ -143,7 +143,7 @@ What to change now, while it is cheap — and nothing more:
 | resource caps counted in CPU bytes | account per buffer type and per outstanding lifetime |
 | dmabuf "refused" | say "not advertised in the software phase" — refused until KMS, not refused as identity |
 | one implicit output | give output an id, dimensions, scale and transform even with one at scale 1 |
-| `/dev/dri` simply absent | an explicit `devices=dri` policy branch, parsed and refused (`applications/jail.md`) |
+| `/dev/dri` simply absent | a conditional `devices=dri` grant for Flathub Firefox (`applications/jail.md`) |
 | software env vars | keep them strictly per runtime-major and removable (the table is compiled per runtime; see "Client drivers") |
 
 The buffer row: `td-compositor/src/buffer.rs` holds a `SurfaceBuffer`
@@ -476,8 +476,8 @@ row. The 25.08 row gains a GPU profile:
 
 ## The render-node grant
 
-`devices=dri` becomes honoured rather than refused. It takes effect only
-when all of these hold at launch:
+Only the declared Flathub Firefox profile may request `devices=dri`.
+The grant takes effect only when all of these hold at launch:
 
 - td-seatd's selected card (`/run/td-seat-card`) is driven by a driver
   on the grant's roster;
@@ -556,8 +556,8 @@ and it stays in the software profile.
   The PCI directory is synthetic at `/sys/devices/<slot>`. Its eight
   attribute mounts, including the render minor's two, are the only
   host files involved. The profile and device rows are implemented
-  together. No launch can select them until policy and group
-  assignment are in place.
+  together. Selecting them requires the recipe to opt in and both
+  the node and launch credentials to carry the render group.
 - **Seccomp needs no change.** The filter is a deny-list whose only
   `ioctl` rules are the two terminal requests, so DRM, dma-buf, sync_file
   and amdgpu requests already pass. That is a constraint on the filter:

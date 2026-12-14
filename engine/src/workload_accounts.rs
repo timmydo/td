@@ -70,6 +70,16 @@ pub const WORKLOAD_UIDS: RangeInclusive<u32> = 98304..=131071;
 pub const LEDGER_UIDS: RangeInclusive<u32> = 65536..=131071;
 /// td-render is a launch-only group. No account table assigns it.
 pub const RENDER_GID: u32 = 983;
+/// Private Firefox launch comparison, never a grant (applications/jail.md).
+pub const RENDER_PROBE_ENV: &str = "TD_FIREFOX_RENDER";
+pub const RENDER_PROBE_BYTES: usize = 3 * 16 + 2 * 64;
+
+pub fn valid_render_probe(value: &[u8]) -> bool {
+    value.len() == RENDER_PROBE_BYTES
+        && value
+            .iter()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
 
 /// Linux reports supplementary groups in numeric order. td-login
 /// includes the primary group and, for a render launch only, td-render.

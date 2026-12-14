@@ -2676,13 +2676,22 @@ fn render_snapshot<'a>(
     )
 }
 
+fn require_render_match(probe: Option<&OsStr>, current: Option<&str>) -> io::Result<()> {
+    if probe != current.map(OsStr::new) {
+        return Err(io::Error::other(
+            "Firefox graphics changed during launch, retry",
+        ));
+    }
+    Ok(())
+}
+
 pub fn probe_firefox_gl(admission: &impl crate::allocation::Reservations) -> io::Result<()> {
     authority::require_firefox_probe()?;
     let render = RenderBind::acquire(admission)?;
     let (platform, driver) = crate::flathub::probe_firefox_gl()?;
     let node = render.check_node("")?;
     require_render_owner(node.uid(), node.gid())?;
-    let mut storage = [0; 3 * 16 + 2 * 64];
+    let mut storage = [0; crate::workload_accounts::RENDER_PROBE_BYTES];
     let snapshot = render_snapshot(&mut storage, &node, &platform.files, &driver.files)?;
     let mut stdout = io::stdout().lock();
     stdout.write_all(snapshot.as_bytes())?;
@@ -7325,6 +7334,22 @@ pub fn launch_application(
         .as_ref()
         .map(|_| RenderBind::acquire(admission))
         .transpose()?;
+    let mut storage = [0; crate::workload_accounts::RENDER_PROBE_BYTES];
+    let current = match (&render, &application.gl) {
+        (Some(bind), Some(gl)) => {
+            let node = bind.check_node("")?;
+            require_render_owner(node.uid(), node.gid())?;
+            Some(render_snapshot(
+                &mut storage,
+                &node,
+                &application.runtime_files,
+                &gl.files,
+            )?)
+        }
+        (None, None) => None,
+        _ => return Err(io::Error::other("unpaired render node and GL driver")),
+    };
+    require_render_match(application.render_probe.as_deref(), current)?;
     let inside_identity = Identity {
         uid: application.inside_uid,
         gid: application.inside_gid,
@@ -12066,6 +12091,11 @@ mod tests {
             Path::new("/gl/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/files");
         let mut storage = [0; 176];
         let value = render_snapshot(&mut storage, &first, platform, driver).unwrap();
+        let probe = Some(OsStr::new(value));
+        assert!(require_render_match(probe, Some(value)).is_ok());
+        assert!(require_render_match(None, None).is_ok());
+        assert!(require_render_match(probe, None).is_err());
+        assert!(require_render_match(None, Some(value)).is_err());
         assert_eq!(
             value,
             format!(
@@ -12086,13 +12116,13 @@ mod tests {
             (&first, driver, driver),
             (&first, platform, platform),
         ] {
-            assert_ne!(
-                value,
-                render_snapshot(&mut [0; 176], node, base, gl).unwrap()
-            );
+            let mut bytes = [0; 176];
+            let changed = render_snapshot(&mut bytes, node, base, gl).unwrap();
+            assert!(require_render_match(probe, Some(changed)).is_err());
         }
         assert!(render_snapshot(&mut [0; 175], &first, platform, driver).is_err());
         for bad in [
+            Path::new("/gl/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/other"),
             Path::new("/gl/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/files"),
             Path::new("/gl/x/files"),
             Path::new("/gl/other"),
