@@ -32,7 +32,7 @@ const STEPS: &[Step] = &[
     Step {
         name: POSTGRES,
         argv: &["gate-crates", "crypto-cargo", POSTGRES, "--manifest-path", "td-mta/Cargo.toml"],
-        proves: "the client, mail service, deployment and restore drill work against disposable PostgreSQL 17 clusters",
+        proves: "the client, mail service, deployment, the deployment's td-db rehearsal and restore drill work against disposable PostgreSQL 17 clusters",
     },
     Step {
         name: PG2DB,

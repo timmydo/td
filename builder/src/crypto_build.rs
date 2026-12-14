@@ -181,6 +181,8 @@ fn run_inner(
             .env("CARGO_ENCODED_RUSTFLAGS", "")
             .env_remove("TD_MTA_TEST_MAIL")
             .env_remove("TD_MTA_TEST_FETCH")
+            .env_remove("TD_MTA_TEST_TDDB_SERVER")
+            .env_remove("TD_MTA_TEST_PG2DB")
             .env_remove("TD_MTA_TEST_TLS_PEER")
             .env_remove("TD_MTA_PORTABLE_CLI")
             .env(crate::stage0::target_linker_var(&host), &cc)
@@ -257,6 +259,7 @@ fn run_inner(
     let inbox_perf = action == "perf"
         && std::env::var_os("TD_MTA_PERF_INBOX_ONLY").as_deref() == Some(std::ffi::OsStr::new("1"));
     let mut live_fixture = None;
+    let mut tddb_tools = Vec::new();
     if name == "td-mta" && (action == "test" || postgres || inbox_perf) {
         std::fs::create_dir_all(&target_dir).map_err(|e| format!("crypto fixture target: {e}"))?;
         let target = Path::new(&target_dir)
@@ -321,6 +324,22 @@ fn run_inner(
                 crate::crypto_isolated::ArtifactKind::BinaryTest,
                 &target,
             )?;
+            if postgres {
+                // The deployment's td-db rehearsal case runs these two;
+                // they name no external crate.
+                for (manifest, program, key) in TDDB_TOOLS {
+                    let mut build = command("build", manifest);
+                    build.args(["--release", "--bin", program]);
+                    let tool = fixture_executable(
+                        build,
+                        program,
+                        crate::crypto_isolated::ArtifactKind::Installed,
+                        &target,
+                    )?;
+                    allocation::push_in(admission, &mut tddb_tools, (*key, tool))
+                        .map_err(|_| "td-db fixture list: memory")?;
+                }
+            }
             live_fixture = Some((mail, fetch));
         }
     }
@@ -390,6 +409,7 @@ fn run_inner(
             ("--bin", "td-mta-deploy", "service_database::postgres_test::real_postgres_provisions_five_scram_roles_and_atomically_replaces_grants"),
             ("--bin", "td-mta-deploy", "activate::transport::postgres_test::real_postgres_fence_file_and_live_mode_close_new_connections"),
             ("--bin", "td-mta-deploy", "postgres_minors::postgres_test::real_postgres_minor_release_checks_count_and_gin_indexes_rebuild"),
+            ("--bin", "td-mta-deploy", "tddb::rehearsal::postgres_test::real_postgres_rehearsal_converts_imports_verifies_and_compares"),
         ] {
             let mut fixture = command("test", manifest);
             fixture
@@ -398,6 +418,7 @@ fn run_inner(
                 .env("TD_MTA_TEST_MAIL", &mail)
                 .env("TD_MTA_TEST_FETCH", &fetch)
                 .env("TD_TEST_TRUSTED_ROOT", "private")
+                .envs(tddb_tools.iter().map(|(key, tool)| (key, tool)))
                 .args([
                     "--release",
                     selector,
@@ -434,6 +455,21 @@ fn run_inner(
     crate::native_tests::run_cases(drill)?;
     Ok(None)
 }
+
+/// The td-db tools the deployment's rehearsal case runs: each crate's
+/// manifest, the program and the variable naming its executable.
+const TDDB_TOOLS: &[(&str, &str, &str)] = &[
+    (
+        "td-db-server/Cargo.toml",
+        "td-db-server",
+        "TD_MTA_TEST_TDDB_SERVER",
+    ),
+    (
+        "td-mta-pg2db/Cargo.toml",
+        "td-mta-pg2db",
+        "TD_MTA_TEST_PG2DB",
+    ),
+];
 
 const MAIL_POSTGRES_TOOLS: &[&str] = &["postgres", "pg_ctl", "psql", "pg_dump", "pg_restore"];
 const BACKUP_TOOLS: &[&str] = &["pg_receivewal", "pg_basebackup", "pg_verifybackup"];

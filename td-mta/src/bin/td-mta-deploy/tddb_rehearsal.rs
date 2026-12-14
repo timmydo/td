@@ -487,3 +487,7 @@ pub(crate) fn rehearse(
 #[cfg(test)]
 #[path = "tests/tddb_rehearsal.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests/tddb_rehearsal_pg.rs"]
+mod postgres_test;

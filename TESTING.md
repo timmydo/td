@@ -288,15 +288,18 @@ Branch `ready` runs the database-independent td-postgres and td-mta
 suites, including the native TLS peer. Main's required `postgres-integration`
 step runs the td-postgres real-server test, the mail fixtures and the restore
 drill. It builds the checkout's td-mail binary and td-net unit-test executable
-offline. Native source preparation
+offline, and td-db-server and td-mta-pg2db for the deployment's td-db
+rehearsal case, named to it in TD_MTA_TEST_TDDB_SERVER and
+TD_MTA_TEST_PG2DB. Native source preparation
 warms both locked external closures; each build verifies its archived inputs.
 Cargo artifact records identify the helper executables inside the selected
-target directory. Ambient TD_MTA_TEST_MAIL and TD_MTA_TEST_FETCH cannot replace
-them. The integration wrapper runs the exact ignored PostgreSQL
-read, plain-text send, foreground-service, schema-bounds, uploads,
+target directory. Ambient TD_MTA_TEST_MAIL, TD_MTA_TEST_FETCH,
+TD_MTA_TEST_TDDB_SERVER and TD_MTA_TEST_PG2DB cannot replace them.
+The integration wrapper runs the exact ignored PostgreSQL read,
+plain-text send, foreground-service, schema-bounds, uploads,
 email-views, SMTP-owner, deployment WAL replay, service-login
-provisioning, socket writer fence and PostgreSQL minor-release check
-cases, each in its own process.
+provisioning, socket writer fence, PostgreSQL minor-release check and
+td-db rehearsal cases, each in its own process.
 The separate `pg2db-integration` step runs td-mta-pg2db's ignored
 real-PostgreSQL case with the same first `initdb` on PATH; it makes its
 store with td-mta's migrations, not the td-mta executable.
@@ -330,9 +333,11 @@ shared libraries and extensions. The performance harness launches its
 database directly and accepts other PostgreSQL 17 package layouts.
 The deployment fixtures exercise streaming backup and exact recovery, SCRAM
 and per-role grants over a private Unix socket, the socket writer fence,
-and the binary switch's minor-release checks and GIN rebuild, on
-disposable clusters. The native mail leg also runs the host operator’s
-scheduled logical backup, off-host transfer and isolated restore drill
+the binary switch's minor-release checks and GIN rebuild, and the td-db
+rehearsal's conversion, import, verification and comparison of a seeded
+store under production's database grants, on disposable clusters.
+The native mail leg also runs the host operator’s scheduled logical
+backup, off-host transfer and isolated restore drill
 against a disposable PostgreSQL cluster. The wrapper starts the
 service-login case in its own session, with no controlling terminal, so it
 exercises detached password prompting as the deployed service does; run
