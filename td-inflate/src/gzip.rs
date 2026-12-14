@@ -639,8 +639,13 @@ trait Output {
         len: usize,
     ) -> Result<(), RawError>;
     fn put(&mut self, byte: u8) -> Result<(), RawError>;
-    /// The byte made `distance` before the next.
-    fn back(&self, distance: usize) -> Option<u8>;
+    /// Repeat from `distance` back after reserving the whole match.
+    fn duplicate(
+        &mut self,
+        admission: &impl allocation::Reservations,
+        distance: usize,
+        len: usize,
+    ) -> Result<(), RawError>;
 }
 
 impl Output for Vec<u8> {
@@ -658,8 +663,33 @@ impl Output for Vec<u8> {
         self.push(byte);
         Ok(())
     }
-    fn back(&self, distance: usize) -> Option<u8> {
-        self.get(self.len().checked_sub(distance)?).copied()
+    fn duplicate(
+        &mut self,
+        admission: &impl allocation::Reservations,
+        distance: usize,
+        len: usize,
+    ) -> Result<(), RawError> {
+        let start = self
+            .len()
+            .checked_sub(distance)
+            .filter(|&at| at < self.len())
+            .ok_or(RawError::Message("DEFLATE copy source out of bounds"))?;
+        let end = self
+            .len()
+            .checked_add(len)
+            .ok_or(RawError::Message("DEFLATE output length overflow"))?;
+        allocation::resize_in(admission, self, end, 0).map_err(|_| RawError::Allocation)?;
+        let pattern = self
+            .get_mut(start..)
+            .ok_or(RawError::Message("DEFLATE copy source out of bounds"))?;
+        // Double the available pattern until the last partial copy.
+        let mut available = distance;
+        while available < pattern.len() {
+            let count = available.min(pattern.len() - available);
+            pattern.copy_within(..count, available);
+            available += count;
+        }
+        Ok(())
     }
 }
 
@@ -690,12 +720,29 @@ impl<F: FnMut(u8) -> Result<(), RawError>> Output for Window<'_, F> {
             .ok_or(RawError::Message("DEFLATE output length overflow"))?;
         (self.sink)(byte)
     }
-    fn back(&self, distance: usize) -> Option<u8> {
+    fn duplicate(
+        &mut self,
+        _admission: &impl allocation::Reservations,
+        distance: usize,
+        len: usize,
+    ) -> Result<(), RawError> {
         if distance == 0 || distance > WINDOW_BYTES {
-            return None;
+            return Err(RawError::Message("DEFLATE copy source out of bounds"));
         }
-        let at = self.produced.checked_sub(distance)?;
-        self.ring.get(at % WINDOW_BYTES).copied()
+        let mut at = self
+            .produced
+            .checked_sub(distance)
+            .ok_or(RawError::Message("DEFLATE copy source out of bounds"))?;
+        at %= WINDOW_BYTES;
+        for _ in 0..len {
+            let byte = *self
+                .ring
+                .get(at)
+                .ok_or(RawError::Message("DEFLATE copy source out of bounds"))?;
+            self.put(byte)?;
+            at = (at + 1) % WINDOW_BYTES;
+        }
+        Ok(())
     }
 }
 
@@ -768,13 +815,7 @@ fn copy_match(
         return Err(output_limit_error(max_output_bytes));
     }
     out.make_room(admission, len)?;
-    for _ in 0..len {
-        let b = out
-            .back(distance)
-            .ok_or(RawError::Message("DEFLATE copy source out of bounds"))?;
-        out.put(b)?;
-    }
-    Ok(())
+    out.duplicate(admission, distance, len)
 }
 
 fn output_limit_error(max_output_bytes: usize) -> RawError {
@@ -1419,6 +1460,92 @@ mod tests {
         let mut oversized = vec![0; 4097];
         *oversized.last_mut().unwrap() = 1;
         assert!(!accepts(Alphabet::Literals, &oversized));
+    }
+
+    #[test]
+    fn buffered_matches_repeat_the_original_pattern_without_growing() {
+        let seed: Vec<u8> = (0..WINDOW_BYTES).map(|i| (i ^ (i >> 8)) as u8).collect();
+        let mut out = Vec::with_capacity(seed.len() + 258);
+        out.extend_from_slice(&seed);
+        let capacity = out.capacity();
+        // Cover every overlap, both sides of the split and the longest reach.
+        for distance in (1..=259).chain([WINDOW_BYTES]) {
+            let pattern = &seed[seed.len() - distance..];
+            let expected: Vec<_> = pattern.iter().copied().cycle().take(258).collect();
+            for len in 3..=258 {
+                out.truncate(seed.len());
+                copy_match(
+                    &allocation::Alloc::new(0),
+                    &mut out,
+                    distance,
+                    len,
+                    seed.len() + len,
+                )
+                .unwrap();
+                assert_eq!(&out[seed.len()..], &expected[..len]);
+                assert_eq!(out.capacity(), capacity);
+            }
+        }
+        assert_eq!(&out[..seed.len()], &seed);
+    }
+
+    #[test]
+    fn match_grows_once_or_leaves_partial_spare_capacity_untouched() {
+        let mut out = Vec::with_capacity(8);
+        out.extend_from_slice(b"abc");
+        assert_eq!(
+            copy_match(&allocation::Alloc::new(0), &mut out, 3, 258, 261),
+            Err(RawError::Allocation)
+        );
+        assert_eq!(out, b"abc");
+        copy_match(&allocation::Alloc::new(1), &mut out, 3, 258, 261).unwrap();
+        assert_eq!(out, b"abc".repeat(87));
+    }
+
+    #[test]
+    fn overlapping_match_wraps_both_ends_of_the_ring() {
+        let mut ring = vec![0; WINDOW_BYTES];
+        ring[WINDOW_BYTES - 3..WINDOW_BYTES - 1].copy_from_slice(b"ab");
+        let mut output = Vec::new();
+        let mut window = Window {
+            ring: &mut ring,
+            produced: WINDOW_BYTES - 1,
+            sink: |byte| {
+                output.push(byte);
+                Ok(())
+            },
+        };
+        copy_match(
+            &allocation::Alloc::new(0),
+            &mut window,
+            2,
+            9,
+            WINDOW_BYTES + 8,
+        )
+        .unwrap();
+        assert_eq!(output, b"ababababa");
+        assert_eq!(&ring[..8], b"babababa");
+    }
+
+    #[test]
+    fn buffered_matches_fail_before_modifying_the_destination() {
+        let mut out = vec![1, 2, 3];
+        let none = allocation::Alloc::new(0);
+        for distance in [0, 4] {
+            assert_eq!(
+                copy_match(&none, &mut out, distance, 258, 261),
+                Err(RawError::Value("invalid DEFLATE distance", distance))
+            );
+        }
+        assert_eq!(
+            copy_match(&none, &mut out, 1, 258, 260),
+            Err(RawError::OutputLimit(260))
+        );
+        assert_eq!(
+            copy_match(&none, &mut out, 1, 258, 261),
+            Err(RawError::Allocation)
+        );
+        assert_eq!(out, [1, 2, 3]);
     }
 
     #[test]

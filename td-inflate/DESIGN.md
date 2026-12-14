@@ -37,6 +37,12 @@ so they are never held whole. The
 same block loop writes to either through one private `Output` trait, a
 `Vec` growing as before or the window, so the bounds, errors and
 consumed prefix are the whole buffer's.
+Before copying a match, check the distance and output limit and
+reserve the entire match. Resize a whole buffer through td-alloc,
+then copy from the available history in chunks. When the match
+overlaps itself, the new bytes extend the pattern available to the
+next copy. The window delivers one byte at a time so a sink can
+stop mid-match.
 The caller passes the reservation policy through each decoder, including
 gzip member aggregation, output growth and Huffman tables. Engine source
 extraction passes `Alloc::UNLIMITED`. The bounded gzip file reader uses the
