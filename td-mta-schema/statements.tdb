@@ -2054,35 +2054,24 @@ query device_creation(account bytes(16), device bytes(16)) for owner {
     where account = $account and id = $device
 }
 
--- The rest of create, under the account's FOR UPDATE (Missing without
--- it): `DELETE FROM td_mta.devices WHERE account=$1 AND revoked_at<
--- (extract(epoch FROM clock_timestamp())*1000)::bigint-$2::bigint`, $2
--- REVOKED_RETENTION_MS (30 days) and the clock the store's; the counts
--- `SELECT count(*) FILTER (WHERE revoked_at IS NULL),count(*) FROM
--- (SELECT revoked_at .. LIMIT DEVICE_RECORDS+1) bounded`, each held
--- under its cap, DEVICE_CAPACITY 256 active and DEVICE_RECORDS 320 in
--- all (Capacity); and the INSERT. The total is held under 320 before
--- every insert, so an account holds at most 320 rows: the retirement
--- visits those and its end, and the active count, which runs once the
--- total is under 320, at most 319 and its end.
+-- Keep revocation receipts for 30 days and age out up to 64 older
+-- rows per creation. Only active devices consume quota. Both indexes
+-- skip the other population, regardless of past revocation traffic.
 command device_create(account bytes(16), device bytes(16), salt bytes(32),
                       verifier bytes(32), label text(128), created time,
                       digest bytes(32)) for owner {
     require one accounts where id = $account else missing;
     require none devices where account = $account and id = $device
         else stale;
-    delete from devices
-        where account = $account and revoked_at < now() - 2592000000
-        limit 320 scan 321;
-    let records = select count(*) from devices where account = $account
-        limit 320;
-    require one accounts where id = $account and records < 320
-        else capacity;
-    let active = select count(*) from devices
+    let active = select count(*) from devices using devices_active
         where account = $account and revoked_at is null
-        limit 256 scan 320;
+        limit 256;
     require one accounts where id = $account and active < 256
-        else capacity;
+        else quota;
+    delete from devices using devices_revoked
+        where account = $account and revoked_at is not null
+            and revoked_at < now() - 2592000000
+        limit 64;
     insert devices (account, id, salt, verifier, label, created_at,
             creation_digest)
         values ($account, $device, $salt, $verifier, $label, $created,
@@ -2123,14 +2112,12 @@ command device_revoke(account bytes(16), device bytes(16),
         where account = $account and id = $device;
 }
 
--- postgres_device_list::list: `SELECT id,label,created_at,revoked_at
--- FROM td_mta.devices WHERE account=$1 ORDER BY id LIMIT $2`, $2
--- DEVICE_RECORDS+1, a 321st row Capacity; the account's existence
--- (Missing) is account_state's in the same snapshot.
-query device_list(account bytes(16)) for owner {
+-- List active and revoked devices by id in the account snapshot.
+-- Start at the zero id and use the extra row as the next page's first.
+query device_list(account bytes(16), first bytes(16)) for owner {
     select id, label, created_at, revoked_at from devices
-    where account = $account
-    order by key limit 321
+    where account = $account and id >= $first
+    order by key limit 257
 }
 
 -- postgres_configuration_store::read_sources: `SELECT length,checksum,
@@ -2733,7 +2720,7 @@ query mailbox_receipt(account bytes(16), operation bytes(16))
 -- the `SELECT count(*) FROM (.. td_mta.mailboxes WHERE account=$1 LIMIT
 -- $2)` against MAX_MAILBOXES 256, read in every call over the folders
 -- the Txn has created so far, so the call that would write the 257th
--- refuses Capacity and the batch with it, as PostgreSQL's count plus
+-- refuses Quota and the batch with it, as PostgreSQL's count plus
 -- the batch's creations refused it whole (the counts of a 256-folder
 -- Txn visit at most 32,768 rows of its 65,536); the collision EXISTS
 -- over mailboxes and the kind 1 changes (Capacity, as PostgreSQL's);
@@ -2764,7 +2751,7 @@ command mailbox_create(account bytes(16), next u64, ordinal u32,
         else integrity;
     let have = select count(*) from mailboxes where account = $account
         limit 256;
-    require one accounts where id = $account and have < 256 else capacity;
+    require one accounts where id = $account and have < 256 else quota;
     require none mailboxes where account = $account and id = $mailbox
         else capacity;
     require none changes using changes_identity
@@ -5666,12 +5653,11 @@ command receive_notice(account bytes(16), old u64, generation u64,
 -- has no counterpart and maximum_rows is not read.
 
 -- `SELECT EXISTS(SELECT 1 FROM td_mta.devices WHERE revoked_at IS NULL)`,
--- across every account by the primary key: a row is ActiveCredentials.
--- A page cut by its scan continues by token.
+-- across every account by the active index. A row is ActiveCredentials.
 query recovery_active_devices() for owner {
-    select account, id from devices
+    select account, id from devices using devices_active
     where revoked_at is null
-    limit 1 scan 4096
+    limit 1
 }
 
 -- The invalid test's `EXISTS(SELECT 1 FROM td_mta.accounts WHERE
@@ -5908,20 +5894,11 @@ query capacity_mailboxes(account bytes(16)) for owner {
     select count(*) from mailboxes where account = $account limit 257
 }
 
--- DEVICE_RECORDS 320 inside REVOKED_RETENTION_MS: `revoked_at IS NULL
--- OR revoked_at>=now-$2`.
-query capacity_devices(account bytes(16), cutoff time) for owner {
-    select count(*) from devices
-    where account = $account
-        and (revoked_at is null or revoked_at >= $cutoff)
-    limit 321 scan 4096
-}
-
--- DEVICE_CAPACITY 256 active.
+-- One past the active quota.
 query capacity_active_devices(account bytes(16)) for owner {
-    select count(*) from devices
+    select count(*) from devices using devices_active
     where account = $account and revoked_at is null
-    limit 257 scan 4096
+    limit 257
 }
 
 query capacity_attempts(account bytes(16)) for owner {

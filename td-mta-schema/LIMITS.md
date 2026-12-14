@@ -207,12 +207,19 @@ expiry. There is no per-account claim receipt ledger.
 
 ### Accounts, devices, configuration, folders, keywords and logs
 
+The td-db commands return `quota` at 256 active devices or 256
+mailboxes. Device management is an owner operation. The JMAP facade
+must map a quota refusal to `overQuota` at cutover. Mailbox id
+collisions remain `capacity`. Revocations leave an active slot
+immediately. Their rows carry receipts for 30 days and are listed
+with active devices, with no limit across pages.
+
 | Name | Value | Meaning, where | Cat | At it | What clears it | Test |
 | --- | --- | --- | --- | --- | --- | --- |
-| `device_create` | 16 / 16 / 32 / 32 / 128 / 32 / 2,592,000,000 / 320 / 321 / 320 / 320 / 256 / 320 / 256 | revoked devices' retention in ms (30 days, `REVOKED_RETENTION_MS`); the sweep's limit and scan; device rows counted and their cap; active devices counted (limit, scan) and their cap; `device_credentials::DEVICE_RECORDS`, `DEVICE_CAPACITY` | 2 | Capacity/owner: no new device | revoked devices 30 days after revocation, at the next creation; the owner revoking a device | `accounts::devices_are_created_as_postgres_creates_them` (2,592,000,000, 320, 321, 256); sustained: none |
+| `device_create` | 16 / 16 / 32 / 32 / 128 / 32 / 256 / 256 / 2,592,000,000 / 64 | active count and quota, revoked devices retained in ms (30 days), expiry page | 2 | Quota/owner on a new device | revoke an active device | `accounts::device_creation_counts_only_active_devices` (2,592,000,000, 64, 256); sustained: `accounts::revoked_devices_never_consume_active_slots` (2,592,000,000, 64, 256) |
 | `selection_receipt` | 16 / 64 | eligible generations including the current one | 1 | an expired receipt is invisible even during cleanup | n/a | `accounts::selection_receipts_age_by_generation` (64) |
 | `selection_publish` | 16 / 32 / 16 / 32 / 63 / 63 / 64 | keep the previous 63 generations and the new one, sweep up to 64 older receipts | 1 | Integrity for a receipt beyond the current generation | n/a | `accounts::selection_receipts_age_by_generation` (63, 64) |
-| `mailbox_create` | 16 / 16 / 1,024 / 256 / 256 | mailboxes counted, the cap; `postgres_mailboxes::MAX_MAILBOXES` | 2 | Capacity/JMAP on Mailbox/set create; receiving files Junk into the Inbox instead | the user destroying a mailbox | `jmap::a_folder_creation_s_guards_refuse_and_apply_nothing` (256); sustained: n/a, the user's own folders |
+| `mailbox_create` | 16 / 16 / 1,024 / 256 / 256 | mailboxes counted, the cap; `postgres_mailboxes::MAX_MAILBOXES` | 2 | Quota on Mailbox/set create, receiving still files Junk into the Inbox | the user destroying a mailbox | `jmap::a_folder_creation_s_guards_refuse_and_apply_nothing` (256); sustained: n/a, the user's own folders |
 | `keywords_add`, `keywords_remove` | 16 / 255 / 16 / 256 / 1,024 / 1,024 / 1,024 / 1,280; 16 / 255 / 16 / 256 / 1,024 / 1,024 / 1,024 / 1,280 | 256 emails a call (`MAX_UPDATES`); the memberships of a `$seen` or `$draft` call's emails counted (a let's 1,024 rows) and the cap; the walk of those turning unread or read, its limit and scan (256 emails' 1,023 memberships and 256 probe ends); td-mta fills a call to `fit::KEYWORD_CALL_MEMBERSHIPS` | 1 | none while td-mta fills calls as fit.rs says; otherwise Capacity/JMAP | a smaller call | `counters::a_keyword_call_of_256_emails_walks_within_its_scan` (keywords_add 256, 1,024; keywords_remove 256, 1,024); `counters::a_keyword_call_s_memberships_are_bounded` (keywords_add 1,024; keywords_remove 1,024) |
 | `emails_touch`, `memberships_add`, `memberships_remove` | 16 / 16 / 256 / 3 / 2; 16 / 16 / 16 / 256; 16 / 16 / 16 / 256 | 256 emails a call (`MAX_UPDATES`) | 1 | none: td-mta's batches hold at most 256 | n/a | `statements::the_largest_flag_batch_is_one_txn` (emails_touch 256) |
 | `mailboxes_touch` | 16 / 16 / 256 / 2 | 256 mailboxes a call (`fit::TOUCH_CALL_MAILBOXES`) | 1 | td-mta makes a further call | n/a | `hard::a_fitting_destroy_s_tree_operations_are_within_a_txn_s` (256); `hard::destroy_fit_sizes_are_the_planner_s` (256); `replica::the_largest_effect_is_one_txn` (256); `statements::the_largest_flag_batch_is_one_txn` (256) |
@@ -281,7 +288,7 @@ short or partial.
 | `attempt_recipients`, `expiry_reserved` | 16 / 16 / 16 / 2 / 101 / 1,001; 16 / 16 / 16 / 2 / 3 / 101 / 1,001 | 100 recipients and one more, and the walk over 1,000 | 1 | the page ends | n/a | `queue::the_attempt_s_reads_return_postgres_s_rows` (attempt_recipients 1,001) |
 | `destroy_blob_emails` | 16 / 16 / 256 / 4,096 | a batch's 256 blobs, and the walk over their emails | 1 | the page ends partial and continues | n/a | `derived::a_destroy_s_shared_blobs_are_postgres_s` (256) |
 | `change_page`, `change_history` | 16 / 128; 16 / 128 | a page of 128 changes | 1 | the page ends | n/a | `hard::the_change_log_reads_as_postgres_s` (change_page 128; change_history 128) |
-| `device_list` | 16 / 321 | 320 devices (`DEVICE_RECORDS`) and one more | 1 | td-mta answers Capacity | n/a | `accounts::the_device_list_is_postgres_s` (321) |
+| `device_list` | 16 / 16 / 257 | 256 devices and the next page's first id | 1 | resume at the extra row in the same snapshot | n/a | `accounts::the_device_list_pages_over_retained_revocations` (257) |
 | `usage_blobs`, `usage_submissions`, `mailbox_roles`, `email_total`, `email_total_in` | 16 / 16 / 4,096; 16 / 16 / 4,096; 16 / 16 / 4,096 / 4,096; 16 / 16 / 4,096; 16 / 16 / 16 / 4,096 / 4,096 | an audit's or a total's page of 4,096, and its walk | 1 | the page ends | n/a | none |
 | `audit_blobs`, `audit_emails`, `audit_anchors`, `audit_submissions`, `audit_recipients`, `audit_imports` | 16 / 16 / 256; 16 / 16 / 256; 16 / 1,004 / 16 / 256; 16 / 16 / 256; 16 / 16 / 256; 16 / 16 / 32 / 256 | an audit page of 256 | 1 | the page ends | n/a | `accounts::the_account_audit_reads_what_postgres_reads` (audit_blobs 256); `jmap::the_metadata_audit_reads_what_postgres_reads` (audit_emails 256; audit_anchors 256; audit_submissions 256; audit_recipients 256; audit_imports 256) |
 | `audit_receipt_recipients` | 16 / 16 / 1,000 | an email's 1,000 receipt recipients | 1 | the page is whole | n/a | `jmap::the_metadata_audit_reads_what_postgres_reads` (1,000) |
@@ -304,11 +311,11 @@ short or partial.
 | `route_open_submission` | 16 / 64 / 32 / 20,001 | the walk over 10,000 queued submissions | 1 | the page ends partial and continues | n/a | none |
 | `acme_slots`, `acme_generations`, `service_certificate_generations` | 16; 17; 17 | 16 ACME slots, and 16 generations and one more | 1 | the page is whole | n/a | `service::acme_claims_are_postgres_s` (acme_slots 16) |
 | `log_page` | 100 | a page of 100 events | 1 | the page ends | n/a | `service::log_pages_are_postgres_s` (100) |
-| `recovery_active_devices`, `recovery_accounts`, `recovery_pending` | 4,096; 16 / 4,096; 16 / 16 / 2 / 3 / 7 / 4,096 | recovery_active_devices: a walk of 4,096 devices for one unrevoked (`limit 1 scan 4096`); the others: a recovery page of 4,096 | 1 | the page ends | n/a | `recovery::the_release_s_reads_continue_past_their_pages` (recovery_pending 4,096) |
+| `recovery_accounts`, `recovery_pending` | 16 / 4,096; 16 / 16 / 2 / 3 / 7 / 4,096 | a recovery page of 4,096 | 1 | the page ends | n/a | `recovery::the_release_s_reads_continue_past_their_pages` (recovery_pending 4,096) |
 | `capacity_accounts` | 17 | 16 accounts and one more | 1 | the page ends | n/a | `recovery::the_store_counts_are_postgres_s` (17) |
 | `capacity_upload_receipts`, `capacity_draft_receipts`, `capacity_submission_receipts`, `capacity_flag_receipts`, `capacity_mailbox_create_receipts`, `capacity_cancel_receipts`, `capacity_expiry_receipts` | 16 / 1,025; 16 / 1,025; 16 / 1,025; 16 / 1,025; 16 / 1,025; 16 / 1,025; 16 / 1,025 / 4,096 | live receipts sampled by age for HTTP writes and by scan for expiry | 1 | 1,025 means at least that many | n/a | `recovery::the_ledgers_live_counts_are_postgres_s` (capacity_upload_receipts 1,025; capacity_draft_receipts 1,025; capacity_submission_receipts 1,025; capacity_flag_receipts 1,025; capacity_mailbox_create_receipts 1,025; capacity_cancel_receipts 1,025; capacity_expiry_receipts 1,025) |
 | `capacity_mailboxes`, `capacity_attempts`, `capacity_route_owners`, `capacity_reservations`, `capacity_phase_receipts`, `capacity_rcpt_receipts`, `capacity_command_receipts`, `capacity_acceptance_receipts`, `capacity_refusal_receipts`, `capacity_recovery_receipts` | 16 / 257; 16 / 1,025; 16 / 1,025; 16 / 1,025; 16 / 2,049; 16 / 1,025; 16 / 1,025; 16 / 1,025; 16 / 1,025; 16 / 1,025 | an account's rows counted to their cap and one more | 1 | as above | n/a | `recovery::the_account_counts_are_postgres_s` (capacity_mailboxes 257; capacity_attempts 1,025; capacity_route_owners 1,025; capacity_reservations 1,025; capacity_phase_receipts 2,049; capacity_rcpt_receipts 1,025; capacity_command_receipts 1,025; capacity_acceptance_receipts 1,025; capacity_refusal_receipts 1,025; capacity_recovery_receipts 1,025) |
-| `capacity_devices`, `capacity_active_devices` | 16 / 321 / 4,096; 16 / 257 / 4,096 | devices counted to their caps and one more, and the walk | 1 | as above | n/a | `recovery::the_device_counts_are_postgres_s` (capacity_devices 321; capacity_active_devices 257) |
+| `capacity_active_devices` | 16 / 257 | active devices counted to the quota and one more | 1 | the count stops | n/a | `recovery::the_active_count_stops_one_past_quota` (257) |
 | `capacity_selection_receipts`, `capacity_log_slots` | 65; 4,096 | selection receipts to 64 and one more; the log's slots a page | 1 | as above | n/a | `recovery::the_store_counts_are_postgres_s` (capacity_selection_receipts 65; capacity_log_slots 4,096) |
 | `replica_local_emails` | 16 / 16 / 1,024 / 16 | 1,024 ids a call; 16 emails | 1 | the call is whole | n/a | `replica::local_work_is_select_local_work` (16, 1,024) |
 | `replica_mailboxes`, `replica_inventory_page` | 16 / 257; 16 / 16 / 16 / 257 / 4,096 | 256 mailboxes or emails and one more (and the inventory's walk) | 1 | the page ends | n/a | `replica::the_inventory_pages_are_postgres_s` (replica_inventory_page 257) |
@@ -469,8 +476,6 @@ not change, so their Test cells cite nothing:
   - the receipt sweeps, `limit 1024 scan 1025` over the account's
     prefix (`attempt_reserve`, `expiry_receipt_add`), resting on their caps;
   - `route_receipts_expire` (1,025), on 1,024 health receipts;
-  - `device_create`'s sweep and active count (321, 320), on its 320
-    rows;
   - `route_reclaim` and `route_owners_retire` (1,025), on 1,024 route
     owners;
   - `attempt_phase_receipt_add`'s counts and `attempts_reclaim` (2,049),

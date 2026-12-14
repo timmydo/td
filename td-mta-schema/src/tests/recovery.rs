@@ -1121,7 +1121,7 @@ fn the_release_s_snapshot_refuses_as_postgres_s_checks() {
 fn the_release_s_reads_continue_past_their_pages() {
     with_world(64, |m, db, e, _| {
         // 4,200 revoked devices across 14 accounts ahead of an active
-        // one: the device walk is cut by its scan and resumed by token.
+        // one. The active index skips the entire revoked set.
         let many: Vec<u8> = (0x30..0x3E).collect();
         ok(m.txn(e, OWNER, &[("s8_accounts", vec![u(4), ids(&many)])]));
         for acct in &many {
@@ -1136,7 +1136,7 @@ fn the_release_s_reads_continue_past_their_pages() {
         }
         let (rows, cuts) = pages(m, e, "recovery_active_devices", &[]);
         assert_eq!(rows, Vec::<Vec<V>>::new());
-        assert!(cuts > 0);
+        assert_eq!(cuts, 0);
         accounts(m, e, db, &[0x3F]);
         ok(m.txn(
             e,
@@ -1145,7 +1145,7 @@ fn the_release_s_reads_continue_past_their_pages() {
         ));
         let (rows, cuts) = pages(m, e, "recovery_active_devices", &[]);
         assert_eq!(rows, [vec![id(0x3F), id(0x22)]]);
-        assert!(cuts > 0);
+        assert_eq!(cuts, 0);
         // Six submissions' recipients, 4,396 of them pending: 0x95's
         // ordinals 900 on (900 delivered ahead), 0x96 to 0x98's 1,000
         // each, 0x99's from 4 (four delivered ahead), 0x9a's 300. The
@@ -1428,53 +1428,8 @@ fn the_account_counts_are_postgres_s() {
 }
 
 #[test]
-fn the_device_counts_are_postgres_s() {
+fn the_active_count_stops_one_past_quota() {
     with_world(32, |m, _db, e, _| {
-        // Account 2: devices inside the retention (active, or revoked
-        // at the cutoff or after) count to DEVICE_RECORDS 320 + 1; one
-        // revoked a millisecond before it never.
-        ok(m.txn(e, OWNER, &[("s8_accounts", vec![u(4), ids(&[OTHER])])]));
-        let o = || a(id(OTHER));
-        ok(m.txn(
-            e,
-            OWNER,
-            &[("s8_devices", vec![o(), t(CUTOFF - 1), nids(0..5, 0x05)])],
-        ));
-        ok(m.txn(
-            e,
-            OWNER,
-            &[("s8_devices", vec![o(), null(), nids(0..100, 0x06)])],
-        ));
-        ok(m.txn(
-            e,
-            OWNER,
-            &[("s8_devices", vec![o(), t(CUTOFF), nids(0..219, 0x07)])],
-        ));
-        assert_eq!(
-            (
-                count(m, e, "capacity_devices", &[o(), t(CUTOFF)]).0,
-                count(m, e, "capacity_active_devices", &[o()]).0
-            ),
-            (319, 100)
-        );
-        ok(m.txn(
-            e,
-            OWNER,
-            &[("s8_devices", vec![o(), t(CUTOFF + 1), nids(219..220, 0x07)])],
-        ));
-        assert_eq!(count(m, e, "capacity_devices", &[o(), t(CUTOFF)]).0, 320);
-        ok(m.txn(
-            e,
-            OWNER,
-            &[("s8_devices", vec![o(), null(), nids(100..102, 0x06)])],
-        ));
-        assert_eq!(
-            (
-                count(m, e, "capacity_devices", &[o(), t(CUTOFF)]).0,
-                count(m, e, "capacity_active_devices", &[o()]).0
-            ),
-            (321, 102)
-        );
         // Active ones to DEVICE_CAPACITY 256 + 1.
         ok(m.txn(e, OWNER, &[("s8_accounts", vec![u(4), ids(&[0x03])])]));
         let p = || a(id(0x03));
@@ -1488,14 +1443,14 @@ fn the_device_counts_are_postgres_s() {
             OWNER,
             &[("s8_devices", vec![p(), null(), nids(0..256, 0x09)])],
         ));
-        assert_eq!(count(m, e, "capacity_active_devices", &[p()]).0, 256);
+        assert_eq!(count(m, e, "capacity_active_devices", &[p()]), (256, 0));
         for (k, want) in [(256u16, 257), (257, 257)] {
             ok(m.txn(
                 e,
                 OWNER,
                 &[("s8_devices", vec![p(), null(), nids(k..k + 1, 0x09)])],
             ));
-            assert_eq!(count(m, e, "capacity_active_devices", &[p()]).0, want);
+            assert_eq!(count(m, e, "capacity_active_devices", &[p()]), (want, 0));
         }
     });
 }

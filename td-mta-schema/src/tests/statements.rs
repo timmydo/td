@@ -3139,7 +3139,6 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("capacity_mailbox_create_receipts", "owner"),
     ("capacity_cancel_receipts", "owner"),
     ("capacity_mailboxes", "owner"),
-    ("capacity_devices", "owner"),
     ("capacity_active_devices", "owner"),
     ("capacity_attempts", "owner"),
     ("capacity_route_owners", "owner"),

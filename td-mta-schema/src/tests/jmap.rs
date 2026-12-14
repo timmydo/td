@@ -2723,7 +2723,7 @@ fn a_folder_creation_s_guards_refuse_and_apply_nothing() {
         ));
 
         // MAX_MAILBOXES: 250 mailboxes and six created commit; a seventh
-        // after them, or seven at once, is Capacity with nothing written,
+        // after them, or seven at once, is Quota with nothing written,
         // refused by the call that would write the 257th.
         for acct in [3, 4, 5] {
             folder_account(m, e, acct, 250);
@@ -2740,11 +2740,11 @@ fn a_folder_creation_s_guards_refuse_and_apply_nothing() {
         let mut one_more = batch(3, 7);
         one_more.drain(..6);
         let (_, _, calls) = plan_create(m, e, 3, &id(0xC5), &one_more);
-        assert_eq!(m.txn(e, FRONTEND, &calls), refused_at(m, 1, "capacity"));
+        assert_eq!(m.txn(e, FRONTEND, &calls), refused_at(m, 1, "quota"));
         assert_eq!(state(m, e, 3), before);
         let before = state(m, e, 4);
         let (_, _, calls) = plan_create(m, e, 4, &id(0xC6), &batch(4, 7));
-        assert_eq!(m.txn(e, FRONTEND, &calls), refused_at(m, 7, "capacity"));
+        assert_eq!(m.txn(e, FRONTEND, &calls), refused_at(m, 7, "quota"));
         assert_eq!(state(m, e, 4), before);
         // A batch's creations split across calls are counted all the
         // same: at 255, two creations refuse at the second.
@@ -2755,7 +2755,7 @@ fn a_folder_creation_s_guards_refuse_and_apply_nothing() {
         let mut two = batch(5, 7);
         two.drain(..5);
         let (_, _, calls) = plan_create(m, e, 5, &id(0xC8), &two);
-        assert_eq!(m.txn(e, FRONTEND, &calls), refused_at(m, 2, "capacity"));
+        assert_eq!(m.txn(e, FRONTEND, &calls), refused_at(m, 2, "quota"));
         assert_eq!(state(m, e, 5), before);
     });
 }

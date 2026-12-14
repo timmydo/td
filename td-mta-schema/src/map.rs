@@ -1082,8 +1082,11 @@ pub const TABLES: &[TableMap] = &[
 /// recipients without walking its final ones. The HTTP receipt age
 /// indexes bound expiry by the number deleted, even with a large live
 /// set. The submission receipt indexes also order by age within a
-/// submission for retention's preliminary sweep.
+/// submission for retention's preliminary sweep. Partial device indexes
+/// separate the active quota and recovery check from revocation expiry.
 pub const ADDED_INDEXES: &[&str] = &[
+    "devices_active",
+    "devices_revoked",
     "config_selection_version_id_fk",
     "config_selection_receipts_version_id_fk",
     "replica_accounts_source_fk",

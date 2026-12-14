@@ -418,7 +418,7 @@ enum Dev {
     Conflict,
     Stale,
     Missing,
-    Capacity,
+    Quota,
 }
 
 /// A device id: `n` after the tag 0x40.
@@ -462,10 +462,10 @@ fn created_row(c: &[A]) -> Vec<V> {
     row
 }
 
-/// postgres_devices::create on the account's rows (d3_devices'
+/// Device creation on the account's rows (d3_devices'
 /// columns) at the database clock `now`: the receipt, staleness, the
-/// retirement, the bounded counts and the insert.
-fn pg_create_device(
+/// retirement, the active quota and the insert.
+fn model_create_device(
     rows: &[Vec<V>],
     account: bool,
     now: i64,
@@ -487,16 +487,22 @@ fn pg_create_device(
     if stale {
         return (Dev::Stale, rows.to_vec());
     }
-    let mut kept: Vec<Vec<V>> = rows
+    let mut aged: Vec<_> = rows
         .iter()
-        .filter(|r| !matches!(r[6], V::T(at) if at < now - RETENTION))
+        .filter_map(|r| match r[6] {
+            V::T(at) if at < now - RETENTION => Some((at, &r[0])),
+            _ => None,
+        })
+        .collect();
+    aged.sort();
+    aged.truncate(64);
+    let mut kept: Vec<_> = rows
+        .iter()
+        .filter(|r| !aged.iter().any(|(_, id)| *id == &r[0]))
         .cloned()
         .collect();
-    // SELECT .. FROM (SELECT revoked_at .. LIMIT 321) bounded.
-    let bounded = &kept[..kept.len().min(321)];
-    let active = bounded.iter().filter(|r| r[6] == V::N).count();
-    if active >= 256 || bounded.len() >= 320 {
-        return (Dev::Capacity, rows.to_vec());
+    if kept.iter().filter(|r| r[6] == V::N).count() >= 256 {
+        return (Dev::Quota, rows.to_vec());
     }
     kept.push(row);
     kept.sort();
@@ -524,7 +530,7 @@ fn port_create_device(m: &mut Mta<'_>, e: &mut Eng<'_>, c: &[A], stale: bool) ->
         match m.txn(e, OWNER, &[("device_create", c.to_vec())]) {
             End::Committed(_) => return Dev::Recorded,
             End::Refused(0, x) if x == m.code("missing") => return Dev::Missing,
-            End::Refused(0, x) if x == m.code("capacity") => return Dev::Capacity,
+            End::Refused(0, x) if x == m.code("quota") => return Dev::Quota,
             End::Refused(0, x) if x == m.code("stale") => continue,
             other => panic!("{other:?}"),
         }
@@ -661,7 +667,7 @@ fn check_create(m: &mut Mta<'_>, e: &mut Eng<'_>, now: i64, c: &[A], stale: bool
     let account = val(&c[0]).by()[0];
     let exists = !m.query(e, OWNER, "account_state", &c[..1]).is_empty();
     let before = devices(m, e, account);
-    let (want, after) = pg_create_device(&before, exists, now, c, stale);
+    let (want, after) = model_create_device(&before, exists, now, c, stale);
     let got = port_create_device(m, e, c, stale);
     assert_eq!(got, want);
     assert_eq!(devices(m, e, account), after);
@@ -669,11 +675,54 @@ fn check_create(m: &mut Mta<'_>, e: &mut Eng<'_>, now: i64, c: &[A], stale: bool
 }
 
 #[test]
-fn devices_are_created_as_postgres_creates_them() {
+fn revoked_devices_never_consume_active_slots() {
+    with_install(64, |m, _, e, clock| {
+        ok(m.txn(e, OWNER, &[("seed_account", vec![a(id(1)), u(1)])]));
+        for n in 1..=512 {
+            ok(m.txn(e, OWNER, &[("device_create", creation(1, n, 0xC1))]));
+            assert_eq!(
+                port_revoke(m, e, 1, &did(n), &nid(0x91, n), &bytes(0xB1, 32)),
+                Dev::Recorded
+            );
+        }
+        seed_devices(m, e, 1, 1000, 255, null());
+        clock.advance_ms(RETENTION as u64);
+        m.expires_ms = (NOW + RETENTION) as u64 + 3_600_000;
+        ok(m.txn(e, OWNER, &[("device_create", creation(1, 513, 0xC1))]));
+        assert_eq!(devices(m, e, 1).len(), 768);
+        clock.advance_ms(1);
+        assert_eq!(
+            m.txn(e, OWNER, &[("device_create", creation(1, 514, 0xC1))]),
+            refused(m, "quota")
+        );
+        assert_eq!(devices(m, e, 1).len(), 768);
+        // Free one active slot per cycle and drain the backlog.
+        for i in 0..8 {
+            assert_eq!(
+                port_revoke(m, e, 1, &did(513 + i), &nid(0x92, i), &bytes(0xB1, 32)),
+                Dev::Recorded
+            );
+            ok(m.txn(e, OWNER, &[("device_create", creation(1, 514 + i, 0xC1))]));
+            let rows = devices(m, e, 1);
+            assert_eq!(rows.len(), 768 - 63 * usize::from(i + 1));
+            assert_eq!(rows.iter().filter(|r| r[6] == V::N).count(), 256);
+        }
+        let rows = devices(m, e, 1);
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r[6] == V::T(NOW + RETENTION + 1))
+                .count(),
+            8
+        );
+    });
+}
+
+#[test]
+fn device_creation_counts_only_active_devices() {
     with_install(48, |m, _, e, clock| {
         let now = thirty_days_on(m, clock);
         let boundary = now - RETENTION;
-        for acct in 1..=7 {
+        for acct in 1..=6 {
             ok(m.txn(e, OWNER, &[("seed_account", vec![a(id(acct)), u(1)])]));
         }
         // Account 1: a creation, its receipt, a Conflict, a stale
@@ -733,49 +782,35 @@ fn devices_are_created_as_postgres_creates_them() {
         );
         assert_eq!(
             check_create(m, e, now, &creation(3, 2, 0xC1), false),
-            Dev::Capacity
+            Dev::Quota
         );
-        // Account 4, records: 319 (100 active, 219 revoked at the
-        // boundary) take one more, its active count reading all 319;
-        // 320 refuse while 101 are active.
-        seed_devices(m, e, 4, 100, 100, null());
-        seed_devices(m, e, 4, 200, 219, t(boundary));
+        // Hundreds of retained revocations ahead of the active rows
+        // neither consume slots nor hide active devices from the count.
+        seed_devices(m, e, 4, 100, 600, t(boundary));
+        seed_devices(m, e, 4, 800, 255, null());
         assert_eq!(
             check_create(m, e, now, &creation(4, 1, 0xC1), false),
             Dev::Recorded
         );
-        assert_eq!(devices(m, e, 4).len(), 320);
         assert_eq!(
             check_create(m, e, now, &creation(4, 2, 0xC1), false),
-            Dev::Capacity
+            Dev::Quota
         );
-        // Account 5, retirement makes room: 320 rows, one retirable,
-        // 255 active.
-        seed_devices(m, e, 5, 100, 255, null());
-        seed_devices(m, e, 5, 400, 64, t(boundary));
-        seed_devices(m, e, 5, 600, 1, t(boundary - 1));
+        // Expired rows in reverse age order, including a tie.
+        seed_devices(m, e, 5, 100, 65, t(boundary - 1));
+        seed_devices(m, e, 5, 200, 1, t(boundary - 2));
         assert_eq!(
             check_create(m, e, now, &creation(5, 1, 0xC1), false),
             Dev::Recorded
         );
-        assert_eq!(devices(m, e, 5).len(), 320);
-        // Account 6: 320 rows, none retirable; the oldest at the
-        // boundary.
-        seed_devices(m, e, 6, 100, 200, null());
-        seed_devices(m, e, 6, 400, 120, t(boundary));
+        // Account 6: quota refuses before retiring any expired rows.
+        seed_devices(m, e, 6, 100, 256, null());
+        seed_devices(m, e, 6, 600, 1, t(boundary - 1));
         assert_eq!(
             check_create(m, e, now, &creation(6, 1, 0xC1), false),
-            Dev::Capacity
+            Dev::Quota
         );
-        // Account 7: 256 active and one retirable. The retirement runs
-        // before the active count refuses, and is undone with it.
-        seed_devices(m, e, 7, 100, 256, null());
-        seed_devices(m, e, 7, 600, 1, t(boundary - 1));
-        assert_eq!(
-            check_create(m, e, now, &creation(7, 1, 0xC1), false),
-            Dev::Capacity
-        );
-        let rows = devices(m, e, 7);
+        let rows = devices(m, e, 6);
         assert_eq!(rows.len(), 257);
         assert!(rows.iter().any(|r| r[0] == did(600)));
         for st in ["device_creation", "device_create"] {
@@ -863,24 +898,29 @@ fn devices_are_revoked_as_postgres_revokes_them() {
 }
 
 #[test]
-fn the_device_list_is_postgres_s() {
-    with_install(32, |m, _, e, _| {
+fn the_device_list_pages_over_retained_revocations() {
+    with_install(48, |m, _, e, _| {
         ok(m.txn(e, OWNER, &[("seed_account", vec![a(id(1)), u(1)])]));
-        // 322 rows, past the cap as no creation leaves them: the list
-        // reads 321, in id order, so td-mta sees Capacity.
         seed_devices(m, e, 1, 1000, 200, null());
-        seed_devices(m, e, 1, 10, 122, t(NOW - 1));
-        let rows = devices(m, e, 1);
-        let want: Vec<Vec<V>> = rows
+        seed_devices(m, e, 1, 10, 600, t(NOW - 1));
+        let want: Vec<_> = devices(m, e, 1)
             .iter()
-            .take(321)
             .map(|r| vec![r[0].clone(), r[3].clone(), r[4].clone(), r[6].clone()])
             .collect();
-        let got = m.all(e, OWNER, "device_list", &[a(id(1))]);
-        assert_eq!(got.len(), 321);
+        let mut got = vec![];
+        let mut first = id(0);
+        for n in [257, 257, 257, 32] {
+            let page = m.all(e, OWNER, "device_list", &[a(id(1)), a(first.clone())]);
+            assert_eq!(page.len(), n);
+            if n > 256 {
+                first = page[256][0].clone();
+            }
+            got.extend(page.into_iter().take(256));
+        }
         assert_eq!(got, want);
-        assert_eq!(got[0][0], did(10));
-        assert!(m.all(e, OWNER, "device_list", &[a(id(2))]).is_empty());
+        assert!(m
+            .all(e, OWNER, "device_list", &[a(id(2)), a(id(0))])
+            .is_empty());
     });
 }
 
