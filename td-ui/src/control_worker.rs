@@ -13,6 +13,7 @@ use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
 use td_encoding::control::worker::{Attempt, Connections, Response, Session, IO_BYTES};
 use td_encoding::control::OwnedFrame;
+use td_widgets::control_worker::{next_live, respond_in};
 
 pub use td_encoding::control::worker::CONNECTIONS;
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -54,15 +55,13 @@ impl<R> Job<R> {
     /// Invoke at most once, only if live immediately before admission.
     /// Expiry/disconnect during execution cannot roll back an applied change.
     pub fn respond_with(self, dispatch: impl FnOnce(&R) -> String) -> crate::control::Result<bool> {
-        if !self.is_live() {
-            return Ok(false);
-        }
-        let payload = dispatch(&self.request);
-        if !self.is_live() {
-            return Ok(false);
-        }
         let admission = td_alloc::Alloc::UNLIMITED;
-        Ok(self.queue(OwnedFrame::take_in(&admission, payload.into_bytes())?))
+        respond_in(
+            &admission,
+            || self.is_live(),
+            || dispatch(&self.request),
+            |reply| self.queue(reply),
+        )
     }
 
     /// Copies only a valid bounded payload. Success means queued, not delivered.
@@ -129,20 +128,17 @@ impl<R> Worker<R> {
     /// Never waits; makes at most eight receives, returning the first live job.
     /// After eight expired jobs, disconnection is reported on a later call.
     pub fn try_request(&self) -> io::Result<Option<Job<R>>> {
-        for _ in 0..CONNECTIONS {
-            match self.requests.try_recv() {
-                Ok(job) if job.is_live() => return Ok(Some(job)),
-                Ok(_) => {}
-                Err(TryRecvError::Empty) => return Ok(None),
-                Err(TryRecvError::Disconnected) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "control worker stopped",
-                    ))
-                }
-            }
-        }
-        Ok(None)
+        next_live(
+            || match self.requests.try_recv() {
+                Ok(job) => Ok(Some(job)),
+                Err(TryRecvError::Empty) => Ok(None),
+                Err(TryRecvError::Disconnected) => Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "control worker stopped",
+                )),
+            },
+            Job::is_live,
+        )
     }
 
     pub fn close(mut self) -> io::Result<()> {

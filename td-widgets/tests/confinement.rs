@@ -201,6 +201,7 @@ mod test_fonts;"#;
                     | "data.rs"
                     | "control.rs"
                     | "control_socket.rs"
+                    | "control_worker.rs"
                     | "driven.rs"
                     | "messages.rs"
                     | "open.rs"
@@ -282,6 +283,7 @@ mod test_fonts;"#;
             "confirmations.rs",
             "control.rs",
             "control_socket.rs",
+            "control_worker.rs",
             "data.rs",
             "digits.rs",
             "driven.rs",

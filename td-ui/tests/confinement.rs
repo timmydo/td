@@ -799,6 +799,8 @@ fn control_worker_keeps_bounded_nonblocking_transport_separate_from_consumer_sta
         "connections.turn(",
         "requests.try_send(job)",
         "self.requests.try_recv()",
+        "next_live(",
+        "respond_in(",
         "reply.try_send(response)",
         "thread::park_timeout(poll_interval(connections.is_empty()))",
         "Duration::from_millis(100)",
@@ -806,6 +808,12 @@ fn control_worker_keeps_bounded_nonblocking_transport_separate_from_consumer_sta
     ] {
         assert!(production.contains(pin), "{pin}");
     }
+    let jobs = include_str!("../../td-widgets/src/control_worker.rs")
+        .split("#[cfg(test)]")
+        .next()
+        .unwrap();
+    assert!(jobs.contains("for _ in 0..CONNECTIONS"));
+    assert!(!jobs.contains("Controller") && !jobs.contains("App"));
     let policy = include_str!("../../td-encoding/src/control/worker.rs");
     let policy = policy.split("#[cfg(test)]").next().unwrap();
     assert!(policy.contains("pub const CONNECTIONS: usize = 8;"));

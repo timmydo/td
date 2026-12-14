@@ -18,6 +18,7 @@ mod clipboard_text;
 pub mod confirmations;
 pub mod control;
 pub mod control_socket;
+pub mod control_worker;
 pub mod data;
 mod digits;
 pub mod driven;
