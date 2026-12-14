@@ -1171,8 +1171,29 @@ fn the_production_source_and_raw_boundary_are_closed() {
     // sandbox launch's, a slot's first instance's or either's deletion's
     // preparation of its existing row, the kind its one fixed word.
     assert!(application.contains(
-        "            .arg(check.verb)\n            .arg(owner)\n            .args(check.words)\n            .arg(name)\n"
+        "        .arg(check.verb)\n        .arg(owner)\n        .args(check.words)\n        .arg(name);\n"
     ));
+    // A second fixed check runs through the ordinary account switch.
+    // Its output is internal and cannot come from application-start.
+    assert_eq!(application.matches("checked_reply(").count(), 2);
+    let compact: String = application.split_whitespace().collect();
+    assert!(compact.contains("command.args([\"exec-service-as\",account,\"--\",\"/bin/td-jail\",\"--probe-firefox-gl\",]);"));
+    let mut start = compact.split_once("pub(crate)fnstart(").unwrap().1;
+    for step in [
+        "Request::parse(admission,arguments)?",
+        "admit(admission,&LAUNCH,request.owner,request.name)?",
+        "grant_views::publish(",
+        "ifrequest.name==\"firefox\"{matchfirefox_probe(admission,uid,&mutstorage)",
+        "Ok(probe)=>request.probe=Some(probe)",
+        "request.helper(uid).env_clear()",
+        ".exec()",
+        "Request::parse_exec(admission,rest)?",
+        "check_launch_process(admission,uid,request.probe.is_some())?",
+        "request.application(uid)?.exec()",
+    ] {
+        assert!(start.contains(step), "missing or misplaced {step}");
+        start = start.split_once(step).unwrap().1;
+    }
     assert_eq!(application.matches("    verb: \"").count(), 6);
     assert!(application.contains("    verb: \"check-launch-application\",\n    words: &[],\n"));
     assert!(application.contains("    verb: \"allocate-application\",\n    words: &[],\n"));
@@ -1956,7 +1977,7 @@ const RAW_FINGERPRINT: u64 = 0x586a2f9a37d9bcee;
 const GRANT_REQUESTS_FINGERPRINT: u64 = 0x0a84daa75dd3b10d;
 const GRANT_VIEWS_FINGERPRINT: u64 = 0x41716653c7aed847;
 const WORKSPACE_FINGERPRINT: u64 = 0xe7d75bf2cb9f800d;
-const APPLICATION_FINGERPRINT: u64 = 0x5b45681b92afd52c;
+const APPLICATION_FINGERPRINT: u64 = 0x9e5bb7f53f8d5702;
 
 fn fingerprint(source: &str) -> u64 {
     source.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
@@ -1971,7 +1992,7 @@ const SHARED_HOSTNAME_FINGERPRINT: u64 = 0x49026f28c1db76ec;
 const CACHE_FINGERPRINT: u64 = 0x9088d4cbbbc3ec2d;
 const SOFTWARE_FINGERPRINT: u64 = 0xd11a11dc2d125b1b;
 const LAUNCH_FINGERPRINT: u64 = 0x07d37fc369aaaa6c;
-const MAIN_FINGERPRINT: u64 = 0xa59ae134f9e404f7;
+const MAIN_FINGERPRINT: u64 = 0xb36882b6d1f0d170;
 const STDERR_TAIL_FINGERPRINT: u64 = 0xbdb65e9deb0791c8;
 const SESSION_FINGERPRINT: u64 = 0x7e248d866bef1ad4;
 

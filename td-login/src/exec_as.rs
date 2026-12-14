@@ -17,6 +17,7 @@ use crate::creds::Credentials;
 use crate::db;
 use crate::login;
 use crate::session::{self, Env, Session};
+use crate::workload_accounts::{self, Kind, Ledger, RENDER_GID};
 
 /// What an `exec-as` argv asked for.
 #[derive(Debug, PartialEq, Eq)]
@@ -114,17 +115,46 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     session::enter(&session)
 }
 
+// Only the private, post-admission wrapper may carry the render group.
+// In particular the eligibility probe itself never has it.
+fn render_launch(
+    opts: &Options,
+    account: &db::Account,
+    load: impl FnOnce() -> Result<Ledger, String>,
+) -> Result<bool, String> {
+    let [verb, uid, owner, app, probe, separator, ..] = opts.args.as_slice() else {
+        return Ok(false);
+    };
+    Ok(opts.program == "/bin/td-authd"
+        && verb == "application-exec"
+        && account.uid == account.gid
+        && workload_accounts::application_account_uid(&opts.user) == Some(account.uid)
+        && opts
+            .user
+            .strip_prefix(workload_accounts::APPLICATION_ACCOUNT_PREFIX)
+            == Some(uid.as_str())
+        && owner == "1000"
+        && app == "firefox"
+        && workload_accounts::valid_render_probe(probe.as_bytes())
+        && separator == "--"
+        && load()?.name(Kind::Application, account.uid) == Some("firefox"))
+}
+
 /// The service-only sibling of `run`.
 ///
-/// The argv grammar and credential application are identical. Only the
-/// account authorization differs: this path accepts the exact service marker
-/// and rejects every interactive, hashed, or ordinarily locked account.
+/// The argv grammar and credential switch are shared. Service authorization
+/// and the conditional Firefox render grant are specific to this path.
 pub fn run_service(args: &[String]) -> Result<u8, String> {
     let opts =
         parse(args).map_err(|e| format!("{e}\nusage: exec-service-as USER -- PROGRAM [ARG…]"))?;
     let account = login::authorize_service(&opts.user)?;
     let groups = db::supplementary(&opts.user)?;
-    let mut session = session_for(&account, &groups, opts, &session::inherited());
+    let groups = if groups.is_empty() && render_launch(&opts, &account, workload_accounts::load)? {
+        &[RENDER_GID][..]
+    } else {
+        groups.as_slice()
+    };
+    let mut session = session_for(&account, groups, opts, &session::inherited());
     session.service = true;
     session::enter(&session)
 }
@@ -136,6 +166,63 @@ mod tests {
 
     fn argv(xs: &[&str]) -> Vec<String> {
         xs.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn render_group_requires_the_literal_firefox_wrapper_and_its_own_uid() {
+        let probe = "a".repeat(176);
+        let args = argv(&[
+            "tda65536",
+            "--",
+            "/bin/td-authd",
+            "application-exec",
+            "65536",
+            "1000",
+            "firefox",
+            &probe,
+            "--",
+            "--literal",
+        ]);
+        let mut account = account();
+        account.uid = 65536;
+        account.gid = 65536;
+        let firefox = || Ledger::parse("td-accounts-v1\napplication\tfirefox\t65536\n");
+        let mail = || Ledger::parse("td-accounts-v1\napplication\tmail\t65536\n");
+        let opts = parse(&args).unwrap();
+        assert!(render_launch(&opts, &account, firefox).unwrap());
+        let mut bare = parse(&args).unwrap();
+        let _ = bare.args.pop();
+        assert!(render_launch(&bare, &account, firefox).unwrap());
+        account.gid = 983;
+        assert!(!render_launch(&opts, &account, firefox).unwrap());
+        account.gid = account.uid;
+        assert!(!render_launch(&opts, &account, mail).unwrap());
+        assert!(render_launch(&opts, &account, || Err("missing".into())).is_err());
+        for (i, word) in [
+            (0, "tda65537"),
+            (2, "/bin/td-jail"),
+            (3, "application-start"),
+            (4, "065536"),
+            (5, "1001"),
+            (6, "mail"),
+            (7, "direct"),
+            (7, "bad"),
+            (7, &"A".repeat(176)),
+            (7, &"a".repeat(175)),
+            (8, "-"),
+        ] {
+            let mut altered = args.clone();
+            altered[i] = word.into();
+            assert!(!render_launch(&parse(&altered).unwrap(), &account, firefox).unwrap());
+        }
+        let check = parse(&argv(&[
+            "tda65536",
+            "--",
+            "/bin/td-jail",
+            "--probe-firefox-gl",
+        ]))
+        .unwrap();
+        assert!(!render_launch(&check, &account, || Err("unexpected lookup".into())).unwrap());
     }
 
     /// The shared argv grammar for the service units of

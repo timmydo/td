@@ -131,7 +131,7 @@ const USAGE: &str = "usage: td-authd channel-check --peer-uid UID | \
     td-authd release-portal-files | td-authd prepare-portal-handoff | \
     td-authd release-portal-handoff | td-authd release-grant-views | \
     td-authd application-start OWNER APP direct -- ARG... | \
-     td-authd application-exec UID OWNER APP direct -- ARG... | \
+     td-authd application-exec UID OWNER APP (direct|FIREFOX-PROBE) -- ARG... | \
      td-authd application-cache OWNER APP install|update|remove|delete-data|status | \
      td-authd runtime-cache RUNTIME install|update|remove|status | \
      td-authd workspace-serve | \

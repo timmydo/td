@@ -553,6 +553,16 @@ own account.
 - Whether a workload's request for a directory grant is answered by
   td-portal's dialog alone or also recorded as a standing grant.
 
+### Firefox render group
+
+GID 983 is reserved for a single launch. The installed Firefox
+permission, a successful offline probe and the ledger assignment must
+agree before the launch can use it. The probe, updater and software
+launch keep only the primary group. If eligibility changes after the
+credential switch, the jail refuses that attempt and the next request
+probes again (`applications/hardware-rendering.md`, "The render-node
+grant").
+
 ### Firefox hardware security keys
 
 On td, the installed Firefox workload has direct read and write access

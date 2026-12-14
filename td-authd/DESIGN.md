@@ -376,8 +376,8 @@ principal checks reject that primary GID in passwd and any group
 row at that GID. Parsing the registry rejects a service reservation
 that would use it, including a retired one.
 Keeping it out of the account files leaves the spelling available as
-a human name and prevents static membership. No process receives the
-group yet.
+a human name and prevents static membership. Only the conditional
+Firefox launch described below can receive this group.
 
 The current consumer is td-firstboot's explicit `--enroll-principals`
 mode. It requires the default persistent state directory and all four
@@ -1729,10 +1729,20 @@ that presents the shared CTAP HID descriptor profile. The grant
 changes the confirmed device inode by descriptor before credentials
 are dropped (WORKLOADS.md, "Firefox hardware security keys").
 
+For Firefox alone, the authority first runs `td-login exec-service-as
+tdaUID -- /bin/td-jail --probe-firefox-gl` without the render group.
+Like the firstboot check this uses a cleared environment, cwd `/`,
+null input, a private reply stream and bounded stderr. A two-second
+deadline covers the reply, EOF and successful exit. Only the exact
+176-byte comparison defined in `applications/jail.md` selects the
+render launch. Failure logs the fallback and leaves the mode `direct`.
+The public `application-start` request accepts only `direct`.
+
 The authority then execs the fixed td-login helper,
 `exec-service-as tdaUID`, which resolves the account from the workload
 account ledger and then executes the authority's
-own `application-exec` wrapper. All
+own `application-exec` wrapper. Only this private command can replace
+`direct` with the comparison in the mode argument. All
 standard descriptors become null, the environment is cleared and cwd is `/`.
 The supervisor PID is retained across execs. No inherited root endpoint or
 log reaches application code. Root startup refusals are diagnosed; after the
@@ -1741,8 +1751,12 @@ firstboot check can be run directly for detailed admission diagnostics.
 
 The unprivileged wrapper requires all four UID/GID columns to equal the
 selected execution UID and empty inheritable/permitted/effective/ambient
-capabilities. Every application launch requires exactly its primary
-supplementary group and membership in `td-app-UID/session`. A diagnostic-only td-login placement failure thus
+capabilities. Every application launch requires membership in
+`td-app-UID/session`. The supplementary set must contain exactly
+the primary group plus GID 983 only for the Firefox render launch.
+The wrapper forwards the comparison in `TD_FIREFOX_RENDER` only
+to td-jail, which checks the grant again before namespace entry.
+A diagnostic-only td-login placement failure thus
 cannot execute application code. This wrapper gains no privilege and is not
 an alternative application-identity authority: an app UID invoking it directly
 still has only that UID. Broker and jail activation must independently bind

@@ -523,12 +523,11 @@ and it stays in the software profile.
   launch carries `td-render` as a supplementary group only while the
   grant is in effect. GID 983 is reserved without an `/etc/group`
   entry (td-authd/DESIGN.md, "Principal registry prerequisite").
-  Neither device ownership nor the launch group has changed yet.
-  The landing that activates them amends:
-  - `td-compositor/DESIGN.md`, which says seatd leaves the render node
-    alone;
-  - `td-authd/DESIGN.md`'s statement that launches carry no additional
-    supplementary membership.
+  The launcher checks the probe and the Firefox ledger assignment
+  before granting the group (`td-authd/DESIGN.md`). Until td-seatd
+  assigns the node and the Firefox recipe requests it, the probe
+  selects software. The ownership change amends
+  `td-compositor/DESIGN.md`.
 
   The compositor does not join `td-render`; `td-gpu` uses the card
   descriptor it already holds ("td-gpu").

@@ -3,7 +3,7 @@
 use crate::launch;
 use crate::{allocation, message_in};
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 /// How long one wait for the check looks before draining its stderr again.
 const READ_STEP: Duration = Duration::from_millis(10);
 // An application account is the workload account ledger's.
-use crate::workload_accounts::{Kind, APPLICATION_UIDS, WORKLOAD_UIDS};
+use crate::workload_accounts::{
+    self, Kind, APPLICATION_UIDS, RENDER_PROBE_BYTES, RENDER_PROBE_ENV, WORKLOAD_UIDS,
+};
 
 /// One fixed td-firstboot run root asks before it acts for a workload: its
 /// verb, the fixed words between the owner and the name, the prefix of its
@@ -108,6 +110,7 @@ pub(crate) const PREPARE_WORKSPACE: Check = Check {
 struct Request<'a> {
     owner: u32,
     name: &'a str,
+    probe: Option<&'a str>,
     arguments: &'a [String],
 }
 
@@ -140,6 +143,20 @@ impl<'a> Request<'a> {
         admission: &dyn allocation::Reservations,
         arguments: &'a [String],
     ) -> Result<Self, String> {
+        let request = Self::parse_exec(admission, arguments)?;
+        if request.probe.is_some() {
+            return Err(message_in(
+                admission,
+                format_args!("application start requires direct mode"),
+            ));
+        }
+        Ok(request)
+    }
+
+    fn parse_exec(
+        admission: &dyn allocation::Reservations,
+        arguments: &'a [String],
+    ) -> Result<Self, String> {
         let [owner, name, mode, separator, rest @ ..] = arguments else {
             return Err(message_in(
                 admission,
@@ -147,8 +164,21 @@ impl<'a> Request<'a> {
             ));
         };
         let owner = decimal(admission, owner, 1000..=1000, "application")?;
-        if mode != "direct"
-            || separator != "--"
+        let probe = match mode.as_str() {
+            "direct" => None,
+            value
+                if name == "firefox" && workload_accounts::valid_render_probe(value.as_bytes()) =>
+            {
+                Some(value)
+            }
+            _ => {
+                return Err(message_in(
+                    admission,
+                    format_args!("invalid application launch mode"),
+                ))
+            }
+        };
+        if separator != "--"
             || !crate::consent::application_name(name)
             || rest.len() > 128
             || rest.iter().any(|arg| arg.contains('\0'))
@@ -167,6 +197,7 @@ impl<'a> Request<'a> {
         Ok(Self {
             owner,
             name,
+            probe,
             arguments: rest,
         })
     }
@@ -181,7 +212,7 @@ impl<'a> Request<'a> {
                 &uid.to_string(),
                 &self.owner.to_string(),
                 self.name,
-                "direct",
+                self.probe.unwrap_or("direct"),
                 "--",
             ])
             .args(self.arguments);
@@ -205,6 +236,9 @@ impl<'a> Request<'a> {
             .env("SHELL", "/bin/false")
             .env("PATH", "/bin")
             .env("XDG_RUNTIME_DIR", format!("/run/user/{uid}"));
+        if let Some(probe) = self.probe {
+            command.env(RENDER_PROBE_ENV, probe);
+        }
         Ok(command)
     }
 }
@@ -254,56 +288,98 @@ pub(crate) fn admit(
     owner: u32,
     name: &str,
 ) -> Result<u32, String> {
-    let deadline = Instant::now().checked_add(check.deadline).ok_or_else(|| {
-        message_in(
-            admission,
-            format_args!("{} check deadline overflow", check.what),
-        )
-    })?;
+    let mut digits = [0; 10];
+    let owner =
+        allocation::format_into(&mut digits, format_args!("{owner}")).map_err(|_| String::new())?;
+    let mut command = Command::new("/bin/td-firstboot");
+    command
+        .arg(check.verb)
+        .arg(owner)
+        .args(check.words)
+        .arg(name);
+    checked_reply(
+        admission,
+        command,
+        check.what,
+        format_args!("td-firstboot {}", check.verb),
+        check.deadline,
+        &mut [0; 97],
+        |text| reply_uid(admission, check, text),
+    )
+}
+
+fn firefox_probe<'a>(
+    admission: &dyn allocation::Reservations,
+    uid: u32,
+    storage: &'a mut [u8; RENDER_PROBE_BYTES + 1],
+) -> Result<&'a str, String> {
+    let mut account = [0; 13];
+    let account = allocation::format_into(&mut account, format_args!("tda{uid}"))
+        .map_err(|_| String::new())?;
+    let mut command = Command::new("/bin/td-login");
+    command.args([
+        "exec-service-as",
+        account,
+        "--",
+        "/bin/td-jail",
+        "--probe-firefox-gl",
+    ]);
+    checked_reply(
+        admission,
+        command,
+        "Firefox graphics",
+        format_args!("Firefox graphics probe"),
+        LAUNCH.deadline,
+        storage,
+        |text| {
+            if workload_accounts::valid_render_probe(text.as_bytes()) {
+                Ok(text)
+            } else {
+                Err(message_in(
+                    admission,
+                    format_args!("invalid graphics probe response"),
+                ))
+            }
+        },
+    )
+}
+
+fn checked_reply<'a, T>(
+    admission: &dyn allocation::Reservations,
+    mut command: Command,
+    what: &str,
+    description: std::fmt::Arguments<'_>,
+    timeout: Duration,
+    storage: &'a mut [u8],
+    parse: impl FnOnce(&'a str) -> Result<T, String>,
+) -> Result<T, String> {
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| message_in(admission, format_args!("{what} check deadline overflow")))?;
     let (parent, child) =
         UnixStream::pair().map_err(|e| message_in(admission, format_args!("{e}")))?;
     let (mut said, said_end) = crate::stderr_tail::Tail::pair()
         .map_err(|why| allocation::string_in(admission, why).unwrap_or_default())?;
-    let mut digits = [0; 10];
-    let owner =
-        allocation::format_into(&mut digits, format_args!("{owner}")).map_err(|_| String::new())?;
-    // The temporary Command drops its retained child endpoints here. Keeping
-    // that Command alive would prevent the reply's required EOF.
     let mut checking = CheckedChild(
-        Command::new("/bin/td-firstboot")
-            .arg(check.verb)
-            .arg(owner)
-            .args(check.words)
-            .arg(name)
+        command
             .env_clear()
             .current_dir("/")
             .stdin(Stdio::null())
             .stdout(Stdio::from(OwnedFd::from(child)))
             .stderr(Stdio::from(said_end))
             .spawn()
-            .map_err(|e| {
-                message_in(
-                    admission,
-                    format_args!("start td-firstboot {}: {e}", check.verb),
-                )
-            })?,
+            .map_err(|e| message_in(admission, format_args!("start {description}: {e}")))?,
     );
+    // Drop the retained child endpoints before waiting for EOF.
+    drop(command);
     let checked = (|| {
-        let mut storage = [0; 97];
-        let reply = read_reply(
-            admission,
-            &mut storage,
-            parent,
-            deadline,
-            &mut said,
-            check.what,
-        )?;
+        let reply = read_reply(admission, storage, parent, deadline, &mut said, what)?;
         loop {
             said.drain();
             if Instant::now() >= deadline {
                 return Err(message_in(
                     admission,
-                    format_args!("td-firstboot {} timed out", check.verb),
+                    format_args!("{description} timed out"),
                 ));
             }
             match checking
@@ -313,17 +389,14 @@ pub(crate) fn admit(
             {
                 Some(status) if status.success() => {
                     let text = std::str::from_utf8(reply).map_err(|_| {
-                        message_in(
-                            admission,
-                            format_args!("invalid {} admission encoding", check.what),
-                        )
+                        message_in(admission, format_args!("invalid {what} admission encoding"))
                     })?;
-                    return reply_uid(admission, check, text);
+                    return parse(text);
                 }
                 Some(status) => {
                     return Err(message_in(
                         admission,
-                        format_args!("td-firstboot {} failed: {status}", check.verb),
+                        format_args!("{description} failed: {status}"),
                     ))
                 }
                 None => std::thread::sleep(READ_STEP),
@@ -342,7 +415,7 @@ pub(crate) fn admit(
 /// writes its stderr full never stalls the reply.
 fn read_reply<'a>(
     admission: &dyn allocation::Reservations,
-    storage: &'a mut [u8; 97],
+    storage: &'a mut [u8],
     mut parent: UnixStream,
     deadline: Instant,
     said: &mut crate::stderr_tail::Tail,
@@ -358,11 +431,15 @@ fn read_reply<'a>(
                 format_args!("{what} admission reply timed out"),
             ));
         }
-        if used > 96 {
-            return Err(message_in(
-                admission,
-                format_args!("{what} admission response exceeded 96 bytes"),
-            ));
+        if used >= storage.len() {
+            let limit = storage.len().saturating_sub(1);
+            let mut buffer = [0; 96];
+            let message = allocation::format_into(
+                &mut buffer,
+                format_args!("{what} admission response exceeded {limit} bytes"),
+            )
+            .map_err(|_| String::new())?;
+            return Err(allocation::string_in(admission, message).unwrap_or_default());
         }
         parent
             .set_read_timeout(Some(remaining.min(READ_STEP)))
@@ -418,7 +495,8 @@ pub(crate) fn start(
     admission: &dyn allocation::Reservations,
     arguments: &[String],
 ) -> Result<(), String> {
-    let request = Request::parse(admission, arguments)?;
+    let mut storage = [0; RENDER_PROBE_BYTES + 1];
+    let mut request = Request::parse(admission, arguments)?;
     launch::require_launch_startup()
         .map_err(|e| message_in(admission, format_args!("application startup: {e}")))?;
     let uid = admit(admission, &LAUNCH, request.owner, request.name)?;
@@ -428,6 +506,17 @@ pub(crate) fn start(
     }
     // Publish only this application's explicit grants before its first process.
     crate::grant_views::publish(admission, Kind::Application, request.name, uid)?;
+    if request.name == "firefox" {
+        match firefox_probe(admission, uid, &mut storage) {
+            Ok(probe) => request.probe = Some(probe),
+            Err(why) => {
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "td-authd: Firefox using software rendering: {why}"
+                );
+            }
+        }
+    }
     // No root log or inherited descriptor reaches the credential helper or
     // application.
     let error = request
@@ -504,9 +593,18 @@ pub(crate) fn check_process(
     admission: &dyn allocation::Reservations,
     uid: u32,
 ) -> Result<(), String> {
+    check_launch_process(admission, uid, false)
+}
+
+fn check_launch_process(
+    admission: &dyn allocation::Reservations,
+    uid: u32,
+    render: bool,
+) -> Result<(), String> {
     require_process(
         admission,
         uid,
+        render,
         process_record(
             admission,
             std::path::Path::new("/proc/self/status"),
@@ -521,11 +619,12 @@ pub(crate) fn check_process(
 }
 
 /// The process about to exec a workload's jail: `uid` in every column with
-/// no other group, no capability, and in its account's session leaf, the
+/// only the granted groups, no capability, and in its account's session leaf, the
 /// ledger account's delegation, which td-login placed it in.
 fn require_process(
     admission: &dyn allocation::Reservations,
     uid: u32,
+    render: bool,
     status: &str,
     cgroup: &str,
 ) -> Result<(), String> {
@@ -550,11 +649,9 @@ fn require_process(
             )));
         }
     }
-    let groups = status
-        .lines()
-        .find_map(|line| line.strip_prefix("Groups:"))
-        .ok_or_else(|| diagnostic(format_args!("{what} process lacks its group set")))?;
-    if !groups.split_ascii_whitespace().eq([expected]) {
+    if (render && !APPLICATION_UIDS.contains(&uid))
+        || !workload_accounts::application_groups_match(status, uid, render)
+    {
         return Err(diagnostic(format_args!(
             "{what} process has extra or missing groups"
         )));
@@ -602,8 +699,8 @@ pub(crate) fn exec(
         )
     })?;
     let uid = service_uid(admission, uid)?;
-    let request = Request::parse(admission, rest)?;
-    check_process(admission, uid)?;
+    let request = Request::parse_exec(admission, rest)?;
+    check_launch_process(admission, uid, request.probe.is_some())?;
     Err(message_in(
         admission,
         format_args!("exec application: {}", request.application(uid)?.exec()),
@@ -643,12 +740,33 @@ mod tests {
     }
 
     #[test]
+    fn only_the_internal_firefox_request_can_carry_the_render_comparison() {
+        let probe = "a".repeat(176);
+        let args = ["1000", "firefox", &probe, "--", "literal;argument"].map(str::to_string);
+        assert!(Request::parse(&UNLIMITED, &args).is_err());
+        let request = Request::parse_exec(&UNLIMITED, &args).unwrap();
+        let command = request.application(65536).unwrap();
+        assert!(command.get_envs().any(|(name, value)| {
+            name == "TD_FIREFOX_RENDER" && value == Some(std::ffi::OsStr::new(&probe))
+        }));
+        assert!(command.get_args().eq(["literal;argument"]));
+        assert_eq!(
+            request.helper(65536).get_args().nth(8).unwrap(),
+            probe.as_str()
+        );
+        for (index, bad) in [(1, "mail"), (2, "bogus"), (0, "1001"), (3, "-")] {
+            let mut invalid = args.clone();
+            *invalid.get_mut(index).unwrap() = bad.into();
+            assert!(Request::parse_exec(&UNLIMITED, &invalid).is_err());
+        }
+    }
+
+    #[test]
     fn validator_reply_requires_eof_and_rejects_overflow_or_trailing_records() {
         let zero = allocation::Alloc::new(0);
         assert_eq!(Request::parse(&zero, &[]).err().unwrap(), "");
         assert_eq!(allocated_uid(&zero, "!").unwrap_err(), "");
         assert_eq!(reply_uid(&zero, &LAUNCH, "invalid").unwrap_err(), "");
-        use std::io::Write;
         for (bytes, attempts) in [
             (b"TD-LAUNCH-APPLICATION-CHECK-OK\t65537\n".as_slice(), 0),
             (&[b'x'; 97], 0),
@@ -670,7 +788,7 @@ mod tests {
             );
             if bytes.len() > 96 {
                 let error = result.unwrap_err();
-                if attempts < 2 {
+                if attempts == 0 {
                     assert!(error.is_empty());
                 } else {
                     assert_eq!(error, "application admission response exceeded 96 bytes");
@@ -691,8 +809,30 @@ mod tests {
     }
 
     #[test]
+    fn graphics_reply_is_bounded_separately_from_firstboot() {
+        for size in [175, 176, 177] {
+            let (reader, mut writer) = UnixStream::pair().unwrap();
+            writer.write_all(&vec![b'a'; size]).unwrap();
+            drop(writer);
+            let mut storage = [0; RENDER_PROBE_BYTES + 1];
+            let read = read_reply(
+                &UNLIMITED,
+                &mut storage,
+                reader,
+                Instant::now() + Duration::from_secs(1),
+                &mut said(),
+                "Firefox graphics",
+            );
+            assert_eq!(read.is_err(), size > 176);
+            assert_eq!(
+                read.is_ok_and(workload_accounts::valid_render_probe),
+                size == 176
+            );
+        }
+    }
+
+    #[test]
     fn trickling_validator_bytes_spend_one_deadline_and_a_retained_writer_times_out() {
-        use std::io::Write;
         let (reader, mut writer) = UnixStream::pair().unwrap();
         let worker = std::thread::spawn(move || {
             for _ in 0..100 {
@@ -835,10 +975,11 @@ mod tests {
         .is_err());
         let status = "Uid: 1000 1000 1000 1000\nGid: 1000 1000 1000 1000\nGroups: 1000\nCapInh: 0000000000000000\nCapPrm: 0000000000000000\nCapEff: 0000000000000000\nCapAmb: 0000000000000000\n";
         for cgroup in ["0::/td-user-1000/session\n", "0::/td-app-1000/session\n"] {
-            assert!(require_process(&UNLIMITED, 1000, status, cgroup).is_err());
+            assert!(require_process(&UNLIMITED, 1000, false, status, cgroup).is_err());
             assert!(require_process(
                 &UNLIMITED,
                 1000,
+                false,
                 &status.replace("Gid: 1000", "Gid: 0"),
                 cgroup
             )
@@ -981,7 +1122,7 @@ mod tests {
         assert!(process_record(&zero, &path, &mut storage)
             .unwrap_err()
             .is_empty());
-        assert!(require_process(&zero, 98304, "", "")
+        assert!(require_process(&zero, 98304, false, "", "")
             .unwrap_err()
             .is_empty());
     }
@@ -992,16 +1133,27 @@ mod tests {
         require_process(
             &allocation::Alloc::new(0),
             98304,
+            false,
             status,
             "0::/td-workload-98304/session\n",
         )
         .unwrap();
+        let render = status.replace("Groups: 98304", "Groups: 983 98304");
+        assert!(require_process(
+            &UNLIMITED,
+            98304,
+            true,
+            &render,
+            "0::/td-workload-98304/session\n"
+        )
+        .is_err());
         for membership in [
             "0::/td-app-98304/session\n",
             "0::/td-workload-98305/session\n",
             "0::/td-user-1000/session\n",
         ] {
-            let refused = require_process(&UNLIMITED, 98304, status, membership).unwrap_err();
+            let refused =
+                require_process(&UNLIMITED, 98304, false, status, membership).unwrap_err();
             assert_eq!(
                 refused,
                 "workload process is outside its assigned session cgroup"
@@ -1009,30 +1161,46 @@ mod tests {
         }
         // A uid outside the ledger has no delegation at all.
         let other = status.replace("98304", "200000");
-        assert!(
-            require_process(&UNLIMITED, 200000, &other, "0::/td-app-200000/session\n").is_err()
-        );
+        assert!(require_process(
+            &UNLIMITED,
+            200000,
+            false,
+            &other,
+            "0::/td-app-200000/session\n"
+        )
+        .is_err());
     }
 
     #[test]
     fn credential_or_placement_mismatch_refuses_before_application_exec() {
         let status="Uid: 65537 65537 65537 65537\nGid: 65537 65537 65537 65537\nGroups: 65537\nCapInh: 0000000000000000\nCapPrm: 0000000000000000\nCapEff: 0000000000000000\nCapAmb: 0000000000000000\n";
-        require_process(&UNLIMITED, 65537, status, "0::/td-app-65537/session\n").unwrap();
+        let leaf = "0::/td-app-65537/session\n";
+        let render = status.replace("Groups: 65537", "Groups: 983 65537");
+        require_process(&UNLIMITED, 65537, false, status, leaf).unwrap();
+        require_process(&UNLIMITED, 65537, true, &render, leaf).unwrap();
+        assert!(require_process(&UNLIMITED, 65537, true, status, leaf).is_err());
+        assert!(require_process(&UNLIMITED, 65537, false, &render, leaf).is_err());
+        assert!(require_process(&UNLIMITED, 65537, true, &render, "0::/\n").is_err());
         for membership in [
             "0::/td-app-65536/session\n",
             "0::/td-user-1000/session\n",
             "0::/\n",
         ] {
-            assert!(require_process(&UNLIMITED, 65537, status, membership).is_err());
+            assert!(require_process(&UNLIMITED, 65537, false, status, membership).is_err());
         }
         for wrong in [
             status.replace("Uid: 65537", "Uid: 0"),
             status.replace("Groups: 65537", "Groups: 65537 0"),
             status.replace("CapEff: 0000000000000000", "CapEff: 0000000000000001"),
         ] {
-            assert!(
-                require_process(&UNLIMITED, 65537, &wrong, "0::/td-app-65537/session\n").is_err()
-            );
+            assert!(require_process(
+                &UNLIMITED,
+                65537,
+                false,
+                &wrong,
+                "0::/td-app-65537/session\n"
+            )
+            .is_err());
         }
     }
 }

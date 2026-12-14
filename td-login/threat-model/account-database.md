@@ -64,7 +64,7 @@ followed by digits, is an application account's reserved form, and
   ranges keep the kinds' uids apart. The account is then fixed, not read:
   gid equal to uid, home `/var/lib/td/applications/<uid>` or
   `/var/lib/td/workloads/<uid>` by kind, shell `/bin/false`, the service
-  class, and no supplementary group. A missing, hostile or malformed
+  class, and no group membership from the tables. A missing, hostile or malformed
   ledger, or a uid it does not hold, refuses. Any application row
   resolves, a retired application's (a former install's `tda65539`)
   included, and any sandbox or workspace row: td-login
@@ -100,7 +100,17 @@ followed by digits, is an application account's reserved form, and
   then on, and the alternative, a passwd account that can speak for a
   ledger account, is the class confusion this section refuses.
 
+The one launch grant is GID 983 for the ledger's Firefox application
+UID. Only `exec-service-as tdaUID -- /bin/td-authd application-exec UID
+1000 firefox PROBE -- ARG...` adds it, with the same canonical UID,
+no group memberships from the tables and the exact probe format in
+`applications/jail.md`. The probe command itself receives no grant.
+Only root can add the group. The unprivileged wrapper checks the
+result, and td-jail requires the installed permission and rechecks
+the device and the driver under lease.
+
 The supplementary set handed to `setgroups(2)` is the user's `/etc/group`
-memberships **plus** the primary gid, sorted and deduplicated. Sorting is
+memberships **plus** the primary gid and any launch grant, sorted
+and deduplicated. Sorting is
 not cosmetic: it makes the set comparable, which is what lets Layer 2
 assert equality against `/proc/self/status`.

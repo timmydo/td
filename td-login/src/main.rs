@@ -906,6 +906,24 @@ mod confinement {
             .map(|(body, _)| body)
             .unwrap();
         assert_eq!(service.matches("login::authorize_service(").count(), 1);
+        let group = concat!("RENDER_", "GID");
+        for (name, text) in sources() {
+            let expected = match name.as_str() {
+                "db.rs" => 1,                // Deny static membership.
+                "exec_as.rs" => 2,           // Import and one service-only grant.
+                "workload_accounts.rs" => 2, // Definition and group readback.
+                _ => 0,
+            };
+            assert_eq!(text.matches(group).count(), expected, "{name}");
+        }
+        let compact: String = service.split_whitespace().collect();
+        assert!(compact.contains(concat!(
+            "letgroups=db::supplementary(&opts.user)?;",
+            "letgroups=ifgroups.is_empty()&&render_launch(&opts,&account,workload_accounts::load)?",
+            "{&[RENDER_",
+            "GID][..]}else{groups.as_slice()};",
+            "letmutsession=session_for(&account,groups,opts,&session::inherited());"
+        )));
         let enter = concat!("session::", "enter(");
         assert_eq!(service.matches(enter).count(), 1);
         assert!(!service.contains("login::authorize("));
