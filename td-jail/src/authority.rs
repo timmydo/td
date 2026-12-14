@@ -4504,8 +4504,30 @@ mod tests {
             fs::set_permissions(&account, fs::Permissions::from_mode(0o700)).unwrap();
             result
         };
+        // The jail ships on GNU. On the musl recipe host std masks
+        // O_PATH out of custom_flags with O_ACCMODE. Probe separately
+        // so a toolchain preserving O_PATH must pass the full test.
+        let masked = if cfg!(target_env = "musl") && shown.uid() != 0 {
+            fs::set_permissions(&account, fs::Permissions::from_mode(0o100)).unwrap();
+            let probe = OpenOptions::new()
+                .read(true)
+                .custom_flags(O_PATH)
+                .open(&account);
+            fs::set_permissions(&account, fs::Permissions::from_mode(0o700)).unwrap();
+            matches!(probe, Err(e) if e.kind() == io::ErrorKind::PermissionDenied)
+        } else {
+            false
+        };
         for mode in [0o100, 0o710] {
-            let listed = read(mode).unwrap().unwrap();
+            let result = read(mode);
+            if masked && mode == 0o100 {
+                assert_eq!(
+                    result.err().map(|e| e.kind()),
+                    Some(io::ErrorKind::PermissionDenied)
+                );
+                continue;
+            }
+            let listed = result.unwrap().unwrap();
             assert_eq!(listed.views().len(), 1, "{mode:o}");
             assert_eq!(
                 listed.views().first().map(|view| view.path.as_str()),
@@ -4573,7 +4595,16 @@ mod tests {
         .unwrap();
         assert_eq!(listed.views().len(), 1);
         fs::remove_file(&manifest).unwrap();
-        assert!(read(0o100).unwrap().is_none());
+        assert!(read(0o710).unwrap().is_none());
+        let missing = read(0o100);
+        if masked {
+            assert_eq!(
+                missing.err().map(|e| e.kind()),
+                Some(io::ErrorKind::PermissionDenied)
+            );
+        } else {
+            assert!(missing.unwrap().is_none());
+        }
         fs::set_permissions(&account, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
