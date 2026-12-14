@@ -20,7 +20,36 @@ pub struct Dispatch {
     processed: usize,
 }
 
+/// The next transport wait and whether the turn can block on input.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TurnWait {
+    pub wait: Duration,
+    pub read: bool,
+}
+
 impl Dispatch {
+    /// Recheck a parked event after drawing, only if we will read.
+    pub fn finish_turn<D: Copy + Ord>(
+        &self,
+        closed: bool,
+        mut wait: Duration,
+        idle: Duration,
+        retries: [crate::present::Retry<D>; 2],
+        mut remaining: impl FnMut(D) -> Option<Duration>,
+        elapsed: impl FnOnce() -> Duration,
+    ) -> Result<TurnWait, &'static str> {
+        for timer in retries {
+            wait = timer.cap_wait(wait, idle, &mut remaining);
+        }
+        let read = !closed && !self.full();
+        if read {
+            wait = self
+                .remaining(elapsed())?
+                .map_or(wait, |left| wait.min(left));
+        }
+        Ok(TurnWait { wait, read })
+    }
+
     pub fn begin_turn(&mut self) {
         self.processed = 0;
     }
@@ -1173,6 +1202,57 @@ mod tests {
             Err(String::new())
         );
         assert_eq!(reads, 1);
+    }
+
+    #[test]
+    fn turn_wait_combines_retry_and_descriptor_deadlines_only_when_reading() {
+        let mut queue = Dispatch::default();
+        let seconds = Duration::from_secs;
+        let mut frame = crate::present::Retry::default();
+        let mut cursor = crate::present::Retry::default();
+        frame.defer(|_| seconds(5));
+        cursor.defer(|_| seconds(3));
+        let finish = |queue: &Dispatch, closed, wait, now| {
+            queue.finish_turn(
+                closed,
+                seconds(wait),
+                seconds(10),
+                [frame, cursor],
+                Some,
+                || seconds(now),
+            )
+        };
+        assert_eq!(finish(&queue, false, 9, 0).unwrap().wait, seconds(3));
+        assert_eq!(finish(&queue, false, 1, 0).unwrap().wait, seconds(1));
+        queue
+            .front(
+                &td_alloc::Alloc::new(0),
+                || Ok(Some(event(0, &[]))),
+                || seconds(0),
+                seconds(6),
+            )
+            .unwrap();
+        assert_eq!(
+            finish(&queue, false, 9, 4),
+            Ok(TurnWait {
+                wait: seconds(2),
+                read: true
+            })
+        );
+        assert_eq!(
+            finish(&queue, false, 9, 6),
+            Err("Wayland descriptor deadline")
+        );
+        assert_eq!(
+            finish(&queue, true, 9, 6),
+            Ok(TurnWait {
+                wait: seconds(3),
+                read: false
+            })
+        );
+        queue.take().unwrap();
+        queue.processed = MESSAGES_PER_TURN;
+        assert!(!finish(&queue, false, 9, 6).unwrap().read);
     }
 
     #[test]

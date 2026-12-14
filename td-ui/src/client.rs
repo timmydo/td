@@ -1734,18 +1734,19 @@ pub fn run<A: App>(app: &mut A) -> Result<()> {
         }
         app.draw()?;
         let client = app.client();
-        for timer in [client.frame_retry.timer, client.cursor_retry.timer] {
-            let wait = timer.cap_wait(client.connection.wait(), IDLE_WAIT, |d| {
-                d.checked_duration_since(Instant::now())
-            });
-            client.connection.set_wait(wait);
-        }
-        if !app.client().closed && !dispatch.full() {
-            if let Some(remaining) = dispatch.remaining(started.elapsed()).map_err(event_error)? {
-                let connection = &mut app.client().connection;
-                connection.set_wait(connection.wait().min(remaining));
-            }
-            app.client().connection.read_more()?;
+        let next = dispatch
+            .finish_turn(
+                client.closed,
+                client.connection.wait(),
+                IDLE_WAIT,
+                [client.frame_retry.timer, client.cursor_retry.timer],
+                |d| d.checked_duration_since(Instant::now()),
+                || started.elapsed(),
+            )
+            .map_err(event_error)?;
+        client.connection.set_wait(next.wait);
+        if next.read {
+            client.connection.read_more()?;
         }
     }
     Ok(())

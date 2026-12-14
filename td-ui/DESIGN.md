@@ -1916,8 +1916,10 @@ and the packed RGB body from the original XRGB storage.
   the idle wait, so what the consumer's `end_turn` sets decides each turn's
   wait. The no_std `td_widgets::client::Dispatch` enforces the turn cap
   and keeps a single event whose right has not arrived at the front of
-  the queue. Its original write deadline caps each wait, using elapsed
-  time supplied by the client. The consumer's `descriptor_wait` is told
+  the queue. After drawing, Dispatch caps the consumer's
+  wait by the frame and cursor retries. An open, non-full turn reads
+  with that wait capped again by the parked event's original deadline,
+  using elapsed time supplied by the client. The consumer's `descriptor_wait` is told
   each turn it waits.
 - `td-widgets::client::Toplevel` stages the last complete toplevel
   configure. Only a complete surface configure applies its activation
