@@ -1560,10 +1560,9 @@ fn the_stats_space_lines_add_up_under_uploads_and_commits() {
     );
     assert_eq!(first["space_refusals"], 0);
     assert!(first["usable_bytes"] > 0, "{first:?}");
-    let done = AtomicU64::new(0);
     let (mut reads, mut uploading, mut grew) = (0, false, false);
     std::thread::scope(|sc| {
-        sc.spawn(|| {
+        let writer = sc.spawn(|| {
             let b = budget();
             let s = Schema::parse(ROOM.as_bytes(), &b).unwrap();
             let mut c = connect(&f, "app", &s, &b);
@@ -1572,9 +1571,8 @@ fn the_stats_space_lines_add_up_under_uploads_and_commits() {
                 let o = put_rows(&mut c, e, id, 1);
                 assert!(matches!(o, Outcome::Committed { .. }), "{o:?}");
             }
-            done.fetch_add(1, Ordering::SeqCst);
         });
-        sc.spawn(|| {
+        let uploader = sc.spawn(|| {
             let b = budget();
             let s = Schema::parse(ROOM.as_bytes(), &b).unwrap();
             let mut c = connect(&f, "app", &s, &b);
@@ -1606,9 +1604,9 @@ fn the_stats_space_lines_add_up_under_uploads_and_commits() {
                 );
                 assert!(matches!(o, Outcome::Committed { .. }), "{o:?}");
             }
-            done.fetch_add(1, Ordering::SeqCst);
         });
-        while done.load(Ordering::SeqCst) < 2 {
+        // Let the scope propagate a worker panic instead of polling forever.
+        while !writer.is_finished() || !uploader.is_finished() {
             let now = space(&f);
             uploading |= now["upload_bytes"] > 0;
             grew |= now["used_bytes"] > first["used_bytes"];
