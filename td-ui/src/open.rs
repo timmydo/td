@@ -10,19 +10,13 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 pub use td_widgets::open::is_url;
-use td_widgets::open::{file_url_in, FileError};
+use td_widgets::open::{file_url_in, Browser, FileError};
 
 static STORAGE: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 
 fn message(args: std::fmt::Arguments<'_>) -> String {
     td_alloc::format_in(&STORAGE, args).unwrap_or_default()
 }
-
-/// Where a command puts the link among its words.
-const PLACEHOLDER: &str = "{url}";
-
-/// The browser when neither the program nor the environment names one.
-const FALLBACK: &str = "xdg-open";
 
 /// Runs the browser on `link`, which must be one link whole
 /// (`links::whole`): `command` when it names one, else `$BROWSER`, else
@@ -89,11 +83,13 @@ fn file_url(path: &Path) -> Result<String, String> {
 fn start(target: &str, command: Option<&str>, display: Option<&Path>) -> Result<String, String> {
     let environment = std::env::var("BROWSER").ok();
     let (program, mut process) = prepare(target, command, environment.as_deref(), display)?;
-    let mut child = process.spawn().map_err(|e| format!("{program}: {e}"))?;
+    let mut child = process
+        .spawn()
+        .map_err(|e| crate::io_error_in(&STORAGE, &program, e))?;
     // A thread that cannot be made leaves the browser unreaped until this
     // process exits; the link is open either way.
     let _ = std::thread::Builder::new()
-        .name("td-ui-open".into())
+        .name(td_alloc::string_in(&STORAGE, "td-ui-open").unwrap_or_default())
         .spawn(move || child.wait());
     Ok(program)
 }
@@ -105,11 +101,16 @@ fn prepare(
     browser: Option<&str>,
     display: Option<&Path>,
 ) -> Result<(String, Command), String> {
-    let argv = argv(target, command, browser)?;
-    let (program, arguments) = argv.split_first().ok_or("no browser command")?;
-    let mut process = Command::new(program);
+    let browser = Browser::select(command, browser)
+        .map_err(|bad| message(format_args!("the browser command names no program: {bad}")))?;
+    let program = td_alloc::string_in(&STORAGE, browser.program()).map_err(|_| String::new())?;
+    let mut process = Command::new(&program);
+    browser
+        .arguments_in(&STORAGE, &mut String::new(), target, |word| {
+            process.arg(word);
+        })
+        .map_err(|_| String::new())?;
     process
-        .args(arguments)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -118,40 +119,7 @@ fn prepare(
     if let Some(display) = display {
         process.env("WAYLAND_DISPLAY", display);
     }
-    Ok((program.clone(), process))
-}
-
-/// The words run for `target`, a whole link or a file's URL: the first
-/// command of `command`, `browser` (the environment's) and `xdg-open`
-/// that has a word, split on whitespace. A word holding `{url}` has it
-/// replaced by the target, quotes put around the bare placeholder taken
-/// off as a shell would, and a command without one gets the target as its
-/// last word.
-fn argv(target: &str, command: Option<&str>, browser: Option<&str>) -> Result<Vec<String>, String> {
-    let command = [command, browser, Some(FALLBACK)]
-        .into_iter()
-        .flatten()
-        .find(|command| !command.trim().is_empty())
-        .unwrap_or(FALLBACK);
-    let mut words = command.split_whitespace();
-    let program = words.next().unwrap_or(FALLBACK);
-    if program.contains(PLACEHOLDER) {
-        return Err(format!("the browser command names no program: {command}"));
-    }
-    let mut argv = vec![program.to_string()];
-    let mut placed = false;
-    for word in words {
-        let word = match word {
-            "\"{url}\"" | "'{url}'" => PLACEHOLDER,
-            word => word,
-        };
-        placed |= word.contains(PLACEHOLDER);
-        argv.push(word.replace(PLACEHOLDER, target));
-    }
-    if !placed {
-        argv.push(target.to_string());
-    }
-    Ok(argv)
+    Ok((program, process))
 }
 
 #[cfg(test)]
@@ -159,6 +127,21 @@ mod tests {
     use super::*;
 
     const LINK: &str = "https://e.example/a?b=c&d=$x;*|y%20{z}";
+
+    fn argv(
+        target: &str,
+        command: Option<&str>,
+        browser: Option<&str>,
+    ) -> Result<Vec<String>, String> {
+        let (program, process) = prepare(target, command, browser, None)?;
+        Ok(std::iter::once(program)
+            .chain(
+                process
+                    .get_args()
+                    .map(|word| word.to_string_lossy().into_owned()),
+            )
+            .collect())
+    }
 
     fn words(command: Option<&str>, browser: Option<&str>) -> Vec<String> {
         argv(LINK, command, browser).unwrap()

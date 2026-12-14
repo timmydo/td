@@ -3936,8 +3936,11 @@ in a jail cannot open one this way. The browser is the program's
 configured command, else `BROWSER`, else `xdg-open`, split on whitespace
 and run directly, never through a shell: a word holding `{url}` has it
 replaced by the link (quotes put around the bare placeholder are taken
-off), and a command without one gets the link as its last word. The
-child's standard streams are `/dev/null`, its environment is the
+off), and a command without one gets the link as its last word. The no_std `Browser` borrows those words, reserving one
+scratch buffer for the largest compound argument before emitting any.
+The toolkit feeds each argument directly to the process builder. A spawn
+error names the program and reports an OS code or error kind.
+The child's standard streams are `/dev/null`, its environment is the
 program's without `WAYLAND_SOCKET` (so the browser cannot speak on the
 program's display connection) and, through `open::link_on`, with
 `WAYLAND_DISPLAY` set to a path the caller names (td-term, whose own

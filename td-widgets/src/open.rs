@@ -66,10 +66,146 @@ pub fn file_url_in(
     Ok(url)
 }
 
+const PLACEHOLDER: &str = "{url}";
+const FALLBACK: &str = "xdg-open";
+
+/// The first nonblank command wins. Keep its words borrowed and never
+/// interpret target bytes as command syntax.
+pub struct Browser<'a> {
+    command: &'a str,
+    program: &'a str,
+}
+
+impl<'a> Browser<'a> {
+    /// Return the offending command if its program holds a placeholder.
+    pub fn select(
+        configured: Option<&'a str>,
+        environment: Option<&'a str>,
+    ) -> Result<Self, &'a str> {
+        let command = configured
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| environment.filter(|s| !s.trim().is_empty()))
+            .unwrap_or(FALLBACK);
+        let program = command.split_whitespace().next().unwrap_or(FALLBACK);
+        if program.contains(PLACEHOLDER) {
+            return Err(command);
+        }
+        Ok(Self { command, program })
+    }
+
+    pub fn program(&self) -> &'a str {
+        self.program
+    }
+
+    /// Reserve for the widest compound word before emitting any argument.
+    /// Plain words and bare placeholders never need scratch.
+    pub fn arguments_in(
+        &self,
+        admission: &dyn td_alloc::Reservations,
+        scratch: &mut String,
+        target: &str,
+        mut emit: impl FnMut(&str),
+    ) -> Result<(), td_alloc::Error> {
+        let words = || {
+            self.command
+                .split_whitespace()
+                .skip(1)
+                .map(|word| match word {
+                    "\"{url}\"" | "'{url}'" => PLACEHOLDER,
+                    other => other,
+                })
+        };
+        let mut width = 0;
+        for word in words() {
+            if word == PLACEHOLDER {
+                continue;
+            }
+            let count = word.matches(PLACEHOLDER).count();
+            if count != 0 {
+                let literal = word.len() - count * PLACEHOLDER.len();
+                width = width.max(
+                    target
+                        .len()
+                        .checked_mul(count)
+                        .and_then(|bytes| bytes.checked_add(literal))
+                        .ok_or(td_alloc::Error)?,
+                );
+            }
+        }
+        td_alloc::reserve_string_in(admission, scratch, width.saturating_sub(scratch.len()))?;
+        let mut placed = false;
+        for word in words() {
+            if word == PLACEHOLDER {
+                emit(target);
+            } else if !word.contains(PLACEHOLDER) {
+                emit(word);
+                continue;
+            } else {
+                scratch.clear();
+                for (index, part) in word.split(PLACEHOLDER).enumerate() {
+                    if index != 0 {
+                        td_alloc::push_str_in(admission, scratch, target)?;
+                    }
+                    td_alloc::push_str_in(admission, scratch, part)?;
+                }
+                emit(scratch);
+            }
+            placed = true;
+        }
+        if !placed {
+            emit(target);
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use td_alloc::Alloc;
+
+    #[test]
+    fn arguments_borrow_words_and_reuse_one_compound_buffer() -> Result<(), td_alloc::Error> {
+        let none = Alloc::new(0);
+        let mut scratch = String::new();
+        let target = "https://e/{url}";
+        for (command, expected) in [
+            ("b arg", ["arg", target]),
+            ("b arg '{url}'", ["arg", target]),
+        ] {
+            let Ok(browser) = Browser::select(Some(command), None) else {
+                return Err(td_alloc::Error);
+            };
+            let mut words = Vec::new();
+            browser.arguments_in(&none, &mut scratch, target, |s| words.push(s.to_owned()))?;
+            assert_eq!(words, expected);
+            assert_eq!(scratch.capacity(), 0);
+        }
+        let Ok(browser) = Browser::select(Some("b first --x={url} {url}:{url}"), None) else {
+            return Err(td_alloc::Error);
+        };
+        let mut words = Vec::new();
+        scratch.push_str("old");
+        assert!(browser
+            .arguments_in(&none, &mut scratch, target, |s| words.push(s.to_owned()))
+            .is_err());
+        assert!(words.is_empty());
+        assert_eq!(scratch, "old");
+        let one = Alloc::new(1);
+        for storage in [&one, &none] {
+            words.clear();
+            browser.arguments_in(storage, &mut scratch, target, |s| words.push(s.to_owned()))?;
+            assert_eq!(
+                words,
+                [
+                    "first",
+                    "--x=https://e/{url}",
+                    "https://e/{url}:https://e/{url}"
+                ]
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn encoding_validates_before_reserving_and_uses_one_attempt() -> Result<(), FileError> {
