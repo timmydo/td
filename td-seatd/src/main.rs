@@ -20,6 +20,9 @@ const DRM_CLASS: &str = "/sys/class/drm";
 const CARD_LINK: &str = "/run/td-seat-card";
 /// Cards a walk considers. The DRM core numbers primary nodes below 64.
 const MAX_CARDS: usize = 64;
+/// The name vgem's device registers under: the dmabuf boot check's GPU
+/// stand-in, built into every kernel, whose nodes only root opens.
+const VGEM: &str = "vgem";
 const INPUT_DIR: &str = "/dev/input";
 const SOUND_DIR: &str = "/dev/snd";
 const KVM_DEVICE: &str = "/dev/kvm";
@@ -907,6 +910,18 @@ fn present(path: &Path) -> Result<bool, String> {
 
 /// Each `cardN` node under `dri`, in number order.
 fn card_nodes(dri: &Path) -> Result<Vec<PathBuf>, String> {
+    drm_nodes(dri, "card")
+}
+
+/// Each `renderDN` node under `dri`, in number order. The DRM core numbers
+/// render minors from 128, as many as it numbers cards, so the same bound
+/// holds; the number itself is never assumed.
+fn render_nodes(dri: &Path) -> Result<Vec<PathBuf>, String> {
+    drm_nodes(dri, "renderD")
+}
+
+/// Each node under `dri` named `prefix` and a number, in number order.
+fn drm_nodes(dri: &Path, prefix: &str) -> Result<Vec<PathBuf>, String> {
     let entries = match fs::read_dir(dri) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -918,7 +933,7 @@ fn card_nodes(dri: &Path) -> Result<Vec<PathBuf>, String> {
         let number = entry
             .file_name()
             .to_str()
-            .and_then(|name| name.strip_prefix("card"))
+            .and_then(|name| name.strip_prefix(prefix))
             .filter(|digits| {
                 digits.bytes().all(|byte| byte.is_ascii_digit())
                     && (*digits == "0" || !digits.starts_with('0'))
@@ -946,18 +961,53 @@ fn has_connected_output(class: &Path, card: &str) -> bool {
     })
 }
 
+/// Whether a sysfs link resolves to something named `name`. An absent link
+/// names nothing; any other failure to read it is an error, so a card whose
+/// identity cannot be read is never taken for a drivable one.
+fn links_to(link: &Path, name: &str) -> Result<bool, String> {
+    match fs::read_link(link) {
+        Ok(target) => Ok(target.file_name().is_some_and(|last| last == name)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("read {}: {e}", link.display())),
+    }
+}
+
+/// Whether a card is vgem's: its device, or that device's driver, is named
+/// `vgem`. vgem registers a faux device of that name, which binds the faux
+/// bus's `faux_driver`, so the device's name is the spelling a current
+/// kernel gives; the driver's name models a vgem bound as a driver of its
+/// own, as no current kernel does, and is kept because the compositor's
+/// test mode accepts both. vgem drives no display; its nodes are the dmabuf
+/// boot check's, which only root opens, so it is never selected and never
+/// granted.
+fn is_vgem(class: &Path, card: &str) -> Result<bool, String> {
+    let device = class.join(card).join("device");
+    Ok(links_to(&device, VGEM)? || links_to(&device.join("driver"), VGEM)?)
+}
+
 /// The card to drive: the lowest-numbered one with a display on it, else the
-/// lowest-numbered one. A machine's first card need not have the panel: a
-/// discrete GPU can probe first, and simpledrm can leave a native driver's card
-/// above a number it no longer holds.
+/// lowest-numbered one, vgem's never. A machine's first card need not have the
+/// panel: a discrete GPU can probe first, simpledrm can leave a native
+/// driver's card above a number it no longer holds, and vgem can take
+/// `card0`. A machine whose only card is vgem's has none to drive and falls
+/// back to the framebuffer.
 fn select_card(dri: &Path, class: &Path) -> Result<Option<PathBuf>, String> {
-    let cards = card_nodes(dri)?;
-    let named = |card: &&PathBuf| {
-        card.file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| has_connected_output(class, name))
-    };
-    Ok(cards.iter().find(named).or(cards.first()).cloned())
+    let mut first = None;
+    for card in card_nodes(dri)? {
+        let Some(name) = card.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if is_vgem(class, name)? {
+            continue;
+        }
+        if has_connected_output(class, name) {
+            return Ok(Some(card));
+        }
+        if first.is_none() {
+            first = Some(card);
+        }
+    }
+    Ok(first)
 }
 
 /// Name the selected card at `link`, or leave nothing there for a machine with
@@ -1223,6 +1273,10 @@ fn probe_access(assignment: Assignment) -> Result<(), String> {
     denied_device_read(Path::new(FRAMEBUFFER))?;
     for card in card_nodes(Path::new(DRI_DIR))? {
         denied_device_read(&card)?;
+    }
+    // seatd grants no render node, vgem's included, so the human opens none.
+    for render in render_nodes(Path::new(DRI_DIR))? {
+        denied_device_read(&render)?;
     }
     for path in input_paths(Path::new(INPUT_DIR))? {
         denied_device_read(&path)?;
@@ -1517,6 +1571,9 @@ mod tests {
         assert!(body.contains(
             "for card in card_nodes(Path::new(DRI_DIR))? {\n        denied_device_read(&card)?;\n    }"
         ));
+        assert!(body.contains(
+            "for render in render_nodes(Path::new(DRI_DIR))? {\n        denied_device_read(&render)?;\n    }"
+        ));
         assert!(body.contains("input_paths(Path::new(INPUT_DIR))?"));
         assert!(body.contains("denied_device_read(&path)?"));
         assert!(!body.contains("probe("));
@@ -1542,6 +1599,22 @@ mod tests {
             fs::write(output.join("status"), status).unwrap();
         }
         root
+    }
+
+    /// Lay out `card`'s device as the kernel links it: the class entry's
+    /// `device` resolving to `devices/<device>`, and, when given, that
+    /// device's `driver` resolving to `bus/<bus>/drivers/<driver>`.
+    fn card_device(root: &td_fs::TempDir, card: &str, device: &str, driver: Option<&str>) {
+        let devices = root.path().join("devices").join(device);
+        fs::create_dir_all(&devices).unwrap();
+        let entry = root.path().join("class").join(card);
+        fs::create_dir_all(&entry).unwrap();
+        unix_fs::symlink(&devices, entry.join("device")).unwrap();
+        if let Some(driver) = driver {
+            let drivers = root.path().join("bus/any/drivers").join(driver);
+            fs::create_dir_all(&drivers).unwrap();
+            unix_fs::symlink(&drivers, devices.join("driver")).unwrap();
+        }
     }
 
     fn selected(root: &td_fs::TempDir) -> Option<String> {
@@ -1572,6 +1645,141 @@ mod tests {
             select_card(&root.path().join("absent"), &root.path().join("absent")).unwrap(),
             None
         );
+    }
+
+    /// vgem drives no display and its nodes are the dmabuf boot check's, so
+    /// it is never the driven card: not as card0 beside another, not with a
+    /// connector reporting a display, and not as a machine's only card,
+    /// which falls back to the framebuffer. It is known by its device's
+    /// name or its driver's, never by its number.
+    #[test]
+    fn vgem_is_never_the_driven_card() {
+        // vgem took card0 ahead of simpledrm's card1, by its faux device.
+        let first = drm_fixture(&["card0", "card1"], &[]);
+        card_device(&first, "card0", "faux/vgem", Some("faux_driver"));
+        card_device(
+            &first,
+            "card1",
+            "platform/simple-framebuffer.0",
+            Some("simple-framebuffer"),
+        );
+        assert_eq!(selected(&first).as_deref(), Some("card1"));
+        // A connector claiming a display does not make vgem drivable.
+        let connected = drm_fixture(&["card0", "card1"], &["card0"]);
+        card_device(&connected, "card0", "faux/vgem", None);
+        assert_eq!(selected(&connected).as_deref(), Some("card1"));
+        // By the driver's name, whatever the device is called.
+        let platform = drm_fixture(&["card0", "card2"], &[]);
+        card_device(&platform, "card0", "platform/vgem.0", Some("vgem"));
+        assert_eq!(selected(&platform).as_deref(), Some("card2"));
+        // Alone, vgem leaves no card: the compositor takes the framebuffer.
+        let alone = drm_fixture(&["card0"], &["card0"]);
+        card_device(&alone, "card0", "faux/vgem", Some("faux_driver"));
+        assert_eq!(selected(&alone), None);
+        // A card whose name merely contains vgem is still a card.
+        let other = drm_fixture(&["card0"], &[]);
+        card_device(&other, "card0", "pci0000:00/vgem-like", Some("virtio-pci"));
+        assert_eq!(selected(&other).as_deref(), Some("card0"));
+    }
+
+    /// A card whose identity cannot be read is not taken for a drivable
+    /// one: selection fails rather than guess. A class entry that is a file
+    /// makes its `device` link unreadable (ENOTDIR) whoever runs the test;
+    /// a missing entry or link is no vgem, as on a card without a device.
+    #[test]
+    fn an_unreadable_card_identity_fails_selection() {
+        let root = drm_fixture(&["card0", "card1"], &["card1"]);
+        fs::write(root.path().join("class/card0"), b"").unwrap();
+        let class = root.path().join("class");
+        assert!(select_card(&root.path().join("dri"), &class).is_err());
+        assert!(is_vgem(&class, "card0").is_err());
+        assert_eq!(is_vgem(&class, "card7"), Ok(false));
+        // A device link that is a directory, not a link, is unreadable too.
+        let dir = drm_fixture(&["card0"], &[]);
+        fs::create_dir_all(dir.path().join("class/card0/device")).unwrap();
+        assert!(select_card(&dir.path().join("dri"), &dir.path().join("class")).is_err());
+    }
+
+    #[test]
+    fn render_nodes_are_listed_by_number_without_assuming_one() {
+        let root = drm_fixture(&["card0"], &[]);
+        let dri = root.path().join("dri");
+        for name in [
+            "renderD129",
+            "renderD200",
+            "renderD",
+            "renderD0128",
+            "render128",
+        ] {
+            fs::write(dri.join(name), b"").unwrap();
+        }
+        let names: Vec<String> = render_nodes(&dri)
+            .unwrap()
+            .iter()
+            .map(|node| node.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["renderD128", "renderD129", "renderD200"]);
+    }
+
+    /// The grant follows the selection, so vgem's card stays as the kernel
+    /// made it while the card beside it is assigned, and no render node is
+    /// touched, whatever its number. Each node starts 0644 here, a mode the
+    /// assignment never leaves, so an untouched node is one still 0644.
+    #[test]
+    fn vgems_nodes_are_granted_to_no_one() {
+        let root = drm_fixture(&["card0", "card1"], &[]);
+        card_device(&root, "card0", "faux/vgem", Some("faux_driver"));
+        let dri = root.path().join("dri");
+        for node in ["card0", "card1", "renderD128", "renderD129"] {
+            fs::write(dri.join(node), b"").unwrap();
+            fs::set_permissions(dri.join(node), Permissions::from_mode(0o644)).unwrap();
+        }
+        let card = select_card(&dri, &root.path().join("class"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(card, dri.join("card1"));
+        let dev = root.path().join("dev");
+        let input = dev.join("input");
+        let sound = dev.join("snd");
+        let run = root.path().join("run");
+        fs::create_dir_all(&input).unwrap();
+        fs::create_dir_all(&sound).unwrap();
+        fs::create_dir_all(&run).unwrap();
+        fs::set_permissions(&run, Permissions::from_mode(0o755)).unwrap();
+        fs::write(dev.join("fb0"), b"").unwrap();
+        fs::write(input.join("event0"), b"").unwrap();
+        fs::write(sound.join("pcmC0D0p"), b"").unwrap();
+        let account = own_account(root.path());
+        let assignment = Assignment {
+            seat: account,
+            compositor: account,
+            audio: account,
+        };
+        let counts = assign(
+            Display {
+                framebuffer: &dev.join("fb0"),
+                card: &card,
+            },
+            &input,
+            &sound,
+            &run.join("user/1000"),
+            &run.join("td-audio"),
+            assignment,
+            false,
+        )
+        .unwrap();
+        assert!(counts.card);
+        assert_eq!(
+            fs::metadata(dri.join("card1")).unwrap().mode() & 0o777,
+            0o600
+        );
+        for untouched in ["card0", "renderD128", "renderD129"] {
+            assert_eq!(
+                fs::metadata(dri.join(untouched)).unwrap().mode() & 0o777,
+                0o644,
+                "{untouched}"
+            );
+        }
     }
 
     #[test]

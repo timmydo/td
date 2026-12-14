@@ -982,26 +982,28 @@ firmware is pinned.
   pinned `DRM`. They are guarded in the resolved lock (`HELD`) with a
   named reason, so applying a lock diff that drops one fails with why
   it matters.
-- **New: `UDMABUF`.** It lets a QEMU test client make linear dmabufs from
-  memfd without a GPU. It adds `/dev/udmabuf` to the shipped kernel.
-- **New: `DRM_VGEM`.** It is the hostile-fence source.
+- **`DRM_VGEM`, built in.** It is the dmabuf boot check's GPU stand-in
+  and its hostile-fence source, and it is guarded (`HELD`).
+  - vgem's dumb buffers, exported through PRIME, are linear, mappable
+    dmabufs, so they are the test client's buffers.
   - Its fence requests attach a fence, which the test harness signals or
     never signals, to one of vgem's own buffer objects. The test exports
     that object as the dmabuf it commits.
   - vgem's own fence timeout (about ten seconds) sits above the
     compositor's bound.
-  - vgem's PRIME-exported dumb buffers are linear and mappable, so the
-    increment that enables it checks whether `UDMABUF` is needed at all,
-    and enables only what the tests use.
   - Built in, vgem adds a card with no connector to every machine, and
-    it may take `card0` and `renderD128`. So that landing amends
-    td-seatd: selection ignores vgem by driver name, including on a
-    machine with no other card, which still falls back to fbdev. The
-    render minor is never assumed to be 128.
-- **Test nodes stay root's.** Both test nodes stay `root:root` 0600,
-  td-seatd grants them to no one, and only the privileged test harness,
-  as root, opens them. In a test boot the compositor names vgem's render
-  node as `main_device` ("Accepting GPU buffers") and never opens it.
+    it may take `card0` and `renderD128`. td-seatd's selection ignores
+    vgem by its device's or driver's name, including on a machine with no
+    other card, which still falls back to fbdev
+    (`td-compositor/DESIGN.md`). The render minor is never assumed to be
+    128.
+- **`UDMABUF` stays off.** vgem's buffers cover every case the boot check
+  makes, so `/dev/udmabuf` does not ship; it is guarded off
+  (`HELD_OFF`).
+- **Test nodes stay root's.** vgem's card and render nodes stay
+  `root:root` 0600 and td-seatd grants them to no one, so only root can
+  open them. In a test boot the compositor names vgem's render node as
+  `main_device` ("Accepting GPU buffers") and never opens it.
 - **New, if admitted.** `CGROUP_DMEM` would be a new enable, if its
   evaluation admits it ("Device memory").
 
@@ -1009,7 +1011,7 @@ QEMU runs without VirGL, so no GPU-rendering claim rests on QEMU.
 
 ## Testing
 
-- **QEMU.** A test client allocates linear dmabufs through `udmabuf` and
+- **QEMU.** A test client allocates linear dmabufs from vgem and
   exercises the protocol, fences, pending commits, leases, the copy
   helper and the device ceilings in the boot check, a test boot in which
   the compositor names vgem's render node. Hostile variants:
@@ -1035,7 +1037,7 @@ Each increment is independently landable and green:
    the leases and the `device_bytes` ceilings, with nothing advertised.
 3. Add the copy helper, `wl_surface.set_opaque_region` and
    `zwp_linux_dmabuf_v1` version 4 with linear formats.
-   - QEMU tests this through `udmabuf` and vgem.
+   - QEMU tests this through vgem.
    - It meets the hostile-client item in QEMU.
 4. Admit the GL extension (amending `TRUST.md`), its jail mounts and
    library path, and the GPU environment profile. The extension is

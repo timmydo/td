@@ -3553,8 +3553,8 @@ td-sandbox/src/lib.rs	allocating-conversion	2
 td-sandbox/src/relay.rs	allocating-conversion	5
 td-sandbox/src/relay.rs	heap-owner	3
 td-sandbox/src/relay.rs	unchecked-growth-or-clone	15
-td-seatd/src/main.rs	allocating-conversion	32
-td-seatd/src/main.rs	allocation-macro	58
+td-seatd/src/main.rs	allocating-conversion	35
+td-seatd/src/main.rs	allocation-macro	59
 td-seatd/src/main.rs	unchecked-growth-or-clone	13
 td-secret/src/client.rs	allocating-conversion	24
 td-secret/src/client.rs	allocation-macro	2

@@ -24,7 +24,16 @@ creates the private human runtime `/run/user/1000` and the compositor's
 `/run/td-compositor/1000` below root-owned parents. It selects one DRM
 card: the lowest-numbered `/dev/dri/cardN` with a connector reporting
 `connected`, else the lowest-numbered, and names it at the root-owned
-link `/run/td-seat-card`, which the compositor opens. It selects once,
+link `/run/td-seat-card`, which the compositor opens. vgem's card is
+never selected: the kernel builds vgem in as a GPU stand-in for tests,
+it may take `card0`, and seatd knows it by its sysfs device's
+name or that device's driver's (`vgem`), never by a number. A machine
+whose only card is vgem's has none and falls back to the framebuffer,
+and a card whose sysfs identity cannot be read fails selection rather
+than count as drivable. vgem's card and render nodes stay as the kernel
+makes them, `root:root` 0600, and seatd grants them to no one, so only
+root can open them ("A dmabuf is imported"); `probe-access` checks the
+human is refused every card and every render node. It selects once,
 at boot: a display turned on later does not move the choice, and a card
 that registers later stays root's until the next boot. A link whose card
 has gone is an error rather than the framebuffer fallback. It validates

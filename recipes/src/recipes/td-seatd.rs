@@ -111,4 +111,22 @@ mod tests {
             .contains("prepare_audio_runtime(audio_runtime, assignment.audio, require_char)?;"));
         assert!(production.contains("verify_owner_mode(audio_runtime, assignment.audio, 0o755)?;"));
     }
+
+    /// td-seatd keeps off vgem's card and td-compositor's test mode names
+    /// vgem's render node, each by the same name and the same two links: the
+    /// device's own and its driver's. One rule in two crates, so a change to
+    /// either spelling reds here.
+    #[test]
+    fn seatd_and_the_compositor_know_vgem_by_one_name() {
+        const DMABUF: &str = include_str!("../../../td-compositor/src/dmabuf.rs");
+        for source in [MAIN_RS, DMABUF] {
+            assert_eq!(source.matches("const VGEM: &str = \"vgem\";").count(), 1);
+        }
+        assert!(MAIN_RS
+            .contains("Ok(links_to(&device, VGEM)? || links_to(&device.join(\"driver\"), VGEM)?)"));
+        assert!(MAIN_RS.contains("let device = class.join(card).join(\"device\");"));
+        assert!(DMABUF.contains(
+            "!links_to(&node.join(\"device\"), VGEM) && !links_to(&node.join(\"device/driver\"), VGEM)"
+        ));
+    }
 }

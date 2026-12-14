@@ -136,6 +136,7 @@ const CONFIG: &[&str] = &[
     "CONFIG_DRM_CLIENT_DEFAULT_FBDEV=y",
     "CONFIG_SYSFB_SIMPLEFB=y",
     "CONFIG_DRM_SIMPLEDRM=y",
+    "CONFIG_DRM_VGEM=y",
     "# CONFIG_SECURITY_DMESG_RESTRICT is not set",
     "CONFIG_ACPI=y",
     "CONFIG_EFI=y",
@@ -754,6 +755,16 @@ pub fn recipe() -> Recipe {
     //    guarded, not written: client GPU buffers reach the compositor as
     //    dmabufs whose fences it exports as sync files
     //    (applications/hardware-rendering.md, "Kernel").
+    //    DRM_VGEM is the dmabuf boot check's GPU stand-in: its dumb buffers,
+    //    exported through PRIME, are linear dmabufs, and its fence requests
+    //    attach a fence the test signals or never signals. Those cover every
+    //    case the check makes, so UDMABUF, which would add /dev/udmabuf to
+    //    every kernel, stays off and is guarded off. vgem's shmem objects
+    //    reuse DRM_GEM_SHMEM_HELPER, which virtio-gpu already selects. Built
+    //    in, vgem registers a card and a render node on every machine, both
+    //    root:root 0600: td-seatd never selects or grants them, and only the
+    //    root test harness opens them (td-compositor/DESIGN.md, "A dmabuf is
+    //    imported").
     //
     //    FIRMWARE FRAMEBUFFER (td-install/ENCRYPTION.md "Keyboard console"):
     //    SYSFB_SIMPLEFB offers a UEFI GOP framebuffer as a simple-framebuffer
@@ -1630,6 +1641,7 @@ mod tests {
         ("CONFIG_MITIGATION_VMSCAPE=y", "its upstream default did not survive resolution, or this kernel renamed it"),
         ("CONFIG_DMA_SHARED_BUFFER=y", "DMA_SHARED_BUFFER off — no dmabuf, so no client GPU buffer can reach the compositor (applications/hardware-rendering.md)"),
         ("CONFIG_SYNC_FILE=y", "SYNC_FILE off — no sync file can be exported from a client dmabuf, so the compositor would have to wait on client fences (applications/hardware-rendering.md)"),
+        ("CONFIG_DRM_VGEM=y", "DRM_VGEM off — the dmabuf boot check has no linear dmabufs or controllable fences without a GPU (applications/hardware-rendering.md, \"Kernel\")"),
     ];
 
     /// What the resolved lock must not turn on, and why.
@@ -1651,6 +1663,7 @@ mod tests {
         ("CONFIG_DRM_VESADRM", "DRM_VESADRM set — it requires SYSFB_SIMPLEFB off; simpledrm is the one firmware framebuffer driver"),
         ("CONFIG_FB_EFI", "FB_EFI set — legacy efifb would take a GOP mode simple-framebuffer cannot describe; simpledrm is the one firmware framebuffer driver"),
         ("CONFIG_FB_VESA", "FB_VESA set — legacy vesafb would take a VBE mode simple-framebuffer cannot describe; simpledrm is the one firmware framebuffer driver"),
+        ("CONFIG_UDMABUF", "UDMABUF set — /dev/udmabuf would ship in every kernel, while the dmabuf boot check makes its linear dmabufs from vgem (applications/hardware-rendering.md, \"Kernel\")"),
         ("CONFIG_KEXEC", "KEXEC (legacy segment-based kexec_load) on — only KEXEC_FILE is used; the legacy syscall is kept off to not widen the surface"),
         ("CONFIG_KEXEC_SIG", "KEXEC_SIG on — would demand a trusted-keyring signature policy td does not ship"),
         ("CONFIG_RANDOMIZE_BASE", "RANDOMIZE_BASE (KASLR) on — pinned off for a deterministic kexec boot"),
