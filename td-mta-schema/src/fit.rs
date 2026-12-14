@@ -61,6 +61,43 @@ pub const TXN_ROW_WRITES: u64 = 8_192;
 /// `wire::CALLS_MAX`).
 pub const TXN_CALLS: u64 = 520;
 
+/// td-db-server's exec::FK_CHECKS and exec::FK_BYTES. Each queued
+/// check retains its parent key and either the child key (an insert)
+/// or the child path prefix (a delete). Count before deduplication.
+pub const TXN_FK_CHECKS: u64 = 16_384;
+pub const TXN_FK_BYTES: u64 = 524_288;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ForeignKeys {
+    pub checks: u64,
+    pub bytes: u64,
+}
+
+impl ForeignKeys {
+    // Every publication inserts a flag receipt (16 + 32 bytes) and
+    // one change (16 + 28 bytes) per touched email, mailbox or thread.
+    fn publication(emails: u64, mailboxes: u64, threads: u64) -> Option<Self> {
+        Self {
+            checks: 1,
+            bytes: 48,
+        }
+        .charge(emails, 1, 44)?
+        .charge(mailboxes, 1, 44)?
+        .charge(threads, 1, 44)
+    }
+
+    fn charge(self, rows: u64, checks: u64, bytes: u64) -> Option<Self> {
+        Some(Self {
+            checks: self.checks.checked_add(rows.checked_mul(checks)?)?,
+            bytes: self.bytes.checked_add(rows.checked_mul(bytes)?)?,
+        })
+    }
+
+    pub fn fits(&self) -> bool {
+        self.checks <= TXN_FK_CHECKS && self.bytes <= TXN_FK_BYTES
+    }
+}
+
 /// Memberships one `keywords_add` or `keywords_remove` call of `$seen`
 /// or `$draft` may read: its emails' memberships, at its place in the
 /// Txn, fewer than 1,024 (else `capacity`). td-mta fills each such call
@@ -140,11 +177,22 @@ impl FlagBatch {
         .try_fold(4u64, |sum, t| sum.checked_add(*t))
     }
 
+    /// Reserve every keyword as an insert of its full key (two ids
+    /// and 255 bytes plus terminator). Adding a membership inserts
+    /// its row and up to two counters. Updates leave foreign key
+    /// columns unchanged. No child references the deleted leaves.
+    pub fn foreign_keys(&self) -> Option<ForeignKeys> {
+        ForeignKeys::publication(self.changed, self.mailboxes, 0)?
+            .charge(self.keyword_rows, 2, 16 + 32 + 2 * (32 + 256))?
+            .charge(self.added, 5, 16 + 32 + 32 + 3 * 48 + (32 + 48) + (32 + 32))
+    }
+
     /// Whether the publication is one Txn td-db runs: else td-mta
     /// refuses the batch `Capacity`.
     pub fn fits(&self) -> bool {
         matches!(self.rows(), Some(r) if r <= TXN_ROW_WRITES)
             && matches!(self.calls(), Some(c) if c <= TXN_CALLS)
+            && self.foreign_keys().is_some_and(|keys| keys.fits())
     }
 }
 
@@ -304,12 +352,25 @@ impl DestroyBatch {
             && self.mailbox_threads <= self.memberships
     }
 
+    /// Non-cascading child checks retain two copies of the 32-byte
+    /// key. Emails have recipients, memberships, keywords and anchors.
+    /// Threads have emails. Blobs have emails, leases and submissions.
+    /// Reserve every thread and blob as deleted. Cascades execute
+    /// inline and their leaves have no children to check.
+    pub fn foreign_keys(&self) -> Option<ForeignKeys> {
+        ForeignKeys::publication(self.emails, self.mailboxes, self.threads)?
+            .charge(self.emails, 4, 4 * 64)?
+            .charge(self.threads, 1, 64)?
+            .charge(self.blobs, 3, 3 * 64)
+    }
+
     /// Whether the publication is one Txn td-db runs: else td-mta
     /// refuses the destroy `Capacity`.
     pub fn fits(&self) -> bool {
         self.shaped()
             && matches!(self.rows(), Some(r) if r <= TXN_ROW_WRITES)
             && matches!(self.calls(), Some(c) if c <= TXN_CALLS)
+            && self.foreign_keys().is_some_and(|keys| keys.fits())
             && matches!(self.blob_changes(), Some(b) if b <= TXN_BLOB_CHANGES)
     }
 }

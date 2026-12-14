@@ -1457,6 +1457,242 @@ fn a_flag_batch_fits_one_txn_by_its_memberships() {
     });
 }
 
+#[test]
+fn queued_foreign_keys_fit_both_server_limits() {
+    use crate::fit::{DestroyBatch, FlagBatch, ForeignKeys, TXN_FK_BYTES, TXN_FK_CHECKS};
+    assert_eq!(TXN_FK_CHECKS, td_db_server::exec::FK_CHECKS as u64);
+    assert_eq!(TXN_FK_BYTES, td_db_server::exec::FK_BYTES as u64);
+    let limit = ForeignKeys {
+        checks: TXN_FK_CHECKS,
+        bytes: TXN_FK_BYTES,
+    };
+    assert!(limit.fits());
+    assert!(!ForeignKeys {
+        checks: limit.checks + 1,
+        ..limit
+    }
+    .fits());
+    assert!(!ForeignKeys {
+        bytes: limit.bytes + 1,
+        ..limit
+    }
+    .fits());
+    let flags = FlagBatch {
+        changed: 256,
+        added: 256,
+        mailboxes: 256,
+        keyword_rows: 512,
+        ..Default::default()
+    };
+    assert_eq!(
+        flags.foreign_keys().unwrap(),
+        ForeignKeys {
+            checks: 2817,
+            bytes: 436272
+        }
+    );
+    assert!(flags.fits());
+    let destroy = DestroyBatch {
+        emails: 256,
+        mailboxes: 256,
+        threads: 256,
+        blobs: 256,
+        ..Default::default()
+    };
+    assert_eq!(
+        destroy.foreign_keys().unwrap(),
+        ForeignKeys {
+            checks: 2817,
+            bytes: 164912
+        }
+    );
+    assert!(destroy.fits());
+    assert!(FlagBatch {
+        added: u64::MAX,
+        ..flags
+    }
+    .foreign_keys()
+    .is_none());
+    assert!(DestroyBatch {
+        blobs: u64::MAX,
+        ..destroy
+    }
+    .foreign_keys()
+    .is_none());
+}
+
+#[test]
+fn foreign_key_estimates_match_the_schema() {
+    use crate::fit::{DestroyBatch, FlagBatch, ForeignKeys};
+    let src = source();
+    let sch = schema(&src);
+    let plan = plans(&sch);
+    // threads_settle plans both inserts into changes. The live and
+    // dead paths are exclusive, so the fit reserves one per thread.
+    for (name, checks) in [
+        ("publish_begin", 0),
+        ("emails_touch", 256),
+        ("memberships_add", 256 * 5),
+        ("memberships_remove", 0),
+        ("keywords_add", 256 * 2),
+        ("keywords_remove", 0),
+        ("mailboxes_touch", 256),
+        ("flag_receipt_add", 1),
+        ("email_destroy", 16 * 5),
+        ("email_destroy_wide", 5),
+        ("threads_settle", 64 * 3),
+        ("blobs_retire", 16 * 3),
+    ] {
+        let stmt = plan.statement(sch.statement(name).unwrap()).unwrap();
+        assert_eq!(stmt.bounds.fk_checks, checks, "{name}");
+    }
+    let key = |id: u32| u64::from(sch.tables()[id as usize].key_max);
+    let insert = |name| {
+        let id = sch.table(name).unwrap();
+        let checks = plan.tables()[id as usize].insert.fk_checks;
+        let parents: Vec<_> = plan
+            .foreign_keys()
+            .iter()
+            .filter(|f| f.child == id)
+            .collect();
+        assert_eq!(checks, parents.len() as u64, "{name}");
+        ForeignKeys {
+            checks,
+            bytes: parents.iter().map(|f| key(id) + key(f.parent)).sum(),
+        }
+    };
+    let delete = |name| {
+        let id = sch.table(name).unwrap();
+        let checks = plan.tables()[id as usize].delete.fk_checks;
+        let children = plan
+            .foreign_keys()
+            .iter()
+            .filter(|f| f.parent == id && f.cascade == 0)
+            .count();
+        for fk in sch
+            .foreign_keys()
+            .iter()
+            .filter(|fk| fk.table == id && fk.cascade == 0)
+        {
+            for part in &sch.parts()[fk.columns.range()] {
+                assert!(!sch.columns()[part.column as usize].nullable, "{name}");
+            }
+        }
+        // Detect new checks in cascades too. A direct child prefix
+        // encodes the same columns as the parent's primary key.
+        assert_eq!(checks, children as u64, "{name}");
+        ForeignKeys {
+            checks,
+            bytes: checks * 2 * key(id),
+        }
+    };
+    for name in [
+        "keywords",
+        "memberships",
+        "mailbox_threads",
+        "thread_anchors",
+        "smtp_receipt_recipients",
+        "flag_receipts",
+    ] {
+        assert_eq!(delete(name).checks, 0, "{name}");
+    }
+    let total = |terms: &[(u64, ForeignKeys)]| ForeignKeys {
+        checks: terms.iter().map(|(n, k)| n * k.checks).sum(),
+        bytes: terms.iter().map(|(n, k)| n * k.bytes).sum(),
+    };
+    let base = insert("flag_receipts");
+    let change = insert("changes");
+    let flags = FlagBatch::default();
+    let destroy = DestroyBatch::default();
+    assert_eq!(flags.foreign_keys(), Some(base));
+    assert_eq!(destroy.foreign_keys(), Some(base));
+    assert_eq!(
+        FlagBatch {
+            keyword_rows: 1,
+            ..flags
+        }
+        .foreign_keys(),
+        Some(total(&[(1, base), (1, insert("keywords"))]))
+    );
+    assert_eq!(
+        FlagBatch {
+            changed: 1,
+            mailboxes: 2,
+            added: 1,
+            ..flags
+        }
+        .foreign_keys(),
+        Some(total(&[
+            (1, base),
+            (3, change),
+            (1, insert("memberships")),
+            (1, insert("mailbox_threads")),
+            (1, insert("mailbox_counts"))
+        ]))
+    );
+    assert_eq!(
+        DestroyBatch {
+            emails: 3,
+            mailboxes: 4,
+            threads: 2,
+            blobs: 1,
+            ..destroy
+        }
+        .foreign_keys(),
+        Some(total(&[
+            (1, base),
+            (9, change),
+            (3, delete("emails")),
+            (2, delete("threads")),
+            (1, delete("blobs"))
+        ]))
+    );
+}
+
+#[test]
+fn flag_fit_reserves_the_full_keyword_keys() {
+    use crate::fit::FlagBatch;
+    // A 255-byte keyword has a 288-byte key. Two parent checks
+    // retain it twice alongside 16 and 32 bytes of parent key.
+    let batch = |keyword_rows| FlagBatch {
+        keyword_rows,
+        keyword_calls: 141,
+        ..Default::default()
+    };
+    assert!(batch(840).fits());
+    assert!(!batch(841).fits());
+    with_fixture(|m, _, e, _| {
+        let add = |n: usize, emails: &[u8]| {
+            (
+                "keywords_add",
+                vec![a(id(ACCOUNT)), u(10), s(&format!("{n:0255}")), ids(emails)],
+            )
+        };
+        let mut calls = vec![(
+            "flag_receipt_add",
+            vec![
+                a(id(ACCOUNT)),
+                u(10),
+                a(id(9)),
+                a(bytes(1, 32)),
+                u(10),
+                a(V::By(vec![])),
+            ],
+        )];
+        calls.extend((0..140).map(|i| add(i, &[1, 2, 3, 4, 5, 6])));
+        calls.push(add(140, &[1]));
+        let before = dumps(m, e);
+        let end = m.txn(e, FRONTEND, &calls);
+        assert!(
+            matches!(&end, End::Other(o) if o.contains("Budget")),
+            "{end:?}"
+        );
+        assert_eq!(dumps(m, e), before);
+        calls.pop();
+        ok(m.txn(e, FRONTEND, &calls));
+    });
+}
+
 /// The fit's sizes as fit.rs states them.
 #[test]
 fn flag_fit_sizes_are_fit_rs_s() {

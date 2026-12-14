@@ -329,12 +329,13 @@ td-mta refuses a flag batch or a destroy Capacity/JMAP before sending
 when its counts, read in the snapshot, pass a Txn's bounds; a batch is
 never split over Txns. JMAP's `maxObjectsInSet` (256) does not reveal
 this: a batch within it can be refused, and the client cannot know how
-much smaller to retry. The fit does not count queued foreign key
-checks (`td_db_server::exec::FK_CHECKS`).
+much smaller to retry. The fit charges foreign key checks and their
+key bytes before deduplication, reserving inserts at full width.
 
 | Name | Value | Meaning, where | Cat | At it | What clears it | Test |
 | --- | --- | --- | --- | --- | --- | --- |
 | `fit::TXN_ROW_WRITES` | 8,192 | td-db's row writes a Txn | 1 | Capacity/JMAP on a too-large Email/set or destroy | a smaller batch | `statements::a_flag_batch_fits_one_txn_by_its_memberships` |
+| `fit::TXN_FK_CHECKS`, `fit::TXN_FK_BYTES` | 16,384; 524,288 | td-db's queued foreign key checks and their bytes | 1 | as above | a smaller batch | `statements::queued_foreign_keys_fit_both_server_limits` (`TXN_FK_CHECKS`, `TXN_FK_BYTES`) |
 | `fit::TXN_CALLS` | 520 | td-db's calls a Txn | 1 | as above | a smaller batch | `statements::the_largest_flag_batch_is_one_txn` |
 | `fit::TXN_BLOB_CHANGES` | 1,024 | td-db's blob changes a Txn | 1 | as above | a smaller destroy | `hard::destroy_fit_sizes_are_the_planner_s` |
 | `fit::KEYWORD_CALL_MEMBERSHIPS` | 1,023 | memberships a `$seen`/`$draft` call, under `keywords_add`'s 1,024 | 1 | a further call, no refusal | n/a | none |
@@ -368,7 +369,7 @@ statements above cap ("Category 3").
 | `td_db::log::MAX_TXN_PAYLOAD`, `td_db_plan::LOG_MAX` | 4 MiB; 4 MiB | log payload a Txn | 1 | Budget | a smaller batch | td-db `every_program_bound_holds_at_and_one_past` (`MAX_TXN_PAYLOAD`) |
 | `td_db::log::MAX_PAYLOAD` | 8 MiB | log payload a group | 1 | the writer starts another group; one Txn, at most 4 MiB, always fits | n/a | none |
 | `td_db::blob::MAX_BLOB_CHANGES`, `td_db_plan::BLOB_CHANGES_MAX` | 1,024; 1,024 | blob changes a Txn | 1 | Budget | fit.rs keeps destroys under it | td-db `every_program_bound_holds_at_and_one_past` (`MAX_BLOB_CHANGES`) |
-| `td_db_server::exec::FK_CHECKS`, `td_db_server::exec::FK_BYTES` | 16,384; 512 KiB | foreign key checks a Txn queues, distinct ones once, and their bytes | 1 | Budget, deterministic | a smaller batch; fit.rs does not count them | none |
+| `td_db_server::exec::FK_CHECKS`, `td_db_server::exec::FK_BYTES` | 16,384; 512 KiB | foreign key checks a Txn queues, distinct ones once, and their bytes | 1 | Budget, deterministic | a smaller batch. fit.rs checks flags and destroys. Replica keywords can exhaust the byte budget below the frame limit (841 full-width keys alone) | none |
 | `td_db::txn::MAX_READS` | 256 | storage reads a Txn's send | 3 | Budget, not applied. A send's pins go when it returns, so a resend hits the pages earlier sends loaded that are still cached (td-db DESIGN.md §12). A Txn of P distinct pages, P at most txn_pages (below): with none of its pages evicted between sends it commits by its ceil(P/256)th send; with e < 256 evicted between two sends it still gains 256 - e pages a send and commits, taking more sends; with e >= 256 between every two sends it never progresses, Budget at every send ("Category 3") | resending, while other work evicts fewer than 256 of its pages between sends | td-db `a_program_past_the_frames_is_refused_not_resent_for_ever` (256) |
 | Distinct pages a Txn's program reaches (td-db's Cache::txn_pages, sent in Ready's txn_pages) | half the cache frames: 4,096 at 8,192, 512 at 1,024 | pages a run pins, the directory's and overflow pages included | 1 | `Aborted(Footprint, call)` at the page past them, before it is read, at every send that reaches it: deterministic and distinct from Budget, so it ends the resends ("Category 3") | a smaller request, or a larger cache | td-db `a_program_past_the_frames_is_refused_not_resent_for_ever` (the half) |
 | `td_db_client::wire::TXN_PAGES_MAX` | 2,097,152 | the most txn_pages a Ready may carry, half the server's most cache frames (4,194,304) | 1 | the client refuses a Ready past it as malformed | n/a | none |

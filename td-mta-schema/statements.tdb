@@ -6555,8 +6555,10 @@ command replica_mailboxes_held(account bytes(16), old u64,
 -- (1,2,1|2,thread). An email holds at most 256 memberships (mailboxes()'s
 -- Capacity) and here 1,022 keywords, fewer of 255 bytes, which the
 -- Txn's 256 KiB frame bounds (946 beside the largest change's other
--- calls; gap 30); more refuse Capacity, the frame's in td-mta. The
--- mailbox counts (mailbox_count_list) lose the old memberships as the
+-- calls; gap 30). This bounds encoding only. At execution each
+-- 255-byte keyword costs 624 bytes of foreign key checks, so 841
+-- alone exceed the 512 KiB budget. Other writes reduce that bound.
+-- The mailbox counts (mailbox_count_list) lose the old memberships as the
 -- old keywords had the email, and gain the new ones as unread, which
 -- the email is until replica_keywords.
 command replica_email_put(account bytes(16), next u64, email bytes(16),
