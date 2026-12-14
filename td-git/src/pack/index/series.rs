@@ -47,7 +47,8 @@ fn collect(
             count = count.checked_sub(1).ok_or(Error::Limit)?;
             let body = read(id)?;
             bytes = bytes.checked_sub(body.len()).ok_or(Error::Limit)?;
-            let parent = sole_parent(format, &body)?;
+            let (_, parent) = linear_commit(format, &body)?;
+            let parent = parent.ok_or(Error::NonLinear)?;
             push_in(admission, output, Revision { id, body })?;
             id = parent;
         }
@@ -60,14 +61,14 @@ fn collect(
     result
 }
 
-fn sole_parent(format: Format, body: &[u8]) -> Result<Id, Error> {
+pub(super) fn linear_commit(format: Format, body: &[u8]) -> Result<(Id, Option<Id>), Error> {
     let commit = Commit::parse(format, body).ok_or(Error::Malformed(Kind::Commit))?;
     let mut parents = commit.parents();
-    let parent = parents.next().ok_or(Error::NonLinear)?;
+    let parent = parents.next();
     if parents.next().is_some() {
         return Err(Error::NonLinear);
     }
-    Ok(parent)
+    Ok((commit.tree, parent))
 }
 
 #[cfg(test)]
@@ -135,11 +136,38 @@ mod tests {
         assert_eq!(run(1, bytes), Err(Error::Limit));
         assert_eq!(run(2, bytes - 1), Err(Error::Limit));
         assert_eq!(
-            sole_parent(Format::Sha1, b"broken"),
+            linear_commit(Format::Sha1, b"broken"),
             Err(Error::Malformed(Kind::Commit))
         );
         assert_eq!(
-            sole_parent(Format::Sha1, &body(3, false)),
+            linear_commit(Format::Sha1, &body(3, false)),
+            Ok((id(4), None))
+        );
+    }
+
+    #[test]
+    fn single_commit_diff_covers_an_empty_root_and_rejects_merges() {
+        let a = Alloc::UNLIMITED;
+        let full = fixture(true);
+        let mut reader = TIP.reader(&a, &full, None, digest).unwrap();
+        let mut out = vec![42];
+        assert_eq!(reader.diff_commit(id(3), &mut out), Ok(()));
+        assert_eq!(reader.diff_commit(id(2), &mut out), Ok(()));
+        assert_eq!(reader.diff_commit(id(1), &mut out), Err(Error::NonLinear));
+        assert_eq!(reader.diff_commit(id(4), &mut out), Err(Error::WrongKind));
+        assert_eq!(out, [42]);
+
+        let denied = Alloc::new(0);
+        assert_eq!(
+            collect(
+                &denied,
+                Format::Sha1,
+                id(3),
+                id(1),
+                |_| Ok(body(3, false)),
+                &mut Vec::new(),
+                (1, MAX_BODIES)
+            ),
             Err(Error::NonLinear)
         );
     }

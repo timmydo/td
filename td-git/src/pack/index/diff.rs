@@ -11,10 +11,21 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
     /// Leave the caller's original bytes intact on failure.
     pub fn diff_paths(&mut self, base: Id, output: &mut Vec<u8>) -> Result<(), Error> {
         let old = self.commit_tree(base)?;
-        let new = self.root;
-        if old != new {
+        self.changes(Some(old), self.root, output)
+    }
+
+    /// Compare a reachable commit with its sole parent or an empty tree
+    /// for a root commit. There is no implicit choice of merge parent.
+    pub fn diff_commit(&mut self, id: Id, output: &mut Vec<u8>) -> Result<(), Error> {
+        let (tree, parent) = series::linear_commit(self.format, &self.lookup(id, Kind::Commit)?)?;
+        let old = parent.map(|id| self.commit_tree(id)).transpose()?;
+        self.changes(old, tree, output)
+    }
+
+    fn changes(&mut self, old: Option<Id>, new: Id, output: &mut Vec<u8>) -> Result<(), Error> {
+        if old != Some(new) {
             Diff::new(self.admission, self.format, output)
-                .compare(Some(old), Some(new), |id| self.lookup(id, Kind::Tree))?;
+                .compare(old, Some(new), |id| self.lookup(id, Kind::Tree))?;
         }
         Ok(())
     }

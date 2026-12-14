@@ -184,6 +184,7 @@ enum Failure {
     BadBranch,
     MissingBranch,
     StaleTip,
+    MergeCommit,
     PathLimit,
     Config,
     Database(td_db_client::client::Error),
@@ -306,10 +307,11 @@ fn run() -> Result<(), Failure> {
     let comparison = match command.to_str() {
         Some("series") => Some(repository::Comparison::Series),
         Some("diff-paths") => Some(repository::Comparison::Paths),
+        Some("diff-commit") => Some(repository::Comparison::Commit),
         _ => None,
     };
     if let Some(mode) = comparison {
-        let (Some(name), Some(expected), Some(base), None) =
+        let (Some(name), Some(expected), Some(revision), None) =
             (args.next(), args.next(), args.next(), args.next())
         else {
             return Err(Failure::Usage);
@@ -319,7 +321,7 @@ fn run() -> Result<(), Failure> {
             Path::new(&path),
             name.to_str().ok_or(Failure::Usage)?,
             expected.to_str().ok_or(Failure::Usage)?,
-            base.to_str().ok_or(Failure::Usage)?,
+            revision.to_str().ok_or(Failure::Usage)?,
             mode,
             out,
         );
@@ -413,12 +415,13 @@ fn main() -> ExitCode {
                 Failure::BadBranch => writeln!(err, "td-forge: invalid branch name"),
                 Failure::MissingBranch => writeln!(err, "td-forge: branch not found"),
                 Failure::StaleTip => writeln!(err, "td-forge: branch tip does not match the expected commit"),
+                Failure::MergeCommit => writeln!(err, "td-forge: diff-commit cannot choose a parent for a merge commit"),
                 Failure::PathLimit => writeln!(err, "td-forge: repository path exceeds 4096 bytes or 64 components"),
                 Failure::Config => writeln!(err, "td-forge: set TD_FORGE_RUN to the absolute td-db run directory"),
                 Failure::Database(e) => writeln!(err, "td-forge: database: {e}"),
                 Failure::Uncertain(e) => writeln!(err, "td-forge: unknown transaction outcome ({e}), check ref-log and show-ref before retrying"),
                 Failure::Committed(e) => writeln!(err, "td-forge: branch committed but status delivery failed ({e}), check ref-log and show-ref"),
-                Failure::Usage => writeln!(err, "usage: td-forge upload-pack FILE|DIR | verify-bundle FILE | import-bundle FILE DIR | cat-object DIR ID | cat-path REPO REF EXPECTED PATH | cat-paths REPO REF EXPECTED PATH... | cat-blobs REPO REF EXPECTED ID... | diff-paths REPO REF EXPECTED BASE | series REPO REF EXPECTED BASE | init REPO sha1|sha256 | update-refs REPO REF OLD BUNDLE [REF OLD BUNDLE ...] | fork-ref REPO SOURCE EXPECTED TOPIC | fsck REPO REF EXPECTED | show-ref REPO | ref-log REPO | upload-ref REF REPO | receive-pack REF REPO"),
+                Failure::Usage => writeln!(err, "usage: td-forge upload-pack FILE|DIR | verify-bundle FILE | import-bundle FILE DIR | cat-object DIR ID | cat-path REPO REF EXPECTED PATH | cat-paths REPO REF EXPECTED PATH... | cat-blobs REPO REF EXPECTED ID... | diff-paths REPO REF EXPECTED BASE | diff-commit REPO REF EXPECTED COMMIT | series REPO REF EXPECTED BASE | init REPO sha1|sha256 | update-refs REPO REF OLD BUNDLE [REF OLD BUNDLE ...] | fork-ref REPO SOURCE EXPECTED TOPIC | fsck REPO REF EXPECTED | show-ref REPO | ref-log REPO | upload-ref REF REPO | receive-pack REF REPO"),
             };
             ExitCode::FAILURE
         }

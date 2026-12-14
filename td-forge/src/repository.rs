@@ -457,6 +457,7 @@ pub(super) fn fsck(
 pub(super) enum Comparison {
     Series,
     Paths,
+    Commit,
 }
 
 pub(super) fn compare(
@@ -464,18 +465,24 @@ pub(super) fn compare(
     path: &Path,
     name: &str,
     expected: &str,
-    base: &str,
+    revision_id: &str,
     mode: Comparison,
     mut out: impl Write,
 ) -> Result<(), Failure> {
     let (tip, objects, head) = revision(admission, path, name, expected)?;
-    let base = Id::from_hex(tip.format(), base).ok_or(Failure::Usage)?;
+    let id = Id::from_hex(tip.format(), revision_id).ok_or(Failure::Usage)?;
     let mut revisions = Vec::new();
     let mut changes = Vec::new();
     objects.inspect(admission, &head, tip, |reader| {
         match mode {
-            Comparison::Series => timed("series", || reader.series(base, &mut revisions))?,
-            Comparison::Paths => timed("diff", || reader.diff_paths(base, &mut changes))?,
+            Comparison::Series => timed("series", || reader.series(id, &mut revisions))?,
+            Comparison::Paths => timed("diff", || reader.diff_paths(id, &mut changes))?,
+            Comparison::Commit => {
+                timed("diff", || reader.diff_commit(id, &mut changes)).map_err(|e| match e {
+                    td_git::pack::Error::NonLinear => Failure::MergeCommit,
+                    other => other.into(),
+                })?
+            }
         }
         Ok(())
     })?;

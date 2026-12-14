@@ -265,6 +265,14 @@ fn trial(
             }
         });
         assert_eq!(commits, super::git_series(source, base, last));
+        let files = times.measure("diff-commit", || {
+            if native {
+                forge(&["diff-commit", "repo", TOPIC, last, first])
+            } else {
+                super::raw_commit(&repo, first)
+            }
+        });
+        assert_eq!(files, super::raw_commit(source, first));
     }
     if let Ok(path) = std::env::var("TD_FORGE_BENCH_PATH") {
         let spec = format!("{last}:{path}");

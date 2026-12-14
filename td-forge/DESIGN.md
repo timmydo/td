@@ -246,6 +246,9 @@ git clone --no-local --upload-pack="$forge upload-ref refs/heads/main" "file://$
 - `series REPO REF EXPECTED BASE` reads the commits after BASE through
   EXPECTED in replay order. Use full commit IDs. The range must be
   linear. Equal endpoints yield an empty series.
+- `diff-commit REPO REF EXPECTED COMMIT` lists paths changed by one
+  commit reachable from the pinned tip. Use a full ID from `series`
+  for a per-commit view.
 - `cat-blobs REPO REF EXPECTED ID...` reads 1–64 blobs by full ID
   from the verified history of that tip. Use the same framing, limits
   and error handling as `cat-paths`. This gives the trusted operator
@@ -384,7 +387,14 @@ Reading a trailer establishes no check result or approval.
 
 ### Changed paths
 
-Compare the two root trees in Git byte order, descending only into
+`diff-commit` compares the selected commit with its sole parent, using
+an empty tree for a root commit. Reject merges. Output matches
+`git diff-tree --root --no-commit-id --raw --no-abbrev -r -z
+--no-renames COMMIT`. This command can read any commit in the selected
+closure. It does not require a prior series request. Both diff commands
+use the same path, work and output bounds.
+
+`diff-paths` compares the base and tip trees in Git byte order, descending only into
 changed directories. The verified closure contains exactly the commits
 reachable from the pinned tip. Look up the base there and require a
 commit. A missing, malformed or non-commit base fails. No other branch
@@ -827,7 +837,8 @@ Compare `diff-paths` with the raw recursive Git tree diff between
 `HEAD~2` and `HEAD` and verify the result against the source.
 When both submitted commits have one parent, also compare `series`
 with `git rev-list --reverse` followed by `git cat-file --batch` on
-that range. Use commits within the series size limit.
+that range and `diff-commit` with `git diff-tree --root` for the
+first submitted commit. Use commits within the series size limit.
 Check the expected refs, the cloned and fetched
 tips and run `git fsck --strict` outside the timings.
 

@@ -35,6 +35,7 @@ fn commands_reject_device_paths() {
         &["receive-pack", "refs/heads/topic", "/dev/null"],
         &["show-ref", "/dev/null"],
         &["diff-paths", "/dev/null", "refs/heads/a", "-", "-"],
+        &["diff-commit", "/dev/null", "refs/heads/a", "-", "-"],
         &["series", "/dev/null", "refs/heads/a", "-", "-"],
         &[
             "cat-path",
@@ -670,9 +671,16 @@ fn review_linear_submission() {
                 db.run(),
             );
         };
+        let stage = |contents| {
+            fs::write(root.join("tracked"), contents).unwrap();
+            git(root, &["add", "tracked"]);
+        };
+        stage("root");
         let base = commit("base");
         push();
+        stage("intermediate");
         let mid = commit("first\n\nbody\n\nReviewed-by: fixture\nChecks: local");
+        stage("root");
         let tip = commit("second\n\ncommit 10\n\ntrailing lines");
         push();
         let series = |tip: &str, base: &str| forge(&["series", "repo", topic, tip, base]);
@@ -688,6 +696,21 @@ fn review_linear_submission() {
         check(&base);
         check(&mid);
         check(&tip);
+        let diff = |expected: &str, id: &str| forge(&["diff-commit", "repo", topic, expected, id]);
+        let check_commit = |id: &str| {
+            let result = diff(&tip, id);
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert!(!result.stdout.is_empty());
+            assert_eq!(result.stdout, raw_commit(root, id));
+        };
+        for id in [&base, &mid, &tip] {
+            check_commit(id);
+        }
+        check_full(&db, root, &["diff-commit", "repo", topic, &tip, &mid]);
         check_full(&db, root, &["series", "repo", topic, &tip, &base]);
         let tree = git(root, &["rev-parse", "HEAD^{tree}"]);
         for out in [
@@ -695,12 +718,17 @@ fn review_linear_submission() {
             series(&tip, "HEAD"),
             series(&tip, tree.trim()),
             series(&tip, &"1".repeat(tip.len())),
+            diff(&mid, &base),
+            diff(&tip, "HEAD"),
+            diff(&tip, tree.trim()),
+            diff(&tip, &"1".repeat(tip.len())),
         ] {
             assert!(!out.status.success());
             assert!(out.stdout.is_empty());
         }
         fs::remove_file(repo_entry(root, "verified-ref-")).unwrap();
         check(&base);
+        check_commit(&mid);
         let merge = git(
             root,
             &[
@@ -722,9 +750,34 @@ fn review_linear_submission() {
         assert!(result.stdout.is_empty());
         assert!(String::from_utf8_lossy(&result.stderr).contains("linear commit series"));
         let suffix = series(&after, merge.trim());
+        let rejected = diff(&after, merge.trim());
+        assert!(!rejected.status.success());
+        assert!(rejected.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&rejected.stderr)
+            .contains("diff-commit cannot choose a parent"));
+        let empty = diff(&after, &after);
+        assert!(empty.status.success());
+        assert!(empty.stdout.is_empty());
         assert!(suffix.status.success());
         assert_eq!(suffix.stdout, git_series(root, merge.trim(), &after));
     }
+}
+
+fn raw_commit(root: &Path, id: &str) -> Vec<u8> {
+    git_bytes(
+        root,
+        &[
+            "diff-tree",
+            "--no-commit-id",
+            "--raw",
+            "-r",
+            "-z",
+            "--no-abbrev",
+            "--no-renames",
+            "--root",
+            id,
+        ],
+    )
 }
 
 fn raw_diff(root: &Path, base: &str, tip: &str) -> Vec<u8> {
