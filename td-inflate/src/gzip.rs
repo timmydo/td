@@ -859,6 +859,8 @@ enum Alphabet {
 struct Huffman {
     counts: [u16; MAX_BITS + 1],
     symbols: Vec<u16>,
+    // Symbol above a four-bit length. Zero falls through to the bit reader.
+    short: [u16; 256],
 }
 
 impl Huffman {
@@ -867,6 +869,9 @@ impl Huffman {
         alphabet: Alphabet,
         lengths: &[u8],
     ) -> Result<Huffman, RawError> {
+        if lengths.len() > 1 << 12 {
+            return Err(RawError::Message("Huffman symbol exceeds twelve bits"));
+        }
         let mut counts = [0u16; MAX_BITS + 1];
         for len in lengths {
             if usize::from(*len) > MAX_BITS {
@@ -956,10 +961,51 @@ impl Huffman {
                 .ok_or(RawError::Message("Huffman symbol table out of bounds"))?;
             *slot = symbol;
         }
-        Ok(Huffman { counts, symbols })
+        // Replicate short canonical codes across all unused high bits.
+        // The first bit of each code is the low bit in the stream.
+        let mut short = [0u16; 256];
+        let mut codes = symbols.iter();
+        let mut code = 0u16;
+        for (len, &count) in counts.iter().enumerate().take(9).skip(1) {
+            code <<= 1;
+            for _ in 0..count {
+                let symbol = codes
+                    .next()
+                    .ok_or(RawError::Message("missing Huffman symbol"))?;
+                let start = usize::from(code.reverse_bits() >> (16 - len));
+                for slot in short.iter_mut().skip(start).step_by(1 << len) {
+                    *slot = symbol << 4 | len as u16;
+                }
+                code += 1;
+            }
+        }
+        Ok(Huffman {
+            counts,
+            symbols,
+            short,
+        })
     }
 
     fn decode(&self, bits: &mut BitReader<'_>) -> Result<u16, RawError> {
+        if let Some(&next) = bits.input.get(bits.pos) {
+            let word = bits.bits | (u32::from(next) << bits.bit_count);
+            let entry = *self
+                .short
+                .get(usize::from(word as u8))
+                .ok_or(RawError::Message("invalid prefix"))?;
+            let len = (entry & 15) as u8;
+            if len != 0 {
+                // Keep pos at the first untouched byte, even on a prefix read.
+                if len > bits.bit_count {
+                    bits.pos += 1;
+                    bits.bit_count += 8;
+                    bits.bits = word;
+                }
+                bits.bits >>= len;
+                bits.bit_count -= len;
+                return Ok(entry >> 4);
+            }
+        }
         self.decode_with_steps(bits).map(|(symbol, _)| symbol)
     }
 
@@ -1302,6 +1348,48 @@ mod tests {
         assert!(!accepts(Alphabet::Lengths, &[0]));
         assert!(!accepts(Alphabet::Literals, &[0]));
         assert!(accepts(Alphabet::Distances, &[0]));
+        let mut oversized = vec![0; 4097];
+        *oversized.last_mut().unwrap() = 1;
+        assert!(!accepts(Alphabet::Literals, &oversized));
+    }
+
+    #[test]
+    fn byte_lookup_matches_bit_reader_and_leaves_trailers_untouched() {
+        let a = allocation::Alloc::UNLIMITED;
+        let (lit, dist) = fixed_trees(&a).unwrap();
+        let mixed = Huffman::from_lengths(
+            &a,
+            Alphabet::Literals,
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 15],
+        )
+        .unwrap();
+        let single = Huffman::from_lengths(&a, Alphabet::Distances, &[1]).unwrap();
+        let empty = Huffman::from_lengths(&a, Alphabet::Distances, &[0]).unwrap();
+        for tree in [lit, dist, mixed, single, empty] {
+            for pending in 0..8 {
+                for prefix in 0..=255u32 {
+                    let tail = [((prefix | 0xa500) >> pending) as u8, 0xff, 0xa5];
+                    for n in 0..=tail.len() {
+                        let reader = || BitReader {
+                            input: tail.get(..n).unwrap(),
+                            pos: 0,
+                            bits: prefix & ((1 << pending) - 1),
+                            bit_count: pending,
+                        };
+                        let mut fast = reader();
+                        let mut slow = reader();
+                        assert_eq!(
+                            tree.decode(&mut fast),
+                            tree.decode_with_steps(&mut slow).map(|p| p.0)
+                        );
+                        assert_eq!(
+                            (fast.pos, fast.bits, fast.bit_count),
+                            (slow.pos, slow.bits, slow.bit_count)
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
