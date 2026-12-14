@@ -4732,12 +4732,15 @@ The no_std `td_widgets::font_search::Search` controls level order and
 counts entries before filtering. It sorts each parent's children in
 place and reuses two levels of storage across roots. The host supplies
 directory entries, follows directory links and tests the regular name.
-The search opens only
-the files the consumer then reads, under the reader's bounds. Those are
+The search opens only the files the consumer then reads. Those are
 host paths, so `read` checks a file is regular and within bound both
 before it opens it and on the opened descriptor, and opens it without
 waiting: a pipe swapped in between the two can neither hold a program's
-start nor be read. On the image and in a jail the first place answers.
+start nor be read. The no_std reader uses the opened length as a storage
+hint and checks the actual count, probing at most one byte beyond the
+limit. It returns no partial data. The host reports the path and OS code
+or error kind on I/O failure, and an empty message on storage refusal.
+On the image and in a jail the first place answers.
 
 `./install-fonts` (`td-builder install-fonts`) puts the pinned faces in
 the data-home directory. It builds `td-recipe-eval` with the host's

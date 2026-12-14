@@ -106,6 +106,52 @@ impl Roots<'_> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReadError<E> {
+    Limit,
+    Storage,
+    InvalidCount,
+    Input(E),
+}
+
+/// The file may shrink or grow after inspection. Read at most one
+/// byte past the limit, and never return a prefix on failure.
+pub fn read_in<E>(
+    admission: &dyn Reservations,
+    hint: usize,
+    limit: usize,
+    mut read: impl FnMut(&mut [u8]) -> Result<usize, E>,
+) -> Result<Vec<u8>, ReadError<E>> {
+    if hint > limit {
+        return Err(ReadError::Limit);
+    }
+    let mut bytes =
+        allocation::with_capacity_in(admission, hint).map_err(|_| ReadError::Storage)?;
+    let mut chunk = [0; 8192];
+    loop {
+        let left = limit - bytes.len();
+        let ask = chunk.len().min(left.saturating_add(1));
+        let buf = chunk.get_mut(..ask).ok_or(ReadError::InvalidCount)?;
+        let count = read(buf).map_err(ReadError::Input)?;
+        if count == 0 {
+            return Ok(bytes);
+        }
+        let data = buf.get(..count).ok_or(ReadError::InvalidCount)?;
+        if count > left {
+            return Err(ReadError::Limit);
+        }
+        let end = bytes.len() + count;
+        if end > bytes.capacity() {
+            let size = bytes.capacity().saturating_mul(2).max(end).min(limit);
+            let growth = size - bytes.len();
+            allocation::reserve_vec_exact(admission, &mut bytes, growth)
+                .map_err(|_| ReadError::Storage)?;
+        }
+        allocation::extend_from_slice_in(admission, &mut bytes, data)
+            .map_err(|_| ReadError::Storage)?;
+    }
+}
+
 /// Entry accounting spans all places. The caller can still probe an
 /// exact directory after the first entry past the limit stopped listing.
 pub struct Search<P> {
@@ -185,6 +231,95 @@ impl<P: Ord> Search<P> {
 mod tests {
     use super::*;
     use allocation::{Alloc, Error};
+
+    #[test]
+    fn reads_enforce_the_limit_even_when_the_hint_is_stale() {
+        let unlimited = Alloc::UNLIMITED;
+        let mut consumed = 0;
+        let grown = read_in(&unlimited, 1, 8, |out| {
+            consumed += out.len();
+            Ok::<_, ()>(out.len())
+        });
+        assert_eq!(grown, Err(ReadError::Limit));
+        assert_eq!(consumed, 9);
+        assert_eq!(
+            read_in(&unlimited, 9, 8, |_| Err("read")),
+            Err(ReadError::Limit)
+        );
+        assert_eq!(
+            read_in(&Alloc::new(0), 8, 8, |_| Err("read")),
+            Err(ReadError::Storage)
+        );
+        assert_eq!(
+            read_in(&unlimited, 0, 8, |_| Ok::<_, ()>(10)),
+            Err(ReadError::InvalidCount)
+        );
+        let mut first = true;
+        assert_eq!(
+            read_in(&unlimited, 4, 8, |_| {
+                if core::mem::take(&mut first) {
+                    Ok(1)
+                } else {
+                    Err("late")
+                }
+            }),
+            Err(ReadError::Input("late"))
+        );
+    }
+
+    #[test]
+    fn multiple_chunks_require_eof_at_the_exact_limit() {
+        const LIMIT: usize = 2 * 8192 + 11;
+        for extra in [0, 1] {
+            let mut available = LIMIT + extra;
+            let mut calls = 0;
+            let result = read_in(&Alloc::new(1), LIMIT, LIMIT, |out| {
+                calls += 1;
+                let count = out.len().min(available);
+                available -= count;
+                Ok::<_, ()>(count)
+            });
+            assert_eq!(available, 0);
+            if extra == 0 {
+                assert_eq!(calls, 4);
+                assert_eq!(result.map(|v| v.len()), Ok(LIMIT));
+            } else {
+                assert_eq!(result, Err(ReadError::Limit));
+            }
+        }
+    }
+
+    #[test]
+    fn reads_admit_growth_and_keep_only_the_complete_input() -> Result<(), Error> {
+        let read = |policy: &Alloc, hint| {
+            let mut source = b"test font bytes".iter();
+            read_in(policy, hint, 16, |out| {
+                let Some(next) = source.next() else {
+                    return Ok::<_, Error>(0);
+                };
+                *out.first_mut().ok_or(Error)? = *next;
+                Ok(1)
+            })
+        };
+        assert_eq!(
+            read(&Alloc::new(1), 16).as_deref(),
+            Ok(b"test font bytes".as_slice())
+        );
+        for n in 0..=16 {
+            match read(&Alloc::new(n), 1) {
+                Err(ReadError::Storage) => continue,
+                Err(_) => return Err(Error),
+                Ok(data) => {
+                    assert!(n > 1);
+                    assert_eq!(data, b"test font bytes");
+                    let unlimited = Alloc::UNLIMITED;
+                    assert_eq!(read(&unlimited, 1), Ok(data));
+                    return Ok(());
+                }
+            }
+        }
+        Err(Error)
+    }
 
     #[test]
     fn candidate_reuses_exact_capacity_and_retains_its_name_on_refusal() -> Result<(), Error> {
