@@ -515,18 +515,7 @@ pub mod peer {
                 Err(e) => return Err(format!("peer receive: {e}")),
             }
         }
-        let mut messages = Vec::new();
-        while let Some(message) = inbox.take_in(&STORAGE)? {
-            td_alloc::push_in(&STORAGE, &mut messages, message).map_err(|_| String::new())?;
-        }
-        if inbox.has_bytes() {
-            return Err("peer received a partial request".into());
-        }
-        let mut files = Vec::new();
-        while let Some(fd) = inbox.pop() {
-            td_alloc::push_in(&STORAGE, &mut files, File::from(fd)).map_err(|_| String::new())?;
-        }
-        Ok((messages, files))
+        inbox.finish_in(&STORAGE, File::from)
     }
 }
 

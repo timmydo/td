@@ -127,6 +127,31 @@ impl<R> Inbox<R> {
         Some(right)
     }
 
+    /// Consume a scripted peer's entire batch. Publish neither messages
+    /// nor rights if the last request is incomplete or storage is refused.
+    pub fn finish_in<T>(
+        mut self,
+        admission: &dyn Reservations,
+        mut convert: impl FnMut(R) -> T,
+    ) -> Result<(Vec<Message>, Vec<T>), String> {
+        let mut messages = Vec::new();
+        while let Some(message) = self.take_in(admission)? {
+            td_alloc::push_in(admission, &mut messages, message).map_err(|_| String::new())?;
+        }
+        if self.has_bytes() {
+            return Err(
+                td_alloc::string_in(admission, "peer received a partial request")
+                    .unwrap_or_default(),
+            );
+        }
+        let mut rights =
+            td_alloc::with_capacity_in(admission, self.descriptors()).map_err(|_| String::new())?;
+        while let Some(right) = self.pop() {
+            td_alloc::push_in(admission, &mut rights, convert(right)).map_err(|_| String::new())?;
+        }
+        Ok((messages, rights))
+    }
+
     pub fn take_in(&mut self, admission: &dyn Reservations) -> Result<Option<Message>, String> {
         wire::take_in(admission, &mut self.pending)
     }
@@ -222,6 +247,46 @@ mod tests {
         assert_eq!(inbox.pending, b"a");
         assert_eq!(inbox.pop(), Some(first));
         assert_eq!(inbox.pop(), None);
+    }
+
+    #[test]
+    fn scripted_batches_are_whole_or_drop_all_rights() {
+        use std::rc::Rc;
+        let mut body = wire::Builder::new();
+        body.u32(3);
+        let frame = body.message(1, 0).unwrap();
+        let unlimited = Alloc::UNLIMITED;
+        let owner = Rc::new(5);
+        let batch = |admission: &Alloc, partial: bool| {
+            let mut inbox = Inbox::default();
+            inbox
+                .receive_in(&unlimited, &frame, vec![owner.clone(), Rc::new(6)])
+                .unwrap();
+            if partial {
+                inbox.receive_in(&unlimited, &[1], Vec::new()).unwrap();
+            }
+            inbox.finish_in(admission, |r| *r)
+        };
+        assert_eq!(
+            batch(&unlimited, true).unwrap_err(),
+            "peer received a partial request"
+        );
+        assert_eq!(Rc::strong_count(&owner), 1);
+        let mut succeeded = false;
+        for attempts in 0..=5 {
+            match batch(&Alloc::new(attempts), false) {
+                Err(e) => assert!(e.is_empty()),
+                Ok((messages, rights)) => {
+                    assert_eq!(rights, [5, 6]);
+                    assert_eq!(messages.len(), 1);
+                    succeeded = true;
+                    break;
+                }
+            }
+            assert_eq!(Rc::strong_count(&owner), 1);
+        }
+        assert!(succeeded);
+        assert_eq!(batch(&unlimited, false).unwrap().1, [5, 6]);
     }
 
     #[test]

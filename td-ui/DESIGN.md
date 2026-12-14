@@ -1778,7 +1778,9 @@ and the packed RGB body from the original XRGB storage.
   rights of a read together after checking the count against the receive
   buffer. EOF queues nothing and drops any rights that came with it.
   The client reserves the full byte limit at
-  startup. The peer grows its queue on demand. A refused read drops its new
+  startup. The peer grows its queue on demand and returns the complete
+  batch of requests and rights only if every request parsed and all
+  output storage was admitted. A refused read drops its new
   rights immediately. The eight-right FIFO owns previously admitted rights
   independently of message boundaries. Overflow, parse failure, protocol
   failure and disconnect require teardown to close the remaining rights.
