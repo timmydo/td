@@ -586,7 +586,7 @@ fn complete_raw_layer_and_its_sole_caller_are_pinned() {
     assert_eq!(client.matches("ClipboardEvent::Send(").count(), 1);
     assert_eq!(client.matches("read_keymap").count(), 2);
     assert!(compact(client).contains(
-        "self.keys.dispatch_in(&EVENT_STORAGE,message,self.keyboard,now,||self.connection.pop_descriptor(),read_keymap,)?"
+        "self.seat.keys.dispatch_in(&EVENT_STORAGE,message,self.seat.keyboard,now,||self.connection.pop_descriptor(),read_keymap,)?"
     ));
     assert_eq!(client.matches("File::from(fd)").count(), 1);
     assert_eq!(client.matches("td_widgets::client::keymap_in(").count(), 1);

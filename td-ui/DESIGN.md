@@ -1944,7 +1944,9 @@ and the packed RGB body from the original XRGB storage.
 - The seat is bound on the initial roundtrip, after the toplevel: the lowest
   global offering `wl_seat` v5 or newer, at the lesser of its version and 7,
   and marked required; without one the client is still bound and the
-  consumer decides. The keyboard and pointer are created only after their
+  consumer decides. The no_std `td_widgets::client::Seat` owns device
+  lifetimes, focus and selections. The host transmits its requests.
+  The keyboard and pointer are created only after their
   capability bits, the pointer first, and released when a bit clears; a seat
   name over `NAME_BYTES` and an unknown seat event end the connection. A
   released device's events are schema-checked and drained until `delete_id`,

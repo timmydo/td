@@ -25,10 +25,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use td_widgets::client::{
     bind_request_in, event_word, frame_slot, Dispatch, FrameSlot, Globals, InitialRequest,
-    KeyboardState, ObjectEvent, Objects, Removal, SurfaceEvent, SurfaceState,
+    ObjectEvent, Objects, Removal, Seat, SurfaceEvent, SurfaceState,
 };
 use td_widgets::present::{BufferState, CursorImage, Geometry, Layout, Retry};
-use td_widgets::selection::Selections;
 
 static EVENT_STORAGE: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 
@@ -163,12 +162,7 @@ pub struct Client<T: Tag> {
     presented: Option<u32>,
     cursor_image: Option<CursorImage>,
     callback: Option<u32>,
-    seat: Option<u32>,
-    keyboard: Option<u32>,
-    pointer: Option<u32>,
-    keys: KeyboardState,
-    enter: Option<u32>,
-    selections: Selections,
+    seat: Seat,
     wants_primary: bool,
     bound: bool,
     closed: bool,
@@ -297,12 +291,7 @@ impl<T: Tag> Client<T> {
             cursor_retry: PoolRetry::default(),
             cursor_image: None,
             callback: None,
-            seat: None,
-            keyboard: None,
-            pointer: None,
-            keys: KeyboardState::default(),
-            enter: None,
-            selections: Selections::default(),
+            seat: Seat::default(),
             wants_primary: false,
             bound: false,
             closed: false,
@@ -350,7 +339,7 @@ impl<T: Tag> Client<T> {
         self.objects.needs_descriptor_in(
             &EVENT_STORAGE,
             message,
-            self.selections.offer_board(message.object),
+            self.seat.selections.offer_board(message.object),
         )
     }
 
@@ -358,33 +347,33 @@ impl<T: Tag> Client<T> {
     /// `wl_seat` v5 or newer, capped to v7. None when the registry had no
     /// such seat, and after its removal.
     pub fn seat(&self) -> Option<u32> {
-        self.seat
+        self.seat.id
     }
 
     /// The live keyboard and pointer the seat's capabilities gave.
     pub fn keyboard(&self) -> Option<u32> {
-        self.keyboard
+        self.seat.keyboard
     }
 
     pub fn pointer(&self) -> Option<u32> {
-        self.pointer
+        self.seat.pointer
     }
 
     /// The serial of the keyboard's enter while the surface has focus, so
     /// one focus can be told from the next.
     pub fn focus_serial(&self) -> Option<u32> {
-        self.keys.focus_serial()
+        self.seat.keys.focus_serial()
     }
 
     /// The serial of the pointer's enter while it is inside the surface.
     pub fn entered(&self) -> Option<u32> {
-        self.enter
+        self.seat.enter
     }
 
     /// The keyboard's state: its map, focus, modifier snapshot, held keys
     /// and armed repeat.
     pub fn input(&self) -> &Input {
-        &self.keys.input
+        &self.seat.keys.input
     }
 
     /// Test support, public because a consumer's tests are another crate:
@@ -393,21 +382,21 @@ impl<T: Tag> Client<T> {
     /// `handle`.
     #[doc(hidden)]
     pub fn input_mut(&mut self) -> &mut Input {
-        &mut self.keys.input
+        &mut self.seat.keys.input
     }
 
     pub fn cancel_repeat(&mut self) {
-        self.keys.input.cancel_repeat();
+        self.seat.keys.input.cancel_repeat();
     }
 
     /// Arms repeat at `now` for `key`, whose stroke the consumer accepted.
     pub fn arm(&mut self, key: u32, now: u64) {
-        self.keys.input.arm(key, now);
+        self.seat.keys.input.arm(key, now);
     }
 
     /// The repeated stroke due at `now`, at most one per call.
     pub fn repeat(&mut self, now: u64) -> Result<Option<Stroke>> {
-        self.keys.input.repeat(now)
+        self.seat.keys.input.repeat(now)
     }
 
     pub(crate) fn repeat_chord_into<'a>(
@@ -416,6 +405,7 @@ impl<T: Tag> Client<T> {
         storage: &'a mut [u8; crate::keyboard::KEY_BYTES],
     ) -> Result<Option<&'a str>> {
         Ok(self
+            .seat
             .keys
             .input
             .repeat_into(now, storage, &EVENT_STORAGE)?
@@ -424,7 +414,7 @@ impl<T: Tag> Client<T> {
 
     /// Milliseconds until the armed repeat is due, between 1 and 100.
     pub fn wait_ms(&self, now: u64) -> u64 {
-        self.keys.input.wait_ms(now)
+        self.seat.keys.input.wait_ms(now)
     }
 
     /// The first free dynamic id, given to one of the consumer's own
@@ -535,17 +525,17 @@ impl<T: Tag> Client<T> {
     }
 
     fn initialize(&mut self) -> Result<()> {
-        self.seat = self.globals.initialize_in(
+        self.seat.id = self.globals.initialize_in(
             &EVENT_STORAGE,
             &mut self.objects,
             self.surface.prefer_buffer_scale,
             |request| Self::send_initial(&mut self.connection, request),
         )?;
-        self.selections.bind_in(
+        self.seat.selections.bind_in(
             &EVENT_STORAGE,
             &self.globals,
             &mut self.objects,
-            self.seat,
+            self.seat.id,
             self.wants_primary,
             |request| Self::send_initial(&mut self.connection, request),
         )?;
@@ -561,60 +551,24 @@ impl<T: Tag> Client<T> {
         self.wants_primary = true;
     }
 
-    /// Creates or releases the seat's devices as `capabilities` says: the
-    /// pointer first, then the keyboard, as the editor did.
-    fn capabilities(&mut self, seat: u32, capabilities: u32) -> Result<Handled> {
-        let pointer = capabilities & 1 != 0;
-        let keyboard = capabilities & 2 != 0;
-        if !pointer {
-            self.release_pointer()?;
-        } else if self.pointer.is_none() {
-            let device = self.allocate_kind(Kind::Pointer)?;
-            self.connection.words(seat, 0, &[device])?;
-            self.pointer = Some(device);
-        }
-        if !keyboard {
-            self.release_keyboard()?;
-        } else if self.keyboard.is_none() {
-            let device = self.allocate_kind(Kind::Keyboard)?;
-            self.connection.words(seat, 1, &[device])?;
-            self.keyboard = Some(device);
-        }
-        Ok(Handled::Capabilities { keyboard, pointer })
+    fn capabilities(&mut self, bits: u32) -> Result<Handled> {
+        let capabilities = self.seat.capabilities_in(
+            &EVENT_STORAGE,
+            &mut self.objects,
+            bits,
+            |id, opcode, words| self.connection.words(id, opcode, words),
+        )?;
+        Ok(Handled::Capabilities {
+            keyboard: capabilities.keyboard,
+            pointer: capabilities.pointer,
+        })
     }
 
-    /// Releases the keyboard, if any, and forgets its map, focus, snapshot,
-    /// held keys and repeat; both selections go with focus.
-    fn release_keyboard(&mut self) -> Result<()> {
-        if let Some(device) = self.keyboard.take() {
-            self.connection.words(device, 0, &[])?;
-            self.retire(device)?;
-        }
-        self.keys = KeyboardState::default();
-        self.clear_selections()
-    }
-
-    /// Releases the pointer, if any; the pointer image stays for the next.
-    fn release_pointer(&mut self) -> Result<()> {
-        if let Some(device) = self.pointer.take() {
-            self.connection.words(device, 1, &[])?;
-            self.retire(device)?;
-        }
-        self.enter = None;
-        Ok(())
-    }
-
-    /// Releases both devices and the selections' devices, then the seat.
     fn release_seat(&mut self) -> Result<()> {
-        self.release_keyboard()?;
-        self.release_pointer()?;
-        self.release_data(Board::Clipboard)?;
-        self.release_data(Board::Primary)?;
-        if let Some(seat) = self.seat.take() {
-            self.connection.words(seat, 3, &[])?;
-            self.retire(seat)?;
-        }
-        Ok(())
+        self.seat
+            .release_in(&EVENT_STORAGE, &mut self.objects, |id, opcode, words| {
+                self.connection.words(id, opcode, words)
+            })
     }
 
     /// Whether a clipboard is available: a live data device on the seat.
@@ -629,13 +583,13 @@ impl<T: Tag> Client<T> {
     }
 
     fn live(&self, board: Board) -> bool {
-        self.selections.active_manager(board).is_some()
+        self.seat.selections.active_manager(board).is_some()
     }
 
     /// The seat's selection: the server offer to receive from, kept while
     /// focus lasts, or nothing.
     pub fn selection(&self) -> Option<u32> {
-        self.selections.offers(Board::Clipboard)?.selection()
+        self.seat.selections.offers(Board::Clipboard)?.selection()
     }
 
     /// The selection's supported text MIME in the spelling it was
@@ -653,14 +607,16 @@ impl<T: Tag> Client<T> {
     /// The selection's supported picture MIME in the spelling it was
     /// announced with, PNG preferred; none when it announced neither.
     pub fn selection_image_mime(&self) -> Option<&str> {
-        self.selections
+        self.seat
+            .selections
             .offers(Board::Clipboard)?
             .selected()
             .and_then(Offer::image_mime)
     }
 
     fn mime(&self, board: Board) -> Option<&str> {
-        self.selections
+        self.seat
+            .selections
             .offers(board)?
             .selected()
             .and_then(Offer::mime)
@@ -669,13 +625,13 @@ impl<T: Tag> Client<T> {
     /// The live source, whose text the consumer keeps, until `Cancelled`
     /// or the next `offer_selection`.
     pub fn source(&self) -> Option<u32> {
-        self.selections.source(Board::Clipboard)
+        self.seat.selections.source(Board::Clipboard)
     }
 
     /// The primary selection's live source, until `Cancelled` or the next
     /// `offer_primary`.
     pub fn primary_source(&self) -> Option<u32> {
-        self.selections.source(Board::Primary)
+        self.seat.selections.source(Board::Primary)
     }
 
     /// Asks the selection's offer for its text over `endpoint`, the
@@ -695,14 +651,15 @@ impl<T: Tag> Client<T> {
     pub fn receive_image(&mut self, endpoint: &File) -> Result<String> {
         let board = Board::Clipboard;
         let (offer, body, mime) =
-            board.image_request_in(&EVENT_STORAGE, self.selections.offers(board))?;
+            board.image_request_in(&EVENT_STORAGE, self.seat.selections.offers(board))?;
         self.connection
             .send(offer, board.receive(), body, Some(endpoint))?;
         Ok(mime)
     }
 
     fn receive_text(&mut self, board: Board, endpoint: &File) -> Result<()> {
-        let (offer, body) = board.text_request_in(&EVENT_STORAGE, self.selections.offers(board))?;
+        let (offer, body) =
+            board.text_request_in(&EVENT_STORAGE, self.seat.selections.offers(board))?;
         self.connection
             .send(offer, board.receive(), body, Some(endpoint))
     }
@@ -721,7 +678,7 @@ impl<T: Tag> Client<T> {
     }
 
     fn offer(&mut self, board: Board, serial: u32) -> Result<u32> {
-        self.selections.publish_in(
+        self.seat.selections.publish_in(
             &EVENT_STORAGE,
             &mut self.objects,
             board,
@@ -740,7 +697,7 @@ impl<T: Tag> Client<T> {
     }
 
     fn withdraw(&mut self, board: Board) -> Result<bool> {
-        self.selections.withdraw_in(
+        self.seat.selections.withdraw_in(
             &EVENT_STORAGE,
             &mut self.objects,
             board,
@@ -749,14 +706,15 @@ impl<T: Tag> Client<T> {
     }
 
     fn clear_selections(&mut self) -> Result<()> {
-        self.selections
+        self.seat
+            .selections
             .clear_in(&EVENT_STORAGE, &mut self.objects, |id, opcode, words| {
                 self.connection.words(id, opcode, words)
             })
     }
 
     fn release_data(&mut self, board: Board) -> Result<()> {
-        self.selections.release_in(
+        self.seat.selections.release_in(
             &EVENT_STORAGE,
             &mut self.objects,
             board,
@@ -769,7 +727,7 @@ impl<T: Tag> Client<T> {
     /// retires every other offer; a drag's offer is retired without
     /// accepting or finishing it and is never the selection.
     fn device_event(&mut self, board: Board, message: &Message) -> Result<Handled> {
-        let selected = self.selections.device_in(
+        let selected = self.seat.selections.device_in(
             &EVENT_STORAGE,
             &mut self.objects,
             board,
@@ -788,7 +746,7 @@ impl<T: Tag> Client<T> {
     /// exactly it; cancellation destroys the live source. A retired
     /// source's sends drop their rights.
     fn source_event(&mut self, board: Board, message: &Message) -> Result<Handled> {
-        let live = self.selections.source(board);
+        let live = self.seat.selections.source(board);
         let action = board.route_source_in(&EVENT_STORAGE, message, live, || {
             self.connection.pop_descriptor()
         })?;
@@ -806,10 +764,10 @@ impl<T: Tag> Client<T> {
     /// keyboard's are schema-checked and drained, a keymap's right dropped
     /// unread. `now` retimes an armed repeat when the timing changes.
     fn keyboard_event(&mut self, message: &Message, now: u64) -> Result<Handled> {
-        let event = self.keys.dispatch_in(
+        let event = self.seat.keys.dispatch_in(
             &EVENT_STORAGE,
             message,
-            self.keyboard,
+            self.seat.keyboard,
             now,
             || self.connection.pop_descriptor(),
             read_keymap,
@@ -825,8 +783,12 @@ impl<T: Tag> Client<T> {
     /// its serial. A retired pointer's events are schema-checked and
     /// drained.
     fn pointer_event(&mut self, message: &Message) -> Result<Handled> {
-        let Some(event) =
-            pointer::route_in(&EVENT_STORAGE, message, self.pointer, &mut self.enter)?
+        let Some(event) = pointer::route_in(
+            &EVENT_STORAGE,
+            message,
+            self.seat.pointer,
+            &mut self.seat.enter,
+        )?
         else {
             return Ok(Handled::Done);
         };
@@ -937,7 +899,8 @@ impl<T: Tag> Client<T> {
     /// one immutable ARGB pool on the first call. Nothing happens until
     /// the pointer is inside and ARGB was advertised.
     fn show_cursor(&mut self) -> Result<()> {
-        let (Some(device), Some(serial), true) = (self.pointer, self.enter, self.surface.argb)
+        let (Some(device), Some(serial), true) =
+            (self.seat.pointer, self.seat.enter, self.surface.argb)
         else {
             self.cursor_retry.cleanup();
             self.cursor_retry.timer.clear();
@@ -1215,8 +1178,9 @@ impl<T: Tag> Client<T> {
     /// the consumer's clock, the millisecond its `tick` last saw, which
     /// retimes an armed repeat when the keyboard's timing changes.
     pub fn handle(&mut self, message: &Message, now: u64) -> Result<Handled> {
-        if let Some(board) = self.selections.offer_board(message.object) {
-            self.selections
+        if let Some(board) = self.seat.selections.offer_board(message.object) {
+            self.seat
+                .selections
                 .announce_in(&EVENT_STORAGE, board, message)?;
             return Ok(Handled::Done);
         }
@@ -1233,8 +1197,8 @@ impl<T: Tag> Client<T> {
                 let removal = self.globals.withdraw_in(
                     &EVENT_STORAGE,
                     message,
-                    self.seat.is_some(),
-                    |board| self.selections.active_manager(board),
+                    self.seat.id.is_some(),
+                    |board| self.seat.selections.active_manager(board),
                 )?;
                 match removal {
                     Removal::Manager(board) => {
@@ -1276,7 +1240,7 @@ impl<T: Tag> Client<T> {
             (id, _) => match self.objects.route_in(
                 &EVENT_STORAGE,
                 message,
-                self.seat,
+                self.seat.id,
                 self.callback,
                 self.surface.prefer_buffer_scale,
             )? {
@@ -1311,13 +1275,13 @@ impl<T: Tag> Client<T> {
                     }
                     Ok(Handled::Done)
                 }
-                ObjectEvent::Capabilities(bits) => self.capabilities(id, bits),
+                ObjectEvent::Capabilities(bits) => self.capabilities(bits),
                 ObjectEvent::Keyboard => self.keyboard_event(message, now),
                 ObjectEvent::Pointer => self.pointer_event(message),
                 ObjectEvent::Device(board) => self.device_event(board, message),
                 ObjectEvent::Source(board) => self.source_event(board, message),
                 ObjectEvent::Barrier(board) => {
-                    self.selections.barrier_done_in(
+                    self.seat.selections.barrier_done_in(
                         &EVENT_STORAGE,
                         &mut self.objects,
                         board,
@@ -1625,8 +1589,8 @@ mod tests {
             client.configured = true;
             assert!(client.present(2, 2, &mut |_| Ok(())).unwrap());
             client.temporary = directory.to_owned();
-            client.pointer = Some(client.allocate_kind(Kind::Pointer).unwrap());
-            client.enter = Some(1);
+            client.seat.pointer = Some(client.allocate_kind(Kind::Pointer).unwrap());
+            client.seat.enter = Some(1);
             client.surface.argb = true;
             {
                 let cursor = client.show_cursor().unwrap_err();
@@ -1793,7 +1757,7 @@ mod tests {
         w.client().configured = true;
         w.client().surface.xrgb = true;
         let pointer = w.client().allocate_kind(Kind::Pointer).unwrap();
-        w.client().pointer = Some(pointer);
+        w.client().seat.pointer = Some(pointer);
         w.event(message(pointer, 0, &[1, SURFACE, 0, 0])).unwrap();
         let press = || message(pointer, 3, &[2, 0, 0x110, 1]);
         w.draw().unwrap();

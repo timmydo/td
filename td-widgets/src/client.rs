@@ -998,6 +998,111 @@ pub enum KeyboardEvent {
     Held(Held),
 }
 
+/// Live seat, input devices and selections. Retired ids stay in Objects.
+#[derive(Default)]
+pub struct Seat {
+    pub id: Option<u32>,
+    pub keyboard: Option<u32>,
+    pub pointer: Option<u32>,
+    pub keys: KeyboardState,
+    pub enter: Option<u32>,
+    pub selections: crate::selection::Selections,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct Capabilities {
+    pub keyboard: bool,
+    pub pointer: bool,
+}
+
+impl Seat {
+    /// Apply pointer changes first. A failed creation never publishes
+    /// the new device as live. A send error ends the connection because
+    /// the server may not have received the reserved id.
+    pub fn capabilities_in<T: Tag>(
+        &mut self,
+        admission: &dyn td_alloc::Reservations,
+        objects: &mut Objects<T>,
+        bits: u32,
+        mut send: impl FnMut(u32, u16, &[u32]) -> Result<(), String>,
+    ) -> Result<Capabilities, String> {
+        let error = |why| td_alloc::string_in(admission, why).unwrap_or_default();
+        let seat = self.id.ok_or_else(|| error("missing Wayland seat"))?;
+        let pointer = bits & 1 != 0;
+        let keyboard = bits & 2 != 0;
+        if !pointer {
+            self.release_pointer(admission, objects, &mut send)?;
+        } else if self.pointer.is_none() {
+            let device = objects.allocate(Kind::Pointer).map_err(error)?;
+            send(seat, 0, &[device])?;
+            self.pointer = Some(device);
+        }
+        if !keyboard {
+            self.release_keyboard(admission, objects, &mut send)?;
+        } else if self.keyboard.is_none() {
+            let device = objects.allocate(Kind::Keyboard).map_err(error)?;
+            send(seat, 1, &[device])?;
+            self.keyboard = Some(device);
+        }
+        Ok(Capabilities { keyboard, pointer })
+    }
+
+    fn release_keyboard<T: Tag>(
+        &mut self,
+        admission: &dyn td_alloc::Reservations,
+        objects: &mut Objects<T>,
+        mut send: impl FnMut(u32, u16, &[u32]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if let Some(id) = self.keyboard.take() {
+            send(id, 0, &[])?;
+            objects
+                .retire(id)
+                .map_err(|why| td_alloc::string_in(admission, why).unwrap_or_default())?;
+        }
+        self.keys = KeyboardState::default();
+        self.selections.clear_in(admission, objects, send)
+    }
+
+    fn release_pointer<T: Tag>(
+        &mut self,
+        admission: &dyn td_alloc::Reservations,
+        objects: &mut Objects<T>,
+        mut send: impl FnMut(u32, u16, &[u32]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if let Some(id) = self.pointer.take() {
+            send(id, 1, &[])?;
+            objects
+                .retire(id)
+                .map_err(|why| td_alloc::string_in(admission, why).unwrap_or_default())?;
+        }
+        self.enter = None;
+        Ok(())
+    }
+
+    /// Seat removal loses keyboard focus before the pointer and both
+    /// selection devices are released. The seat itself goes last.
+    pub fn release_in<T: Tag>(
+        &mut self,
+        admission: &dyn td_alloc::Reservations,
+        objects: &mut Objects<T>,
+        mut send: impl FnMut(u32, u16, &[u32]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.release_keyboard(admission, objects, &mut send)?;
+        self.release_pointer(admission, objects, &mut send)?;
+        for board in [Board::Clipboard, Board::Primary] {
+            self.selections
+                .release_in(admission, objects, board, &mut send)?;
+        }
+        if let Some(id) = self.id.take() {
+            send(id, 3, &[])?;
+            objects
+                .retire(id)
+                .map_err(|why| td_alloc::string_in(admission, why).unwrap_or_default())?;
+        }
+        Ok(())
+    }
+}
+
 /// The live keyboard's focus, held keys, and last reported roles.
 #[derive(Default)]
 pub struct KeyboardState {
@@ -1913,6 +2018,73 @@ mod tests {
             opcode,
             payload: words.iter().flat_map(|word| word.to_ne_bytes()).collect(),
         }
+    }
+
+    #[test]
+    fn seat_publishes_only_sent_devices() {
+        let none = td_alloc::Alloc::new(0);
+        let mut objects = Objects::<bool>::default();
+        let mut seat = Seat {
+            id: Some(objects.allocate(Kind::Seat).unwrap()),
+            ..Default::default()
+        };
+        let mut sent = Vec::new();
+        assert!(seat
+            .capabilities_in(&none, &mut objects, 3, |id, op, words| {
+                sent.push((id, op, words.first().copied()));
+                if op == 1 {
+                    Err(String::new())
+                } else {
+                    Ok(())
+                }
+            })
+            .is_err());
+        assert_eq!((seat.pointer, seat.keyboard), (Some(11), None));
+        assert_eq!(sent, [(10, 0, Some(11)), (10, 1, Some(12))]);
+    }
+
+    #[test]
+    fn seat_reuses_live_devices_and_clears_focus_on_release() {
+        let none = td_alloc::Alloc::new(0);
+        let mut objects = Objects::<bool>::default();
+        let mut seat = Seat {
+            id: Some(objects.allocate(Kind::Seat).unwrap()),
+            ..Default::default()
+        };
+        let mut sent = Vec::new();
+        let mut send = |id, op, words: &[u32]| {
+            sent.push((id, op, words.first().copied()));
+            Ok(())
+        };
+        for _ in 0..2 {
+            assert_eq!(
+                seat.capabilities_in(&none, &mut objects, 3, &mut send),
+                Ok(Capabilities {
+                    keyboard: true,
+                    pointer: true
+                })
+            );
+        }
+        seat.keys.focus_serial = Some(7);
+        seat.enter = Some(8);
+        seat.release_in(&none, &mut objects, &mut send).unwrap();
+        assert_eq!(
+            sent,
+            [
+                (10, 0, Some(11)),
+                (10, 1, Some(12)),
+                (12, 0, None),
+                (11, 1, None),
+                (10, 3, None)
+            ]
+        );
+        assert_eq!(
+            (seat.id, seat.enter, seat.keys.focus_serial()),
+            (None, None, None)
+        );
+        assert_eq!(objects.get(12), Some(Kind::RetiredKeyboard));
+        assert_eq!(objects.get(11), Some(Kind::RetiredPointer));
+        assert_eq!(objects.get(10), Some(Kind::RetiredSeat));
     }
 
     #[test]
