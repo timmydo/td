@@ -75,6 +75,104 @@ pub enum OfferError<E> {
     Transport(E),
 }
 
+/// Events that end an incoming request independently of the source.
+#[derive(Clone, Copy)]
+pub enum Cancel {
+    Focus,
+    Selection,
+    Device,
+    Close,
+    Deferred,
+}
+
+impl Cancel {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Focus => "paste cancelled: focus lost",
+            Self::Selection => "paste cancelled: the selection changed",
+            Self::Device => "paste cancelled: the clipboard went away",
+            Self::Close => "paste cancelled: close requested",
+            Self::Deferred => "paste cancelled: frame storage full",
+        }
+    }
+}
+
+/// One window's source and incoming request have independent lifetimes.
+pub struct Transfers<I, O> {
+    pub offered: Offered<O>,
+    pub paste: Paste<I>,
+}
+
+impl<I, O> Default for Transfers<I, O> {
+    fn default() -> Self {
+        Self {
+            offered: Offered::default(),
+            paste: Paste::default(),
+        }
+    }
+}
+
+impl<I, O> Transfers<I, O> {
+    pub fn pending(&self) -> bool {
+        self.paste.active() || self.offered.sending()
+    }
+
+    pub fn cancel_paste(&mut self, reason: Cancel, notice: impl FnOnce(&'static str)) {
+        if self.paste.cancel() {
+            notice(reason.message());
+        }
+    }
+
+    /// Device loss retires both endpoints. A handler's withdrawal leaves
+    /// the incoming transfer alone. Always report failed restoration.
+    pub fn release<E>(
+        &mut self,
+        cancel: impl FnOnce(O) -> Result<(), E>,
+        mut notice: impl FnMut(&'static str),
+    ) {
+        self.cancel_paste(Cancel::Device, &mut notice);
+        if let Some(transfer) = self.offered.withdraw() {
+            if cancel(transfer).is_err() {
+                notice("clipboard send cancelled: destination restore failed");
+            }
+        }
+    }
+
+    pub fn withdraw<E>(
+        &mut self,
+        cancel: impl FnOnce(O) -> Result<(), E>,
+        notice: impl FnOnce(&'static str),
+    ) {
+        if let Some(transfer) = self.offered.withdraw() {
+            if cancel(transfer).is_err() {
+                notice("clipboard send cancellation failed");
+            }
+        }
+    }
+
+    pub fn write<E>(
+        &mut self,
+        turn: crate::window::Turn,
+        expired: impl FnOnce(&O) -> bool,
+        step: impl FnOnce(&mut O) -> Result<bool, E>,
+        notice: impl FnOnce(&'static str),
+    ) {
+        if self
+            .offered
+            .advance(|outgoing| {
+                if turn.transfer_due(expired(outgoing)) {
+                    step(outgoing)
+                } else {
+                    Ok(false)
+                }
+            })
+            .is_err()
+        {
+            notice("clipboard send failed");
+        }
+    }
+}
+
 /// A window's current offer and one independent delivery, if any.
 pub struct Offered<O> {
     text: Option<Source>,
@@ -304,7 +402,7 @@ pub enum Notice<E> {
 impl<E: core::fmt::Display> Notice<E> {
     pub fn render(self, scratch: &mut [u8; 128]) -> &str {
         match self {
-            Self::FocusLost => "paste cancelled: focus lost",
+            Self::FocusLost => Cancel::Focus.message(),
             Self::Replaced => "paste cancelled: a copy replaced the selection",
             Self::Endpoint(error) => td_alloc::format_into(
                 scratch,
@@ -504,6 +602,81 @@ impl Clipboard for NoClipboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn release_and_withdrawal_retire_each_endpoint_once() -> Result<(), Refusal> {
+        use crate::window::Turn;
+        for release in [true, false] {
+            let mut transfers = Transfers::<u32, u32>::default();
+            transfers.paste.text(
+                Access {
+                    device: true,
+                    focused: true,
+                },
+                true,
+                || Ok(1),
+            )?;
+            transfers.offered.outgoing = Some(2);
+            let mut notices = Vec::new();
+            let mut report = |why| notices.push(why);
+            let cancel = |id| {
+                assert_eq!(id, 2);
+                Err(())
+            };
+            transfers.write(Turn::Busy, |_| false, |_| Err(()), &mut report);
+            if release {
+                transfers.release(cancel, &mut report);
+                transfers.release(cancel, &mut report);
+                assert_eq!(
+                    notices,
+                    [
+                        "paste cancelled: the clipboard went away",
+                        "clipboard send cancelled: destination restore failed"
+                    ]
+                );
+            } else {
+                transfers.withdraw(cancel, &mut report);
+                transfers.withdraw(cancel, &mut report);
+                assert!(transfers.pending());
+                transfers.cancel_paste(Cancel::Focus, &mut report);
+                assert_eq!(
+                    notices,
+                    [
+                        "clipboard send cancellation failed",
+                        "paste cancelled: focus lost"
+                    ]
+                );
+            }
+            assert!(!transfers.pending());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_busy_turn_only_steps_an_expired_send() {
+        use crate::window::Turn;
+        let mut transfers = Transfers::<(), u32>::default();
+        transfers.offered.outgoing = Some(0);
+        let mut notices = Vec::new();
+        for (turn, expired) in [(Turn::Busy, false), (Turn::Idle, false), (Turn::Busy, true)] {
+            transfers.write(
+                turn,
+                |_| expired,
+                |steps| {
+                    *steps += 1;
+                    if expired {
+                        assert_eq!(*steps, 2);
+                        Err(())
+                    } else {
+                        Ok(false)
+                    }
+                },
+                |why| notices.push(why),
+            );
+        }
+        assert_eq!(notices, ["clipboard send failed"]);
+        assert!(!transfers.pending());
+    }
+
     #[test]
     fn delivery_waits_for_idle_and_preserves_the_image_storage() -> Result<(), Refusal> {
         use crate::window::Turn;

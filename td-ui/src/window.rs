@@ -30,7 +30,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use td_widgets::clipboard::{Access, Callback, Offered, Paste, StartError};
+use td_widgets::clipboard::{Access, Callback, Cancel, StartError, Transfers};
 use td_widgets::window::{
     Frame, Painter, Pointer, PointerAction, PointerContext, Press, Repeat, Title, Turn,
 };
@@ -126,12 +126,7 @@ fn keyboard_notice(storage: &dyn td_alloc::Reservations, why: &str) -> Option<St
     td_alloc::format_in(storage, format_args!("keyboard: {why}")).ok()
 }
 
-/// The transfers and the text behind the live source, the window's.
-#[derive(Default)]
-struct Board {
-    offered: Offered<Outgoing>,
-    paste: Paste<Incoming>,
-}
+type Board = Transfers<Incoming, Outgoing>;
 
 /// The window owns no Wayland objects of its own.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -306,10 +301,15 @@ impl<'h, H: Handler> Window<'h, H> {
             return Ok(());
         }
         self.focused = focused;
-        if !focused && self.board.paste.cancel() {
-            self.handler.notice("paste cancelled: focus lost");
+        if !focused {
+            self.cancel_paste(Cancel::Focus);
         }
         self.deliver(Input::Focus(focused))
+    }
+
+    fn cancel_paste(&mut self, reason: Cancel) {
+        self.board
+            .cancel_paste(reason, |why| self.handler.notice(why));
     }
 
     /// Ends a held button without a release.
@@ -475,12 +475,7 @@ impl<'h, H: Handler> Window<'h, H> {
     /// The client's clipboard outcomes: the window's half of each.
     fn clipboard(&mut self, event: ClipboardEvent) {
         match event {
-            ClipboardEvent::Selection => {
-                if self.board.paste.cancel() {
-                    self.handler
-                        .notice("paste cancelled: the selection changed");
-                }
-            }
+            ClipboardEvent::Selection => self.cancel_paste(Cancel::Selection),
             ClipboardEvent::Send(right) => {
                 if let Err(why) = self
                     .board
@@ -503,11 +498,8 @@ impl<'h, H: Handler> Window<'h, H> {
         if self.client.closed() || !self.handler.take_withdrawal() {
             return Ok(());
         }
-        if let Some(transfer) = self.board.offered.withdraw() {
-            if transfer.cancel().is_err() {
-                self.handler.notice("clipboard send cancellation failed");
-            }
-        }
+        self.board
+            .withdraw(Outgoing::cancel, |why| self.handler.notice(why));
         if connected {
             self.client.withdraw_selection()?;
         }
@@ -526,16 +518,8 @@ impl<'h, H: Handler> Window<'h, H> {
     /// The data device went with its seat or its manager: the transfers
     /// end and the text behind the source is dropped.
     fn release_clipboard(&mut self) {
-        if self.board.paste.cancel() {
-            self.handler
-                .notice("paste cancelled: the clipboard went away");
-        }
-        if let Some(transfer) = self.board.offered.withdraw() {
-            if transfer.cancel().is_err() {
-                self.handler
-                    .notice("clipboard send cancelled: destination restore failed");
-            }
-        }
+        self.board
+            .release(Outgoing::cancel, |why| self.handler.notice(why));
     }
 
     /// Steps the pending transfers at the turn's clock: a paste that is
@@ -556,20 +540,12 @@ impl<'h, H: Handler> Window<'h, H> {
             Ok(Some(payload)) => self.deliver(payload.input())?,
             Err(notice) => self.handler.notice(notice.render(&mut [0; 128])),
         }
-        if self
-            .board
-            .offered
-            .advance(|outgoing| {
-                if turn.transfer_due(outgoing.expired(now)) {
-                    outgoing.step(now)
-                } else {
-                    Ok(false)
-                }
-            })
-            .is_err()
-        {
-            self.handler.notice("clipboard send failed");
-        }
+        self.board.write(
+            turn,
+            |outgoing| outgoing.expired(now),
+            |outgoing| outgoing.step(now),
+            |why| self.handler.notice(why),
+        );
         Ok(())
     }
 }
@@ -617,9 +593,7 @@ impl<H: Handler> App for Window<'_, H> {
             // editor drops its own: a handler that keeps the window
             // asks again.
             Handled::CloseRequested => {
-                if self.board.paste.cancel() {
-                    self.handler.notice("paste cancelled: close requested");
-                }
+                self.cancel_paste(Cancel::Close);
                 self.deliver(Input::Close)?;
             }
             Handled::Keyboard(event) => self.keyboard(event)?,
@@ -690,7 +664,7 @@ impl<H: Handler> App for Window<'_, H> {
         let wait = Turn::wait_ms(
             self.client.wait_ms(now),
             self.handler.wait_ms(now),
-            self.board.paste.active() || self.board.offered.sending(),
+            self.board.pending(),
         );
         self.client
             .connection()
@@ -742,9 +716,7 @@ impl<H: Handler> App for Window<'_, H> {
             // write fails. Discard gestures aimed at the old frame.
             self.client.cancel_repeat();
             self.reset_pointer()?;
-            if self.board.paste.cancel() {
-                self.handler.notice("paste cancelled: frame storage full");
-            }
+            self.cancel_paste(Cancel::Deferred);
             self.moved();
             self.hover()?;
         }
