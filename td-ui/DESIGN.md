@@ -56,7 +56,7 @@ startup deadline; and the chrome bands over the raster (`chrome`: the menu
 bar with its drop-down panel, the wrapped text block, the tab strip and the
 status row, which td-editor's scene composes and paints, and the list, text
 entry, button strip and slider later consumers asked for). It mounts the
-compositor's `wire` and `proc_status` sources. It reexports the shared
+compositor's `proc_status` source. It reexports the shared `wire`,
 `font` and `reportable` modules through `td-widgets`, so there is one Unifont face, one wire codec,
 one rule for which characters a report prints and one reading of a
 process's effective uid in the tree, and it owns the 8x16 cell constants every
@@ -275,7 +275,7 @@ td-setup, td-mixer and td-term are built that way. Each stages `td-ui`, `td-widg
 commands, fixed-cell and hint runs, and palette roles),
 `td-encoding` (the control protocol’s hex and framing codecs), `td-pixels`, `td-font`, `td-coverage`, `td-math` and `td-std` (td-ui's pictures, TrueType
 reader, rasterizer, stroker, glyph cache, their arithmetic and its heap facade),
-and `td-compositor` because td-widgets mounts the font and td-ui the wire codec from
+and `td-compositor` because td-widgets mounts the font and wire codec from
 it, beside its own tree. td-portal, td-setup and td-agent stage further
 siblings of their own. In the other direction the compositor's flat
 recipe stages td-ui's `face_file.rs`, td-coverage's `atlas.rs`, `face.rs`,
@@ -307,7 +307,12 @@ The toolkit owns the display connection and theme file paths.
   and bitmap storage. `pinned` allows unlimited attempts. On storage
   refusal the error string is empty. Provenance and licences stay in
   `td-compositor/assets`.
-- `wire`: the compositor's Wayland framing codec, unchanged.
+- `wire` is the compositor's Wayland framing codec. `take_in` admits
+  a complete payload before draining the input. On refusal the stream
+  remains unchanged and the error string is empty. `Cursor::string_ref`
+  and `optional_string_ref` lend validated fields from the message.
+  `Cursor::new_in` takes the reservation policy for owned strings and
+  diagnostics. Refused diagnostics still return an error with empty text.
 - `reportable`: the compositor's report-text predicate, mounted by `td-widgets` from
   `td-compositor/src/reportable.rs` unchanged, which says whether a
   character may appear in a line a reader parses as a record; td-term
@@ -1961,8 +1966,8 @@ and the packed RGB body from the original XRGB storage.
   teardown path (§4 there) are td-pty's. That
   document is the terminal's behavioural specification; this one does not
   restate it.
-- The toolkit mounts the wire codec by exact repository path.
-  `td-widgets` mounts the compositor's font, font data, filter and
+- The toolkit mounts the process status reader by exact repository path.
+  `td-widgets` mounts the compositor's wire codec, font, font data, filter and
   report-text predicate
   for the toolkit and its consumers. A future
   move of their canonical home updates staging, check mappings and every
@@ -2478,8 +2483,8 @@ supplied archive tree.
 
 The confinement tests in td-ui and td-widgets pin their source inventories
 (including each pure
-module under `td-widgets/src/prose/`, the only nested source directory), the two shared
-crate-root source mounts and the four compositor mounts in `td-widgets`, the
+module under `td-widgets/src/prose/`, the only nested source directory), the shared
+crate-root source mount and the five compositor mounts in `td-widgets`, the
 worker's test-only `td-fs` temporary
 directory guard, the absence of ambient I/O in pure modules, that `notices` is
 three embedded texts and the outline face's literal and nothing else, the

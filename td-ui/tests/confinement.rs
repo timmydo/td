@@ -119,7 +119,7 @@ fn source_inventory_and_shared_mounts_are_closed() {
         assert_eq!(
             compact.matches("#[path=").count(),
             match name.as_str() {
-                "lib.rs" => 2,
+                "lib.rs" => 1,
                 "control_worker.rs" => 1,
                 _ => 0,
             },
@@ -278,7 +278,7 @@ fn source_inventory_and_shared_mounts_are_closed() {
             for terminal in ["vt", "vt_keys", "vt_render", "vt_terminfo"] {
                 assert!(compact.contains(&format!("pubusetd_widgets::{terminal};")));
             }
-            for module in ["prose", "raster", "text", "typeface"] {
+            for module in ["prose", "raster", "text", "typeface", "wire"] {
                 assert!(compact.contains(&format!("pubusetd_widgets::{module};")));
             }
             assert!(compact.contains("pubusetd_widgets::filter;"));
@@ -298,7 +298,7 @@ fn source_inventory_and_shared_mounts_are_closed() {
                 assert!(
                     (if matches!(
                         file,
-                        "filter.rs" | "reportable.rs" | "font.rs" | "font_data.rs"
+                        "filter.rs" | "reportable.rs" | "font.rs" | "font_data.rs" | "wire.rs"
                     ) {
                         &widgets
                     } else {

@@ -8,11 +8,10 @@ const SYSTEM_X86_64_RS: &str = include_str!("system-x86-64.rs");
 const MAIN_RS: &str = include_str!("../../../td-portal/src/main.rs");
 
 /// td-portal, the supervised desktop portal service, built as a TARGET recipe
-/// from the checkout's own trees. Its `main.rs` reaches the broker codec, the
-/// token-protected secret store, and the compositor's wire and keyboard
-/// modules by relative `#[path]`, and the engine's sha256 through td-secret;
-/// the file chooser depends on the shared UI toolkit `td-ui` by path, which
-/// uses the compositor's font through td-widgets and mounts its wire codec, and td-secret's sealed-store
+/// from the checkout's own trees. Its `main.rs` reaches the broker codec
+/// and token-protected secret store by relative `#[path]`, and the engine's
+/// sha256 through td-secret. The file chooser uses the compositor's font
+/// and Wayland codec through td-ui and td-widgets. The sealed-store
 /// module runs over the TPM client crate `td-tpm`, also by path; its FIDO2
 /// codecs and HMAC-SHA256 are td-fido's files, by path. Those sibling
 /// trees are staged beside td-portal so cargo compiles exactly what the crate

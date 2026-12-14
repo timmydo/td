@@ -75,7 +75,7 @@ fn widgets_take_no_host_or_embedded_inputs() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     assert!(!root.join("build.rs").exists());
     let mut files = Vec::new();
-    let shared = ["filter", "font", "font_data", "reportable"]
+    let shared = ["filter", "font", "font_data", "reportable", "wire"]
         .map(|name| root.join(format!("../td-compositor/src/{name}.rs")));
     let src = root.join("src");
     let mut paths: Vec<_> = std::fs::read_dir(&src)
@@ -118,7 +118,7 @@ fn widgets_take_no_host_or_embedded_inputs() {
 mod test_fonts;"#;
             assert!(source.contains(FONTS));
             source = source.replacen(FONTS, "", 1);
-            for module in ["filter", "font", "font_data", "reportable"] {
+            for module in ["filter", "font", "font_data", "reportable", "wire"] {
                 let visibility = if module == "font_data" { "" } else { "pub " };
                 let mount = format!(
                     "#[path = \"../../td-compositor/src/{module}.rs\"]\n{visibility}mod {module};"
@@ -199,6 +199,7 @@ mod test_fonts;"#;
                     | "raster.rs"
                     | "text.rs"
                     | "typeface.rs"
+                    | "wire.rs"
             )
         {
             assert_eq!(

@@ -5,7 +5,7 @@ use crate::types::Recipe;
 /// static Cargo build of its own tree with its path dependencies staged
 /// beside it (td-pdf, which reads and interprets the document, and
 /// td-pdf-paint, which paints its tiles), td-compositor for the font and
-/// wire sources td-widgets and td-ui mount, engine for the SHA-256 td-widgets' vt_spec mounts,
+/// wire sources td-widgets mounts, engine for the SHA-256 td-widgets' vt_spec mounts,
 /// td-busd for the portal intake it mounts, the
 /// dev-only td-fs its tests' scratch comes from and td-test-compositor its
 /// native case drives the compositor with, the `td-pdf-view-source` seed

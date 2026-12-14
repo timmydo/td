@@ -88,6 +88,8 @@ sixth, the same way: the compositor and the evaluator mount its
 `vec::Vec`, `collections::BTreeMap` and `sync::Arc`.
 The compositor’s bitmap reader is also mounted by the evaluator and
 by td-widgets. The latter pins its `string::String` and `vec::Vec` imports.
+The shared Wayland wire codec uses the td-std prelude in the compositor
+and td-widgets. Both supply td-alloc as `crate::allocation`.
 
 `td-civil` accepts TZif bytes from its caller. The compositor and time
 service mount its `tzif.rs` with td-std linked, and the recipe library

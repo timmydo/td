@@ -1,3 +1,8 @@
+use crate::allocation::{self, Alloc, Reservations};
+use td_std::prelude::*;
+
+static ADMISSION: Alloc = Alloc::UNLIMITED;
+
 pub const HEADER_SIZE: usize = 8;
 pub const MAX_MESSAGE: usize = u16::MAX as usize;
 
@@ -8,51 +13,55 @@ pub struct Message {
     pub payload: Vec<u8>,
 }
 
-fn read_u32(bytes: &[u8]) -> Result<u32, String> {
-    let raw: [u8; 4] = bytes
-        .get(..4)
-        .ok_or_else(|| "truncated Wayland word".to_string())?
-        .try_into()
-        .map_err(|_| "truncated Wayland word".to_string())?;
-    Ok(u32::from_ne_bytes(raw))
+pub fn header(bytes: &[u8]) -> Result<Option<(u32, u16, usize)>, String> {
+    header_in(&ADMISSION, bytes)
 }
 
-pub fn header(bytes: &[u8]) -> Result<Option<(u32, u16, usize)>, String> {
-    if bytes.len() < HEADER_SIZE {
+fn header_in(
+    admission: &dyn Reservations,
+    bytes: &[u8],
+) -> Result<Option<(u32, u16, usize)>, String> {
+    let Some(header) = bytes.first_chunk::<HEADER_SIZE>() else {
         return Ok(None);
-    }
-    let object = read_u32(
-        bytes
-            .get(..4)
-            .ok_or_else(|| "truncated Wayland object id".to_string())?,
-    )?;
-    let word = read_u32(
-        bytes
-            .get(4..8)
-            .ok_or_else(|| "truncated Wayland header".to_string())?,
-    )?;
+    };
+    let [a, b, c, d, e, f, g, h] = *header;
+    let object = u32::from_ne_bytes([a, b, c, d]);
+    let word = u32::from_ne_bytes([e, f, g, h]);
     let opcode = (word & 0xffff) as u16;
     let size = (word >> 16) as usize;
     if object == 0 {
-        return Err("Wayland object id 0 is invalid".into());
+        return Err(
+            allocation::string_in(admission, "Wayland object id 0 is invalid").unwrap_or_default(),
+        );
     }
     if !(HEADER_SIZE..=MAX_MESSAGE).contains(&size) || !size.is_multiple_of(4) {
-        return Err(format!("invalid Wayland message size {size}"));
+        return Err(allocation::format_in(
+            admission,
+            format_args!("invalid Wayland message size {size}"),
+        )
+        .unwrap_or_default());
     }
     Ok(Some((object, opcode, size)))
 }
 
 pub fn take(bytes: &mut Vec<u8>) -> Result<Option<Message>, String> {
-    let Some((object, opcode, size)) = header(bytes)? else {
+    take_in(&ADMISSION, bytes)
+}
+
+/// Take one complete message. On refusal leave the stream unchanged.
+/// A refused allocation is reported with an empty error string.
+pub fn take_in(
+    admission: &dyn Reservations,
+    bytes: &mut Vec<u8>,
+) -> Result<Option<Message>, String> {
+    let Some((object, opcode, size)) = header_in(admission, bytes)? else {
         return Ok(None);
     };
     if bytes.len() < size {
         return Ok(None);
     }
-    let payload = bytes
-        .get(HEADER_SIZE..size)
-        .ok_or_else(|| "Wayland payload escaped receive buffer".to_string())?
-        .to_vec();
+    let payload = bytes.get(HEADER_SIZE..size).ok_or_else(String::new)?;
+    let payload = allocation::copy_vec(admission, payload).map_err(|_| String::new())?;
     bytes.drain(..size);
     Ok(Some(Message {
         object,
@@ -62,25 +71,41 @@ pub fn take(bytes: &mut Vec<u8>) -> Result<Option<Message>, String> {
 }
 
 pub struct Cursor<'a> {
+    admission: &'a (dyn Reservations + Sync),
     bytes: &'a [u8],
     offset: usize,
 }
 
 impl<'a> Cursor<'a> {
     pub fn new(bytes: &'a [u8]) -> Cursor<'a> {
-        Cursor { bytes, offset: 0 }
+        Self::new_in(&ADMISSION, bytes)
+    }
+
+    /// Charge owned strings and diagnostics to the supplied policy.
+    /// On refusal the error string is empty.
+    pub fn new_in(admission: &'a (dyn Reservations + Sync), bytes: &'a [u8]) -> Self {
+        Cursor {
+            admission,
+            bytes,
+            offset: 0,
+        }
+    }
+
+    fn error(&self, message: &str) -> String {
+        allocation::string_in(self.admission, message).unwrap_or_default()
     }
 
     pub fn u32(&mut self) -> Result<u32, String> {
         let end = self
             .offset
             .checked_add(4)
-            .ok_or_else(|| "Wayland cursor overflow".to_string())?;
-        let value = read_u32(
-            self.bytes
-                .get(self.offset..end)
-                .ok_or_else(|| "truncated Wayland u32".to_string())?,
-        )?;
+            .ok_or_else(|| self.error("Wayland cursor overflow"))?;
+        let raw = self
+            .bytes
+            .get(self.offset..end)
+            .and_then(|field| field.first_chunk::<4>())
+            .ok_or_else(|| self.error("truncated Wayland u32"))?;
+        let value = u32::from_ne_bytes(*raw);
         self.offset = end;
         Ok(value)
     }
@@ -91,14 +116,26 @@ impl<'a> Cursor<'a> {
     }
 
     pub fn string(&mut self) -> Result<String, String> {
+        allocation::string_in(self.admission, self.string_ref()?).map_err(|_| String::new())
+    }
+
+    /// Borrow a validated, non-null string from the message body.
+    pub fn string_ref(&mut self) -> Result<&'a str, String> {
         let length = self.u32()? as usize;
         if length == 0 {
-            return Err("Wayland string has zero length".into());
+            return Err(self.error("Wayland string has zero length"));
         }
         self.string_of_length(length)
     }
 
     pub fn optional_string(&mut self) -> Result<Option<String>, String> {
+        self.optional_string_ref()?
+            .map(|text| allocation::string_in(self.admission, text).map_err(|_| String::new()))
+            .transpose()
+    }
+
+    /// A null string is distinct from a present, empty field.
+    pub fn optional_string_ref(&mut self) -> Result<Option<&'a str>, String> {
         let length = self.u32()? as usize;
         if length == 0 {
             return Ok(None);
@@ -106,43 +143,52 @@ impl<'a> Cursor<'a> {
         self.string_of_length(length).map(Some)
     }
 
-    fn string_of_length(&mut self, length: usize) -> Result<String, String> {
+    fn string_of_length(&mut self, length: usize) -> Result<&'a str, String> {
         let end = self
             .offset
             .checked_add(length)
-            .ok_or_else(|| "Wayland string length overflow".to_string())?;
+            .ok_or_else(|| self.error("Wayland string length overflow"))?;
         let raw = self
             .bytes
             .get(self.offset..end)
-            .ok_or_else(|| "truncated Wayland string".to_string())?;
+            .ok_or_else(|| self.error("truncated Wayland string"))?;
         if raw.last().copied() != Some(0) {
-            return Err("Wayland string lacks its NUL terminator".into());
+            return Err(self.error("Wayland string lacks its NUL terminator"));
         }
         let text = raw
             .get(..raw.len().saturating_sub(1))
-            .ok_or_else(|| "Wayland string underflow".to_string())?;
-        let value =
-            std::str::from_utf8(text).map_err(|e| format!("Wayland string is not UTF-8: {e}"))?;
+            .ok_or_else(|| self.error("Wayland string underflow"))?;
+        let value = core::str::from_utf8(text).map_err(|e| {
+            allocation::format_in(
+                self.admission,
+                format_args!("Wayland string is not UTF-8: {e}"),
+            )
+            .unwrap_or_default()
+        })?;
         let padded = length
             .checked_add(3)
             .map(|sum| sum & !3)
-            .ok_or_else(|| "Wayland string padding overflow".to_string())?;
+            .ok_or_else(|| self.error("Wayland string padding overflow"))?;
         self.offset = self
             .offset
             .checked_add(padded)
-            .ok_or_else(|| "Wayland cursor overflow".to_string())?;
+            .ok_or_else(|| self.error("Wayland cursor overflow"))?;
         if self.offset > self.bytes.len() {
-            return Err("truncated Wayland string padding".into());
+            return Err(self.error("truncated Wayland string padding"));
         }
-        Ok(value.to_string())
+        Ok(value)
     }
 
     pub fn finish(self) -> Result<(), String> {
         if self.offset != self.bytes.len() {
-            return Err(format!(
-                "Wayland request has {} trailing bytes",
-                self.bytes.len().saturating_sub(self.offset)
-            ));
+            return Err(allocation::format_in(
+                self.admission,
+                format_args!(
+                    "Wayland request has {} trailing bytes",
+                    self.bytes.len().saturating_sub(self.offset)
+                ),
+            )
+            .unwrap_or_default());
         }
         Ok(())
     }
@@ -150,6 +196,12 @@ impl<'a> Cursor<'a> {
 
 pub struct Builder {
     bytes: Vec<u8>,
+}
+
+impl Default for Builder {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Builder {
@@ -212,6 +264,7 @@ impl Builder {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -230,6 +283,66 @@ mod tests {
         assert_eq!(cursor.string().unwrap(), "wl_compositor");
         cursor.finish().unwrap();
         assert!(input.is_empty());
+    }
+
+    #[test]
+    fn refused_payload_keeps_both_messages_available() {
+        let mut builder = Builder::new();
+        builder.string("sample").unwrap();
+        let mut bytes = builder.message(4, 5).unwrap();
+        bytes.extend(Builder::new().message(4, 6).unwrap());
+        let saved = bytes.clone();
+        let none = Alloc::new(0);
+        assert_eq!(take_in(&none, &mut bytes), Err(String::new()));
+        assert_eq!(bytes, saved);
+        let first = take_in(&Alloc::new(1), &mut bytes).unwrap().unwrap();
+        assert_eq!(first.opcode, 5);
+        let mut cursor = Cursor::new(&first.payload);
+        let s = cursor.string_ref().unwrap();
+        cursor.finish().unwrap();
+        assert_eq!(s, "sample");
+        assert_eq!(s.as_ptr(), first.payload.get(4..).unwrap().as_ptr());
+        assert_eq!(take_in(&none, &mut bytes).unwrap().unwrap().opcode, 6);
+        assert!(bytes.is_empty());
+    }
+
+    #[test]
+    fn refused_diagnostics_still_reject_malformed_fields() {
+        let none = Alloc::new(0);
+        for body in [
+            &[][..],
+            &[0; 4],
+            &[2, 0, 0, 0, 1, 1, 0, 0],
+            &[2, 0, 0, 0, 255, 0, 0, 0],
+            &[2, 0, 0, 0, 1, 0],
+        ] {
+            assert_eq!(Cursor::new_in(&none, body).string_ref(), Err(String::new()));
+            assert!(!Cursor::new(body).string_ref().unwrap_err().is_empty());
+        }
+        let body = &[2, 0, 0, 0, b'x', 0, 0, 0];
+        assert_eq!(Cursor::new_in(&none, body).string_ref(), Ok("x"));
+        assert_eq!(Cursor::new_in(&none, body).string(), Err(String::new()));
+        assert_eq!(Cursor::new_in(&none, body).finish(), Err(String::new()));
+        let mut bad = vec![0; HEADER_SIZE];
+        assert_eq!(take_in(&none, &mut bad), Err(String::new()));
+        assert_eq!(bad.len(), HEADER_SIZE);
+    }
+
+    #[test]
+    fn optional_fields_borrow_their_bytes_and_validate_padding() {
+        let mut builder = Builder::new();
+        builder.u32(0);
+        builder.string("").unwrap();
+        builder.string("猫").unwrap();
+        let mut cursor = Cursor::new(&builder.bytes);
+        assert_eq!(cursor.optional_string_ref().unwrap(), None);
+        assert_eq!(cursor.optional_string_ref().unwrap(), Some(""));
+        assert_eq!(cursor.string_ref().unwrap(), "猫");
+        cursor.finish().unwrap();
+        let mut builder = Builder::new();
+        builder.string("x").unwrap();
+        builder.bytes.pop();
+        assert!(Cursor::new(&builder.bytes).string_ref().is_err());
     }
 
     #[test]

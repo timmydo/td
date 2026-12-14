@@ -1531,8 +1531,8 @@ td-compositor/src/vm_wire.rs	allocation-macro	9
 td-compositor/src/vm_wire.rs	heap-owner	1
 td-compositor/src/vm_wire.rs	unchecked-growth-or-clone	6
 td-compositor/src/wire.rs	allocating-constructor	1
-td-compositor/src/wire.rs	allocating-conversion	19
-td-compositor/src/wire.rs	allocation-macro	4
+td-compositor/src/wire.rs	allocating-conversion	5
+td-compositor/src/wire.rs	allocation-macro	1
 td-compositor/src/wire.rs	unchecked-growth-or-clone	10
 td-compositor/tools/import-unifont.rs	allocating-constructor	1
 td-compositor/tools/import-unifont.rs	allocating-conversion	6

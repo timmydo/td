@@ -2,8 +2,8 @@ use crate::types::Recipe;
 
 /// td-editor, the Wayland text editor (applications/updates.md#the-mail-and-text-editor), built as
 /// a TARGET recipe from the checkout's own trees. The crate depends on the shared UI toolkit
-/// `td-ui` by path, and td-widgets mounts the compositor's font reader and pinned Unifont face. td-ui mounts the
-/// Wayland wire codec by relative `#[path]`, and embeds the licence notices under
+/// `td-ui` by path. Its dependency td-widgets mounts the compositor's font reader, pinned
+/// Unifont face and Wayland wire codec. The toolkit embeds the licence notices under
 /// `td-compositor/assets` by `include_str!`, so both sibling trees are staged beside td-editor and
 /// cargo compiles exactly what the crate names: the td-taskmgr shape. Its lock lists only itself,
 /// td-calendar, td-civil, td-remote, td-ui (with its td-alloc, td-draw, td-keyboard, td-widgets, td-encoding, td-coverage, td-pixels, td-font, td-math and

@@ -118,9 +118,7 @@ pub use td_widgets::vt_render;
 pub use td_widgets::vt_terminfo;
 pub mod wayland;
 pub mod window;
-#[allow(clippy::new_without_default)]
-#[path = "../../td-compositor/src/wire.rs"]
-pub mod wire;
+pub use td_widgets::wire;
 pub mod xdg;
 
 #[cfg(test)]

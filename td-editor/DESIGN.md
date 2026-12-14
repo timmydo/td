@@ -1398,8 +1398,9 @@ moved out of it, named from the repository root:
 | `ui.rs` | Reference for pure rendering and input models, not a toolkit or the editor's state model. |
 
 Version 1 shared `font.rs`, `font_data.rs` and `wire.rs` through explicit
-source-module paths, as td-portal still does. The font mounts live in
-`td-widgets`, the wire mount in `td-ui`, the shared UI toolkit (`td-ui/DESIGN.md`), which td-editor names as
+source-module paths. All three mounts live in `td-widgets`, which keeps
+`font_data` private. The shared UI toolkit (`td-ui/DESIGN.md`) reexports
+`font` and `wire`. The editor names the toolkit as
 the sibling path dependency `td-ui = { path = "../td-ui" }` (its other
 one, td-civil, dates the directory listing); the crate root
 re-exports `td_ui::font` and `td_ui::wire`, so the editor neither copies
@@ -2195,7 +2196,7 @@ failure and keyboard failure are not recovery mechanisms: scratch text is
 memory-only and may be lost. Users must not keep important text here.
 
 The adapter frames requests and events with `td_ui::wire` (the compositor's
-`wire.rs`, mounted by td-ui and never copied) and is td-ui's `client::App`:
+`wire.rs`, mounted by td-widgets and never copied) and is td-ui's `client::App`:
 `td_ui::client::run` drives the connection, and the client owns the object
 table, the toplevel surface, its buffers, the seat with its keyboard and
 pointer, and the pointer image; the codec and the client are staged with the

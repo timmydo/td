@@ -55,6 +55,8 @@ pub mod vt;
 pub mod vt_keys;
 pub mod vt_render;
 pub mod vt_terminfo;
+#[path = "../../td-compositor/src/wire.rs"]
+pub mod wire;
 
 #[cfg(test)]
 #[allow(

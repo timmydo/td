@@ -287,7 +287,7 @@ const PULSE: &[(&str, &str)] = &[
 ];
 
 /// td-std, the heap facade the mounted DEFLATE and PNG encoders, td-font's
-/// sfnt reader, td-coverage's rasterizer, atlas and face, and the Unifont reader (and,
+/// sfnt reader, td-coverage's rasterizer, atlas and face, the wire codec and the Unifont reader (and,
 /// in the session tests, td-inflate's gzip.rs) name their types through:
 /// compiled to an rlib both builds link, as td-pulse's is.
 const STD: &[(&str, &str)] = &[(
