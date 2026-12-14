@@ -26,29 +26,20 @@ use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
-use td_widgets::client::{keyboard_message, Globals, KeyboardMessage};
+use td_widgets::client::{keyboard_message, Globals, KeyboardMessage, Objects};
 
 static EVENT_STORAGE: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 
-/// The fixed ids every consumer publishes in this order: the display and
-/// registry the server owns, the initial sync callback, the three bound
-/// globals, then the surface, its xdg role and its toplevel. Dynamic ids
-/// start right after; libwayland's server refuses a gap.
-pub const DISPLAY: u32 = 1;
-pub const REGISTRY: u32 = 2;
-pub const SYNC: u32 = 3;
-pub const COMPOSITOR: u32 = 4;
-pub const SHM: u32 = 5;
-pub const WM: u32 = 6;
-pub const SURFACE: u32 = 7;
-pub const XDG_SURFACE: u32 = 8;
-pub const TOPLEVEL: u32 = 9;
-const DYNAMIC: usize = 10;
+fn event_error(reason: &str) -> String {
+    td_alloc::string_in(&EVENT_STORAGE, reason).unwrap_or_default()
+}
+
 /// `xdg_toplevel.state.activated`.
 const ACTIVATED: u32 = 4;
-/// The client id table: slots are reused only after `wl_display.delete_id`.
-pub const OBJECTS: usize = 128;
-pub use td_widgets::client::{GLOBALS, NAME_BYTES};
+pub use td_widgets::client::{
+    Kind, Tag, COMPOSITOR, DISPLAY, GLOBALS, NAME_BYTES, OBJECTS, REGISTRY, SHM, SURFACE, SYNC,
+    TOPLEVEL, WM, XDG_SURFACE,
+};
 /// At most this many backing files stay live; a busy one is never rewritten.
 pub const BUFFERS: usize = 3;
 pub use td_draw::{Changed, DAMAGE_BANDS};
@@ -57,40 +48,6 @@ pub const MESSAGES_PER_TURN: usize = 256;
 /// The first buffer must be submitted this soon after the registry request.
 pub const INITIAL_DEADLINE: Duration = Duration::from_secs(20);
 const CURSOR_BYTES: usize = CURSOR_WIDTH * CURSOR_HEIGHT * 4;
-
-/// A consumer's own object kinds in the shared table.
-pub trait Tag: Copy + Eq + std::fmt::Debug {
-    /// The object was destroyed and its slot waits for `delete_id`.
-    fn retired(self) -> bool;
-}
-
-/// What a client id slot holds.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Kind<T> {
-    Free,
-    Fixed,
-    Pool,
-    Buffer,
-    Frame,
-    Retired,
-    RetiredBuffer,
-    CursorSurface,
-    CursorBuffer,
-    Seat,
-    RetiredSeat,
-    Keyboard,
-    RetiredKeyboard,
-    Pointer,
-    RetiredPointer,
-    DataManager(Board),
-    DataDevice(Board),
-    RetiredDataDevice(Board),
-    DataSource(Board),
-    RetiredDataSource(Board),
-    DataSync(Board),
-    RetiredDataSync(Board),
-    App(T),
-}
 
 /// One SHM buffer over its own unlinked backing file.
 pub struct Buffer {
@@ -232,7 +189,7 @@ pub struct Client<T: Tag> {
     connection: Connection,
     globals: Globals,
     required: Vec<u32>,
-    objects: [Kind<T>; OBJECTS],
+    objects: Objects<T>,
     buffers: Vec<Buffer>,
     repaint: td_draw::Repaint,
     configured: bool,
@@ -383,22 +340,6 @@ impl Data {
     }
 }
 
-impl<T> Kind<T> {
-    /// The board a selection object serves, for the selection kinds.
-    fn board(&self) -> Option<Board> {
-        match self {
-            Kind::DataManager(board)
-            | Kind::DataDevice(board)
-            | Kind::RetiredDataDevice(board)
-            | Kind::DataSource(board)
-            | Kind::RetiredDataSource(board)
-            | Kind::DataSync(board)
-            | Kind::RetiredDataSync(board) => Some(*board),
-            _ => None,
-        }
-    }
-}
-
 /// A board's outcome, under the variant that names it.
 fn outcome(board: Board, event: ClipboardEvent) -> Handled {
     match board {
@@ -421,16 +362,11 @@ impl<T: Tag> Client<T> {
         temporary: PathBuf,
         pool_diagnostics: td_alloc::Alloc,
     ) -> Result<Self> {
-        let mut objects = [Kind::Free; OBJECTS];
-        objects
-            .get_mut(..DYNAMIC)
-            .ok_or("object table")?
-            .fill(Kind::Fixed);
         Ok(Self {
             connection: Connection::new(stream)?,
             globals: Globals::default(),
             required: Vec::new(),
-            objects,
+            objects: Objects::default(),
             buffers: Vec::with_capacity(BUFFERS),
             repaint: td_draw::Repaint::default(),
             configured: false,
@@ -505,7 +441,7 @@ impl<T: Tag> Client<T> {
             board.offer_ref(&EVENT_STORAGE, message)?;
             return Ok(false);
         }
-        match (self.objects.get(message.object as usize), message.opcode) {
+        match (self.objects.get(message.object), message.opcode) {
             (Some(Kind::Keyboard | Kind::RetiredKeyboard), 0) => {
                 keyboard_message(&EVENT_STORAGE, message)?;
                 Ok(true)
@@ -588,46 +524,25 @@ impl<T: Tag> Client<T> {
     }
 
     fn allocate_kind(&mut self, kind: Kind<T>) -> Result<u32> {
-        let (id, slot) = self
-            .objects
-            .iter_mut()
-            .enumerate()
-            .skip(DYNAMIC)
-            .find(|(_, k)| **k == Kind::Free)
-            .ok_or("Wayland object budget (waiting for delete_id)")?;
-        *slot = kind;
-        u32::try_from(id).map_err(error)
+        self.objects.allocate(kind).map_err(event_error)
     }
 
     /// What the slot `id` holds.
     pub fn kind(&self, id: u32) -> Result<Kind<T>> {
         self.objects
-            .get(id as usize)
-            .copied()
-            .ok_or("unknown Wayland object".into())
+            .get(id)
+            .ok_or_else(|| event_error("unknown Wayland object"))
     }
 
     /// Re-tags one of the consumer's own objects, typically as retired
     /// once its destroy request went out; a slot the client owns, or a
     /// free one, is refused, so a consumer cannot free or fix a slot.
     pub fn set_tag(&mut self, id: u32, tag: T) -> Result<()> {
-        let slot = self
-            .objects
-            .get_mut(id as usize)
-            .ok_or("unknown Wayland object")?;
-        if !matches!(slot, Kind::App(_)) {
-            return Err("not the consumer's Wayland object".into());
-        }
-        *slot = Kind::App(tag);
-        Ok(())
+        self.objects.set_tag(id, tag).map_err(event_error)
     }
 
-    fn set_kind(&mut self, id: u32, kind: Kind<T>) -> Result<()> {
-        *self
-            .objects
-            .get_mut(id as usize)
-            .ok_or("unknown Wayland object")? = kind;
-        Ok(())
+    fn retire(&mut self, id: u32) -> Result<()> {
+        self.objects.retire(id).map_err(event_error)
     }
 
     /// The id and version of the lowest-numbered global called `name`
@@ -793,7 +708,7 @@ impl<T: Tag> Client<T> {
     fn release_keyboard(&mut self) -> Result<()> {
         if let Some(device) = self.keyboard.take() {
             self.connection.words(device, 0, &[])?;
-            self.set_kind(device, Kind::RetiredKeyboard)?;
+            self.retire(device)?;
         }
         self.input = Input::default();
         self.focus_serial = None;
@@ -804,7 +719,7 @@ impl<T: Tag> Client<T> {
     fn release_pointer(&mut self) -> Result<()> {
         if let Some(device) = self.pointer.take() {
             self.connection.words(device, 1, &[])?;
-            self.set_kind(device, Kind::RetiredPointer)?;
+            self.retire(device)?;
         }
         self.enter = None;
         Ok(())
@@ -818,7 +733,7 @@ impl<T: Tag> Client<T> {
         self.release_data(Board::Primary)?;
         if let Some(seat) = self.seat.take() {
             self.connection.words(seat, 3, &[])?;
-            self.set_kind(seat, Kind::RetiredSeat)?;
+            self.retire(seat)?;
         }
         Ok(())
     }
@@ -975,7 +890,7 @@ impl<T: Tag> Client<T> {
     /// Destroys a source; its id waits for `delete_id`.
     fn destroy_source(&mut self, board: Board, id: u32) -> Result<()> {
         self.connection.words(id, board.destroy_source(), &[])?;
-        self.set_kind(id, Kind::RetiredDataSource(board))
+        self.retire(id)
     }
 
     /// Destroys a server offer once; the caller queues the barrier its id
@@ -1043,7 +958,7 @@ impl<T: Tag> Client<T> {
                 data.offers.remove(&offer);
             }
         }
-        self.set_kind(id, Kind::RetiredDataSync(board))?;
+        self.retire(id)?;
         self.queue_barrier(board)
     }
 
@@ -1076,7 +991,7 @@ impl<T: Tag> Client<T> {
         let device = self.board_mut(board).and_then(|d| d.device.take());
         if let Some(device) = device {
             self.connection.words(device, board.release(), &[])?;
-            self.set_kind(device, Kind::RetiredDataDevice(board))?;
+            self.retire(device)?;
         }
         Ok(())
     }
@@ -1480,7 +1395,7 @@ impl<T: Tag> Client<T> {
         self.connection
             .words(pool, 0, &[buffer, 0, width, height, stride, 0])?;
         self.connection.words(pool, 1, &[])?;
-        self.set_kind(pool, Kind::Retired)?;
+        self.retire(pool)?;
         // Establish the cursor role before publishing its first buffer.
         self.connection.words(device, 0, &[serial, surface, 0, 0])?;
         self.connection.words(surface, 1, &[buffer, 0, 0])?;
@@ -1584,7 +1499,7 @@ impl<T: Tag> Client<T> {
             if let Some(index) = free {
                 let old = self.buffers.remove(index);
                 self.connection.words(old.id, 0, &[])?;
-                self.set_kind(old.id, Kind::RetiredBuffer)?;
+                self.retire(old.id)?;
             }
             match self.frame_retry.backing(&self.temporary, size) {
                 Ok(file) => Some(file),
@@ -1740,7 +1655,7 @@ impl<T: Tag> Client<T> {
             ],
         )?;
         self.connection.words(pool, 1, &[])?;
-        self.set_kind(pool, Kind::Retired)?;
+        self.retire(pool)?;
         let index = self.buffers.len();
         self.buffers.push(Buffer {
             id: buffer,
@@ -1776,23 +1691,9 @@ impl<T: Tag> Client<T> {
             }
             (DISPLAY, 1) => {
                 let id = cursor.u32()?;
-                let retired = match self.kind(id)? {
-                    Kind::Retired
-                    | Kind::RetiredBuffer
-                    | Kind::RetiredSeat
-                    | Kind::RetiredKeyboard
-                    | Kind::RetiredPointer
-                    | Kind::RetiredDataDevice(_)
-                    | Kind::RetiredDataSource(_)
-                    | Kind::RetiredDataSync(_) => true,
-                    Kind::App(tag) => tag.retired(),
-                    _ => false,
-                };
-                if !retired {
-                    return Err("unexpected delete_id".into());
-                }
-                self.set_kind(id, Kind::Free)?;
-                Handled::Done
+                cursor.finish()?;
+                self.objects.delete(id).map_err(event_error)?;
+                return Ok(Handled::Done);
             }
             (REGISTRY, 0) => {
                 self.globals.announce_in(&EVENT_STORAGE, &message.payload)?;
@@ -1822,7 +1723,7 @@ impl<T: Tag> Client<T> {
             }
             (SYNC, 0) if !self.bound => {
                 cursor.u32()?;
-                self.set_kind(SYNC, Kind::Retired)?;
+                self.retire(SYNC)?;
                 cursor.finish()?;
                 self.initialize()?;
                 return Ok(Handled::Bound);
@@ -1904,7 +1805,7 @@ impl<T: Tag> Client<T> {
             (id, 0) if self.kind(id)? == Kind::Frame && self.callback == Some(id) => {
                 cursor.u32()?;
                 self.callback = None;
-                self.set_kind(id, Kind::Retired)?;
+                self.retire(id)?;
                 Handled::FrameDone
             }
             (id, 0) if self.kind(id)? == Kind::Buffer => {

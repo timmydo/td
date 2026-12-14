@@ -1,8 +1,186 @@
-//! Wayland registry and keyboard event handling for display clients.
+//! Wayland object lifetimes, registry and keyboard events.
 
+use crate::data::Board;
 use crate::wire::{Cursor, Message};
 use td_keyboard::{keyboard::Modifiers, repeat::MAX_DOWN};
 use td_std::{string::String, vec::Vec};
+
+/// The fixed ids every consumer publishes in this order: the display and
+/// registry the server owns, the initial sync callback, the three bound
+/// globals, then the surface, its xdg role and its toplevel. Dynamic ids
+/// start right after; libwayland's server refuses a gap.
+pub const DISPLAY: u32 = 1;
+pub const REGISTRY: u32 = 2;
+pub const SYNC: u32 = 3;
+pub const COMPOSITOR: u32 = 4;
+pub const SHM: u32 = 5;
+pub const WM: u32 = 6;
+pub const SURFACE: u32 = 7;
+pub const XDG_SURFACE: u32 = 8;
+pub const TOPLEVEL: u32 = 9;
+const DYNAMIC: usize = TOPLEVEL as usize + 1;
+
+/// The client id table. Slots wait for wl_display.delete_id before reuse.
+pub const OBJECTS: usize = 128;
+
+/// A consumer's own object kinds in the shared table.
+pub trait Tag: Copy + Eq + core::fmt::Debug {
+    /// The object was destroyed and its slot waits for `delete_id`.
+    fn retired(self) -> bool;
+}
+
+/// What a client id slot holds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Kind<T> {
+    Free,
+    Fixed,
+    Pool,
+    Buffer,
+    Frame,
+    Retired,
+    RetiredBuffer,
+    CursorSurface,
+    CursorBuffer,
+    Seat,
+    RetiredSeat,
+    Keyboard,
+    RetiredKeyboard,
+    Pointer,
+    RetiredPointer,
+    DataManager(Board),
+    DataDevice(Board),
+    RetiredDataDevice(Board),
+    DataSource(Board),
+    RetiredDataSource(Board),
+    DataSync(Board),
+    RetiredDataSync(Board),
+    App(T),
+}
+
+impl<T> Kind<T> {
+    /// The board a selection object serves, for the selection kinds.
+    pub fn board(&self) -> Option<Board> {
+        match self {
+            Kind::DataManager(board)
+            | Kind::DataDevice(board)
+            | Kind::RetiredDataDevice(board)
+            | Kind::DataSource(board)
+            | Kind::RetiredDataSource(board)
+            | Kind::DataSync(board)
+            | Kind::RetiredDataSync(board) => Some(*board),
+            _ => None,
+        }
+    }
+}
+
+pub struct Objects<T: Tag> {
+    slots: [Kind<T>; OBJECTS],
+}
+
+impl<T: Tag> Default for Objects<T> {
+    fn default() -> Self {
+        Self {
+            slots: core::array::from_fn(|id| {
+                if id < DYNAMIC {
+                    Kind::Fixed
+                } else {
+                    Kind::Free
+                }
+            }),
+        }
+    }
+}
+
+impl<T: Tag> Objects<T> {
+    pub fn get(&self, id: u32) -> Option<Kind<T>> {
+        self.slots.get(id as usize).copied()
+    }
+
+    fn slot(&mut self, id: u32) -> Result<&mut Kind<T>, &'static str> {
+        self.slots
+            .get_mut(id as usize)
+            .ok_or("unknown Wayland object")
+    }
+
+    /// Allocate the lowest free dynamic id for a live object.
+    pub fn allocate(&mut self, kind: Kind<T>) -> Result<u32, &'static str> {
+        if !matches!(
+            kind,
+            Kind::Pool
+                | Kind::Buffer
+                | Kind::Frame
+                | Kind::CursorSurface
+                | Kind::CursorBuffer
+                | Kind::Seat
+                | Kind::Keyboard
+                | Kind::Pointer
+                | Kind::DataManager(_)
+                | Kind::DataDevice(_)
+                | Kind::DataSource(_)
+                | Kind::DataSync(_)
+                | Kind::App(_)
+        ) {
+            return Err("invalid initial Wayland object kind");
+        }
+        let (id, slot) = self
+            .slots
+            .iter_mut()
+            .enumerate()
+            .skip(DYNAMIC)
+            .find(|(_, k)| **k == Kind::Free)
+            .ok_or("Wayland object budget (waiting for delete_id)")?;
+        *slot = kind;
+        Ok(id as u32)
+    }
+
+    pub fn set_tag(&mut self, id: u32, tag: T) -> Result<(), &'static str> {
+        let slot = self.slot(id)?;
+        if !matches!(slot, Kind::App(_)) {
+            return Err("not the consumer's Wayland object");
+        }
+        *slot = Kind::App(tag);
+        Ok(())
+    }
+
+    /// Keep a destroyed object's schema until the server acknowledges it.
+    pub fn retire(&mut self, id: u32) -> Result<(), &'static str> {
+        let slot = self.slot(id)?;
+        *slot = match *slot {
+            Kind::Fixed if id == SYNC => Kind::Retired,
+            Kind::Pool | Kind::Frame => Kind::Retired,
+            Kind::Buffer => Kind::RetiredBuffer,
+            Kind::Seat => Kind::RetiredSeat,
+            Kind::Keyboard => Kind::RetiredKeyboard,
+            Kind::Pointer => Kind::RetiredPointer,
+            Kind::DataDevice(board) => Kind::RetiredDataDevice(board),
+            Kind::DataSource(board) => Kind::RetiredDataSource(board),
+            Kind::DataSync(board) => Kind::RetiredDataSync(board),
+            _ => return Err("unexpected Wayland object retirement"),
+        };
+        Ok(())
+    }
+
+    pub fn delete(&mut self, id: u32) -> Result<(), &'static str> {
+        let slot = self.slot(id)?;
+        let retired = match *slot {
+            Kind::Retired
+            | Kind::RetiredBuffer
+            | Kind::RetiredSeat
+            | Kind::RetiredKeyboard
+            | Kind::RetiredPointer
+            | Kind::RetiredDataDevice(_)
+            | Kind::RetiredDataSource(_)
+            | Kind::RetiredDataSync(_) => true,
+            Kind::App(tag) => tag.retired(),
+            _ => false,
+        };
+        if !retired {
+            return Err("unexpected delete_id");
+        }
+        *slot = Kind::Free;
+        Ok(())
+    }
+}
 
 /// A registry is ordered by numeric name, even for out-of-order announcements.
 #[derive(Debug, Default)]
@@ -138,6 +316,64 @@ pub fn keyboard_message<'a>(
 mod tests {
     use super::*;
     use td_alloc::Alloc;
+
+    impl Tag for bool {
+        fn retired(self) -> bool {
+            self
+        }
+    }
+
+    #[test]
+    fn retirement_preserves_each_event_schema_until_delete() {
+        use Kind::*;
+        let mut table = Objects::<bool>::default();
+        assert!(table.retire(DISPLAY).is_err());
+        table.retire(SYNC).unwrap();
+        table.delete(SYNC).unwrap();
+        for (kind, retired) in [
+            (Pool, Retired),
+            (Frame, Retired),
+            (Buffer, RetiredBuffer),
+            (Seat, RetiredSeat),
+            (Keyboard, RetiredKeyboard),
+            (Pointer, RetiredPointer),
+            (
+                DataDevice(Board::Clipboard),
+                RetiredDataDevice(Board::Clipboard),
+            ),
+            (
+                DataSource(Board::Primary),
+                RetiredDataSource(Board::Primary),
+            ),
+            (DataSync(Board::Primary), RetiredDataSync(Board::Primary)),
+        ] {
+            let id = table.allocate(kind).unwrap();
+            assert_eq!(id, DYNAMIC as u32);
+            assert!(table.delete(id).is_err());
+            assert!(table.set_tag(id, true).is_err());
+            table.retire(id).unwrap();
+            assert_eq!(table.get(id), Some(retired));
+            assert!(table.retire(id).is_err());
+            assert_eq!(table.get(id), Some(retired));
+            table.delete(id).unwrap();
+            assert!(table.delete(id).is_err());
+        }
+    }
+
+    #[test]
+    fn exhaustion_counts_retired_slots_and_reuses_only_acknowledged_ids() {
+        let mut table = Objects::<bool>::default();
+        assert!(table.allocate(Kind::Free).is_err());
+        assert!(table.allocate(Kind::Retired).is_err());
+        for id in DYNAMIC..OBJECTS {
+            assert_eq!(table.allocate(Kind::App(false)), Ok(id as u32));
+        }
+        let last = (OBJECTS - 1) as u32;
+        table.set_tag(last, true).unwrap();
+        assert!(table.allocate(Kind::Frame).is_err());
+        table.delete(last).unwrap();
+        assert_eq!(table.allocate(Kind::Frame), Ok(last));
+    }
 
     fn global(id: u32, name: &str, version: u32) -> Vec<u8> {
         let mut body = crate::wire::Builder::new();

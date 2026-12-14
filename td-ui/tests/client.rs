@@ -647,6 +647,7 @@ fn consumer_objects_are_handed_back_untouched_and_retire_through_their_tag() {
     assert_eq!(p.unhandled, 2);
     assert!(p.event(message(DISPLAY, 1, &[live])).is_err());
     p.client.set_tag(live, Mark::Gone).unwrap();
+    assert!(p.event(message(DISPLAY, 1, &[live, 0])).is_err());
     assert_eq!(p.client.kind(live).unwrap(), Kind::App(Mark::Gone));
     p.event(message(DISPLAY, 1, &[live])).unwrap();
     assert_eq!(p.client.kind(live).unwrap(), Kind::Free);

@@ -1773,7 +1773,9 @@ and the packed RGB body from the original XRGB storage.
   another thread (td-term's PTY output) wakes the loop when it sends
   instead of being served on a short wait. A waker whose connection has
   gone reports an error, without a `SIGPIPE`, rather than blocking.
-- The client's table is dense: the fixed ids 1 through 9 are published in
+- The no_std `td-widgets::client::Objects` table preserves the kind of a
+  retired device until a complete `delete_id` releases the slot.
+  The table is dense. The fixed ids 1 through 9 are published in
   order before any dynamic id from 10, a slot is reused only after
   `delete_id` (for a consumer's object, only when its tag says it is
   retired), and exhaustion is a diagnostic. A consumer allocates and re-tags
