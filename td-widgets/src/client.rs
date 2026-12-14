@@ -293,6 +293,30 @@ impl Toplevel {
     }
 }
 
+/// Versions negotiated before publishing the fixed ids and optional seat.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Versions {
+    pub compositor: u32,
+    pub seat: Option<u32>,
+}
+
+/// The same registry request carries both required and optional binds.
+/// The sender completes the message to check any refused word.
+pub fn bind_request_in<'a>(
+    admission: &'a (dyn td_alloc::Reservations + Sync),
+    global: u32,
+    name: &str,
+    version: u32,
+    id: u32,
+) -> Result<crate::wire::Builder<'a>, String> {
+    let mut body = crate::wire::Builder::new_in(admission);
+    body.u32(global);
+    body.string(name)?;
+    body.u32(version);
+    body.u32(id);
+    Ok(body)
+}
+
 /// A registry is ordered by numeric name, even for out-of-order announcements.
 #[derive(Debug, Default)]
 pub struct Globals {
@@ -340,6 +364,19 @@ impl Globals {
             .map_err(|_| String::new())?;
         self.entries.sort_unstable_by_key(|entry| entry.0);
         Ok(())
+    }
+
+    /// Prefer wl_compositor v6 only when scale events were requested.
+    /// Bind the lowest seat offering at least v5, capped at v7.
+    pub fn versions(&self, prefer_buffer_scale: bool) -> Versions {
+        Versions {
+            compositor: if prefer_buffer_scale && self.find("wl_compositor", 6).is_some() {
+                6
+            } else {
+                4
+            },
+            seat: self.find("wl_seat", 5).map(|(_, version)| version.min(7)),
+        }
     }
 
     pub fn required(&self) -> &[u32] {
@@ -739,6 +776,65 @@ mod tests {
         body.u32(version);
         let mut bytes = body.message(2, 0).unwrap();
         crate::wire::take(&mut bytes).unwrap().unwrap().payload
+    }
+
+    #[test]
+    fn startup_chooses_the_lowest_eligible_seat_and_opts_into_scale() {
+        let unlimited = td_alloc::Alloc::UNLIMITED;
+        let mut globals = Globals::default();
+        for (id, name, v) in [(1, "wl_seat", 4), (3, "wl_compositor", 5)] {
+            globals
+                .announce_in(&unlimited, &global(id, name, v))
+                .unwrap();
+        }
+        assert_eq!(
+            globals.versions(true),
+            Versions {
+                compositor: 4,
+                seat: None
+            }
+        );
+        globals
+            .announce_in(&unlimited, &global(4, "wl_compositor", 8))
+            .unwrap();
+        globals
+            .announce_in(&unlimited, &global(7, "wl_seat", 12))
+            .unwrap();
+        assert_eq!(
+            globals.versions(false),
+            Versions {
+                compositor: 4,
+                seat: Some(7)
+            }
+        );
+        globals
+            .announce_in(&unlimited, &global(5, "wl_seat", 5))
+            .unwrap();
+        assert_eq!(
+            globals.versions(true),
+            Versions {
+                compositor: 6,
+                seat: Some(5)
+            }
+        );
+    }
+
+    #[test]
+    fn registry_bind_has_four_fields_or_fails_before_transmission() {
+        let make = |admission: &td_alloc::Alloc| {
+            bind_request_in(admission, 5, "wl_seat", 7, 10)?.message(REGISTRY, 0)
+        };
+        assert_eq!(make(&td_alloc::Alloc::new(0)), Err(String::new()));
+        let unlimited = td_alloc::Alloc::UNLIMITED;
+        let mut bytes = make(&unlimited).unwrap();
+        let m = crate::wire::take(&mut bytes).unwrap().unwrap();
+        assert_eq!((m.object, m.opcode), (REGISTRY, 0));
+        let mut cursor = Cursor::new(&m.payload);
+        assert_eq!(cursor.u32(), Ok(5));
+        assert_eq!(cursor.string_ref(), Ok("wl_seat"));
+        assert_eq!(cursor.u32(), Ok(7));
+        assert_eq!(cursor.u32(), Ok(10));
+        assert_eq!(cursor.finish(), Ok(()));
     }
 
     #[test]

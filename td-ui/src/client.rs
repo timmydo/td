@@ -25,9 +25,9 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use td_widgets::client::{
-    display_message, empty_event, event_word, frame_slot, keyboard_message, preferred_scale_in,
-    seat_message, unexpected_event_in, DisplayMessage, FrameSlot, Globals, KeyboardMessage,
-    Objects, SeatMessage,
+    bind_request_in, display_message, empty_event, event_word, frame_slot, keyboard_message,
+    preferred_scale_in, seat_message, unexpected_event_in, DisplayMessage, FrameSlot, Globals,
+    KeyboardMessage, Objects, SeatMessage,
 };
 
 static EVENT_STORAGE: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
@@ -587,11 +587,7 @@ impl<T: Tag> Client<T> {
         version: u32,
         id: u32,
     ) -> Result<()> {
-        let mut body = Builder::new();
-        body.u32(global);
-        body.string(name)?;
-        body.u32(version);
-        body.u32(id);
+        let body = bind_request_in(&EVENT_STORAGE, global, name, version, id)?;
         connection.send(REGISTRY, 0, body, None)
     }
 
@@ -605,24 +601,17 @@ impl<T: Tag> Client<T> {
     }
 
     fn initialize(&mut self) -> Result<()> {
-        let version = if self.prefer_buffer_scale && self.find_global("wl_compositor", 6).is_some()
-        {
-            6
-        } else {
-            4
-        };
-        self.bind("wl_compositor", version, COMPOSITOR)?;
+        let versions = self.globals.versions(self.prefer_buffer_scale);
+        self.bind("wl_compositor", versions.compositor, COMPOSITOR)?;
         self.bind("wl_shm", 1, SHM)?;
         self.bind("xdg_wm_base", 1, WM)?;
         // Fill fixed ids 7..9 before any dynamic id is published.
         self.connection.words(COMPOSITOR, 0, &[SURFACE])?;
         self.connection.words(WM, 2, &[XDG_SURFACE, SURFACE])?;
         self.connection.words(XDG_SURFACE, 1, &[TOPLEVEL])?;
-        // The lowest seat offering v5, capped to v7; a consumer that needs
-        // one checks `seat` when it is told `Bound`.
-        if let Some((_, version)) = self.find_global("wl_seat", 5) {
+        if let Some(version) = versions.seat {
             let seat = self.allocate_kind(Kind::Seat)?;
-            self.bind("wl_seat", version.min(7), seat)?;
+            self.bind("wl_seat", version, seat)?;
             self.seat = Some(seat);
         }
         // One seat-bound data device over core v3, capped there and not

@@ -1811,10 +1811,7 @@ and the packed RGB body from the original XRGB storage.
   retired), and exhaustion is a diagnostic. A consumer allocates and re-tags
   only its own objects: the client's slots and free ones refuse `set_tag`,
   so no consumer can free, fix or double-allocate an id. At most 128 live
-  registry entries of at most 256 bytes each. The no_std `Globals`
-  table reserves space before binding, records required names in successful
-  bind order and retains them on removal until the consumer explicitly
-  forgets them. An invalid event, an
+  registry entries of at most 256 bytes each. An invalid event, an
   unexpected `delete_id`, a protocol error, or the removal of a required
   global the consumer does not forget ends the connection with a diagnostic.
   The no_std `td_widgets::client::display_message` checks the whole
@@ -1861,8 +1858,12 @@ and the packed RGB body from the original XRGB storage.
   unchanged and supplies no size.
 - The no_std `td-widgets::client::Globals` table validates a complete
   registry announcement before copying the name or adding an entry.
-  It keeps up to `GLOBALS` entries in numeric order. The client reserves
-  a required binding's slot before sending the bind request.
+  It keeps up to `GLOBALS` entries in numeric order. It reserves space
+  before binding, records required names in successful bind order and
+  retains them on removal until the consumer explicitly forgets them.
+  It selects compositor v6 only for requested scale events when available,
+  otherwise v4. Required and optional binds use the same no_std request
+  builder.
 - The seat is bound on the initial roundtrip, after the toplevel: the lowest
   global offering `wl_seat` v5 or newer, at the lesser of its version and 7,
   and marked required; without one the client is still bound and the
