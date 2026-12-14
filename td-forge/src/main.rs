@@ -293,6 +293,30 @@ fn run() -> Result<(), Failure> {
             out,
         );
     }
+    if command == "review-base" {
+        let (Some(topic), Some(expected), Some(target), Some(against), None) = (
+            args.next(),
+            args.next(),
+            args.next(),
+            args.next(),
+            args.next(),
+        ) else {
+            return Err(Failure::Usage);
+        };
+        return repository::review_base(
+            &admission,
+            Path::new(&path),
+            (
+                topic.to_str().ok_or(Failure::Usage)?,
+                expected.to_str().ok_or(Failure::Usage)?,
+            ),
+            (
+                target.to_str().ok_or(Failure::Usage)?,
+                against.to_str().ok_or(Failure::Usage)?,
+            ),
+            out,
+        );
+    }
     if command == "fsck" {
         let (Some(name), Some(expected), None) = (args.next(), args.next(), args.next()) else {
             return Err(Failure::Usage);
@@ -410,7 +434,7 @@ fn main() -> ExitCode {
             let _ = match e {
                 Failure::Io(e) => writeln!(err, "td-forge: {e}"),
                 Failure::Pack(pack::Error::NotFile) => writeln!(err, "td-forge: no file at that repository path"),
-                Failure::Pack(pack::Error::NonLinear) => writeln!(err, "td-forge: expected a linear commit series from base to tip"),
+                Failure::Pack(pack::Error::NonLinear) => writeln!(err, "td-forge: expected a linear commit series reaching a common base"),
                 Failure::Pack(e) => writeln!(err, "td-forge: pack rejected ({e:?})"),
                 Failure::Refs(e) => writeln!(err, "td-forge: ref transaction rejected ({e:?})"),
                 Failure::BadBranch => writeln!(err, "td-forge: invalid branch name"),
@@ -422,7 +446,7 @@ fn main() -> ExitCode {
                 Failure::Database(e) => writeln!(err, "td-forge: database: {e}"),
                 Failure::Uncertain(e) => writeln!(err, "td-forge: unknown transaction outcome ({e}), check ref-log and show-ref before retrying"),
                 Failure::Committed(e) => writeln!(err, "td-forge: branch committed but status delivery failed ({e}), check ref-log and show-ref"),
-                Failure::Usage => writeln!(err, "usage: td-forge upload-pack FILE|DIR | verify-bundle FILE | import-bundle FILE DIR | cat-object DIR ID | cat-path REPO REF EXPECTED PATH | cat-paths REPO REF EXPECTED PATH... | cat-blobs REPO REF EXPECTED ID... | diff-paths REPO REF EXPECTED BASE | diff-commit REPO REF EXPECTED COMMIT | diff-series REPO REF EXPECTED BASE | series REPO REF EXPECTED BASE | init REPO sha1|sha256 | update-refs REPO REF OLD BUNDLE [REF OLD BUNDLE ...] | fork-ref REPO SOURCE EXPECTED TOPIC | fsck REPO REF EXPECTED | show-ref REPO | ref-log REPO | upload-ref REF REPO | receive-pack REF REPO"),
+                Failure::Usage => writeln!(err, "usage: td-forge upload-pack FILE|DIR | verify-bundle FILE | import-bundle FILE DIR | cat-object DIR ID | cat-path REPO REF EXPECTED PATH | cat-paths REPO REF EXPECTED PATH... | cat-blobs REPO REF EXPECTED ID... | diff-paths REPO REF EXPECTED BASE | diff-commit REPO REF EXPECTED COMMIT | diff-series REPO REF EXPECTED BASE | review-base REPO TOPIC EXPECTED TARGET AGAINST | series REPO REF EXPECTED BASE | init REPO sha1|sha256 | update-refs REPO REF OLD BUNDLE [REF OLD BUNDLE ...] | fork-ref REPO SOURCE EXPECTED TOPIC | fsck REPO REF EXPECTED | show-ref REPO | ref-log REPO | upload-ref REF REPO | receive-pack REF REPO"),
             };
             ExitCode::FAILURE
         }

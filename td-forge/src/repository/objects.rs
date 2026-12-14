@@ -522,13 +522,13 @@ impl Objects {
         Ok((id, pack))
     }
 
-    pub fn inspect<A: Reservations>(
+    pub fn inspect<A: Reservations, T>(
         &self,
         admission: &A,
         head: &Head,
         tip: td_git::Tip<'_>,
-        inspect: impl FnOnce(&mut pack::Reader<'_, A, fn(Format, &[u8]) -> Id>) -> Result<(), Failure>,
-    ) -> Result<(), Failure> {
+        inspect: impl FnOnce(&mut pack::Reader<'_, A, fn(Format, &[u8]) -> Id>) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
         let (mut snapshot, size) =
             timed("pin-inspect", || self.pin(admission, head, pack::MAX_PACK))?;
         let hash: fn(Format, &[u8]) -> Id = hash;

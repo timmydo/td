@@ -435,11 +435,53 @@ fn revision<'a>(
     expected: &'a str,
 ) -> Result<(td_git::Tip<'a>, Objects, Head), Failure> {
     let (objects, format, head) = timed("select", || selected(admission, path, name))?;
+    Ok((checked_tip(format, name, expected, &head)?, objects, head))
+}
+
+fn checked_tip<'a>(
+    format: Format,
+    name: &'a str,
+    expected: &'a str,
+    head: &Head,
+) -> Result<td_git::Tip<'a>, Failure> {
     if Id::from_hex(format, expected) != Some(head.id) {
         return Err(Failure::StaleTip);
     }
-    let tip = td_git::Tip::from_ref(format, expected, name).ok_or_else(invalid)?;
-    Ok((tip, objects, head))
+    Ok(td_git::Tip::from_ref(format, expected, name).ok_or_else(invalid)?)
+}
+
+pub(super) fn review_base(
+    admission: &impl Reservations,
+    path: &Path,
+    (topic, expected): (&str, &str),
+    (target, against): (&str, &str),
+    mut out: impl Write,
+) -> Result<(), Failure> {
+    if !refs::valid_branch(topic) || !refs::valid_branch(target) {
+        return Err(Failure::BadBranch);
+    }
+    let (objects, format, submission, upstream) = timed("select", || {
+        connect(|db| {
+            let objects = Objects::open(path, &db.ready.store_id, false)?;
+            db.snapshot(|db| {
+                let (format, _) = current(db)?;
+                let submission =
+                    branch(admission, db, format, topic)?.ok_or(Failure::MissingBranch)?;
+                let upstream =
+                    branch(admission, db, format, target)?.ok_or(Failure::MissingBranch)?;
+                Ok((objects, format, submission, upstream))
+            })
+        })
+    })?;
+    let tip = checked_tip(format, topic, expected, &submission)?;
+    let onto = checked_tip(format, target, against, &upstream)?;
+    let base = objects.inspect(admission, &submission, tip, |reader| {
+        objects.inspect(admission, &upstream, onto, |other| {
+            Ok(timed("review-base", || reader.review_base(other))?)
+        })
+    })?;
+    writeln!(out, "{base}")?;
+    Ok(out.flush()?)
 }
 
 pub(super) fn fsck(

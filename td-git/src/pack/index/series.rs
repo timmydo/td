@@ -13,6 +13,38 @@ pub struct Revision {
 }
 
 impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
+    /// Find the first commit on this linear submission reachable from
+    /// the target. Each verified snapshot contains exactly its tip's
+    /// closure. Only membership misses may extend the walk.
+    pub fn review_base(&mut self, target: &mut Reader<'_, A, H>) -> Result<Id, Error> {
+        if self.format.ne(&target.format) {
+            return Err(Error::Tip);
+        }
+        let base = walk(
+            self.format,
+            self.tip,
+            |id| self.lookup(id, Kind::Commit),
+            |id| {
+                let found = match &target.source {
+                    Source::Memory(_, index) => index.named(id),
+                    Source::Pinned(_, view) => view.named(id),
+                };
+                match found {
+                    Ok(_) => Ok(true),
+                    Err(Error::Missing) => Ok(false),
+                    Err(e) => Err(e),
+                }
+            },
+            |_, _, _| Ok(()),
+            (MAX_COMMITS, MAX_BODIES),
+        )?;
+        // An index hit alone cannot vouch for either stored copy.
+        if self.lookup(base, Kind::Commit)? != target.lookup(base, Kind::Commit)? {
+            return Err(Error::Checksum);
+        }
+        Ok(base)
+    }
+
     /// Append (base, tip] in replay order, refusing to omit merge parents.
     /// Leave the original records intact on failure.
     pub fn series(&mut self, base: Id, output: &mut Vec<Revision>) -> Result<(), Error> {
@@ -45,26 +77,45 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
     }
 }
 
+fn walk(
+    format: Format,
+    mut id: Id,
+    mut read: impl FnMut(Id) -> Result<Vec<u8>, Error>,
+    mut reached: impl FnMut(Id) -> Result<bool, Error>,
+    mut visit: impl FnMut(Id, Id, Vec<u8>) -> Result<(), Error>,
+    (mut count, mut bytes): (usize, usize),
+) -> Result<Id, Error> {
+    while !reached(id)? {
+        count = count.checked_sub(1).ok_or(Error::Limit)?;
+        let body = read(id)?;
+        bytes = bytes.checked_sub(body.len()).ok_or(Error::Limit)?;
+        let (tree, parent) = linear_commit(format, &body)?;
+        let parent = parent.ok_or(Error::NonLinear)?;
+        visit(id, tree, body)?;
+        id = parent;
+    }
+    Ok(id)
+}
+
 fn collect<T>(
     admission: &impl Reservations,
     format: Format,
-    (mut id, base): (Id, Id),
-    mut read: impl FnMut(Id) -> Result<Vec<u8>, Error>,
+    (tip, base): (Id, Id),
+    read: impl FnMut(Id) -> Result<Vec<u8>, Error>,
     project: impl Fn(Id, Id, Vec<u8>) -> T,
     output: &mut Vec<T>,
-    (mut count, mut bytes): (usize, usize),
+    limits: (usize, usize),
 ) -> Result<(), Error> {
     let start = output.len();
     let result = (|| {
-        while id != base {
-            count = count.checked_sub(1).ok_or(Error::Limit)?;
-            let body = read(id)?;
-            bytes = bytes.checked_sub(body.len()).ok_or(Error::Limit)?;
-            let (tree, parent) = linear_commit(format, &body)?;
-            let parent = parent.ok_or(Error::NonLinear)?;
-            push_in(admission, output, project(id, tree, body))?;
-            id = parent;
-        }
+        walk(
+            format,
+            tip,
+            read,
+            |id| Ok(id == base),
+            |id, tree, body| Ok(push_in(admission, output, project(id, tree, body))?),
+            limits,
+        )?;
         output.get_mut(start..).ok_or(Error::Index)?.reverse();
         Ok(())
     })();
@@ -119,14 +170,71 @@ mod tests {
         pack(4, &data)
     }
 
-    fn digest(_: Format, data: &[u8]) -> Id {
-        if data.starts_with(b"commit ") {
+    fn digest(format: Format, data: &[u8]) -> Id {
+        if format == Format::Sha256 {
+            Id::Sha256([7; 32])
+        } else if data.starts_with(b"commit ") {
             id(*data.last().unwrap())
         } else if data.starts_with(b"tree ") {
             id(4)
         } else {
             id(9)
         }
+    }
+
+    #[test]
+    fn review_base_checks_both_copies_even_at_the_tip() {
+        let a = Alloc::UNLIMITED;
+        let full = fixture(false);
+        let mut topic = TIP.reader(&a, &full, None, digest).unwrap();
+        let mut target = TIP.reader(&a, &full, None, digest).unwrap();
+        assert_eq!(topic.review_base(&mut target), Ok(id(1)));
+        target.work.remaining = 0;
+        assert_eq!(topic.review_base(&mut target), Err(Error::Limit));
+        let mut target = TIP.reader(&a, &full, None, digest).unwrap();
+        topic.work.remaining = 0;
+        assert_eq!(topic.review_base(&mut target), Err(Error::Limit));
+
+        // The fixture hash deliberately assigns the same ID to a
+        // different commit. A common ID cannot hide a body mismatch.
+        let merge = fixture(true);
+        let mut other = TIP.reader(&a, &merge, None, digest).unwrap();
+        assert_eq!(other.review_base(&mut target), Err(Error::Checksum));
+        target.format = Format::Sha256;
+        assert_eq!(other.review_base(&mut target), Err(Error::Tip));
+    }
+
+    #[test]
+    fn review_base_does_not_walk_past_an_index_error() {
+        let a = Alloc::UNLIMITED;
+        let full = fixture(false);
+        let mut index = TIP.snapshot_index(&a, &full, digest).unwrap();
+        // The tip lookup does not inspect the final record. A search
+        // for a commit above the largest ID visits it.
+        index.records.last_mut().unwrap().offset = 0;
+        let cache = CachedIndex {
+            bytes: index.encode(&a, &[8; 32], |_| [7; 32]).unwrap(),
+            digest: [8; 32],
+        };
+        let read = |at: usize, dst: &mut [u8]| {
+            dst.copy_from_slice(full.get(at..at + dst.len()).unwrap());
+            Ok(())
+        };
+        let mut target = TIP
+            .indexed_reader(
+                &a,
+                full.first_chunk().unwrap(),
+                full.len(),
+                &cache,
+                &read,
+                digest,
+            )
+            .unwrap()
+            .unwrap();
+        let mut topic = TIP.reader(&a, &full, None, digest).unwrap();
+        topic.tip = id(7);
+        topic.work.remaining = 0;
+        assert_eq!(topic.review_base(&mut target), Err(Error::Index));
     }
 
     #[test]

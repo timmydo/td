@@ -243,6 +243,11 @@ git clone --no-local --upload-pack="$forge upload-ref refs/heads/main" "file://$
   reachable base commit to the expected branch tip. Supply both full
   commit IDs. The comparison uses only the selected snapshot. It
   cannot compare divergent branches or preview a replay onto new main.
+- `review-base REPO TOPIC EXPECTED TARGET AGAINST` prints the full
+  commit ID of the first ancestor of the topic (including itself)
+  reachable from the target. Pin both full branch names to their
+  respective full IDs, EXPECTED and AGAINST. Use the result as BASE
+  for `series`, `diff-series` and `diff-paths` on the same topic tip.
 - `series REPO REF EXPECTED BASE` reads the commits after BASE through
   EXPECTED in replay order. Use full commit IDs. The range must be
   linear. Equal endpoints yield an empty series.
@@ -371,6 +376,19 @@ index and work budget across all lookups. Limit total blob output
 to 256 MiB.
 
 ### Commit series
+
+To find the range when the target has moved, take both branch
+descriptions in one database snapshot. Release it before opening the
+two pack readers. Each reader has its own work limits and can require
+an entire assembled pack on a cache miss. Each verified index holds
+exactly the closure of its tip, so a commit ID in the target index
+is reachable there. Follow the topic's sole parents until the first
+such ID, with the series limits below. Require matching verified
+commit bodies on both sides. Reject unrelated histories, a merge
+before the common commit, stale tips and read errors without output.
+Merges on the target are fine. A topic already in the target yields
+its own tip. This identifies the submitted range only. A replay onto
+the target still needs its own preview and approval.
 
 For a linear submission, start at the expected tip and follow each
 commit's sole parent to the selected base in the same pinned snapshot.
@@ -845,7 +863,8 @@ the final push, repeat the push with nothing to send and fetch the
 update into that clone with automatic maintenance disabled for the fetch.
 Compare `diff-paths` with the raw recursive Git tree diff between
 `HEAD~2` and `HEAD` and verify the result against the source.
-When both submitted commits have one parent, also compare `series`
+When both submitted commits have one parent, compare `review-base`
+with `git merge-base` for the two tips. Also compare `series`
 with `git rev-list --reverse` followed by `git cat-file --batch` on
 that range and `diff-commit` with `git diff-tree --root` for the
 first submitted commit. Compare `diff-series` with the same revision

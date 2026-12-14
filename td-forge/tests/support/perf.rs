@@ -257,6 +257,14 @@ fn trial(
     assert_eq!(changes, super::raw_diff(source, base, last));
     let range = format!("{base}..{last}");
     if git(source, &["rev-list", "--merges", "-1", &range]).is_empty() {
+        let common = times.measure("review-base", || {
+            if native {
+                forge(&["review-base", "repo", TOPIC, last, BASE, base])
+            } else {
+                git(&repo, &["merge-base", last, base]).into_bytes()
+            }
+        });
+        assert_eq!(common, format!("{base}\n").as_bytes());
         let commits = times.measure("series", || {
             if native {
                 forge(&["series", "repo", TOPIC, last, base])

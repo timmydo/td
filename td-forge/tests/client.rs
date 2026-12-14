@@ -35,6 +35,14 @@ fn commands_reject_device_paths() {
         &["receive-pack", "refs/heads/topic", "/dev/null"],
         &["show-ref", "/dev/null"],
         &["diff-paths", "/dev/null", "refs/heads/a", "-", "-"],
+        &[
+            "review-base",
+            "/dev/null",
+            "refs/heads/a",
+            "-",
+            "refs/heads/b",
+            "-",
+        ],
         &["diff-commit", "/dev/null", "refs/heads/a", "-", "-"],
         &["diff-series", "/dev/null", "refs/heads/a", "-", "-"],
         &["series", "/dev/null", "refs/heads/a", "-", "-"],
@@ -90,6 +98,16 @@ fn validate_batch_before_opening_bundles() {
     error(&["diff-paths", "repo", a, "-"], "usage:");
     error(&["diff-paths", "repo", a, "-", "-", "extra"], "usage:");
     error(&["diff-paths", "repo", "bad", "-", "-"], "invalid branch");
+    error(&["review-base", "repo", a, "-", a], "usage:");
+    error(&["review-base", "repo", a, "-", a, "-", "extra"], "usage:");
+    error(
+        &["review-base", "repo", "bad", "-", a, "-"],
+        "invalid branch",
+    );
+    error(
+        &["review-base", "repo", a, "-", "bad", "-"],
+        "invalid branch",
+    );
     error(&["cat-path", "repo", a, "-", "file", "extra"], "usage:");
     error(&["cat-path", "repo", "bad", "-", "file"], "invalid branch");
     error(&["cat-path", "repo", a, "-", "file"], "branch not found");
@@ -329,6 +347,20 @@ fn fork_shares_files_and_isolates_updates() {
         let next = push(topic, RECEIVE, "later");
         git(root, &["checkout", "--detach", first.trim()]);
         let other = push(sibling, other_receive, "sibling");
+        assert_eq!(
+            forge(
+                true,
+                &[
+                    "review-base",
+                    "repo",
+                    topic,
+                    next.trim(),
+                    sibling,
+                    other.trim()
+                ]
+            ),
+            git(root, &["merge-base", next.trim(), other.trim()])
+        );
         let from_topic = finish_fetch(hold_fetch(&db, root, topic), next.trim());
         let split = from_topic.windows(4).position(|w| w == b"PACK").unwrap();
         let header = format!(
@@ -660,6 +692,111 @@ fn git_range(root: &Path, base: &str, tip: &str, args: &[&str]) -> Vec<u8> {
     let result = child.wait_with_output().unwrap();
     assert!(result.status.success());
     result.stdout
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn pinned_review_base_matches_git_when_the_target_moves() {
+    for format in ["sha1", "sha256"] {
+        let db = Database::start();
+        let scratch = TempDir::new("forge-review-base").unwrap();
+        let root = scratch.path();
+        let topic = "refs/heads/work/topic";
+        let target = "refs/heads/main";
+        let forge = |args: &[&str]| {
+            Command::new(SERVER)
+                .env("TD_FORGE_RUN", db.run())
+                .current_dir(root)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        git(
+            root,
+            &["init", &format!("--object-format={format}"), "-b", "main"],
+        );
+        assert!(forge(&["init", "repo", format]).status.success());
+        let tree = git(root, &["write-tree"]);
+        let commit = |text: &str, parents: &[&str]| {
+            let mut args = vec!["commit-tree", tree.trim(), "-m", text];
+            for parent in parents {
+                args.extend(["-p", parent]);
+            }
+            git(root, &args).trim().to_owned()
+        };
+        let publish = |name: &str, old: &str, tip: &str| {
+            git(root, &["update-ref", name, tip]);
+            git(root, &["bundle", "create", "full.bundle", name]);
+            assert!(forge(&["update-refs", "repo", name, old, "full.bundle"])
+                .status
+                .success());
+        };
+        let base = commit("base", &[]);
+        let first = commit("topic 1", &[&base]);
+        let last = commit("topic 2", &[&first]);
+        let other = commit("independent", &[&base]);
+        let merged = commit("land first", &[&other, &first]);
+        let after = commit("after merge", &[&merged]);
+        let unrelated = commit("new root", &[]);
+        let find = |topic_id: &str, target_id: &str| {
+            forge(&["review-base", "repo", topic, topic_id, target, target_id])
+        };
+        let compare = |topic_id: &str, target_id: &str| {
+            let out = find(topic_id, target_id);
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                out.stdout,
+                git(root, &["merge-base", topic_id, target_id]).as_bytes()
+            );
+        };
+        let reject = |topic_id: &str, target_id: &str| {
+            let out = find(topic_id, target_id);
+            assert!(!out.status.success());
+            assert!(out.stdout.is_empty());
+        };
+        publish(topic, "-", &last);
+        reject(&last, &base);
+        publish(target, "-", &other);
+        compare(&last, &other);
+        reject(&first, &other);
+        reject(&last, &base);
+        reject("HEAD", &other);
+        reject(&last, "HEAD");
+        publish(target, &other, &merged);
+        reject(&last, &other);
+        compare(&last, &merged);
+        check_full(
+            &db,
+            root,
+            &["review-base", "repo", topic, &last, target, &merged],
+        );
+
+        // Without either index both closures must be rebuilt.
+        for entry in fs::read_dir(root.join("repo")).unwrap() {
+            let entry = entry.unwrap();
+            if entry
+                .file_name()
+                .as_encoded_bytes()
+                .starts_with(b"verified-root-")
+            {
+                fs::remove_file(entry.path()).unwrap();
+            }
+        }
+        compare(&last, &merged);
+        publish(topic, &last, &first);
+        compare(&first, &merged);
+        publish(topic, &first, &after);
+        compare(&after, &merged);
+        publish(target, &merged, &other);
+        reject(&after, &other);
+        publish(target, &other, &unrelated);
+        publish(topic, &after, &first);
+        reject(&first, &unrelated);
+    }
 }
 
 #[test]
