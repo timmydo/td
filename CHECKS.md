@@ -147,6 +147,24 @@ runs first drops its pass under every key, so a rerun that fails or is
 stopped leaves nothing to resume, and a pass with unprovisioned checks
 inside it is not journaled.
 
+## Preflight Cargo profiles
+
+The host Cargo groups and `net-test` default to line tables for
+backtraces and no incremental compilation. Cargo's test profile
+inherits these dev settings. This limits disk use across standalone
+crates and worktrees at the cost of recompiling more after some edits.
+Direct Cargo commands, isolated crypto builds and release profiles
+keep their own settings. For full debug information and incremental
+rebuilds, run
+
+```text
+CARGO_PROFILE_DEV_DEBUG=2 CARGO_PROFILE_DEV_INCREMENTAL=true td-builder ready
+```
+
+These defaults override Cargo config files. Explicit environment values
+take precedence and enter the Cargo groups' host key. `net-test` runs
+separately and does not use the verdict journal.
+
 ## Preflight verdict journal
 
 The cargo preflights (each crate's tests and clippy, the workspace's, the

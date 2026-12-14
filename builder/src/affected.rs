@@ -1976,12 +1976,27 @@ fn is_format_check(command: &str) -> bool {
     command.ends_with(" gate-crates fmt --all")
 }
 
+// The test profile inherits dev. Keep line numbers for backtraces
+// without a full debug and incremental cache per standalone crate.
+fn preflight_cargo_command(program: &str) -> Command {
+    let mut command = Command::new(program);
+    for (key, value) in [
+        ("CARGO_PROFILE_DEV_DEBUG", "line-tables-only"),
+        ("CARGO_PROFILE_DEV_INCREMENTAL", "false"),
+    ] {
+        if std::env::var_os(key).is_none() {
+            command.env(key, value);
+        }
+    }
+    command
+}
+
 pub(crate) fn net_test_cargo(
     admission: &allocation::Alloc,
     root: &Path,
     native_td: bool,
 ) -> Result<Command, String> {
-    let mut cargo = Command::new("cargo");
+    let mut cargo = preflight_cargo_command("cargo");
     cargo.current_dir(root).args([
         "test",
         "--frozen",
@@ -4946,7 +4961,7 @@ fn cargo_group_plan(groups: usize, cpus: usize, caller_jobs: Option<usize>) -> (
 /// caller already decided.
 fn run_shell_captured(root: &Path, script: &str, jobs: &str) -> (i32, Vec<u8>) {
     use std::io::IsTerminal;
-    let mut cmd = Command::new("sh");
+    let mut cmd = preflight_cargo_command("sh");
     cmd.arg("-c")
         .arg(format!("exec 2>&1\n{script}"))
         .env_remove(crate::check_timing::ID_ENV)
@@ -13364,6 +13379,60 @@ mod tests {
         let mut other = text.clone();
         other[0] = b'N';
         assert_ne!(digest("text", &text), digest("other", &other));
+    }
+
+    #[test]
+    fn preflight_profiles_cover_defaults_and_overrides() {
+        // The workspace preflight itself inherits both defaults.
+        for debug in [None, Some("2")] {
+            for incremental in [None, Some("true")] {
+                let mut test = Command::new(std::env::current_exe().unwrap());
+                for (key, value) in [
+                    ("CARGO_PROFILE_DEV_DEBUG", debug),
+                    ("CARGO_PROFILE_DEV_INCREMENTAL", incremental),
+                ] {
+                    match value {
+                        Some(v) => test.env(key, v),
+                        None => test.env_remove(key),
+                    };
+                }
+                let result = test
+                    .arg("preflight_profiles_default_only_missing_dev_settings")
+                    .output()
+                    .unwrap();
+                let log = String::from_utf8_lossy(&result.stdout);
+                assert!(result.status.success() && log.contains("1 passed"), "{log}");
+            }
+        }
+    }
+
+    #[test]
+    fn preflight_profiles_default_only_missing_dev_settings() {
+        let root = repo_root();
+        let net = net_test_cargo(&allocation::Alloc::UNLIMITED, &root, false).unwrap();
+        for (key, default) in [
+            ("CARGO_PROFILE_DEV_DEBUG", "line-tables-only"),
+            ("CARGO_PROFILE_DEV_INCREMENTAL", "false"),
+        ] {
+            let inherited = std::env::var_os(key);
+            let set = net.get_envs().find(|(name, _)| *name == key);
+            if inherited.is_some() {
+                assert!(set.is_none(), "{key} should be inherited");
+            } else {
+                assert_eq!(
+                    set.and_then(|(_, v)| v),
+                    Some(std::ffi::OsStr::new(default))
+                );
+            }
+            let (code, out) = run_shell_captured(&root, &format!("printf %s \"${key}\""), "1");
+            assert_eq!(code, 0);
+            assert_eq!(
+                out,
+                inherited
+                    .unwrap_or_else(|| default.into())
+                    .as_encoded_bytes()
+            );
+        }
     }
 
     /// The cargo groups: one per manifest in table order, run to their end,
