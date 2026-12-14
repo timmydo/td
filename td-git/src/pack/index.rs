@@ -1,6 +1,11 @@
 //! Git v2 indexes and bounded object reads from verified snapshots.
 use super::*;
 
+mod diff;
+
+const MAX_PATH: usize = 4096;
+const MAX_COMPONENTS: usize = 64;
+
 const MAGIC: &[u8; 8] = b"\xfftOc\0\0\0\x02";
 const HEADER: usize = MAGIC.len() + 256 * 4;
 
@@ -9,11 +14,11 @@ pub struct RepoPath<'a>(&'a [u8]);
 
 impl<'a> RepoPath<'a> {
     pub fn new(path: &'a [u8]) -> Result<Self, Error> {
-        if path.len() > 4096 {
+        if path.len() > MAX_PATH {
             return Err(Error::Limit);
         }
         for (i, name) in path.split(|&b| b == b'/').enumerate() {
-            if i == 64 {
+            if i == MAX_COMPONENTS {
                 return Err(Error::Limit);
             }
             if !crate::object::valid_component(name) {

@@ -217,6 +217,10 @@ git clone --no-local --upload-pack="$forge upload-ref refs/heads/main" "file://$
   `blob` and the decimal byte count, separated by spaces, then LF.
   Read exactly that many bytes followed by LF. Discard the entire
   batch on error, even if some records have already arrived.
+- `diff-paths REPO REF EXPECTED BASE` lists changed paths from a
+  reachable base commit to the expected branch tip. Supply both full
+  commit IDs. The comparison uses only the selected snapshot. It
+  cannot compare divergent branches or preview a replay onto new main.
 - `upload-ref REF REPO` serves just the selected branch at the version
   pinned before discovery. It checks the pack before advertising.
   A concurrent replacement or deletion cannot switch an
@@ -308,6 +312,29 @@ delta bases each time they are decoded. Write each file only after its
 lookup succeeds. A batch validates all path arguments before opening
 the repository and shares one verification, index, root tree ID and
 work budget across all paths. Limit total blob output to 256 MiB.
+
+### Changed paths
+
+Compare the two root trees in Git byte order, descending only into
+changed directories. The verified closure contains exactly the commits
+reachable from the pinned tip. Look up the base there and require a
+commit. A missing, malformed or non-commit base fails. No other branch
+can supply it. Treat symlinks and gitlinks as leaves.
+
+Output matches `git diff-tree --no-commit-id --raw --no-abbrev -r -z
+--no-renames BASE EXPECTED`. Each record contains a colon, old and new
+octal modes, old and new IDs and a status, followed by NUL, literal
+path bytes and NUL. Use zero fields for an absent side. Report additions
+(`A`), deletions (`D`), modifications including executable bit changes
+(`M`) and changes of file type (`T`). A file replacing a directory or
+vice versa yields separate additions and deletions. Escape paths for
+display. No line-level patch or similarity detection is implied.
+
+Apply the path bounds above to changed entries. Require room for a
+child component before descending into a directory. Share lookup limits
+across the walk and charge at most 128 MiB of decoded tree bodies,
+including repeated visits. Buffer up to 16 MiB of records and write
+only after the whole comparison succeeds.
 
 ### Verified snapshot indexes
 
@@ -707,6 +734,8 @@ Compare local branch listings, discovery for the selected ref and a
 bare single-branch clone at `HEAD~1` over local Git protocol v0. After
 the final push, repeat the push with nothing to send and fetch the
 update into that clone with automatic maintenance disabled for the fetch.
+Compare `diff-paths` with the raw recursive Git tree diff between
+`HEAD~2` and `HEAD` and verify the result against the source.
 Check the expected refs, the cloned and fetched
 tips and run `git fsck --strict` outside the timings.
 

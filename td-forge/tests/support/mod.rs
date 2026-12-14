@@ -2,6 +2,7 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 use td_db_client::wire::{Admin, BUF};
@@ -14,14 +15,19 @@ use td_fs::TempDir;
 #[path = "../../../td-db-server/tests/support/mod.rs"]
 mod sockets;
 
+// In-process servers share the test binary's 1 GiB memory limit.
+static SERVER: Mutex<()> = Mutex::new(());
+
 pub struct Database {
     _store: TempDir,
     run: TempDir,
     thread: Option<thread::JoinHandle<()>>,
+    _slot: MutexGuard<'static, ()>,
 }
 
 impl Database {
     pub fn start() -> Self {
+        let slot = SERVER.lock().unwrap_or_else(|e| e.into_inner());
         let store = TempDir::new("forge-db").unwrap();
         let run = TempDir::new_in(&sockets::short_root(), "forge").unwrap();
         let path = store.join("db");
@@ -73,6 +79,7 @@ impl Database {
             _store: store,
             run,
             thread: Some(thread),
+            _slot: slot,
         }
     }
     pub fn run(&self) -> &Path {

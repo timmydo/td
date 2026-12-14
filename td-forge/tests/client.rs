@@ -34,6 +34,7 @@ fn commands_reject_device_paths() {
         &["upload-ref", "refs/heads/test", "/dev/null"],
         &["receive-pack", "refs/heads/topic", "/dev/null"],
         &["show-ref", "/dev/null"],
+        &["diff-paths", "/dev/null", "refs/heads/a", "-", "-"],
         &[
             "cat-path",
             "/dev/null",
@@ -83,6 +84,9 @@ fn validate_batch_before_opening_bundles() {
     error(&["upload-ref", "bad", "missing"], "invalid branch");
     assert!(run(&["init", "repo", "sha1"]).status.success());
     error(&["cat-path", "repo", a, "-"], "usage:");
+    error(&["diff-paths", "repo", a, "-"], "usage:");
+    error(&["diff-paths", "repo", a, "-", "-", "extra"], "usage:");
+    error(&["diff-paths", "repo", "bad", "-", "-"], "invalid branch");
     error(&["cat-path", "repo", a, "-", "file", "extra"], "usage:");
     error(&["cat-path", "repo", "bad", "-", "file"], "invalid branch");
     error(&["cat-path", "repo", a, "-", "file"], "branch not found");
@@ -532,6 +536,157 @@ fn read_literal_paths_at_a_pinned_topic_tip() {
         read(&tip, OsStr::new("sub/change"), Some(b"new\n"));
         fs::write(packs(root).pop().unwrap(), b"damaged").unwrap();
         read(&tip, file, None);
+    }
+}
+
+fn check_full(db: &Database, root: &Path, args: &[&str]) {
+    let failed = Command::new(SERVER)
+        .env("TD_FORGE_RUN", db.run())
+        .current_dir(root)
+        .args(args)
+        .stdout(File::options().write(true).open("/dev/full").unwrap())
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("os error 28"));
+}
+
+fn raw_diff(root: &Path, base: &str, tip: &str) -> Vec<u8> {
+    git_bytes(
+        root,
+        &[
+            "diff-tree",
+            "--no-commit-id",
+            "--raw",
+            "-r",
+            "-z",
+            "--no-abbrev",
+            "--no-renames",
+            base,
+            tip,
+        ],
+    )
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn compare_tip_with_a_reachable_commit() {
+    use std::os::unix::{ffi::OsStrExt, fs::symlink};
+    for format in ["sha1", "sha256"] {
+        let db = Database::start();
+        let scratch = TempDir::new("forge-diff").unwrap();
+        let root = scratch.path();
+        let url = format!("file://{}/repo", root.display());
+        let topic = "refs/heads/work/topic";
+        let forge = |args: &[&str]| {
+            Command::new(SERVER)
+                .env("TD_FORGE_RUN", db.run())
+                .current_dir(root)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        git(
+            root,
+            &["init", &format!("--object-format={format}"), "-b", "main"],
+        );
+        let init = forge(&["init", "repo", format]);
+        assert!(init.status.success());
+        let commit = |msg: &str| {
+            git(root, &["commit", "-m", msg]);
+            git_run(
+                root,
+                &["push", RECEIVE, &url, &format!("HEAD:{topic}")],
+                db.run(),
+            );
+            git(root, &["rev-parse", "HEAD"]).trim().to_owned()
+        };
+        let unusual = std::ffi::OsStr::from_bytes(b"dir/tab\tlf\n\xff");
+        for dir in ["dir", "same", "z"] {
+            fs::create_dir(root.join(dir)).unwrap();
+        }
+        for path in [
+            "a", "a.c", "dir/gone", "tool", "type", "same/k", "z/k", "z.c",
+        ] {
+            fs::write(root.join(path), b"original").unwrap();
+        }
+        fs::write(root.join(unusual), b"before").unwrap();
+        git(root, &["add", "--all"]);
+        let base = commit("root");
+        fs::remove_file(root.join("a")).unwrap();
+        fs::create_dir(root.join("a")).unwrap();
+        fs::write(root.join("a/new"), b"added").unwrap();
+        fs::remove_dir_all(root.join("z")).unwrap();
+        fs::write(root.join("z"), b"file").unwrap();
+        fs::remove_file(root.join("type")).unwrap();
+        symlink("tool", root.join("type")).unwrap();
+        fs::remove_file(root.join("dir/gone")).unwrap();
+        fs::write(root.join(unusual), b"after\0").unwrap();
+        for path in ["a.c", "z.c"] {
+            fs::write(root.join(path), b"edited").unwrap();
+        }
+        git(root, &["add", "--all"]);
+        git(root, &["add", "--chmod=+x", "tool"]);
+        git(
+            root,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{base},submodule"),
+            ],
+        );
+        let tip = commit("mixed changes");
+        let diff = |expected: &str, old: &str| forge(&["diff-paths", "repo", topic, expected, old]);
+        let check = |old: &str| {
+            let out = diff(&tip, old);
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(out.stdout, raw_diff(root, old, &tip));
+        };
+        check(&base);
+        check(&tip);
+        check_full(&db, root, &["diff-paths", "repo", topic, &tip, &base]);
+        check_full(&db, root, &["cat-paths", "repo", topic, &tip, "tool"]);
+        check_full(&db, root, &["cat-path", "repo", topic, &tip, "tool"]);
+        let blob = git(root, &["rev-parse", "HEAD:tool"]);
+        let unknown = "1".repeat(base.len());
+        for out in [
+            diff(&base, &base),
+            diff(&tip, "HEAD"),
+            diff(&tip, &unknown),
+            diff(&tip, blob.trim()),
+        ] {
+            assert!(!out.status.success());
+            assert!(out.stdout.is_empty());
+        }
+        fs::remove_file(repo_entry(root, "verified-ref-")).unwrap();
+        check(&base);
+        let part = packs(root).pop().unwrap();
+        fs::write(root.join("private"), b"only on sibling").unwrap();
+        git(root, &["add", "private"]);
+        git(root, &["commit", "-m", "other branch"]);
+        git_run(
+            root,
+            &[
+                "push",
+                r#"--receive-pack="$TD_FORGE_TEST" receive-pack refs/heads/sibling"#,
+                &url,
+                "HEAD:refs/heads/sibling",
+            ],
+            db.run(),
+        );
+        let other = git(root, &["rev-parse", "HEAD"]);
+        let rejected = diff(&tip, other.trim());
+        assert!(!rejected.status.success());
+        assert!(rejected.stdout.is_empty());
+        fs::write(part, b"damaged").unwrap();
+        let out = diff(&tip, &base);
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
     }
 }
 

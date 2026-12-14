@@ -1,0 +1,271 @@
+//! Compare two commits in one verified closure in Git's raw -r -z order.
+use super::*;
+use crate::object::{Mode, TreeEntry};
+use core::cmp::Ordering;
+
+const MAX_OUTPUT: usize = 16 << 20;
+const MAX_TREES: usize = 128 << 20;
+
+impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
+    /// Append raw NUL-delimited changes from a reachable base to the tip.
+    /// Leave the caller's original bytes intact on failure.
+    pub fn diff_paths(&mut self, base: Id, output: &mut Vec<u8>) -> Result<(), Error> {
+        let old = self.commit_tree(base)?;
+        let new = self.root;
+        if old != new {
+            Diff::new(self.admission, self.index.format, output).compare(
+                Some(old),
+                Some(new),
+                |id| self.lookup(id, Kind::Tree),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+struct Diff<'a, A> {
+    admission: &'a A,
+    format: Format,
+    path: [u8; MAX_PATH],
+    len: usize,
+    output: &'a mut Vec<u8>,
+    start: usize,
+    remaining: usize,
+}
+
+fn next<'a>(format: Format, input: &mut &'a [u8]) -> Result<Option<TreeEntry<'a>>, Error> {
+    if input.is_empty() {
+        return Ok(None);
+    }
+    // The verifier checked ordering and uniqueness. Each lookup
+    // checks that we reconstructed exactly that tree.
+    TreeEntry::read(format, input)
+        .map(Some)
+        .ok_or(Error::Malformed(Kind::Tree))
+}
+
+impl<'a, A: Reservations> Diff<'a, A> {
+    fn new(admission: &'a A, format: Format, output: &'a mut Vec<u8>) -> Self {
+        Self {
+            admission,
+            format,
+            path: [0; MAX_PATH],
+            len: 0,
+            start: output.len(),
+            output,
+            remaining: MAX_TREES,
+        }
+    }
+
+    fn compare(
+        mut self,
+        old: Option<Id>,
+        new: Option<Id>,
+        mut read: impl FnMut(Id) -> Result<Vec<u8>, Error>,
+    ) -> Result<(), Error> {
+        let result = self.walk(old, new, 0, &mut read);
+        if result.is_err() {
+            self.output.truncate(self.start);
+        }
+        result
+    }
+
+    fn walk(
+        &mut self,
+        old: Option<Id>,
+        new: Option<Id>,
+        depth: usize,
+        read: &mut impl FnMut(Id) -> Result<Vec<u8>, Error>,
+    ) -> Result<(), Error> {
+        let mut load = |id: Option<Id>| {
+            let body = id.map(&mut *read).transpose()?.unwrap_or_default();
+            self.remaining = self.remaining.checked_sub(body.len()).ok_or(Error::Limit)?;
+            Ok::<_, Error>(body)
+        };
+        let (before, after) = (load(old)?, load(new)?);
+        let (mut left, mut right) = (before.as_slice(), after.as_slice());
+        let mut a = next(self.format, &mut left)?;
+        let mut b = next(self.format, &mut right)?;
+        loop {
+            let order = match (a, b) {
+                (None, None) => break,
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (Some(l), Some(r)) => l.key().cmp(r.key()),
+            };
+            let old = if order.is_gt() {
+                None
+            } else {
+                core::mem::replace(&mut a, next(self.format, &mut left)?)
+            };
+            let new = if order.is_lt() {
+                None
+            } else {
+                core::mem::replace(&mut b, next(self.format, &mut right)?)
+            };
+            if matches!((old, new), (Some(l), Some(r)) if l.mode == r.mode && l.id == r.id) {
+                continue;
+            }
+            let entry = old.or(new).ok_or(Error::Index)?;
+            let prefix = self.len;
+            self.len += entry.name.len();
+            self.path
+                .get_mut(prefix..self.len)
+                .ok_or(Error::Limit)?
+                .copy_from_slice(entry.name);
+            if entry.mode == Mode::Directory {
+                if self.len + 1 >= MAX_PATH || depth + 1 >= MAX_COMPONENTS {
+                    return Err(Error::Limit);
+                }
+                *self.path.get_mut(self.len).ok_or(Error::Limit)? = b'/';
+                self.len += 1;
+                self.walk(old.map(|e| e.id), new.map(|e| e.id), depth + 1, read)?;
+            } else {
+                self.record(old, new)?;
+            }
+            self.len = prefix;
+        }
+        Ok(())
+    }
+
+    fn record(
+        &mut self,
+        old: Option<TreeEntry<'_>>,
+        new: Option<TreeEntry<'_>>,
+    ) -> Result<(), Error> {
+        let fields = |item: Option<TreeEntry<'_>>| {
+            let Some(entry) = item else {
+                let null = match self.format {
+                    Format::Sha1 => Id::Sha1([0; 20]),
+                    Format::Sha256 => Id::Sha256([0; 32]),
+                };
+                return (0, null);
+            };
+            let mode = match entry.mode {
+                Mode::File => 0o100644,
+                Mode::Executable => 0o100755,
+                Mode::Symlink => 0o120000,
+                Mode::Gitlink => 0o160000,
+                Mode::Directory => 0o040000,
+            };
+            (mode, entry.id)
+        };
+        let (from, a) = fields(old);
+        let (to, b) = fields(new);
+        let status = if from == 0 {
+            'A'
+        } else if to == 0 {
+            'D'
+        } else if from & 0o170000 != to & 0o170000 {
+            'T'
+        } else {
+            'M'
+        };
+        let mut buf = [0; 160];
+        let header = format_into(
+            &mut buf,
+            format_args!(":{from:06o} {to:06o} {a} {b} {status}\0"),
+        )
+        .map_err(|_| Error::Limit)?;
+        if self.output.len() - self.start + header.len() + self.len + 1 > MAX_OUTPUT {
+            return Err(Error::Limit);
+        }
+        extend_from_slice_in(self.admission, self.output, header.as_bytes())?;
+        extend_from_slice_in(
+            self.admission,
+            self.output,
+            self.path.get(..self.len).ok_or(Error::Limit)?,
+        )?;
+        push_in(self.admission, self.output, 0)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use td_alloc::Alloc;
+
+    fn id(n: u8) -> Id {
+        Id::Sha1([n; 20])
+    }
+
+    fn entry(name: &[u8], n: u8) -> Vec<u8> {
+        [name, &[0], &[n; 20]].concat()
+    }
+
+    #[test]
+    fn prune_equal_subtrees_and_charge_shared_trees_per_path() {
+        let a = Alloc::UNLIMITED;
+        let common = entry(b"40000 same", 3);
+        let before = common.clone();
+        let after = [entry(b"40000 a", 4), entry(b"40000 b", 4), common].concat();
+        let file = entry(b"100644 f", 5);
+        let size = before.len() + after.len() + 2 * file.len();
+        let walk = |a: &Alloc, n| {
+            let mut out = vec![1, 2];
+            let mut d = Diff::new(a, Format::Sha1, &mut out);
+            d.remaining = n;
+            let result = d.compare(Some(id(1)), Some(id(2)), |key| {
+                if key == id(1) {
+                    Ok(before.clone())
+                } else if key == id(2) {
+                    Ok(after.clone())
+                } else if key == id(4) {
+                    Ok(file.clone())
+                } else {
+                    Err(Error::Missing)
+                }
+            });
+            if result.is_err() {
+                assert_eq!(out, [1, 2]);
+            }
+            result?;
+            Ok(out)
+        };
+        assert_eq!(walk(&a, size - 1), Err(Error::Limit));
+        let out = walk(&a, size).unwrap();
+        assert!(out.windows(5).any(|s| s == b"\0a/f\0"));
+        assert!(out.ends_with(b"\0b/f\0"));
+        assert!((0..32).any(|n| match walk(&Alloc::new(n), size) {
+            Err(Error::Allocation) => false,
+            result => {
+                assert_eq!(result.unwrap(), out);
+                true
+            }
+        }));
+    }
+
+    #[test]
+    fn exact_depth_path_and_output_limits() {
+        let a = Alloc::UNLIMITED;
+        let walk = |levels, name_len| {
+            let mut level = 0;
+            Diff::new(&a, Format::Sha1, &mut Vec::new()).compare(None, Some(id(1)), |_| {
+                level += 1;
+                assert!(level <= MAX_COMPONENTS);
+                if level < levels {
+                    Ok(entry(b"40000 d", 1))
+                } else {
+                    Ok(entry(
+                        &[b"100644 ".as_slice(), &vec![b'x'; name_len]].concat(),
+                        2,
+                    ))
+                }
+            })
+        };
+        assert!(walk(64, 4096 - 126).is_ok());
+        assert_eq!(walk(65, 1), Err(Error::Limit));
+        assert_eq!(walk(64, 4096 - 125), Err(Error::Limit));
+        let mut out = vec![1];
+        let mut d = Diff::new(&a, Format::Sha1, &mut out);
+        let file = entry(b"100644 f", 2);
+        let add = |d: &mut Diff<'_, Alloc>| d.walk(None, Some(id(1)), 0, &mut |_| Ok(file.clone()));
+        add(&mut d).unwrap();
+        d.output.resize(MAX_OUTPUT + 2 - d.output.len(), 0);
+        add(&mut d).unwrap();
+        assert_eq!(d.output.len(), MAX_OUTPUT + 1);
+        assert_eq!(add(&mut d), Err(Error::Limit));
+    }
+}

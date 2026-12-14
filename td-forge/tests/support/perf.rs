@@ -200,6 +200,14 @@ fn trial(
     });
     assert_eq!(git(&clone, &["rev-parse", "HEAD"]).trim(), last);
     git(&clone, &["fsck", "--strict"]);
+    let changes = times.measure("diff-paths", || {
+        if native {
+            forge(&["diff-paths", "repo", TOPIC, last, base])
+        } else {
+            super::raw_diff(&repo, base, last)
+        }
+    });
+    assert_eq!(changes, super::raw_diff(source, base, last));
     if let Ok(path) = std::env::var("TD_FORGE_BENCH_PATH") {
         let spec = format!("{last}:{path}");
         let data = times.measure("cat-path", || {

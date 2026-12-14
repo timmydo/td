@@ -163,7 +163,7 @@ pub(crate) fn valid_component(name: &[u8]) -> bool {
 }
 
 impl<'a> TreeEntry<'a> {
-    fn read(format: Format, data: &mut &'a [u8]) -> Option<Self> {
+    pub(crate) fn read(format: Format, data: &mut &'a [u8]) -> Option<Self> {
         let (mode, tail) = split(data, b' ')?;
         let mode = match mode {
             b"40000" => Mode::Directory,
@@ -185,7 +185,7 @@ impl<'a> TreeEntry<'a> {
         Some(Self { name, mode, id })
     }
 
-    fn key(self) -> impl Iterator<Item = u8> + 'a {
+    pub(crate) fn key(self) -> impl Iterator<Item = u8> + 'a {
         self.name
             .iter()
             .copied()

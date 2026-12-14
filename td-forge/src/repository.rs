@@ -456,6 +456,38 @@ fn selected(
     })
 }
 
+fn revision<'a>(
+    admission: &impl Reservations,
+    path: &Path,
+    name: &'a str,
+    expected: &'a str,
+) -> Result<(td_git::Tip<'a>, Objects, Head), Failure> {
+    let (objects, format, head) = selected(admission, path, name)?;
+    if Id::from_hex(format, expected) != Some(head.id) {
+        return Err(Failure::StaleTip);
+    }
+    let tip = td_git::Tip::from_ref(format, expected, name).ok_or_else(invalid)?;
+    Ok((tip, objects, head))
+}
+
+pub(super) fn diff_paths(
+    admission: &impl Reservations,
+    path: &Path,
+    name: &str,
+    expected: &str,
+    base: &str,
+    mut out: impl Write,
+) -> Result<(), Failure> {
+    let (tip, objects, head) = revision(admission, path, name, expected)?;
+    let base = Id::from_hex(tip.format(), base).ok_or(Failure::Usage)?;
+    let (pack, index) = objects.verified_input(admission, &head, name, td_git::pack::MAX_PACK)?;
+    let mut reader = tip.reader(admission, &pack, index, crate::hash)?;
+    let mut changes = Vec::new();
+    reader.diff_paths(base, &mut changes)?;
+    out.write_all(&changes)?;
+    Ok(out.flush()?)
+}
+
 pub(super) fn cat_paths(
     admission: &impl Reservations,
     path: &Path,
@@ -484,13 +516,7 @@ pub(super) fn cat_paths(
             })?,
         );
     }
-    let (objects, format, head) = selected(admission, path, name)?;
-    let mut buf = [0; 64];
-    let actual = format_into(&mut buf, format_args!("{}", head.id)).map_err(|_| invalid())?;
-    if expected != actual {
-        return Err(Failure::StaleTip);
-    }
-    let tip = td_git::Tip::from_ref(format, actual, name).ok_or_else(invalid)?;
+    let (tip, objects, head) = revision(admission, path, name, expected)?;
     let (pack, index) = objects.verified_input(admission, &head, name, td_git::pack::MAX_PACK)?;
     let mut reader = tip.reader(admission, &pack, index, crate::hash)?;
     let mut left = td_git::pack::MAX_PACK;
