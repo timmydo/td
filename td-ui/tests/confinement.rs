@@ -793,15 +793,17 @@ fn control_worker_keeps_bounded_nonblocking_transport_separate_from_consumer_sta
     // one header, one body, one framed reply, no state of its own.
     let replay = include_str!("../src/replay.rs");
     let replay = replay.split("#[cfg(test)]").next().unwrap();
+    let codec = include_str!("../../td-encoding/src/control/replay.rs");
+    let codec = codec.split("#[cfg(test)]").next().unwrap();
+    assert_eq!(replay.matches("replay::run_in(").count(), 1);
+    assert_eq!(replay.matches("input.read(bytes)").count(), 1);
     assert_eq!(
-        replay
-            .matches("read_in(header, scratch, admission,")
-            .count(),
+        codec.matches("read_in(header, scratch, admission,").count(),
         1
     );
-    assert_eq!(replay.matches("input.read_exact(").count(), 2);
-    assert!(replay.contains("|body| input.read_exact(body)"));
-    assert!(replay.contains("respond(payload)?;"));
+    assert!(codec.contains("while fill(&mut header, &mut read)?"));
+    assert!(codec.contains("if !fill(bytes, &mut read)?"));
+    assert!(codec.contains("respond(payload).map_err(RunError::Response)?;"));
     assert_eq!(
         replay
             .matches("frame_parts(handle(bytes).as_bytes())")

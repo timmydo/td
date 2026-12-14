@@ -26,6 +26,63 @@ pub fn read_in<'a, E>(
     Ok(scratch)
 }
 
+/// Consecutive frames distinguish clean EOF between requests from
+/// truncation and stop at the first transport or handler failure.
+#[derive(Debug, Eq, PartialEq)]
+pub enum RunError<E> {
+    Length,
+    Storage,
+    Truncated,
+    InvalidCount,
+    Input(E),
+    Response(E),
+}
+
+fn fill<E>(
+    mut bytes: &mut [u8],
+    read: &mut impl FnMut(&mut [u8]) -> Result<usize, E>,
+) -> Result<bool, RunError<E>> {
+    let mut started = false;
+    while !bytes.is_empty() {
+        match read(bytes).map_err(RunError::Input)? {
+            0 if !started => return Ok(false),
+            0 => return Err(RunError::Truncated),
+            n => {
+                started = true;
+                bytes = bytes.get_mut(n..).ok_or(RunError::InvalidCount)?;
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Ask only for bytes of the current header or admitted body. The
+/// reader handles interruptions and returns zero for EOF. Finish the
+/// response before attempting to read the next header.
+pub fn run_in<E>(
+    scratch: &mut Vec<u8>,
+    admission: &dyn td_alloc::Reservations,
+    mut read: impl FnMut(&mut [u8]) -> Result<usize, E>,
+    mut respond: impl FnMut(&[u8]) -> Result<(), E>,
+) -> Result<(), RunError<E>> {
+    let mut header = [0; 4];
+    while fill(&mut header, &mut read)? {
+        let payload = read_in(header, scratch, admission, |bytes| {
+            if !fill(bytes, &mut read)? {
+                return Err(RunError::Truncated);
+            }
+            Ok(())
+        })
+        .map_err(|err| match err {
+            ReadError::Length => RunError::Length,
+            ReadError::Storage => RunError::Storage,
+            ReadError::Input(error) => error,
+        })?;
+        respond(payload).map_err(RunError::Response)?;
+    }
+    Ok(())
+}
+
 /// Give the handler an empty reply, then frame the written bytes in place.
 /// The handler controls growth. The body borrows only the reply storage.
 pub fn reply_in<'a>(
@@ -41,6 +98,77 @@ pub fn reply_in<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_truncation_stops_before_publishing_a_partial_request() {
+        let wire = b"\0\0\0\x02ab\0\0\0\x01c";
+        for end in 0..=wire.len() {
+            let mut input = wire.iter().take(end);
+            let mut seen = Vec::new();
+            let mut scratch = Vec::with_capacity(2);
+            let result = run_in(
+                &mut scratch,
+                &td_alloc::Alloc::new(0),
+                |buf| {
+                    let Some(&next) = input.next() else {
+                        return Ok::<_, ()>(0);
+                    };
+                    if let Some(byte) = buf.first_mut() {
+                        *byte = next;
+                    }
+                    Ok(1)
+                },
+                |body| {
+                    seen.push(body.to_vec());
+                    Ok(())
+                },
+            );
+            assert_eq!(
+                seen.len(),
+                usize::from(end >= 6) + usize::from(end == wire.len())
+            );
+            if matches!(end, 0 | 6) || end == wire.len() {
+                assert_eq!(result, Ok(()));
+            } else {
+                assert_eq!(result, Err(RunError::Truncated));
+            }
+        }
+    }
+
+    #[test]
+    fn no_read_crosses_a_frame_or_follows_a_refused_response() {
+        let mut sizes = Vec::new();
+        let mut scratch = Vec::with_capacity(1);
+        let no = td_alloc::Alloc::new(0);
+        let result = run_in(
+            &mut scratch,
+            &no,
+            |buf| {
+                sizes.push(buf.len());
+                match buf.len() {
+                    4 => buf.copy_from_slice(&1u32.to_be_bytes()),
+                    1 => buf.copy_from_slice(b"z"),
+                    _ => return Err("bad request"),
+                }
+                Ok(buf.len())
+            },
+            |body| {
+                assert_eq!(body, b"z");
+                Err("write failed")
+            },
+        );
+        assert_eq!(result, Err(RunError::Response("write failed")));
+        assert_eq!(sizes, [4, 1]);
+        assert_eq!(
+            run_in(
+                &mut scratch,
+                &no,
+                |buf| Ok::<_, ()>(buf.len() + 1),
+                |_| Ok(())
+            ),
+            Err(RunError::InvalidCount)
+        );
+    }
 
     #[test]
     fn reused_reply_frames_only_the_current_handlers_bytes() {

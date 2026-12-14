@@ -1468,9 +1468,11 @@ promise about filesystem operations or host scheduling.
 
 `replay::run` reads consecutive frames from a reader until EOF and writes
 one framed reply per frame, produced by the consumer's handler, to a
-writer, flushing after each. The UI reads the header and supplies an
-exact body read to `td_encoding::control::replay::read_in`. This no_std
-helper validates the length and checks admission before growing the
+writer, flushing after each. The UI retries interrupted reads and gives
+`td_encoding::control::replay::run_in` a reader and a response callback.
+This no_std loop requests only the remaining bytes in the current header
+or body and finishes the response before reading another header. It uses
+`read_in` to validate the length and check admission before growing the
 caller's scratch. On refusal the body is unread and the handler is skipped.
 Only complete reads reach the handler. `run` supplies one vector per session.
 `run_reusing_in` takes both buffers and a caller allowance for input

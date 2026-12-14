@@ -122,8 +122,14 @@ mod tests {
             .contains("run_reusing_in(input, output, scratch, &admission, reply, handle)"));
         assert!(body(runner, "pub fn run_reusing_in(")
             .contains("read_frames(input, scratch, admission,"));
+        assert!(body(runner, "fn read_frames(").contains("replay::run_in("));
+        let codec = include_str!("../../../td-encoding/src/control/replay.rs");
+        let fill = body(codec, "fn fill<E>(");
+        let run = body(codec, "pub fn run_in<E>(");
         assert!(
-            body(runner, "fn read_frames(").contains("Ok(0) => return Ok(()),"),
+            fill.contains("0 if !started => return Ok(false),")
+                && run.contains("while fill(&mut header, &mut read)?")
+                && run.trim_end().ends_with("Ok(())"),
             "EOF between frames is no longer clean"
         );
     }

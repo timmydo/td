@@ -6,7 +6,7 @@
 use crate::control::{self, Error};
 use std::io::{self, Read, Write};
 use td_encoding::control::frame_parts;
-use td_encoding::control::replay::{read_in, reply_in, ReadError};
+use td_encoding::control::replay::{self, reply_in, RunError};
 
 pub fn run(
     input: &mut impl Read,
@@ -63,37 +63,26 @@ fn read_frames(
     input: &mut impl Read,
     scratch: &mut Vec<u8>,
     admission: &dyn td_alloc::Reservations,
-    mut respond: impl FnMut(&[u8]) -> io::Result<()>,
+    respond: impl FnMut(&[u8]) -> io::Result<()>,
 ) -> io::Result<()> {
-    loop {
-        let mut header = [0u8; 4];
-        // EOF between frames is normal. A partial header is an error.
-        loop {
-            match input.read(
-                header
-                    .get_mut(..1)
-                    .ok_or_else(|| io::Error::other("header"))?,
-            ) {
-                Ok(0) => return Ok(()),
-                Ok(_) => break,
+    replay::run_in(
+        scratch,
+        admission,
+        |bytes| loop {
+            match input.read(bytes) {
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
+                result => break result,
             }
-        }
-        input.read_exact(
-            header
-                .get_mut(1..)
-                .ok_or_else(|| io::Error::other("header"))?,
-        )?;
-        let payload = read_in(header, scratch, admission, |body| input.read_exact(body)).map_err(
-            |error| match error {
-                ReadError::Length => io::Error::other("replay frame length outside 1..=1048576"),
-                ReadError::Storage => io::ErrorKind::OutOfMemory.into(),
-                ReadError::Input(error) => error,
-            },
-        )?;
-        respond(payload)?;
-    }
+        },
+        respond,
+    )
+    .map_err(|error| match error {
+        RunError::Length => io::Error::other("replay frame length outside 1..=1048576"),
+        RunError::Storage => io::ErrorKind::OutOfMemory.into(),
+        RunError::Truncated => io::ErrorKind::UnexpectedEof.into(),
+        RunError::InvalidCount => io::ErrorKind::InvalidData.into(),
+        RunError::Input(error) | RunError::Response(error) => error,
+    })
 }
 
 fn send(output: &mut impl Write, frame: control::Result<([u8; 4], &[u8])>) -> io::Result<()> {
@@ -240,6 +229,25 @@ mod tests {
         assert!(error.get_ref().is_none());
         assert_eq!(sink.0, frame(b"abc").unwrap());
         assert_eq!(sink.1, 1);
+    }
+
+    #[test]
+    fn interrupted_reads_resume_without_consuming_the_next_header() {
+        struct Interrupted<'a>(&'a [u8], bool);
+        impl Read for Interrupted<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.1 = !self.1;
+                if self.1 {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                self.0.read(buf.get_mut(..1).unwrap())
+            }
+        }
+        let stream = frame(b"1\t5\tstate").unwrap();
+        let mut input = Interrupted(&stream, false);
+        let mut output = Vec::new();
+        run(&mut input, &mut output, echo).unwrap();
+        assert_eq!(replies(&output), ["1\t5\tok\tstate"]);
     }
 
     #[test]
