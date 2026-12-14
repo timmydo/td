@@ -8,7 +8,7 @@
 //! and `handle` hands their events back untouched. Errors are strings, as
 //! the transport's are.
 
-use crate::data::{Board, DeviceEvent, Offer, SourceRef, OFFER_LIMIT, PLAIN, UTF8};
+use crate::data::{Board, DeviceEvent, Offer, Offers, RegisterError, SourceRef, PLAIN, UTF8};
 use crate::keyboard::{Held, Keymap, Stroke};
 use crate::pointer;
 use crate::raster::{MAX_AXIS, MAX_FRAME_BYTES};
@@ -18,7 +18,6 @@ use crate::wayland::{
     CURSOR_WIDTH, IDLE_WAIT, WRITE_DEADLINE,
 };
 use crate::wire::{Builder, Cursor, Message};
-use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write;
 use std::os::fd::OwnedFd;
@@ -32,6 +31,10 @@ static EVENT_STORAGE: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 
 fn event_error(reason: &str) -> String {
     td_alloc::string_in(&EVENT_STORAGE, reason).unwrap_or_default()
+}
+
+fn diagnostic_in(admission: &dyn td_alloc::Reservations, args: std::fmt::Arguments<'_>) -> String {
+    td_alloc::format_in(admission, args).unwrap_or_default()
 }
 
 pub use td_widgets::client::{
@@ -315,10 +318,7 @@ struct Data {
     manager: u32,
     device: Option<u32>,
     source: Option<u32>,
-    selection: Option<u32>,
-    offers: BTreeMap<u32, Offer>,
-    barriers: BTreeMap<u32, Vec<(u32, u64)>>,
-    sequence: u64,
+    offers: Offers,
 }
 
 impl Data {
@@ -328,10 +328,7 @@ impl Data {
             manager,
             device: Some(device),
             source: None,
-            selection: None,
-            offers: BTreeMap::new(),
-            barriers: BTreeMap::new(),
-            sequence: 0,
+            offers: Offers::default(),
         }
     }
 }
@@ -343,9 +340,6 @@ fn outcome(board: Board, event: ClipboardEvent) -> Handled {
         Board::Primary => Handled::Primary(event),
     }
 }
-
-/// Server-created ids start here; an offer below is refused.
-const SERVER_IDS: u32 = 0xff00_0000;
 
 impl<T: Tag> Client<T> {
     /// Pool files are created in `temporary`, unlinked before use.
@@ -750,7 +744,7 @@ impl<T: Tag> Client<T> {
     /// The seat's selection: the server offer to receive from, kept while
     /// focus lasts, or nothing.
     pub fn selection(&self) -> Option<u32> {
-        self.data.as_ref().and_then(|d| d.selection)
+        self.data.as_ref().and_then(|d| d.offers.selection())
     }
 
     /// The selection's supported text MIME in the spelling it was
@@ -769,14 +763,12 @@ impl<T: Tag> Client<T> {
     /// announced with, PNG preferred; none when it announced neither.
     pub fn selection_image_mime(&self) -> Option<&str> {
         let data = self.board(Board::Clipboard)?;
-        data.offers
-            .get(&data.selection?)
-            .and_then(Offer::image_mime)
+        data.offers.selected().and_then(Offer::image_mime)
     }
 
     fn mime(&self, board: Board) -> Option<&str> {
         let data = self.board(board)?;
-        data.offers.get(&data.selection?).and_then(Offer::mime)
+        data.offers.selected().and_then(Offer::mime)
     }
 
     /// The live source, whose text the consumer keeps, until `Cancelled`
@@ -821,7 +813,7 @@ impl<T: Tag> Client<T> {
     ) -> Result<String> {
         let offer = self
             .board(board)
-            .and_then(|d| d.selection)
+            .and_then(|d| d.offers.selection())
             .ok_or_else(|| format!("no {} selection", board.name()))?;
         let mime = mime.ok_or_else(|| format!("no supported {} offer", board.name()))?;
         let mut body = Builder::new();
@@ -890,14 +882,18 @@ impl<T: Tag> Client<T> {
     /// Destroys a server offer once; the caller queues the barrier its id
     /// is dropped behind, once per batch.
     fn destroy_offer(&mut self, board: Board, id: u32) -> Result<()> {
-        let offer = self
+        let first = self
             .board_mut(board)
-            .and_then(|d| d.offers.get_mut(&id))
-            .ok_or_else(|| format!("unknown {} offer", board.name()))?;
-        if offer.retired {
+            .and_then(|d| d.offers.retire(id))
+            .ok_or_else(|| {
+                diagnostic_in(
+                    &EVENT_STORAGE,
+                    format_args!("unknown {} offer", board.name()),
+                )
+            })?;
+        if !first {
             return Ok(());
         }
-        offer.retired = true;
         self.connection.words(id, board.destroy_offer(), &[])
     }
 
@@ -914,21 +910,15 @@ impl<T: Tag> Client<T> {
         let Some(data) = self.board(board) else {
             return Ok(());
         };
-        if !data.barriers.is_empty() {
-            return Ok(());
-        }
-        let retired: Vec<(u32, u64)> = data
-            .offers
-            .iter()
-            .filter(|(_, offer)| offer.retired)
-            .map(|(id, offer)| (*id, offer.sequence))
-            .collect();
-        if retired.is_empty() {
+        if !data.offers.needs_barrier() {
             return Ok(());
         }
         let barrier = self.allocate_kind(Kind::DataSync(board))?;
-        if let Some(data) = self.board_mut(board) {
-            data.barriers.insert(barrier, retired);
+        if !self
+            .board_mut(board)
+            .is_some_and(|data| data.offers.start_barrier(barrier))
+        {
+            return Err(event_error("cannot queue offer barrier"));
         }
         self.connection.words(DISPLAY, 0, &[barrier])
     }
@@ -936,21 +926,17 @@ impl<T: Tag> Client<T> {
     /// The barrier's callback: the offers it covered are dropped, unless
     /// a newer generation reused the id, and the next barrier goes out.
     fn barrier_done(&mut self, board: Board, id: u32) -> Result<()> {
-        let data = self
-            .board_mut(board)
-            .ok_or_else(|| format!("{} barrier without a device", board.name()))?;
-        let retired = data
-            .barriers
-            .remove(&id)
-            .ok_or_else(|| format!("missing {} barrier", board.name()))?;
-        for (offer, sequence) in retired {
-            if data
-                .offers
-                .get(&offer)
-                .is_some_and(|o| o.retired && o.sequence == sequence)
-            {
-                data.offers.remove(&offer);
-            }
+        let data = self.board_mut(board).ok_or_else(|| {
+            diagnostic_in(
+                &EVENT_STORAGE,
+                format_args!("{} barrier without a device", board.name()),
+            )
+        })?;
+        if !data.offers.finish_barrier(id) {
+            return Err(diagnostic_in(
+                &EVENT_STORAGE,
+                format_args!("missing {} barrier", board.name()),
+            ));
         }
         self.retire(id)?;
         self.queue_barrier(board)
@@ -963,12 +949,18 @@ impl<T: Tag> Client<T> {
     }
 
     fn clear_selection(&mut self, board: Board) -> Result<()> {
-        let Some(data) = self.board_mut(board) else {
+        if self.board(board).is_none() {
             return Ok(());
-        };
-        data.selection = None;
-        let offers: Vec<u32> = data.offers.keys().copied().collect();
-        for offer in offers {
+        }
+        self.select_offer(board, 0)
+    }
+
+    fn select_offer(&mut self, board: Board, id: u32) -> Result<()> {
+        let offers = self
+            .board_mut(board)
+            .and_then(|d| d.offers.select(id))
+            .ok_or_else(|| event_error("selection names unknown or retired offer"))?;
+        for offer in offers.into_iter().flatten() {
             self.destroy_offer(board, offer)?;
         }
         self.queue_barrier(board)
@@ -996,7 +988,7 @@ impl<T: Tag> Client<T> {
             .into_iter()
             .find(|board| {
                 self.board(*board)
-                    .is_some_and(|d| d.offers.contains_key(&id))
+                    .is_some_and(|d| d.offers.get(id).is_some())
             })
     }
 
@@ -1004,15 +996,15 @@ impl<T: Tag> Client<T> {
     /// a core offer's actions are validated and ignored.
     fn offer_event(&mut self, board: Board, message: &Message) -> Result<Handled> {
         let mime = board.offer_ref(&EVENT_STORAGE, message)?;
-        let offer = self
-            .board_mut(board)
-            .and_then(|d| d.offers.get_mut(&message.object))
-            .ok_or_else(|| format!("unknown {} offer", board.name()))?;
-        if let Some(mime) = mime {
-            offer
-                .announce_in(&EVENT_STORAGE, mime)
-                .map_err(|_| String::new())?;
-        }
+        self.board_mut(board)
+            .and_then(|d| d.offers.announce_in(&EVENT_STORAGE, message.object, mime))
+            .ok_or_else(|| {
+                diagnostic_in(
+                    &EVENT_STORAGE,
+                    format_args!("unknown {} offer", board.name()),
+                )
+            })?
+            .map_err(|_| String::new())?;
         Ok(Handled::Done)
     }
 
@@ -1023,45 +1015,39 @@ impl<T: Tag> Client<T> {
     fn device_event(&mut self, board: Board, id: u32, message: &Message) -> Result<Handled> {
         let event = board.device(message)?;
         let name = board.name();
-        if let DeviceEvent::Offer(offer) = event {
-            // The boards share the server's id space: an id the other one
-            // holds live is reused wrongly, and one it holds retired was
-            // destroyed already, so its record goes before its barrier.
-            if let Some(other) = self.board_mut(board.other()) {
-                match other.offers.get(&offer) {
-                    Some(record) if !record.retired => {
-                        return Err(format!("{name} offer reuses a live offer id"));
-                    }
-                    Some(_) => {
-                        other.offers.remove(&offer);
-                    }
-                    None => {}
-                }
-            }
-        }
-        let data = self
-            .board_mut(board)
-            .ok_or_else(|| format!("{name} device without a manager"))?;
+        let (data, other) = match board {
+            Board::Clipboard => (&mut self.data, &mut self.primary),
+            Board::Primary => (&mut self.primary, &mut self.data),
+        };
+        let data = data.as_mut().ok_or_else(|| {
+            diagnostic_in(
+                &EVENT_STORAGE,
+                format_args!("{name} device without a manager"),
+            )
+        })?;
         let active = data.device == Some(id);
         match event {
             DeviceEvent::Offer(offer) => {
-                if offer < SERVER_IDS || data.offers.get(&offer).is_some_and(|o| !o.retired) {
-                    return Err(format!("invalid server {name} offer id"));
-                }
-                if !data.offers.contains_key(&offer) && data.offers.len() >= OFFER_LIMIT {
-                    return Err(format!("{name} offer budget"));
-                }
-                data.sequence = data
-                    .sequence
-                    .checked_add(1)
-                    .ok_or_else(|| format!("{name} offer sequence exhausted"))?;
-                data.offers.insert(
-                    offer,
-                    Offer {
-                        sequence: data.sequence,
-                        ..Offer::default()
-                    },
-                );
+                data.offers
+                    .register_in(&EVENT_STORAGE, offer, other.as_mut().map(|d| &mut d.offers))
+                    .map_err(|err| match err {
+                        RegisterError::Storage => String::new(),
+                        RegisterError::InvalidId => diagnostic_in(
+                            &EVENT_STORAGE,
+                            format_args!("invalid server {name} offer id"),
+                        ),
+                        RegisterError::LiveOnOtherBoard => diagnostic_in(
+                            &EVENT_STORAGE,
+                            format_args!("{name} offer reuses a live offer id"),
+                        ),
+                        RegisterError::Limit => {
+                            diagnostic_in(&EVENT_STORAGE, format_args!("{name} offer budget"))
+                        }
+                        RegisterError::Exhausted => diagnostic_in(
+                            &EVENT_STORAGE,
+                            format_args!("{name} offer sequence exhausted"),
+                        ),
+                    })?;
                 if !active {
                     self.retire_offer(board, offer)?;
                 }
@@ -1069,20 +1055,7 @@ impl<T: Tag> Client<T> {
             }
             _ if !active => Ok(Handled::Done),
             DeviceEvent::Selection(offer) => {
-                if offer != 0 && !data.offers.get(&offer).is_some_and(|o| !o.retired) {
-                    return Err("selection names unknown or retired offer".into());
-                }
-                data.selection = (offer != 0).then_some(offer);
-                let others: Vec<u32> = data
-                    .offers
-                    .keys()
-                    .copied()
-                    .filter(|other| Some(*other) != data.selection)
-                    .collect();
-                for other in others {
-                    self.destroy_offer(board, other)?;
-                }
-                self.queue_barrier(board)?;
+                self.select_offer(board, offer)?;
                 Ok(outcome(board, ClipboardEvent::Selection))
             }
             DeviceEvent::Enter { surface, offer } => {
@@ -1090,10 +1063,10 @@ impl<T: Tag> Client<T> {
                     return Err("data-device enter for unknown surface".into());
                 }
                 if offer != 0 {
-                    if data.selection == Some(offer) {
+                    if data.offers.selection() == Some(offer) {
                         return Err("drag reused selection offer".into());
                     }
-                    if data.offers.contains_key(&offer) {
+                    if data.offers.get(offer).is_some() {
                         self.retire_offer(board, offer)?;
                     }
                 }

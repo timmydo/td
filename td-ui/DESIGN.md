@@ -394,6 +394,12 @@ The toolkit owns the display connection and theme file paths.
   error string reports a refused diagnostic.
   `Offer::announce_in` copies only the first supported spelling under the
   caller’s allowance. Refusal preserves the record and announcement count.
+  `Offers` owns a board's selection and up to `OFFER_LIMIT` records.
+  Registration admits storage before taking a retired id from the other
+  board. Selection returns the other live ids in ascending order in a
+  fixed array. One outstanding barrier marks the generations it covers.
+  Replacing a record also clears its mark, so a callback cannot discard
+  a later generation even if that too has already retired.
 - `raster`: `Rect`, `Scale` (1 through 4), `Weight`, `GlyphStyle` (its
   ink, background, weight, `font_style`, an `atlas::Style`, `family`,
   a `TextFamily`, and `size`, a `prose::Size`; `medium` and `regular`

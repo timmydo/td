@@ -244,6 +244,160 @@ impl Offer {
     }
 }
 
+const SERVER_IDS: u32 = 0xff00_0000;
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum RegisterError {
+    InvalidId,
+    LiveOnOtherBoard,
+    Limit,
+    Exhausted,
+    Storage,
+}
+
+struct Entry {
+    id: u32,
+    offer: Offer,
+    // Attached to this generation, cleared even when reusing a slot.
+    covered: bool,
+}
+
+/// Server offers on one board, in ascending destruction order.
+#[derive(Default)]
+pub struct Offers {
+    entries: td_std::vec::Vec<Entry>,
+    selection: Option<u32>,
+    sequence: u64,
+    barrier: Option<u32>,
+}
+
+impl Offers {
+    pub fn get(&self, id: u32) -> Option<&Offer> {
+        self.entries.iter().find(|e| e.id == id).map(|e| &e.offer)
+    }
+
+    fn get_mut(&mut self, id: u32) -> Option<&mut Offer> {
+        self.entries
+            .iter_mut()
+            .find(|e| e.id == id)
+            .map(|e| &mut e.offer)
+    }
+
+    pub fn selection(&self) -> Option<u32> {
+        self.selection
+    }
+
+    pub fn selected(&self) -> Option<&Offer> {
+        self.get(self.selection?)
+    }
+
+    /// Both boards share the server id space. Move a retired id only
+    /// after admission, so a failed transfer leaves both boards intact.
+    pub fn register_in(
+        &mut self,
+        admission: &dyn td_alloc::Reservations,
+        id: u32,
+        other: Option<&mut Self>,
+    ) -> Result<(), RegisterError> {
+        if other
+            .as_ref()
+            .and_then(|o| o.get(id))
+            .is_some_and(|o| !o.retired)
+        {
+            return Err(RegisterError::LiveOnOtherBoard);
+        }
+        if id < SERVER_IDS || self.get(id).is_some_and(|o| !o.retired) {
+            return Err(RegisterError::InvalidId);
+        }
+        if self.entries.len() >= OFFER_LIMIT && self.get(id).is_none() {
+            return Err(RegisterError::Limit);
+        }
+        let sequence = self
+            .sequence
+            .checked_add(1)
+            .ok_or(RegisterError::Exhausted)?;
+        let entry = Entry {
+            id,
+            offer: Offer {
+                sequence,
+                ..Offer::default()
+            },
+            covered: false,
+        };
+        if let Some(slot) = self.entries.iter_mut().find(|e| e.id == id) {
+            *slot = entry;
+        } else {
+            td_alloc::push_in(admission, &mut self.entries, entry)
+                .map_err(|_| RegisterError::Storage)?;
+            self.entries.sort_unstable_by_key(|e| e.id);
+        }
+        self.sequence = sequence;
+        if let Some(other) = other {
+            other.entries.retain(|e| e.id != id);
+        }
+        Ok(())
+    }
+
+    pub fn announce_in(
+        &mut self,
+        admission: &dyn td_alloc::Reservations,
+        id: u32,
+        mime: Option<&str>,
+    ) -> Option<Result<(), td_alloc::Error>> {
+        let offer = self.get_mut(id)?;
+        Some(match mime {
+            Some(mime) => offer.announce_in(admission, mime),
+            None => Ok(()),
+        })
+    }
+
+    /// A null id clears the selection. Snapshot all other live ids so
+    /// the client can destroy them in order without borrowing the table.
+    pub fn select(&mut self, id: u32) -> Option<[Option<u32>; OFFER_LIMIT]> {
+        if id != 0 && !self.get(id).is_some_and(|o| !o.retired) {
+            return None;
+        }
+        self.selection = (id != 0).then_some(id);
+        Some(core::array::from_fn(|i| {
+            let e = self.entries.get(i)?;
+            (e.id != id && !e.offer.retired).then_some(e.id)
+        }))
+    }
+
+    /// Only the first retirement sends a destructor.
+    pub fn retire(&mut self, id: u32) -> Option<bool> {
+        if self.selection == Some(id) {
+            return None;
+        }
+        let offer = self.get_mut(id)?;
+        Some(!core::mem::replace(&mut offer.retired, true))
+    }
+
+    pub fn needs_barrier(&self) -> bool {
+        self.barrier.is_none() && self.entries.iter().any(|e| e.offer.retired)
+    }
+
+    pub fn start_barrier(&mut self, id: u32) -> bool {
+        if !self.needs_barrier() {
+            return false;
+        }
+        self.barrier = Some(id);
+        for entry in &mut self.entries {
+            entry.covered = entry.offer.retired;
+        }
+        true
+    }
+
+    pub fn finish_barrier(&mut self, id: u32) -> bool {
+        if self.barrier != Some(id) {
+            return false;
+        }
+        self.entries.retain(|e| !e.covered);
+        self.barrier = None;
+        true
+    }
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum DeviceEvent {
     Offer(u32),
@@ -438,6 +592,110 @@ fn primary_offer_ref<'a>(
 mod tests {
     use super::*;
     use crate::wire::{self, Builder};
+
+    #[test]
+    fn a_barrier_covers_only_the_generations_already_retired() {
+        let mut offers = Offers::default();
+        let a = SERVER_IDS;
+        let b = a + 1;
+        let c = a + 2;
+        for id in [c, a, b] {
+            offers.register_in(&ADMISSION, id, None).unwrap();
+        }
+        assert!(!offers.start_barrier(1));
+        assert_eq!(
+            offers
+                .select(b)
+                .unwrap()
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>(),
+            [a, c]
+        );
+        assert_eq!(offers.retire(b), None);
+        assert_eq!(offers.retire(a), Some(true));
+        assert_eq!(offers.retire(a), Some(false));
+        assert_eq!(offers.select(a), None);
+        assert_eq!(offers.selection(), Some(b));
+        assert!(offers.start_barrier(1));
+        assert!(!offers.start_barrier(2));
+        assert!(!offers.finish_barrier(2));
+        assert_eq!(offers.retire(c), Some(true));
+        offers
+            .register_in(&td_alloc::Alloc::new(0), a, None)
+            .unwrap();
+        assert_eq!(offers.get(a).unwrap().sequence, 4);
+        assert_eq!(offers.retire(a), Some(true));
+        assert!(offers.finish_barrier(1));
+        assert!(offers.get(a).is_some() && offers.get(c).is_some());
+        assert!(offers.start_barrier(2));
+        assert!(offers.finish_barrier(2));
+        assert!(!offers.needs_barrier());
+        assert!(offers.get(a).is_none() && offers.get(c).is_none());
+        assert_eq!(offers.selected().unwrap().sequence, 3);
+    }
+
+    #[test]
+    fn ownership_moves_only_after_the_other_board_admits_the_id() {
+        let mut source = Offers::default();
+        let mut dest = Offers::default();
+        let id = SERVER_IDS;
+        source.register_in(&ADMISSION, id, None).unwrap();
+        assert_eq!(
+            dest.register_in(&ADMISSION, id, Some(&mut source)),
+            Err(RegisterError::LiveOnOtherBoard)
+        );
+        assert_eq!(source.retire(id), Some(true));
+        assert!(source.start_barrier(42));
+        assert_eq!(
+            dest.register_in(&td_alloc::Alloc::new(0), id, Some(&mut source)),
+            Err(RegisterError::Storage)
+        );
+        assert!(source.get(id).is_some());
+        assert!(dest.get(id).is_none());
+        dest.register_in(&td_alloc::Alloc::new(1), id, Some(&mut source))
+            .unwrap();
+        assert!(source.get(id).is_none());
+        assert!(source.finish_barrier(42));
+        assert_eq!(dest.get(id).unwrap().sequence, 1);
+    }
+
+    #[test]
+    fn a_full_table_can_recycle_only_retired_ids() {
+        let mut offers = Offers::default();
+        let id = SERVER_IDS;
+        assert_eq!(
+            offers.register_in(&ADMISSION, id - 1, None),
+            Err(RegisterError::InvalidId)
+        );
+        for n in 0..OFFER_LIMIT {
+            offers.register_in(&ADMISSION, id + n as u32, None).unwrap();
+        }
+        assert_eq!(
+            offers.register_in(&ADMISSION, id, None),
+            Err(RegisterError::InvalidId)
+        );
+        assert_eq!(
+            offers.register_in(&ADMISSION, u32::MAX, None),
+            Err(RegisterError::Limit)
+        );
+        offers
+            .announce_in(&ADMISSION, id, Some(UTF8))
+            .unwrap()
+            .unwrap();
+        assert_eq!(offers.retire(id), Some(true));
+        offers
+            .register_in(&td_alloc::Alloc::new(0), id, None)
+            .unwrap();
+        assert_eq!(offers.get(id).unwrap().mime(), None);
+        offers.sequence = u64::MAX;
+        assert_eq!(offers.retire(id), Some(true));
+        assert_eq!(
+            offers.register_in(&ADMISSION, id, None),
+            Err(RegisterError::Exhausted)
+        );
+        assert!(offers.get(id).unwrap().retired);
+    }
 
     fn words(opcode: u16, words: &[u32]) -> Message {
         let mut body = Builder::new();
