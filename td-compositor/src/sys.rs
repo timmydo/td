@@ -193,6 +193,7 @@ const DRM_IOCTL_MODE_OBJ_GETPROPERTIES: usize = 0xc020_64b9;
 /// size and nothing else: `CursorCap` names the two capabilities. The
 /// cursor plane itself is driven by its own properties in atomic commits.
 const DRM_IOCTL_GET_CAP: usize = 0xc010_640c;
+const DRM_IOCTL_AMDGPU_CTX: usize = 0xc010_6442;
 
 /// `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` (0xc008_6202, 8-byte
 /// `dma_buf_export_sync_file`): the fences a client's dmabuf carries when
@@ -525,6 +526,7 @@ fn ioctl_checked(
             | DRM_IOCTL_MODE_GETPLANE
             | DRM_IOCTL_MODE_OBJ_GETPROPERTIES
             | DRM_IOCTL_GET_CAP
+            | DRM_IOCTL_AMDGPU_CTX
             | DMA_BUF_IOCTL_EXPORT_SYNC_FILE
     ) {
         return Err(format!(
@@ -2421,6 +2423,48 @@ pub fn drm_cursor_cap(card: &impl AsRawFd, cap: CursorCap) -> Result<u64, DrmFai
     Ok(request.value)
 }
 
+/// The CPU compositor holds one idle context until the card closes.
+#[derive(Clone, Copy)]
+pub enum AmdgpuCtx {
+    Allocate,
+    Query(u32),
+    Query2(u32),
+}
+
+/// The four native words of union drm_amdgpu_ctx, including all padding.
+#[repr(C, align(8))]
+struct DrmAmdgpuCtx([u32; 4]);
+
+impl AmdgpuCtx {
+    fn request(self) -> DrmAmdgpuCtx {
+        DrmAmdgpuCtx(match self {
+            Self::Allocate => [1, 0, 0, 0],
+            Self::Query(id) => [3, 0, id, 0],
+            Self::Query2(id) => [4, 0, id, 0],
+        })
+    }
+
+    fn answer(self, DrmAmdgpuCtx([first, _, _, status]): DrmAmdgpuCtx) -> u32 {
+        match self {
+            Self::Allocate => first,
+            Self::Query(_) => status,
+            // Low half of state.flags on x86-64.
+            Self::Query2(_) => first,
+        }
+    }
+}
+
+pub fn drm_amdgpu_ctx(card: &impl AsRawFd, op: AmdgpuCtx) -> Result<u32, DrmFailure> {
+    let mut request = op.request();
+    drm_ioctl_quiet(
+        card.as_raw_fd(),
+        DRM_IOCTL_AMDGPU_CTX,
+        std::ptr::from_mut(&mut request) as usize,
+        "AMDGPU_CTX",
+    )?;
+    Ok(op.answer(request))
+}
+
 pub fn write_peer_disconnected(error: &io::Error) -> bool {
     matches!(
         error.kind(),
@@ -2807,6 +2851,7 @@ mod tests {
             DRM_IOCTL_MODE_GETPLANE,
             DRM_IOCTL_MODE_OBJ_GETPROPERTIES,
             DRM_IOCTL_GET_CAP,
+            DRM_IOCTL_AMDGPU_CTX,
         ] {
             let error = drm_ioctl(-1, request, 0, "pinned").unwrap_err();
             assert!(error.contains("invalid descriptor -1"), "{error}");
@@ -2921,6 +2966,7 @@ mod tests {
                 std::mem::size_of::<DrmModeGetBlob>(),
             ),
             (DRM_IOCTL_GET_CAP, std::mem::size_of::<DrmGetCap>()),
+            (DRM_IOCTL_AMDGPU_CTX, std::mem::size_of::<DrmAmdgpuCtx>()),
         ] {
             assert_eq!(argument_size(request), size, "{request:#x}");
         }
@@ -2940,6 +2986,7 @@ mod tests {
     /// and reports timings assembled from two modes.
     #[test]
     fn the_drm_structs_are_the_kernels_own_sizes() {
+        assert_eq!(std::mem::size_of::<DrmAmdgpuCtx>(), 16);
         assert_eq!(std::mem::size_of::<DrmVersion>(), 64);
         assert_eq!(std::mem::size_of::<DrmModeCardRes>(), 64);
         assert_eq!(std::mem::size_of::<DrmModeGetConnector>(), 80);
@@ -2974,6 +3021,19 @@ mod tests {
         assert_eq!(std::mem::size_of::<DrmModeDestroyBlob>(), 4);
         // `GET_CAP`: two `__u64`.
         assert_eq!(std::mem::size_of::<DrmGetCap>(), 16);
+    }
+
+    #[test]
+    fn amdgpu_ctx_uses_normal_priority_and_reads_the_selected_union_member() {
+        assert_eq!(std::mem::align_of::<DrmAmdgpuCtx>(), 8);
+        for (op, request, answer) in [
+            (AmdgpuCtx::Allocate, [1, 0, 0, 0], 32),
+            (AmdgpuCtx::Query(71), [3, 0, 71, 0], 3),
+            (AmdgpuCtx::Query2(71), [4, 0, 71, 0], 32),
+        ] {
+            assert_eq!(op.request().0, request);
+            assert_eq!(op.answer(DrmAmdgpuCtx([32, 1, 2, 3])), answer);
+        }
     }
 
     /// `GET_CAP`'s two words, and the capabilities and formats the cursor

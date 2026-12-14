@@ -5141,7 +5141,7 @@ The `syscall5` body carries:
   unknown driver's ioctl could not promise;
 - ioctl(2), for the two pinned `EVIOCGABS` requests that read an absolute
   pointer's declared axis range and resolution, EVIOCSCLOCKID fixed to
-  CLOCK_MONOTONIC, the twenty-two DRM requests below, and
+  CLOCK_MONOTONIC, the twenty-three DRM requests below, and
   `DMA_BUF_IOCTL_EXPORT_SYNC_FILE`, which a commit issues on a client's
   dmabuf for the sync file the fence waiter polls;
 - poll(2), from `fence.rs` alone — the waiter's wait over held sync
@@ -5151,7 +5151,7 @@ The `syscall5` body carries:
 - munmap(2), for an owned dumb-buffer mapping. The six-argument body carries
   only mmap(2), pinned to that buffer's shared read/write mapping.
 
-The DRM twenty-two are reached only from `drm.rs`.
+The DRM twenty-three are reached only from `drm.rs`.
 
 - **Four read the card**: `DRM_IOCTL_VERSION`, `MODE_GETRESOURCES`,
   `MODE_GETCONNECTOR` and `MODE_GETENCODER`.
@@ -5173,6 +5173,9 @@ The DRM twenty-two are reached only from `drm.rs`.
   It, the three that commit and the six above report a `Copy`
   `DrmFailure` through a third, quiet retry loop over the same allow-list
   (`unsafe/td-compositor.md`).
+- **One monitors resets** on amdgpu only. `DRM_IOCTL_AMDGPU_CTX`
+  allocates an idle context on the card and queries it through that
+  quiet loop. The context ends with the open file description.
 
 The confinement test names `MODE_SETPLANE`, and the legacy `MODE_SETCRTC`,
 `MODE_PAGE_FLIP`, `MODE_CURSOR` and `MODE_CURSOR2`, as absent.
@@ -5269,8 +5272,28 @@ pitch, since one frame is rendered at it and copied into either.
   later ticks. With nothing in flight, a tick takes a paint left owed by a
   failed one. A vblank that is dead rather than slow is beyond repair: later
   flips are refused, each paint fails and stays owed, and the log says so.
+- **GPU reset.** On a card that reports exactly `amdgpu` the CPU backend
+  keeps one context for reset detection. It checks at every completion,
+  on each watchdog tick even when idle or dark, after a blocking
+  stall recovery and either side of a wake. Linux 7.3.1's
+  `amdgpu_ctx_query` reports resets since the last query. The counter
+  advances partway through reset, so each check also reads
+  `QUERY_STATE2`'s in-progress flag. A reset in progress at startup or
+  failure to obtain the context fails the start. A failed wake check
+  holds the paint for a fresh watchdog check.
+  - A reset invalidates both shadows, the frame clock and cursor image.
+    It leaves a whole paint owed until reset has finished, still subject
+    to the resume lock and display sleep. The cursor clears with that
+    paint and can be uploaded again after the public frame lands.
+  - A queued flip still retires by completion or stall recovery. Its
+    recovery attempt does not count against the retry limit if a
+    reset intervenes during the modeset. An invalidated buffer
+    supplies no completed view, presentation receipt,
+    callback, clock sample, first-flip marker or lease release. Those
+    wait for a valid frame.
 - **Failure ends the process** only where the compositor can no longer learn
-  when a frame reached the screen: an unreadable card, a completion the
+  when a frame reached the screen: an unreadable card, a failed reset
+  query on the watchdog or flip reader, a completion the
   runtime cannot place, or `MAX_FAILED_RECOVERIES` failed recoveries in a
   row. Such a compositor can never queue another frame, and a frozen one that
   looks alive is worse than a restart. The kernel releases mastership with
@@ -5457,9 +5480,10 @@ menu's `D: DISPLAY OFF`, and physical input wakes it.
   modeset onto the frame that paint rendered, never onto the front buffer
   it went dark with: a lock made while dark (a lid close) is the first
   thing shown, and a paint withheld for a resume's lock keeps the display
-  dark until the lock frame is ready. A wake whose modeset fails leaves
-  the paint owed for the watchdog's next tick. The wake's frame counts as
-  on glass when the modeset answers, as the first modeset's does; a sink
+  dark until the lock frame is ready. A failed wake or an intervening
+  reset leaves a paint owed for the watchdog. The waking key rule
+  continues through subsequent presses until a frame is on glass.
+  A successful modeset counts after the reset check. A sink
   still resynchronising is not observable. A chord begun at a dark screen
   can open the attention menu in the same gesture, perhaps while the sink
   resynchronises; every choice on it still needs a later press, and `U`
@@ -5699,7 +5723,7 @@ matrix also rejects a wrong-family call from an otherwise admitted module,
 and aliases cannot bypass it. The extracted connection is crate-visible,
 so its naming roster is separately pinned to `client.rs` and `conn.rs`.
 
-`ioctl(2)` carries twenty-six value-pinned requests. One allow-list refuses
+`ioctl(2)` carries twenty-seven value-pinned requests. One allow-list refuses
 any other value before the ordinary, bounded-retry or quiet DRM entry point
 issues the syscall. Tests pin each value, the shared guard, all three entry
 points, and each wrapper's operand shape. Two values also pin a length: the

@@ -919,12 +919,14 @@ fn start_flip_threads(
                     let mut runtime = completions
                         .lock()
                         .map_err(|_| "runtime lock poisoned".to_string())?;
-                    runtime.observe_vblank(completion.vblank, completion.read_at);
-                    runtime.output_event(output::OutputEvent::Presented(completion.frame))?;
-                    Ok(completion.frame)
+                    let valid = runtime.output_event_at(
+                        output::OutputEvent::Presented(completion.frame),
+                        Some((completion.vblank, completion.read_at)),
+                    )?;
+                    Ok(valid.then_some(completion.frame))
                 });
                 match delivered {
-                    Ok(frame) if !announced => {
+                    Ok(Some(frame)) if !announced => {
                         announced = true;
                         if let Err(error) =
                             announce_first_flip(&mut std::io::stdout().lock(), frame)
@@ -2123,7 +2125,7 @@ unsafe impl Send for MappedRegion {}"#;
     }
 
     /// `ioctl(2)`'s request number chooses the operation, so the roster is the
-    /// confinement: these twenty-six values and one allow-list.
+    /// confinement: these twenty-seven values and one allow-list.
     ///
     /// Four DRM numbers READ a card. `DROP_MASTER` releases authority that
     /// opening a primary node granted without being asked, and `SET_MASTER`
@@ -2143,7 +2145,7 @@ unsafe impl Send for MappedRegion {}"#;
     /// landing that grows the roster hands the role to something it does not
     /// issue.
     #[test]
-    fn the_ioctl_surface_is_twenty_six_pinned_requests() {
+    fn the_ioctl_surface_is_twenty_seven_pinned_requests() {
         // The fence export: its value, its one fixed flag, its operand, and
         // the one call, through `ioctl_checked`; and `poll`'s one call over
         // the caller's slice and its length, each descriptor asked POLLIN.
@@ -2187,12 +2189,27 @@ unsafe impl Send for MappedRegion {}"#;
             "const DRM_IOCTL_MODE_GETPLANE: usize = 0xc020_64b6;",
             "const DRM_IOCTL_MODE_OBJ_GETPROPERTIES: usize = 0xc020_64b9;",
             "const DRM_IOCTL_GET_CAP: usize = 0xc010_640c;",
+            "const DRM_IOCTL_AMDGPU_CTX: usize = 0xc010_6442;",
         ] {
             assert!(SYS.contains(request), "{request}");
         }
         // The two client capabilities, by enum, each set to 1 and to nothing
         // else.
         let production_sys = production(SYS);
+        for contract in [
+            "#[repr(C, align(8))]\nstruct DrmAmdgpuCtx([u32; 4]);",
+            "pub enum AmdgpuCtx {\n    Allocate,\n    Query(u32),\n    Query2(u32),\n}",
+            "Self::Allocate => first,",
+            "Self::Query(_) => status,",
+            "Self::Query2(_) => first,",
+            "Self::Allocate => [1, 0, 0, 0],",
+            "Self::Query(id) => [3, 0, id, 0],",
+            "Self::Query2(id) => [4, 0, id, 0],",
+            "let mut request = op.request();",
+            "DRM_IOCTL_AMDGPU_CTX,\n        std::ptr::from_mut(&mut request) as usize,",
+        ] {
+            assert_eq!(occurrences(production_sys, contract), 1, "{contract:?}");
+        }
         for contract in [
             "const DRM_CLIENT_CAP_ATOMIC: u64 = 3;",
             "const DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT: u64 = 6;",
@@ -2247,7 +2264,7 @@ unsafe impl Send for MappedRegion {}"#;
             assert!(!production(SYS).contains(number), "{number}");
         }
         assert_eq!(occurrences(SYS, "const EVIOCGABS"), 2);
-        assert_eq!(occurrences(SYS, "const DRM_IOCTL_"), 22);
+        assert_eq!(occurrences(SYS, "const DRM_IOCTL_"), 23);
         // The legacy modeset, flip and cursor requests and `SETPLANE`, which
         // overlay placement would add, are not DECLARED, and none of their
         // numbers appears at all. The declaration is the thing to forbid
@@ -2313,6 +2330,7 @@ unsafe impl Send for MappedRegion {}"#;
             | DRM_IOCTL_MODE_GETPLANE
             | DRM_IOCTL_MODE_OBJ_GETPROPERTIES
             | DRM_IOCTL_GET_CAP
+            | DRM_IOCTL_AMDGPU_CTX
             | DMA_BUF_IOCTL_EXPORT_SYNC_FILE
     ) {"#;
         assert_eq!(occurrences(SYS, guard), 1);
@@ -2342,11 +2360,11 @@ unsafe impl Send for MappedRegion {}"#;
         // growing beside the roster instead of behind it.
         assert_eq!(occurrences(production_sys, "ioctl_checked("), 6);
         // The quiet loop: one definition, plane discovery's seven calls (the
-        // blob asks its length first), the atomic three's and `GET_CAP`'s
-        // one. It issues through `ioctl_checked`, so it shares the one
+        // blob asks its length first), the atomic three, GET_CAP and
+        // AMDGPU_CTX. It issues through `ioctl_checked`, so it shares the one
         // allow-list rather than growing a second.
         assert_eq!(occurrences(production_sys, "fn drm_ioctl_quiet("), 1);
-        assert_eq!(occurrences(production_sys, "drm_ioctl_quiet("), 12);
+        assert_eq!(occurrences(production_sys, "drm_ioctl_quiet("), 13);
         assert!(SYS.contains(
             "        let Ok(raw) = ioctl_checked(fd, request, argument, operation) else {"
         ));
@@ -2407,6 +2425,7 @@ unsafe impl Send for MappedRegion {}"#;
         // each atomic wrapper its own.
         for (wrapper, issued) in [
             ("pub fn drm_cursor_cap(", "        DRM_IOCTL_GET_CAP,\n"),
+            ("pub fn drm_amdgpu_ctx(", "        DRM_IOCTL_AMDGPU_CTX,\n"),
             (
                 "pub fn drm_atomic_commit(",
                 "        DRM_IOCTL_MODE_ATOMIC,\n",
@@ -2480,7 +2499,7 @@ unsafe impl Send for MappedRegion {}"#;
         assert_eq!(occurrences(production(DRM), "OpenOptions::new()"), 1);
         // And the policy module DECLARES no request of its own: the ABI lives
         // in `sys.rs`, so the only requests `drm.rs` can cause are the
-        // twenty-two DRM requests the allow-list admits, reached through the
+        // twenty-three DRM requests the allow-list admits, reached through the
         // calls pinned above. It may still NAME one in prose, so the claim is
         // about a declaration.
         assert!(!production(DRM).contains("const DRM_IOCTL"));
@@ -3010,6 +3029,7 @@ pub struct MappedRegion {
         // whichever object happens to hold that number.
         let drm = production(DRM);
         for call in [
+            "if driver != \"amdgpu\" {\n        return Ok(None);\n    }\n    let id = issue(sys::AmdgpuCtx::Allocate)?;",
             "let driver = sys::drm_driver_name(card)?;",
             "let resources =\n        sys::drm_resources(card).map_err(|error| format!(\"{error} (driver {driver})\"))?;",
             "let Ok(connector) = sys::drm_connector(card, *connector_id) else {",
@@ -3053,10 +3073,12 @@ pub struct MappedRegion {
             // the commits above.
             "let width = cursor_extent(sys::drm_cursor_cap(&**card, sys::CursorCap::Width))?;",
             "let height = cursor_extent(sys::drm_cursor_cap(&**card, sys::CursorCap::Height))?;",
+            "reset_context(&discovery.driver, |op| sys::drm_amdgpu_ctx(&card, op))",
+            "reset_state(id, recovering, |op| sys::drm_amdgpu_ctx(&*self.card, op))",
         ] {
             assert!(drm.contains(call), "drm.rs no longer spells `{call}`");
         }
-        // Thirty-three calls and no thirty-fourth. Nine are discovery's and
+        // Thirty-five calls, including reset setup and polling. Nine are discovery's and
         // the open's: `drop_master` once in `open_card`; `drm_resources`,
         // `drm_connector` and `drm_encoder` read twice for two different
         // questions -- "what could be driven" for discovery and "what is being
@@ -3073,7 +3095,7 @@ pub struct MappedRegion {
         // the unwind a property of field order rather than of a path some
         // early return can miss. Plane discovery adds seven reads and the
         // property lookup two, and the cursor plane's two extents two.
-        assert_eq!(occurrences(drm, "sys::drm_"), 33);
+        assert_eq!(occurrences(drm, "sys::drm_"), 35);
         // `drm_add_fb` is pinned by COUNT as well as by spelling, because it
         // is the worst of these to get wrong: four bare `u32`s in a row, so
         // swapping width for height, or pitch for handle, type-checks, passes

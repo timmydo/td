@@ -318,6 +318,20 @@ a commit that carried a refused cursor change is retried without it and
 the pointer goes back into the frame. The modeset and the restore clear
 the plane in their own commits.
 
+The compositor issues `DRM_IOCTL_AMDGPU_CTX` (0xc010_6442) through
+`drm_ioctl_quiet` only on the KMS card whose `DRM_IOCTL_VERSION` named
+amdgpu. The command number is driver-specific. Linux 7.3.1's
+`include/uapi/drm/amdgpu_drm.h` defines the 16-byte union. It is four
+initialized native u32 words aligned to eight bytes, with no pointers.
+The three `AmdgpuCtx` variants set op 1 (allocate), 3 (query state) or
+4 (query flags), flags and priority zero, and word 2 the context id
+for queries, zero for allocation. Allocation returns word 0, including
+a valid id of zero. The first query reads reset status in word 3 and
+the second reads the low flags in word 0. No work is submitted. The
+one context belongs to this DRM file until last close
+(`amdgpu_kms.c`, `amdgpu_ctx_mgr_fini`). Tests pin the driver check,
+request number, storage, input words, result fields and call sites.
+
 `MODE_SETPLANE`, and the legacy `MODE_SETCRTC`, `MODE_PAGE_FLIP`,
 `MODE_CURSOR` and `MODE_CURSOR2`, hold the ABSENT role: a request named
 "not ours" after it is admitted asserts nothing while still passing, so
@@ -358,7 +372,7 @@ rather than believed, since the kernel copies a connector's mode and encoder
 arrays all-or-nothing.
 
 The request roster is enforced in code, not only in a test — one
-allow-list refuses anything outside the twenty-six before any entry
+allow-list refuses anything outside the twenty-seven before any entry
 point issues the syscall. Received Wayland descriptors preserve the
 exact open-file description installed by SCM_RIGHTS. Reopening a regular
 file checks inode permissions again and can fail across the

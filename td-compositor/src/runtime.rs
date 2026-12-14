@@ -12,8 +12,8 @@ use crate::keyboard::{
 use crate::launcher::{LaunchRequest, LauncherAction};
 use crate::layout::{Command, Direction, ViewLayout};
 use crate::output::{
-    CursorFault, CursorUpdate, Damage, FrameId, Output, OutputBackend, OutputEvent, StagedCursor,
-    Submission,
+    CursorFault, CursorUpdate, Damage, FrameId, Output, OutputBackend, OutputEvent, ResetState,
+    StagedCursor, Submission,
 };
 use crate::pointer::{
     PointerButtonInput, PointerButtonState, PointerScroll, PointerSnapshot, PointerState,
@@ -905,6 +905,8 @@ pub struct Runtime {
     /// case it cannot: pixels the compositor did not write and its shadow
     /// copy therefore cannot see.
     owed_damage: Damage,
+    /// Hold new submissions until the driver's reset has finished.
+    resetting: bool,
     /// What the retained frame lacks: `None` when it may differ anywhere
     /// from the scene, which every request but a refilled client commit
     /// says; otherwise only the output damage refilled commits named since
@@ -1153,6 +1155,8 @@ struct DisplayPower {
     /// The backend turned the display off; every paint is owed until input
     /// wakes it.
     asleep: bool,
+    /// Input requested a wake but no frame has reached glass yet.
+    waking: bool,
 }
 
 #[derive(Default)]
@@ -1312,6 +1316,7 @@ impl Runtime {
             last_input: Instant::now(),
             requested: false,
             asleep: false,
+            waking: false,
         };
         let mut scene = Scene::new();
         scene.set_cursor_plane(backend.cursor_plane());
@@ -1323,6 +1328,7 @@ impl Runtime {
             backend: Box::new(backend),
             comparison: Vec::new(),
             owed_damage: Damage::Unknown,
+            resetting: false,
             owed_clip: None,
             #[cfg(test)]
             clipped_paints: 0,
@@ -3083,7 +3089,7 @@ impl Runtime {
         self.pending_paint = true;
         // One flip at a time. The scene is already current, so owing the
         // paint loses nothing: the completion takes it.
-        if self.in_flight.is_some() {
+        if self.in_flight.is_some() || self.resetting {
             return Ok(());
         }
         // A paint that could show a client waits while a suspend's lock is
@@ -3098,6 +3104,12 @@ impl Runtime {
         // the display, so no presentation is claimed that nobody saw.
         if self.display.asleep {
             return Ok(());
+        }
+        if self.display.waking {
+            self.poll_reset()?;
+            if self.resetting {
+                return Ok(());
+            }
         }
         let next_output = self
             .headless_output
@@ -3171,6 +3183,10 @@ impl Runtime {
         self.owed_damage = Damage::Unknown;
         self.pending_paint = false;
         if submission == Submission::Presented {
+            // The blocking wake may have crossed a reset.
+            if self.display.waking && self.poll_reset()? != ResetState::Clear {
+                return Ok(());
+            }
             self.mark_on_glass(epoch);
         }
         // A cursor change the frame's commit could not carry gives the
@@ -3208,6 +3224,7 @@ impl Runtime {
     /// Paint `epoch` is on glass: tell whatever waits on it outside the lock,
     /// and publish evidence that was waiting for it.
     fn mark_on_glass(&mut self, epoch: u64) {
+        self.display.waking = false;
         self.on_glass = self.on_glass.max(epoch);
         // A pointer-free frame on glass is what the cursor plane waits for,
         // and before the evidence below, which may be the plane's.
@@ -3337,15 +3354,44 @@ impl Runtime {
         self.last_submission
     }
 
-    /// Something the output backend originated, delivered by the thread that
-    /// reads it.
+    #[cfg(test)]
     pub(crate) fn output_event(&mut self, event: OutputEvent) -> Result<(), String> {
+        self.output_event_at(event, None).map(|_| ())
+    }
+
+    /// Only a current, intact flip establishes the clock phase and
+    /// justifies announcing a successful flip.
+    pub(crate) fn output_event_at(
+        &mut self,
+        event: OutputEvent,
+        timing: Option<(crate::frame_clock::VblankStamp, Instant)>,
+    ) -> Result<bool, String> {
         match event {
-            OutputEvent::Presented(frame) => self.frame_presented(frame),
+            OutputEvent::Presented(frame) => self.frame_presented(frame, timing),
             OutputEvent::Changed => Err(
                 "the output changed, and td does not yet follow a mode or connection change".into(),
             ),
         }
+    }
+
+    fn poll_reset(&mut self) -> Result<ResetState, String> {
+        let result = self.backend.poll_reset(self.resetting);
+        // A failed wake check cannot publish a frame. Hold it for
+        // the watchdog, which either confirms recovery or exits.
+        let state = result.as_ref().copied().unwrap_or(ResetState::InProgress);
+        if state != ResetState::Clear {
+            if !self.resetting {
+                eprintln!("td-compositor: GPU reset, repainting the whole output");
+            }
+            self.frame_clock.reset();
+            self.schedule_cursor(None);
+            self.pointer_free_since = None;
+            self.plane_shows = None;
+            self.owed_damage = Damage::Whole;
+            self.defer_repaint();
+        }
+        self.resetting = state == ResetState::InProgress;
+        result
     }
 
     /// The frame in flight reached the screen.
@@ -3354,14 +3400,19 @@ impl Runtime {
     /// put it on glass by modeset and the kernel reported its flip late.
     /// Anything else is refused, because acting on a completion this runtime
     /// cannot place would release the next frame early.
-    fn frame_presented(&mut self, frame: FrameId) -> Result<(), String> {
+    fn frame_presented(
+        &mut self,
+        frame: FrameId,
+        timing: Option<(crate::frame_clock::VblankStamp, Instant)>,
+    ) -> Result<bool, String> {
+        self.poll_reset()?;
         let Some(in_flight) = self.in_flight.filter(|in_flight| in_flight.frame == frame) else {
             if let Some(at) = self.recovered.iter().position(|seen| *seen == frame) {
                 self.recovered.remove(at);
-                return Ok(());
+                return Ok(false);
             }
             if self.evicted.is_some_and(|evicted| frame <= evicted) {
-                return Ok(());
+                return Ok(false);
             }
             return Err(format!(
                 "a page-flip completion named frame {:#x}, which is neither in flight nor \
@@ -3372,8 +3423,7 @@ impl Runtime {
         self.backend.frame_presented(in_flight.frame)?;
         self.in_flight = None;
         self.failed_recoveries = 0;
-        self.frame_on_glass(in_flight);
-        Ok(())
+        Ok(self.frame_on_glass(in_flight, timing))
     }
 
     /// Bound the wait for the frame in flight. Called once a second; a flip
@@ -3390,6 +3440,10 @@ impl Runtime {
     /// learn when a frame reached the screen and does not exit, because a
     /// restart cannot revive the vblank either.
     pub(crate) fn output_watchdog(&mut self, now: Instant) -> Result<(), String> {
+        self.poll_reset()?;
+        if self.resetting {
+            return Ok(());
+        }
         let Some(in_flight) = self.in_flight else {
             if self.pending_paint && self.compound_settle.is_none() {
                 match self.flush_paint() {
@@ -3423,6 +3477,9 @@ impl Runtime {
         );
         self.frame_clock.reset();
         if let Err(error) = self.backend.recover_stalled_frame(in_flight.frame) {
+            if self.poll_reset()? != ResetState::Clear {
+                return Ok(());
+            }
             self.failed_recoveries = self.failed_recoveries.saturating_add(1);
             if self.failed_recoveries >= MAX_FAILED_RECOVERIES {
                 return Err(format!(
@@ -3439,6 +3496,8 @@ impl Runtime {
             );
             return Ok(());
         }
+        // A blocking modeset can span a reset.
+        self.poll_reset()?;
         self.failed_recoveries = 0;
         self.in_flight = None;
         if self.recovered.len() >= MAX_RECOVERED_FRAMES {
@@ -3447,7 +3506,7 @@ impl Runtime {
             }
         }
         self.recovered.push_back(in_flight.frame);
-        self.frame_on_glass(in_flight);
+        self.frame_on_glass(in_flight, None);
         Ok(())
     }
 
@@ -3470,9 +3529,10 @@ impl Runtime {
     /// was asleep.
     fn wake_display(&mut self) -> bool {
         if !self.display.asleep {
-            return false;
+            return self.display.waking;
         }
         self.display.asleep = false;
+        self.display.waking = true;
         self.pending_paint = true;
         // Whole: the wake is what may begin a pointer-free run.
         self.owed_clip = None;
@@ -3506,6 +3566,8 @@ impl Runtime {
             .idle
             .is_some_and(|limit| now.saturating_duration_since(display.last_input) >= limit);
         if display.asleep
+            || display.waking
+            || self.resetting
             || !(display.requested || idle)
             || self.scene.attention_visible()
             || self.in_flight.is_some()
@@ -3562,16 +3624,25 @@ impl Runtime {
     /// was accepted, and the paint stays owed for the next request or
     /// watchdog tick, as any failed paint does; returning it would end the
     /// process from the thread that delivers completions.
-    fn frame_on_glass(&mut self, shown: InFlight) {
-        if self.last_submission == Some(Submission::Queued(shown.frame)) {
-            self.last_submission = Some(Submission::Presented);
+    fn frame_on_glass(
+        &mut self,
+        shown: InFlight,
+        timing: Option<(crate::frame_clock::VblankStamp, Instant)>,
+    ) -> bool {
+        // A reset retires the old flip without evidence. Waiters see
+        // the whole repaint's completion instead.
+        let valid = self.backend.completed().is_some();
+        if valid {
+            if let Some((stamp, read_at)) = timing {
+                self.frame_clock.observe(stamp, read_at);
+            }
+            if self.last_submission == Some(Submission::Queued(shown.frame)) {
+                self.last_submission = Some(Submission::Presented);
+            }
+            self.last_flip_epoch = shown.epoch;
+            self.mark_on_glass(shown.epoch);
+            self.republish_application_cursor();
         }
-        // Before the owed paint is taken: that queues the next flip, and
-        // evidence is judged against a glass whose contents are known.
-        self.last_flip_epoch = shown.epoch;
-        self.mark_on_glass(shown.epoch);
-        // The cursor plane may now show what its evidence waits for.
-        self.republish_application_cursor();
         if let Err(error) = self.flush_paint() {
             eprintln!(
                 "td-compositor: owed paint after frame {:#x}: {error}",
@@ -3581,6 +3652,7 @@ impl Runtime {
         // A cursor change staged while the frame was in flight, which no
         // paint took, goes alone.
         self.flush_cursor();
+        valid
     }
 
     #[cfg(test)]
@@ -3685,7 +3757,11 @@ impl Runtime {
     /// its own commit; with no phase known it goes at once. A clear always
     /// goes at once.
     fn flush_cursor(&mut self) {
-        if self.in_flight.is_some() || self.display.asleep || self.compound_settle.is_some() {
+        if self.resetting
+            || self.in_flight.is_some()
+            || self.display.asleep
+            || self.compound_settle.is_some()
+        {
             return;
         }
         // An owed paint about to be taken carries the change with its frame.
@@ -3726,7 +3802,11 @@ impl Runtime {
         // The completion, or the wake, asks again. A compound commit settles
         // under the one lock hold that began it, so none is seen here; and
         // the watchdog's idle `flush_cursor` backs every case within a tick.
-        if self.in_flight.is_some() || self.display.asleep || self.compound_settle.is_some() {
+        if self.resetting
+            || self.in_flight.is_some()
+            || self.display.asleep
+            || self.compound_settle.is_some()
+        {
             return;
         }
         if self.pending_paint && !self.resume_withholds() {
@@ -3736,15 +3816,6 @@ impl Runtime {
             return;
         }
         self.commit_cursor_now();
-    }
-
-    /// A completion `stamp`ed by the kernel was read at `read_at`.
-    pub(crate) fn observe_vblank(
-        &mut self,
-        stamp: crate::frame_clock::VblankStamp,
-        read_at: Instant,
-    ) {
-        self.frame_clock.observe(stamp, read_at);
     }
 
     /// The thread that waits for cursor deadlines.
@@ -11742,6 +11813,183 @@ mod tests {
         (runtime, log)
     }
 
+    #[test]
+    fn gpu_reset_before_or_during_wake_withholds_keys_and_receipts() {
+        use crate::output::ResetState::*;
+        for during in [false, true] {
+            let (mut runtime, log) = plane_runtime();
+            let now = Instant::now();
+            runtime.request_display_sleep();
+            runtime.display_idle_tick(now);
+            let before = log.lock().unwrap().calls.len();
+            if during {
+                log.lock().unwrap().reset_on_set = Some(InProgress);
+            } else {
+                log.lock().unwrap().reset = InProgress;
+            }
+            let due = runtime.paints + 1;
+            assert!(runtime.input_activity(now));
+            assert!(runtime.input_activity(now));
+            assert_eq!(
+                log.lock().unwrap().calls.len(),
+                before + usize::from(during)
+            );
+            assert!(runtime.backend.completed().is_none());
+            assert!(runtime.paint_pending() && runtime.resetting);
+            assert!(!runtime.presented.reached(due));
+            log.lock().unwrap().reset = Repaint;
+            runtime.output_watchdog(now).unwrap();
+            if during {
+                assert!(runtime.input_activity(now));
+                assert!(!runtime.presented.reached(due));
+            }
+            land_frames(&mut runtime);
+            assert!(runtime.presented.reached(due));
+            assert!(!runtime.input_activity(now));
+        }
+    }
+
+    #[test]
+    fn gpu_reset_clears_a_stalled_cursor_and_does_not_charge_a_resetting_modeset() {
+        use crate::drm::testing::CrtcCall;
+        use crate::output::ResetState;
+        let (mut runtime, log) = plane_runtime();
+        runtime
+            .pointer_frame(1, 30, 20, &[], PointerScroll::default())
+            .unwrap();
+        assert!(runtime.frame_in_flight().is_some());
+        assert!(cursor_calls(&log).last().unwrap().is_some());
+        {
+            let mut driver = log.lock().unwrap();
+            driver.reset = ResetState::Repaint;
+            driver.fail_next_set = true;
+            driver.reset_on_set = Some(ResetState::InProgress);
+        }
+        let due = Instant::now() + FLIP_DEADLINE;
+        runtime.output_watchdog(due).unwrap();
+        assert!(runtime.resetting);
+        assert!(runtime.frame_in_flight().is_some());
+        assert_eq!(runtime.failed_recoveries, 0);
+        log.lock().unwrap().reset = ResetState::Repaint;
+        runtime.output_watchdog(due).unwrap();
+        assert!(log.lock().unwrap().calls.iter().any(|call| matches!(
+            call,
+            CrtcCall::Set {
+                cursor: crate::drm::CursorState::Hidden,
+                ..
+            }
+        )));
+        land_frames(&mut runtime);
+        assert!(cursor_calls(&log).last().unwrap().is_some());
+    }
+
+    #[test]
+    fn gpu_reset_that_finishes_inside_a_failed_modeset_does_not_exhaust_retries() {
+        let (chain, log) = crate::drm::testing::chain(120, 80);
+        let mut runtime = Runtime::new(chain);
+        runtime.repaint().unwrap();
+        runtime.failed_recoveries = MAX_FAILED_RECOVERIES - 1;
+        log.lock().unwrap().fail_next_set = true;
+        log.lock().unwrap().reset_on_set = Some(crate::output::ResetState::Repaint);
+        let due = Instant::now() + FLIP_DEADLINE;
+        runtime.output_watchdog(due).unwrap();
+        assert_eq!(runtime.failed_recoveries, MAX_FAILED_RECOVERIES - 1);
+        assert!(!runtime.resetting && runtime.paint_pending());
+        runtime.output_watchdog(due).unwrap();
+        land_frames(&mut runtime);
+        assert_eq!(runtime.failed_recoveries, 0);
+    }
+
+    #[test]
+    fn gpu_reset_during_stall_recovery_or_query_error_supplies_no_receipt() {
+        for fail_query in [false, true] {
+            let (chain, log) = crate::drm::testing::chain(120, 80);
+            let mut runtime = Runtime::new(chain);
+            runtime.repaint().unwrap();
+            let due = runtime.current_epoch();
+            let frame = runtime.frame_in_flight().unwrap();
+            log.lock().unwrap().fail_query = fail_query;
+            log.lock().unwrap().reset_on_set = Some(crate::output::ResetState::Repaint);
+            assert_eq!(
+                runtime
+                    .output_watchdog(Instant::now() + FLIP_DEADLINE)
+                    .is_err(),
+                fail_query
+            );
+            let late = runtime.output_event_at(OutputEvent::Presented(frame), None);
+            if fail_query {
+                assert!(late.is_err());
+            } else {
+                assert!(!late.unwrap());
+            }
+            assert!(!runtime.presented.reached(due));
+            assert!(runtime.backend.completed().is_none());
+        }
+    }
+
+    #[test]
+    fn gpu_reset_repaints_an_idle_screen_and_reloads_the_cursor_after_repair() {
+        let (mut runtime, log) = plane_runtime();
+        let now = Instant::now();
+        let before = flips(&log);
+        log.lock().unwrap().reset = crate::output::ResetState::InProgress;
+        runtime.output_watchdog(now).unwrap();
+        runtime.repaint().unwrap();
+        assert!(runtime.paint_pending());
+        assert!(runtime.backend.completed().is_none());
+        assert_eq!(flips(&log), before);
+        log.lock().unwrap().reset = crate::output::ResetState::Repaint;
+        runtime.output_watchdog(now).unwrap();
+        assert_eq!(flips(&log), before + 1);
+        assert!(log.lock().unwrap().recovering);
+        assert_eq!(cursor_calls(&log).last(), Some(&None));
+        land_frames(&mut runtime);
+        assert!(!log.lock().unwrap().recovering);
+        assert!(cursor_calls(&log).last().unwrap().is_some());
+        assert!(runtime.backend.completed().is_some());
+        runtime.output_watchdog(now).unwrap();
+        assert_eq!(flips(&log), before + 2);
+    }
+
+    #[test]
+    fn gpu_reset_retires_the_old_flip_without_a_presentation_receipt() {
+        for stalled in [false, true] {
+            let (chain, log) = crate::drm::testing::chain(120, 80);
+            let mut runtime = Runtime::new(chain);
+            runtime.repaint().unwrap();
+            let first = runtime.frame_in_flight().unwrap();
+            let due = runtime.current_epoch();
+            log.lock().unwrap().reset = crate::output::ResetState::Repaint;
+            if stalled {
+                runtime.output_watchdog(Instant::now()).unwrap();
+                runtime
+                    .output_watchdog(Instant::now() + FLIP_DEADLINE)
+                    .unwrap();
+            }
+            runtime.output_event(OutputEvent::Presented(first)).unwrap();
+            assert!(!runtime.presented.reached(due));
+            assert_eq!(runtime.frame_in_flight(), Some(first.next()));
+            land_frames(&mut runtime);
+            assert!(runtime.presented.reached(due));
+        }
+    }
+
+    #[test]
+    fn gpu_reset_while_dark_waits_for_input() {
+        let (mut runtime, log) = plane_runtime();
+        let now = Instant::now();
+        runtime.request_display_sleep();
+        runtime.display_idle_tick(now);
+        let before = log.lock().unwrap().calls.len();
+        log.lock().unwrap().reset = crate::output::ResetState::Repaint;
+        runtime.output_watchdog(now).unwrap();
+        assert!(runtime.display_asleep() && runtime.paint_pending());
+        assert_eq!(log.lock().unwrap().calls.len(), before);
+        assert!(runtime.input_activity(now));
+        land_frames(&mut runtime);
+        assert!(runtime.backend.completed().is_some());
+    }
+
     /// Motion the cursor plane shows is a position-only commit, with no
     /// paint; motion while one is in flight waits for it and is coalesced;
     /// and the plane shows nothing before a frame without the pointer is on
@@ -11823,14 +12071,18 @@ mod tests {
                 self.micros += 16_667;
                 self.sequence += 1;
                 runtime.test_now = Some(self.last() + Duration::from_millis(1));
-                runtime.observe_vblank(
-                    crate::frame_clock::VblankStamp {
-                        micros: 7_000_000 + self.micros,
-                        sequence: self.sequence,
-                    },
-                    self.last(),
-                );
-                runtime.output_event(OutputEvent::Presented(frame)).unwrap();
+                runtime
+                    .output_event_at(
+                        OutputEvent::Presented(frame),
+                        Some((
+                            crate::frame_clock::VblankStamp {
+                                micros: 7_000_000 + self.micros,
+                                sequence: self.sequence,
+                            },
+                            self.last(),
+                        )),
+                    )
+                    .unwrap();
                 landed += 1;
             }
             landed
@@ -12437,7 +12689,7 @@ mod tests {
     /// of the flip that was already in flight when it was prepared.
     #[test]
     fn a_trusted_prompt_waits_for_its_own_frame() {
-        let (chain, _log) = crate::drm::testing::chain(800, 600);
+        let (chain, log) = crate::drm::testing::chain(800, 600);
         let mut runtime = Runtime::new(chain);
         let origin = crate::input::test_origin();
         runtime.enable_attention(true);
@@ -12460,9 +12712,13 @@ mod tests {
             "the overlay's completion stood in for the prompt's"
         );
 
-        runtime
-            .output_event(OutputEvent::Presented(prompt))
-            .unwrap();
+        log.lock().unwrap().reset = crate::output::ResetState::Repaint;
+        runtime.output_watchdog(Instant::now()).unwrap();
+        assert!(!runtime
+            .output_event_at(OutputEvent::Presented(prompt), None)
+            .unwrap());
+        assert!(presentation.wait(Instant::now()).is_err());
+        land_frames(&mut runtime);
         presentation.wait(Instant::now()).unwrap();
         let receipt = runtime.finish_attention_presentation(presentation).unwrap();
         assert_eq!(receipt.into_request(), request);

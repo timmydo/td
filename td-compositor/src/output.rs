@@ -407,6 +407,14 @@ pub enum OutputEvent {
     Changed,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ResetState {
+    #[default]
+    Clear,
+    Repaint,
+    InProgress,
+}
+
 /// A cursor plane's size in pixels, as td uses it: the driver's, capped at
 /// the largest cursor td draws. Every image shown on it is padded to it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -515,6 +523,12 @@ pub trait OutputBackend {
     /// visible `width * 4` bytes: row padding is never compared or captured,
     /// so a backend need not keep it in any particular state.
     fn completed(&self) -> Option<FrameView<'_>>;
+
+    /// A reset invalidates even a queued frame. Its completion still
+    /// retires the submission but leaves `completed` empty until repair.
+    fn poll_reset(&mut self, _recovering: bool) -> Result<ResetState, String> {
+        Ok(ResetState::Clear)
+    }
 
     /// A test's way back to the concrete backend it built, for the fault
     /// hooks that are that backend's own rather than the trait's.

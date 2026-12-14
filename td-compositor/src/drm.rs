@@ -23,7 +23,7 @@ use crate::buffer::{DamageRect, DamageRegion};
 use crate::output::{
     CursorFault, CursorImage, CursorPlaneSize, CursorUpdate, Damage, Fourcc, FrameId, FrameTarget,
     FrameView, Output, OutputBackend, OutputDimensions, OutputId, OutputScale, OutputTransform,
-    StagedCursor, Submission, DRM_FORMAT_XRGB8888,
+    ResetState, StagedCursor, Submission, DRM_FORMAT_XRGB8888,
 };
 use crate::sys;
 
@@ -1425,6 +1425,7 @@ impl CursorState {
 /// What a swap chain asks of the CRTC it drives, for `ScanoutMemory`'s
 /// reason. Each is one atomic commit.
 pub trait ScanoutCrtc {
+    fn poll_reset(&mut self, recovering: bool) -> Result<ResetState, sys::DrmFailure>;
     /// Queue `fb_id` on the primary plane, when there is one, and `cursor`
     /// on the cursor plane when it changes, tagged `cookie`.
     fn flip(
@@ -1461,6 +1462,7 @@ pub trait ScanoutCrtc {
 /// restores the fbdev client once the last one closes.
 pub struct CardCrtc {
     card: Card,
+    reset_context: Option<u32>,
     controls: KmsControls,
     mode: sys::DrmModeInfo,
     /// The mode as the blob every lit commit names.
@@ -1511,7 +1513,51 @@ impl CardCrtc {
     }
 }
 
+// The context number is local to the DRM file. Command 0x42 has other
+// meanings on other drivers, so use only this descriptor's VERSION.
+fn reset_context(
+    driver: &str,
+    mut issue: impl FnMut(sys::AmdgpuCtx) -> Result<u32, sys::DrmFailure>,
+) -> Result<Option<u32>, sys::DrmFailure> {
+    if driver != "amdgpu" {
+        return Ok(None);
+    }
+    let id = issue(sys::AmdgpuCtx::Allocate)?;
+    // A reset already under way at allocation predates the new counter.
+    if reset_state(id, true, issue)? == ResetState::InProgress {
+        return Err(sys::DrmFailure::Refused {
+            operation: "amdgpu reset during startup",
+        });
+    }
+    Ok(Some(id))
+}
+
+fn reset_state(
+    id: u32,
+    recovering: bool,
+    mut issue: impl FnMut(sys::AmdgpuCtx) -> Result<u32, sys::DrmFailure>,
+) -> Result<ResetState, sys::DrmFailure> {
+    // QUERY consumes the reset edge. QUERY2's reset bit stays set for
+    // life, but its in-progress bit tells us when to repaint.
+    const RESET_IN_PROGRESS: u32 = 1 << 5;
+    let changed = issue(sys::AmdgpuCtx::Query(id))? != 0;
+    if issue(sys::AmdgpuCtx::Query2(id))? & RESET_IN_PROGRESS != 0 {
+        Ok(ResetState::InProgress)
+    } else if changed || recovering {
+        Ok(ResetState::Repaint)
+    } else {
+        Ok(ResetState::Clear)
+    }
+}
+
 impl ScanoutCrtc for CardCrtc {
+    fn poll_reset(&mut self, recovering: bool) -> Result<ResetState, sys::DrmFailure> {
+        match self.reset_context {
+            Some(id) => reset_state(id, recovering, |op| sys::drm_amdgpu_ctx(&*self.card, op)),
+            None => Ok(ResetState::Clear),
+        }
+    }
+
     fn flip(
         &mut self,
         fb_id: Option<u32>,
@@ -2094,6 +2140,19 @@ fn refuses_the_plane(failure: sys::DrmFailure) -> bool {
 }
 
 impl<C: ScanoutCrtc + 'static, M: ScanoutMemory + 'static> OutputBackend for SwapChain<C, M> {
+    fn poll_reset(&mut self, recovering: bool) -> Result<ResetState, String> {
+        let state = self.crtc.poll_reset(recovering);
+        if !matches!(state, Ok(ResetState::Clear)) {
+            self.shown = false;
+            self.force = true;
+            for slot in &mut self.buffers {
+                slot.stale = true;
+            }
+            self.hide_cursor();
+        }
+        state.map_err(|failure| refused("check for a GPU reset", failure))
+    }
+
     fn output(&self) -> Output {
         self.output
     }
@@ -2272,7 +2331,7 @@ impl<C: ScanoutCrtc + 'static, M: ScanoutMemory + 'static> OutputBackend for Swa
         let queued = self.queued_for(frame)?;
         self.queued = None;
         self.front = queued.buffer;
-        self.shown = true;
+        self.shown = self.buffers.get(self.front).is_some_and(|slot| !slot.stale);
         if let Some(images) = self.cursor.as_mut() {
             images.glass = queued.cursor;
         }
@@ -2287,10 +2346,21 @@ impl<C: ScanoutCrtc + 'static, M: ScanoutMemory + 'static> OutputBackend for Swa
         let queued = self.queued_for(frame)?;
         let fb_id = self.fb_id(queued.buffer)?;
         self.shown = false;
-        let cursor = self.set_with_cursor(fb_id, queued.cursor)?;
+        let valid = self
+            .buffers
+            .get(queued.buffer)
+            .is_some_and(|slot| !slot.stale);
+        let cursor = self.set_with_cursor(
+            fb_id,
+            if valid {
+                queued.cursor
+            } else {
+                CursorState::Hidden
+            },
+        )?;
         self.queued = None;
         self.front = queued.buffer;
-        self.shown = true;
+        self.shown = valid;
         if let Some(images) = self.cursor.as_mut() {
             images.glass = cursor;
         }
@@ -2697,6 +2767,8 @@ pub fn open_kms(path: &Path) -> Result<(Kms, FlipEvents, String), String> {
     // flickering and the ioctl will block" (drm_mode.h). A sink that changed
     // since is followed only once hotplug is.
     let discovery = discover(&card)?;
+    let reset_context = reset_context(&discovery.driver, |op| sys::drm_amdgpu_ctx(&card, op))
+        .map_err(|failure| refused("start the GPU reset monitor", failure))?;
     let scanout = discovery.scanout;
     let output = scanout.output()?;
     let width = u32::from(scanout.mode.hdisplay);
@@ -2745,6 +2817,7 @@ pub fn open_kms(path: &Path) -> Result<(Kms, FlipEvents, String), String> {
         .map_err(|failure| refused("build the restore", failure))?;
     let crtc = CardCrtc {
         card: Arc::clone(&card),
+        reset_context,
         controls,
         mode: scanout.mode,
         mode_blob,
@@ -2972,6 +3045,10 @@ pub(crate) mod testing {
 
     #[derive(Default)]
     pub struct CrtcLog {
+        pub reset: super::ResetState,
+        pub reset_on_set: Option<super::ResetState>,
+        pub recovering: bool,
+        pub fail_query: bool,
         pub calls: Vec<CrtcCall>,
         pub fail_next_flip: bool,
         pub fail_next_set: bool,
@@ -2989,6 +3066,15 @@ pub(crate) mod testing {
     };
 
     impl ScanoutCrtc for RecordingCrtc {
+        fn poll_reset(&mut self, recovering: bool) -> Result<super::ResetState, sys::DrmFailure> {
+            let mut log = self.0.lock().map_err(|_| REFUSED)?;
+            log.recovering = recovering;
+            if log.fail_query {
+                return Err(REFUSED);
+            }
+            Ok(std::mem::take(&mut log.reset))
+        }
+
         fn flip(
             &mut self,
             fb_id: Option<u32>,
@@ -3021,6 +3107,9 @@ pub(crate) mod testing {
 
         fn set(&mut self, fb_id: u32, cursor: CursorState) -> Result<(), String> {
             let mut log = self.0.lock().map_err(|_| "crtc log poisoned")?;
+            if let Some(reset) = log.reset_on_set.take() {
+                log.reset = reset;
+            }
             if std::mem::take(&mut log.fail_next_set) {
                 return Err("injected modeset failure".into());
             }
@@ -3407,6 +3496,71 @@ mod tests {
 
     use crate::output::{Damage, FrameId, OutputBackend, Submission};
     use testing::CrtcCall;
+
+    #[test]
+    fn gpu_reset_queries_only_amdgpu_and_tracks_edges_during_recovery() {
+        use sys::AmdgpuCtx::*;
+        for driver in ["i915", "virtio_gpu", "amdgpu2", ""] {
+            assert_eq!(reset_context(driver, |_| panic!()).unwrap(), None);
+        }
+        let allocate = |op| match op {
+            Allocate => Ok(0),
+            Query(0) | Query2(0) => Ok(0),
+            _ => panic!(),
+        };
+        assert_eq!(reset_context("amdgpu", allocate).unwrap(), Some(0));
+        assert!(reset_context("amdgpu", |op| match op {
+            Query2(0) => Ok(32),
+            _ => allocate(op),
+        })
+        .is_err());
+        for (status, flags, recovering, expected) in [
+            (0, 1, false, ResetState::Clear),
+            (0, 32, false, ResetState::InProgress),
+            (3, 33, false, ResetState::InProgress),
+            (0, 33, true, ResetState::InProgress),
+            (0, 1, true, ResetState::Repaint),
+            (3, 1, false, ResetState::Repaint),
+        ] {
+            let state = reset_state(72, recovering, |op| match op {
+                Query(72) => Ok(status),
+                Query2(72) => Ok(flags),
+                _ => panic!(),
+            });
+            assert_eq!(state.unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn gpu_reset_invalidates_both_shadows_even_when_the_flip_fails() {
+        let (mut chain, log) = testing::chain(4, 3);
+        for byte in [1, 2] {
+            fill(&mut chain, Damage::Unknown, byte, 0..3);
+            let Submission::Queued(id) = chain.present().unwrap() else {
+                panic!()
+            };
+            chain.frame_presented(id).unwrap();
+        }
+        for slot in &mut chain.buffers {
+            slot.memory.bytes_mut().fill(0xff);
+        }
+        log.lock().unwrap().reset = ResetState::Repaint;
+        assert_eq!(chain.poll_reset(false).unwrap(), ResetState::Repaint);
+        assert!(chain.completed().is_none());
+        assert!(chain.shadow(0).is_none() && chain.shadow(1).is_none());
+        log.lock().unwrap().fail_next_flip = true;
+        fill(&mut chain, Damage::Whole, 2, 0..3);
+        assert!(chain.present().is_err());
+        assert!(chain.completed().is_none());
+        for byte in [2, 1] {
+            fill(&mut chain, Damage::Unknown, byte, 0..3);
+            let Submission::Queued(id) = chain.present().unwrap() else {
+                panic!()
+            };
+            chain.frame_presented(id).unwrap();
+            assert_eq!(chain.buffer(chain.front_index()), chain.frame());
+        }
+    }
 
     fn fill(
         chain: &mut testing::TestChain,
