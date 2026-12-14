@@ -214,10 +214,13 @@ impl Connection {
         body: Builder,
         file: Option<&File>,
     ) -> Result<()> {
-        let bytes = body.message(object, opcode)?;
+        self.send_encoded(&body.message(object, opcode)?, file)
+    }
+
+    pub(crate) fn send_encoded(&mut self, bytes: &[u8], file: Option<&File>) -> Result<()> {
         let started = Instant::now();
         outbox::send(
-            &bytes,
+            bytes,
             file,
             self.budget(WRITE_DEADLINE)?,
             || started.elapsed(),

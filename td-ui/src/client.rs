@@ -826,14 +826,9 @@ impl<T: Tag> Client<T> {
             }
         };
         let source = self.allocate_kind(Kind::DataSource(board))?;
-        self.connection.words(manager, 0, &[source])?;
-        for mime in [UTF8, PLAIN] {
-            let mut body = Builder::new();
-            body.string(mime)?;
-            self.connection.send(source, 0, body, None)?;
-        }
-        self.connection
-            .words(device, board.set_selection(), &[source, serial])?;
+        board.publish_in(&EVENT_STORAGE, manager, device, source, serial, |request| {
+            self.connection.send_encoded(request, None)
+        })?;
         let previous = self.board_mut(board).and_then(|d| d.source.replace(source));
         if let Some(previous) = previous {
             self.destroy_source(board, previous)?;

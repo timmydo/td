@@ -92,6 +92,39 @@ impl Board {
         }
     }
 
+    /// Admit and finish every request before creating the source. A
+    /// transport failure stops publication at the first failed request.
+    pub fn publish_in(
+        self,
+        admission: &(dyn td_alloc::Reservations + Sync),
+        manager: u32,
+        device: u32,
+        source: u32,
+        serial: u32,
+        mut send: impl FnMut(&[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut create = Builder::new_in(admission);
+        create.u32(source);
+        let advertise = |mime| {
+            let mut body = Builder::new_in(admission);
+            body.string(mime)?;
+            body.message(source, 0)
+        };
+        let mut set = Builder::new_in(admission);
+        set.u32(source);
+        set.u32(serial);
+        let requests = [
+            create.message(manager, 0)?,
+            advertise(UTF8)?,
+            advertise(PLAIN)?,
+            set.message(device, self.set_selection())?,
+        ];
+        for request in requests {
+            send(&request)?;
+        }
+        Ok(())
+    }
+
     /// Encode a text receive directly from the selected offer.
     pub fn text_request_in<'a>(
         self,
@@ -639,6 +672,54 @@ fn primary_offer_ref<'a>(
 mod tests {
     use super::*;
     use crate::wire::{self, Builder};
+
+    #[test]
+    fn publication_admits_both_mimes_and_the_serial_before_any_send() {
+        for (board, opcode) in [(Board::Clipboard, 1), (Board::Primary, 0)] {
+            let mut completed = false;
+            for attempts in 0..=16 {
+                let allowance = td_alloc::Alloc::new(attempts);
+                let mut sent = Vec::new();
+                let result = board.publish_in(&allowance, 7, 8, 9, u32::MAX, |bytes| {
+                    let mut bytes = bytes.to_vec();
+                    let message = wire::take(&mut bytes)?.unwrap();
+                    assert!(bytes.is_empty());
+                    sent.push((message.object, message.opcode, message.payload));
+                    Ok(())
+                });
+                if let Err(error) = result {
+                    assert!(error.is_empty() && sent.is_empty());
+                    continue;
+                }
+                assert!(attempts > 0);
+                assert_eq!(
+                    sent,
+                    [
+                        (7, 0, words(0, &[9]).payload),
+                        (9, 0, text(0, UTF8).payload),
+                        (9, 0, text(0, PLAIN).payload),
+                        (8, opcode, words(0, &[9, u32::MAX]).payload),
+                    ]
+                );
+                completed = true;
+                break;
+            }
+            assert!(completed);
+            for stop in 1..=4 {
+                let mut calls = 0;
+                let result = board.publish_in(&ADMISSION, 7, 8, 9, 0, |_| {
+                    calls += 1;
+                    if calls == stop {
+                        Err("write".into())
+                    } else {
+                        Ok(())
+                    }
+                });
+                assert_eq!(result, Err("write".into()));
+                assert_eq!(calls, stop);
+            }
+        }
+    }
 
     #[test]
     fn a_barrier_covers_only_the_generations_already_retired() {
