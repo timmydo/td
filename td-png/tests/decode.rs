@@ -1014,15 +1014,16 @@ fn a_box_of_any_size_reduces_exactly() {
 /// refusals by factor and interlacing come before any storage.
 #[test]
 fn a_reduced_decode_takes_its_storage_from_the_caller() {
-    let bytes = fixture("suite/p4.png");
-    let expected = td_png::decode_reduced(&UNLIMITED, &bytes, 3).unwrap();
     let interlaced = fixture("suite/p4-i.png");
-    (|| {
-        let none = td_alloc::Alloc::new(0);
-        assert_eq!(
-            td_png::decode_reduced(&none, &interlaced, 2),
-            Err(Error::Reduced)
-        );
+    let none = td_alloc::Alloc::new(0);
+    assert_eq!(
+        td_png::decode_reduced(&none, &interlaced, 2),
+        Err(Error::Reduced)
+    );
+    // Only dynamic blocks need inflater allocations with a caller's window.
+    'image: for (file, dynamic) in [("suite/p4.png", false), ("shapes.png", true)] {
+        let bytes = fixture(file);
+        let expected = td_png::decode_reduced(&UNLIMITED, &bytes, 3).unwrap();
         assert_eq!(
             td_png::decode_reduced(&none, &bytes, 0),
             Err(Error::Reduced)
@@ -1034,13 +1035,14 @@ fn a_reduced_decode_takes_its_storage_from_the_caller() {
                 Err(Error::Allocation) => image_refused = true,
                 Err(Error::Inflate(td_png::InflateError::Allocation)) => inflater_refused = true,
                 Ok(image) => {
-                    assert!(image_refused && inflater_refused);
+                    assert!(image_refused);
+                    assert_eq!(inflater_refused, dynamic, "{file}");
                     assert_eq!(image, expected);
-                    return;
+                    continue 'image;
                 }
                 Err(other) => panic!("unexpected PNG refusal: {other:?}"),
             }
         }
         panic!("the reduced decode was never admitted");
-    })();
+    }
 }

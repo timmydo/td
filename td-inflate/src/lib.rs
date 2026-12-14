@@ -127,42 +127,25 @@ mod streaming {
         assert_eq!(streamed(&wrapping, most).unwrap_err(), whole.unwrap_err());
     }
 
-    /// Stepped from no allowance, a stream is refused for its Huffman
-    /// tables alone (`RawError::Allocation`) until it is admitted, and
-    /// then makes every byte: its output takes no reservation, the
-    /// window being the caller's.
     #[test]
-    fn a_stream_reserves_only_its_tables() {
+    fn stored_and_fixed_blocks_need_no_stream_reservations() {
         let wrapping = wrapping();
-        let (whole, _) =
+        let (whole, consumed) =
             decompress_raw_prefix(&allocation::Alloc::UNLIMITED, &wrapping, 1 << 20).unwrap();
-        (|| {
-            let mut refused = 0;
-            for attempts in 0..64 {
-                let mut window = vec![0u8; WINDOW_BYTES];
-                let mut made = Vec::new();
-                let streamed = decompress_raw_prefix_streaming(
-                    &allocation::Alloc::new(attempts),
-                    &wrapping,
-                    1 << 20,
-                    &mut window,
-                    |byte| {
-                        made.push(byte);
-                        Ok(())
-                    },
-                );
-                match streamed {
-                    Err(RawError::Allocation) => refused += 1,
-                    Ok(_) => {
-                        assert!(refused > 0);
-                        assert_eq!(made, whole);
-                        return;
-                    }
-                    Err(other) => panic!("unexpected refusal: {other:?}"),
-                }
-            }
-            panic!("the stream was never admitted");
-        })();
+        let mut window = vec![0u8; WINDOW_BYTES];
+        let mut made = Vec::new();
+        let result = decompress_raw_prefix_streaming(
+            &allocation::Alloc::new(0),
+            &wrapping,
+            whole.len(),
+            &mut window,
+            |byte| {
+                made.push(byte);
+                Ok(())
+            },
+        );
+        assert_eq!(result, Ok((consumed, whole.len())));
+        assert_eq!(made, whole);
     }
 
     /// A sink's refusal in the middle of a copy stops the stream with it,

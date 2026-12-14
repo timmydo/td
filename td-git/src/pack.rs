@@ -1934,7 +1934,7 @@ mod tests {
         let data = stream(&[]);
         assert_eq!(
             inflate(
-                &Alloc::new(2),
+                &Alloc::new(0),
                 &mut data.as_slice(),
                 MAX_OBJECT,
                 &mut Inflation::new()

@@ -370,7 +370,6 @@ fn inflate(
     max_output_bytes: usize,
     max_blocks: usize,
 ) -> Result<usize, RawError> {
-    let (fixed_lit, fixed_dist) = fixed_trees(admission)?;
     let mut blocks = 0usize;
     loop {
         blocks = blocks
@@ -387,8 +386,8 @@ fn inflate(
                     admission,
                     bits,
                     out,
-                    &fixed_lit,
-                    &fixed_dist,
+                    &FIXED_LIT,
+                    &FIXED_DIST,
                     max_output_bytes,
                 )?;
             }
@@ -460,22 +459,38 @@ fn inflate_huffman(
     Ok(())
 }
 
-fn fixed_trees(admission: &impl allocation::Reservations) -> Result<(Huffman, Huffman), RawError> {
-    let mut lit_lengths = [0; 288];
-    for (symbol, slot) in lit_lengths.iter_mut().enumerate() {
-        let len = match symbol {
-            0..=143 => 8,
-            144..=255 => 9,
-            256..=279 => 7,
-            _ => 8,
+static FIXED_LIT: Huffman = fixed_codes(true);
+static FIXED_DIST: Huffman = fixed_codes(false);
+const _: () = assert!(SHORT_BITS == 9);
+
+// RFC 1951 §3.2.6 in canonical order, with shorter codes extended to
+// nine bits. Both alphabets completely cover the prefix table.
+const fn fixed_codes(literal: bool) -> Huffman {
+    let mut short = [0; SHORT_CODES];
+    let mut rest = short.as_mut_slice();
+    let mut prefix = 0u16;
+    while let Some((slot, tail)) = rest.split_first_mut() {
+        let code = prefix.reverse_bits() >> 7;
+        let (symbol, len) = if literal {
+            match code {
+                0..=95 => (256 + (code >> 2), 7),
+                96..=383 => ((code >> 1) - 48, 8),
+                384..=399 => (280 + (code >> 1) - 192, 8),
+                _ => (144 + code - 400, 9),
+            }
+        } else {
+            (code >> 4, 5)
         };
-        *slot = len;
+        *slot = symbol << 4 | len;
+        prefix += 1;
+        rest = tail;
     }
-    let dist_lengths = [5u8; 32];
-    Ok((
-        Huffman::from_lengths(admission, Alphabet::Literals, &lit_lengths)?,
-        Huffman::from_lengths(admission, Alphabet::Distances, &dist_lengths)?,
-    ))
+    // Only truncated input can reach the fallback, with no complete code.
+    Huffman {
+        counts: [0; MAX_BITS + 1],
+        symbols: Vec::new(),
+        short,
+    }
 }
 
 fn dynamic_trees(
@@ -1121,22 +1136,36 @@ mod tests {
     )]
 
     use super::*;
+
+    fn fixed_trees(
+        admission: &impl allocation::Reservations,
+    ) -> Result<(Huffman, Huffman), RawError> {
+        let mut lit_lengths = [0; 288];
+        for (symbol, slot) in lit_lengths.iter_mut().enumerate() {
+            let len = match symbol {
+                0..=143 => 8,
+                144..=255 => 9,
+                256..=279 => 7,
+                _ => 8,
+            };
+            *slot = len;
+        }
+        let dist_lengths = [5u8; 32];
+        Ok((
+            Huffman::from_lengths(admission, Alphabet::Literals, &lit_lengths)?,
+            Huffman::from_lengths(admission, Alphabet::Distances, &dist_lengths)?,
+        ))
+    }
+
     #[test]
     fn preallocated_raw_output_has_bounded_capacity_and_fallible_admission() {
         let raw = [1, 3, 0, 252, 255, 1, 2, 3];
-        // One output reservation and the two fixed Huffman symbol arrays.
-        for attempts in 0..3 {
-            assert_eq!(
-                decompress_raw_prefix_preallocated_checked(
-                    &allocation::Alloc::new(attempts),
-                    &raw,
-                    3
-                ),
-                Err(RawError::Allocation)
-            );
-        }
+        assert_eq!(
+            decompress_raw_prefix_preallocated_checked(&allocation::Alloc::new(0), &raw, 3),
+            Err(RawError::Allocation)
+        );
         let (out, consumed) =
-            decompress_raw_prefix_preallocated_checked(&allocation::Alloc::new(3), &raw, 3)
+            decompress_raw_prefix_preallocated_checked(&allocation::Alloc::new(1), &raw, 3)
                 .unwrap();
         assert_eq!(out, [1, 2, 3]);
         assert_eq!(out.capacity(), 4);
@@ -1229,22 +1258,22 @@ mod tests {
             0xff, b'h', b'e', b'l', b'l', b'o', b'\n', 0x20, 0x30, 0x3a, 0x36, 0x06, 0x00, 0x00,
             0x00,
         ];
-        // Each member needs two Huffman arrays and one output allocation.
+        // Each stored member needs just its output allocation.
         // The six-byte first member grows the aggregate once; the next
         // six bytes need another grow on the pinned allocator.
         let two = gz.repeat(2);
-        for (input, attempts) in [(&gz[..], 3), (&two[..], 4), (&two[..], 7)] {
+        for (input, attempts) in [(&gz[..], 1), (&two[..], 2), (&two[..], 3)] {
             assert_eq!(
                 decompress_bytes(&allocation::Alloc::new(attempts), input).unwrap_err(),
                 RawError::Allocation.to_string()
             );
         }
         assert_eq!(
-            decompress_bytes(&allocation::Alloc::new(4), &gz).unwrap(),
+            decompress_bytes(&allocation::Alloc::new(2), &gz).unwrap(),
             b"hello\n"
         );
         assert_eq!(
-            decompress_bytes(&allocation::Alloc::new(8), &two).unwrap(),
+            decompress_bytes(&allocation::Alloc::new(4), &two).unwrap(),
             b"hello\nhello\n"
         );
     }
@@ -1268,6 +1297,31 @@ mod tests {
             decompress_bytes(&allocation::Alloc::UNLIMITED, &gz).unwrap(),
             want.as_bytes()
         );
+
+        // The window is caller-owned. Only the code-length symbols,
+        // lengths, literals and distances need storage.
+        let raw = &gz[10..gz.len() - 8];
+        let mut window = vec![0; WINDOW_BYTES];
+        for attempts in 0..=4 {
+            let mut made = Vec::new();
+            let result = decompress_raw_prefix_streaming(
+                &allocation::Alloc::new(attempts),
+                raw,
+                want.len(),
+                &mut window,
+                |b| {
+                    made.push(b);
+                    Ok(())
+                },
+            );
+            if attempts < 4 {
+                assert_eq!(result, Err(RawError::Allocation));
+                assert!(made.is_empty());
+            } else {
+                assert_eq!(result, Ok((raw.len(), want.len())));
+                assert_eq!(made, want.as_bytes());
+            }
+        }
     }
 
     #[test]
@@ -1434,6 +1488,8 @@ mod tests {
     fn short_lookup_matches_bit_reader_and_leaves_trailers_untouched() {
         let a = allocation::Alloc::UNLIMITED;
         let (lit, dist) = fixed_trees(&a).unwrap();
+        assert_eq!(lit.short, FIXED_LIT.short);
+        assert_eq!(dist.short, FIXED_DIST.short);
         let mixed = Huffman::from_lengths(
             &a,
             Alphabet::Literals,
@@ -1442,7 +1498,13 @@ mod tests {
         .unwrap();
         let single = Huffman::from_lengths(&a, Alphabet::Distances, &[1]).unwrap();
         let empty = Huffman::from_lengths(&a, Alphabet::Distances, &[0]).unwrap();
-        for tree in [lit, dist, mixed, single, empty] {
+        for (tree, reference) in [
+            (&FIXED_LIT, &lit),
+            (&FIXED_DIST, &dist),
+            (&mixed, &mixed),
+            (&single, &single),
+            (&empty, &empty),
+        ] {
             for pending in (0..=10).chain([15, 31, 39]) {
                 for prefix in 0..SHORT_CODES as u64 {
                     let value = prefix | 0x79bc_25e7_ff00_fa00;
@@ -1459,7 +1521,7 @@ mod tests {
                         let mut slow = reader();
                         assert_eq!(
                             tree.decode(&mut fast),
-                            tree.decode_with_steps(&mut slow).map(|p| p.0)
+                            reference.decode_with_steps(&mut slow).map(|p| p.0)
                         );
                         // Different refill points can buffer different amounts.
                         let state = |r: &BitReader<'_>| {
@@ -1494,6 +1556,13 @@ mod tests {
 
     #[test]
     fn bounded_prefix_charges_blocks_before_allocating() {
+        let stored = [1, 1, 0, 254, 255, 42];
+        for (blocks, expected) in [(0, RawError::BlockLimit(0)), (1, RawError::Allocation)] {
+            assert_eq!(
+                decompress_raw_prefix_bounded(&allocation::Alloc::new(0), &stored, 1, blocks),
+                Err(expected)
+            );
+        }
         let empty = empty_fixed_raw(2);
         assert_eq!(
             decompress_raw_prefix_bounded(&allocation::Alloc::new(0), &empty, 0, 0),

@@ -42,8 +42,11 @@ gzip member aggregation, output growth and Huffman tables. Engine source
 extraction passes `Alloc::UNLIMITED`. The bounded gzip file reader uses the
 same policy for the initial input buffer, growth after stat, and decoding.
 PNG passes its caller's reservation policy into
-the raw reader. All raw-decoder buffers reserve fallibly before growth; fixed alphabets use
-stack arrays. The older String-returning entry points adapt these errors
+the raw reader. All raw-decoder buffers reserve fallibly before growth.
+Fixed alphabets use complete, read-only prefix tables built at compile
+time. Stored and fixed blocks take no table reservations, so both can
+stream through a caller's window with zero allocation allowance. Dynamic
+tables still charge the caller. The older String-returning entry points adapt these errors
 for existing callers and are outside the allocation-free error guarantee.
 
 Input is bounded at 257 MiB, gzip members at 4096 and DEFLATE blocks at
