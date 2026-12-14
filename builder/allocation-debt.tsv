@@ -4240,10 +4240,8 @@ td-widgets/src/entry_model.rs	allocating-conversion	7
 td-widgets/src/entry_model.rs	heap-owner	1
 td-widgets/src/entry_model.rs	unchecked-growth-or-clone	1
 td-widgets/src/finder.rs	unchecked-growth-or-clone	2
-td-widgets/src/keys.rs	allocating-constructor	1
-td-widgets/src/keys.rs	allocating-conversion	3
 td-widgets/src/keys.rs	allocation-macro	1
-td-widgets/src/keys.rs	unchecked-growth-or-clone	6
+td-widgets/src/keys.rs	unchecked-growth-or-clone	1
 td-widgets/src/menus.rs	unchecked-growth-or-clone	5
 td-widgets/src/messages.rs	allocating-conversion	2
 td-widgets/src/messages.rs	direct-reservation	10

@@ -41,22 +41,35 @@ pub struct Section {
 
 impl Section {
     pub fn new(title: &'static str, rows: &[(&'static str, &'static str)]) -> Self {
-        Self {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        Self::new_in(&admission, title, rows).unwrap_or_else(|_| Self {
             title,
-            rows: rows.iter().copied().map(row).collect(),
+            rows: Vec::new(),
+        })
+    }
+
+    pub fn new_in(
+        admission: &dyn td_alloc::Reservations,
+        title: &'static str,
+        rows: &[(&'static str, &'static str)],
+    ) -> Result<Self, td_alloc::Error> {
+        let mut owned = Vec::new();
+        td_alloc::reserve_vec_exact(admission, &mut owned, rows.len())?;
+        for pair in rows {
+            td_alloc::push_in(admission, &mut owned, row(*pair))?;
         }
+        Ok(Self { title, rows: owned })
     }
 }
 
+const WINDOW_ROWS: &[(&str, &str)] = &[
+    (CHORD, "show or hide this list of keys"),
+    (theme::CHORD, "next colour theme, kept for this program"),
+];
+
 /// The window's own keys, which every list ends with.
 pub fn window() -> Section {
-    Section::new(
-        "Window",
-        &[
-            (CHORD, "show or hide this list of keys"),
-            (theme::CHORD, "next colour theme, kept for this program"),
-        ],
-    )
+    Section::new("Window", WINDOW_ROWS)
 }
 
 /// One problem per cell of `sections` that breaks the list's spelling or
@@ -106,6 +119,26 @@ pub struct Line {
 /// under it, a word wider than that at its width; the space left is at
 /// least `MIN_WRAP`.
 pub fn lines(sections: &[Section], columns: usize) -> Vec<Line> {
+    let admission = td_alloc::Alloc::UNLIMITED;
+    lines_in(&admission, sections, columns).unwrap_or_default()
+}
+
+fn collect_chars(
+    admission: &dyn td_alloc::Reservations,
+    chars: impl Iterator<Item = char>,
+) -> Result<String, td_alloc::Error> {
+    let mut out = String::new();
+    for ch in chars {
+        td_alloc::push_str_in(admission, &mut out, ch.encode_utf8(&mut [0; 4]))?;
+    }
+    Ok(out)
+}
+
+pub fn lines_in(
+    admission: &dyn td_alloc::Reservations,
+    sections: &[Section],
+    columns: usize,
+) -> Result<Vec<Line>, td_alloc::Error> {
     let keys = sections
         .iter()
         .flat_map(|section| &section.rows)
@@ -115,34 +148,31 @@ pub fn lines(sections: &[Section], columns: usize) -> Vec<Line> {
     let plain = |text: String| Line { text, title: false };
     for section in sections {
         if !out.is_empty() {
-            out.push(plain(String::new()));
+            td_alloc::push_in(admission, &mut out, plain(String::new()))?;
         }
-        out.push(Line {
-            text: section.title.to_string(),
-            title: true,
-        });
+        td_alloc::push_in(
+            admission,
+            &mut out,
+            Line {
+                text: td_alloc::string_in(admission, section.title)?,
+                title: true,
+            },
+        )?;
         for row in &section.rows {
-            out.extend(
-                layout
-                    .row(row.keys, row.what)
-                    .map(|line| plain(line.collect())),
-            );
+            for line in layout.row(row.keys, row.what) {
+                td_alloc::push_in(admission, &mut out, plain(collect_chars(admission, line)?))?;
+            }
         }
     }
-    out
+    Ok(out)
 }
 
 /// `what`, trimmed, as a sentence: a lower-case ASCII letter first is
 /// upper-cased, and a `.` ends it unless it ends in `.`, `?`, `!` or `:`
 /// already. A blank description stays blank.
 pub fn sentence(what: &str) -> String {
-    let what = what.trim();
-    if what.is_empty() {
-        return String::new();
-    }
-    let mut out = String::with_capacity(what.len() + 1);
-    out.extend(td_draw::cells::sentence(what));
-    out
+    let admission = td_alloc::Alloc::UNLIMITED;
+    collect_chars(&admission, td_draw::cells::sentence(what)).unwrap_or_default()
 }
 
 /// The panel over a surface: `MARGIN` cells in from its edges and at most
@@ -311,22 +341,53 @@ impl Overlay {
 
     /// Opens from the top with `sections`, then `window`'s, laid out for
     /// `surface`.
-    pub fn open(&mut self, mut sections: Vec<Section>, surface: Surface) {
-        sections.push(window());
+    pub fn open(&mut self, sections: Vec<Section>, surface: Surface) {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let _ = self.open_in(&admission, sections, surface);
+    }
+
+    /// Publish sections, lines and scroll position only together.
+    pub fn open_in(
+        &mut self,
+        admission: &dyn td_alloc::Reservations,
+        mut sections: Vec<Section>,
+        surface: Surface,
+    ) -> Result<(), td_alloc::Error> {
+        let window = Section::new_in(admission, "Window", WINDOW_ROWS)?;
+        td_alloc::push_in(admission, &mut sections, window)?;
+        let lines = Self::layout_in(admission, &sections, surface)?;
         self.sections = sections;
+        self.lines = lines;
         self.help.open();
-        self.lay_out(surface);
+        Ok(())
+    }
+
+    fn layout_in(
+        admission: &dyn td_alloc::Reservations,
+        sections: &[Section],
+        surface: Surface,
+    ) -> Result<Vec<Line>, td_alloc::Error> {
+        let columns = Panel::new(surface).map_or(usize::MAX, |panel| panel.columns(surface));
+        lines_in(admission, sections, columns)
     }
 
     /// Lays the open list out again for `surface`, as after a resize,
     /// its first line held to the new last page.
     pub fn lay_out(&mut self, surface: Surface) {
-        if !self.is_open() {
-            return;
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let _ = self.lay_out_in(&admission, surface);
+    }
+
+    pub fn lay_out_in(
+        &mut self,
+        admission: &dyn td_alloc::Reservations,
+        surface: Surface,
+    ) -> Result<(), td_alloc::Error> {
+        if self.is_open() {
+            self.lines = Self::layout_in(admission, &self.sections, surface)?;
+            self.help.clamp(self.lines.len(), page(surface));
         }
-        let columns = Panel::new(surface).map_or(usize::MAX, |panel| panel.columns(surface));
-        self.lines = lines(&self.sections, columns);
-        self.help.clamp(self.lines.len(), page(surface));
+        Ok(())
     }
 
     /// Closes the list and drops its lines, as for a focus or mode the

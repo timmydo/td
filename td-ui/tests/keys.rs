@@ -229,6 +229,55 @@ fn the_panel_sits_inside_the_margin_and_paints_its_title_and_section_titles() {
     assert_eq!(i64::from(panel.frame.width), 400 - 4 * margin);
 }
 
+#[test]
+fn refused_layout_preserves_every_line_and_the_scroll_position() {
+    use td_ui::keys::Overlay;
+    let narrow = Surface::new(300, 200, Scale::new(1).unwrap()).unwrap();
+    let wide = Surface::new(900, 400, Scale::new(1).unwrap()).unwrap();
+    let rows = [(
+        "x",
+        "a long café description that wraps across several narrow lines",
+    ); 6];
+    let admission = td_alloc::Alloc::UNLIMITED;
+    let no = td_alloc::Alloc::new(0);
+    assert_eq!(Section::new_in(&no, "Test", &rows), Err(td_alloc::Error));
+    let mut original = Overlay::default();
+    original.lay_out_in(&no, narrow).unwrap();
+    original
+        .open_in(&admission, vec![Section::new("Original", &rows)], narrow)
+        .unwrap();
+    assert_eq!(original.key("End", narrow), Step::Moved);
+    for reopen in [true, false] {
+        let apply = |list: &mut Overlay, allowance: &td_alloc::Alloc| {
+            if reopen {
+                let sections = vec![Section::new_in(allowance, "Replacement", &rows)?];
+                list.open_in(allowance, sections, wide)
+            } else {
+                list.lay_out_in(allowance, wide)
+            }
+        };
+        let mut list = original.clone();
+        let mut success = false;
+        for attempts in 0..=512 {
+            match apply(&mut list, &td_alloc::Alloc::new(attempts)) {
+                Err(td_alloc::Error) => assert_eq!(list, original),
+                Ok(()) => {
+                    assert!(attempts > 0);
+                    assert!(list.lines().len() < original.lines().len());
+                    assert!(list.lines().iter().any(|line| line.text.contains("café")));
+                    assert!(list.help().first() < original.help().first());
+                    success = true;
+                    break;
+                }
+            }
+        }
+        assert!(success);
+        let mut retry = original.clone();
+        apply(&mut retry, &admission).unwrap();
+        assert_eq!(retry, list);
+    }
+}
+
 /// The overlay a window keeps: opened with the program's sections and
 /// the window's, laid out for its surface and again for another, scrolled
 /// by key and wheel, its first line held to the page when it paints, and

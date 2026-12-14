@@ -3150,6 +3150,13 @@ only when the word alone is too wide. The wrap width is at least
 `MIN_WRAP` columns. A narrower panel clips the result. Every list
 ends with `window`, the window's own `F1` and `F12`.
 
+`Section::new_in` and `lines_in` admit row and line storage, including
+each line's UTF-8 bytes. `Overlay::open_in` and `lay_out_in` build the
+replacement before changing the current list or scroll position.
+They report storage refusal to the caller. The convenience methods
+`open` and `lay_out` retain the previous overlay on refusal. The
+infallible section and text helpers fall back to empty rows or text.
+
 The toolkit reexports `Help`, `Step` and `CHORD` from the no_std
 `td_keyboard::help` module. `Help` tracks whether the list is open and
 its first shown line.
