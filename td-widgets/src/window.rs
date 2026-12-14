@@ -393,14 +393,27 @@ impl View {
         Ok(Input::Resize(self.frame.surface()))
     }
 
-    /// Return only changed, accepted extents for the host to lay out.
-    pub fn configure(
+    pub fn open_keys_in(
         &mut self,
+        admission: &dyn td_alloc::Reservations,
+        sections: Vec<Section>,
+    ) -> Result<(), td_alloc::Error> {
+        self.keys
+            .open_in(admission, sections, self.frame.surface())?;
+        self.frame.invalidate();
+        Ok(())
+    }
+
+    /// Keep the old geometry and scroll position together on refusal.
+    pub fn configure_in(
+        &mut self,
+        admission: &dyn td_alloc::Reservations,
         size: Option<(i32, i32)>,
         notice: impl FnOnce(&str),
     ) -> Option<Surface> {
         let (width, height) = size?;
-        let surface = match self.frame.configure(width, height) {
+        let mut proposed = Frame { ..self.frame };
+        let surface = match proposed.configure(width, height) {
             Ok(surface) => surface?,
             Err(why) => {
                 let mut scratch = [0; 64];
@@ -414,6 +427,11 @@ impl View {
                 return None;
             }
         };
+        if self.keys.lay_out_in(admission, surface).is_err() {
+            notice("window extent refused: key list storage");
+            return None;
+        }
+        self.frame = proposed;
         Some(surface)
     }
 
@@ -881,6 +899,36 @@ mod tests {
     }
 
     #[test]
+    fn refused_key_storage_preserves_the_accepted_surface_and_redraw_state() -> Result<(), String> {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let none = td_alloc::Alloc::new(0);
+        let mut view = View::new_in(&admission)?;
+        let initial = view.frame.surface();
+        assert_eq!(view.frame.submitted(false), Some(initial));
+        assert_eq!(view.open_keys_in(&none, Vec::new()), Err(td_alloc::Error));
+        assert!(!view.frame.needs_redraw() && !view.keys.is_open());
+        assert_eq!(view.open_keys_in(&admission, Vec::new()), Ok(()));
+        assert!(view.frame.needs_redraw());
+        assert_eq!(view.frame.submitted(true), None);
+        let previous = view.keys.clone();
+        let mut notices = Vec::new();
+        let mut report = |why: &str| notices.push(why.to_string());
+        assert_eq!(
+            view.configure_in(&none, Some((300, 300)), &mut report),
+            None
+        );
+        assert_eq!(view.frame.surface(), initial);
+        assert_eq!(view.keys, previous);
+        assert!(!view.frame.needs_redraw());
+        assert!(
+            matches!(view.configure_in(&admission,Some((320,0)),&mut report), Some(s) if s.width==320 && s.height==initial.height)
+        );
+        assert!(view.frame.needs_redraw());
+        assert_eq!(notices, ["window extent refused: key list storage"]);
+        Ok(())
+    }
+
+    #[test]
     fn binding_and_configure_only_announce_accepted_geometry() -> Result<(), String> {
         let admission = td_alloc::Alloc::UNLIMITED;
         let mut view = View::new_in(&admission)?;
@@ -903,12 +951,18 @@ mod tests {
         assert_eq!(display.requests, ["initial", "test", "commit"]);
         let mut notices = Vec::new();
         let mut report = |why: &str| notices.push(why.to_string());
-        assert_eq!(view.configure(None, &mut report), None);
-        assert_eq!(view.configure(Some((0, 0)), &mut report), None);
-        assert_eq!(view.configure(Some((i32::MAX, 480)), &mut report), None);
+        assert_eq!(view.configure_in(&admission, None, &mut report), None);
+        assert_eq!(
+            view.configure_in(&admission, Some((0, 0)), &mut report),
+            None
+        );
+        assert_eq!(
+            view.configure_in(&admission, Some((i32::MAX, 480)), &mut report),
+            None
+        );
         assert_eq!(view.frame.surface(), initial);
         assert!(
-            matches!(view.configure(Some((640,0)),&mut report),Some(s) if s.width==640 && s.height==initial.height)
+            matches!(view.configure_in(&admission,Some((640,0)),&mut report),Some(s) if s.width==640 && s.height==initial.height)
         );
         assert_eq!(notices.len(), 1);
         assert!(notices

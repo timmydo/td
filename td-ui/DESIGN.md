@@ -3065,7 +3065,11 @@ key, or a press on its `keys::BUTTON`, opens the same list through
 edge from the live pointer or the physical keyboard only, never from its
 control socket or a replay. The lines are laid out at the panel's width
 when the list opens and again when the surface changes, and the first
-shown line is held to the last page before each paint. The list is
+shown line is held to the last page before each paint. The widget view
+admits the replacement layout before accepting a resize. A storage
+refusal reports a notice and retains the previous layout, extent and
+redraw state. The window still acknowledges the configure. The
+handler supplies its sections under its own storage policy. The list is
 painted after the handler's paint, into the same raster, so it is in the
 window's theme; a surface with no room for it shows the handler's frame
 alone while the list keeps the keys until it is closed, and closing it

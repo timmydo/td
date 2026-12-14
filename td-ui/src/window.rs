@@ -387,10 +387,13 @@ impl<'h, H: Handler> Window<'h, H> {
         if self.client.closed() {
             return Ok(());
         }
-        self.view
-            .keys
-            .open(self.handler.keys(), self.view.frame.surface());
-        self.view.frame.invalidate();
+        if self
+            .view
+            .open_keys_in(&WINDOW_STORAGE, self.handler.keys())
+            .is_err()
+        {
+            self.handler.notice("key list storage refused");
+        }
         self.moved();
         Ok(())
     }
@@ -573,8 +576,10 @@ impl<H: Handler> App for Window<'_, H> {
                 self.deliver(resize)?;
             }
             Handled::Configure { size, serial } => {
-                if let Some(surface) = self.view.configure(size, |why| self.handler.notice(why)) {
-                    self.view.keys.lay_out(surface);
+                if let Some(surface) = self
+                    .view
+                    .configure_in(&WINDOW_STORAGE, size, |why| self.handler.notice(why))
+                {
                     self.cancel_pointer()?;
                     self.deliver(Input::Resize(surface))?;
                 }
