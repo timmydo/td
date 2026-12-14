@@ -1856,7 +1856,9 @@ and the packed RGB body from the original XRGB storage.
   into the buffer's file: whole when the file holds no frame (new, or
   zeroed by a scrub), otherwise only the pixel rows changed since the
   frame it holds, by the client's count of frames and the frame each
-  row last changed in. The commit damages the rows the paint answered,
+  row last changed in. The no_std `Geometry` keeps window dimensions in
+  surface coordinates and emits damage in buffer pixels, then requests
+  the callback before committing. It damages the rows the paint answered,
   one row when it answered none, or the whole buffer. A paint that fails
   leaves the raster holding no frame, as a scrub does, so the next paint
   is told so. The pointer image is one immutable 1536-byte ARGB8888 pool

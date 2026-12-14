@@ -113,6 +113,55 @@ impl CursorImage {
     }
 }
 
+/// Surface geometry is independent of the raster extent when scaled.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct Geometry {
+    width: u32,
+    height: u32,
+}
+
+impl Geometry {
+    pub fn new(width: usize, height: usize) -> Result<Self, &'static str> {
+        let axis = |v| i32::try_from(v).ok().filter(|&n| n > 0).map(|n| n as u32);
+        Ok(Self {
+            width: axis(width).ok_or("window width")?,
+            height: axis(height).ok_or("window height")?,
+        })
+    }
+
+    /// Request a frame callback even for unchanged pixels. Damage one
+    /// row in that case so damage-driven compositors still repaint.
+    pub fn submit<E>(
+        self,
+        layout: Layout,
+        buffer: u32,
+        callback: u32,
+        bands: Option<&[core::ops::Range<usize>]>,
+        mut send: impl FnMut(u32, u16, &[u32]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        use crate::client::{SURFACE, XDG_SURFACE};
+        let w = layout.width;
+        let h = layout.height;
+        send(XDG_SURFACE, 3, &[0, 0, self.width, self.height])?;
+        send(SURFACE, 1, &[buffer, 0, 0])?;
+        // Fall back to full damage for anything outside the painter's bounds.
+        match bands.filter(|rows| {
+            rows.len() <= td_draw::DAMAGE_BANDS
+                && rows.iter().all(|r| r.start < r.end && r.end <= h as usize)
+        }) {
+            Some([]) => send(SURFACE, 9, &[0, 0, w, 1])?,
+            Some(rows) => {
+                for band in rows {
+                    send(SURFACE, 9, &[0, band.start as u32, w, band.len() as u32])?;
+                }
+            }
+            None => send(SURFACE, 9, &[0, 0, w, h])?,
+        }
+        send(SURFACE, 3, &[callback])?;
+        send(SURFACE, 6, &[])
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -162,6 +211,52 @@ mod tests {
                 Err("send")
             );
             assert_eq!(calls, stop);
+        }
+    }
+
+    #[test]
+    fn surface_geometry_and_raster_damage_have_separate_units() {
+        use crate::client::{SURFACE, XDG_SURFACE};
+        let layout = Layout::frame(Surface::new(64, 48, Default::default()).unwrap()).unwrap();
+        let geometry = Geometry::new(32, 24).unwrap();
+        assert_eq!(Geometry::new(0, 24), Err("window width"));
+        assert_eq!(Geometry::new(32, usize::MAX), Err("window height"));
+        let bands = [4..6, 30..48];
+        let expected = [
+            (XDG_SURFACE, 3, vec![0, 0, 32, 24]),
+            (SURFACE, 1, vec![11, 0, 0]),
+            (SURFACE, 9, vec![0, 4, 64, 2]),
+            (SURFACE, 9, vec![0, 30, 64, 18]),
+            (SURFACE, 3, vec![12]),
+            (SURFACE, 6, vec![]),
+        ];
+        for stop in 0..=expected.len() {
+            let mut seen = Vec::new();
+            let result = geometry.submit(layout, 11, 12, Some(&bands), |id, op, body| {
+                if seen.len() == stop {
+                    return Err(stop);
+                }
+                seen.push((id, op, body.to_vec()));
+                Ok(())
+            });
+            assert_eq!(Some(seen.as_slice()), expected.get(..stop));
+            assert_eq!(result.is_ok(), stop == expected.len());
+        }
+        for (bands, rows) in [
+            (None, 48),
+            (Some(&[][..]), 1),
+            (Some(&[3..4, 5..usize::MAX][..]), 48),
+        ] {
+            let mut damage = Vec::new();
+            geometry
+                .submit(layout, 11, 12, bands, |_, op, body| {
+                    if op == 9 {
+                        damage.push(body.to_vec());
+                    }
+                    Ok::<_, ()>(())
+                })
+                .unwrap();
+            assert_eq!(damage, [vec![0, 0, 64, rows]]);
         }
     }
 

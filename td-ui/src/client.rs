@@ -28,7 +28,7 @@ use td_widgets::client::{
     preferred_scale_in, seat_message, unexpected_event_in, Dispatch, DisplayMessage, FrameSlot,
     Globals, KeyboardMessage, Objects, SeatMessage,
 };
-use td_widgets::present::{CursorImage, Layout};
+use td_widgets::present::{CursorImage, Geometry, Layout};
 
 static EVENT_STORAGE: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 
@@ -1394,14 +1394,7 @@ impl<T: Tag> Client<T> {
         geometry: (usize, usize),
         paint: &mut dyn FnMut(&mut [u8], bool) -> Result<Changed>,
     ) -> Result<bool> {
-        let gw = i32::try_from(geometry.0)
-            .ok()
-            .filter(|&v| v > 0)
-            .ok_or("window width")?;
-        let gh = i32::try_from(geometry.1)
-            .ok()
-            .filter(|&v| v > 0)
-            .ok_or("window height")?;
+        let geometry = Geometry::new(geometry.0, geometry.1).map_err(event_error)?;
         if !self.can_present() {
             return Ok(false);
         }
@@ -1502,32 +1495,14 @@ impl<T: Tag> Client<T> {
         let buffer = self.buffers.get_mut(index).ok_or("buffer slot")?;
         buffer.holds = Some(frame);
         let id = buffer.id;
-        let (w, h) = (
-            u32::try_from(width).map_err(|e| diagnostic_in(&EVENT_STORAGE, format_args!("{e}")))?,
-            u32::try_from(height)
-                .map_err(|e| diagnostic_in(&EVENT_STORAGE, format_args!("{e}")))?,
-        );
         let callback = self.allocate_kind(Kind::Frame)?;
-        self.connection
-            .words(XDG_SURFACE, 3, &[0, 0, gw as u32, gh as u32])?;
-        self.connection.words(SURFACE, 1, &[id, 0, 0])?;
-        // A frame that changed nothing still damages a row, so a compositor
-        // that repaints only for damage still repaints and calls back.
-        match bands {
-            Some(bands) if bands.is_empty() => self.connection.words(SURFACE, 9, &[0, 0, w, 1])?,
-            Some(bands) => {
-                for band in bands {
-                    let top = u32::try_from(band.start)
-                        .map_err(|e| diagnostic_in(&EVENT_STORAGE, format_args!("{e}")))?;
-                    let rows = u32::try_from(band.len())
-                        .map_err(|e| diagnostic_in(&EVENT_STORAGE, format_args!("{e}")))?;
-                    self.connection.words(SURFACE, 9, &[0, top, w, rows])?;
-                }
-            }
-            None => self.connection.words(SURFACE, 9, &[0, 0, w, h])?,
-        }
-        self.connection.words(SURFACE, 3, &[callback])?;
-        self.connection.words(SURFACE, 6, &[])?;
+        geometry.submit(
+            layout,
+            id,
+            callback,
+            bands.as_deref(),
+            |object, opcode, body| self.connection.words(object, opcode, body),
+        )?;
         self.buffers.get_mut(index).ok_or("buffer slot")?.busy = true;
         self.presented = Some(id);
         // Occluded surfaces may receive no callback until visible. Only the
