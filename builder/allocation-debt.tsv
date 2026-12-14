@@ -4049,10 +4049,6 @@ td-ui/src/control_worker.rs	unchecked-growth-or-clone	1
 td-ui/src/face_file.rs	allocating-conversion	12
 td-ui/src/face_file.rs	allocation-macro	7
 td-ui/src/face_file.rs	unchecked-growth-or-clone	5
-td-ui/src/messages.rs	allocating-conversion	2
-td-ui/src/messages.rs	direct-reservation	10
-td-ui/src/messages.rs	heap-owner	6
-td-ui/src/messages.rs	unchecked-growth-or-clone	13
 td-ui/src/open.rs	allocating-constructor	1
 td-ui/src/open.rs	allocating-conversion	3
 td-ui/src/open.rs	allocation-macro	6
@@ -4260,6 +4256,10 @@ td-widgets/src/keys.rs	allocating-conversion	3
 td-widgets/src/keys.rs	allocation-macro	1
 td-widgets/src/keys.rs	unchecked-growth-or-clone	6
 td-widgets/src/menus.rs	unchecked-growth-or-clone	5
+td-widgets/src/messages.rs	allocating-conversion	2
+td-widgets/src/messages.rs	direct-reservation	10
+td-widgets/src/messages.rs	heap-owner	6
+td-widgets/src/messages.rs	unchecked-growth-or-clone	13
 td-widgets/src/prose.rs	heap-owner	2
 td-widgets/src/prose.rs	unchecked-growth-or-clone	6
 td-widgets/src/raster.rs	allocating-constructor	1

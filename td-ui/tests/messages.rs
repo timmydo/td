@@ -4298,3 +4298,10 @@ fn close_lines_read_on_rows_of_their_own() {
         .read();
     assert_eq!(read, "aaa\nbbb");
 }
+
+#[test]
+fn the_toolkit_keeps_message_lists_shareable() {
+    fn shared<T: Send + Sync>() {}
+    shared::<Message>();
+    shared::<Controller>();
+}

@@ -3887,6 +3887,12 @@ on a leaf, at scales 1-4.
 
 ## Shared message list
 
+The no_std `td-widgets::messages` module owns layout, painting, input and
+copy. Its caller supplies the caches for text measurements and fitted
+pictures. The toolkit keeps both behind mutexes so messages and lists
+remain shareable. It recovers measurements after poisoning and skips a
+picture if its cache lock is poisoned.
+
 `messages::Controller` is a chat transcript over one rectangle, built
 for td-agent's conversations (`td-agent/DESIGN.md` §4) and general to
 any program that shows one. It owns its messages and their layout. A

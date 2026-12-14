@@ -196,6 +196,7 @@ mod test_fonts;"#;
                     | "data.rs"
                     | "control.rs"
                     | "driven.rs"
+                    | "messages.rs"
                     | "pointer.rs"
                     | "entry_model.rs"
                     | "prose.rs"
@@ -281,6 +282,7 @@ mod test_fonts;"#;
             "lib.rs",
             "list_model.rs",
             "menus.rs",
+            "messages.rs",
             "pointer.rs",
             "prose.rs",
             "prose/pages.rs",

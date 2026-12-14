@@ -41,6 +41,7 @@ mod font_data;
 pub mod keys;
 pub mod list_model;
 pub mod menus;
+pub mod messages;
 pub mod pointer;
 pub mod prose;
 pub mod raster;
