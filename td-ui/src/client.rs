@@ -775,69 +775,14 @@ impl<T: Tag> Client<T> {
         self.retire(id)
     }
 
-    /// Destroys a server offer once; the caller queues the barrier its id
-    /// is dropped behind, once per batch.
-    fn destroy_offer(&mut self, board: Board, id: u32) -> Result<()> {
-        let first = self
-            .selections
-            .get_mut(board)
-            .and_then(|d| d.offers.retire(id))
-            .ok_or_else(|| {
-                diagnostic_in(
-                    &EVENT_STORAGE,
-                    format_args!("unknown {} offer", board.name()),
-                )
-            })?;
-        if !first {
-            return Ok(());
-        }
-        self.connection.words(id, board.destroy_offer(), &[])
-    }
-
-    /// Destroys one offer behind its own barrier.
-    fn retire_offer(&mut self, board: Board, id: u32) -> Result<()> {
-        self.destroy_offer(board, id)?;
-        self.queue_barrier(board)
-    }
-
-    /// One outstanding `wl_display.sync` per board covers every offer
-    /// retired so far, by id and generation; later retirements wait for
-    /// its callback.
-    fn queue_barrier(&mut self, board: Board) -> Result<()> {
-        let Some(data) = self.selections.get(board) else {
-            return Ok(());
-        };
-        if !data.offers.needs_barrier() {
-            return Ok(());
-        }
-        let barrier = self.allocate_kind(Kind::DataSync(board))?;
-        if !self
-            .selections
-            .get_mut(board)
-            .is_some_and(|data| data.offers.start_barrier(barrier))
-        {
-            return Err(event_error("cannot queue offer barrier"));
-        }
-        self.connection.words(DISPLAY, 0, &[barrier])
-    }
-
-    /// The barrier's callback: the offers it covered are dropped, unless
-    /// a newer generation reused the id, and the next barrier goes out.
-    fn barrier_done(&mut self, board: Board, id: u32) -> Result<()> {
-        let data = self.selections.get_mut(board).ok_or_else(|| {
-            diagnostic_in(
-                &EVENT_STORAGE,
-                format_args!("{} barrier without a device", board.name()),
-            )
-        })?;
-        if !data.offers.finish_barrier(id) {
-            return Err(diagnostic_in(
-                &EVENT_STORAGE,
-                format_args!("missing {} barrier", board.name()),
-            ));
-        }
-        self.retire(id)?;
-        self.queue_barrier(board)
+    fn apply_offers(&mut self, board: Board, action: DeviceAction) -> Result<()> {
+        self.selections.apply_in(
+            &EVENT_STORAGE,
+            &mut self.objects,
+            board,
+            action,
+            |id, opcode, words| self.connection.words(id, opcode, words),
+        )
     }
 
     /// Focus loss invalidates both selections: every offer is retired.
@@ -847,22 +792,7 @@ impl<T: Tag> Client<T> {
     }
 
     fn clear_selection(&mut self, board: Board) -> Result<()> {
-        if self.selections.get(board).is_none() {
-            return Ok(());
-        }
-        self.select_offer(board, 0)
-    }
-
-    fn select_offer(&mut self, board: Board, id: u32) -> Result<()> {
-        let offers = self
-            .selections
-            .get_mut(board)
-            .and_then(|d| d.offers.select(id))
-            .ok_or_else(|| event_error("selection names unknown or retired offer"))?;
-        for offer in offers.into_iter().flatten() {
-            self.destroy_offer(board, offer)?;
-        }
-        self.queue_barrier(board)
+        self.apply_offers(board, DeviceAction::Select(0))
     }
 
     /// Releases a board's device and its source; the manager stays inert,
@@ -886,17 +816,14 @@ impl<T: Tag> Client<T> {
     /// retires every other offer; a drag's offer is retired without
     /// accepting or finishing it and is never the selection.
     fn device_event(&mut self, board: Board, message: &Message) -> Result<Handled> {
-        match self.selections.device_in(&EVENT_STORAGE, board, message)? {
-            DeviceAction::Retire(id) => {
-                self.retire_offer(board, id)?;
-                Ok(Handled::Done)
-            }
-            DeviceAction::Select(id) => {
-                self.select_offer(board, id)?;
-                Ok(outcome(board, ClipboardEvent::Selection))
-            }
-            DeviceAction::Ignore => Ok(Handled::Done),
-        }
+        let action = self.selections.device_in(&EVENT_STORAGE, board, message)?;
+        let selected = matches!(action, DeviceAction::Select(_));
+        self.apply_offers(board, action)?;
+        Ok(if selected {
+            outcome(board, ClipboardEvent::Selection)
+        } else {
+            Handled::Done
+        })
     }
 
     /// A source's events: a send pops its right and hands it on when the
@@ -1436,7 +1363,13 @@ impl<T: Tag> Client<T> {
                 ObjectEvent::Device(board) => self.device_event(board, message),
                 ObjectEvent::Source(board) => self.source_event(board, message),
                 ObjectEvent::Barrier(board) => {
-                    self.barrier_done(board, id)?;
+                    self.selections.barrier_done_in(
+                        &EVENT_STORAGE,
+                        &mut self.objects,
+                        board,
+                        id,
+                        |object, opcode, words| self.connection.words(object, opcode, words),
+                    )?;
                     Ok(Handled::Done)
                 }
                 ObjectEvent::App => Ok(Handled::Unhandled),

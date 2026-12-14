@@ -1992,7 +1992,9 @@ and the packed RGB body from the original XRGB storage.
   dropped behind one outstanding `wl_display.sync`, a batch of retirements
   sharing one, by id and generation, so an id reused before the callback
   survives it; retirements while one is outstanding coalesce behind the
-  next. The no_std `Board::publish_in` admits all four requests before
+  next. The no_std `Selections` sends destructors in offer-id order
+  through the host and queues one barrier per batch, stopping on the
+  first failed request. The no_std `Board::publish_in` admits all four requests before
   the first send. `offer_selection` creates a source advertising `UTF8` then `PLAIN`
   and sets the selection at the consumer's serial, destroying the previous
   source; `withdraw_selection` destroys the live source, if any, and sends

@@ -1,6 +1,6 @@
 //! Clipboard and primary selection lifetimes on one Wayland seat.
 
-use crate::client::{Globals, InitialRequest, Kind, Objects, Tag};
+use crate::client::{Globals, InitialRequest, Kind, Objects, Tag, DISPLAY};
 use crate::data::{Board, DeviceAction, Offers};
 use crate::wire::Message;
 use td_std::string::String;
@@ -91,6 +91,100 @@ impl Selections {
             .find(|board| self.get(*board).is_some_and(|d| d.offers.get(id).is_some()))
     }
 
+    /// Apply the decoder's disposition. A null selection also clears a
+    /// board on focus loss, including a board that was never bound.
+    pub fn apply_in<T: Tag>(
+        &mut self,
+        admission: &dyn td_alloc::Reservations,
+        objects: &mut Objects<T>,
+        board: Board,
+        action: DeviceAction,
+        mut send: impl FnMut(u32, u16, &[u32]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let Some(data) = self.get_mut(board) else {
+            return match action {
+                DeviceAction::Ignore | DeviceAction::Select(0) => Ok(()),
+                _ => {
+                    Err(td_alloc::string_in(admission, "missing selection device")
+                        .unwrap_or_default())
+                }
+            };
+        };
+        let offers = &mut data.offers;
+        let mut destroy = |offers: &mut Offers, id| {
+            let first = offers.retire(id).ok_or_else(|| {
+                td_alloc::format_in(admission, format_args!("unknown {} offer", board.name()))
+                    .unwrap_or_default()
+            })?;
+            if first {
+                send(id, board.destroy_offer(), &[])?;
+            }
+            Ok::<_, String>(())
+        };
+        match action {
+            DeviceAction::Ignore => return Ok(()),
+            DeviceAction::Retire(id) => destroy(offers, id)?,
+            DeviceAction::Select(id) => {
+                let others = offers.select(id).ok_or_else(|| {
+                    td_alloc::string_in(admission, "selection names unknown or retired offer")
+                        .unwrap_or_default()
+                })?;
+                for other in others.into_iter().flatten() {
+                    destroy(offers, other)?;
+                }
+            }
+        }
+        Self::queue_in(admission, objects, board, offers, send)
+    }
+
+    fn queue_in<T: Tag>(
+        admission: &dyn td_alloc::Reservations,
+        objects: &mut Objects<T>,
+        board: Board,
+        offers: &mut Offers,
+        mut send: impl FnMut(u32, u16, &[u32]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if !offers.needs_barrier() {
+            return Ok(());
+        }
+        let error = |why| td_alloc::string_in(admission, why).unwrap_or_default();
+        let barrier = objects.allocate(Kind::DataSync(board)).map_err(error)?;
+        if !offers.start_barrier(barrier) {
+            return Err(error("cannot queue offer barrier"));
+        }
+        send(DISPLAY, 0, &[barrier])
+    }
+
+    /// Release only the generations covered by this callback. A later
+    /// batch may already be waiting for its own barrier.
+    pub fn barrier_done_in<T: Tag>(
+        &mut self,
+        admission: &dyn td_alloc::Reservations,
+        objects: &mut Objects<T>,
+        board: Board,
+        id: u32,
+        send: impl FnMut(u32, u16, &[u32]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let data = self.get_mut(board).ok_or_else(|| {
+            td_alloc::format_in(
+                admission,
+                format_args!("{} barrier without a device", board.name()),
+            )
+            .unwrap_or_default()
+        })?;
+        if !data.offers.finish_barrier(id) {
+            return Err(td_alloc::format_in(
+                admission,
+                format_args!("missing {} barrier", board.name()),
+            )
+            .unwrap_or_default());
+        }
+        objects
+            .retire(id)
+            .map_err(|why| td_alloc::string_in(admission, why).unwrap_or_default())?;
+        Self::queue_in(admission, objects, board, &mut data.offers, send)
+    }
+
     pub fn announce_in(
         &mut self,
         admission: &(dyn td_alloc::Reservations + Sync),
@@ -158,6 +252,86 @@ mod tests {
             globals.announce_in(&storage, &message.payload).unwrap();
         }
         globals
+    }
+
+    fn bound() -> (Selections, Objects<App>) {
+        let mut selections = Selections::default();
+        let mut objects = Objects::default();
+        let seat = objects.allocate(Kind::Seat).unwrap();
+        selections
+            .bind_in(
+                &td_alloc::Alloc::new(0),
+                &globals(),
+                &mut objects,
+                Some(seat),
+                true,
+                |_| Ok(()),
+            )
+            .unwrap();
+        (selections, objects)
+    }
+
+    #[test]
+    fn retirements_coalesce_and_a_failed_destroy_stops_the_batch() {
+        let storage = td_alloc::Alloc::UNLIMITED;
+        let a = 0xff00_0000;
+        let b = a + 1;
+        for board in [Board::Clipboard, Board::Primary] {
+            let (mut selections, mut objects) = bound();
+            let offers = &mut selections.get_mut(board).unwrap().offers;
+            offers.register_in(&storage, b, None).unwrap();
+            offers.register_in(&storage, a, None).unwrap();
+            let mut sent = td_std::vec::Vec::new();
+            let mut send = |id, op, words: &[u32]| {
+                sent.push((id, op, words.first().copied()));
+                Ok(())
+            };
+            for id in [a, a, b] {
+                selections
+                    .apply_in(
+                        &storage,
+                        &mut objects,
+                        board,
+                        DeviceAction::Retire(id),
+                        &mut send,
+                    )
+                    .unwrap();
+            }
+            selections
+                .barrier_done_in(&storage, &mut objects, board, 15, &mut send)
+                .unwrap();
+            assert_eq!(
+                sent,
+                [
+                    (a, board.destroy_offer(), None),
+                    (DISPLAY, 0, Some(15)),
+                    (b, board.destroy_offer(), None),
+                    (DISPLAY, 0, Some(16))
+                ]
+            );
+            assert_eq!(objects.get(15), Some(Kind::RetiredDataSync(board)));
+            assert_eq!(selections.offer_board(a), None);
+            assert_eq!(selections.offer_board(b), Some(board));
+            let (mut selections, mut objects) = bound();
+            let offers = &mut selections.get_mut(board).unwrap().offers;
+            offers.register_in(&storage, b, None).unwrap();
+            offers.register_in(&storage, a, None).unwrap();
+            let mut attempted = td_std::vec::Vec::new();
+            assert!(selections
+                .apply_in(
+                    &storage,
+                    &mut objects,
+                    board,
+                    DeviceAction::Select(0),
+                    |id, _, _| {
+                        attempted.push(id);
+                        Err(String::new())
+                    }
+                )
+                .is_err());
+            assert_eq!(attempted, [a]);
+            assert_eq!(objects.get(15), Some(Kind::Free));
+        }
     }
 
     #[test]
