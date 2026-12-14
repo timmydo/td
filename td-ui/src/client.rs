@@ -8,7 +8,7 @@
 //! and `handle` hands their events back untouched. Errors are strings, as
 //! the transport's are.
 
-use crate::data::{Board, DeviceEvent, Offer, Offers, RegisterError, SourceAction};
+use crate::data::{Board, DeviceAction, Offer, Offers, SourceAction};
 use crate::keyboard::{Held, Keymap, Stroke};
 use crate::pointer;
 use crate::repeat::Input;
@@ -987,8 +987,7 @@ impl<T: Tag> Client<T> {
     /// budgets, and retired at once on a retired device; the selection
     /// retires every other offer; a drag's offer is retired without
     /// accepting or finishing it and is never the selection.
-    fn device_event(&mut self, board: Board, id: u32, message: &Message) -> Result<Handled> {
-        let event = board.device(message)?;
+    fn device_event(&mut self, board: Board, message: &Message) -> Result<Handled> {
         let name = board.name();
         let (data, other) = match board {
             Board::Clipboard => (&mut self.data, &mut self.primary),
@@ -1000,54 +999,22 @@ impl<T: Tag> Client<T> {
                 format_args!("{name} device without a manager"),
             )
         })?;
-        let active = data.device == Some(id);
-        match event {
-            DeviceEvent::Offer(offer) => {
-                data.offers
-                    .register_in(&EVENT_STORAGE, offer, other.as_mut().map(|d| &mut d.offers))
-                    .map_err(|err| match err {
-                        RegisterError::Storage => String::new(),
-                        RegisterError::InvalidId => diagnostic_in(
-                            &EVENT_STORAGE,
-                            format_args!("invalid server {name} offer id"),
-                        ),
-                        RegisterError::LiveOnOtherBoard => diagnostic_in(
-                            &EVENT_STORAGE,
-                            format_args!("{name} offer reuses a live offer id"),
-                        ),
-                        RegisterError::Limit => {
-                            diagnostic_in(&EVENT_STORAGE, format_args!("{name} offer budget"))
-                        }
-                        RegisterError::Exhausted => diagnostic_in(
-                            &EVENT_STORAGE,
-                            format_args!("{name} offer sequence exhausted"),
-                        ),
-                    })?;
-                if !active {
-                    self.retire_offer(board, offer)?;
-                }
+        match board.route_device_in(
+            &EVENT_STORAGE,
+            message,
+            data.device,
+            &mut data.offers,
+            other.as_mut().map(|d| &mut d.offers),
+        )? {
+            DeviceAction::Retire(id) => {
+                self.retire_offer(board, id)?;
                 Ok(Handled::Done)
             }
-            _ if !active => Ok(Handled::Done),
-            DeviceEvent::Selection(offer) => {
-                self.select_offer(board, offer)?;
+            DeviceAction::Select(id) => {
+                self.select_offer(board, id)?;
                 Ok(outcome(board, ClipboardEvent::Selection))
             }
-            DeviceEvent::Enter { surface, offer } => {
-                if surface != SURFACE {
-                    return Err("data-device enter for unknown surface".into());
-                }
-                if offer != 0 {
-                    if data.offers.selection() == Some(offer) {
-                        return Err("drag reused selection offer".into());
-                    }
-                    if data.offers.get(offer).is_some() {
-                        self.retire_offer(board, offer)?;
-                    }
-                }
-                Ok(Handled::Done)
-            }
-            DeviceEvent::Drag => Ok(Handled::Done),
+            DeviceAction::Ignore => Ok(Handled::Done),
         }
     }
 
@@ -1715,7 +1682,7 @@ impl<T: Tag> Client<T> {
                     .kind(id)?
                     .board()
                     .ok_or_else(|| event_error("data device"))?;
-                self.device_event(board, id, message)
+                self.device_event(board, message)
             }
             (id, _)
                 if matches!(

@@ -195,10 +195,115 @@ impl Board {
 
     /// A device event under this board's schema.
     pub fn device(self, message: &Message) -> Result<DeviceEvent, String> {
-        match self {
-            Board::Clipboard => device(message),
-            Board::Primary => primary_device(message),
-        }
+        self.device_in(&ADMISSION, message)
+    }
+
+    fn device_in(
+        self,
+        admission: &(dyn td_alloc::Reservations + Sync),
+        message: &Message,
+    ) -> Result<DeviceEvent, String> {
+        let mut c = Cursor::new_in(admission, &message.payload);
+        let event = match (self, message.opcode) {
+            (_, 0) => DeviceEvent::Offer(c.u32()?),
+            (Board::Clipboard, 1) => {
+                c.u32()?;
+                let surface = c.u32()?;
+                c.i32()?;
+                c.i32()?;
+                DeviceEvent::Enter {
+                    surface,
+                    offer: c.u32()?,
+                }
+            }
+            (Board::Clipboard, 2 | 4) => DeviceEvent::Drag,
+            (Board::Clipboard, 3) => {
+                c.u32()?;
+                c.i32()?;
+                c.i32()?;
+                DeviceEvent::Drag
+            }
+            (Board::Clipboard, 5) | (Board::Primary, 1) => DeviceEvent::Selection(c.u32()?),
+            _ => {
+                let reason = match self {
+                    Board::Clipboard => "unknown data-device event",
+                    Board::Primary => "unknown primary-selection device event",
+                };
+                return Err(td_alloc::string_in(admission, reason).unwrap_or_default());
+            }
+        };
+        c.finish()?;
+        Ok(event)
+    }
+
+    /// Register new offers even while draining a released device. The
+    /// host sends destructors and queues barriers for retired ids.
+    pub fn route_device_in(
+        self,
+        admission: &(dyn td_alloc::Reservations + Sync),
+        message: &Message,
+        live: Option<u32>,
+        offers: &mut Offers,
+        other: Option<&mut Offers>,
+    ) -> Result<DeviceAction, String> {
+        let active = live == Some(message.object);
+        let name = self.name();
+        Ok(match self.device_in(admission, message)? {
+            DeviceEvent::Offer(id) => {
+                offers
+                    .register_in(admission, id, other)
+                    .map_err(|err| match err {
+                        RegisterError::Storage => String::new(),
+                        RegisterError::InvalidId => td_alloc::format_in(
+                            admission,
+                            format_args!("invalid server {name} offer id"),
+                        )
+                        .unwrap_or_default(),
+                        RegisterError::LiveOnOtherBoard => td_alloc::format_in(
+                            admission,
+                            format_args!("{name} offer reuses a live offer id"),
+                        )
+                        .unwrap_or_default(),
+                        RegisterError::Limit => {
+                            td_alloc::format_in(admission, format_args!("{name} offer budget"))
+                                .unwrap_or_default()
+                        }
+                        RegisterError::Exhausted => td_alloc::format_in(
+                            admission,
+                            format_args!("{name} offer sequence exhausted"),
+                        )
+                        .unwrap_or_default(),
+                    })?;
+                if active {
+                    DeviceAction::Ignore
+                } else {
+                    DeviceAction::Retire(id)
+                }
+            }
+            _ if !active => DeviceAction::Ignore,
+            DeviceEvent::Selection(id) => DeviceAction::Select(id),
+            DeviceEvent::Enter { surface, offer } => {
+                if surface != crate::client::SURFACE {
+                    return Err(td_alloc::string_in(
+                        admission,
+                        "data-device enter for unknown surface",
+                    )
+                    .unwrap_or_default());
+                }
+                if offers.selection() == Some(offer) {
+                    return Err(
+                        td_alloc::string_in(admission, "drag reused selection offer")
+                            .unwrap_or_default(),
+                    );
+                }
+                if offers.get(offer).is_some() {
+                    DeviceAction::Retire(offer)
+                } else {
+                    DeviceAction::Ignore
+                }
+            }
+            DeviceEvent::Drag => DeviceAction::Ignore,
+        })
     }
 
     /// A source event under this board's schema.
@@ -516,32 +621,15 @@ pub enum DeviceEvent {
     Drag,
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub enum DeviceAction {
+    Retire(u32),
+    Select(u32),
+    Ignore,
+}
+
 pub fn device(message: &Message) -> Result<DeviceEvent, String> {
-    let mut c = Cursor::new(&message.payload);
-    let event = match message.opcode {
-        0 => DeviceEvent::Offer(c.u32()?),
-        1 => {
-            c.u32()?;
-            let surface = c.u32()?;
-            c.i32()?;
-            c.i32()?;
-            DeviceEvent::Enter {
-                surface,
-                offer: c.u32()?,
-            }
-        }
-        2 | 4 => DeviceEvent::Drag,
-        3 => {
-            c.u32()?;
-            c.i32()?;
-            c.i32()?;
-            DeviceEvent::Drag
-        }
-        5 => DeviceEvent::Selection(c.u32()?),
-        _ => return Err(owned("unknown data-device event").unwrap_or_default()),
-    };
-    c.finish()?;
-    Ok(event)
+    Board::Clipboard.device(message)
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -648,14 +736,7 @@ fn offer_ref<'a>(
 
 /// `zwp_primary_selection_device_v1`: an offer, then the selection.
 pub fn primary_device(message: &Message) -> Result<DeviceEvent, String> {
-    let mut c = Cursor::new(&message.payload);
-    let event = match message.opcode {
-        0 => DeviceEvent::Offer(c.u32()?),
-        1 => DeviceEvent::Selection(c.u32()?),
-        _ => return Err(owned("unknown primary-selection device event").unwrap_or_default()),
-    };
-    c.finish()?;
-    Ok(event)
+    Board::Primary.device(message)
 }
 
 /// `zwp_primary_selection_source_v1`: a send, or the cancel.
@@ -710,6 +791,75 @@ fn primary_offer_ref<'a>(
 mod tests {
     use super::*;
     use crate::wire::{self, Builder};
+
+    #[test]
+    fn a_device_registers_only_complete_offers_and_drains_retired_events() {
+        let none = td_alloc::Alloc::new(0);
+        let id = SERVER_IDS;
+        for (board, select) in [(Board::Clipboard, 5), (Board::Primary, 1)] {
+            let mut offers = Offers::default();
+            for malformed in [words(0, &[]), words(0, &[id, 0]), words(9, &[])] {
+                assert_eq!(
+                    board.route_device_in(&none, &malformed, None, &mut offers, None),
+                    Err(String::new())
+                );
+                assert!(board
+                    .route_device_in(&ADMISSION, &malformed, Some(10), &mut offers, None)
+                    .is_err());
+                assert!(offers.get(id).is_none());
+            }
+            let offer = words(0, &[id]);
+            assert_eq!(
+                board.route_device_in(&none, &offer, None, &mut offers, None),
+                Err(String::new())
+            );
+            assert!(offers.get(id).is_none());
+            assert_eq!(
+                board.route_device_in(&ADMISSION, &offer, None, &mut offers, None),
+                Ok(DeviceAction::Retire(id))
+            );
+            assert_eq!(offers.retire(id), Some(true));
+            assert_eq!(
+                board.route_device_in(&none, &offer, Some(10), &mut offers, None),
+                Ok(DeviceAction::Ignore)
+            );
+            let selection = words(select, &[id]);
+            assert_eq!(
+                board.route_device_in(&none, &selection, None, &mut offers, None),
+                Ok(DeviceAction::Ignore)
+            );
+            assert_eq!(
+                board.route_device_in(&none, &selection, Some(10), &mut offers, None),
+                Ok(DeviceAction::Select(id))
+            );
+        }
+    }
+
+    #[test]
+    fn a_drag_cannot_retire_the_selection_or_target_another_surface() {
+        let mut offers = Offers::default();
+        let id = SERVER_IDS;
+        offers.register_in(&ADMISSION, id, None).unwrap();
+        let enter = |offers: &mut Offers, surface, id| {
+            Board::Clipboard.route_device_in(
+                &td_alloc::Alloc::new(0),
+                &words(1, &[1, surface, 0, 0, id]),
+                Some(10),
+                offers,
+                None,
+            )
+        };
+        let surface = crate::client::SURFACE;
+        assert_eq!(enter(&mut offers, 0, id), Err(String::new()));
+        assert_eq!(enter(&mut offers, surface, 0), Ok(DeviceAction::Ignore));
+        assert_eq!(
+            enter(&mut offers, surface, id),
+            Ok(DeviceAction::Retire(id))
+        );
+        offers.select(id).unwrap();
+        assert_eq!(enter(&mut offers, surface, id), Err(String::new()));
+        assert_eq!(offers.selection(), Some(id));
+    }
 
     #[test]
     fn only_complete_sends_consume_one_destination_and_only_live_text_keeps_it() {
