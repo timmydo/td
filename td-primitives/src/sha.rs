@@ -273,12 +273,20 @@ pub fn sha1(data: &[u8]) -> [u8; 20] {
 }
 
 pub(crate) fn sha1_of_parts(parts: &[&[u8]]) -> [u8; 20] {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(cpu) = crate::accel::ShaNi::detect() {
+        return sha1_with(parts, |h, block| cpu.compress1(h, block));
+    }
+    sha1_with(parts, compress1_software)
+}
+
+fn sha1_with(parts: &[&[u8]], compress: impl Fn(&mut [u32; 5], &[u8; 64])) -> [u8; 20] {
     let mut h = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
     let mut blocks = Blocks::<64>::new();
     for part in parts {
-        blocks.absorb(part, &mut |block| compress1(&mut h, block));
+        blocks.absorb(part, &mut |block| compress(&mut h, block));
     }
-    blocks.pad(8, &mut |block| compress1(&mut h, block));
+    blocks.pad(8, &mut |block| compress(&mut h, block));
     let mut out = [0; 20];
     for (bytes, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(h) {
         *bytes = word.to_be_bytes();
@@ -286,7 +294,7 @@ pub(crate) fn sha1_of_parts(parts: &[&[u8]]) -> [u8; 20] {
     out
 }
 
-fn compress1(h: &mut [u32; 5], block: &[u8; 64]) {
+fn compress1_software(h: &mut [u32; 5], block: &[u8; 64]) {
     let mut w = [0u32; 16];
     for (word, bytes) in w.iter_mut().zip(block.as_chunks::<4>().0) {
         *word = u32::from_be_bytes(*bytes);
@@ -520,6 +528,35 @@ mod backend_tests {
     #![allow(clippy::indexing_slicing, clippy::unwrap_used)]
     use super::{compress256_software, Blocks, IV256};
     use crate::test_corpus::{expand, hex};
+
+    #[test]
+    fn sha1_backends_answer_python() {
+        let mut rows = 0;
+        for line in include_str!("../tests/digest_vectors.txt").lines() {
+            let fields: Vec<_> = line.split(' ').collect();
+            if let ["sha1", seed, length, want] = fields[..] {
+                let data = expand(seed.parse().unwrap(), length.parse().unwrap());
+                let (a, b) = data.split_at(data.len() / 2);
+                let parts = [a, b];
+                let expected = hex(want);
+                assert_eq!(
+                    super::sha1_with(&parts, super::compress1_software).as_slice(),
+                    expected,
+                    "{line}"
+                );
+                #[cfg(target_arch = "x86_64")]
+                if let Some(cpu) = crate::accel::ShaNi::detect() {
+                    assert_eq!(
+                        super::sha1_with(&parts, |h, block| cpu.compress1(h, block)).as_slice(),
+                        expected,
+                        "{line}"
+                    );
+                }
+                rows += 1;
+            }
+        }
+        assert_eq!(rows, 263);
+    }
 
     type Compress = Box<dyn Fn(&mut [u32; 8], &[u8; 64])>;
 

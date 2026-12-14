@@ -84,7 +84,7 @@ Per crate:
 - [`td-time`](unsafe/td-time.md) confines system and RTC clock writes to one
   function-scoped instruction in its binary.
 - [`td-primitives`](unsafe/td-primitives.md) makes no syscall of its
-  own: its six function-scoped allowances call cryptographic
+  own: its seven function-scoped allowances call cryptographic
   instructions that a runtime check found on the CPU.
 - [`td-ssh`](unsafe/td-ssh.md) has one function-scoped instruction for
   eight syscalls, among them seven value-pinned terminal requests, and
@@ -246,7 +246,7 @@ one.
 | [`td-open`](unsafe/td-open.md) | the shared `recvmsg(2)`, `sendmsg(2)`, `close(2)` module of td-portal, called only to send one descriptor; no adoption or disposal call |
 | [`td-luks`](unsafe/td-luks.md) | device-mapper ioctl requests |
 | [`td-time`](unsafe/td-time.md) | CLOCK_REALTIME clock_settime and RTC_SET_TIME ioctl |
-| [`td-primitives`](unsafe/td-primitives.md) | none: six calls into AES-NI, PCLMULQDQ, AVX2 and SHA code behind a runtime CPU check, touching no pointer |
+| [`td-primitives`](unsafe/td-primitives.md) | none: seven calls into AES-NI, PCLMULQDQ, AVX2 and SHA code behind a runtime CPU check, touching no pointer |
 | [`td-ssh`](unsafe/td-ssh.md) | `setgroups(2)`, `setgid(2)`, `setuid(2)`, `prctl(2)` pinned to `PR_SET_NO_NEW_PRIVS` and `PR_SET_DUMPABLE`, `seccomp(2)` with one operation, `ioctl(2)` with seven value-pinned terminal requests, `setsid(2)`, `umask(2)` pinned to one floor operation; plus one scoped pre-exec hook |
 | [`td-alloc`](unsafe/td-alloc.md) | none: checked global allocation, Vec ownership adoption, strong reference counting and fixed UTF-8 views |
 | [`td-pty`](unsafe/td-pty.md) | `ioctl(2)` with five value-pinned PTY and two termios requests, `setsid(2)` for a PTY child, `rt_sigprocmask(2)` and `rt_sigtimedwait(2)` over one compiled relay signal set; plus one scoped adoption of the slave and one scoped pre-exec hook |

@@ -3562,7 +3562,7 @@ Disassembly of section .text:\n\n\
     fn backend_reports_name_all_three_backends() {
         let report = "td-primitives backend AES-NI and PCLMULQDQ (AES-GCM): exercised\n\
                       td-primitives backend AVX2 (ChaCha20): exercised\n\
-                      td-primitives backend SHA-NI (SHA-256): absent\n";
+                      td-primitives backend SHA-NI (SHA-1 and SHA-256): absent\n";
         assert_eq!(backend_lines(report).unwrap().len(), 3);
         let short: String = report.lines().take(2).collect::<Vec<_>>().join("\n");
         assert!(backend_lines(&short).is_err());

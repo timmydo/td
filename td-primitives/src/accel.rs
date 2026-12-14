@@ -76,6 +76,12 @@ impl ShaNi {
     }
 
     #[allow(unsafe_code)]
+    pub(crate) fn compress1(self, h: &mut [u32; 5], block: &[u8; 64]) {
+        // SAFETY: `self` shows the CPU has sha_ni's features.
+        unsafe { sha_ni::compress1(h, block) }
+    }
+
+    #[allow(unsafe_code)]
     pub(crate) fn compress256(self, h: &mut [u32; 8], block: &[u8; 64]) {
         // SAFETY: `self` shows the CPU has sha_ni's features.
         unsafe { sha_ni::compress256(h, block) }

@@ -89,7 +89,7 @@ chroot with no device nodes and reads them from a descriptor it already holds.
 |---|---|---|---|
 | `aes_ni` | Bitsliced AES and integer GHASH, for AES-GCM, `aes256_ctr` and `aes128_cfb` | AES-NI and PCLMULQDQ, with SSSE3 and SSE4.1 | Once per key |
 | `chacha_avx2` | One ChaCha20 block at a time, for both AEADs' bulk | AVX2 | Once per message |
-| `sha_ni` | SHA-256's compression | The SHA extensions, with SSSE3 and SSE4.1 | Once per block |
+| `sha_ni` | SHA-1 and SHA-256 compression | The SHA extensions, with SSSE3 and SSE4.1 | Once per SHA-1 digest or SHA-256 block |
 
 `accel.rs` holds all of the crate's `unsafe`. Key expansion stays software on every
 path, so AES has one schedule to check, and the hardware path loads the result.
@@ -102,7 +102,7 @@ Poly1305 key, are plain Rust.
 Each software path stays, because a CPU or hypervisor may not offer the
 instructions, and neither it nor its corpora may lapse. VAES, wide PCLMULQDQ and
 AVX-512 are absent: they are more code for a speed well past the links td uses.
-SHA-1, SHA-384, SHA-512, SHA-3 and SHAKE, Poly1305, Blowfish, ML-KEM and the
+SHA-384, SHA-512, SHA-3 and SHAKE, Poly1305, Blowfish, ML-KEM and the
 public-key algorithms are plain Rust on every CPU. `-C target-cpu` is not used, so a binary still runs on any x86-64.
 
 ## What is claimed about side channels
@@ -218,7 +218,7 @@ What is **not** claimed:
   of the key; the round keys live in one box, cleared on drop, so moving a
   software cipher copies only H and a hardware one only a pointer. The hardware
   paths are the same bargain made more often: each call copies round keys, H and
-  its powers, ChaCha20's key, or SHA-256's state and block into registers, and
+  its powers, ChaCha20's key, or SHA-1 or SHA-256 state and block into registers, and
   where those run out onto the stack, and leaves them there.
   `OpenSshAead` clears its two keys on drop and copies K_2 into a `Cipher` that clears
   itself, once per packet. `Sponge`, Blowfish's state, and ML-KEM's seeds and secret
@@ -494,7 +494,7 @@ inventory and the vendor's instruction documentation.
 given CPU they reach only one backend. Unit tests beside each backend therefore run
 the corpora on every one this machine has, the software path always: the AES-GCM and
 ChaCha20-Poly1305 Wycheproof files and `aead_long.txt`, `digest_vectors.txt`'s
-SHA-256 rows, `ssh/aes256ctr.txt`, `ssh/chachapoly.txt`, and SP 800-38A's and
+SHA-1 and SHA-256 rows, `ssh/aes256ctr.txt`, `ssh/chachapoly.txt`, and SP 800-38A's and
 td-tpm's CFB rows. AES-GCM's backends also agree on a list of lengths around their
 batch sizes, with each of those below 300 as AAD, open each other's records, and
 continue GHASH across a split at each of those up to 576. Both ciphers' counters

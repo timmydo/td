@@ -75,6 +75,11 @@ impl ShaNi {
     }
 
     #[allow(unsafe_code)]
+    pub(crate) fn compress1(self, h: &mut [u32; 5], block: &[u8; 64]) {
+        unsafe { sha_ni::compress1(h, block) }
+    }
+
+    #[allow(unsafe_code)]
     pub(crate) fn compress256(self, h: &mut [u32; 8], block: &[u8; 64]) {
         unsafe { sha_ni::compress256(h, block) }
     }
@@ -159,7 +164,7 @@ const PROOFS: &[Proof] = &[
     Proof {
         name: "ShaNi",
         module: "sha_ni",
-        called: &["compress256(h,block)"],
+        called: &["compress1(h,block)", "compress256(h,block)"],
         features: &["sha", "ssse3", "sse4.1"],
     },
 ];
@@ -179,10 +184,10 @@ fn accel_and_lib_are_exactly_the_reviewed_text() {
     let files = sources();
     assert_eq!(squeeze(&source(&files, "accel.rs")), squeeze(ACCEL));
     assert_eq!(squeeze(&source(&files, "lib.rs")), squeeze(LIB));
-    assert_eq!(unsafe_blocks(ACCEL), 6);
-    assert_eq!(unsafe_allows(ACCEL), 6);
+    assert_eq!(unsafe_blocks(ACCEL), 7);
+    assert_eq!(unsafe_allows(ACCEL), 7);
     // A method without `self` would be a safe call with no check behind it.
-    assert_eq!(squeeze(ACCEL).matches("(self,").count(), 6);
+    assert_eq!(squeeze(ACCEL).matches("(self,").count(), 7);
 }
 
 #[test]

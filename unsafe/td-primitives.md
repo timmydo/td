@@ -4,7 +4,7 @@ One surface record of `UNSAFE.md`, which holds the rule and the
 roster; read it first.
 
 This surface is no syscall. The crate reaches the kernel only through std,
-to read `/dev/random`. It denies unsafe code, with six function-scoped
+to read `/dev/random`. It denies unsafe code, with seven function-scoped
 allowances in `src/accel.rs`. Each holds one call to a `#[target_feature]`
 function from code compiled without that feature, which is sound only on a CPU
 that has it:
@@ -13,7 +13,7 @@ that has it:
 |---|---|---|
 | `AesClmul` | `aes_ni::new_key`, `encrypt_block`, `ctr`, `ghash` | `aes`, `pclmulqdq`, `ssse3`, `sse4.1` |
 | `Avx2` | `chacha_avx2::crypt` | `avx2` |
-| `ShaNi` | `sha_ni::compress256` | `sha`, `ssse3`, `sse4.1` |
+| `ShaNi` | `sha_ni::compress1`, `compress256` | `sha`, `ssse3`, `sse4.1` |
 
 Each method takes a proof value. A proof's field is private, and its only
 constructor, `detect`, asks std's `is_x86_feature_detected!` for exactly the

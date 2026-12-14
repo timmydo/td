@@ -142,7 +142,7 @@ fn hardware_backends() -> Vec<(&'static str, bool)> {
             AesClmul::detect().is_some(),
         ),
         ("AVX2 (ChaCha20)", Avx2::detect().is_some()),
-        ("SHA-NI (SHA-256)", ShaNi::detect().is_some()),
+        ("SHA-NI (SHA-1 and SHA-256)", ShaNi::detect().is_some()),
     ]
 }
 
@@ -151,7 +151,7 @@ fn hardware_backends() -> Vec<(&'static str, bool)> {
     vec![
         ("AES-NI and PCLMULQDQ (AES-GCM)", false),
         ("AVX2 (ChaCha20)", false),
-        ("SHA-NI (SHA-256)", false),
+        ("SHA-NI (SHA-1 and SHA-256)", false),
     ]
 }
 
