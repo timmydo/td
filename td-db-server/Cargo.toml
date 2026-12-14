@@ -25,6 +25,12 @@ trusted-test-root = "private"
 test-args = "--test-threads=4"
 gate-test-args = "-- --test-threads=4"
 
+# The test suite exercises long trigram and recovery workloads. Keep
+# debug assertions and overflow checks. For unoptimised debugging pass
+# --config profile.test.opt-level=0 to cargo test.
+[profile.test]
+opt-level = 1
+
 [dependencies]
 td-alloc = { path = "../td-alloc" }
 td-db = { path = "../td-db" }

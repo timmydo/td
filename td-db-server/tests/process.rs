@@ -50,7 +50,7 @@ query blobs() for app { select id, b from t where b is not null limit 16 scan 64
 fn v2() -> String {
     V1.replace("version 1", "version 2")
         .replace("primary key (id), }", "primary key (id), index by_v (v), }")
-        + "query byv(v u32) for app { select id from t where v = $v limit 64 scan 64 }\n"
+        + "query byv(v u32) for app { select id from t where v = $v limit 256 scan 64 }\n"
 }
 
 fn bin() -> &'static str {
@@ -773,7 +773,10 @@ fn an_admin_migration_builds_while_clients_write_and_activates() {
         Err("begin it first".into())
     );
     activate(&mut a, adm::BEGIN).unwrap();
-    // Clients write while the index builds, until the schema changes.
+    // Wait for real progress before activation. Bound successful writes
+    // so even a fast writer fits byv's limit alongside the 43 old hits.
+    let (started, first) = std::sync::mpsc::channel();
+    let (activated, changed) = std::sync::mpsc::channel();
     let path = f.socket("app");
     let writer = std::thread::spawn(move || {
         let b = budget();
@@ -783,8 +786,17 @@ fn an_admin_migration_builds_while_clients_write_and_activates() {
         let e = c.hello(&digest(V1.as_bytes()), "w").unwrap().store_epoch;
         let mut n = 0;
         for id in 1000.. {
+            if n == 128 {
+                changed.recv_timeout(Duration::from_secs(35)).unwrap();
+            }
             match put(&mut c, e, id, 3) {
-                Ok(_) => n += 1,
+                Ok(_) => {
+                    n += 1;
+                    assert!(n <= 128);
+                    if n == 1 {
+                        started.send(()).unwrap();
+                    }
+                }
                 Err(o) => {
                     assert_eq!(o, "Refused(SchemaChanged)");
                     return n;
@@ -793,7 +805,7 @@ fn an_admin_migration_builds_while_clients_write_and_activates() {
         }
         n
     });
-    std::thread::sleep(Duration::from_millis(100));
+    first.recv_timeout(Duration::from_secs(30)).unwrap();
     let until = Instant::now() + Duration::from_secs(30);
     let done = loop {
         match activate(&mut a, adm::ACTIVATE) {
@@ -803,6 +815,8 @@ fn an_admin_migration_builds_while_clients_write_and_activates() {
         std::thread::sleep(Duration::from_millis(5));
     };
     assert_eq!(adm::u64_at(&done, 8), Some(2));
+    // A writer already refused by the new schema has dropped its receiver.
+    let _ = activated.send(());
     let written = writer.join().unwrap();
     assert!(written > 0);
     // The old schema's connection is told; a new one binds version 2.
