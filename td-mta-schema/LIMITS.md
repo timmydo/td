@@ -178,8 +178,8 @@ them all.
 | `attempt_command_receipt_add` | 16 / 16 / 32 / 1,024 / 1,024 | command receipts (phases 7 and 8) counted, the cap; `postgres_attempt_phases` | 2 | Capacity/relay | reclaimed attempts' receipts | `queue::phase_receipts_are_capped_as_postgres_caps_them` (1,024); sustained: none |
 | `attempt_acceptance_receipt_add`, `attempt_refusal_receipt_add`, `attempt_recovery_receipt_add` | 16 / 16 / 32 / 1,024 / 1,024 / 1,024; 16 / 16 / 32 / 1,024 / 1,024 / 1,024; 16 / 16 / 32 / 16 / 1,024 / 1,024 / 1,024 | the kind's receipts counted, the final reservations counted, the cap on the two; `postgres_final_capacity` | 2 | Capacity/relay | reclaimed attempts' receipts | `queue::phase_receipts_are_capped_as_postgres_caps_them` (attempt_acceptance_receipt_add 1,024; attempt_refusal_receipt_add 1,024); `queue::recovery_receipts_are_capped_as_postgres_caps_them` (attempt_recovery_receipt_add 1,024); sustained: none |
 | `expiry_receipt_add` | 16 / 16 / 32 / 16 / 10,000 / 1,000 / 3,600,000 / 1,024 / 1,025 / 1,024 / 1,024 / 1,024 | the cutoff token's life in ms on the store clock (`clock`); ms between two expiry publications, store-wide, by the singleton `queue_expiry_progress` (`rate_limited`); the expiry receipts' window, sweep limit and scan; the receipts and the claims counted; the cap; `postgres_queue_expiry`, `postgres_final_capacity` | 2 | the token: the publication is refused and td-mta samples a new cutoff; the rate: the queue's expiry publishes one submission a second for the whole store; the cap: Capacity/relay, so expired mail is not bounced | a new cutoff; the next second; expiry receipts an hour after publication, and `submission_retire` | `lifecycle::an_expiry_s_guards_refuse_and_apply_nothing` (10,000, 1,000, 1,024); `lifecycle::expiry_receipts_and_the_token_are_postgres_s` (3,600,000, 1,025); sustained: none |
-| `attempts_reclaim` | 16 / 64 / 3,600,000 / 4 / 3 / 64 / 2,049 / 2 / 3 / 6 / 7 / 8 / 4 / 5 / 3 | the age in ms past which another route's inactive attempt goes; attempts a call; the walk's scan over the account's 1,024 attempts; one recovery receipt deleted an attempt | 2 | td-mta calls again while a call takes 64; an attempt's second recovery receipt (past the writers' one) stays behind, orphaned, and counts against attempt_recovery_receipt_add's cap for good ("Category 3") | nothing for an orphan | `queue::reclamation_deletes_what_postgres_deletes` (64, 3,600,000); `queue::reclamation_walks_an_account_s_every_attempt` (2,049); sustained: none |
-| `attempts_retire` | 16 / 16 / 64 / 2 / 3 / 6 / 7 / 8 / 4 / 5 / 3 | 64 attempts a call; one recovery receipt deleted an attempt, as attempts_reclaim's | 2 | as attempts_reclaim's orphan | nothing for an orphan | none; sustained: none |
+| `attempts_reclaim` | 16 / 64 / 3,600,000 / 4 / 3 / 64 / 2,049 / 2 / 3 / 6 / 7 / 8 / 4 / 5 / 3 | the age in ms past which another route's inactive attempt goes; attempts a call; the walk's scan over the account's 1,024 attempts; one recovery receipt per attempt | 1 | repeat on a full batch, Integrity on excess recovery receipts | n/a | `queue::reclamation_deletes_what_postgres_deletes` (64, 3,600,000); `queue::reclamation_walks_an_account_s_every_attempt` (2,049) |
+| `attempts_retire` | 16 / 16 / 64 / 2 / 3 / 6 / 7 / 8 / 4 / 5 / 3 | 64 attempts a call; one recovery receipt per attempt | 1 | Integrity on excess recovery receipts | n/a | none |
 | `recovery_account` | 16 / 16 / 1,024 / 1,025 / 1,024 / 1,025 / 1,025 / 1,024 | the active attempts rewritten and the scan past them; the route owners rewritten, the scan past them and the check's scan; the final reservations deleted; a check after each refusing what is left (`integrity`, or Budget at a scan) | 1 | Capacity/owner: the recovery release refuses a store past the caps, nothing applied | nothing but a store within the caps | `recovery::an_account_s_rewrites_refuse_what_they_cannot_finish` (1,024, 1,025) |
 
 ### Routes
@@ -199,7 +199,7 @@ many owner rows as the configuration has relay routes.
 | `route_health_repair` | 16 / 64 / 32 / 16 / 32 / 1,024 / 1,024 / 2 | health receipts counted, the cap | 2 | Capacity/owner: an explicit route repair fails | as above | `queue::a_repair_is_held_to_the_receipt_cap` (1,024); sustained: none |
 | `route_receipts_expire` | 16 / 64 / 3 / 3 / 3,600,000 / 1,024 / 1,025 | the age in ms past which another route's attempt's receipts go; the sweep's limit and scan over an account's 1,024 health receipts | 1 | the drain of the health receipt cap | n/a | `queue::route_receipt_expiry_deletes_what_postgres_deletes` (3,600,000) |
 | `route_repair_receipt_expire` | 16 / 16 / 2 / 2 / 2 / 2 / 2 / 7 | the scan of a repair receipt's newer chain: three rows by the index, two visits each, and the cursor's end | 1 | none: the walk is whole | n/a | `queue::route_receipt_expiry_deletes_what_postgres_deletes` (7) |
-| `route_health_retire` | 16 / 64 / 32 / 64 / 32 / 20,001 / 2 / 1,024 | the scan of the route's open submissions, whole at 10,000 queued (`queue_submissions`' ceiling); a retired row's repair receipts deleted | 2 | past the ceiling Budget at every retirement; repair receipts past 1,024 of a retired row stay behind, orphaned (route_health_receipts has no foreign key to route_health); route_repair_receipt_expire takes all but the newest four, which count for good against the account's one 1,024 route_health_receipts cap that route_health_fail, route_health_reset and route_health_repair share ("Category 3") | route_repair_receipt_expire, down to four | none; sustained: none |
+| `route_health_retire` | 16 / 64 / 32 / 64 / 32 / 20,001 / 2 / 1,024 / 2 | the scan of the route's open submissions, whole at 10,000 queued (`queue_submissions`' ceiling); a retired row's repair receipts deleted | 1 | past the queue ceiling Budget at every retirement, Integrity on excess repair receipts | n/a | `queue::excess_repair_receipts_block_health_retirement` (1,024) |
 
 ### Accounts, devices, configuration, folders, keywords and logs
 
@@ -499,30 +499,13 @@ not change, so their Test cells cite nothing:
   The queries `route_open_submission` (20,001) and `notice_candidates`
   (10,001) rest on the same 10,000; a query past its scan ends its
   page partial and continues, so they slow rather than fail.
-- **Rows orphaned by a capped delete.** Where a capped delete removes a
-  parent's children, no check follows and the children have no foreign
-  key to the parent, rows past the `limit` are not refused: the parent
-  goes and they stay behind, silently, a category 2 leak counted
-  against their ledger's cap. Every capped delete or update of
-  statements.tdb was read for this. The three remaining cases are
-  below. `submission_retire` checks all three receipt tables after
-  deletion and refuses the transaction if any row remains.
-  - `route_health_retire` deletes 1,024 repair receipts of a retired
-    route_health row; `route_health_receipts` references only
-    `accounts`. `route_repair_receipt_expire` takes those its snapshot
-    finds past their route and destination's newest four, and the
-    four left count for good against the account's one 1,024 cap on
-    `route_health_receipts`, which `route_health_fail` and
-    `route_health_reset` on the relay path share with
-    `route_health_repair`.
-  - `attempts_reclaim` and `attempts_retire` delete one recovery
-    receipt an attempt (`limit 1`; a recovery commits at most once an
-    attempt), then the attempt; `attempt_recovery_receipts` references
-    only `accounts` and has no age sweep, so a second receipt of an
-    attempt counts against `attempt_recovery_receipt_add`'s cap for
-    good.
 
-  Each rests on the cap above it; an import or restore past it leaks.
-  A check after the delete (`require none`, as `recovery_account`
-  does) would turn each into a refusal; a foreign key with a cascade
-  would delete them.
+## Parent deletion
+
+Each capped receipt delete that retires a parent checks for remaining
+rows in the same transaction. `submission_retire` returns Capacity so
+the caller can sweep in batches. `attempts_reclaim` and
+`attempts_retire` expect at most one recovery receipt per attempt,
+and `route_health_retire` can remove up to the entire account limit
+of 1,024 repair receipts for the retiring key. Excess rows violate the
+writer invariants and roll back the transaction with Integrity.

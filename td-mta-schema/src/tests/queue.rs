@@ -3040,6 +3040,90 @@ fn route_reads_return_postgres_s_rows() {
 }
 
 #[test]
+fn excess_recovery_receipts_block_both_attempt_deletes() {
+    for name in ["attempts_reclaim", "attempts_retire"] {
+        with_world(48, |m, _, e, _| {
+            ok(m.txn(
+                e,
+                OWNER,
+                &[
+                    attempt(id(0x57), ROUTE, 1, NOW, false),
+                    (
+                        "s5_recovery_receipts",
+                        vec![acct(), a(id(0x57)), ids(&[1, 2])],
+                    ),
+                ],
+            ));
+            let args = if name == "attempts_reclaim" {
+                vec![acct(), s(ROUTE)]
+            } else {
+                vec![acct(), u(10), ids(&[0x57])]
+            };
+            let before = world_state(m, e);
+            assert_eq!(
+                m.txn(e, OWNER, &[(name, args)]),
+                End::Refused(0, m.code("integrity")),
+                "{name}"
+            );
+            assert_eq!(world_state(m, e), before);
+        });
+    }
+}
+
+#[test]
+fn excess_repair_receipts_block_health_retirement() {
+    for n in [1024u16, 1025] {
+        with_world(64, |m, _, e, _| {
+            ok(m.txn(
+                e,
+                OWNER,
+                &[(
+                    "s5_health",
+                    vec![
+                        acct(),
+                        s("old"),
+                        a(dest(1)),
+                        u(n.into()),
+                        u(0),
+                        u(0),
+                        null(),
+                        null(),
+                        null(),
+                    ],
+                )],
+            ));
+            let seed: Vec<_> = (1..=n)
+                .map(|n| {
+                    (
+                        "s5_repair_receipt",
+                        vec![acct(), a(nid(n, 0x31)), s("old"), a(dest(1)), u(n.into())],
+                    )
+                })
+                .collect();
+            for chunk in seed.chunks(256) {
+                ok(m.txn(e, OWNER, chunk));
+            }
+            let before = world_state(m, e);
+            let call = (
+                "route_health_retire",
+                vec![acct(), s(ROUTE), a(dest(DEST)), s("old"), a(dest(1))],
+            );
+            if n == 1024 {
+                ok(m.txn(e, OWNER, &[call]));
+                assert!(dump(m, e, "d5_health").is_empty());
+                assert!(dump(m, e, "d5_health_receipts").is_empty());
+                return;
+            }
+            assert_eq!(
+                m.txn(e, OWNER, &[call]),
+                End::Refused(0, m.code("integrity"))
+            );
+            assert_eq!(world_state(m, e), before);
+        });
+    }
+}
+
+#[test]
 fn the_route_owner_s_upkeep_is_postgres_s() {
     const IDLE: i64 = 604_800_000;
     with_world(64, |m, _, e, clock| {
