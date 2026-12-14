@@ -168,16 +168,11 @@ fn source_inventory_and_shared_mounts_are_closed() {
                 joined,
                 BTreeSet::from([
                     "\",\"", // the error's list of places, a string join
-                    "\".fonts\"",
-                    "\".local/share\"",
-                    "\"fonts\"",
-                    "family.installed",
-                    "name",
-                    "regular",
+                    "name", "regular",
                 ]),
                 "the paths face_file builds"
             );
-            assert_eq!(compact.matches("env::").count(), 4);
+            assert_eq!(compact.matches("env::").count(), 3);
             for read in ["HOME", "XDG_DATA_HOME", "XDG_DATA_DIRS"] {
                 assert_eq!(
                     compact
@@ -187,7 +182,10 @@ fn source_inventory_and_shared_mounts_are_closed() {
                     "{read}"
                 );
             }
-            assert_eq!(compact.matches("std::env::split_paths(").count(), 1);
+            assert!(compact.contains(".places_in(&STORAGE,family.dir,family.installed,"));
+            assert!(compact.contains("home:home.map(OsStrExt::as_bytes)"));
+            assert!(compact.contains("data_home:data_home.map(OsStrExt::as_bytes)"));
+            assert!(compact.contains("data_dirs:data_dirs.map(OsStrExt::as_bytes)"));
             for absent in [
                 "canonicalize",
                 "eprintln!",
@@ -364,7 +362,7 @@ fn source_inventory_and_shared_mounts_are_closed() {
         }
         // Outside tests the environment is read in five places: the
         // opener's `BROWSER`, the face search's three directory values
-        // and their list's split, the theme file's two, pinned above, the
+        // and the theme file's two, pinned above, the
         // viewer's descriptor test and program file, and
         // the base-directory lookup's variable and `HOME`.
         let production = text.split("#[cfg(test)]").next().unwrap_or_default();
@@ -372,7 +370,7 @@ fn source_inventory_and_shared_mounts_are_closed() {
             production.matches("std::env").count(),
             match name.as_str() {
                 "open.rs" => 1,
-                "face_file.rs" => 4,
+                "face_file.rs" => 3,
                 "theme_file.rs" => 2,
                 "xdg.rs" => 2,
                 // Whether the program is on a descriptor, and its own file.

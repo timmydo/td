@@ -584,9 +584,9 @@ to `PathBuf`, handles file I/O and owns the display connection.
   file and state directory use this selection; td-mail finds its
   configuration, cache, state and data, td-news its configuration and
   cache, td-photo its configuration and cache, td-review its
-  configuration and td-agent its data through `from_env`. `face_file::places`
-  keeps its own copy of the rule: td-compositor and td-recipe-eval
-  compile that file by `#[path]` without this module.
+  configuration and td-agent its data through `from_env`. The shared
+  `font_search::Roots` applies the same absolute-path rule to the font
+  search. The compositor and evaluator mount it without `xdg`.
 - `theme_file`: `host_path`, `theme::path` from the process's
   environment; `read`, the bounded read of the theme a file names, none
   when there is no file; `write`, its whole replacement; and `Kept`, a
@@ -4716,7 +4716,11 @@ then in `fonts/jetbrains-mono-nerd` under the XDG data home
 (`$XDG_DATA_HOME`, else `~/.local/share`), and then under the font
 roots: the data home's `fonts`, `~/.fonts`, and `fonts` under each XDG
 data directory (`$XDG_DATA_DIRS`, else `/usr/local/share` and
-`/usr/share`). It takes the first directory holding the regular style as
+`/usr/share`). The no_std `Roots` builds the ordered places from Unix
+bytes, keeping the first depth of each path under host path equality.
+The host receives an empty list on storage refusal. An empty search
+list reports storage refusal. The search takes the first directory
+holding the regular style as
 a regular file. Each root is walked a level at a time to depth 4, each
 level in name order, so the answer does not depend on the order a
 directory lists its entries in. Hidden names are skipped, so a staged

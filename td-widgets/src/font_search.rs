@@ -2,6 +2,87 @@
 use crate::allocation::{self, Reservations};
 use td_std::vec::Vec;
 
+/// An exact directory or a root to walk to the supplied depth.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Place<P> {
+    pub dir: P,
+    pub depth: usize,
+}
+
+pub const SEARCH_DEPTH: usize = 4;
+pub const SEARCH_ENTRIES: usize = 16_384;
+
+/// A Unix path with the caller's components appended. An absolute
+/// component replaces the preceding path, as in Path::join.
+pub fn path_in(
+    admission: &dyn Reservations,
+    root: &[u8],
+    parts: &[&str],
+) -> Result<Vec<u8>, allocation::Error> {
+    let size = parts.iter().fold(root.len(), |size, s| {
+        size.saturating_add(1).saturating_add(s.len())
+    });
+    let mut path = allocation::with_capacity_in(admission, size)?;
+    allocation::extend_from_slice_in(admission, &mut path, root)?;
+    for part in parts {
+        if part.starts_with('/') {
+            path.clear();
+        } else if !path.is_empty() && !path.ends_with(b"/") {
+            allocation::push_in(admission, &mut path, b'/')?;
+        }
+        allocation::extend_from_slice_in(admission, &mut path, part.as_bytes())?;
+    }
+    Ok(path)
+}
+
+/// Unix environment values borrowed for one search.
+pub struct Roots<'a> {
+    pub home: Option<&'a [u8]>,
+    pub data_home: Option<&'a [u8]>,
+    pub data_dirs: Option<&'a [u8]>,
+}
+
+impl Roots<'_> {
+    /// Convert before de-duplication so the host's path equality applies.
+    /// Return the whole list or no list on storage refusal.
+    pub fn places_in<P: Eq>(
+        &self,
+        admission: &dyn Reservations,
+        image: &str,
+        installed: &str,
+        mut convert: impl FnMut(Vec<u8>) -> P,
+    ) -> Result<Vec<Place<P>>, allocation::Error> {
+        let mut places = Vec::<Place<P>>::new();
+        let mut add = |root: &[u8], parts: &[&str], depth| {
+            let dir = convert(path_in(admission, root, parts)?);
+            if !places.iter().any(|p| p.dir == dir) {
+                allocation::push_in(admission, &mut places, Place { dir, depth })?;
+            }
+            Ok::<_, allocation::Error>(())
+        };
+        add(image.as_bytes(), &[], 0)?;
+        let home = self.home.filter(|path| path.starts_with(b"/"));
+        if let Some(data) = self.data_home.filter(|path| path.starts_with(b"/")) {
+            add(data, &[installed], 0)?;
+            add(data, &["fonts"], SEARCH_DEPTH)?;
+        } else if let Some(home) = home {
+            add(home, &[".local/share", installed], 0)?;
+            add(home, &[".local/share", "fonts"], SEARCH_DEPTH)?;
+        }
+        if let Some(home) = home {
+            add(home, &[".fonts"], SEARCH_DEPTH)?;
+        }
+        let dirs = self
+            .data_dirs
+            .filter(|s| !s.is_empty())
+            .unwrap_or(b"/usr/local/share:/usr/share");
+        for dir in dirs.split(|&b| b == b':').filter(|p| p.starts_with(b"/")) {
+            add(dir, &["fonts"], SEARCH_DEPTH)?;
+        }
+        Ok(places)
+    }
+}
+
 /// Entry accounting spans all places. The caller can still probe an
 /// exact directory after the first entry past the limit stopped listing.
 pub struct Search<P> {
@@ -81,6 +162,54 @@ impl<P: Ord> Search<P> {
 mod tests {
     use super::*;
     use allocation::{Alloc, Error};
+
+    #[test]
+    fn locations_preserve_bytes_and_the_first_depth_and_never_return_a_prefix() -> Result<(), Error>
+    {
+        let roots = Roots {
+            home: Some(b"/h/\xff/"),
+            data_home: Some(b"relative"),
+            data_dirs: Some(b":relative:/image:/data/:/data"),
+        };
+        let places = |n| roots.places_in(&Alloc::new(n), "/image/fonts", "fonts/mono", |p| p);
+        let all = places(usize::MAX)?;
+        let names: Vec<_> = all.iter().map(|p| (p.dir.as_slice(), p.depth)).collect();
+        assert_eq!(
+            names,
+            [
+                (b"/image/fonts".as_slice(), 0),
+                (b"/h/\xff/.local/share/fonts/mono", 0),
+                (b"/h/\xff/.local/share/fonts", SEARCH_DEPTH),
+                (b"/h/\xff/.fonts", SEARCH_DEPTH),
+                (b"/data/fonts", SEARCH_DEPTH),
+            ]
+        );
+        let mut attempts = 0;
+        while attempts < 32 {
+            match places(attempts) {
+                Err(Error) => attempts += 1,
+                Ok(actual) => {
+                    assert_eq!(actual, all);
+                    assert!(attempts >= all.len());
+                    assert_eq!(places(usize::MAX)?, all);
+                    return Ok(());
+                }
+            }
+        }
+        Err(Error)
+    }
+
+    #[test]
+    fn a_nonempty_relative_list_never_installs_default_roots() -> Result<(), Error> {
+        let roots = Roots {
+            home: None,
+            data_home: None,
+            data_dirs: Some(b":rel:"),
+        };
+        let places = roots.places_in(&Alloc::new(2), "/image", "fonts/mono", |p| p)?;
+        assert_eq!(places.len(), 1);
+        Ok(())
+    }
 
     #[test]
     fn a_whole_level_is_sorted_per_parent_before_matching() -> Result<(), Error> {

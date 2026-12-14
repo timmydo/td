@@ -12,7 +12,9 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::allocation;
-use crate::font_search::Search;
+use crate::font_search::{Roots, Search};
+pub const SEARCH_DEPTH: usize = crate::font_search::SEARCH_DEPTH;
+pub const SEARCH_ENTRIES: usize = crate::font_search::SEARCH_ENTRIES;
 use crate::sfnt::MAX_FONT_BYTES;
 
 static STORAGE: allocation::Alloc = allocation::Alloc::UNLIMITED;
@@ -101,10 +103,6 @@ impl Family {
 pub const SETTING: &str = "TD_UI_FACE";
 /// What a program that draws with Unifont for want of the face says to do.
 pub const INSTALL_HINT: &str = "run ./install-fonts from a td checkout to install it";
-/// How many directories deep the search looks under a font root.
-pub const SEARCH_DEPTH: usize = 4;
-/// How many directory entries the search reads in all before it stops.
-pub const SEARCH_ENTRIES: usize = 16_384;
 /// Linux's `O_NONBLOCK` on x86-64 and aarch64: opening a FIFO for reading
 /// returns at once rather than waiting for a writer.
 const O_NONBLOCK: i32 = 0o4000;
@@ -116,11 +114,7 @@ pub fn wanted(setting: Option<&OsStr>) -> bool {
 }
 
 /// A directory the search looks in, and how many levels below it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Place {
-    pub dir: PathBuf,
-    pub depth: usize,
-}
+pub type Place = crate::font_search::Place<PathBuf>;
 
 /// Where the monospace face is looked for: `Family::MONO.places`.
 pub fn places(
@@ -146,49 +140,15 @@ fn family_places(
     data_home: Option<&OsStr>,
     data_dirs: Option<&OsStr>,
 ) -> Vec<Place> {
-    fn absolute(value: &OsStr) -> Option<&Path> {
-        Some(Path::new(value)).filter(|path| path.is_absolute())
+    Roots {
+        home: home.map(OsStrExt::as_bytes),
+        data_home: data_home.map(OsStrExt::as_bytes),
+        data_dirs: data_dirs.map(OsStrExt::as_bytes),
     }
-    let home = home.and_then(absolute);
-    let data_home = data_home
-        .and_then(absolute)
-        .map(Path::to_path_buf)
-        .or_else(|| home.map(|home| home.join(".local/share")));
-    let data_dirs: Vec<PathBuf> = match data_dirs.filter(|dirs| !dirs.is_empty()) {
-        Some(dirs) => std::env::split_paths(dirs)
-            .filter(|dir| dir.is_absolute())
-            .collect(),
-        None => vec!["/usr/local/share".into(), "/usr/share".into()],
-    };
-    let exact = [
-        Some(PathBuf::from(family.dir)),
-        data_home.as_ref().map(|d| d.join(family.installed)),
-    ];
-    let roots = [
-        data_home.as_ref().map(|d| d.join("fonts")),
-        home.map(|home| home.join(".fonts")),
-    ];
-    let mut out: Vec<Place> = Vec::new();
-    let found = exact
-        .into_iter()
-        .flatten()
-        .map(|dir| Place { dir, depth: 0 })
-        .chain(
-            roots
-                .into_iter()
-                .flatten()
-                .chain(data_dirs.iter().map(|dir| dir.join("fonts")))
-                .map(|dir| Place {
-                    dir,
-                    depth: SEARCH_DEPTH,
-                }),
-        );
-    for place in found {
-        if !out.iter().any(|seen| seen.dir == place.dir) {
-            out.push(place);
-        }
-    }
-    out
+    .places_in(&STORAGE, family.dir, family.installed, |bytes| {
+        PathBuf::from(OsString::from_vec(bytes))
+    })
+    .unwrap_or_default()
 }
 
 /// `places` from this process's environment.
@@ -210,6 +170,9 @@ pub fn find(places: &[Place]) -> Result<PathBuf, String> {
 /// profile's font directories are, the depth bounding a cycle. The answer
 /// names the face's directory and nothing is read from it here.
 fn family_find(family: Family, places: &[Place]) -> Result<PathBuf, String> {
+    if places.is_empty() {
+        return Err(String::new());
+    }
     let regular = family.regular;
     let mut search = Search::new(SEARCH_ENTRIES);
     for place in places {
