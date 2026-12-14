@@ -35,6 +35,7 @@ fn commands_reject_device_paths() {
         &["receive-pack", "refs/heads/topic", "/dev/null"],
         &["show-ref", "/dev/null"],
         &["diff-paths", "/dev/null", "refs/heads/a", "-", "-"],
+        &["series", "/dev/null", "refs/heads/a", "-", "-"],
         &[
             "cat-path",
             "/dev/null",
@@ -616,6 +617,114 @@ fn check_full(db: &Database, root: &Path, args: &[&str]) {
         .unwrap();
     assert!(!failed.status.success());
     assert!(String::from_utf8_lossy(&failed.stderr).contains("os error 28"));
+}
+
+// Two commits at most in both fixtures. All requests fit in the pipe.
+fn git_series(root: &Path, base: &str, tip: &str) -> Vec<u8> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let ids = git_bytes(root, &["rev-list", "--reverse", &format!("{base}..{tip}")]);
+    assert!(ids.len() <= 130);
+    let mut child = git_command(root, Path::new(""))
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&ids).unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert!(result.status.success());
+    result.stdout
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn review_linear_submission() {
+    for format in ["sha1", "sha256"] {
+        let db = Database::start();
+        let scratch = TempDir::new("forge-series").unwrap();
+        let root = scratch.path();
+        let topic = "refs/heads/work/topic";
+        let url = format!("file://{}/repo", root.display());
+        let forge = |args: &[&str]| {
+            Command::new(SERVER)
+                .env("TD_FORGE_RUN", db.run())
+                .current_dir(root)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        git(
+            root,
+            &["init", &format!("--object-format={format}"), "-b", "main"],
+        );
+        assert!(forge(&["init", "repo", format]).status.success());
+        let commit = |message: &str| {
+            git(root, &["commit", "--allow-empty", "-m", message]);
+            git(root, &["rev-parse", "HEAD"]).trim().to_owned()
+        };
+        let push = || {
+            git_run(
+                root,
+                &["push", RECEIVE, &url, &format!("HEAD:{topic}")],
+                db.run(),
+            );
+        };
+        let base = commit("base");
+        push();
+        let mid = commit("first\n\nbody\n\nReviewed-by: fixture\nChecks: local");
+        let tip = commit("second\n\ncommit 10\n\ntrailing lines");
+        push();
+        let series = |tip: &str, base: &str| forge(&["series", "repo", topic, tip, base]);
+        let check = |base: &str| {
+            let result = series(&tip, base);
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert_eq!(result.stdout, git_series(root, base, &tip));
+        };
+        check(&base);
+        check(&mid);
+        check(&tip);
+        check_full(&db, root, &["series", "repo", topic, &tip, &base]);
+        let tree = git(root, &["rev-parse", "HEAD^{tree}"]);
+        for out in [
+            series(&mid, &base),
+            series(&tip, "HEAD"),
+            series(&tip, tree.trim()),
+            series(&tip, &"1".repeat(tip.len())),
+        ] {
+            assert!(!out.status.success());
+            assert!(out.stdout.is_empty());
+        }
+        fs::remove_file(repo_entry(root, "verified-ref-")).unwrap();
+        check(&base);
+        let merge = git(
+            root,
+            &[
+                "commit-tree",
+                tree.trim(),
+                "-p",
+                &tip,
+                "-p",
+                &mid,
+                "-m",
+                "merge",
+            ],
+        );
+        git(root, &["update-ref", "refs/heads/main", merge.trim(), &tip]);
+        let after = commit("after merge");
+        push();
+        let result = series(&after, &base);
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("linear commit series"));
+        let suffix = series(&after, merge.trim());
+        assert!(suffix.status.success());
+        assert_eq!(suffix.stdout, git_series(root, merge.trim(), &after));
+    }
 }
 
 fn raw_diff(root: &Path, base: &str, tip: &str) -> Vec<u8> {

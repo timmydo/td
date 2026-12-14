@@ -9,7 +9,7 @@ mod parallel;
 pub use parallel::{Verified, Workers, MAX_WORKERS};
 mod index;
 mod snapshot;
-pub use index::{Index, Reader, RepoPath};
+pub use index::{Index, Reader, RepoPath, Revision};
 use snapshot::Limits;
 pub use snapshot::{CachedIndex, SnapshotIndex};
 
@@ -109,6 +109,7 @@ pub enum Error {
     Unreachable,
     Cycle,
     Worker,
+    NonLinear,
 }
 
 impl From<td_alloc::Error> for Error {

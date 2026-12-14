@@ -454,20 +454,36 @@ pub(super) fn fsck(
     Ok(())
 }
 
-pub(super) fn diff_paths(
+pub(super) enum Comparison {
+    Series,
+    Paths,
+}
+
+pub(super) fn compare(
     admission: &impl Reservations,
     path: &Path,
     name: &str,
     expected: &str,
     base: &str,
+    mode: Comparison,
     mut out: impl Write,
 ) -> Result<(), Failure> {
     let (tip, objects, head) = revision(admission, path, name, expected)?;
     let base = Id::from_hex(tip.format(), base).ok_or(Failure::Usage)?;
+    let mut revisions = Vec::new();
     let mut changes = Vec::new();
     objects.inspect(admission, &head, tip, |reader| {
-        Ok(timed("diff", || reader.diff_paths(base, &mut changes))?)
+        match mode {
+            Comparison::Series => timed("series", || reader.series(base, &mut revisions))?,
+            Comparison::Paths => timed("diff", || reader.diff_paths(base, &mut changes))?,
+        }
+        Ok(())
     })?;
+    for revision in revisions {
+        writeln!(out, "{} commit {}", revision.id, revision.body.len())?;
+        out.write_all(&revision.body)?;
+        out.write_all(b"\n")?;
+    }
     out.write_all(&changes)?;
     Ok(out.flush()?)
 }

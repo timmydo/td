@@ -2,6 +2,8 @@
 use super::*;
 
 mod diff;
+mod series;
+pub use series::Revision;
 
 const MAX_PATH: usize = 4096;
 const MAX_COMPONENTS: usize = 64;
@@ -43,6 +45,7 @@ pub struct Reader<'a, A, H> {
     hash: H,
     format: Format,
     work: Work,
+    tip: Id,
     root: Id,
     trees: [Option<(Id, Vec<u8>)>; CACHED_LEVELS],
     prefixes: Vec<usize>,
@@ -80,6 +83,7 @@ impl Tip<'_> {
             hash,
             format: self.format,
             work: Work::new(),
+            tip,
             root: tip,
             trees: [const { None }; CACHED_LEVELS],
             prefixes: Vec::new(),
@@ -121,6 +125,7 @@ impl Tip<'_> {
             hash,
             format: self.format,
             work: Work::new(),
+            tip,
             root: tip,
             trees: [const { None }; CACHED_LEVELS],
             prefixes: Vec::new(),

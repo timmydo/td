@@ -243,6 +243,9 @@ git clone --no-local --upload-pack="$forge upload-ref refs/heads/main" "file://$
   reachable base commit to the expected branch tip. Supply both full
   commit IDs. The comparison uses only the selected snapshot. It
   cannot compare divergent branches or preview a replay onto new main.
+- `series REPO REF EXPECTED BASE` reads the commits after BASE through
+  EXPECTED in replay order. Use full commit IDs. The range must be
+  linear. Equal endpoints yield an empty series.
 - `cat-blobs REPO REF EXPECTED ID...` reads 1–64 blobs by full ID
   from the verified history of that tip. Use the same framing, limits
   and error handling as `cat-paths`. This gives the trusted operator
@@ -360,6 +363,24 @@ the repository. A batch of IDs checks every spelling against the
 repository format before loading the pack. Both share one verification,
 index and work budget across all lookups. Limit total blob output
 to 256 MiB.
+
+### Commit series
+
+For a linear submission, start at the expected tip and follow each
+commit's sole parent to the selected base in the same pinned snapshot.
+The base may itself be a merge. Reject a merge inside the range so
+reviewers cannot miss a second parent. Require a verified commit at
+both ends. Share the reader's lookup limits and retain at most 1,024
+commits with at most 16 MiB of commit bodies in total. Verify the
+entire range before writing any records.
+
+Output matches feeding `git rev-list --reverse BASE..EXPECTED` to
+`git cat-file --batch` for that range. Each header gives the commit ID,
+`commit` and the decimal body length separated by spaces, then LF.
+Read exactly that many bytes followed by LF. This preserves the original
+headers, messages and review trailers. Treat them as untrusted bytes.
+Escape them before display and discard the whole result on failure.
+Reading a trailer establishes no check result or approval.
 
 ### Changed paths
 
@@ -804,6 +825,9 @@ the final push, repeat the push with nothing to send and fetch the
 update into that clone with automatic maintenance disabled for the fetch.
 Compare `diff-paths` with the raw recursive Git tree diff between
 `HEAD~2` and `HEAD` and verify the result against the source.
+When both submitted commits have one parent, also compare `series`
+with `git rev-list --reverse` followed by `git cat-file --batch` on
+that range. Use commits within the series size limit.
 Check the expected refs, the cloned and fetched
 tips and run `git fsck --strict` outside the timings.
 

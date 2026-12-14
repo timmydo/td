@@ -255,6 +255,17 @@ fn trial(
         }
     });
     assert_eq!(changes, super::raw_diff(source, base, last));
+    let range = format!("{base}..{last}");
+    if git(source, &["rev-list", "--merges", "-1", &range]).is_empty() {
+        let commits = times.measure("series", || {
+            if native {
+                forge(&["series", "repo", TOPIC, last, base])
+            } else {
+                super::git_series(&repo, base, last)
+            }
+        });
+        assert_eq!(commits, super::git_series(source, base, last));
+    }
     if let Ok(path) = std::env::var("TD_FORGE_BENCH_PATH") {
         let spec = format!("{last}:{path}");
         let data = times.measure("cat-path", || {
