@@ -1,4 +1,4 @@
-//! Wayland object lifetimes, registry, configure and keyboard events.
+//! Wayland objects, registry, frame slots, configure and keyboard events.
 
 use crate::data::Board;
 use crate::wire::{Cursor, Message};
@@ -22,6 +22,51 @@ const DYNAMIC: usize = TOPLEVEL as usize + 1;
 
 /// The client id table. Slots wait for wl_display.delete_id before reuse.
 pub const OBJECTS: usize = 128;
+
+/// At most this many backing files stay live. A busy one is never rewritten.
+pub const BUFFERS: usize = 3;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FrameSlot {
+    Reuse(usize),
+    Replace(usize),
+    Create,
+    Wait,
+}
+
+/// Validate a tight XRGB frame before any pool request. The caller
+/// reports a size for released buffers only, in pool order.
+pub fn frame_slot<B>(
+    width: usize,
+    height: usize,
+    buffers: &[B],
+    available: impl Fn(&B) -> Option<(usize, usize)>,
+) -> Result<(td_draw::Surface, FrameSlot), &'static str> {
+    let surface =
+        td_draw::Surface::new(width, height, Default::default()).map_err(|e| match e {
+            td_font::prose::GeometryError::InvalidArgument => "frame axis",
+            td_font::prose::GeometryError::Limit => "frame size",
+        })?;
+    if buffers.len() > BUFFERS {
+        return Err("buffer budget");
+    }
+    let mut choice = if buffers.len() == BUFFERS {
+        FrameSlot::Wait
+    } else {
+        FrameSlot::Create
+    };
+    for (i, buffer) in buffers.iter().enumerate() {
+        if let Some(size) = available(buffer) {
+            if size == (width, height) {
+                return Ok((surface, FrameSlot::Reuse(i)));
+            }
+            if !matches!(choice, FrameSlot::Replace(_)) {
+                choice = FrameSlot::Replace(i);
+            }
+        }
+    }
+    Ok((surface, choice))
+}
 
 /// A consumer's own object kinds in the shared table.
 pub trait Tag: Copy + Eq + core::fmt::Debug {
@@ -387,6 +432,32 @@ mod tests {
         fn retired(self) -> bool {
             self
         }
+    }
+
+    #[test]
+    fn frame_planning_checks_extent_and_prefers_an_exact_free_slot() {
+        let plan = |buffers: &[Option<(usize, usize)>]| {
+            frame_slot(20, 10, buffers, |b| *b).map(|(_, slot)| slot)
+        };
+        let same = Some((20, 10));
+        let other = Some((10, 20));
+        assert_eq!(plan(&[None, other, same]), Ok(FrameSlot::Reuse(2)));
+        assert_eq!(plan(&[None, other, other]), Ok(FrameSlot::Replace(1)));
+        assert_eq!(plan(&[other]), Ok(FrameSlot::Replace(0)));
+        assert_eq!(plan(&[None, None]), Ok(FrameSlot::Create));
+        assert_eq!(plan(&[None; BUFFERS]), Ok(FrameSlot::Wait));
+        assert_eq!(plan(&[same; BUFFERS + 1]), Err("buffer budget"));
+        for (width, height, error) in [
+            (0, 1, "frame axis"),
+            (1, usize::MAX, "frame axis"),
+            (8192, 1025, "frame size"),
+        ] {
+            assert_eq!(
+                frame_slot(width, height, &[()], |_| Some((width, height))),
+                Err(error)
+            );
+        }
+        assert!(frame_slot(8192, 1024, &[()], |_| None).is_ok());
     }
 
     #[test]

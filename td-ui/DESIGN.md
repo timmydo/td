@@ -1802,8 +1802,11 @@ and the packed RGB body from the original XRGB storage.
   The first buffer must be submitted within 20 seconds of the registry
   request; after it a hidden surface may wait indefinitely for its frame
   callback. `present` refuses a zero axis, an axis past the raster's 8192
-  ceiling or a frame over 32 MiB before any request. At most three backing
-  files stay live; a submitted buffer is immutable until
+  ceiling or a frame over 32 MiB before any request. The client reserves
+  three buffer slots at startup. The no_std `td-widgets::client::frame_slot`
+  checks the raster extent and selects among these slots using only the
+  sizes of released buffers. At most three backing files stay live.
+  A submitted buffer is immutable until
   `wl_buffer.release`, a frame callback does not release it, a free buffer
   of the frame's pixel extent is preferred (the extent alone sizes the pool,
   so a consumer's other layout changes reuse it), a free one of another

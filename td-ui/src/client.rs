@@ -11,7 +11,6 @@
 use crate::data::{Board, DeviceEvent, Offer, Offers, RegisterError, SourceRef, PLAIN, UTF8};
 use crate::keyboard::{Held, Keymap, Stroke};
 use crate::pointer;
-use crate::raster::{MAX_AXIS, MAX_FRAME_BYTES};
 use crate::repeat::Input;
 use crate::wayland::{
     cursor_pixels, error, try_backing_file, Connection, PoolError, Result, CURSOR_HEIGHT,
@@ -25,7 +24,9 @@ use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
-use td_widgets::client::{keyboard_message, Globals, KeyboardMessage, Objects};
+use td_widgets::client::{
+    frame_slot, keyboard_message, FrameSlot, Globals, KeyboardMessage, Objects,
+};
 
 static EVENT_STORAGE: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 
@@ -37,13 +38,11 @@ fn diagnostic_in(admission: &dyn td_alloc::Reservations, args: std::fmt::Argumen
     td_alloc::format_in(admission, args).unwrap_or_default()
 }
 
-pub use td_widgets::client::{
-    Kind, Tag, COMPOSITOR, DISPLAY, GLOBALS, NAME_BYTES, OBJECTS, REGISTRY, SHM, SURFACE, SYNC,
-    TOPLEVEL, WM, XDG_SURFACE,
-};
-/// At most this many backing files stay live; a busy one is never rewritten.
-pub const BUFFERS: usize = 3;
 pub use td_draw::{Changed, DAMAGE_BANDS};
+pub use td_widgets::client::{
+    Kind, Tag, BUFFERS, COMPOSITOR, DISPLAY, GLOBALS, NAME_BYTES, OBJECTS, REGISTRY, SHM, SURFACE,
+    SYNC, TOPLEVEL, WM, XDG_SURFACE,
+};
 /// Events processed before the turn checks redraw and close again.
 pub const MESSAGES_PER_TURN: usize = 256;
 /// The first buffer must be submitted this soon after the registry request.
@@ -357,7 +356,8 @@ impl<T: Tag> Client<T> {
             globals: Globals::default(),
             required: Vec::new(),
             objects: Objects::default(),
-            buffers: Vec::with_capacity(BUFFERS),
+            buffers: td_alloc::with_capacity_in(&EVENT_STORAGE, BUFFERS)
+                .map_err(|_| String::new())?,
             repaint: td_draw::Repaint::default(),
             configured: false,
             toplevel: Default::default(),
@@ -1431,30 +1431,28 @@ impl<T: Tag> Client<T> {
         if !self.can_present() {
             return Ok(false);
         }
-        if width == 0 || height == 0 || width > MAX_AXIS || height > MAX_AXIS {
-            return Err("frame axis".into());
-        }
-        let size = width
-            .checked_mul(height)
-            .and_then(|n| n.checked_mul(4))
-            .filter(|n| *n <= MAX_FRAME_BYTES)
-            .ok_or("frame size")?;
-        let free = self
-            .buffers
-            .iter()
-            .position(|b| !b.busy && (b.width, b.height) == (width, height))
-            .or_else(|| self.buffers.iter().position(|b| !b.busy));
-        if free.is_none() && self.buffers.len() == BUFFERS {
-            return Ok(false);
-        }
-        let reusable = free.filter(|&index| {
-            self.buffers
-                .get(index)
-                .is_some_and(|b| b.size() == (width, height))
-        });
+        let (surface, slot) = frame_slot(width, height, &self.buffers, |b| {
+            (!b.busy).then_some(b.size())
+        })
+        .map_err(event_error)?;
+        let size = surface.width * surface.height * 4;
+        let reusable = match slot {
+            FrameSlot::Wait => return Ok(false),
+            FrameSlot::Reuse(index) => Some(index),
+            FrameSlot::Replace(_) | FrameSlot::Create => None,
+        };
         let fresh = if reusable.is_none() {
-            if let Some(index) = free {
-                let old = self.buffers.remove(index);
+            if let FrameSlot::Replace(index) = slot {
+                let tail = self
+                    .buffers
+                    .get_mut(index..)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| event_error("buffer slot"))?;
+                tail.rotate_left(1);
+                let old = self
+                    .buffers
+                    .pop()
+                    .ok_or_else(|| event_error("buffer slot"))?;
                 self.connection.words(old.id, 0, &[])?;
                 self.retire(old.id)?;
             }
@@ -1474,11 +1472,6 @@ impl<T: Tag> Client<T> {
             None
         };
         let admission = td_alloc::Alloc::UNLIMITED;
-        let surface = td_draw::Surface {
-            width,
-            height,
-            scale: Default::default(),
-        };
         let painted =
             self.repaint
                 .paint_in(&admission, surface, paint)
@@ -1614,16 +1607,21 @@ impl<T: Tag> Client<T> {
         self.connection.words(pool, 1, &[])?;
         self.retire(pool)?;
         let index = self.buffers.len();
-        self.buffers.push(Buffer {
-            id: buffer,
-            file,
-            width,
-            height,
-            bytes: size,
-            busy: false,
-            scrub: false,
-            holds: None,
-        });
+        td_alloc::push_in(
+            &EVENT_STORAGE,
+            &mut self.buffers,
+            Buffer {
+                id: buffer,
+                file,
+                width,
+                height,
+                bytes: size,
+                busy: false,
+                scrub: false,
+                holds: None,
+            },
+        )
+        .map_err(|_| String::new())?;
         Ok(index)
     }
 
