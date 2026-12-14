@@ -951,7 +951,7 @@ mod tests {
         out
     }
 
-    fn pack(count: u32, payload: &[u8]) -> Vec<u8> {
+    pub(super) fn pack(count: u32, payload: &[u8]) -> Vec<u8> {
         let mut out = b"PACK\0\0\0\x03".to_vec();
         out.extend(count.to_be_bytes());
         out.extend(payload);
@@ -981,7 +981,7 @@ mod tests {
         pack(3, &data)
     }
 
-    fn whole(data: &mut Vec<u8>, kind: u8, body: &[u8]) {
+    pub(super) fn whole(data: &mut Vec<u8>, kind: u8, body: &[u8]) {
         let n = u8::try_from(body.len()).unwrap();
         data.push(kind << 4 | n & 15 | if n >= 16 { 128 } else { 0 });
         if n >= 16 {

@@ -5,6 +5,8 @@ mod diff;
 
 const MAX_PATH: usize = 4096;
 const MAX_COMPONENTS: usize = 64;
+const CACHED_LEVELS: usize = 8;
+const MAX_CACHED_TREE: usize = 256 << 10;
 
 const MAGIC: &[u8; 8] = b"\xfftOc\0\0\0\x02";
 const HEADER: usize = MAGIC.len() + 256 * 4;
@@ -42,6 +44,7 @@ pub struct Reader<'a, A, H> {
     format: Format,
     work: Work,
     root: Id,
+    trees: [Option<(Id, Vec<u8>)>; CACHED_LEVELS],
     prefixes: Vec<usize>,
 }
 
@@ -78,6 +81,7 @@ impl Tip<'_> {
             format: self.format,
             work: Work::new(),
             root: tip,
+            trees: [const { None }; CACHED_LEVELS],
             prefixes: Vec::new(),
         };
         reader.root = reader.commit_tree(tip)?;
@@ -118,6 +122,7 @@ impl Tip<'_> {
             format: self.format,
             work: Work::new(),
             root: tip,
+            trees: [const { None }; CACHED_LEVELS],
             prefixes: Vec::new(),
         };
         reader.root = reader.commit_tree(tip)?;
@@ -159,6 +164,12 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
             .tree)
     }
 
+    fn retain_tree(&mut self, level: usize, id: Id, body: Vec<u8>) {
+        if let Some(slot) = self.trees.get_mut(level) {
+            *slot = (body.capacity() <= MAX_CACHED_TREE).then_some((id, body));
+        }
+    }
+
     /// Return the blob ID and contents. Never follow a symlink or gitlink.
     pub fn read_path(&mut self, path: RepoPath<'_>) -> Result<(Id, Vec<u8>), Error> {
         use crate::object::{tree, Link};
@@ -166,11 +177,23 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
             id: self.root,
             kind: Kind::Tree,
         };
-        for part in path.0.split(|&b| b == b'/') {
+        for (level, part) in path.0.split(|&b| b == b'/').enumerate() {
             if link.kind != Kind::Tree {
                 return Err(Error::NotFile);
             }
-            let body = self.lookup(link.id, Kind::Tree)?;
+            let cached = self
+                .trees
+                .get_mut(level)
+                .and_then(Option::take)
+                .filter(|(id, _)| *id == link.id);
+            let body = match cached {
+                Some((_, body)) => {
+                    // Rewalking a tree still costs work even without inflation.
+                    self.work.charge(body.len())?;
+                    body
+                }
+                None => self.lookup(link.id, Kind::Tree)?,
+            };
             let mut found = None;
             tree(
                 self.admission,
@@ -184,6 +207,7 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
                     Ok(())
                 },
             )?;
+            self.retain_tree(level, link.id, body);
             link = found.ok_or(Error::NotFile)?;
         }
         if link.kind != Kind::Blob {
@@ -283,6 +307,14 @@ struct Work {
 }
 
 impl Work {
+    fn charge(&mut self, bytes: usize) -> Result<(), Error> {
+        self.remaining = self
+            .remaining
+            .checked_sub(bytes as u64)
+            .ok_or(Error::Limit)?;
+        Ok(())
+    }
+
     fn new() -> Self {
         Self {
             packed: MAX_PACK,
@@ -501,10 +533,7 @@ trait Directory {
         };
         let mut available = MAX_CHAIN_BYTES;
         loop {
-            work.remaining = work
-                .remaining
-                .checked_sub(body.len() as u64)
-                .ok_or(Error::Limit)?;
+            work.charge(body.len())?;
             if identify(admission, &mut scratch, self.format(), hash, kind, &body)? != expected {
                 return Err(Error::Checksum);
             }
@@ -522,7 +551,7 @@ trait Directory {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use super::super::tests::{hash, mixed, TIP};
+    use super::super::tests::{hash, mixed, pack, whole, TIP};
     use super::*;
     use td_alloc::Alloc;
 
@@ -538,6 +567,77 @@ mod tests {
         for bad in [b"dir/zero\0byte".as_slice(), b"dir/.GiT/index"] {
             assert!(matches!(RepoPath::new(bad), Err(Error::NotFile)));
         }
+    }
+
+    #[test]
+    fn batch_reuses_only_verified_trees_at_the_same_path_depth() {
+        use core::cell::Cell;
+
+        let a = Alloc::UNLIMITED;
+        let mut data = Vec::new();
+        let commit = format!(
+            "tree {}\nauthor T <a> 1 +0000\ncommitter T <a> 2 +0000\n\n",
+            Id::Sha1([2; 20])
+        );
+        whole(&mut data, 1, commit.as_bytes());
+        let mut root = b"40000 a\0".to_vec();
+        root.extend([3; 20]);
+        root.extend(b"40000 b\0");
+        root.extend([4; 20]);
+        whole(&mut data, 2, &root);
+        for n in [5, 6] {
+            whole(&mut data, 2, &[b"100644 f\0".as_slice(), &[n; 20]].concat());
+            whole(&mut data, 3, &[n]);
+        }
+        let full = pack(6, &data);
+        let trees = Cell::new(0);
+        let blobs = Cell::new(0);
+        let digest = |_: Format, bytes: &[u8]| {
+            let id = if bytes.starts_with(b"commit ") {
+                1
+            } else if bytes.starts_with(b"tree ") {
+                trees.set(trees.get() + 1);
+                *bytes.last().unwrap() - 2
+            } else if bytes.starts_with(b"blob ") {
+                blobs.set(blobs.get() + 1);
+                *bytes.last().unwrap()
+            } else {
+                9
+            };
+            Id::Sha1([id; 20])
+        };
+        let mut reader = TIP.reader(&a, &full, None, digest).unwrap();
+        trees.set(0);
+        blobs.set(0);
+        for (path, n) in [("a/f", 5), ("a/f", 5), ("b/f", 6), ("b/f", 6)] {
+            let path = RepoPath::new(path.as_bytes()).unwrap();
+            assert_eq!(reader.read_path(path).unwrap().1, [n]);
+        }
+        assert_eq!(trees.get(), 3);
+        assert_eq!(blobs.get(), 4);
+        let path = RepoPath::new(b"a/f").unwrap();
+        assert_eq!(reader.read_path(path).unwrap().1, [5]);
+        assert_eq!(trees.get(), 4);
+
+        let no_alloc = Alloc::new(0);
+        reader.admission = &no_alloc;
+        let missing = RepoPath::new(b"a/missing").unwrap();
+        assert_eq!(reader.read_path(missing), Err(Error::NotFile));
+
+        // Both trees are warm. Stop before the second scan.
+        reader.work.remaining = root.len() as u64;
+        let path = RepoPath::new(b"a/f").unwrap();
+        assert_eq!(reader.read_path(path), Err(Error::Limit));
+        assert_eq!(reader.work.remaining, 0);
+        assert_eq!(blobs.get(), 5);
+
+        let id = reader.root;
+        assert_eq!(reader.trees.len(), 8);
+        reader.retain_tree(7, id, Vec::with_capacity(256 << 10));
+        reader.retain_tree(8, id, Vec::new());
+        assert!(reader.trees.last().unwrap().is_some());
+        reader.retain_tree(7, id, Vec::with_capacity((256 << 10) + 1));
+        assert!(reader.trees.last().unwrap().is_none());
     }
 
     #[test]
