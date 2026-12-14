@@ -1,7 +1,7 @@
 //! Clipboard requests independent of the display transport.
 pub use crate::clipboard_text::{OwnedText, TextError, MAX_BYTES};
 use crate::transfer::Source;
-use td_std::{string::String, sync::Arc};
+use td_std::{string::String, sync::Arc, vec::Vec};
 
 /// Why the clipboard refused a copy or a paste; `Display` says it for a
 /// status line.
@@ -157,6 +157,26 @@ impl<O> Offered<O> {
     }
 }
 
+/// A completed paste owns the original bytes until the handler returns.
+#[derive(Debug, Eq, PartialEq)]
+pub enum Payload {
+    Text(String),
+    Image { mime: String, bytes: Vec<u8> },
+}
+
+impl Payload {
+    pub fn text(bytes: Vec<u8>) -> Result<String, &'static str> {
+        String::from_utf8(bytes).map_err(|_| "clipboard text is not UTF-8")
+    }
+
+    pub fn input(&self) -> crate::window::Input<'_> {
+        match self {
+            Self::Text(text) => crate::window::Input::Paste(text),
+            Self::Image { mime, bytes } => crate::window::Input::PasteImage { mime, bytes },
+        }
+    }
+}
+
 /// One incoming transfer. Only a successful image request can attach
 /// a MIME type, and the spelling lives exactly as long as the transfer.
 pub struct Paste<I> {
@@ -215,6 +235,41 @@ impl<I> Paste<I> {
         Ok(())
     }
 
+    /// Queued focus and selection events precede delivery. A busy turn
+    /// may still retire an expired transfer.
+    pub fn receive<E: From<&'static str>>(
+        &mut self,
+        turn: crate::window::Turn,
+        focused: bool,
+        expired: impl FnOnce(&I) -> bool,
+        read: impl FnOnce(&mut I) -> Result<bool, E>,
+        finish: impl FnOnce(I) -> Result<Vec<u8>, E>,
+    ) -> Result<Option<Payload>, Notice<E>> {
+        let completed = self
+            .advance(|transfer| {
+                if turn.transfer_due(expired(transfer)) {
+                    read(transfer)
+                } else {
+                    Ok(false)
+                }
+            })
+            .map_err(Notice::Failed)?;
+        let Some((transfer, mime)) = completed else {
+            return Ok(None);
+        };
+        let bytes = finish(transfer).map_err(Notice::Failed)?;
+        let payload = match mime {
+            Some(mime) => Payload::Image { mime, bytes },
+            None => Payload::Text(
+                Payload::text(bytes).map_err(|reason| Notice::Failed(E::from(reason)))?,
+            ),
+        };
+        if !focused {
+            return Err(Notice::FocusLost);
+        }
+        Ok(Some(payload))
+    }
+
     /// Leave the endpoint and MIME paired until completion. A failed
     /// step discards both and can never publish a partial payload.
     pub fn advance<E>(
@@ -238,7 +293,9 @@ pub enum StartError<E> {
     Transport(String),
 }
 
+#[derive(Debug, Eq, PartialEq)]
 pub enum Notice<E> {
+    FocusLost,
     Replaced,
     Endpoint(E),
     Failed(E),
@@ -247,6 +304,7 @@ pub enum Notice<E> {
 impl<E: core::fmt::Display> Notice<E> {
     pub fn render(self, scratch: &mut [u8; 128]) -> &str {
         match self {
+            Self::FocusLost => "paste cancelled: focus lost",
             Self::Replaced => "paste cancelled: a copy replaced the selection",
             Self::Endpoint(error) => td_alloc::format_into(
                 scratch,
@@ -446,6 +504,42 @@ impl Clipboard for NoClipboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn delivery_waits_for_idle_and_preserves_the_image_storage() -> Result<(), Refusal> {
+        use crate::window::Turn;
+        let access = Access {
+            device: true,
+            focused: true,
+        };
+        let mut paste = Paste::default();
+        let bytes = vec![0xff, 1, 2];
+        let storage = bytes.as_ptr();
+        paste.image(access, true, || Ok((bytes, "IMAGE/PNG".into())))?;
+        let receive = |paste: &mut Paste<Vec<u8>>, turn, focused| {
+            paste.receive(turn, focused, |_| false, |_| Ok::<_, &str>(true), Ok)
+        };
+        assert_eq!(receive(&mut paste, Turn::Busy, true), Ok(None));
+        assert!(matches!(receive(&mut paste,Turn::Idle,true),
+            Ok(Some(Payload::Image{mime,bytes})) if mime == "IMAGE/PNG" && bytes.as_ptr()==storage));
+        paste.text(access, true, || Ok(vec![0xff]))?;
+        assert_eq!(
+            receive(&mut paste, Turn::Idle, true),
+            Err(Notice::Failed("clipboard text is not UTF-8"))
+        );
+        paste.text(access, true, || Ok(vec![b'a']))?;
+        assert_eq!(
+            receive(&mut paste, Turn::Idle, false),
+            Err(Notice::FocusLost)
+        );
+        paste.text(access, true, || Ok(vec![]))?;
+        assert_eq!(
+            paste.receive(Turn::Busy, true, |_| true, |_| Err("deadline"), Ok),
+            Err(Notice::Failed("deadline"))
+        );
+        assert!(!paste.active());
+        Ok(())
+    }
+
     #[test]
     fn callback_reports_local_failure_then_stops_at_the_first_transport_error() {
         let mut offer = Offered::<()>::default();

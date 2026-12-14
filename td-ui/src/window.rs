@@ -30,7 +30,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use td_widgets::clipboard::{Access, Callback, Notice, Offered, Paste, StartError};
+use td_widgets::clipboard::{Access, Callback, Offered, Paste, StartError};
 use td_widgets::window::{
     Frame, Painter, Pointer, PointerAction, PointerContext, Press, Repeat, Title, Turn,
 };
@@ -545,30 +545,16 @@ impl<'h, H: Handler> Window<'h, H> {
     /// a close still queued is seen first; an expired transfer ends
     /// whatever the turn.
     fn transfers(&mut self, now: u64, turn: Turn) -> Result<()> {
-        match self.board.paste.advance(|incoming| {
-            if turn.transfer_due(incoming.expired(now)) {
-                incoming.read_step(&WINDOW_STORAGE, now)
-            } else {
-                Ok(false)
-            }
-        }) {
+        match self.board.paste.receive(
+            turn,
+            self.focused,
+            |incoming| incoming.expired(now),
+            |incoming| incoming.read_step(&WINDOW_STORAGE, now),
+            Incoming::into_bytes,
+        ) {
             Ok(None) => {}
-            Ok(Some((incoming, image))) => match image {
-                Some(mime) => match incoming.into_bytes() {
-                    Ok(bytes) if self.focused => self.deliver(Input::PasteImage {
-                        mime: &mime,
-                        bytes: &bytes,
-                    })?,
-                    Ok(_) => self.handler.notice("paste cancelled: focus lost"),
-                    Err(e) => self.handler.notice(Notice::Failed(e).render(&mut [0; 128])),
-                },
-                None => match incoming.into_text() {
-                    Ok(text) if self.focused => self.deliver(Input::Paste(&text))?,
-                    Ok(_) => self.handler.notice("paste cancelled: focus lost"),
-                    Err(e) => self.handler.notice(Notice::Failed(e).render(&mut [0; 128])),
-                },
-            },
-            Err(e) => self.handler.notice(Notice::Failed(e).render(&mut [0; 128])),
+            Ok(Some(payload)) => self.deliver(payload.input())?,
+            Err(notice) => self.handler.notice(notice.render(&mut [0; 128])),
         }
         if self
             .board
@@ -805,6 +791,7 @@ pub fn run_with_prose<H: Handler>(
 mod tests {
     use super::*;
     use std::io;
+    use td_widgets::clipboard::Notice;
 
     #[test]
     fn paste_notices_keep_static_reasons_and_numeric_io_failures() {

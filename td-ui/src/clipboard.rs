@@ -193,6 +193,12 @@ pub(crate) enum PasteError {
     Io(io::Error),
 }
 
+impl From<&'static str> for PasteError {
+    fn from(reason: &'static str) -> Self {
+        Self::Reason(reason)
+    }
+}
+
 impl From<io::Error> for PasteError {
     fn from(error: io::Error) -> Self {
         Self::Io(error)
@@ -298,8 +304,7 @@ impl Incoming {
         self.into_text().map_err(PasteError::into_io)
     }
     pub(crate) fn into_text(self) -> Result<String, PasteError> {
-        String::from_utf8(self.into_bytes()?)
-            .map_err(|_| PasteError::Reason("clipboard text is not UTF-8"))
+        td_widgets::clipboard::Payload::text(self.into_bytes()?).map_err(PasteError::Reason)
     }
 
     /// The bytes, whole, of a transfer that reached EOF.
