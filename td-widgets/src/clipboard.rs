@@ -232,6 +232,150 @@ impl<I> Paste<I> {
     }
 }
 
+/// Request failure before the first transfer step.
+pub enum StartError<E> {
+    Endpoint(E),
+    Transport(String),
+}
+
+pub enum Notice<E> {
+    Replaced,
+    Endpoint(E),
+    Failed(E),
+}
+
+impl<E: core::fmt::Display> Notice<E> {
+    pub fn render(self, scratch: &mut [u8; 128]) -> &str {
+        match self {
+            Self::Replaced => "paste cancelled: a copy replaced the selection",
+            Self::Endpoint(error) => td_alloc::format_into(
+                scratch,
+                format_args!("paste refused: clipboard endpoint: {error}"),
+            )
+            .unwrap_or("paste refused: clipboard endpoint"),
+            Self::Failed(error) => {
+                td_alloc::format_into(scratch, format_args!("paste failed: {error}"))
+                    .unwrap_or("paste failed")
+            }
+        }
+    }
+}
+
+/// Borrow the transfers for a single handler invocation. The press serial
+/// and deferred outcomes never become part of the persistent clipboard.
+pub struct Callback<'a, I, O, E> {
+    offered: &'a mut Offered<O>,
+    paste: &'a mut Paste<I>,
+    access: Access,
+    serial: Option<u32>,
+    feedback: Feedback<E>,
+}
+
+struct Feedback<E> {
+    notice: Option<Notice<E>>,
+    error: Option<String>,
+}
+
+impl<'a, I, O, E> Callback<'a, I, O, E> {
+    pub fn new(
+        offered: &'a mut Offered<O>,
+        paste: &'a mut Paste<I>,
+        access: Access,
+        serial: Option<u32>,
+    ) -> Self {
+        Self {
+            offered,
+            paste,
+            access,
+            serial,
+            feedback: Feedback {
+                notice: None,
+                error: None,
+            },
+        }
+    }
+
+    pub fn pasting(&self) -> bool {
+        self.paste.active()
+    }
+
+    pub fn offer(
+        &mut self,
+        text: Source,
+        publish: impl FnOnce(u32) -> Result<(), String>,
+    ) -> Result<(), Refusal> {
+        match self
+            .offered
+            .offer(self.access(), self.serial, text, publish)
+        {
+            Ok(()) => {
+                if self.paste.cancel() {
+                    self.feedback.notice = Some(Notice::Replaced);
+                }
+                Ok(())
+            }
+            Err(OfferError::Refused(why)) => Err(why),
+            Err(OfferError::Transport(error)) => {
+                Err(self.feedback.refuse(StartError::Transport(error)))
+            }
+        }
+    }
+
+    fn access(&self) -> Access {
+        Access {
+            device: self.access.device && self.feedback.error.is_none(),
+            ..self.access
+        }
+    }
+}
+
+impl<E> Feedback<E> {
+    fn refuse(&mut self, error: StartError<E>) -> Refusal {
+        match error {
+            StartError::Endpoint(why) => {
+                self.notice = Some(Notice::Endpoint(why));
+                Refusal::NoEndpoint
+            }
+            StartError::Transport(error) => {
+                self.error = Some(error);
+                Refusal::NoDevice
+            }
+        }
+    }
+}
+
+impl<I, O, E> Callback<'_, I, O, E> {
+    pub fn text(
+        &mut self,
+        available: bool,
+        start: impl FnOnce() -> Result<I, StartError<E>>,
+    ) -> Result<(), Refusal> {
+        self.paste.text(self.access(), available, || {
+            start().map_err(|e| self.feedback.refuse(e))
+        })
+    }
+
+    pub fn image(
+        &mut self,
+        available: bool,
+        start: impl FnOnce() -> Result<(I, String), StartError<E>>,
+    ) -> Result<(), Refusal> {
+        self.paste.image(self.access(), available, || {
+            start().map_err(|e| self.feedback.refuse(e))
+        })
+    }
+
+    pub fn finish(self, notice: impl FnOnce(&str)) -> Result<(), String>
+    where
+        E: core::fmt::Display,
+    {
+        if let Some(message) = self.feedback.notice {
+            notice(message.render(&mut [0; 128]));
+        }
+        self.feedback.error.map_or(Ok(()), Err)
+    }
+}
+
 /// The clipboard as a handler reaches it with each input: a copy offers
 /// text as the seat's selection, a paste asks the selection for its
 /// text, which arrives as `Input::Paste` once it is whole, or for its
@@ -302,6 +446,67 @@ impl Clipboard for NoClipboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn callback_reports_local_failure_then_stops_at_the_first_transport_error() {
+        let mut offer = Offered::<()>::default();
+        let mut paste = Paste::<u32>::default();
+        let access = Access {
+            device: true,
+            focused: true,
+        };
+        let mut callback = Callback::new(&mut offer, &mut paste, access, Some(8));
+        assert_eq!(
+            callback.image(true, || Err(StartError::Endpoint("full"))),
+            Err(Refusal::NoEndpoint)
+        );
+        assert_eq!(
+            callback.text(true, || Err(StartError::Transport("broken".into()))),
+            Err(Refusal::NoDevice)
+        );
+        assert_eq!(callback.text(true, || Ok(1)), Err(Refusal::NoDevice));
+        assert_eq!(
+            callback.offer(Source::Legacy(Arc::from("unused")), |_| Ok(())),
+            Err(Refusal::NoDevice)
+        );
+        let mut notified = false;
+        assert_eq!(
+            callback.finish(|why| {
+                assert_eq!(why, "paste refused: clipboard endpoint: full");
+                notified = true;
+            }),
+            Err("broken".into())
+        );
+        assert!(notified && !paste.active());
+    }
+
+    #[test]
+    fn the_copy_serial_and_notice_belong_to_one_callback() -> Result<(), Refusal> {
+        let mut offer = Offered::<()>::default();
+        let mut paste = Paste::default();
+        let access = Access {
+            device: true,
+            focused: true,
+        };
+        let mut callback = Callback::<_, _, &str>::new(&mut offer, &mut paste, access, Some(8));
+        callback.text(true, || Ok(1))?;
+        assert!(callback.pasting());
+        callback.offer(Source::Legacy(Arc::from("copy")), |serial| {
+            assert_eq!(serial, 8);
+            Ok(())
+        })?;
+        assert!(!callback.pasting());
+        let mut notices = 0;
+        assert_eq!(callback.finish(|_| notices += 1), Ok(()));
+        let mut next = Callback::<_, _, &str>::new(&mut offer, &mut paste, access, None);
+        assert_eq!(
+            next.offer(Source::Legacy(Arc::from("next")), |_| Ok(())),
+            Err(Refusal::NoSerial)
+        );
+        assert_eq!(next.finish(|_| notices += 1), Ok(()));
+        assert_eq!(notices, 1);
+        Ok(())
+    }
+
     #[test]
     fn paste_authority_and_exclusivity_precede_endpoint_creation() {
         let mut paste = Paste::default();

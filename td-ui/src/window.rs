@@ -30,7 +30,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use td_widgets::clipboard::{Access, OfferError, Offered, Paste};
+use td_widgets::clipboard::{Access, Callback, Notice, Offered, Paste, StartError};
 use td_widgets::window::{
     Frame, Painter, Pointer, PointerAction, PointerContext, Press, Repeat, Title, Turn,
 };
@@ -47,9 +47,7 @@ pub use td_widgets::window::{
 /// The window's half of the clipboard, over its client and its transfers.
 pub struct WindowClipboard<'w> {
     client: &'w mut Client<Object>,
-    board: &'w mut Board,
-    /// Only this callback may copy at the press serial.
-    serial: Option<u32>,
+    callback: Callback<'w, Incoming, Outgoing, PasteError>,
     clock: u64,
 }
 
@@ -67,7 +65,7 @@ impl Clipboard for WindowClipboard<'_> {
     }
 
     fn pasting(&self) -> bool {
-        self.board.paste.active()
+        self.callback.pasting()
     }
 
     fn copy(&mut self, text: Arc<str>) -> std::result::Result<(), Refusal> {
@@ -88,66 +86,35 @@ impl Clipboard for WindowClipboard<'_> {
 }
 
 impl WindowClipboard<'_> {
-    fn access(&self) -> Access {
-        Access {
-            device: self.board.error.is_none() && self.client.clipboard(),
-            focused: self.client.input().focused,
-        }
-    }
-
     fn offer(&mut self, text: Text) -> std::result::Result<(), Refusal> {
-        let access = self.access();
-        match self
-            .board
-            .offered
-            .offer(access, self.serial, text, |serial| {
-                self.client.offer_selection(serial).map(drop)
-            }) {
-            Ok(()) => {}
-            Err(OfferError::Refused(why)) => return Err(why),
-            Err(OfferError::Transport(e)) => {
-                self.board.error = Some(e);
-                return Err(Refusal::NoDevice);
-            }
-        }
-        if self.board.paste.cancel() {
-            self.board.notice = Some(Notice::Replaced);
-        }
-        Ok(())
+        self.callback
+            .offer(text, |serial| self.client.offer_selection(serial).map(drop))
     }
 
-    /// A paste of the selection's text, or its picture.
     fn begin_paste(&mut self, image: bool) -> std::result::Result<(), Refusal> {
-        let access = self.access();
-        let Board {
-            paste,
-            notice,
-            error,
-            ..
-        } = self.board;
-        let endpoint = |e| {
-            *notice = Some(Notice::Endpoint(e));
-            Refusal::NoEndpoint
-        };
-        let transport = |e| {
-            *error = Some(e);
-            Refusal::NoDevice
-        };
         if image {
-            paste.image(access, self.client.selection_image_mime().is_some(), || {
-                let (incoming, peer) =
-                    Incoming::open_image(&WINDOW_STORAGE, self.clock).map_err(endpoint)?;
-                let mime = self.client.receive_image(&peer).map_err(transport)?;
-                Ok((incoming, mime))
-            })
+            self.callback
+                .image(self.client.selection_image_mime().is_some(), || {
+                    let (incoming, peer) = Incoming::open_image(&WINDOW_STORAGE, self.clock)
+                        .map_err(StartError::Endpoint)?;
+                    let mime = self
+                        .client
+                        .receive_image(&peer)
+                        .map_err(StartError::Transport)?;
+                    Ok((incoming, mime))
+                })
         } else {
-            paste.text(access, self.client.selection_mime().is_some(), || {
-                let (incoming, peer) =
-                    Incoming::open_text(&WINDOW_STORAGE, self.clock, crate::clipboard::MAX_BYTES)
-                        .map_err(endpoint)?;
-                self.client.receive(&peer).map_err(transport)?;
-                Ok(incoming)
-            })
+            self.callback
+                .text(self.client.selection_mime().is_some(), || {
+                    let (incoming, peer) = Incoming::open_text(
+                        &WINDOW_STORAGE,
+                        self.clock,
+                        crate::clipboard::MAX_BYTES,
+                    )
+                    .map_err(StartError::Endpoint)?;
+                    self.client.receive(&peer).map_err(StartError::Transport)?;
+                    Ok(incoming)
+                })
         }
     }
 }
@@ -159,40 +126,11 @@ fn keyboard_notice(storage: &dyn td_alloc::Reservations, why: &str) -> Option<St
     td_alloc::format_in(storage, format_args!("keyboard: {why}")).ok()
 }
 
-enum Notice {
-    Replaced,
-    Endpoint(PasteError),
-    Failed(PasteError),
-}
-
-impl Notice {
-    fn render(self, scratch: &mut [u8; 128]) -> &str {
-        match self {
-            Self::Replaced => "paste cancelled: a copy replaced the selection",
-            Self::Endpoint(error) => td_alloc::format_into(
-                scratch,
-                format_args!("paste refused: clipboard endpoint: {error}"),
-            )
-            .unwrap_or("paste refused: clipboard endpoint"),
-            Self::Failed(error) => {
-                td_alloc::format_into(scratch, format_args!("paste failed: {error}"))
-                    .unwrap_or("paste failed")
-            }
-        }
-    }
-}
-
 /// The transfers and the text behind the live source, the window's.
 #[derive(Default)]
 struct Board {
     offered: Offered<Outgoing>,
     paste: Paste<Incoming>,
-    /// A notice a request raised, given to the handler once the input
-    /// it came from is handled.
-    notice: Option<Notice>,
-    /// A connection error a request met, which ends the loop once the
-    /// input it came from is handled.
-    error: Option<String>,
 }
 
 /// The window owns no Wayland objects of its own.
@@ -320,29 +258,27 @@ impl<'h, H: Handler> Window<'h, H> {
             clock,
             ..
         } = self;
+        let access = Access {
+            device: client.clipboard(),
+            focused: client.input().focused,
+        };
         let mut clipboard = WindowClipboard {
-            serial,
+            callback: Callback::new(&mut board.offered, &mut board.paste, access, serial),
             client,
-            board,
             clock: *clock,
         };
         let flow = tell(handler, &mut clipboard);
-        if let Some(notice) = self.board.notice.take() {
-            self.handler.notice(notice.render(&mut [0; 128]));
-        }
-        self.after_handler(flow)
+        let result = clipboard.callback.finish(|message| handler.notice(message));
+        self.after_handler(flow, result)
     }
 
     /// Take the same requests after input and after polling.
-    fn after_handler(&mut self, flow: Flow) -> Result<()> {
+    fn after_handler(&mut self, flow: Flow, result: Result<()>) -> Result<()> {
         // A refused withdrawal ends the loop, but not before the frames
         // are cleared.
-        let failed = self.board.error.take();
-        let withdrawn = self.withdraw(failed.is_none());
+        let withdrawn = self.withdraw(result.is_ok());
         self.scrub()?;
-        if let Some(error) = failed {
-            return Err(error);
-        }
+        result?;
         withdrawn?;
         if flow == Flow::Quit {
             self.client.close();
@@ -749,7 +685,7 @@ impl<H: Handler> App for Window<'_, H> {
         // before this turn steps a send of it.
         if !self.client.closed() {
             let flow = self.handler.poll(now);
-            self.after_handler(flow)?;
+            self.after_handler(flow, Ok(()))?;
         }
         let turn = if idle { Turn::Idle } else { Turn::Busy };
         self.transfers(now, turn)?;
@@ -878,11 +814,13 @@ mod tests {
             "paste failed: clipboard text is not UTF-8"
         );
         assert_eq!(
-            Notice::Endpoint(io::Error::from_raw_os_error(24).into()).render(&mut scratch),
+            Notice::<PasteError>::Endpoint(io::Error::from_raw_os_error(24).into())
+                .render(&mut scratch),
             "paste refused: clipboard endpoint: os error 24"
         );
         assert_eq!(
-            Notice::Failed(io::Error::from(io::ErrorKind::OutOfMemory).into()).render(&mut scratch),
+            Notice::<PasteError>::Failed(io::Error::from(io::ErrorKind::OutOfMemory).into())
+                .render(&mut scratch),
             "paste failed: storage refused"
         );
     }
