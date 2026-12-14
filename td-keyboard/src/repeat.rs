@@ -1,6 +1,6 @@
 //! Explicit-clock held-key policy. No socket, descriptor or ambient clock.
 
-use crate::keyboard::{Held, Keymap, Modifiers, Stroke, KEY_BYTES};
+use crate::keyboard::{Held, Keymap, Modifiers, Stroke, StrokeRef, KEY_BYTES};
 use td_alloc::{Alloc, Reservations};
 use td_std::prelude::*;
 
@@ -157,6 +157,19 @@ impl Input {
         key: u32,
         admission: &dyn Reservations,
     ) -> Result<Option<Stroke>, String> {
+        let mut storage = [0; KEY_BYTES];
+        Self::owned(
+            admission,
+            self.translate_into(key, &mut storage, admission)?,
+        )
+    }
+
+    fn translate_into<'a>(
+        &self,
+        key: u32,
+        storage: &'a mut [u8; KEY_BYTES],
+        admission: &dyn Reservations,
+    ) -> Result<Option<StrokeRef<'a>>, String> {
         let Some(map) = self
             .map
             .as_ref()
@@ -164,11 +177,15 @@ impl Input {
         else {
             return Ok(None);
         };
-        let mut storage = [0; KEY_BYTES];
-        let Some(stroke) = map
-            .translate_into(key, self.modifiers, &mut storage)
-            .map_err(|error| error.message_in(admission))?
-        else {
+        map.translate_into(key, self.modifiers, storage)
+            .map_err(|error| error.message_in(admission))
+    }
+
+    fn owned(
+        admission: &dyn Reservations,
+        stroke: Option<StrokeRef<'_>>,
+    ) -> Result<Option<Stroke>, String> {
+        let Some(stroke) = stroke else {
             return Ok(None);
         };
         Ok(Some(Stroke {
@@ -185,14 +202,26 @@ impl Input {
     }
 
     pub fn repeat(&mut self, now: u64) -> Result<Option<Stroke>, String> {
+        let admission = Alloc::UNLIMITED;
+        let mut storage = [0; KEY_BYTES];
+        Self::owned(&admission, self.repeat_into(now, &mut storage, &admission)?)
+    }
+
+    /// A due chord borrows only the caller's scratch. The allowance
+    /// covers diagnostics if the current keyboard state refuses the key.
+    pub fn repeat_into<'a>(
+        &mut self,
+        now: u64,
+        storage: &'a mut [u8; KEY_BYTES],
+        admission: &dyn Reservations,
+    ) -> Result<Option<StrokeRef<'a>>, String> {
         let Some((key, due)) = self.repeat.filter(|(_, due)| now >= *due) else {
             return Ok(None);
         };
         let interval = 1000u64.div_ceil(self.rate.max(1));
         // Drop missed repetitions after a stall; never burst old keystrokes.
         self.repeat = now.max(due).checked_add(interval).map(|next| (key, next));
-        let admission = Alloc::UNLIMITED;
-        self.translate_in(key, &admission)
+        self.translate_into(key, storage, admission)
     }
 
     pub fn wait_ms(&self, now: u64) -> u64 {

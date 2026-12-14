@@ -2863,7 +2863,9 @@ and the seat's removal, or the pointer capability's loss, ends a held
 button without a release and drops the wheel's accumulation. A press
 whose key repeats arms the client's repeat clock, and a turn that
 drained the queue with no event parked delivers the repeat that is due
-as a `Key` marked `repeat`, at most one a turn. The no_std `Frame` routes
+as a `Key` marked `repeat`, at most one a turn. The widget window
+borrows each repeated chord from a `KEY_BYTES` buffer through
+`Input::repeat_into`. It shares the same clock as the owned API. The no_std `Frame` routes
 presses and repeats independently. A press can change theme or open the
 key list. While the list is open, only movement through it arms repeat,
 and reaching its limit ends repeat. Paused input cancels a due repeat.

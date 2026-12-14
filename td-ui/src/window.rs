@@ -614,8 +614,9 @@ impl<H: Handler> App for Window<'_, H> {
         let turn = if idle { Turn::Idle } else { Turn::Busy };
         self.transfers(now, turn)?;
         if turn.may_repeat(self.client.closed()) {
-            if let Some(stroke) = self.client.repeat(now)? {
-                let action = self.view.repeat_key(&stroke.chord);
+            let mut storage = [0; crate::keyboard::KEY_BYTES];
+            if let Some(chord) = self.client.repeat_chord_into(now, &mut storage)? {
+                let action = self.view.repeat_key(chord);
                 self.act(action)?;
             }
         }

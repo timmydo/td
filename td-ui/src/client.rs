@@ -457,6 +457,18 @@ impl<T: Tag> Client<T> {
         self.keys.input.repeat(now)
     }
 
+    pub(crate) fn repeat_chord_into<'a>(
+        &mut self,
+        now: u64,
+        storage: &'a mut [u8; crate::keyboard::KEY_BYTES],
+    ) -> Result<Option<&'a str>> {
+        Ok(self
+            .keys
+            .input
+            .repeat_into(now, storage, &EVENT_STORAGE)?
+            .map(|stroke| stroke.chord))
+    }
+
     /// Milliseconds until the armed repeat is due, between 1 and 100.
     pub fn wait_ms(&self, now: u64) -> u64 {
         self.keys.input.wait_ms(now)

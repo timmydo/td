@@ -836,6 +836,46 @@ mod repeat {
     }
 
     #[test]
+    fn due_repeats_borrow_the_scratch_and_share_the_owned_clock() {
+        let mut input = input();
+        let none = td_alloc::Alloc::new(0);
+        let mut storage = [0; td_ui::keyboard::KEY_BYTES];
+        let ptr = storage.as_ptr();
+        input.key(30, true).unwrap();
+        input.arm(30, 10);
+        assert_eq!(input.repeat_into(609, &mut storage, &none), Ok(None));
+        let stroke = input
+            .repeat_into(610, &mut storage, &none)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stroke.chord, "a");
+        assert_eq!(stroke.chord.as_ptr(), ptr);
+        assert_eq!(input.repeat(610), Ok(None));
+        assert_eq!(input.repeat(650).unwrap().unwrap().chord, "a");
+        assert_eq!(input.repeat_into(650, &mut storage, &none), Ok(None));
+        assert_eq!(
+            input
+                .repeat_into(5000, &mut storage, &none)
+                .unwrap()
+                .unwrap()
+                .chord,
+            "a"
+        );
+        assert_eq!(input.repeat_into(5000, &mut storage, &none), Ok(None));
+        input.key(30, false).unwrap();
+        assert_eq!(input.repeat_into(6000, &mut storage, &none), Ok(None));
+        input.modifiers(Modifiers {
+            group: 1,
+            ..Modifiers::default()
+        });
+        input.arm(30, 6000);
+        assert_eq!(
+            input.repeat_into(6600, &mut storage, &none),
+            Err(String::new())
+        );
+    }
+
+    #[test]
     fn repeat_has_exact_delay_no_catchup_and_matching_release() {
         let mut input = input();
         assert_eq!(input.key(30, true).unwrap().unwrap().chord, "a");
