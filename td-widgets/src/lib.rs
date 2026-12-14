@@ -12,6 +12,8 @@ use td_pixels as picture;
 
 pub mod charts;
 pub mod chrome;
+pub mod clipboard;
+mod clipboard_text;
 pub mod confirmations;
 mod digits;
 pub mod editor;

@@ -7,7 +7,7 @@ use core::ops::Range;
 use td_std::sync::Arc;
 use td_std::{string::String, vec::Vec};
 
-pub const MAX_BYTES: usize = 1024 * 1024;
+pub const MAX_BYTES: usize = crate::clipboard::MAX_BYTES;
 
 struct Anchor {
     point: RevisionPoint,

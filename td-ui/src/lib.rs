@@ -55,7 +55,6 @@ pub use td_widgets::charts;
 pub use td_widgets::chrome;
 pub mod client;
 pub mod clipboard;
-mod clipboard_text;
 pub use td_widgets::confirmations;
 pub mod control;
 pub mod control_socket;
@@ -101,7 +100,6 @@ pub use td_widgets::raster;
 pub mod replay;
 pub use td_widgets::reportable;
 pub use td_widgets::rich;
-const _: () = assert!(rich::MAX_BYTES == clipboard::MAX_BYTES);
 pub mod rights;
 pub mod viewer;
 // The reader lives in td-font, shared with td-pdf; its path here is

@@ -16,7 +16,7 @@ use td_std::{string::String, vec::Vec};
 static ADMISSION: Alloc = Alloc::UNLIMITED;
 
 /// The shown text, the source text and the prefixes each, in bytes.
-pub const MAX_BYTES: usize = 1024 * 1024;
+pub const MAX_BYTES: usize = crate::clipboard::MAX_BYTES;
 /// The characters a block's prefix has.
 pub const MAX_PREFIX_CHARS: usize = 64;
 /// The bytes every link target holds together.

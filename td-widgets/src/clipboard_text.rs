@@ -1,6 +1,9 @@
 //! Immutable clipboard text whose backing and shared owner retain admission.
 use td_alloc::{Budget, BudgetError, BudgetShared, BudgetString, SmallText};
 
+/// The most text a transfer carries either way.
+pub const MAX_BYTES: usize = 1024 * 1024;
+
 /// A copy refused before any clipboard ownership changes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TextError {
@@ -22,7 +25,7 @@ enum Backing {
 }
 impl OwnedText {
     pub fn copy(budget: &Budget, text: &str) -> Result<Self, TextError> {
-        if text.len() > super::clipboard::MAX_BYTES {
+        if text.len() > MAX_BYTES {
             return Err(TextError::TooLong);
         }
         if let Some(text) = SmallText::<80>::copy(text) {
@@ -40,7 +43,7 @@ impl OwnedText {
         mut pieces: impl Iterator<Item = &'a str> + Clone,
         limit: usize,
     ) -> Result<Self, TextError> {
-        let limit = limit.min(super::clipboard::MAX_BYTES);
+        let limit = limit.min(MAX_BYTES);
         let size = Clone::clone(&pieces)
             .try_fold(0usize, |size, piece| {
                 Some(size.saturating_add(piece.len())).filter(|&size| size <= limit)
@@ -83,7 +86,7 @@ impl OwnedText {
         }
     }
 }
-impl std::ops::Deref for OwnedText {
+impl core::ops::Deref for OwnedText {
     type Target = str;
     fn deref(&self) -> &str {
         self.as_str()
@@ -95,8 +98,8 @@ impl PartialEq<&str> for OwnedText {
     }
 }
 
-impl std::fmt::Debug for OwnedText {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for OwnedText {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("OwnedText")
             .field("bytes", &self.len())
             .finish()

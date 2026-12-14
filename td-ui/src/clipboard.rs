@@ -22,7 +22,6 @@
 //! drop. The receive's endpoint is this process's own socket, made
 //! nonblocking by safe `std`.
 
-pub use crate::clipboard_text::{OwnedText, TextError};
 use crate::sys;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -30,9 +29,8 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
+pub use td_widgets::clipboard::{OwnedText, TextError, MAX_BYTES};
 
-/// The most text a transfer carries either way.
-pub const MAX_BYTES: usize = 1024 * 1024;
 /// The most a picture paste carries: a screenshot's PNG, whole.
 pub const MAX_IMAGE_BYTES: usize = 32 << 20;
 const CHUNK: usize = 16 * 1024;

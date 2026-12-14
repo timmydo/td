@@ -2736,7 +2736,11 @@ and a frame can be presented, and sent then when it changed, ahead of the
 frame's commit when a frame follows and alone when none can; a retitle
 made while painting rides the next attempt.
 
-The clipboard is the window's, reached by the handler through the
+The no_std `td-widgets::clipboard` module owns the text payload, its
+size bound, the clipboard trait, refusals and the headless adapter.
+The editor and rich text model use that same bound. The toolkit
+reexports these through `clipboard` and `window`. The window implements
+the transfer over its display connection, reached through the
 `Clipboard` handed it with every input. `copy_owned` accepts `OwnedText`,
 whose backing retains its caller's budget. Up to 80 bytes fit inline,
 without allocating; cloning copies that fixed value. As with `SmallText`,
