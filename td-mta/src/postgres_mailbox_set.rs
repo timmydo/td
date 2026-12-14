@@ -45,6 +45,8 @@ pub enum ResultEntry {
     Created(MailboxId),
     InvalidName,
     AlreadyExists,
+    /// The whole creation batch was refused. No receipt is written.
+    OverQuota,
     Destroyed(MailboxId),
     NotFound,
     Forbidden,
@@ -413,6 +415,16 @@ pub fn publish(
             Kind::Create => apply_create(client, &creation, old)?,
             Kind::Destroy(target) => apply_delete(client, account_bytes, target, old)?,
         };
+        // Admission may have swept expired receipts. Refusing the
+        // batch must leave that ledger unchanged too.
+        if results.contains(&ResultEntry::OverQuota) {
+            client.rollback().map_err(|_| Error::Database)?;
+            return Ok(Outcome {
+                old_sequence: old,
+                new_sequence: old,
+                results,
+            });
+        }
         let mut encoded = Vec::new();
         encoded
             .try_reserve_exact(results.len() * 17)
@@ -431,6 +443,7 @@ pub fn publish(
                     encoded.push(3);
                     encoded.extend_from_slice(&[0; 16]);
                 }
+                ResultEntry::OverQuota => return Err(Error::Integrity),
                 ResultEntry::Destroyed(id) => {
                     encoded.push(4);
                     encoded.extend_from_slice(id.as_bytes());
@@ -533,10 +546,16 @@ fn apply_create(
     .try_get(0)
     .map_err(|_| Error::Integrity)?;
     let count = usize::try_from(count).map_err(|_| Error::Integrity)?;
-    if count.checked_add(ids.len()).ok_or(Error::Capacity)?
-        > crate::postgres_mailboxes::MAX_MAILBOXES
-    {
-        return Err(Error::Capacity);
+    let available = crate::postgres_mailboxes::MAX_MAILBOXES
+        .checked_sub(count)
+        .ok_or(Error::Capacity)?;
+    if ids.len() > available {
+        for entry in &mut results {
+            if matches!(entry, ResultEntry::Created(_)) {
+                *entry = ResultEntry::OverQuota;
+            }
+        }
+        return Ok((old, results));
     }
     let next = if ids.is_empty() {
         old

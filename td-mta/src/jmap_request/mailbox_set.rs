@@ -221,21 +221,22 @@ impl Worker<'_, '_, '_, '_, '_> {
                 let key = std::str::from_utf8(create.key.bytes()).map_err(|_| Error::State)?;
                 out.format(format_args!("\"{key}\":"))
                     .map_err(|_| Error::State)?;
-                match result {
+                let error = match result {
                     MailboxCreateResult::Created(id) => {
                         self.created.created(create.slot, *id)?;
                         let mut bytes = [0; wire::IdKind::WIRE_BYTES];
                         let id = wire::encode_id(*id, &mut bytes).map_err(|_| Error::State)?;
                         out.format(format_args!("{{\"id\":\"{id}\"}}"))
                             .map_err(|_| Error::State)?;
+                        continue;
                     }
-                    MailboxCreateResult::InvalidName => out
-                        .append("{\"type\":\"invalidProperties\"}")
-                        .map_err(|_| Error::State)?,
-                    MailboxCreateResult::AlreadyExists => out
-                        .append("{\"type\":\"invalidProperties\",\"properties\":[\"name\"]}")
-                        .map_err(|_| Error::State)?,
-                }
+                    MailboxCreateResult::OverQuota => r#"{"type":"overQuota"}"#,
+                    MailboxCreateResult::InvalidName => r#"{"type":"invalidProperties"}"#,
+                    MailboxCreateResult::AlreadyExists => {
+                        r#"{"type":"invalidProperties","properties":["name"]}"#
+                    }
+                };
+                out.append(error).map_err(|_| Error::State)?;
             }
             out.append(if first { "null" } else { "}" })
                 .map_err(|_| Error::State)?;
@@ -414,10 +415,22 @@ mod tests {
     impl MailboxMutator for Service {
         fn create_mailboxes(
             &self,
-            _: MailboxCreateRequest<'_>,
+            request: MailboxCreateRequest<'_>,
             _: &mut Meter,
         ) -> Result<MailboxCreateCompletion, UploadError> {
-            panic!("unexpected creation")
+            assert_eq!(request.names, ["New", "", "New"]);
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(MailboxCreateCompletion {
+                before_epoch: StoreEpoch::from_bytes([4; 16]),
+                before_sequence: Sequence::from_u64(1),
+                outcome: Ok(Sequence::from_u64(1)),
+                results: vec![
+                    MailboxCreateResult::OverQuota,
+                    MailboxCreateResult::InvalidName,
+                    MailboxCreateResult::AlreadyExists,
+                ],
+                admission_stopped: false,
+            })
         }
         fn delete_mailbox(
             &self,
@@ -509,6 +522,42 @@ mod tests {
         assert_eq!(encoder.finish().unwrap(), length);
         td_json::parse_slice(&bytes).unwrap()
     }
+    #[test]
+    fn mailbox_quota_refuses_creation_without_changing_state() {
+        let service = Service {
+            calls: AtomicUsize::new(0),
+            result: MailboxDeleteResult::Destroyed,
+            uncertain: false,
+        };
+        let response = run(
+            json!({"create":{
+                "c1":{"name":"New"}, "c2":{"name":""}, "c3":{"name":"New"}
+            }}),
+            &service,
+        );
+        let reply = &response["methodResponses"][0][1];
+        assert_eq!(service.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            reply["notCreated"]["c1"]["type"].as_str(),
+            Some("overQuota")
+        );
+        assert_eq!(
+            reply["notCreated"]["c2"]["type"].as_str(),
+            Some("invalidProperties")
+        );
+        assert_eq!(
+            reply["notCreated"]["c3"]["type"].as_str(),
+            Some("invalidProperties")
+        );
+        assert_eq!(
+            reply["notCreated"]["c3"]["properties"][0].as_str(),
+            Some("name")
+        );
+        assert!(reply["created"].is_null());
+        assert!(!reply["oldState"].is_null());
+        assert_eq!(reply["oldState"], reply["newState"]);
+    }
+
     #[test]
     fn delete_refusals_and_unknown_commit_never_emit_destroyed() {
         for (result, kind) in [

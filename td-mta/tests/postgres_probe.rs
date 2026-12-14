@@ -9157,11 +9157,23 @@ fn exercise_folders(
         .map(|n| format!("f{n:03}-{}", "x".repeat(1019)))
         .collect();
     let borrowed: Vec<&str> = names.iter().map(String::as_str).collect();
-    let oversized = prepare(&borrowed, None);
-    let overflow = folders::publish(request, deadline(), &oversized, password);
-    assert!(
-        matches!(overflow, Err(Error::Capacity)),
-        "oversized folder publication: {overflow:?}"
+    let mut mixed_overflow = vec!["Inbox", "", borrowed[0]];
+    mixed_overflow.extend_from_slice(&borrowed[..253]);
+    let oversized = prepare(&mixed_overflow, None);
+    let refusal = folders::publish(request, deadline(), &oversized, password).unwrap();
+    assert_eq!(refusal.old_sequence, refusal.new_sequence);
+    assert_eq!(refusal.old_sequence, 3);
+    assert_eq!(refusal.results.len(), 256);
+    assert_eq!(refusal.results[0], ResultEntry::AlreadyExists);
+    assert_eq!(refusal.results[1], ResultEntry::InvalidName);
+    assert_eq!(refusal.results[3], ResultEntry::AlreadyExists);
+    assert_eq!(
+        refusal
+            .results
+            .iter()
+            .filter(|e| **e == ResultEntry::OverQuota)
+            .count(),
+        253
     );
     assert_eq!(
         folders::inspect(request, deadline(), &oversized).unwrap(),
@@ -9311,10 +9323,12 @@ fn exercise_folders(
             .len(),
         256
     );
-    assert_eq!(
-        folders::publish(request, deadline(), &prepare(&["one more"], None), password),
-        Err(Error::Capacity)
-    );
+    let extra = prepare(&["one more"], None);
+    let refused = folders::publish(request, deadline(), &extra, password).unwrap();
+    assert_eq!(refused.results, [ResultEntry::OverQuota]);
+    assert_eq!(refused.old_sequence, maximum.new_sequence);
+    assert_eq!(refused.new_sequence, maximum.new_sequence);
+    assert_eq!(folders::inspect(request, deadline(), &extra).unwrap(), None);
     receipt_expiry::fill(fixture, "mailbox_create_receipts", &account.to_string());
     assert_eq!(
         folders::publish(request, deadline(), &prepare(&[], None), password),
@@ -9330,8 +9344,33 @@ fn exercise_folders(
         "mailbox_create_receipts",
         &account.to_string(),
     );
+    // Admission swept the expired receipts before counting folders.
+    // A quota refusal must undo that sweep too.
+    let refusal = folders::publish(request, deadline(), &extra, password).unwrap();
+    assert_eq!(refusal.results, [ResultEntry::OverQuota]);
+    assert_eq!(
+        sql(
+            fixture,
+            "SELECT count(*) FROM td_mta.mailbox_create_receipts WHERE request_digest=decode(repeat('00',32),'hex')"
+        ),
+        "1024"
+    );
     folders::publish(request, deadline(), &prepare(&[], None), password).unwrap();
     receipt_expiry::swept(fixture, "mailbox_create_receipts");
+    // Free a slot so that the sequence exhaustion check below
+    // reaches the sequence allocator.
+    let ResultEntry::Created(slot) = maximum.results[0] else {
+        panic!("the first mailbox was not created");
+    };
+    let freed = folders::publish(
+        request,
+        deadline(),
+        &prepare_delete(Some(slot), None),
+        password,
+    )
+    .unwrap();
+    assert_eq!(freed.results, [ResultEntry::Destroyed(slot)]);
+
     sql(
         fixture,
         "UPDATE td_mta.config_selection SET generation=decode('0000000000000002','hex')",

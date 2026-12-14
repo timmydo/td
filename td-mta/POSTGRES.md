@@ -3877,8 +3877,11 @@ retained mailbox history. All created rows, Mailbox/created history, one
 account-sequence increment and ordered results commit atomically. A batch
 with no created rows retains an unchanged state. The same account lock
 enforces the listing limit of 256 total mailboxes: a batch exceeding it
-refuses without retaining a receipt or changing any mailbox. The complete
-receipt binds the canonical request and generated IDs. Folder transactions
+refuses without retaining a receipt or changing any mailbox. Return
+`OverQuota` for every otherwise creatable name, preserving `AlreadyExists`
+and `InvalidName` for the other entries. This result is a refusal at the
+locked sequence and cannot be replayed from a receipt. For committed
+operations the complete receipt binds the canonical request and generated IDs. Folder transactions
 have a one-MiB output ceiling for bounded names and a one-MiB/1088-frame
 input budget.
 

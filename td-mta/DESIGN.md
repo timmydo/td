@@ -2551,7 +2551,9 @@ td-mail emits. The PostgreSQL creation transaction (POSTGRES.md, [Root-folder cr
 owns validation, uniqueness, IDs, authorization and commit outcomes. The
 adapter prepays the entire response before calling it, preserves
 per-object refusals and exposes mayCreateTopLevelMailbox except on
-read-only replicas. Singleton deletion uses the same transaction family
+read-only replicas. When the batch would exceed 256 mailboxes, report
+`overQuota` in `notCreated` for each otherwise valid creation. Keep
+the old state and all name errors. Singleton deletion uses the same transaction family
 (POSTGRES.md, [Empty folder deletion](POSTGRES.md#empty-folder-deletion)) and deletes only empty roleless
 leaves, with one Mailbox tombstone and sequence increment. Role, child and
 membership refusals leave state unchanged. The endpoint advertises

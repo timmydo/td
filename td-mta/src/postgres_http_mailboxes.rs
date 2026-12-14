@@ -104,6 +104,17 @@ pub struct Mailboxes<'a> {
     pub pending: &'a Pending,
     pub password: &'a [u8],
 }
+
+fn creation_result(entry: changes::ResultEntry) -> Result<MailboxCreateResult, Error> {
+    match entry {
+        changes::ResultEntry::Created(id) => Ok(MailboxCreateResult::Created(id)),
+        changes::ResultEntry::InvalidName => Ok(MailboxCreateResult::InvalidName),
+        changes::ResultEntry::OverQuota => Ok(MailboxCreateResult::OverQuota),
+        changes::ResultEntry::AlreadyExists => Ok(MailboxCreateResult::AlreadyExists),
+        _ => Err(Error::Corrupt),
+    }
+}
+
 impl MailboxMutator for Mailboxes<'_> {
     fn create_mailboxes(
         &self,
@@ -129,12 +140,7 @@ impl MailboxMutator for Mailboxes<'_> {
             meter,
         )?;
         for result in complete.results {
-            results.push(match result {
-                changes::ResultEntry::Created(id) => MailboxCreateResult::Created(id),
-                changes::ResultEntry::InvalidName => MailboxCreateResult::InvalidName,
-                changes::ResultEntry::AlreadyExists => MailboxCreateResult::AlreadyExists,
-                _ => return Err(Error::Corrupt.into()),
-            });
+            results.push(creation_result(result)?);
         }
         Ok(MailboxCreateCompletion {
             before_epoch: complete.before_epoch,
@@ -316,5 +322,26 @@ fn map_error(error: changes::Error) -> Error {
         changes::Error::Integrity => Error::Corrupt,
         changes::Error::Validation(error) => error,
         _ => Error::Invalid,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn creation_preserves_quota_and_name_errors() {
+        use changes::ResultEntry as Entry;
+        for (entry, want) in [
+            (Entry::OverQuota, MailboxCreateResult::OverQuota),
+            (Entry::InvalidName, MailboxCreateResult::InvalidName),
+            (Entry::AlreadyExists, MailboxCreateResult::AlreadyExists),
+        ] {
+            assert_eq!(creation_result(entry), Ok(want));
+        }
+        assert!(matches!(
+            creation_result(Entry::NotFound),
+            Err(Error::Corrupt)
+        ));
     }
 }

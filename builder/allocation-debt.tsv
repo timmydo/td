@@ -2591,7 +2591,7 @@ td-mta/src/jmap_request/email_set.rs	unchecked-growth-or-clone	9
 td-mta/src/jmap_request/get_ids.rs	unchecked-growth-or-clone	3
 td-mta/src/jmap_request/identity_get.rs	unchecked-growth-or-clone	8
 td-mta/src/jmap_request/mailbox_get.rs	unchecked-growth-or-clone	8
-td-mta/src/jmap_request/mailbox_set.rs	unchecked-growth-or-clone	6
+td-mta/src/jmap_request/mailbox_set.rs	unchecked-growth-or-clone	5
 td-mta/src/jmap_request/object_changes.rs	unchecked-growth-or-clone	17
 td-mta/src/jmap_request/pointer.rs	unchecked-growth-or-clone	4
 td-mta/src/jmap_request/push.rs	unchecked-growth-or-clone	23

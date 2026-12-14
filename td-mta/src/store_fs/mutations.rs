@@ -113,6 +113,7 @@ pub struct MailboxCreateRequest<'a> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MailboxCreateResult {
     Created(MailboxId),
+    OverQuota,
     InvalidName,
     AlreadyExists,
 }
@@ -122,7 +123,8 @@ pub struct MailboxCreateCompletion {
     pub before_epoch: StoreEpoch,
     pub before_sequence: Sequence,
     pub outcome: Result<Sequence, CommitError>,
-    /// Planned results become durable only when outcome is Ok.
+    /// A quota refusal leaves the sequence unchanged and has no
+    /// receipt. Created ids are durable only when outcome is Ok.
     pub results: Vec<MailboxCreateResult>,
     pub admission_stopped: bool,
 }
