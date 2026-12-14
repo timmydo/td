@@ -13,11 +13,8 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
         let old = self.commit_tree(base)?;
         let new = self.root;
         if old != new {
-            Diff::new(self.admission, self.index.format, output).compare(
-                Some(old),
-                Some(new),
-                |id| self.lookup(id, Kind::Tree),
-            )?;
+            Diff::new(self.admission, self.format, output)
+                .compare(Some(old), Some(new), |id| self.lookup(id, Kind::Tree))?;
         }
         Ok(())
     }

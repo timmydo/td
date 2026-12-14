@@ -1039,6 +1039,48 @@ mod tests {
         old_hashes.set(0);
         assert_eq!(read(&a, b"h").unwrap(), b"abde");
         assert_eq!(old_hashes.get(), 0);
+        let mut cache = CachedIndex {
+            bytes: encode(&fast),
+            digest: [7; 32],
+        };
+        let prefix = full.first_chunk().unwrap();
+        let load = |pos: usize, dst: &mut [u8]| {
+            // Neither the old commit nor its tree belongs to this chain.
+            assert!(pos >= 12 + start);
+            dst.copy_from_slice(full.get(pos..pos + dst.len()).unwrap());
+            Ok(())
+        };
+        let pinned = |a: &Alloc, cache: &CachedIndex| {
+            let Some(mut reader) =
+                TIP.indexed_reader(a, prefix, full.len(), cache, &load, digest)?
+            else {
+                return Ok(None);
+            };
+            reader.read_path(RepoPath::new(b"h")?).map(Some)
+        };
+        assert!((0..128).any(|n| match pinned(&Alloc::new(n), &cache) {
+            Err(Error::Allocation) => false,
+            result => {
+                assert_eq!(result.unwrap().unwrap().1, b"abde");
+                true
+            }
+        }));
+        assert!(matches!(
+            TIP.indexed_reader(
+                &a,
+                prefix,
+                full.len(),
+                &cache,
+                &|_, _| Err(Error::Read),
+                digest
+            ),
+            Err(Error::Read)
+        ));
+        cache.digest = [0; 32];
+        assert!(pinned(&a, &cache).unwrap().is_none());
+        cache.digest = [7; 32];
+        *cache.bytes.last_mut().unwrap() ^= 1;
+        assert!(pinned(&a, &cache).unwrap().is_none());
         let mut broken = encode(&fast);
         *broken.last_mut().unwrap() ^= 1;
         for cache in [

@@ -492,12 +492,10 @@ pub(super) fn diff_paths(
 ) -> Result<(), Failure> {
     let (tip, objects, head) = revision(admission, path, name, expected)?;
     let base = Id::from_hex(tip.format(), base).ok_or(Failure::Usage)?;
-    let (pack, index) = objects.verified_input(admission, &head, name, td_git::pack::MAX_PACK)?;
-    let mut reader = timed("reader", || {
-        tip.reader(admission, &pack, index, crate::hash)
-    })?;
     let mut changes = Vec::new();
-    timed("diff", || reader.diff_paths(base, &mut changes))?;
+    objects.inspect(admission, &head, tip, |reader| {
+        Ok(timed("diff", || reader.diff_paths(base, &mut changes))?)
+    })?;
     out.write_all(&changes)?;
     Ok(out.flush()?)
 }
@@ -553,20 +551,18 @@ pub(super) fn cat(
             ));
         }
     }
-    let (pack, index) = objects.verified_input(admission, &head, name, td_git::pack::MAX_PACK)?;
-    let mut reader = timed("reader", || {
-        tip.reader(admission, &pack, index, crate::hash)
-    })?;
-    let mut left = td_git::pack::MAX_PACK;
-    timed("lookup-and-write", || {
-        for item in requests.into_iter().flatten() {
-            let (id, body) = match item {
-                Request::Path(path) => reader.read_path(path)?,
-                Request::Blob(id) => (id, reader.read_blob(id)?),
-            };
-            write_blob(&mut out, &mut left, batch, id, &body)?;
-        }
-        Ok(out.flush()?)
+    objects.inspect(admission, &head, tip, |reader| {
+        let mut left = td_git::pack::MAX_PACK;
+        timed("lookup-and-write", || {
+            for item in requests.into_iter().flatten() {
+                let (id, body) = match item {
+                    Request::Path(path) => reader.read_path(path)?,
+                    Request::Blob(id) => (id, reader.read_blob(id)?),
+                };
+                write_blob(&mut out, &mut left, batch, id, &body)?;
+            }
+            Ok(out.flush()?)
+        })
     })
 }
 

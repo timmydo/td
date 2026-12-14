@@ -315,8 +315,11 @@ and embedded NUL bytes. Read regular files,
 executables and the link text of symlinks. Never follow a symlink or
 gitlink. A directory itself has no file contents.
 
-Each invocation checks the raw files and assembles the complete snapshot
-in memory. Use its trusted index or verify the whole closure on a miss.
+Pin the raw files and search the trusted index in place. Read the
+compressed extent of each requested entry and delta base directly
+from one file. No entry can span files. A cache miss requires full
+assembly and verification. A failed object read is fatal. Damage to
+unrelated bytes may remain undetected until a scrub.
 For a path, walk from the commit through the selected trees to a blob.
 For an ID, look it up directly in the snapshot index. Verify each
 object ID and type before use. Share the packed byte, inflation, block
@@ -380,13 +383,15 @@ the next advance. None can authorize a ref update. These files may be
 removed, including those left after deletion or checkpointing. The
 cache has no collection policy yet.
 
-Version 1 begins with `tdgit`, two zero bytes and byte 1. Store the
+Version 2 begins with `tdgit`, two zero bytes and byte 2. Store the
 complete pack's SHA-256, the branch tip in its Git format, three
 big-endian u32s (remaining inflated bytes, remaining DEFLATE blocks,
 links used) and a big-endian u64 (remaining reconstructed bytes).
 For each pack entry in ascending object ID order store its raw ID,
 resolved Git type byte (1 through 4) and big-endian u32 offset in the
-complete pack. Finish with SHA-256 of all preceding bytes. Derive
+complete pack. Append one big-endian u32 per entry in physical order,
+giving its zero-based position in the ID table. Finish with SHA-256
+of all preceding bytes. Derive
 the exact length from the verified pack header and hash format.
 Change the version when verification rules invalidate prior results.
 

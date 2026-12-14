@@ -465,6 +465,24 @@ fn read_literal_paths_at_a_pinned_topic_tip() {
         };
         let base = push("base");
         read(&base, file, Some(b"\0binary\xff"));
+        let root_pack = packs(root).pop().unwrap();
+        let raw = fs::read(&root_pack).unwrap();
+        let mut damaged = raw.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        fs::write(&root_pack, &damaged).unwrap();
+        read(&base, file, Some(b"\0binary\xff"));
+        let root_index = repo_entry(root, "verified-root-");
+        let saved = fs::read(&root_index).unwrap();
+        fs::write(&root_index, b"broken").unwrap();
+        read(&base, file, None);
+        fs::write(&root_index, saved).unwrap();
+        damaged
+            .get_mut(12..raw.len() - base.trim().len() / 2)
+            .unwrap()
+            .fill(0);
+        fs::write(&root_pack, damaged).unwrap();
+        read(&base, file, None);
+        fs::write(&root_pack, raw).unwrap();
         git(
             root,
             &[
@@ -546,7 +564,10 @@ fn read_literal_paths_at_a_pinned_topic_tip() {
         ] {
             read(&tip, OsStr::new(bad), None);
         }
-        fs::remove_file(repo_entry(root, "verified-ref-")).unwrap();
+        let branch_index = repo_entry(root, "verified-ref-");
+        fs::copy(&root_index, &branch_index).unwrap();
+        read(&tip, OsStr::new("sub/change"), Some(b"new\n"));
+        fs::remove_file(branch_index).unwrap();
         read(&tip, OsStr::new("sub/change"), Some(b"new\n"));
         fs::write(packs(root).pop().unwrap(), b"damaged").unwrap();
         read(&tip, file, None);

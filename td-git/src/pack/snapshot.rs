@@ -1,7 +1,7 @@
 //! Derived state for extending a previously verified immutable branch.
 use super::*;
 
-const MAGIC: &[u8; 8] = b"tdgit\0\0\x01";
+const MAGIC: &[u8; 8] = b"tdgit\0\0\x02";
 const HEADER: usize = MAGIC.len() + 32 + 3 * 4 + 8;
 const CHECKSUM: usize = 32;
 
@@ -43,8 +43,127 @@ pub struct CachedIndex {
     pub bytes: Vec<u8>,
 }
 
+// The trusted cache can be searched in place after checking its
+// binding. Each actual lookup still verifies the canonical Git IDs.
+pub(super) struct View<'a> {
+    pub format: Format,
+    pub limits: Limits,
+    records: &'a [u8],
+    order: &'a [[u8; 4]],
+    end: usize,
+}
+
+impl<'a> View<'a> {
+    pub fn open(
+        tip: Id,
+        count: usize,
+        end: usize,
+        digest: &[u8; 32],
+        data: &'a [u8],
+        hash: &impl Fn(Format, &[u8]) -> Id,
+    ) -> Result<Self, Error> {
+        let format = match tip {
+            Id::Sha1(_) => Format::Sha1,
+            Id::Sha256(_) => Format::Sha256,
+        };
+        let size = HEADER + format.width() + count * (format.width() + 9);
+        let (mut input, checksum) = data.split_at_checked(size).ok_or(Error::Index)?;
+        if checksum.len() != CHECKSUM
+            || hash(Format::Sha256, input).as_bytes() != checksum
+            || take(&mut input, MAGIC.len())? != MAGIC
+            || bytes::<32>(&mut input)? != *digest
+            || Id::read(format, &mut input)? != tip
+        {
+            return Err(Error::Index);
+        }
+        let inflation = Inflation {
+            bytes: u32::from_be_bytes(bytes(&mut input)?) as usize,
+            blocks: u32::from_be_bytes(bytes(&mut input)?) as usize,
+        };
+        let links = u32::from_be_bytes(bytes(&mut input)?) as usize;
+        let remaining = u64::from_be_bytes(bytes(&mut input)?);
+        if inflation.bytes > MAX_INFLATED
+            || inflation.blocks > Inflation::new().blocks
+            || links > graph::MAX_LINKS
+            || remaining > MAX_RECONSTRUCTED
+        {
+            return Err(Error::Index);
+        }
+
+        let records = take(&mut input, count * (format.width() + 5))?;
+        let (order, rest) = input.as_chunks::<4>();
+        if order.len() != count || !rest.is_empty() {
+            return Err(Error::Index);
+        }
+        let view = Self {
+            format,
+            limits: Limits {
+                inflation,
+                remaining,
+                links,
+            },
+            records,
+            order,
+            end,
+        };
+        if view.find(tip).map_err(|_| Error::Index)?.kind != Kind::Commit {
+            return Err(Error::Index);
+        }
+        Ok(view)
+    }
+
+    fn record(&self, i: usize) -> Result<Record, Error> {
+        let size = self.format.width() + 5;
+        let pos = i.checked_mul(size).ok_or(Error::Index)?;
+        let end = pos.checked_add(size).ok_or(Error::Index)?;
+        let mut input = self.records.get(pos..end).ok_or(Error::Index)?;
+        let id = Id::read(self.format, &mut input)?;
+        let kind = match byte(&mut input)? {
+            1 => Kind::Commit,
+            2 => Kind::Tree,
+            3 => Kind::Blob,
+            4 => Kind::Tag,
+            _ => return Err(Error::Index),
+        };
+        let offset = u32::from_be_bytes(bytes(&mut input)?) as usize;
+        if !(12..self.end).contains(&offset) {
+            return Err(Error::Index);
+        }
+        Ok(Record { id, kind, offset })
+    }
+
+    pub fn find(&self, id: Id) -> Result<Record, Error> {
+        let mut left = 0;
+        let mut right = self.order.len();
+        while left < right {
+            let mid = (left + right) / 2;
+            let r = self.record(mid)?;
+            match r.id.cmp(&id) {
+                core::cmp::Ordering::Less => left = mid + 1,
+                core::cmp::Ordering::Greater => right = mid,
+                core::cmp::Ordering::Equal => return Ok(r),
+            }
+        }
+        Err(Error::Missing)
+    }
+
+    pub fn extent(&self, offset: usize) -> Result<(Record, usize), Error> {
+        let by_rank = |rank: &[u8; 4]| self.record(u32::from_be_bytes(*rank) as usize);
+        let pos = self
+            .order
+            .binary_search_by_key(&Some(offset), |rank| by_rank(rank).ok().map(|r| r.offset))
+            .map_err(|_| Error::Delta)?;
+        let r = by_rank(self.order.get(pos).ok_or(Error::Index)?)?;
+        let end = match self.order.get(pos + 1) {
+            Some(rank) => by_rank(rank)?.offset,
+            None => self.end,
+        };
+        Ok((r, end))
+    }
+}
+
 impl SnapshotIndex {
-    pub const MAX_SIZE: usize = HEADER + 32 + MAX_ENTRIES * 37 + CHECKSUM;
+    pub const MAX_SIZE: usize = HEADER + 32 + MAX_ENTRIES * 41 + CHECKSUM;
 
     pub(super) fn find(&self, id: Id) -> Option<&Record> {
         let i = self.records.binary_search_by_key(&id, |r| r.id).ok()?;
@@ -75,7 +194,7 @@ impl SnapshotIndex {
         sha256: impl Fn(&[u8]) -> [u8; 32],
     ) -> Result<Vec<u8>, Error> {
         let width = self.tip.as_bytes().len();
-        let size = HEADER + width + self.records.len() * (width + 5) + CHECKSUM;
+        let size = HEADER + width + self.records.len() * (width + 9) + CHECKSUM;
         let mut out = with_capacity_in(admission, size)?;
         let mut add = |bytes: &[u8]| extend_from_slice_in(admission, &mut out, bytes);
         add(MAGIC)?;
@@ -89,7 +208,9 @@ impl SnapshotIndex {
             add(&(n as u32).to_be_bytes())?;
         }
         add(&self.limits.remaining.to_be_bytes())?;
-        for r in &self.records {
+        let mut order = with_capacity_in(admission, self.records.len())?;
+        for (i, r) in self.records.iter().enumerate() {
+            push_in(admission, &mut order, (r.offset as u32, i as u32))?;
             add(r.id.as_bytes())?;
             add(&[match r.kind {
                 Kind::Commit => 1,
@@ -98,6 +219,10 @@ impl SnapshotIndex {
                 Kind::Tag => 4,
             }])?;
             add(&(r.offset as u32).to_be_bytes())?;
+        }
+        order.sort_unstable();
+        for (_, i) in order {
+            add(&i.to_be_bytes())?;
         }
         let checksum = sha256(&out);
         extend_from_slice_in(admission, &mut out, &checksum)?;
@@ -112,64 +237,27 @@ impl SnapshotIndex {
         data: &[u8],
         hash: &impl Fn(Format, &[u8]) -> Id,
     ) -> Result<Self, Error> {
-        let format = match tip {
-            Id::Sha1(_) => Format::Sha1,
-            Id::Sha256(_) => Format::Sha256,
-        };
-        let size = HEADER + format.width() + section.count * (format.width() + 5);
-        let (mut input, checksum) = data.split_at_checked(size).ok_or(Error::Index)?;
-        if checksum.len() != CHECKSUM
-            || hash(Format::Sha256, input).as_bytes() != checksum
-            || take(&mut input, MAGIC.len())? != MAGIC
-            || bytes::<32>(&mut input)? != *digest
-            || Id::read(format, &mut input)? != tip
-        {
-            return Err(Error::Index);
-        }
-        let inflation = Inflation {
-            bytes: u32::from_be_bytes(bytes(&mut input)?) as usize,
-            blocks: u32::from_be_bytes(bytes(&mut input)?) as usize,
-        };
-        let links = u32::from_be_bytes(bytes(&mut input)?) as usize;
-        let remaining = u64::from_be_bytes(bytes(&mut input)?);
-        if inflation.bytes > MAX_INFLATED
-            || inflation.blocks > Inflation::new().blocks
-            || links > graph::MAX_LINKS
-            || remaining > MAX_RECONSTRUCTED
-        {
-            return Err(Error::Index);
-        }
+        let view = View::open(
+            tip,
+            section.count,
+            12 + section.data.len(),
+            digest,
+            data,
+            hash,
+        )?;
         let mut records = with_capacity_in::<Record>(admission, section.count)?;
-        for _ in 0..section.count {
-            let id = Id::read(format, &mut input)?;
-            let kind = match byte(&mut input)? {
-                1 => Kind::Commit,
-                2 => Kind::Tree,
-                3 => Kind::Blob,
-                4 => Kind::Tag,
-                _ => return Err(Error::Index),
-            };
-            let offset = u32::from_be_bytes(bytes(&mut input)?) as usize;
-            if !(12..12 + section.data.len()).contains(&offset)
-                || records.last().is_some_and(|r| r.id >= id)
-            {
+        for i in 0..section.count {
+            let r = view.record(i)?;
+            if records.last().is_some_and(|prev| prev.id >= r.id) {
                 return Err(Error::Index);
             }
-            push_in(admission, &mut records, Record { id, kind, offset })?;
+            push_in(admission, &mut records, r)?;
         }
-        let index = Self {
+        Ok(Self {
             tip,
             records,
-            limits: Limits {
-                inflation,
-                links,
-                remaining,
-            },
-        };
-        if index.find(tip).map(|r| r.kind) != Some(Kind::Commit) {
-            return Err(Error::Index);
-        }
-        Ok(index)
+            limits: view.limits,
+        })
     }
 
     // Add just the transitive old bases to the ordinary delta resolver.

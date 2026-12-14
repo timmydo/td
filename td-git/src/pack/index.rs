@@ -29,18 +29,63 @@ impl<'a> RepoPath<'a> {
     }
 }
 
+type ReadAt<'a> = dyn Fn(usize, &mut [u8]) -> Result<(), Error> + 'a;
+
+enum Source<'a> {
+    Memory(&'a [u8], Index),
+    Pinned(&'a ReadAt<'a>, snapshot::View<'a>),
+}
+
 /// One pinned pack, its verified index and the work remaining for this request.
 pub struct Reader<'a, A, H> {
     admission: &'a A,
-    pack: &'a [u8],
+    source: Source<'a>,
     hash: H,
-    index: Index,
+    format: Format,
     work: Work,
     root: Id,
     prefixes: Vec<usize>,
 }
 
 impl Tip<'_> {
+    /// Read directly from pinned immutable files using trusted verifier
+    /// output and its pack digest from the same metadata snapshot.
+    /// Return None on a cache miss, never retry an object read failure.
+    /// The hash callback must support SHA-256 even for SHA-1 repositories.
+    pub fn indexed_reader<'a, A: Reservations, H: Fn(Format, &[u8]) -> Id>(
+        self,
+        admission: &'a A,
+        prefix: &[u8; 12],
+        size: usize,
+        cache: &'a CachedIndex,
+        read: &'a ReadAt<'a>,
+        hash: H,
+    ) -> Result<Option<Reader<'a, A, H>>, Error> {
+        let tip = Id::from_hex(self.format, self.id).ok_or(Error::Tip)?;
+        let count = self.entry_count(prefix, size)?;
+        let Ok(view) = snapshot::View::open(
+            tip,
+            count,
+            size - self.format.width(),
+            &cache.digest,
+            &cache.bytes,
+            &hash,
+        ) else {
+            return Ok(None);
+        };
+        let mut reader = Reader {
+            admission,
+            source: Source::Pinned(read, view),
+            hash,
+            format: self.format,
+            work: Work::new(),
+            root: tip,
+            prefixes: Vec::new(),
+        };
+        reader.root = reader.commit_tree(tip)?;
+        Ok(Some(reader))
+    }
+
     /// Bind all lookups to this tip. A cache has the same trust and
     /// SHA-256 requirements as extend_snapshot.
     pub fn reader<'a, A: Reservations, H: Fn(Format, &[u8]) -> Id>(
@@ -70,9 +115,9 @@ impl Tip<'_> {
         let index = Index::ordered(admission, self.format, 12 + section.data.len(), records)?;
         let mut reader = Reader {
             admission,
-            pack,
+            source: Source::Memory(pack, index),
             hash,
-            index,
+            format: self.format,
             work: Work::new(),
             root: tip,
             prefixes: Vec::new(),
@@ -84,18 +129,25 @@ impl Tip<'_> {
 
 impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
     fn lookup(&mut self, id: Id, expected: Kind) -> Result<Vec<u8>, Error> {
-        let read = |offset: usize, dst: &mut [u8]| {
-            dst.copy_from_slice(
-                self.pack
-                    .get(offset..)
-                    .and_then(|s| s.get(..dst.len()))
-                    .ok_or(Error::Read)?,
-            );
-            Ok(())
+        let (kind, body) = match &self.source {
+            Source::Memory(pack, index) => index.lookup_in(
+                self.admission,
+                id,
+                |offset, dst| {
+                    dst.copy_from_slice(
+                        pack.get(offset..)
+                            .and_then(|s| s.get(..dst.len()))
+                            .ok_or(Error::Read)?,
+                    );
+                    Ok(())
+                },
+                &self.hash,
+                &mut self.work,
+            )?,
+            Source::Pinned(read, view) => {
+                view.lookup_in(self.admission, id, *read, &self.hash, &mut self.work)?
+            }
         };
-        let (kind, body) =
-            self.index
-                .lookup_in(self.admission, id, read, &self.hash, &mut self.work)?;
         if kind != expected {
             return Err(Error::WrongKind);
         }
@@ -104,7 +156,7 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
 
     fn commit_tree(&mut self, id: Id) -> Result<Id, Error> {
         let commit = self.lookup(id, Kind::Commit)?;
-        Ok(crate::object::Commit::parse(self.index.format, &commit)
+        Ok(crate::object::Commit::parse(self.format, &commit)
             .ok_or(Error::Malformed(Kind::Commit))?
             .tree)
     }
@@ -125,7 +177,7 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
             tree(
                 self.admission,
                 &mut self.prefixes,
-                self.index.format,
+                self.format,
                 &body,
                 |entry| {
                     if entry.name == part {
@@ -342,14 +394,6 @@ impl Index {
         })
     }
 
-    fn named(&self, id: Id) -> Result<usize, Error> {
-        let i = self
-            .records
-            .binary_search_by_key(&id, |r| r.id)
-            .map_err(|_| Error::Missing)?;
-        Ok(self.records.get(i).ok_or(Error::Index)?.offset)
-    }
-
     /// Read only the named entry and its chain. The callback fills the
     /// supplied buffer from an absolute byte offset in the pinned pack.
     pub fn lookup(
@@ -361,6 +405,56 @@ impl Index {
     ) -> Result<(Kind, Vec<u8>), Error> {
         self.lookup_in(admission, id, read, &hash, &mut Work::new())
     }
+}
+
+impl Directory for Index {
+    fn format(&self) -> Format {
+        self.format
+    }
+    fn named(&self, id: Id) -> Result<usize, Error> {
+        let i = self
+            .records
+            .binary_search_by_key(&id, |r| r.id)
+            .map_err(|_| Error::Missing)?;
+        Ok(self.records.get(i).ok_or(Error::Index)?.offset)
+    }
+
+    fn extent(&self, offset: usize) -> Result<(Record, usize), Error> {
+        let pos = self
+            .offsets
+            .binary_search_by_key(&offset, |r| r.0)
+            .map_err(|_| Error::Delta)?;
+        let (_, i) = *self.offsets.get(pos).ok_or(Error::Index)?;
+        let record = *self.records.get(i).ok_or(Error::Index)?;
+        let end = self.offsets.get(pos + 1).map_or(self.end, |next| next.0);
+        Ok((record, end))
+    }
+}
+
+impl Directory for snapshot::View<'_> {
+    fn format(&self) -> Format {
+        self.format
+    }
+    fn named(&self, id: Id) -> Result<usize, Error> {
+        Ok(self.find(id)?.offset)
+    }
+    fn extent(&self, offset: usize) -> Result<(Record, usize), Error> {
+        let (r, end) = self.extent(offset)?;
+        Ok((
+            Record {
+                id: r.id,
+                offset,
+                crc: None,
+            },
+            end,
+        ))
+    }
+}
+
+trait Directory {
+    fn format(&self) -> Format;
+    fn named(&self, id: Id) -> Result<usize, Error>;
+    fn extent(&self, offset: usize) -> Result<(Record, usize), Error>;
 
     fn lookup_in(
         &self,
@@ -371,16 +465,14 @@ impl Index {
         work: &mut Work,
     ) -> Result<(Kind, Vec<u8>), Error> {
         let mut offset = self.named(id)?;
+        let mut wanted = Some(id);
         let mut deltas = Vec::new();
         let mut scratch = Vec::new();
         let (kind, mut body, mut expected) = loop {
-            let pos = self
-                .offsets
-                .binary_search_by_key(&offset, |r| r.0)
-                .map_err(|_| Error::Delta)?;
-            let (_, i) = *self.offsets.get(pos).ok_or(Error::Index)?;
-            let record = self.records.get(i).ok_or(Error::Index)?;
-            let end = self.offsets.get(pos + 1).map_or(self.end, |next| next.0);
+            let (record, end) = self.extent(offset)?;
+            if wanted.is_some_and(|id| id != record.id) {
+                return Err(Error::Index);
+            }
             let len = end.checked_sub(offset).ok_or(Error::Index)?;
             work.packed = work.packed.checked_sub(len).ok_or(Error::Limit)?;
             td_alloc::resize_in(admission, &mut scratch, len, 0)?;
@@ -391,7 +483,7 @@ impl Index {
             let mut input = scratch.as_slice();
             let (base, data) = entry(
                 admission,
-                self.format,
+                self.format(),
                 &mut input,
                 offset,
                 &mut work.inflation,
@@ -399,10 +491,10 @@ impl Index {
             if !input.is_empty() {
                 return Err(Error::Checksum);
             }
-            offset = match base {
+            (offset, wanted) = match base {
                 Base::Whole(kind) => break (kind, data, record.id),
-                Base::Offset(at) => at,
-                Base::Reference(base) => self.named(base).map_err(|_| Error::Delta)?,
+                Base::Offset(at) => (at, None),
+                Base::Reference(base) => (self.named(base).map_err(|_| Error::Delta)?, Some(base)),
             };
             if deltas.len() == usize::from(MAX_DEPTH) {
                 return Err(Error::Limit);
@@ -415,7 +507,7 @@ impl Index {
                 .remaining
                 .checked_sub(body.len() as u64)
                 .ok_or(Error::Limit)?;
-            if identify(admission, &mut scratch, self.format, hash, kind, &body)? != expected {
+            if identify(admission, &mut scratch, self.format(), hash, kind, &body)? != expected {
                 return Err(Error::Checksum);
             }
             let Some((target, program)) = deltas.pop() else {
@@ -456,7 +548,7 @@ mod tests {
         let data = mixed();
         let rows = TIP.verify_pack(&a, &data, hash).unwrap();
         let bytes = TIP.encode_index(&a, &data, hash, &rows).unwrap();
-        let index = Index::open(
+        let mut index = Index::open(
             &a,
             TIP,
             &bytes,
@@ -490,6 +582,24 @@ mod tests {
             }
             assert_eq!(lookup(&mut work).unwrap().1, b"ab");
             assert_eq!(lookup(&mut work), Err(Error::Limit));
+        }
+        // An inconsistent name table must not redirect a lookup or a
+        // REF_DELTA dependency to a different, correctly hashed object.
+        let other = index.named(Id::Sha1([3; 20])).unwrap();
+        index.records.first_mut().unwrap().offset = other;
+        for n in [1, 2] {
+            assert_eq!(
+                index.lookup(
+                    &a,
+                    Id::Sha1([n; 20]),
+                    |at, dst| {
+                        dst.copy_from_slice(data.get(at..at + dst.len()).unwrap());
+                        Ok(())
+                    },
+                    hash
+                ),
+                Err(Error::Index)
+            );
         }
     }
 }

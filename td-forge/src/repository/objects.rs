@@ -78,6 +78,25 @@ impl Read for Snapshot<'_> {
 }
 
 impl Snapshot<'_> {
+    fn read_at(&self, offset: usize, out: &mut [u8]) -> Result<(), pack::Error> {
+        let start = self.prefix.len();
+        let mut at = offset.checked_sub(start).ok_or(pack::Error::Read)?;
+        for file in self.bodies.0.iter().rev() {
+            let len = file.limit() as usize;
+            if at < len {
+                if out.len() > len - at {
+                    return Err(pack::Error::Read);
+                }
+                return file
+                    .get_ref()
+                    .read_exact_at(out, (start + at) as u64)
+                    .map_err(|_| pack::Error::Read);
+            }
+            at -= len;
+        }
+        Err(pack::Error::Read)
+    }
+
     fn header(&self) -> io::Result<[u8; 12]> {
         if let Some(prefix) = self.prefix.first_chunk() {
             return Ok(*prefix);
@@ -430,10 +449,19 @@ impl Objects {
         limit: usize,
     ) -> Result<Vec<u8>, Failure> {
         let (mut snapshot, size) = self.pin(admission, head, limit)?;
+        Self::assemble(admission, head, &mut snapshot, size)
+    }
+
+    fn assemble(
+        admission: &impl Reservations,
+        head: &Head,
+        snapshot: &mut Snapshot<'_>,
+        size: u64,
+    ) -> Result<Vec<u8>, Failure> {
         let mut bytes =
             td_alloc::filled_vec(admission, size as usize, 0).map_err(pack::Error::from)?;
         let mut out = bytes.as_mut_slice();
-        Self::verify_snapshot(head, &mut snapshot, &mut out)?;
+        Self::verify_snapshot(head, snapshot, &mut out)?;
         if !out.is_empty() {
             return Err(invalid().into());
         }
@@ -480,7 +508,45 @@ impl Objects {
         Ok((id, pack))
     }
 
-    pub fn verified_input(
+    pub fn inspect<A: Reservations>(
+        &self,
+        admission: &A,
+        head: &Head,
+        tip: td_git::Tip<'_>,
+        inspect: impl FnOnce(&mut pack::Reader<'_, A, fn(Format, &[u8]) -> Id>) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
+        let (mut snapshot, size) = self.pin(admission, head, pack::MAX_PACK)?;
+        let hash: fn(Format, &[u8]) -> Id = hash;
+        if let Some(cache) = self.cache(admission, head, tip.reference())? {
+            let prefix = snapshot.header()?;
+            let read = |offset, dst: &mut [u8]| snapshot.read_at(offset, dst);
+            if let Some(mut reader) = timed("indexed-reader", || {
+                tip.indexed_reader(admission, &prefix, size as usize, &cache, &read, hash)
+            })? {
+                return inspect(&mut reader);
+            }
+        }
+        let bytes = timed("verify-and-assemble", || {
+            Self::assemble(admission, head, &mut snapshot, size)
+        })?;
+        let mut reader = timed("reader", || tip.reader(admission, &bytes, None, hash))?;
+        inspect(&mut reader)
+    }
+
+    fn cache(
+        &self,
+        admission: &impl Reservations,
+        base: &Head,
+        name: &str,
+    ) -> Result<Option<pack::CachedIndex>, Failure> {
+        match timed("read-index", || self.read_index(admission, base, name)) {
+            Ok(cache) => Ok(Some(cache)),
+            Err(Failure::Io(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn verified_input(
         &self,
         admission: &impl Reservations,
         base: &Head,
@@ -490,11 +556,7 @@ impl Objects {
         let snapshot = timed("verify-and-assemble", || {
             self.load_snapshot(admission, base, limit)
         })?;
-        let cache = match timed("read-index", || self.read_index(admission, base, name)) {
-            Ok(cache) => Some(cache),
-            Err(Failure::Io(_)) => None,
-            Err(e) => return Err(e),
-        };
+        let cache = self.cache(admission, base, name)?;
         Ok((snapshot, cache))
     }
 
@@ -773,6 +835,14 @@ mod tests {
         fs::write(&root, &raw).unwrap();
         let (mut reader, n) = objects.snapshot(&a, &head, size).ok().unwrap();
         assert_eq!(n, size as u64);
+        let mut buf = [0; 4];
+        reader.read_at(12, &mut buf).unwrap();
+        assert_eq!(&buf, b"base");
+        reader.read_at(17, &mut buf).unwrap();
+        assert_eq!(&buf, b"more");
+        for bad in [11, 13, 18, 21, usize::MAX] {
+            assert_eq!(reader.read_at(bad, &mut buf), Err(pack::Error::Read));
+        }
         let mut actual = vec![0; 12];
         reader.read_exact(&mut actual).unwrap();
         assert_eq!(reader.read(&mut []).unwrap(), 0);
