@@ -251,11 +251,22 @@ impl Connection {
 
     /// Sends a request whose body is whole words.
     pub fn words(&mut self, object: u32, opcode: u16, words: &[u32]) -> Result<()> {
-        let mut body = Builder::new();
+        self.words_with(&STORAGE, object, opcode, words, None)
+    }
+
+    pub(crate) fn words_with(
+        &mut self,
+        admission: &(dyn td_alloc::Reservations + Sync),
+        object: u32,
+        opcode: u16,
+        words: &[u32],
+        file: Option<&File>,
+    ) -> Result<()> {
+        let mut body = Builder::new_in(admission);
         for word in words {
             body.u32(*word);
         }
-        self.send(object, opcode, body, None)
+        self.send(object, opcode, body, file)
     }
 
     /// The next complete event, if the pending bytes hold one.

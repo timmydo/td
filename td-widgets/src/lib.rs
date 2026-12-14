@@ -47,6 +47,7 @@ pub mod menus;
 pub mod messages;
 pub mod outbox;
 pub mod pointer;
+pub mod present;
 pub mod prose;
 pub mod raster;
 #[path = "../../td-compositor/src/reportable.rs"]

@@ -29,6 +29,7 @@ use td_widgets::client::{
     preferred_scale_in, seat_message, unexpected_event_in, Dispatch, DisplayMessage, FrameSlot,
     Globals, KeyboardMessage, Objects, SeatMessage,
 };
+use td_widgets::present::Layout;
 
 static EVENT_STORAGE: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 
@@ -47,7 +48,6 @@ pub use td_widgets::client::{
 };
 /// The first buffer must be submitted this soon after the registry request.
 pub const INITIAL_DEADLINE: Duration = Duration::from_secs(20);
-const CURSOR_BYTES: usize = CURSOR_WIDTH * CURSOR_HEIGHT * 4;
 
 /// One SHM buffer over its own unlinked backing file.
 pub struct Buffer {
@@ -1317,7 +1317,7 @@ impl<T: Tag> Client<T> {
         }
         let file = match self
             .cursor_retry
-            .backing(&self.temporary, CURSOR_BYTES)
+            .backing(&self.temporary, Layout::CURSOR.bytes())
             .and_then(|file| {
                 write_pixels(&file, &cursor_pixels(), 0, "write Wayland cursor")?;
                 Ok(file)
@@ -1336,20 +1336,9 @@ impl<T: Tag> Client<T> {
         let surface = self.allocate_kind(Kind::CursorSurface)?;
         let pool = self.allocate_kind(Kind::Pool)?;
         let buffer = self.allocate_kind(Kind::CursorBuffer)?;
-        let (width, height, stride) = (
-            CURSOR_WIDTH as u32,
-            CURSOR_HEIGHT as u32,
-            (CURSOR_WIDTH * 4) as u32,
-        );
         self.connection.words(COMPOSITOR, 0, &[surface])?;
-        let mut body = Builder::new();
-        body.u32(pool);
-        body.u32(CURSOR_BYTES as u32);
-        self.connection.send(SHM, 0, body, Some(&file))?;
-        self.connection
-            .words(pool, 0, &[buffer, 0, width, height, stride, 0])?;
-        self.connection.words(pool, 1, &[])?;
-        self.retire(pool)?;
+        self.publish_buffer(Layout::CURSOR, pool, buffer, &file)?;
+        let (width, height) = (CURSOR_WIDTH as u32, CURSOR_HEIGHT as u32);
         // Establish the cursor role before publishing its first buffer.
         self.connection.words(device, 0, &[serial, surface, 0, 0])?;
         self.connection.words(surface, 1, &[buffer, 0, 0])?;
@@ -1432,7 +1421,8 @@ impl<T: Tag> Client<T> {
             (!b.busy).then_some(b.size())
         })
         .map_err(event_error)?;
-        let size = surface.width * surface.height * 4;
+        let layout = Layout::frame(surface).map_err(event_error)?;
+        let size = layout.bytes();
         let reusable = match slot {
             FrameSlot::Wait => return Ok(false),
             FrameSlot::Reuse(index) => Some(index),
@@ -1517,7 +1507,7 @@ impl<T: Tag> Client<T> {
         }
         self.frame_retry.deadline = None;
         let index = if let Some(file) = fresh {
-            self.create_buffer(width, height, size, file)?
+            self.create_buffer(layout, file)?
         } else {
             reusable.ok_or("buffer slot")?
         };
@@ -1577,40 +1567,26 @@ impl<T: Tag> Client<T> {
         Ok(())
     }
 
-    /// Creates the pool and buffer for one `width` by `height` frame of
-    /// `size` bytes, which `present` validated.
-    fn create_buffer(
+    fn publish_buffer(
         &mut self,
-        width: usize,
-        height: usize,
-        size: usize,
-        file: File,
-    ) -> Result<usize> {
+        layout: Layout,
+        pool: u32,
+        buffer: u32,
+        file: &File,
+    ) -> Result<()> {
+        layout.publish(pool, buffer, file, |id, opcode, words, right| {
+            self.connection
+                .words_with(&EVENT_STORAGE, id, opcode, words, right)
+        })?;
+        self.retire(pool)
+    }
+
+    fn create_buffer(&mut self, layout: Layout, file: File) -> Result<usize> {
+        let (width, height) = layout.extent();
+        let size = layout.bytes();
         let pool = self.allocate_kind(Kind::Pool)?;
         let buffer = self.allocate_kind(Kind::Buffer)?;
-        let mut body = Builder::new();
-        body.u32(pool);
-        body.u32(
-            u32::try_from(size).map_err(|e| diagnostic_in(&EVENT_STORAGE, format_args!("{e}")))?,
-        );
-        self.connection.send(SHM, 0, body, Some(&file))?;
-        self.connection.words(
-            pool,
-            0,
-            &[
-                buffer,
-                0,
-                u32::try_from(width)
-                    .map_err(|e| diagnostic_in(&EVENT_STORAGE, format_args!("{e}")))?,
-                u32::try_from(height)
-                    .map_err(|e| diagnostic_in(&EVENT_STORAGE, format_args!("{e}")))?,
-                u32::try_from(width * 4)
-                    .map_err(|e| diagnostic_in(&EVENT_STORAGE, format_args!("{e}")))?,
-                1,
-            ],
-        )?;
-        self.connection.words(pool, 1, &[])?;
-        self.retire(pool)?;
+        self.publish_buffer(layout, pool, buffer, &file)?;
         let index = self.buffers.len();
         td_alloc::push_in(
             &EVENT_STORAGE,

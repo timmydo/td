@@ -1843,6 +1843,10 @@ and the packed RGB body from the original XRGB storage.
   three buffer slots at startup. The no_std `td-widgets::client::frame_slot`
   checks the raster extent and selects among these slots using only the
   sizes of released buffers. At most three backing files stay live.
+  The no_std `td_widgets::present::Layout` supplies the pool size, stride
+  and pixel format for both XRGB frames and the ARGB cursor. Only the
+  first request borrows the file. The host retires the pool id after
+  sending the buffer creation and pool destruction requests.
   A submitted buffer is immutable until
   `wl_buffer.release`, a frame callback does not release it, a free buffer
   of the frame's pixel extent is preferred (the extent alone sizes the pool,
