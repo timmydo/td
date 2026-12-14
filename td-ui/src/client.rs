@@ -25,7 +25,8 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use td_widgets::client::{
-    frame_slot, keyboard_message, FrameSlot, Globals, KeyboardMessage, Objects,
+    display_message, frame_slot, keyboard_message, unexpected_event_in, DisplayMessage, FrameSlot,
+    Globals, KeyboardMessage, Objects,
 };
 
 static EVENT_STORAGE: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
@@ -574,9 +575,12 @@ impl<T: Tag> Client<T> {
     /// Binds the lowest-numbered global called `name` offering at least
     /// `version` as `id`, and marks it required.
     pub fn bind(&mut self, name: &str, version: u32, id: u32) -> Result<()> {
-        let (global, _) = self
-            .find_global(name, version)
-            .ok_or_else(|| format!("required Wayland global {name} v{version} is missing"))?;
+        let (global, _) = self.find_global(name, version).ok_or_else(|| {
+            diagnostic_in(
+                &EVENT_STORAGE,
+                format_args!("required Wayland global {name} v{version} is missing"),
+            )
+        })?;
         td_alloc::reserve_vec(&EVENT_STORAGE, &mut self.required, 1).map_err(|_| String::new())?;
         self.bind_global(global, name, version, id)?;
         td_alloc::push_in(&EVENT_STORAGE, &mut self.required, global).map_err(|_| String::new())
@@ -833,7 +837,12 @@ impl<T: Tag> Client<T> {
                 device: Some(device),
                 ..
             }) => (*manager, *device),
-            _ => return Err(format!("no {} device", board.name())),
+            _ => {
+                return Err(diagnostic_in(
+                    &EVENT_STORAGE,
+                    format_args!("no {} device", board.name()),
+                ))
+            }
         };
         let source = self.allocate_kind(Kind::DataSource(board))?;
         self.connection.words(manager, 0, &[source])?;
@@ -1075,10 +1084,12 @@ impl<T: Tag> Client<T> {
         let active = self.board(board).and_then(|d| d.source) == Some(id);
         Ok(match event {
             SourceRef::Send(mime) => {
-                let right = self
-                    .connection
-                    .pop_descriptor()
-                    .ok_or_else(|| format!("missing {} destination", board.name()))?;
+                let right = self.connection.pop_descriptor().ok_or_else(|| {
+                    diagnostic_in(
+                        &EVENT_STORAGE,
+                        format_args!("missing {} destination", board.name()),
+                    )
+                })?;
                 let supported = mime.eq_ignore_ascii_case(UTF8) || mime.eq_ignore_ascii_case(PLAIN);
                 if active && supported {
                     outcome(board, ClipboardEvent::Send(right))
@@ -1636,19 +1647,23 @@ impl<T: Tag> Client<T> {
         }
         let mut cursor = Cursor::new(&message.payload);
         let handled = match (message.object, message.opcode) {
-            (DISPLAY, 0) => {
-                let object = cursor.u32()?;
-                let code = cursor.u32()?;
-                let detail = cursor.string()?;
-                return Err(format!(
-                    "Wayland protocol error on object {object}, code {code}: {detail:?}"
-                ));
-            }
-            (DISPLAY, 1) => {
-                let id = cursor.u32()?;
-                cursor.finish()?;
-                self.objects.delete(id).map_err(event_error)?;
-                return Ok(Handled::Done);
+            (DISPLAY, _) => {
+                match display_message(&EVENT_STORAGE, message)? {
+                    DisplayMessage::ProtocolError {
+                        object,
+                        code,
+                        detail,
+                    } => return Err(diagnostic_in(
+                        &EVENT_STORAGE,
+                        format_args!(
+                            "Wayland protocol error on object {object}, code {code}: {detail:?}"
+                        ),
+                    )),
+                    DisplayMessage::Delete(id) => {
+                        self.objects.delete(id).map_err(event_error)?;
+                        return Ok(Handled::Done);
+                    }
+                }
             }
             (REGISTRY, 0) => {
                 self.globals.announce_in(&EVENT_STORAGE, &message.payload)?;
@@ -1819,12 +1834,7 @@ impl<T: Tag> Client<T> {
                 return Ok(Handled::Done);
             }
             (id, _) if matches!(self.kind(id)?, Kind::App(_)) => return Ok(Handled::Unhandled),
-            _ => {
-                return Err(format!(
-                    "unexpected Wayland event {}:{}",
-                    message.object, message.opcode
-                ));
-            }
+            _ => return Err(unexpected_event_in(&EVENT_STORAGE, message)),
         };
         cursor.finish()?;
         Ok(handled)

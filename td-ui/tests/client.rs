@@ -549,13 +549,15 @@ fn invalid_events_are_errors_and_ids_wait_for_delete() {
     b.u32(TOPLEVEL);
     b.u32(3);
     b.string("bad role").unwrap();
-    let error = wire::take(&mut b.message(DISPLAY, 0).unwrap())
+    let mut error = wire::take(&mut b.message(DISPLAY, 0).unwrap())
         .unwrap()
         .unwrap();
     assert_eq!(
-        p.event(error).unwrap_err(),
+        p.client.handle(&error, 0).unwrap_err(),
         "Wayland protocol error on object 9, code 3: \"bad role\""
     );
+    error.payload.extend_from_slice(&[0; 4]);
+    assert!(p.event(error).unwrap_err().contains("trailing"));
     configure(&mut p, 1, 1);
     assert_eq!(p.size, (1, 1));
     // An axis past the raster's ceiling is refused before any request.

@@ -4032,7 +4032,6 @@ td-txt/src/util.rs	allocation-macro	2
 td-txt/src/util.rs	direct-reservation	2
 td-txt/src/util.rs	unchecked-growth-or-clone	41
 td-ui/src/client.rs	allocating-conversion	2
-td-ui/src/client.rs	allocation-macro	5
 td-ui/src/control_socket.rs	allocating-constructor	2
 td-ui/src/control_socket.rs	allocating-conversion	5
 td-ui/src/control_socket.rs	allocation-macro	3

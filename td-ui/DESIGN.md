@@ -1814,6 +1814,9 @@ and the packed RGB body from the original XRGB storage.
   registry entries of at most 256 bytes each; an invalid event, an
   unexpected `delete_id`, a protocol error, or the removal of a required
   global the consumer does not forget ends the connection with a diagnostic.
+  The no_std `td_widgets::client::display_message` checks the whole
+  event before returning a borrowed protocol error or an id to release.
+  Diagnostics use the client's allowance, with an empty string on refusal.
   At most 256 events are dispatched before the turn ends and draws again.
   The first buffer must be submitted within 20 seconds of the registry
   request; after it a hidden surface may wait indefinitely for its frame

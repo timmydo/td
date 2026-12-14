@@ -403,6 +403,46 @@ pub fn keymap_in(
     Keymap::parse(source).map_err(|err| err.message_in(admission))
 }
 
+/// Decoded only after the entire display event has been validated.
+#[derive(Debug, Eq, PartialEq)]
+pub enum DisplayMessage<'a> {
+    ProtocolError {
+        object: u32,
+        code: u32,
+        detail: &'a str,
+    },
+    Delete(u32),
+}
+
+pub fn display_message<'a>(
+    admission: &'a (dyn td_alloc::Reservations + Sync),
+    message: &'a Message,
+) -> Result<DisplayMessage<'a>, String> {
+    let mut cursor = Cursor::new_in(admission, &message.payload);
+    let event = match message.opcode {
+        0 => DisplayMessage::ProtocolError {
+            object: cursor.u32()?,
+            code: cursor.u32()?,
+            detail: cursor.string_ref()?,
+        },
+        1 => DisplayMessage::Delete(cursor.u32()?),
+        _ => return Err(unexpected_event_in(admission, message)),
+    };
+    cursor.finish()?;
+    Ok(event)
+}
+
+pub fn unexpected_event_in(admission: &dyn td_alloc::Reservations, message: &Message) -> String {
+    td_alloc::format_in(
+        admission,
+        format_args!(
+            "unexpected Wayland event {}:{}",
+            message.object, message.opcode
+        ),
+    )
+    .unwrap_or_default()
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum KeyboardMessage<'a> {
     Map(u32, u32),
@@ -655,6 +695,41 @@ mod tests {
         globals.remove(1);
         globals.announce_in(&unlimited, &extra).unwrap();
         assert_eq!(globals.advertised().count(), GLOBALS);
+    }
+
+    #[test]
+    fn display_detail_is_borrowed_and_both_events_require_exact_bodies() {
+        let none = td_alloc::Alloc::new(0);
+        let unlimited = td_alloc::Alloc::UNLIMITED;
+        let mut error = event(0, &[9, 3, 4, u32::from_ne_bytes(*b"bad\0")]);
+        assert_eq!(
+            display_message(&none, &error),
+            Ok(DisplayMessage::ProtocolError {
+                object: 9,
+                code: 3,
+                detail: "bad"
+            })
+        );
+        let mut delete = event(1, &[23]);
+        assert_eq!(
+            display_message(&none, &delete),
+            Ok(DisplayMessage::Delete(23))
+        );
+        for message in [&mut error, &mut delete] {
+            message.payload.extend_from_slice(&[0; 4]);
+            assert_eq!(display_message(&none, message), Err(String::new()));
+            assert!(display_message(&unlimited, message)
+                .unwrap_err()
+                .contains("trailing"));
+        }
+        for bad in [
+            event(0, &[1, 2, 0]),
+            event(0, &[1, 2, 4, u32::from_ne_bytes(*b"bad!")]),
+            event(1, &[]),
+            event(9, &[]),
+        ] {
+            assert_eq!(display_message(&none, &bad), Err(String::new()));
+        }
     }
 
     fn event(opcode: u16, words: &[u32]) -> Message {

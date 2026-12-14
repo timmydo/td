@@ -723,14 +723,10 @@ impl<H: Handler> App for Window<'_, H> {
                 .unwrap_or_default())
             }
             Handled::Unhandled => {
-                return Err(td_alloc::format_in(
+                return Err(td_widgets::client::unexpected_event_in(
                     &WINDOW_STORAGE,
-                    format_args!(
-                        "unexpected Wayland event {}:{}",
-                        message.object, message.opcode
-                    ),
-                )
-                .unwrap_or_default())
+                    &message,
+                ))
             }
             // Input already in the socket can precede the recovered frame.
             // The compositor orders its callback among those input events.
