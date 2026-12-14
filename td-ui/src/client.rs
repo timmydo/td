@@ -268,7 +268,7 @@ impl PoolRetry {
                 Ok(false) => {}
             }
         }
-        try_backing_file(directory, size)
+        try_backing_file(&EVENT_STORAGE, directory, size)
     }
 
     fn failed(

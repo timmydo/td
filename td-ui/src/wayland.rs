@@ -424,26 +424,39 @@ pub fn backing_file_in(
     directory: &Path,
     size: usize,
 ) -> Result<File> {
-    try_backing_file(directory, size).map_err(|e| e.into_message(admission, directory))
+    try_backing_file(&STORAGE, directory, size).map_err(|e| e.into_message(admission, directory))
 }
 
 pub(crate) fn try_backing_file(
+    storage: &dyn td_alloc::Reservations,
     directory: &Path,
     size: usize,
 ) -> std::result::Result<File, PoolError> {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let mut bytes = Vec::new();
+    let pid = std::process::id();
     for _ in 0..64 {
         let serial = NEXT_FILE
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| PoolError::Other("pool name counter exhausted"))?;
-        let path = directory.join(format!(".td-ui-shm-{}-{serial}", std::process::id()));
+        bytes.clear();
+        td_widgets::endpoint::pool_path_in(
+            storage,
+            &mut bytes,
+            directory.as_os_str().as_bytes(),
+            pid,
+            serial,
+        )
+        .map_err(|_| PoolError::Other(""))?;
         match OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(&path)
+            .open(std::ffi::OsStr::from_bytes(&bytes))
         {
             Ok(file) => {
+                let path = PathBuf::from(OsString::from_vec(bytes));
                 return unlink_and_size(path, file, size);
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
