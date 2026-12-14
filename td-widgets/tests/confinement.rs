@@ -208,6 +208,7 @@ mod test_fonts;"#;
                     | "prose/pages.rs"
                     | "raster.rs"
                     | "text.rs"
+                    | "theme.rs"
                     | "transfer.rs"
                     | "typeface.rs"
                     | "window.rs"

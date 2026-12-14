@@ -4051,8 +4051,6 @@ td-ui/src/pinned_face.rs	allocating-conversion	2
 td-ui/src/pinned_face.rs	allocation-macro	3
 td-ui/src/pinned_face.rs	unchecked-growth-or-clone	1
 td-ui/src/sys.rs	unchecked-growth-or-clone	1
-td-ui/src/theme.rs	allocating-conversion	2
-td-ui/src/theme.rs	allocation-macro	1
 td-ui/src/theme_file.rs	allocating-conversion	1
 td-ui/src/theme_file.rs	allocation-macro	5
 td-ui/src/theme_file.rs	unchecked-growth-or-clone	1

@@ -12,17 +12,6 @@ use std::path::PathBuf;
 
 pub use td_widgets::theme::*;
 
-/// The file a program's theme is kept in, under its own directory in the
-/// configuration home.
-pub const FILE: &str = "theme";
-/// The longest program id a path is built for.
-pub const MAX_APP_ID: usize = 64;
-
-/// What the file holds for `theme`.
-pub fn text(theme: &Theme) -> String {
-    format!("{}\n", theme.name)
-}
-
 /// Where program `app_id` keeps its theme, given `XDG_CONFIG_HOME` and
 /// `HOME`: `FILE` in the program's directory under the configuration home
 /// (`XDG_CONFIG_HOME`, else `HOME/.config`), beside the `config.toml`
@@ -31,17 +20,16 @@ pub fn text(theme: &Theme) -> String {
 /// name of at most `MAX_APP_ID` ASCII letters, digits, `-`, `_` and `.`,
 /// not beginning with `.`, has no file.
 pub fn path(config_home: Option<&OsStr>, home: Option<&OsStr>, app_id: &str) -> Option<PathBuf> {
-    let plain = !app_id.is_empty()
-        && app_id.len() <= MAX_APP_ID
-        && !app_id.starts_with('.')
-        && app_id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
-    if !plain {
-        return None;
-    }
-    let base = crate::xdg::dir(crate::xdg::Base::Config, config_home, home)?;
-    Some(base.join(app_id).join(FILE))
+    let admission = td_alloc::Alloc::UNLIMITED;
+    file_path_in(
+        &admission,
+        crate::xdg::bytes(config_home),
+        crate::xdg::bytes(home),
+        app_id,
+    )
+    .ok()
+    .flatten()
+    .map(crate::xdg::path_buf)
 }
 
 #[cfg(test)]
@@ -111,7 +99,7 @@ mod tests {
             (12, 13, 390),
             (3, 13, 140),
         ];
-        for theme in THEMES {
+        for &theme in THEMES {
             for (fore, ground, least) in pairs {
                 let got = contrast(theme.colors[fore], theme.colors[ground]);
                 assert!(
@@ -173,7 +161,7 @@ mod tests {
 
     #[test]
     fn the_file_names_one_theme() {
-        for theme in THEMES {
+        for &theme in THEMES {
             assert_eq!(parse(text(theme).as_bytes()), Some(theme));
             assert_eq!(named(theme.name), Some(theme));
         }

@@ -3,6 +3,7 @@
 
 pub use td_draw::palette::{KEYS, ROLES};
 use td_draw::{GlyphStyle, Primitive};
+use td_std::{string::String, vec::Vec};
 
 /// The chord that moves a window to the next theme. No consumer
 /// and no editor key profile binds it, so the window keeps it; the editor
@@ -10,6 +11,54 @@ use td_draw::{GlyphStyle, Primitive};
 pub const CHORD: &str = "F12";
 /// The most bytes the file is read for: a name, a newline and room.
 pub const MAX_FILE_BYTES: usize = 64;
+
+/// File and directory names relative to the configuration home.
+pub const FILE: &str = "theme";
+pub const MAX_APP_ID: usize = 64;
+
+/// A single plain program id owns the directory. The caller supplies
+/// the two environment values, including any non-UTF-8 path bytes.
+pub fn file_path_in(
+    admission: &dyn td_alloc::Reservations,
+    config_home: Option<&[u8]>,
+    home: Option<&[u8]>,
+    app_id: &str,
+) -> Result<Option<Vec<u8>>, td_alloc::Error> {
+    let plain = !app_id.is_empty()
+        && app_id.len() <= MAX_APP_ID
+        && !app_id.starts_with('.')
+        && app_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    if !plain {
+        return Ok(None);
+    }
+    crate::xdg::Base::Config.path_in(admission, config_home, home, &[app_id, FILE])
+}
+
+/// Emit the complete file directly to a caller's sink.
+pub fn write_text<E>(theme: &Theme, mut write: impl FnMut(&str) -> Result<(), E>) -> Result<(), E> {
+    write(theme.name)?;
+    write("\n")
+}
+
+pub fn text_in(
+    admission: &dyn td_alloc::Reservations,
+    theme: &Theme,
+) -> Result<String, td_alloc::Error> {
+    let mut text = String::new();
+    td_alloc::reserve_string_in(admission, &mut text, theme.name.len().saturating_add(1))?;
+    write_text(theme, |part| {
+        td_alloc::push_str_in(admission, &mut text, part)
+    })?;
+    Ok(text)
+}
+
+/// Owned file contents, empty on allocation refusal.
+pub fn text(theme: &Theme) -> String {
+    let admission = td_alloc::Alloc::UNLIMITED;
+    text_in(&admission, theme).unwrap_or_default()
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Theme {
@@ -66,7 +115,7 @@ pub static EMBER: Theme = Theme {
 
 /// Every theme, in the order the chord moves through them; the first is
 /// the default.
-pub static THEMES: [&Theme; 6] = [&SAND, &HARBOR, &MOSS, &ROSE, &DUSK, &EMBER];
+pub static THEMES: &[&Theme] = &[&SAND, &HARBOR, &MOSS, &ROSE, &DUSK, &EMBER];
 
 impl Theme {
     /// `color` as this theme draws it: a palette colour becomes the
@@ -140,4 +189,41 @@ pub fn parse(bytes: &[u8]) -> Option<&'static Theme> {
         return None;
     }
     named(core::str::from_utf8(bytes).ok()?.trim_ascii())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use td_alloc::Alloc;
+
+    #[test]
+    fn theme_paths_validate_before_admission_and_preserve_bytes() -> Result<(), td_alloc::Error> {
+        let none = Alloc::new(0);
+        let home = Some(b"/home/\xff/".as_slice());
+        assert_eq!(file_path_in(&none, None, home, "../td")?, None);
+        assert!(file_path_in(&none, None, home, "td-app").is_err());
+        let path = file_path_in(&Alloc::new(1), Some(b"relative"), home, "td-app")?;
+        assert_eq!(
+            path.as_deref(),
+            Some(b"/home/\xff/.config/td-app/theme".as_slice())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn write_failures_stop_at_the_first_refused_piece() -> Result<(), td_alloc::Error> {
+        let mut calls = 0;
+        let result = write_text(&SAND, |part| {
+            calls += 1;
+            Err(part.len())
+        });
+        assert_eq!((result, calls), (Err(4), 1));
+        for &theme in THEMES {
+            assert!(text_in(&Alloc::new(0), theme).is_err());
+            let line = text_in(&Alloc::new(1), theme)?;
+            assert_eq!(line.strip_suffix('\n'), Some(theme.name));
+            assert_eq!(parse(line.as_bytes()), Some(theme));
+        }
+        Ok(())
+    }
 }

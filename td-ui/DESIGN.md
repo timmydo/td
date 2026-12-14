@@ -297,8 +297,10 @@ The toolkit reexports `charts`, `chrome`, `confirmations`, `filter`, `finder`,
 `split`, `text`, `tree_table` and `typeface` from the no_std
 `td-widgets` crate alongside the editor modules described under “Editor
 core”. Callers supply geometry, events and drawing sinks. The same crate
-owns the palettes, theme cycle and name parser reexported by `theme`.
-The toolkit owns the display connection and theme file paths.
+owns the palettes, theme cycle, name parser and file encoding reexported
+by `theme`. It validates application ids and builds theme paths from
+supplied Unix bytes. The toolkit reads the environment, converts paths
+to `PathBuf`, handles file I/O and owns the display connection.
 
 - `CELL_WIDTH`, `CELL_HEIGHT`: the 8x16 bitmap cell. `font::pinned` is held
   to them by a test.
@@ -564,7 +566,11 @@ The toolkit owns the display connection and theme file paths.
   `THEMES`, their order; `named`; `CHORD`, the widget window's key;
   `FILE`, `MAX_FILE_BYTES`, `parse` and `text`, the file's name and
   contents; `MAX_APP_ID` and `path`, where a program's file is given the
-  configuration and home directories. Under "Themes" below.
+  configuration and home directories. The no_std `file_path_in` validates
+  the id before reserving storage. `write_text` sends the name and newline
+  directly to the caller's sink. `text_in` admits a complete owned copy
+  and the legacy `text` returns an empty string on refusal. Under "Themes"
+  below.
 - `xdg`: `Base`, the per-user base directories; `dir`, the one rule
   (the variable when its value is absolute, else the fallback under an
   absolute `HOME`, else none: never a relative or shared directory),

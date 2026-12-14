@@ -160,7 +160,7 @@ pub fn write(path: &Path, theme: &Theme) -> Result<(), String> {
             .create_new(true)
             .mode(0o600)
             .open(&sibling)?;
-        file.write_all(theme::text(theme).as_bytes())?;
+        theme::write_text(theme, |part| file.write_all(part.as_bytes()))?;
         file.sync_all()?;
         fs::rename(&sibling, path)
     })();
