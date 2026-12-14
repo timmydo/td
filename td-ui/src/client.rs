@@ -26,8 +26,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use td_widgets::client::{
     bind_request_in, display_message, empty_event, event_word, frame_slot, keyboard_message,
-    preferred_scale_in, seat_message, unexpected_event_in, DisplayMessage, FrameSlot, Globals,
-    KeyboardMessage, Objects, SeatMessage,
+    preferred_scale_in, seat_message, unexpected_event_in, Dispatch, DisplayMessage, FrameSlot,
+    Globals, KeyboardMessage, Objects, SeatMessage,
 };
 
 static EVENT_STORAGE: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
@@ -42,11 +42,9 @@ fn diagnostic_in(admission: &dyn td_alloc::Reservations, args: std::fmt::Argumen
 
 pub use td_draw::{Changed, DAMAGE_BANDS};
 pub use td_widgets::client::{
-    Kind, Tag, BUFFERS, COMPOSITOR, DISPLAY, GLOBALS, NAME_BYTES, OBJECTS, REGISTRY, SHM, SURFACE,
-    SYNC, TOPLEVEL, WM, XDG_SURFACE,
+    Kind, Tag, BUFFERS, COMPOSITOR, DISPLAY, GLOBALS, MESSAGES_PER_TURN, NAME_BYTES, OBJECTS,
+    REGISTRY, SHM, SURFACE, SYNC, TOPLEVEL, WM, XDG_SURFACE,
 };
-/// Events processed before the turn checks redraw and close again.
-pub const MESSAGES_PER_TURN: usize = 256;
 /// The first buffer must be submitted this soon after the registry request.
 pub const INITIAL_DEADLINE: Duration = Duration::from_secs(20);
 const CURSOR_BYTES: usize = CURSOR_WIDTH * CURSOR_HEIGHT * 4;
@@ -1894,7 +1892,7 @@ pub trait App {
 pub fn run<A: App>(app: &mut A) -> Result<()> {
     let started = Instant::now();
     let now = || u64::try_from(started.elapsed().as_millis()).map_err(error);
-    let mut waiting: Option<(Message, Instant)> = None;
+    let mut dispatch = Dispatch::default();
     let client = app.client();
     client
         .connection
@@ -1904,46 +1902,33 @@ pub fn run<A: App>(app: &mut A) -> Result<()> {
     while !app.client().closed {
         app.client().connection.budget(WRITE_DEADLINE)?;
         app.client().connection.set_wait(IDLE_WAIT);
-        let mut processed = 0;
-        while processed < MESSAGES_PER_TURN {
-            let next = match waiting.take() {
-                Some((message, deadline)) => {
-                    if Instant::now() >= deadline {
-                        return Err("Wayland descriptor deadline".into());
-                    }
-                    Some((message, deadline))
-                }
-                None => app
-                    .client()
-                    .connection
-                    .take()?
-                    .map(|m| (m, Instant::now() + WRITE_DEADLINE)),
-            };
-            let Some((message, deadline)) = next else {
-                break;
-            };
+        dispatch.begin_turn();
+        while let Some(message) = dispatch.front(
+            &EVENT_STORAGE,
+            || app.client().connection.take(),
+            || started.elapsed(),
+            WRITE_DEADLINE,
+        )? {
             let wants_right =
-                app.client().needs_descriptor(&message)? || app.needs_descriptor(&message)?;
+                app.client().needs_descriptor(message)? || app.needs_descriptor(message)?;
             if wants_right && app.client().descriptors() == 0 {
-                if Instant::now() >= deadline {
-                    return Err("Wayland descriptor deadline".into());
-                }
-                // A repeat must not fire ahead of the event it was queued
-                // behind.
+                dispatch.remaining(started.elapsed()).map_err(event_error)?;
+                // Never fire a repeat ahead of the event it followed.
                 app.client().cancel_repeat();
                 app.descriptor_wait();
-                waiting = Some((message, deadline));
                 break;
             }
+            let message = dispatch
+                .take()
+                .ok_or_else(|| event_error("missing Wayland event"))?;
             app.tick(now()?)?;
             app.event(message)?;
-            processed += 1;
             if app.client().closed {
                 break;
             }
         }
         // Queued releases and focus changes settle before a repeat can fire.
-        app.end_turn(now()?, processed < MESSAGES_PER_TURN && waiting.is_none())?;
+        app.end_turn(now()?, dispatch.idle())?;
         if app.client().cursor_retry.deadline.is_some() {
             app.client().show_cursor()?;
         }
@@ -1964,12 +1949,8 @@ pub fn run<A: App>(app: &mut A) -> Result<()> {
                     .min(wait.max(Duration::from_millis(1))),
             );
         }
-        if !app.client().closed && processed < MESSAGES_PER_TURN {
-            if let Some((_, deadline)) = &waiting {
-                let remaining = deadline
-                    .checked_duration_since(Instant::now())
-                    .filter(|d| !d.is_zero())
-                    .ok_or("Wayland descriptor deadline")?;
+        if !app.client().closed && !dispatch.full() {
+            if let Some(remaining) = dispatch.remaining(started.elapsed()).map_err(event_error)? {
                 let connection = &mut app.client().connection;
                 connection.set_wait(connection.wait().min(remaining));
             }

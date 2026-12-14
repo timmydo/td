@@ -2,8 +2,77 @@
 
 use crate::data::Board;
 use crate::wire::{Cursor, Message};
+use core::time::Duration;
 use td_keyboard::{keyboard::Modifiers, repeat::MAX_DOWN};
 use td_std::{string::String, vec::Vec};
+
+/// Events processed before the turn checks redraw and close again.
+pub const MESSAGES_PER_TURN: usize = 256;
+
+/// The front event keeps its place and original deadline while the
+/// stream supplies a missing descriptor. No later event may overtake it.
+#[derive(Debug, Default)]
+pub struct Dispatch {
+    front: Option<(Message, Duration)>,
+    processed: usize,
+}
+
+impl Dispatch {
+    pub fn begin_turn(&mut self) {
+        self.processed = 0;
+    }
+
+    pub fn full(&self) -> bool {
+        self.processed >= MESSAGES_PER_TURN
+    }
+
+    pub fn idle(&self) -> bool {
+        !self.full() && self.front.is_none()
+    }
+
+    pub fn remaining(&self, now: Duration) -> Result<Option<Duration>, &'static str> {
+        let Some((_, deadline)) = &self.front else {
+            return Ok(None);
+        };
+        deadline
+            .checked_sub(now)
+            .filter(|d| !d.is_zero())
+            .map(Some)
+            .ok_or("Wayland descriptor deadline")
+    }
+
+    /// Read only into an empty slot. Charge time after the transport
+    /// returns a complete event, never renewing a parked event's budget.
+    pub fn front(
+        &mut self,
+        admission: &dyn td_alloc::Reservations,
+        read: impl FnOnce() -> Result<Option<Message>, String>,
+        elapsed: impl FnOnce() -> Duration,
+        timeout: Duration,
+    ) -> Result<Option<&Message>, String> {
+        if self.full() {
+            return Ok(None);
+        }
+        let diagnostic = |why: &str| td_alloc::string_in(admission, why).unwrap_or_default();
+        if self.front.is_some() {
+            self.remaining(elapsed()).map_err(diagnostic)?;
+        } else if let Some(message) = read()? {
+            let deadline = elapsed()
+                .checked_add(timeout)
+                .ok_or_else(|| diagnostic("Wayland descriptor deadline"))?;
+            self.front = Some((message, deadline));
+        }
+        Ok(self.front.as_ref().map(|(message, _)| message))
+    }
+
+    /// Called only when the checked schema's descriptor is available
+    /// or the event takes none.
+    pub fn take(&mut self) -> Option<Message> {
+        let (message, _) = self.front.take()?;
+        self.processed += 1;
+        Some(message)
+    }
+}
 
 /// The fixed ids every consumer publishes in this order: the display and
 /// registry the server owns, the initial sync callback, the three bound
@@ -943,6 +1012,78 @@ mod tests {
         globals.remove(1);
         globals.announce_in(&unlimited, &extra).unwrap();
         assert_eq!(globals.advertised().count(), GLOBALS);
+    }
+
+    #[test]
+    fn parked_event_holds_wire_order_and_one_deadline_across_turns() {
+        let mut queue = Dispatch::default();
+        let none = td_alloc::Alloc::new(0);
+        let timeout = Duration::from_secs(5);
+        let mut reads = 0;
+        let mut read = || {
+            reads += 1;
+            Ok(Some(event(0, &[reads])))
+        };
+        for time in [4, 5, 8] {
+            queue.begin_turn();
+            assert_eq!(
+                queue
+                    .front(&none, &mut read, || Duration::from_secs(time), timeout)
+                    .unwrap(),
+                Some(&event(0, &[1]))
+            );
+            assert!(!queue.idle());
+            assert_eq!(
+                queue.remaining(Duration::from_secs(time)),
+                Ok(Some(Duration::from_secs(9 - time)))
+            );
+        }
+        assert_eq!(
+            queue.remaining(Duration::from_secs(9)),
+            Err("Wayland descriptor deadline")
+        );
+        assert_eq!(
+            queue.front(&none, &mut read, || Duration::from_secs(9), timeout),
+            Err(String::new())
+        );
+        assert_eq!(reads, 1);
+    }
+
+    #[test]
+    fn dispatch_stops_at_the_cap_without_reading_the_next_event() {
+        let mut queue = Dispatch::default();
+        let none = td_alloc::Alloc::new(0);
+        let mut reads = 0;
+        let mut read = || {
+            reads += 1;
+            Ok(Some(event(1, &[reads])))
+        };
+        for id in 1..=MESSAGES_PER_TURN {
+            assert!(queue
+                .front(&none, &mut read, || Duration::ZERO, Duration::from_secs(1))
+                .unwrap()
+                .is_some());
+            assert_eq!(queue.take(), Some(event(1, &[id as u32])));
+        }
+        assert!(queue.full());
+        assert!(!queue.idle());
+        assert_eq!(
+            queue.front(&none, &mut read, || Duration::ZERO, Duration::from_secs(1)),
+            Ok(None)
+        );
+        assert_eq!(reads as usize, MESSAGES_PER_TURN);
+        queue.begin_turn();
+        assert_eq!(
+            queue.front(
+                &none,
+                || Ok(None),
+                || Duration::ZERO,
+                Duration::from_secs(1)
+            ),
+            Ok(None)
+        );
+        assert!(queue.idle());
+        assert_eq!(queue.remaining(Duration::ZERO), Ok(None));
     }
 
     #[test]

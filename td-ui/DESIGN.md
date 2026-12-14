@@ -1849,9 +1849,11 @@ and the packed RGB body from the original XRGB storage.
   leave and unmapping (enter makes the pointer-image association undefined,
   not the cursor surface's committed contents). `run` starts every turn from
   the idle wait, so what the consumer's `end_turn` sets decides each turn's
-  wait; an event whose right has not arrived is parked in wire order,
-  capping the wait by its remaining write deadline, and the consumer's
-  `descriptor_wait` is told each turn it waits.
+  wait. The no_std `td_widgets::client::Dispatch` enforces the turn cap
+  and keeps a single event whose right has not arrived at the front of
+  the queue. Its original write deadline caps each wait, using elapsed
+  time supplied by the client. The consumer's `descriptor_wait` is told
+  each turn it waits.
 - `td-widgets::client::Toplevel` stages the last complete toplevel
   configure. Only a complete surface configure applies its activation
   and consumes its size. A serial with no proposal keeps activation
