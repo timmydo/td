@@ -370,7 +370,7 @@ elsewhere.
 3. The compositor holds the commit as pending, exports the buffer's
    fence as a sync file, and polls it.
 4. Once the fence signals, the buffer becomes the surface's current
-   buffer. Each frame then gives it one of three placements:
+   buffer. Only CPU composition is active. The placement options are:
    - **plane**: registered with `ADDFB2` and its modifier, and committed
      atomically with the signalled sync file as its in-fence;
    - **`td-gpu`**: sampled by a compute kernel into the compositor's
@@ -695,9 +695,10 @@ keeps one reference-counted handle per dmabuf.
   that buffer's signalled sync file as the plane's explicit in-fence,
   not only the commit that first places it. That matters because
   `prepare_fb` runs for unchanged planes in the state too. An explicit
-  in-fence replaces the implicit client fences, so a client that renders
-  into the buffer again after committing it can tear its own window but
-  cannot stall the atomic commit.
+  in-fence excludes ordinary implicit writes from the GEM helper's
+  fence selection. A buffer move can still depend on a later client
+  write ("Client buffer pinning"). Keep client buffers off the planes
+  until that wait is ruled out.
 - **`td-gpu`.** It samples a buffer only after its sync file has
   signalled. If amdgpu's command submission still applies implicit sync
   to an imported buffer, a client rendering again after commit can delay
@@ -777,6 +778,33 @@ cursor plane the commits drive (`cursor-plane=`).
 
 `FrameId` travels as each commit's user data, a cursor change committed
 alone included.
+
+**Client buffer pinning.** A signalled `IN_FENCE_FD` alone cannot
+guarantee the compositor never waits on a client. In Linux 7.3.1,
+under `drivers/gpu/drm/`:
+
+- `drm_atomic_helper.c` prepares planes before queuing a nonblocking
+  commit. In `amd/display/amdgpu_dm/amdgpu_dm_plane.c` the display
+  driver reserves and pins the object before asking the GEM helper
+  for fences. In `amd/amdgpu/amdgpu_object.c`, `amdgpu_bo_pin`
+  can call `ttm_bo_validate` with GPU waits allowed.
+- If placement needs a move, `amd/amdgpu/amdgpu_ttm.c` has paths
+  through `ttm_bo_wait_ctx` (`ttm/ttm_bo.c`, up to 15 seconds)
+  and an accelerated copy path through `amdgpu_move_blit`. The latter
+  passes the object's reservation to `amdgpu_ttm_prepare_job` via
+  the copy helpers. Both can depend on fences through
+  `DMA_RESV_USAGE_BOOKKEEP`, including client writes.
+- `ttm_bo_move_accel_cleanup` in `ttm/ttm_bo_util.c` adds the move
+  fence as `DMA_RESV_USAGE_KERNEL`. In `drm_gem_atomic_helper.c`,
+  `drm_gem_plane_helper_prepare_fb` still chains those fences to an
+  explicit plane fence. Even when the ioctl returns promptly, the
+  commit worker can wait before presenting the frame.
+
+A second fence export cannot close the interval between that export
+and pinning. A successful `TEST_ONLY` validates a configuration
+without ensuring a later commit avoids a move. The primary and
+cursor use compositor-owned buffers. The CPU path keeps its client
+reads inside the bounded copy helper.
 
 **Plane assignment.** Assignment runs per frame over the scene.
 
@@ -1188,9 +1216,10 @@ increment claims anything:
     either way);
   - whether amdgpu's command submission applies implicit sync to an
     imported buffer, and whether a submission can opt out;
-  - whether an explicit plane in-fence still waits on kernel fences,
-    such as a buffer move at pin time, that could depend on client work;
-  - whether amdgpu's overlay planes report a `zpos` above the primary on
-    both targets.
+  - how to prevent a client-dependent wait at pin time or on a
+    kernel move fence ("Client buffer pinning");
+  - whether the Framework's overlay planes can sit above its primary.
+    On the T14s the primary reports 2, both overlays allow 0 through
+    254 and the cursor reports 255.
 - **Cost:**
   - the copy path's per-frame cost.
