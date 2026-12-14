@@ -133,7 +133,8 @@ fn check_mode(admission: &Alloc, job: &td_json::Json, mode: &str) -> R<()> {
                 | "restore-shared-services"
                 | "refresh-notifications"
                 | "converge-config"
-                | "tddb-bench" => Some(mode),
+                | "tddb-bench"
+                | "tddb-rehearsal" => Some(mode),
                 _ => None,
             },
         "job operation does not match the requested mode",
@@ -229,6 +230,7 @@ fn run() -> R<()> {
         [s] if s == "--restore-shared-services" => supervise(&host, "restore-shared-services"),
         [s] if s == "--refresh-notifications" => supervise(&host, "refresh-notifications"),
         [s] if s == "--td-db-bench" => supervise(&host, "tddb-bench"),
+        [s] if s == "--td-db-rehearsal" => supervise(&host, "tddb-rehearsal"),
         [s, rest @ ..]
             if Path::new(s)
                 .file_name()
@@ -364,11 +366,13 @@ mod tests {
         assert!(check_mode(&UNLIMITED, &converge, "activate").is_err());
         assert!(check_mode(&UNLIMITED, &plain, "converge-config").is_err());
         assert!(check_mode(&UNLIMITED, &binaries, "converge-config").is_err());
-        let bench = td_json::parse(r#"{"revision":"r","mode":"tddb-bench"}"#)?;
-        check_mode(&UNLIMITED, &bench, "tddb-bench")?;
-        assert!(check_mode(&UNLIMITED, &plain, "tddb-bench").is_err());
-        assert!(check_mode(&UNLIMITED, &bench, "activate").is_err());
-        assert!(check_mode(&UNLIMITED, &converge, "tddb-bench").is_err());
+        for mode in ["tddb-bench", "tddb-rehearsal"] {
+            let named = td_json::parse(&format!(r#"{{"revision":"r","mode":"{mode}"}}"#))?;
+            check_mode(&UNLIMITED, &named, mode)?;
+            assert!(check_mode(&UNLIMITED, &plain, mode).is_err());
+            assert!(check_mode(&UNLIMITED, &named, "activate").is_err());
+            assert!(check_mode(&UNLIMITED, &converge, mode).is_err());
+        }
         for other in ["recover", "rollback"] {
             let job = td_json::parse(&format!(r#"{{"revision":"r","mode":"{other}"}}"#))?;
             assert!(check_mode(&UNLIMITED, &job, "converge-config").is_err());

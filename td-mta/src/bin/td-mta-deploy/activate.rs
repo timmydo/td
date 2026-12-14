@@ -202,6 +202,27 @@ pub(crate) fn migrates(
     ))
 }
 
+/// What the free space measure runs: a command as root in the C locale,
+/// its exit code and its standard output, trimmed.
+fn measuring(host: &Host) -> impl Fn(&[&str]) -> R<(Option<i32>, String)> + '_ {
+    move |args: &[&str]| {
+        let (program, rest) = args.split_first().ok_or("empty command")?;
+        let output = host.exec(
+            host.cmd(program).args(rest),
+            &[],
+            Duration::from_secs(40),
+            false,
+        )?;
+        Ok((
+            output.status.code(),
+            td_alloc::string_in(
+                host.admission(),
+                std::str::from_utf8(&output.stdout)?.trim(),
+            )?,
+        ))
+    }
+}
+
 fn start_receipt(admission: &td_alloc::Alloc, path: &Path, record: &Json) -> R<()> {
     // The per-host activation lock serializes the existence check and publish.
     require_in(
@@ -303,6 +324,7 @@ pub(super) fn run(host: &Host, work: &Path, job: Json, mode: &str) -> R<()> {
         "recover" => deployment.recover(),
         "converge-config" => deployment.converge_config(),
         "tddb-bench" => deployment.tddb_bench(),
+        "tddb-rehearsal" => deployment.tddb_rehearsal(),
         _ => Err("unknown deployment operation".into()),
     });
     if let Err(ref error) = result {
@@ -798,22 +820,8 @@ impl<'host> Deployment<'host> {
     /// recorded in the receipt; a short filesystem refuses before the job
     /// writes anything ("Free space for copies").
     fn free_space(&mut self, job: space::Job, sizes: space::Sizes) -> R<()> {
-        let host = self.host;
         let admission = self.host.admission();
-        let run = |args: &[&str]| -> R<(Option<i32>, String)> {
-            let (program, rest) = args.split_first().ok_or("empty command")?;
-            let output = host.exec(
-                host.cmd(program).args(rest),
-                &[],
-                Duration::from_secs(40),
-                false,
-            )?;
-            Ok((
-                output.status.code(),
-                td_alloc::string_in(admission, std::str::from_utf8(&output.stdout)?.trim())?,
-            ))
-        };
-        let verdicts = space::measure(admission, job, sizes, &run)?;
+        let verdicts = space::measure(admission, job, sizes, &measuring(self.host))?;
         set_in(
             admission,
             &mut self.record,

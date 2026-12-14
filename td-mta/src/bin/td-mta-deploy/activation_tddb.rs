@@ -9,6 +9,9 @@ use crate::target::owned_path;
 use crate::tddb;
 use std::ffi::OsStr;
 
+#[path = "activation_tddb_rehearsal.rs"]
+mod rehearsal;
+
 /// The most of a tool's output the controller reads back.
 const LOG_LIMIT: u64 = 4 << 20;
 /// The empty store the server measures its memory on.
@@ -186,7 +189,7 @@ pub(super) fn running(state: &str) -> bool {
     matches!(state, "active" | "activating")
 }
 
-/// Stale tool services in plain systemctl list-units output.
+/// Stale tool and scratch PostgreSQL services in plain systemctl list-units output.
 pub(super) fn tddb_units(admission: &td_alloc::Alloc, listing: &str) -> R<Vec<String>> {
     let mut units = Vec::new();
     for line in listing.lines() {
@@ -196,6 +199,11 @@ pub(super) fn tddb_units(admission: &td_alloc::Alloc, listing: &str) -> R<Vec<St
         let Some(base) = unit.strip_suffix(".service") else {
             continue;
         };
+        let scratch = base
+            .strip_prefix("td-mta-trial-td_cut_")
+            .and_then(|b| b.strip_suffix(crate::tddb::rehearsal::SCRATCH_PGDATA))
+            .and_then(|b| b.strip_suffix('-'))
+            .is_some_and(|b| b.len() == 32 && b.bytes().all(|c| c.is_ascii_hexdigit()));
         let tool = base
             .strip_prefix("td-mta-tddb-")
             .and_then(|tail| tail.split_once('-'))
@@ -204,7 +212,7 @@ pub(super) fn tddb_units(admission: &td_alloc::Alloc, listing: &str) -> R<Vec<St
                     && !step.is_empty()
                     && step.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
             });
-        if tool {
+        if scratch || tool {
             td_alloc::push_in(admission, &mut units, owned_in(admission, unit)?)?;
         }
     }
@@ -409,6 +417,13 @@ impl Deployment<'_> {
     /// removing the scratch of a killed job under the activation lock.
     pub(super) fn clear_scratch(&mut self) -> R<()> {
         let admission = self.host.admission();
+        let trial = fmt_in(
+            admission,
+            format_args!(
+                "td-mta-trial-*-{}.service",
+                crate::tddb::rehearsal::SCRATCH_PGDATA
+            ),
+        )?;
         let listing = self.host.out(self.host.cmd("systemctl").args([
             "list-units",
             "--all",
@@ -416,6 +431,7 @@ impl Deployment<'_> {
             "--no-legend",
             "--type=service",
             "td-mta-tddb-*",
+            &trial,
         ]))?;
         for unit in tddb_units(admission, &listing)? {
             stop_unit(self.host, &unit)?;

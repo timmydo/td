@@ -1398,6 +1398,7 @@ fn runs_alone(flag: &str, field: fn(&Options<'_>) -> bool) {
         &["--restore-shared-services"],
         &["--refresh-notifications"],
         &["--converge-config"],
+        &["--td-db-bench", "--td-db-rehearsal"],
     ] {
         let mut args = vec![flag];
         args.extend_from_slice(other);
@@ -1412,6 +1413,7 @@ fn runs_alone(flag: &str, field: fn(&Options<'_>) -> bool) {
 #[test]
 fn each_td_db_job_runs_alone_on_the_live_release() {
     runs_alone("--td-db-bench", |o| o.bench);
+    runs_alone("--td-db-rehearsal", |o| o.rehearse);
 }
 
 #[test]

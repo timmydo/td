@@ -95,6 +95,10 @@ pub(crate) enum Job {
     /// td-db's bench: its stores in the job directory and on the recovery
     /// volume, one case at a time.
     Bench,
+    /// td-db's rehearsal before its base backup: that backup and the
+    /// scratch copy of it. Each later step finds its own room; the
+    /// caller measures the data directory.
+    Rehearsal,
 }
 
 impl Job {
@@ -109,6 +113,7 @@ impl Job {
             Job::ToDebian => "the return to the Debian PostgreSQL",
             Job::Upload => "the PostgreSQL closure's upload",
             Job::Bench => "the td-db bench",
+            Job::Rehearsal => "the td-db rehearsal's base backup and scratch copy",
         }
     }
 }
@@ -216,6 +221,16 @@ pub(crate) fn writes(admission: &td_alloc::Alloc, job: Job, sizes: &Sizes) -> R<
             write(Place::Jobs, 1, BENCH, "td-db bench stores", RESERVE),
         ),
         (
+            Job::Rehearsal,
+            write(
+                Place::Recovery,
+                2,
+                base,
+                "rehearsal base backup and scratch copy",
+                RESERVE,
+            ),
+        ),
+        (
             Job::Bench,
             write(Place::Recovery, 1, BENCH, "td-db bench stores", RESERVE),
         ),
@@ -248,13 +263,13 @@ pub(crate) struct Verdict {
 }
 
 /// `bytes` in GiB to a tenth, rounded up or down.
-struct Gib(u128);
+pub(crate) struct Gib(u128);
 impl std::fmt::Display for Gib {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}.{} GiB", self.0 / 10, self.0 % 10)
     }
 }
-fn gib(bytes: u64, up: bool) -> Gib {
+pub(crate) fn gib(bytes: u64, up: bool) -> Gib {
     let scaled = u128::from(bytes) * 10;
     let tenths = if up {
         scaled.div_ceil(u128::from(GIB))

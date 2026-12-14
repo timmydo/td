@@ -178,7 +178,28 @@ fn the_td_db_jobs_keep_the_reserve_where_they_write() {
     assert_eq!(verdicts[0].needed, BENCH + RESERVE);
     assert_eq!(verdicts[1].mount, "/data");
     assert_eq!(verdicts[1].needed, BENCH + RESERVE);
-    assert!(!Job::Bench.measures_data());
+    // The rehearsal, before its base backup: that backup and the scratch
+    // copy on the recovery volume, from sizes its caller measured.
+    let verdicts = assess(
+        admission,
+        &writes(admission, Job::Rehearsal, &sizes()).unwrap(),
+        production(9 * GIB, 30 * GIB),
+    )
+    .unwrap();
+    assert_eq!(verdicts.len(), 1);
+    assert_eq!(verdicts[0].mount, "/data");
+    assert_eq!(verdicts[0].needed, 2 * 1100 * MIB + RESERVE);
+    let short = assess(
+        admission,
+        &writes(admission, Job::Rehearsal, &sizes()).unwrap(),
+        production(9 * GIB, 2 * 1100 * MIB + RESERVE),
+    )
+    .unwrap();
+    assert!(refusal(admission, Job::Rehearsal, &short)
+        .unwrap()
+        .unwrap()
+        .starts_with("too little free space for the td-db rehearsal's base backup"));
+    assert!(!Job::Bench.measures_data() && !Job::Rehearsal.measures_data());
 }
 
 #[test]

@@ -1,7 +1,8 @@
 //! td-db on this host before td-mta moves to it (td-mta/PRODUCTION.md,
-//! "td-db measurements"): the tools the build account builds and what
-//! the bench reads from their output. Nothing here serves mail or
-//! reaches the live database.
+//! "td-db measurements"): the tools the build account builds, what the
+//! bench and the rehearsal read from their output, and the rehearsal's
+//! steps over a scratch copy. Nothing here serves mail, and nothing
+//! here reaches the live database but the base backup its job takes.
 use crate::common::{fmt_in, owned_in, require, set_in};
 use crate::R;
 use td_json::Json;
@@ -244,6 +245,9 @@ pub(crate) fn status_bytes(status: &str, key: &str) -> Option<u64> {
         kib.checked_mul(1024)
     })
 }
+
+#[path = "tddb_rehearsal.rs"]
+pub(crate) mod rehearsal;
 
 #[cfg(test)]
 #[path = "tests/tddb.rs"]

@@ -365,6 +365,7 @@ so writes on one add up.
 | `--postgres-binaries --to-debian` | | 1 GiB (no copy; PostgreSQL restarts) | |
 | Closure upload (the launcher, after the build) | | | the NARs into the job directory + those it will unpack into `/td/store` + 4 GiB |
 | `--td-db-bench` | 1 GiB (one bench store at a time) + 4 GiB | | 1 GiB + 4 GiB |
+| `--td-db-rehearsal` | 2 × `BASE` (base backup and scratch copy) + 4 GiB; then each later step its own room | | |
 
 `GIN` is the size of the GIN indexes a minor-release note rebuilds, 0
 for none; a rebuild writes each new index beside the old one, and its
@@ -395,8 +396,16 @@ paths:
   its NARs), again for the upload, and in the controller before it
   installs anything.
 - `--to-debian`, in the controller before its fence.
-- `--td-db-bench`, in the controller before it builds the tools, since
-  the build writes on the root too, and so before its stores ("td-db
+- `--td-db-bench` and `--td-db-rehearsal`, in the controller before
+  they build the tools, so a job without room refuses before the build
+  (the bench on the root, where the build also writes, and the
+  recovery volume; the rehearsal on the recovery volume), and so before
+  the bench's stores or the rehearsal's base backup. The rehearsal
+  checks again before its dump, its export, its import and its
+  comparison. Before the import it needs the store and a second export
+  (compare's, at least 64 MiB) beyond the reserve; before the
+  comparison, that export. Each refusal begins `too little free space
+  for the td-db rehearsal's`, and nothing more is written ("td-db
   measurements").
 
 Jobs that copy nothing measure nothing: a binary-only activation,
@@ -1038,24 +1047,29 @@ nothing: a serving unit that had already failed refuses the job until
 ### td-db measurements
 
 td-mta will move from PostgreSQL to td-db. Before that cutover is
-planned, a job measures td-db on this host. It does not fence, stop or
-change a service, and it does not reach PostgreSQL. It is a job of its
-own: it keeps the live release, runs under the activation lock, refuses
-while a deployment fence is held, and takes no option but `--config`:
+planned, two jobs measure td-db on this host. Neither job fences, stops
+or changes a service. Only the rehearsal reaches the PostgreSQL socket:
+read-only, for the checks of the primary every base backup makes, the
+WAL settings its scratch copy takes, and the base backup itself. Each
+is a job of its own: it keeps the
+live release, runs under the activation lock, refuses while a
+deployment fence is held, and takes no option but `--config`:
 
 ```text
 ./td-mta/deploy --td-db-bench
+./td-mta/deploy --td-db-rehearsal
 ```
 
-It does not check public JMAP, because it touches no service. It ends
-with the usual outcome line. A failure has `next` null: no fence
+Neither checks public JMAP, because neither touches a service. Both
+end with the usual outcome line. A failure has `next` null: no fence
 is left, so the job can be run again once its error is dealt with.
 
-**Tools.** The job runs programs that serve no mail. It uses the build
-of td-db-server, td-db-bench and td-mta-pg2db of the live release's
-revision kept in `/opt/td-mta/lib/td-db/git-REVISION/`. The first job
-on a revision builds it. The build account builds it the way it builds
-td-mta: in a fresh checkout of that revision from the build mirror, with
+**Tools.** The jobs run three programs that serve no mail:
+td-db-server, td-db-bench and td-mta-pg2db. Each job uses the build
+of the live release's revision kept in
+`/opt/td-mta/lib/td-db/git-REVISION/`. The first job on a revision
+builds it. The build account builds it the way it builds td-mta: in a
+fresh checkout of that revision from the build mirror, with
 `./install-td-mta --td-db-tools --prefix DIR`, from the checkout's
 frozen dependencies and with the provisioned Rust toolchain. Nothing
 enters `/td/store`. The controller copies the three executables into a
@@ -1098,9 +1112,9 @@ recovery volume are named `tddb-` and 24 hex digits, which
 ends, whether it passed or failed. A controller killed mid-job stops
 its units with it (they are bound to its unit), though systemd may
 still be stopping them, and leaves its scratch. So every job, of any
-mode, first stops any td-db unit still running (`td-mta-tddb-*`), then
-removes each `tddb-` directory on the recovery volume, each earlier
-job directory's `tddb/`
+mode, first stops any td-db unit still running (`td-mta-tddb-*` and a
+rehearsal's `td-mta-trial-*-scratch`), then removes each `tddb-`
+directory on the recovery volume, each earlier job directory's `tddb/`
 and each td-db runtime directory, `/run/td-mta-tddb-*`, under the
 activation lock, before it does anything else. Its receipt lists them
 in `stale_tddb_scratch`, with the event `removed stale td-db scratch`.
@@ -1131,6 +1145,61 @@ amends it. The receipt holds:
 Events name the median sync on each filesystem and the charged MiB.
 The stores, the configuration and the run directory are removed
 before the job ends, whether it passed or failed.
+
+**Rehearsal.** `--td-db-rehearsal` takes and verifies a base backup
+the same way a migrating activation does (`pg_basebackup` then
+`pg_verifybackup`), into td-db scratch on the recovery volume,
+`/data/td-mta-physical-recovery/tddb-*`. It starts a scratch
+PostgreSQL on a copy of that backup in a private network namespace.
+The scratch copy's HBA admits two logins: root as its superuser
+through a peer rule, and a fresh `td_mta_rehearsal` login with a
+random password, by SCRAM, to the `td_mta` database only. That login
+exists nowhere else; it holds `CONNECT` on `td_mta`, which production
+revokes from `PUBLIC`, and reads through `pg_read_all_data`. The
+rehearsal then runs, timing each step and reading the free space
+after it:
+
+1. a custom-format `pg_dump`, the dump a cutover would keep. Its size
+   is recorded and the dump is then deleted, to leave room for the
+   export;
+2. `td-mta-pg2db convert` to a td-db export;
+3. `td-db-server verify-export`, which must report convert's state and
+   SHA-256;
+4. `td-db-server import` into a store of three times the export plus
+   1 GiB, rounded up to whole GiB. The store's state must be the
+   export's;
+5. `td-db-server verify`, which must report no finding and the same
+   state;
+6. `td-mta-pg2db compare`, which compares every table value by value,
+   and the mailbox counters with PostgreSQL's own aggregate. Its own
+   export of the store goes beside it, so it needs that room beyond
+   the reserve first.
+
+A step that disagrees stops the job there. The controller attempts to
+remove the scratch copy, its units and every file on both success and
+failure. It records `cleanup` only after removal succeeds. The receipt
+holds the following measurements.
+
+- `tddb_tools`, as for the bench;
+- `tddb_steps`: each step in order, including `base backup`, `scratch
+  PostgreSQL` and `cleanup`, with its `ms` and the recovery volume's
+  `free_after`;
+- `tddb_sizes`, in bytes:
+  - `postgres_data` and `postgres_wal`: the live data directory and
+    its `pg_wal`;
+  - `base_backup`, `dump` and `export`;
+  - `store_file`: the store's file;
+  - `store_used`: the blocks verify reached;
+  - the export's `tables`, `rows`, `blobs` and `state`;
+- `tddb_free`: the recovery volume and the data directory's
+  filesystem, each with its `mount` and its free bytes `before` and
+  `after`. The recovery volume also has its `least` free during the
+  rehearsal.
+
+The receipt is rewritten after each step, so a failed rehearsal keeps
+what it measured. A controller killed mid-rehearsal stops the units
+with it; its copy is td-db scratch, which the next job of any mode
+removes first ("Scratch" above).
 
 ### Deploy target configuration
 
@@ -1281,8 +1350,8 @@ configuration"; every other mode holds the following:
   values), or `refused` for any other refusal. Every other mode runs a
   job and gives:
   - `succeeded`: the job finished, and the launcher's public JMAP check
-    after it passed (`--refresh-notifications` and `--td-db-bench`
-    touch no service and make none);
+    after it passed (`--refresh-notifications` and the td-db jobs touch
+    no service and make none);
   - `failed`: the job failed. A job refused with a message naming a
     command (`run td-mta/deploy --FLAG`) has that command as `next`,
     unless it names `--irreversible`;

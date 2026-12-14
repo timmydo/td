@@ -299,8 +299,35 @@ fn recovery_directories(
     volume: &Path,
     runtime_root: &Path,
 ) -> R<(PathBuf, PathBuf)> {
-    let work = private_dir_in(admission, volume, "deploy-")?;
-    match private_dir_in(admission, runtime_root, "td-mta-recovery-") {
+    copy_directories(
+        admission,
+        volume,
+        runtime_root,
+        "deploy-",
+        "td-mta-recovery-",
+    )
+}
+
+/// A td-db scratch copy's directories: its work on `volume` and its
+/// runtime, named as scratch (`SCRATCH`, `RUN_SCRATCH`), which
+/// retirement never counts and the next job removes.
+pub(super) fn scratch_directories(
+    admission: &td_alloc::Alloc,
+    volume: &Path,
+    runtime_root: &Path,
+) -> R<(PathBuf, PathBuf)> {
+    copy_directories(admission, volume, runtime_root, SCRATCH, RUN_SCRATCH)
+}
+
+fn copy_directories(
+    admission: &td_alloc::Alloc,
+    volume: &Path,
+    runtime_root: &Path,
+    prefix: &str,
+    runtime_prefix: &str,
+) -> R<(PathBuf, PathBuf)> {
+    let work = private_dir_in(admission, volume, prefix)?;
+    match private_dir_in(admission, runtime_root, runtime_prefix) {
         Ok(runtime) => Ok((work, runtime)),
         Err(error) => {
             fs::remove_dir(&work)?;
@@ -311,6 +338,21 @@ fn recovery_directories(
 
 impl Recovery {
     pub(super) fn new(host: &Host, record: &mut Json) -> R<Self> {
+        Self::made(host, record, recovery_directories, "recovery")
+    }
+
+    /// A copy that serves only a measurement: td-db scratch, recorded as
+    /// `key`, which no recovery or retirement reads.
+    pub(super) fn scratch(host: &Host, record: &mut Json, key: &str) -> R<Self> {
+        Self::made(host, record, scratch_directories, key)
+    }
+
+    fn made(
+        host: &Host,
+        record: &mut Json,
+        directories: fn(&td_alloc::Alloc, &Path, &Path) -> R<(PathBuf, PathBuf)>,
+        key: &str,
+    ) -> R<Self> {
         let admission = host.admission();
         let volume = Path::new(VOLUME);
         recovery_volume(admission)?;
@@ -331,7 +373,7 @@ impl Recovery {
             "status",
             Json::Str(owned_in(admission, "preparing")?),
         )?;
-        let (work, runtime) = recovery_directories(admission, volume, Path::new("/run"))?;
+        let (work, runtime) = directories(admission, volume, Path::new("/run"))?;
         let state = Self {
             work,
             runtime,
@@ -365,7 +407,7 @@ impl Recovery {
             set_in(
                 admission,
                 record,
-                "recovery",
+                key,
                 Json::Str(owned_in(
                     admission,
                     state.work.to_str().ok_or("recovery path")?,
@@ -681,6 +723,35 @@ impl Recovery {
             )?;
             self.config_file(h.host, "admin-ident", b"trial root setup_admin\n")?;
         }
+        let mut config = self.trial_settings(h)?;
+        let bind = self.bind()?;
+        if standby {
+            let recovery = fmt_in(
+                admission,
+                format_args!(
+                    "recovery_target_timeline='current'\nrecovery_target_action='pause'\n\
+                 recovery_target_name='{}'\nrestore_command='cp -- {bind}/wal/%f %p'\n",
+                    self.point,
+                ),
+            )?;
+            td_alloc::push_str_in(admission, &mut config, &recovery)?;
+        }
+        self.config_file(h.host, "conf", config.as_bytes())?;
+        let file = fmt_in(admission, format_args!("config_file={bind}/conf"))?;
+        let postgres = h.host.tool("postgres")?;
+        self.launch(
+            h,
+            name,
+            &data,
+            &postgres,
+            &[owned_in(admission, "-c")?, file],
+        )
+    }
+
+    /// A trial's own settings: where it lives, its socket alone, no
+    /// archiving or replication, and the limits the primary's WAL needs.
+    fn trial_settings(&self, h: &Deployment) -> R<String> {
+        let admission = h.host.admission();
         let bind = self.bind()?;
         let mut config = fmt_in(
             admission,
@@ -715,18 +786,19 @@ impl Recovery {
             )?;
             td_alloc::write_fmt_in(admission, &mut config, format_args!("{limit}='{value}'\n"))?;
         }
-        if standby {
-            let recovery = fmt_in(
-                admission,
-                format_args!(
-                    "recovery_target_timeline='current'\nrecovery_target_action='pause'\n\
-                 recovery_target_name='{}'\nrestore_command='cp -- {bind}/wal/%f %p'\n",
-                    self.point,
-                ),
-            )?;
-            td_alloc::push_str_in(admission, &mut config, &recovery)?;
-        }
+        Ok(config)
+    }
+
+    /// A writable copy of the base under the trial's own settings and
+    /// `hba`, with the ident map that lets root in as its superuser.
+    pub(super) fn start_scratch(&mut self, h: &Deployment, name: &str, hba: &str) -> R<()> {
+        let admission = h.host.admission();
+        let data = self.copy_base(h, name, false)?;
+        self.config_file(h.host, "hba", hba.as_bytes())?;
+        self.config_file(h.host, "ident", b"trial root setup_admin\n")?;
+        let config = self.trial_settings(h)?;
         self.config_file(h.host, "conf", config.as_bytes())?;
+        let bind = self.bind()?;
         let file = fmt_in(admission, format_args!("config_file={bind}/conf"))?;
         let postgres = h.host.tool("postgres")?;
         self.launch(
@@ -891,7 +963,7 @@ impl Recovery {
         )
     }
 
-    fn config_file(&self, h: &Host, name: &str, data: &[u8]) -> R<()> {
+    pub(super) fn config_file(&self, h: &Host, name: &str, data: &[u8]) -> R<()> {
         let path = child_in(h.admission(), &self.runtime, name)?;
         fs::write(&path, data)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o640))?;
@@ -908,6 +980,21 @@ impl Recovery {
 
     fn local(&self, h: &Host, query: &str) -> R<String> {
         h.out(self.admin(h, "td_mta")?.args(["-c", query]))
+    }
+
+    /// A psql connection failure is expected until the server is ready.
+    pub(super) fn scratch_ready(&self, host: &Host, timeout: Duration) -> R<bool> {
+        let out = host.exec(
+            self.admin(host, "td_mta")?.args(["-c", "SELECT 1"]),
+            &[],
+            timeout,
+            false,
+        )?;
+        match out.status.code() {
+            Some(0) => Ok(true),
+            Some(2) => Ok(false),
+            _ => Err("scratch PostgreSQL startup probe failed".into()),
+        }
     }
 
     /// `script` as the trial's superuser in `database`, through the trial's
@@ -1139,6 +1226,21 @@ impl Recovery {
         result.and(parts).and(runtime)
     }
 
+    /// The whole copy, once it served only a measurement: nothing in it
+    /// is evidence of anything later.
+    pub(super) fn discard(&self) -> R<()> {
+        discard_scratch(
+            Path::new(VOLUME),
+            &self.work,
+            self.holder.is_some() || self.unit.is_some() || self.receiver.is_some(),
+        )
+    }
+
+    /// The unit running this copy's PostgreSQL, while one does.
+    pub(super) fn unit_name(&self) -> Option<&str> {
+        self.unit.as_deref()
+    }
+
     pub(super) fn discard_rehearsal_base(&self) -> R<()> {
         require(
             self.holder.is_none() && self.unit.is_none(),
@@ -1168,6 +1270,25 @@ fn stop_recorded_units(
 /// digits, as `private_dir_in` names them.
 pub(super) fn scratch_name(name: &str) -> bool {
     named(name, SCRATCH)
+}
+
+/// Only a stopped measurement copy can be removed whole.
+fn discard_scratch(volume: &Path, work: &Path, in_use: bool) -> R<()> {
+    require(!in_use, "trial units still running")?;
+    require(
+        work.parent() == Some(volume)
+            && work
+                .file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(scratch_name),
+        "only td-db scratch on the recovery volume is discarded whole",
+    )?;
+    match fs::symlink_metadata(work) {
+        Ok(meta) if meta.is_dir() => remove_directory(work),
+        Ok(_) => Err("the scratch copy is not a directory".into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn named(name: &str, prefix: &str) -> bool {
@@ -1255,9 +1376,19 @@ fn remove_directory(path: &Path) -> R<()> {
     }
 }
 
+/// What a copy's trials and measurements write beside its base.
+pub(super) const WORKING_PARTS: &[&str] = &[
+    "migration",
+    "replay",
+    "binaries",
+    "archive",
+    crate::tddb::rehearsal::SCRATCH_PGDATA,
+    JOB_SCRATCH,
+];
+
 fn remove_working_parts(copy: &Path) -> R<()> {
     let mut result = Ok(());
-    for name in ["migration", "replay", "binaries", "archive"] {
+    for name in WORKING_PARTS {
         result = result.and(remove_part(copy, name));
     }
     result
@@ -1452,6 +1583,37 @@ mod tests {
     use super::*;
     static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn only_stopped_scratch_directories_on_the_volume_are_discarded() -> R<()> {
+        let root = td_fs::TempDir::new("tddb-discard")?;
+        let volume = root.path().join("volume");
+        let name = "tddb-0123456789abcdef01234567";
+        let work = volume.join(name);
+        fs::create_dir(&volume)?;
+        for path in [
+            volume.join("deploy-0123456789abcdef01234567"),
+            volume.join("tddb-0123"),
+            volume.join("tddb"),
+            root.path().join(name),
+        ] {
+            fs::create_dir(&path)?;
+            assert!(discard_scratch(&volume, &path, false).is_err());
+            assert!(path.is_dir());
+        }
+        fs::write(&work, b"")?;
+        assert!(discard_scratch(&volume, &work, false).is_err());
+        fs::remove_file(&work)?;
+        symlink(root.path().join(name), &work)?;
+        assert!(discard_scratch(&volume, &work, false).is_err());
+        fs::remove_file(&work)?;
+        fs::create_dir(&work)?;
+        assert!(discard_scratch(&volume, &work, true).is_err());
+        assert!(work.is_dir());
+        discard_scratch(&volume, &work, false)?;
+        assert!(!work.try_exists()?);
+        discard_scratch(&volume, &work, false)
+    }
 
     #[test]
     fn refusing_the_runtime_directory_cleans_the_unpublished_recovery_copy() -> R<()> {

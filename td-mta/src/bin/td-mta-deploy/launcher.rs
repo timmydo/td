@@ -50,6 +50,7 @@ const HELP: &str = "Usage: td-mta/deploy [--skip-tests] [OPTIONS]
        td-mta/deploy --restore-shared-services [OPTIONS]
        td-mta/deploy --refresh-notifications [--config FILE]
        td-mta/deploy --td-db-bench [--config FILE]
+       td-mta/deploy --td-db-rehearsal [--config FILE]
        td-mta/deploy --converge-config [--plan | --expect-digest HEX] [OPTIONS]
        td-mta/deploy --write-target --host HOST --host-name NAME --account ACCOUNT
          --identity KEY --jmap-account ACCOUNT --jmap-url URL
@@ -78,8 +79,10 @@ service identities; --refresh-notifications rederives the isolated
 notification configuration from the managed config.json.
 --td-db-bench builds the td-db tools from the live release's revision if
 absent and records td-db's commit and sync latency on this host's disks and
-its server's memory at td-mta's candidate configuration; it touches no
-service.
+its server's memory at td-mta's candidate configuration; --td-db-rehearsal
+takes a verified base backup, restores it to a scratch PostgreSQL in a private
+namespace and converts, imports, verifies and compares it there, recording
+each step's time and the sizes. Neither touches a service.
 --converge-config converges the selected configuration to the live release's
 defaults plus its td-mta/production-overrides.conf; --plan only reports, and
 --expect-digest applies only the configuration a plan reported.
@@ -109,6 +112,8 @@ struct Options<'a> {
     refresh: bool,
     /// td-db's bench on this host.
     bench: bool,
+    /// td-db's rehearsal on a scratch copy of the database.
+    rehearse: bool,
     irreversible: bool,
     converge: bool,
     plan: bool,
@@ -134,6 +139,7 @@ fn parse<'a>(admission: &td_alloc::Alloc, args: &'a [String]) -> R<Options<'a>> 
         restore: false,
         refresh: false,
         bench: false,
+        rehearse: false,
         irreversible: false,
         converge: false,
         plan: false,
@@ -165,6 +171,7 @@ fn parse<'a>(admission: &td_alloc::Alloc, args: &'a [String]) -> R<Options<'a>> 
             "--restore-shared-services" => out.restore = true,
             "--refresh-notifications" => out.refresh = true,
             "--td-db-bench" => out.bench = true,
+            "--td-db-rehearsal" => out.rehearse = true,
             "--irreversible" => out.irreversible = true,
             "--converge-config" => out.converge = true,
             "--plan" => out.plan = true,
@@ -261,8 +268,13 @@ fn parse<'a>(admission: &td_alloc::Alloc, args: &'a [String]) -> R<Options<'a>> 
     )?;
     require_in(
         admission,
-        !(out.bench
-            && (others || out.restore || out.refresh || out.window || out.account.is_some())),
+        !((out.bench || out.rehearse)
+            && (others
+                || out.restore
+                || out.refresh
+                || out.window
+                || out.account.is_some()
+                || (out.bench && out.rehearse))),
         TDDB_ALONE,
     )?;
     require_in(
@@ -1258,7 +1270,7 @@ fn deploy(
     };
     // A held fence keeps the services, and so public JMAP, down; a
     // rollback may be leaving a failing release.
-    let before = if opts.recover || opts.refresh || opts.bench {
+    let before = if opts.recover || opts.refresh || opts.bench || opts.rehearse {
         None
     } else if opts.rollback || opts.restore {
         crate::common::optional(local.qualify_jmap(account, &target.jmap_url))?
@@ -1404,6 +1416,14 @@ fn deploy(
             &mut spec,
             "mode",
             Json::Str(owned_in(admission, "tddb-bench")?),
+        )?;
+    }
+    if opts.rehearse {
+        set_in(
+            admission,
+            &mut spec,
+            "mode",
+            Json::Str(owned_in(admission, "tddb-rehearsal")?),
         )?;
     }
     set_in(
@@ -1571,6 +1591,8 @@ fn deploy(
                 "--refresh-notifications"
             } else if opts.bench {
                 "--td-db-bench"
+            } else if opts.rehearse {
+                "--td-db-rehearsal"
             } else {
                 "--activate"
             },
@@ -1580,7 +1602,7 @@ fn deploy(
     state.launched = Some(launch);
     let status = child.wait()?;
     let exit = status.code();
-    let post = if opts.refresh || opts.bench {
+    let post = if opts.refresh || opts.bench || opts.rehearse {
         None
     } else {
         match local.qualify_jmap(account, &target.jmap_url) {
@@ -1813,6 +1835,7 @@ fn activation(opts: &Options<'_>) -> bool {
         || opts.restore
         || opts.refresh
         || opts.bench
+        || opts.rehearse
         || opts.converge)
 }
 

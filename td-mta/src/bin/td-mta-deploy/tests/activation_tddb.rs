@@ -238,6 +238,25 @@ fn only_a_missing_installer_source_predates_the_tools() {
 }
 
 #[test]
+fn the_scratch_copy_is_td_db_scratch_and_never_rollback_material() {
+    let root = td_fs::TempDir::new("tddb-copy").unwrap();
+    let (volume, run) = (root.path().join("v"), root.path().join("r"));
+    fs::create_dir(&volume).unwrap();
+    fs::create_dir(&run).unwrap();
+    let (work, runtime) = crate::physical::scratch_directories(&UNLIMITED, &volume, &run).unwrap();
+    let name = work.file_name().unwrap().to_str().unwrap();
+    assert!(crate::physical::scratch_name(name), "{name}");
+    assert!(!super::super::retire::material_name(name), "{name}");
+    assert!(runtime.starts_with(&run));
+    let runtime_name = runtime.file_name().unwrap().to_str().unwrap();
+    assert!(runtime_name.starts_with(RUN_SCRATCH), "{runtime_name}");
+    let removed = crate::physical::remove_scratch(&UNLIMITED, &volume, &run, |_| false).unwrap();
+    assert_eq!(removed, [work]);
+    let removed = crate::physical::remove_run_scratch(&UNLIMITED, &run).unwrap();
+    assert_eq!(removed, [runtime]);
+}
+
+#[test]
 fn a_killed_td_db_jobs_runtime_directory_is_removed_and_no_recovery_copys() {
     let root = td_fs::TempDir::new("tddb-run").unwrap();
     let run = root.path();
@@ -263,14 +282,25 @@ fn a_killed_td_db_jobs_runtime_directory_is_removed_and_no_recovery_copys() {
 
 #[test]
 fn a_killed_jobs_td_db_units_are_found_to_stop_and_no_others() {
-    let listing = "td-mta-tddb-ffff0000-serve.service loaded deactivating stop-sigterm serve
-        td-mta-tddb-bad-serve.service loaded active running other
-        td-mta-tddb-ffff0000-.service loaded active running other
-        td-mta-imap.service loaded active running imap
-        td-mta-tddb-ffff0000-serve.timer loaded active waiting timer";
+    let cut = "td_cut_0123456789abcdef0123456789abcdef";
+    let listing = format!(
+        "td-mta-tddb-ffff0000-serve.service loaded deactivating stop-sigterm serve\n\
+         td-mta-trial-{cut}-scratch.service loaded active running postgres\n\
+         td-mta-trial-{cut}-migration.service loaded active running postgres\n\
+         td-mta-trial-td_cut_0123-scratch.service loaded active running postgres\n\
+         td-mta-holder-{cut}-scratch.service loaded active running holder\n\
+         td-mta-tddb-bad-serve.service loaded active running other\n\
+         td-mta-tddb-ffff0000-.service loaded active running other\n\
+         td-mta-imap.service loaded active running imap\n\
+         td-mta-tddb-ffff0000-serve.timer loaded active waiting timer\n\
+         \n"
+    );
     assert_eq!(
-        tddb_units(&UNLIMITED, listing).unwrap(),
-        ["td-mta-tddb-ffff0000-serve.service"]
+        tddb_units(&UNLIMITED, &listing).unwrap(),
+        [
+            "td-mta-tddb-ffff0000-serve.service".to_string(),
+            format!("td-mta-trial-{cut}-scratch.service")
+        ]
     );
     assert!(tddb_units(&UNLIMITED, "").unwrap().is_empty());
 }
