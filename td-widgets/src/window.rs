@@ -306,6 +306,7 @@ pub enum Action<'a> {
         input: Input<'a>,
         arm: Option<u32>,
     },
+    Middle(i64, i64),
     Theme,
     OpenKeys,
     Arm(u32),
@@ -317,7 +318,8 @@ pub enum Action<'a> {
 pub struct View {
     pub frame: Frame,
     pub painter: Painter,
-    pub keys: crate::keys::Overlay,
+    keys: crate::keys::Overlay,
+    pub pointer: Pointer,
     title: Title,
 }
 
@@ -330,7 +332,62 @@ impl View {
             frame,
             painter: Painter::new_in(admission)?,
             keys: Default::default(),
+            pointer: Pointer::default(),
             title: Title::default(),
+        })
+    }
+
+    pub fn help(&self) -> crate::keys::Help {
+        self.keys.help()
+    }
+
+    pub fn pointer_context(
+        &self,
+        entered: bool,
+        modifiers: td_keyboard::keyboard::Held,
+    ) -> PointerContext {
+        PointerContext {
+            entered,
+            paused: self.frame.paused(),
+            keys_open: self.keys.is_open(),
+            modifiers,
+        }
+    }
+
+    pub fn pointer_in(
+        &mut self,
+        admission: &dyn td_alloc::Reservations,
+        event: crate::pointer::Event,
+        entered: bool,
+        modifiers: td_keyboard::keyboard::Held,
+    ) -> Result<Action<'static>, String> {
+        let context = self.pointer_context(entered, modifiers);
+        let action = self
+            .pointer
+            .update(event, context)
+            .map_err(|why| td_alloc::string_in(admission, why).unwrap_or_default())?;
+        Ok(match action {
+            Some(PointerAction::Deliver(input)) => Action::Deliver {
+                serial: None,
+                input,
+                arm: None,
+            },
+            Some(PointerAction::Press(serial, input)) => Action::Deliver {
+                serial: Some(serial),
+                input,
+                arm: None,
+            },
+            Some(PointerAction::Middle(x, y)) => Action::Middle(x, y),
+            Some(PointerAction::CloseKeys) if self.keys.press() == crate::keys::Step::Closed => {
+                self.frame.invalidate();
+                Action::CancelRepeat
+            }
+            Some(PointerAction::ScrollKeys(rows)) => {
+                self.keys.wheel(rows, self.frame.surface());
+                self.frame.invalidate();
+                Action::Ignore
+            }
+            _ => Action::Ignore,
         })
     }
 
@@ -850,6 +907,45 @@ mod tests {
             }
             Ok(self.result)
         }
+    }
+
+    #[test]
+    fn the_key_list_consumes_pointer_actions_without_lending_a_serial() -> Result<(), String> {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let mut view = View::new_in(&admission)?;
+        let button = |button, pressed| Button {
+            serial: 19,
+            button,
+            pressed,
+        };
+        let send = |view: &mut View, event| {
+            view.pointer_in(&td_alloc::Alloc::new(0), event, true, Default::default())
+        };
+        assert_eq!(send(&mut view, Motion(512, 256))?, Action::Ignore);
+        assert_eq!(send(&mut view, button(0x112, true))?, Action::Middle(2, 1));
+        assert_eq!(view.open_keys_in(&admission, Vec::new()), Ok(()));
+        assert_eq!(view.frame.submitted(true), None);
+        assert_eq!(send(&mut view, button(0x111, true))?, Action::Ignore);
+        assert_eq!(send(&mut view, button(0x110, true))?, Action::CancelRepeat);
+        assert!(view.frame.needs_redraw() && !view.help().is_open());
+        assert_eq!(send(&mut view, button(0x110, false))?, Action::Ignore);
+        assert!(matches!(
+            send(&mut view, button(0x110, true))?,
+            Action::Deliver {
+                serial: Some(19),
+                arm: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            send(&mut view, button(0x110, false))?,
+            Action::Deliver {
+                serial: None,
+                arm: None,
+                ..
+            }
+        ));
+        Ok(())
     }
 
     #[test]

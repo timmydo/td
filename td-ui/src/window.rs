@@ -18,7 +18,7 @@
 
 use crate::client::{App, Client, ClipboardEvent, Handled, KeyboardEvent, Tag};
 use crate::clipboard::{Incoming, Outgoing, OwnedText, PasteError, Text};
-use crate::keys::{Help, Step};
+use crate::keys::Help;
 use crate::pointer;
 use crate::prose::Faces;
 use crate::raster::Surface;
@@ -31,9 +31,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use td_widgets::clipboard::{Access, Callback, Cancel, StartError, Transfers};
-use td_widgets::window::{
-    Action, Pointer, PointerAction, PointerContext, Presenter, Submission, Turn, View,
-};
+use td_widgets::window::{Action, PointerContext, Presenter, Submission, Turn, View};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -177,7 +175,6 @@ pub struct Window<'h, H: Handler> {
     /// when the window was given one.
     theme: Kept,
     clock: u64,
-    pointer: Pointer,
     /// Whether the handler was last told it has keyboard focus.
     focused: bool,
     board: Board,
@@ -195,7 +192,6 @@ impl<'h, H: Handler> Window<'h, H> {
             view: View::new_in(&WINDOW_STORAGE)?,
             theme: Kept::default(),
             clock: 0,
-            pointer: Pointer::default(),
             focused: false,
             board: Board::default(),
         })
@@ -234,7 +230,7 @@ impl<'h, H: Handler> Window<'h, H> {
 
     /// The key list's state: whether it is shown, and from which line.
     pub fn help(&self) -> Help {
-        self.view.keys.help()
+        self.view.help()
     }
 
     pub fn handler(&self) -> &H {
@@ -304,14 +300,6 @@ impl<'h, H: Handler> Window<'h, H> {
         Ok(())
     }
 
-    /// Hands the handler an input answering a press of the user's, whose
-    /// serial a copy it asks for is made at.
-    fn deliver_at(&mut self, serial: u32, input: Input<'_>) -> Result<()> {
-        self.deliver_with(Some(serial), |handler, clipboard| {
-            handler.input(input, clipboard)
-        })
-    }
-
     /// Keyboard focus as the handler is told it: a change only, so a
     /// keyboard that was never there is not a loss. A paste in flight
     /// follows the focus the selection did.
@@ -333,33 +321,29 @@ impl<'h, H: Handler> Window<'h, H> {
 
     /// Ends a held button without a release.
     fn cancel_pointer(&mut self) -> Result<()> {
-        if self.pointer.cancel() {
+        if self.view.pointer.cancel() {
             self.deliver(Input::CancelPointer)?;
         }
         Ok(())
     }
 
     fn reset_pointer(&mut self) -> Result<()> {
-        if self.pointer.reset() {
+        if self.view.pointer.reset() {
             self.deliver(Input::CancelPointer)?;
         }
         Ok(())
     }
 
     fn pointer_context(&self) -> PointerContext {
-        PointerContext {
-            entered: self.client.entered().is_some(),
-            paused: self.view.frame.paused(),
-            keys_open: self.view.keys.is_open(),
-            modifiers: self.client.input().held(),
-        }
+        self.view
+            .pointer_context(self.client.entered().is_some(), self.client.input().held())
     }
 
     /// Tells the handler where the pointer is with no button held, or
     /// that it no longer is: a change only.
     fn moved(&mut self) {
         if !self.client.closed() {
-            if let Some(at) = self.pointer.motion_change(self.pointer_context()) {
+            if let Some(at) = self.view.pointer.motion_change(self.pointer_context()) {
                 self.handler.motion(at);
             }
         }
@@ -369,7 +353,7 @@ impl<'h, H: Handler> Window<'h, H> {
     /// the surface, as the keyboard's synchronized state reports it while
     /// the window has focus, or that it no longer is: a change only.
     fn hover(&mut self) -> Result<()> {
-        if let Some(at) = self.pointer.hover_change(self.pointer_context()) {
+        if let Some(at) = self.view.pointer.hover_change(self.pointer_context()) {
             self.deliver(Input::Hover(at))?;
         }
         Ok(())
@@ -406,6 +390,7 @@ impl<'h, H: Handler> Window<'h, H> {
 
     fn act(&mut self, action: Action<'_>) -> Result<()> {
         match action {
+            Action::Middle(x, y) => self.deliver_with(None, |handler, _| handler.middle(x, y))?,
             Action::Theme => self.next_theme(),
             Action::OpenKeys => self.show_keys()?,
             Action::Arm(key) => self.client.arm(key, self.clock),
@@ -445,30 +430,13 @@ impl<'h, H: Handler> Window<'h, H> {
     }
 
     fn pointer(&mut self, event: pointer::Event) -> Result<()> {
-        let context = self.pointer_context();
-        let action = self.pointer.update(event, context).map_err(|why| {
-            let admission = td_alloc::Alloc::UNLIMITED;
-            td_alloc::string_in(&admission, why).unwrap_or_default()
-        })?;
-        match action {
-            Some(PointerAction::Deliver(input)) => self.deliver(input)?,
-            Some(PointerAction::Press(serial, input)) => self.deliver_at(serial, input)?,
-            Some(PointerAction::Middle(x, y)) => {
-                self.deliver_with(None, |handler, _| handler.middle(x, y))?;
-            }
-            Some(PointerAction::CloseKeys) => {
-                if self.view.keys.press() == Step::Closed {
-                    self.client.cancel_repeat();
-                    self.view.frame.invalidate();
-                }
-            }
-            Some(PointerAction::ScrollKeys(rows)) => {
-                self.view.keys.wheel(rows, self.view.frame.surface());
-                self.view.frame.invalidate();
-            }
-            None => {}
-        }
-        Ok(())
+        let action = self.view.pointer_in(
+            &WINDOW_STORAGE,
+            event,
+            self.client.entered().is_some(),
+            self.client.input().held(),
+        )?;
+        self.act(action)
     }
 
     /// The client's clipboard outcomes: the window's half of each.
