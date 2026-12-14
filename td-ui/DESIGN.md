@@ -4904,7 +4904,9 @@ a program drawing no bold or italic glyph needs; one that draws them
 td-term reads them as its own face. The no_std `td_widgets::pinned`
 module orders each family's reads, stopping at the first failure. Both
 four-style fits identify the pair that failed, upright or slanted.
-The host supplies the directory and file names.
+The host supplies the directory and file names. It writes the file
+or pair directly into a fallible diagnostic. A storage refusal returns
+an empty error and the reporting loaders use a static reason.
 A program calls `load_or_note` at startup with the value of
 `TD_UI_FACE`, which it reads as it reads the Wayland endpoint's
 variables. The no_std `td_widgets::pinned::load` applies that choice to

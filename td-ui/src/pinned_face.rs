@@ -16,6 +16,7 @@
 
 use std::ffi::OsStr;
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use td_widgets::pinned;
 
@@ -25,7 +26,41 @@ pub use crate::face_file::SETTING;
 use crate::face_file::{self, Family, Place, INSTALL_HINT, REGULAR};
 use crate::prose::Faces;
 use crate::raster::TextFamily;
+use crate::sfnt::Error;
 use crate::typeface::Typeface;
+
+static STORAGE: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+
+fn diagnostic(
+    admission: &dyn td_alloc::Reservations,
+    location: std::fmt::Arguments<'_>,
+    why: Error,
+) -> String {
+    if matches!(why, Error::Refused(_)) {
+        return String::new();
+    }
+    td_alloc::format_in(admission, format_args!("{location}: {why}")).unwrap_or_default()
+}
+
+// Pinned names are single components. Display the path without a second buffer.
+fn file_error(
+    admission: &dyn td_alloc::Reservations,
+    dir: &Path,
+    name: &str,
+    why: Error,
+) -> String {
+    let bytes = dir.as_os_str().as_bytes();
+    let separator = if bytes.is_empty() || bytes.ends_with(b"/") {
+        ""
+    } else {
+        "/"
+    };
+    diagnostic(
+        admission,
+        format_args!("{}{separator}{name}", dir.display()),
+        why,
+    )
+}
 
 fn outline<T>(
     program: &str,
@@ -66,10 +101,7 @@ pub fn load_in(places: &[Place]) -> Result<Typeface, String> {
 /// refused face is an error naming the path.
 pub fn load_from(dir: &Path) -> Result<Typeface, String> {
     let bytes = face_file::read(dir, REGULAR)?;
-    Typeface::new(bytes, None).map_err(|why| match why {
-        crate::sfnt::Error::Refused(_) => String::new(),
-        _ => format!("{}: {why}", dir.join(REGULAR).display()),
-    })
+    Typeface::new(bytes, None).map_err(|why| file_error(&STORAGE, dir, REGULAR, why))
 }
 
 /// The four styles from `dir` as a widget program's `Typeface`, for one
@@ -151,14 +183,15 @@ fn read_styles(dir: &Path, family: Family) -> Result<[Vec<u8>; 4], String> {
 /// an error names the directory.
 fn four_styles<T>(
     dir: &Path,
-    make: impl FnOnce([Vec<u8>; 4]) -> Result<T, (pinned::Pair, crate::sfnt::Error)>,
+    make: impl FnOnce([Vec<u8>; 4]) -> Result<T, (pinned::Pair, Error)>,
 ) -> Result<T, String> {
     make(read_styles(dir, Family::MONO)?).map_err(|(pair, why)| {
         let [first, second] = pair.styles().map(|style| name(Family::MONO, style));
-        match why {
-            crate::sfnt::Error::Refused(_) => String::new(),
-            _ => format!("{} ({first} or {second}): {why}", dir.display()),
-        }
+        diagnostic(
+            &STORAGE,
+            format_args!("{} ({first} or {second})", dir.display()),
+            why,
+        )
     })
 }
 
@@ -211,8 +244,7 @@ pub fn prose_from(sans: &Path, serif: &Path) -> Result<Faces, String> {
             TextFamily::Serif => (serif, Family::SERIF),
             _ => (sans, Family::SANS),
         };
-        let name = name(family, refused.style);
-        format!("{}: {}", dir.join(name).display(), refused.error)
+        file_error(&STORAGE, dir, name(family, refused.style), refused.error)
     })
 }
 
@@ -288,6 +320,23 @@ fn note(program: &str, why: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_styles_name_the_path_unless_storage_was_refused() {
+        let error = Error::Malformed("table");
+        for bytes in [b"".as_slice(), b"/", b"font", b"font//", b"font/\xff"] {
+            let dir = Path::new(OsStr::from_bytes(bytes));
+            assert_eq!(
+                file_error(&STORAGE, dir, REGULAR, error),
+                format!("{}: {error}", dir.join(REGULAR).display())
+            );
+        }
+        let dir = Path::new("font");
+        assert!(file_error(&td_alloc::Alloc::new(0), dir, REGULAR, error).is_empty());
+        let one = td_alloc::Alloc::new(1);
+        assert!(file_error(&one, dir, REGULAR, Error::Refused("outline")).is_empty());
+        assert!(td_alloc::Reservations::admit_allocation(&one).is_ok());
+    }
 
     #[test]
     fn styled_bitmap_skips_host_places() {
