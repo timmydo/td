@@ -71,9 +71,10 @@ impl Socket {
             .custom_flags(O_PATH | O_NOFOLLOW)
             .open(&pinned_path)
             .map_err(|error| {
-                io::Error::other(format!(
-                    "socket bound but inode could not be pinned; name retained: {error}"
-                ))
+                publication_error(
+                    "socket bound but inode could not be pinned; name retained",
+                    error,
+                )
             })?;
         let metadata = node.metadata()?;
         if !metadata.file_type().is_socket() || metadata.uid() != uid {
@@ -143,7 +144,7 @@ impl Socket {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 // Distinguish an absent leaf from lost procfs descriptor access.
                 fs::metadata(descriptor_path(&self.parent, None)?).map_err(|error| {
-                    io::Error::other(format!("control cleanup parent is unavailable: {error}"))
+                    publication_error("control cleanup parent is unavailable", error)
                 })?;
                 Ok(())
             }
@@ -159,6 +160,28 @@ impl Drop for Socket {
             let _ = self.remove_named();
         }
     }
+}
+
+#[derive(Debug)]
+struct PublicationError {
+    context: &'static str,
+    cause: io::Error,
+}
+
+impl std::fmt::Display for PublicationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.context, self.cause)
+    }
+}
+
+impl std::error::Error for PublicationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+
+fn publication_error(context: &'static str, cause: io::Error) -> io::Error {
+    io::Error::other(PublicationError { context, cause })
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -531,6 +554,19 @@ mod tests {
         assert_eq!(reader.into_inner().1, b"y");
         let record = read_record(&b"12\n"[..], &mut bytes).unwrap();
         assert_eq!(overflow_uid(record).unwrap(), 12);
+    }
+
+    #[test]
+    fn publication_errors_keep_the_cause_and_display_it_with_context() {
+        use std::error::Error;
+
+        let cause = io::Error::from_raw_os_error(2);
+        let expected = format!("publication: {cause}");
+        let error = publication_error("publication", cause);
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert_eq!(error.to_string(), expected);
+        let cause = error.source().unwrap().downcast_ref::<io::Error>().unwrap();
+        assert_eq!(cause.raw_os_error(), Some(2));
     }
 
     #[test]
