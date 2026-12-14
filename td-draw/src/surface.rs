@@ -31,6 +31,15 @@ impl Surface {
             .map_err(|_| Error::Limit)
     }
 
+    /// Require precisely one RGB triple per pixel, without row padding.
+    pub fn check_rgb(self, len: usize) -> Result<(), Error> {
+        self.check()?;
+        if len != self.width * self.height * 3 {
+            return Err(Error::InvalidArgument);
+        }
+        Ok(())
+    }
+
     /// Turn tight RGB rows into a binary PPM in place. Invalid dimensions,
     /// a mismatched length or refused growth leave the original bytes intact.
     pub fn prepend_ppm_header_in(
@@ -38,11 +47,8 @@ impl Surface {
         admission: &dyn td_alloc::Reservations,
         rgb: &mut Vec<u8>,
     ) -> Result<(), Error> {
-        self.check()?;
         let len = rgb.len();
-        if len != self.width * self.height * 3 {
-            return Err(Error::InvalidArgument);
-        }
+        self.check_rgb(len)?;
         let mut scratch = [0; Self::PPM_HEADER_BYTES];
         let header = self.ppm_header_in(&mut scratch)?;
         td_alloc::resize_in(admission, rgb, len + header.len(), 0).map_err(|_| Error::Limit)?;

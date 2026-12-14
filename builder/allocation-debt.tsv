@@ -4258,9 +4258,6 @@ td-widgets/src/messages.rs	heap-owner	6
 td-widgets/src/messages.rs	unchecked-growth-or-clone	13
 td-widgets/src/prose.rs	heap-owner	2
 td-widgets/src/prose.rs	unchecked-growth-or-clone	6
-td-widgets/src/raster.rs	allocating-constructor	1
-td-widgets/src/raster.rs	allocation-macro	1
-td-widgets/src/raster.rs	unchecked-growth-or-clone	2
 td-widgets/src/rich.rs	unchecked-growth-or-clone	13
 td-widgets/src/text.rs	allocating-conversion	2
 td-widgets/src/tree_table_model.rs	unchecked-growth-or-clone	2

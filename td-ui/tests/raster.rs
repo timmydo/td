@@ -431,6 +431,11 @@ fn rgb_rows_skip_stride_padding_and_validation_precedes_the_copy() {
     use td_alloc::Alloc;
     use td_ui::raster::ppm_from_xrgb_in;
     let rows = rgb(&pixels, s, 16).unwrap();
+    let rgb_budget = Alloc::new(1);
+    let tight = |stride| td_ui::raster::rgb_in(&rgb_budget, &pixels, s, stride);
+    assert_eq!(tight(8), Err(Error::InvalidArgument));
+    assert_eq!(tight(16).unwrap(), rows);
+    assert_eq!(tight(16), Err(Error::Limit));
     let one = Alloc::new(1);
     assert_eq!(
         ppm_from_xrgb_in(&one, &pixels, s, 8),

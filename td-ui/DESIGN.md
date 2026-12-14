@@ -1667,7 +1667,10 @@ cache for frame requests alone. `driven::FrameScratch` supplies the face to
 clears the active pixels before each capture and lends tight RGB rows
 packed in place. Only growth needs admission. `paint_in` hands the buffer
 to a `Frame` that owns the rows and surface. Its `ppm` copies the binary
-image. `into_ppm_in` consumes the frame. It uses the no_std surface's
+image, returning empty on allocation failure. `ppm_in` validates and
+copies the frame into one admitted buffer, leaving it available to
+retry. `raster::rgb_in` likewise admits tight rows after checking the
+XRGB source and stride. `into_ppm_in` consumes the frame. It uses the no_std surface's
 `prepend_ppm_header_in` to validate the tight RGB rows and insert the P6
 header, reserving through the caller only when needed.
 The disk usage, software and mixer previews consume their frames. `paint`

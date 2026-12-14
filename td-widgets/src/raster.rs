@@ -17,7 +17,7 @@ use crate::prose::{bitmap_scale, AtSize, Faces, Metrics, Source, CELL_BASELINE};
 use crate::theme::{Theme, SAND};
 use crate::typeface::Typeface;
 use crate::{CELL_HEIGHT, CELL_WIDTH};
-use td_std::{format, vec::Vec};
+use td_std::vec::Vec;
 
 pub use td_draw::palette::{
     ACCENT, BORDER, BUBBLE, CHROME, INACTIVE_SELECTION, INK, LINE_NUMBER, MISSPELLED, PAPER,
@@ -38,7 +38,17 @@ pub use td_draw::{hint_run, text_run};
 /// a PPM body or a page of one. Validation mirrors `Raster::new`.
 pub fn rgb(pixels: &[u8], surface: Surface, stride: usize) -> Result<Vec<u8>, Error> {
     let admission = td_alloc::Alloc::UNLIMITED;
-    copy_pixels(&admission, pixels, surface, stride, &[])
+    rgb_in(&admission, pixels, surface, stride)
+}
+
+/// Validate the XRGB source before admitting tight RGB rows.
+pub fn rgb_in(
+    admission: &dyn td_alloc::Reservations,
+    pixels: &[u8],
+    surface: Surface,
+    stride: usize,
+) -> Result<Vec<u8>, Error> {
+    copy_pixels(admission, pixels, surface, stride, &[])
 }
 
 /// Encode a padded XRGB surface directly into one admitted P6 buffer.
@@ -78,13 +88,36 @@ fn copy_pixels(
     Ok(out)
 }
 
-/// A binary PPM (`P6`, 255 maximum) over rows `rgb` produced.
+/// A binary PPM over rows `rgb` produced. This compatibility helper
+/// copies the supplied bytes verbatim and returns empty on storage refusal.
 pub fn ppm(surface: Surface, rgb: &[u8]) -> Vec<u8> {
-    let header = format!("{}", surface.ppm_header());
-    let mut out = Vec::with_capacity(header.len() + rgb.len());
-    out.extend_from_slice(header.as_bytes());
-    out.extend_from_slice(rgb);
-    out
+    let admission = td_alloc::Alloc::UNLIMITED;
+    copy_ppm(&admission, surface, rgb).unwrap_or_default()
+}
+
+/// Validate tight RGB rows and copy them into one admitted P6 buffer.
+pub fn ppm_in(
+    admission: &dyn td_alloc::Reservations,
+    surface: Surface,
+    rgb: &[u8],
+) -> Result<Vec<u8>, Error> {
+    surface.check_rgb(rgb.len())?;
+    copy_ppm(admission, surface, rgb)
+}
+
+fn copy_ppm(
+    admission: &dyn td_alloc::Reservations,
+    surface: Surface,
+    rgb: &[u8],
+) -> Result<Vec<u8>, Error> {
+    let mut scratch = [0; Surface::PPM_HEADER_BYTES];
+    let header = surface.ppm_header_in(&mut scratch)?;
+    let len = header.len().checked_add(rgb.len()).ok_or(Error::Limit)?;
+    let mut out = td_alloc::filled_vec(admission, len, 0).map_err(|_| Error::Limit)?;
+    let (prefix, body) = out.split_at_mut_checked(header.len()).ok_or(Error::Limit)?;
+    prefix.copy_from_slice(header);
+    body.copy_from_slice(rgb);
+    Ok(out)
 }
 
 /// Borrow a validated cell face over the pinned bitmap and its index.

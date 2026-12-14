@@ -1284,6 +1284,25 @@ fn a_payload_is_judged_on_the_worker_thread_and_answered_on_the_turn() {
 }
 
 #[test]
+fn borrowed_ppm_validates_before_admission_and_leaves_the_frame_available() {
+    let one = td_alloc::Alloc::new(1);
+    let mut frame = driven::Frame {
+        surface: Surface::new(1, 1, Scale::default()).unwrap(),
+        rgb: vec![4, 5],
+    };
+    assert_eq!(
+        frame.ppm_in(&one),
+        Err(td_ui::raster::Error::InvalidArgument)
+    );
+    assert_eq!(frame.ppm(), b"P6\n1 1\n255\n\x04\x05");
+    frame.rgb.push(6);
+    assert_eq!(frame.ppm_in(&one).unwrap(), b"P6\n1 1\n255\n\x04\x05\x06");
+    assert_eq!(frame.ppm_in(&one), Err(td_ui::raster::Error::Limit));
+    assert_eq!(frame.rgb, [4, 5, 6]);
+    assert_eq!(frame.ppm(), frame.into_ppm().unwrap());
+}
+
+#[test]
 fn owned_ppm_reuses_spare_capacity_and_admits_tiny_frames() {
     let surface = Surface::new(1, 1, Scale::default()).unwrap();
     let frame = |rgb| driven::Frame { surface, rgb };

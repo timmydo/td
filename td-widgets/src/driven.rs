@@ -249,6 +249,11 @@ impl Frame {
         raster::ppm(self.surface, &self.rgb)
     }
 
+    /// Validate and copy the RGB frame without consuming it.
+    pub fn ppm_in(&self, admission: &dyn td_alloc::Reservations) -> Result<Vec<u8>, raster::Error> {
+        raster::ppm_in(admission, self.surface, &self.rgb)
+    }
+
     /// Consumes the RGB frame, reusing its storage for the P6 header and body.
     pub fn into_ppm(self) -> Result<Vec<u8>, raster::Error> {
         let admission = td_alloc::Alloc::UNLIMITED;
