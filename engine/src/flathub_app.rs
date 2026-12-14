@@ -52,6 +52,95 @@ const SDK_25_08: FlathubRuntime = FlathubRuntime {
 
 pub const FLATHUB_RUNTIMES: &[FlathubRuntime] = &[PLATFORM_25_08, SDK_25_08];
 
+/// A driver tree augments one Platform. It cannot supply a workspace's /usr.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GlExtension {
+    /// Its own name under RUNTIME_STORE.
+    pub name: &'static str,
+    pub exact_ref: &'static str,
+    pub platform: FlathubRuntime,
+}
+
+const GL_DEFAULT_25_08: GlExtension = GlExtension {
+    name: "freedesktop-platform-25-08-gl-default",
+    exact_ref: "runtime/org.freedesktop.Platform.GL.default/x86_64/25.08",
+    platform: PLATFORM_25_08,
+};
+
+pub fn gl_extension(runtime: FlathubRuntime) -> Option<GlExtension> {
+    (runtime == GL_DEFAULT_25_08.platform).then_some(GL_DEFAULT_25_08)
+}
+
+impl GlExtension {
+    /// Check xa.metadata after authenticating the commit and its ref.
+    /// The Runtime group omits the kind, whereas ExtensionOf includes it.
+    pub fn check_metadata(self, metadata: &str) -> Result<(), &'static str> {
+        if gl_extension(self.platform) != Some(self) {
+            return Err("undeclared GL extension");
+        }
+        let platform = self
+            .platform
+            .exact_ref
+            .strip_prefix("runtime/")
+            .ok_or("invalid Platform declaration")?;
+        let name = self
+            .exact_ref
+            .strip_prefix("runtime/")
+            .and_then(|path| path.split_once('/'))
+            .ok_or("invalid GL extension declaration")?
+            .0;
+        let mut group = None;
+        let mut saw_runtime = false;
+        let mut saw_parent = false;
+        let mut id = None;
+        let mut runtime = None;
+        let mut parent = None;
+        let mut parent_runtime = None;
+        for line in metadata.lines() {
+            if line.bytes().any(|b| b.is_ascii_control() && b != b'\t') {
+                return Err("invalid GL extension metadata character");
+            }
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line.starts_with('[') {
+                match line {
+                    "[Runtime]" if !saw_runtime => saw_runtime = true,
+                    "[ExtensionOf]" if !saw_parent => saw_parent = true,
+                    _ => return Err("unexpected or repeated GL extension group"),
+                }
+                group = Some(line);
+                continue;
+            }
+            let (key, value) = line.split_once('=').ok_or("malformed GL extension field")?;
+            let key = key.trim_end_matches([' ', '\t']);
+            if key.is_empty() || key.contains(char::is_whitespace) {
+                return Err("invalid GL extension field name");
+            }
+            let field = match (group, key) {
+                (None, _) => return Err("ungrouped GL extension field"),
+                (Some("[Runtime]"), "name") => &mut id,
+                (Some("[Runtime]"), "runtime") => &mut runtime,
+                (Some("[ExtensionOf]"), "ref") => &mut parent,
+                (Some("[ExtensionOf]"), "runtime") => &mut parent_runtime,
+                _ => continue,
+            };
+            if field.is_some() {
+                return Err("duplicate GL extension identity field");
+            }
+            *field = Some(value.trim_start_matches([' ', '\t']));
+        }
+        if id != Some(name)
+            || runtime != Some(platform)
+            || parent != Some(self.platform.exact_ref)
+            || parent_runtime.is_some_and(|named| named != platform)
+        {
+            return Err("GL extension metadata does not match the declared extension and Platform");
+        }
+        Ok(())
+    }
+}
+
 pub const FLATHUB_SOURCES: &[FlathubSource] = &[FlathubSource {
     name: "firefox",
     application: "app/org.mozilla.firefox/x86_64/stable",
@@ -1178,6 +1267,99 @@ mod tests {
         let sdk = flathub_runtime("freedesktop-sdk-25-08").unwrap();
         assert_eq!(sdk.exact_ref, "runtime/org.freedesktop.Sdk/x86_64/25.08");
         assert!(FLATHUB_SOURCES.iter().all(|source| source.runtime != sdk));
+    }
+
+    #[test]
+    fn gl_default_only_augments_the_declared_platform() {
+        let platform = flathub_source("firefox").unwrap().runtime;
+        let gl = gl_extension(platform).unwrap();
+        assert_eq!(gl.platform, platform);
+        assert_eq!(gl.name, "freedesktop-platform-25-08-gl-default");
+        assert_eq!(
+            gl.exact_ref,
+            "runtime/org.freedesktop.Platform.GL.default/x86_64/25.08"
+        );
+        assert!(valid_name(gl.name) && valid_ref(gl.exact_ref));
+        assert_eq!(flathub_runtime(gl.name), None);
+        assert_eq!(flathub_source(gl.name), None);
+        assert!(FLATHUB_RUNTIMES.iter().all(|r| r.exact_ref != gl.exact_ref));
+        assert_eq!(gl_extension(SDK_25_08), None);
+        assert_eq!(
+            gl_extension(FlathubRuntime {
+                exact_ref: SDK_25_08.exact_ref,
+                ..platform
+            }),
+            None
+        );
+        assert_eq!(
+            gl_extension(FlathubRuntime {
+                name: SDK_25_08.name,
+                ..platform
+            }),
+            None
+        );
+        assert!(spec_source(
+            "firefox",
+            Some("app/org.mozilla.firefox/x86_64/stable"),
+            gl.exact_ref
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn gl_metadata_binds_the_driver_and_both_platform_references() {
+        let gl = gl_extension(PLATFORM_25_08).unwrap();
+        let valid = "[Runtime]\nname = org.freedesktop.Platform.GL.default\n\
+            runtime = org.freedesktop.Platform/x86_64/25.08\n\
+            sdk = org.freedesktop.Sdk/x86_64/25.08\n\n\
+            [ExtensionOf]\nref = runtime/org.freedesktop.Platform/x86_64/25.08\n";
+        gl.check_metadata(valid).unwrap();
+        gl.check_metadata(&format!("# driver\n{valid}")).unwrap();
+        gl.check_metadata(&valid.replace(" = ", "\t=\t")).unwrap();
+        let fabricated = GlExtension {
+            exact_ref: "runtime/org.freedesktop.Platform.GL.default/x86_64/25.08-extra",
+            ..gl
+        };
+        assert!(fabricated.check_metadata(valid).is_err());
+        gl.check_metadata(&valid.replace(" = ", "=").replace('\n', "\r\n"))
+            .unwrap();
+        let with_parent = format!("{valid}runtime=org.freedesktop.Platform/x86_64/25.08\n");
+        gl.check_metadata(&with_parent).unwrap();
+        for bad in [
+            valid.replace("GL.default", "GL.extra"),
+            valid.replace("GL.default", "GL.default "),
+            valid.replace("sdk =", " sdk ="),
+            valid.replace("sdk =", "bad key ="),
+            valid.replace("sdk =", "sdk\x0c="),
+            valid.replace("sdk =", "="),
+            valid.replace("runtime =", "[Runtime]\nruntime ="),
+            format!("key=value\n{valid}"),
+            format!("# driver\r[Application]\n{valid}"),
+            format!("# driver\0\n{valid}"),
+            format!("{valid}garbage\n"),
+            format!("{valid}   \n"),
+            format!("{valid}[]\n"),
+            format!("{valid}[a][b]\n"),
+            format!("{valid}[Application]\n"),
+            format!("{valid}[ExtensionOf]\n"),
+            valid.replace("name =", "#name ="),
+            valid.replace("runtime =", "other ="),
+            valid.replacen("25.08", "25.08-extra", 1),
+            valid.replace("ref = runtime/", "ref = "),
+            valid.replace(
+                "runtime/org.freedesktop.Platform",
+                "runtime/org.freedesktop.Sdk",
+            ),
+            valid.replace("[ExtensionOf]", "[Application]"),
+            valid.replace("[Runtime]", "[Runtime"),
+            valid.replace("ref =", "ref = other\nref="),
+            format!("{valid}[Runtime]\nname=org.freedesktop.Platform.GL.default\n"),
+            format!("{valid}ref=runtime/org.freedesktop.Platform/x86_64/25.08\n"),
+            format!("{valid}runtime=org.freedesktop.Platform/x86_64/26.08\n"),
+            format!("{with_parent}runtime=other\n"),
+        ] {
+            assert!(gl.check_metadata(&bad).is_err(), "{bad:?}");
+        }
     }
 
     /// A workspace runtime replaces `/usr`, `/lib` and `/lib64`, each

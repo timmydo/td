@@ -403,8 +403,16 @@ point release. Firefox is the only client that needs it.
 **Admission.** A runtime extension is a third Flathub item kind beside
 the application and its runtime:
 
-- `engine/src/flathub_app.rs` declares it per runtime major, with its
-  exact ref and the runtime ref its metadata must name.
+- `engine/src/flathub_app.rs` selects the extension by the Platform's
+  name and exact ref, outside the workspace runtime list. After signature
+  and ref verification, `GlExtension::check_metadata` requires the signed
+  `xa.metadata` to identify the driver in `[Runtime]` `name`, the Platform
+  without its `runtime/` prefix in that group's `runtime`, and its full
+  ref in `[ExtensionOf]` `ref`. An optional `runtime` in the latter group
+  must agree with the former. Those two groups must each occur once,
+  with no other group or ungrouped field. Identity fields may occur
+  only once. Spaces and tabs around `=` are allowed. Values must match
+  exactly, including any trailing whitespace.
 - td-app fetches it as the runtime account into its own store,
   `/var/lib/td/runtimes/freedesktop-platform-25-08-gl-default/`. It
   admits the extension by the runtime's rules: the signature, the
@@ -412,9 +420,10 @@ the application and its runtime:
 - It closes the extension's ELF graph against runtime plus extension.
 - Updates and rollback follow the runtime's (`applications/updates.md`).
 
-The extension is a new class of foreign payload. Its admitting landing
-amends `TRUST.md`'s "Foreign application payloads". It is never a recipe
-input, and no td process loads it.
+The extension is a separate class of foreign payload under
+`TRUST.md`'s "Foreign application payloads". Only the declaration and
+metadata check are implemented. It is never a recipe input, and no td
+process loads it.
 
 **Mounts.** td-jail binds the extension generation's `files/` read-only
 at `/usr/lib/x86_64-linux-gnu/GL/default`. This is step 7 of

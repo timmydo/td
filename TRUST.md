@@ -135,6 +135,19 @@ imported glibc keeps its compiled-in `/usr` paths, so its gconv modules,
 its locale data and whatever a program loads or `dlopen`s by name after
 its `RUNPATH` resolve into the runtime there.
 
+The only declared Flathub driver extension is
+`runtime/org.freedesktop.Platform.GL.default/x86_64/25.08`, for the
+Freedesktop Platform of that architecture and branch
+(`applications/hardware-rendering.md`, "Client drivers"). Its own
+store must enforce the same signature, exact ref and collection
+bindings, timestamp floor and deploy bounds as a runtime. Its signed
+metadata must also name that extension and Platform, and its ELF
+dependencies must close against the extension and Platform together.
+It may enter only an application jail with an effective render-node
+grant. Workspaces cannot select it. No recipe, image or td process
+uses its libraries. The declaration and metadata check alone enable
+no fetch, installation or mount.
+
 The image asserts that a dynamic payload's `PT_INTERP` is absent from the
 image root, but this does not prove the bytes can execute only in a jail: an
 explicit store `ld.so` can load them, a `native-glibc` workspace names td's
