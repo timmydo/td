@@ -16,6 +16,7 @@ pub(super) mod checks;
 mod db;
 mod objects;
 mod receive;
+pub(super) mod triage;
 use db::{connect, Db};
 use objects::{Objects, Pack};
 pub(super) use receive::receive;
@@ -520,6 +521,61 @@ fn selected(
             Ok((objects, format, head))
         })
     })
+}
+
+pub(super) struct Pin<'a> {
+    name: &'a str,
+    revision: u64,
+    tip: &'a str,
+}
+
+impl<'a> Pin<'a> {
+    pub(super) fn parse(
+        name: &'a std::ffi::OsStr,
+        pin: &'a std::ffi::OsStr,
+    ) -> Result<Self, Failure> {
+        let name = name
+            .to_str()
+            .filter(|s| valid_topic(s))
+            .ok_or(Failure::BadBranch)?;
+        let (revision, tip) = pin
+            .to_str()
+            .and_then(|s| s.split_once(':'))
+            .ok_or(Failure::Usage)?;
+        if Id::from_hex(Format::Sha1, tip).is_none() && Id::from_hex(Format::Sha256, tip).is_none()
+        {
+            return Err(Failure::Usage);
+        }
+        Ok(Self {
+            name,
+            revision: revision_number(revision)?,
+            tip,
+        })
+    }
+
+    fn require_event(&self, db: &mut Db<'_>) -> Result<(), Failure> {
+        let mut found = false;
+        db.query(
+            "submission",
+            &[Arg::Value(Uint(self.revision)), Arg::Value(Text(self.name))],
+            |row| {
+                found = text(&row, 0)? == self.tip;
+                Ok(())
+            },
+        )?;
+        if !found {
+            return Err(Failure::MissingSubmission);
+        }
+        Ok(())
+    }
+}
+
+fn previous_number(s: &str) -> Result<u64, Failure> {
+    if s == "0" {
+        Ok(0)
+    } else {
+        revision_number(s)
+    }
 }
 
 fn revision_number(s: &str) -> Result<u64, Failure> {

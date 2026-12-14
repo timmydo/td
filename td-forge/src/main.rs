@@ -277,6 +277,24 @@ fn run() -> Result<(), Failure> {
     {
         return repository::checks::run(op, Path::new(&path), args, out);
     }
+    if command == "review-log" || command == "mark-review" {
+        let (Some(name), Some(pin)) = (args.next(), args.next()) else {
+            return Err(Failure::Usage);
+        };
+        let pin = repository::Pin::parse(&name, &pin)?;
+        return match (command.to_str(), args.next(), args.next(), args.next()) {
+            (Some("review-log"), None, None, None) => {
+                repository::triage::log(Path::new(&path), pin, out)
+            }
+            (Some("mark-review"), Some(previous), Some(state), None) => repository::triage::mark(
+                Path::new(&path),
+                pin,
+                previous.to_str().ok_or(Failure::Usage)?,
+                state.to_str().ok_or(Failure::Usage)?,
+            ),
+            _ => Err(Failure::Usage),
+        };
+    }
     if command == "update-refs" {
         return repository::update(&admission, Path::new(&path), args);
     }
@@ -386,6 +404,13 @@ fn run() -> Result<(), Failure> {
         return repository::submissions(Path::new(&path), None, out);
     }
     if let Some(extra) = extra {
+        if command == "triage" {
+            return repository::triage::list(
+                Path::new(&path),
+                extra.to_str().ok_or(Failure::Usage)?,
+                out,
+            );
+        }
         if command == "submission-log" {
             return repository::submissions(
                 Path::new(&path),
@@ -468,10 +493,10 @@ fn main() -> ExitCode {
                 Failure::PathLimit => writeln!(err, "td-forge: repository path exceeds 4096 bytes or 64 components"),
                 Failure::Config => writeln!(err, "td-forge: set TD_FORGE_RUN to the absolute td-db run directory"),
                 Failure::Database(e) => writeln!(err, "td-forge: database: {e}"),
-                Failure::Uncertain(e) => writeln!(err, "td-forge: unknown transaction outcome ({e}), inspect ref-log and show-ref for refs or check-log for checks before retrying"),
+                Failure::Uncertain(e) => writeln!(err, "td-forge: unknown transaction outcome ({e}), inspect ref-log and show-ref for refs or check-log for checks or review-log for review decisions before retrying"),
                 Failure::CheckStarted(e) => writeln!(err, "td-forge: check started but attempt delivery failed ({e}), inspect check-log before retrying"),
                 Failure::Committed(e) => writeln!(err, "td-forge: branch committed but status delivery failed ({e}), check ref-log and show-ref"),
-                Failure::Usage => writeln!(err, "usage: td-forge upload-pack FILE|DIR | verify-bundle FILE | import-bundle FILE DIR | cat-object DIR ID | cat-path REPO REF EXPECTED PATH | cat-paths REPO REF EXPECTED PATH... | cat-blobs REPO REF EXPECTED ID... | diff-paths REPO REF EXPECTED BASE | diff-commit REPO REF EXPECTED COMMIT | diff-series REPO REF EXPECTED BASE | review-base REPO TOPIC EXPECTED TARGET AGAINST | review-overlap REPO TOPIC EXPECTED TARGET AGAINST | series REPO REF EXPECTED BASE | init REPO sha1|sha256 | update-refs REPO REF OLD BUNDLE [REF OLD BUNDLE ...] | fork-ref REPO SOURCE EXPECTED TOPIC | fsck REPO REF EXPECTED | show-ref REPO | ref-log REPO | inbox REPO | submission-log REPO TOPIC | start-check REPO TOPIC REV:TIP CONTEXT PREVIOUS | finish-check REPO TOPIC REV:TIP CONTEXT ATTEMPT pass|fail EVIDENCE | check-status REPO TOPIC REV:TIP CONTEXT | check-log REPO TOPIC REV:TIP CONTEXT | upload-ref REF REPO | receive-pack REF REPO"),
+                Failure::Usage => writeln!(err, "usage: td-forge upload-pack FILE|DIR | verify-bundle FILE | import-bundle FILE DIR | cat-object DIR ID | cat-path REPO REF EXPECTED PATH | cat-paths REPO REF EXPECTED PATH... | cat-blobs REPO REF EXPECTED ID... | diff-paths REPO REF EXPECTED BASE | diff-commit REPO REF EXPECTED COMMIT | diff-series REPO REF EXPECTED BASE | review-base REPO TOPIC EXPECTED TARGET AGAINST | review-overlap REPO TOPIC EXPECTED TARGET AGAINST | series REPO REF EXPECTED BASE | init REPO sha1|sha256 | update-refs REPO REF OLD BUNDLE [REF OLD BUNDLE ...] | fork-ref REPO SOURCE EXPECTED TOPIC | fsck REPO REF EXPECTED | show-ref REPO | ref-log REPO | inbox REPO | submission-log REPO TOPIC | start-check REPO TOPIC REV:TIP CONTEXT PREVIOUS | finish-check REPO TOPIC REV:TIP CONTEXT ATTEMPT pass|fail EVIDENCE | check-status REPO TOPIC REV:TIP CONTEXT | check-log REPO TOPIC REV:TIP CONTEXT | triage REPO CONTEXT | mark-review REPO TOPIC REV:TIP PREVIOUS pending|deferred|changes|rejected | review-log REPO TOPIC REV:TIP | upload-ref REF REPO | receive-pack REF REPO"),
             };
             ExitCode::FAILURE
         }

@@ -67,6 +67,16 @@ fn commands_reject_device_paths() {
         ],
         &["ref-log", "/dev/null"],
         &["inbox", "/dev/null"],
+        &["triage", "/dev/null", &digest],
+        &[
+            "mark-review",
+            "/dev/null",
+            "refs/heads/a",
+            &pin,
+            "0",
+            "changes",
+        ],
+        &["review-log", "/dev/null", "refs/heads/a", &pin],
         &[
             "start-check",
             "/dev/null",
@@ -2504,5 +2514,12 @@ fn competing_creates_and_paged_history() {
     assert_eq!(
         success(&mut command("inbox")),
         format!("18 refs/heads/work/topic {tip}")
+    );
+    assert_eq!(
+        success(command("triage").arg("ab".repeat(32))),
+        format!(
+            "18 refs/heads/work/topic {} 0 pending unchecked\n",
+            tip.trim()
+        )
     );
 }

@@ -38,6 +38,20 @@ fn check_syntax_precedes_database_access() {
         ],
         &["check-status", "repo", TOPIC, &pin, &context, "extra"],
         &["check-log", "repo", TOPIC, &pin, &context, "extra"],
+        &["triage", "repo", "bad"],
+        &[
+            "mark-review",
+            "repo",
+            TOPIC,
+            &pin,
+            "18446744073709551615",
+            "changes",
+        ],
+        &["mark-review", "repo", TOPIC, &pin, "01", "changes"],
+        &["mark-review", "repo", TOPIC, &pin, "0", "approve"],
+        &["mark-review", "repo", TOPIC, &pin, "0", "changes", "extra"],
+        &["review-log", "repo", TOPIC, "bad"],
+        &["review-log", "repo", TOPIC, &pin, "extra"],
     ] {
         let r = Command::new(SERVER)
             .env_remove("TD_FORGE_RUN")
@@ -55,6 +69,23 @@ struct Fixture {
 }
 
 impl Fixture {
+    fn race(&self, args: &[&str]) {
+        use std::process::Stdio;
+        let spawn = || {
+            self.command(args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        let contenders = [spawn(), spawn()];
+        let replies = contenders.map(|p| p.wait_with_output().unwrap());
+        assert_eq!(replies.iter().filter(|r| r.status.success()).count(), 1);
+        assert!(replies
+            .iter()
+            .any(|r| String::from_utf8_lossy(&r.stderr).contains("Stale")));
+    }
+
     fn new(format: &str) -> Self {
         let fixture = Self {
             db: Database::start(),
@@ -351,7 +382,6 @@ fn reuse_checks_only_within_their_submission_and_context() {
 #[test]
 #[ignore = "requires host Git"]
 fn check_attempts_are_serialized_and_pinned() {
-    use std::process::Stdio;
     let f = Fixture::new("sha1");
     let tip = f.submit("first");
     let pin = format!("2:{tip}");
@@ -371,23 +401,8 @@ fn check_attempts_are_serialized_and_pinned() {
     for bad in ["", "deadbeef", &"AA".repeat(32), &"0".repeat(64)] {
         f.reject(&["start-check", "repo", TOPIC, &pin, bad, "0"]);
     }
-    let race = |args: &[&str]| {
-        let spawn = || {
-            f.command(args)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap()
-        };
-        let contenders = [spawn(), spawn()];
-        let replies = contenders.map(|p| p.wait_with_output().unwrap());
-        assert_eq!(replies.iter().filter(|r| r.status.success()).count(), 1);
-        assert!(replies
-            .iter()
-            .any(|r| String::from_utf8_lossy(&r.stderr).contains("Stale")));
-    };
-    race(&start);
-    race(&finish);
+    f.race(&start);
+    f.race(&finish);
     f.reject(&[
         "check-log",
         "repo",
@@ -461,5 +476,137 @@ fn check_attempts_are_serialized_and_pinned() {
     assert_eq!(
         f.run(&["check-status", "repo", TOPIC, &format!("3:{next}"), context]),
         "unchecked\n"
+    );
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn triage_one_received_revision_at_a_time() {
+    let mut f = Fixture::new("sha1");
+    let tip = f.submit("one");
+    let pin = format!("2:{tip}");
+    let context = &"12".repeat(32);
+    let other = &"23".repeat(32);
+    let view = ["triage", "repo", context];
+    let history = ["review-log", "repo", TOPIC, &pin];
+    let prefix = format!("2 {TOPIC} {tip}");
+    assert_eq!(f.run(&view), format!("{prefix} 0 pending unchecked\n"));
+    assert_eq!(f.run(&history), "");
+    let mark = ["mark-review", "repo", TOPIC, &pin, "0", "deferred"];
+    f.reject(&["mark-review", "repo", TOPIC, &pin, "0", "approved"]);
+    f.reject(&["mark-review", "repo", TOPIC, &pin, "0", "pending"]);
+    f.race(&mark);
+    f.reject(&mark);
+    check_full(&f.db, f.scratch.path(), &view);
+    check_full(&f.db, f.scratch.path(), &history);
+    f.run(&["start-check", "repo", TOPIC, &pin, context, "0"]);
+    assert_eq!(f.run(&view), format!("{prefix} 1 deferred running\n"));
+    f.run(&[
+        "finish-check",
+        "repo",
+        TOPIC,
+        &pin,
+        context,
+        "1",
+        "pass",
+        other,
+    ]);
+    f.db.restart();
+    assert_eq!(f.run(&view), format!("{prefix} 1 deferred pass\n"));
+    assert_eq!(
+        f.run(&["triage", "repo", other]),
+        format!("{prefix} 1 deferred unchecked\n")
+    );
+    for (previous, state) in [("1", "changes"), ("2", "rejected"), ("3", "pending")] {
+        f.run(&["mark-review", "repo", TOPIC, &pin, previous, state]);
+    }
+    f.reject(&mark);
+    f.run(&["start-check", "repo", TOPIC, &pin, context, "1"]);
+    assert_eq!(f.run(&view), format!("{prefix} 4 pending running\n"));
+    f.run(&[
+        "finish-check",
+        "repo",
+        TOPIC,
+        &pin,
+        context,
+        "2",
+        "fail",
+        other,
+    ]);
+    assert_eq!(f.run(&view), format!("{prefix} 4 pending fail\n"));
+    f.run(&["mark-review", "repo", TOPIC, &pin, "4", "changes"]);
+    let next = f.submit("two");
+    assert_eq!(
+        f.run(&view),
+        format!("3 {TOPIC} {next} 0 pending unchecked\n")
+    );
+    f.reject(&["mark-review", "repo", TOPIC, &pin, "5", "deferred"]);
+    assert_eq!(
+        f.run(&history),
+        "1 deferred\n2 changes\n3 rejected\n4 pending\n5 changes\n"
+    );
+    f.reject(&["review-log", "repo", TOPIC, &format!("2:{next}")]);
+    let current = format!("3:{next}");
+    f.run(&["mark-review", "repo", TOPIC, &current, "0", "rejected"]);
+    f.git(&["branch", "work/topic", &tip]);
+    f.git(&["bundle", "create", "older.bundle", TOPIC]);
+    f.run(&["update-refs", "repo", TOPIC, &next, "older.bundle"]);
+    assert_eq!(f.run(&view), "");
+    assert_eq!(
+        f.run(&["review-log", "repo", TOPIC, &current]),
+        "1 rejected\n"
+    );
+    f.push();
+    assert_eq!(
+        f.run(&view),
+        format!("5 {TOPIC} {next} 0 pending unchecked\n")
+    );
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn independently_page_review_decisions_for_same_tip() {
+    let f = Fixture::new("sha256");
+    let tip = f.submit("one");
+    let pin = format!("2:{tip}");
+    let root = f.scratch.path();
+    let url = format!("file://{}/repo", root.display());
+    git_run(
+        root,
+        &[
+            "push",
+            r#"--receive-pack="$TD_FORGE_TEST" receive-pack refs/heads/work/fork"#,
+            &url,
+            "HEAD:refs/heads/work/fork",
+        ],
+        f.db.run(),
+    );
+    let fork = "refs/heads/work/fork";
+    let context = &"57".repeat(32);
+    let mut expected = String::new();
+    for i in 0..65 {
+        let state = if i % 2 == 0 { "changes" } else { "pending" };
+        f.run(&["mark-review", "repo", TOPIC, &pin, &i.to_string(), state]);
+        expected.push_str(&format!("{} {state}\n", i + 1));
+    }
+    f.run(&["start-check", "repo", TOPIC, &pin, context, "0"]);
+    f.reject(&["mark-review", "repo", fork, &pin, "0", "changes"]);
+    f.reject(&[
+        "mark-review",
+        "repo",
+        TOPIC,
+        &format!("2:{}", "a".repeat(64)),
+        "65",
+        "deferred",
+    ]);
+    assert_eq!(
+        f.run(&["triage", "repo", context]),
+        format!("3 {fork} {tip} 0 pending unchecked\n2 {TOPIC} {tip} 65 changes running\n")
+    );
+    f.run(&["update-refs", "repo", TOPIC, &tip, "-"]);
+    assert_eq!(f.run(&["review-log", "repo", TOPIC, &pin]), expected);
+    assert_eq!(
+        f.run(&["review-log", "repo", fork, &format!("3:{tip}")]),
+        ""
     );
 }

@@ -667,6 +667,29 @@ and discard outstanding requests. An attempt number can recur after
 rollback. A fresh push always starts with no results, even if its
 tip matches an older submission.
 
+### Private review triage
+
+`triage REPO CONTEXT` lists the inbox in name order with a single
+snapshot of review state and the latest check for that input context.
+Lines hold `REV TOPIC TIP DECISION DISPOSITION CHECK`. A new submission
+starts at `0 pending unchecked`. CHECK can change to `running`, `fail`
+or `pass` independently of the review decision. Use `check-status` to
+inspect the current attempt and evidence before reuse. Discard partial
+output if any listing fails.
+
+`mark-review REPO TOPIC REV:TIP PREVIOUS DISPOSITION` records a change
+to `deferred`, `changes` (changes requested), `rejected` or `pending`.
+PREVIOUS must equal the current decision number for this active pin.
+Repeating the current disposition is rejected. Each change increments
+that number once. This prevents a stale action even
+after a return to the original disposition. All topics stay visible.
+No decision here approves a landing, sends feedback or changes a ref.
+
+`review-log REPO TOPIC REV:TIP` reads the recorded changes in order
+as `DECISION DISPOSITION`, including for a superseded or deleted topic.
+Use it after a lost reply. The history records a local operator's
+actions and has no authenticated user identity.
+
 ### Backing up a repository
 
 A complete logical backup consists of the export and the pack directory

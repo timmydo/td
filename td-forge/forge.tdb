@@ -26,7 +26,12 @@ table branches {
     pack bytes(32),
     series u64 default 0,
     submission u64 default 0,
+    decision u64 default 0,
+    disposition text(8) default 'pending',
     primary key (name),
+    check (disposition in ('pending', 'changes', 'deferred', 'rejected')),
+    check (submission > 0 or decision = 0),
+    check (decision > 0 or disposition = 'pending'),
     index by_pack (pack),
     foreign key (pack) references external_objects,
 }
@@ -62,10 +67,22 @@ table attempts {
     attempt u64,
     state text(10),
     evidence bytes(32)?,
+    latest bool default true,
     primary key (revision, context, attempt),
+    unique index by_current (revision, context) where latest = true,
     check (revision > 0 and attempt > 0),
+    check ((latest = true or state != 'running') and (latest = false or state != 'superseded')),
     check ((state in ('running', 'superseded') and evidence is null)
         or (state in ('pass', 'fail') and evidence is not null)),
+}
+
+table decisions {
+    revision u64,
+    sequence u64,
+    disposition text(8),
+    primary key (revision, sequence),
+    check (revision > 0 and sequence > 0),
+    check (disposition in ('pending', 'changes', 'deferred', 'rejected')),
 }
 
 command initialize(algorithm text(6)) for forge {
@@ -122,7 +139,8 @@ command publish(g u64, pos u8, name text(211), old text(64), tip text(64),
     require one external_objects where digest = $pack and size = $size else wrong_size;
     insert branches (name, tip, pack, submission) values ($name, $tip, $pack, case when $received then $g else 0 end)
         on conflict update set tip = $tip, pack = $pack, series = 0,
-            submission = case when $received then $g else 0 end;
+            submission = case when $received then $g else 0 end,
+            decision = 0, disposition = 'pending';
     insert events (generation, position, name, old_tip, new_tip, pack, submitted)
         values ($g, $pos, $name, $old, $tip, $pack, $received);
 }
@@ -134,7 +152,8 @@ command extend(g u64, pos u8, name text(211), old text(64), tip text(64),
     insert external_objects (digest, size) values ($pack, $size) on conflict ignore;
     require one external_objects where digest = $pack and size = $size else wrong_size;
     insert increments (series, generation, pack) values ($series, $g, $pack);
-    update branches set tip = $tip, series = $series, submission = $g where name = $name;
+    update branches set tip = $tip, series = $series, submission = $g,
+        decision = 0, disposition = 'pending' where name = $name;
     insert events (generation, position, name, old_tip, new_tip, pack, series, submitted)
         values ($g, $pos, $name, $old, $tip, $root, $series, true);
 }
@@ -168,9 +187,8 @@ query active_submission(name text(211), revision u64, tip text(64)) for forge {
 }
 
 query latest(revision u64, context bytes(32)) for forge {
-    select attempt, state, evidence from attempts
-    where revision = $revision and context = $context
-    order by key desc limit 1
+    select attempt, state, evidence from attempts using by_current
+    where revision = $revision and context = $context and latest = true
 }
 
 query check_history(revision u64, context bytes(32), after u64) for forge {
@@ -187,8 +205,9 @@ command start_check(name text(211), revision u64, tip text(64),
         else stale;
     require none attempts where revision = $revision and context = $context
         and attempt > $previous else stale;
-    update attempts set state = 'superseded' where revision = $revision
-        and context = $context and attempt = $previous and state = 'running';
+    update attempts set latest = false,
+        state = case when state = 'running' then 'superseded' else state end
+        where revision = $revision and context = $context and attempt = $previous;
     insert attempts (revision, context, attempt, state)
         values ($revision, $context, $previous + 1, 'running');
 }
@@ -201,4 +220,32 @@ command finish_check(name text(211), revision u64, tip text(64), context bytes(3
         and attempt = $attempt and state = 'running' else stale;
     update attempts set state = $result, evidence = $evidence
         where revision = $revision and context = $context and attempt = $attempt;
+}
+
+query triage(context bytes(32)) for forge {
+    select b.submission, b.name, b.tip, b.decision, b.disposition,
+        exists(select a.attempt from attempts as a using by_current
+            where a.revision = b.submission and a.context = $context
+                and a.latest = true and a.state = 'pass'),
+        exists(select a.attempt from attempts as a using by_current
+            where a.revision = b.submission and a.context = $context
+                and a.latest = true and a.state = 'fail'),
+        exists(select a.attempt from attempts as a using by_current
+            where a.revision = b.submission and a.context = $context
+                and a.latest = true and a.state = 'running')
+    from branches as b where b.submission > 0 order by key limit 1025 scan 256
+}
+
+query review_history(revision u64, after u64) for forge {
+    select sequence, disposition from decisions
+    where revision = $revision and sequence > $after order by key limit 64
+}
+
+command mark_review(name text(211), revision u64, tip text(64),
+                    previous u64, disposition text(8)) for forge {
+    require one branches where name = $name and submission = $revision and tip = $tip
+        and $revision > 0 and decision = $previous and disposition != $disposition else stale;
+    insert decisions (revision, sequence, disposition)
+        values ($revision, $previous + 1, $disposition);
+    update branches set decision = $previous + 1, disposition = $disposition where name = $name;
 }

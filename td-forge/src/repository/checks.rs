@@ -1,7 +1,7 @@
 //! Trusted operator check evidence, scoped to one received revision.
 use super::*;
 
-fn digest(s: &str) -> Result<[u8; 32], Failure> {
+pub(super) fn digest(s: &str) -> Result<[u8; 32], Failure> {
     let Some(Id::Sha256(bytes)) = Id::from_hex(Format::Sha256, s) else {
         return Err(Failure::Usage);
     };
@@ -20,38 +20,29 @@ fn write_attempt(out: &mut impl Write, row: &Row<'_>) -> Result<u64, Failure> {
 }
 
 struct Check<'a> {
-    name: &'a str,
-    revision: u64,
-    tip: &'a str,
+    pin: Pin<'a>,
     context: [u8; 32],
 }
 
 impl Check<'_> {
     fn read(&self, db: &mut Db<'_>, history: bool, out: &mut impl Write) -> Result<(), Failure> {
         db.snapshot(|db| {
-            let name = Arg::Value(Text(self.name));
-            let revision = Arg::Value(Uint(self.revision));
+            let name = Arg::Value(Text(self.pin.name));
+            let revision = Arg::Value(Uint(self.pin.revision));
             let context = Arg::Value(Bytes(&self.context));
-            let mut found = false;
-            if history {
-                db.query("submission", &[revision, name], |row| {
-                    found = text(&row, 0)? == self.tip;
-                    Ok(())
-                })?;
-            } else {
+            if !history {
+                let mut found = false;
                 db.query(
                     "active_submission",
-                    &[name, revision, Arg::Value(Text(self.tip))],
+                    &[name, revision, Arg::Value(Text(self.pin.tip))],
                     |_| {
                         found = true;
                         Ok(())
                     },
                 )?;
-            }
-            if !found {
-                return Err(Failure::MissingSubmission);
-            }
-            if !history {
+                if !found {
+                    return Err(Failure::MissingSubmission);
+                }
                 let mut empty = true;
                 db.query("latest", &[revision, context], |row| {
                     write_attempt(out, &row)?;
@@ -63,6 +54,7 @@ impl Check<'_> {
                 }
                 return Ok(());
             }
+            self.pin.require_event(db)?;
             let mut after = 0;
             loop {
                 let mut count = 0;
@@ -89,9 +81,9 @@ impl Check<'_> {
         result: Option<(&str, [u8; 32])>,
     ) -> Result<(), Failure> {
         let mut fields = [
-            Arg::Value(Text(self.name)),
-            Arg::Value(Uint(self.revision)),
-            Arg::Value(Text(self.tip)),
+            Arg::Value(Text(self.pin.name)),
+            Arg::Value(Uint(self.pin.revision)),
+            Arg::Value(Text(self.pin.tip)),
             Arg::Value(Bytes(&self.context)),
             Arg::Value(Uint(number)),
             Arg::Value(Value::Null),
@@ -127,21 +119,8 @@ pub(crate) fn run(
     let (Some(name), Some(pin), Some(context)) = (args.next(), args.next(), args.next()) else {
         return Err(Failure::Usage);
     };
-    let name = name
-        .to_str()
-        .filter(|s| valid_topic(s))
-        .ok_or(Failure::BadBranch)?;
-    let (revision, tip) = pin
-        .to_str()
-        .and_then(|s| s.split_once(':'))
-        .ok_or(Failure::Usage)?;
-    if Id::from_hex(Format::Sha1, tip).is_none() && Id::from_hex(Format::Sha256, tip).is_none() {
-        return Err(Failure::Usage);
-    }
     let check = Check {
-        name,
-        revision: revision_number(revision)?,
-        tip,
+        pin: Pin::parse(&name, &pin)?,
         context: digest(context.to_str().ok_or(Failure::Usage)?)?,
     };
     let (n, state, proof) = (args.next(), args.next(), args.next());
@@ -156,10 +135,7 @@ pub(crate) fn run(
     let action = match (command, n.as_deref(), state.as_deref(), proof.as_deref()) {
         ("check-status" | "check-log", None, None, None) => Action::Read(command == "check-log"),
         ("start-check", Some(n), None, None) => {
-            let prev = match n.to_str().ok_or(Failure::Usage)? {
-                "0" => 0,
-                s => revision_number(s)?,
-            };
+            let prev = previous_number(n.to_str().ok_or(Failure::Usage)?)?;
             Action::Start(prev.checked_add(1).ok_or(Failure::Usage)?)
         }
         ("finish-check", Some(n), Some(state), Some(proof)) => {
