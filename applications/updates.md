@@ -1330,7 +1330,9 @@ before the runtime store, when both trees lived there, go at that
 cache's next update or removal, or the next revalidation that publishes.
 A refused candidate therefore keeps its completed deploy for the next
 attempt, and only the latest refused one survives. A driver refused in
-staging keeps only the fetched graph. A deploy or object graph is
+staging keeps the fetched graph and may leave an empty deploy
+directory. Only the presence of `files/` marks a completed deploy.
+A deploy or object graph is
 renamed aside before it is deleted, so an interrupted removal never
 leaves a `files/` that reads as complete. A deploy of `current` found
 missing is restored in place, with no new generation. A crash between
@@ -1481,8 +1483,11 @@ or a generation be published. The driver store retains only its own
 commits. A new Platform pairing publishes a new generation, even for
 an unchanged driver commit. Its status uses the runtime format and
 `serves` also requires the recorded Platform row to match the installed
-Platform's serving `current`. Root operations do not request the driver
-yet and it has no entry in the runtime roster.
+Platform's serving `current`. A driver launch must hold a shared lock
+on the driver's selection and compare the recorded Platform row with
+the Platform generation held for this application. The same collection
+rules protect the driver lease. Root operations do not request the
+driver yet and it has no entry in the runtime roster.
 
 td-authd's `application-cache` operation is the root path to `update
 --force`, `remove`, `delete-data` and `status`, selecting the account

@@ -431,10 +431,16 @@ The extension is a separate class of foreign payload under
 `TRUST.md`'s "Foreign application payloads". td-app's runtime verbs
 admit the driver and record the exact Platform commit used for its ELF
 check. A Platform change requires a fresh check even when the driver
-commit stays the same. No root operation or launcher selects it yet.
-It is never a recipe input, and no td process loads it.
+commit stays the same. The jail has the lease, mount and profile paths
+below. No root operation requests the driver and the render-node grant
+is still unavailable, so launches use the software profile. The driver
+is never a recipe input, and no td process loads it.
 
-**Mounts.** td-jail binds the extension generation's `files/` read-only
+**Mounts.** td-jail holds the extension's current generation just as
+it holds the Platform. Its recorded Platform row must equal the one
+already held for the application. A missing or stale driver leaves the
+launch in the software profile. With a match, the shared lock lasts
+through the launch. td-jail binds the generation's `files/` read-only
 at `/usr/lib/x86_64-linux-gnu/GL/default`. This is step 7 of
 `applications/jail.md`'s mount plan. Flatpak merges each extension's
 `merge-dirs` into `/usr/lib/x86_64-linux-gnu/GL/<dir>`. With one

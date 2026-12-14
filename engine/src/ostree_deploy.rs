@@ -1124,7 +1124,7 @@ mod tests {
         }
     }
 
-    fn nested_fixture(exact_ref: &str) -> Fixture {
+    fn nested_fixture(exact_ref: &str, directory: &str) -> Fixture {
         let metadata_bytes = dirmeta();
         let metadata = digest(&metadata_bytes);
         let (file_checksum, file_bytes) = archive_file(0o100644, "", b"nested");
@@ -1134,7 +1134,7 @@ mod tests {
         let a_tree = digest(&a_tree_bytes);
         let share_tree_bytes = dirtree(&[], &[dirtree_directory("a", a_tree, metadata)]);
         let share_tree = digest(&share_tree_bytes);
-        let files_tree_bytes = dirtree(&[], &[dirtree_directory("share", share_tree, metadata)]);
+        let files_tree_bytes = dirtree(&[], &[dirtree_directory(directory, share_tree, metadata)]);
         let files_tree = digest(&files_tree_bytes);
         let root_tree_bytes = dirtree(&[], &[dirtree_directory("files", files_tree, metadata)]);
         let root_tree = digest(&root_tree_bytes);
@@ -1517,9 +1517,57 @@ mod tests {
     }
 
     #[test]
+    fn gl_staging_is_sealed_and_validated_before_install_and_restore() {
+        let platform = crate::flathub_app::flathub_source("firefox")
+            .unwrap()
+            .runtime;
+        let gl = crate::flathub_app::gl_extension(platform).unwrap();
+        let fixture = nested_fixture(gl.exact_ref, "lib");
+        let root = test_root("gl-staging");
+        let cache = write_fixture(&root, &fixture);
+        let destination = root.join("deploy");
+        let usr = root.join("usr");
+        for dir in ["bin", "lib64", "sbin", "lib/x86_64-linux-gnu/GL"] {
+            fs::create_dir_all(usr.join(dir)).unwrap();
+        }
+        let install = || {
+            materialize(
+                &cache,
+                gl.exact_ref,
+                &fixture.commit.to_hex(),
+                &fixture.content.to_hex(),
+                &destination,
+                rename_absent,
+                |tree| {
+                    assert!(!destination.exists());
+                    assert_eq!(fs::metadata(tree).unwrap().mode() & 0o7777, 0o755);
+                    assert_eq!(
+                        fs::metadata(tree.join("lib/a/b")).unwrap().mode() & 0o7777,
+                        0o755
+                    );
+                    crate::dynamic_application::validate_gl_extension(tree, &usr)
+                },
+            )
+        };
+        install().unwrap();
+        assert_eq!(
+            fs::read(destination.join("lib/a/b/leaf")).unwrap(),
+            b"nested"
+        );
+        fs::remove_dir_all(&destination).unwrap();
+        fs::remove_dir(usr.join("lib64")).unwrap();
+        assert!(install().unwrap_err().contains("alias"));
+        assert!(!destination.exists());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        fs::create_dir(usr.join("lib64")).unwrap();
+        install().unwrap();
+        assert!(destination.join("lib/a/b/leaf").exists());
+    }
+
+    #[test]
     fn nested_graph_creates_and_seals_every_directory_in_parent_first_order() {
         let exact_ref = "runtime/example.Platform/x86_64/stable";
-        let fixture = nested_fixture(exact_ref);
+        let fixture = nested_fixture(exact_ref, "share");
         let root = test_root("nested");
         let cache = write_fixture(&root, &fixture);
         let destination = root.join("deploy");

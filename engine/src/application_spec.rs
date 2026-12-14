@@ -23,6 +23,8 @@ const FIREFOX_OPTIONAL_LINKS: usize = 102;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DynamicApplicationPolicy {
     library_paths: &'static [&'static str],
+    /// Selected by the jail only while holding the driver's generation.
+    pub gl_library_path: Option<&'static str>,
     optional_targets: &'static [&'static str],
     optional_links: usize,
 }
@@ -49,6 +51,7 @@ pub const DYNAMIC_APPLICATION_POLICIES: &[(&str, &str, DynamicApplicationPolicy)
     "freedesktop-platform-25-08",
     DynamicApplicationPolicy {
         library_paths: FIREFOX_LIBRARY_PATHS,
+        gl_library_path: Some(flathub_app::FIREFOX_GL_LIBRARY_PATH),
         optional_targets: FIREFOX_OPTIONAL_TARGETS,
         optional_links: FIREFOX_OPTIONAL_LINKS,
     },
@@ -918,6 +921,12 @@ mod tests {
         assert_eq!(spec.source(), Some(firefox.application));
         assert_eq!(spec.runtime(), firefox.runtime.exact_ref);
         let text = spec.to_keyfile();
+        let policy = dynamic_application_policy(firefox.name, firefox.runtime.name).unwrap();
+        let software = policy.library_paths().join(":");
+        let gpu = policy.gl_library_path.unwrap();
+        assert_eq!(gpu, format!("{software}:{}", flathub_app::GL_LIBRARY_PATH));
+        // The compiled spec always carries the fallback.
+        assert!(ApplicationSpec::parse(&text.replace(&software, gpu)).is_err());
         assert!(text.starts_with(
             "format=1\nname=firefox\nsource=app/org.mozilla.firefox/x86_64/stable\n\
              runtime=runtime/org.freedesktop.Platform/x86_64/25.08\nentry=/app/bin/firefox\n"

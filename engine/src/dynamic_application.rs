@@ -520,6 +520,14 @@ fn collect_payload_files(
                     physical_path.display()
                 ));
             }
+            // The application account enumerates driver manifests and
+            // opens modules owned by the runtime account.
+            if matches!(namespace.payload, Payload::Gl(_))
+                && !metadata.file_type().is_symlink()
+                && mode & 0o004 == 0
+            {
+                return Err("GL extension entry is not world-readable".into());
+            }
             if metadata.file_type().is_dir() {
                 if mode & 0o001 == 0 {
                     return Err(format!(
@@ -529,9 +537,6 @@ fn collect_payload_files(
                 }
                 pending.push((virtual_path, physical_path));
             } else if metadata.file_type().is_file() {
-                if matches!(namespace.payload, Payload::Gl(_)) && mode & 0o004 == 0 {
-                    return Err("GL extension file is not world-readable".into());
-                }
                 if files.len() >= MAX_LOADER_OBJECTS {
                     return Err(format!(
                         "dynamic application tree exceeds {MAX_LOADER_OBJECTS} regular files"
@@ -1253,11 +1258,22 @@ mod tests {
         fs::set_permissions(&entry, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(check().unwrap_err().contains("world-readable"));
         fs::set_permissions(&entry, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(driver.join("lib/dri"), fs::Permissions::from_mode(0o711)).unwrap();
+        assert!(check().unwrap_err().contains("world-readable"));
+        fs::set_permissions(driver.join("lib/dri"), fs::Permissions::from_mode(0o755)).unwrap();
 
         elf(entry.clone(), &[&format!("{GL_ROOT}/lib/dri/provider.so")]);
         elf(driver.join("lib/dri/provider.so"), &[]);
         check().unwrap();
         elf(mount.join("covered.so"), &[]);
+        fs::create_dir(mount.join("lib")).unwrap();
+        elf(mount.join("lib/covered.so"), &[]);
+        elf(entry.clone(), &[&format!("{GL_ROOT}/lib/covered.so")]);
+        assert!(check().unwrap_err().contains("covered.so"));
+        fs::rename(mount.join("lib"), mount.join("old")).unwrap();
+        fs::write(mount.join("lib"), []).unwrap();
+        elf(entry.clone(), &[&format!("{GL_ROOT}/lib/dri/provider.so")]);
+        check().unwrap();
         elf(entry.clone(), &[&format!("{GL_ROOT}/covered.so")]);
         assert!(check().unwrap_err().contains("covered.so"));
         elf(entry.clone(), &[&format!("{GL_ROOT}/default-old/alias.so")]);

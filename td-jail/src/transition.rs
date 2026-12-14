@@ -1086,6 +1086,13 @@ where
         if cgroup_membership != NO_CGROUP_MEMBERSHIP {
             cgroup::validate_expected_membership(&cgroup_membership)?;
         }
+        if loader_library_path.as_deref() == Some(crate::flathub_app::FIREFOX_GL_LIBRARY_PATH)
+            && (entry != "/app/bin/firefox"
+                || application_filter != authority::ApplicationFilter::Standard
+                || cgroup_membership == NO_CGROUP_MEMBERSHIP)
+        {
+            return Err(usage_error());
+        }
         let mut security_keys = Vec::new();
         let mut delimiter = args.next();
         while delimiter.as_deref() == Some(OsStr::new("--security-key")) {
@@ -2768,6 +2775,9 @@ fn prepare_mount_plan(
             application_runtime_aliases(application.runtime_aliases),
         )?;
         prepare_etc(application)?;
+        if let Some(gl) = &application.gl {
+            mount_gl(admission, &gl.files)?;
+        }
         mount_private_bind(
             &application.state.home,
             &format!("{NEW_ROOT}/home/td"),
@@ -2809,6 +2819,13 @@ fn prepare_mount_plan(
             mount_filesystem_grant(filesystem)?;
         }
         let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
+        if let Some(gl) = &application.gl {
+            let target = crate::text_in(
+                admission,
+                format_args!("{NEW_ROOT}{}", crate::flathub_app::GL_DEFAULT),
+            )?;
+            require_bind_source(&mountinfo, &gl.files, Path::new(&target))?;
+        }
         let mut mounted = vec![
             (application.package_files.clone(), format!("{NEW_ROOT}/app")),
             (application.runtime_files.clone(), format!("{NEW_ROOT}/usr")),
@@ -2897,6 +2914,134 @@ fn application_runtime_aliases(dynamic: bool) -> &'static [(&'static str, &'stat
 fn mount_runtime_tree(files: &Path, aliases: &[(&str, &str)]) -> io::Result<()> {
     mount_application_tree(files, &format!("{NEW_ROOT}{RUNTIME_ROOT}"))?;
     install_runtime_aliases(aliases)
+}
+
+/// The Platform is foreign. Follow no link in it to choose a mount point.
+fn gl_anchor(admission: &impl crate::allocation::Reservations, root: &str) -> io::Result<String> {
+    let path = crate::text_in(
+        admission,
+        format_args!("{}{}", root, crate::flathub_app::GL_ROOT),
+    )?;
+    for end in path
+        .match_indices('/')
+        .map(|(i, _)| i)
+        .filter(|i| *i > root.len())
+        .chain(std::iter::once(path.len()))
+    {
+        let prefix = path
+            .get(..end)
+            .ok_or_else(|| io::Error::other("invalid GL mount point"))?;
+        if !fs::symlink_metadata(prefix)?.is_dir() {
+            return Err(io::Error::other("indirect GL mount point"));
+        }
+    }
+    Ok(path)
+}
+
+/// The link walk proves every required entry exists. Reject extra names
+/// at the root and inside each synthetic directory.
+fn gl_directory(path: &str, parent: Option<&str>) -> io::Result<()> {
+    require_mode(path, 0o755)?;
+    for entry in fs::read_dir(path)? {
+        let name = entry?.file_name();
+        let allowed = parent.is_none() && name == "default"
+            || crate::flathub_app::GL_MERGE_DIRS.iter().any(|dir| {
+                match (parent, dir.split_once('/')) {
+                    (None, Some((first, _))) => name == first,
+                    (None, None) => name == *dir,
+                    (Some(dir), Some((first, last))) => dir == first && name == last,
+                    _ => false,
+                }
+            });
+        if !allowed {
+            return Err(io::Error::other("unexpected GL overlay entry"));
+        }
+    }
+    Ok(())
+}
+
+fn gl_links(
+    admission: &impl crate::allocation::Reservations,
+    root: &str,
+    create: bool,
+) -> io::Result<()> {
+    use crate::flathub_app::{GL_DEFAULT, GL_MERGE_DIRS};
+    if !create {
+        gl_directory(root, None)?;
+        let bind = crate::text_in(admission, format_args!("{}/default", root))?;
+        if !fs::symlink_metadata(&bind)?.is_dir() {
+            return Err(io::Error::other("wrong GL bind type"));
+        }
+        require_mode(&bind, 0o755)?;
+    }
+    for dir in GL_MERGE_DIRS {
+        let link = crate::text_in(admission, format_args!("{}/{dir}", root))?;
+        let target = crate::text_in(admission, format_args!("{GL_DEFAULT}/{dir}"))?;
+        if let Some((name, _)) = dir.split_once('/') {
+            let parent = crate::text_in(admission, format_args!("{}/{name}", root))?;
+            if create && !Path::new(&parent).try_exists()? {
+                create_dir(&parent, 0o755)?;
+            }
+            if !fs::symlink_metadata(&parent)?.is_dir() {
+                return Err(io::Error::other("indirect GL merge directory"));
+            }
+            if !create {
+                gl_directory(&parent, Some(name))?;
+            }
+        }
+        if create {
+            symlink(&target, &link)?;
+        } else if fs::read_link(&link)? != Path::new(&target) {
+            return Err(io::Error::other("wrong GL merge link"));
+        }
+    }
+    Ok(())
+}
+
+fn mount_gl(admission: &impl crate::allocation::Reservations, files: &Path) -> io::Result<()> {
+    let root = gl_anchor(admission, NEW_ROOT)?;
+    let target = crate::text_in(
+        admission,
+        format_args!("{NEW_ROOT}{}", crate::flathub_app::GL_DEFAULT),
+    )?;
+    let flags = sys::MS_NOSUID | sys::MS_NODEV | sys::MS_NOEXEC;
+    mount_tmpfs(&root, flags, "mode=0755,size=64k,nr_inodes=32")?;
+    create_dir(&target, 0o755)?;
+    gl_links(admission, &root, true)?;
+    mount_application_tree(files, &target)?;
+    remount_read_only(&root, flags)
+}
+
+fn require_gl_mounts(mountinfo: &str, enabled: bool) -> io::Result<()> {
+    use crate::flathub_app::{GL_DEFAULT, GL_ROOT};
+    for target in mountinfo
+        .lines()
+        .filter_map(|line| line.split_whitespace().nth(4))
+    {
+        if Path::new(target).starts_with(GL_ROOT)
+            && (!enabled || !matches!(target, GL_ROOT | GL_DEFAULT))
+        {
+            return Err(io::Error::other("unexpected GL mount"));
+        }
+    }
+    if enabled {
+        require_mount(
+            mountinfo,
+            GL_ROOT,
+            Some("tmpfs"),
+            &["ro", "nosuid", "nodev", "noexec"],
+            &["rw"],
+        )?;
+        require_mount_super_option(mountinfo, GL_ROOT, "size=64k")?;
+        require_mount(
+            mountinfo,
+            GL_DEFAULT,
+            None,
+            &["ro", "nosuid", "nodev"],
+            &["rw", "noexec"],
+        )?;
+    }
+    Ok(())
 }
 
 fn install_runtime_aliases(aliases: &[(&str, &str)]) -> io::Result<()> {
@@ -3879,6 +4024,7 @@ fn require_runtime_etc_binds(mountinfo: &str, runtime_etc: &[RuntimeEtcEntry]) -
 }
 
 struct Stage2MountExpectation<'a> {
+    gl: bool,
     security_keys: &'a [u8],
     filesystems: Option<&'a [Stage2Filesystem]>,
     etc: EtcBinding<'a>,
@@ -4009,6 +4155,7 @@ fn require_mount_plan(
 ) -> io::Result<()> {
     let admission = crate::allocation::Alloc::UNLIMITED;
     let Stage2MountExpectation {
+        gl,
         security_keys,
         filesystems,
         etc,
@@ -4110,6 +4257,12 @@ fn require_mount_plan(
             token,
             application_runtime_aliases(runtime_aliases),
         )?;
+        require_gl_mounts(&mountinfo, gl)?;
+        if gl {
+            gl_links(&admission, crate::flathub_app::GL_ROOT, false)?;
+            require_read_only_mount(crate::flathub_app::GL_ROOT, token)?;
+            require_read_only_mount(crate::flathub_app::GL_DEFAULT, token)?;
+        }
         require_etc_plan(&mountinfo, token, etc, identity)?;
         require_names("/run", required_run_names(pulse))?;
         let user_runtime = format!("/run/user/{}", identity.uid);
@@ -5904,6 +6057,8 @@ pub fn run_stage2(
         };
     require_mount_plan(
         Stage2MountExpectation {
+            gl: matches!(&action, Stage2Action::Launch(launch) if launch.environment.iter()
+                .any(|(key, value)| key == "LD_LIBRARY_PATH" && value == crate::flathub_app::FIREFOX_GL_LIBRARY_PATH)),
             security_keys: match &action {
                 Stage2Action::Launch(launch) => &launch.security_keys,
                 _ => &[],
@@ -6797,6 +6952,7 @@ pub fn launch_application(
         let generation_descriptors = application
             .generation
             .iter()
+            .chain(application.gl.iter().map(|gl| &gl.hold))
             .map(|file| u32::try_from(file.as_raw_fd()))
             .collect::<Result<Vec<u32>, _>>()
             .map_err(|e| io::Error::other(format!("generation lock descriptor: {e}")))?;
@@ -9664,6 +9820,80 @@ mod tests {
 
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
+    #[test]
+    fn gl_mounts_are_exact_and_never_present_for_software() {
+        use crate::flathub_app::{GL_DEFAULT, GL_ROOT};
+        let base =
+            format!("1 2 0:3 / {GL_ROOT} ro,nosuid,nodev,noexec - tmpfs tmpfs ro,size=64k\n");
+        let bind = format!("2 1 0:4 /files {GL_DEFAULT} ro,nosuid,nodev - ext4 /dev/vda rw\n");
+        let both = format!("{base}{bind}");
+        require_gl_mounts(&both, true).unwrap();
+        require_gl_mounts("", false).unwrap();
+        assert!(require_gl_mounts(&both, false).is_err());
+        for bad in [
+            base,
+            bind,
+            both.replace("ro,", "rw,"),
+            both.replace(",noexec", ""),
+            both.replace("size=64k", "size=128k"),
+            both.replace("nodev -", "nodev,noexec -"),
+            format!("{both}{both}"),
+            format!("{both}3 2 0:5 / {GL_DEFAULT}/lib ro - tmpfs tmpfs ro"),
+        ] {
+            assert!(require_gl_mounts(&bad, true).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn gl_merge_links_are_absolute_and_the_anchor_is_direct() {
+        use crate::flathub_app::{GL_DEFAULT, GL_MERGE_DIRS, GL_ROOT};
+        let root = crate::test_temp::TempDir::new("td-jail-gl-mount").unwrap();
+        let admission = crate::allocation::Alloc::UNLIMITED;
+        let prefix = root.to_str().unwrap();
+        fs::create_dir_all(format!("{prefix}{GL_ROOT}")).unwrap();
+        let anchor = gl_anchor(&admission, prefix).unwrap();
+        fs::set_permissions(&anchor, fs::Permissions::from_mode(0o755)).unwrap();
+        create_dir(&format!("{anchor}/default"), 0o755).unwrap();
+        gl_links(&admission, &anchor, true).unwrap();
+        gl_links(&admission, &anchor, false).unwrap();
+        let mut complete = false;
+        for limit in 0..128 {
+            match gl_links(&crate::allocation::Alloc::new(limit), &anchor, false) {
+                Ok(()) => {
+                    assert!(limit > 0);
+                    complete = true;
+                    break;
+                }
+                Err(error) => assert_eq!(error.kind(), io::ErrorKind::OutOfMemory),
+            }
+        }
+        assert!(complete);
+        for extra in ["extra", "lib/extra"] {
+            let extra = format!("{anchor}/{extra}");
+            fs::write(&extra, []).unwrap();
+            assert!(gl_links(&admission, &anchor, false).is_err());
+            fs::remove_file(extra).unwrap();
+        }
+        for dir in GL_MERGE_DIRS {
+            assert_eq!(
+                fs::read_link(format!("{anchor}/{dir}")).unwrap(),
+                Path::new(&format!("{GL_DEFAULT}/{dir}"))
+            );
+        }
+        fs::remove_file(format!("{anchor}/lib/dri")).unwrap();
+        symlink("/app/lib", format!("{anchor}/lib/dri")).unwrap();
+        assert!(gl_links(&admission, &anchor, false).is_err());
+        fs::rename(root.join("usr/lib"), root.join("other")).unwrap();
+        symlink("../other", root.join("usr/lib")).unwrap();
+        assert!(gl_anchor(&admission, prefix).is_err());
+        assert_eq!(
+            gl_anchor(&crate::allocation::Alloc::new(0), prefix)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::OutOfMemory
+        );
+    }
+
     fn temporary_directory() -> io::Result<PathBuf> {
         loop {
             let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
@@ -10577,6 +10807,57 @@ mod tests {
                 .map(OsStr::to_os_string)
                 .collect::<Vec<_>>()
         };
+        let gpu = crate::flathub_app::FIREFOX_GL_LIBRARY_PATH;
+        let mut driver_words = emit(false, authority::ApplicationFilter::Standard);
+        for word in &mut driver_words {
+            if word == "/app/bin/app" {
+                *word = "/app/bin/firefox".into();
+            } else if word == "/app/lib:/app/lib/firefox" {
+                *word = gpu.into();
+            }
+        }
+        let Mode::Stage2 {
+            action: Stage2Action::Launch(launch),
+            ..
+        } = parse_mode(driver_words.clone().into_iter()).unwrap()
+        else {
+            panic!()
+        };
+        assert!(launch
+            .environment
+            .iter()
+            .any(|(key, value)| key == "LD_LIBRARY_PATH" && value == gpu));
+        let mut overridden = launch.environment;
+        overridden.insert(4, ("LIBGL_ALWAYS_SOFTWARE".into(), "1".into()));
+        let mut override_words = driver_words.clone();
+        let count = override_words
+            .iter()
+            .position(|word| word == STAGE2_ENVIRONMENT_ARG)
+            .unwrap()
+            + 1;
+        override_words[count] = overridden.len().to_string().into();
+        let index = count + 1 + 2 * 4;
+        override_words.splice(index..index, ["LIBGL_ALWAYS_SOFTWARE".into(), "1".into()]);
+        assert!(parse_mode(override_words.into_iter())
+            .unwrap_err()
+            .to_string()
+            .contains("software override"));
+        assert!(
+            authority::validate_environment_list(&overridden, 1000, Some(gpu), false, false)
+                .unwrap_err()
+                .to_string()
+                .contains("software override")
+        );
+        for (from, to) in [
+            ("/app/bin/firefox", "/app/bin/other"),
+            ("standard", "mail"),
+            (membership, NO_CGROUP_MEMBERSHIP),
+        ] {
+            let mut wrong = driver_words.clone();
+            let word = wrong.iter_mut().find(|word| **word == from).unwrap();
+            *word = to.into();
+            assert!(parse_mode(wrong.into_iter()).is_err());
+        }
         let key = SecurityKey {
             index: 17,
             node: fs::File::open("/dev/null").unwrap(),

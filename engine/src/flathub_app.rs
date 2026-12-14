@@ -56,6 +56,8 @@ pub const FLATHUB_RUNTIMES: &[FlathubRuntime] = &[PLATFORM_25_08, SDK_25_08];
 pub const GL_ROOT: &str = "/usr/lib/x86_64-linux-gnu/GL";
 pub const GL_DEFAULT: &str = "/usr/lib/x86_64-linux-gnu/GL/default";
 pub const GL_LIBRARY_PATH: &str = "/usr/lib/x86_64-linux-gnu/GL/default/lib";
+pub const FIREFOX_GL_LIBRARY_PATH: &str =
+    "/app/lib:/app/lib/firefox:/usr/lib/x86_64-linux-gnu/GL/default/lib";
 pub const GL_MERGE_DIRS: &[&str] = &[
     "glvnd/egl_vendor.d",
     "lib/dri",
@@ -92,7 +94,7 @@ pub fn gl_extensions() -> impl Iterator<Item = GlExtension> {
 }
 
 /// Advance whenever the GL validator or the overlay it checks changes.
-pub const GL_VALIDATOR: u64 = 1;
+pub const GL_VALIDATOR: u64 = 2;
 
 impl GlExtension {
     /// A driver generation also records the Platform it was checked

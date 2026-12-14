@@ -343,10 +343,48 @@ mod confinement {
         assert!(shipped.contains("const TD_APP: &str = \"/bin/td-app\";"));
         assert_eq!(shipped.matches(".env_clear()").count(), 1);
         assert!(shipped.contains("file.lock_shared()?;"));
-        let authority = strip_comments(AUTHORITY);
-        assert!(authority.contains("Ok((package_files, runtime_files, generation.holds()))"));
+        let authority = strip_comments(AUTHORITY.split_once("#[cfg(test)]\nmod tests").unwrap().0);
+        assert!(authority.contains("generation: generation.holds(),"));
+        assert!(authority.contains("crate::flathub::hold_gl(driver, runtime)"));
+        assert!(authority.contains("runtime_files,\n        gl,\n        ca_bundle:"));
+        let transition = strip_comments(TRANSITION.split_once("mod tests").unwrap().0);
+        let compact_body = |source: &str, function: &str| -> String {
+            source
+                .split_once(function)
+                .unwrap()
+                .1
+                .split_once("\n}")
+                .unwrap()
+                .0
+                .split_whitespace()
+                .collect()
+        };
+        let resolve = compact_body(&authority, "fn resolve_with_config");
+        assert!(resolve.contains(
+            "ifgl.is_some(){apply_gl_profile(admission,&mutenvironment,&mutspec.loader_library_path)?;}"
+        ));
+        let stage2 = compact_body(&transition, "fn run_stage2(");
+        assert!(stage2.contains(concat!(
+            "gl:matches!(&action,Stage2Action::Launch(launch)iflaunch.environment.iter()",
+            ".any(|(key,value)|key==\"LD_LIBRARY_PATH\"&&value==crate::flathub_app::FIREFOX_GL_LIBRARY_PATH)),"
+        )));
+        let readback = compact_body(&transition, "fn require_mount_plan(");
+        for mount in ["GL_ROOT", "GL_DEFAULT"] {
+            assert!(readback.contains(&format!(
+                "require_read_only_mount(crate::flathub_app::{mount},token)?;"
+            )));
+        }
+        for required in [
+            ".chain(application.gl.iter().map(|gl| &gl.hold))",
+            ".chain(generation_descriptors)",
+            "mount_gl(admission, &gl.files)?",
+            "require_bind_source(&mountinfo, &gl.files, Path::new(&target))?",
+            "require_gl_mounts(&mountinfo, gl)?",
+            "gl_links(&admission, crate::flathub_app::GL_ROOT, false)?",
+        ] {
+            assert!(transition.contains(required), "{required}");
+        }
         assert!(authority.contains("        generation,\n    })"));
-        assert!(TRANSITION.contains(".chain(generation_descriptors)"));
         // No grant reaches the cache a later launch binds.
         assert!(authority.contains("canonical_candidate(&state.real_home.join(\".td\"))?,"));
     }

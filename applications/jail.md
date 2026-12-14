@@ -171,7 +171,17 @@ on a load-bearing bind is fatal, never degraded:
         runtime's own compiled zone for the name the system's
         /etc/timezone carries, and absent entirely when nothing names a
         zone.
- 7  extension mounts at authenticated extension-point directories
+ 7  only with a held GL extension for the effective render-node grant,
+        a read-only nosuid/nodev/noexec tmpfs at the direct Platform
+        directory /usr/lib/x86_64-linux-gnu/GL. It carries only the
+        default mount point and the merge links and their parents
+        listed in applications/hardware-rendering.md, "Client drivers".
+        GL/default binds the leased driver files/ read-only, nosuid,
+        nodev, executable. Stage 1 checks the source. Stage 2 checks
+        the two mounts, their flags, the 64 KiB tmpfs limit, directory
+        entries, modes and links and probes both mounts for write
+        refusal. A software launch
+        admits no mount there. The grant is still unavailable.
  8  /proc  mount point prepared by stage 1; after step 15, stage 2 mounts
         a fresh procfs for the namespace where it is PID 1, before the
         pivot while the old procfs is still fully visible (required by
@@ -657,8 +667,13 @@ software-rendering policy table, compiled into
 `engine/src/application_spec.rs` (`applications/hardware-rendering.md`,
 "Client drivers") rather than one global set, since each yearly runtime rebases Mesa and
 GTK. `LD_LIBRARY_PATH` is absent unless an exact reviewed
-application/runtime policy inserts it; Firefox 154.0 on Freedesktop
-25.08 receives only `/app/lib:/app/lib/firefox`.
+application/runtime policy inserts it. The Freedesktop 25.08 Firefox
+spec must use `/app/lib:/app/lib/firefox` and is compiled with
+`LIBGL_ALWAYS_SOFTWARE=1`. Only after holding the matching driver for
+the render-node grant may the jail drop that override and append
+`:/usr/lib/x86_64-linux-gnu/GL/default/lib`. No spec may select this
+second profile. Stage 2 ties the exact library path to the mount plan,
+the Firefox entry, the standard application filter and a managed cgroup.
 
 ## The seccomp filter
 

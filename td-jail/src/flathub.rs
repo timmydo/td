@@ -61,6 +61,55 @@ pub(crate) struct RuntimeGeneration {
     pub(crate) store: PathBuf,
 }
 
+#[derive(Debug)]
+pub(crate) struct HeldGl {
+    pub(crate) files: PathBuf,
+    pub(crate) hold: File,
+}
+
+/// Pair the extension with the Platform already held by this launch.
+/// A concurrent upgrade may have moved either current pointer.
+pub(crate) fn hold_gl(
+    driver: flathub_app::GlExtension,
+    runtime: &RuntimeGeneration,
+) -> io::Result<HeldGl> {
+    let mut storage = [0; RUNTIME_STORE.len() + 1 + 255];
+    let root = gl_store(&mut storage, driver)?;
+    hold_gl_at(root, RUNTIME_UID, driver, &runtime.selection)
+}
+
+fn gl_store(storage: &mut [u8], driver: flathub_app::GlExtension) -> io::Result<&Path> {
+    crate::allocation::format_into(storage, format_args!("{RUNTIME_STORE}/{}", driver.name))
+        .map(Path::new)
+        .map_err(|_| io::ErrorKind::InvalidData.into())
+}
+
+fn hold_gl_at(
+    root: &Path,
+    owner: u32,
+    driver: flathub_app::GlExtension,
+    runtime: &RuntimeSelection,
+) -> io::Result<HeldGl> {
+    if flathub_app::gl_extension(driver.platform) != Some(driver)
+        || runtime.name != driver.platform.name
+    {
+        return Err(refused("undeclared GL driver or Platform"));
+    }
+    for _ in 0..ATTEMPTS {
+        let Some((text, hold)) = lock_current(root, owner, || refused("GL driver is absent"))?
+        else {
+            continue;
+        };
+        let (selection, platform) = driver.parse_selection(&text).map_err(refused)?;
+        if platform != runtime.runtime {
+            return Err(refused("GL driver needs validation against this Platform"));
+        }
+        let files = tree(root, &selection.runtime.commit, owner)?;
+        return Ok(HeldGl { files, hold });
+    }
+    Err(refused("GL generation moved during launch"))
+}
+
 /// A deploy tree a selection names: a direct directory of the canonical
 /// `cache`, owned by `uid` and writable by nobody else.
 pub(crate) fn tree(cache: &Path, commit: &str, uid: u32) -> io::Result<PathBuf> {
@@ -359,28 +408,7 @@ fn hold_runtime(
     absent: impl FnOnce() -> io::Error,
 ) -> io::Result<Option<RuntimeGeneration>> {
     let root = &store.root;
-    let link = root.join(CURRENT);
-    let target = match fs::read_link(&link) {
-        Ok(target) => target,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(absent()),
-        Err(error) => {
-            return Err(io::Error::new(
-                error.kind(),
-                format!("read {}: {error}", link.display()),
-            ))
-        }
-    };
-    if fs::canonicalize(root)? != *root {
-        return Err(refused(format!(
-            "{} is not a direct directory",
-            root.display()
-        )));
-    }
-    let generation = target
-        .to_str()
-        .ok_or_else(|| refused(format!("{} is not UTF-8", link.display())))
-        .and_then(|target| flathub_app::parse_pointer(target).map_err(refused))?;
-    let Some((text, hold)) = lock_selection(root, generation, store.owner)? else {
+    let Some((text, hold)) = lock_current(root, store.owner, absent)? else {
         return Ok(None);
     };
     let selection = RuntimeSelection::parse(&text)
@@ -398,6 +426,35 @@ fn hold_runtime(
         hold,
         store: root.clone(),
     }))
+}
+
+fn lock_current(
+    root: &Path,
+    owner: u32,
+    absent: impl FnOnce() -> io::Error,
+) -> io::Result<Option<(String, File)>> {
+    let link = root.join(CURRENT);
+    let target = match fs::read_link(&link) {
+        Ok(target) => target,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(absent()),
+        Err(error) => {
+            return Err(io::Error::new(
+                error.kind(),
+                format!("read {}: {error}", link.display()),
+            ))
+        }
+    };
+    if fs::canonicalize(root)? != root {
+        return Err(refused(format!(
+            "{} is not a direct directory",
+            root.display()
+        )));
+    }
+    let generation = target
+        .to_str()
+        .ok_or_else(|| refused(format!("{} is not UTF-8", link.display())))
+        .and_then(|target| flathub_app::parse_pointer(target).map_err(refused))?;
+    lock_selection(root, generation, owner)
 }
 
 /// Open a generation's selection as td-app does, lock it shared and read
@@ -488,6 +545,65 @@ mod tests {
         fs::create_dir_all(&directory).unwrap();
         fs::write(directory.join(SELECTION), text).unwrap();
         fs::set_permissions(directory.join(SELECTION), fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    #[test]
+    fn gl_is_leased_only_for_the_exact_held_platform() {
+        let fixture = crate::test_temp::TempDir::new("td-jail-gl-lease").unwrap();
+        let root = fs::canonicalize(&fixture).unwrap();
+        let platform = flathub_app::flathub_runtime(RUNTIME_NAME).unwrap();
+        let gl = flathub_app::gl_extension(platform).unwrap();
+        let runtime = RuntimeSelection {
+            name: RUNTIME_NAME.into(),
+            runtime: admitted(RUNTIME, COMMIT, 10),
+        };
+        let driver = RuntimeSelection {
+            name: gl.name.into(),
+            runtime: admitted(gl.exact_ref, MOVED, 20),
+        };
+        let hold = || hold_gl_at(&root, uid(), gl, &runtime);
+        assert!(hold().is_err());
+        let version = flathub_app::GL_VALIDATOR;
+        let text = format!(
+            "{}platform={RUNTIME}\t{COMMIT}\t10\nvalidator={version}\n",
+            driver.render()
+        );
+        write_selection(&root, 1, &text);
+        std::os::unix::fs::symlink("generations/1", root.join(CURRENT)).unwrap();
+        assert!(hold().is_err());
+        let files = deploy(&root, MOVED);
+        let held = hold().unwrap();
+        assert_eq!(held.files, files);
+        let path = root.join("generations/1/selection");
+        let other = File::open(&path).unwrap();
+        let mut storage = [0; RUNTIME_STORE.len() + 1 + 255];
+        assert_eq!(
+            gl_store(&mut storage, gl).unwrap(),
+            Path::new(RUNTIME_STORE).join(gl.name)
+        );
+        assert_eq!(
+            gl_store(&mut [0; 1], gl).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(matches!(
+            other.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(held);
+        other.try_lock().unwrap();
+        drop(other);
+        for bad in [
+            text.replace(&format!("validator={version}"), "validator=1"),
+            text.replace(COMMIT, APP_COMMIT),
+            text.replace("\t10\n", "\t11\n"),
+            driver.render(),
+        ] {
+            fs::write(&path, bad).unwrap();
+            assert!(hold().is_err());
+        }
+        fs::write(&path, text).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(hold().is_err());
     }
 
     /// An application generation validated against runtime `commit`.

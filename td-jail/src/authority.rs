@@ -161,6 +161,7 @@ pub(crate) struct LaunchPlan {
     pub(crate) name: String,
     pub(crate) package_files: PathBuf,
     pub(crate) runtime_files: PathBuf,
+    pub(crate) gl: Option<crate::flathub::HeldGl>,
     pub(crate) ca_bundle: ResolvedFile,
     pub(crate) resolv_conf: Option<ResolvedFile>,
     pub(crate) timezone: Option<ResolvedTimezone>,
@@ -614,10 +615,16 @@ where
         ));
     }
     let arguments = collect_arguments(admission, arguments)?;
-    let (package, spec) = read_application_spec(name, &config)?;
+    let (package, mut spec) = read_application_spec(name, &config)?;
 
-    let (package_files, runtime_files, generation) =
-        resolve_trees(name, &package, &spec, &config, outside_identity.0)?;
+    // devices=dri is still refused. Only the render-node grant can
+    // supply the driver declaration, never the spec's environment.
+    let ResolvedTrees {
+        package_files,
+        runtime_files,
+        generation,
+        gl,
+    } = resolve_trees(name, &package, &spec, &config, outside_identity.0, None)?;
 
     let relative_entry = spec
         .entry
@@ -653,6 +660,9 @@ where
         .iter()
         .map(|(key, value)| (OsString::from(key), OsString::from(value)))
         .collect::<Vec<_>>();
+    if gl.is_some() {
+        apply_gl_profile(admission, &mut environment, &mut spec.loader_library_path)?;
+    }
     if let Some(terminfo) = &terminfo {
         environment = with_terminal_environment(environment, &terminfo.name)?;
     }
@@ -860,6 +870,7 @@ where
         name: name.to_string(),
         package_files,
         runtime_files,
+        gl,
         ca_bundle: config.ca_bundle,
         resolv_conf,
         timezone,
@@ -899,6 +910,13 @@ where
     })
 }
 
+struct ResolvedTrees {
+    package_files: PathBuf,
+    runtime_files: PathBuf,
+    generation: Vec<File>,
+    gl: Option<crate::flathub::HeldGl>,
+}
+
 /// The application and runtime trees: both from `/td/store`, or, for a spec
 /// naming Flathub refs, the application's from the account's cache and the
 /// runtime's from the runtime store, each held (applications/updates.md#flathub-applications).
@@ -908,8 +926,12 @@ fn resolve_trees(
     spec: &ParsedSpec,
     config: &ProductConfig,
     uid: u32,
-) -> io::Result<(PathBuf, PathBuf, Vec<File>)> {
+    driver: Option<flathub_app::GlExtension>,
+) -> io::Result<ResolvedTrees> {
     let Some(source) = spec.flathub else {
+        if driver.is_some() {
+            return Err(invalid("only a Flathub application can use the GL driver"));
+        }
         let package_files = canonical_child_directory(package, "files", "application files")?;
         let runtime = physical_store_directory(
             &config.package_root,
@@ -918,7 +940,12 @@ fn resolve_trees(
         )?;
         let runtime_files =
             canonical_child_directory(&runtime, "files", "application runtime files")?;
-        return Ok((package_files, runtime_files, Vec::new()));
+        return Ok(ResolvedTrees {
+            package_files,
+            runtime_files,
+            generation: Vec::new(),
+            gl: None,
+        });
     };
     if config.host_mode {
         return Err(invalid("host mode resolves no Flathub cache"));
@@ -945,7 +972,57 @@ fn resolve_trees(
         &runtime.selection.runtime.commit,
         flathub_app::RUNTIME_UID,
     )?;
-    Ok((package_files, runtime_files, generation.holds()))
+    let gl = match driver {
+        None => None,
+        Some(driver)
+            if Some(source) == flathub_app::flathub_source("firefox")
+                && flathub_app::gl_extension(source.runtime) == Some(driver) =>
+        {
+            match crate::flathub::hold_gl(driver, runtime) {
+                Ok(held) => Some(held),
+                Err(error) if error.kind() == io::ErrorKind::OutOfMemory => return Err(error),
+                Err(_) => {
+                    let _ = crate::write_stderr_line("td-jail: GL driver unavailable for this Platform, using software rendering");
+                    None
+                }
+            }
+        }
+        Some(_) => return Err(invalid("GL driver has no profile for this application")),
+    };
+    Ok(ResolvedTrees {
+        package_files,
+        runtime_files,
+        generation: generation.holds(),
+        gl,
+    })
+}
+
+/// Change the authenticated software environment only after holding the
+/// driver. No key from the host environment is consulted.
+fn apply_gl_profile(
+    admission: &impl crate::allocation::Reservations,
+    environment: &mut Vec<(OsString, OsString)>,
+    loader: &mut Option<String>,
+) -> io::Result<()> {
+    if loader.as_deref() != Some(FIREFOX_LIBRARY_PATH)
+        || !environment
+            .iter()
+            .any(|(key, value)| key == "LIBGL_ALWAYS_SOFTWARE" && value == "1")
+    {
+        return Err(invalid("unexpected Firefox software profile"));
+    }
+    let (_, value) = environment
+        .iter_mut()
+        .find(|(key, value)| key == "LD_LIBRARY_PATH" && value == FIREFOX_LIBRARY_PATH)
+        .ok_or_else(|| invalid("missing Firefox library path"))?;
+    let path = flathub_app::FIREFOX_GL_LIBRARY_PATH;
+    let copy_path =
+        || crate::allocation::string_in(admission, path).map_err(|_| io::ErrorKind::OutOfMemory);
+    let expected = copy_path()?;
+    *value = copy_path()?.into();
+    *loader = Some(expected);
+    environment.retain(|(key, _)| key != "LIBGL_ALWAYS_SOFTWARE");
+    Ok(())
 }
 
 /// Display ownership is separate from the assigned application's runtime.
@@ -1242,6 +1319,13 @@ pub(crate) fn validate_environment_list(
     terminal: bool,
 ) -> io::Result<()> {
     validate_stage2_loader_library_path(loader_library_path)?;
+    if loader_library_path == Some(flathub_app::FIREFOX_GL_LIBRARY_PATH)
+        && environment
+            .iter()
+            .any(|(key, _)| key == "LIBGL_ALWAYS_SOFTWARE")
+    {
+        return Err(invalid("GL profile carries a software override"));
+    }
     // The grant's two derived entries sit outside the compiled spec's
     // ceilings, so a spec the compiler admitted is never refused here for
     // the launcher's own additions.
@@ -1372,7 +1456,10 @@ pub(crate) fn validate_stage2_working_directory(path: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn validate_stage2_loader_library_path(value: Option<&str>) -> io::Result<()> {
-    if value.is_none() || value == Some(FIREFOX_LIBRARY_PATH) {
+    if matches!(
+        value,
+        None | Some(FIREFOX_LIBRARY_PATH | flathub_app::FIREFOX_GL_LIBRARY_PATH)
+    ) {
         return Ok(());
     }
     Err(invalid(
@@ -6215,6 +6302,43 @@ mod tests {
     }
 
     #[test]
+    fn gl_profile_replaces_only_the_software_settings() {
+        let alloc = crate::allocation::Alloc::UNLIMITED;
+        let mut env = vec![
+            (OsString::from("HOME"), OsString::from("/home/td")),
+            ("LD_LIBRARY_PATH".into(), FIREFOX_LIBRARY_PATH.into()),
+            ("LIBGL_ALWAYS_SOFTWARE".into(), "1".into()),
+        ];
+        let mut loader = Some(FIREFOX_LIBRARY_PATH.to_string());
+        let original = env.clone();
+        for limit in 0..2 {
+            let error =
+                apply_gl_profile(&crate::allocation::Alloc::new(limit), &mut env, &mut loader)
+                    .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+        }
+        assert_eq!(env, original);
+        assert_eq!(loader.as_deref(), Some(FIREFOX_LIBRARY_PATH));
+        apply_gl_profile(&alloc, &mut env, &mut loader).unwrap();
+        assert_eq!(
+            loader.as_deref(),
+            Some(flathub_app::FIREFOX_GL_LIBRARY_PATH)
+        );
+        assert_eq!(
+            env,
+            [
+                ("HOME".into(), "/home/td".into()),
+                (
+                    "LD_LIBRARY_PATH".into(),
+                    flathub_app::FIREFOX_GL_LIBRARY_PATH.into()
+                ),
+            ]
+        );
+        validate_stage2_loader_library_path(loader.as_deref()).unwrap();
+        assert!(apply_gl_profile(&alloc, &mut env, &mut loader).is_err());
+    }
+
+    #[test]
     fn firefox_loader_path_is_bound_to_the_exact_runtime_pair() {
         let text = "format=1\nname=firefox\nruntime=/td/store/0123456789abcdfghijklmnpqrsvwxyz-freedesktop-platform-25-08-25.08\nentry=/app/bin/firefox\n\n[Environment]\nDBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus\nFLATPAK_ID=org.mozilla.firefox\nHOME=/home/td\nLD_LIBRARY_PATH=/app/lib:/app/lib/firefox\nWAYLAND_DISPLAY=wayland-0\nXDG_RUNTIME_DIR=/run/user/1000\n\n[Context]\nshared=network\nsockets=wayland\n\n[Filesystem]\nxdg-download=rw:create\n\n[Session Bus Policy]\norg.mozilla.firefox=own\n";
         let spec = parse_spec(text).unwrap();
@@ -6226,6 +6350,7 @@ mod tests {
         for altered in [
             text.replace("LD_LIBRARY_PATH=/app/lib:/app/lib/firefox\n", ""),
             text.replace(FIREFOX_LIBRARY_PATH, "/app/lib"),
+            text.replace(FIREFOX_LIBRARY_PATH, flathub_app::FIREFOX_GL_LIBRARY_PATH),
             text.replace("name=firefox\n", "name=other\n"),
             text.replace("freedesktop-platform-25-08-25.08", "empty-runtime-1"),
             text.replace(
