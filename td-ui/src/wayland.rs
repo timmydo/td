@@ -32,11 +32,18 @@ static STORAGE: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 fn receive_error(
     admission: &dyn td_alloc::Reservations,
     error: InboxError,
-    budget: &'static str,
+    source: &'static str,
 ) -> String {
     match error {
         InboxError::Storage => String::new(),
-        InboxError::Budget => td_alloc::string_in(admission, budget).unwrap_or_default(),
+        InboxError::Budget => {
+            td_alloc::format_in(admission, format_args!("{source} receive budget"))
+                .unwrap_or_default()
+        }
+        InboxError::Length => {
+            td_alloc::format_in(admission, format_args!("{source} receive length"))
+                .unwrap_or_default()
+        }
     }
 }
 
@@ -279,12 +286,19 @@ impl Connection {
         self.stream.set_read_timeout(Some(wait)).map_err(error)?;
         let start = Instant::now();
         match sys::receive(&self.stream, &mut self.read) {
-            Ok((0, _)) => Err("Wayland compositor disconnected".into()),
-            Ok((count, fds)) => {
-                let bytes = self.read.get(..count).ok_or("Wayland receive length")?;
-                self.inbox
-                    .receive_in(&STORAGE, bytes, fds)
-                    .map_err(|e| receive_error(&STORAGE, e, "Wayland receive budget"))
+            Ok(read) => {
+                if self
+                    .inbox
+                    .accept_in(&STORAGE, &self.read, read)
+                    .map_err(|e| receive_error(&STORAGE, e, "Wayland"))?
+                {
+                    Ok(())
+                } else {
+                    Err(
+                        td_alloc::string_in(&STORAGE, "Wayland compositor disconnected")
+                            .unwrap_or_default(),
+                    )
+                }
             }
             Err(e)
                 if matches!(
@@ -462,7 +476,7 @@ pub mod peer {
         connection
             .inbox
             .push(fd)
-            .map_err(|e| receive_error(&STORAGE, e, "Wayland receive budget"))
+            .map_err(|e| receive_error(&STORAGE, e, "Wayland"))
     }
 
     /// Reads until the client's side goes quiet, then parses every complete
@@ -481,12 +495,13 @@ pub mod peer {
         let mut buffer = [0; READ_BYTES];
         loop {
             match sys::receive(stream, &mut buffer) {
-                Ok((0, _)) => break,
-                Ok((count, fds)) => {
-                    let bytes = buffer.get(..count).ok_or("peer receive length")?;
-                    inbox
-                        .receive_in(&STORAGE, bytes, fds)
-                        .map_err(|e| receive_error(&STORAGE, e, "peer receive budget"))?;
+                Ok(read) => {
+                    if !inbox
+                        .accept_in(&STORAGE, &buffer, read)
+                        .map_err(|e| receive_error(&STORAGE, e, "peer"))?
+                    {
+                        break;
+                    }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e)

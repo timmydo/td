@@ -1775,7 +1775,9 @@ and the packed RGB body from the original XRGB storage.
   hands back the owned `File` through which alone it is sized and written;
   an unlink failure reports the residual name. The live client and scripted
   peer share the no_std `td-widgets::inbox` queue. It admits the bytes and
-  rights of a read together. The client reserves the full byte limit at
+  rights of a read together after checking the count against the receive
+  buffer. EOF queues nothing and drops any rights that came with it.
+  The client reserves the full byte limit at
   startup. The peer grows its queue on demand. A refused read drops its new
   rights immediately. The eight-right FIFO owns previously admitted rights
   independently of message boundaries. Overflow, parse failure, protocol

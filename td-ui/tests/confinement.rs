@@ -680,7 +680,23 @@ fn complete_raw_layer_and_its_sole_caller_are_pinned() {
         assert!(inbox.contains(pin), "{pin}");
     }
     let tight = compact(production);
-    assert_eq!(tight.matches(".receive_in(&STORAGE,bytes,fds)").count(), 2);
+    assert_eq!(
+        tight
+            .matches(".accept_in(&STORAGE,&self.read,read)")
+            .count(),
+        1
+    );
+    assert_eq!(
+        tight.matches(".accept_in(&STORAGE,&buffer,read)").count(),
+        1
+    );
+    assert!(inbox.contains("buffer.get(..count).ok_or(Error::Length)?"));
+    assert_eq!(
+        inbox
+            .matches("self.receive_in(admission, bytes, rights)?")
+            .count(),
+        1
+    );
     assert_eq!(tight.matches("self.inbox.pop()").count(), 1);
     assert_eq!(tight.matches("connection.inbox.push(fd)").count(), 1);
     for pin in [

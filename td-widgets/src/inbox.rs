@@ -34,6 +34,7 @@ pub fn wait_for_stream<E>(
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum Error {
+    Length,
     Budget,
     Storage,
 }
@@ -68,6 +69,22 @@ impl<R> Inbox<R> {
 
     pub fn has_bytes(&self) -> bool {
         !self.pending.is_empty()
+    }
+
+    /// Validate the count before publishing any bytes or rights. EOF
+    /// transfers no owners, even if the transport supplied rights.
+    pub fn accept_in(
+        &mut self,
+        admission: &dyn Reservations,
+        buffer: &[u8],
+        (count, rights): (usize, Vec<R>),
+    ) -> Result<bool, Error> {
+        if count == 0 {
+            return Ok(false);
+        }
+        let bytes = buffer.get(..count).ok_or(Error::Length)?;
+        self.receive_in(admission, bytes, rights)?;
+        Ok(true)
     }
 
     /// A refused read drops only the new rights and queues no bytes.
@@ -180,6 +197,31 @@ mod tests {
             wait_for_stream(ms(2), |_| Err("poll"), || Err("drain"), || ms(1)),
             Err("poll")
         );
+    }
+
+    #[test]
+    fn eof_and_invalid_counts_leave_prior_rights_and_bytes_alone() {
+        use std::rc::Rc;
+        let no = Alloc::new(0);
+        let mut inbox = Inbox::new_in(&Alloc::new(1)).unwrap();
+        let first = Rc::new(1);
+        let late = Rc::new(2);
+        assert_eq!(
+            inbox.accept_in(&no, b"abc", (1, vec![first.clone()])),
+            Ok(true)
+        );
+        assert_eq!(
+            inbox.accept_in(&no, b"", (0, vec![late.clone()])),
+            Ok(false)
+        );
+        assert_eq!(
+            inbox.accept_in(&no, b"x", (usize::MAX, vec![late.clone()])),
+            Err(Error::Length)
+        );
+        assert_eq!(Rc::strong_count(&late), 1);
+        assert_eq!(inbox.pending, b"a");
+        assert_eq!(inbox.pop(), Some(first));
+        assert_eq!(inbox.pop(), None);
     }
 
     #[test]
