@@ -139,7 +139,12 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
         if link.kind != Kind::Blob {
             return Err(Error::NotFile);
         }
-        Ok((link.id, self.lookup(link.id, Kind::Blob)?))
+        Ok((link.id, self.read_blob(link.id)?))
+    }
+
+    /// Read a blob anywhere in this tip's verified history.
+    pub fn read_blob(&mut self, id: Id) -> Result<Vec<u8>, Error> {
+        self.lookup(id, Kind::Blob)
     }
 }
 

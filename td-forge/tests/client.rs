@@ -605,11 +605,10 @@ fn compare_tip_with_a_reachable_commit() {
         for dir in ["dir", "same", "z"] {
             fs::create_dir(root.join(dir)).unwrap();
         }
-        for path in [
-            "a", "a.c", "dir/gone", "tool", "type", "same/k", "z/k", "z.c",
-        ] {
+        for path in ["a", "a.c", "tool", "type", "same/k", "z/k", "z.c"] {
             fs::write(root.join(path), b"original").unwrap();
         }
+        fs::write(root.join("dir/gone"), b"old\0only").unwrap();
         fs::write(root.join(unusual), b"before").unwrap();
         git(root, &["add", "--all"]);
         let base = commit("root");
@@ -654,6 +653,53 @@ fn compare_tip_with_a_reachable_commit() {
         check_full(&db, root, &["cat-path", "repo", topic, &tip, "tool"]);
         let blob = git(root, &["rev-parse", "HEAD:tool"]);
         let unknown = "1".repeat(base.len());
+        let gone = git(root, &["rev-parse", "HEAD^:dir/gone"]);
+        let added = git(root, &["rev-parse", "HEAD:a/new"]);
+        let tree = git(root, &["rev-parse", "HEAD^{tree}"]);
+        let (old, new) = (gone.trim(), added.trim());
+        let blobs = |expected: &str, ids: &[&str]| {
+            let mut args = vec!["cat-blobs", "repo", topic, expected];
+            args.extend_from_slice(ids);
+            forge(&args)
+        };
+        let check_pair = || {
+            let out = blobs(&tip, &[old, new]);
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                out.stdout,
+                format!("{old} blob 8\nold\0only\n{new} blob 5\nadded\n").as_bytes()
+            );
+        };
+        check_pair();
+        let row = format!("{old} blob 8\nold\0only\n");
+        let many = blobs(&tip, &[old; 64]);
+        assert!(many.status.success());
+        assert_eq!(many.stdout, row.repeat(64).as_bytes());
+        let partial = blobs(&tip, &[old, &unknown]);
+        assert!(!partial.status.success());
+        assert!(String::from_utf8_lossy(&partial.stderr).contains("Missing"));
+        assert_eq!(partial.stdout, row.as_bytes());
+        let wrong_width = "2".repeat(if format == "sha1" { 64 } else { 40 });
+        for (out, diagnostic) in [
+            (blobs(&base, &[old]), "branch tip does not match"),
+            (blobs(&tip, &[]), "usage:"),
+            (blobs(&tip, &[new; 65]), "usage:"),
+            (blobs(&tip, &[&unknown]), "Missing"),
+            (blobs(&tip, &[&base]), "WrongKind"),
+            (blobs(&tip, &[tree.trim()]), "WrongKind"),
+            (blobs(&tip, &[old, "HEAD:tool"]), "usage:"),
+            (blobs(&tip, &[old, &wrong_width]), "usage:"),
+            (blobs(&tip, &[old, &"0".repeat(base.len())]), "usage:"),
+            (blobs(&tip, &[old, &"A".repeat(base.len())]), "usage:"),
+        ] {
+            assert!(!out.status.success());
+            assert!(out.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&out.stderr).contains(diagnostic));
+        }
         for out in [
             diff(&base, &base),
             diff(&tip, "HEAD"),
@@ -665,6 +711,8 @@ fn compare_tip_with_a_reachable_commit() {
         }
         fs::remove_file(repo_entry(root, "verified-ref-")).unwrap();
         check(&base);
+        check_pair();
+        check_full(&db, root, &["cat-blobs", "repo", topic, &tip, old, new]);
         let part = packs(root).pop().unwrap();
         fs::write(root.join("private"), b"only on sibling").unwrap();
         git(root, &["add", "private"]);
@@ -683,7 +731,18 @@ fn compare_tip_with_a_reachable_commit() {
         let rejected = diff(&tip, other.trim());
         assert!(!rejected.status.success());
         assert!(rejected.stdout.is_empty());
+        let sibling = git(root, &["rev-parse", "HEAD:private"]);
+        let out = blobs(&tip, &[sibling.trim()]);
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
         fs::write(part, b"damaged").unwrap();
+        let bad_id = blobs(&tip, &[old, "bad"]);
+        assert!(!bad_id.status.success());
+        assert!(bad_id.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&bad_id.stderr).contains("usage:"));
+        let out = blobs(&tip, &[old]);
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
         let out = diff(&tip, &base);
         assert!(!out.status.success());
         assert!(out.stdout.is_empty());

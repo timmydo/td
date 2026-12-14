@@ -256,17 +256,23 @@ fn run() -> Result<(), Failure> {
     if command == "update-refs" {
         return repository::update(&admission, Path::new(&path), args);
     }
-    if command == "cat-path" || command == "cat-paths" {
+    let cat = match command.to_str() {
+        Some("cat-path") => Some(repository::Cat::Path),
+        Some("cat-paths") => Some(repository::Cat::Paths),
+        Some("cat-blobs") => Some(repository::Cat::Blobs),
+        _ => None,
+    };
+    if let Some(mode) = cat {
         let (Some(name), Some(expected)) = (args.next(), args.next()) else {
             return Err(Failure::Usage);
         };
-        return repository::cat_paths(
+        return repository::cat(
             &admission,
             Path::new(&path),
             name.to_str().ok_or(Failure::Usage)?,
             expected.to_str().ok_or(Failure::Usage)?,
             args,
-            command == "cat-paths",
+            mode,
             out,
         );
     }
@@ -378,7 +384,7 @@ fn main() -> ExitCode {
                 Failure::Database(e) => writeln!(err, "td-forge: database: {e}"),
                 Failure::Uncertain(e) => writeln!(err, "td-forge: unknown transaction outcome ({e}), check ref-log and show-ref before retrying"),
                 Failure::Committed(e) => writeln!(err, "td-forge: branch committed but status delivery failed ({e}), check ref-log and show-ref"),
-                Failure::Usage => writeln!(err, "usage: td-forge upload-pack FILE|DIR | verify-bundle FILE | import-bundle FILE DIR | cat-object DIR ID | cat-path REPO REF EXPECTED PATH | cat-paths REPO REF EXPECTED PATH... | diff-paths REPO REF EXPECTED BASE | init REPO sha1|sha256 | update-refs REPO REF OLD BUNDLE [REF OLD BUNDLE ...] | fork-ref REPO SOURCE EXPECTED TOPIC | show-ref REPO | ref-log REPO | upload-ref REF REPO | receive-pack REF REPO"),
+                Failure::Usage => writeln!(err, "usage: td-forge upload-pack FILE|DIR | verify-bundle FILE | import-bundle FILE DIR | cat-object DIR ID | cat-path REPO REF EXPECTED PATH | cat-paths REPO REF EXPECTED PATH... | cat-blobs REPO REF EXPECTED ID... | diff-paths REPO REF EXPECTED BASE | init REPO sha1|sha256 | update-refs REPO REF OLD BUNDLE [REF OLD BUNDLE ...] | fork-ref REPO SOURCE EXPECTED TOPIC | show-ref REPO | ref-log REPO | upload-ref REF REPO | receive-pack REF REPO"),
             };
             ExitCode::FAILURE
         }

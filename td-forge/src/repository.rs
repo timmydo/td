@@ -488,13 +488,20 @@ pub(super) fn diff_paths(
     Ok(out.flush()?)
 }
 
-pub(super) fn cat_paths(
+#[derive(PartialEq)]
+pub(super) enum Cat {
+    Path,
+    Paths,
+    Blobs,
+}
+
+pub(super) fn cat(
     admission: &impl Reservations,
     path: &Path,
     name: &str,
     expected: &str,
     files: impl Iterator<Item = OsString>,
-    batch: bool,
+    mode: Cat,
     mut out: impl Write,
 ) -> Result<(), Failure> {
     use std::os::unix::ffi::OsStrExt;
@@ -504,24 +511,42 @@ pub(super) fn cat_paths(
         *names.get_mut(count).ok_or(Failure::Usage)? = Some(file);
         count += 1;
     }
+    let batch = mode != Cat::Path;
     if count == 0 || !batch && count != 1 {
         return Err(Failure::Usage);
     }
-    let mut paths = [const { None }; 64];
-    for (slot, name) in paths.iter_mut().zip(names.iter().flatten()) {
-        *slot = Some(
-            td_git::pack::RepoPath::new(name.as_bytes()).map_err(|e| match e {
-                td_git::pack::Error::Limit => Failure::PathLimit,
-                other => other.into(),
-            })?,
-        );
+    enum Request<'a> {
+        Path(td_git::pack::RepoPath<'a>),
+        Blob(Id),
+    }
+    let mut requests = [const { None }; 64];
+    if mode != Cat::Blobs {
+        for (slot, name) in requests.iter_mut().zip(names.iter().flatten()) {
+            *slot = Some(Request::Path(
+                td_git::pack::RepoPath::new(name.as_bytes()).map_err(|e| match e {
+                    td_git::pack::Error::Limit => Failure::PathLimit,
+                    other => other.into(),
+                })?,
+            ));
+        }
     }
     let (tip, objects, head) = revision(admission, path, name, expected)?;
+    if mode == Cat::Blobs {
+        for (slot, name) in requests.iter_mut().zip(names.iter().flatten()) {
+            let text = name.to_str().ok_or(Failure::Usage)?;
+            *slot = Some(Request::Blob(
+                Id::from_hex(tip.format(), text).ok_or(Failure::Usage)?,
+            ));
+        }
+    }
     let (pack, index) = objects.verified_input(admission, &head, name, td_git::pack::MAX_PACK)?;
     let mut reader = tip.reader(admission, &pack, index, crate::hash)?;
     let mut left = td_git::pack::MAX_PACK;
-    for file in paths.into_iter().flatten() {
-        let (id, body) = reader.read_path(file)?;
+    for item in requests.into_iter().flatten() {
+        let (id, body) = match item {
+            Request::Path(path) => reader.read_path(path)?,
+            Request::Blob(id) => (id, reader.read_blob(id)?),
+        };
         write_blob(&mut out, &mut left, batch, id, &body)?;
     }
     Ok(out.flush()?)

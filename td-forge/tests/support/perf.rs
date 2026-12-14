@@ -221,7 +221,9 @@ fn trial(
     }
     let listing = super::git_bytes(source, &["ls-tree", "-rlz", last]);
     let mut batch = vec!["cat-paths", "repo", TOPIC, last];
+    let mut blobs = vec!["cat-blobs", "repo", TOPIC, last];
     let mut requests = Vec::new();
+    let mut ids = Vec::new();
     for row in listing.split(|&b| b == 0) {
         let Some((meta, name)) = std::str::from_utf8(row)
             .ok()
@@ -241,6 +243,9 @@ fn trial(
         }
         batch.push(name);
         writeln!(requests, "{last}:{name}").unwrap();
+        let id = meta.split_ascii_whitespace().nth(2).unwrap();
+        blobs.push(id);
+        writeln!(ids, "{id}").unwrap();
         if batch.len() == 36 {
             break;
         }
@@ -271,6 +276,15 @@ fn trial(
             }
         });
         assert_eq!(data, read(source));
+        std::fs::write(&input, ids).unwrap();
+        let by_id = times.measure("cat-blobs", || {
+            if native {
+                forge(&blobs)
+            } else {
+                read(&repo)
+            }
+        });
+        assert_eq!(by_id, data);
     }
     if let (Some(db), Some(before)) = (db.as_ref(), after_first) {
         let suffix = super::fetch_since(super::hold_fetch(db, root, TOPIC), last, first);

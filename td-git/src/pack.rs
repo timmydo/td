@@ -1064,7 +1064,29 @@ mod tests {
             }
             assert_eq!(tip_hashes.get(), 2);
             assert_eq!(old_hashes.get(), 1);
+            assert_eq!(reader.read_blob(Id::Sha1([5; 20])).unwrap(), b"ab");
+            for n in [2, 3] {
+                assert_eq!(reader.read_blob(Id::Sha1([n; 20])), Err(Error::WrongKind));
+            }
+            for absent in [Id::Sha1([11; 20]), Id::Sha256([5; 32])] {
+                assert_eq!(reader.read_blob(absent), Err(Error::Missing));
+            }
         }
+        let historical = |a: &Alloc| {
+            let cache = CachedIndex {
+                bytes: encode(&fast),
+                digest: [7; 32],
+            };
+            TIP.reader(a, &full, Some(cache), digest)?
+                .read_blob(Id::Sha1([8; 20]))
+        };
+        assert!((0..128).any(|n| match historical(&Alloc::new(n)) {
+            Err(Error::Allocation) => false,
+            result => {
+                assert_eq!(result.unwrap(), b"abd");
+                true
+            }
+        }));
         let mut corrupt = full.clone();
         *corrupt.last_mut().unwrap() ^= 1;
         assert!(matches!(

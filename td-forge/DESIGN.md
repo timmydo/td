@@ -221,6 +221,10 @@ git clone --no-local --upload-pack="$forge upload-ref refs/heads/main" "file://$
   reachable base commit to the expected branch tip. Supply both full
   commit IDs. The comparison uses only the selected snapshot. It
   cannot compare divergent branches or preview a replay onto new main.
+- `cat-blobs REPO REF EXPECTED ID...` reads 1–64 blobs by full ID
+  from the verified history of that tip. Use the same framing, limits
+  and error handling as `cat-paths`. This gives the trusted operator
+  access to earlier versions, including deleted files.
 - `upload-ref REF REPO` serves just the selected branch at the version
   pinned before discovery. It checks the pack before advertising.
   A concurrent replacement or deletion cannot switch an
@@ -294,9 +298,10 @@ any replacement through `update-refs`.
 
 ### Inspecting submitted files
 
-Use `cat-path` and `cat-paths` locally as the operator. They write raw, potentially
-hostile blob bytes. Redirect to a file or a viewer that escapes them
-instead of displaying them directly on a terminal. Use a literal
+Use `cat-path`, `cat-paths` and `cat-blobs` locally as the operator.
+They write raw, potentially hostile blob bytes. Redirect to a file
+or a viewer that escapes them before displaying them on a terminal.
+For path lookups, use a literal
 repository-relative byte path of at most 4,096 bytes and 64 components.
 Reject empty components, `.`, `..`, any ASCII case variant of `.git`
 and embedded NUL bytes. Read regular files,
@@ -305,13 +310,16 @@ gitlink. A directory itself has no file contents.
 
 Each invocation checks the raw files and assembles the complete snapshot
 in memory. Use its trusted index or verify the whole closure on a miss.
-Walk from the commit through the selected trees to a blob. Verify each
+For a path, walk from the commit through the selected trees to a blob.
+For an ID, look it up directly in the snapshot index. Verify each
 object ID and type before use. Share the packed byte, inflation, block
 and reconstructed byte limits across these lookups, charging repeated
 delta bases each time they are decoded. Write each file only after its
 lookup succeeds. A batch validates all path arguments before opening
-the repository and shares one verification, index, root tree ID and
-work budget across all paths. Limit total blob output to 256 MiB.
+the repository. A batch of IDs checks every spelling against the
+repository format before loading the pack. Both share one verification,
+index and work budget across all lookups. Limit total blob output
+to 256 MiB.
 
 ### Changed paths
 
@@ -329,6 +337,12 @@ path bytes and NUL. Use zero fields for an absent side. Report additions
 (`M`) and changes of file type (`T`). A file replacing a directory or
 vice versa yields separate additions and deletions. Escape paths for
 display. No line-level patch or similarity detection is implied.
+
+For a before-and-after view, pass the old and new blob IDs from a
+record to `cat-blobs` with the same ref and expected tip. Omit absent
+sides and gitlinks. The command checks membership and type for each ID.
+It cannot establish that the caller obtained an ID from a particular
+diff. Never delegate it to a viewer with only path-level access.
 
 Apply the path bounds above to changed entries. Require room for a
 child component before descending into a directory. Share lookup limits
@@ -716,7 +730,8 @@ For the batch comparison, select the first 32 eligible files from
 the final revision in tree order. Use UTF-8 paths without CR or LF within
 the path limits and blobs up to 128 KiB. Compare `cat-paths` against
 `git cat-file --batch` and check the complete response against the
-source outside the timings. Skip this sample if no files qualify.
+source outside the timings. Repeat by object ID with `cat-blobs` and
+check for identical output. Skip both samples if no files qualify.
 
 ```sh
 TD_TEST_TRUSTED_ROOT=private TD_FORGE_BENCH_REPO="$PWD" cargo test --release --frozen \
