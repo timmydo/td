@@ -1517,9 +1517,9 @@ fn the_store_counts_are_postgres_s() {
         let rows = m.query(e, OWNER, "capacity_accounts", &[]);
         assert_eq!(rows.len(), 17);
         assert_eq!(rows[0], vec![id(ACCOUNT)]);
-        // Selection receipts to 1,024 + 1.
+        // Selection receipts to 64 + 1.
         let mut n = 0u64;
-        for step in [1024u64, 1, 1] {
+        for step in [64u64, 1, 1] {
             let calls: Vec<Call> = (n..n + step)
                 .map(|g| {
                     (
@@ -1534,7 +1534,7 @@ fn the_store_counts_are_postgres_s() {
             n += step;
             assert_eq!(
                 count(m, e, "capacity_selection_receipts", &[]).0,
-                bounded(n, 1024)
+                bounded(n, 64)
             );
         }
         // The log's slots in pages of 4,096 from `after`: 4,100 rows,

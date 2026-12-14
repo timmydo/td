@@ -2165,42 +2165,43 @@ command config_version_add(id bytes(16), length u32, checksum bytes(32),
 -- request_digest FROM td_mta.config_selection_receipts WHERE
 -- operation=$1 LIMIT 2`. td-mta compares the digest (Conflict), the
 -- generation and version (Integrity), and with selection_state decides
--- Expired as inspect does.
+-- Expired as inspect does. Hide receipts outside the current 64
+-- generations even when the physical sweep has yet to reach them.
 query selection_receipt(operation bytes(16)) for owner {
     select generation, version_id, request_digest
-    from config_selection_receipts where operation = $operation
+    from config_selection_receipts as r where operation = $operation
+        and exists(select generation from config_selection as c
+            where c.singleton = true and r.generation <= c.generation
+                and c.generation - r.generation < 64)
 }
 
--- postgres_selection::publish under the selection's FOR UPDATE, its
--- receipt absent: the current generation `expected` (else td-mta,
--- reading again, answers Conflict or Expired); `DELETE FROM
--- td_mta.config_selection_receipts WHERE generation<=$1`, $1 the new
--- generation less RETAINED_GENERATIONS 64, saturating, which is
--- `generation + 63 <= expected`; the count `SELECT count(*) FROM
--- (SELECT operation .. LIMIT 1024) bounded` under MAX_RECEIPTS 1,024
--- (Capacity); the version's `SELECT checksum ..` equal to the source
--- digest (Conflict, a missing version too, where PostgreSQL's
--- query_one failed Database); `UPDATE td_mta.config_selection SET
--- generation=$1,version_id=$2 WHERE singleton=true` and the receipt's
--- INSERT. Returns the new generation. The count holds the receipts
--- under 1,024 before every insert, so the delete visits at most those
--- and its end. The service bindings' replace_if_installed, between the
--- checksum and the UPDATE, is a later call of this Txn (above).
+-- Each successful publication advances one generation and inserts
+-- its unique receipt. Keep 64 generations including the new one.
+-- Subtract from the current generation with saturation, so the sweep
+-- can seek the oldest rows even near u64::MAX. One expired row is
+-- usual, a larger restored backlog drains in pages. Future receipts
+-- contradict the current selection and must not block a later insert.
+-- The service bindings are replaced by a later call of the same Txn.
 command selection_publish(operation bytes(16), digest bytes(32),
                           expected u64, version bytes(16), source bytes(32))
         for owner {
     require one config_selection
         where singleton = true and generation = $expected
         else stale;
+    require none config_selection_receipts
+        using config_selection_receipts_generation_key
+        where generation > $expected else integrity;
+    let floor = select case when generation > 63 then generation - 63
+            else 0 end as cutoff from config_selection where singleton = true;
+    -- The oldest visible receipt still answers until this publication.
+    -- An already expired operation may be reused even beyond the page.
+    delete from config_selection_receipts
+        where operation = $operation and generation < floor;
     require none config_selection_receipts where operation = $operation
         else stale;
     delete from config_selection_receipts
-        where generation + 63 <= $expected
-        limit 1024 scan 1025;
-    let receipts = select count(*) from config_selection_receipts
-        limit 1024;
-    require one config_selection where singleton = true and receipts < 1024
-        else capacity;
+        using config_selection_receipts_generation_key
+        where generation <= floor limit 64;
     require one config_versions where id = $version and checksum = $source
         else conflict;
     let selected = update config_selection
@@ -5976,9 +5977,9 @@ query capacity_expiry_receipts(account bytes(16), cutoff time) for owner {
     limit 1025 scan 4096
 }
 
--- The database's `count(.., "config_selection_receipts", None, 1024)`.
+-- A 65th row indicates a backlog outside the generation window.
 query capacity_selection_receipts() for owner {
-    select count(*) from config_selection_receipts limit 1025
+    select count(*) from config_selection_receipts limit 65
 }
 
 -- `count(.., "application_logs", None, 65536)`: past a count's 4,096

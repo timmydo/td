@@ -52,7 +52,7 @@ query d3_expiry() for owner {
 }
 query d3_receipts() for owner {
     select operation, request_digest, generation, version_id
-    from config_selection_receipts order by key limit 2048
+    from config_selection_receipts order by key limit 4096
 }
 query d3_versions() for owner {
     select id, length, checksum, content from config_versions
@@ -1008,13 +1008,11 @@ enum Sel {
     Conflict,
     Integrity,
     Expired,
-    Capacity,
     Missing,
 }
 
-/// postgres_selection::RETAINED_GENERATIONS and MAX_RECEIPTS.
+/// postgres_selection::RETAINED_GENERATIONS.
 const RETAINED: u64 = 64;
-const MAX_RECEIPTS: usize = 1024;
 
 fn expired(generation: u64, current: u64) -> bool {
     generation <= current.saturating_sub(RETAINED)
@@ -1076,7 +1074,7 @@ fn policy(m: &mut Mta<'_>, e: &Eng<'_>) -> Policy {
 
 /// postgres_selection::publish: inspect (the receipt, or Expired), the
 /// version's revalidation, then under the lock the receipt again, the
-/// generation, the sweep, the count, the checksum, the UPDATE and the
+/// generation, the sweep, the checksum, the UPDATE and the
 /// receipt.
 fn pg_publish(p: &Policy, c: Change) -> (Result<u64, Sel>, Policy) {
     let generation = c.expected + 1;
@@ -1108,9 +1106,6 @@ fn pg_publish(p: &Policy, c: Change) -> (Result<u64, Sel>, Policy) {
     let floor = generation.saturating_sub(RETAINED);
     let mut after = p.clone();
     after.receipts.retain(|r| r[2].u() > floor);
-    if after.receipts.len().min(MAX_RECEIPTS) >= MAX_RECEIPTS {
-        return (Err(Sel::Capacity), p.clone());
-    }
     after.generation = generation;
     after.version = id(c.version);
     after.receipts.push(vec![
@@ -1162,7 +1157,6 @@ fn port_publish(m: &mut Mta<'_>, e: &mut Eng<'_>, c: Change) -> Result<u64, Sel>
                 assert_eq!(rows, [vec![V::U(generation)]]);
                 return Ok(generation);
             }
-            End::Refused(0, x) if x == m.code("capacity") => return Err(Sel::Capacity),
             End::Refused(0, x) if x == m.code("conflict") => return Err(Sel::Conflict),
             End::Refused(0, x) if x == m.code("stale") => continue,
             other => panic!("{other:?}"),
@@ -1265,7 +1259,7 @@ fn a_selection_is_published_as_postgres_publishes_it() {
 }
 
 #[test]
-fn selection_receipts_are_swept_and_counted_as_postgres_s() {
+fn selection_receipts_keep_the_postgres_window() {
     with_install(32, |m, db, e, _| {
         two_versions(m, db, e);
         // Expected 63: the new generation 64 sweeps nothing (floor 0),
@@ -1320,27 +1314,80 @@ fn selection_receipts_are_swept_and_counted_as_postgres_s() {
 }
 
 #[test]
-fn selection_receipts_are_capped_as_postgres_caps_them() {
+fn selection_receipts_age_by_generation() {
     with_install(48, |m, db, e, _| {
         two_versions(m, db, e);
-        ok(m.txn(e, OWNER, &[("s3_select", vec![u(5), a(id(0x71))])]));
-        // 1,023 receipts above the window, which no sweep reaches: the
-        // publication commits the 1,024th; the next is Capacity, nothing
-        // written. (A sweep that deletes a receipt leaves at most 1,023,
-        // so Capacity follows only an empty one.)
-        seed_receipts(m, e, 0, &(7..7 + 1023).collect::<Vec<_>>());
-        assert_eq!(check_publish(m, e, change(1, 0xD1, 5, 0x72, 0xC2)), Ok(6));
-        assert_eq!(policy(m, e).receipts.len(), 1024);
-        assert_eq!(
-            check_publish(m, e, change(2, 0xD1, 6, 0x71, 0xC1)),
-            Err(Sel::Capacity)
-        );
+        ok(m.txn(e, OWNER, &[("s3_select", vec![u(2500), a(id(0x71))])]));
+        // A restored backlog, larger than the old count and scan.
+        seed_receipts(m, e, 0, &(1..=2500).collect::<Vec<_>>());
+        for expected in 2500..=2627 {
+            let mut call = publish_call(1, 0xD1, expected, 0x72, 0xC2);
+            call.1[0] = a(nid(0x61, expected as u16));
+            assert_eq!(ok(m.txn(e, OWNER, &[call])), [vec![V::U(expected + 1)]]);
+            if expected == 2500 {
+                let rows = policy(m, e).receipts;
+                assert_eq!(rows.len(), 2500 - 64 + 1);
+                assert_eq!(rows[0][2], V::U(65));
+                assert!(rows.iter().any(|r| r[2] == V::U(2437)));
+                // Expired receipts still on disk cannot answer a resend.
+                assert!(m
+                    .query(e, OWNER, "selection_receipt", &[a(nid(0x60, 2436))])
+                    .is_empty());
+                assert_eq!(
+                    m.query(e, OWNER, "selection_receipt", &[a(nid(0x60, 2437))])
+                        .len(),
+                    1
+                );
+            }
+        }
+        let gens: Vec<_> = policy(m, e).receipts.iter().map(|r| r[2].u()).collect();
+        assert_eq!(gens, (2565..=2628).collect::<Vec<_>>());
+        // A future generation contradicts the selection row.
+        seed_receipts(m, e, 3000, &[2629]);
+        assert!(m
+            .query(e, OWNER, "selection_receipt", &[a(nid(0x60, 3000))])
+            .is_empty());
+        let mut same = publish_call(2, 0xD1, 2628, 0x71, 0xC1);
+        same.1[0] = a(nid(0x60, 3000));
+        assert_eq!(m.txn(e, OWNER, &[same]), refused(m, "integrity"));
         let before = policy(m, e);
         assert_eq!(
-            m.txn(e, OWNER, &[publish_call(2, 0xD1, 6, 0x71, 0xC1)]),
-            refused(m, "capacity")
+            m.txn(e, OWNER, &[publish_call(2, 0xD1, 2628, 0x71, 0xC1)]),
+            refused(m, "integrity")
         );
         assert_eq!(policy(m, e), before);
+    });
+}
+
+#[test]
+fn selection_receipt_reuse_respects_the_live_window() {
+    with_install(49, |m, db, e, _| {
+        two_versions(m, db, e);
+        let current = u64::MAX - 1;
+        ok(m.txn(e, OWNER, &[("s3_select", vec![u(current), a(id(0x71))])]));
+        seed_receipts(m, e, 0, &(1..=64).collect::<Vec<_>>());
+        seed_receipts(m, e, 100, &[current - 64, current - 63, current - 62]);
+        let publish = |n| {
+            let mut call = publish_call(1, 0xD1, current, 0x72, 0xC2);
+            call.1[0] = a(nid(0x60, n));
+            call
+        };
+        // The oldest visible receipt still wins before the sweep.
+        assert_eq!(m.txn(e, OWNER, &[publish(101)]), refused(m, "stale"));
+        // Reuse an expired operation beyond the first cleanup page.
+        assert_eq!(ok(m.txn(e, OWNER, &[publish(100)])), [vec![V::U(u64::MAX)]]);
+        assert_eq!(
+            m.query(e, OWNER, "selection_receipt", &[a(nid(0x60, 100))]),
+            [vec![V::U(u64::MAX), id(0x72), bytes(0xD1, 32)]]
+        );
+        assert!(m
+            .query(e, OWNER, "selection_receipt", &[a(nid(0x60, 101))])
+            .is_empty());
+        assert_eq!(
+            m.query(e, OWNER, "selection_receipt", &[a(nid(0x60, 102))])
+                .len(),
+            1
+        );
     });
 }
 
