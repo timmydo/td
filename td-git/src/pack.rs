@@ -453,10 +453,22 @@ fn copy_field(input: &mut &[u8], flags: u8, width: u32) -> Result<usize, Error> 
 
 fn apply(
     admission: &impl Reservations,
-    mut input: &[u8],
+    input: &[u8],
     base: &[u8],
     available: usize,
 ) -> Result<Vec<u8>, Error> {
+    reconstruct(admission, input, base, available, None).map(|(body, _)| body)
+}
+
+// Indexed reads return a raw body. Verification can build the hash
+// input directly and lend just the body to the graph and child deltas.
+fn reconstruct(
+    admission: &impl Reservations,
+    mut input: &[u8],
+    base: &[u8],
+    available: usize,
+    header: Option<Kind>,
+) -> Result<(Vec<u8>, usize), Error> {
     // Git patch-delta rejects instruction streams shorter than four bytes.
     if input.len() < 4 {
         return Err(Error::Delta);
@@ -472,11 +484,17 @@ fn apply(
     }
     // Check the entire delta before reserving its advertised result.
     segments(input, base, len, |_| Ok(()))?;
-    let mut out = with_capacity_in(admission, len)?;
+    let mut out = Vec::new();
+    if let Some(kind) = header {
+        begin_object(admission, &mut out, kind, len)?;
+    } else {
+        td_alloc::reserve_vec_exact(admission, &mut out, len)?;
+    }
+    let start = out.len();
     segments(input, base, len, |data| {
         extend_from_slice_in(admission, &mut out, data).map_err(Error::from)
     })?;
-    Ok(out)
+    Ok((out, start))
 }
 
 fn segments(
@@ -508,6 +526,21 @@ fn segments(
     Ok(())
 }
 
+fn begin_object(
+    admission: &impl Reservations,
+    scratch: &mut Vec<u8>,
+    kind: Kind,
+    len: usize,
+) -> Result<(), Error> {
+    let mut buf = [0; 32];
+    let header =
+        format_into(&mut buf, format_args!("{} {len}\0", kind.name())).map_err(|_| Error::Limit)?;
+    scratch.clear();
+    td_alloc::reserve_vec_exact(admission, scratch, header.len() + len)?;
+    extend_from_slice_in(admission, scratch, header.as_bytes())?;
+    Ok(())
+}
+
 fn identify(
     admission: &impl Reservations,
     scratch: &mut Vec<u8>,
@@ -516,12 +549,7 @@ fn identify(
     kind: Kind,
     data: &[u8],
 ) -> Result<Id, Error> {
-    let mut buf = [0; 32];
-    let header = format_into(&mut buf, format_args!("{} {}\0", kind.name(), data.len()))
-        .map_err(|_| Error::Limit)?;
-    scratch.clear();
-    td_alloc::reserve_vec_exact(admission, scratch, header.len() + data.len())?;
-    extend_from_slice_in(admission, scratch, header.as_bytes())?;
+    begin_object(admission, scratch, kind, data.len())?;
     extend_from_slice_in(admission, scratch, data)?;
     Ok(hash(format, scratch))
 }
@@ -546,9 +574,9 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Resolver<'_, A, H> {
         entries: &[Entry],
         item: &Entry,
         kind: Kind,
-        data: &[u8],
+        parent: Option<&[u8]>,
         depth: u8,
-        available: usize,
+        mut available: usize,
     ) -> Result<(), Error> {
         if self.objects.len() >= entries.len() {
             return Err(Error::Duplicate);
@@ -559,17 +587,36 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Resolver<'_, A, H> {
         } else {
             &mut self.remaining
         };
-        *remaining = remaining
-            .checked_sub(data.len() as u64)
-            .ok_or(Error::Limit)?;
-        let id = identify(
-            self.admission,
-            &mut self.scratch,
-            self.format,
-            &self.hash,
-            kind,
-            data,
-        )?;
+        let result;
+        let (id, data) = if let Some(base) = parent {
+            let left = usize::try_from(*remaining).unwrap_or(usize::MAX);
+            let start;
+            (result, start) = reconstruct(
+                self.admission,
+                &item.data,
+                base,
+                available.min(left),
+                Some(kind),
+            )?;
+            let data = result.get(start..).ok_or(Error::Delta)?;
+            available -= data.len();
+            *remaining -= data.len() as u64;
+            ((self.hash)(self.format, &result), data)
+        } else {
+            let data = item.data.as_slice();
+            *remaining = remaining
+                .checked_sub(data.len() as u64)
+                .ok_or(Error::Limit)?;
+            let id = identify(
+                self.admission,
+                &mut self.scratch,
+                self.format,
+                &self.hash,
+                kind,
+                data,
+            )?;
+            (id, data)
+        };
         if let Some(graph) = self.graph.as_mut().filter(|_| offset >= self.split) {
             graph.record(self.admission, self.format, id, kind, data)?;
         }
@@ -597,15 +644,7 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Resolver<'_, A, H> {
                 if depth == MAX_DEPTH {
                     return Err(Error::Limit);
                 }
-                let result = apply(self.admission, &child.data, data, available)?;
-                self.visit(
-                    entries,
-                    child,
-                    kind,
-                    &result,
-                    depth + 1,
-                    available - result.len(),
-                )?;
+                self.visit(entries, child, kind, Some(data), depth + 1, available)?;
             }
         }
         Ok(())
@@ -896,7 +935,7 @@ impl Tip<'_> {
         };
         for entry in &entries {
             if let Base::Whole(kind) = entry.base {
-                resolver.visit(&entries, entry, kind, &entry.data, 0, MAX_CHAIN_BYTES)?;
+                resolver.visit(&entries, entry, kind, None, 0, MAX_CHAIN_BYTES)?;
             }
         }
         limits.remaining = resolver.remaining;
@@ -1824,6 +1863,85 @@ mod tests {
             *bad.get_mut(i).unwrap() ^= 1;
             assert_eq!(error(&pack(1, &bad)), Error::Zlib);
         }
+    }
+
+    #[test]
+    fn growing_deltas_need_only_one_result_buffer_each() {
+        let data = mixed();
+        // Pay for the input tables, inflated entries, object table,
+        // whole-object scratch and one allocation per delta.
+        let section = TIP.frame(&data).unwrap();
+        let input_cost = (0..32)
+            .find(|&n| {
+                entries(
+                    &Alloc::new(n),
+                    TIP.format,
+                    section,
+                    12,
+                    &mut Inflation::new(),
+                )
+                .is_ok()
+            })
+            .unwrap();
+        let rows = TIP
+            .verify_pack(&Alloc::new(input_cost + 4), &data, hash)
+            .unwrap();
+        assert!(rows.iter().map(|row| row.size).eq([1, 2, 3]));
+        // Leave no allocation for the second delta. Its byte budget
+        // must be checked before attempting to reserve the result.
+        let resolve = |remaining| {
+            let admission = Alloc::new(input_cost + 3);
+            let mut limits = Limits {
+                remaining,
+                ..Limits::default()
+            };
+            TIP.resolve(&admission, section, &hash, None, None, &mut limits)?;
+            Ok(limits.remaining)
+        };
+        assert_eq!(resolve(6), Err(Error::Allocation));
+        assert_eq!(resolve(5), Err(Error::Limit));
+        let mut limits = Limits {
+            remaining: 6,
+            ..Limits::default()
+        };
+        let admission = Alloc::UNLIMITED;
+        TIP.resolve(&admission, section, &hash, None, None, &mut limits)
+            .unwrap();
+        assert_eq!(limits.remaining, 0);
+    }
+
+    #[test]
+    fn tree_delta_lends_just_its_entries_to_the_graph() {
+        let mut data = Vec::new();
+        let commit = format!(
+            "tree {}\nauthor T <a> 1 +0000\ncommitter T <a> 2 +0000\n\n",
+            Id::Sha1([2; 20])
+        );
+        whole(&mut data, 1, commit.as_bytes());
+        whole(&mut data, 2, b"");
+        // REF_DELTA from the empty tree to a tree containing it.
+        data.extend([0xff, 1]);
+        data.extend([3; 20]);
+        let mut program = vec![0, 28, 28];
+        program.extend(b"40000 d\0");
+        program.extend([3; 20]);
+        data.extend(stream(&program));
+        let a = Alloc::UNLIMITED;
+        let rows = TIP
+            .verify_snapshot(&a, &pack(3, &data), |_, bytes| {
+                Id::Sha1(
+                    [match bytes {
+                        b"tree 0\0" => 3,
+                        _ if bytes.starts_with(b"tree 28\0") => 2,
+                        _ if bytes.starts_with(b"commit ") => 1,
+                        _ => 9,
+                    }; 20],
+                )
+            })
+            .unwrap();
+        assert!(rows
+            .iter()
+            .any(|row| row.kind == Kind::Tree && row.depth == 1 && row.size == 28));
     }
 
     #[test]

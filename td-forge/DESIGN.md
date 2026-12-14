@@ -59,8 +59,11 @@ groups deltas by base offset or object ID, then walks from whole objects
 through their descendants. This resolves forward references and keeps
 only the active chain of reconstructed bodies. Every entry must resolve
 inside the pack. The verifier hashes the canonical type, size, NUL and
-body of each object, rejects duplicate IDs and requires the advertised
-tip to identify a commit. The resulting in-memory index lists object
+body of each object. For a delta it writes the result directly after
+its canonical header. Only the body counts toward reconstruction
+limits and serves as the base for child deltas. The verifier rejects
+duplicate IDs and requires the advertised tip to identify a commit.
+The resulting in-memory index lists object
 IDs, types, pack offsets, sizes and delta depths in ID order.
 
 The verifier admits packs up to 256 MiB with at most 500,000 entries.
