@@ -297,6 +297,7 @@ impl Toplevel {
 #[derive(Debug, Default)]
 pub struct Globals {
     entries: Vec<(u32, String, u32)>,
+    required: Vec<u32>,
 }
 
 /// Maximum live globals and interface name bytes per entry.
@@ -341,7 +342,43 @@ impl Globals {
         Ok(())
     }
 
+    pub fn required(&self) -> &[u32] {
+        &self.required
+    }
+
+    /// Reserve the record before sending a bind. Preserve bind order,
+    /// including repeated binds, and publish only successful requests.
+    pub fn bind_in(
+        &mut self,
+        admission: &dyn td_alloc::Reservations,
+        name: &str,
+        version: u32,
+        send: impl FnOnce(u32) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let (global, _) = self.find(name, version).ok_or_else(|| {
+            td_alloc::format_in(
+                admission,
+                format_args!("required Wayland global {name} v{version} is missing"),
+            )
+            .unwrap_or_default()
+        })?;
+        td_alloc::reserve_vec(admission, &mut self.required, 1).map_err(|_| String::new())?;
+        send(global)?;
+        td_alloc::push_in(admission, &mut self.required, global).map_err(|_| String::new())
+    }
+
+    /// A required global stays visible until the consumer has released
+    /// its binding and explicitly removes the name.
+    pub fn withdrawn(&mut self, id: u32) -> bool {
+        let required = self.required.contains(&id);
+        if !required {
+            self.remove(id);
+        }
+        required
+    }
+
     pub fn remove(&mut self, id: u32) {
+        self.required.retain(|global| *global != id);
         self.entries.retain(|(key, _, _)| *key != id);
     }
 
@@ -702,6 +739,62 @@ mod tests {
         body.u32(version);
         let mut bytes = body.message(2, 0).unwrap();
         crate::wire::take(&mut bytes).unwrap().unwrap().payload
+    }
+
+    #[test]
+    fn binds_reserve_before_send_and_keep_required_names_until_release() {
+        let unlimited = td_alloc::Alloc::UNLIMITED;
+        let none = td_alloc::Alloc::new(0);
+        let mut globals = Globals::default();
+        for (id, v) in [(12, 5), (8, 7), (1, 4)] {
+            globals
+                .announce_in(&unlimited, &global(id, "seat", v))
+                .unwrap();
+        }
+        let mut sent = Vec::new();
+        assert!(globals
+            .bind_in(&none, "seat", 5, |id| {
+                sent.push(id);
+                Ok(())
+            })
+            .is_err());
+        assert!(globals
+            .bind_in(&unlimited, "seat", 8, |id| {
+                sent.push(id);
+                Ok(())
+            })
+            .is_err());
+        assert!(sent.is_empty());
+        assert!(globals
+            .bind_in(&unlimited, "seat", 5, |id| {
+                sent.push(id);
+                Err(String::new())
+            })
+            .is_err());
+        assert!(globals.required().is_empty());
+        globals
+            .bind_in(&none, "seat", 5, |id| {
+                sent.push(id);
+                Ok(())
+            })
+            .unwrap();
+        for minimum in [4, 5] {
+            globals
+                .bind_in(&unlimited, "seat", minimum, |id| {
+                    sent.push(id);
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert_eq!(sent, [8, 8, 1, 8]);
+        assert_eq!(globals.required(), [8, 1, 8]);
+        assert!(!globals.withdrawn(12));
+        assert_eq!(globals.name(12), None);
+        assert!(globals.withdrawn(8));
+        assert_eq!(globals.name(8), Some("seat"));
+        globals.remove(8);
+        assert_eq!(globals.name(8), None);
+        assert_eq!(globals.required(), [1]);
     }
 
     #[test]

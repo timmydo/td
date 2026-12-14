@@ -190,7 +190,6 @@ pub enum Handled {
 pub struct Client<T: Tag> {
     connection: Connection,
     globals: Globals,
-    required: Vec<u32>,
     objects: Objects<T>,
     buffers: Vec<Buffer>,
     repaint: td_draw::Repaint,
@@ -356,7 +355,6 @@ impl<T: Tag> Client<T> {
         Ok(Self {
             connection: Connection::new(stream)?,
             globals: Globals::default(),
-            required: Vec::new(),
             objects: Objects::default(),
             buffers: td_alloc::with_capacity_in(&EVENT_STORAGE, BUFFERS)
                 .map_err(|_| String::new())?,
@@ -559,42 +557,42 @@ impl<T: Tag> Client<T> {
     /// The bound globals whose removal is fatal unless the consumer
     /// recovers.
     pub fn required(&self) -> &[u32] {
-        &self.required
+        self.globals.required()
     }
 
     pub fn is_required(&self, id: u32) -> bool {
-        self.required.contains(&id)
+        self.required().contains(&id)
     }
 
     /// Drops a removed required global after the consumer released what it
     /// bound through it.
     pub fn forget_global(&mut self, id: u32) {
-        self.required.retain(|global| *global != id);
         self.globals.remove(id);
     }
 
     /// Binds the lowest-numbered global called `name` offering at least
     /// `version` as `id`, and marks it required.
     pub fn bind(&mut self, name: &str, version: u32, id: u32) -> Result<()> {
-        let (global, _) = self.find_global(name, version).ok_or_else(|| {
-            diagnostic_in(
-                &EVENT_STORAGE,
-                format_args!("required Wayland global {name} v{version} is missing"),
-            )
-        })?;
-        td_alloc::reserve_vec(&EVENT_STORAGE, &mut self.required, 1).map_err(|_| String::new())?;
-        self.bind_global(global, name, version, id)?;
-        td_alloc::push_in(&EVENT_STORAGE, &mut self.required, global).map_err(|_| String::new())
+        self.globals
+            .bind_in(&EVENT_STORAGE, name, version, |global| {
+                Self::bind_global(&mut self.connection, global, name, version, id)
+            })
     }
 
     /// Sends `wl_registry.bind` for `global` as `name` v`version` at `id`.
-    fn bind_global(&mut self, global: u32, name: &str, version: u32, id: u32) -> Result<()> {
+    fn bind_global(
+        connection: &mut Connection,
+        global: u32,
+        name: &str,
+        version: u32,
+        id: u32,
+    ) -> Result<()> {
         let mut body = Builder::new();
         body.u32(global);
         body.string(name)?;
         body.u32(version);
         body.u32(id);
-        self.connection.send(REGISTRY, 0, body, None)
+        connection.send(REGISTRY, 0, body, None)
     }
 
     /// Opt into wl_surface's preferred integer buffer scale when available.
@@ -647,7 +645,7 @@ impl<T: Tag> Client<T> {
         };
         let manager = self.allocate_kind(Kind::DataManager(board))?;
         let device = self.allocate_kind(Kind::DataDevice(board))?;
-        self.bind_global(global, name, version, manager)?;
+        Self::bind_global(&mut self.connection, global, name, version, manager)?;
         self.connection.words(manager, 1, &[device, seat])?;
         Ok(Some(Data::new(global, manager, device)))
     }
@@ -1669,9 +1667,8 @@ impl<T: Tag> Client<T> {
             }
             (REGISTRY, 1) => {
                 let id = event_word(&EVENT_STORAGE, message)?;
-                let required = self.required.contains(&id);
+                let required = self.globals.withdrawn(id);
                 if !required {
-                    self.globals.remove(id);
                     for board in [Board::Clipboard, Board::Primary] {
                         if self
                             .board(board)

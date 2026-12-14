@@ -1811,7 +1811,10 @@ and the packed RGB body from the original XRGB storage.
   retired), and exhaustion is a diagnostic. A consumer allocates and re-tags
   only its own objects: the client's slots and free ones refuse `set_tag`,
   so no consumer can free, fix or double-allocate an id. At most 128 live
-  registry entries of at most 256 bytes each; an invalid event, an
+  registry entries of at most 256 bytes each. The no_std `Globals`
+  table reserves space before binding, records required names in successful
+  bind order and retains them on removal until the consumer explicitly
+  forgets them. An invalid event, an
   unexpected `delete_id`, a protocol error, or the removal of a required
   global the consumer does not forget ends the connection with a diagnostic.
   The no_std `td_widgets::client::display_message` checks the whole
