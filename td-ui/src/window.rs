@@ -136,6 +136,21 @@ impl Tag for Object {
     }
 }
 
+impl td_widgets::window::Control for Client<Object> {
+    fn closed(&self) -> bool {
+        Client::closed(self)
+    }
+    fn withdraw(&mut self) -> Result<()> {
+        self.withdraw_selection().map(drop)
+    }
+    fn scrub(&mut self) -> Result<()> {
+        self.scrub_frames()
+    }
+    fn close(&mut self) {
+        Client::close(self);
+    }
+}
+
 impl Presenter for Client<Object> {
     fn ready(&self) -> bool {
         self.can_present()
@@ -284,17 +299,14 @@ impl<'h, H: Handler> Window<'h, H> {
 
     /// Take the same requests after input and after polling.
     fn after_handler(&mut self, flow: Flow, result: Result<()>) -> Result<()> {
-        // A refused withdrawal ends the loop, but not before the frames
-        // are cleared.
-        let withdrawn = self.withdraw(result.is_ok());
-        self.scrub()?;
-        result?;
-        withdrawn?;
-        if flow == Flow::Quit {
-            self.client.close();
-        }
-        // After the close, so a handler that quit opens nothing.
-        if self.handler.take_show_keys() {
+        if td_widgets::window::finish_callback(
+            &mut self.client,
+            self.handler,
+            &mut self.board,
+            Outgoing::cancel,
+            flow,
+            result,
+        )? {
             self.show_keys()?;
         }
         Ok(())
@@ -455,31 +467,6 @@ impl<'h, H: Handler> Window<'h, H> {
             ClipboardEvent::Cancelled => self.board.offered.cancelled(),
             ClipboardEvent::Released => self.release_clipboard(),
         }
-    }
-
-    /// Takes back what the handler copied when it asks: the send in
-    /// flight, the text kept for later sends, and the live source. A
-    /// closed window is not asked; its source goes with its connection.
-    /// A connection that refuses the destroy ends the loop.
-    fn withdraw(&mut self, connected: bool) -> Result<()> {
-        if self.client.closed() || !self.handler.take_withdrawal() {
-            return Ok(());
-        }
-        self.board
-            .withdraw(Outgoing::cancel, |why| self.handler.notice(why));
-        if connected {
-            self.client.withdraw_selection()?;
-        }
-        Ok(())
-    }
-
-    /// Clears the frames kept when the handler asks. A closed window is
-    /// not asked.
-    fn scrub(&mut self) -> Result<()> {
-        if self.client.closed() || !self.handler.take_scrub() {
-            return Ok(());
-        }
-        self.client.scrub_frames()
     }
 
     /// The data device went with its seat or its manager: the transfers

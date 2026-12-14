@@ -202,6 +202,43 @@ pub trait Handler {
     }
 }
 
+/// Window operations a handler can request after input or polling.
+pub trait Control {
+    fn closed(&self) -> bool;
+    fn withdraw(&mut self) -> Result<(), String>;
+    fn scrub(&mut self) -> Result<(), String>;
+    fn close(&mut self);
+}
+
+/// Finish cleanup even on a failed request, then decide whether the
+/// caller should open help. A failed connection takes no more writes.
+pub fn finish_callback<I, O, E>(
+    control: &mut impl Control,
+    handler: &mut impl Handler,
+    transfers: &mut crate::clipboard::Transfers<I, O>,
+    cancel: impl FnOnce(O) -> Result<(), E>,
+    flow: Flow,
+    result: Result<(), String>,
+) -> Result<bool, String> {
+    if control.closed() {
+        return result.map(|()| false);
+    }
+    let result = if handler.take_withdrawal() {
+        transfers.withdraw(cancel, |why| handler.notice(why));
+        result.and_then(|()| control.withdraw())
+    } else {
+        result
+    };
+    if handler.take_scrub() {
+        control.scrub()?;
+    }
+    result?;
+    if flow == Flow::Quit {
+        control.close();
+    }
+    Ok(handler.take_show_keys() && !control.closed())
+}
+
 /// Window fonts and the composition order shared by presented frames.
 pub struct Painter {
     font: crate::font::Font,
@@ -839,9 +876,21 @@ mod tests {
         painted: usize,
         submitted: usize,
         dirty: bool,
+        withdraw: bool,
+        scrub: bool,
+        help: bool,
     }
 
     impl Handler for Content {
+        fn take_withdrawal(&mut self) -> bool {
+            core::mem::take(&mut self.withdraw)
+        }
+        fn take_scrub(&mut self) -> bool {
+            core::mem::take(&mut self.scrub)
+        }
+        fn take_show_keys(&mut self) -> bool {
+            core::mem::take(&mut self.help)
+        }
         fn app_id(&self) -> &str {
             "test"
         }
@@ -872,6 +921,77 @@ mod tests {
         fn frame_submitted(&mut self, _: Surface) {
             self.submitted += 1;
         }
+    }
+
+    #[derive(Default)]
+    struct Operations {
+        called: Vec<&'static str>,
+        fail: bool,
+        scrub_error: bool,
+        closed: bool,
+    }
+
+    impl Control for Operations {
+        fn closed(&self) -> bool {
+            self.closed
+        }
+        fn withdraw(&mut self) -> Result<(), String> {
+            self.called.push("withdraw");
+            if self.fail {
+                Err("withdraw".into())
+            } else {
+                Ok(())
+            }
+        }
+        fn scrub(&mut self) -> Result<(), String> {
+            self.called.push("scrub");
+            if self.scrub_error {
+                Err("scrub".into())
+            } else {
+                Ok(())
+            }
+        }
+        fn close(&mut self) {
+            self.called.push("close");
+            self.closed = true;
+        }
+    }
+
+    #[test]
+    fn cleanup_precedes_errors_and_quit_precedes_help() {
+        let mut transfers = crate::clipboard::Transfers::<(), ()>::default();
+        let mut finish = |ops: &mut Operations, result: Result<(), String>| {
+            let mut handler = Content {
+                withdraw: true,
+                scrub: true,
+                help: true,
+                ..Default::default()
+            };
+            finish_callback(
+                ops,
+                &mut handler,
+                &mut transfers,
+                |_| Ok::<_, ()>(()),
+                Flow::Quit,
+                result,
+            )
+        };
+        let mut ops = Operations::default();
+        assert_eq!(finish(&mut ops, Ok(())), Ok(false));
+        assert_eq!(finish(&mut ops, Ok(())), Ok(false));
+        assert_eq!(ops.called, ["withdraw", "scrub", "close"]);
+        let mut ops = Operations {
+            fail: true,
+            ..Default::default()
+        };
+        assert_eq!(finish(&mut ops, Ok(())), Err("withdraw".into()));
+        assert_eq!(ops.called, ["withdraw", "scrub"]);
+        ops.called.clear();
+        assert_eq!(finish(&mut ops, Err("write".into())), Err("write".into()));
+        assert_eq!(ops.called, ["scrub"]);
+        ops.scrub_error = true;
+        assert_eq!(finish(&mut ops, Err("write".into())), Err("scrub".into()));
+        assert_eq!(ops.called, ["scrub", "scrub"]);
     }
 
     struct Display {
