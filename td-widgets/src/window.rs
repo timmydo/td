@@ -297,6 +297,22 @@ pub enum Submission {
     Deferred,
 }
 
+/// An input's authority travels with it. Only a physical press can
+/// supply a serial or arm another repeat after handler delivery.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Action<'a> {
+    Deliver {
+        serial: Option<u32>,
+        input: Input<'a>,
+        arm: Option<u32>,
+    },
+    Theme,
+    OpenKeys,
+    Arm(u32),
+    CancelRepeat,
+    Ignore,
+}
+
 /// Geometry, title, content and key list must advance together.
 pub struct View {
     pub frame: Frame,
@@ -316,6 +332,51 @@ impl View {
             keys: Default::default(),
             title: Title::default(),
         })
+    }
+
+    pub fn key<'a>(
+        &mut self,
+        serial: u32,
+        key: u32,
+        stroke: &'a td_keyboard::keyboard::Stroke,
+    ) -> Action<'a> {
+        match self
+            .frame
+            .press(&mut self.keys, &stroke.chord, stroke.repeat)
+        {
+            Press::Theme => Action::Theme,
+            Press::OpenKeys => Action::OpenKeys,
+            Press::Arm => Action::Arm(key),
+            Press::Ignore => Action::Ignore,
+            Press::Deliver => Action::Deliver {
+                serial: Some(serial),
+                input: Input::Key {
+                    chord: &stroke.chord,
+                    repeat: false,
+                },
+                arm: stroke.repeat.then_some(key),
+            },
+        }
+    }
+
+    pub fn repeat_key<'a>(&mut self, chord: &'a str) -> Action<'a> {
+        match self.frame.route_repeat(&mut self.keys, chord) {
+            Repeat::Consumed => Action::Ignore,
+            Repeat::Cancel => Action::CancelRepeat,
+            Repeat::Deliver => Action::Deliver {
+                serial: None,
+                input: Input::Key {
+                    chord,
+                    repeat: true,
+                },
+                arm: None,
+            },
+        }
+    }
+
+    /// A handler may have opened help or quit while handling the press.
+    pub fn arm_after_input(&self, closed: bool, key: Option<u32>) -> Option<u32> {
+        key.filter(|_| !closed && !self.keys.is_open())
     }
 
     /// Publish the initial surface and report its extent even when the
@@ -771,6 +832,52 @@ mod tests {
             }
             Ok(self.result)
         }
+    }
+
+    #[test]
+    fn repeat_delivers_no_serial_or_rearm_and_help_takes_over_after_a_press() -> Result<(), String>
+    {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let mut view = View::new_in(&admission)?;
+        let mut stroke = td_keyboard::keyboard::Stroke {
+            chord: "a".into(),
+            repeat: true,
+            text: Some('a'),
+        };
+        assert_eq!(
+            view.key(10, 30, &stroke),
+            Action::Deliver {
+                serial: Some(10),
+                input: Input::Key {
+                    chord: "a",
+                    repeat: false
+                },
+                arm: Some(30)
+            }
+        );
+        assert_eq!(view.arm_after_input(false, Some(30)), Some(30));
+        assert_eq!(view.arm_after_input(true, Some(30)), None);
+        assert_eq!(
+            view.repeat_key("a"),
+            Action::Deliver {
+                serial: None,
+                input: Input::Key {
+                    chord: "a",
+                    repeat: true
+                },
+                arm: None
+            }
+        );
+        stroke.repeat = false;
+        assert!(matches!(
+            view.key(11, 30, &stroke),
+            Action::Deliver { arm: None, .. }
+        ));
+        view.keys.open(Vec::new(), view.frame.surface());
+        assert_eq!(view.arm_after_input(false, Some(30)), None);
+        assert_eq!(view.repeat_key("a"), Action::CancelRepeat);
+        assert_eq!(view.key(12, 30, &stroke), Action::Ignore);
+        Ok(())
     }
 
     #[test]

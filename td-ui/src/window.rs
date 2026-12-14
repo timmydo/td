@@ -32,7 +32,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use td_widgets::clipboard::{Access, Callback, Cancel, StartError, Transfers};
 use td_widgets::window::{
-    Pointer, PointerAction, PointerContext, Presenter, Press, Repeat, Submission, Turn, View,
+    Action, Pointer, PointerAction, PointerContext, Presenter, Submission, Turn, View,
 };
 
 type Result<T> = std::result::Result<T, String>;
@@ -401,6 +401,23 @@ impl<'h, H: Handler> Window<'h, H> {
         }
     }
 
+    fn act(&mut self, action: Action<'_>) -> Result<()> {
+        match action {
+            Action::Theme => self.next_theme(),
+            Action::OpenKeys => self.show_keys()?,
+            Action::Arm(key) => self.client.arm(key, self.clock),
+            Action::CancelRepeat => self.client.cancel_repeat(),
+            Action::Ignore => {}
+            Action::Deliver { serial, input, arm } => {
+                self.deliver_with(serial, |handler, clipboard| handler.input(input, clipboard))?;
+                if let Some(key) = self.view.arm_after_input(self.client.closed(), arm) {
+                    self.client.arm(key, self.clock);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn keyboard(&mut self, event: KeyboardEvent) -> Result<()> {
         match event {
             KeyboardEvent::Key {
@@ -408,29 +425,8 @@ impl<'h, H: Handler> Window<'h, H> {
                 key,
                 stroke,
             } => {
-                match self
-                    .view
-                    .frame
-                    .press(&mut self.view.keys, &stroke.chord, stroke.repeat)
-                {
-                    Press::Theme => self.next_theme(),
-                    Press::OpenKeys => self.show_keys()?,
-                    Press::Arm => self.client.arm(key, self.clock),
-                    Press::Ignore => {}
-                    Press::Deliver => {
-                        self.deliver_at(
-                            serial,
-                            Input::Key {
-                                chord: &stroke.chord,
-                                repeat: false,
-                            },
-                        )?;
-                        // A key that opened the list repeats nowhere.
-                        if stroke.repeat && !self.client.closed() && !self.view.keys.is_open() {
-                            self.client.arm(key, self.clock);
-                        }
-                    }
-                }
+                let action = self.view.key(serial, key, &stroke);
+                self.act(action)?;
             }
             KeyboardEvent::Focus(focused) => self.focus(focused)?,
             KeyboardEvent::Keymap(Err(why)) | KeyboardEvent::Refused(why) => {
@@ -646,18 +642,8 @@ impl<H: Handler> App for Window<'_, H> {
         self.transfers(now, turn)?;
         if turn.may_repeat(self.client.closed()) {
             if let Some(stroke) = self.client.repeat(now)? {
-                match self
-                    .view
-                    .frame
-                    .route_repeat(&mut self.view.keys, &stroke.chord)
-                {
-                    Repeat::Consumed => {}
-                    Repeat::Cancel => self.client.cancel_repeat(),
-                    Repeat::Deliver => self.deliver(Input::Key {
-                        chord: &stroke.chord,
-                        repeat: true,
-                    })?,
-                }
+                let action = self.view.repeat_key(&stroke.chord);
+                self.act(action)?;
             }
         }
         let wait = Turn::wait_ms(
