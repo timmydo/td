@@ -132,8 +132,8 @@ const BOOT_FAIL_PARKED: &str = "td-boot-parked-v1";
 // login shell, the applet set). A producer-rung shape check on the deployment
 // bundle and its scratch root tree is the automated build guard; the interactive
 // `td-recipe-eval run` boots the selector, kexecs the verified deployment under
-// host qemu, and gives you a shell. The headless `td-recipe-eval
-// qemu-boot-system` asserts the deployment state machine across repeated boots.
+// td-vmm, and gives you a shell. The headless `td-recipe-eval
+// native-boot-system` asserts the deployment state machine across repeated boots.
 //
 // Userland strategy (v0): the static Rust td-init multicall provides the boot
 // glue — PID 1, the pivot, and every mount/umount on the machine — the static
@@ -761,7 +761,7 @@ const SYSTEM: SystemDef = SystemDef {
     motd: "\n  Welcome to td - a source-built, Rust-first Linux.\n  \
            Selected from persistent Btrfs onto a read-only erofs root.\n  \
            Edit recipes/src/recipes/system-x86-64.rs (the SYSTEM const) to tailor it.\n  \
-           Type 'exit' (or Ctrl-D) to power off the VM; Ctrl-A X quits qemu.\n\n",
+           Type 'exit' (or Ctrl-D) to power off the VM; Ctrl-A X quits the serial runner.\n\n",
     autologin: "tester",
     users: &[
         ROOT_ACCOUNT,
@@ -3469,8 +3469,7 @@ fn build_deployment_init(sys: &SystemDef) -> String {
 /// ENDS — the greeter user types `exit` / Ctrl-D — tears the system down and resets
 /// the machine so the VM stops. The auto-login user is UNPRIVILEGED and cannot shut
 /// the system down itself; this wrapper runs as root (init's child), so it does it on
-/// the user's behalf, making `exit` a clean way out of the VM. Under qemu's
-/// `-no-reboot`, the resulting reset makes qemu exit 0.
+/// the user's behalf, making `exit` a clean way out of the VM. A reset ends td-vmm.
 ///
 /// It ASKS td-svc rather than tearing the system down itself. The supervisor owns the
 /// ordered teardown (stop every unit in reverse dependency order, run `/etc/shutdown`,

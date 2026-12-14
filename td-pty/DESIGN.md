@@ -58,7 +58,8 @@ teardown path). The raw surface is `unsafe/td-pty.md`'s.
 
 ## Foreground terminal relay
 
-`RelayTerminal`, used by td-sandbox, owns a borrowed-terminal duplicate,
+`RelayTerminal`, used by td-sandbox and td-vmm-viewer, owns a duplicate of
+the caller's terminal,
 the exact original Linux termios bytes and the calling thread's signal mask.
 It enters raw byte mode with VMIN=0/VTIME=1, reads at most one timeout per
 poll, and restores both on return/drop. The caller spawns children before

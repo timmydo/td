@@ -49,7 +49,7 @@ payload placements. All unwritten space must initially be zero, including
 padding. The composition caller must write every declared byte, detect
 short reads and synchronize publication. These format APIs grant no device
 access or erase authorization. A flashed image on a larger physical device
-has a backup GPT at the image boundary; v1's QEMU attachment uses the image's
+has a backup GPT at the image boundary. The td-vmm attachment uses the image’s
 exact size, and hardware compatibility remains a separate milestone.
 
 ## Retained image composition
@@ -209,49 +209,38 @@ image hashing. These diagnostics do not change media selection or payload
 checks. They are volatile; photograph the final screen or capture serial
 output before restarting.
 
-## Interactive QEMU run
+## Interactive installation
 
-`./test-iso ISO [--usb]` boots an existing nonempty regular ISO through OVMF
-and host QEMU with a graphical host display. Optical attachment is the default;
-`--usb` attaches the same file as USB mass storage. The runner opens the ISO as
-a regular file and
-passes that held read-only descriptor through QEMU's standard input, which
-QEMU opens as `/proc/self/fd/0`. Path replacement after admission cannot
-redirect it to another file. The media is read-only and the sole writable
-destination is a fresh private 16 GiB sparse raw file. Both boots attach
-QEMU's user-mode NIC (SLIRP): virtio-net with QEMU's DHCP and DNS
-forwarder and no inbound forward, so the guest reaches the host's network
-as an outbound client, and its gateway address reaches services on the
-host's loopback. Host QEMU must therefore include user-mode (slirp)
-networking. The installer still downloads nothing; `native-boot-live`,
-which attaches no NIC, is the offline-installation evidence.
-The runner tries KVM on x86-64 when `/dev/kvm` opens read-write, then falls
-back to software emulation if KVM initialization fails. `TD_QEMU_ACCEL=tcg`
-forces emulation; `TD_QEMU_ACCEL=kvm` requires usable KVM. Firmware variables
-are private copies. No operator destination disk or block device is selected.
-After the first
-QEMU exit, typing `boot` starts a cold boot of the destination with
-the installation media detached and fresh firmware variables. The command
-does not inject a kernel, initramfs or command line, or interpret a guest
-success marker. It returns QEMU launch and exit errors, not an installation
-verdict: the operator inspects the interactive installer and installed desktop.
-Pressing Enter, typing another answer or reaching input EOF skips that boot.
-A reboot of the installed guest ends the second QEMU session; it does not
-start a third boot.
-The private files are removed when the command returns normally; Ctrl-C or an
-abrupt process death may leave its `td-test-iso-*` directory under the checkout's
-`target/` directory (or `TMPDIR` when set). Remove that run's leftover directory
-manually. QEMU reports target-disk I/O errors rather than pausing indefinitely.
-Both boot stages write serial logs there for inspection while the command runs.
-On QEMU failure, the final 8192 bytes of the serial log are
-printed before cleanup. Set `TMPDIR` to choose where the sparse disk grows.
-`TD_QEMU_EFI_CODE` and `TD_QEMU_EFI_VARS` select the same optional
-firmware pair as the existing firmware oracles.
+`./test-iso ISO [--usb]` uses the checkout's td-vmm and td-vmm-viewer.
+It requires x86-64 Linux, read-write access to `/dev/kvm` and a Wayland
+display with a named socket for both boots. The host builds the pinned `ovmf-test-firmware` recipe and
+expands its code and variable template in a private directory.
 
-This runner is how a person tries a `./build-iso` medium by hand, and the
-one that boots the live profile as optical media; `native-boot-live` is the
-automated end-to-end oracle, which boots it as optical media on td-vmm
-([INSTALLER.md](INSTALLER.md)). For the published server live ISO,
+The runner copies a nonempty regular ISO from its held descriptor.
+Replacing the original path after admission cannot redirect the copy.
+The guest sees the copy read-only as optical media by default or USB
+mass storage with `--usb`. The only installation destination is a fresh
+private 16 GiB sparse disk. No host disk or device can be selected.
+Both boots use td-vmm's user network. The guest can reach host loopback
+at 10.0.2.2 and other networks accessible to the host, with no inbound
+forwarding. The installer still downloads nothing. The automated
+`native-boot-live` check exercises installation offline.
+
+Finish installation and reboot or shut down. Closing the window cuts
+power, so avoid closing it while the installer writes the disk.
+Type `boot` at the terminal prompt to start the same destination with
+fresh firmware variables and no installation medium. Any other answer
+or EOF skips this step. A reboot ends the second session. Neither boot
+injects a kernel, initramfs or command line. The operator judges the
+result by inspecting the installer and installed desktop.
+
+Each boot prints its serial log path and on failure reports up to the
+last 8192 bytes. The private directory holds the media copy, disk,
+firmware and logs under `target/` or the selected `TMPDIR`. Normal
+return removes it. After abrupt termination, remove that run's
+`td-test-iso-*` directory manually.
+
+For the published server live ISO,
 `native-boot-server` boots the optical path on KVM, follows the verified
 deployment onto its RAM volume and checks the provisioned SSH login.
 

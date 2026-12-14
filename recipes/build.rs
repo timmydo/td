@@ -415,14 +415,12 @@ fn main() -> Result<(), Box<dyn Error>> {
 /// trailing `/` names a directory.
 const HOST_CHECK_SOURCES: &[&str] = &[
     "recipes/src/bin/td_recipe_eval/publish.rs",
-    "recipes/src/bin/td_recipe_eval/checks/accel.rs",
     "recipes/src/bin/td_recipe_eval/checks/bundle.rs",
     "recipes/src/bin/td_recipe_eval/checks/qemu_boot.rs",
     "recipes/src/bin/td_recipe_eval/checks/qemu_boot/",
     "recipes/src/bin/td_recipe_eval/checks/provisioned_account.rs",
     "recipes/src/bin/td_recipe_eval/checks/release_source.rs",
     "recipes/src/bin/td_recipe_eval/checks/run.rs",
-    "recipes/src/bin/td_recipe_eval/checks/vm_profile.rs",
     "td-fs/src/temp_dir.rs",
     "td-authd/src/primary_account.rs",
     "td-encoding/src/encoding.rs",

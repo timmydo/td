@@ -12,8 +12,8 @@
 //! caller's policy (td-term/DESIGN.md), not this crate's. `RelayTerminal`
 //! puts this process's own terminal in raw mode for a foreground relay.
 //!
-//! td-term, td-sandbox and the PTY tests of td-init and td-sh share it, so
-//! none of them depends on the UI toolkit for a terminal device.
+//! td-term, td-sandbox, td-vmm-viewer and the PTY tests of td-init and td-sh
+//! share it. A terminal device needs no UI toolkit.
 
 mod queue;
 mod sys;

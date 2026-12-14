@@ -1,6 +1,4 @@
-//! Boot tests for td-built kernels, filesystems and system images.
-//! Native probes run the selected artifacts on td-vmm with KVM. The
-//! remaining QEMU tests use a host executable outside the recipe sandbox.
+//! Boot tests for td-built kernels, filesystems and system images on td-vmm.
 pub(crate) mod build_iso;
 pub(crate) mod efi;
 pub(crate) mod encrypted;
@@ -9,6 +7,9 @@ pub(crate) mod eventlog;
 mod feed;
 pub(crate) mod guest_screens;
 pub(crate) mod install;
+mod kvm;
+pub(crate) use kvm::require_native_kvm;
+pub(crate) use release_delivery::fixture_temp::TempDir;
 pub(crate) mod live;
 pub(crate) mod media;
 mod native_console;
@@ -27,7 +28,6 @@ pub(crate) mod test_iso;
 pub(crate) mod update;
 
 use std::env;
-use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -435,8 +435,6 @@ const GUEST_WAIT_MARGIN_SECS: u64 = td_recipe::shared::QEMU_GUEST_WAIT_MARGIN_SE
 // that and a quarter of the guest) throttles it well before the narrower margin
 // matters.
 pub(crate) const SYSTEM_GUEST_MEMORY_MIB: &str = "2048";
-pub(crate) const QEMU_USER_NETDEV: &str = "user,id=net0";
-pub(crate) const QEMU_USER_NET_DEVICE: &str = "virtio-net-pci,netdev=net0";
 /// How long one capture or input exchange on td-vmm's sockets may take.
 const NATIVE_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -5175,7 +5173,7 @@ fn append_archive(path: &Path, length: usize, archive: &[u8]) -> std::io::Result
         })
 }
 
-fn fixture_path(
+pub(crate) fn fixture_path(
     admission: &td_engine::allocation::Alloc,
     parent: &Path,
     name: &str,
@@ -5410,26 +5408,7 @@ fn build_probe_image(runner: &RecipeCheckRunner, scratch: &Path) -> Result<PathB
     Ok(img)
 }
 
-/// Locate host `qemu-system-x86_64` (a control-plane test tool; see module doc).
-/// Search PATH first, then the standard host locations. Fail loudly if absent so
-/// the tool is known to require it rather than green-washing the boot.
-pub(crate) fn find_qemu() -> Result<String, String> {
-    const NAME: &str = "qemu-system-x86_64";
-    find_host_tool(NAME).ok_or_else(|| {
-        format!(
-            "{NAME} not found on PATH or the standard host locations — the linux-x86-64 qemu boot \
-             tool requires host qemu as a control-plane test tool (run outside the sandbox)"
-        )
-    })
-}
-
-/// Locate a host program: `PATH` first, then the
-/// standard host locations for a bare `PATH`.
-///
-/// `Option`, not `Result`, because each caller names its own absence: a
-/// missing `qemu-system-x86_64` ends a boot through `find_qemu`, and
-/// `checks/bundle.rs` and the update oracles say why they need `qemu-img` or
-/// `ssh-keygen`. The admin oracles also resolve a bare TD-VMM here.
+/// Locate a host program on PATH or in the standard host locations.
 pub(crate) fn find_host_tool(name: &str) -> Option<String> {
     if let Ok(path) = env::var("PATH") {
         for dir in path.split(':').filter(|d| !d.is_empty()) {
@@ -5807,17 +5786,6 @@ fn validate_writable_fixture_image(path: &Path) -> Result<(), String> {
         );
     }
     Ok(())
-}
-
-fn attach_system_audio(command: &mut Command) {
-    command.args([
-        "-audiodev",
-        "none,id=audio0",
-        "-device",
-        "intel-hda",
-        "-device",
-        "hda-output,audiodev=audio0",
-    ]);
 }
 
 /// Private WAV paths for the two playback outputs.
@@ -8197,39 +8165,6 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
         && haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-/// The `-drive` value attaching `disk` as a raw backing store with the `disk0`
-/// id the `virtio-blk-pci` device references. `if=none` keeps qemu from
-/// auto-attaching it to an implicit controller so only the explicit -device wires it.
-///
-/// qemu splits `-drive`'s key=value pairs on commas, so a literal comma in the image
-/// PATH (e.g. a repo cloned under `/home/user/code,td/…`) must be doubled (`,,`) or
-/// qemu would misparse the path tail as a spurious extra key. Only the path's commas
-/// are doubled — the option-separator commas in the fixed prefix stay single. Built
-/// byte-wise off the raw path bytes and returned as an `OsString` so a non-UTF-8 path
-/// survives without a lossy round-trip. Shared with the interactive `run` tool
-/// (checks/run.rs), which attaches the same persistent volume over virtio-blk.
-pub(crate) fn drive_arg(disk: &Path, read_only: bool) -> OsString {
-    drive_arg_with_id(disk, read_only, crate::checks::vm_profile::DRIVE_ID)
-}
-
-fn drive_arg_with_id(disk: &Path, read_only: bool, id: &str) -> OsString {
-    let mut out = OsString::from(format!("if=none,format=raw,id={id}"));
-    if read_only {
-        out.push(",readonly=on");
-    }
-    out.push(",file=");
-    let path_bytes = disk.as_os_str().as_bytes();
-    let mut escaped: Vec<u8> = Vec::with_capacity(path_bytes.len());
-    for &b in path_bytes {
-        if b == b',' {
-            escaped.push(b',');
-        }
-        escaped.push(b);
-    }
-    out.push(OsString::from_vec(escaped));
-    out
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PhysicalInputPhase {
     AuthorityArm,
@@ -9201,27 +9136,6 @@ mod tests {
         assert_eq!(root_owned.root_owner.as_deref(), Some(builder.as_path()));
     }
 
-    #[test]
-    fn system_audio_uses_one_explicit_silent_backend_and_hda_codec() {
-        let mut command = Command::new("qemu-system-x86_64");
-        attach_system_audio(&mut command);
-        let arguments = command
-            .get_args()
-            .map(|argument| argument.to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
-        assert_eq!(
-            arguments,
-            [
-                "-audiodev",
-                "none,id=audio0",
-                "-device",
-                "intel-hda",
-                "-device",
-                "hda-output,audiodev=audio0",
-            ]
-        );
-    }
-
     /// The outputs step passes only two outputs, primary active first.
     #[test]
     fn the_switch_needs_both_outputs_primary_active_first() {
@@ -10069,22 +9983,6 @@ mod tests {
         assert!(!contains(&buf, MARKER.as_bytes()));
         buf.extend_from_slice(b"LAND-OK...");
         assert!(contains(&buf, MARKER.as_bytes()));
-    }
-
-    #[test]
-    fn drive_arg_is_readonly_raw_with_the_device_id() {
-        let arg = drive_arg(Path::new("/scratch/erofs-probe.img"), true);
-        let s = arg.to_string_lossy();
-        assert!(s.contains("id=disk0"), "missing id: {s}");
-        // Read-only + raw + the exact backing file, and if=none (no implicit controller).
-        assert!(s.contains("readonly=on"), "not read-only: {s}");
-        assert!(s.contains("format=raw"), "not raw: {s}");
-        assert!(s.contains("if=none"), "not if=none: {s}");
-        // A comma-free path is passed through verbatim after file=.
-        assert!(
-            s.ends_with("file=/scratch/erofs-probe.img"),
-            "wrong file: {s}"
-        );
     }
 
     #[test]
@@ -11029,27 +10927,6 @@ mod tests {
             "const MAX_CURSOR_DIMENSION: usize = {};",
             td_recipe::shared::FIREFOX_CURSOR_MAX_DIMENSION
         )));
-    }
-
-    #[test]
-    fn drive_arg_doubles_only_the_image_path_commas() {
-        // A repo/scratch path containing a literal comma must not break -drive's
-        // key=value parse: qemu wants such commas doubled. Only the PATH's commas are
-        // doubled; the fixed option-separator commas in the prefix stay single.
-        let arg = drive_arg(Path::new("/sc,ratch/erofs,probe.img"), true);
-        let s = arg.to_string_lossy();
-        assert_eq!(
-            s, "if=none,format=raw,id=disk0,readonly=on,file=/sc,,ratch/erofs,,probe.img",
-            "path commas not doubled (or prefix separators mangled): {s}"
-        );
-    }
-
-    #[test]
-    fn persistent_drive_arg_allows_guest_writes() {
-        let arg = drive_arg(Path::new("/scratch/system.btrfs"), false);
-        let s = arg.to_string_lossy();
-        assert_eq!(s, "if=none,format=raw,id=disk0,file=/scratch/system.btrfs");
-        assert!(!s.contains("readonly"));
     }
 
     #[test]
@@ -13421,10 +13298,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_user_network_has_no_inbound_forward() {
-        assert_eq!(QEMU_USER_NETDEV, "user,id=net0");
-        assert_eq!(QEMU_USER_NET_DEVICE, "virtio-net-pci,netdev=net0");
-        assert!(!QEMU_USER_NETDEV.contains("hostfwd"));
+    fn only_the_network_oracle_uses_the_user_network() {
         // Only the network oracle takes the user network, across every
         // module that builds a boot plan.
         let enabled = ["user_net:", "true"].concat();

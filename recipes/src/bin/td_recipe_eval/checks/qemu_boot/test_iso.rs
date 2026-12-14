@@ -1,75 +1,102 @@
 //! Interactive firmware boot of an operator-supplied ISO with a private disk.
 use super::*;
-use std::os::unix::fs::MetadataExt;
+use crate::checks::run::{private_dir, target_dir, Tools};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
 const DISK_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const USAGE: &str = "usage: test-iso ISO [--usb]";
-const HELD_ISO: &str = "/proc/self/fd/0";
 
-pub(crate) fn cli(args: &[String]) -> Result<(), String> {
-    let (iso_arg, usb) = match args {
+pub(crate) struct Image {
+    file: File,
+    usb: bool,
+}
+
+pub(crate) fn parse(args: &[String]) -> Result<Image, String> {
+    let (iso, usb) = match args {
         [iso] => (iso, false),
         [iso, flag] if flag == "--usb" => (iso, true),
         _ => return Err(USAGE.into()),
     };
-    let iso = Path::new(iso_arg);
-    let opened = open_iso(iso)?;
-    let qemu = find_qemu()?;
-    let (code, vars_template) = efi::firmware(&qemu)?;
-    if !env::var_os("DISPLAY").is_some_and(|value| !value.is_empty())
-        && !env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty())
+    let file = open_iso(Path::new(iso))?;
+    if !display_exists(
+        env::var_os("WAYLAND_DISPLAY").as_deref().map(Path::new),
+        env::var_os("XDG_RUNTIME_DIR").as_deref().map(Path::new),
+    ) {
+        return Err("test-iso requires a Wayland display socket for both boots".into());
+    }
+    Ok(Image { file, usb })
+}
+
+// A single inherited connection cannot serve two separate clients.
+fn display_exists(name: Option<&Path>, runtime: Option<&Path>) -> bool {
+    let name = name.unwrap_or_else(|| Path::new("wayland-0"));
+    let is_socket = |path: &Path| fs::metadata(path).is_ok_and(|m| m.file_type().is_socket());
+    if name.is_absolute() {
+        return is_socket(name);
+    }
+    let Some(base) = runtime.filter(|p| p.is_absolute()) else {
+        return false;
+    };
+    let mut bytes = [0; MAX_UNIX_SOCKET_PATH_BYTES];
+    let mut out = bytes.as_mut_slice();
+    if out.write_all(base.as_os_str().as_bytes()).is_err()
+        || (!base.as_os_str().as_bytes().ends_with(b"/") && out.write_all(b"/").is_err())
+        || out.write_all(name.as_os_str().as_bytes()).is_err()
     {
-        return Err(
-            "test-iso requires a graphical host display (DISPLAY or WAYLAND_DISPLAY)".into(),
-        );
+        return false;
     }
-    let plan = crate::checks::accel::launch_from_env()?;
-    eprintln!("test-iso: {}", crate::checks::accel::describe(&plan));
-    let accelerator = plan.names;
-    let scratch = private_scratch()?;
-    let disk = scratch.dir.join("destination.raw");
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&disk)
-        .map_err(|error| format!("create {}: {error}", disk.display()))?;
-    file.set_len(DISK_BYTES)
-        .map_err(|error| format!("size {}: {error}", disk.display()))?;
-    file.sync_all()
-        .map_err(|error| format!("sync {}: {error}", disk.display()))?;
-    drop(file);
+    let len = MAX_UNIX_SOCKET_PATH_BYTES - out.len();
+    is_socket(Path::new(std::ffi::OsStr::from_bytes(
+        bytes.get(..len).unwrap_or_default(),
+    )))
+}
 
-    eprintln!("test-iso: accelerator order: {}", accelerator.join(", "));
-
-    let install_vars = scratch.dir.join("install-vars.fd");
-    efi::copy_input(&vars_template, &install_vars)?;
-    eprintln!(
-        "test-iso: booting {} with a private 16 GiB sparse destination",
-        iso.display()
-    );
-    eprintln!("test-iso: finish installation and reboot or shut down the guest to boot the destination without the ISO");
-    let install_serial = scratch.dir.join("install-serial.log");
-    eprintln!(
-        "test-iso: installer serial log: {}",
-        install_serial.display()
-    );
-    let status = command(
-        &qemu,
-        &code,
-        &install_vars,
-        &disk,
-        &install_serial,
-        accelerator,
-        Some(usb),
-    )
-    .stdin(Stdio::from(opened))
-    .status()
-    .map_err(|error| format!("start QEMU installer: {error}"))?;
-    if !status.success() {
-        return Err(qemu_failure("installer", status, &install_serial));
-    }
-
+pub(crate) fn run(runner: &RecipeCheckRunner, lock: File, image: Image) -> Result<(), String> {
+    let admission = runner.admission;
+    let base = match env::var_os("TMPDIR").filter(|v| !v.is_empty()) {
+        Some(path) => PathBuf::from(path),
+        None => target_dir(runner)?,
+    };
+    let scratch = private_dir(runner, &base, "td-test-iso")?;
+    let root = scratch.path();
+    let (code, template) = native_server::firmware(runner, root)?;
+    drop(lock);
+    let media = fixture_path(admission, root, "media.iso")?;
+    stage(image.file, &media).map_err(|e| native_console::error(admission, "copy held ISO", e))?;
+    let disk = fixture_path(admission, root, "destination.raw")?;
+    private_file(&disk)
+        .and_then(|f| f.set_len(DISK_BYTES))
+        .map_err(|e| native_console::error(admission, "create sparse disk", e))?;
+    let tools = Tools::build(runner)?;
+    let boot = |phase, vars_name, log_name, source| {
+        let vars = fixture_path(admission, root, vars_name)?;
+        efi::copy_input(&template, &vars)?;
+        let serial = fixture_path(admission, root, log_name)?;
+        eprintln!("test-iso: {phase} serial log: {}", serial.display());
+        let out = private_file(&serial)
+            .map_err(|e| native_console::error(admission, "create serial log", e))?;
+        let mut command = tools.launch("window");
+        command.env_remove("WAYLAND_SOCKET");
+        firmware(&mut command, &code, &vars, &disk, source);
+        let status = command
+            .stdin(Stdio::null())
+            .stdout(out)
+            .status()
+            .map_err(|e| native_console::error(admission, "start td-vmm session", e))?;
+        if !status.success() {
+            return Err(failure(phase, status, &serial));
+        }
+        Ok(())
+    };
+    eprintln!("test-iso: booting with a private 16 GiB sparse destination");
+    eprintln!("test-iso: the guest can reach host loopback and the host's network");
+    eprintln!("test-iso: reboot or shut down after installation. Closing the window cuts power.");
+    boot(
+        "installer",
+        "install-vars.fd",
+        "install-serial.log",
+        Some((image.usb, media.as_path())),
+    )?;
     eprint!("test-iso: type boot to start the destination, or press Enter to stop: ");
     std::io::stderr()
         .flush()
@@ -83,38 +110,39 @@ pub(crate) fn cli(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
-    let installed_vars = scratch.dir.join("installed-vars.fd");
-    efi::copy_input(&vars_template, &installed_vars)?;
     eprintln!(
         "test-iso: booting the destination with fresh firmware variables and no installation media"
     );
-    let installed_serial = scratch.dir.join("installed-serial.log");
-    eprintln!(
-        "test-iso: installed serial log: {}",
-        installed_serial.display()
-    );
-    let status = command(
-        &qemu,
-        &code,
-        &installed_vars,
-        &disk,
-        &installed_serial,
-        accelerator,
+    boot(
+        "installed disk",
+        "installed-vars.fd",
+        "installed-serial.log",
         None,
     )
-    .stdin(Stdio::null())
-    .status()
-    .map_err(|error| format!("start QEMU installed disk: {error}"))?;
-    if !status.success() {
-        return Err(qemu_failure("installed disk", status, &installed_serial));
-    }
-    eprintln!("test-iso: QEMU sessions ended");
-    Ok(())
 }
 
-fn qemu_failure(phase: &str, status: ExitStatus, serial_path: &Path) -> String {
+fn private_file(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
+// The monitor opens ordinary images with O_NOFOLLOW. Copy from the
+// admitted description so replacing the original name cannot retarget it.
+fn stage(file: File, path: &Path) -> std::io::Result<()> {
+    let len = file.metadata()?.len();
+    let mut out = private_file(path)?;
+    if len == 0 || std::io::copy(&mut file.take(len), &mut out)? != len {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
+    out.sync_all()
+}
+
+fn failure(phase: &str, status: ExitStatus, serial_path: &Path) -> String {
     const TAIL_BYTES: u64 = 8192;
-    let mut detail = format!("QEMU {phase} exited {status}");
+    let mut detail = format!("td-vmm {phase} exited {status}");
     let tail = (|| -> Result<Vec<u8>, std::io::Error> {
         let mut log = File::open(serial_path)?;
         let len = log.metadata()?.len();
@@ -143,7 +171,12 @@ fn open_iso(iso: &Path) -> Result<File, String> {
             iso.display()
         ));
     }
-    let opened = File::open(iso).map_err(|error| format!("open {}: {error}", iso.display()))?;
+    // O_NOFOLLOW | O_NONBLOCK also closes the FIFO replacement race.
+    let opened = OpenOptions::new()
+        .read(true)
+        .custom_flags(0o400000 | 0o4000)
+        .open(iso)
+        .map_err(|error| format!("open {}: {error}", iso.display()))?;
     let held = opened
         .metadata()
         .map_err(|error| format!("stat opened {}: {error}", iso.display()))?;
@@ -160,91 +193,27 @@ fn open_iso(iso: &Path) -> Result<File, String> {
     Ok(opened)
 }
 
-fn private_scratch() -> Result<Scratch, String> {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let base = match env::var_os("TMPDIR") {
-        Some(value) if !value.is_empty() => PathBuf::from(value),
-        _ => Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .ok_or("cannot locate repository target directory")?
-            .join("target"),
-    };
-    for _ in 0..64 {
-        let sequence = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = base.join(format!("td-test-iso-{}-{sequence}", std::process::id()));
-        match fs::DirBuilder::new().mode(0o700).create(&dir) {
-            Ok(()) => return Ok(Scratch { dir }),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(format!("create {}: {error}", dir.display())),
-        }
-    }
-    Err(format!(
-        "could not create private scratch under {}",
-        base.display()
-    ))
-}
-
-fn command(
-    qemu: &str,
+fn firmware(
+    command: &mut Command,
     code: &Path,
     vars: &Path,
     disk: &Path,
-    serial_path: &Path,
-    accelerator: &[&str],
-    media: Option<bool>,
-) -> Command {
-    let mut command = Command::new(qemu);
-    let mut serial = OsString::from("file:");
-    serial.push(serial_path.as_os_str());
-    let mut destination_arg = drive_arg_with_id(disk, false, "destination");
-    destination_arg.push(",werror=report,rerror=report");
-    command
-        .args(["-M", "q35", "-cpu", "Nehalem"])
-        .args(["-smp", "2", "-m", "4096"])
-        .args(["-no-reboot", "-no-user-config", "-monitor", "none"])
-        .args(["-vga", "none", "-device", "virtio-vga"])
-        .args(["-device", "virtio-tablet-pci"])
-        // QEMU's outbound-only user-mode (SLIRP) NIC: DHCP and DNS
-        // from QEMU, no inbound forward. native-boot-live proves offline install.
-        .args(["-netdev", QEMU_USER_NETDEV])
-        .args(["-device", QEMU_USER_NET_DEVICE])
-        .arg("-serial")
-        .arg(serial)
-        .arg("-drive")
-        .arg(efi::pflash_arg(code, 0, true))
-        .arg("-drive")
-        .arg(efi::pflash_arg(vars, 1, false))
-        .arg("-drive")
-        .arg(destination_arg)
-        .args([
-            "-device",
-            "virtio-blk-pci,drive=destination,serial=TD-TEST-ISO-TARGET",
-        ]);
-    for name in accelerator {
+    media: Option<(bool, &Path)>,
+) {
+    command.arg("--ovmf").arg(code).arg(vars).args([
+        "--memory-mib",
+        "4096",
+        "--net",
+        "user",
+        "--sound",
+        "silent",
+    ]);
+    if let Some((usb, path)) = media {
         command
-            .arg("-accel")
-            .arg(crate::checks::accel::q35_accel_arg(name));
+            .arg(if usb { "--usb-ro" } else { "--cdrom-ro" })
+            .arg(path);
     }
-    attach_system_audio(&mut command);
-    if let Some(usb) = media {
-        let iso = Path::new(HELD_ISO);
-        if usb {
-            command.args(["-device", "qemu-xhci,id=media-xhci"]);
-            command
-                .arg("-drive")
-                .arg(drive_arg_with_id(iso, true, "media"));
-            command.args([
-                "-device",
-                "usb-storage,bus=media-xhci.0,drive=media,removable=on,bootindex=1",
-            ]);
-        } else {
-            command.arg("-drive").arg(media::optical_drive_arg(iso));
-            command.args(["-boot", "order=d"]);
-        }
-    } else {
-        command.args(["-boot", "order=c"]);
-    }
-    command
+    command.arg("--install-target").arg(disk);
 }
 
 #[cfg(test)]
@@ -252,75 +221,65 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_nonempty_regular_iso_files_are_opened() {
-        let scratch = private_scratch().unwrap();
-        let empty = scratch.dir.join("empty.iso");
-        let image = scratch.dir.join("image.iso");
-        let link = scratch.dir.join("link.iso");
-        fs::write(&empty, []).unwrap();
-        fs::write(&image, b"iso").unwrap();
-        symlink(&image, &link).unwrap();
-        assert!(open_iso(&scratch.dir).is_err());
-        assert!(open_iso(&empty).is_err());
-        assert!(open_iso(&link).is_err());
-        assert_eq!(open_iso(&image).unwrap().metadata().unwrap().len(), 3);
+    fn a_runtime_directory_alone_does_not_supply_a_display() {
+        let runtime = TempDir::new_in(Path::new("/tmp"), "td-display").unwrap();
+        let base = Some(runtime.path());
+        assert!(!display_exists(None, base));
+        let display = runtime.join("wayland-0");
+        let _listener = std::os::unix::net::UnixListener::bind(&display).unwrap();
+        assert!(display_exists(None, base));
+        assert!(display_exists(Some(&display), None));
+        assert!(!display_exists(Some(Path::new("missing")), base));
     }
 
     #[test]
-    fn boot_phases_keep_source_read_only_and_detach_it() {
-        let qemu = "qemu-system-x86_64";
-        let code = Path::new("/firmware/code");
-        let vars = Path::new("/firmware/vars");
-        let disk = Path::new("/private/disk");
-        let serial = Path::new("/private/serial.log");
-        for usb in [false, true] {
-            let install = command(qemu, code, vars, disk, serial, &["tcg"], Some(usb));
-            let args: Vec<_> = install
-                .get_args()
-                .map(|arg| arg.to_string_lossy().into_owned())
-                .collect();
-            assert!(args
-                .iter()
-                .any(|arg| arg.contains("file=/proc/self/fd/0") && arg.contains("readonly=on")));
-            assert!(args
-                .iter()
-                .any(|arg| arg.contains("id=destination") && !arg.contains("readonly=on")));
-            assert!(!args.iter().any(|arg| arg == "-kernel" || arg == "-initrd"));
-            assert_user_network(&args);
-            assert_eq!(args.iter().filter(|arg| arg.contains(HELD_ISO)).count(), 1);
-        }
-        let installed = command(qemu, code, vars, disk, serial, &["tcg"], None);
-        let args: Vec<_> = installed
-            .get_args()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect();
-        assert!(!args.iter().any(|arg| arg.contains("/proc/self/fd/0")));
-        assert!(args.windows(2).any(|pair| pair == ["-boot", "order=c"]));
-        assert_user_network(&args);
-
-        let fallback = command(qemu, code, vars, disk, serial, &["kvm", "tcg"], None);
-        let args: Vec<_> = fallback
-            .get_args()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect();
-        let accelerators: Vec<_> = args
-            .windows(2)
-            .filter(|pair| pair.first().is_some_and(|arg| arg == "-accel"))
-            .filter_map(|pair| pair.get(1).cloned())
-            .collect();
-        assert_eq!(accelerators, ["kvm,kernel-irqchip=split", "tcg"]);
+    fn staging_holds_the_admitted_nonempty_regular_file() {
+        let scratch = TempDir::new("td-test-image").unwrap();
+        let empty = scratch.join("empty.iso");
+        let image = scratch.join("image.iso");
+        let link = scratch.join("link.iso");
+        fs::write(&empty, []).unwrap();
+        fs::write(&image, b"iso").unwrap();
+        symlink(&image, &link).unwrap();
+        assert!(open_iso(&scratch).is_err());
+        assert!(open_iso(&empty).is_err());
+        assert!(open_iso(&link).is_err());
+        let file = open_iso(&image).unwrap();
+        fs::rename(empty, &image).unwrap();
+        let copy = scratch.join("copy");
+        stage(file, &copy).unwrap();
+        assert_eq!(fs::read(copy).unwrap(), b"iso");
     }
 
-    fn assert_user_network(args: &[String]) {
-        assert!(args
-            .windows(2)
-            .any(|pair| pair == ["-netdev", QEMU_USER_NETDEV]));
-        assert!(args
-            .windows(2)
-            .any(|pair| pair == ["-device", QEMU_USER_NET_DEVICE]));
-        assert_eq!(args.iter().filter(|arg| *arg == "-netdev").count(), 1);
-        assert!(!args
-            .iter()
-            .any(|arg| arg == "-nic" || arg == "-net" || arg.contains("hostfwd")));
+    #[test]
+    fn firmware_boot_detaches_media_and_keeps_the_same_destination() {
+        for source in [Some(false), Some(true), None] {
+            let mut command = Command::new("td-vmm");
+            firmware(
+                &mut command,
+                Path::new("code"),
+                Path::new("vars"),
+                Path::new("disk"),
+                source.map(|usb| (usb, Path::new("a,b.iso"))),
+            );
+            let mut expected = vec![
+                "--ovmf",
+                "code",
+                "vars",
+                "--memory-mib",
+                "4096",
+                "--net",
+                "user",
+                "--sound",
+                "silent",
+            ];
+            match source {
+                Some(false) => expected.extend(["--cdrom-ro", "a,b.iso"]),
+                Some(true) => expected.extend(["--usb-ro", "a,b.iso"]),
+                None => (),
+            }
+            expected.extend(["--install-target", "disk"]);
+            assert!(command.get_args().eq(expected));
+        }
     }
 }

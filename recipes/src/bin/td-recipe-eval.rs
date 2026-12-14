@@ -417,8 +417,8 @@ fn main() {
             }
         }
         Some("test-iso") => {
-            if let Err(error) = checks::qemu_boot::test_iso::cli(args.get(2..).unwrap_or(&[])) {
-                die(&error);
+            if let Err(error) = check_runner::test_iso_cli(&admission, args.get(2..).unwrap_or(&[])) {
+                die_runner(&error);
             }
         }
         Some("native-update") => {

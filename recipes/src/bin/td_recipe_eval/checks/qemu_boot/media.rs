@@ -60,31 +60,3 @@ fn isolate_discovery(disk: &Path, optical: &Path) -> std::io::Result<()> {
     let file = OpenOptions::new().write(true).open(disk)?;
     file.write_all_at(&[0; 4 * 2048], 16 * td_engine::iso9660::BLOCK)
 }
-
-pub(super) fn optical_drive_arg(path: &Path) -> OsString {
-    let mut arg = OsString::from("format=raw,media=cdrom,readonly=on,file=");
-    let mut escaped = Vec::new();
-    for &byte in path.as_os_str().as_bytes() {
-        if byte == b',' {
-            escaped.push(b',');
-        }
-        escaped.push(byte);
-    }
-    arg.push(OsString::from_vec(escaped));
-    arg
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn optical_paths_preserve_commas_and_non_utf8_bytes() {
-        let path = PathBuf::from(OsString::from_vec(b"/a,\xff.iso".to_vec()));
-        assert_eq!(
-            optical_drive_arg(&path).as_bytes(),
-            b"format=raw,media=cdrom,readonly=on,file=/a,,\xff.iso"
-        );
-    }
-}

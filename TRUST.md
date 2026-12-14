@@ -200,12 +200,12 @@ but the interpreter under test.
 
 ## Guest firmware for hardware integration tests
 
-The native server disk test boots the x86-64 OVMF code and variable
-template distributed in the upstream QEMU release, with its EDK II licence
-notices. Each file has a source pin, a SHA-256 and a seed digest.
+The native boot tests and interactive `test-iso` use the x86-64 OVMF code
+and variable template distributed in the upstream QEMU release, with its
+EDK II licence notices. Each file has a source pin, a SHA-256 and a seed digest.
 `ovmf-test-firmware` copies the three files as non-executable data. A
-catalog test reserves the pins and recipe for the host oracle. No target
-recipe depends on them. The oracle expands the verified images into its
+catalog test reserves the pins and recipe for host tests. No target
+recipe depends on them. The host runner expands the verified images into its
 private directory. Only the guest CPU executes the code, starting at the
 x86 reset vector inside KVM. This approval covers neither another firmware
 implementation nor any QEMU executable.

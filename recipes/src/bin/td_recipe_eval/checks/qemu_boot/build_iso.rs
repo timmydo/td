@@ -289,7 +289,7 @@ pub(crate) fn run_retaining(
     publish(&staged, &options.out, admitted)?;
     println!(
         "   [build-iso] wrote {} (deployment {id})\n            \
-         boot it in QEMU with ./test-iso {}, or write it to a USB stick",
+         boot it on td-vmm with ./test-iso {}, or write it to a USB stick",
         options.out.display(),
         options.out.display()
     );

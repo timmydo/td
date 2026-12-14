@@ -319,7 +319,7 @@ The repository-root entry scripts are `./start`, `./build-qcow`,
 the Cargo runner (`./build-qcow` writes td-vm's template source, the
 kernel, selector initramfs, qcow2 disk and `SHA256SUMS` that `td-vm import`
 reads; it is not a redistributable), `./test-iso`,
-which boots a retained ISO with a private QEMU disk, `./publish`, which
+which boots a retained ISO with a private td-vmm disk, `./publish`, which
 publishes the current clean checkout with optional tests (net/OPERATIONS.md),
 and `./install-fonts`,
 which installs td-ui's pinned faces for td programs run on this host

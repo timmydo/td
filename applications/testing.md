@@ -290,8 +290,8 @@ and image commits — showing:
    This complements rather than replaces the local origin: the local
    page is deterministic framebuffer and private-NSS evidence, while the
    public page proves the shared-network jail, resolver and public NSS
-   trust path. The interactive `td-recipe-eval run` path uses QEMU's
-   explicit user-network backend, so a normal Firefox session can
+   trust path. The interactive `td-recipe-eval run` path uses td-vmm’s
+   user network, so a normal Firefox session can
    browse. Its guest-initiated reach includes the operator host and LAN;
    it adds no host-to-guest forwarding surface;
 7. **keyboard, pointer, cursor, wheel, and a right-click menu opening and

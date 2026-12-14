@@ -4,7 +4,7 @@
 #
 # `start` boots the system, `build-qcow` bundles it, `build-iso` writes it to an
 # ISO, `build-server-image` writes the server to a disk image and `test-iso`
-# runs QEMU — and they share one sourced `host-preflight.sh`
+# runs td-vmm — and they share one sourced `host-preflight.sh`
 # precisely so the bootstrap and the Rust floor cannot differ between them. The
 # legs below run all of them through
 # the same fixtures: a preflight that only `start` enforces is the bug this

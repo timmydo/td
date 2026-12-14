@@ -2341,7 +2341,6 @@ const BOOT_FILES: &[&str] = &[
     "recipes/src/recipes/server-x86-64.rs",
     "recipes/src/bin/td_recipe_eval/checks/qemu_boot.rs",
     "recipes/src/bin/td_recipe_eval/checks/qemu_boot/",
-    "recipes/src/bin/td_recipe_eval/checks/accel.rs",
     "recipes/src/bin/td_recipe_eval/checks/provisioned_account.rs",
     "builder/src/integration.rs",
     "builder/src/native_tests.rs",
@@ -8041,11 +8040,10 @@ mod tests {
             readers_of("td-boot"),
             ["td-authd", "td-install", "td-kexec", "td-update"]
         );
-        // The PTY's readers are its two programs and two test consumers;
-        // the toolkit is not one.
+        // Both interactive terminals and the viewer use the PTY crate.
         assert_eq!(
             readers_of("td-pty"),
-            ["td-init", "td-sandbox", "td-sh", "td-term"]
+            ["td-init", "td-sandbox", "td-sh", "td-term", "td-vmm-viewer"]
         );
         // Dev-dependency edges count: a td-source-scan change runs every
         // consumer's confinement tests.

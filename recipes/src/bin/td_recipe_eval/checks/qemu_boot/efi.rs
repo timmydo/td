@@ -242,50 +242,6 @@ fn fallback_initramfs(admission: &Alloc, source: &Path, destination: &Path) -> R
     append_initramfs(admission, destination, length, &archive)
 }
 
-pub(crate) fn firmware(qemu: &str) -> Result<(PathBuf, PathBuf), String> {
-    match (
-        env::var_os("TD_QEMU_EFI_CODE"),
-        env::var_os("TD_QEMU_EFI_VARS"),
-    ) {
-        (Some(code), Some(vars)) => checked_firmware(code.into(), vars.into()),
-        (None, None) => {
-            let executable = fs::canonicalize(qemu).map_err(|e| format!("resolve {qemu}: {e}"))?;
-            let prefix = executable
-                .parent()
-                .and_then(Path::parent)
-                .ok_or("qemu has no installation prefix")?;
-            let share = prefix.join("share/qemu");
-            let candidates = [
-                (
-                    share.join("edk2-x86_64-code.fd"),
-                    share.join("edk2-i386-vars.fd"),
-                ),
-                (
-                    PathBuf::from("/usr/share/OVMF/OVMF_CODE_4M.fd"),
-                    PathBuf::from("/usr/share/OVMF/OVMF_VARS_4M.fd"),
-                ),
-                (
-                    PathBuf::from("/usr/share/OVMF/OVMF_CODE.fd"),
-                    PathBuf::from("/usr/share/OVMF/OVMF_VARS.fd"),
-                ),
-            ];
-            for (code, vars) in candidates {
-                if code.is_file() && vars.is_file() {
-                    return checked_firmware(code, vars);
-                }
-            }
-            Err("UEFI firmware missing; set TD_QEMU_EFI_CODE and TD_QEMU_EFI_VARS to a matching non-Secure-Boot x86-64 firmware pair".into())
-        }
-        _ => Err("set both TD_QEMU_EFI_CODE and TD_QEMU_EFI_VARS, or neither".into()),
-    }
-}
-
-fn checked_firmware(code: PathBuf, vars: PathBuf) -> Result<(PathBuf, PathBuf), String> {
-    input(&code)?;
-    input(&vars)?;
-    Ok((code, vars))
-}
-
 pub(super) fn input(path: &Path) -> Result<(File, u64), String> {
     let file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let meta = file
@@ -626,22 +582,6 @@ pub(super) fn boot_entry(vars: &Path, description: &str, options: &str) -> Resul
     fs::write(vars, &image).map_err(|e| format!("write {}: {e}", vars.display()))
 }
 
-pub(super) fn pflash_arg(path: &Path, unit: u8, read_only: bool) -> OsString {
-    let mut arg = OsString::from(format!(
-        "if=pflash,format=raw,unit={unit},readonly={},file=",
-        if read_only { "on" } else { "off" }
-    ));
-    let mut escaped = Vec::new();
-    for &byte in path.as_os_str().as_bytes() {
-        if byte == b',' {
-            escaped.push(b',');
-        }
-        escaped.push(byte);
-    }
-    arg.push(OsString::from_vec(escaped));
-    arg
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -661,18 +601,6 @@ mod tests {
         assert!(!dest.exists());
         fallback_initramfs(&Alloc::new(1), &source, &dest).unwrap();
         assert!(fs::read(&dest).unwrap().starts_with(b"abc\x00070701"));
-    }
-
-    #[test]
-    fn flash_paths_preserve_literal_commas_and_units() {
-        assert_eq!(
-            pflash_arg(Path::new("/scratch/a,b/code.fd"), 0, true),
-            "if=pflash,format=raw,unit=0,readonly=on,file=/scratch/a,,b/code.fd"
-        );
-        assert_eq!(
-            pflash_arg(Path::new("/scratch/vars.fd"), 1, false),
-            "if=pflash,format=raw,unit=1,readonly=off,file=/scratch/vars.fd"
-        );
     }
 
     /// Seals a volume header so its 16-bit words sum to zero.

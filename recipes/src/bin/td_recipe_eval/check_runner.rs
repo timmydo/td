@@ -720,7 +720,7 @@ fn native_desktop_cli(
         "openssh-x86-64",
         "glibc-x86-64",
     ];
-    crate::checks::accel::require_native_kvm(admission)?;
+    crate::checks::qemu_boot::require_native_kvm(admission)?;
     ensure_targets_provenance(targets)?;
     let root = env::current_dir().map_err(|e| {
         allocation::format_in(admission, format_args!("current dir: {e}")).unwrap_or_default()
@@ -978,7 +978,7 @@ fn native_fixture(
     targets: &[&str],
     run: impl FnOnce(&RecipeCheckRunner) -> Result<(), String>,
 ) -> Result<(), String> {
-    crate::checks::accel::require_native_kvm(admission)?;
+    crate::checks::qemu_boot::require_native_kvm(admission)?;
     ensure_targets_provenance(targets)?;
     let root = env::current_dir().map_err(|e| {
         allocation::format_in(admission, format_args!("current dir: {e}")).unwrap_or_default()
@@ -1004,11 +1004,25 @@ fn native_fixture(
     run(&runner)
 }
 
-/// `td-recipe-eval run [system-x86-64]` — the interactive distro runner (re #541).
-/// Builds and verifies the complete `system-x86-64` deployment bundle, then
-/// boots it under host qemu with an interactive serial console. Like the other operator boot commands,
-/// this is a host-side command run OUTSIDE the gate sandbox (which has no host
-/// qemu and no terminal), never a gated check. See checks/run.rs.
+pub fn test_iso_cli(admission: &allocation::Alloc, args: &[String]) -> Result<(), String> {
+    use crate::checks::qemu_boot::test_iso;
+    let image = test_iso::parse(args)?;
+    crate::checks::qemu_boot::require_native_kvm(admission)?;
+    let targets = ["ovmf-test-firmware"];
+    ensure_targets_provenance(&targets)?;
+    let root = env::current_dir().map_err(|e| {
+        allocation::format_in(admission, format_args!("current dir: {e}")).unwrap_or_default()
+    })?;
+    let name = scratch_name("test-iso", &targets);
+    let runner = RecipeCheckRunner::new(admission, root, &name)?
+        .with_streamed_progress()
+        .with_allowed_builds(oracle_reach(&targets)?);
+    warm_operator_inputs(&runner, &targets);
+    let lock = lock_ladder_for_run(&runner)?;
+    test_iso::run(&runner, lock, image)
+}
+
+/// Build the verified system and attach the operator terminal to td-vmm.
 pub fn run_cli(admission: &allocation::Alloc, args: &[String]) -> Result<(), String> {
     const STEM: &str = "system-x86-64";
     let stem = args.first().map(String::as_str).unwrap_or(STEM);
@@ -1020,23 +1034,19 @@ pub fn run_cli(admission: &allocation::Alloc, args: &[String]) -> Result<(), Str
     if args.get(1).is_some() {
         return Err(format!("usage: run [{STEM}]"));
     }
-    // `run` is INTERACTIVE: it hands the guest serial console to THIS terminal so an
-    // operator can use the greeter and exit the guest (`exit`/Ctrl-D at the shell powers
-    // it off, or qemu's own Ctrl-A X). With stdin not a terminal (piped, redirected, or
-    // backgrounded) qemu boots but cannot be driven, so it would hang uncontrollably.
-    // Refuse before any planning or build (re #541, Codex review); a headless pass/fail
-    // kernel smoke test runs through `native-boot-kernel`.
+    // Refuse an undriveable console before planning the build.
     if !io::stdin().is_terminal() {
         return Err(format!(
             "`run {STEM}` is interactive and needs a terminal on stdin: it wires the guest \
              serial console to this terminal so you can use the greeter and exit the guest \
-             (`exit`/Ctrl-D at the shell, or qemu Ctrl-A X). Run it directly in a terminal \
+             (`exit`/Ctrl-D at the shell, or Ctrl-A X). Run it directly in a terminal \
              (not piped, redirected, or backgrounded). For a headless pass/fail boot check, \
              run `td-recipe-eval native-boot-kernel /absolute/path/to/td-vmm`."
         ));
     }
     // Provenance planning FIRST — before the runner exists, so a rejected graph
     // spawns no subprocess at all (re #469), matching `cli`/`build_cli`/`qemu_boot`.
+    crate::checks::qemu_boot::require_native_kvm(admission)?;
     let targets = [stem, "td-btrfs"];
     ensure_targets_provenance(&targets)?;
 
@@ -1045,7 +1055,7 @@ pub fn run_cli(admission: &allocation::Alloc, args: &[String]) -> Result<(), Str
     let runner = RecipeCheckRunner::new(admission, root, &scratch_name)?.with_streamed_progress();
     warm_operator_inputs(&runner, &targets);
     let lock = lock_ladder_for_run(&runner)?;
-    // The interactive boot runs unbounded (until the operator quits qemu), so hand the
+    // The interactive boot runs unbounded (until the operator quits), so hand the
     // ladder lock to the runner: it releases it after the build, before the boot, so a
     // `clear-store` or fsck is not held out for the entire session (re #541, Codex
     // review). The setup inside the acquisition above and the build inside run()
@@ -9915,6 +9925,7 @@ chmod 755 '{}'
         for harness in [
             "native_fixture",
             "run_cli",
+            "test_iso_cli",
             "server_image_cli",
             "bundle_cli",
         ] {
@@ -11238,14 +11249,12 @@ chmod 755 '{}'
     #[test]
     fn no_recipe_check_runs_a_boot_harness() {
         const HARNESSES: &[&str] = &[
-            "accel",
             "bundle",
             "provisioned_account",
             "publish",
             "qemu_boot",
             "release_source",
             "run",
-            "vm_profile",
         ];
         const FONT_MOUNTS: &[&str] = &[
             "atlas",
@@ -11347,6 +11356,7 @@ chmod 755 '{}'
             "qemu_remote_desktop_cli",
             "record_eventlog_cli",
             "run_cli",
+            "test_iso_cli",
             "server_image_cli",
             "native_desktop_cli",
             // Called from those commands alone.
@@ -11421,7 +11431,6 @@ chmod 755 '{}'
             .map(|(l, _)| l.trim().to_string())
             .collect();
         let direct = [
-            "checks::qemu_boot::test_iso::cli",
             "checks::qemu_boot::update::run_cli",
             "publish::cli",
             "publish::build_cli",
@@ -11521,7 +11530,7 @@ chmod 755 '{}'
         let _ = fs::remove_dir_all(&lw);
     }
 
-    /// Every boot command but the interactive `run` asks for KVM before it
+    /// Every boot command asks for KVM before it
     /// plans or builds anything, so a host without it is a host gap at once,
     /// not after hours of building for a boot that cannot start.
     #[test]
@@ -11533,6 +11542,8 @@ chmod 755 '{}'
         let (text, _) = text.split_once("\nmod tests {").unwrap();
         let routes = [
             ("native_fixture", "require_native_kvm("),
+            ("run_cli", "require_native_kvm("),
+            ("test_iso_cli", "require_native_kvm("),
             ("native_desktop_cli", "require_native_kvm("),
             ("qemu_remote_desktop_cli", "native_desktop_cli("),
             ("native_boot_cli", "native_fixture("),

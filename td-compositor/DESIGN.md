@@ -5775,7 +5775,7 @@ The landing must prove:
 
 - the kernel pins fbdev, virtio-gpu, PS/2, virtio-input, evdev, USB PCI
   xHCI, generic HID, USB HID and hidraw built in;
-- interactive QEMU attaches virtio-vga and preserves ttyS0 on stdio;
+- interactive td-vmm provides a simpledrm display and keeps ttyS0 on stdio,
 - the seat and compositor multicall artifacts are static ELF64 ET_EXEC files,
   and the demo entry point is a relative symlink to that static multicall;
 - the seat assigner rejects symlinks/non-devices and verifies ownership/mode;

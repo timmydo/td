@@ -33,7 +33,7 @@ Download a prebuilt installation ISO from [tdlinux.org](https://www.tdlinux.org/
 
 The installation ISO boots into a graphical installer and installs the
 system offline onto a chosen disk. Installation erases that disk.
-The installer is validated on x86-64 UEFI under QEMU; real-hardware
+The installer is validated on x86-64 UEFI under td-vmm; real-hardware
 validation is still in progress.
 
 To clone and build the ISO yourself, use an x86-64 Linux host with
@@ -47,8 +47,11 @@ cd td
 ```
 
 The image is written to `dist/td-install-x86-64.iso`. A first system build
-can take hours. With QEMU installed, `./start` builds and boots a disposable
-VM session. See the [installer documentation](td-install/INSTALLER.md)
+can take hours. With read-write access to `/dev/kvm`, `./start` builds and boots
+a disposable td-vmm session in your terminal and opens a window on Wayland
+when available. Try the installer with `./test-iso dist/td-install-x86-64.iso`
+on Wayland. Both guests can reach host loopback and the local network.
+See the [installer documentation](td-install/INSTALLER.md)
 for installation details.
 
 ### Try the applications on another distro

@@ -21,6 +21,30 @@ detaches. Removing or closing the screen listener ends the viewer.
 All three sockets must belong to that guest. Use one input source at
 a time. Root and the current user are trusted namespace writers.
 
+## Interactive sessions
+
+The checkout commands build both host programs in a fresh directory
+under `target/`. After staging the guest files they release the build
+lock. They invoke `td-vmm-viewer --launch MODE TD-VMM ARGS...` with
+the checkout-built monitor and trusted boot arguments. The launcher
+creates a private directory under `/tmp` to keep socket paths short.
+It adds the display, keyboard and tablet to every guest, waits up to
+30 seconds for the sockets and runs the window in a separate process.
+A monitor exit ends the session. On return the launcher stops and
+reaps any remaining children before removing the sockets.
+
+- `serial` serves `./start`. The Wayland window is optional. Closing it
+  leaves the serial console running. The monitor sends COM1 output to
+  stdout. After spawning its children, the launcher puts the terminal
+  in raw mode with td-pty's relay guard. It queues up to 64 KiB in datagrams
+  of at most 4096 bytes and reports dropped input if the queue fills.
+  Ctrl-A X cuts
+  power, and Ctrl-A Ctrl-A sends a literal Ctrl-A. To shut down normally
+  type `exit` at the guest shell or press Ctrl-D.
+- `window` serves `./test-iso`. It requires Wayland. Closing the window
+  ends this boot, and the evaluator retains the terminal for its
+  disk-boot prompt. Serial output goes to the boot's private log.
+
 ## Display
 
 The capture thread checks the screen socket on every connection and

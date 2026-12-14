@@ -1658,7 +1658,7 @@ pub(crate) fn monitor<'a>(admission: &Alloc, vmm: &'a str) -> Result<std::borrow
 
 pub(crate) fn run_cli(admission: &Alloc, args: &[String]) -> Result<()> {
     let (vmm, mut options, check_rollback) = options(args)?;
-    crate::checks::accel::require_native_kvm(admission)?;
+    crate::checks::qemu_boot::require_native_kvm(admission)?;
     let monitor = monitor(admission, vmm)?;
     let vmm = monitor.as_ref();
     let name = options

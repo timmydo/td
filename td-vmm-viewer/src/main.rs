@@ -1,5 +1,6 @@
-//! A host window for one already running td-vmm.
+//! A host Wayland window and interactive launcher for td-vmm.
 mod input;
+mod launch;
 mod screen;
 
 use input::Input;
@@ -199,6 +200,9 @@ fn paths(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<[SocketPa
 }
 
 fn run() -> Result<()> {
+    if env::args_os().nth(1).is_some_and(|arg| arg == "--launch") {
+        return launch::run(env::args_os().skip(2));
+    }
     let [screen, keys, tablet] = paths(env::args_os().skip(1))?;
     let input = Input::new(keys, tablet)?;
     let endpoint = wayland::endpoint(

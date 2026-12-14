@@ -2,7 +2,6 @@ use td_recipe::types::CheckRunner;
 
 use crate::check_runner::RecipeCheckRunner;
 
-pub(crate) mod accel;
 mod basic;
 // bundle is NOT a CheckRunner variant either: it builds the distro and writes
 // td-vm's template source, which needs host qemu-img and a writable destination.
@@ -16,7 +15,6 @@ pub(crate) mod run;
 mod rust_toolchain;
 mod ssh_interop;
 mod tzdata;
-pub(crate) mod vm_profile;
 
 pub(crate) fn run(
     check_runner: CheckRunner,

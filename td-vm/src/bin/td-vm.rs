@@ -3192,67 +3192,6 @@ mod tests {
             .trim()
     }
 
-    fn platform_tokens(body: &str, boot: &str) -> Vec<String> {
-        let mut tokens = Vec::new();
-        let mut current = String::new();
-        let mut quoted = false;
-        for ch in body.chars().chain(std::iter::once(',')) {
-            if ch == '"' {
-                quoted = !quoted;
-            }
-            if ch == ',' && !quoted {
-                let token = current.trim();
-                if !token.is_empty() {
-                    let resolved = match token {
-                        "SYSTEM_GUEST_MEMORY_MIB" | "QEMU_USER_NETDEV" | "QEMU_USER_NET_DEVICE" => {
-                            constant(boot, token)
-                        }
-                        literal if literal.starts_with('"') && literal.ends_with('"') => literal,
-                        unknown => panic!("new canonical platform token needs mapping: {unknown}"),
-                    };
-                    tokens.push(resolved.trim_matches('"').to_string());
-                }
-                current.clear();
-            } else {
-                current.push(ch);
-            }
-        }
-        tokens
-    }
-
-    fn canonical_platform(config: &Config) -> Vec<String> {
-        let profile = include_str!("../../../recipes/src/bin/td_recipe_eval/checks/vm_profile.rs");
-        let boot = include_str!("../../../recipes/src/bin/td_recipe_eval/checks/qemu_boot.rs");
-        let machine = constant(profile, "MACHINE")
-            .strip_prefix("&[")
-            .unwrap()
-            .strip_suffix(']')
-            .unwrap();
-        let mut result = platform_tokens(machine, boot);
-        let body = profile
-            .split_once("pub(crate) fn platform()")
-            .unwrap()
-            .1
-            .split_once("vec![")
-            .unwrap()
-            .1
-            .split_once(']')
-            .unwrap()
-            .0;
-        let mut platform = platform_tokens(body, boot).into_iter();
-        while let Some(token) = platform.next() {
-            if token == "-no-reboot" {
-                continue;
-            }
-            result.push(token.clone());
-            if token == "-m" {
-                platform.next().unwrap();
-                result.push(config.memory.to_string());
-            }
-        }
-        result
-    }
-
     fn managed_platform(values: &[String]) -> Vec<String> {
         let mut result = Vec::new();
         let mut iter = values.iter();
@@ -3334,7 +3273,32 @@ mod tests {
             assert!(!values.iter().any(|v| v.contains("hostfwd")
                 || v.contains("snapshot")
                 || v.contains("daemonize")));
-            assert_eq!(managed_platform(&values), canonical_platform(&config()));
+            assert_eq!(
+                managed_platform(&values),
+                [
+                    "-M",
+                    "pc",
+                    "-m",
+                    "8192",
+                    "-no-user-config",
+                    "-vga",
+                    "none",
+                    "-netdev",
+                    "user,id=net0",
+                    "-device",
+                    "virtio-net-pci,netdev=net0",
+                    "-device",
+                    "virtio-vga",
+                    "-audiodev",
+                    "none,id=audio0",
+                    "-device",
+                    "intel-hda",
+                    "-device",
+                    "hda-output,audiodev=audio0",
+                    "-device",
+                    "virtio-tablet-pci",
+                ]
+            );
             assert!(pair(
                 "-chardev",
                 "socket,id=tdbridge,path=/tmp/instance/guest,server=on,wait=off"
@@ -3346,15 +3310,8 @@ mod tests {
             assert!(!values
                 .iter()
                 .any(|value| value.contains("vdagent") || value.contains("spice")));
-            let profile =
-                include_str!("../../../recipes/src/bin/td_recipe_eval/checks/vm_profile.rs");
-            for (key, expected) in [
-                ("APPEND", "console=ttyS0 rdinit=/init"),
-                ("DISK_DEVICE", "virtio-blk-pci,drive=disk0"),
-                ("DRIVE_ID", "disk0"),
-            ] {
-                assert_eq!(constant(profile, key).trim_matches('"'), expected);
-            }
+            assert!(pair("-append", "console=ttyS0 rdinit=/init"));
+            assert!(pair("-device", "virtio-blk-pci,drive=disk0"));
             // The names `stage_bundle` and `import` read are the ones
             // `./build-qcow` writes.
             let bundle = include_str!("../../../recipes/src/bin/td_recipe_eval/checks/bundle.rs");
