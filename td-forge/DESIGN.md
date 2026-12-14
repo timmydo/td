@@ -345,6 +345,16 @@ any replacement through `update-refs`.
 
 ### Inspecting submitted files
 
+For `series`, `diff-series`, `diff-commit`, `diff-paths`, `cat-path`,
+`cat-paths` and `cat-blobs`, EXPECTED can also be `REVISION:TIP` from
+the submission log. Use a positive decimal generation without leading
+zeros and the full lowercase commit ID. This selects the received
+event for that exact ref, generation and tip even after the branch
+moves or disappears. Include only increments through that event.
+Later files and objects stay outside the view. A bare ID still pins
+the live branch. Commands that act on a live ref, including `fsck`
+and the two-ref comparisons, accept only bare IDs.
+
 Use `cat-path`, `cat-paths` and `cat-blobs` locally as the operator.
 They write raw, potentially hostile blob bytes. Redirect to a file
 or a viewer that escapes them before displaying them on a terminal.

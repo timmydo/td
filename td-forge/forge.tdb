@@ -83,10 +83,15 @@ query branch(name text(211)) for forge {
     select tip, pack, series from branches where name = $name
 }
 
-query parts(s u64) for forge {
+query submission(g u64, name text(211)) for forge {
+    select new_tip, pack, series from events
+    where generation = $g and position = 0 and name = $name and submitted = true
+}
+
+query parts(s u64, through u64) for forge {
     select i.pack, e.old_tip, e.new_tip, e.pack from increments as i
         join events as e on e.generation = i.generation and e.position = 0
-    where i.series = $s order by key limit 65
+    where i.series = $s and i.generation <= $through order by key limit 65
 }
 
 query history(after u64, through u64) for forge {

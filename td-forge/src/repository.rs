@@ -107,8 +107,18 @@ fn branch(
     format: Format,
     name: &str,
 ) -> Result<Option<Head>, Failure> {
+    read_head(admission, db, format, name, None)
+}
+
+fn read_head(
+    admission: &impl Reservations,
+    db: &mut Db<'_>,
+    format: Format,
+    name: &str,
+    at: Option<u64>,
+) -> Result<Option<Head>, Failure> {
     let mut tip = None;
-    db.query("branch", &[Arg::Value(Text(name))], |row| {
+    let load = |row: Row<'_>| {
         let series = number(&row, 2)?;
         tip = Some(Head {
             id: Id::from_hex(format, text(&row, 0)?).ok_or_else(invalid)?,
@@ -118,26 +128,37 @@ fn branch(
             bases: Vec::new(),
         });
         Ok(())
-    })?;
+    };
+    let name = Arg::Value(Text(name));
+    if let Some(g) = at {
+        db.query("submission", &[Arg::Value(Uint(g)), name], load)?;
+    } else {
+        db.query("branch", &[name], load)?;
+    }
     if let Some(head) = tip.as_mut().filter(|h| h.series != 0) {
         let mut last = None;
-        db.query("parts", &[Arg::Value(Uint(head.series))], |row| {
-            let old = Id::from_hex(format, text(&row, 1)?).ok_or_else(invalid)?;
-            let new = Id::from_hex(format, text(&row, 2)?).ok_or_else(invalid)?;
-            if head.parts.len() == MAX_INCREMENTS
-                || bytes(&row, 3)? != head.digest
-                || last.is_some_and(|id| old != id)
-                || old == new
-            {
-                return Err(invalid().into());
-            }
-            last = Some(new);
-            td_alloc::push_in(admission, &mut head.bases, old)
-                .map_err(|_| refs::Error::Allocation)?;
-            td_alloc::push_in(admission, &mut head.parts, bytes(&row, 0)?)
-                .map_err(|_| refs::Error::Allocation)?;
-            Ok(())
-        })?;
+        let through = at.unwrap_or(u64::MAX);
+        db.query(
+            "parts",
+            &[Arg::Value(Uint(head.series)), Arg::Value(Uint(through))],
+            |row| {
+                let old = Id::from_hex(format, text(&row, 1)?).ok_or_else(invalid)?;
+                let new = Id::from_hex(format, text(&row, 2)?).ok_or_else(invalid)?;
+                if head.parts.len() == MAX_INCREMENTS
+                    || bytes(&row, 3)? != head.digest
+                    || last.is_some_and(|id| old != id)
+                    || old == new
+                {
+                    return Err(invalid().into());
+                }
+                last = Some(new);
+                td_alloc::push_in(admission, &mut head.bases, old)
+                    .map_err(|_| refs::Error::Allocation)?;
+                td_alloc::push_in(admission, &mut head.parts, bytes(&row, 0)?)
+                    .map_err(|_| refs::Error::Allocation)?;
+                Ok(())
+            },
+        )?;
         if last != Some(head.id) {
             return Err(invalid().into());
         }
@@ -481,6 +502,7 @@ fn selected(
     admission: &impl Reservations,
     path: &Path,
     name: &str,
+    at: Option<u64>,
 ) -> Result<(Objects, Format, Head), Failure> {
     if !refs::valid_branch(name) {
         return Err(Failure::BadBranch);
@@ -489,10 +511,21 @@ fn selected(
         let objects = Objects::open(path, &db.ready.store_id, false)?;
         db.snapshot(|db| {
             let (format, _) = current(db)?;
-            let head = branch(admission, db, format, name)?.ok_or(Failure::MissingBranch)?;
+            let head = read_head(admission, db, format, name, at)?.ok_or(if at.is_some() {
+                Failure::MissingSubmission
+            } else {
+                Failure::MissingBranch
+            })?;
             Ok((objects, format, head))
         })
     })
+}
+
+fn revision_number(s: &str) -> Result<u64, Failure> {
+    if s.starts_with('0') || !s.as_bytes().iter().all(u8::is_ascii_digit) {
+        return Err(Failure::Usage);
+    }
+    s.parse().map_err(|_| Failure::Usage)
 }
 
 fn revision<'a>(
@@ -501,7 +534,14 @@ fn revision<'a>(
     name: &'a str,
     expected: &'a str,
 ) -> Result<(td_git::Tip<'a>, Objects, Head), Failure> {
-    let (objects, format, head) = timed("select", || selected(admission, path, name))?;
+    let (at, expected) = match expected.split_once(':') {
+        Some((number, tip)) => (Some(revision_number(number)?), tip),
+        None => (None, expected),
+    };
+    let (objects, format, head) = timed("select", || selected(admission, path, name, at))?;
+    if at.is_some() && Id::from_hex(format, expected) != Some(head.id) {
+        return Err(Failure::MissingSubmission);
+    }
     Ok((checked_tip(format, name, expected, &head)?, objects, head))
 }
 
@@ -574,7 +614,8 @@ pub(super) fn fsck(
     name: &str,
     expected: &str,
 ) -> Result<(), Failure> {
-    let (tip, objects, head) = revision(admission, path, name, expected)?;
+    let (objects, format, head) = timed("select", || selected(admission, path, name, None))?;
+    let tip = checked_tip(format, name, expected, &head)?;
     let pack = objects.load_snapshot(admission, &head, td_git::pack::MAX_PACK)?;
     tip.verify_with(admission, &pack, crate::hash, &crate::workers::Threads)?;
     Ok(())
@@ -718,7 +759,7 @@ pub(super) fn upload(
     input: impl Read,
     out: impl Write,
 ) -> Result<(), Failure> {
-    let (objects, format, head) = selected(admission, path, name)?;
+    let (objects, format, head) = selected(admission, path, name, None)?;
     objects.upload(admission, name, format, &head, input, out)
 }
 

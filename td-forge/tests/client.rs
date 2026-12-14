@@ -1612,6 +1612,10 @@ fn extend_a_topic_through_a_checkpoint() {
     let revisions = read(&["submission-log", "repo", topic]);
     assert_eq!(revisions.lines().count(), 66);
     assert!(revisions.ends_with(&format!("67 {} {checkpoint}", id.trim())));
+    let historical = format!("65:{}", id.trim());
+    let prior = git(root, &["rev-parse", "HEAD~3"]);
+    let series = read(&["series", "repo", topic, &historical, prior.trim()]);
+    assert_eq!(series.as_bytes(), git_series(root, prior.trim(), id.trim()));
     fs::remove_file(original).unwrap();
     let incremental = fetch_since(thin, id.trim(), initial.trim());
     assert_eq!(incremental.get(8..12).unwrap(), 64u32.to_be_bytes());
