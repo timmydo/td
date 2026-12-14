@@ -53,13 +53,62 @@ pub fn cursor_pixels() -> [u8; CURSOR_WIDTH * CURSOR_HEIGHT * 4] {
     pixels
 }
 
-fn diagnostic(text: &str) -> String {
+pub fn decode(message: &Message) -> Result<Event, String> {
     let admission = td_alloc::Alloc::UNLIMITED;
-    td_alloc::string_in(&admission, text).unwrap_or_default()
+    decode_in(&admission, message)
 }
 
-pub fn decode(message: &Message) -> Result<Event, String> {
-    let mut c = Cursor::new(&message.payload);
+/// Drain retired pointers after validating the complete event. Only a
+/// live pointer on the window surface can change the cursor serial.
+pub fn route_in(
+    admission: &(dyn td_alloc::Reservations + Sync),
+    message: &Message,
+    live: Option<u32>,
+    enter: &mut Option<u32>,
+) -> Result<Option<Event>, String> {
+    let event = decode_in(admission, message)?;
+    if live != Some(message.object) {
+        return Ok(None);
+    }
+    match event {
+        Event::Enter {
+            serial, surface, ..
+        } => {
+            if surface != crate::client::SURFACE {
+                return Err(
+                    td_alloc::string_in(admission, "pointer enter for unknown surface")
+                        .unwrap_or_default(),
+                );
+            }
+            *enter = Some(serial);
+        }
+        Event::Leave(surface) => {
+            if surface != crate::client::SURFACE {
+                return Err(
+                    td_alloc::string_in(admission, "pointer leave for unknown surface")
+                        .unwrap_or_default(),
+                );
+            }
+            *enter = None;
+        }
+        _ => {}
+    }
+    Ok(Some(event))
+}
+
+fn decode_in(
+    admission: &(dyn td_alloc::Reservations + Sync),
+    message: &Message,
+) -> Result<Event, String> {
+    let diagnostic = |text| td_alloc::string_in(admission, text).unwrap_or_default();
+    let axis = |value: u32| {
+        if value <= 1 {
+            Ok(value as usize)
+        } else {
+            Err(diagnostic("invalid pointer axis"))
+        }
+    };
+    let mut c = Cursor::new_in(admission, &message.payload);
     let event = match message.opcode {
         0 => Event::Enter {
             serial: c.u32()?,
@@ -113,14 +162,6 @@ pub fn decode(message: &Message) -> Result<Event, String> {
     Ok(event)
 }
 
-fn axis(value: u32) -> Result<usize, String> {
-    if value <= 1 {
-        Ok(value as usize)
-    } else {
-        Err(diagnostic("invalid pointer axis"))
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -132,6 +173,43 @@ mod tests {
             opcode,
             payload: words.iter().flat_map(|v| v.to_ne_bytes()).collect(),
         }
+    }
+
+    #[test]
+    fn only_complete_live_transitions_change_the_cursor_serial() {
+        let none = td_alloc::Alloc::new(0);
+        let mut serial = Some(42);
+        for event in [message(0, &[9, 0, 0, 0]), message(1, &[10, 0])] {
+            assert_eq!(
+                route_in(&none, &event, Some(17), &mut serial),
+                Err(String::new())
+            );
+            assert_eq!(route_in(&none, &event, Some(18), &mut serial), Ok(None));
+        }
+        let surface = crate::client::SURFACE;
+        for bad in [
+            message(0, &[9, surface, 0]),
+            message(1, &[10, surface, 0]),
+            message(4, &[1, 2, 3]),
+        ] {
+            for live in [Some(17), None] {
+                assert_eq!(route_in(&none, &bad, live, &mut serial), Err(String::new()));
+            }
+        }
+        assert_eq!(serial, Some(42));
+        let enter = message(0, &[9, surface, 0, 0]);
+        let leave = message(1, &[10, surface]);
+        assert_eq!(
+            route_in(&none, &enter, Some(17), &mut serial),
+            Ok(Some(decode(&enter).unwrap()))
+        );
+        assert_eq!(route_in(&none, &leave, None, &mut serial), Ok(None));
+        assert_eq!(serial, Some(9));
+        assert_eq!(
+            route_in(&none, &leave, Some(17), &mut serial),
+            Ok(Some(Event::Leave(surface)))
+        );
+        assert_eq!(serial, None);
     }
 
     #[test]

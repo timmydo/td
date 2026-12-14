@@ -1117,28 +1117,14 @@ impl<T: Tag> Client<T> {
     /// leave must name this surface, and enter shows the pointer image at
     /// its serial. A retired pointer's events are schema-checked and
     /// drained.
-    fn pointer_event(&mut self, id: u32, message: &Message) -> Result<Handled> {
-        let event = pointer::decode(message)?;
-        if self.pointer != Some(id) {
+    fn pointer_event(&mut self, message: &Message) -> Result<Handled> {
+        let Some(event) =
+            pointer::route_in(&EVENT_STORAGE, message, self.pointer, &mut self.enter)?
+        else {
             return Ok(Handled::Done);
-        }
-        match event {
-            pointer::Event::Enter {
-                serial, surface, ..
-            } => {
-                if surface != SURFACE {
-                    return Err("pointer enter for unknown surface".into());
-                }
-                self.enter = Some(serial);
-                self.show_cursor()?;
-            }
-            pointer::Event::Leave(surface) => {
-                if surface != SURFACE {
-                    return Err("pointer leave for unknown surface".into());
-                }
-                self.enter = None;
-            }
-            _ => {}
+        };
+        if matches!(event, pointer::Event::Enter { .. }) {
+            self.show_cursor()?;
         }
         Ok(Handled::Pointer(event))
     }
@@ -1670,7 +1656,7 @@ impl<T: Tag> Client<T> {
                 self.keyboard_event(id, message, now)
             }
             (id, _) if matches!(self.kind(id)?, Kind::Pointer | Kind::RetiredPointer) => {
-                self.pointer_event(id, message)
+                self.pointer_event(message)
             }
             (id, _)
                 if matches!(
