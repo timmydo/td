@@ -805,6 +805,21 @@ verifying it, storing the pack, committing the ref and publishing
 the derived index. The `command` measurement includes these stages
 and waiting for the client. Timings never gate a build.
 
+For pack indexing alone, substitute `perf::compare_index` for
+`perf::compare_git` in the same command. Build one self-contained
+pack at `HEAD~2` outside the timed section. Rotate the order of
+`git index-pack --strict`, the same command with `--threads=1` and
+the single-threaded `td_git::Tip::index_pack`. Each reads that pack
+and writes a v2 index in an empty repository. Compare the full index
+bytes after each run. Git runs as a subprocess and td-git runs inside
+the test process, so process startup can dominate small samples.
+The validation rules differ. td-git requires exact reachability from
+the declared tip. Git builds reporting `SHA1_DC` in the printed build
+options check for SHA-1 collisions. td-git uses plain SHA-1.
+Use these measurements to
+separate indexing cost from client packing, ref updates and storage
+of a newly received pack.
+
 ## Qualification
 
 Exercise both Git hash formats against stock clients. Test malformed

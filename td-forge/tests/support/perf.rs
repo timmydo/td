@@ -1,6 +1,7 @@
 //! Opt-in wall clock comparison with the installed Git. See DESIGN.md.
 use super::{git, git_run, packs, Database, TempDir, SERVER};
 use std::collections::BTreeMap;
+use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -297,9 +298,7 @@ fn trial(
     }
 }
 
-#[test]
-#[ignore = "set TD_FORGE_BENCH_REPO to compare release binaries"]
-fn compare_git() {
+fn with_source(run: impl FnOnce(&Path, &str, [&str; 3], usize)) {
     let Some(path) = std::env::var_os("TD_FORGE_BENCH_REPO") else {
         return;
     };
@@ -342,33 +341,139 @@ fn compare_git() {
         },
         format.trim()
     );
-    let mut stock = Samples::default();
-    let mut forge = Samples::default();
-    for round in 0..rounds {
-        for native in [round % 2 != 0, round % 2 == 0] {
-            println!(
-                "round {} {}",
-                round + 1,
-                if native { "td-forge" } else { "git" }
-            );
-            trial(
-                &source,
-                format.trim(),
-                tips,
-                native,
-                if native { &mut forge } else { &mut stock },
-            );
+    run(&source, format.trim(), tips, rounds);
+}
+
+fn median(v: &mut [Duration], rounds: usize) -> f64 {
+    assert_eq!(v.len(), rounds);
+    v.sort_unstable();
+    v.get(rounds / 2).unwrap().as_secs_f64() * 1000.0
+}
+
+#[test]
+#[ignore = "set TD_FORGE_BENCH_REPO to compare release binaries"]
+fn compare_git() {
+    with_source(|source, format, tips, rounds| {
+        let mut stock = Samples::default();
+        let mut forge = Samples::default();
+        for round in 0..rounds {
+            for native in [round % 2 != 0, round % 2 == 0] {
+                println!(
+                    "round {} {}",
+                    round + 1,
+                    if native { "td-forge" } else { "git" }
+                );
+                trial(
+                    source,
+                    format,
+                    tips,
+                    native,
+                    if native { &mut forge } else { &mut stock },
+                );
+            }
         }
+        println!("operation git_ms forge_ms forge/git (median of {rounds})");
+        for (op, samples) in &mut stock.0 {
+            let git = median(samples, rounds);
+            let td = median(forge.0.get_mut(op).unwrap(), rounds);
+            println!("{op} {git:.3} {td:.3} {:.2}x", td / git);
+        }
+    });
+}
+
+#[test]
+#[ignore = "set TD_FORGE_BENCH_REPO to compare pack indexing"]
+fn compare_index() {
+    with_source(|source, format, [base, _, _], rounds| {
+        print!("{}", git(source, &["--version", "--build-options"]));
+        let root = TempDir::new("forge-index").unwrap();
+        git(
+            root.path(),
+            &["init", "--bare", &format!("--object-format={format}")],
+        );
+        let input = root.join("input.pack");
+        let mut packer = super::git_command(source, Path::new(""))
+            .args([
+                "pack-objects",
+                "-q",
+                "--stdout",
+                "--revs",
+                "--delta-base-offset",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(File::create_new(&input).unwrap())
+            .spawn()
+            .unwrap();
+        writeln!(packer.stdin.take().unwrap(), "{base}").unwrap();
+        assert!(packer.wait().unwrap().success());
+        let bytes = input.metadata().unwrap().len();
+        assert!(bytes <= td_git::pack::MAX_PACK as u64, "pack too large");
+        println!("input pack bytes: {bytes}");
+        index_trials(root.path(), format, base, rounds);
+    });
+}
+
+fn index_trials(root: &Path, format: &str, base: &str, rounds: usize) {
+    use td_git::{pack::Id, Format, Tip};
+    use td_primitives::sha::{sha1, Digest, Sha256};
+
+    let format = [Format::Sha1, Format::Sha256]
+        .into_iter()
+        .find(|f| f.name() == format)
+        .unwrap();
+    let tip = Tip::from_ref(format, base, BASE).unwrap();
+    let a = td_alloc::Alloc::UNLIMITED;
+    let mut times = Samples::default();
+    let mut order = ["git", "git-single", "td-git"];
+    let output = root.join("result.idx");
+    let mut expected = None;
+    for round in 0..rounds {
+        println!("round {}", round + 1);
+        for op in order {
+            times.measure(op, || {
+                if op == "td-git" {
+                    let pack = fs::read(root.join("input.pack")).unwrap();
+                    let index = tip
+                        .index_pack(&a, &pack, |format, data| match format {
+                            Format::Sha1 => Id::Sha1(sha1(data)),
+                            Format::Sha256 => Id::Sha256(Sha256::digest(data)),
+                        })
+                        .unwrap();
+                    let mut file = File::create_new(&output).unwrap();
+                    file.write_all(&index).unwrap();
+                    file.sync_all().unwrap();
+                } else {
+                    let mut args = vec![
+                        "index-pack",
+                        "--strict",
+                        "--no-rev-index",
+                        "--index-version=2",
+                    ];
+                    if op == "git-single" {
+                        args.push("--threads=1");
+                    }
+                    args.extend(["-o", "result.idx", "input.pack"]);
+                    git(root, &args);
+                }
+            });
+            let index = fs::read(&output).unwrap();
+            if let Some(want) = &expected {
+                assert!(want == &index, "{op} index differs from Git");
+            } else {
+                expected = Some(index);
+            }
+            fs::remove_file(&output).unwrap();
+        }
+        order.rotate_left(1);
     }
-    let median = |v: &mut Vec<Duration>| {
-        assert_eq!(v.len(), rounds);
-        v.sort_unstable();
-        v.get(rounds / 2).unwrap().as_secs_f64() * 1000.0
-    };
-    println!("operation git_ms forge_ms forge/git (median of {rounds})");
-    for (op, samples) in &mut stock.0 {
-        let git = median(samples);
-        let td = median(forge.0.get_mut(op).unwrap());
-        println!("{op} {git:.3} {td:.3} {:.2}x", td / git);
-    }
+    let mut ms = |op| median(times.0.get_mut(op).unwrap(), rounds);
+    let (git, single, td) = (ms("git"), ms("git-single"), ms("td-git"));
+    println!(
+        "index-pack median of {rounds} in ms: git {git:.3}, git-single {single:.3}, td-git {td:.3}"
+    );
+    println!(
+        "td-git/git {:.2}x, td-git/git-single {:.2}x",
+        td / git,
+        td / single
+    );
 }

@@ -184,6 +184,10 @@ fn print_timings(stderr: &[u8]) {
 }
 
 fn git_output(dir: &Path, args: &[&str], db: &Path) -> std::process::Output {
+    git_command(dir, db).args(args).output().unwrap()
+}
+
+fn git_command(dir: &Path, db: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.current_dir(dir).env_clear();
     if std::env::var_os("TD_FORGE_TIMINGS").is_some() {
@@ -199,10 +203,8 @@ fn git_output(dir: &Path, args: &[&str], db: &Path) -> std::process::Output {
             "user.name=Tester",
             "-c",
             "user.email=t@example.invalid",
-        ])
-        .args(args)
-        .output()
-        .unwrap()
+        ]);
+    cmd
 }
 
 const RECEIVE: &str = r#"--receive-pack="$TD_FORGE_TEST" receive-pack refs/heads/work/topic"#;
