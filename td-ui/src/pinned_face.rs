@@ -22,7 +22,7 @@ use td_widgets::pinned;
 use crate::atlas::Style;
 use crate::face::{Face, Sizing};
 pub use crate::face_file::SETTING;
-use crate::face_file::{self, Family, Place, BOLD, BOLD_ITALIC, INSTALL_HINT, ITALIC, REGULAR};
+use crate::face_file::{self, Family, Place, INSTALL_HINT, REGULAR};
 use crate::prose::Faces;
 use crate::raster::TextFamily;
 use crate::typeface::Typeface;
@@ -76,12 +76,7 @@ pub fn load_from(dir: &Path) -> Result<Typeface, String> {
 /// whose glyphs are bold or italic; a refused face is an error naming the
 /// directory and the pair of styles the refusing step read.
 pub fn load_styled_from(dir: &Path) -> Result<Typeface, String> {
-    four_styles(dir, |[regular, bold, italic, bold_italic]| {
-        let upright = Typeface::new(regular, Some(bold)).map_err(|why| ([REGULAR, BOLD], why))?;
-        upright
-            .with_slant(Some(italic), Some(bold_italic))
-            .map_err(|why| ([ITALIC, BOLD_ITALIC], why))
-    })
+    four_styles(dir, pinned::styled)
 }
 
 /// `load_styled_from` the first of `places` that holds the regular style:
@@ -135,13 +130,20 @@ pub fn load_in_or_note(
 /// refused face is an error naming the directory and the pair of styles
 /// the refusing step read.
 pub fn styles_from(dir: &Path, sizing: Sizing) -> Result<Face, String> {
-    four_styles(dir, |[regular, bold, italic, bold_italic]| {
-        let upright = Face::with_sizing(regular.into(), Some(bold.into()), sizing)
-            .map_err(|why| ([REGULAR, BOLD], why))?;
-        upright
-            .with_slant(Some(italic.into()), Some(bold_italic.into()))
-            .map_err(|why| ([ITALIC, BOLD_ITALIC], why))
-    })
+    four_styles(dir, |bytes| pinned::terminal(bytes, sizing))
+}
+
+fn name(family: Family, style: Style) -> &'static str {
+    match style {
+        Style::Regular => family.regular,
+        Style::Bold => family.bold,
+        Style::Italic => family.italic,
+        Style::BoldItalic => family.bold_italic,
+    }
+}
+
+fn read_styles(dir: &Path, family: Family) -> Result<[Vec<u8>; 4], String> {
+    pinned::read_styles(|style| face_file::read(dir, name(family, style)))
 }
 
 /// The four styles' bytes from `dir`, read in turn, made into a face by
@@ -149,18 +151,14 @@ pub fn styles_from(dir: &Path, sizing: Sizing) -> Result<Face, String> {
 /// an error names the directory.
 fn four_styles<T>(
     dir: &Path,
-    make: impl FnOnce([Vec<u8>; 4]) -> Result<T, ([&'static str; 2], crate::sfnt::Error)>,
+    make: impl FnOnce([Vec<u8>; 4]) -> Result<T, (pinned::Pair, crate::sfnt::Error)>,
 ) -> Result<T, String> {
-    let read = |name: &str| face_file::read(dir, name);
-    let bytes = [
-        read(REGULAR)?,
-        read(BOLD)?,
-        read(ITALIC)?,
-        read(BOLD_ITALIC)?,
-    ];
-    make(bytes).map_err(|([first, second], why)| match why {
-        crate::sfnt::Error::Refused(_) => String::new(),
-        _ => format!("{} ({first} or {second}): {why}", dir.display()),
+    make(read_styles(dir, Family::MONO)?).map_err(|(pair, why)| {
+        let [first, second] = pair.styles().map(|style| name(Family::MONO, style));
+        match why {
+            crate::sfnt::Error::Refused(_) => String::new(),
+            _ => format!("{} ({first} or {second}): {why}", dir.display()),
+        }
     })
 }
 
@@ -204,25 +202,16 @@ pub fn prose_in(places: &[Place]) -> Result<Faces, String> {
 
 /// The two families from `sans` and `serif`, as `prose_in` reads them.
 pub fn prose_from(sans: &Path, serif: &Path) -> Result<Faces, String> {
-    let read = |dir: &Path, family: Family| -> Result<[Vec<u8>; 4], String> {
-        Ok([
-            face_file::read(dir, family.regular)?,
-            face_file::read(dir, family.bold)?,
-            face_file::read(dir, family.italic)?,
-            face_file::read(dir, family.bold_italic)?,
-        ])
-    };
-    Faces::new(read(sans, Family::SANS)?, read(serif, Family::SERIF)?).map_err(|refused| {
+    Faces::new(
+        read_styles(sans, Family::SANS)?,
+        read_styles(serif, Family::SERIF)?,
+    )
+    .map_err(|refused| {
         let (dir, family) = match refused.family {
             TextFamily::Serif => (serif, Family::SERIF),
             _ => (sans, Family::SANS),
         };
-        let name = match refused.style {
-            Style::Regular => family.regular,
-            Style::Bold => family.bold,
-            Style::Italic => family.italic,
-            Style::BoldItalic => family.bold_italic,
-        };
+        let name = name(family, refused.style);
         format!("{}: {}", dir.join(name).display(), refused.error)
     })
 }

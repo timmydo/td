@@ -4901,7 +4901,10 @@ at the scale asked for, refitting when it changes, so one atlas is held.
 `face_file::find` finds (see "Delivery and trust position"), which is all
 a program drawing no bold or italic glyph needs; one that draws them
 (td-agent's transcript) reads the four with `load_styled_or_note`, and
-td-term reads them as its own face.
+td-term reads them as its own face. The no_std `td_widgets::pinned`
+module orders each family's reads, stopping at the first failure. Both
+four-style fits identify the pair that failed, upright or slanted.
+The host supplies the directory and file names.
 A program calls `load_or_note` at startup with the value of
 `TD_UI_FACE`, which it reads as it reads the Wayland endpoint's
 variables. The no_std `td_widgets::pinned::load` applies that choice to
