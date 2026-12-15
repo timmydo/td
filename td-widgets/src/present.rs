@@ -203,6 +203,47 @@ impl Layout {
     }
 }
 
+/// Only a new image needs a backing file. A lost pointer or role
+/// cancels any retry and allows the host to clean up a residual file.
+#[derive(Debug, Eq, PartialEq)]
+pub enum CursorAction<'a> {
+    Cleanup,
+    Wait,
+    Show {
+        image: &'a CursorImage,
+        device: u32,
+        serial: u32,
+    },
+    Create {
+        device: u32,
+        serial: u32,
+    },
+}
+
+pub fn cursor_action<'a, D: Copy + Ord>(
+    image: Option<&'a CursorImage>,
+    seat: &crate::client::Seat,
+    argb: bool,
+    retry: &mut Retry<D>,
+    now: impl FnOnce() -> D,
+) -> CursorAction<'a> {
+    let (Some(device), Some(serial), true) = (seat.pointer, seat.enter, argb) else {
+        retry.clear();
+        return CursorAction::Cleanup;
+    };
+    if let Some(image) = image {
+        CursorAction::Show {
+            image,
+            device,
+            serial,
+        }
+    } else if retry.due(now) {
+        CursorAction::Create { device, serial }
+    } else {
+        CursorAction::Wait
+    }
+}
+
 /// One immutable pointer image. Re-entering reasserts the role with
 /// the new serial, without attaching the buffer a second time.
 #[derive(Debug, Eq, PartialEq)]
@@ -420,6 +461,52 @@ mod tests {
         retry.clear();
         state.closed = true;
         assert!(!ready(&state, &retry));
+    }
+
+    #[test]
+    fn a_cursor_retry_uses_the_latest_enter_or_cleans_up_after_leave() {
+        let mut seat = crate::client::Seat {
+            pointer: Some(8),
+            enter: Some(10),
+            ..Default::default()
+        };
+        let mut retry = Retry::default();
+        assert_eq!(
+            cursor_action(None, &seat, false, &mut retry, || 0),
+            CursorAction::Cleanup
+        );
+        retry.defer(|_| 5);
+        assert_eq!(
+            cursor_action(None, &seat, true, &mut retry, || 4),
+            CursorAction::Wait
+        );
+        seat.enter = Some(11);
+        assert_eq!(
+            cursor_action(None, &seat, true, &mut retry, || 5),
+            CursorAction::Create {
+                device: 8,
+                serial: 11
+            }
+        );
+        let image = CursorImage {
+            surface: 20,
+            buffer: 22,
+            busy: false,
+        };
+        assert_eq!(
+            cursor_action(Some(&image), &seat, true, &mut retry, || 4),
+            CursorAction::Show {
+                image: &image,
+                device: 8,
+                serial: 11
+            }
+        );
+        seat.enter = None;
+        assert_eq!(
+            cursor_action(None, &seat, true, &mut retry, || 6),
+            CursorAction::Cleanup
+        );
+        assert!(!retry.pending());
     }
 
     #[test]

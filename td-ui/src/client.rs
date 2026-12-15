@@ -27,7 +27,9 @@ use td_widgets::client::{
     bind_request_in, event_word, frame_slot, Dispatch, FrameSlot, Globals, InitialRequest,
     ObjectEvent, Objects, Removal, Seat, SurfaceEvent, SurfaceState,
 };
-use td_widgets::present::{BufferState, CursorImage, Geometry, Layout, Presentation, Retry};
+use td_widgets::present::{
+    cursor_action, BufferState, CursorAction, CursorImage, Geometry, Layout, Presentation, Retry,
+};
 
 static EVENT_STORAGE: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 
@@ -891,21 +893,29 @@ impl<T: Tag> Client<T> {
     /// one immutable ARGB pool on the first call. Nothing happens until
     /// the pointer is inside and ARGB was advertised.
     fn show_cursor(&mut self) -> Result<()> {
-        let (Some(device), Some(serial), true) =
-            (self.seat.pointer, self.seat.enter, self.surface.argb)
-        else {
-            self.cursor_retry.cleanup();
-            self.cursor_retry.timer.clear();
-            return Ok(());
+        let (device, serial) = match cursor_action(
+            self.cursor_image.as_ref(),
+            &self.seat,
+            self.surface.argb,
+            &mut self.cursor_retry.timer,
+            Instant::now,
+        ) {
+            CursorAction::Cleanup => {
+                self.cursor_retry.cleanup();
+                return Ok(());
+            }
+            CursorAction::Wait => return Ok(()),
+            CursorAction::Show {
+                image,
+                device,
+                serial,
+            } => {
+                return image.show(device, serial, |id, op, body| {
+                    self.connection.words(id, op, body)
+                })
+            }
+            CursorAction::Create { device, serial } => (device, serial),
         };
-        if let Some(image) = &self.cursor_image {
-            return image.show(device, serial, |id, op, body| {
-                self.connection.words(id, op, body)
-            });
-        }
-        if !self.cursor_retry.timer.due(Instant::now) {
-            return Ok(());
-        }
         let file = match self
             .cursor_retry
             .backing(&self.temporary, Layout::CURSOR.bytes())
