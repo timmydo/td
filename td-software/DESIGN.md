@@ -312,7 +312,7 @@ which fetches nothing, for up to two minutes.
 The window takes ownership of the allowance used to assemble its runtime
 catalog. Catalog strings, list growth, progress text, detail lines,
 owned action lists and confirmation text share that allowance. Checking an
-action uses fixed storage. The registry's Unicode lowercase sort keys
+action, laying out the button strip and hit testing use fixed storage. The registry's Unicode lowercase sort keys
 remain part of its recorded allocation debt.
 A refused catalog append preserves the receiving list. A refused detail
 line discards the incomplete presentation. A refused runtime removal

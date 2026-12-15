@@ -50,6 +50,38 @@ impl Button {
     }
 }
 
+/// The folder list has four actions, the application list at most three.
+struct Strip {
+    actions: [(Button, bool); 4],
+    labels: [&'static str; 4],
+    len: usize,
+}
+
+impl Strip {
+    fn new(choices: impl Iterator<Item = (Button, bool)>) -> Self {
+        let mut strip = Self {
+            actions: [(Button::Folder(FolderAction::Back), false); 4],
+            labels: [""; 4],
+            len: 0,
+        };
+        for ((slot, label), choice) in strip.actions.iter_mut().zip(&mut strip.labels).zip(choices)
+        {
+            *slot = choice;
+            *label = choice.0.label();
+            strip.len += 1;
+        }
+        strip
+    }
+
+    fn actions(&self) -> &[(Button, bool)] {
+        self.actions.get(..self.len).unwrap_or_default()
+    }
+
+    fn labels(&self) -> &[&'static str] {
+        self.labels.get(..self.len).unwrap_or_default()
+    }
+}
+
 /// The folders panel for one Flathub application: the folders of the
 /// human's its account is granted, as root's table holds them, one of
 /// them selected, and the folder being typed to share.
@@ -358,17 +390,22 @@ impl App {
             .unwrap_or_default()
     }
     /// The buttons the strip shows: the panel's while it is open.
-    fn buttons(&self) -> Vec<(Button, bool)> {
-        match &self.folders {
-            Some(folders) => folders
-                .actions()
-                .map(|(action, enabled)| (Button::Folder(action), enabled))
-                .collect(),
-            None => self
-                .actions()
-                .into_iter()
-                .map(|(action, enabled)| (Button::Application(action), enabled))
-                .collect(),
+    fn buttons(&self) -> Strip {
+        if let Some(folders) = &self.folders {
+            Strip::new(
+                folders
+                    .actions()
+                    .map(|(action, enabled)| (Button::Folder(action), enabled)),
+            )
+        } else if let Some(entry) = self.entries.get(self.selected) {
+            Strip::new(
+                entry
+                    .policy()
+                    .actions()
+                    .map(|(action, enabled)| (Button::Application(action), enabled)),
+            )
+        } else {
+            Strip::new(std::iter::empty())
         }
     }
     /// How long the loop may wait: briefly while anything is busy.
@@ -1195,10 +1232,11 @@ impl App {
         // takes its own presses first.
         let status = StatusRow::new(self.surface).rect().contains(x, y);
         let layout = self.layout();
-        let actions = self.buttons();
-        let labels: Vec<&str> = actions.iter().map(|(button, _)| button.label()).collect();
+        let strip = self.buttons();
+        let actions = strip.actions();
+        let labels = strip.labels();
         let hit = (!status)
-            .then(|| Buttons::new(self.surface, layout.buttons_y, &labels).hit(x, y))
+            .then(|| Buttons::new(self.surface, layout.buttons_y, labels).hit(x, y))
             .flatten()
             .and_then(|index| actions.get(index))
             .map(|(button, _)| *button);
@@ -1246,9 +1284,8 @@ impl App {
         let row = (ROW * s) as i64;
         let status = StatusRow::new(surface).rect();
         // As many rows as the strip wraps to on this width.
-        let actions = self.buttons();
-        let labels: Vec<&str> = actions.iter().map(|(button, _)| button.label()).collect();
-        let strip = Buttons::new(surface, 0, &labels).rows() as i64;
+        let strip = self.buttons();
+        let strip = Buttons::new(surface, 0, strip.labels()).rows() as i64;
         let buttons_y = (status.y - strip * row - margin / 2).max(0);
         let width = surface.width as i64 - 2 * margin;
         // The typed folder's field, one row above the buttons.
@@ -1835,10 +1872,11 @@ impl Composition for Frame<'_> {
                 sink,
             );
         }
-        let actions = app.buttons();
-        let labels: Vec<&str> = actions.iter().map(|(button, _)| button.label()).collect();
+        let strip = app.buttons();
+        let actions = strip.actions();
+        let labels = strip.labels();
         if !labels.is_empty() {
-            Buttons::new(surface, layout.buttons_y, &labels).emit(
+            Buttons::new(surface, layout.buttons_y, labels).emit(
                 actions
                     .iter()
                     .map(|(button, enabled)| (app.armed == Some(*button), *enabled)),
