@@ -1978,8 +1978,9 @@ and the packed RGB body from the original XRGB storage.
   before binding, records required names in successful bind order and
   retains them on removal until the consumer explicitly forgets them.
   It selects compositor v6 only for requested scale events when available,
-  otherwise v4. Required and optional binds use the same no_std request
-  builder. `Globals::complete_in` validates and retires the initial
+  otherwise v4. The no_std `Request::encode_in` completes required and
+  optional binds, word requests, titles and application ids before the
+  host sends any bytes. `Globals::complete_in` validates and retires the initial
   callback, publishes the fixed ids before allocating a seat and stops
   on the first failed request. It marks the client bound only after the
   requested selection devices available on that seat are set up.

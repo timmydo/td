@@ -23,8 +23,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use td_widgets::client::{
-    bind_request_in, outcome, Events, Globals, Objects, Request, Route, Router, Seat, SurfaceState,
-    TurnWait, Turns,
+    outcome, Events, Globals, Objects, Request, Route, Router, Seat, SurfaceState, TurnWait, Turns,
 };
 use td_widgets::frames::{self, FrameBuffer, ReleaseError};
 use td_widgets::present::{
@@ -472,20 +471,16 @@ impl<T: Tag> Client<T> {
     pub fn bind(&mut self, name: &str, version: u32, id: u32) -> Result<()> {
         self.globals
             .bind_in(&EVENT_STORAGE, name, version, |global| {
-                Self::bind_global(&mut self.connection, global, name, version, id)
+                Self::send_request(
+                    &mut self.connection,
+                    Request::Bind {
+                        global,
+                        name,
+                        version,
+                        id,
+                    },
+                )
             })
-    }
-
-    /// Sends `wl_registry.bind` for `global` as `name` v`version` at `id`.
-    fn bind_global(
-        connection: &mut Connection,
-        global: u32,
-        name: &str,
-        version: u32,
-        id: u32,
-    ) -> Result<()> {
-        let body = bind_request_in(&EVENT_STORAGE, global, name, version, id)?;
-        connection.send(REGISTRY, 0, body, None)
     }
 
     /// Opt into wl_surface's preferred integer buffer scale when available.
@@ -498,15 +493,7 @@ impl<T: Tag> Client<T> {
     }
 
     fn send_request(connection: &mut Connection, request: Request<'_>) -> Result<()> {
-        match request {
-            Request::Bind {
-                global,
-                name,
-                version,
-                id,
-            } => Self::bind_global(connection, global, name, version, id),
-            Request::Words(object, opcode, words) => connection.words(object, opcode, words),
-        }
+        connection.send_encoded(&request.encode_in(&EVENT_STORAGE)?, None)
     }
 
     /// Asks for the primary selection beside the clipboard. Called before
@@ -696,18 +683,12 @@ impl<T: Tag> Client<T> {
         Ok(event.map_or(Handled::Done, Handled::Keyboard))
     }
 
-    fn toplevel_string(&mut self, opcode: u16, value: &str) -> Result<()> {
-        let mut body = Builder::new();
-        body.string(value)?;
-        self.connection.send(TOPLEVEL, opcode, body, None)
-    }
-
     pub fn set_title(&mut self, title: &str) -> Result<()> {
-        self.toplevel_string(2, title)
+        Self::send_request(&mut self.connection, Request::Title(title))
     }
 
     pub fn set_app_id(&mut self, app_id: &str) -> Result<()> {
-        self.toplevel_string(3, app_id)
+        Self::send_request(&mut self.connection, Request::AppId(app_id))
     }
 
     /// Commits the surface's pending state.
@@ -897,7 +878,15 @@ impl<T: Tag> Client<T> {
         if let (Some(tag), Some((global, _))) = (tag, self.find_global(NAME, 1)) {
             if self.visible_text.is_none() {
                 let object = self.allocate(tag)?;
-                Self::bind_global(&mut self.connection, global, NAME, 1, object)?;
+                Self::send_request(
+                    &mut self.connection,
+                    Request::Bind {
+                        global,
+                        name: NAME,
+                        version: 1,
+                        id: object,
+                    },
+                )?;
                 self.visible_text = Some((global, object));
             }
             enabled = self

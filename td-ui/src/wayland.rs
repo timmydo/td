@@ -239,11 +239,9 @@ impl Connection {
         words: &[u32],
         file: Option<&File>,
     ) -> Result<()> {
-        let mut body = Builder::new_in(admission);
-        for word in words {
-            body.u32(*word);
-        }
-        self.send(object, opcode, body, file)
+        let bytes =
+            td_widgets::client::Request::Words(object, opcode, words).encode_in(admission)?;
+        self.send_encoded(&bytes, file)
     }
 
     /// The next complete event, if the pending bytes hold one.

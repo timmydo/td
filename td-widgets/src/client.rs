@@ -694,23 +694,6 @@ pub struct Versions {
     pub seat: Option<u32>,
 }
 
-/// The same registry request carries both required and optional binds.
-/// The sender completes the message to check any refused word.
-pub fn bind_request_in<'a>(
-    admission: &'a (dyn td_alloc::Reservations + Sync),
-    global: u32,
-    name: &str,
-    version: u32,
-    id: u32,
-) -> Result<crate::wire::Builder<'a>, String> {
-    let mut body = crate::wire::Builder::new_in(admission);
-    body.u32(global);
-    body.string(name)?;
-    body.u32(version);
-    body.u32(id);
-    Ok(body)
-}
-
 #[derive(Debug, Eq, PartialEq)]
 enum Removal {
     Seat(u32),
@@ -718,16 +701,56 @@ enum Removal {
     Global { id: u32, required: bool },
 }
 
-/// Registry binds and word requests issued while routing events.
+/// Requests encoded in full before handing bytes to the transport.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Request<'a> {
     Bind {
         global: u32,
-        name: &'static str,
+        name: &'a str,
         version: u32,
         id: u32,
     },
     Words(u32, u16, &'a [u32]),
+    Title(&'a str),
+    AppId(&'a str),
+}
+
+impl Request<'_> {
+    pub fn encode_in(
+        self,
+        admission: &(dyn td_alloc::Reservations + Sync),
+    ) -> Result<Vec<u8>, String> {
+        let mut body = crate::wire::Builder::new_in(admission);
+        let (object, opcode) = match self {
+            Self::Bind {
+                global,
+                name,
+                version,
+                id,
+            } => {
+                body.u32(global);
+                body.string(name)?;
+                body.u32(version);
+                body.u32(id);
+                (REGISTRY, 0)
+            }
+            Self::Words(object, opcode, words) => {
+                for word in words {
+                    body.u32(*word);
+                }
+                (object, opcode)
+            }
+            Self::Title(value) => {
+                body.string(value)?;
+                (TOPLEVEL, 2)
+            }
+            Self::AppId(value) => {
+                body.string(value)?;
+                (TOPLEVEL, 3)
+            }
+        };
+        body.message(object, opcode)
+    }
 }
 
 /// A registry is ordered by numeric name, even for out-of-order announcements.
@@ -2168,9 +2191,49 @@ mod tests {
     }
 
     #[test]
+    fn word_and_toplevel_requests_check_storage_through_the_last_field() {
+        let storage = td_alloc::Alloc::UNLIMITED;
+        let none = td_alloc::Alloc::new(0);
+        for (request, expected, opcode) in [
+            (Request::Title("title"), "title", 2),
+            (Request::AppId("term"), "term", 3),
+        ] {
+            let mut bytes = request.encode_in(&storage).unwrap();
+            let message = crate::wire::take(&mut bytes).unwrap().unwrap();
+            assert_eq!((message.object, message.opcode), (TOPLEVEL, opcode));
+            let mut cursor = Cursor::new(&message.payload);
+            assert_eq!(cursor.string_ref(), Ok(expected));
+            assert_eq!(cursor.finish(), Ok(()));
+        }
+        for words in [&[][..], &[7, 11]] {
+            assert_eq!(
+                Request::Words(8, 6, words).encode_in(&none),
+                Err(String::new())
+            );
+            let mut bytes = Request::Words(8, 6, words).encode_in(&storage).unwrap();
+            let message = crate::wire::take(&mut bytes).unwrap().unwrap();
+            assert_eq!((message.object, message.opcode), (8, 6));
+            let mut cursor = Cursor::new(&message.payload);
+            for word in words {
+                assert_eq!(cursor.u32(), Ok(*word));
+            }
+            assert_eq!(cursor.finish(), Ok(()));
+        }
+        assert!(Request::Words(8, 6, &vec![1; 16384])
+            .encode_in(&storage)
+            .is_err());
+    }
+
+    #[test]
     fn registry_bind_has_four_fields_or_fails_before_transmission() {
         let make = |admission: &td_alloc::Alloc| {
-            bind_request_in(admission, 5, "wl_seat", 7, 10)?.message(REGISTRY, 0)
+            Request::Bind {
+                global: 5,
+                name: "wl_seat",
+                version: 7,
+                id: 10,
+            }
+            .encode_in(admission)
         };
         assert_eq!(make(&td_alloc::Alloc::new(0)), Err(String::new()));
         let unlimited = td_alloc::Alloc::UNLIMITED;
