@@ -213,3 +213,241 @@ fn conflict_does_not_displace_a_ticket() {
     let merge = f.push();
     assert_eq!(f.run(PREPARE), format!("nonlinear {TOPIC} 9:{merge}\n"));
 }
+
+const CLAIM: &[&str] = &["claim-check", "repo", SUITE];
+
+fn claim(f: &Fixture, p: &Plan, kind: &str) -> String {
+    let line = f.run(CLAIM);
+    let fields: Vec<_> = line.split_ascii_whitespace().collect();
+    let [job, stage, ticket, name, pin, source, through, against, result, tree, scope, suite, key, attempt, full, proof]: [&str;
+        16] = fields.try_into().unwrap();
+    assert_eq!(job.len(), 64);
+    let log = f.run(&["candidate-log", "repo", TOPIC, pin]);
+    assert!(log.contains(&format!(
+        " {ticket} {source} {through} {against} {result} {tree} "
+    )));
+    assert!(log.contains(&format!(" {scope} {suite} ")));
+    if kind == "full" {
+        assert_eq!((full, proof), ("0", "-"));
+    } else {
+        assert_eq!((full, proof), ("1", EVIDENCE));
+    }
+    assert_eq!(
+        (stage, ticket, name, source, result, suite, attempt),
+        (
+            kind,
+            p.ticket.as_str(),
+            TOPIC,
+            p.source.as_str(),
+            p.tip.as_str(),
+            SUITE,
+            "1"
+        )
+    );
+    assert_eq!(
+        key,
+        if kind == "full" {
+            &p.context
+        } else {
+            &p.ticket
+        }
+    );
+    job.to_owned()
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn claims_require_current_epoch_and_recover_lost_output() {
+    Fixture::new("sha1").reject(CLAIM);
+    let (mut f, base) = start("sha256", "candidate");
+    let tip = f.submit("one");
+    let pin = format!("3:{tip}");
+    let p = prepare(&f, &pin, &base, &tip, "0");
+    f.reject(&["claim-check", "repo", SUITE, "extra"]);
+    f.reject(&["claim-check", "repo", &"0".repeat(64)]);
+    f.reject(&["claim-check", "unknown", SUITE]);
+    check_full(&f.db, f.scratch.path(), CLAIM);
+    let log = ["job-log", "repo", TOPIC, &pin, &p.context];
+    let row = f.run(&log);
+    let job = row.split_ascii_whitespace().nth(1).unwrap();
+    f.reject(&["complete-check", "repo", job, "other", EVIDENCE]);
+    f.reject(&["complete-check", "repo", job, "pass", "00"]);
+    f.db.restore(f.scratch.path());
+    assert_eq!(row, f.run(&log));
+    f.reject(&["complete-check", "repo", job, "pass", EVIDENCE]);
+    assert_eq!(f.run(CLAIM), "");
+    f.run(PREPARE);
+    let q = latest(&f, &pin);
+    assert_ne!(p.context, q.context);
+    claim(&f, &q, "full");
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn full_job_can_finish_after_main_moves() {
+    let (f, base) = start("sha1", "split");
+    let tip = f.submit("one");
+    let pin = format!("3:{tip}");
+    let p = prepare(&f, &pin, &base, &tip, "0");
+    let job = claim(&f, &p, "full");
+    advance_main(&f, &base, 5);
+    f.run(PREPARE);
+    f.run(&["complete-check", "repo", &job, "pass", EVIDENCE]);
+    let q = latest(&f, &pin);
+    assert_eq!(p.context, q.context);
+    let record = claim(&f, &q, "record");
+    assert_eq!(
+        f.run(&["job-log", "repo", TOPIC, &pin, &q.ticket]),
+        format!("1 {record} {} record running -\n", q.ticket)
+    );
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn concurrent_claims_reach_distinct_tickets() {
+    let (f, base) = start("sha1", "topic");
+    f.submit("one");
+    also_submit(&f, &base);
+    f.run(PREPARE);
+    let spawn = || {
+        f.command(CLAIM)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let mut names = [spawn(), spawn()].map(|child| {
+        let result = child.wait_with_output().unwrap();
+        assert!(result.status.success());
+        String::from_utf8(result.stdout)
+            .unwrap()
+            .split_ascii_whitespace()
+            .nth(3)
+            .unwrap()
+            .to_owned()
+    });
+    names.sort();
+    assert_eq!(names, [TOPIC, LATER]);
+    assert_eq!(f.run(CLAIM), "");
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn claim_skips_paused_and_already_running_work() {
+    let (f, base) = start("sha1", "topic");
+    let tip = f.submit("one");
+    also_submit(&f, &base);
+    let pin = format!("3:{tip}");
+    f.run(PREPARE);
+    f.run(&["mark-review", "repo", TOPIC, &pin, "0", "changes"]);
+    assert!(f.run(CLAIM).contains(LATER));
+    assert_eq!(f.run(CLAIM), "");
+    f.run(&["mark-review", "repo", TOPIC, &pin, "1", "pending"]);
+    f.run(PREPARE);
+    assert!(f.run(CLAIM).contains(TOPIC));
+    assert_eq!(f.run(CLAIM), "");
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn claim_and_complete_preserve_individual_approval() {
+    for (fmt, scope) in [
+        ("sha256", "split"),
+        ("sha1", "candidate"),
+        ("sha1", "topic"),
+    ] {
+        let (mut f, base) = start(fmt, scope);
+        f.reject(&["claim-check", "repo", EVIDENCE]);
+        assert_eq!(f.run(CLAIM), "");
+        let tip = f.submit("one");
+        assert_eq!(f.run(CLAIM), "");
+        let pin = format!("3:{tip}");
+        let p = prepare(&f, &pin, &base, &tip, "0");
+        let refs = f.run(&["ref-log", "repo"]);
+        let job = claim(&f, &p, "full");
+        f.db.restart();
+        assert_eq!(f.run(CLAIM), "");
+        let log = ["job-log", "repo", TOPIC, &pin, &p.context];
+        assert_eq!(
+            f.run(&log),
+            format!("1 {job} {} full running -\n", p.ticket)
+        );
+        let finish = ["complete-check", "repo", &job, "pass", EVIDENCE];
+        f.reject(&["complete-check", "repo", &p.ticket, "pass", EVIDENCE]);
+        f.run(&finish);
+        f.reject(&finish);
+        assert_eq!(
+            f.run(&log),
+            format!("1 {job} {} full pass {EVIDENCE}\n", p.ticket)
+        );
+        if scope == "split" {
+            let record = claim(&f, &p, "record");
+            assert_eq!(f.run(CLAIM), "");
+            f.run(&["complete-check", "repo", &record, "pass", SUITE]);
+        }
+        assert_eq!(f.run(CLAIM), "");
+        assert!(p.status(&f).starts_with("pass "));
+        f.reject(&p.land());
+        assert_eq!(refs, f.run(&["ref-log", "repo"]));
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn competing_claims_and_displaced_jobs() {
+    use std::process::Stdio;
+    let (f, base) = start("sha1", "split");
+    let tip = f.submit("one");
+    let pin = format!("3:{tip}");
+    let p = prepare(&f, &pin, &base, &tip, "0");
+    let spawn = || f.command(CLAIM).stdout(Stdio::piped()).spawn().unwrap();
+    let [a, b] = [spawn(), spawn()].map(|child| {
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    });
+    assert_ne!(a.is_empty(), b.is_empty());
+    let output = a + &b;
+    let job = output.split_ascii_whitespace().next().unwrap();
+    f.run(&["start-check", "repo", TOPIC, &pin, &p.context, "1"]);
+    f.reject(&["complete-check", "repo", job, "pass", EVIDENCE]);
+    assert_eq!(f.run(CLAIM), "");
+    f.run(&[
+        "finish-check",
+        "repo",
+        TOPIC,
+        &pin,
+        &p.context,
+        "2",
+        "pass",
+        EVIDENCE,
+    ]);
+    let record = f.run(CLAIM);
+    assert!(record.ends_with(&format!(" 1 2 {EVIDENCE}\n")));
+    f.submit("replacement");
+    f.reject(&[
+        "complete-check",
+        "repo",
+        record.split_ascii_whitespace().next().unwrap(),
+        "pass",
+        EVIDENCE,
+    ]);
+    assert_eq!(
+        f.run(&["job-log", "repo", TOPIC, &pin, &p.context]),
+        format!("1 {job} {} full superseded -\n", p.ticket)
+    );
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn failed_and_manually_started_checks_are_not_retried() {
+    let (f, base) = start("sha1", "split");
+    let tip = f.submit("one");
+    let pin = format!("3:{tip}");
+    let p = prepare(&f, &pin, &base, &tip, "0");
+    p.pass(&f, &pin, 0);
+    let job = claim(&f, &p, "record");
+    f.run(&["complete-check", "repo", &job, "fail", EVIDENCE]);
+    assert!(p.status(&f).starts_with("fail "));
+    assert_eq!(f.run(CLAIM), "");
+    assert_eq!(f.run(PREPARE), "");
+}

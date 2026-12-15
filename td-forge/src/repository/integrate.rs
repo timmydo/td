@@ -1,5 +1,6 @@
 //! Local protected main and operator integration policy.
 use super::*;
+mod jobs;
 mod land;
 mod mirror;
 mod queue;
@@ -106,6 +107,9 @@ pub(crate) fn run(
             return Err(Failure::Usage);
         };
         return schedule::prepare(admission, path, arg(&who)?, out);
+    }
+    if matches!(command, "claim-check" | "complete-check" | "job-log") {
+        return jobs::run(admission, command, path, args, out);
     }
     if command == "queue" {
         if args.next().is_some() {

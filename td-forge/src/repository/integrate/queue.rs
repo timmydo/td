@@ -2,6 +2,9 @@
 use super::*;
 
 pub(super) struct Prepared {
+    pub(super) checks: Checks,
+    pub(super) source: Id,
+    pub(super) tree: Id,
     pub(super) ticket: [u8; 32],
     pub(super) state: &'static str,
     pub(super) through: Id,
@@ -56,13 +59,18 @@ impl Item {
                     Id::from_hex(format, text(&r, 1)?).ok_or_else(invalid)?,
                     Id::from_hex(format, text(&r, 2)?).ok_or_else(invalid)?,
                     bytes::<32>(&r, 3)?,
+                    Id::from_hex(format, text(&r, 4)?).ok_or_else(invalid)?,
+                    Id::from_hex(format, text(&r, 5)?).ok_or_else(invalid)?,
                 ));
                 Ok(())
             },
         )?;
-        let (ticket, through, result, context) = selected.ok_or_else(invalid)?;
-        let (_, state) = read_status(db, &ticket)?;
+        let (ticket, through, result, context, source, tree) = selected.ok_or_else(invalid)?;
+        let (checks, state) = read_status(db, &ticket)?;
         self.prepared = Some(Prepared {
+            checks,
+            source,
+            tree,
             ticket,
             state,
             through,
@@ -84,6 +92,7 @@ impl Item {
             through,
             result,
             context,
+            ..
         }) = self.prepared
         else {
             return writeln!(out, "unprepared - - - -");

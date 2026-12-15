@@ -854,6 +854,39 @@ and discard outstanding requests. An attempt number can recur after
 rollback. A fresh push always starts with no results, even if its
 tip matches an older submission.
 
+### Check scheduling
+
+The local operator runs `claim-check REPO SUITE` with the expected
+suite digest. Refuse a configuration mismatch. Scan current pending
+tickets in branch order. Claim at most one unchecked key, returning
+nothing if none can be claimed. Never retry, supersede ongoing work,
+approve or land. Concurrent callers can dispatch different jobs.
+The start, unique random job ID and ticket association commit together
+under the active pin, epoch, policy, decision, preparation and main.
+Only a successful claim with complete output authorizes dispatch.
+
+```text
+JOB STAGE TICKET TOPIC REV:TIP SOURCE_BASE THROUGH AGAINST RESULT TREE SCOPE SUITE KEY ATTEMPT FULL_ATTEMPT FULL_EVIDENCE
+```
+
+STAGE is `full` for CONTEXT or `record` for a split result under
+TICKET. Schedule a record only after a full pass. Give that worker
+the exact full attempt and digest to verify. Use `0 -` for a full
+job. A job ID is a correlation value, never authentication. Keep
+operator access away from workers. The operator is responsible for
+transferring the exact candidate, verifying the response and retaining
+evidence. A failed report remains failed until explicitly retried.
+
+Use `complete-check REPO JOB pass|fail EVIDENCE` only after verifying
+the report. Require the same epoch, active revision and latest running
+attempt. As with manual checks, a concurrent main move can leave a
+useful full pass. A displaced result cannot authorize another ticket.
+Use `job-log REPO TOPIC REV:TIP KEY` for the recorded associations,
+including after the topic moves. Rows are `ATTEMPT JOB TICKET STAGE
+STATE EVIDENCE`. Manual attempts appear only in `check-log`. After
+lost output or a worker outage reconcile with both logs before retrying.
+Use `start-check` to supersede a stranded attempt explicitly.
+
 ### Approval
 
 `candidate-status REPO TICKET` reads one snapshot and prints

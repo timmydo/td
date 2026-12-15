@@ -113,6 +113,22 @@ table attempts {
         or (state in ('pass', 'fail') and evidence is not null)),
 }
 
+table check_jobs {
+    revision u64,
+    context bytes(32),
+    attempt u64,
+    job bytes(32),
+    ticket bytes(32),
+    stage text(6),
+    primary key (revision, context, attempt),
+    unique index by_job (job),
+    check (revision > 0 and attempt > 0),
+    check (stage in ('full', 'record')),
+    check (stage = 'full' or context = ticket),
+    check (job != x'0000000000000000000000000000000000000000000000000000000000000000'),
+    foreign key (revision, context, attempt) references attempts,
+}
+
 table web_actions {
     ticket bytes(32),
     stage u8,
@@ -338,6 +354,49 @@ command finish_check(name text(211), revision u64, tip text(64), context bytes(3
         where revision = $revision and context = $context and attempt = $attempt;
 }
 
+command claim_check(job bytes(32), ticket bytes(32), epoch bytes(16), suite bytes(32),
+                    stage text(6), context bytes(32), full_attempt u64, full_evidence bytes(32)) for forge {
+    require one candidates using by_ticket where ticket = $ticket and epoch = $epoch
+        and suite = $suite and
+        (($stage = 'full' and context = $context and $full_attempt = 0
+            and $full_evidence = x'0000000000000000000000000000000000000000000000000000000000000000') or
+         ($stage = 'record' and scope = 'split' and ticket = $context)) else stale;
+    let c = select revision, topic, tip, against, policy, sequence, decision, context
+        from candidates using by_ticket where ticket = $ticket;
+    require one branches where name = c.topic and submission = c.revision and tip = c.tip
+        and prepared = c.sequence and decision = c.decision and disposition = 'pending' else stale;
+    require one branches where name = 'refs/heads/main' and tip = c.against else stale;
+    require one protection where singleton = 1 and version = c.policy else stale;
+    require none approvals where ticket = $ticket else stale;
+    require one candidates using by_ticket where ticket = $ticket and
+        ($stage = 'full' or exists(select attempt from attempts
+            where revision = c.revision and context = c.context and attempt = $full_attempt
+                and latest = true and state = 'pass' and evidence = $full_evidence)) else stale;
+    require none attempts where revision = c.revision and context = $context else stale;
+    insert attempts (revision, context, attempt, state)
+        values (c.revision, $context, 1, 'running');
+    insert check_jobs (revision, context, attempt, job, ticket, stage)
+        values (c.revision, $context, 1, $job, $ticket, $stage);
+}
+
+command complete_check(job bytes(32), epoch bytes(16), verdict text(4), proof bytes(32)) for forge {
+    require one check_jobs using by_job where job = $job else stale;
+    let j = select ticket, revision, context, attempt from check_jobs using by_job where job = $job;
+    require one candidates using by_ticket where ticket = j.ticket and epoch = $epoch else stale;
+    let c = select topic, tip from candidates using by_ticket where ticket = j.ticket;
+    require one branches where name = c.topic and submission = j.revision and tip = c.tip else stale;
+    require one attempts where revision = j.revision and context = j.context
+        and attempt = j.attempt and latest = true and state = 'running' else stale;
+    update attempts set state = $verdict, evidence = $proof
+        where revision = j.revision and context = j.context and attempt = j.attempt;
+}
+
+query job_log(revision u64, context bytes(32), after u64) for forge {
+    select j.attempt, j.job, j.ticket, j.stage, a.state, a.evidence from check_jobs as j
+        join attempts as a on a.revision = j.revision and a.context = j.context and a.attempt = j.attempt
+    where j.revision = $revision and j.context = $context and j.attempt > $after order by key limit 32
+}
+
 query triage(context bytes(32)) for forge {
     select b.submission, b.name, b.tip, b.decision, b.disposition,
         exists(select a.attempt from attempts as a using by_current
@@ -545,7 +604,7 @@ query queue() for forge {
 }
 
 query queued(revision u64, sequence u64) for forge {
-    select ticket, through, result, context from candidates
+    select ticket, through, result, context, source_base, tree from candidates
     where revision = $revision and sequence = $sequence
 }
 
