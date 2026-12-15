@@ -5,7 +5,7 @@ use crate::window::{
     finish_callback, Action, Clipboard, Control, Flow, Handler, Input, PointerContext, Turn, View,
 };
 use td_keyboard::keyboard::Held;
-use td_std::string::String;
+use td_std::{string::String, vec::Vec};
 
 type Result<T> = core::result::Result<T, String>;
 
@@ -24,7 +24,20 @@ pub trait Destination: Sized {
     fn cancel(self) -> core::result::Result<(), Self::Error>;
 }
 
-pub trait Host: Device<Outgoing: Destination> + Control {
+/// A read that reaches EOF hands over the complete payload.
+pub trait Reader<E> {
+    fn expired(&self, now: u64) -> bool;
+    fn read_step(
+        &mut self,
+        storage: &dyn td_alloc::Reservations,
+        now: u64,
+    ) -> core::result::Result<bool, E>;
+    fn into_bytes(self) -> core::result::Result<Vec<u8>, E>;
+}
+
+pub trait Host:
+    Device<Outgoing: Destination, Incoming: Reader<<Self as Device>::Error>> + Control
+{
     fn arm(&mut self, key: u32, now: u64);
     fn cancel_repeat(&mut self);
     fn pointer_state(&self) -> (bool, Held);
@@ -89,6 +102,21 @@ impl<H: Handler, C: Host> Session<'_, H, C> {
             C::Outgoing::cancel,
             |why| self.handler.notice(why),
         );
+    }
+
+    pub fn receive_paste(&mut self, now: u64, turn: Turn) -> Result<()> {
+        match self.board.paste.receive(
+            turn,
+            self.view.focused(),
+            |incoming| incoming.expired(now),
+            |incoming| incoming.read_step(self.storage, now),
+            C::Incoming::into_bytes,
+        ) {
+            Ok(None) => {}
+            Ok(Some(payload)) => self.deliver(payload.input())?,
+            Err(notice) => self.handler.notice(notice.render(&mut [0; 128])),
+        }
+        Ok(())
     }
 
     pub fn send_copy(&mut self, now: u64, turn: Turn) {
@@ -213,7 +241,6 @@ mod tests {
     use super::*;
     use crate::clipboard::{Access, StartError};
     use crate::raster::{Raster, Surface};
-    use td_std::vec::Vec;
 
     #[derive(Default)]
     struct Display {
@@ -269,6 +296,25 @@ mod tests {
         }
         fn close(&mut self) {
             self.closed = true;
+        }
+    }
+    impl Reader<&'static str> for Vec<u8> {
+        fn expired(&self, now: u64) -> bool {
+            now >= 30
+        }
+        fn read_step(
+            &mut self,
+            _: &dyn td_alloc::Reservations,
+            now: u64,
+        ) -> core::result::Result<bool, &'static str> {
+            if self.expired(now) {
+                Err("deadline")
+            } else {
+                Ok(true)
+            }
+        }
+        fn into_bytes(self) -> core::result::Result<Vec<u8>, &'static str> {
+            Ok(self)
         }
     }
     struct Send(u64, Source);
@@ -348,6 +394,15 @@ mod tests {
                     self.calls.push("key");
                     assert_eq!(clipboard.copy("copy".into()), Ok(()));
                 }
+                Input::Paste(text) => {
+                    assert_eq!(text, "text");
+                    assert!(!clipboard.pasting());
+                    assert_eq!(
+                        clipboard.copy("copy".into()),
+                        Err(crate::clipboard::Refusal::NoSerial)
+                    );
+                    self.calls.push("paste");
+                }
                 _ => self.calls.push("input"),
             }
             if self.quit {
@@ -369,6 +424,28 @@ mod tests {
             storage: &storage,
             theme: &mut (),
         })
+    }
+
+    #[test]
+    fn paste_waits_for_idle_but_not_past_its_deadline() -> Result<()> {
+        for (turn, now, expected) in [(Turn::Idle, 29, "paste"), (Turn::Busy, 30, "notice")] {
+            run(|window| {
+                let focus = window.view.focus(true);
+                window.act(focus)?;
+                window.deliver_with(Some(1), |_, clipboard| {
+                    assert_eq!(clipboard.paste(), Ok(()));
+                    Flow::Continue
+                })?;
+                window.receive_paste(28, Turn::Busy)?;
+                assert!(window.board.pending());
+                window.receive_paste(now, turn)?;
+                assert!(!window.board.pending());
+                assert_eq!(window.handler.calls, ["input", expected]);
+                assert!(window.client.serials.is_empty());
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     #[test]

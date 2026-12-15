@@ -3069,8 +3069,9 @@ The no_std `td_widgets::clipboard::Paste` checks authority, occupancy
 and availability before opening an endpoint. It retains the image MIME
 with that endpoint until completion and drops both on failure or
 cancellation. The no_std `td-widgets::transfer::Receiver` admits its scratch and payload
-through caller reservations. The toolkit supplies the socket reader,
-clock values and unlimited attempts. A failed reservation discards the
+through caller reservations. The no_std session steps a host `Reader`
+and delivers a complete payload without a press serial. The toolkit
+supplies the socket, clock values and unlimited attempts. A failed reservation discards the
 prefix and reports an out-of-memory error. Only a
 handler that asks for a picture receives one; decoding is the
 handler's, the toolkit holding no image format. Both

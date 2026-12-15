@@ -29,7 +29,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
 use td_widgets::clipboard::{Access, Cancel, Device, StartError, Transfers};
-use td_widgets::session::{Destination, Host, Session, Themes};
+use td_widgets::session::{Destination, Host, Reader, Session, Themes};
 use td_widgets::window::{Action, Presenter, Submission, Turn, TurnTarget, View};
 
 type Result<T> = std::result::Result<T, String>;
@@ -109,6 +109,22 @@ impl td_widgets::window::Control for Client<Object> {
     }
     fn close(&mut self) {
         Client::close(self);
+    }
+}
+
+impl Reader<PasteError> for Incoming {
+    fn expired(&self, now: u64) -> bool {
+        Incoming::expired(self, now)
+    }
+    fn read_step(
+        &mut self,
+        storage: &dyn td_alloc::Reservations,
+        now: u64,
+    ) -> std::result::Result<bool, PasteError> {
+        Incoming::read_step(self, storage, now)
+    }
+    fn into_bytes(self) -> std::result::Result<Vec<u8>, PasteError> {
+        Incoming::into_bytes(self)
     }
 }
 
@@ -302,18 +318,7 @@ impl<H: Handler> TurnTarget for Window<'_, H> {
     }
 
     fn receive_paste(&mut self, now: u64, turn: Turn) -> Result<()> {
-        match self.board.paste.receive(
-            turn,
-            self.view.focused(),
-            |incoming| incoming.expired(now),
-            |incoming| incoming.read_step(&WINDOW_STORAGE, now),
-            Incoming::into_bytes,
-        ) {
-            Ok(None) => {}
-            Ok(Some(payload)) => self.session().deliver(payload.input())?,
-            Err(notice) => self.handler.notice(notice.render(&mut [0; 128])),
-        }
-        Ok(())
+        self.session().receive_paste(now, turn)
     }
 
     fn send_copy(&mut self, now: u64, turn: Turn) {
