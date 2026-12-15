@@ -924,17 +924,16 @@ impl<T: Tag> Client<T> {
             }
         };
         self.cursor_retry.timer.clear();
-        let surface = self.allocate_kind(Kind::CursorSurface)?;
-        let pool = self.allocate_kind(Kind::Pool)?;
-        let buffer = self.allocate_kind(Kind::CursorBuffer)?;
-        self.connection.words(COMPOSITOR, 0, &[surface])?;
-        self.publish_buffer(Layout::CURSOR, pool, buffer, &file)?;
-        self.cursor_image = Some(CursorImage::attach(
-            surface,
-            buffer,
+        self.cursor_image = Some(CursorImage::create_in(
+            &EVENT_STORAGE,
+            &mut self.objects,
+            &file,
             device,
             serial,
-            |id, op, body| self.connection.words(id, op, body),
+            |id, opcode, words, right| {
+                self.connection
+                    .words_with(&EVENT_STORAGE, id, opcode, words, right)
+            },
         )?);
         Ok(())
     }
@@ -1123,26 +1122,18 @@ impl<T: Tag> Client<T> {
         result.map_err(|e| e.into_message(&self.pool_diagnostics, &self.temporary))
     }
 
-    fn publish_buffer(
-        &mut self,
-        layout: Layout,
-        pool: u32,
-        buffer: u32,
-        file: &File,
-    ) -> Result<()> {
-        layout.publish(pool, buffer, file, |id, opcode, words, right| {
-            self.connection
-                .words_with(&EVENT_STORAGE, id, opcode, words, right)
-        })?;
-        self.retire(pool)
-    }
-
     fn create_buffer(&mut self, layout: Layout, file: File) -> Result<usize> {
         let (width, height) = layout.extent();
         let size = layout.bytes();
-        let pool = self.allocate_kind(Kind::Pool)?;
-        let buffer = self.allocate_kind(Kind::Buffer)?;
-        self.publish_buffer(layout, pool, buffer, &file)?;
+        let buffer = layout.publish_frame_in(
+            &EVENT_STORAGE,
+            &mut self.objects,
+            &file,
+            |id, opcode, words, right| {
+                self.connection
+                    .words_with(&EVENT_STORAGE, id, opcode, words, right)
+            },
+        )?;
         let index = self.buffers.len();
         td_alloc::push_in(
             &EVENT_STORAGE,

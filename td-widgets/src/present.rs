@@ -1,8 +1,9 @@
 //! Wayland shared memory requests over caller-owned storage.
-use crate::client::SHM;
+use crate::client::{Kind, Objects, Tag, SHM};
 use crate::pointer::{CURSOR_HEIGHT, CURSOR_WIDTH};
 use core::time::Duration;
 use td_draw::Surface;
+use td_std::string::String;
 
 /// Pacing for one live pool (frame or cursor). The host supplies the
 /// monotonic clock and performs any diagnostic and file cleanup.
@@ -157,6 +158,51 @@ impl Layout {
     }
 }
 
+/// Reserve every id before sending the first request. Once a send fails,
+/// the connection ends because the server may have seen a prefix.
+struct Pool {
+    id: u32,
+    buffer: u32,
+}
+
+impl Pool {
+    fn reserve<T: Tag>(objects: &mut Objects<T>, kind: Kind<T>) -> Result<Self, &'static str> {
+        Ok(Self {
+            id: objects.allocate(Kind::Pool)?,
+            buffer: objects.allocate(kind)?,
+        })
+    }
+
+    fn publish_in<R, T: Tag>(
+        self,
+        admission: &dyn td_alloc::Reservations,
+        objects: &mut Objects<T>,
+        layout: Layout,
+        file: &R,
+        send: impl FnMut(u32, u16, &[u32], Option<&R>) -> Result<(), String>,
+    ) -> Result<u32, String> {
+        layout.publish(self.id, self.buffer, file, send)?;
+        objects
+            .retire(self.id)
+            .map_err(|why| td_alloc::string_in(admission, why).unwrap_or_default())?;
+        Ok(self.buffer)
+    }
+}
+
+impl Layout {
+    pub fn publish_frame_in<R, T: Tag>(
+        self,
+        admission: &dyn td_alloc::Reservations,
+        objects: &mut Objects<T>,
+        file: &R,
+        send: impl FnMut(u32, u16, &[u32], Option<&R>) -> Result<(), String>,
+    ) -> Result<u32, String> {
+        let pool = Pool::reserve(objects, Kind::Buffer)
+            .map_err(|why| td_alloc::string_in(admission, why).unwrap_or_default())?;
+        pool.publish_in(admission, objects, self, file, send)
+    }
+}
+
 /// One immutable pointer image. Re-entering reasserts the role with
 /// the new serial, without attaching the buffer a second time.
 #[derive(Debug, Eq, PartialEq)]
@@ -167,6 +213,24 @@ pub struct CursorImage {
 }
 
 impl CursorImage {
+    pub fn create_in<R, T: Tag>(
+        admission: &dyn td_alloc::Reservations,
+        objects: &mut Objects<T>,
+        file: &R,
+        device: u32,
+        serial: u32,
+        mut send: impl FnMut(u32, u16, &[u32], Option<&R>) -> Result<(), String>,
+    ) -> Result<Self, String> {
+        let error = |why| td_alloc::string_in(admission, why).unwrap_or_default();
+        let surface = objects.allocate(Kind::CursorSurface).map_err(error)?;
+        let pool = Pool::reserve(objects, Kind::CursorBuffer).map_err(error)?;
+        send(crate::client::COMPOSITOR, 0, &[surface], None)?;
+        let buffer = pool.publish_in(admission, objects, Layout::CURSOR, file, &mut send)?;
+        Self::attach(surface, buffer, device, serial, |id, op, body| {
+            send(id, op, body, None)
+        })
+    }
+
     pub fn ids(&self) -> (u32, u32) {
         (self.surface, self.buffer)
     }
@@ -356,6 +420,41 @@ mod tests {
         retry.clear();
         state.closed = true;
         assert!(!ready(&state, &retry));
+    }
+
+    #[test]
+    fn pool_ids_retire_only_after_the_full_publication_sequence() {
+        let none = td_alloc::Alloc::new(0);
+        for fail in 1..=9 {
+            let mut objects = Objects::<bool>::default();
+            let mut count = 0;
+            let result =
+                CursorImage::create_in(&none, &mut objects, &(), 5, 77, |_, _, _, right| {
+                    count += 1;
+                    assert_eq!(right.is_some(), count == 2);
+                    if count == fail {
+                        Err(String::new())
+                    } else {
+                        Ok(())
+                    }
+                });
+            assert_eq!(count, fail.min(8));
+            assert_eq!(result.is_ok(), fail == 9);
+            assert_eq!(objects.get(10), Some(Kind::CursorSurface));
+            assert_eq!(
+                objects.get(11),
+                Some(if fail > 4 { Kind::Retired } else { Kind::Pool })
+            );
+            assert_eq!(objects.get(12), Some(Kind::CursorBuffer));
+        }
+        let layout = Layout::frame(Surface::new(4, 3, Default::default()).unwrap()).unwrap();
+        let mut objects = Objects::<bool>::default();
+        assert_eq!(
+            layout.publish_frame_in(&none, &mut objects, &(), |_, _, _, _| Ok(())),
+            Ok(11)
+        );
+        assert_eq!(objects.get(10), Some(Kind::Retired));
+        assert_eq!(objects.get(11), Some(Kind::Buffer));
     }
 
     #[test]

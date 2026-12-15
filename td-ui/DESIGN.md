@@ -1889,9 +1889,10 @@ and the packed RGB body from the original XRGB storage.
   checks the raster extent and selects among these slots using only the
   sizes of released buffers. At most three backing files stay live.
   The no_std `td_widgets::present::Layout` supplies the pool size, stride
-  and pixel format for both XRGB frames and the ARGB cursor. Only the
-  first request borrows the file. The host retires the pool id after
-  sending the buffer creation and pool destruction requests.
+  and pixel format for both XRGB frames and the ARGB cursor. Only the SHM
+  pool creation request borrows the file. The no_std publisher reserves
+  the ids before sending and retires the pool id only after sending
+  the buffer creation and pool destruction requests.
   The no_std `BufferState` records the written frame before submission,
   marks it attached only on success and excludes pending scrubs from reuse.
   A submitted buffer is immutable until
