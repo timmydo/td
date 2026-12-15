@@ -947,6 +947,11 @@ fn run(admission: &td_engine::allocation::Alloc, args: &[String]) -> Result<i32,
             goals.push(a.clone());
         }
     }
+    let full = std::env::var_os("TD_CHECK_FULL").is_some();
+    if full && resume {
+        eprintln!("td-builder check: TD_CHECK_FULL is set — ignoring --resume");
+        resume = false;
+    }
     // The integration tier is no gate: it runs on the host, after the
     // gates, so it leaves the goals the sandbox is handed.
     let integration = goals.iter().any(|g| g == crate::integration::GOAL);
@@ -1007,7 +1012,7 @@ fn run(admission: &td_engine::allocation::Alloc, args: &[String]) -> Result<i32,
     drop(provision);
     let cold = if plan.cold {
         let _span = start(Phase::Preflight);
-        Some(crate::gate_bodies::prepare_cold_start(&root)?)
+        Some(crate::gate_bodies::prepare_cold_start(&root, resume)?)
     } else {
         None
     };
@@ -1050,18 +1055,8 @@ fn run(admission: &td_engine::allocation::Alloc, args: &[String]) -> Result<i32,
     // not in the sandbox toolchain) and forwarded so gate-run journals every
     // PASS; --resume additionally skips journaled-green gates for this exact
     // key. TD_CHECK_FULL forces everything, resume included.
-    if std::env::var("TD_CHECK_FULL").is_ok() && resume {
-        eprintln!("td-builder check: TD_CHECK_FULL is set — ignoring --resume");
-        resume = false;
-    }
-    let scope = check_scope(
-        std::env::var_os("TD_CHECK_FULL").is_some(),
-        std::env::var(CHECK_SCOPE_ENV).ok().as_deref(),
-    );
-    let defers = check_defers(
-        std::env::var_os("TD_CHECK_FULL").is_some(),
-        std::env::var_os(CHECK_DEFER_ENV).is_some(),
-    );
+    let scope = check_scope(full, std::env::var(CHECK_SCOPE_ENV).ok().as_deref());
+    let defers = check_defers(full, std::env::var_os(CHECK_DEFER_ENV).is_some());
     match tree_key(&root, Path::new(&tb)) {
         Some(key) => child_envs.push((
             s("TD_CHECK_TREE"),

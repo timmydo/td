@@ -135,6 +135,21 @@ whose origin is shared or unknown. This keeps toolchain and path
 differences out of the exact comparison. The evaluator can still reuse
 a shared build independently.
 
+With `--resume` (including `ready`), the cold leg can reuse one independent
+compilation from this checkout's `.td-build-cache/stage0-cold-compile-v1`.
+It still hides Guix and provisions the tools. In addition to the shared
+slot's input checks, the key binds the checkout path, provisioned PATH,
+invocation paths, resolved paths and contents of Cargo, rustc and the C
+compiler, and the running warm builder's digest. The checkout and cache
+directories must be user-owned without group or world write access.
+Only a cold build identical to that builder can populate the slot.
+A hit needs matching bytes, a static ELF and prior
+builder lineage. Every run places into an empty store and database and
+runs the sandbox checks. Plain checks and `TD_CHECK_FULL=1` compile the
+cold leg from scratch, dropping the old binary before the attempt.
+Use the latter after host changes such as a sysroot update that may
+leave the compiler executables unchanged.
+
 # Reusing passes
 
 ## Gate verdict journal

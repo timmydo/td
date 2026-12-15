@@ -814,7 +814,7 @@ pub(crate) fn target_linker_var(triple: &str) -> String {
 
 /// Produce a STAGE0 td-builder from the checked-in builder/ source using ONLY
 /// a host Rust toolchain — NO guix daemon, NO Guile, NO host shell. Writes
-/// OUT_DIR/bin/td-builder and returns its path. td-builder has ZERO external
+/// OUT_DIR/bin/td-builder and returns its path and origin. td-builder has ZERO external
 /// crate deps (std-only), so the OFFLINE `--frozen` build needs only
 /// rustc/cargo (+ a host cc to link the build script); it runs under a CLEARED
 /// environment with only the provisioned toolchain on PATH (the old `env -i`).
@@ -822,11 +822,12 @@ pub(crate) fn target_linker_var(triple: &str) -> String {
 /// Both target configurations require a static binary with no startup runtime
 /// closure. Musl uses its bundled linker; native td uses the declared C linker.
 /// The host build script links with the provisioned cc and is never placed.
-pub(crate) fn bootstrap_stage0(
+fn bootstrap_stage0(
     root: &Path,
     penv: &ProvisionEnv,
     out_dir: &Path,
-) -> Result<PathBuf, String> {
+    resume_cold: bool,
+) -> Result<(PathBuf, &'static str), String> {
     // Keep missing tools distinct from a compiler that failed.
     let rustpath = provision_rust(penv).map_err(|e| e.tagged())?;
     let ccpath = provision_cc(penv).map_err(|e| e.tagged())?;
@@ -849,6 +850,28 @@ pub(crate) fn bootstrap_stage0(
     let host_triple = rustc_host_triple(&rustc)?;
     let target = control_plane_target(penv);
     let flags = control_plane_flags(penv, &cc)?;
+    // Even a resumed cold placement provisions the toolchain with Guix
+    // hidden. Only the independent compilation can be reused.
+    let cold = if resume_cold {
+        shared::ColdBuild::new(root, penv, &bootpath, [&cargo, &rustc, &cc])
+    } else {
+        None
+    };
+    if let Some(cache) = &cold {
+        if let Some(path) = builder_lineage_dir()
+            .ok()
+            .and_then(|dir| cache.restore(out_dir, &dir))
+        {
+            eprintln!("td-builder: cold start: reused checkout compilation, placing afresh");
+            return Ok((path, "resumed"));
+        }
+        if out_dir.exists() {
+            std::fs::remove_dir_all(out_dir).map_err(|_| "clear cold build scratch")?;
+        }
+    }
+    if resume_cold {
+        shared::ColdBuild::invalidate(root)?;
+    }
     let build = Command::new(&cargo)
         .env_clear()
         .env("PATH", &bootpath)
@@ -916,7 +939,10 @@ pub(crate) fn bootstrap_stage0(
             smoke.status.code()
         ));
     }
-    Ok(dest)
+    if let Some(cache) = cold {
+        cache.publish(&dest);
+    }
+    Ok((dest, "built"))
 }
 
 /// The DERIVED builder-lineage registry dir (re #469 round-10 P0 #2): one
@@ -999,6 +1025,7 @@ enum Stage0Use {
     Standalone,
     Check,
     ColdBaseline,
+    ColdResume,
 }
 
 /// The memo, or WHY it could not be reused. A miss costs a compile, which in the
@@ -1481,6 +1508,15 @@ pub(crate) fn stage0_place(root: &Path, base: &Path) -> Result<String, String> {
     stage0_inner(root, base, Stage0Use::Standalone, &mut "")
 }
 
+/// Called by the warm builder only after entering the Guix-free namespace.
+pub(crate) fn cold_placement(root: &Path, base: &Path, resume: bool) -> Result<String, String> {
+    if shared::ColdBuild::prepare(root, resume, std::env::var_os("TD_CHECK_FULL").is_some())? {
+        stage0_inner(root, base, Stage0Use::ColdResume, &mut "")
+    } else {
+        stage0_place(root, base)
+    }
+}
+
 pub(crate) fn stage0_for_check(root: &Path, base: &Path, cold: bool) -> Result<String, String> {
     let started = std::time::Instant::now();
     let mut source = "failed";
@@ -1570,10 +1606,10 @@ fn stage0_inner(
                 std::fs::remove_dir_all(&s0_dir).map_err(|_| "clear stage0 scratch")?;
             }
             eprintln!(
-                "td-builder: stage0-place: rebuilding under {} — {why}",
+                "td-builder: stage0-place: preparing under {} — {why}",
                 base.display()
             );
-            (bootstrap_stage0(root, &penv, &s0_dir)?, "built")
+            bootstrap_stage0(root, &penv, &s0_dir, matches!(usage, Stage0Use::ColdResume))?
         }
     };
     if !is_exec(&s0) {
@@ -2486,6 +2522,8 @@ mod tests {
         std::fs::write(&meta, format!("fp1\n{cb}\nshared\n")).unwrap();
         assert!(cold().is_err());
         assert!(stage0_memo_hit(&meta, "fp1", &store, &db, Stage0Use::Check).is_ok());
+        std::fs::write(&meta, format!("fp1\n{cb}\nresumed\n")).unwrap();
+        assert!(cold().is_err());
         std::fs::write(&meta, format!("fp1\n{cb}\nbuilt\n")).unwrap();
         assert_eq!(cold().unwrap(), cb);
         // A CHANGED builder-source fingerprint must rebuild — and SAY so. A miss

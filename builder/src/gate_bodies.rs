@@ -3591,15 +3591,19 @@ fn daemon_budget(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// `td-builder stage0-place-without-guix EMPTY DEST`: in a private user and
+/// `td-builder stage0-place-without-guix EMPTY DEST [--resume]`: in a private user and
 /// mount namespace of its own, hide /var/guix behind the empty EMPTY, then place
 /// a stage0 into DEST. The mount dies with the namespace, so the verb cannot
 /// hide a host's /var/guix. A setup failure is exit 9, which the gate reports
 /// as such.
 pub fn stage0_place_without_guix(args: &[String]) -> ExitCode {
-    let (Some(empty), Some(dest), None) = (args.get(2), args.get(3), args.get(4)) else {
-        eprintln!("usage: td-builder stage0-place-without-guix EMPTY DEST");
-        return ExitCode::from(2);
+    let (empty, dest, resume) = match args {
+        [_, _, empty, dest] => (empty, dest, false),
+        [_, _, empty, dest, flag] if flag == "--resume" => (empty, dest, true),
+        _ => {
+            eprintln!("usage: td-builder stage0-place-without-guix EMPTY DEST [--resume]");
+            return ExitCode::from(2);
+        }
     };
     let empty = empty.as_str();
     let hide = || -> Result<(), String> {
@@ -3628,7 +3632,7 @@ pub fn stage0_place_without_guix(args: &[String]) -> ExitCode {
     }
     let placed = std::env::current_dir()
         .map_err(|e| format!("getcwd: {e}"))
-        .and_then(|root| crate::stage0::stage0_place(&root, Path::new(dest)));
+        .and_then(|root| crate::stage0::cold_placement(&root, Path::new(dest), resume));
     match placed {
         Ok(cb) => {
             println!("{cb}");
@@ -3668,7 +3672,7 @@ impl Drop for ColdPlacement {
 }
 
 /// Hold the scratch lock until the sandbox has inspected this placement.
-pub(crate) fn prepare_cold_start(root: &Path) -> Result<ColdPlacement, String> {
+pub(crate) fn prepare_cold_start(root: &Path, resume: bool) -> Result<ColdPlacement, String> {
     println!(
         ">> stage0-cold-start: a COLD stage0 placement works with guix state HIDDEN — same \
          path, same SELF-ONLY closure as the warm guix-host placement; an absent seed dir \
@@ -3707,7 +3711,7 @@ pub(crate) fn prepare_cold_start(root: &Path) -> Result<ColdPlacement, String> {
     let tbw = &warm.tb;
 
     println!(
-        ">> cold leg (the feature): fresh cache, /var/guix absent or hidden in a private \
+        ">> cold leg (the feature): fresh placement, /var/guix absent or hidden in a private \
          mount ns — the placement must need no guix db"
     );
     let cold = scratch.join("cold");
@@ -3719,6 +3723,9 @@ pub(crate) fn prepare_cold_start(root: &Path) -> Result<ColdPlacement, String> {
         .current_dir(root)
         .args(["stage0-place-without-guix", &empty_s, &cold_s])
         .stdin(Stdio::null());
+    if resume {
+        command.arg("--resume");
+    }
     let out = crate::spawn::past_a_busy_program(|| command.output())
         .map_err(|e| format!("FAIL: cannot spawn the cold leg: {e}"))?;
     let cold_err = String::from_utf8_lossy(&out.stderr).into_owned();

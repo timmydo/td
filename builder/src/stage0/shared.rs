@@ -1,5 +1,5 @@
-//! One last successful static build of each tool per user. A cache hit
-//! still goes through the worktree's own placement and memo publication.
+//! One last successful static build of each tool per user, plus a separate
+//! worktree-local cold compile. Hits still go through placement.
 
 use super::{control_plane_target, ProvisionEnv};
 use crate::sha256::{reader_digest, Sha256};
@@ -140,6 +140,128 @@ impl Drop for Unlink<'_> {
     }
 }
 
+/// A cold build never draws from or publishes to the cross-worktree
+/// slots. The running executable is the independently built warm baseline.
+pub(super) struct ColdBuild<'a> {
+    root: &'a Path,
+    env: &'a ProvisionEnv,
+    path: &'a str,
+    tools: [&'a Path; 3],
+    warm: [u8; 32],
+    slot: Slot,
+}
+
+impl<'a> ColdBuild<'a> {
+    fn location(root: &Path) -> Option<PathBuf> {
+        let dir = child(root, ".td-build-cache")?;
+        if !owned_dir(root) || !owned_dir(&dir) {
+            return None;
+        }
+        child(&dir, "stage0-cold-compile-v1")
+    }
+
+    // Under the cold placement lock, forget old bytes before a fresh
+    // attempt. A failing compile must leave nothing to resume.
+    pub(super) fn invalidate(root: &Path) -> Result<(), String> {
+        if let Some(path) = Self::location(root) {
+            match fs::remove_file(path) {
+                Ok(()) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(_) => return Err("could not invalidate previous cold compilation".into()),
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn prepare(root: &Path, resume: bool, full: bool) -> Result<bool, String> {
+        if resume && !full {
+            return Ok(true);
+        }
+        Self::invalidate(root)?;
+        Ok(false)
+    }
+
+    pub(super) fn new(
+        root: &'a Path,
+        env: &'a ProvisionEnv,
+        path: &'a str,
+        tools: [&'a Path; 3],
+    ) -> Option<Self> {
+        Self::from_baseline(root, env, path, tools, Path::new("/proc/self/exe"))
+    }
+
+    fn from_baseline(
+        root: &'a Path,
+        env: &'a ProvisionEnv,
+        path: &'a str,
+        tools: [&'a Path; 3],
+        baseline: &Path,
+    ) -> Option<Self> {
+        let warm = reader_digest(File::open(baseline).ok()?).ok()?;
+        let slot = Slot {
+            path: Self::location(root).or_else(|| {
+                eprintln!("td-builder: cold compile reuse requires a user-owned checkout and cache without group or world write access");
+                None
+            })?,
+            key: Self::digest(root, env, path, tools, &warm)?,
+            tool: Tool::Builder,
+        };
+        Some(Self {
+            root,
+            env,
+            path,
+            tools,
+            warm,
+            slot,
+        })
+    }
+
+    fn digest(
+        root: &Path,
+        env: &ProvisionEnv,
+        path: &str,
+        tools: [&Path; 3],
+        warm: &[u8; 32],
+    ) -> Option<[u8; 32]> {
+        let mut hash = Sha256::new();
+        hash.update(b"cold-compile-v1\0");
+        hash.update(&key(root, Tool::Builder, env)?);
+        hash.update(warm);
+        hash.update(root.as_os_str().as_encoded_bytes());
+        hash.update(b"\0");
+        hash.update(path.as_bytes());
+        for tool in tools {
+            hash.update(b"\0");
+            hash.update(tool.as_os_str().as_encoded_bytes());
+            hash.update(b"\0");
+            hash.update(fs::canonicalize(tool).ok()?.as_os_str().as_encoded_bytes());
+            hash.update(b"\0");
+            hash.update(&reader_digest(File::open(tool).ok()?).ok()?);
+        }
+        Some(hash.finalize())
+    }
+
+    fn valid(&self, binary: &Path) -> bool {
+        Self::digest(self.root, self.env, self.path, self.tools, &self.warm) == Some(self.slot.key)
+            && File::open(binary).and_then(reader_digest).ok() == Some(self.warm)
+    }
+
+    pub(super) fn restore(&self, base: &Path, lineage: &Path) -> Option<PathBuf> {
+        let binary = self.slot.restore_from(base, Some(lineage))?;
+        if self.valid(&binary) {
+            return Some(binary);
+        }
+        let _ = fs::remove_file(binary);
+        None
+    }
+
+    pub(super) fn publish(&self, binary: &Path) {
+        if self.valid(binary) {
+            let _ = self.slot.write(binary);
+        }
+    }
+}
+
 impl Slot {
     pub(super) fn for_check(root: &Path, env: &ProvisionEnv, tool: Tool) -> Option<Self> {
         if std::env::var_os("TD_CHECK_FULL").is_some() || super::refuse_runtime_host(env).is_err() {
@@ -186,6 +308,10 @@ impl Slot {
         if key(root, self.tool, env)? != self.key {
             return None;
         }
+        self.write(binary)
+    }
+
+    fn write(&self, binary: &Path) -> Option<()> {
         let lock = OpenOptions::new()
             .write(true)
             .create(true)
@@ -307,18 +433,115 @@ mod tests {
         assert_eq!(digest(&b, "c"), None);
     }
 
+    fn checkout() -> TempDir {
+        let root = super::super::tests::builder_fp_fixture("shared-slot");
+        fs::create_dir_all(root.join("builder/src/gate_defs")).unwrap();
+        for path in [".cargo/config.toml", "recipes/Cargo.toml"] {
+            let file = root.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "").unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn cold_compile_binds_checkout_baseline_and_toolchain() {
+        let a = checkout();
+        let b = checkout();
+        let env = ProvisionEnv::from_env(&a);
+        let d = TempDir::new("cold-inputs").unwrap();
+        let files = ["cargo", "rustc", "cc"].map(|name| d.join(name));
+        for file in &files {
+            fs::write(file, "tool").unwrap();
+        }
+        let tools = files.each_ref().map(PathBuf::as_path);
+        let digest =
+            |root: &Path, path, tools, warm| ColdBuild::digest(root, &env, path, tools, &warm);
+        let current = || digest(&a, "path", tools, [1; 32]);
+        let initial = current().unwrap();
+        assert_ne!(digest(&b, "path", tools, [1; 32]), Some(initial));
+        assert_ne!(digest(&a, "other", tools, [1; 32]), Some(initial));
+        assert_ne!(digest(&a, "path", tools, [2; 32]), Some(initial));
+        let mut swapped = tools;
+        swapped.swap(0, 1);
+        assert_ne!(digest(&a, "path", swapped, [1; 32]), Some(initial));
+        for file in tools {
+            fs::write(file, "changed").unwrap();
+            assert_ne!(current(), Some(initial));
+            fs::write(file, "tool").unwrap();
+        }
+        assert_eq!(current(), Some(initial));
+        let link = d.join("alias");
+        let mut linked = tools;
+        linked[0] = &link;
+        std::os::unix::fs::symlink(tools[0], &link).unwrap();
+        let first = digest(&a, "path", linked, [1; 32]).unwrap();
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(tools[1], &link).unwrap();
+        assert_ne!(digest(&a, "path", linked, [1; 32]), Some(first));
+        fs::write(a.join(".cargo/config.toml"), "changed").unwrap();
+        assert_ne!(current(), Some(initial));
+        fs::remove_file(&files[0]).unwrap();
+        assert_eq!(current(), None);
+    }
+
+    #[test]
+    fn cold_compile_requires_identical_bytes_and_drops_old_results_before_retry() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = checkout();
+        let cache = root.join(".td-build-cache");
+        fs::DirBuilder::new().mode(0o700).create(&cache).unwrap();
+        let env = ProvisionEnv::from_env(&root);
+        let d = TempDir::new("cold-place").unwrap();
+        let binary = d.join("builder");
+        let bytes = crate::elf_synth::synth_static_elf(true);
+        fs::write(&binary, &bytes).unwrap();
+        let open = || ColdBuild::from_baseline(&root, &env, "path", [&binary; 3], &binary);
+        let cold = open().unwrap();
+        let scratch = d.join("placement");
+        let registry = d.join("registry");
+        let placed = scratch.join("bin/td-builder");
+        fs::create_dir_all(placed.parent().unwrap()).unwrap();
+        let record = |contents: &[u8]| {
+            fs::write(&placed, contents).unwrap();
+            fs::set_permissions(&placed, fs::Permissions::from_mode(0o700)).unwrap();
+            let nar = crate::nar_hash_path(&scratch).unwrap();
+            super::super::record_builder_lineage_in(&registry, &nar, "test", "test").unwrap();
+            fs::remove_file(&placed).unwrap();
+        };
+        let mut other = bytes.clone();
+        other.push(0);
+        record(&other);
+        let different = d.join("other");
+        fs::write(&different, other).unwrap();
+        cold.publish(&different);
+        assert!(!cold.slot.path.exists());
+        cold.slot.write(&different).unwrap();
+        assert!(cold.slot.restore_from(&scratch, Some(&registry)).is_some());
+        assert!(cold.restore(&scratch, &registry).is_none());
+        assert!(!placed.exists());
+        record(&bytes);
+        for (resume, full) in [(false, false), (true, true)] {
+            cold.publish(&binary);
+            assert!(ColdBuild::prepare(&root, true, false).unwrap());
+            assert_eq!(cold.restore(&scratch, &registry).unwrap(), placed);
+            assert_eq!(fs::read(&placed).unwrap(), bytes);
+            assert!(!ColdBuild::prepare(&root, resume, full).unwrap());
+            assert!(!cold.slot.path.exists());
+        }
+        cold.publish(&binary);
+        fs::write(root.join(".cargo/config.toml"), "changed").unwrap();
+        assert!(cold.restore(&scratch, &registry).is_none());
+        assert!(!placed.exists());
+        ColdBuild::invalidate(&root).unwrap();
+        cold.publish(&binary);
+        assert!(!cold.slot.path.exists());
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(open().is_none());
+    }
+
     #[test]
     fn shared_builder_needs_the_matching_inputs_and_prior_lineage() {
-        let checkout = || {
-            let root = super::super::tests::builder_fp_fixture("shared-slot");
-            fs::create_dir_all(root.join("builder/src/gate_defs")).unwrap();
-            for path in [".cargo/config.toml", "recipes/Cargo.toml"] {
-                let file = root.join(path);
-                fs::create_dir_all(file.parent().unwrap()).unwrap();
-                fs::write(file, "").unwrap();
-            }
-            root
-        };
         let a = checkout();
         let b = checkout();
         let env = ProvisionEnv::from_env(&a);
