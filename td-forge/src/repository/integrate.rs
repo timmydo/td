@@ -1,5 +1,6 @@
 //! Local protected main and operator integration policy.
 use super::*;
+mod land;
 
 #[derive(Clone, Copy)]
 enum Scope {
@@ -62,12 +63,19 @@ fn arg(s: &std::ffi::OsStr) -> Result<&str, Failure> {
 }
 
 pub(crate) fn run(
-    admission: &impl Reservations,
+    admission: &(impl Reservations + Sync),
     command: &str,
     path: &Path,
     mut args: impl Iterator<Item = OsString>,
     mut out: impl Write,
 ) -> Result<(), Failure> {
+    if command == "land" {
+        let (Some(token), Some(id), None) = (args.next(), args.next(), args.next()) else {
+            return Err(Failure::Usage);
+        };
+        let token = checks::digest(arg(&token)?)?;
+        return land::run(admission, path, &token, arg(&id)?);
+    }
     if matches!(
         command,
         "candidate-bundle" | "candidate-diff" | "candidate-series" | "candidate-diff-series"
@@ -76,7 +84,7 @@ pub(crate) fn run(
             return Err(Failure::Usage);
         };
         let ticket = checks::digest(arg(&raw)?)?;
-        let (ticket, selected) = Ticket::load(admission, path, &ticket)?;
+        let (ticket, selected, ()) = Ticket::load(admission, path, &ticket, |_, _, _| Ok(()))?;
         return ticket.inspect(admission, selected, command, out);
     }
     if matches!(command, "approve" | "candidate-status") {
@@ -428,7 +436,14 @@ fn status(path: &Path, ticket: &[u8; 32], mut out: impl Write) -> Result<(), Fai
                 },
             )?;
             let approval = approved(db, ticket)?;
-            if !current {
+            let mut landed = false;
+            db.query("landed", &[Arg::Value(Bytes(ticket))], |_| {
+                landed = true;
+                Ok(())
+            })?;
+            if landed {
+                state = "landed";
+            } else if !current {
                 state = "stale";
             } else if let Some(p) = approval {
                 state = if state == "pass" && p.attempt == attempt && Some(p.evidence) == digest {
@@ -473,16 +488,17 @@ struct Ticket {
 }
 
 impl Ticket {
-    fn load(
+    fn load<T>(
         admission: &impl Reservations,
         path: &Path,
         ticket: &[u8; 32],
-    ) -> Result<(Self, Selected), Failure> {
+        check: impl FnOnce(&mut Db<'_>, u64, [u8; 32]) -> Result<T, Failure>,
+    ) -> Result<(Self, Selected, T), Failure> {
         connect(|db| {
             let objects = Objects::open(path, &db.ready.store_id, false)?;
             db.snapshot(|db| {
                 let (format, _) = current(db)?;
-                let (_, _, current) = eligibility(db, ticket)?;
+                let (revision, context, current) = eligibility(db, ticket)?;
                 if !current {
                     return Err(refs::Error::Stale.into());
                 }
@@ -493,17 +509,17 @@ impl Ticket {
                         td_alloc::string_in(admission, text(&r, i)?)
                             .map_err(|_| Failure::Refs(refs::Error::Allocation))
                     };
-                    let Some(Bytes(who)) = r.get(6) else {
+                    let Some(Bytes(who)) = r.get(5) else {
                         return Err(invalid().into());
                     };
                     result = Some(Self {
                         ready,
                         format,
                         topic: field(0)?,
-                        tip: field(2)?,
-                        through: Id::from_hex(format, text(&r, 3)?).ok_or_else(invalid)?,
-                        against: field(4)?,
-                        result: Id::from_hex(format, text(&r, 5)?).ok_or_else(invalid)?,
+                        tip: field(1)?,
+                        through: Id::from_hex(format, text(&r, 2)?).ok_or_else(invalid)?,
+                        against: field(3)?,
+                        result: Id::from_hex(format, text(&r, 4)?).ok_or_else(invalid)?,
                         who: td_alloc::copy_vec(admission, who)
                             .map_err(|_| refs::Error::Allocation)?,
                     });
@@ -520,6 +536,7 @@ impl Ticket {
                         submission,
                         target,
                     },
+                    check(db, revision, context)?,
                 ))
             })
         })

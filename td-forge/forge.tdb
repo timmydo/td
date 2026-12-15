@@ -119,6 +119,15 @@ table approvals {
     check (attempt > 0),
 }
 
+table landings {
+    ticket bytes(32),
+    generation u64,
+    primary key (ticket),
+    unique index by_generation (generation),
+    check (generation > 0),
+    foreign key (ticket) references approvals,
+}
+
 table decisions {
     revision u64,
     sequence u64,
@@ -369,6 +378,44 @@ command approve(ticket bytes(32), epoch bytes(16), result text(64),
 }
 
 query ticket(ticket bytes(32)) for forge {
-    select topic, revision, tip, through, against, result, who from candidates using by_ticket
+    select topic, tip, through, against, result, who from candidates using by_ticket
     where ticket = $ticket
+}
+
+query landed(ticket bytes(32)) for forge {
+    select generation from landings where ticket = $ticket
+}
+
+command land(ticket bytes(32), epoch bytes(16), result text(64), attempt u64, evidence bytes(32), g u64,
+             digest bytes(32), size u64, root bytes(32), prior u64, series u64) for forge {
+    require one approvals where ticket = $ticket and attempt = $attempt
+        and evidence = $evidence else stale;
+    require none landings where ticket = $ticket else stale;
+    require one candidates using by_ticket where ticket = $ticket and epoch = $epoch
+        and result = $result else stale;
+    let c = select topic, tip, revision, sequence, through, result, against, decision, policy, context
+        from candidates using by_ticket where ticket = $ticket;
+    require one branches where name = c.topic and submission = c.revision and tip = c.tip
+        and prepared = c.sequence and decision = c.decision and disposition = 'pending' else stale;
+    require one protection where singleton = 1 and version = c.policy else stale;
+    require one attempts where revision = c.revision and context = c.context and attempt = $attempt
+        and state = 'pass' and latest = true and evidence = $evidence else stale;
+    require one branches where name = 'refs/heads/main' and tip = c.against
+        and pack = $root and series = $prior and c.result = c.through
+        and ($series = 0 or ($prior = 0 and $series = $g)
+             or ($prior > 0 and $series = $prior and $g > $prior)) else stale;
+    insert external_objects (digest, size) values ($digest, $size) on conflict ignore;
+    require one external_objects where digest = $digest and size = $size else wrong_size;
+    let delta = select pack from branches where name = 'refs/heads/main' and $series > 0;
+    for part in delta {
+        insert increments (series, generation, pack) values ($series, $g, $digest);
+    }
+    update branches set tip = c.result, series = $series,
+        pack = case when $series > 0 then $root else $digest end where name = 'refs/heads/main';
+    insert events (generation, position, name, old_tip, new_tip, pack, series)
+        values ($g, 0, 'refs/heads/main', c.against, c.result,
+            case when $series > 0 then $root else $digest end, $series);
+    insert landings (ticket, generation) values ($ticket, $g);
+    update branches set submission = 0, prepared = 0, decision = 0, disposition = 'pending'
+        where name = c.topic and tip = c.through;
 }

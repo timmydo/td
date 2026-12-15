@@ -329,7 +329,7 @@ Forking trusts the existing metadata and neither copies nor revalidates
 pack files. Damage blocks a fetch that includes the file and fails
 a scrub of the affected snapshot.
 
-Only a single-branch push can extend a series. Require the
+A single-branch push or a protected landing can extend a series. Require the
 advertised root and series as well as the tip at commit so a replacement
 that restores the same commit cannot attach an update to different
 pack bytes. Read `increments` in generation order for that series,
@@ -844,6 +844,23 @@ Defer or request changes to withdraw approval. Returning to pending
 requires another preparation and fresh approval. Inspect status after
 a lost reply. Approval alone changes no refs and has no network or
 worker interface. Restrict the operator role to the human integrator.
+
+### Local landing
+
+`land REPO TICKET RESULT` accepts the exact approved fast-forward
+result. Reconstruct the pinned candidate privately and verify its pack
+against the current main snapshot with the native receiver. Install the
+immutable bytes before the transaction. A race can leave unreferenced
+bytes under the same collection rules as a push.
+
+Recheck the approval, latest pass and every approval guard inside
+the transaction advancing main. Also pin the root and increment series.
+Record the ref event and the ticket at that generation atomically. Keep
+the topic ref. Retire a complete submission from the inbox, or leave the
+same submission active after a prefix, with its preparation counter
+intact. The remainder needs another preparation and approval. Check
+`candidate-status` for `landed` after a lost reply. A duplicate request
+cannot advance main twice. This operation contacts no remotes.
 
 ### Private review triage
 

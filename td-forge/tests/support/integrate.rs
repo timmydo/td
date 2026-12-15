@@ -67,7 +67,10 @@ struct Plan {
     context: String,
 }
 fn prepare(f: &Fixture, pin: &str, base: &str, last: &str, prev: &str) -> Plan {
-    let row = f.run(&["prepare", "repo", TOPIC, pin, base, last, WHO, prev]);
+    plan_on(f, TOPIC, pin, base, last, prev)
+}
+fn plan_on(f: &Fixture, topic: &str, pin: &str, base: &str, last: &str, prev: &str) -> Plan {
+    let row = f.run(&["prepare", "repo", topic, pin, base, last, WHO, prev]);
     let fields: Vec<_> = row.split_whitespace().collect();
     let [n, token, through, against, candidate, tree, _, _, _, _, ctx]: &[&str; 11] =
         fields.as_slice().try_into().unwrap();
@@ -78,7 +81,7 @@ fn prepare(f: &Fixture, pin: &str, base: &str, last: &str, prev: &str) -> Plan {
     assert_eq!(tree.len(), base.len());
     assert_eq!(ctx.len(), 64);
     assert!(f
-        .run(&["candidate-log", "repo", TOPIC, pin])
+        .run(&["candidate-log", "repo", topic, pin])
         .ends_with(&row));
     Plan {
         ticket: token.to_string(),
@@ -159,12 +162,15 @@ impl Plan {
         f.run(&["candidate-status", "repo", &self.ticket])
     }
     fn pass(&self, f: &Fixture, pin: &str, previous: u64) {
+        self.pass_on(f, TOPIC, pin, previous)
+    }
+    fn pass_on(&self, f: &Fixture, topic: &str, pin: &str, previous: u64) {
         let next = (previous + 1).to_string();
         assert_eq!(
             f.run(&[
                 "start-check",
                 "repo",
-                TOPIC,
+                topic,
                 pin,
                 &self.context,
                 &previous.to_string()
@@ -174,7 +180,7 @@ impl Plan {
         f.run(&[
             "finish-check",
             "repo",
-            TOPIC,
+            topic,
             pin,
             &self.context,
             &next,
@@ -322,4 +328,213 @@ fn inspect_recorded_inputs_after_restart() {
         f.reject(&["candidate-bundle", "repo", &p.ticket]);
         f.reject(&["candidate-diff", "repo", &p.ticket]);
     }
+}
+
+impl Plan {
+    fn land(&self) -> [&str; 4] {
+        ["land", "repo", &self.ticket, &self.tip]
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn land_approved_once_and_preserve_topic() {
+    for format in ["sha1", "sha256"] {
+        let (mut f, base) = start(format, "topic");
+        fs::write(f.scratch.join("data"), "important").unwrap();
+        f.git(&["add", "data"]);
+        let tip = f.submit("work");
+        let pin = format!("3:{tip}");
+        f.run(&["mark-review", "repo", TOPIC, &pin, "0", "deferred"]);
+        f.run(&["mark-review", "repo", TOPIC, &pin, "1", "pending"]);
+        let p = prepare(&f, &pin, &base, &tip, "0");
+        f.reject(&["land", "/dev/null", &p.ticket, &tip]);
+        let before = f.run(&["ref-log", "repo"]);
+        f.reject(&p.land());
+        p.pass(&f, &pin, 0);
+        f.reject(&p.land());
+        p.approve(&f, "1");
+        f.reject(&["land", "repo", &p.ticket, &base]);
+        assert_eq!(f.run(&["ref-log", "repo"]), before);
+        let history = |f: &Fixture| {
+            [
+                f.run(&["review-log", "repo", TOPIC, &pin]),
+                f.run(&["candidate-log", "repo", TOPIC, &pin]),
+                f.run(&["check-log", "repo", TOPIC, &pin, &p.context]),
+            ]
+        };
+        let logged = history(&f);
+        assert_eq!(logged[0].lines().count(), 2);
+        assert!(logged[1].contains(" 2 1 topic "));
+        f.db.restart();
+        f.run(&p.land());
+        assert_eq!(logged, history(&f));
+        f.db.restart();
+        assert_eq!(p.status(&f), format!("landed 1 {EVIDENCE} 1 {EVIDENCE}\n"));
+        f.reject(&p.land());
+        assert_eq!(
+            f.run(&["ref-log", "repo"]),
+            format!("{before}4 {MAIN} {base} {tip}\n")
+        );
+        assert_eq!(f.run(&["inbox", "repo"]), "");
+        assert_eq!(
+            f.run(&["show-ref", "repo"]),
+            format!("{tip} {MAIN}\n{tip} {TOPIC}\n")
+        );
+        f.run(&["fsck", "repo", MAIN, &tip]);
+        assert_eq!(
+            f.run(&["cat-path", "repo", MAIN, &tip, "data"]),
+            "important"
+        );
+        f.run(&["fork-ref", "repo", MAIN, &tip, "refs/heads/next"]);
+        f.run(&["fsck", "repo", "refs/heads/next", &tip]);
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn land_prefix_racing_and_require_fresh_approval() {
+    let (f, base) = start("sha1", "topic");
+    let first = f.submit("one");
+    let tip = f.submit("two");
+    let pin = format!("4:{tip}");
+    let p = prepare(&f, &pin, &base, &first, "0");
+    p.pass(&f, &pin, 0);
+    p.approve(&f, "1");
+    p.pass(&f, &pin, 1);
+    f.reject(&p.land());
+    let q = prepare(&f, &pin, &base, &first, "1");
+    q.approve(&f, "2");
+    f.race(&q.land());
+    assert!(f.run(&["inbox", "repo"]).contains(&tip));
+    let r = prepare(&f, &pin, &first, &tip, "2");
+    assert_eq!(r.status(&f), "unchecked 0 - 0 -\n");
+    r.pass(&f, &pin, 0);
+    r.approve(&f, "1");
+    f.run(&r.land());
+    assert!(f.run(&["inbox", "repo"]).is_empty());
+    f.run(&["fsck", "repo", MAIN, &tip]);
+}
+
+fn advance_main(f: &Fixture, base: &str, revision: u64) -> String {
+    const OTHER: &str = "refs/heads/work/other";
+    f.run(&["fork-ref", "repo", MAIN, base, OTHER]);
+    f.git(&["checkout", "-b", "other", base]);
+    fs::write(f.scratch.join("upstream"), "independent").unwrap();
+    f.git(&["add", "upstream"]);
+    f.git(&["commit", "-m", "upstream"]);
+    let root = f.scratch.path();
+    let receive = format!(r#"--receive-pack="$TD_FORGE_TEST" receive-pack {OTHER}"#);
+    let url = format!("file://{}/repo", root.display());
+    git_run(
+        root,
+        &["push", &receive, &url, &format!("HEAD:{OTHER}")],
+        f.db.run(),
+    );
+    let tip = f.git(&["rev-parse", "HEAD"]);
+    let pin = format!("{revision}:{tip}");
+    let p = plan_on(f, OTHER, &pin, base, &tip, "0");
+    p.pass_on(f, OTHER, &pin, 0);
+    p.approve(f, "1");
+    f.run(&p.land());
+    f.git(&["checkout", "work"]);
+    tip
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn retarget_approval_and_check_scope() {
+    for (format, scope) in [("sha1", "topic"), ("sha256", "candidate")] {
+        let (mut f, base) = start(format, scope);
+        fs::write(f.scratch.join("work"), "local").unwrap();
+        f.git(&["add", "work"]);
+        let tip = f.submit("work");
+        let pin = format!("3:{tip}");
+        let p = prepare(&f, &pin, &base, &tip, "0");
+        p.pass(&f, &pin, 0);
+        p.approve(&f, "1");
+        let onto = advance_main(&f, &base, 5);
+        f.reject(&p.land());
+        assert!(p.status(&f).starts_with("stale "));
+        let q = prepare(&f, &pin, &onto, &tip, "1");
+        assert_ne!(q.tip, tip);
+        assert_eq!(q.context == p.context, scope == "topic");
+        f.db.restart();
+        for cmd in ["diff", "diff-series", "series", "bundle"] {
+            let explicit = format!("landing-{cmd}");
+            let mut args = vec![&explicit[..], "repo", TOPIC, &pin, MAIN, &onto, &tip];
+            if matches!(cmd, "series" | "bundle") {
+                args.push(WHO);
+            }
+            if cmd == "bundle" {
+                args.push(&q.tip);
+            }
+            let raw = f.command(&args).output().unwrap();
+            let ticket = f
+                .command(&[&format!("candidate-{cmd}"), "repo", &q.ticket])
+                .output()
+                .unwrap();
+            assert!(raw.status.success() && ticket.status.success());
+            assert_eq!(raw.stdout, ticket.stdout);
+            if cmd == "series" {
+                assert!(String::from_utf8(ticket.stdout).unwrap().contains(WHO));
+            }
+        }
+        if scope == "candidate" {
+            assert_eq!(q.status(&f), "unchecked 0 - 0 -\n");
+            q.pass(&f, &pin, 0);
+        } else {
+            assert!(q.status(&f).starts_with("pass 1 "));
+        }
+        f.reject(&q.land());
+        f.reject(&["approve", "repo", &q.ticket, &tip, "1", EVIDENCE]);
+        q.approve(&f, "1");
+    }
+}
+
+#[test]
+fn integration_syntax_precedes_database_access() {
+    let id = "a".repeat(40);
+    let pin = format!("3:{id}");
+    for args in [
+        &[
+            "prepare",
+            "repo",
+            TOPIC,
+            &pin,
+            &id,
+            &id,
+            WHO,
+            "18446744073709551615",
+        ][..],
+        &["prepare", "repo", TOPIC, &pin, &id, &id, "bad", "0"],
+        &["candidate-log", "repo", TOPIC, &pin, "extra"],
+        &["candidate-status", "repo", "bad"],
+        &["candidate-diff", "repo", SUITE, "extra"],
+        &["approve", "repo", SUITE, &id, "0", EVIDENCE],
+        &["land", "repo", SUITE, "bad"],
+    ] {
+        let r = Command::new(SERVER)
+            .env_remove("TD_FORGE_RUN")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            !r.status.success() && r.stderr.starts_with(b"usage:"),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn require_protection_before_preparing() {
+    let f = Fixture::new("sha1");
+    let base = f.git(&["rev-parse", "HEAD"]);
+    f.run(&["fork-ref", "repo", MAIN, &base, TOPIC]);
+    let tip = f.submit("one");
+    let pin = format!("3:{tip}");
+    f.reject(&["prepare", "repo", TOPIC, &pin, &base, &tip, WHO, "0"]);
+    f.reject(&["candidate-log", "/dev/null", TOPIC, &pin]);
+    assert!(f.run(&["candidate-log", "repo", TOPIC, &pin]).is_empty());
 }
