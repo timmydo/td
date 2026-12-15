@@ -344,6 +344,21 @@ fn inspect_recorded_inputs_after_restart() {
 }
 
 impl Plan {
+    fn export(&self, f: &Fixture) -> Vec<u8> {
+        let r = f
+            .command(&["landed-bundle", "repo", &self.ticket, &self.tip])
+            .output()
+            .unwrap();
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        fs::write(f.scratch.join("full.bundle"), &r.stdout).unwrap();
+        f.git(&["bundle", "verify", "full.bundle"]);
+        assert_eq!(
+            f.git(&["bundle", "list-heads", "full.bundle"]),
+            format!("{} {MAIN}", self.tip)
+        );
+        r.stdout
+    }
+
     fn land(&self) -> [&str; 4] {
         ["land", "repo", &self.ticket, &self.tip]
     }
@@ -390,6 +405,7 @@ fn land_approved_once_and_preserve_topic() {
             format!("{before}4 {MAIN} {base} {tip}\n")
         );
         assert_eq!(f.run(&["inbox", "repo"]), "");
+        p.export(&f);
         assert_eq!(
             f.run(&["show-ref", "repo"]),
             format!("{tip} {MAIN}\n{tip} {TOPIC}\n")
@@ -543,6 +559,8 @@ fn integration_syntax_precedes_database_access() {
             "approve", "repo", SUITE, &id, "1", EVIDENCE, "1", SUITE, "extra",
         ],
         &["queue", "repo", "extra"],
+        &["landed-bundle", "repo", SUITE, "bad"],
+        &["landed-bundle", "repo", SUITE, &id, "extra"],
         &["landing-log", "repo", "01"],
         &["landing-log", "repo", "18446744073709551616"],
         &["landing-log", "repo", "0", "extra"],
@@ -584,6 +602,9 @@ fn rewritten_prefix_follows_its_source_history() {
     p.pass(&f, &pin, 0);
     p.approve(&f, "1");
     f.run(&p.land());
+    assert_ne!(p.tip, first);
+    f.reject(&["landed-bundle", "repo", &p.ticket, &first]);
+    p.export(&f);
     let fork = "refs/heads/work/copy";
     f.run(&["fork-ref", "repo", TOPIC, &first, fork]);
     let mut tip = f.submit("two");
@@ -753,7 +774,15 @@ fn inherit_full_snapshot_but_keep_independent_series() {
             );
         }
         assert_eq!(files(), before);
+        let public = p.export(&f);
         let previous = files();
+        let increment = previous.iter().find(|file| *file != &root).unwrap();
+        let original = fs::read(increment).unwrap();
+        let mut bad = original.clone();
+        *bad.get_mut(12).unwrap() ^= 1;
+        fs::write(increment, bad).unwrap();
+        f.reject(&["landed-bundle", "repo", &p.ticket, &tip]);
+        fs::write(increment, original).unwrap();
         let next = f.submit("later");
         f.run(&["fsck", "repo", MAIN, &tip]);
         let pin = format!("6:{next}");
@@ -784,6 +813,16 @@ fn inherit_full_snapshot_but_keep_independent_series() {
         }
         assert_eq!(files(), before);
         f.run(&["fsck", "repo", MAIN, &next]);
+        let inherited = q.export(&f);
+        let prefix = f.submit("prefix");
+        let more = f.submit("more");
+        let pin = format!("9:{more}");
+        let r = prepare(&f, &pin, &next, &prefix, "0");
+        r.pass(&f, &pin, 0);
+        r.approve(&f, "1");
+        f.run(&r.land());
+        assert_eq!(q.export(&f), inherited);
+        assert_eq!(p.export(&f), public);
     }
 }
 
@@ -799,6 +838,7 @@ fn landing_pages_survive_main_checkpoint() {
     let tip = f.push();
     let pin = format!("3:{tip}");
     let mut expected = String::new();
+    let mut early = None;
     for (n, last) in steps.iter().enumerate() {
         let p = prepare(&f, &pin, &onto, last, &n.to_string());
         p.pass(&f, &pin, 0);
@@ -811,8 +851,16 @@ fn landing_pages_survive_main_checkpoint() {
             p.ticket,
             p.context
         ));
+        if n == 64 {
+            p.export(&f);
+        }
+        if n == 0 {
+            early = Some((p.export(&f), p));
+        }
         onto = last.clone();
     }
+    let (bytes, p) = early.unwrap();
+    assert_eq!(p.export(&f), bytes);
     assert_eq!(f.run(&["landing-log", "repo", "0"]), expected);
     assert_eq!(
         f.run(&["landing-log", "repo", "35"]),
@@ -899,7 +947,9 @@ fn restore_retains_landings_but_invalidates_pending_authority() {
     };
     let old = records(&f);
     let before = f.run(&["landing-log", "repo"]);
+    let public = p.export(&f);
     f.db.restore(f.scratch.path());
+    assert_eq!(p.export(&f), public);
     assert_eq!(f.run(&["queue", "repo"]).matches("1 stale ").count(), 2);
     assert_eq!(before, f.run(&["landing-log", "repo"]));
     assert_eq!(p.status(&f), format!("landed 1 {EVIDENCE} 1 {EVIDENCE}\n"));
@@ -1138,4 +1188,75 @@ fn queue_tracks_each_tickets_own_checks_and_current_main() {
     assert!(queue().contains("pending 1 stale "));
     f.reject(&["queue", "/dev/null"]);
     check_full(&f.db, f.scratch.path(), &["queue", "repo"]);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn landed_bundle_contains_only_the_exact_public_history() {
+    for format in ["sha1", "sha256"] {
+        let (mut f, base) = start(format, "topic");
+        fs::write(f.scratch.join("approved"), "publish").unwrap();
+        f.git(&["add", "approved"]);
+        let root = packs(f.scratch.path()).pop().unwrap();
+        let first = f.submit("one");
+        fs::write(f.scratch.join("pending"), "private").unwrap();
+        f.git(&["add", "pending"]);
+        let tip = f.submit("two");
+        let pin = format!("4:{tip}");
+        let p = prepare(&f, &pin, &base, &first, "0");
+        p.pass(&f, &pin, 0);
+        p.approve(&f, "1");
+        let export = ["landed-bundle", "repo", &p.ticket, &first];
+        f.reject(&export);
+        f.run(&p.land());
+        let before = f.command(&export).output().unwrap();
+        assert!(
+            before.status.success(),
+            "{}",
+            String::from_utf8_lossy(&before.stderr)
+        );
+        f.reject(&["landed-bundle", "repo", &p.ticket, &tip]);
+        f.reject(&["landed-bundle", "repo", SUITE, &first]);
+        f.reject(&["landed-bundle", "/dev/null", &p.ticket, &first]);
+        let original = fs::read(&root).unwrap();
+        let mut bad = original.clone();
+        *bad.get_mut(12).unwrap() ^= 1;
+        fs::write(&root, bad).unwrap();
+        f.reject(&export);
+        fs::write(root, original).unwrap();
+        let path = f.scratch.join("publish.bundle");
+        fs::write(path, &before.stdout).unwrap();
+        f.run(&["verify-bundle", "publish.bundle"]);
+        f.git(&["bundle", "verify", "publish.bundle"]);
+        assert_eq!(
+            f.git(&["bundle", "list-heads", "publish.bundle"]),
+            format!("{first} {MAIN}")
+        );
+        f.run(&["import-bundle", "publish.bundle", "snapshot"]);
+        let url = format!("file://{}/snapshot", f.scratch.path().display());
+        git_run(
+            f.scratch.path(),
+            &["clone", "--bare", UPLOAD, &url, "served"],
+            Path::new(""),
+        );
+        let served = f.scratch.join("served");
+        assert_eq!(git(&served, &["show-ref"]), format!("{first} {MAIN}\n"));
+        assert_eq!(git(&served, &["show", "main:approved"]), "publish");
+        for id in [&tip, &f.git(&["rev-parse", "HEAD:pending"])] {
+            assert!(!git_output(&served, &["cat-file", "-e", id], Path::new(""))
+                .status
+                .success());
+        }
+        git(&served, &["fsck", "--strict"]);
+        let q = prepare(&f, &pin, &first, &tip, "1");
+        q.pass(&f, &pin, 0);
+        q.approve(&f, "1");
+        f.run(&q.land());
+        f.run(&["update-refs", "repo", TOPIC, &tip, "-"]);
+        f.db.restart();
+        let after = f.command(&export).output().unwrap();
+        assert!(after.status.success());
+        assert_eq!(after.stdout, before.stdout);
+        check_full(&f.db, f.scratch.path(), &export);
+    }
 }

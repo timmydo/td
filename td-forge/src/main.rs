@@ -185,6 +185,7 @@ enum Failure {
     MissingBranch,
     MissingSubmission,
     MissingCandidate,
+    MissingLanding,
     StaleTip,
     MergeCommit,
     NoSelection,
@@ -282,6 +283,7 @@ fn run() -> Result<(), Failure> {
         op @ ("land"
         | "queue"
         | "landing-log"
+        | "landed-bundle"
         | "candidate-bundle"
         | "candidate-diff"
         | "candidate-diff-series"
@@ -568,6 +570,7 @@ fn main() -> ExitCode {
                 Failure::Pack(e) => writeln!(err, "td-forge: pack rejected ({e:?})"),
                 Failure::Refs(e) => writeln!(err, "td-forge: repository transaction rejected ({e:?})"),
                 Failure::BadBranch => writeln!(err, "td-forge: invalid branch name"),
+                Failure::MissingLanding => writeln!(err, "td-forge: no completed landing for this ticket"),
                 Failure::MissingCandidate => writeln!(err, "td-forge: candidate not found for this ticket"),
                 Failure::MissingSubmission => writeln!(err, "td-forge: submission not found for this topic, revision and tip"),
                 Failure::MissingBranch => writeln!(err, "td-forge: branch not found"),
@@ -584,7 +587,7 @@ fn main() -> ExitCode {
                 Failure::CheckStarted(e) => writeln!(err, "td-forge: check started but attempt delivery failed ({e}), inspect check-log before retrying"),
                 Failure::Prepared(e) => writeln!(err, "td-forge: candidate committed but status delivery failed ({e}), inspect candidate-log"),
                 Failure::Committed(e) => writeln!(err, "td-forge: branch committed but status delivery failed ({e}), check ref-log and show-ref"),
-                Failure::Usage => writeln!(err, "usage: td-forge upload-pack FILE|DIR | verify-bundle FILE | import-bundle FILE DIR | cat-object DIR ID | cat-path REPO REF EXPECTED PATH | cat-paths REPO REF EXPECTED PATH... | cat-blobs REPO REF EXPECTED ID... | diff-paths REPO REF EXPECTED BASE | diff-commit REPO REF EXPECTED COMMIT | diff-series REPO REF EXPECTED BASE | landing-trees|landing-diff|landing-diff-series REPO TOPIC REV:TIP TARGET AGAINST THROUGH | landing-series REPO TOPIC REV:TIP TARGET AGAINST THROUGH COMMITTER | landing-bundle REPO TOPIC REV:TIP TARGET AGAINST THROUGH COMMITTER CANDIDATE | review-base REPO TOPIC EXPECTED TARGET AGAINST | review-overlap REPO TOPIC EXPECTED TARGET AGAINST | series REPO REF EXPECTED BASE | init REPO sha1|sha256 | update-refs REPO REF OLD BUNDLE [REF OLD BUNDLE ...] | fork-ref REPO SOURCE EXPECTED TOPIC | fsck REPO REF EXPECTED | show-ref REPO | ref-log REPO | inbox REPO | queue REPO | submission-log REPO TOPIC | landing-log REPO [AFTER] | land REPO TICKET RESULT | candidate-bundle|candidate-diff|candidate-diff-series|candidate-series REPO TICKET | approve REPO TICKET RESULT ATTEMPT EVIDENCE [RECORD_ATTEMPT RECORD_EVIDENCE] | candidate-status REPO TICKET | prepare REPO TOPIC REV:TIP AGAINST THROUGH COMMITTER PREVIOUS | candidate-log REPO TOPIC REV:TIP | main-policy REPO | protect-main REPO EXPECTED PREVIOUS topic|candidate|split SUITE | start-check REPO TOPIC REV:TIP CONTEXT PREVIOUS | finish-check REPO TOPIC REV:TIP CONTEXT ATTEMPT pass|fail EVIDENCE | check-status REPO TOPIC REV:TIP CONTEXT | check-log REPO TOPIC REV:TIP CONTEXT | triage REPO CONTEXT | mark-review REPO TOPIC REV:TIP PREVIOUS pending|deferred|changes|rejected | review-log REPO TOPIC REV:TIP | upload-ref REF REPO | receive-pack REF REPO"),
+                Failure::Usage => writeln!(err, "usage: td-forge upload-pack FILE|DIR | verify-bundle FILE | import-bundle FILE DIR | cat-object DIR ID | cat-path REPO REF EXPECTED PATH | cat-paths REPO REF EXPECTED PATH... | cat-blobs REPO REF EXPECTED ID... | diff-paths REPO REF EXPECTED BASE | diff-commit REPO REF EXPECTED COMMIT | diff-series REPO REF EXPECTED BASE | landing-trees|landing-diff|landing-diff-series REPO TOPIC REV:TIP TARGET AGAINST THROUGH | landing-series REPO TOPIC REV:TIP TARGET AGAINST THROUGH COMMITTER | landing-bundle REPO TOPIC REV:TIP TARGET AGAINST THROUGH COMMITTER CANDIDATE | review-base REPO TOPIC EXPECTED TARGET AGAINST | review-overlap REPO TOPIC EXPECTED TARGET AGAINST | series REPO REF EXPECTED BASE | init REPO sha1|sha256 | update-refs REPO REF OLD BUNDLE [REF OLD BUNDLE ...] | fork-ref REPO SOURCE EXPECTED TOPIC | fsck REPO REF EXPECTED | show-ref REPO | ref-log REPO | inbox REPO | queue REPO | submission-log REPO TOPIC | landed-bundle REPO TICKET RESULT | landing-log REPO [AFTER] | land REPO TICKET RESULT | candidate-bundle|candidate-diff|candidate-diff-series|candidate-series REPO TICKET | approve REPO TICKET RESULT ATTEMPT EVIDENCE [RECORD_ATTEMPT RECORD_EVIDENCE] | candidate-status REPO TICKET | prepare REPO TOPIC REV:TIP AGAINST THROUGH COMMITTER PREVIOUS | candidate-log REPO TOPIC REV:TIP | main-policy REPO | protect-main REPO EXPECTED PREVIOUS topic|candidate|split SUITE | start-check REPO TOPIC REV:TIP CONTEXT PREVIOUS | finish-check REPO TOPIC REV:TIP CONTEXT ATTEMPT pass|fail EVIDENCE | check-status REPO TOPIC REV:TIP CONTEXT | check-log REPO TOPIC REV:TIP CONTEXT | triage REPO CONTEXT | mark-review REPO TOPIC REV:TIP PREVIOUS pending|deferred|changes|rejected | review-log REPO TOPIC REV:TIP | upload-ref REF REPO | receive-pack REF REPO"),
             };
             ExitCode::FAILURE
         }

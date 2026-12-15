@@ -114,12 +114,18 @@ fn branch(
     read_head(admission, db, format, name, None)
 }
 
+#[derive(Clone, Copy)]
+enum Historical {
+    Submission(u64),
+    Landing(u64),
+}
+
 fn read_head(
     admission: &impl Reservations,
     db: &mut Db<'_>,
     format: Format,
     name: &str,
-    at: Option<u64>,
+    at: Option<Historical>,
 ) -> Result<Option<Head>, Failure> {
     let mut tip = None;
     let load = |row: Row<'_>| {
@@ -143,14 +149,22 @@ fn read_head(
         Ok(())
     };
     let name = Arg::Value(Text(name));
-    if let Some(g) = at {
-        db.query("submission", &[Arg::Value(Uint(g)), name], load)?;
-    } else {
-        db.query("branch", &[name], load)?;
-    }
+    let through = match at {
+        Some(Historical::Submission(g)) => {
+            db.query("submission", &[Arg::Value(Uint(g)), name], load)?;
+            g
+        }
+        Some(Historical::Landing(g)) => {
+            db.query("main_at", &[Arg::Value(Uint(g))], load)?;
+            g
+        }
+        None => {
+            db.query("branch", &[name], load)?;
+            u64::MAX
+        }
+    };
     if let Some(head) = tip.as_mut().filter(|h| h.series != 0) {
         let mut last = None;
-        let through = at.unwrap_or(u64::MAX);
         db.query(
             "parts",
             &[Arg::Value(Uint(head.series)), Arg::Value(Uint(through))],
@@ -528,11 +542,12 @@ fn selected(
         let objects = Objects::open(path, &db.ready.store_id, false)?;
         db.snapshot(|db| {
             let (format, _) = current(db)?;
-            let head = read_head(admission, db, format, name, at)?.ok_or(if at.is_some() {
-                Failure::MissingSubmission
-            } else {
-                Failure::MissingBranch
-            })?;
+            let head = read_head(admission, db, format, name, at.map(Historical::Submission))?
+                .ok_or(if at.is_some() {
+                    Failure::MissingSubmission
+                } else {
+                    Failure::MissingBranch
+                })?;
             Ok((objects, format, head))
         })
     })

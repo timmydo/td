@@ -87,12 +87,19 @@ pub(crate) fn run(
         };
         return land::history(path, after, out);
     }
-    if command == "land" {
+    if matches!(command, "land" | "landed-bundle") {
         let (Some(token), Some(id), None) = (args.next(), args.next(), args.next()) else {
             return Err(Failure::Usage);
         };
         let token = checks::digest(arg(&token)?)?;
-        return land::run(admission, path, &token, arg(&id)?);
+        let id = arg(&id)?;
+        if Id::from_hex(Format::Sha1, id).is_none() && Id::from_hex(Format::Sha256, id).is_none() {
+            return Err(Failure::Usage);
+        }
+        if command == "landed-bundle" {
+            return land::bundle(admission, path, &token, id, out);
+        }
+        return land::run(admission, path, &token, id);
     }
     if matches!(
         command,

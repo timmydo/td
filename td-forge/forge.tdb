@@ -471,3 +471,10 @@ query queued(revision u64, sequence u64) for forge {
     select ticket, through, result, context from candidates
     where revision = $revision and sequence = $sequence
 }
+
+
+query main_at(g u64) for forge {
+    select new_tip, pack, series from events
+    where generation = $g and position = 0
+        and name = 'refs/heads/main' and submitted = false
+}

@@ -80,11 +80,6 @@ pub(super) fn run(
     token: &[u8; 32],
     result: &str,
 ) -> Result<(), Failure> {
-    if Id::from_hex(Format::Sha1, result).is_none()
-        && Id::from_hex(Format::Sha256, result).is_none()
-    {
-        return Err(Failure::Usage);
-    }
     let (ticket, selected, pass) =
         Ticket::load(admission, path, token, |db, revision, context, split| {
             Checks::read(db, revision, &context, token, split)?
@@ -190,5 +185,41 @@ pub(super) fn history(path: &Path, mut after: u64, mut out: impl Write) -> Resul
             }
         })
     })?;
+    Ok(out.flush()?)
+}
+
+pub(super) fn bundle(
+    admission: &(impl Reservations + Sync),
+    path: &Path,
+    ticket: &[u8; 32],
+    expected: &str,
+    mut out: impl Write,
+) -> Result<(), Failure> {
+    let (objects, format, head) = connect(|db| {
+        let objects = Objects::open(path, &db.ready.store_id, false)?;
+        db.snapshot(|db| {
+            let (format, _) = current(db)?;
+            let mut at = None;
+            db.query("landed", &[Arg::Value(Bytes(ticket))], |r| {
+                at = Some(Historical::Landing(number(&r, 0)?));
+                Ok(())
+            })?;
+            let at = at.ok_or(Failure::MissingLanding)?;
+            let head = read_head(admission, db, format, MAIN, Some(at))?.ok_or_else(invalid)?;
+            Ok((objects, format, head))
+        })
+    })?;
+    if Some(head.id) != Id::from_hex(format, expected) {
+        return Err(Failure::CandidateMismatch);
+    }
+    let tip = td_git::Tip::from_ref(format, expected, MAIN).ok_or_else(invalid)?;
+    let bytes = objects.load_snapshot(admission, &head, pack::MAX_PACK)?;
+    tip.verify_with(admission, &bytes, crate::hash, &crate::workers::Threads)?;
+    writeln!(
+        out,
+        "# v3 git bundle\n@object-format={}\n{expected} {MAIN}\n",
+        format.name()
+    )?;
+    out.write_all(&bytes)?;
     Ok(out.flush()?)
 }

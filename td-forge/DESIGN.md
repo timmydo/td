@@ -916,6 +916,25 @@ This is private operator history, including original source identities.
 An entry establishes local integration only. A publisher needs its
 own durable acknowledgement for each destination.
 
+### Export a completed landing
+
+`landed-bundle REPO TICKET RESULT` writes a standalone Git v3 bundle
+for the committed landing. Use the ticket and result from the private
+landing log. Pin the historical main event and its packs through that
+generation. Require the exact result, verify raw file digests and
+verify the complete reachable closure before writing a byte. A pending
+approval cannot be exported. A later advance or topic deletion leaves
+the selected history unchanged.
+
+The sole advertised ref is `refs/heads/main`. There are no prerequisites,
+tickets, other refs or database records in the header. The full Git
+history behind RESULT, including author data, commit messages and
+file contents, must be suitable for the destination. An operator must
+authorize publication separately. Stage the output privately, discard
+it on any error and run `import-bundle` into a fresh separate snapshot
+directory before serving it. Never serve a private candidate bundle.
+This export neither contacts a remote nor acknowledges publication.
+
 ### Integration queue
 
 Use `queue REPO` on a protected repository for an overview in one
