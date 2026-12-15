@@ -1,0 +1,247 @@
+//! Bounded text comparison for one selected replay change.
+use super::*;
+
+const MAX_BYTES: usize = 128 << 10;
+const MAX_LINES: usize = 4096;
+
+fn split<'a>(a: &impl Reservations, text: &'a str, out: &mut Vec<&'a str>) -> Render {
+    for line in text.split_inclusive('\n') {
+        if out.len() == MAX_LINES {
+            return Err(Error::Limit);
+        }
+        td_alloc::push_in(a, out, line)?;
+    }
+    Ok(())
+}
+
+fn row(
+    page: &mut Page<'_, impl Reservations>,
+    sign: char,
+    old: usize,
+    new: usize,
+    line: &str,
+) -> Render {
+    let class = match sign {
+        '+' => "add",
+        '-' => "del",
+        _ => "same",
+    };
+    page.markup(format_args!("<span class=\"{class}\"><i>"))?;
+    for n in [old, new] {
+        if n == 0 {
+            page.text("     ")?;
+        } else {
+            page.markup(format_args!("{n:4} "))?;
+        }
+    }
+    page.markup(format_args!("</i>{sign}"))?;
+    let content = line.strip_suffix('\n').unwrap_or(line);
+    page.review_text(content.as_bytes(), true)?;
+    if !line.ends_with('\n') {
+        page.text("<em> · No final LF</em>")?;
+    }
+    page.text("</span>\n")
+}
+
+fn score(table: &[u16], pos: usize) -> Result<u16, Error> {
+    table.get(pos).copied().ok_or(Error::Limit)
+}
+
+fn compare(page: &mut Page<'_, impl Reservations>, old: &[&str], new: &[&str]) -> Render {
+    let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let suffix = old
+        .iter()
+        .rev()
+        .zip(new.iter().rev())
+        .take(old.len().min(new.len()) - prefix)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let a = old.get(prefix..old.len() - suffix).ok_or(Error::Limit)?;
+    let b = new.get(prefix..new.len() - suffix).ok_or(Error::Limit)?;
+    let width = b.len() + 1;
+    let cells = (a.len() + 1) * width;
+    // Bound both table size and worst-case bytes compared on long lines.
+    let work = |a: &[&str], b: &[&str]| a.iter().map(|s| s.len()).sum::<usize>() * b.len();
+    let bytes = work(a, b).min(work(b, a));
+    let exact = cells <= 1 << 20 && bytes <= 32 << 20;
+    let mut table = Vec::new();
+    if exact {
+        td_alloc::resize_in(page.admission, &mut table, cells, 0u16)?;
+        for (i, x) in a.iter().enumerate().rev() {
+            for (j, y) in b.iter().enumerate().rev() {
+                let pos = i * width + j;
+                let value = if x == y {
+                    1 + score(&table, pos + width + 1)?
+                } else {
+                    score(&table, pos + 1)?.max(score(&table, pos + width)?)
+                };
+                *table.get_mut(pos).ok_or(Error::Limit)? = value;
+            }
+        }
+    } else {
+        page.text("<p>Large change. Showing the changed region as one replacement.</p>")?;
+    }
+    page.text("<pre class=\"patch\">")?;
+    for (i, s) in old.iter().take(prefix).enumerate() {
+        row(page, ' ', i + 1, i + 1, s)?;
+    }
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() || j < b.len() {
+        let (x, y) = (prefix + i + 1, prefix + j + 1);
+        let pos = i * width + j;
+        match (a.get(i), b.get(j)) {
+            (Some(l), Some(r)) if exact && l == r => {
+                row(page, ' ', x, y, l)?;
+                i += 1;
+                j += 1;
+            }
+            (Some(l), _)
+                if j == b.len()
+                    || !exact
+                    || score(&table, pos + width)? >= score(&table, pos + 1)? =>
+            {
+                row(page, '-', x, 0, l)?;
+                i += 1;
+            }
+            (_, Some(r)) => {
+                row(page, '+', 0, y, r)?;
+                j += 1;
+            }
+            _ => return Err(Error::Index),
+        }
+    }
+    for n in 0..suffix {
+        let i = old.len() - suffix + n;
+        row(
+            page,
+            ' ',
+            i + 1,
+            new.len() - suffix + n + 1,
+            old.get(i).ok_or(Error::Limit)?,
+        )?;
+    }
+    page.text("</pre>")
+}
+
+pub(super) fn show(page: &mut Page<'_, impl Reservations>, old: &[u8], new: &[u8]) -> Render {
+    if old == new {
+        return page.text("<p>No content change.</p>");
+    }
+    if [old, new].iter().any(|b| {
+        b.len() > MAX_BYTES
+            || b.iter().filter(|c| **c == b'\n').count()
+                + usize::from(!b.is_empty() && !b.ends_with(b"\n"))
+                > MAX_LINES
+    }) {
+        return page.text("<p>Text preview limit exceeded. Inspect this change with the CLI.</p>");
+    }
+    let text = |bytes| {
+        std::str::from_utf8(bytes)
+            .ok()
+            .filter(|s| !s.contains('\0'))
+    };
+    let (Some(old), Some(new)) = (text(old), text(new)) else {
+        return page.text("<p>Binary content. Inspect the blobs with the CLI.</p>");
+    };
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    split(page.admission, old, &mut a)?;
+    split(page.admission, new, &mut b)?;
+    compare(page, &a, &b)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use td_alloc::Alloc;
+    fn patch(old: &[u8], new: &[u8], n: usize) -> Result<String, Error> {
+        let mut page = Page {
+            admission: &Alloc::new(n),
+            body: Vec::new(),
+            tip: "",
+        };
+        show(&mut page, old, new)?;
+        Ok(String::from_utf8(page.body).unwrap())
+    }
+    #[test]
+    fn line_endings_controls_and_memory() {
+        let old = b"before\nkeep\nend\n";
+        let new = "after\nkeep\nend\r\n<&\u{202e}".as_bytes();
+        let got = patch(old, new, usize::MAX).unwrap();
+        for value in [
+            "-before",
+            "+after",
+            " keep",
+            "-end",
+            "+end<em>U+000D",
+            "&lt;&amp;<em>U+202E",
+            "No final LF",
+        ] {
+            assert!(got.contains(value), "{got}");
+        }
+        let n = (0..64)
+            .find(|&n| match patch(old, new, n) {
+                Err(Error::Allocation) => false,
+                result => {
+                    assert_eq!(result.unwrap(), got);
+                    true
+                }
+            })
+            .unwrap();
+        assert!(n >= 4);
+    }
+    #[test]
+    fn work_limit_preserves_common_ends() {
+        let old = format!(
+            "first\n{}last\n",
+            format!("a{}\n", "x".repeat(300)).repeat(400)
+        );
+        let new = old.replace("ax", "bx");
+        let text = patch(old.as_bytes(), new.as_bytes(), usize::MAX).unwrap();
+        for value in ["one replacement", "</i> first", "</i> last"] {
+            assert!(text.contains(value));
+        }
+        let short = "a\n".repeat(400);
+        for (a, b) in [(&old, &short), (&short, &old)] {
+            assert!(!patch(a.as_bytes(), b.as_bytes(), usize::MAX)
+                .unwrap()
+                .contains("one replacement"));
+        }
+    }
+    #[test]
+    fn raw_review_text_keeps_cr() {
+        let admission = Alloc::UNLIMITED;
+        let mut page = Page {
+            admission: &admission,
+            body: Vec::new(),
+            tip: "",
+        };
+        page.review_text(b"before\xff\r\nafter", true).unwrap();
+        page.review_text(b"x\xff\r", false).unwrap();
+        assert_eq!(
+            page.body,
+            b"before\\xff<em>U+000D</em>\nafterx\\xff<em>U+000D</em>"
+        );
+        page.body.clear();
+        page.review_text(b"\xff\r\n\xe2\x80\xae", true).unwrap();
+        assert_eq!(page.body, b"\\xff<em>U+000D</em>\n<em>U+202E</em>");
+    }
+    #[test]
+    fn text_limits_and_large_region_fallback() {
+        let old = b"a\n".repeat(1024);
+        let new = b"b\n".repeat(1024);
+        let text = patch(&old, &new, usize::MAX).unwrap();
+        assert!(text.contains("one replacement"));
+        assert_eq!(text.matches("</i>-a").count(), 1024);
+        assert_eq!(text.matches("</i>+b").count(), 1024);
+        let mut lines = b"\n".repeat(MAX_LINES);
+        lines.push(b'!');
+        for oversized in [lines, vec![b'a'; MAX_BYTES + 1]] {
+            assert!(patch(&[], &oversized, 1).unwrap().contains("limit"));
+        }
+        for binary in [b"\0", b"\xff"] {
+            assert!(patch(&[], binary, 1).unwrap().contains("Binary"));
+        }
+        assert!(patch(&old, &old, 1).unwrap().contains("No content change"));
+    }
+}

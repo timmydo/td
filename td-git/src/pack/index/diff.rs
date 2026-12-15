@@ -5,6 +5,12 @@ use core::cmp::Ordering;
 
 const MAX_OUTPUT: usize = 16 << 20;
 const MAX_TREES: usize = 128 << 20;
+enum DiffView {
+    Combined,
+    Series,
+    Step(usize),
+}
+
 fn mode_bits(mode: Mode) -> u32 {
     match mode {
         Mode::File => 0o100644,
@@ -99,6 +105,64 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
         H: Copy,
     {
         let replay = self.replay(target, through, false)?;
+        self.replay_diff(
+            target,
+            &replay,
+            if per_step {
+                DiffView::Series
+            } else {
+                DiffView::Combined
+            },
+            output,
+        )
+    }
+
+    /// Replay once. Append combined changes then the per-commit stream,
+    /// or just the requested view (zero for combined, one-based otherwise).
+    /// Both outputs retain their prefixes on failure.
+    pub fn landing_review(
+        &mut self,
+        target: &mut Reader<'_, A, H>,
+        through: Id,
+        who: crate::object::Committer<'_>,
+        step: Option<usize>,
+        commits: &mut Vec<Revision>,
+        output: &mut Vec<u8>,
+    ) -> Result<Id, ReplayError>
+    where
+        H: Copy,
+    {
+        let replay = self.replay(target, through, true)?;
+        let base = replay.base;
+        let start = output.len();
+        let result = (|| {
+            if step.is_none_or(|n| n == 0) {
+                self.replay_diff(target, &replay, DiffView::Combined, output)?;
+            }
+            match step {
+                None => self.replay_diff(target, &replay, DiffView::Series, output)?,
+                Some(0) => (),
+                Some(n) => self.replay_diff(target, &replay, DiffView::Step(n - 1), output)?,
+            }
+            self.rewrite(replay, target.tip, who, commits)?;
+            Ok(base)
+        })();
+        if result.is_err() {
+            output.truncate(start);
+        }
+        result
+    }
+
+    fn replay_diff(
+        &mut self,
+        target: &mut Reader<'_, A, H>,
+        replay: &replay::Replay,
+        view: DiffView,
+        output: &mut Vec<u8>,
+    ) -> Result<(), ReplayError>
+    where
+        H: Copy,
+    {
         let old = target.root;
         let admission = self.admission;
         let diff = Diff::new(admission, self.format, output);
@@ -110,12 +174,21 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
                 self.pair_tree(target, id)
             }
         };
-        if per_step {
-            diff.series(old, replay.steps, read)?;
-        } else {
-            let new = replay.steps.last().ok_or(Error::Index)?.1;
-            if old != new {
-                diff.compare(Some(old), Some(new), read)?;
+        match view {
+            DiffView::Series => diff.series(old, replay.steps.iter().copied(), read)?,
+            DiffView::Step(index) => {
+                let selected = *replay.steps.get(index).ok_or(ReplayError::NoSelection)?;
+                let parent = match index.checked_sub(1) {
+                    Some(i) => replay.steps.get(i).ok_or(Error::Index)?.1,
+                    None => old,
+                };
+                diff.series(parent, [selected], read)?;
+            }
+            DiffView::Combined => {
+                let new = replay.steps.last().ok_or(Error::Index)?.1;
+                if old != new {
+                    diff.compare(Some(old), Some(new), read)?;
+                }
             }
         }
         Ok(())
@@ -490,6 +563,41 @@ mod tests {
         let right = fixture(2, "100644 b", 9);
         let name = id(2).to_string();
         let onto = Tip { id: &name, ..TIP };
+        let review = |limit: &Alloc, step| {
+            let mut topic = TIP.reader(&a, &left, None, digest).unwrap();
+            let mut target = onto.reader(&a, &right, None, digest).unwrap();
+            topic.admission = limit;
+            target.admission = limit;
+            topic.work.inflation.blocks = 4;
+            target.work.inflation.blocks = 4;
+            let who = crate::object::Committer::parse(b"New <n> 3 +0000").unwrap();
+            let mut raw = vec![42];
+            let mut commits = Vec::new();
+            let result =
+                topic.landing_review(&mut target, id(1), who, step, &mut commits, &mut raw);
+            if result.is_err() {
+                assert_eq!(raw, [42]);
+                assert!(commits.is_empty());
+            } else {
+                assert_eq!(commits.len(), 1);
+                assert_eq!(
+                    raw.split(|b| *b == 0).filter(|s| *s == b"a").count(),
+                    if step.is_none() { 2 } else { 1 }
+                );
+            }
+            result
+        };
+        assert!(matches!(review(&a, Some(2)), Err(ReplayError::NoSelection)));
+        for step in [None, Some(0), Some(1)] {
+            let first = (0..256).find(|&n| match review(&Alloc::new(n), step) {
+                Err(ReplayError::Invalid(Error::Allocation)) => false,
+                other => {
+                    assert_eq!(other.unwrap(), id(3));
+                    true
+                }
+            });
+            assert!(first.is_some_and(|n| n > 4));
+        }
         for per_step in [true, false] {
             let run = |limit: &Alloc, topic_blocks, target_blocks| {
                 let mut topic = TIP.reader(&a, &left, None, digest).unwrap();

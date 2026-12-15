@@ -1,5 +1,7 @@
 //! One private CGI request, under a fixed integrator identity.
 use super::*;
+mod diff;
+mod lines;
 use crate::html::{Page, Render};
 use std::env;
 use td_git::pack::Error;
@@ -79,8 +81,8 @@ pub(super) fn run(
         if query.is_empty() {
             inbox(&mut page, path)?;
         } else {
-            let token = checks::digest(query.strip_prefix("ticket=").ok_or(Failure::Usage)?)?;
-            detail(&mut page, path, &token)?;
+            let (token, choice) = diff::parse(query)?;
+            detail(&mut page, path, &token, choice)?;
         }
         page.text("</main></body></html>")?;
         Ok(())
@@ -177,7 +179,7 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path) -> Result<(), Fail
                     Id::Sha256(p.ticket)
                 ))?;
             }
-            page.escape(item.name.as_bytes(), false)?;
+            page.review_text(item.name.as_bytes(), false)?;
             if link.is_some() {
                 page.text("</a>")?;
             }
@@ -235,8 +237,9 @@ fn detail(
     page: &mut Page<'_, impl Reservations>,
     path: &Path,
     token: &[u8; 32],
+    choice: Option<diff::FileChoice>,
 ) -> Result<(), Failure> {
-    let (ticket, _selected, (revision, context, checks, state, policy)) = Ticket::load(
+    let (ticket, selected, (revision, context, checks, state, policy)) = Ticket::load(
         page.admission,
         path,
         token,
@@ -251,7 +254,7 @@ fn detail(
         },
     )?;
     page.text("<h1>")?;
-    page.escape(ticket.topic.as_bytes(), false)?;
+    page.review_text(ticket.topic.as_bytes(), false)?;
     page.text("</h1>")?;
     badge(page, state)?;
     let selection = if Some(ticket.through) == Id::from_hex(ticket.format, &ticket.tip) {
@@ -270,6 +273,9 @@ fn detail(
         ticket.result,
         Id::Sha256(*token)
     ))?;
+    if choice.is_some() {
+        return diff::render(page, &ticket, selected, Id::Sha256(*token), choice);
+    }
     page.text("<h2>Checks</h2>")?;
     policy_info(page, &policy)?;
     check_info(
@@ -285,5 +291,5 @@ fn detail(
     if let Some(record) = &checks.record {
         check_info(page, "Result check", record, token)?;
     }
-    Ok(())
+    diff::render(page, &ticket, selected, Id::Sha256(*token), None)
 }

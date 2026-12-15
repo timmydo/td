@@ -1252,6 +1252,24 @@ Display evidence digests only. Inspect the retained reports separately.
 Buffer the whole escaped page up to 2 MiB. Responses forbid caching,
 framing and scripts. Errors contain no database or path diagnostics.
 
+Replay once per request from both pinned heads and require
+the final commit to match the ticket. Show the result tree, source
+base, proposed commit records and both the combined and per-commit
+changes. Generate only the selected diff for a file request.
+Preserve empty commits. Link by appending
+`&step=N&file=M` to the ticket query. Step zero compares main with
+the final tree. Other steps and files are numbered from one in
+replay and raw diff order. Resolve IDs solely from the selected
+diff. Read blobs from the two verified closures. Never follow a
+symlink or fetch a submodule.
+
+Show a line comparison for UTF-8 without NUL up to 128 KiB and
+4,096 lines on each side. Show CR, missing final LF and directional
+controls explicitly. Keep common ends and align the middle by
+longest common subsequence up to 1,048,576 cells and 32 MiB of
+line comparison work. Otherwise show the entire middle as a
+replacement. Use the CLI for oversized views and binary data.
+
 ### Private review triage
 
 `triage REPO CONTEXT` lists the inbox in name order with a single
