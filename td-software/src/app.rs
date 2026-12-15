@@ -31,32 +31,7 @@ const LIST_ROWS: usize = 6;
 const LINE_STEP: usize = CELL_HEIGHT + 4;
 
 use td_software_model::policy::Policy;
-pub use td_software_model::policy::{Action, Standing};
-
-/// What the folders panel offers (DESIGN.md §4.3).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FolderAction {
-    ShareReadOnly,
-    ShareWritable,
-    StopSharing,
-    Back,
-    /// While a folder is typed: share it.
-    Share,
-    Cancel,
-}
-
-impl FolderAction {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::ShareReadOnly => "Share read-only",
-            Self::ShareWritable => "Share writable",
-            Self::StopSharing => "Stop sharing",
-            Self::Back => "Back",
-            Self::Share => "Share",
-            Self::Cancel => "Cancel",
-        }
-    }
-}
+pub use td_software_model::policy::{Action, FolderAction, Standing};
 
 /// A button of the window's strip: the application's, or the folders
 /// panel's while it is open.
@@ -103,23 +78,12 @@ impl Folders {
         self.asking || self.changing.is_some()
     }
 
-    fn actions(&self) -> Vec<(FolderAction, bool)> {
-        let busy = self.busy();
-        match &self.typing {
-            Some((_, model)) => vec![
-                (FolderAction::Share, !busy && !model.text().is_empty()),
-                (FolderAction::Cancel, true),
-            ],
-            None => vec![
-                (FolderAction::ShareReadOnly, !busy),
-                (FolderAction::ShareWritable, !busy),
-                (
-                    FolderAction::StopSharing,
-                    !busy && self.grants().get(self.selected).is_some(),
-                ),
-                (FolderAction::Back, true),
-            ],
-        }
+    fn actions(&self) -> impl Iterator<Item = (FolderAction, bool)> {
+        td_software_model::policy::folder_actions(
+            self.busy(),
+            self.typing.as_ref().map(|(_, model)| model.text()),
+            self.grants().get(self.selected).is_some(),
+        )
     }
 }
 
@@ -376,10 +340,15 @@ impl App {
     }
     /// The folders panel's buttons and whether each is enabled.
     pub fn folder_actions(&self) -> Vec<(FolderAction, bool)> {
-        self.folders
-            .as_ref()
-            .map(Folders::actions)
-            .unwrap_or_default()
+        let mut actions = Vec::new();
+        if let Some(folders) = &self.folders {
+            for choice in folders.actions() {
+                if td_alloc::push_in(&self.admission, &mut actions, choice).is_err() {
+                    return Vec::new();
+                }
+            }
+        }
+        actions
     }
     /// The folders the panel lists, as root's table holds them.
     pub fn folder_grants(&self) -> Vec<Grant> {
@@ -393,7 +362,6 @@ impl App {
         match &self.folders {
             Some(folders) => folders
                 .actions()
-                .into_iter()
                 .map(|(action, enabled)| (Button::Folder(action), enabled))
                 .collect(),
             None => self
@@ -757,7 +725,7 @@ impl App {
         let Some(folders) = &mut self.folders else {
             return;
         };
-        if !folders.actions().contains(&(action, true)) {
+        if !folders.actions().any(|choice| choice == (action, true)) {
             return;
         }
         match action {

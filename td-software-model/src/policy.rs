@@ -171,3 +171,51 @@ impl<'a> Policy<'a> {
         (self.standing(), self.busy())
     }
 }
+
+/// What the folders panel offers (td-software/DESIGN.md §4.3).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FolderAction {
+    ShareReadOnly,
+    ShareWritable,
+    StopSharing,
+    Back,
+    /// While a folder is typed: share it.
+    Share,
+    Cancel,
+}
+
+impl FolderAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ShareReadOnly => "Share read-only",
+            Self::ShareWritable => "Share writable",
+            Self::StopSharing => "Stop sharing",
+            Self::Back => "Back",
+            Self::Share => "Share",
+            Self::Cancel => "Cancel",
+        }
+    }
+}
+
+pub fn folder_actions(
+    busy: bool,
+    typing: Option<&str>,
+    selected: bool,
+) -> impl Iterator<Item = (FolderAction, bool)> {
+    use FolderAction::*;
+    let choices = match typing {
+        Some(text) => [
+            Some((Share, !busy && !text.is_empty())),
+            Some((Cancel, true)),
+            None,
+            None,
+        ],
+        None => [
+            Some((ShareReadOnly, !busy)),
+            Some((ShareWritable, !busy)),
+            Some((StopSharing, !busy && selected)),
+            Some((Back, true)),
+        ],
+    };
+    choices.into_iter().flatten()
+}

@@ -1397,3 +1397,36 @@ fn runtime_catalog_growth_is_atomic_when_reservation_is_refused() {
     }
     assert!(showed);
 }
+
+#[test]
+fn folder_choices_are_complete_or_empty_without_changing_the_panel() {
+    use td_software::app::FolderAction::*;
+    let surface = Surface::new(1024, 768, Scale::default()).unwrap();
+    for attempts in 0..=4 {
+        let mut app = App::with_admission(
+            td_alloc::Alloc::new(attempts),
+            applications(),
+            None,
+            surface,
+        );
+        key(&mut app, "f");
+        assert_eq!(app.take_jobs(), [Job::Grants("firefox".into())]);
+        let choices = app.folder_actions();
+        assert_eq!(app.folders_of(), Some("firefox"));
+        assert!(app.take_jobs().is_empty());
+        if !choices.is_empty() {
+            assert!(attempts > 0);
+            assert_eq!(
+                choices,
+                [
+                    (ShareReadOnly, false),
+                    (ShareWritable, false),
+                    (StopSharing, false),
+                    (Back, true)
+                ]
+            );
+            return;
+        }
+    }
+    panic!("no allowance admitted the folder list");
+}
