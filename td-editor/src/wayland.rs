@@ -4655,22 +4655,13 @@ impl Window {
             self.ui.dispatch(Event::CancelInput).map_err(error)?;
             return Ok(());
         }
-        let action = match chord {
-            "Return" => Some(crate::replace::Action::Find),
-            "M-r" => Some(crate::replace::Action::One),
-            "M-a" => Some(crate::replace::Action::All),
-            _ => None,
-        };
-        if let Some(action) = action {
-            if let Err(detail) = prompt.apply(&mut self.ui, &mut self.searches, action) {
-                self.searches.cancel_wrap();
-                self.notify(format!(
-                    "Replace cancelled: target changed or action refused ({detail})."
-                ));
-                return Ok(());
-            }
-        } else {
-            prompt.type_chord(chord, &mut self.searches);
+        let admission = td_alloc::Alloc::UNLIMITED;
+        if let Err(detail) = prompt.input(&mut self.ui, &mut self.searches, chord, &admission) {
+            self.searches.cancel_wrap();
+            self.notify(format!(
+                "Replace cancelled: target changed or action refused ({detail})."
+            ));
+            return Ok(());
         }
         self.replace = Some(prompt);
         Ok(())

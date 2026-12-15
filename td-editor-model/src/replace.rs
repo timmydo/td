@@ -8,7 +8,7 @@ use td_widgets::editor_model::{Command, Editor, TabId};
 use td_widgets::editor_search::{Found, History, QUERY_BYTES};
 
 #[derive(Clone, Copy)]
-pub enum Action {
+enum Action {
     Find,
     One,
     All,
@@ -83,23 +83,23 @@ impl Prompt {
         )
     }
 
-    pub fn apply(
+    /// Cancellation and key repeat are handled by the window before entry.
+    pub fn input(
         &mut self,
         ui: &mut Controller,
         history: &mut History,
-        action: Action,
-    ) -> Result<()> {
-        let admission = td_alloc::Alloc::UNLIMITED;
-        self.apply_in(ui, history, action, &admission)
-    }
-
-    fn apply_in(
-        &mut self,
-        ui: &mut Controller,
-        history: &mut History,
-        action: Action,
+        chord: &str,
         admission: &dyn td_alloc::Reservations,
     ) -> Result<()> {
+        let action = match chord {
+            "Return" => Action::Find,
+            "M-r" => Action::One,
+            "M-a" => Action::All,
+            _ => {
+                self.type_chord(chord, history);
+                return Ok(());
+            }
+        };
         match self.try_apply(ui, history, action, admission) {
             Err(crate::Error::Limit) => {
                 // Keep the prompt and both fields available for correction.
@@ -256,18 +256,17 @@ mod tests {
         let mut history = History::default();
         let mut prompt =
             Prompt::new(ui.editor(), 1, 0, &history, &td_alloc::Alloc::new(2)).unwrap();
-        prompt.type_chord("x", &mut history);
-        prompt.apply(&mut ui, &mut history, Action::Find).unwrap();
+        prompt
+            .input(&mut ui, &mut history, "x", &td_alloc::Alloc::new(0))
+            .unwrap();
+        prompt
+            .input(&mut ui, &mut history, "Return", &td_alloc::Alloc::new(2))
+            .unwrap();
         prompt.type_chord("Tab", &mut history);
         prompt.type_chord("y", &mut history);
-        for (action, attempts) in [
-            (Action::Find, 0),
-            (Action::One, 0),
-            (Action::All, 0),
-            (Action::All, 1),
-        ] {
+        for (action, attempts) in [("Return", 0), ("M-r", 0), ("M-a", 0), ("M-a", 1)] {
             assert_eq!(
-                prompt.apply_in(
+                prompt.input(
                     &mut ui,
                     &mut history,
                     action,
@@ -281,11 +280,11 @@ mod tests {
             assert_eq!(history.query(), "x");
         }
         prompt
-            .apply_in(&mut ui, &mut history, Action::All, &td_alloc::Alloc::new(2))
+            .input(&mut ui, &mut history, "M-a", &td_alloc::Alloc::new(2))
             .unwrap();
         assert_eq!(ui.editor().document(1).unwrap().text(), "y y");
         prompt
-            .apply_in(&mut ui, &mut history, Action::All, &td_alloc::Alloc::new(0))
+            .input(&mut ui, &mut history, "M-a", &td_alloc::Alloc::new(0))
             .unwrap();
         assert_eq!(prompt.entry().3, "No matches in this document.");
     }
@@ -314,28 +313,42 @@ mod tests {
         prompt.type_chord("é", &mut history);
         prompt.type_chord("Tab", &mut history);
         prompt.type_chord("λ", &mut history);
-        prompt.apply(&mut ui, &mut history, Action::One).unwrap();
+        prompt
+            .input(&mut ui, &mut history, "M-r", &td_alloc::Alloc::new(2))
+            .unwrap();
         assert!(prompt
             .notice(None, &mut [0; 512])
             .unwrap()
             .contains("Select a match"));
         assert_eq!(ui.editor().document(1).unwrap().text(), "é é");
-        prompt.apply(&mut ui, &mut history, Action::Find).unwrap();
+        prompt
+            .input(&mut ui, &mut history, "Return", &td_alloc::Alloc::new(2))
+            .unwrap();
         assert_eq!(ui.editor().document(1).unwrap().selection().range(), 0..2);
-        prompt.apply(&mut ui, &mut history, Action::One).unwrap();
+        prompt
+            .input(&mut ui, &mut history, "M-r", &td_alloc::Alloc::new(2))
+            .unwrap();
         assert_eq!(ui.editor().document(1).unwrap().text(), "λ é");
         assert_eq!(prompt.target(ui.editor()), Ok((1, 1)));
-        prompt.apply(&mut ui, &mut history, Action::Find).unwrap();
+        prompt
+            .input(&mut ui, &mut history, "Return", &td_alloc::Alloc::new(2))
+            .unwrap();
         assert_eq!(ui.editor().document(1).unwrap().selection().range(), 3..5);
-        prompt.apply(&mut ui, &mut history, Action::Find).unwrap();
+        prompt
+            .input(&mut ui, &mut history, "Return", &td_alloc::Alloc::new(2))
+            .unwrap();
         assert!(prompt.notice(None, &mut [0; 512]).unwrap().contains("End;"));
-        prompt.apply(&mut ui, &mut history, Action::Find).unwrap();
+        prompt
+            .input(&mut ui, &mut history, "Return", &td_alloc::Alloc::new(2))
+            .unwrap();
         assert!(prompt
             .notice(None, &mut [0; 512])
             .unwrap()
             .contains("Wrapped;"));
         prompt.type_chord("C-u", &mut history); // Empty replacement deletes.
-        prompt.apply(&mut ui, &mut history, Action::One).unwrap();
+        prompt
+            .input(&mut ui, &mut history, "M-r", &td_alloc::Alloc::new(2))
+            .unwrap();
         assert_eq!(ui.editor().document(1).unwrap().text(), "λ ");
         assert_eq!(ui.editor().document(1).unwrap().history_depth(), (2, 0));
         ui.dispatch(Event::Edit {
@@ -369,7 +382,9 @@ mod tests {
         assert!(prompt.replacement.capacity() >= QUERY_BYTES);
         prompt.type_chord("Tab", &mut history);
         prompt.type_chord("λ", &mut history);
-        prompt.apply(&mut ui, &mut history, Action::All).unwrap();
+        prompt
+            .input(&mut ui, &mut history, "M-a", &td_alloc::Alloc::new(2))
+            .unwrap();
         assert_eq!(ui.editor().document(1).unwrap().text(), "λλa");
         assert_eq!(ui.editor().document(1).unwrap().selection().caret, 5);
         assert_eq!(ui.editor().document(1).unwrap().history_depth(), (1, 0));
@@ -399,8 +414,10 @@ mod tests {
         let mut history = History::default();
         let mut prompt =
             Prompt::new(ui.editor(), 1, 0, &history, &td_alloc::Alloc::new(2)).unwrap();
-        for action in [Action::One, Action::All, Action::Find] {
-            prompt.apply(&mut ui, &mut history, action).unwrap();
+        for action in ["M-r", "M-a", "Return"] {
+            prompt
+                .input(&mut ui, &mut history, action, &td_alloc::Alloc::new(2))
+                .unwrap();
             assert!(prompt
                 .notice(None, &mut [0; 512])
                 .unwrap()
@@ -431,7 +448,9 @@ mod tests {
         prompt.type_chord("C-u", &mut history);
         prompt.type_chord("X", &mut history);
         let before = ui.generation();
-        prompt.apply(&mut ui, &mut history, Action::All).unwrap();
+        prompt
+            .input(&mut ui, &mut history, "M-a", &td_alloc::Alloc::new(2))
+            .unwrap();
         assert_eq!(ui.generation(), before);
         assert!(prompt
             .notice(None, &mut [0; 512])
@@ -439,7 +458,9 @@ mod tests {
             .contains("No matches"));
         prompt.type_chord("C-u", &mut history);
         prompt.type_chord("x", &mut history);
-        prompt.apply(&mut ui, &mut history, Action::All).unwrap();
+        prompt
+            .input(&mut ui, &mut history, "M-a", &td_alloc::Alloc::new(2))
+            .unwrap();
         assert!(prompt
             .notice(None, &mut [0; 512])
             .unwrap()
@@ -459,7 +480,9 @@ mod tests {
         prompt.query = "x".into();
         prompt.replacement = "y".repeat(QUERY_BYTES);
         let before = format!("{:?}", ui.editor());
-        prompt.apply(&mut ui, &mut history, Action::All).unwrap(); // > 16 MiB.
+        prompt
+            .input(&mut ui, &mut history, "M-a", &td_alloc::Alloc::new(2))
+            .unwrap(); // > 16 MiB.
         assert!(prompt
             .notice(None, &mut [0; 512])
             .unwrap()
@@ -475,11 +498,15 @@ mod tests {
             }),
         })
         .unwrap();
-        assert!(prompt.apply(&mut ui, &mut history, Action::All).is_err());
+        assert!(prompt
+            .input(&mut ui, &mut history, "M-a", &td_alloc::Alloc::new(2))
+            .is_err());
         let mut prompt =
             Prompt::new(ui.editor(), 1, 0, &history, &td_alloc::Alloc::new(2)).unwrap();
         ui.dispatch(Event::New).unwrap();
-        assert!(prompt.apply(&mut ui, &mut history, Action::All).is_err());
+        assert!(prompt
+            .input(&mut ui, &mut history, "M-a", &td_alloc::Alloc::new(2))
+            .is_err());
         ui.dispatch(Event::SelectTab(1)).unwrap();
         ui.dispatch(Event::Edit {
             tab: 1,
@@ -487,7 +514,9 @@ mod tests {
             command: Command::Insert("z".into()),
         })
         .unwrap();
-        assert!(prompt.apply(&mut ui, &mut history, Action::All).is_err());
+        assert!(prompt
+            .input(&mut ui, &mut history, "M-a", &td_alloc::Alloc::new(2))
+            .is_err());
         assert_eq!(ui.editor().document(1).unwrap().revision(), 1);
     }
 
@@ -508,7 +537,9 @@ mod tests {
             Prompt::new(ui.editor(), 1, 0, &history, &td_alloc::Alloc::new(2)).unwrap();
         prompt.type_chord("Tab", &mut history);
         prompt.type_chord("x", &mut history);
-        prompt.apply(&mut ui, &mut history, Action::One).unwrap();
+        prompt
+            .input(&mut ui, &mut history, "M-r", &td_alloc::Alloc::new(2))
+            .unwrap();
         let doc = ui.editor().document(1).unwrap();
         assert_eq!(doc.text(), "x x");
         assert_eq!(doc.revision(), 0);
