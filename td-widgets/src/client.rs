@@ -865,14 +865,7 @@ impl Globals {
             ("wl_shm", 1, SHM),
             ("xdg_wm_base", 1, WM),
         ] {
-            self.bind_in(admission, name, version, |global| {
-                send(Request::Bind {
-                    global,
-                    name,
-                    version,
-                    id,
-                })
-            })?;
+            self.bind_in(admission, name, version, id, &mut send)?;
         }
         send(Request::Words(COMPOSITOR, 0, &[SURFACE]))?;
         send(Request::Words(WM, 2, &[XDG_SURFACE, SURFACE]))?;
@@ -883,15 +876,7 @@ impl Globals {
         let id = objects
             .allocate(Kind::Seat)
             .map_err(|why| td_alloc::string_in(admission, why).unwrap_or_default())?;
-        let name = "wl_seat";
-        self.bind_in(admission, name, version, |global| {
-            send(Request::Bind {
-                global,
-                name,
-                version,
-                id,
-            })
-        })?;
+        self.bind_in(admission, "wl_seat", version, id, send)?;
         Ok(Some(id))
     }
 
@@ -901,12 +886,13 @@ impl Globals {
 
     /// Reserve the record before sending a bind. Preserve bind order,
     /// including repeated binds, and publish only successful requests.
-    pub fn bind_in(
+    pub fn bind_in<'a>(
         &mut self,
         admission: &dyn td_alloc::Reservations,
-        name: &str,
+        name: &'a str,
         version: u32,
-        send: impl FnOnce(u32) -> Result<(), String>,
+        id: u32,
+        send: impl FnOnce(Request<'a>) -> Result<(), String>,
     ) -> Result<(), String> {
         let (global, _) = self.find(name, version).ok_or_else(|| {
             td_alloc::format_in(
@@ -916,7 +902,12 @@ impl Globals {
             .unwrap_or_default()
         })?;
         td_alloc::reserve_vec(admission, &mut self.required, 1).map_err(|_| String::new())?;
-        send(global)?;
+        send(Request::Bind {
+            global,
+            name,
+            version,
+            id,
+        })?;
         td_alloc::push_in(admission, &mut self.required, global).map_err(|_| String::new())
     }
 
@@ -2379,7 +2370,9 @@ mod tests {
         globals
             .announce_in(&alloc, &global(4, "wl_seat", 7))
             .unwrap();
-        globals.bind_in(&alloc, "wl_seat", 7, |_| Ok(())).unwrap();
+        globals
+            .bind_in(&alloc, "wl_seat", 7, 10, |_| Ok(()))
+            .unwrap();
         let (name, version) = Board::Primary.global();
         globals
             .announce_in(&alloc, &global(8, name, version))
@@ -2473,40 +2466,48 @@ mod tests {
         }
         let mut sent = Vec::new();
         assert!(globals
-            .bind_in(&none, "seat", 5, |id| {
-                sent.push(id);
+            .bind_in(&none, "seat", 5, 17, |request| {
+                sent.push(request);
                 Ok(())
             })
             .is_err());
         assert!(globals
-            .bind_in(&unlimited, "seat", 8, |id| {
-                sent.push(id);
+            .bind_in(&unlimited, "seat", 8, 17, |request| {
+                sent.push(request);
                 Ok(())
             })
             .is_err());
         assert!(sent.is_empty());
         assert!(globals
-            .bind_in(&unlimited, "seat", 5, |id| {
-                sent.push(id);
+            .bind_in(&unlimited, "seat", 5, 17, |request| {
+                sent.push(request);
                 Err(String::new())
             })
             .is_err());
         assert!(globals.required().is_empty());
         globals
-            .bind_in(&none, "seat", 5, |id| {
-                sent.push(id);
+            .bind_in(&none, "seat", 5, 17, |request| {
+                sent.push(request);
                 Ok(())
             })
             .unwrap();
         for minimum in [4, 5] {
             globals
-                .bind_in(&unlimited, "seat", minimum, |id| {
-                    sent.push(id);
+                .bind_in(&unlimited, "seat", minimum, 17, |request| {
+                    sent.push(request);
                     Ok(())
                 })
                 .unwrap();
         }
-        assert_eq!(sent, [8, 8, 1, 8]);
+        assert_eq!(
+            sent,
+            [(8, 5), (8, 5), (1, 4), (8, 5)].map(|(global, version)| Request::Bind {
+                global,
+                name: "seat",
+                version,
+                id: 17,
+            })
+        );
         assert_eq!(globals.required(), [8, 1, 8]);
         assert!(!globals.withdrawn(12));
         assert_eq!(globals.name(12), None);

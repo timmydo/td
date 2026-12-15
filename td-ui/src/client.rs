@@ -473,13 +473,8 @@ impl<T: Tag> Client<T> {
     pub fn bind(&mut self, name: &str, version: u32, id: u32) -> Result<()> {
         self.protocol
             .globals
-            .bind_in(&EVENT_STORAGE, name, version, |global| {
-                Stream(&mut self.connection).request(Request::Bind {
-                    global,
-                    name,
-                    version,
-                    id,
-                })
+            .bind_in(&EVENT_STORAGE, name, version, id, |request| {
+                Stream(&mut self.connection).request(request)
             })
     }
 

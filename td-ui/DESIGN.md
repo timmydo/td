@@ -1982,8 +1982,10 @@ and the packed RGB body from the original XRGB storage.
 - The no_std `td-widgets::client::Globals` table validates a complete
   registry announcement before copying the name or adding an entry.
   It keeps up to `GLOBALS` entries in numeric order. It reserves space
-  before binding, records required names in successful bind order and
-  retains them on removal until the consumer explicitly forgets them.
+  before binding. `Globals::bind_in` constructs the complete request
+  for each required global, including consumer bindings, and records
+  the name only after a successful send. It retains required names in
+  bind order until the consumer explicitly forgets them.
   It selects compositor v6 only for requested scale events when available,
   otherwise v4. The no_std `Request::encode_in` completes required and
   optional binds, word requests, titles and application ids before the
