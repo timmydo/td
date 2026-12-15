@@ -897,6 +897,15 @@ after the action opens an empty question for a follow-up. A new
 submission sends the updated screen. Navigation does not add a
 conversation turn. Tab cancels a pending navigation request.
 
+Try “Point to the search box in News” or “Click the address bar in
+Firefox” with Ctrl+Enter. Check the action and the crosshair center.
+F6 moves the pointer for a point request, or focuses the window and
+clicks once for a click proposal. The prompt then pauses. Backspace
+instead cancels the proposal. The same three apps are eligible as for
+paging. Once the window pixels change, even for an animation, ask again.
+Check the consequences yourself before approving a click. The model
+can misidentify a control and a click can have lasting effects.
+
 Ctrl+Enter can also request a desktop layout, even on an empty
 workspace. Try “Open Firefox, Mail and News with Firefox on the
 left and Mail and News split on the right.” Use one app to open or

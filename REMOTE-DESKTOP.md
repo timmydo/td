@@ -81,6 +81,12 @@ whether sampled pixels changed. Use Backspace after the action to ask about
 the result. The physical lock stays in place. Only the viewer can
 approve the remote proposal.
 
+For “Point to search in Mail” or “Click the address bar in Firefox”
+use Ctrl+Enter and check the crosshair and action in the viewer.
+F6 moves the remote pointer or sends one left click and pauses the
+prompt. Backspace cancels. A change in the target window's pixels
+can require a fresh request, including between viewer frames.
+
 Ctrl+Enter also accepts “Open Firefox on the left with Mail above
 News on the right.” The host reuses visible windows and lists any
 installed apps it needs to start. Press F6 in the viewer to start

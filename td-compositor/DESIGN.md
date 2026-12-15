@@ -777,11 +777,11 @@ the outlined tile. A pending launch or preview grants no control.
 
 The window context for this mode begins with `Navigation choices`
 on its own line, one line per choice (one-based number, app ID,
-x and y), then a blank line before the usual window data.
+x, y, width and height), then a blank line before the usual window data.
 Ordinary context is empty or begins with a newline. Only a completed
 navigation answer can propose an action. The trimmed answer can be
-`FOCUS N`, `UP N` or `DOWN N` with N a single listed digit. It can
-also be an application request as defined below.
+`FOCUS N`, `UP N`, `DOWN N`, `POINT N X Y` or `CLICK N X Y` with N a
+single listed digit. It can also be an application request as defined below.
 Discard any other suggestion. Neither streamed text nor a proposal
 enters the clipboard or conversation history.
 
@@ -798,6 +798,30 @@ After paging the overlay compares samples of the rendered client area against
 the last preview, retaining only a digest in memory. The result
 describes pixel changes, which can include unrelated redraws and
 can miss changes between samples. It triggers no model request.
+
+For pointing and clicking, X and Y are unsigned decimal pixel positions
+of at most five digits each, measured right and down from the screenshot's
+top left. Both must be inside the numbered client rectangle. The usual
+input-region and layer hit test must resolve to the tile or one of its
+mapped subsurfaces on the same client. Bind the preview to that surface
+generation and its local coordinates. Reject changes at approval.
+
+The compositor marks the target with a crosshair, leaving the center
+visible. A local preview must reach the display before approval. Remote
+approval requires the viewer frame to have been drawn. The compositor
+keeps an in-memory SHA-256 digest of every pixel in each listed client rectangle
+at submission. Check the target against that digest before drawing the
+marker and in a fresh public render at approval, under the runtime lock.
+A mismatch during review invalidates that proposal even if a later
+frame looks the same. This compares visible pixels only. It cannot
+tell whether the underlying application has changed what a click does.
+
+F6 moves the seat pointer to the crosshair. For `CLICK` it also focuses
+the window and queues one left press and release together in a single
+pointer frame. Commit pointer and focus changes only after the target
+queue accepts delivery. This path handles no shell gesture, held button, drag or
+repeat. The prompt pauses after dispatch. The same viewer-only approval
+path applies behind the physical lock. No confirmation image is sent.
 
 Application requests are exactly `OPEN A`, `SPLIT A B` or
 `SPLIT A B C`, with distinct names from `firefox`, `mail` and

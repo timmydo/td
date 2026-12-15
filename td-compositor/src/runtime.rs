@@ -714,11 +714,13 @@ enum KeyboardQueueResult {
 
 impl KeyboardSender {
     fn accepts_page(&self) -> bool {
-        self.keyboard_active.load(Ordering::Acquire)
-            && self
-                .channel
-                .lock()
-                .is_ok_and(|channel| matches!(*channel, KeyboardChannel::Open(_)))
+        self.keyboard_active.load(Ordering::Acquire) && self.open()
+    }
+
+    fn open(&self) -> bool {
+        self.channel
+            .lock()
+            .is_ok_and(|channel| matches!(*channel, KeyboardChannel::Open(_)))
     }
 
     fn try_send_event(&self, event: RoutedKeyboardEvent) -> KeyboardQueueResult {
@@ -728,13 +730,6 @@ impl KeyboardSender {
         self.try_send(KeyboardDelivery::Event(event))
     }
 
-    fn try_send_pointer(&self, frame: RoutedPointerFrame) -> KeyboardQueueResult {
-        if !self.pointer_active.load(Ordering::Acquire) {
-            return KeyboardQueueResult::Sent;
-        }
-        self.try_send(KeyboardDelivery::Pointer(frame))
-    }
-
     fn try_send_selection(&self, delivery: KeyboardDelivery) -> KeyboardQueueResult {
         if !self.data_device_active.load(Ordering::Acquire) {
             return KeyboardQueueResult::Sent;
@@ -742,10 +737,8 @@ impl KeyboardSender {
         self.try_send(delivery)
     }
 
-    /// A transfer request is authored by ANOTHER client. A full source queue
-    /// refuses that one request without poisoning the source's whole seat
-    /// channel, otherwise a destination could disconnect the clipboard owner
-    /// by issuing 65 receives before it ran.
+    /// Refuse a clipboard transfer or a staged pointer gesture without
+    /// poisoning a full seat queue. Neither operation committed state yet.
     fn try_send_transient(&self, delivery: KeyboardDelivery) -> KeyboardQueueResult {
         let mut channel = match self.channel.lock() {
             Ok(channel) => channel,
@@ -2909,7 +2902,7 @@ impl Runtime {
                 let source = hold.source;
                 let stage = std::mem::replace(&mut hold.stage, ClipboardStage::Failed);
                 if let ClipboardStage::Held { mime_type, file } = stage {
-                    let sent = self.queue_transfer_delivery(
+                    let sent = self.queue_transient_delivery(
                         source.client,
                         KeyboardDelivery::DataSourceSend {
                             source,
@@ -3182,6 +3175,21 @@ impl Runtime {
             self.clipped_paints = self.clipped_paints.saturating_add(1);
         }
         self.paints = epoch;
+        if let Some(proposal) = self
+            .scene
+            .screenshot
+            .prompt
+            .as_mut()
+            .and_then(|p| p.proposal.as_mut())
+            .filter(|p| matches!(p.step, crate::screenshot::Step::Pointer(_)))
+        {
+            // A queued flip has not necessarily shown the crosshair yet.
+            if proposal.baseline.get().is_some() {
+                proposal.local_preview.get_or_insert(epoch);
+            } else {
+                proposal.local_preview = None;
+            }
+        }
         // A status-only or clipped paint keeps pixels from the last whole
         // one, so it cannot begin a pointer-free run.
         let pointer_free = !self.scene.private_screen() && self.scene.pointer_on_plane();
@@ -6578,7 +6586,48 @@ impl Runtime {
                     p.finish(b"Window changed or unavailable. Ask again.");
                 }
             }
+            return;
         }
+        let Some(crate::screenshot::Step::Pointer(aim)) = self
+            .prompt_mut()
+            .and_then(|p| p.proposal.as_ref().map(|proposal| proposal.step))
+        else {
+            return;
+        };
+        let hit = self.review_hit(target.surface.key, aim);
+        if let Some(p) = self.prompt_mut() {
+            if let Some(proposal) = &mut p.proposal {
+                if hit.is_none() || (proposal.hit.is_some() && proposal.hit != hit) {
+                    p.finish(b"Pointer target unavailable or changed. Ask again.");
+                } else {
+                    proposal.hit = hit;
+                }
+            }
+        }
+    }
+
+    fn review_hit(
+        &self,
+        key: SurfaceKey,
+        aim: crate::screenshot::Aim,
+    ) -> Option<(crate::commit::Target, crate::scene::SurfacePoint)> {
+        let size = self.desktop_dimensions();
+        let tiles = self.scene.tiled_placements(size.width, size.height);
+        let point =
+            self.scene
+                .tile_point(&tiles, aim.x.try_into().ok()?, aim.y.try_into().ok()?)?;
+        if point.key.client != key.client
+            || self.scene.mapped_subsurface_root(point.key) != Some(key)
+        {
+            return None;
+        }
+        Some((
+            crate::commit::Target {
+                key: point.key,
+                generation: self.surface_generation(point.key),
+            },
+            point,
+        ))
     }
 
     fn navigation_choices(&self) -> Option<(crate::screenshot::Choices, String)> {
@@ -6593,7 +6642,15 @@ impl Runtime {
             crate::allocation::write_fmt_in(
                 &self.admission,
                 &mut text,
-                format_args!("{} {} x={} y={}\n", i + 1, t.app, t.rect.x, t.rect.y),
+                format_args!(
+                    "{} {} x={} y={} width={} height={}\n",
+                    i + 1,
+                    t.app,
+                    t.rect.x,
+                    t.rect.y,
+                    t.rect.width,
+                    t.rect.height
+                ),
             )
             .ok()?;
         }
@@ -6610,6 +6667,7 @@ impl Runtime {
         Some((
             crate::screenshot::Choices {
                 tiles: choices,
+                digests: [None; 8],
                 workspace: self.scene.layout().active_workspace(),
             },
             text,
@@ -6837,7 +6895,10 @@ impl Runtime {
         else {
             return Ok(());
         };
-        let key = proposal.target.surface.key;
+        let target = proposal.target;
+        let local_preview = proposal.local_preview;
+        let hit = proposal.hit;
+        let key = target.surface.key;
         let step = proposal.step;
         let expired = Instant::now() >= proposal.until;
         if expired || !self.approval_idle() {
@@ -6845,6 +6906,13 @@ impl Runtime {
                 p.finish(b"Approval expired or input busy. Ask again.");
             }
             return Ok(());
+        }
+        if let Step::Pointer(aim) = step {
+            if !self.desktop.attached && local_preview.is_none_or(|epoch| epoch > self.on_glass) {
+                return Ok(());
+            }
+            let Some((_, point)) = hit else { return Ok(()) };
+            return self.approve_pointer(target, aim, point);
         }
         if step != Step::Focus
             && !self
@@ -6875,6 +6943,108 @@ impl Runtime {
             self.settle(true)?;
         }
         focus
+    }
+
+    fn approve_pointer(
+        &mut self,
+        tile: crate::screenshot::ReviewTile,
+        aim: crate::screenshot::Aim,
+        point: crate::scene::SurfacePoint,
+    ) -> Result<(), String> {
+        let size = self.desktop_dimensions();
+        let (width, height) = (size.width, size.height);
+        let key = tile.surface.key;
+        let available = self
+            .keyboard_subscribers
+            .get(&key.client)
+            .is_some_and(|s| s.pointer_active.load(Ordering::Acquire) && s.open());
+        // A viewer can approve between two frames. Check live pixels
+        // under the same runtime lock as the hit test and input delivery.
+        let current = || {
+            crate::desktop::geometry(width, height, 0)?;
+            let mut pixels =
+                crate::allocation::filled_vec(&self.admission, width * height * 4, 0u8).ok()?;
+            self.scene
+                .render_screenshot(&mut pixels, width, height, width * 4);
+            tile.digest(&pixels, width * 4)
+        };
+        if !available || current() != Some(aim.digest) {
+            if let Some(p) = self.prompt_mut() {
+                p.finish(b"Pointer unavailable or window changed. Ask again.");
+            }
+            return Ok(());
+        }
+        let time = self.desktop.time();
+        let buttons = [PointerButtonState::Pressed, PointerButtonState::Released].map(|state| {
+            PointerButtonInput {
+                time,
+                button: POINTER_BUTTON_LEFT,
+                state,
+            }
+        });
+        let destination = PointerTarget {
+            surface: point.key,
+            x: point.x,
+            y: point.y,
+        };
+        let Some(mut staged) = self.pointer.stage_idle() else {
+            return Ok(());
+        };
+        // A single routed frame keeps the press and release together.
+        // Never send the report through shell buttons or physical gestures.
+        let report = staged.frame(
+            time,
+            Some(destination),
+            None,
+            if aim.click { &buttons } else { &[] },
+            PointerScroll::default(),
+            |_| false,
+        )?;
+        // The only other possible recipient is the previous hover owner.
+        // Defer its Leave until the new recipient accepts the whole frame.
+        let mut leave = None;
+        let mut delivered = !aim.click && report.frames.is_empty();
+        for frame in report.frames {
+            if frame.client == key.client {
+                delivered = self
+                    .keyboard_subscribers
+                    .get(&key.client)
+                    .is_some_and(|s| s.pointer_active.load(Ordering::Acquire))
+                    && self.queue_transient_delivery(key.client, KeyboardDelivery::Pointer(frame));
+            } else {
+                leave = Some(frame);
+            }
+        }
+        if !delivered {
+            if let Some(p) = self.prompt_mut() {
+                p.finish(b"Could not queue pointer action. Check the window.");
+            }
+            return Ok(());
+        }
+        if let Some(frame) = leave {
+            self.publish_pointer_frame(frame);
+        }
+        self.pointer = staged;
+        let fraction = |n: usize, extent: usize| Fraction {
+            numerator: n as u32,
+            denominator: extent as u32,
+        };
+        self.scene.place_pointer(
+            fraction(aim.x, width),
+            fraction(aim.y, height),
+            width,
+            height,
+        );
+        if let Some(p) = self.prompt_mut() {
+            p.finish(&[]);
+            p.paused = true;
+        }
+        let focused = aim.click && self.scene.focus_key(key);
+        // ask_local repaints a gesture that kept keyboard focus.
+        if focused || self.desktop.attached {
+            self.settle(focused)?;
+        }
+        Ok(())
     }
 
     fn send_page(&mut self, key: SurfaceKey, down: bool) -> bool {
@@ -7056,7 +7226,8 @@ impl Runtime {
         };
         self.scene
             .render_screenshot(&mut pixels, width, height, width * 4);
-        let (choices, context) = if let Some((choices, header)) = navigation {
+        let (choices, context) = if let Some((mut choices, header)) = navigation {
+            choices.digests = choices.tiles.map(|tile| tile?.digest(&pixels, width * 4));
             (
                 Some(choices),
                 self.scene.describe_windows(width, height, header),
@@ -9676,7 +9847,7 @@ impl Runtime {
         }
     }
 
-    fn queue_transfer_delivery(&mut self, client: u64, delivery: KeyboardDelivery) -> bool {
+    fn queue_transient_delivery(&mut self, client: u64, delivery: KeyboardDelivery) -> bool {
         let Some(sender) = self.keyboard_subscribers.get(&client).cloned() else {
             return false;
         };
@@ -9958,7 +10129,7 @@ impl Runtime {
         .into_iter()
         .find(|mime| source.mime_types.iter().any(|value| value == mime))
         .ok_or("guest selection has no supported text MIME")?;
-        if !self.queue_transfer_delivery(
+        if !self.queue_transient_delivery(
             source.identity.client,
             KeyboardDelivery::DataSourceSend {
                 source: source.identity,
@@ -10052,7 +10223,7 @@ impl Runtime {
                 }));
             }
         }
-        Ok(self.queue_transfer_delivery(
+        Ok(self.queue_transient_delivery(
             source.client,
             KeyboardDelivery::DataSourceSend {
                 source,
@@ -10535,14 +10706,19 @@ impl Runtime {
 
     fn publish_pointer(&mut self, frames: Vec<RoutedPointerFrame>) {
         for frame in frames {
-            let client = frame.client;
-            let result = self
-                .keyboard_subscribers
-                .get(&client)
-                .map(|sender| sender.try_send_pointer(frame));
-            if matches!(result, Some(KeyboardQueueResult::Closed)) {
-                self.keyboard_subscribers.remove(&client);
-            }
+            self.publish_pointer_frame(frame);
+        }
+    }
+
+    fn publish_pointer_frame(&mut self, frame: RoutedPointerFrame) {
+        let client = frame.client;
+        let result = self
+            .keyboard_subscribers
+            .get(&client)
+            .filter(|sender| sender.pointer_active.load(Ordering::Acquire))
+            .map(|sender| sender.try_send(KeyboardDelivery::Pointer(frame)));
+        if matches!(result, Some(KeyboardQueueResult::Closed)) {
+            self.keyboard_subscribers.remove(&client);
         }
     }
 }
@@ -11665,6 +11841,264 @@ mod tests {
     }
 
     #[test]
+    fn desktop_pointer_moves_or_focuses_and_clicks_once_after_review() {
+        use ScreenshotAction::*;
+        for click in [false, true] {
+            let (mut rt, frames) = recorded(false);
+            let queue = app_launcher(&mut rt);
+            let window = app_window(&mut rt, 1, "td-mail");
+            let term = app_window(&mut rt, 2, "td-term");
+            let (events, _stop) = rt
+                .subscribe_input_with_activity(
+                    window.client,
+                    Arc::new(AtomicBool::new(true)),
+                    Arc::new(AtomicBool::new(true)),
+                )
+                .unwrap()
+                .split();
+            for action in [Ask, Type(b'x'), Navigate] {
+                rt.screenshot(action).unwrap();
+            }
+            assert!(queue.program().is_some());
+            let (id, _, _, _, _) = rt.take_agent_capture().unwrap();
+            let r = rt
+                .review_tiles()
+                .find(|t| t.surface.key == window)
+                .unwrap()
+                .rect;
+            let (x, y) = (r.x + 30, r.y + 42);
+            let action = if click { "CLICK" } else { "POINT" };
+            let reply = format!("{action} 1 {x} {y}");
+            rt.answer_agent(id, reply.as_bytes(), true).unwrap();
+            assert!(rt
+                .prompt_mut()
+                .unwrap()
+                .proposal
+                .as_ref()
+                .unwrap()
+                .baseline
+                .get()
+                .is_some());
+            let marker = if click {
+                [0x40, 0x70, 0xff, 0]
+            } else {
+                [0x50, 0xe0, 0xff, 0]
+            };
+            assert_eq!(
+                frames.lock().unwrap().last().unwrap().as_chunks::<4>().0[y * 800 + x + 4],
+                marker
+            );
+            assert_eq!(rt.scene.focused(), Some(term));
+            assert!(events
+                .try_iter()
+                .all(|event| !matches!(event, KeyboardDelivery::Pointer(_))));
+            rt.screenshot(Approve).unwrap();
+            assert!(rt.prompt_mut().unwrap().paused);
+            rt.screenshot(Approve).unwrap();
+            assert_eq!(rt.scene.pointer_at(), (x as i32, y as i32));
+            assert_eq!(rt.scene.focused(), Some(if click { window } else { term }));
+            assert!(rt.pointer.idle());
+            let messages: Vec<_> = events
+                .try_iter()
+                .filter_map(|event| match event {
+                    KeyboardDelivery::Pointer(frame) => Some(frame.events),
+                    _ => None,
+                })
+                .collect();
+            let [frame] = messages.as_slice() else {
+                panic!("unexpected deliveries {messages:?}")
+            };
+            assert!(matches!(frame.first(), Some(PointerEvent::Enter {target})
+                    if target.surface == window && (target.x, target.y) == (30, 42)));
+            if click {
+                assert!(
+                    matches!(frame.as_slice(), [_, PointerEvent::Button {input: press, ..}, PointerEvent::Button {input: release, ..}]
+                    if press.button == POINTER_BUTTON_LEFT && release.button == POINTER_BUTTON_LEFT
+                        && press.state == PointerButtonState::Pressed && release.state == PointerButtonState::Released)
+                );
+            } else {
+                assert_eq!(frame.len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn desktop_pointer_waits_for_the_local_flip_and_does_not_move_on_a_full_queue() {
+        use ScreenshotAction::*;
+        let (chain, _log) = crate::drm::testing::chain(640, 480);
+        let mut rt = Runtime::new(chain);
+        let queue = app_launcher(&mut rt);
+        let key = app_window(&mut rt, 1, "td-news");
+        let term = app_window(&mut rt, 2, "td-term");
+        let (events, _stop) = rt
+            .subscribe_input_with_activity(
+                1,
+                Arc::new(AtomicBool::new(true)),
+                Arc::new(AtomicBool::new(true)),
+            )
+            .unwrap()
+            .split();
+        for action in [Ask, Type(b'x'), Navigate] {
+            rt.screenshot(action).unwrap();
+        }
+        assert!(queue.program().is_some());
+        let (id, _, _, _, _) = rt.take_agent_capture().unwrap();
+        while let Some(frame) = rt.frame_in_flight() {
+            rt.output_event(OutputEvent::Presented(frame)).unwrap();
+        }
+        let before = (rt.scene.pointer_at(), rt.pointer.snapshot());
+        rt.answer_agent(id, b"CLICK 1 50 90", true).unwrap();
+        let flip = rt.frame_in_flight().unwrap();
+        let preview = rt
+            .prompt_mut()
+            .unwrap()
+            .proposal
+            .as_ref()
+            .unwrap()
+            .local_preview
+            .unwrap();
+        assert!(preview > rt.on_glass);
+        rt.screenshot(Approve).unwrap();
+        assert!(rt.asking() && rt.prompt_mut().unwrap().proposal.is_some());
+        assert_eq!((rt.scene.pointer_at(), rt.pointer.snapshot()), before);
+        rt.output_event(OutputEvent::Presented(flip)).unwrap();
+        assert!(rt.on_glass >= preview);
+        for _ in 0..MAX_PENDING_KEYBOARD_DELIVERIES {
+            assert!(rt.queue_keyboard_delete(key.client, 20).unwrap());
+        }
+        rt.screenshot(Approve).unwrap();
+        assert!(rt
+            .prompt_mut()
+            .unwrap()
+            .answer()
+            .starts_with(b"Could not queue"));
+        assert_eq!(rt.scene.focused(), Some(term));
+        assert_eq!((rt.scene.pointer_at(), rt.pointer.snapshot()), before);
+        assert!(events
+            .try_iter()
+            .all(|event| matches!(event, KeyboardDelivery::DeleteId(20))));
+        assert!(rt.queue_keyboard_delete(key.client, 21).unwrap());
+    }
+
+    #[test]
+    fn desktop_pointer_binds_the_subsurface_and_clips_the_left_arm() {
+        use ScreenshotAction::*;
+        for retire in [false, true] {
+            let (mut rt, frames) = recorded(false);
+            let queue = app_launcher(&mut rt);
+            let root = app_window(&mut rt, 1, "firefox");
+            let child = SurfaceKey {
+                client: 1,
+                object: 11,
+            };
+            rt.commit_subsurface(child, Some(surface([10, 20, 30, 0])), None)
+                .unwrap();
+            rt.configure_subsurfaces(root, &[(child, 2, 10)], vec![None, Some(child)])
+                .unwrap();
+            let (events, _stop) = rt
+                .subscribe_input_with_activity(
+                    1,
+                    Arc::new(AtomicBool::new(true)),
+                    Arc::new(AtomicBool::new(true)),
+                )
+                .unwrap()
+                .split();
+            for action in [Ask, Type(b'x'), Navigate] {
+                rt.screenshot(action).unwrap();
+            }
+            assert!(queue.program().is_some());
+            let (id, _, _, _, _) = rt.take_agent_capture().unwrap();
+            let r = rt.review_tiles().next().unwrap().rect;
+            let (x, y) = (r.x + 6, r.y + 30);
+            assert!(x < 12);
+            rt.answer_agent(id, format!("CLICK 1 {x} {y}").as_bytes(), true)
+                .unwrap();
+            assert_eq!(
+                frames.lock().unwrap().last().unwrap().as_chunks::<4>().0[y * 800 + x - 4],
+                [0x40, 0x70, 0xff, 0]
+            );
+            if retire {
+                rt.retire_surface(child);
+            }
+            rt.screenshot(Approve).unwrap();
+            assert_eq!(rt.asking(), retire);
+            let entered = events.try_iter().any(|event| {
+                let KeyboardDelivery::Pointer(frame) = event else {
+                    return false;
+                };
+                matches!(frame.events.first(), Some(PointerEvent::Enter { target })
+                    if target.surface == child && (target.x, target.y) == (4, 20))
+            });
+            assert_eq!(entered, !retire);
+        }
+    }
+
+    #[test]
+    fn desktop_pointer_rejects_stale_pixels_input_holes_and_bad_coordinates() {
+        use ScreenshotAction::*;
+        for case in 0..5 {
+            let (mut rt, _frames) = recorded(false);
+            let queue = app_launcher(&mut rt);
+            let key = app_window(&mut rt, 1, "td-news");
+            let (events, _stop) = rt
+                .subscribe_input_with_activity(
+                    key.client,
+                    Arc::new(AtomicBool::new(true)),
+                    Arc::new(AtomicBool::new(case != 4)),
+                )
+                .unwrap()
+                .split();
+            for action in [Ask, Type(b'x'), Navigate] {
+                rt.screenshot(action).unwrap();
+            }
+            assert!(queue.program().is_some());
+            let (id, _, _, _, _) = rt.take_agent_capture().unwrap();
+            let choices = rt.prompt_mut().unwrap().choices.unwrap();
+            for bad in [
+                "CLICK 1 0 0",
+                "CLICK 1 +50 90",
+                "POINT 01 50 90",
+                "CLICK 1 50 90 2",
+                "CLICK 1 800 90",
+                "CLICK 1 50 600",
+                "POINT 1 50 -1",
+                "CLICK 1 50000000000 90",
+                "CLICK 1 1.0 90",
+            ] {
+                let mut p = crate::screenshot::Prompt::new();
+                p.choices = Some(choices);
+                p.complete(bad.as_bytes());
+                assert!(p.proposal.is_none() && p.apps.is_none(), "{bad}");
+            }
+            let before = rt.scene.pointer_at();
+            if case == 0 {
+                rt.commit(key, surface([4, 5, 6, 0])).unwrap();
+            }
+            rt.answer_agent(id, b"CLICK 1 50 90", true).unwrap();
+            match case {
+                1 => {
+                    rt.scene
+                        .set_input_region(key, Some(Arc::new(crate::scene::InputRegion::new())));
+                }
+                2 => {
+                    rt.commit(key, surface([4, 5, 6, 0])).unwrap();
+                    rt.commit(key, surface([1, 2, 3, 0])).unwrap();
+                }
+                3 => {
+                    rt.screenshot(Backspace).unwrap();
+                }
+                _ => {}
+            }
+            rt.screenshot(Approve).unwrap();
+            assert!(rt.asking());
+            assert_eq!(rt.scene.pointer_at(), before);
+            assert!(events
+                .try_iter()
+                .all(|event| !matches!(event, KeyboardDelivery::Pointer(_))));
+        }
+    }
+
+    #[test]
     fn desktop_navigation_requires_one_rendered_and_approved_step() {
         use ScreenshotAction::*;
         for (app, reply, keycode) in [
@@ -11895,6 +12329,62 @@ mod tests {
                     .unwrap(),
                 Reply::Applied
             );
+        }
+    }
+
+    #[test]
+    fn desktop_pointer_viewer_checks_live_pixels_even_between_frames() {
+        for change in [false, true] {
+            let (mut rt, frames) = recorded(true);
+            let enrolled = login(&[1, 1, 7, 7, 7, 7]).current().unwrap();
+            rt.first_paint(Some(&enrolled), None).unwrap();
+            let queue = app_launcher(&mut rt);
+            let key = app_window(&mut rt, 1, "org.mozilla.firefox");
+            assert!(rt.attach_desktop());
+            let (events, _stop) = rt
+                .subscribe_input_with_activity(
+                    key.client,
+                    Arc::new(AtomicBool::new(true)),
+                    Arc::new(AtomicBool::new(true)),
+                )
+                .unwrap()
+                .split();
+            viewer_press(&mut rt, &[65]);
+            viewer_press(&mut rt, &[30]);
+            viewer_press(&mut rt, &[29, 28]);
+            assert!(queue.program().is_some());
+            let (id, _, _, _, _) = rt.take_agent_capture().unwrap();
+            rt.answer_agent(id, b"CLICK 1 50 90", true).unwrap();
+            let before = rt.scene.pointer_at();
+            viewer_press(&mut rt, &[64]);
+            assert_eq!(rt.scene.pointer_at(), before);
+            assert!(rt
+                .desktop_image()
+                .unwrap()
+                .unwrap()
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .contains(&[0x40, 0x70, 0xff, 0]));
+            if change {
+                rt.commit(key, surface([4, 5, 6, 0])).unwrap();
+            }
+            viewer_press(&mut rt, &[64]);
+            let clicks = events
+                .try_iter()
+                .filter(|ev| {
+                    matches!(ev, KeyboardDelivery::Pointer(frame)
+                        if frame.events.iter().any(|e| matches!(e, PointerEvent::Button { .. })))
+                })
+                .count();
+            assert_eq!(clicks, usize::from(!change));
+            assert_eq!(rt.viewer_asking(), change);
+            assert!(rt.pointer.idle());
+            assert_eq!(
+                frames.lock().unwrap().last(),
+                Some(&lock_surface(Some(&enrolled)))
+            );
+            rt.detach_desktop().unwrap();
         }
     }
 
@@ -16215,7 +16705,7 @@ mod tests {
         assert!(!runtime
             .queue_data_delivery(7, KeyboardDelivery::DeleteId(8))
             .unwrap());
-        assert!(!runtime.queue_transfer_delivery(7, KeyboardDelivery::DeleteId(9)));
+        assert!(!runtime.queue_transient_delivery(7, KeyboardDelivery::DeleteId(9)));
 
         fs::remove_file(path).unwrap();
     }

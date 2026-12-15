@@ -328,7 +328,7 @@ const TARGET_INCLUDED_ENGINE_SOURCES: &[(&str, &str)] = &[
     ),
     (
         "engine/src/sha256.rs",
-        "td-builder, td-recipe-eval, target-static td-boot, td-update and td-install (its live installation's ESP kernel check), td-authd, td-secret and the td-tpm client it, td-firstboot, td-boot and td-install link, the td-firstboot recipe, host td-vm, the td-compositor Unifont importer and source checks, td-widgets terminal corpus verifier and td-ui libvterm importer, and td-crypto's test-only ES256 oracle",
+        "td-builder, td-recipe-eval, target-static td-boot, td-update and td-install (its live installation's ESP kernel check), td-authd, td-secret and the td-tpm client it, td-firstboot, td-boot and td-install link, the td-firstboot recipe, host td-vm, td-compositor pointer reviews, Unifont importer and source checks, td-widgets terminal corpus verifier and td-ui libvterm importer, and td-crypto's test-only ES256 oracle",
     ),
     (
         "engine/src/flathub_app.rs",

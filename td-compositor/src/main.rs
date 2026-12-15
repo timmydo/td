@@ -67,6 +67,9 @@ mod crc32;
 mod deflate;
 #[cfg_attr(not(feature = "target-recipe"), path = "../../td-png/src/encode.rs")]
 mod png_encode;
+#[allow(dead_code, reason = "only the streaming SHA-256 state is needed")]
+#[cfg_attr(not(feature = "target-recipe"), path = "../../engine/src/sha256.rs")]
+mod sha256;
 // td-alloc's fallible growth: the grant requests' text, and the engine
 // inflater `deflate.rs`'s own tests read their output back through.
 #[allow(dead_code)]
@@ -1425,6 +1428,7 @@ mod confinement {
         "copy_wire.rs",
         "coverage.rs",
         "crc32.rs",
+        "sha256.rs",
         "deflate.rs",
         "face.rs",
         "face_file.rs",
@@ -1472,6 +1476,7 @@ mod confinement {
         ),
         ("math.rs", include_str!("../../td-coverage/src/std_math.rs")),
         ("crc32.rs", include_str!("../../engine/src/crc32.rs")),
+        ("sha256.rs", SHARED_SHA256),
         ("deflate.rs", include_str!("../../td-util/src/deflate.rs")),
         ("desktop.rs", include_str!("desktop.rs")),
         ("desktop_viewport.rs", include_str!("desktop_viewport.rs")),

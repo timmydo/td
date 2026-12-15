@@ -138,7 +138,26 @@ pub(crate) struct ReviewTile {
 #[derive(Clone, Copy)]
 pub(crate) struct Choices {
     pub tiles: [Option<ReviewTile>; 8],
+    pub digests: [Option<[u8; 32]>; 8],
     pub workspace: u8,
+}
+
+impl ReviewTile {
+    // Compare every pixel, including ones between the paging samples.
+    pub fn digest(self, pixels: &[u8], stride: usize) -> Option<[u8; 32]> {
+        let r = self.rect;
+        let mut hash = crate::sha256::Sha256::new();
+        let left = r.x.checked_mul(4)?;
+        let right = r.x.checked_add(r.width)?.checked_mul(4)?;
+        if right > stride {
+            return None;
+        }
+        for y in r.y..r.y.checked_add(r.height)? {
+            let row = stride.checked_mul(y)?;
+            hash.update(pixels.get(row.checked_add(left)?..row.checked_add(right)?)?);
+        }
+        Some(hash.finalize())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -247,6 +266,15 @@ pub(crate) enum Step {
     Focus,
     PageUp,
     PageDown,
+    Pointer(Aim),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Aim {
+    pub x: usize,
+    pub y: usize,
+    pub click: bool,
+    pub digest: [u8; 32],
 }
 
 pub(crate) struct Proposal {
@@ -254,24 +282,56 @@ pub(crate) struct Proposal {
     pub step: Step,
     pub until: Instant,
     pub baseline: std::cell::Cell<Option<u64>>,
+    pub hit: Option<(crate::commit::Target, crate::scene::SurfacePoint)>,
+    pub local_preview: Option<u64>,
+    stale: std::cell::Cell<bool>,
     pub applied: bool,
 }
 
 impl Proposal {
     fn parse(choices: Choices, answer: &[u8]) -> Option<Self> {
-        let (index, action) = answer.split_last()?;
+        let mut words = answer.split(|b| *b == b' ');
+        let action = words.next()?;
+        let [index] = words.next()? else { return None };
+        let slot = usize::from(index.checked_sub(b'1')?);
+        let target = (*choices.tiles.get(slot)?)?;
         let step = match action {
-            b"FOCUS " => Step::Focus,
-            b"UP " => Step::PageUp,
-            b"DOWN " => Step::PageDown,
+            b"FOCUS" => Step::Focus,
+            b"UP" => Step::PageUp,
+            b"DOWN" => Step::PageDown,
+            b"POINT" | b"CLICK" => {
+                let coordinate = |s: &[u8]| {
+                    if s.len() > 5 || !s.iter().all(u8::is_ascii_digit) {
+                        return None;
+                    }
+                    std::str::from_utf8(s).ok()?.parse::<usize>().ok()
+                };
+                let x = coordinate(words.next()?)?;
+                let y = coordinate(words.next()?)?;
+                let r = target.rect;
+                if x.checked_sub(r.x)? >= r.width || y.checked_sub(r.y)? >= r.height {
+                    return None;
+                }
+                Step::Pointer(Aim {
+                    x,
+                    y,
+                    click: action == b"CLICK",
+                    digest: (*choices.digests.get(slot)?)?,
+                })
+            }
             _ => return None,
         };
-        let target = (*choices.tiles.get(usize::from(index.checked_sub(b'1')?))?)?;
+        if words.next().is_some() {
+            return None;
+        }
         Some(Self {
             target,
             step,
             until: Instant::now() + Duration::from_secs(60),
             baseline: std::cell::Cell::new(None),
+            hit: None,
+            local_preview: None,
+            stale: std::cell::Cell::new(false),
             applied: false,
         })
     }
@@ -560,7 +620,18 @@ impl Prompt {
         let h = (65 + rows * 19).min(height.saturating_sub(16));
         let x = width.saturating_sub(w) / 2;
         let proposal = self.proposal.as_ref().filter(|p| p.fits(width, height));
-        let sample = proposal.and_then(|p| p.sample(frame, stride));
+        let sample = proposal.and_then(|p| {
+            if let Step::Pointer(aim) = p.step {
+                if p.stale.get() || p.target.digest(frame, stride) != Some(aim.digest) {
+                    p.stale.set(true);
+                    p.baseline.set(None);
+                    return None;
+                }
+                // Only paging uses the sample for change feedback.
+                return Some(0);
+            }
+            p.sample(frame, stride)
+        });
         let target = self
             .draft
             .as_ref()
@@ -605,10 +676,50 @@ impl Prompt {
         }
         if let Some(target) = target {
             let r = target.rect;
-            if r.y + r.height / 2 > height / 2 {
+            let mut center = r.y + r.height / 2;
+            outline(r, [0x50, 0xe0, 0xff, 0]);
+            if let Some(Step::Pointer(aim)) = proposal.map(|p| p.step).filter(|_| sample.is_some())
+            {
+                center = aim.y;
+                // Leave the exact target visible inside a two-tone crosshair.
+                let ink = if aim.click {
+                    [0x40, 0x70, 0xff, 0]
+                } else {
+                    [0x50, 0xe0, 0xff, 0]
+                };
+                let arms = |at: usize| {
+                    let start = at.saturating_sub(12);
+                    [
+                        (start, at.saturating_sub(3).saturating_sub(start)),
+                        (at + 4, 9),
+                    ]
+                };
+                for (span, color) in [(3, [0, 0, 0, 0]), (1, ink)] {
+                    for (d, len) in arms(aim.x) {
+                        ui::fill(
+                            frame,
+                            width,
+                            height,
+                            stride,
+                            (d, aim.y.saturating_sub(span / 2), len, span),
+                            color,
+                        );
+                    }
+                    for (d, len) in arms(aim.y) {
+                        ui::fill(
+                            frame,
+                            width,
+                            height,
+                            stride,
+                            (aim.x.saturating_sub(span / 2), d, span, len),
+                            color,
+                        );
+                    }
+                }
+            }
+            if center > height / 2 {
                 y = 8;
             }
-            outline(r, [0x50, 0xe0, 0xff, 0]);
         }
         let card = (x, y, w, h);
         ui::fill(frame, width, height, stride, card, CARD);
@@ -710,11 +821,20 @@ impl Prompt {
             return;
         }
         if let Some(p) = &self.proposal {
+            if p.stale.get() {
+                line(0, "Window pixels changed. Backspace to revise.", accent);
+                return;
+            }
             if proposal.is_none() || sample.is_none() {
+                p.baseline.set(None);
                 line(0, "Enlarge window to review", accent);
                 return;
             }
             let heading = match (p.applied, p.step) {
+                (_, Step::Pointer(aim)) if aim.click => {
+                    "Focus window and LEFT CLICK once at crosshair"
+                }
+                (_, Step::Pointer(_)) => "Move pointer to crosshair without clicking",
                 (false, Step::Focus) => "Focus outlined window",
                 (false, Step::PageUp) => "Focus outlined window and press Page Up once",
                 (false, Step::PageDown) => "Focus outlined window and press Page Down once",
@@ -1173,6 +1293,7 @@ mod tests {
         });
         p.choices = Some(Choices {
             tiles,
+            digests: [None; 8],
             workspace: 1,
         });
         p.complete(b"OPEN news");

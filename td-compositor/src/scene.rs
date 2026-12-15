@@ -3689,6 +3689,16 @@ impl Scene {
         if let Some(popup) = self.popup_target_from(placements) {
             return Some(popup);
         }
+        self.tile_point(placements, self.pointer_x, self.pointer_y)
+    }
+
+    /// Hit test without moving the seat. The caller handles popups first.
+    pub(crate) fn tile_point(
+        &self,
+        placements: &[Placement],
+        x: i32,
+        y: i32,
+    ) -> Option<SurfacePoint> {
         let modal = self.portal_modal();
         for placement in placements.iter().rev() {
             if modal.is_some_and(|key| placement.key != key) {
@@ -3699,9 +3709,7 @@ impl Scene {
             }
             let rect = ImageRect::tile(placement.rect);
             for layer in self.surface_layers(placement.key, rect).into_iter().rev() {
-                let Some((local_x, local_y)) =
-                    inside(layer.rect, layer.crop, self.pointer_x, self.pointer_y)
-                else {
+                let Some((local_x, local_y)) = inside(layer.rect, layer.crop, x, y) else {
                     continue;
                 };
                 if self

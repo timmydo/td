@@ -284,6 +284,17 @@ impl PointerState {
         self.grab.is_none() && self.pressed.is_empty()
     }
 
+    /// Stage an approved gesture until the target queue accepts it.
+    pub(crate) fn stage_idle(&self) -> Option<Self> {
+        self.idle().then(|| Self {
+            focus: self.focus,
+            hover: self.hover,
+            revision: self.revision,
+            last_time: self.last_time,
+            ..Self::default()
+        })
+    }
+
     /// `claim` names presses the COMPOSITOR takes for itself — a gesture of
     /// its own rather than a click for a client. It is asked here, walking the
     /// transitions in order, rather than by the caller over the whole report:
