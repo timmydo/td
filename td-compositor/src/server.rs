@@ -2190,9 +2190,17 @@ fn seat_worker(
             }
             return Ok(());
         }
-        let (event, release) = match delivery {
-            KeyboardDelivery::Event(event) => (event, None),
-            KeyboardDelivery::Page([press, release]) => (press, Some(release)),
+        let one;
+        let batch;
+        let events = match delivery {
+            KeyboardDelivery::Event(event) => {
+                one = [event];
+                one.as_slice()
+            }
+            KeyboardDelivery::Keys(keys) => {
+                batch = keys;
+                batch.as_slice()
+            }
             KeyboardDelivery::Pointer(frame) => {
                 let pointers = pointers
                     .lock()
@@ -2322,7 +2330,7 @@ fn seat_worker(
         let keyboards = keyboards
             .lock()
             .map_err(|_| "keyboard registration lock poisoned".to_string())?;
-        for event in std::iter::once(event).chain(release) {
+        for event in events {
             let serial = next_serial();
             for (object, registration) in keyboards.iter() {
                 if event.revision > registration.after_revision {

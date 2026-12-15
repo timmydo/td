@@ -1709,9 +1709,15 @@ impl App {
         raster
             .paint(&Frame { app: self }, surface.bounds())
             .map_err(|e| e.to_string())?;
-        if let Some(text) = text.filter(|_| self.view != View::Log) {
+        if let Some(text) =
+            text.filter(|_| self.view != View::Log && !self.show_keys && !self.url_picking)
+        {
             use std::fmt::Write as _;
-            let _ = writeln!(text, "News {:?}", self.view);
+            if self.search_mode {
+                let _ = writeln!(text, "News search");
+            } else {
+                let _ = writeln!(text, "News {:?}", self.view);
+            }
             if let Some(list) = self.layout().list {
                 let (first, selected, total) = self.list_selection();
                 text.selection(first, selected, total, list.rows());

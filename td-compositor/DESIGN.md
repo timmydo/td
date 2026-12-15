@@ -782,7 +782,7 @@ preceding action, then a blank line before the usual window data.
 Ordinary context is empty or begins with a newline. Only a completed
 successful reply to a live Ctrl+Enter request can act. Accept
 `FOCUS N`, `UP N`, `DOWN N`, `POINT N X Y` or `CLICK N X Y` with N a
-single listed digit, or an application request as defined below.
+single listed digit, a key gesture below or an application request.
 Discard any other reply. Consume the request before dispatch so
 duplicate or late completions cannot repeat it. Streamed updates,
 errors and ordinary answers never trigger actions. Action replies
@@ -816,6 +816,20 @@ After paging the overlay compares samples of the rendered client area against
 the submission, retaining only a digest in memory. The result
 describes pixel changes, which can include unrelated redraws and
 can miss changes between samples. It triggers no model request.
+
+`KEY N NAME` and `TYPE N text` take the same numbered targets as paging.
+Recheck the tile digest including the first description line before
+focusing. Mail and News name the current view there. Search and draft
+labels in Mail omit the entry and editor text. NEXT, PREV and ENTER
+navigate lists. BACK returns from messages or articles and their lists.
+SEARCH opens search in a message or article list. LINK opens a News
+article in the browser. Mail supports COMPOSE and REPLY, plus SAVE and
+SEND in the draft. Firefox supports ADDRESS, BACK and ENTER. TYPE
+accepts one line of up to 240 printable US ASCII bytes in Firefox,
+a search field or a draft. ENTER also works in these fields.
+Queue the complete gesture as one delivery with paired keys and
+temporary modifier changes. Delivery can race a client view change
+and does not establish that the application processed the gesture.
 
 For pointing and clicking, X and Y are unsigned decimal pixel positions
 of at most five digits each, measured right and down from the screenshot's

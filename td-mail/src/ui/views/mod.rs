@@ -198,6 +198,12 @@ pub trait View {
         let admission = td_alloc::Alloc::UNLIMITED;
         self.handle_key_in(&admission, key, page)
     }
+    /// A key list also names the underlying view during a modal picker.
+    /// Only advertise the view when those keys actually reach it.
+    fn desktop_view(&self) -> Option<&'static str> {
+        self.keys().map(|table| table.id)
+    }
+
     /// The view's keys, which the key list shows first.
     fn keys(&self) -> Option<&'static crate::keybindings::Table> {
         None

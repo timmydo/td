@@ -38,6 +38,13 @@ const NAVIGATION: &str = "Choose one desktop action to execute immediately. \
     use POINT N X Y or CLICK N X Y. X and Y are unsigned integer screenshot pixels from \
     the top left of the entire desktop, right then down. Choose the center of a clearly \
     visible target inside that window. Never guess or click for a request to point. \
+    Use KEY N NAME for one control. Mail and News lists support NEXT, PREV and ENTER to open the selection. \
+    Use BACK from an article, article list, email or email list. In Mail email_list or News ArticleList use SEARCH \
+    to focus search, then TYPE N text to enter up to 240 printable ASCII characters at the caret, then KEY N ENTER. \
+    News articles support NEXT, PREV and LINK to open the original in a browser. \
+    Mail supports COMPOSE and on messages REPLY. In Mail draft use TYPE, ENTER for newline, SAVE or SEND. \
+    In Firefox use ADDRESS to select the location bar, TYPE, ENTER or BACK. TYPE only in a visible focused field. \
+    Observe between controls. Only send messages or submit forms when explicitly requested. \
     For opening and arranging applications use names instead of numbers, even on \
     an empty desktop. The only names are firefox, mail and news. Use OPEN A for one app, \
     SPLIT A B for left and right, or SPLIT A B C for left half, upper right and lower right. \

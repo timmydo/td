@@ -2793,14 +2793,14 @@ impl Handler for Session {
             raster.paint(&frame, surface.bounds()).map_err(|error| {
                 td_alloc::format_in(&self.admission, format_args!("{error}")).unwrap_or_default()
             })?;
-            if let Some(text) = text.filter(|_| {
-                self.describes_frame()
-                    && scene.entry.is_none()
-                    && !matches!(scene.body, Body::Edit { .. })
-            }) {
+            if let Some(text) = text.filter(|_| self.describes_frame()) {
                 use std::fmt::Write as _;
+                let view = slot.view.desktop_view();
                 let layout = Layout::new(surface, &scene, frame.side);
-                if let Some(list) = layout.sidebar.filter(|_| self.sidebar.focused) {
+                let sidebar = layout
+                    .sidebar
+                    .filter(|_| self.sidebar.focused && !self.editing(true));
+                if let Some(list) = sidebar {
                     let _ = writeln!(text, "Accounts sidebar");
                     text.selection(
                         self.sidebar.first,
@@ -2808,17 +2808,33 @@ impl Handler for Session {
                         self.sidebar.len(),
                         list.rows(),
                     );
-                } else if let Body::List {
-                    selected, total, ..
-                } = &scene.body
-                {
-                    if let Some(list) = layout.list {
-                        text.selection(frame.first, *selected, *total, list.rows());
+                    if scene.entry.is_none() && !matches!(scene.body, Body::Edit { .. }) {
+                        text.composition(&self.admission, &frame);
+                    }
+                } else if scene.entry.is_some() {
+                    if view == Some("search") {
+                        let _ = writeln!(text, "Mail search");
+                    }
+                } else if let Body::Edit { focused, .. } = &scene.body {
+                    if *focused {
+                        let _ = writeln!(text, "Mail draft");
                     }
                 } else {
-                    let _ = writeln!(text, "Mail reader");
+                    if let Some(view) = view {
+                        let _ = writeln!(text, "Mail {view}");
+                    }
+                    if let Body::List {
+                        selected, total, ..
+                    } = &scene.body
+                    {
+                        if let Some(list) = layout.list {
+                            text.selection(frame.first, *selected, *total, list.rows());
+                        }
+                    } else {
+                        let _ = writeln!(text, "Mail reader");
+                    }
+                    text.composition(&self.admission, &frame);
                 }
-                text.composition(&self.admission, &frame);
             }
         }
         self.dirty = false;

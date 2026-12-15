@@ -900,6 +900,14 @@ the submitted screen after paging. A pointer request moves the pointer
 or clicks once and pauses the prompt if this ends the task. Changes in the window,
 including animations, can require a fresh request.
 
+Try “Find articles about Rust in this News feed”, “Search this mailbox
+for tickets”, “Draft a reply saying Friday works” or “Go to example.org
+in Firefox”. The agent can move a selection, open it, search, follow a
+News link, type a line of printable ASCII, navigate Firefox, compose,
+reply, save and send. Check the visible field and recipient. A requested
+send or form submission runs immediately. The agent can misinterpret
+the request or the screen.
+
 Ctrl+Enter can also request “Open Firefox, Mail and News with Firefox
 on the left and Mail and News split on the right.” The compositor
 starts missing installed apps, reuses visible windows and applies

@@ -725,6 +725,14 @@ impl EmailListView {
 }
 
 impl View for EmailListView {
+    fn desktop_view(&self) -> Option<&'static str> {
+        self.move_source.is_none().then_some(if self.search_mode {
+            "search"
+        } else {
+            crate::keybindings::EMAIL_LIST.id
+        })
+    }
+
     fn keys(&self) -> Option<&'static crate::keybindings::Table> {
         Some(&crate::keybindings::EMAIL_LIST)
     }
@@ -1851,6 +1859,7 @@ mod tests {
         assert!(view.move_source.is_none());
         view.handle_key_in(&td_alloc::Alloc::new(1), Key::Char('m'), 24);
         assert!(view.move_source.is_some());
+        assert_eq!(view.desktop_view(), None);
 
         // Select the second mailbox (Archive) and confirm
         view.handle_key(Key::Char('n'), 24);
@@ -2203,7 +2212,9 @@ mod tests {
     #[test]
     fn searching_shows_the_entry_over_the_messages() {
         let (mut view, _cmd_rx) = make_view();
+        assert_eq!(view.desktop_view(), Some("email_list"));
         view.handle_key(Key::Char('s'), 10);
+        assert_eq!(view.desktop_view(), Some("search"));
         view.handle_key(Key::Char('h'), 10);
         view.handle_key(Key::Char('i'), 10);
 

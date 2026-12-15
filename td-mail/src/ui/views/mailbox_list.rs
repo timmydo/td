@@ -674,6 +674,14 @@ impl View for MailboxListView {
         Some(self.handle_key_in(admission, Key::Enter, 0))
     }
 
+    fn desktop_view(&self) -> Option<&'static str> {
+        (!self.delete_confirm_mode
+            && !self.create_mode
+            && self.setup_step.is_none()
+            && self.screen() != Some(Screen::Placeholder))
+        .then_some(crate::keybindings::MAILBOX_LIST.id)
+    }
+
     fn keys(&self) -> Option<&'static crate::keybindings::Table> {
         Some(&crate::keybindings::MAILBOX_LIST)
     }

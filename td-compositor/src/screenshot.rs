@@ -303,14 +303,22 @@ impl Task {
     }
 }
 
-pub(crate) enum DesktopAction {
+pub(crate) enum DesktopAction<'a> {
     Apps(AppPlan),
-    Window(PromptTile, Step),
+    Window(PromptTile, Step<'a>),
 }
 
-pub(crate) enum Step {
+pub(crate) enum Step<'a> {
     Focus,
-    Page { down: bool, baseline: u64 },
+    Keys {
+        typing: bool,
+        command: &'a [u8],
+        digest: [u8; 32],
+    },
+    Page {
+        down: bool,
+        baseline: u64,
+    },
     Pointer(Aim),
 }
 
@@ -322,8 +330,8 @@ pub(crate) struct Aim {
     pub digest: [u8; 32],
 }
 
-impl DesktopAction {
-    pub fn parse(choices: Choices, answer: &[u8]) -> Option<Self> {
+impl<'a> DesktopAction<'a> {
+    pub fn parse(choices: Choices, answer: &'a [u8]) -> Option<Self> {
         let answer = action_text(answer)?;
         if let Some(plan) = AppPlan::parse(choices, answer) {
             return Some(Self::Apps(plan));
@@ -333,6 +341,22 @@ impl DesktopAction {
         let [index] = words.next()? else { return None };
         let slot = usize::from(index.checked_sub(b'1')?);
         let target = (*choices.tiles.get(slot)?)?;
+        if matches!(action, b"KEY" | b"TYPE") {
+            let command = answer.get(action.len() + 3..)?;
+            if !(1..=240).contains(&command.len())
+                || !command.iter().all(|b| (32..=126).contains(b))
+            {
+                return None;
+            }
+            return Some(Self::Window(
+                target,
+                Step::Keys {
+                    typing: action == b"TYPE",
+                    command,
+                    digest: (*choices.digests.get(slot)?)?,
+                },
+            ));
+        }
         let step = match action {
             b"FOCUS" => Step::Focus,
             b"UP" | b"DOWN" => Step::Page {

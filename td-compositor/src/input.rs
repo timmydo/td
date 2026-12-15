@@ -3517,6 +3517,115 @@ fn recovery_digit(code: u16) -> Option<u8> {
     u8::try_from(digit).ok().map(|digit| b'0' + digit)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Gesture<'a> {
+    Stroke(u32, u32),
+    Type(&'a [u8]),
+}
+
+impl<'a> Gesture<'a> {
+    pub(crate) fn for_view(app: &str, view: &str, typing: bool, command: &'a [u8]) -> Option<Self> {
+        let browser = matches!(app, "firefox" | "org.mozilla.firefox");
+        let mail = app == "td-mail";
+        let news = app == "td-news";
+        let draft = mail && view == "Mail draft";
+        let search = mail && view == "Mail search" || news && view == "News search";
+        let messages = mail && view == "Mail email_list";
+        let articles = news && view == "News ArticleList";
+        let list = messages
+            || articles
+            || mail
+                && matches!(
+                    view,
+                    "Mail mailbox_list"
+                        | "Accounts sidebar"
+                        | "Mail unified_inbox"
+                        | "Mail thread_view"
+                )
+            || news && view == "News FeedList";
+        let reading = mail && view == "Mail email_view";
+        let article = news && view == "News Article";
+        if typing {
+            return (browser || draft || search).then_some(Self::Type(command));
+        }
+        let (code, mask) = match command {
+            b"ENTER" if browser || list || draft || search => (28, 0),
+            b"NEXT" if list => (108, 0),
+            b"PREV" if list => (103, 0),
+            b"NEXT" if article => (49, 0),
+            b"PREV" if article => (25, 0),
+            b"BACK"
+                if messages
+                    || reading
+                    || articles
+                    || article
+                    || mail && view == "Mail thread_view" =>
+            {
+                (16, 0)
+            }
+            b"BACK" if browser => (105, MOD_ALT),
+            b"ADDRESS" if browser => (38, MOD_CONTROL),
+            b"SEARCH" if messages => (31, 0),
+            b"SEARCH" if articles => (53, 0),
+            b"LINK" if article || articles => (24, 0),
+            b"REPLY" if messages || reading => (19, 0),
+            b"COMPOSE"
+                if messages
+                    || reading
+                    || mail
+                        && matches!(
+                            view,
+                            "Mail mailbox_list" | "Mail unified_inbox" | "Mail thread_view"
+                        ) =>
+            {
+                (46, 0)
+            }
+            b"SAVE" if draft => (31, MOD_CONTROL),
+            b"SEND" if draft => (28, MOD_CONTROL),
+            _ => return None,
+        };
+        Some(Self::Stroke(code, mask))
+    }
+}
+
+impl crate::keyboard::KeyboardState {
+    pub(crate) fn gesture(
+        &mut self,
+        admission: &impl crate::allocation::Reservations,
+        surface: crate::scene::SurfaceKey,
+        gesture: Gesture<'_>,
+        time: u32,
+    ) -> Option<Vec<crate::keyboard::RoutedKeyboardEvent>> {
+        let mut events = Vec::new();
+        let count = match gesture {
+            Gesture::Stroke(..) => 1,
+            Gesture::Type(bytes) => bytes.len(),
+        };
+        crate::allocation::reserve_vec_exact(admission, &mut events, count.checked_mul(4)?).ok()?;
+        let strokes = (0..count).map(|i| match gesture {
+            Gesture::Stroke(key, mask) => Some((key, mask)),
+            Gesture::Type(bytes) => typing_key(*bytes.get(i)?),
+        });
+        self.stage_keys(surface, time, strokes, |event| {
+            crate::allocation::push_in(admission, &mut events, event).ok()
+        })?;
+        Some(events)
+    }
+}
+
+fn typing_key(byte: u8) -> Option<(u32, u32)> {
+    PIN_KEYS.iter().find_map(|&(key, plain, shifted)| {
+        let mask = if byte == plain {
+            0
+        } else if byte == shifted {
+            MOD_SHIFT
+        } else {
+            return None;
+        };
+        Some((key.into(), mask))
+    })
+}
+
 /// The PIN field's byte for `code`, or none for a key that types nothing.
 fn pin_byte(code: u16, shift: bool) -> Option<u8> {
     PIN_KEYS
@@ -5515,6 +5624,60 @@ fn open_lids(paths: Vec<PathBuf>) -> Vec<(PathBuf, (File, u64))> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_gestures_restore_caps_and_apply_modifiers_only_to_their_keys() {
+        use crate::keyboard::{KeyboardEvent, KeyboardState};
+        let surface = crate::scene::SurfaceKey {
+            client: 1,
+            object: 5,
+        };
+        let mut state = KeyboardState::default();
+        state.set_focus(Some(surface)).unwrap();
+        let caps = ModifierState {
+            locked: MOD_CAPS,
+            ..Default::default()
+        };
+        state.modifiers(caps).unwrap();
+        for (gesture, expected) in [
+            (Gesture::Type(b"Hi!"), vec![MOD_SHIFT, 0, MOD_SHIFT]),
+            (
+                Gesture::for_view("firefox", "", false, b"ADDRESS").unwrap(),
+                vec![MOD_CONTROL],
+            ),
+            (
+                Gesture::for_view("firefox", "", false, b"BACK").unwrap(),
+                vec![MOD_ALT],
+            ),
+            (
+                Gesture::for_view("td-mail", "Mail unified_inbox", false, b"COMPOSE").unwrap(),
+                vec![0],
+            ),
+            (
+                Gesture::for_view("td-mail", "Mail thread_view", false, b"BACK").unwrap(),
+                vec![0],
+            ),
+        ] {
+            let mut masks = Vec::new();
+            let mut current = caps;
+            for e in state
+                .gesture(&crate::allocation::Alloc::UNLIMITED, surface, gesture, 0)
+                .unwrap()
+            {
+                match e.event {
+                    KeyboardEvent::Modifiers { state, .. } => current = state,
+                    KeyboardEvent::Key { input, .. } if input.state == KeyState::Pressed => {
+                        assert_eq!(current.locked, 0);
+                        masks.push(current.depressed);
+                    }
+                    _ => (),
+                }
+            }
+            assert_eq!(current, caps);
+            assert_eq!(masks, expected);
+        }
+        assert!((32..=126).all(|b| crate::input::typing_key(b).is_some()));
+    }
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);

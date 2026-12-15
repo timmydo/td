@@ -446,7 +446,7 @@ struct KeyboardSender {
 pub enum KeyboardDelivery {
     Event(RoutedKeyboardEvent),
     /// Keep the press and release together even at queue capacity.
-    Page([RoutedKeyboardEvent; 2]),
+    Keys(Vec<RoutedKeyboardEvent>),
     Pointer(RoutedPointerFrame),
     DeleteId(u32),
     /// The seat's selection immediately before this client gains keyboard
@@ -713,7 +713,7 @@ enum KeyboardQueueResult {
 }
 
 impl KeyboardSender {
-    fn accepts_page(&self) -> bool {
+    fn accepts_keys(&self) -> bool {
         self.keyboard_active.load(Ordering::Acquire) && self.open()
     }
 
@@ -6936,9 +6936,34 @@ impl Runtime {
             return Ok(());
         }
         let key = target.surface.key;
-        let page = match step {
-            crate::screenshot::Step::Focus => None,
-            crate::screenshot::Step::Page { down, baseline } => Some((down, baseline)),
+        use crate::input::Gesture;
+        let (keys, page) = match step {
+            crate::screenshot::Step::Focus => (None, None),
+            crate::screenshot::Step::Page { down, baseline } => (
+                Some(Gesture::Stroke(if down { 109 } else { 104 }, 0)),
+                Some((down, baseline)),
+            ),
+            crate::screenshot::Step::Keys {
+                typing,
+                command,
+                digest,
+            } => {
+                let view = self
+                    .scene
+                    .surface(key)
+                    .and_then(|s| s.description.as_deref())
+                    .and_then(|s| s.lines().next())
+                    .unwrap_or_default();
+                let Some(gesture) = Gesture::for_view(target.app, view, typing, command)
+                    .filter(|_| self.current_digest(target) == Some(digest))
+                else {
+                    if let Some(p) = self.prompt_mut() {
+                        p.finish(b"Window changed or command unavailable here. Ask again.");
+                    }
+                    return Ok(());
+                };
+                (Some(gesture), None)
+            }
             crate::screenshot::Step::Pointer(aim) => {
                 let Some(point) = self.pointer_hit(key, aim) else {
                     if let Some(p) = self.prompt_mut() {
@@ -6949,14 +6974,14 @@ impl Runtime {
                 return self.send_pointer_action(target, aim, point);
             }
         };
-        if page.is_some()
+        if keys.is_some()
             && !self
                 .keyboard_subscribers
                 .get(&key.client)
-                .is_some_and(KeyboardSender::accepts_page)
+                .is_some_and(KeyboardSender::accepts_keys)
         {
             if let Some(p) = self.prompt_mut() {
-                p.finish(b"Window cannot accept a page key.");
+                p.finish(b"Window cannot accept keys.");
             }
             return Ok(());
         }
@@ -6965,7 +6990,7 @@ impl Runtime {
         let focus = self.refresh_keyboard_focus();
         let delivered = focus.is_ok()
             && self.keyboard_target() == Some(key)
-            && page.is_none_or(|(down, _)| self.send_page(key, down));
+            && keys.is_none_or(|gesture| self.send_keys(key, gesture));
         if let Some(p) = self.prompt_mut() {
             if !delivered {
                 p.finish(b"Navigation unavailable. Check the window.");
@@ -6980,13 +7005,35 @@ impl Runtime {
                 );
                 p.page = Some((target, baseline));
             } else {
-                p.performed(choices.workspace, b"Window focused.");
+                p.performed(
+                    choices.workspace,
+                    if keys.is_some() {
+                        b"Keys sent."
+                    } else {
+                        b"Window focused."
+                    },
+                );
             }
         }
         if changed {
             self.settle(true)?;
         }
         focus
+    }
+
+    fn current_digest(&self, tile: crate::screenshot::PromptTile) -> Option<[u8; 32]> {
+        let size = self.desktop_dimensions();
+        let (width, height) = (size.width, size.height);
+        let key = tile.surface.key;
+        crate::desktop::geometry(width, height, 0)?;
+        let mut pixels =
+            crate::allocation::filled_vec(&self.admission, width * height * 4, 0u8).ok()?;
+        self.scene
+            .render_screenshot(&mut pixels, width, height, width * 4);
+        self.scene
+            .pointer_digest(key, tile.rect, &pixels, width * 4, |k| {
+                self.surface_generation(k)
+            })
     }
 
     fn send_pointer_action(
@@ -7004,18 +7051,7 @@ impl Runtime {
             .is_some_and(|s| s.pointer_active.load(Ordering::Acquire) && s.open());
         // Check live pixels under the same runtime lock as the hit test
         // and input delivery, even between viewer frames.
-        let current = || {
-            crate::desktop::geometry(width, height, 0)?;
-            let mut pixels =
-                crate::allocation::filled_vec(&self.admission, width * height * 4, 0u8).ok()?;
-            self.scene
-                .render_screenshot(&mut pixels, width, height, width * 4);
-            self.scene
-                .pointer_digest(key, tile.rect, &pixels, width * 4, |k| {
-                    self.surface_generation(k)
-                })
-        };
-        if !available || current() != Some(aim.digest) {
+        if !available || self.current_digest(tile) != Some(aim.digest) {
             if let Some(p) = self.prompt_mut() {
                 p.finish(b"Pointer unavailable or window changed. Ask again.");
             }
@@ -7100,7 +7136,7 @@ impl Runtime {
         self.settle(focused)
     }
 
-    fn send_page(&mut self, key: SurfaceKey, down: bool) -> bool {
+    fn send_keys(&mut self, key: SurfaceKey, gesture: crate::input::Gesture<'_>) -> bool {
         let Some(sender) = self
             .keyboard_subscribers
             .get(&key.client)
@@ -7108,10 +7144,13 @@ impl Runtime {
         else {
             return false;
         };
-        let Some(events) = self.keyboard.page(key, down, self.desktop.time()) else {
+        let Some(events) =
+            self.keyboard
+                .gesture(&self.admission, key, gesture, self.desktop.time())
+        else {
             return false;
         };
-        match sender.try_send(KeyboardDelivery::Page(events)) {
+        match sender.try_send(KeyboardDelivery::Keys(events)) {
             KeyboardQueueResult::Sent => true,
             KeyboardQueueResult::Overflowed => false,
             KeyboardQueueResult::Closed => {
@@ -11015,7 +11054,7 @@ mod tests {
     fn taken_event(receiver: &Receiver<KeyboardDelivery>) -> KeyboardEvent {
         match receiver.try_recv() {
             Ok(KeyboardDelivery::Event(event)) => event.event,
-            Ok(KeyboardDelivery::Page(_)) => panic!("unexpected page key"),
+            Ok(KeyboardDelivery::Keys(_)) => panic!("unexpected page key"),
             Ok(KeyboardDelivery::Pointer(frame)) => {
                 panic!("unexpected pointer frame for client {}", frame.client)
             }
@@ -11041,7 +11080,7 @@ mod tests {
     fn recv_event(receiver: &Receiver<KeyboardDelivery>) -> RoutedKeyboardEvent {
         match receiver.recv().unwrap() {
             KeyboardDelivery::Event(event) => event,
-            KeyboardDelivery::Page(_) => panic!("unexpected page key"),
+            KeyboardDelivery::Keys(_) => panic!("unexpected page key"),
             KeyboardDelivery::Pointer(frame) => {
                 panic!("unexpected pointer frame for client {}", frame.client);
             }
@@ -11072,7 +11111,7 @@ mod tests {
             .expect("expected a pointer delivery")
         {
             KeyboardDelivery::Pointer(frame) => frame,
-            KeyboardDelivery::Page(_) => panic!("unexpected page key"),
+            KeyboardDelivery::Keys(_) => panic!("unexpected page key"),
             KeyboardDelivery::Event(event) => {
                 panic!("unexpected keyboard event revision {}", event.revision);
             }
@@ -11782,7 +11821,7 @@ mod tests {
             assert_eq!(
                 events
                     .try_iter()
-                    .filter(|d| matches!(d, KeyboardDelivery::Page(_)))
+                    .filter(|d| matches!(d, KeyboardDelivery::Keys(_)))
                     .count(),
                 1
             );
@@ -12348,6 +12387,78 @@ mod tests {
     }
 
     #[test]
+    fn desktop_keys_follow_the_live_view_and_restore_modifiers() {
+        use ScreenshotAction::*;
+        for (app, view, reply, changed, expected) in [
+            (
+                "td-mail",
+                "Mail email_list",
+                "KEY 1 SEARCH",
+                false,
+                vec![31],
+            ),
+            ("td-mail", "Mail draft", "KEY 1 SEND", true, vec![]),
+            (
+                "td-mail",
+                "Mail draft",
+                "TYPE 1 Hi!",
+                false,
+                vec![35, 23, 2],
+            ),
+            ("td-mail", "Mail email_list", "TYPE 1 D", false, vec![]),
+            ("td-news", "News ArticleList", "KEY 1 LINK", false, vec![24]),
+            (
+                "td-news",
+                "News search",
+                "TYPE 1 a b",
+                false,
+                vec![30, 57, 48],
+            ),
+            ("firefox", "", "KEY 1 ADDRESS", false, vec![38]),
+            ("firefox", "", "TYPE 1 ab\n", true, vec![]),
+            ("firefox", "", "TYPE 1 a\nb", false, vec![]),
+            ("firefox", "", "KEY 1 SEND", false, vec![]),
+        ] {
+            let (mut rt, _) = recorded(false);
+            let _queue = app_launcher(&mut rt);
+            let window = app_window(&mut rt, 1, app);
+            let mut frame = surface([1, 2, 3, 0]);
+            frame.description = Some(view.into());
+            rt.commit(window, frame).unwrap();
+            let (events, _stop) = rt.subscribe_keyboard(1).unwrap().split();
+            for action in [Ask, Type(b'a'), Navigate] {
+                rt.screenshot(action).unwrap();
+            }
+            let (id, ..) = rt.take_agent_capture().unwrap();
+            if changed {
+                let mut frame = surface([1, 2, 3, 0]);
+                frame.description = Some("Mail search".into());
+                rt.commit(window, frame).unwrap();
+            }
+            rt.answer_agent(id, reply.as_bytes(), true).unwrap();
+            let mut actual = Vec::new();
+            let mut mask = 0;
+            for delivery in events.try_iter() {
+                if let KeyboardDelivery::Keys(batch) = delivery {
+                    for event in batch {
+                        match event.event {
+                            KeyboardEvent::Key { input, .. }
+                                if input.state == KeyState::Pressed =>
+                            {
+                                actual.push(input.key)
+                            }
+                            KeyboardEvent::Modifiers { state, .. } => mask = state.depressed,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            assert_eq!(actual, expected, "{reply}");
+            assert_eq!(mask, 0);
+        }
+    }
+
+    #[test]
     fn desktop_navigation_executes_once_on_completion() {
         use ScreenshotAction::*;
         for (app, reply, keycode) in [
@@ -12395,11 +12506,11 @@ mod tests {
             assert_eq!(rt.keyboard_snapshot().focus, Some(window));
             assert!(rt.keyboard_snapshot().keys.is_empty());
             let mut pages = events.try_iter().filter_map(|d| match d {
-                KeyboardDelivery::Page(pair) => Some(pair),
+                KeyboardDelivery::Keys(pair) => Some(pair),
                 _ => None,
             });
             if let Some(code) = keycode {
-                let [press, release] = pages.next().unwrap();
+                let [press, release]: [_; 2] = pages.next().unwrap().try_into().unwrap();
                 assert_eq!(press.revision + 1, release.revision);
                 for (event, state) in [(press, KeyState::Pressed), (release, KeyState::Released)] {
                     assert!(
@@ -12547,7 +12658,7 @@ mod tests {
         }
         assert!(!events
             .try_iter()
-            .any(|d| matches!(d, KeyboardDelivery::Page(_))));
+            .any(|d| matches!(d, KeyboardDelivery::Keys(_))));
     }
 
     fn viewer_press(rt: &mut Runtime, codes: &[u16]) {
@@ -12710,7 +12821,7 @@ mod tests {
         assert_eq!(
             events
                 .try_iter()
-                .filter(|d| matches!(d, KeyboardDelivery::Page(_)))
+                .filter(|d| matches!(d, KeyboardDelivery::Keys(_)))
                 .count(),
             1
         );
@@ -24238,7 +24349,7 @@ mod tests {
             .iter()
             .filter_map(|delivery| match delivery {
                 KeyboardDelivery::Event(event) => Some(event),
-                KeyboardDelivery::Page(_)
+                KeyboardDelivery::Keys(_)
                 | KeyboardDelivery::Pointer(_)
                 | KeyboardDelivery::DeleteId(_)
                 | KeyboardDelivery::PopupDone { .. }

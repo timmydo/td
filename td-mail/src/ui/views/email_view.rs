@@ -1028,6 +1028,11 @@ impl EmailView {
 }
 
 impl View for EmailView {
+    fn desktop_view(&self) -> Option<&'static str> {
+        (!self.move_mode && !self.attachment_picking && !self.url_picking)
+            .then_some(crate::keybindings::EMAIL_VIEW.id)
+    }
+
     fn keys(&self) -> Option<&'static crate::keybindings::Table> {
         Some(&crate::keybindings::EMAIL_VIEW)
     }

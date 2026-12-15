@@ -80,7 +80,9 @@ Try “Open News and summarize the visible headlines.”
 The physical lock stays in place. Try “Focus Mail”, “Page down in
 Firefox” or “Point to search in News”. A final pointer move or left click
 pauses the prompt. If the target changes, ask again. The model may
-choose the wrong control and a click can have lasting effects.
+choose the wrong control. It can type in Firefox, search an open mailbox
+or News feed, navigate lists, follow article links, draft and send email.
+Clicks, sends and form submissions can have lasting effects.
 
 “Open Firefox on the left with Mail above News on the right” starts
 missing installed apps and arranges the windows automatically. The

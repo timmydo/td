@@ -342,33 +342,48 @@ impl KeyboardState {
         self.pressed.is_empty() && self.modifiers.depressed == 0 && self.modifiers.latched == 0
     }
 
-    /// One page key with no intermediate held state or partial revision.
-    pub(crate) fn page(
+    /// Only advance the live seat after the entire batch was staged.
+    pub(crate) fn stage_keys(
         &mut self,
         surface: SurfaceKey,
-        down: bool,
         time: u32,
-    ) -> Option<[RoutedKeyboardEvent; 2]> {
+        strokes: impl Iterator<Item = Option<(u32, u32)>>,
+        mut stage: impl FnMut(RoutedKeyboardEvent) -> Option<()>,
+    ) -> Option<()> {
         if self.focus != Some(surface) || !self.idle() {
             return None;
         }
-        let last = self.revision.checked_add(2)?;
-        self.revision = last;
-        let event = |revision, state| RoutedKeyboardEvent {
-            revision,
-            event: KeyboardEvent::Key {
-                surface,
-                input: KeyInput {
-                    time,
-                    key: if down { 109 } else { 104 },
-                    state,
-                },
-            },
+        let mut revision = self.revision;
+        let mut emit = |event| {
+            revision = revision.checked_add(1)?;
+            stage(RoutedKeyboardEvent { revision, event })
         };
-        Some([
-            event(last - 1, KeyState::Pressed),
-            event(last, KeyState::Released),
-        ])
+        for stroke in strokes {
+            let (key, depressed) = stroke?;
+            let original = self.modifiers;
+            let state = ModifierState {
+                depressed,
+                locked: original.locked & !MOD_CAPS,
+                ..original
+            };
+            if state != original {
+                emit(KeyboardEvent::Modifiers { surface, state })?;
+            }
+            for state in [KeyState::Pressed, KeyState::Released] {
+                emit(KeyboardEvent::Key {
+                    surface,
+                    input: KeyInput { time, key, state },
+                })?;
+            }
+            if state != original {
+                emit(KeyboardEvent::Modifiers {
+                    surface,
+                    state: original,
+                })?;
+            }
+        }
+        self.revision = revision;
+        Some(())
     }
 
     pub fn modifiers(

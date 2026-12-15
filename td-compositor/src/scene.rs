@@ -3703,6 +3703,15 @@ impl Scene {
         generation: impl Fn(SurfaceKey) -> u64,
     ) -> Option<[u8; 32]> {
         let mut hash = crate::sha256::Sha256::new();
+        if let Some(mode) = self
+            .surface(root)?
+            .description
+            .as_deref()
+            .and_then(|d| d.lines().next())
+        {
+            hash.update(&mode.len().to_be_bytes());
+            hash.update(mode.as_bytes());
+        }
         let left = tile.x.checked_mul(4)?;
         let right = tile.x.checked_add(tile.width)?.checked_mul(4)?;
         if right > stride {
