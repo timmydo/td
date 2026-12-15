@@ -6,7 +6,9 @@
 //! also brings changes made elsewhere, is what the panel then shows, with
 //! the actions it has not yet answered shown over it.
 
-use crate::model::{self, AppLevel, Job, Level, Output, Snapshot, Target};
+pub use crate::model::rows::Key;
+use crate::model::rows::Row;
+use crate::model::{self, Job, Level, Snapshot, Target};
 use crate::worker::Reply;
 use std::borrow::Cow;
 use td_alloc::Reservations;
@@ -46,70 +48,12 @@ const MARGIN: usize = 8;
 const LABEL_CELLS: usize = 16;
 const VALUE_CELLS: usize = 11;
 
-/// What a row is, kept across snapshots so focus stays on it when rows
-/// come and go.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Key {
-    Master,
-    Microphone,
-    Output(String),
-    App(String),
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Daemon {
     /// No reply yet.
     Waiting,
     Live,
     Unavailable,
-}
-
-enum Row<'a> {
-    Master(Level),
-    /// The microphone mute: whether it is muted.
-    Microphone(bool),
-    Output(&'a Output),
-    App(&'a AppLevel),
-}
-
-impl Row<'_> {
-    /// Whether this is the row `key` names.
-    fn is(&self, key: &Key) -> bool {
-        match (self, key) {
-            (Self::Master(_), Key::Master) | (Self::Microphone(_), Key::Microphone) => true,
-            (Self::Output(output), Key::Output(name)) => &output.name == name,
-            (Self::App(app), Key::App(name)) => &app.name == name,
-            _ => false,
-        }
-    }
-
-    fn key(&self, admission: &impl Reservations) -> Option<Key> {
-        Some(match self {
-            Self::Master(_) => Key::Master,
-            Self::Microphone(_) => Key::Microphone,
-            Self::Output(output) => Key::Output(td_alloc::string_in(admission, &output.name).ok()?),
-            Self::App(app) => Key::App(td_alloc::string_in(admission, &app.name).ok()?),
-        })
-    }
-
-    fn level(&self) -> Option<Level> {
-        match self {
-            Self::Master(level) => Some(*level),
-            Self::App(app) => Some(app.level),
-            Self::Output(_) | Self::Microphone(_) => None,
-        }
-    }
-
-    fn target(&self, admission: &impl Reservations) -> Option<Target> {
-        match self {
-            Self::Master(_) => Some(Target::Master),
-            Self::Microphone(_) => Some(Target::Microphone),
-            Self::App(app) => td_alloc::string_in(admission, &app.name)
-                .ok()
-                .map(Target::App),
-            Self::Output(_) => None,
-        }
-    }
 }
 
 struct Layout {
@@ -309,13 +253,7 @@ impl<A: Reservations> App<A> {
     }
 
     fn rows(&self) -> impl Iterator<Item = Row<'_>> {
-        self.snapshot
-            .master
-            .map(Row::Master)
-            .into_iter()
-            .chain(self.snapshot.microphone.map(Row::Microphone))
-            .chain(self.snapshot.outputs.iter().map(Row::Output))
-            .chain(self.snapshot.apps.iter().map(Row::App))
+        self.snapshot.rows()
     }
 
     fn count(&self) -> usize {
