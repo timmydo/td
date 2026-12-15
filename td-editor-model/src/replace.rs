@@ -1,9 +1,9 @@
 //! Bounded literal replacement entry; edits use the ordinary controller.
 
-use crate::{Error, Result};
+use crate::Result;
 use td_std::prelude::*;
 use td_widgets::editor::{Controller, Event};
-use td_widgets::editor_model::{Command, Editor, RevisionPoint, Selection, TabId};
+use td_widgets::editor_model::{Command, Editor, TabId};
 use td_widgets::editor_search::{Found, History, QUERY_BYTES};
 
 #[derive(Clone, Copy)]
@@ -14,8 +14,7 @@ pub enum Action {
 }
 
 pub struct Prompt {
-    point: RevisionPoint,
-    selection: Selection,
+    target: crate::PromptTarget,
     query: String,
     replacement: String,
     with: bool,
@@ -24,10 +23,7 @@ pub struct Prompt {
 
 impl Prompt {
     pub fn new(editor: &Editor, tab: TabId, revision: u64, history: &History) -> Result<Self> {
-        let point = editor.revision_point(tab, revision)?;
-        if editor.active() != Some(tab) {
-            return Err(Error::InvalidArgument);
-        }
+        let target = crate::PromptTarget::capture(editor, tab, revision)?;
         let doc = editor.document(tab)?;
         let selected = doc.text().get(doc.selection().range()).unwrap_or_default();
         let query = if !selected.is_empty()
@@ -39,8 +35,7 @@ impl Prompt {
             history.query()
         };
         Ok(Self {
-            point,
-            selection: doc.selection(),
+            target,
             query: query.to_owned(),
             replacement: String::new(),
             with: false,
@@ -49,13 +44,7 @@ impl Prompt {
     }
 
     pub fn target(&self, editor: &Editor) -> Result<(TabId, u64)> {
-        editor.check_revision(&self.point)?;
-        if editor.active() != Some(self.point.tab())
-            || editor.document(self.point.tab())?.selection() != self.selection
-        {
-            return Err(Error::StaleRevision);
-        }
-        Ok((self.point.tab(), self.point.revision()))
+        self.target.resolve(editor)
     }
 
     pub fn entry(&self) -> (&str, &str, bool, &str) {
@@ -127,8 +116,7 @@ impl Prompt {
             }
         }
         let doc = ui.editor().document(tab)?;
-        self.point = ui.editor().revision_point(tab, doc.revision())?;
-        self.selection = doc.selection();
+        self.target = crate::PromptTarget::capture(ui.editor(), tab, doc.revision())?;
         Ok(())
     }
 
@@ -188,6 +176,7 @@ impl Prompt {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use td_widgets::editor_model::Selection;
 
     fn controller(text: &str) -> Controller {
         let mut ui = Controller::default();

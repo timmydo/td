@@ -2,7 +2,7 @@
 
 use crate::{Error, Result};
 use td_std::prelude::*;
-use td_widgets::editor_model::{Command, Editor, RevisionPoint, Selection, TabId};
+use td_widgets::editor_model::{Command, Editor, TabId};
 
 pub const DIGITS: usize = 20;
 
@@ -34,8 +34,7 @@ impl Kind {
 }
 
 pub struct Prompt {
-    point: RevisionPoint,
-    selection: Selection,
+    target: crate::PromptTarget,
     text: String,
     invalid: bool,
     kind: Kind,
@@ -44,14 +43,10 @@ pub struct Prompt {
 
 impl Prompt {
     pub fn new(editor: &Editor, tab: TabId, revision: u64, kind: Kind) -> Result<Self> {
-        let point = editor.revision_point(tab, revision)?;
-        if editor.active() != Some(tab) {
-            return Err(Error::InvalidArgument);
-        }
+        let target = crate::PromptTarget::capture(editor, tab, revision)?;
         let doc = editor.document(tab)?;
         Ok(Self {
-            point,
-            selection: doc.selection(),
+            target,
             text: String::new(),
             invalid: false,
             kind,
@@ -60,15 +55,11 @@ impl Prompt {
     }
 
     pub fn target(&self, editor: &Editor) -> Result<(TabId, u64)> {
-        editor.check_revision(&self.point)?;
-        let doc = editor.document(self.point.tab())?;
-        if editor.active() != Some(self.point.tab())
-            || doc.selection() != self.selection
-            || (self.kind == Kind::FillColumn && doc.fill_column() != self.column)
-        {
+        let (tab, revision) = self.target.resolve(editor)?;
+        if self.kind == Kind::FillColumn && editor.document(tab)?.fill_column() != self.column {
             return Err(Error::StaleRevision);
         }
-        Ok((self.point.tab(), self.point.revision()))
+        Ok((tab, revision))
     }
 
     pub fn entry(&self) -> (&str, bool) {
@@ -145,6 +136,7 @@ mod tests {
     use super::*;
     use td_widgets::editor::{Controller, Event};
     use td_widgets::editor_model::Command;
+    use td_widgets::editor_model::Selection;
 
     #[test]
     fn numeric_fill_validation_matches_model_admission_at_the_bounds() {

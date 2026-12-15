@@ -3,7 +3,7 @@
 use crate::menu::Item;
 use crate::{Error, Result};
 use td_std::prelude::*;
-use td_widgets::editor_model::{Editor, RevisionPoint, Selection, TabId};
+use td_widgets::editor_model::{Editor, TabId};
 
 pub const BYTES: usize = 64;
 const NAMES: &[(&str, Item)] = &[
@@ -18,34 +18,23 @@ const NAMES: &[(&str, Item)] = &[
 ];
 
 pub struct Prompt {
-    point: RevisionPoint,
-    selection: Selection,
+    target: crate::PromptTarget,
     text: String,
     refused: bool,
 }
 
 impl Prompt {
     pub fn new(editor: &Editor, tab: TabId, revision: u64) -> Result<Self> {
-        let point = editor.revision_point(tab, revision)?;
-        if editor.active() != Some(tab) {
-            return Err(Error::InvalidArgument);
-        }
+        let target = crate::PromptTarget::capture(editor, tab, revision)?;
         Ok(Self {
-            point,
-            selection: editor.document(tab)?.selection(),
+            target,
             text: String::new(),
             refused: false,
         })
     }
 
     pub fn target(&self, editor: &Editor) -> Result<(TabId, u64)> {
-        editor.check_revision(&self.point)?;
-        if editor.active() != Some(self.point.tab())
-            || editor.document(self.point.tab())?.selection() != self.selection
-        {
-            return Err(Error::StaleRevision);
-        }
-        Ok((self.point.tab(), self.point.revision()))
+        self.target.resolve(editor)
     }
 
     pub fn entry(&self) -> (&str, bool) {
@@ -149,6 +138,7 @@ mod tests {
     use super::*;
     use td_widgets::editor::{Controller, Event};
     use td_widgets::editor_model::Command;
+    use td_widgets::editor_model::Selection;
 
     fn controller() -> Controller {
         let mut ui = Controller::default();

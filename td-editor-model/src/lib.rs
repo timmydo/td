@@ -10,3 +10,33 @@ pub mod number;
 pub mod replace;
 pub mod search;
 pub mod spelling;
+
+use td_widgets::editor_model::{Editor, RevisionPoint, Selection, TabId};
+
+/// A prompt may act only on the still-active document and selection it captured.
+struct PromptTarget {
+    point: RevisionPoint,
+    selection: Selection,
+}
+
+impl PromptTarget {
+    fn capture(editor: &Editor, tab: TabId, revision: u64) -> Result<Self> {
+        let point = editor.revision_point(tab, revision)?;
+        if editor.active() != Some(tab) {
+            return Err(Error::InvalidArgument);
+        }
+        Ok(Self {
+            point,
+            selection: editor.document(tab)?.selection(),
+        })
+    }
+
+    fn resolve(&self, editor: &Editor) -> Result<(TabId, u64)> {
+        editor.check_revision(&self.point)?;
+        let tab = self.point.tab();
+        if editor.active() != Some(tab) || editor.document(tab)?.selection() != self.selection {
+            return Err(Error::StaleRevision);
+        }
+        Ok((tab, self.point.revision()))
+    }
+}
