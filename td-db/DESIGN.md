@@ -2330,7 +2330,9 @@ planning (section 16). It checks, with no access to a store:
   index five (section 14); a schema creates at most 4,093.
 - Lookups: along any nesting chain, the first table, its joins and
   the tables of `exists` subselects inside are at most 5, so a lookup
-  is at most 4 deep. A let's `limit` is at most 1,024.
+  is at most 4 deep. A let holds at most 1,024 rows. A
+  `select count(*)` in a let holds one row and accepts the ordinary
+  input limit of 4,096.
 
 The column type, its bounds and the worst-case widths (`Type`,
 `validate`, `key_width`, `row_width`, `key_max_len`, `row_max_len`)

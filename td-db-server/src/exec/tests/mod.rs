@@ -1051,7 +1051,7 @@ command copy_n(src u32, dst u32) for r {
     let x = select n from p where id = $src;
     update p set n = x where id = $dst; }
 command count_c(p u32) for r {
-    let n = select count(*) from c where p = $p limit 100;
+    let n = select count(*) from c where p = $p limit 4096;
     return n; }
 command probe_all(p u32, ks [u32; 1024]) for r {
     for x in $ks {
@@ -1576,6 +1576,23 @@ fn a_partial_query_resumes_from_its_continuation() {
         assert!(check(e, w, ex, "find", vec![u(1), t("hello")]) > 2);
         check(e, w, ex, "find", vec![u(1), t("moon")]);
         check(e, w, ex, "find", vec![u(2), t("moon")]);
+    });
+}
+
+#[test]
+fn a_count_holds_one_row_even_at_the_select_limit() {
+    small_world(|_, e, ex, w| {
+        let put = w.st("put_p");
+        let (out, _) = command(e, ex, "r", &[(put, &[u(1), u(0), null()], &[])]);
+        assert!(matches!(out, Outcome::Committed(_)));
+        for start in [0u64, 1024, 2048, 3072] {
+            let keys = MArg::A((start..start + 1024).map(O::Uint).collect());
+            let (out, _) = command(e, ex, "r", &[(w.st("fill"), &[u(1), keys], &[])]);
+            assert!(matches!(out, Outcome::Committed(_)), "{out:?}");
+        }
+        let (out, result) = command(e, ex, "r", &[(w.st("count_c"), &[u(1)], &[])]);
+        assert!(matches!(out, Outcome::Committed(_)), "{out:?}");
+        assert_eq!(result, [1u32.to_le_bytes(), 4096u32.to_le_bytes()].concat());
     });
 }
 

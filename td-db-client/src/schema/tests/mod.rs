@@ -804,6 +804,12 @@ fn limits_at_and_one_past() {
         ))
     };
     limit(&cascade(4096), &cascade(4097), "cascade(N) is 1 to 4,096");
+    let count = |n| {
+        with(&format!(
+            "command q() for r {{ let z = select count(*) from t limit {n}; return z; }}"
+        ))
+    };
+    limit(&count(4096), &count(4097), "limit N is 1 to 4,096");
     let let_rows = |n| {
         with(&format!(
             "command q() for r {{ let z = select v from t limit {n}; return z; }}"

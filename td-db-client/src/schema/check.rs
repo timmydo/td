@@ -910,7 +910,15 @@ impl<'s, 'a> Checker<'s, 'a> {
             }
             StepKind::Let { name, select } => {
                 let limit = match select {
-                    Some(s) => self.select(s)?.bounds.limit,
+                    Some(s) => {
+                        let select = self.select(s)?;
+                        // A count limits its input but holds one u32.
+                        if select.count {
+                            1
+                        } else {
+                            select.bounds.limit
+                        }
+                    }
                     None => {
                         let dml = self.step_node(id + 1)?;
                         self.step(id + 1, dml)?;
