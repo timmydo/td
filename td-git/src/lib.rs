@@ -8,6 +8,7 @@ use core::str;
 mod crc32;
 pub mod object;
 pub mod pack;
+pub mod push;
 pub mod refs;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -1095,6 +1095,20 @@ up to 1,048,576 packets of at most 1024 payload bytes each. A malformed
 request or I/O failure ends the session. Supervisors must impose session
 deadlines and concurrency limits before exposing this transport.
 
+### Outbound push protocol
+
+The td-git sender reads a stateful v0 receive-pack advertisement.
+Limit discovery to 65,536 records of at most 1,024 payload bytes.
+Require report-status and ofs-delta. A missing format means SHA-1.
+Ignore unrelated refs, reject duplicate target refs and compare the
+advertised full ID or absence with the caller's expected state.
+An exact match with the intended result permits reconciliation.
+On divergence or reconciliation send only a flush. Otherwise request
+one update naming the advertised old value and exact new value.
+Honor no-thin. Require successful unpack, an exact positive report
+for the sole ref, a flush and a successful transport. Framing, pack
+selection, publication authority and persistence belong to the caller.
+
 ## Components and deployment
 
 - **td-git** owns wire formats, typed object identities, object and
