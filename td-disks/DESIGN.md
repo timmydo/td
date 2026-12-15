@@ -14,6 +14,12 @@ validates and formats the table. It compiles the same
 `td-disks/src/setting.rs` as the consent description. The service
 owns device access, table replacement and mounting.
 
+The same model identifies ext4 and Btrfs from bytes, filters devices
+and checks membership using caller scratch for up to 4096 IDs. Only
+the IDs are sorted, so mount arguments keep discovery order. The
+model uses td-btrfs-format for field reads and CRC32C. The formatter
+itself is a test dependency.
+
 ## What a volume is
 
 An extra volume is a Btrfs or ext4 filesystem, named by its filesystem

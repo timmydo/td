@@ -3,9 +3,17 @@
 version = 4
 
 [[package]]
+name = "td-btrfs-format"
+version = "0.1.0"
+dependencies = [
+ "td-std",
+]
+
+[[package]]
 name = "td-disks-model"
 version = "0.1.0"
 dependencies = [
+ "td-btrfs-format",
  "td-std",
 ]
 

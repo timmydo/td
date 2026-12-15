@@ -1655,8 +1655,8 @@ td-disks/src/main.rs	unchecked-growth-or-clone	2
 td-disks/src/media.rs	allocating-conversion	84
 td-disks/src/media.rs	allocation-macro	69
 td-disks/src/media.rs	unchecked-growth-or-clone	17
-td-disks/src/probe.rs	allocating-conversion	9
-td-disks/src/probe.rs	allocation-macro	6
+td-disks/src/probe.rs	allocating-conversion	8
+td-disks/src/probe.rs	allocation-macro	4
 td-disks/src/probe.rs	unchecked-growth-or-clone	4
 td-disks/src/runtime.rs	allocating-conversion	24
 td-disks/src/runtime.rs	allocation-macro	23

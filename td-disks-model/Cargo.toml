@@ -11,6 +11,7 @@ description = "Extra volume settings and persistent mount tables"
 clippy-all-targets = true
 
 [dependencies]
+td-btrfs-format = { path = "../td-btrfs-format" }
 td-std = { path = "../td-std" }
 
 [lints.clippy]

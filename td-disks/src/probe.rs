@@ -10,152 +10,39 @@ use std::io::{self, Read};
 use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-const EXT4_OFFSET: u64 = 1024;
-const EXT4_BYTES: usize = 1024;
-const EXT4_MAGIC: u16 = 0xef53;
-/// s_feature_incompat's JOURNAL_DEV: an external journal, not a filesystem.
-const EXT4_JOURNAL_DEV: u32 = 0x8;
-const BTRFS_OFFSET: u64 = 65536;
-const BTRFS_SUPER: usize = 4096;
-/// incompat METADATA_UUID: device items carry `metadata_uuid`, not fsid.
-const BTRFS_METADATA_UUID: u64 = 1 << 10;
 // x86-64 Linux O_NOFOLLOW | O_NONBLOCK.
 const OPEN_FLAGS: i32 = 0o400000 | 0o4000;
 const MAX_DEVICES: usize = 4096;
 const MAX_SYSFS: u64 = 128;
 
-/// One filesystem member device.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Found {
-    pub device: PathBuf,
-    pub uuid: Uuid,
-    pub kind: Kind,
-    /// Btrfs only: this member's devid and the filesystem's device count.
-    pub member: Option<(u64, u64)>,
+use td_disks_model::probe::{self as model, BTRFS_OFFSET, BTRFS_SUPER, EXT4_BYTES, EXT4_OFFSET};
+pub use td_disks_model::probe::{device_number, ext4, supported_name, Identity};
+pub type Found = model::Found<PathBuf>;
+
+pub fn btrfs(block: &[u8]) -> io::Result<Option<(Uuid, u64, u64)>> {
+    model::btrfs(block).map_err(|error| match error {
+        model::Error::ChecksumType(_) => invalid(format!("Btrfs {error}")),
+        _ => io::Error::new(io::ErrorKind::InvalidData, error),
+    })
 }
 
 fn invalid(why: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, why.into())
 }
 
-/// An ext4 superblock's UUID, from the 1 KiB at byte 1024.
-pub fn ext4(block: &[u8]) -> Option<Uuid> {
-    let magic = u16::from_le_bytes(block.get(56..58)?.try_into().ok()?);
-    let incompat = u32::from_le_bytes(block.get(96..100)?.try_into().ok()?);
-    if magic != EXT4_MAGIC || incompat & EXT4_JOURNAL_DEV != 0 {
-        return None;
-    }
-    let uuid: [u8; 16] = block.get(104..120)?.try_into().ok()?;
-    (uuid != [0; 16]).then_some(Uuid(uuid))
-}
-
-fn le64(block: &[u8], at: usize) -> io::Result<u64> {
-    block
-        .get(at..at + 8)
-        .and_then(|b| b.try_into().ok())
-        .map(u64::from_le_bytes)
-        .ok_or_else(|| invalid("short Btrfs superblock"))
-}
-
-fn uuid_at(block: &[u8], at: usize) -> io::Result<[u8; 16]> {
-    block
-        .get(at..at + 16)
-        .and_then(|b| b.try_into().ok())
-        .ok_or_else(|| invalid("short Btrfs superblock"))
-}
-
-/// A Btrfs member's filesystem UUID, devid and device count, from the
-/// primary superblock. Identity only: the magic, the recorded offset, the
-/// crc32c checksum and the device item's filesystem, never td-btrfs's
-/// mkfs geometry or feature set, since whether it mounts is the kernel's.
-pub fn btrfs(block: &[u8]) -> io::Result<Option<(Uuid, u64, u64)>> {
-    if block.len() != BTRFS_SUPER || block.get(64..72) != Some(b"_BHRfS_M".as_slice()) {
-        return Ok(None);
-    }
-    if le64(block, 48)? != BTRFS_OFFSET {
-        return Err(invalid("Btrfs superblock records another offset"));
-    }
-    let csum_type = block
-        .get(196..198)
-        .and_then(|b| b.try_into().ok())
-        .map(u16::from_le_bytes)
-        .ok_or_else(|| invalid("short Btrfs superblock"))?;
-    if csum_type != 0 {
-        return Err(invalid(format!(
-            "Btrfs checksum type {csum_type} is not crc32c"
-        )));
-    }
-    let stored = block
-        .get(0..4)
-        .and_then(|b| b.try_into().ok())
-        .map(u32::from_le_bytes)
-        .ok_or_else(|| invalid("short Btrfs superblock"))?;
-    let body = block
-        .get(32..)
-        .ok_or_else(|| invalid("short Btrfs superblock"))?;
-    if stored != td_btrfs::crc32c::checksum(body) {
-        return Err(invalid("Btrfs superblock fails its checksum"));
-    }
-    let fsid = uuid_at(block, 32)?;
-    let incompat = le64(block, 188)?;
-    // With METADATA_UUID the device items carry the metadata UUID, while
-    // fsid stays the UUID the filesystem is known and mounted by.
-    let owner = if incompat & BTRFS_METADATA_UUID != 0 {
-        uuid_at(block, 571)?
-    } else {
-        fsid
-    };
-    if fsid == [0; 16] || uuid_at(block, 283)? != owner {
-        return Err(invalid("Btrfs device item names another filesystem"));
-    }
-    let count = le64(block, 136)?;
-    let devid = le64(block, 201)?;
-    // devid 0 is a running replace's target, not a member.
-    if count == 0 || devid == 0 {
-        return Err(invalid("Btrfs member numbering is inconsistent"));
-    }
-    Ok(Some((Uuid(fsid), devid, count)))
-}
-
-/// A filesystem UUID, its kind and, for Btrfs, `(devid, device count)`.
-pub type Identity = (Uuid, Kind, Option<(u64, u64)>);
-
 /// What one opened device holds, if it is either filesystem.
 pub fn identify(device: &File) -> io::Result<Option<Identity>> {
-    let mut block = vec![0u8; BTRFS_SUPER];
+    let mut block = [0u8; BTRFS_SUPER];
     if device.read_exact_at(&mut block, BTRFS_OFFSET).is_ok() {
         if let Some((uuid, devid, count)) = btrfs(&block)? {
             return Ok(Some((uuid, Kind::Btrfs, Some((devid, count)))));
         }
     }
-    let mut block = vec![0u8; EXT4_BYTES];
+    let mut block = [0u8; EXT4_BYTES];
     if device.read_exact_at(&mut block, EXT4_OFFSET).is_err() {
         return Ok(None);
     }
     Ok(ext4(&block).map(|uuid| (uuid, Kind::Ext4, None)))
-}
-
-/// Whole disks and partitions of the kinds td installs to and reads
-/// from; never device-mapper, loop, RAM or optical nodes.
-pub fn supported_name(name: &str) -> bool {
-    if let Some(rest) = name.strip_prefix("vd").or_else(|| name.strip_prefix("sd")) {
-        let letters = rest.bytes().take_while(u8::is_ascii_lowercase).count();
-        return letters > 0
-            && rest
-                .get(letters..)
-                .is_some_and(|tail| tail.bytes().all(|b| b.is_ascii_digit()));
-    }
-    let Some(rest) = name.strip_prefix("nvme") else {
-        return false;
-    };
-    let Some((controller, rest)) = rest.split_once('n') else {
-        return false;
-    };
-    let (namespace, partition) = rest
-        .split_once('p')
-        .map_or((rest, None), |(n, p)| (n, Some(p)));
-    let number = |value: &str| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
-    number(controller) && number(namespace) && partition.is_none_or(number)
 }
 
 fn sysfs(path: &Path) -> io::Result<String> {
@@ -167,16 +54,6 @@ fn sysfs(path: &Path) -> io::Result<String> {
         return Err(invalid(format!("oversized {}", path.display())));
     }
     Ok(text.trim_end().into())
-}
-
-pub fn device_number(text: &str) -> Option<(u64, u64)> {
-    let (major, minor) = text.split_once(':')?;
-    let parse = |part: &str| {
-        (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| part.parse().ok())
-            .flatten()
-    };
-    Some((parse(major)?, parse(minor)?))
 }
 
 fn numbers(meta: &fs::Metadata) -> (u64, u64) {
@@ -287,53 +164,17 @@ pub fn scan(sys: &Path, dev: &Path) -> (Vec<Found>, Vec<String>) {
     (found, notes)
 }
 
-/// The members carrying `uuid` as `kind`, and whether they make the whole
-/// filesystem: ext4 is one device; Btrfs needs as many distinct devids as
-/// every member's agreed device count. Devids need not be 1..=count: Btrfs
-/// numbers an added device past the highest and never closes a gap.
+/// The matching devices and whether they form a complete filesystem.
 pub fn members(found: &[Found], uuid: Uuid, kind: Kind) -> (Vec<&Found>, bool) {
-    let members: Vec<&Found> = found
-        .iter()
-        .filter(|member| member.uuid == uuid && member.kind == kind)
-        .collect();
-    let complete = match kind {
-        Kind::Ext4 => members.len() == 1,
-        Kind::Btrfs => {
-            let count = members.first().and_then(|m| m.member).map(|(_, c)| c);
-            let mut ids: Vec<u64> = members
-                .iter()
-                .filter_map(|m| m.member)
-                .filter(|(id, c)| Some(*c) == count && *id != 0)
-                .map(|(id, _)| id)
-                .collect();
-            ids.sort_unstable();
-            ids.dedup();
-            count.is_some_and(|count| {
-                ids.len() == members.len() && u64::try_from(ids.len()).ok() == Some(count)
-            })
-        }
-    };
-    (members, complete)
+    let selected: Vec<_> = model::matching(found, uuid, kind).collect();
+    let complete = model::complete(&selected, kind, &mut [0; MAX_DEVICES]);
+    (selected, complete)
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn ext4_superblock_names_its_uuid() {
-        let mut block = vec![0u8; EXT4_BYTES];
-        block[56..58].copy_from_slice(&EXT4_MAGIC.to_le_bytes());
-        block[104..120].copy_from_slice(&[7; 16]);
-        assert_eq!(ext4(&block), Some(Uuid([7; 16])));
-        block[96..100].copy_from_slice(&EXT4_JOURNAL_DEV.to_le_bytes());
-        assert_eq!(ext4(&block), None, "an external journal is no volume");
-        block[96..100].copy_from_slice(&[0; 4]);
-        block[56] = 0;
-        assert_eq!(ext4(&block), None);
-        assert_eq!(ext4(&block[..60]), None);
-    }
 
     #[test]
     fn btrfs_written_by_td_btrfs_is_identified_and_damage_refused() {
@@ -354,23 +195,16 @@ mod tests {
         );
         let mut block = vec![0u8; BTRFS_SUPER];
         file.read_exact_at(&mut block, BTRFS_OFFSET).unwrap();
+        block[196] = 1;
+        let error = btrfs(&block).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "Btrfs checksum type 1 is not crc32c");
+        block[196] = 0;
         block[200] ^= 1;
         assert!(btrfs(&block).is_err(), "a checksum failure is refused");
         let empty = dir.path().join("empty.img");
         File::create(&empty).unwrap().set_len(1 << 20).unwrap();
         assert_eq!(identify(&File::open(&empty).unwrap()).unwrap(), None);
-    }
-
-    #[test]
-    fn names_are_disks_and_partitions_only() {
-        for name in ["sda", "sdb1", "vda", "vdz12", "nvme0n1", "nvme0n1p3"] {
-            assert!(supported_name(name), "{name}");
-        }
-        for name in [
-            "dm-0", "loop0", "ram0", "sr0", "zram0", "md0", "sd", "nvme0", "nvme0n1p", "sda1x",
-        ] {
-            assert!(!supported_name(name), "{name}");
-        }
     }
 
     #[test]
@@ -452,62 +286,5 @@ mod tests {
             member(1, Kind::Btrfs, Some((0, 2))),
         ];
         assert!(!members(&replace, Uuid([1; 16]), Kind::Btrfs).1);
-    }
-
-    /// A superblock as btrfs-progs and the kernel write it for a member of
-    /// someone else's filesystem, with nothing td's own mkfs would make.
-    fn foreign(
-        fsid: [u8; 16],
-        devid: u64,
-        count: u64,
-        incompat: u64,
-        dev_fsid: [u8; 16],
-    ) -> Vec<u8> {
-        let mut block = vec![0u8; BTRFS_SUPER];
-        block[32..48].copy_from_slice(&fsid);
-        block[48..56].copy_from_slice(&BTRFS_OFFSET.to_le_bytes());
-        block[64..72].copy_from_slice(b"_BHRfS_M");
-        block[136..144].copy_from_slice(&count.to_le_bytes());
-        block[144..148].copy_from_slice(&4096u32.to_le_bytes());
-        block[148..152].copy_from_slice(&32768u32.to_le_bytes());
-        block[188..196].copy_from_slice(&incompat.to_le_bytes());
-        block[201..209].copy_from_slice(&devid.to_le_bytes());
-        block[283..299].copy_from_slice(&dev_fsid);
-        block[571..587].copy_from_slice(&[0x5a; 16]);
-        let sum = td_btrfs::crc32c::checksum(&block[32..]);
-        block[0..4].copy_from_slice(&sum.to_le_bytes());
-        block
-    }
-
-    #[test]
-    fn foreign_multi_device_btrfs_is_identified_by_identity_alone() {
-        const ZSTD: u64 = 1 << 4;
-        let fsid = [0x11; 16];
-        let block = foreign(fsid, 2, 2, 0x161 | ZSTD, fsid);
-        assert_eq!(btrfs(&block).unwrap(), Some((Uuid(fsid), 2, 2)));
-        // METADATA_UUID: the device item carries metadata_uuid instead.
-        let changed = foreign(fsid, 3, 2, BTRFS_METADATA_UUID, [0x5a; 16]);
-        assert_eq!(btrfs(&changed).unwrap(), Some((Uuid(fsid), 3, 2)));
-        assert!(
-            btrfs(&foreign(fsid, 1, 1, 0, [0x22; 16])).is_err(),
-            "device of another fs"
-        );
-        assert!(
-            btrfs(&foreign(fsid, 0, 2, 0, fsid)).is_err(),
-            "replace target"
-        );
-        assert!(
-            btrfs(&foreign([0; 16], 1, 1, 0, [0; 16])).is_err(),
-            "nil fsid"
-        );
-        let mut moved = foreign(fsid, 1, 1, 0, fsid);
-        moved[48..56].copy_from_slice(&(1u64 << 26).to_le_bytes());
-        let sum = td_btrfs::crc32c::checksum(&moved[32..]);
-        moved[0..4].copy_from_slice(&sum.to_le_bytes());
-        assert!(btrfs(&moved).is_err(), "a mirror copy is not the primary");
-        let mut xxhash = foreign(fsid, 1, 1, 0, fsid);
-        xxhash[196] = 1;
-        assert!(btrfs(&xxhash).is_err(), "only crc32c is verified");
-        assert_eq!(btrfs(&vec![0u8; BTRFS_SUPER]).unwrap(), None, "no magic");
     }
 }

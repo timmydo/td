@@ -11,9 +11,11 @@ description = "Consented per-machine extra volumes for td, mounted at boot"
 clippy-all-targets = true
 
 [dependencies]
-td-btrfs = { path = "../td-btrfs" }
 td-disks-model = { path = "../td-disks-model" }
 td-fs = { path = "../td-fs" }
+
+[dev-dependencies]
+td-btrfs = { path = "../td-btrfs" }
 
 [lints.rust]
 unsafe_code = "forbid"
