@@ -760,6 +760,12 @@ the resulting integration. Use `topic` only when the suite tests the
 submitted work independently of target movement. Rotate the policy for
 changed inputs, even when restoring a previous definition.
 
+Use `split` for a reusable topic suite plus a fresh check of the
+prepared result. Include both definitions in SUITE. Run the reusable
+part under CONTEXT and the fresh part under TICKET as its separate
+one-use check key. Require both latest attempts to pass. A new
+preparation always needs a new result check, even on the same base.
+
 ### Durable preparations
 
 `prepare REPO TOPIC REV:TIP AGAINST THROUGH COMMITTER PREVIOUS`
@@ -800,7 +806,8 @@ selection. Always discard incomplete output on failure.
 
 ### Operator check results
 
-Use an inbox pin `REV:TIP` and a CONTEXT per check or suite. CONTEXT
+Use an inbox pin `REV:TIP` and a CONTEXT per check or suite. Except
+for the ticket key assigned to a split result check, CONTEXT
 is the SHA-256 of the operator's canonical input description. Include
 the check definition, toolchain, environment, policy and every other
 input the result depends on. For a topic-only test, moving main alone
@@ -857,6 +864,14 @@ requires another preparation and fresh approval. Inspect status after
 a lost reply. Approval alone changes no refs and has no network or
 worker interface. Restrict the operator role to the human integrator.
 
+For split policy append `RECORD_ATTEMPT RECORD_EVIDENCE` to
+`approve`. Omission or mismatch rejects approval. `candidate-status`
+appends the result check state, its latest attempt and evidence, then
+the attempt and evidence pinned at approval. When the reusable check
+passed but the result check is unchecked or running, the leading
+state is `await-record`. A failed result check gives `fail`. A retry
+of either check invalidates an approval. Recheck both when landing.
+
 ### Local landing
 
 `land REPO TICKET RESULT` accepts the exact approved fast-forward
@@ -891,6 +906,9 @@ output on error. Each line is
 ```text
 GENERATION TICKET TOPIC REV:TIP SOURCE_BASE THROUGH AGAINST RESULT TREE CONTEXT ATTEMPT EVIDENCE
 ```
+
+For split policy the line also ends with the approved
+`RECORD_ATTEMPT RECORD_EVIDENCE`.
 
 The record survives deletion of the topic and subsequent checks. Look
 up the candidate log for the pinned suite, scope and policy version.
@@ -1140,6 +1158,25 @@ Exercise restore on an isolated host. A public mirror alone cannot
 restore pending work.
 
 ### Optional td policy
+
+To use the local split policy for td, keep the runner outside the
+forge. The operator retains and verifies two separate reports.
+
+1. Run trusted `td-builder ready` on the selected work in a disposable
+   worker checkout with the intended base. Retain the exact input
+   range, tested base, result and tree, toolchain, checks and any
+   deferrals. Report the verdict with `finish-check` under CONTEXT.
+2. For each new ticket verify that the recorded full pass covers the
+   same work and that the replay qualifies under DEVELOPMENT.md. Run
+   `td-builder ready --record-only` on the exact candidate against
+   AGAINST. Report the result under TICKET. Require a fresh full run
+   on any substantive change or uncertain reuse. Start that retry
+   under CONTEXT before proceeding, displacing the previous pass.
+
+Only approve with both passing reports in hand. This is an operator
+attestation. The forge does not launch td, interpret trailers or
+authenticate a worker. Do not grant a worker the forge database role.
+The standalone server has no dependency on the builder.
 
 - Preserve the existing branch-as-submission workflow and per-commit
   records in [DEVELOPMENT.md](../DEVELOPMENT.md). Keep rolling branches

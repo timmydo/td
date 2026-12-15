@@ -86,21 +86,9 @@ pub(super) fn run(
         return Err(Failure::Usage);
     }
     let (ticket, selected, pass) =
-        Ticket::load(admission, path, token, |db, revision, context| {
-            let pass = approved(db, token)?.ok_or(refs::Error::Stale)?;
-            let mut matched = false;
-            db.query(
-                "latest",
-                &[Arg::Value(Uint(revision)), Arg::Value(Bytes(&context))],
-                |r| {
-                    matched = number(&r, 0)? == pass.attempt
-                        && text(&r, 1)? == "pass"
-                        && bytes::<32>(&r, 2)? == pass.evidence;
-                    Ok(())
-                },
-            )?;
-            matched
-                .then_some(pass)
+        Ticket::load(admission, path, token, |db, revision, context, split| {
+            Checks::read(db, revision, &context, token, split)?
+                .accepted()
                 .ok_or_else(|| refs::Error::Stale.into())
         })?;
     let pair = ticket.pair(selected)?;
@@ -172,7 +160,7 @@ pub(super) fn history(path: &Path, mut after: u64, mut out: impl Write) -> Resul
                 let mut count = 0;
                 db.query("landed_after", &[Arg::Value(Uint(after))], |r| {
                     after = number(&r, 0)?;
-                    writeln!(
+                    write!(
                         out,
                         "{after} {} {} {}:{} {} {} {} {} {} {} {} {}",
                         Id::Sha256(bytes(&r, 1)?),
@@ -188,6 +176,11 @@ pub(super) fn history(path: &Path, mut after: u64, mut out: impl Write) -> Resul
                         number(&r, 11)?,
                         Id::Sha256(bytes(&r, 12)?)
                     )?;
+                    let attempt = number(&r, 13)?;
+                    if attempt > 0 {
+                        write!(out, " {attempt} {}", Id::Sha256(bytes(&r, 14)?))?;
+                    }
+                    writeln!(out)?;
                     count += 1;
                     Ok(())
                 })?;

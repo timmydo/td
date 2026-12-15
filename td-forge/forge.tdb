@@ -22,7 +22,7 @@ table protection {
     primary key (singleton),
     check (singleton = 1 and version > 0),
     check (suite != x'0000000000000000000000000000000000000000000000000000000000000000'),
-    check (scope in ('topic', 'candidate')),
+    check (scope in ('topic', 'candidate', 'split')),
 }
 
 table external_objects {
@@ -95,7 +95,7 @@ table candidates {
     primary key (revision, sequence),
     unique index by_ticket (ticket),
     check (revision > 0 and sequence > 0 and policy > 0),
-    check (scope in ('topic', 'candidate')),
+    check (scope in ('topic', 'candidate', 'split')),
 }
 
 table attempts {
@@ -117,8 +117,12 @@ table approvals {
     ticket bytes(32),
     attempt u64,
     evidence bytes(32),
+    record_attempt u64,
+    record_evidence bytes(32),
     primary key (ticket),
     check (attempt > 0),
+    check ((record_attempt = 0 and record_evidence = x'0000000000000000000000000000000000000000000000000000000000000000')
+        or (record_attempt > 0 and record_evidence != x'0000000000000000000000000000000000000000000000000000000000000000')),
 }
 
 table landings {
@@ -356,19 +360,20 @@ query eligibility(ticket bytes(32), epoch bytes(16)) for forge {
             and b.disposition = 'pending' and b.decision = c.decision) and
         exists(select m.name from branches as m where m.name = 'refs/heads/main'
             and m.tip = c.against) and
-        exists(select p.version from protection as p where p.singleton = 1 and p.version = c.policy)
+        exists(select p.version from protection as p where p.singleton = 1 and p.version = c.policy),
+        c.scope = 'split'
     from candidates as c using by_ticket where c.ticket = $ticket
 }
 
 query approval(ticket bytes(32)) for forge {
-    select attempt, evidence from approvals where ticket = $ticket
+    select attempt, evidence, record_attempt, record_evidence from approvals where ticket = $ticket
 }
 
 command approve(ticket bytes(32), epoch bytes(16), result text(64),
-                      attempt u64, evidence bytes(32)) for forge {
+                      attempt u64, evidence bytes(32), record_attempt u64, record_evidence bytes(32)) for forge {
     require one candidates using by_ticket where ticket = $ticket and epoch = $epoch
         and result = $result else stale;
-    let c = select topic, tip, revision, sequence, against, decision, policy, context
+    let c = select topic, tip, revision, sequence, against, decision, policy, context, scope
         from candidates using by_ticket where ticket = $ticket;
     require one branches where name = c.topic and submission = c.revision and tip = c.tip
         and prepared = c.sequence and decision = c.decision and disposition = 'pending' else stale;
@@ -376,8 +381,15 @@ command approve(ticket bytes(32), epoch bytes(16), result text(64),
     require one protection where singleton = 1 and version = c.policy else stale;
     require one attempts where revision = c.revision and context = c.context and attempt = $attempt
         and state = 'pass' and latest = true and evidence = $evidence else stale;
+    require one candidates using by_ticket where ticket = $ticket and
+        ((c.scope != 'split' and $record_attempt = 0) or
+         (c.scope = 'split' and $record_attempt > 0 and exists(
+            select attempt from attempts where revision = c.revision and context = $ticket
+            and attempt = $record_attempt and state = 'pass' and latest = true
+            and evidence = $record_evidence))) else stale;
     require none approvals where ticket = $ticket else stale;
-    insert approvals (ticket, attempt, evidence) values ($ticket, $attempt, $evidence);
+    insert approvals (ticket, attempt, evidence, record_attempt, record_evidence)
+        values ($ticket, $attempt, $evidence, $record_attempt, $record_evidence);
 }
 
 query ticket(ticket bytes(32)) for forge {
@@ -393,6 +405,7 @@ command land(ticket bytes(32), epoch bytes(16), result text(64), attempt u64, ev
              digest bytes(32), size u64, root bytes(32), prior u64, series u64, inherit u64) for forge {
     require one approvals where ticket = $ticket and attempt = $attempt
         and evidence = $evidence else stale;
+    let a = select record_attempt, record_evidence from approvals where ticket = $ticket;
     require none landings where ticket = $ticket else stale;
     require one candidates using by_ticket where ticket = $ticket and epoch = $epoch
         and result = $result else stale;
@@ -403,6 +416,11 @@ command land(ticket bytes(32), epoch bytes(16), result text(64), attempt u64, ev
     require one protection where singleton = 1 and version = c.policy else stale;
     require one attempts where revision = c.revision and context = c.context and attempt = $attempt
         and state = 'pass' and latest = true and evidence = $evidence else stale;
+    require one candidates using by_ticket where ticket = $ticket and
+        (scope != 'split' or exists(
+            select attempt from attempts where revision = c.revision and context = $ticket
+            and attempt = a.record_attempt and state = 'pass' and latest = true
+            and evidence = a.record_evidence)) else stale;
     require one branches where name = 'refs/heads/main' and tip = c.against
         and pack = $root and series = $prior
         and ($inherit > 0 or $series = 0 or ($prior = 0 and $series = $g)
@@ -437,7 +455,7 @@ command land(ticket bytes(32), epoch bytes(16), result text(64), attempt u64, ev
 
 query landed_after(after u64) for forge {
     select l.generation, l.ticket, c.topic, c.revision, c.tip, c.source_base,
-        c.through, c.against, c.result, c.tree, c.context, a.attempt, a.evidence
+        c.through, c.against, c.result, c.tree, c.context, a.attempt, a.evidence, a.record_attempt, a.record_evidence
     from landings as l using by_generation
         join candidates as c using by_ticket on c.ticket = l.ticket
         join approvals as a on a.ticket = l.ticket
