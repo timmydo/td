@@ -803,9 +803,32 @@ under `drivers/gpu/drm/`:
 
 A second fence export cannot close the interval between that export
 and pinning. A successful `TEST_ONLY` validates a configuration
-without ensuring a later commit avoids a move. The primary and
-cursor use compositor-owned buffers. The CPU path keeps its client
-reads inside the bounded copy helper.
+without ensuring a later commit avoids a move.
+
+Even a buffer already in place shares a reservation with its producer.
+For the same amdgpu device, `amdgpu_gem_prime_import` in
+`amd/amdgpu/amdgpu_dma_buf.c` returns the original GEM object. The
+following paths all take its reservation with waiting allowed
+(`amdgpu_bo_reserve` in `amd/amdgpu/amdgpu_object.h` passes false for
+`no_wait` to `ttm_bo_reserve`):
+
+- Framebuffer registration reads tiling and protection information in
+  `amdgpu_display_get_fb_info` in `amd/amdgpu/amdgpu_display.c`.
+- Plane preparation reserves even an already pinned object.
+- After replacement, `amdgpu_dm_plane_helper_cleanup_fb` in
+  `amd/display/amdgpu_dm/amdgpu_dm_plane.c` reserves the old object
+  to unpin it. A flip event does not mean cleanup has finished.
+  In `drm_atomic_helper.c`, `stall_checks` can wait up to ten seconds
+  for the second preceding commit's `cleanup_done` even when the new
+  commit is nonblocking.
+
+A commit thread can keep dispatch running while submission waits.
+It cannot make the same CRTC present a trusted frame independently
+of pending display work. Client scanout needs a client-independent
+path through registration, preparation, presentation and retirement.
+The primary and cursor use compositor-owned buffers. The overlay
+probe tests a spare compositor-owned buffer only. The CPU path keeps
+its client reads inside the bounded copy helper.
 
 **Plane assignment.** Assignment runs per frame over the scene.
 
