@@ -19,7 +19,7 @@ impl Profile {
     fn arguments(&self) -> &'static [&'static str] {
         match self {
             Self::Fixture => &["--memory-mib", "2048", "--control", "power"],
-            // SMP excludes the control socket. End a normal boot through ttyS0.
+            // End a normal release boot through ttyS0 for an orderly shutdown.
             Self::Release => &[
                 "--acpi",
                 "--cpus",

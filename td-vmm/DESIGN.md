@@ -33,9 +33,9 @@ IOAPIC, local APIC and PIT. A CMOS real-time clock supplies UTC by default (see 
 shutdown exit, including a triple fault, is an error.
 
 The default is one vCPU. A direct boot with `--acpi` accepts
-`--cpus N` from 1 through 8. Multiple vCPUs exclude `--cut-at` and
-`--control` because precise cuts and S3 resume require one execution
-context. Firmware boots keep one vCPU. For a multicore guest the MADT
+`--cpus N` from 1 through 8. Multiple vCPUs accept `--control` for status and
+forced power cuts. Precise serial cuts (`--cut-at`) and S3 resume
+require a single vCPU. Firmware boots keep one vCPU. For a multicore guest the MADT
 names each enabled local APIC, the I/O APIC, the PIT override to pin 2
 and the level-triggered PCI and SCI lines. CPUID presents one thread
 per core in one socket. Each application processor waits for the
@@ -244,12 +244,14 @@ serving the same files, which Linux has no device to probe. `--acpi`
 refuses `--sound-hotplug`, whose PCIe port signals on line 10, which no
 routing table names.
 
-A direct boot with a control socket also offers suspend-to-RAM: its
-DSDT carries `\_S3` with SLP_TYP 1. Without the socket nothing could wake
-a suspended guest, so no S3 is offered and Linux keeps suspend-to-idle.
+A single-vCPU direct ACPI boot with a control socket offers
+suspend-to-RAM. Its DSDT carries `\_S3` with SLP_TYP 1. Without the
+socket or with multiple vCPUs the DSDT omits S3 and PM1 ignores that
+sleep type. Linux keeps suspend-to-idle.
 The monitor itself plays the firmware's resume role, as the FACS sits at
 a fixed address there. When the guest writes SLP_EN with that type, the
-vCPU parks until `wake` arrives on the control socket. RAM, devices and
+vCPU parks until `wake` or `resume` arrives on the control socket
+(see [Machine control](#machine-control)). RAM, devices and
 the host clock carry on, so the guest's boot time includes the sleep.
 On wake, one entry with `immediate_exit` completes the guest's pending
 port write. The vCPU then restarts in real mode, at the architectural
@@ -261,7 +263,8 @@ A `wake` that arrives while the guest still runs is kept for its next
 suspend. That protects a host that wakes on a marker the guest prints
 before its final SLP_EN write, which can come first. On standard error
 the monitor prints `td-vmm: suspended to RAM` once that write is taken,
-before the vCPU parks, and the vector it resumed at on wake. A host that
+after publishing the power state, and the vector it resumed at after
+restoring the running state. A host that
 waits for the suspended line cannot race the write; the line is printed
 even when a kept wake means the vCPU never parks. A UEFI boot offers no
 S3: resuming there is the firmware's work, which OVMF would need
@@ -805,8 +808,8 @@ boots a private raw copy of an installation with four vCPUs and 12 GiB
 of RAM. The guest builds its own successor with user networking. The
 host reads the attention menu and installation prompt from the display
 and presses keys through the keyboard socket. Normal restarts use the
-serial session's orderly shutdown because the SMP guest has no control
-socket.
+serial session's orderly shutdown. The release profile leaves the
+control socket disabled.
 
 The independent `native-boot-server` integration step builds the runner
 and the server image, provisions the selector with a fresh volume UUID
@@ -857,6 +860,8 @@ OpenSSH client from the test recipe, verifies the console fingerprint,
 authenticates with the distinct seeded and baked keys and repeats the
 session checks. The second NEWKEYS exchange proves a rekey occurred.
 
+## Machine control
+
 With `--control SOCKET`, the initialized machine binds a mode-0600 Unix
 datagram socket in a private directory. The four bytes `stop` request a
 power cut, including while the vCPU is halted. The four bytes `wake`
@@ -864,8 +869,21 @@ resume a guest suspended to RAM (see "UEFI boot", direct boots with
 `--acpi`); a wake that arrives while the guest still runs is kept for
 its next suspend, so a caller that sees the guest announce its suspend
 and then wakes it cannot lose the race with the guest's last port write.
-The manager holds the instance lock when replacing a stale endpoint or
-requesting a stop. The guest has no access to this host endpoint.
+The manager holds the instance lock when replacing a stale endpoint,
+resuming a guest or requesting a stop. The guest has no access to this
+host endpoint.
+
+The exact datagrams `status` and `resume` require a Linux abstract
+return address consisting of `td-vmm-` followed by 16 random bytes.
+The monitor never follows a sender's pathname. It bounds each reply
+send to 10 ms and continues if the caller has gone away. The reply
+is the monitor's power state. It says `suspended` while parked at S3,
+`resuming` after a wake until the vCPU's waking vector and registers
+are restored, and `running` otherwise. This does not measure guest
+progress or detect a guest's own idle states. A `resume` releases
+only a currently suspended guest and replies with the resulting
+state. It never queues a wake. Requests with missing or extra bytes
+are ignored.
 
 ## Host boundary
 

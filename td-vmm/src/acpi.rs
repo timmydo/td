@@ -35,6 +35,7 @@ const ZONE_FSEG: u8 = 2;
 
 /// Fixed storage for the three fw_cfg files.
 pub(super) struct Tables {
+    pub(super) sleep: bool,
     rsdp: [u8; RSDP_LEN],
     tables: [u8; 4096],
     tables_len: usize,
@@ -44,10 +45,10 @@ pub(super) struct Tables {
 
 impl Tables {
     /// Describes a platform whose low RAM ends at `low_end`, with the TIS
-    /// TPM's device and TPM2 table when `tpm` is set, and suspend-to-RAM
-    /// (S3) when `sleep` is set: a direct boot, whose resume the monitor
-    /// performs itself.
-    pub(super) fn new(low_end: usize, tpm: bool, sleep: bool, cpus: u8) -> Option<Self> {
+    /// TPM's device and TPM2 table when `tpm` is set. The monitor can
+    /// restore only a single vCPU at the guest's S3 waking vector.
+    pub(super) fn new(low_end: usize, tpm: bool, control: bool, cpus: u8) -> Option<Self> {
+        let sleep = control && cpus == 1;
         let window = u32::try_from(low_end)
             .ok()
             .filter(|start| *start < WINDOW_END)?;
@@ -134,6 +135,7 @@ impl Tables {
         commands.sum(RSDP_FILE, 8, 0, RSDP_LEN)?;
         let loader_len = commands.out.len;
         Some(Self {
+            sleep,
             rsdp,
             tables,
             tables_len,
@@ -885,11 +887,16 @@ mod tests {
     }
 
     #[test]
-    fn only_a_direct_boot_offers_suspend_to_ram() {
+    fn only_a_controlled_single_cpu_direct_boot_offers_suspend_to_ram() {
         let s3 = b"\x08\\_S3_\x12\x06\x04\x01\x01\x00\x00";
-        for (sleep, offered) in [(false, false), (true, true)] {
+        for (control, cpus, offered) in [
+            (false, 1, false),
+            (true, 1, true),
+            (true, 2, false),
+            (true, 8, false),
+        ] {
             let (blobs, _, fadt) = {
-                let blobs = load(&Tables::new(256 << 20, false, sleep, 1).unwrap());
+                let blobs = load(&Tables::new(256 << 20, false, control, cpus).unwrap());
                 let rsdt = table(&blobs, u64::from(read_u32(&blobs[0].1, 16)), b"RSDT");
                 let fadt = table(&blobs, u64::from(read_u32(&rsdt, HEADER_LEN)), b"FACP");
                 (blobs, rsdt, fadt)

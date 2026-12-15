@@ -140,15 +140,25 @@ into a private instance. The native configuration records one vCPU and
 operation and lifetime lock namespace. A graphical template is unnecessary.
 
 With td-vmm on PATH, `td-vm run-native NAME KERNEL INITRAMFS CMDLINE`
-runs in the foreground and sends guest serial output to stdout. The VMM
-inherits its instance lifetime lock on stdin and holds the raw disk lock
-itself. Both survive losing the supervisor. `td-vm status NAME` uses
-the live VMM's private control endpoint. `td-vm stop NAME --force`
-cuts power to that instance and waits for release of its lifetime lock.
-`td-vm delete NAME --yes` requires both lifetime and disk exclusion.
-Guest-initiated reset exits the runner. The native profile has serial
-output and a raw block device. The graphical open, resume and workspace
-bridge commands require the desktop backend.
+runs in the foreground with ACPI and sends guest serial output to
+stdout. The VMM inherits its instance lifetime lock on stdin and holds
+the raw disk lock itself. Both survive losing the supervisor.
+`td-vm stop NAME --force` cuts power to that instance and waits for
+release of its lifetime lock. `td-vm delete NAME --yes` requires both
+lifetime and disk exclusion. Guest-initiated reset exits the runner.
+Graphical open and the workspace bridge require the desktop backend.
+
+`td-vm status NAME` queries the live VMM's private control endpoint.
+`td-vm resume NAME` takes the instance lock and releases a guest parked
+at ACPI S3. It leaves an already running guest alone. Both report
+`running`, `suspended` or `resuming` as defined in
+[td-vmm's control protocol](../td-vmm/DESIGN.md#machine-control).
+A resume acknowledgement can precede the guest's return to userspace.
+Each query connects a fresh Linux abstract datagram socket to the
+checked private endpoint, verifies the reply address and bounds sends
+and receives to two seconds each. A failed query leaves the lifetime
+and disk locks in force. The table still probes liveness without
+requesting a reply.
 
 ## The daily flow
 

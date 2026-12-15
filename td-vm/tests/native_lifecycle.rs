@@ -147,7 +147,9 @@ fn vm_integration_supervisor_loss_and_independent_stop() -> Result<()> {
     assert!(!two.supervisor.wait()?.success());
     for name in ["one", "two"] {
         let status = fixture.invoke(&["status", name], true)?;
-        assert!(String::from_utf8(status.stdout)?.contains("live (KVM)"));
+        assert!(std::str::from_utf8(&status.stdout)?.contains("live (KVM), running"));
+        let resume = fixture.invoke(&["resume", name], true)?;
+        assert_eq!(status.stdout, resume.stdout);
         let lock = File::open(fixture.root.join("state/locks").join(format!("run-{name}")))?;
         assert!(matches!(
             lock.try_lock(),

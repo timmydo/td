@@ -57,8 +57,8 @@ const HELP: &str = "td-vm: manage persistent graphical td instances
   td-vm create NAME TEMPLATE [CPUS MEMORY_MIB]
   td-vm create NAME TEMPLATE --branch BRANCH [CPUS MEMORY_MIB]
   td-vm list
-  td-vm status NAME                  inspect QEMU execution and disk I/O state
-  td-vm resume NAME                  resume an explicitly paused guest
+  td-vm status NAME                  inspect guest execution and QEMU disk I/O state
+  td-vm resume NAME                  resume a suspended or paused guest
   td-vm open NAME [--accel auto|kvm|tcg] [--display gtk|sdl]
   td-vm stop NAME                     request orderly guest poweroff
   td-vm stop NAME --force             cut power (guest work may be lost)
@@ -707,13 +707,40 @@ impl Manager {
         lock_file(&self.lock_path(key)?, key, true)
     }
 
-    fn native_control(path: &Path) -> Result<Option<std::os::unix::net::UnixDatagram>> {
+    fn native_control(
+        path: &Path,
+        query: bool,
+    ) -> Result<Option<std::os::unix::net::UnixDatagram>> {
+        use std::os::{
+            linux::net::SocketAddrExt,
+            unix::net::{SocketAddr, UnixDatagram},
+        };
+        let reply = || -> std::io::Result<UnixDatagram> {
+            // A separate reply queue per query, without creating manager files.
+            let mut name = *b"td-vmm-0000000000000000";
+            File::open("/dev/urandom")?
+                .read_exact(name.get_mut(7..).ok_or(std::io::ErrorKind::InvalidInput)?)?;
+            UnixDatagram::bind_addr(&SocketAddr::from_abstract_name(name)?)
+        };
+        let socket = io(
+            if query {
+                reply()
+            } else {
+                UnixDatagram::unbound()
+            },
+            "open native control sender",
+        )?;
         let result = (|| {
             fs::symlink_metadata(path)?;
             td_fs::check_private_socket(path)?;
-            let socket = std::os::unix::net::UnixDatagram::unbound()?;
             socket.connect(path)?;
-            socket.set_nonblocking(true)?;
+            if query {
+                let timeout = Some(Duration::from_secs(2));
+                socket.set_write_timeout(timeout)?;
+                socket.set_read_timeout(timeout)?;
+            } else {
+                socket.set_nonblocking(true)?;
+            }
             Ok(socket)
         })();
         match result {
@@ -728,6 +755,40 @@ impl Manager {
             }
             Err(e) => io(Err(e), "inspect native control socket"),
         }
+    }
+
+    fn native_state(&self, value: &str, dir: &Path, resume: bool) -> Result<Option<String>> {
+        let Some(socket) = Self::native_control(&self.path(dir, &["ctl"])?, true)? else {
+            return Ok(None);
+        };
+        let peer = io(socket.peer_addr(), "inspect native monitor")?;
+        let running = self.render(format_args!("{value}: live (KVM), running"))?;
+        let suspended = (!resume)
+            .then(|| self.render(format_args!("{value}: live (KVM), suspended")))
+            .transpose()?;
+        let resuming = self.render(format_args!("{value}: live (KVM), resuming"))?;
+        let command = if resume { b"resume" } else { b"status" };
+        io(socket.send(command), "contact native monitor")?;
+        let mut reply = [0; 10];
+        let (n, from) = io(
+            socket.recv_from(&mut reply),
+            "native monitor reply unavailable",
+        )?;
+        // Reject a datagram queued between binding and connecting.
+        Self::check_reply_peer(peer.as_pathname(), from.as_pathname())?;
+        match (reply.get(..n), suspended) {
+            (Some(b"running"), _) => Ok(Some(running)),
+            (Some(b"resuming"), _) => Ok(Some(resuming)),
+            (Some(b"suspended"), Some(message)) => Ok(Some(message)),
+            _ => Err("invalid native monitor reply".into()),
+        }
+    }
+
+    fn check_reply_peer(peer: Option<&Path>, from: Option<&Path>) -> Result<()> {
+        if from.is_none() || from != peer {
+            return Err("unexpected native monitor reply address".into());
+        }
+        Ok(())
     }
 
     fn active(&self, value: &str) -> Result<bool> {
@@ -1173,7 +1234,7 @@ impl Manager {
                 };
                 let state = if ProcessProbe::new(&self.admission, &dir)?.running()?
                     || (config.template.is_none()
-                        && Self::native_control(&self.path(&dir, &["ctl"])?)?.is_some())
+                        && Self::native_control(&self.path(&dir, &["ctl"])?, false)?.is_some())
                 {
                     "live"
                 } else if self.active(&value)? {
@@ -1423,7 +1484,7 @@ impl Manager {
         }
         let mut command = Command::new("td-vmm");
         command
-            .args([kernel, initrd, line, "--disk-rw"])
+            .args([kernel, initrd, line, "--acpi", "--disk-rw"])
             .arg(disk)
             .arg("--control")
             .arg(control);
@@ -1515,8 +1576,10 @@ impl Manager {
         let dir = self.instance(value)?;
         if !ProcessProbe::new(&self.admission, &dir)?.running()? {
             let active = self.active(value)?;
-            if active && Self::native_control(&self.path(&dir, &["ctl"])?)?.is_some() {
-                return self.render(format_args!("{value}: live (KVM)"));
+            if active && Config::read(&self.admission, &dir)?.template.is_none() {
+                if let Some(state) = self.native_state(value, &dir, false)? {
+                    return Ok(state);
+                }
             }
             return self.render(format_args!(
                 "{value}: {}",
@@ -1539,7 +1602,12 @@ impl Manager {
         let _lock = self.instance_lock(value)?;
         let dir = self.instance(value)?;
         if !ProcessProbe::new(&self.admission, &dir)?.running()? {
-            return Err("instance has no live QEMU to resume; use open to boot it".into());
+            if self.active(value)? && Config::read(&self.admission, &dir)?.template.is_none() {
+                return self
+                    .native_state(value, &dir, true)?
+                    .ok_or_else(|| "native monitor unavailable".into());
+            }
+            return Err("instance has no live guest to resume".into());
         }
         let mut qmp = Qmp::connect(&dir.join("qmp"))
             .map_err(|e| format!("{value}: process live; resume monitor unavailable: {e}"))?;
@@ -1578,7 +1646,7 @@ impl Manager {
             let control = self.path(&dir, &["ctl"])?;
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
-                if let Some(socket) = Self::native_control(&control)? {
+                if let Some(socket) = Self::native_control(&control, false)? {
                     io(socket.send(b"stop"), "stop native guest")?;
                     break;
                 }
@@ -2660,6 +2728,13 @@ mod tests {
     }
 
     #[test]
+    fn native_monitor_rejects_unbound_or_mismatched_reply_senders() {
+        let peer = Some(Path::new("/instance/ctl"));
+        assert!(Manager::check_reply_peer(peer, None).is_err());
+        assert!(Manager::check_reply_peer(peer, Some(Path::new("/other/ctl"))).is_err());
+    }
+
+    #[test]
     fn refused_native_operations_preserve_the_disk_and_admit_stop_before_sending() {
         use std::os::unix::fs::PermissionsExt;
         use std::os::unix::net::UnixDatagram;
@@ -2671,21 +2746,40 @@ mod tests {
         fixture.create_native("guest", &raw).unwrap();
         let dir = fixture.instance("guest").unwrap();
         let lifetime = fixture.lock("run-guest").unwrap();
-        (|| {
+        {
             let manager = |n| Manager::existing(limited(n), &root);
             assert!(sweep(|n| manager(n)?.status("guest")).contains("starting"));
             let ctl = UnixDatagram::bind(dir.join("ctl")).unwrap();
             fs::set_permissions(dir.join("ctl"), fs::Permissions::from_mode(0o600)).unwrap();
-            assert!(sweep(|n| manager(n)?.status("guest")).contains("live"));
             assert!(fixture.delete("guest").unwrap_err().contains("active"));
             ctl.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let responder = thread::spawn(move || {
                 let mut packet = [0; 16];
+                for (command, response) in [
+                    (b"status", b"suspended".as_slice()),
+                    (b"resume", b"resuming"),
+                    (b"status", b"suspended!"),
+                    (b"resume", b"suspended"),
+                ] {
+                    let (n, peer) = ctl.recv_from(&mut packet).unwrap();
+                    assert_eq!(&packet[..n], command);
+                    ctl.send_to_addr(response, &peer).unwrap();
+                }
                 let n = ctl.recv(&mut packet).unwrap();
                 assert_eq!(&packet[..n], b"stop");
                 thread::sleep(Duration::from_millis(50));
                 drop(lifetime);
             });
+            assert!(sweep(|n| manager(n)?.status("guest")).contains("suspended"));
+            assert!(sweep(|n| manager(n)?.resume("guest")).contains("resuming"));
+            assert!(fixture
+                .status("guest")
+                .unwrap_err()
+                .contains("invalid native monitor reply"));
+            assert!(fixture
+                .resume("guest")
+                .unwrap_err()
+                .contains("invalid native monitor reply"));
             sweep(|n| manager(n)?.stop("guest"));
             responder.join().unwrap();
             assert!(freed(
@@ -2699,7 +2793,7 @@ mod tests {
                 result
             });
             assert!(!dir.exists());
-        })();
+        }
     }
 
     #[test]

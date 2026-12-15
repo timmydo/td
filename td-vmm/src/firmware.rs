@@ -205,9 +205,6 @@ pub(super) struct Platform {
     /// PM1 status, enable and control registers.
     pm1: [u8; 6],
     powered_off: bool,
-    /// Whether the tables offer S3: a direct boot the monitor resumes,
-    /// with a control socket to wake it.
-    sleep: bool,
     suspending: bool,
     woken: bool,
     tpm: Option<crate::tis::Tis<crate::tpm::Device>>,
@@ -217,12 +214,12 @@ impl Platform {
         address_end: usize,
         boot_order: Option<&'static BootOrder>,
         tpm: Option<crate::tpm::Device>,
-        sleep: bool,
+        control: bool,
         cpus: u8,
     ) -> io::Result<Self> {
         let low_end = address_end.min(crate::boot::LOW_LIMIT);
         // main places the same tables for a direct boot; keep the inputs equal.
-        let acpi = crate::acpi::Tables::new(low_end, tpm.is_some(), sleep, cpus)
+        let acpi = crate::acpi::Tables::new(low_end, tpm.is_some(), control, cpus)
             .ok_or_else(|| invalid("ACPI tables exceed their storage"))?;
         let files = [
             (
@@ -275,7 +272,6 @@ impl Platform {
             cursor: 0,
             pm1: [0; 6],
             powered_off: false,
-            sleep,
             suspending: false,
             woken: false,
             tpm: tpm.map(crate::tis::Tis::new),
@@ -358,7 +354,7 @@ impl Platform {
                 *register = *byte & !0x20;
                 match *byte & 0x3c {
                     0x20 => self.powered_off = true,
-                    0x24 if self.sleep => self.suspending = true,
+                    0x24 if self.acpi.sleep => self.suspending = true,
                     _ => {}
                 }
             }
@@ -399,46 +395,84 @@ pub(super) struct Power {
 
 pub(super) static POWER: Power = Power::new();
 
+#[derive(PartialEq, Eq)]
+enum Phase {
+    Running,
+    Suspended,
+    Resuming,
+}
+
 struct Wake {
-    suspended: bool,
+    phase: Phase,
     pending: bool,
 }
 
 impl Power {
-    const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self {
             state: std::sync::Mutex::new(Wake {
-                suspended: false,
+                phase: Phase::Running,
                 pending: false,
             }),
             changed: std::sync::Condvar::new(),
         }
     }
 
-    /// Blocks until a wake, or returns at once for a kept one.
-    pub(super) fn suspend_until_woken(&self) -> io::Result<()> {
+    /// Publish the transition before the host can see the suspend line.
+    pub(super) fn suspend(&self) -> io::Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| invalid("power state poisoned"))?;
+        state.phase = if std::mem::take(&mut state.pending) {
+            Phase::Resuming
+        } else {
+            Phase::Suspended
+        };
+        Ok(())
+    }
+
+    pub(super) fn wait_for_wake(&self) -> io::Result<()> {
         let poisoned = |_| invalid("power state poisoned");
         let mut state = self.state.lock().map_err(poisoned)?;
-        if std::mem::take(&mut state.pending) {
-            return Ok(());
-        }
-        state.suspended = true;
-        while state.suspended {
+        while state.phase == Phase::Suspended {
             state = self.changed.wait(state).map_err(poisoned)?;
         }
         Ok(())
     }
 
-    /// Wakes a suspended machine, or keeps the wake for the next suspend.
+    pub(super) fn resumed(&self) -> io::Result<()> {
+        self.state
+            .lock()
+            .map_err(|_| invalid("power state poisoned"))?
+            .phase = Phase::Running;
+        Ok(())
+    }
+
+    /// Only the integration oracle's wake can precede SLP_EN. A manager
+    /// resume of a running VM must not change its next suspend.
     pub(super) fn wake(&self) {
         if let Ok(mut state) = self.state.lock() {
-            if state.suspended {
-                state.suspended = false;
+            if state.phase == Phase::Suspended {
+                state.phase = Phase::Resuming;
                 self.changed.notify_all();
             } else {
                 state.pending = true;
             }
         }
+    }
+
+    pub(super) fn status(&self, resume: bool) -> Option<&'static [u8]> {
+        let mut state = self.state.lock().ok()?;
+        if resume && state.phase == Phase::Suspended {
+            state.phase = Phase::Resuming;
+            self.changed.notify_all();
+        }
+        Some(match state.phase {
+            Phase::Running => b"running",
+            Phase::Suspended => b"suspended",
+            Phase::Resuming => b"resuming",
+        })
     }
 }
 
@@ -633,6 +667,11 @@ mod tests {
         let mut firmware = Platform::new(2048 << 20, None, None, false, 1).unwrap();
         firmware.port(0xb005, &mut [0x24], false);
         assert!(!firmware.take_suspend() && !firmware.powered_off());
+        let mut smp = Platform::new(2048 << 20, None, None, true, 4).unwrap();
+        smp.port(0xb005, &mut [0x24], false);
+        assert!(!smp.take_suspend() && !smp.powered_off());
+        smp.port(0xb005, &mut [0x20], false);
+        assert!(smp.powered_off());
         let mut direct = Platform::new(2048 << 20, None, None, true, 1).unwrap();
         direct.port(0xb004, &mut [0x01, 0x24], false);
         assert!(direct.take_suspend());
@@ -656,7 +695,10 @@ mod tests {
     }
 
     fn suspended(power: &Power) -> bool {
-        power.state.lock().is_ok_and(|state| state.suspended)
+        power
+            .state
+            .lock()
+            .is_ok_and(|state| state.phase == Phase::Suspended)
     }
 
     #[test]
@@ -665,18 +707,26 @@ mod tests {
         assert!(!suspended(&power));
         // A wake before the suspend is kept for it, once.
         power.wake();
-        power.suspend_until_woken().unwrap();
+        power.suspend().unwrap();
+        power.wait_for_wake().unwrap();
+        power.resumed().unwrap();
         assert!(!suspended(&power));
         std::thread::scope(|scope| {
-            let sleeper = scope.spawn(|| power.suspend_until_woken());
-            while !suspended(&power) {
-                std::thread::yield_now();
-            }
+            power.suspend().unwrap();
+            let sleeper = scope.spawn(|| power.wait_for_wake());
             assert!(!sleeper.is_finished());
-            power.wake();
+            let status = power.status(false);
+            let ack = power.status(true);
+            assert_eq!(status, Some(&b"suspended"[..]));
+            assert_eq!(ack, Some(&b"resuming"[..]));
+            assert_eq!(power.status(true), ack);
             sleeper.join().unwrap().unwrap();
         });
         assert!(!suspended(&power));
+        power.resumed().unwrap();
+        assert_eq!(power.status(true), Some(&b"running"[..]));
+        assert_eq!(power.status(false), Some(&b"running"[..]));
+        assert!(!power.state.lock().unwrap().pending);
     }
 
     #[test]

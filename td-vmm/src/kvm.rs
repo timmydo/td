@@ -1170,13 +1170,17 @@ fn handle_exit(
     if let Some((platform, _)) = firmware {
         if platform.take_suspend() {
             console.flush()?;
-            // The host's record that the guest made its last port
-            // write before sleeping, as a QEMU monitor's run state would
-            // say; printed too when a kept wake means it never parks.
+            shared.power.suspend()?;
+            // A host may resume immediately on seeing this line.
             let _ = writeln!(io::stderr(), "td-vmm: suspended to RAM");
-            shared.power.suspend_until_woken()?;
+            shared.power.wait_for_wake()?;
             platform.resumed();
-            resume_real_mode(cpu, run, mem)?;
+            let vector = resume_real_mode(cpu, run, mem)?;
+            shared.power.resumed()?;
+            let _ = writeln!(
+                io::stderr(),
+                "td-vmm: resumed from S3 at waking vector {vector:#x}"
+            );
         }
     }
     Ok(false)
@@ -1198,7 +1202,7 @@ impl Segment {
 
 /// Restarts the vCPU in real mode at the direct boot's FACS waking
 /// vector, with RAM and devices as the guest left them.
-fn resume_real_mode(cpu: &File, run: &mut Mapping, mem: &File) -> io::Result<()> {
+fn resume_real_mode(cpu: &File, run: &mut Mapping, mem: &File) -> io::Result<u32> {
     use std::os::unix::fs::FileExt;
     // One entry with immediate_exit set completes the guest's pending
     // port write before its registers are replaced.
@@ -1257,15 +1261,7 @@ fn resume_real_mode(cpu: &File, run: &mut Mapping, mem: &File) -> io::Result<()>
     let [.., ip, flags] = &mut regs;
     (*ip, *flags) = (u64::from(vector & 0xf), 2);
     set_regs(cpu, regs)?;
-    // The host's record that the guest came back through its own vector.
-    {
-        use std::io::Write;
-        let _ = writeln!(
-            io::stderr(),
-            "td-vmm: resumed from S3 at waking vector {vector:#x}"
-        );
-    }
-    Ok(())
+    Ok(vector)
 }
 
 fn field<const N: usize>(bytes: &[u8], start: usize) -> io::Result<[u8; N]> {

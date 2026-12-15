@@ -71,8 +71,8 @@ fn invalid(message: &'static str) -> io::Error {
 
 /// A process owning the instance directory may explicitly cut power. A blocked
 /// vCPU still has to be stoppable after its supervisor exits.
-/// `stop` ends the machine and `wake` resumes it from S3, or is kept for
-/// the next suspend.
+/// The manager uses a connected, transient Linux abstract return address
+/// for queries. Never resolve a sender-supplied filesystem path.
 fn listen_control(
     endpoint: &endpoint::Endpoint<'_>,
     power: &'static firmware::Power,
@@ -81,21 +81,41 @@ fn listen_control(
     let path = endpoint.bind_path()?;
     let socket = UnixDatagram::bind(path)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    std::thread::Builder::new().spawn(move || {
-        let mut buf = [0; 5];
-        loop {
-            match socket.recv(&mut buf) {
-                Ok(len) => match buf.get(..len) {
-                    Some(b"stop") => std::process::exit(0),
-                    Some(b"wake") => power.wake(),
-                    _ => (),
-                },
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
-                Err(_) => break,
-            }
+    // An abandoned reply queue must not block force-stop.
+    socket.set_write_timeout(Some(std::time::Duration::from_millis(10)))?;
+    std::thread::Builder::new().spawn(move || loop {
+        match control_request(&socket, power) {
+            Ok(true) => std::process::exit(0),
+            Ok(false) => (),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
+            Err(_) => break,
         }
     })?;
     Ok(())
+}
+
+fn control_request(socket: &UnixDatagram, power: &firmware::Power) -> io::Result<bool> {
+    use std::os::linux::net::SocketAddrExt;
+    // A spare byte distinguishes truncated datagrams.
+    let mut buf = [0; 7];
+    let (n, peer) = socket.recv_from(&mut buf)?;
+    let request = buf.get(..n).unwrap_or_default();
+    match request {
+        b"stop" => return Ok(true),
+        b"wake" => power.wake(),
+        b"status" | b"resume"
+            if peer
+                .as_abstract_name()
+                .and_then(|name| name.strip_prefix(b"td-vmm-"))
+                .is_some_and(|nonce| nonce.len() == 16) =>
+        {
+            if let Some(reply) = power.status(request == b"resume") {
+                let _ = socket.send_to_addr(reply, &peer);
+            }
+        }
+        _ => (),
+    }
+    Ok(false)
 }
 
 fn guest_bytes(mib: &str) -> Option<usize> {
@@ -109,8 +129,7 @@ fn cpu_count(text: &str) -> Option<u8> {
     text.parse().ok().filter(|n| (1..=8).contains(n))
 }
 
-fn run() -> io::Result<()> {
-    let mut args = env::args_os().skip(1);
+fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<()> {
     let usage = || {
         invalid(
             "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO [--cdrom-bus ahci] | --usb-ro RAW | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--install-bus virtio|nvme|ahci] [--net isolated|user|pair-server|pair-client|feed-guest|feed-server] [--dns ADDRESS] [--cloud azure|ec2] [--endpoint-dir DIR DEVICE INODE] [--control SOCKET] [--sound silent|NEW-WAV (up to twice)] [--sound-hotplug SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--pointer SOCKET] [--vm-port SOCKET] [--serial-input SOCKET] [--acpi] [--tpm STATE] [--side-serial FILE] [--cut-at LINE] [--rtc-base YYYY-MM-DDTHH:MM:SSZ] [--memory-mib 256..16384] [--cpus 1..8]",
@@ -298,9 +317,9 @@ fn run() -> io::Result<()> {
         ));
     }
     let cpus = cpus.unwrap_or(1);
-    if cpus > 1 && (!acpi || control.is_some() || cut.is_some()) {
+    if cpus > 1 && (!acpi || cut.is_some()) {
         return Err(invalid(
-            "multiple CPUs require a direct --acpi boot without --control or --cut-at",
+            "multiple CPUs require a direct --acpi boot without --cut-at",
         ));
     }
     let bytes = memory_bytes.unwrap_or(256 << 20);
@@ -482,7 +501,7 @@ fn side_file(path: &Path) -> io::Result<File> {
 }
 
 fn main() -> ExitCode {
-    match run() {
+    match run(env::args_os().skip(1)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("td-vmm: {e}");
@@ -495,6 +514,89 @@ fn main() -> ExitCode {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_replies_only_to_ephemeral_clients_and_never_accepts_prefixes() -> io::Result<()> {
+        use std::io::Read;
+        use std::os::{linux::net::SocketAddrExt, unix::net::SocketAddr};
+        let root = td_fs::TempDir::new("td-ctl")?;
+        let path = root.join("ctl");
+        let socket = UnixDatagram::bind(&path)?;
+        let power = firmware::Power::new();
+        let plain = UnixDatagram::bind(root.join("plain"))?;
+        plain.set_nonblocking(true)?;
+        for command in [b"status".as_slice(), b"resume", b"wake!", b"stop!"] {
+            plain.send_to(command, &path)?;
+            assert!(!control_request(&socket, &power)?);
+        }
+        assert_eq!(
+            plain.recv(&mut [0; 16]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let mut name = *b"td-vmm-0123456789abcdef";
+        File::open("/dev/urandom")?.read_exact(name.get_mut(7..).unwrap())?;
+        power.suspend()?;
+        let mut wrong = name;
+        *wrong.first_mut().unwrap() = b'x';
+        let long = [name.as_slice(), b"!"].concat();
+        for bad in [wrong.as_slice(), name.get(..22).unwrap(), &long] {
+            let client = UnixDatagram::bind_addr(&SocketAddr::from_abstract_name(bad)?)?;
+            client.send_to(b"resume", &path)?;
+            assert!(!control_request(&socket, &power)?);
+            assert_eq!(power.status(false), Some(b"suspended".as_slice()));
+        }
+        let client = UnixDatagram::bind_addr(&SocketAddr::from_abstract_name(name)?)?;
+        client.connect(&path)?;
+        client.set_nonblocking(true)?;
+        for command in [b"status!", b"resume!"] {
+            client.send(command)?;
+            assert!(!control_request(&socket, &power)?);
+        }
+        let mut reply = [0; 10];
+        assert_eq!(
+            client.recv(&mut reply).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        // The manager can see the suspend marker before the vCPU waits.
+        for (command, state) in [
+            (b"status", b"suspended".as_slice()),
+            (b"resume", b"resuming"),
+            (b"status", b"resuming"),
+        ] {
+            client.send(command)?;
+            assert!(!control_request(&socket, &power)?);
+            let n = client.recv(&mut reply)?;
+            assert_eq!(reply.get(..n), Some(state));
+        }
+        power.wait_for_wake()?;
+        power.resumed()?;
+        client.send(b"status")?;
+        assert!(!control_request(&socket, &power)?);
+        let n = client.recv(&mut reply)?;
+        assert_eq!(reply.get(..n), Some(b"running".as_slice()));
+        UnixDatagram::unbound()?.send_to(b"stop", &path)?;
+        assert!(control_request(&socket, &power)?);
+        Ok(())
+    }
+
+    #[test]
+    fn multicore_control_passes_argument_checks_but_precise_cuts_do_not() {
+        let probe = |options: &[&str]| {
+            // The empty kernel path stops the accepted case before KVM.
+            run(["", "", "", "--cpus", "2", "--control", "ctl"]
+                .into_iter()
+                .chain(options.iter().copied())
+                .map(Into::into))
+            .unwrap_err()
+            .kind()
+        };
+        assert_eq!(probe(&["--acpi"]), io::ErrorKind::NotFound);
+        assert_eq!(probe(&[]), io::ErrorKind::InvalidData);
+        assert_eq!(
+            probe(&["--acpi", "--cut-at", "halt"]),
+            io::ErrorKind::InvalidData
+        );
+    }
 
     #[test]
     fn cpu_counts_fit_the_machine() {
