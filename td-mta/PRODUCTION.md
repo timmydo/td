@@ -1044,6 +1044,48 @@ slower reload fails verification and is restored. Preflight restarts
 nothing: a serving unit that had already failed refuses the job until
 `systemctl reset-failed` and `systemctl start` bring it back.
 
+### td-db deployment soak
+
+Before deploying a mail release that serves from td-db, require a
+passing soak of that candidate revision on a build host. Save the
+revision, seed and complete output with the cutover checks. From a
+clean checkout run
+
+```text
+cargo build --release --frozen --manifest-path builder/Cargo.toml
+TD_TEST_TRUSTED_ROOT=private TD_MTA_LOAD_PHASES=deployment \
+    cargo test --release --frozen --manifest-path td-mta-schema/Cargo.toml --test load
+```
+
+Require a successful exit and the line
+`td-mta-load: deployment soak passed for seed <N>` before
+`td-mta-load: done`. A short test run cannot qualify. The run creates
+disposable stores with generated data. Use `TD_MTA_LOAD_DIR` to
+choose the scratch volume and `TD_MTA_LOAD_SEED` to replay the input.
+Other load and soak settings cannot shorten this gate.
+
+Choose a volume outside `/tmp`. The runner gives the test a private
+`/tmp`, hiding host mounts there. By default stores go under Cargo's
+target directory. Two rehearsal stores used about 9 to 10 GiB each.
+Allow room for growth and variation by seed. Confirm the path and
+filesystem printed at startup.
+
+After seeding 33,000 messages it runs two hours of mixed traffic.
+The synthetic target is 16 peer keys at the production SMTP
+allowance of 120 messages per hour each, one delivery every 1,875 ms
+in aggregate. Three readers, a writer and a relay share the store.
+These are test loads, independent of observed customer traffic.
+Every ten minutes require at least 288 receives, 40 submissions,
+40 relay deliveries and 100 Email/get operations. A shortfall stops
+the test at that window. Submissions and relay deliveries must each
+exceed 1,024 over the run. The harness also checks mailbox counts
+against a recount, verifies the store and exercises process crashes
+and recovery for a minute on a separate small store.
+
+Keep the on-host measurements below and the replica and conversion
+checks as separate cutover evidence. This soak exercises the storage
+statements on simulated mail traffic, without reaching a live server.
+
 ### td-db measurements
 
 td-mta will move from PostgreSQL to td-db. Before that cutover is

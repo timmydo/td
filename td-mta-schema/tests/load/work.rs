@@ -35,6 +35,7 @@ pub struct Ctx<'a> {
 #[derive(Clone, Copy)]
 pub struct Mix {
     pub readers: usize,
+    pub paced_receive: bool,
     pub reader_pause: u64,
     pub writer_pause: u64,
     pub receive_pause: u64,
@@ -67,6 +68,10 @@ impl Ctx<'_> {
 
     fn pause(&self, r: &mut Rng, ms: u64) {
         let until = Instant::now() + Duration::from_millis(r.below(2 * ms + 1));
+        self.wait_until(until);
+    }
+
+    fn wait_until(&self, until: Instant) {
         while Instant::now() < until && !self.stop.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(5).min(until - Instant::now()));
         }
@@ -187,8 +192,13 @@ fn receiver(ctx: &Ctx<'_>, mix: Mix, seed: u64) -> Result<(), Fail> {
     let mut c = ctx.conn(Role::Receive)?;
     let mut owner = ctx.conn(Role::Owner)?;
     while !ctx.stop.load(Ordering::Relaxed) {
+        let start = Instant::now();
         mail::receive(&mut c, &mut owner, ctx.sh, ctx.stats)?;
-        ctx.pause(&mut r, mix.receive_pause);
+        if mix.paced_receive {
+            ctx.wait_until(start + Duration::from_millis(mix.receive_pause));
+        } else {
+            ctx.pause(&mut r, mix.receive_pause);
+        }
     }
     Ok(())
 }

@@ -72,6 +72,12 @@ impl Stats {
         }
     }
 
+    /// One observation of all the deployment counters, without sorting.
+    pub fn sample_counts<const N: usize>(&self, names: [&str; N]) -> [usize; N] {
+        let samples = self.samples.lock().unwrap();
+        names.map(|name| samples.get(name).map_or(0, Vec::len))
+    }
+
     pub fn summary(&self, what: &str) -> Summary {
         let mut v = self
             .samples

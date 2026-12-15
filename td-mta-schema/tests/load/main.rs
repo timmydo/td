@@ -23,6 +23,8 @@
 //! TD_MTA_SOAK_STORE_MIB=N   the soak store's least size (it is fixed)
 //! TD_MTA_SOAK_KILL_MS=N     the longest run before a kill
 //! TD_MTA_LOAD_PHASES=load,soak   which phases run
+//! TD_MTA_LOAD_PHASES=deployment  fixed two-hour load and crash checks.
+//!                                Only seed and directory are adjustable.
 //! TD_MTA_LOAD_SEED=N        the seed (else the clock's, printed)
 //! TD_MTA_LOAD_DIR=DIR       where stores go (an ext4 mount, say)
 //! ```
@@ -40,8 +42,9 @@
 //! ```
 //!
 //! Stores live in a `td_fs::TempDir` under the directory, removed on
-//! return and on unwinding. Timings are reported, never asserted; the
-//! soak's verify and digest checks are asserted.
+//! return and on unwinding. Latencies are reported. The crash soak
+//! checks verification and digests. Deployment also checks progress
+//! every ten minutes and total submission and delivery counts.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -116,6 +119,7 @@ struct Opts {
     load: bool,
     soak: bool,
     full: bool,
+    deployment: bool,
     messages: u64,
     cap: u64,
     load_seconds: u64,
@@ -140,16 +144,41 @@ impl Opts {
     fn from_env() -> Opts {
         let full = std::env::var("TD_MTA_LOAD_FULL").is_ok_and(|v| v == "1");
         let phases = std::env::var("TD_MTA_LOAD_PHASES").unwrap_or_else(|_| "load,soak".into());
-        if let Some(bad) = phases.split(',').find(|p| !matches!(*p, "load" | "soak")) {
-            panic!("TD_MTA_LOAD_PHASES: no phase {bad:?}; the phases are load and soak");
+        let deployment = phases == "deployment";
+        if !deployment {
+            if let Some(bad) = phases.split(',').find(|p| !matches!(*p, "load" | "soak")) {
+                panic!("TD_MTA_LOAD_PHASES: no phase {bad:?}; the phases are load and soak, or deployment alone");
+            }
         }
         let clock = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(1, |d| d.as_secs());
+        let seed = env_u64("TD_MTA_LOAD_SEED", clock);
+        let dir = std::env::var_os("TD_MTA_LOAD_DIR")
+            .map_or_else(|| PathBuf::from(env!("CARGO_TARGET_TMPDIR")), PathBuf::from);
+        if deployment {
+            return Opts {
+                seed,
+                dir,
+                deployment,
+                full: true,
+                load: true,
+                soak: true,
+                messages: 33_000,
+                cap: 32 * MIB,
+                load_seconds: 7200,
+                samples: 200,
+                soak_seconds: 60,
+                soak_messages: 120,
+                soak_cap: 128 * KIB,
+                soak_store: 256 * MIB,
+                kill_ms: 1500,
+            };
+        }
         Opts {
-            seed: env_u64("TD_MTA_LOAD_SEED", clock),
-            dir: std::env::var_os("TD_MTA_LOAD_DIR")
-                .map_or_else(|| PathBuf::from(env!("CARGO_TARGET_TMPDIR")), PathBuf::from),
+            seed,
+            dir,
+            deployment,
             load: phases.split(',').any(|p| p == "load"),
             soak: phases.split(',').any(|p| p == "soak"),
             full,
@@ -209,6 +238,10 @@ fn main() -> ExitCode {
         return server::serve_main(&args[2..]);
     }
     let o = Opts::from_env();
+    std::fs::create_dir_all(&o.dir).unwrap_or_else(|e| panic!("{}: {e}", o.dir.display()));
+    if o.deployment {
+        say("deployment uses fixed settings and ignores load and soak overrides except seed and directory");
+    }
     say(format!(
         "seed {} (TD_MTA_LOAD_SEED={} replays it); stores under {} ({})",
         o.seed,
@@ -222,6 +255,9 @@ fn main() -> ExitCode {
     }
     if o.soak {
         soak_phase(&o);
+    }
+    if o.deployment {
+        say(format!("deployment soak passed for seed {}", o.seed));
     }
     say("done");
     ExitCode::SUCCESS
@@ -252,7 +288,6 @@ struct Fixture {
 }
 
 fn fixture(o: &Opts, tag: &str, size: u64, max: u64) -> Fixture {
-    std::fs::create_dir_all(&o.dir).unwrap_or_else(|e| panic!("{}: {e}", o.dir.display()));
     let dir = TempDir::new_in(&o.dir, tag).unwrap_or_else(|e| panic!("{}: {e}", o.dir.display()));
     let root = server::short_root().expect("no directory for sockets that td-fs trusts");
     let run = TempDir::new_in(&root, "mtal").unwrap_or_else(|e| panic!("{}: {e}", root.display()));
@@ -357,12 +392,26 @@ fn load_phase(o: &Opts) {
     commit_timing(o, &mut front, &sh, &fx.path);
     drop(front);
     // The mixed workload.
-    let mix = work::Mix {
-        readers: 3,
-        reader_pause: 20,
-        writer_pause: 150,
-        receive_pause: 250,
-        relay_pause: 200,
+    let mix = if o.deployment {
+        // 16 peer keys at 120 messages per hour each (PRODUCTION.md).
+        // Add a frontend writer, polling relay and three active readers.
+        work::Mix {
+            readers: 3,
+            reader_pause: 500,
+            writer_pause: 400,
+            receive_pause: 1875,
+            relay_pause: 500,
+            paced_receive: true,
+        }
+    } else {
+        work::Mix {
+            readers: 3,
+            paced_receive: false,
+            reader_pause: 20,
+            writer_pause: 150,
+            receive_pause: 250,
+            relay_pause: 200,
+        }
     };
     let commits0 = log.commits.load(Ordering::Relaxed);
     let busy0 = log.busy.load(Ordering::Relaxed);
@@ -370,10 +419,32 @@ fn load_phase(o: &Opts) {
     let abandoned0 = log.abandoned.load(Ordering::Relaxed);
     // The workload's own longest wait, not generation's.
     log.longest_busy_ms.store(0, Ordering::Relaxed);
+    let mut windows = 0u64;
+    let mut totals = [0; 4];
+    let mut stalled = None;
     let t1 = Instant::now();
     std::thread::scope(|sc| {
         sc.spawn(|| work::run(&ctx, mix, o.seed));
-        while t1.elapsed() < Duration::from_secs(o.load_seconds) && !stop.load(Ordering::Relaxed) {
+        while !stop.load(Ordering::Relaxed) {
+            // Decide whether to sample and stop on the same reading.
+            let elapsed = t1.elapsed().as_secs();
+            if o.deployment && elapsed >= 600 * (windows + 1) {
+                windows += 1;
+                let before = totals;
+                totals = stats.sample_counts(["receive", "send", "relay delivery", "Email/get"]);
+                say(format!("deployment after {elapsed} s, cumulative receives, sends, deliveries, reads: {totals:?}"));
+                let [received, sent, relayed, read] =
+                    std::array::from_fn(|i| totals[i] - before[i]);
+                // Require 90% of the 320 offered receives and sustained
+                // frontend and relay progress in every ten-minute window.
+                if received < 288 || sent < 40 || relayed < 40 || read < 100 {
+                    stalled = Some(before);
+                    break;
+                }
+            }
+            if elapsed >= o.load_seconds {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(50));
         }
         stop.store(true, Ordering::Relaxed);
@@ -396,6 +467,31 @@ fn load_phase(o: &Opts) {
     ));
     for l in stats.report("  ") {
         say(l);
+    }
+    if o.deployment {
+        let fail = |reason: String| {
+            panic!(
+                "{reason} (seed {})\nthe server's log:\n{}",
+                o.seed,
+                server::tail(&fx.store.log)
+            )
+        };
+        if let Some(before) = stalled {
+            fail(format!(
+                "deployment window {windows} stalled: {before:?} to {totals:?}"
+            ));
+        }
+        if windows != 12 {
+            fail(format!(
+                "deployment sampled {windows} windows instead of 12"
+            ));
+        }
+        if totals[1] <= 1024 || totals[2] <= 1024 {
+            fail(format!(
+                "deployment needs over 1,024 submissions and deliveries each, got {} and {}",
+                totals[1], totals[2]
+            ));
+        }
     }
     counted(
         &mut ctx.conn(Role::Frontend).unwrap(),
@@ -608,6 +704,7 @@ fn soak(
     ));
     let mix = work::Mix {
         readers: 2,
+        paced_receive: false,
         reader_pause: 20,
         writer_pause: 60,
         receive_pause: 80,
