@@ -6,6 +6,7 @@
 //! also brings changes made elsewhere, is what the panel then shows, with
 //! the actions it has not yet answered shown over it.
 
+use crate::model::gesture::{self, show};
 pub use crate::model::rows::Key;
 use crate::model::rows::Row;
 use crate::model::{self, Job, Level, Snapshot, Target};
@@ -185,7 +186,7 @@ impl<A: Reservations> App<A> {
         let mut sent = 0;
         let mut result = Ok(());
         for job in &mut self.waiting {
-            let Some(outgoing) = copy_job(&self.admission, job) else {
+            let Some(outgoing) = job.copy_in(&self.admission) else {
                 self.no_memory();
                 break;
             };
@@ -366,16 +367,10 @@ impl<A: Reservations> App<A> {
     /// The level first, then the unmute, as the volume keys write them, so
     /// a muted level is never heard at its old level.
     fn set_level(&mut self, target: Target, percent: u32, was_muted: bool) {
-        let unmute = if was_muted {
-            let Some(copy) = copy(&self.admission, &target) else {
-                self.no_memory();
-                return;
-            };
-            Some(Job::Mute(copy, false))
-        } else {
-            None
-        };
-        self.send(Job::Level(target, percent.min(MAX_PERCENT)), unmute);
+        match gesture::set_level(&self.admission, target, percent, was_muted) {
+            Some((level, unmute)) => self.send(level, unmute),
+            None => self.no_memory(),
+        }
     }
 
     /// The focused row's target and level, unless it is the playing
@@ -602,60 +597,6 @@ impl<A: Reservations> App<A> {
             .map_err(|error| {
                 td_alloc::format_in(&self.admission, format_args!("{error}")).unwrap_or_default()
             })
-    }
-}
-
-fn copy(admission: &impl Reservations, target: &Target) -> Option<Target> {
-    Some(match target {
-        Target::Master => Target::Master,
-        Target::Microphone => Target::Microphone,
-        Target::App(name) => Target::App(td_alloc::string_in(admission, name).ok()?),
-    })
-}
-
-fn copy_job(admission: &impl Reservations, job: &Job) -> Option<Job> {
-    Some(match job {
-        Job::Choose(name) => Job::Choose(td_alloc::string_in(admission, name).ok()?),
-        Job::Level(target, percent) => Job::Level(copy(admission, target)?, *percent),
-        Job::Mute(target, muted) => Job::Mute(copy(admission, target)?, *muted),
-    })
-}
-
-/// `job` as the snapshot will show it once the daemon has applied it.
-fn show(snapshot: &mut Snapshot, job: &Job) {
-    match job {
-        Job::Choose(name) => {
-            for output in &mut snapshot.outputs {
-                output.playing = &output.name == name;
-            }
-        }
-        Job::Level(target, percent) => {
-            if let Some(level) = level_of(snapshot, target) {
-                level.percent = *percent;
-            }
-        }
-        Job::Mute(Target::Microphone, muted) => {
-            if snapshot.microphone.is_some() {
-                snapshot.microphone = Some(*muted);
-            }
-        }
-        Job::Mute(target, muted) => {
-            if let Some(level) = level_of(snapshot, target) {
-                level.muted = *muted;
-            }
-        }
-    }
-}
-
-fn level_of<'a>(snapshot: &'a mut Snapshot, target: &Target) -> Option<&'a mut Level> {
-    match target {
-        Target::Master => snapshot.master.as_mut(),
-        Target::Microphone => None,
-        Target::App(name) => snapshot
-            .apps
-            .iter_mut()
-            .find(|app| &app.name == name)
-            .map(|app| &mut app.level),
     }
 }
 

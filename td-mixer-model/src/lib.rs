@@ -366,3 +366,5 @@ mod tests {
 }
 
 pub mod rows;
+
+pub mod gesture;
