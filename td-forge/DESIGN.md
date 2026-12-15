@@ -508,7 +508,13 @@ forge operator. The forge never starts a worker in these commands.
 
 Include every selected step, its new trees and blobs, skipping
 objects already reachable from the target. Do not follow gitlinks.
-Walk at most 65 frontiers from the candidate root trees, counting
+For a full-tip fast-forward from a known increment boundary, verify
+the linear review base and reuse the exact thin fetch pack from that
+boundary. Verify the SHA-256 of every included increment before the
+bundle header. The target supplies any omitted delta bases.
+For a prefix selection, a rewrite or a missing boundary, build a
+pack from the candidate objects instead. Walk at most 65 frontiers
+from the candidate root trees, counting
 up to 1,048,576 entries across newly included directories. Deduplicate
 objects before reading them. Write whole objects with stored DEFLATE
 blocks, so the 256 MiB pack bound applies before any compression

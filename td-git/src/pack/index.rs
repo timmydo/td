@@ -5,6 +5,7 @@ mod bundle;
 mod diff;
 mod replay;
 mod series;
+pub use bundle::candidate_header;
 pub use replay::ReplayError;
 pub use series::Revision;
 

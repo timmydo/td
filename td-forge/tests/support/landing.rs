@@ -557,3 +557,159 @@ fn fetch_only_the_selected_candidate_onto_a_clean_target() {
         );
     }
 }
+
+#[test]
+#[ignore = "requires host Git"]
+fn fast_forward_bundle_reuses_the_verified_fetch_pack() {
+    for format in ["sha1", "sha256"] {
+        let f = Fixture::new(format);
+        let root = f.scratch.path();
+        let base = f.git(&["rev-parse", "HEAD"]);
+        f.run(&["fork-ref", "repo", MAIN, &base, TOPIC]);
+        f.git(&["checkout", "-b", "work"]);
+        let mut body = "abcdefghij\n".repeat(4096);
+        f.file("data", &body);
+        let first = f.submit("first");
+        let bundle = |pin: &str, through: &str, expected: &str| {
+            f.command(&[
+                "landing-bundle",
+                "repo",
+                TOPIC,
+                pin,
+                MAIN,
+                &base,
+                through,
+                WHO,
+                expected,
+            ])
+            .output()
+            .unwrap()
+        };
+        let verify = |tip: &str, rev: u32| {
+            let pin = format!("{rev}:{tip}");
+            let r = bundle(&pin, tip, tip);
+            assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+            let suffix = fetch_since(hold_fetch(&f.db, root, TOPIC), tip, &base);
+            let header = format!(
+                "# v3 git bundle\n@object-format={format}\n-{base} target\n{tip} refs/heads/candidate\n\n"
+            );
+            assert_eq!(r.stdout.len(), header.len() + suffix.len());
+            assert_eq!(
+                r.stdout.strip_prefix(header.as_bytes()),
+                Some(suffix.as_slice())
+            );
+            suffix
+        };
+        let initial = verify(&first, 3);
+        f.git(&["branch", "start", &first]);
+        f.git(&["bundle", "create", "start.bundle", "refs/heads/start"]);
+        let other = "refs/heads/earlier";
+        f.run(&["fork-ref", "repo", TOPIC, &first, other]);
+        body.push_str("changed\n");
+        f.file("data", &body);
+        let tip = f.submit("second");
+        verify(&tip, 5);
+        let pin = format!("5:{tip}");
+        let since_first = || {
+            f.command(&[
+                "landing-bundle",
+                "repo",
+                TOPIC,
+                &pin,
+                other,
+                &first,
+                &tip,
+                WHO,
+                &tip,
+            ])
+            .output()
+            .unwrap()
+        };
+        let newer = since_first();
+        assert!(newer.status.success());
+        let suffix = fetch_since(hold_fetch(&f.db, root, TOPIC), &tip, &first);
+        assert!(newer.stdout.ends_with(&suffix));
+        check_full(
+            &f.db,
+            root,
+            &[
+                "landing-bundle",
+                "repo",
+                TOPIC,
+                &pin,
+                MAIN,
+                &base,
+                &tip,
+                WHO,
+                &tip,
+            ],
+        );
+        let partial = bundle(&pin, &first, &first);
+        assert!(partial.status.success());
+        let bad = bundle(&pin, &tip, &first);
+        assert!(!bad.status.success() && bad.stdout.is_empty());
+        let path = root.join("candidate.bundle");
+        for (name, seed, branch, bytes) in [
+            (
+                "worker",
+                "base.bundle",
+                MAIN,
+                bundle(&pin, &tip, &tip).stdout,
+            ),
+            ("later", "start.bundle", "refs/heads/start", newer.stdout),
+        ] {
+            fs::write(&path, bytes).unwrap();
+            let worker = root.join(name);
+            f.git(&["init", "--bare", &format!("--object-format={format}"), name]);
+            let fetch = |path: &Path, reference: &str| {
+                git(
+                    &worker,
+                    &[
+                        "fetch",
+                        "--no-auto-maintenance",
+                        path.to_str().unwrap(),
+                        &format!("{reference}:{reference}"),
+                    ],
+                )
+            };
+            fetch(&root.join(seed), branch);
+            git(&worker, &["bundle", "verify", path.to_str().unwrap()]);
+            fetch(&path, "refs/heads/candidate");
+            assert_eq!(
+                git(&worker, &["rev-parse", "refs/heads/candidate"]).trim(),
+                tip
+            );
+            git(&worker, &["fsck", "--full", "--strict"]);
+        }
+        // Damage a blob without changing the header, trailer or
+        // commit records read by the indexed base walk.
+        for (original, only) in [(initial, false), (suffix, true)] {
+            let file = packs(root)
+                .into_iter()
+                .find(|p| fs::read(p).unwrap() == original)
+                .unwrap();
+            let mut corrupt = original.clone();
+            let end = corrupt.len() - tip.len() / 2 - 1;
+            *corrupt.get_mut(end).unwrap() ^= 1;
+            fs::write(&file, corrupt).unwrap();
+            let r = if only {
+                since_first()
+            } else {
+                bundle(&pin, &tip, &tip)
+            };
+            assert!(!r.status.success() && r.stdout.is_empty());
+            fs::write(file, original).unwrap();
+        }
+        f.git(&["checkout", "-b", "side", &first]);
+        f.file("side", "other change");
+        f.commit("side");
+        f.git(&["checkout", "work"]);
+        f.git(&["merge", "--no-ff", "-m", "merge", "side"]);
+        let merge = f.push();
+        let r = bundle(&format!("6:{merge}"), &merge, &merge);
+        assert!(!r.status.success() && r.stdout.is_empty());
+        assert!(String::from_utf8(r.stderr)
+            .unwrap()
+            .contains("expected a linear commit series"));
+    }
+}

@@ -650,14 +650,52 @@ pub(super) enum Review {
 
 type Reader<'a, A> = td_git::pack::Reader<'a, A, fn(Format, &[u8]) -> Id>;
 
-fn with_pair<A: Reservations, T>(
-    admission: &A,
+struct Pair<'a> {
+    objects: Objects,
+    submission: Head,
+    tip: td_git::Tip<'a>,
+    target: Head,
+    onto: td_git::Tip<'a>,
+}
+
+impl Pair<'_> {
+    fn inspect<A: Reservations, T>(
+        &self,
+        admission: &A,
+        run: impl FnOnce(&mut Reader<'_, A>, &mut Reader<'_, A>) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        self.objects
+            .inspect(admission, &self.submission, self.tip, |reader| {
+                self.objects
+                    .inspect(admission, &self.target, self.onto, |other| {
+                        run(reader, other)
+                    })
+            })
+    }
+
+    fn candidate_suffix(&self, mode: &Landing<'_>, last: Id) -> Option<usize> {
+        let Landing::Bundle(_, expected) = mode else {
+            return None;
+        };
+        // A prefix can stop inside a push. Only the entire tip can
+        // use all increments following the pinned target.
+        if last != self.submission.id || *expected != last {
+            return None;
+        }
+        self.submission
+            .bases
+            .iter()
+            .position(|&id| id == self.target.id)
+    }
+}
+
+fn select_pair<'a>(
+    admission: &impl Reservations,
     path: &Path,
-    (topic, expected): (&str, &str),
-    (target, against): (&str, &str),
+    (topic, expected): (&'a str, &'a str),
+    (target, against): (&'a str, &'a str),
     active: Option<&Pin<'_>>,
-    run: impl FnOnce(&mut Reader<'_, A>, &mut Reader<'_, A>, Format) -> Result<T, Failure>,
-) -> Result<T, Failure> {
+) -> Result<Pair<'a>, Failure> {
     if !refs::valid_branch(topic) || !refs::valid_branch(target) {
         return Err(Failure::BadBranch);
     }
@@ -679,10 +717,12 @@ fn with_pair<A: Reservations, T>(
     })?;
     let tip = checked_tip(format, topic, expected, &submission)?;
     let onto = checked_tip(format, target, against, &upstream)?;
-    objects.inspect(admission, &submission, tip, |reader| {
-        objects.inspect(admission, &upstream, onto, |other| {
-            run(reader, other, format)
-        })
+    Ok(Pair {
+        objects,
+        submission,
+        tip,
+        target: upstream,
+        onto,
     })
 }
 
@@ -695,22 +735,16 @@ pub(super) fn review(
     mut out: impl Write,
 ) -> Result<(), Failure> {
     let mut paths = Vec::new();
-    let base = with_pair(
-        admission,
-        path,
-        topic,
-        target,
-        None,
-        |reader, other, _| match mode {
-            Review::Base => Ok(Some(timed("review-base", || reader.review_base(other))?)),
-            Review::Overlap => {
-                timed("review-overlap", || {
-                    reader.review_overlap(other, &mut paths)
-                })?;
-                Ok(None)
-            }
-        },
-    )?;
+    let pair = select_pair(admission, path, topic, target, None)?;
+    let base = pair.inspect(admission, |reader, other| match mode {
+        Review::Base => Ok(Some(timed("review-base", || reader.review_base(other))?)),
+        Review::Overlap => {
+            timed("review-overlap", || {
+                reader.review_overlap(other, &mut paths)
+            })?;
+            Ok(None)
+        }
+    })?;
     if let Some(base) = base {
         writeln!(out, "{base}")?;
     } else {
@@ -752,31 +786,36 @@ pub(super) fn landing(
     let mut commits = Vec::new();
     let mut steps = Vec::new();
     let mut bytes = Vec::new();
-    with_pair(
-        admission,
-        path,
-        (pin.name, pin.tip),
-        target,
-        Some(&pin),
-        |topic, onto, _| {
-            match mode {
-                Landing::Commits(who) => timed("landing-series", || {
-                    topic.landing_series(onto, last, who, &mut commits)
-                }),
-                Landing::Bundle(who, expected) => timed("landing-bundle", || {
-                    topic.landing_bundle(onto, last, who, expected, &mut bytes)
-                }),
-                Landing::Trees => timed("replay", || topic.landing_trees(onto, last, &mut steps)),
-                Landing::Series => timed("landing-diff-series", || {
-                    topic.landing_diff(onto, last, true, &mut bytes)
-                }),
-                Landing::Diff => timed("landing-diff", || {
-                    topic.landing_diff(onto, last, false, &mut bytes)
-                }),
-            }?;
-            Ok(())
-        },
-    )?;
+    let pair = select_pair(admission, path, (pin.name, pin.tip), target, Some(&pin))?;
+    if let Some(i) = pair.candidate_suffix(&mode, last) {
+        // Release both indexes and their packs before assembling a suffix.
+        let base = pair.inspect(admission, |topic, onto| Ok(topic.review_base(onto)?))?;
+        if base != pair.target.id {
+            return Err(invalid().into());
+        }
+        return timed("landing-bundle-reuse", || {
+            pair.objects
+                .candidate_suffix(admission, &pair.submission, pair.tip, i, &mut out)
+        });
+    }
+    pair.inspect(admission, |topic, onto| {
+        match mode {
+            Landing::Commits(who) => timed("landing-series", || {
+                topic.landing_series(onto, last, who, &mut commits)
+            }),
+            Landing::Bundle(who, expected) => timed("landing-bundle", || {
+                topic.landing_bundle(onto, last, who, expected, &mut bytes)
+            }),
+            Landing::Trees => timed("replay", || topic.landing_trees(onto, last, &mut steps)),
+            Landing::Series => timed("landing-diff-series", || {
+                topic.landing_diff(onto, last, true, &mut bytes)
+            }),
+            Landing::Diff => timed("landing-diff", || {
+                topic.landing_diff(onto, last, false, &mut bytes)
+            }),
+        }?;
+        Ok(())
+    })?;
     for (id, tree) in steps {
         writeln!(out, "{id} {tree}")?;
     }

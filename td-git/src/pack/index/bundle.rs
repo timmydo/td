@@ -2,6 +2,26 @@
 use super::*;
 use crate::object::{Committer, TreeEntry};
 
+/// Format the candidate ref and its sole prerequisite for either pack encoding.
+pub fn candidate_header(
+    buf: &mut [u8],
+    format: Format,
+    target: Id,
+    tip: Id,
+) -> Result<&str, Error> {
+    if target.as_bytes().len() != format.width() || tip.as_bytes().len() != format.width() {
+        return Err(Error::Tip);
+    }
+    format_into(
+        buf,
+        format_args!(
+            "# v3 git bundle\n@object-format={}\n-{target} target\n{tip} refs/heads/candidate\n\n",
+            format.name()
+        ),
+    )
+    .map_err(|_| Error::Limit)
+}
+
 const MAX_LINKS: usize = 1 << 20;
 
 impl<A: Reservations, H: Fn(Format, &[u8]) -> Id + Copy> Reader<'_, A, H> {
@@ -124,14 +144,7 @@ impl<'a, A: Reservations> Bundle<'a, A> {
         bytes: &'a mut Vec<u8>,
     ) -> Result<Self, Error> {
         let mut buf = [0; 256];
-        let header = format_into(
-            &mut buf,
-            format_args!(
-                "# v3 git bundle\n@object-format={}\n-{target} target\n{tip} refs/heads/candidate\n\n",
-                format.name()
-            ),
-        )
-        .map_err(|_| Error::Limit)?;
+        let header = candidate_header(&mut buf, format, target, tip)?;
         extend_from_slice_in(admission, bytes, header.as_bytes())?;
         let start = bytes.len();
         extend_from_slice_in(admission, bytes, b"PACK\0\0\0\x02\0\0\0\0")?;
@@ -219,6 +232,28 @@ impl<'a, A: Reservations> Bundle<'a, A> {
 mod tests {
     use super::*;
     use td_alloc::Alloc;
+
+    #[test]
+    fn candidate_header_checks_storage_and_both_id_widths() {
+        let mut buf = [0; 256];
+        let tip = Id::Sha256([1; 32]);
+        let target = Id::Sha256([2; 32]);
+        let expected=format!("# v3 git bundle\n@object-format=sha256\n-{target} target\n{tip} refs/heads/candidate\n\n");
+        assert_eq!(
+            candidate_header(&mut buf, Format::Sha256, target, tip).unwrap(),
+            expected
+        );
+        assert_eq!(
+            candidate_header(&mut [], Format::Sha256, target, tip),
+            Err(Error::Limit)
+        );
+        for (a, b) in [(target, id(1)), (id(2), tip)] {
+            assert_eq!(
+                candidate_header(&mut buf, Format::Sha256, a, b),
+                Err(Error::Tip)
+            );
+        }
+    }
 
     fn id(n: u8) -> Id {
         Id::Sha1([n; 20])

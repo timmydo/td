@@ -143,6 +143,7 @@ impl Snapshot {
         admission: &impl Reservations,
         tip: td_git::Tip<'_>,
         base: usize,
+        header: &[u8],
         out: &mut impl Write,
     ) -> Result<(), Failure> {
         let files = &mut self.bodies.0;
@@ -174,6 +175,7 @@ impl Snapshot {
         }
         if let [only] = files.as_mut_slice() {
             only.get_mut().rewind()?;
+            out.write_all(header)?;
             return Ok(copy_exact(only.get_mut(), (len + width) as u64, out)?);
         }
         let mut bytes = td_alloc::filled_vec(admission, len, 0).map_err(pack::Error::from)?;
@@ -182,6 +184,7 @@ impl Snapshot {
         dst.write_all(&count.to_be_bytes())?;
         self.bodies.read_exact(dst)?;
         let trailer = hash(tip.format(), &bytes);
+        out.write_all(header)?;
         out.write_all(&bytes)?;
         out.write_all(trailer.as_bytes())?;
         Ok(out.flush()?)
@@ -675,6 +678,25 @@ impl Objects {
         Ok((id, pack))
     }
 
+    pub(super) fn candidate_suffix(
+        &self,
+        admission: &impl Reservations,
+        head: &Head,
+        tip: td_git::Tip<'_>,
+        i: usize,
+        out: &mut impl Write,
+    ) -> Result<(), Failure> {
+        let base = *head.bases.get(i).ok_or_else(invalid)?;
+        let (mut snapshot, size) = self.pin(admission, head, pack::MAX_PACK)?;
+        if !tip.accepts_pack(&snapshot.prefix, size) {
+            return Err(invalid().into());
+        }
+        snapshot.verify_since(head, i)?;
+        let mut buf = [0; 256];
+        let header = pack::candidate_header(&mut buf, tip.format(), base, head.id)?;
+        snapshot.send_since(admission, tip, i, header.as_bytes(), out)
+    }
+
     pub fn upload(
         &self,
         admission: &impl Reservations,
@@ -696,7 +718,7 @@ impl Objects {
             Transfer::Finish => Ok(()),
             Transfer::Since(i) => {
                 timed("verify-suffix", || snapshot.verify_since(head, i))?;
-                snapshot.send_since(admission, tip, i, &mut out)
+                snapshot.send_since(admission, tip, i, &[], &mut out)
             }
             Transfer::Full => {
                 if head.parts.is_empty() {
@@ -749,25 +771,29 @@ mod tests {
         let a = Alloc::UNLIMITED;
         let mut out = Vec::new();
         assert!(matches!(
-            make(3).send_since(&Alloc::new(0), tip, 0, &mut out),
+            make(3).send_since(&Alloc::new(0), tip, 0, b"header", &mut out),
             Err(Failure::Pack(pack::Error::Allocation))
         ));
         for i in [2, usize::MAX] {
-            assert!(make(3).send_since(&a, tip, i, &mut out).is_err());
+            assert!(make(3).send_since(&a, tip, i, &[], &mut out).is_err());
         }
         assert!(make(pack::MAX_PACK as u64 - 12)
-            .send_since(&a, tip, 1, &mut out)
+            .send_since(&a, tip, 1, &[], &mut out)
             .is_err());
         assert!(out.is_empty());
-        assert!(make(3).send_since(&Alloc::new(0), tip, 1, &mut out).is_ok());
-        assert_eq!(out, raw);
+        assert!(make(3)
+            .send_since(&Alloc::new(0), tip, 1, b"header", &mut out)
+            .is_ok());
+        assert_eq!(out.strip_prefix(b"header"), Some(raw.as_slice()));
+        out.clear();
         let pinned = make(3);
         fs::write(&path, raw.get(..13).unwrap()).unwrap();
-        assert!(pinned.send_since(&a, tip, 0, &mut io::sink()).is_err());
+        assert!(pinned.send_since(&a, tip, 0, b"header", &mut out).is_err());
         fs::write(&path, [0; 35]).unwrap();
         for i in 0..2 {
-            assert!(make(3).send_since(&a, tip, i, &mut io::sink()).is_err());
+            assert!(make(3).send_since(&a, tip, i, b"header", &mut out).is_err());
         }
+        assert!(out.is_empty());
     }
 
     #[test]
