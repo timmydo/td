@@ -1,7 +1,7 @@
 //! Bounded numeric entry for logical lines and per-document fill columns.
 
 use crate::{Error, Result};
-use td_std::prelude::*;
+use core::fmt;
 use td_widgets::editor_model::{Command, Editor, TabId};
 
 pub const DIGITS: usize = 20;
@@ -141,19 +141,30 @@ impl Prompt {
         }
     }
 
-    pub fn notice(&self) -> String {
+    pub fn notice<'a>(
+        &self,
+        pause: &str,
+        storage: &'a mut [u8],
+    ) -> core::result::Result<&'a str, fmt::Error> {
+        let paused = fmt::from_fn(|out| {
+            if pause.is_empty() {
+                Ok(())
+            } else {
+                write!(out, "{} paused: {pause}", self.kind.label())
+            }
+        });
         if self.kind == Kind::FillColumn {
-            return format!(
-                "{}Fill Column: {}|\nAt open: {}; enter 20 through 240\nReturn: set; Escape/Ctrl+G: cancel; Ctrl+U: clear",
+            return td_alloc::format_into(storage, format_args!(
+                "{paused}{}Fill Column: {}|\nAt open: {}; enter 20 through 240\nReturn: set; Escape/Ctrl+G: cancel; Ctrl+U: clear",
                 if self.invalid { "Invalid fill column; use 20 through 240.\n" } else { "" },
                 self.text.as_str(), self.column,
-            );
+            ));
         }
-        format!(
-            "{}Go To Line: {}|\nOne-based logical line\nReturn: go; Escape/Ctrl+G: cancel; Ctrl+U: clear",
+        td_alloc::format_into(storage, format_args!(
+            "{paused}{}Go To Line: {}|\nOne-based logical line\nReturn: go; Escape/Ctrl+G: cancel; Ctrl+U: clear",
             if self.invalid { "Invalid line number; use an existing line.\n" } else { "" },
             self.text.as_str(),
-        )
+        ))
     }
 }
 
@@ -223,7 +234,11 @@ mod tests {
             }
             assert!(matches!(prompt.command(), Err(Error::InvalidArgument)));
             assert!(matches!(prompt.submit(&mut ui), Submission::Retry));
-            assert!(prompt.notice().starts_with("Invalid fill column"));
+            assert!(prompt.notice("focus", &mut [0; 4]).is_err());
+            assert!(prompt
+                .notice("", &mut [0; 512])
+                .unwrap()
+                .starts_with("Invalid fill column"));
         }
         let prompt = Prompt::new(ui.editor(), 1, 0, Kind::FillColumn).unwrap();
         ui.dispatch(Event::Edit {

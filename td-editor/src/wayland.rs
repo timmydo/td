@@ -2933,7 +2933,8 @@ impl Window {
         let close_notice = self.close_notice();
         let path_notice = self.path_notice();
         let search_notice = self.search_notice();
-        let number_notice = self.number_notice();
+        let mut number_storage = [0; 512];
+        let number_notice = self.number_notice(&mut number_storage);
         let mut command_storage = [0; 512];
         let command_notice = self.command_notice(&mut command_storage);
         let replace_notice = self.replace_notice();
@@ -2948,7 +2949,7 @@ impl Window {
         } else if conflict_notice.is_some() {
             conflict_notice.as_deref()
         } else if number_notice.is_some() {
-            number_notice.as_deref()
+            number_notice
         } else if command_notice.is_some() {
             command_notice
         } else if search_notice.is_some() {
@@ -4699,7 +4700,7 @@ impl Window {
         Ok(())
     }
 
-    fn number_notice(&self) -> Option<String> {
+    fn number_notice<'a>(&self, storage: &'a mut [u8]) -> Option<&'a str> {
         self.number.as_ref().map(|prompt| {
             let paused = if self.client.keyboard().is_none() || self.client.input().map.is_none() {
                 "keyboard unavailable; restore the seat/keymap.\n"
@@ -4708,15 +4709,9 @@ impl Window {
             } else {
                 ""
             };
-            if paused.is_empty() {
-                prompt.notice()
-            } else {
-                format!(
-                    "{} paused: {paused}{}",
-                    prompt.kind().label(),
-                    prompt.notice()
-                )
-            }
+            prompt
+                .notice(paused, storage)
+                .unwrap_or("Number unavailable")
         })
     }
 
@@ -6528,7 +6523,10 @@ mod tests {
             assert!(w.pointer_modal());
             w.chord("2", true).unwrap();
             key(&mut w, keyboard, 28);
-            assert!(w.number_notice().unwrap().contains("existing line"));
+            assert!(w
+                .number_notice(&mut [0; 512])
+                .unwrap()
+                .contains("existing line"));
             assert_eq!(w.ui.editor().document(1).unwrap().selection().caret, 0);
             key(&mut w, keyboard, 4); // 3: final empty logical line
             key(&mut w, keyboard, 28);
@@ -6542,7 +6540,10 @@ mod tests {
             key(&mut w, keyboard, 5); // 4: nonexistent
             key(&mut w, keyboard, 28);
             assert!(w.number.is_some());
-            assert!(w.number_notice().unwrap().contains("existing line"));
+            assert!(w
+                .number_notice(&mut [0; 512])
+                .unwrap()
+                .contains("existing line"));
             let selection = w.ui.editor().document(1).unwrap().selection();
             w.chord("C-g", false).unwrap();
             assert!(w.number.is_none());
@@ -6574,7 +6575,7 @@ mod tests {
         w.number_request(1, 0, crate::number::Kind::Line).unwrap();
         w.chord("1", false).unwrap();
         w.event(message(keyboard, 2, &[0, SURFACE])).unwrap();
-        assert!(w.number_notice().unwrap().contains("paused"));
+        assert!(w.number_notice(&mut [0; 512]).unwrap().contains("paused"));
         focus(&mut w, keyboard);
         w.ui.dispatch(Event::New).unwrap();
         w.chord("Return", false).unwrap();
@@ -6600,7 +6601,10 @@ mod tests {
             assert!(w.number.is_some());
             key(&mut w, keyboard, 11); // zero
             key(&mut w, keyboard, 28);
-            assert!(w.number_notice().unwrap().contains("Invalid line number"));
+            assert!(w
+                .number_notice(&mut [0; 512])
+                .unwrap()
+                .contains("Invalid line number"));
             w.event(message(keyboard, 2, &[0, SURFACE])).unwrap();
             w.event(message(SHM, 0, &[1])).unwrap();
             w.draw().unwrap();
@@ -14109,7 +14113,10 @@ mod tests {
             w.chord(chord, false).unwrap();
         }
         assert!(w.command.is_none());
-        assert!(w.number_notice().unwrap().contains("Fill Column"));
+        assert!(w
+            .number_notice(&mut [0; 512])
+            .unwrap()
+            .contains("Fill Column"));
         for chord in ["4", "0", "Return"] {
             w.chord(chord, false).unwrap();
         }
@@ -14284,7 +14291,10 @@ mod tests {
             "known wrong wrong"
         );
         run(&mut w, "goto-line");
-        assert!(w.number_notice().unwrap().contains("Go To Line"));
+        assert!(w
+            .number_notice(&mut [0; 512])
+            .unwrap()
+            .contains("Go To Line"));
         for chord in ["1", "Return"] {
             w.chord(chord, false).unwrap();
         }
@@ -14325,20 +14335,29 @@ mod tests {
             w.ui.dispatch(Event::SelectTab(tab)).unwrap();
             w.open_menu(crate::menu::Group::Format).unwrap();
             w.activate_menu(index).unwrap();
-            assert!(w.number_notice().unwrap().contains("At open: 72"));
+            assert!(w
+                .number_notice(&mut [0; 512])
+                .unwrap()
+                .contains("At open: 72"));
             w.chord("2", true).unwrap();
             for c in ["2", "4", "0", "0", "Return"] {
                 w.chord(c, false).unwrap();
             }
             assert!(w.number.is_some());
-            assert!(w.number_notice().unwrap().contains("Invalid fill column"));
+            assert!(w
+                .number_notice(&mut [0; 512])
+                .unwrap()
+                .contains("Invalid fill column"));
             assert_eq!(w.ui.editor().document(tab).unwrap().fill_column(), 72);
             w.chord("C-u", false).unwrap();
             w.chord("4", false).unwrap();
             w.chord("0", false).unwrap();
             let device = w.client.keyboard().unwrap();
             w.event(message(device, 2, &[2, SURFACE])).unwrap();
-            assert!(w.number_notice().unwrap().contains("Fill Column paused"));
+            assert!(w
+                .number_notice(&mut [0; 512])
+                .unwrap()
+                .contains("Fill Column paused"));
             focus(&mut w, device);
             w.chord("Return", false).unwrap();
             assert!(w.number.is_none());
