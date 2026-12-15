@@ -11,6 +11,16 @@ pub trait FrameBuffer {
     fn layout(&self) -> Layout;
     fn state(&self) -> &BufferState;
     fn parts(&mut self) -> (&mut BufferState, &Self::File);
+
+    /// On close or drop there may be no further release event.
+    fn finish_scrub<E>(
+        &mut self,
+        zero: impl FnOnce(&Self::File, usize) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let bytes = self.layout().bytes();
+        let (state, file) = self.parts();
+        state.finish_scrub(|| zero(file, bytes))
+    }
 }
 
 /// Host operations used between buffer selection and surface commit.
@@ -53,6 +63,28 @@ impl<B: FrameBuffer> Frames<B> {
         zero: impl FnMut(&B::File, usize) -> Result<(), E>,
     ) -> Result<(), E> {
         scrub(&mut self.repaint, &mut self.buffers, zero)
+    }
+
+    pub fn release<E>(
+        &mut self,
+        id: u32,
+        zero: impl FnOnce(&B::File, usize) -> Result<(), E>,
+    ) -> Result<(), ReleaseError<E>> {
+        release(&mut self.buffers, id, zero)
+    }
+
+    /// Stop presentation even if a pending scrub fails. Visit all files
+    /// and leave failed scrubs pending for the owner's final drop.
+    pub fn close<E>(
+        &mut self,
+        mut zero: impl FnMut(&B::File, usize) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.presentation.closed = true;
+        let mut result = Ok(());
+        for buffer in &mut self.buffers {
+            result = result.and(buffer.finish_scrub(&mut zero));
+        }
+        result
     }
 
     /// An eligible turn can still be blocked on all three buffers. Never
@@ -309,7 +341,7 @@ pub enum ReleaseError<E> {
     Zero(E),
 }
 
-pub fn release<B: FrameBuffer, E>(
+fn release<B: FrameBuffer, E>(
     buffers: &mut [B],
     id: u32,
     zero: impl FnOnce(&B::File, usize) -> Result<(), E>,
@@ -376,6 +408,38 @@ mod tests {
     }
 
     #[test]
+    fn close_retries_only_remaining_scrubs_even_without_releases() {
+        let storage = td_alloc::Alloc::UNLIMITED;
+        let mut frames = Frames::<Memory>::new_in(&storage).unwrap();
+        for id in 10..13 {
+            let mut buffer = Memory::new(id, 2);
+            buffer.state.submit(1, || Ok::<_, ()>(())).unwrap();
+            frames.buffers.push(buffer);
+        }
+        frames.scrub(|_, _| Err(())).unwrap();
+        let mut cleared = Vec::new();
+        let result = frames.close(|id, _| {
+            cleared.push(*id);
+            if *id == 11 {
+                Ok(())
+            } else {
+                Err(*id)
+            }
+        });
+        assert_eq!(result, Err(10));
+        assert!(frames.presentation.closed);
+        assert_eq!(cleared, [10, 11, 12]);
+        frames
+            .close(|id, _| {
+                cleared.push(*id);
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        assert_eq!(cleared, [10, 11, 12, 10, 12]);
+        frames.close(|_, _| Err(())).unwrap();
+    }
+
+    #[test]
     fn a_full_pool_does_no_work_until_release_and_then_reuses_storage() {
         #[derive(Default)]
         struct Sink {
@@ -409,7 +473,7 @@ mod tests {
         let mut painted = 0;
         for turn in 0..5 {
             if turn == 4 {
-                release(frames.buffers_mut(), 11, |_, _| Ok::<_, ()>(())).unwrap();
+                frames.release(11, |_, _| Ok::<_, ()>(())).unwrap();
             }
             let submitted = frames
                 .present_in(

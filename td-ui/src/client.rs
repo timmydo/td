@@ -85,17 +85,11 @@ impl FrameBuffer for Buffer {
 impl Drop for Buffer {
     fn drop(&mut self) {
         // An error may unwind the event loop before Client::close.
-        self.finish_scrub();
+        let _ = self.finish_scrub(zero);
     }
 }
 
 impl Buffer {
-    fn finish_scrub(&mut self) {
-        let _ = self
-            .state
-            .finish_scrub(|| zero(&self.file, self.layout.bytes()));
-    }
-
     pub fn id(&self) -> u32 {
         self.id
     }
@@ -903,10 +897,7 @@ impl<T: Tag> Client<T> {
     /// Ends the window. A buffer a scrub left for its release is zeroed
     /// now: no release will come, and the window no longer shows it.
     pub fn close(&mut self) {
-        self.frames.presentation.closed = true;
-        for buffer in self.frames.buffers_mut() {
-            buffer.finish_scrub();
-        }
+        let _ = self.frames.close(zero);
     }
 
     /// The outstanding frame callback, if a presented frame awaits it.
@@ -1190,13 +1181,11 @@ impl<T: Tag> Client<T> {
                     Ok(Handled::FrameDone)
                 }
                 ObjectEvent::BufferRelease => {
-                    frames::release(self.frames.buffers_mut(), id, zero).map_err(|error| {
-                        match error {
-                            ReleaseError::Missing => event_error("missing buffer"),
-                            ReleaseError::Duplicate => event_error("duplicate buffer release"),
-                            ReleaseError::Zero(e) => {
-                                e.into_message(&self.pool_diagnostics, &self.temporary)
-                            }
+                    self.frames.release(id, zero).map_err(|error| match error {
+                        ReleaseError::Missing => event_error("missing buffer"),
+                        ReleaseError::Duplicate => event_error("duplicate buffer release"),
+                        ReleaseError::Zero(e) => {
+                            e.into_message(&self.pool_diagnostics, &self.temporary)
                         }
                     })?;
                     Ok(Handled::Done)
@@ -1466,7 +1455,7 @@ mod tests {
             }
             for index in 0..2 {
                 let release = Message {
-                    object: client.frames.buffers_mut()[index].id,
+                    object: client.buffers()[index].id,
                     opcode: 0,
                     payload: Vec::new(),
                 };
@@ -1484,9 +1473,9 @@ mod tests {
                 b.file.read_exact_at(&mut pixels, 0).unwrap();
                 pixels
             };
-            assert_eq!(pixels(&client.frames.buffers_mut()[1]), [0; 16]);
-            assert_eq!(pixels(&client.frames.buffers_mut()[2]), [9; 16]);
-            let attached = client.frames.buffers_mut()[2].file.try_clone().unwrap();
+            assert_eq!(pixels(&client.buffers()[1]), [0; 16]);
+            assert_eq!(pixels(&client.buffers()[2]), [9; 16]);
+            let attached = client.buffers()[2].file.try_clone().unwrap();
             if explicit_close {
                 client.close();
                 for buffer in client.buffers() {
@@ -1692,7 +1681,7 @@ mod tests {
         w.draw().unwrap();
         let callback = w.client().frame_callback().unwrap();
         w.event(message(callback, 0, &[0])).unwrap();
-        let id = w.client().frames.buffers_mut()[0].id;
+        let id = w.client().buffers()[0].id;
         w.event(message(id, 0, &[])).unwrap();
         let full = File::options().write(true).open("/dev/full").unwrap();
         let original = std::mem::replace(&mut w.client().frames.buffers_mut()[0].file, full);

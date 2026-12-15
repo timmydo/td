@@ -1903,7 +1903,8 @@ and the packed RGB body from the original XRGB storage.
   buffers are published after all their pixel writes succeed.
   The no_std `td_widgets::frames` scrubs all released buffers even on
   an error, retaining the first failure. It finishes pending scrubs on
-  release. The host also retries them on close and drop.
+  release. Closing the pool retries all pending scrubs, including busy
+  buffers. The host retries any failures on drop.
   A submitted buffer is immutable until
   `wl_buffer.release`, a frame callback does not release it, a free buffer
   of the frame's pixel extent is preferred (the extent alone sizes the pool,
