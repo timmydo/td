@@ -17,7 +17,10 @@ and fetch exchange in Rust. A client can list refs, clone or update an
 existing clone. The server requires neither a Git installation nor a
 working copy. A local operator can also create a repository, update
 branches together, receive topic pushes from a trusted Git client and
-serve a selected branch. There is no listener, login or web endpoint yet.
+serve a selected branch. The [operator walkthrough](OPERATOR.md) covers
+preparing a private submission, recording checks, approving and landing
+on protected main, and staging a public snapshot. There is no listener,
+login or web endpoint yet.
 
 Build from this checkout with stable Rust and Cargo on Linux. The
 repository's test runner needs td-builder for tests. A release build and
@@ -790,10 +793,11 @@ is the check key to use with the check commands below. SOURCE_BASE
 is the exclusive source commit preceding the selection. CONTEXT binds
 the suite, version, store identity and epoch, submission revision and
 both endpoints of the selection. Candidate checks additionally bind
-the main and result IDs. Topic checks may carry over to another preparation of the same
-selection after a clean replay. Rotating policy, restoring a backup,
-selecting a different prefix or pushing a new revision requires fresh
-evidence. Reuse of a check never carries over approval.
+the main and result IDs. Topic checks may carry over to another
+preparation of the same selection after a clean replay. Rotating
+policy, restoring a backup, selecting a different prefix or pushing a
+new revision requires fresh evidence. Reuse of a check never carries
+over approval.
 
 For a current preparation use `candidate-diff REPO TICKET`,
 `candidate-diff-series REPO TICKET`, `candidate-series REPO TICKET`
@@ -867,10 +871,11 @@ worker interface. Restrict the operator role to the human integrator.
 For split policy append `RECORD_ATTEMPT RECORD_EVIDENCE` to
 `approve`. Omission or mismatch rejects approval. `candidate-status`
 appends the result check state, its latest attempt and evidence, then
-the attempt and evidence pinned at approval. When the reusable check
-passed but the result check is unchecked or running, the leading
-state is `await-record`. A failed result check gives `fail`. A retry
-of either check invalidates an approval. Recheck both when landing.
+the attempt and evidence pinned at approval. For a current, unapproved
+ticket, the leading state follows the reusable check until it passes.
+Then an unchecked or running result check gives `await-record`, a
+failed one gives `fail` and a passing one gives `pass`. A retry of
+either check invalidates an approval. Recheck both when landing.
 
 ### Local landing
 
