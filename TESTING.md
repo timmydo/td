@@ -242,9 +242,16 @@ attributed to the consumer for affected-check narrowing: a consumer change build
 publisher also reaches the agent recipe and the agent's Cargo readers. For the cargo narrowing, compositor changes select
 declared native-test consumers as readers even without shared source files.
 
+The host preflight builds the repository's compositor offline in a fresh
+owned directory under `target/` when the first native command needs to
+run. Concurrent consumers wait for that build and share its result,
+including a failure. Each consumer has its own log, fixture target and
+verdict. The tool directory is removed after the lanes finish. A run
+that reuses every native verdict does no tool build. A standalone
 `td-builder gate-crates native-compositor --manifest-path CRATE/Cargo.toml`
-checks that declaration, builds the repository's compositor offline into a
-fresh owned directory under `target/`, then runs the consumer's ignored
+invocation always builds a fresh tool.
+
+Both paths check the declaration and run the consumer's ignored
 `control_process` cases filtered by `native_compositor::`, with eight test
 threads: the cases wait on compositor round trips, and each keeps its own
 session directory and child environment. Ordinary tests and optional
@@ -279,12 +286,13 @@ The wrapper requires successful Cargo exit and a final, exact, nonzero
 passing libtest summary from this invocation. Embedded diagnostic markers
 do not count; a later zero or malformed summary retires earlier evidence.
 This parses the test harness's output, not adversarial executable output.
-Its streamed stdout is bounded to four MiB and 64 KiB per line; stderr is
-inherited. Direct and host-preflight invocations have no total elapsed-time
+Its streamed stdout is bounded to four MiB and 64 KiB per line. Standalone
+runs inherit stderr. The host preflight captures stderr in the consumer's
+log. Direct and host-preflight invocations have no total elapsed-time
 limit. Hosted runs retain check-host memory/client-loss cancellation and
 descendant containment; the direct command is not automatically hosted.
 On normal completion or error the wrapper reaps its Cargo child and removes
-only its owned tool directory. The process fixture owns editor/compositor
+only its owned scratch directories. The process fixture owns editor/compositor
 cleanup. A hard-killed wrapper can leave its uniquely named scratch
 directory behind.
 

@@ -11,6 +11,29 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+// The test profile inherits dev. Keep line numbers for backtraces
+// without a full debug and incremental cache per standalone crate.
+pub(crate) fn preflight_profiles(command: &mut Command) {
+    for (key, value) in [
+        ("CARGO_PROFILE_DEV_DEBUG", "line-tables-only"),
+        ("CARGO_PROFILE_DEV_INCREMENTAL", "false"),
+    ] {
+        if std::env::var_os(key).is_none() {
+            command.env(key, value);
+        }
+    }
+}
+
+pub(crate) fn preflight_environment(cmd: &mut Command, jobs: &str) {
+    use std::io::IsTerminal;
+    preflight_profiles(cmd);
+    cmd.env_remove(crate::check_timing::ID_ENV)
+        .env("CARGO_BUILD_JOBS", jobs);
+    if std::io::stdout().is_terminal() && std::env::var_os("CARGO_TERM_COLOR").is_none() {
+        cmd.env("CARGO_TERM_COLOR", "always");
+    }
+}
+
 /// Resolve `bin` in a `:`-joined PATH fragment (the form `stage0::provision_*`
 /// return) to an absolute executable: the child runs under a provisioned
 /// toolchain PATH, so the binary must come from THERE, not an ambient lookup.

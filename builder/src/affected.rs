@@ -1985,27 +1985,13 @@ fn is_format_check(command: &str) -> bool {
     command.ends_with(" gate-crates fmt --all")
 }
 
-// The test profile inherits dev. Keep line numbers for backtraces
-// without a full debug and incremental cache per standalone crate.
-fn preflight_cargo_command(program: &str) -> Command {
-    let mut command = Command::new(program);
-    for (key, value) in [
-        ("CARGO_PROFILE_DEV_DEBUG", "line-tables-only"),
-        ("CARGO_PROFILE_DEV_INCREMENTAL", "false"),
-    ] {
-        if std::env::var_os(key).is_none() {
-            command.env(key, value);
-        }
-    }
-    command
-}
-
 pub(crate) fn net_test_cargo(
     admission: &allocation::Alloc,
     root: &Path,
     native_td: bool,
 ) -> Result<Command, String> {
-    let mut cargo = preflight_cargo_command("cargo");
+    let mut cargo = Command::new("cargo");
+    crate::host_bin::preflight_profiles(&mut cargo);
     cargo.current_dir(root).args([
         "test",
         "--frozen",
@@ -3607,6 +3593,34 @@ pub(crate) fn no_std_cli(admission: &allocation::Alloc, args: &[String]) -> Exit
     }
 }
 
+fn native_compositor(
+    admission: &allocation::Alloc,
+    root: &Path,
+    manifest: &str,
+    tool: &crate::native_tests::Compositor,
+    capture: Option<(&str, &mut Vec<u8>)>,
+) -> Result<(), String> {
+    let roster = discover_gate_crates(root)?;
+    let krate = roster
+        .iter()
+        .find(|k| manifest == format!("{}/Cargo.toml", k.name))
+        .ok_or("manifest is not a known roster crate")?;
+    if !krate.native_compositor_tests {
+        return Err("manifest does not declare native-compositor-tests".into());
+    }
+    if !roster.iter().any(|k| k.name == "td-compositor") {
+        return Err("native tests require the td-compositor roster crate".into());
+    }
+    tool.run(
+        admission,
+        root,
+        manifest,
+        krate.trusted_test_root,
+        krate.native_fixture_feature.as_deref(),
+        capture,
+    )
+}
+
 /// `gate-crates locks|cargo-cmds|names` — the gate roster, derived.
 ///
 pub(crate) fn gate_crates_cli(
@@ -3799,29 +3813,7 @@ pub(crate) fn gate_crates_cli(
             Err(e) => fail(&e),
         },
         [op, flag, manifest] if op == "native-compositor" && flag == "--manifest-path" => {
-            let roster = match discover_gate_crates(&root) {
-                Ok(roster) => roster,
-                Err(e) => return fail(&e),
-            };
-            let Some(krate) = roster
-                .iter()
-                .find(|k| *manifest == format!("{}/Cargo.toml", k.name))
-            else {
-                return fail("manifest is not a known roster crate");
-            };
-            if !krate.native_compositor_tests {
-                return fail("manifest does not declare native-compositor-tests");
-            }
-            if !roster.iter().any(|k| k.name == "td-compositor") {
-                return fail("native tests require the td-compositor roster crate");
-            }
-            match crate::native_tests::run(
-                admission,
-                &root,
-                manifest,
-                krate.trusted_test_root,
-                krate.native_fixture_feature.as_deref(),
-            ) {
+            match native_compositor(admission, &root, manifest, &Default::default(), None) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => fail(&e),
             }
@@ -4307,6 +4299,7 @@ fn run_cargo_groups_on(
     // it is, so the lanes still running hold what they need beyond the base.
     let lane_grants = Mutex::new(lane_grants);
     let db = Mutex::new(DbTimes::default());
+    let compositor = crate::native_tests::Compositor::default();
     drop(setup);
     let workers = start(Phase::CargoWorkers);
     std::thread::scope(|scope| {
@@ -4316,6 +4309,7 @@ fn run_cargo_groups_on(
                 (&host, &tree, &vouchers, &reused, &canon, &mark);
             let (order, timings, lane_grants) = (&order, &timings, &lane_grants);
             let (db, journal) = (&db, journal.as_ref());
+            let compositor = &compositor;
             scope.spawn(move || {
                 while let Some(&(_, i)) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let Some((_, list)) = groups.get(i) else {
@@ -4351,7 +4345,7 @@ fn run_cargo_groups_on(
                                 let _held = pen.lock().unwrap_or_else(PoisonError::into_inner);
                                 println!("affected-checks: {message}");
                             },
-                            || run_shell_captured(root, cmd, jobs),
+                            || run_cargo_captured(admission, root, cmd, &line, jobs, compositor),
                         );
                         let got = cargo_status(cmd, status, &output);
                         {
@@ -5013,6 +5007,45 @@ fn cargo_group_plan(groups: usize, cpus: usize, caller_jobs: Option<usize>) -> (
     (width, (total / width).max(1))
 }
 
+// Dispatch the canonical native command here so no caller can supply a
+// prebuilt tool through the environment or the public command line.
+fn run_cargo_captured(
+    admission: &allocation::Alloc,
+    root: &Path,
+    cmd: &str,
+    canonical: &str,
+    jobs: &str,
+    compositor: &crate::native_tests::Compositor,
+) -> (i32, Vec<u8>) {
+    let Some(manifest) =
+        canonical.strip_prefix("td-builder gate-crates native-compositor --manifest-path ")
+    else {
+        return run_shell_captured(root, cmd, jobs);
+    };
+    let mut output = Vec::new();
+    match native_compositor(
+        admission,
+        root,
+        manifest,
+        compositor,
+        Some((jobs, &mut output)),
+    ) {
+        Ok(()) => (0, output),
+        Err(error) => {
+            let reason = crate::install_mta::error_text(&error);
+            let partial = !output.is_empty() && !output.ends_with(b"\n");
+            if error.is_empty()
+                || (partial && allocation::push_in(admission, &mut output, b'\n').is_err())
+                || allocation::extend_from_slice_in(admission, &mut output, reason.as_bytes())
+                    .is_err()
+            {
+                eprintln!("affected-checks: {manifest}: {reason}");
+            }
+            (1, output)
+        }
+    }
+}
+
 /// `run_shell` with the output captured rather than inherited, and cargo's
 /// job count set for a run that shares the machine. stderr is joined to
 /// stdout inside the shell, so the two keep their order — cargo's build
@@ -5021,17 +5054,12 @@ fn cargo_group_plan(groups: usize, cpus: usize, caller_jobs: Option<usize>) -> (
 /// drops its colour, so it is asked for when the reader has one, unless the
 /// caller already decided.
 fn run_shell_captured(root: &Path, script: &str, jobs: &str) -> (i32, Vec<u8>) {
-    use std::io::IsTerminal;
-    let mut cmd = preflight_cargo_command("sh");
+    let mut cmd = Command::new("sh");
+    crate::host_bin::preflight_environment(&mut cmd, jobs);
     cmd.arg("-c")
         .arg(format!("exec 2>&1\n{script}"))
-        .env_remove(crate::check_timing::ID_ENV)
         .current_dir(root)
-        .env("CARGO_BUILD_JOBS", jobs)
         .stdin(std::process::Stdio::null());
-    if std::io::stdout().is_terminal() && std::env::var_os("CARGO_TERM_COLOR").is_none() {
-        cmd.env("CARGO_TERM_COLOR", "always");
-    }
     match cmd.output() {
         Ok(out) => (out.status.code().unwrap_or(1), out.stdout),
         Err(e) => (1, format!("could not run `{script}`: {e}\n").into_bytes()),
@@ -14028,6 +14056,99 @@ mod tests {
                 .unwrap()
                 .native_compositor_tests
         );
+    }
+
+    #[test]
+    fn native_consumers_share_one_fresh_build_per_preflight() {
+        use std::fs;
+        let root = crate::test_temp::TempDir::new("td-native-preflight").unwrap();
+        let mut cmds = Vec::new();
+        for name in ["td-compositor", "td-first", "td-second"] {
+            let dir = root.join(name);
+            let native = name != "td-compositor";
+            let manifest = format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+                 [package.metadata.td-gate]\nnative-compositor-tests = {native}\n[workspace]\n"
+            );
+            fs::create_dir_all(dir.join("src")).unwrap();
+            fs::write(dir.join("Cargo.toml"), &manifest).unwrap();
+            fs::write(
+                dir.join("Cargo.lock"),
+                format!("version = 4\n\n[[package]]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+            )
+            .unwrap();
+            fs::write(dir.join("src/main.rs"), "fn main() {}").unwrap();
+            if !native {
+                fs::write(
+                    dir.join("build.rs"),
+                    r#"
+                    use std::io::Write;
+                    fn main() {
+                        std::fs::OpenOptions::new().create(true).append(true).open("builds")
+                            .unwrap().write_all(b"x").unwrap();
+                    }
+                "#,
+                )
+                .unwrap();
+                continue;
+            }
+            fs::create_dir(dir.join("tests")).unwrap();
+            fs::write(
+                dir.join("tests/control_process.rs"),
+                r#"
+                mod native_compositor {
+                    #[test]
+                    #[ignore]
+                    fn records_tool() {
+                        let tool = std::env::var("TD_TEST_COMPOSITOR").unwrap();
+                        assert!(std::path::Path::new(&tool).is_file());
+                        std::fs::write("ran", tool).unwrap();
+                    }
+                }
+            "#,
+            )
+            .unwrap();
+            cmds.push(
+                native_compositor_command(&parse_gate_crate(name, &manifest).unwrap()).unwrap(),
+            );
+        }
+        let builds = root.join("td-compositor/builds");
+        let shared = root.join(".td-build-cache/shared");
+        preflight_git(&root, &["init", "-q"], None).unwrap();
+        fs::write(
+            root.join(".gitignore"),
+            ".td-build-cache/\ntarget/\nbuilds\nran\n",
+        )
+        .unwrap();
+        for expected in ["x", "xx"] {
+            assert_eq!(run_cargo_groups_with(&root, &cmds, false, Some(&shared)), 0);
+            assert_eq!(fs::read_to_string(&builds).unwrap(), expected);
+            let tool = fs::read_to_string(root.join("td-first/ran")).unwrap();
+            assert_eq!(
+                fs::read_to_string(root.join("td-second/ran")).unwrap(),
+                tool
+            );
+            assert!(!Path::new(&tool).exists());
+            for name in ["td-first", "td-second"] {
+                fs::remove_file(root.join(name).join("ran")).unwrap();
+            }
+        }
+        if preflight_host(&root).is_some() {
+            assert_eq!(run_cargo_groups_with(&root, &cmds, true, Some(&shared)), 0);
+            assert_eq!(fs::read_to_string(&builds).unwrap(), "xx");
+            assert!(!root.join("td-first/ran").exists());
+            assert!(!root.join("td-second/ran").exists());
+        }
+        fs::write(
+            root.join("td-compositor/src/main.rs"),
+            "compile_error!(\"broken\");",
+        )
+        .unwrap();
+        assert_ne!(run_cargo_groups_with(&root, &cmds, false, None), 0);
+        assert_eq!(fs::read_to_string(builds).unwrap(), "xxx");
+        assert!(!root.join("td-first/ran").exists());
+        assert!(!root.join("td-second/ran").exists());
+        assert!(fs::read_dir(root.join("target")).unwrap().next().is_none());
     }
 
     #[test]

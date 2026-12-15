@@ -1,5 +1,6 @@
 //! Build the declared native test platform, then run only its opted-in cases.
 
+use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -79,7 +80,7 @@ pub(crate) fn kvm_tool(
             _ => 1,
         });
     }
-    build_tool(admission, root, "td-vmm/Cargo.toml", "td-vmm").map_err(|error| {
+    build_tool(admission, root, "td-vmm/Cargo.toml", "td-vmm", None).map_err(|error| {
         let reason = if error.is_empty() {
             "buffer allocation refused"
         } else {
@@ -119,26 +120,25 @@ pub(crate) struct Scratch(PathBuf);
 
 impl Scratch {
     fn create(admission: &Alloc, root: &Path, name: &str) -> Result<(Self, PathBuf)> {
-        let parent = root.join("target");
+        use std::os::unix::ffi::OsStringExt;
         let mut bytes = Vec::new();
+        let scratch = Self::directory(root, |path, spare| {
+            tool_path(admission, &mut bytes, path, name, spare)
+        })?;
+        Ok((scratch, std::ffi::OsString::from_vec(bytes).into()))
+    }
+
+    fn directory(root: &Path, mut prepare: impl FnMut(&Path, usize) -> Result<()>) -> Result<Self> {
+        let parent = root.join("target");
         for attempt in 0..100 {
             let path = parent.join(format!("native-test-tool-{}-{attempt}", std::process::id()));
             // Reserve room for the second digit before touching the filesystem.
-            tool_path(
-                admission,
-                &mut bytes,
-                &path,
-                name,
-                usize::from(attempt < 10),
-            )?;
+            prepare(&path, usize::from(attempt < 10))?;
             if attempt == 0 {
                 std::fs::create_dir_all(&parent).map_err(|e| format!("native tool parent: {e}"))?;
             }
             match std::fs::create_dir(&path) {
-                Ok(()) => {
-                    use std::os::unix::ffi::OsStringExt;
-                    return Ok((Self(path), std::ffi::OsString::from_vec(bytes).into()));
-                }
+                Ok(()) => return Ok(Self(path)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(format!("native tool scratch: {e}")),
             }
@@ -271,7 +271,38 @@ fn test_summary(line: &str) -> Option<u64> {
     Some(passed)
 }
 
-pub(crate) fn run_cases(mut cmd: Command) -> Result<()> {
+pub(crate) fn run_cases(cmd: Command) -> Result<()> {
+    run_cases_with(cmd, None)
+}
+
+// Keep each lane's diagnostics together, but parse only libtest stdout.
+#[derive(Clone, Copy)]
+struct Capture<'a> {
+    jobs: &'a str,
+    log: &'a File,
+}
+
+impl Capture<'_> {
+    fn configure(&self, cmd: &mut Command, cases: bool) -> Result<()> {
+        crate::host_bin::preflight_environment(cmd, self.jobs);
+        let output = || {
+            self.log
+                .try_clone()
+                .map_err(|_| "cannot duplicate native test log")
+        };
+        cmd.stderr(output()?);
+        if !cases {
+            cmd.stdout(output()?);
+        }
+        Ok(())
+    }
+}
+
+fn run_cases_with(mut cmd: Command, capture: Option<Capture<'_>>) -> Result<()> {
+    if let Some(capture) = capture {
+        capture.configure(&mut cmd, true)?;
+        crate::host_bin::arm_check_child(&mut cmd);
+    }
     let mut child = CargoChild(cmd.spawn().map_err(|e| format!("native cargo test: {e}"))?);
     let pipe = child
         .0
@@ -298,9 +329,11 @@ pub(crate) fn run_cases(mut cmd: Command) -> Result<()> {
         remaining = remaining
             .checked_sub(count)
             .ok_or("native cargo output limit")?;
-        std::io::stdout()
-            .write_all(&line)
-            .map_err(|e| format!("native cargo log: {e}"))?;
+        match capture {
+            Some(mut capture) => capture.log.write_all(&line),
+            None => std::io::stdout().write_all(&line),
+        }
+        .map_err(|e| format!("native cargo log: {e}"))?;
         let text =
             std::str::from_utf8(&line).map_err(|e| format!("native cargo output UTF-8: {e}"))?;
         if text.starts_with("test result:") {
@@ -339,6 +372,7 @@ fn build_tool(
     root: &Path,
     manifest: &str,
     name: &str,
+    capture: Option<Capture<'_>>,
 ) -> Result<(Scratch, PathBuf)> {
     let (scratch, binary) = Scratch::create(admission, root, name)?;
     let mut cmd = Command::new("cargo");
@@ -354,6 +388,9 @@ fn build_tool(
         ])
         .arg(&scratch.0)
         .stdin(Stdio::null());
+    if let Some(capture) = capture {
+        capture.configure(&mut cmd, false)?;
+    }
     crate::host_bin::arm_check_child(&mut cmd);
     let status = cmd
         .status()
@@ -395,42 +432,104 @@ fn tool_path(
     Ok(())
 }
 
-pub(crate) fn run(
-    admission: &Alloc,
+/// One per Cargo preflight. A failed build is also shared, never a stale tool.
+#[derive(Default)]
+pub(crate) struct Compositor(std::sync::OnceLock<Result<(Scratch, PathBuf)>>);
+
+impl Compositor {
+    pub(crate) fn run(
+        &self,
+        admission: &Alloc,
+        root: &Path,
+        manifest: &str,
+        trusted: Option<&str>,
+        fixture_feature: Option<&str>,
+        capture: Option<(&str, &mut Vec<u8>)>,
+    ) -> Result<()> {
+        let root = root
+            .canonicalize()
+            .map_err(|e| format!("native test root: {e}"))?;
+        let run = |log| {
+            let tool = self.0.get_or_init(|| {
+                build_tool(
+                    admission,
+                    &root,
+                    "td-compositor/Cargo.toml",
+                    "td-compositor",
+                    log,
+                )
+            });
+            let (_, binary) = tool
+                .as_ref()
+                .map_err(|reason| allocation::string_in(admission, reason).unwrap_or_default())?;
+            run_consumer(&root, manifest, binary, trusted, fixture_feature, log)
+        };
+        let Some((jobs, output)) = capture else {
+            return run(None);
+        };
+        use std::os::unix::fs::OpenOptionsExt;
+        let scratch = Scratch::directory(&root, |_, _| Ok(()))?;
+        let mut options = File::options();
+        std::fs::OpenOptions::append(&mut options, true);
+        let log = options
+            .read(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(scratch.0.join("log"))
+            .map_err(|_| "cannot create native test log")?;
+        let result = run(Some(Capture { jobs, log: &log }));
+        // Report the original failure even if we also lost its log.
+        let read = read_log(admission, &log, output);
+        if read.is_err() {
+            output.clear();
+        }
+        result.and(read)
+    }
+}
+
+fn read_log(admission: &Alloc, log: &File, output: &mut Vec<u8>) -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    let bytes = log
+        .metadata()
+        .map_err(|_| "cannot size native test log")?
+        .len();
+    let len = usize::try_from(bytes).map_err(|_| "native test log too large")?;
+    allocation::resize_in(admission, output, len, 0).map_err(|_| String::new())?;
+    log.read_exact_at(output, 0)
+        .map_err(|_| "cannot read native test log")?;
+    Ok(())
+}
+
+fn run_consumer(
     root: &Path,
     manifest: &str,
+    binary: &Path,
     trusted: Option<&str>,
     fixture_feature: Option<&str>,
+    capture: Option<Capture<'_>>,
 ) -> Result<()> {
-    let root = root
-        .canonicalize()
-        .map_err(|e| format!("native test root: {e}"))?;
-    let (scratch, binary) = build_tool(
-        admission,
-        &root,
-        "td-compositor/Cargo.toml",
-        "td-compositor",
+    run_cases_with(
+        test_command(root, manifest, binary, trusted, None)?,
+        capture,
     )?;
-    run_cases(test_command(&root, manifest, &binary, trusted, None)?)?;
     if let Some(feature) = fixture_feature {
         // Never replace or reuse the ordinary editor's build directory.
-        let target = scratch.0.join("fixture");
-        run_cases(test_command(
-            &root,
-            manifest,
-            &binary,
-            trusted,
-            Some((feature, &target, Some(unit_target(&root, manifest)))),
-        )?)?;
-        run_cases(test_command(
-            &root,
-            manifest,
-            &binary,
-            trusted,
-            Some((feature, &target, None)),
-        )?)?;
-        let status = Command::new("cargo")
-            .current_dir(&root)
+        let fixture = Scratch::directory(root, |_, _| Ok(()))?;
+        let target = &fixture.0;
+        for unit in [Some(unit_target(root, manifest)), None] {
+            run_cases_with(
+                test_command(
+                    root,
+                    manifest,
+                    binary,
+                    trusted,
+                    Some((feature, target, unit)),
+                )?,
+                capture,
+            )?;
+        }
+        let mut cmd = Command::new("cargo");
+        cmd.current_dir(root)
             .args([
                 "clippy",
                 "--frozen",
@@ -440,11 +539,14 @@ pub(crate) fn run(
                 feature,
                 "--target-dir",
             ])
-            .arg(&target)
+            .arg(target)
             .args(["--all-targets", "--", "-D", "warnings"])
-            .stdin(Stdio::null())
-            .status()
-            .map_err(|e| format!("fixture Clippy: {e}"))?;
+            .stdin(Stdio::null());
+        if let Some(capture) = capture {
+            capture.configure(&mut cmd, false)?;
+            crate::host_bin::arm_check_child(&mut cmd);
+        }
+        let status = cmd.status().map_err(|e| format!("fixture Clippy: {e}"))?;
         if !status.success() {
             return Err(format!("fixture Clippy failed: {status}"));
         }
@@ -456,6 +558,37 @@ pub(crate) fn run(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+
+    #[test]
+    fn native_capture_keeps_the_preflight_job_budget_and_profiles() {
+        let log = File::create("/dev/null").unwrap();
+        for cases in [false, true] {
+            let mut cmd = Command::new("cargo");
+            Capture {
+                jobs: "3",
+                log: &log,
+            }
+            .configure(&mut cmd, cases)
+            .unwrap();
+            let value = |key: &str| {
+                cmd.get_envs()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| v.map(|s| s.to_owned()))
+                    .unwrap_or_else(|| std::env::var_os(key))
+            };
+            assert_eq!(value("CARGO_BUILD_JOBS"), Some("3".into()));
+            assert_eq!(value(crate::check_timing::ID_ENV), None);
+            for (key, default) in [
+                ("CARGO_PROFILE_DEV_DEBUG", "line-tables-only"),
+                ("CARGO_PROFILE_DEV_INCREMENTAL", "false"),
+            ] {
+                assert_eq!(
+                    value(key),
+                    std::env::var_os(key).or_else(|| Some(default.into()))
+                );
+            }
+        }
+    }
 
     #[test]
     fn checkout_tool_reserves_its_scratch_path_before_building() {
@@ -473,9 +606,11 @@ mod tests {
         )
         .unwrap();
         std::fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
-        assert!(build_tool(&Alloc::new(0), root, "Cargo.toml", "path-probe")
-            .err()
-            .is_some_and(|e| e.is_empty()));
+        assert!(
+            build_tool(&Alloc::new(0), root, "Cargo.toml", "path-probe", None)
+                .err()
+                .is_some_and(|e| e.is_empty())
+        );
         assert!(!root.join("target").exists());
         for attempt in 0..10 {
             let occupied = root
@@ -484,7 +619,7 @@ mod tests {
             std::fs::create_dir_all(&occupied).unwrap();
         }
         let (scratch, binary) =
-            build_tool(&Alloc::new(1), root, "Cargo.toml", "path-probe").unwrap();
+            build_tool(&Alloc::new(1), root, "Cargo.toml", "path-probe", None).unwrap();
         assert_eq!(binary, scratch.0.join("debug/path-probe"));
         assert!(binary.is_file());
     }

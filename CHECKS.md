@@ -238,6 +238,12 @@ under the run's hold, which decides no verdict), a group holding a
 command with no record before every other and one a pass answers
 counting as free.
 
+The native compositor commands share one checkout-built tool within
+the preflight (`TESTING.md`, “Native compositor test platform”). Only
+commands that need to run participate. Each command keeps its own
+lane, journal entry and timing, including time building or waiting
+for the tool.
+
 To limit competing disk writes, each lane about to run `cargo test`
 for td-db-server takes an exclusive file lock in the shared preflight
 journal, across toolchain keys. It keeps its lane while waiting and
