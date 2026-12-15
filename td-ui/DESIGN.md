@@ -2932,13 +2932,14 @@ Construction admits pinned font storage under the caller's policy.
 Painting uses that call's allowance for raster diagnostics. The handler
 and the font caches retain their own storage policies.
 
-On `Bound` the window sets the title and app id,
+On `Bound` the no_std session sets the title and app id,
 commits, and hands the handler the default `Resize`; on `Configure` it
 lays the surface out for the extent (a zero axis keeps the current one;
 an extent the raster refuses keeps the last surface, is reported through
 `notice` and delivers nothing; the extent the surface has delivers
 nothing), cancels a held button, hands the handler the new `Resize` and
-acknowledges. The compositor's close request is `Close` to the handler,
+acknowledges. Unchanged and refused sizes also get acknowledged.
+The compositor's close request is `Close` to the handler,
 which closes the window by answering `Flow::Quit` or keeps it by
 answering `Flow::Continue`, to ask about what a close would lose, and
 hears the request again when it is repeated. Focus is delivered as a

@@ -2,8 +2,8 @@
 use crate::clipboard::{Cancel, ClipboardEvent, Device, Transfers, WindowClipboard};
 use crate::transfer::Source;
 use crate::window::{
-    finish_callback, Action, Clipboard, Control, Flow, Handler, Input, PointerContext, Turn,
-    TurnTarget, View,
+    finish_callback, Action, Clipboard, Control, Flow, Handler, Input, PointerContext, Presenter,
+    Turn, TurnTarget, View,
 };
 use td_keyboard::keyboard::Held;
 use td_std::{string::String, vec::Vec};
@@ -37,8 +37,9 @@ pub trait Reader<E> {
 }
 
 pub trait Host:
-    Device<Outgoing: Destination, Incoming: Reader<<Self as Device>::Error>> + Control
+    Device<Outgoing: Destination, Incoming: Reader<<Self as Device>::Error>> + Control + Presenter
 {
+    fn acknowledge(&mut self, serial: u32) -> Result<()>;
     fn wait_ms(&self, now: u64) -> u64;
     fn set_wait(&mut self, millis: u64);
     fn repeat_chord_into<'a>(
@@ -63,6 +64,23 @@ pub struct Session<'a, H, C: Host> {
 }
 
 impl<H: Handler, C: Host> Session<'_, H, C> {
+    pub fn bind(&mut self) -> Result<()> {
+        let resize = self.view.bind_in(self.storage, self.client, self.handler)?;
+        self.deliver(resize)
+    }
+
+    /// A refused or unchanged extent still consumes its configure serial.
+    pub fn configure(&mut self, size: Option<(i32, i32)>, serial: u32) -> Result<()> {
+        if let Some(surface) = self
+            .view
+            .configure_in(self.storage, size, |why| self.handler.notice(why))
+        {
+            self.cancel_pointer()?;
+            self.deliver(Input::Resize(surface))?;
+        }
+        self.client.acknowledge(serial)
+    }
+
     /// Hands the handler an input, unless the window is closed: a handler
     /// that quit hears nothing more, not even the resize or focus loss
     /// that followed the input it quit on. A clipboard request the
@@ -118,7 +136,7 @@ impl<H: Handler, C: Host> Session<'_, H, C> {
     }
 
     /// Ends a held button without a release.
-    pub fn cancel_pointer(&mut self) -> Result<()> {
+    fn cancel_pointer(&mut self) -> Result<()> {
         if self.view.pointer.cancel() {
             self.deliver(Input::CancelPointer)?;
         }
@@ -286,6 +304,8 @@ mod tests {
         armed: Option<(u32, u64)>,
         waits: Vec<u64>,
         repeats: usize,
+        requests: Vec<&'static str>,
+        acknowledged: Vec<u32>,
     }
 
     impl Device for Display {
@@ -379,7 +399,35 @@ mod tests {
             Ok(())
         }
     }
+    impl Presenter for Display {
+        fn ready(&self) -> bool {
+            true
+        }
+        fn title(&mut self, _: &str) -> Result<()> {
+            self.requests.push("title");
+            Ok(())
+        }
+        fn app_id(&mut self, _: &str) -> Result<()> {
+            self.requests.push("app");
+            Ok(())
+        }
+        fn commit(&mut self) -> Result<()> {
+            self.requests.push("commit");
+            Ok(())
+        }
+        fn submit(
+            &mut self,
+            _: Surface,
+            _: &mut dyn FnMut(&mut [u8]) -> Result<()>,
+        ) -> Result<crate::window::Submission> {
+            Ok(crate::window::Submission::NoBuffer)
+        }
+    }
     impl Host for Display {
+        fn acknowledge(&mut self, serial: u32) -> Result<()> {
+            self.acknowledged.push(serial);
+            Ok(())
+        }
         fn wait_ms(&self, _: u64) -> u64 {
             100
         }
@@ -463,6 +511,8 @@ mod tests {
                     );
                     self.calls.push("paste");
                 }
+                Input::Resize(_) => self.calls.push("resize"),
+                Input::CancelPointer => self.calls.push("cancel"),
                 _ => self.calls.push("input"),
             }
             if self.quit {
@@ -483,6 +533,33 @@ mod tests {
             clock: 27,
             storage: &storage,
             theme: &mut (),
+        })
+    }
+
+    fn drag(window: &mut Session<'_, App, Display>) -> Result<()> {
+        window.pointer(crate::pointer::Event::Button {
+            serial: 3,
+            button: 0x110,
+            pressed: true,
+        })
+    }
+
+    #[test]
+    fn only_a_changed_surface_cancels_a_drag_but_every_configure_is_acknowledged() -> Result<()> {
+        run(|window| {
+            window.bind()?;
+            assert_eq!(window.client.requests, ["title", "app", "commit"]);
+            drag(window)?;
+            window.configure(None, 1)?;
+            window.configure(Some((i32::MAX, 0)), 2)?;
+            window.configure(Some((123, 87)), 3)?;
+            window.configure(Some((123, 87)), 4)?;
+            assert_eq!(window.client.acknowledged, [1, 2, 3, 4]);
+            assert_eq!(
+                window.handler.calls,
+                ["resize", "input", "notice", "cancel", "resize"]
+            );
+            Ok(())
         })
     }
 

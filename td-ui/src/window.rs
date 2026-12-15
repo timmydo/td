@@ -152,6 +152,9 @@ impl Themes for Kept {
 }
 
 impl Host for Client<Object> {
+    fn acknowledge(&mut self, serial: u32) -> Result<()> {
+        Client::acknowledge(self, serial)
+    }
     fn wait_ms(&self, now: u64) -> u64 {
         Client::wait_ms(self, now)
     }
@@ -329,22 +332,8 @@ impl<H: Handler> App for Window<'_, H> {
 
     fn event(&mut self, message: Message) -> Result<()> {
         match self.client.handle(&message, self.clock)? {
-            Handled::Bound => {
-                let resize = self
-                    .view
-                    .bind_in(&WINDOW_STORAGE, &mut self.client, self.handler)?;
-                self.session().deliver(resize)?;
-            }
-            Handled::Configure { size, serial } => {
-                if let Some(surface) = self
-                    .view
-                    .configure_in(&WINDOW_STORAGE, size, |why| self.handler.notice(why))
-                {
-                    self.session().cancel_pointer()?;
-                    self.session().deliver(Input::Resize(surface))?;
-                }
-                self.client.acknowledge(serial)?;
-            }
+            Handled::Bound => self.session().bind()?,
+            Handled::Configure { size, serial } => self.session().configure(size, serial)?,
             // A paste in flight is dropped with the request, as the
             // editor drops its own: a handler that keeps the window
             // asks again.
