@@ -1211,6 +1211,17 @@ on the Git side followed by one net or two per-step raw diffs.
 Warm both Git merges once before the three timings so Git can
 reuse the loose result trees in all three.
 Check the raw bytes, including headers for the empty first step.
+
+Finally compare the fast-forward step (`land-ff`) with
+`git update-ref refs/heads/main NEW OLD`. Both have received the
+complete topic. Use the initial push pack for the main bundle body
+to model a shared root. Import main, prepare, record synthetic
+passing evidence and approve outside the timing in the disposable
+native store. Check the resulting tip and scrub the native snapshot.
+This compares operator latency. Git performs a ref compare-and-swap.
+The forge also constructs, verifies, stores and indexes the incoming
+pack, checks policy and records the landing and inbox transition.
+
 Check the expected refs, the cloned and fetched
 tips and run `git fsck --strict` outside the timings.
 

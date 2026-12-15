@@ -160,6 +160,21 @@ fn trial(
             .sum::<u64>()
     };
     let initial = native.then(stored);
+    if native {
+        let parts = packs(root);
+        assert_eq!(parts.len(), 1);
+        let mut bundle = File::create(root.join("main.bundle")).unwrap();
+        writeln!(
+            bundle,
+            "# v3 git bundle\n@object-format={format}\n{base} {MAIN}\n"
+        )
+        .unwrap();
+        std::io::copy(
+            &mut File::open(parts.first().unwrap()).unwrap(),
+            &mut bundle,
+        )
+        .unwrap();
+    }
     times.measure("fork-ref", || {
         if native {
             forge(&["fork-ref", "repo", BASE, base, TOPIC]);
@@ -285,7 +300,6 @@ fn trial(
             }
         });
         assert_eq!(commits, super::git_series(source, base, last));
-        const WHO: &str = "Integrator <i@example.test> 1760000000 +0230";
         const CANDIDATE: &str = "refs/heads/candidate";
         let candidate = times.measure("landing-series-ff", || {
             if native {
@@ -573,7 +587,68 @@ fn trial(
                 assert_eq!(diff, changes);
             }
         }
+        integration_trial(
+            root,
+            &repo,
+            [base, last],
+            native.then_some(pin.as_str()),
+            &forge,
+            times,
+        );
     }
+}
+
+const WHO: &str = "Integrator <i@example.test> 1760000000 +0230";
+const MAIN: &str = "refs/heads/main";
+
+fn integration_trial(
+    root: &Path,
+    repo: &Path,
+    [base, last]: [&str; 2],
+    pin: Option<&str>,
+    forge: &impl Fn(&[&str]) -> Vec<u8>,
+    times: &mut Samples,
+) {
+    let Some(pin) = pin else {
+        git(repo, &["update-ref", MAIN, base]);
+        times.measure("land-ff", || git(repo, &["update-ref", MAIN, last, base]));
+        assert_eq!(git(repo, &["rev-parse", MAIN]).trim(), last);
+        return;
+    };
+    let bundle = root.join("main.bundle");
+    forge(&["update-refs", "repo", MAIN, "-", bundle.to_str().unwrap()]);
+    let suite = "a".repeat(64);
+    let evidence = "b".repeat(64);
+    forge(&["protect-main", "repo", base, "0", "topic", &suite]);
+    let prepared = String::from_utf8(forge(&[
+        "prepare", "repo", TOPIC, pin, base, last, WHO, "0",
+    ]))
+    .unwrap();
+    let fields: Vec<_> = prepared.split_whitespace().collect();
+    let [_, ticket, from, through, against, result, _, _, _, _, _, context]: &[&str; 12] =
+        fields.as_slice().try_into().unwrap();
+    assert_eq!(
+        [*from, *through, *against, *result],
+        [base, last, base, last]
+    );
+    forge(&["start-check", "repo", TOPIC, pin, context, "0"]);
+    forge(&[
+        "finish-check",
+        "repo",
+        TOPIC,
+        pin,
+        context,
+        "1",
+        "pass",
+        &evidence,
+    ]);
+    forge(&["approve", "repo", ticket, last, "1", &evidence]);
+    times.measure("land-ff", || forge(&["land", "repo", ticket, last]));
+    assert!(String::from_utf8(forge(&["show-ref", "repo"]))
+        .unwrap()
+        .lines()
+        .any(|l| l == format!("{last} {MAIN}")));
+    forge(&["fsck", "repo", MAIN, last]);
 }
 
 const SENTINEL: &str = ".td-forge-landing-benchmark";
