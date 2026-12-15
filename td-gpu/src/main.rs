@@ -1,6 +1,7 @@
 //! Fixed-scene offscreen diagnostic. Only the compositor supplies the card.
 #![deny(unsafe_code)]
 
+mod desktop;
 mod sys;
 
 use std::os::fd::AsFd;
@@ -46,12 +47,30 @@ enum Pass {
     Fill,
     Copy,
     Over,
+    Desktop,
 }
-const PASSES: &[Pass] = &[Pass::Fill, Pass::Copy, Pass::Over];
+const SINGLE: &[Pass] = &[Pass::Fill, Pass::Copy, Pass::Over];
+
+fn passes() -> impl Iterator<Item = Pass> {
+    SINGLE.iter().copied().chain([Pass::Desktop])
+}
 
 impl Pass {
+    fn bytes(self) -> u64 {
+        if self == Self::Desktop {
+            3 * SLOT
+        } else {
+            SLOT
+        }
+    }
+
     fn offset(self) -> u64 {
-        self as u64 * SLOT
+        match self {
+            Self::Fill => 0,
+            Self::Copy => SLOT,
+            Self::Over => 2 * SLOT,
+            Self::Desktop => 3 * SLOT,
+        }
     }
 
     fn encode(self, chip: Chip, image: &mut Image) -> Result<()> {
@@ -74,6 +93,7 @@ impl Pass {
             Self::Fill => store(self, image, chip.fill(program, target, COLOR)),
             Self::Copy => store(self, image, chip.blit(program, source, target, Blit::Copy)),
             Self::Over => store(self, image, chip.blit(program, source, target, Blit::Over)),
+            Self::Desktop => desktop::encode(chip, image),
         }
     }
 }
@@ -128,7 +148,7 @@ fn prepare(chip: Chip, image: &mut Image) -> Result<()> {
         let a = n.wrapping_mul(37);
         *foreground = u32::from_le_bytes([a / 2, n.wrapping_mul(19), a, a]);
     }
-    for pass in PASSES {
+    for pass in passes() {
         pass.encode(chip, image)?;
     }
     Ok(())
@@ -142,6 +162,9 @@ fn over(dst: u32, src: u32) -> u32 {
 }
 
 fn reference(pass: Pass, image: &mut Image) {
+    if pass == Pass::Desktop {
+        return;
+    }
     let [_, _, input, output] = image;
     let [r, g, b] = COLOR;
     let (copy, blend) = input.split_at(input.len() / 2);
@@ -158,6 +181,7 @@ fn reference(pass: Pass, image: &mut Image) {
                 Pass::Fill => u32::from_le_bytes([b, g, r, 0]),
                 Pass::Copy => s & 0xffffff,
                 Pass::Over => over(*d, s),
+                Pass::Desktop => return,
             };
         }
     }
@@ -168,14 +192,14 @@ trait Device {
     fn state(&self) -> Result<()>;
     fn submit(&self, pass: Pass) -> Result<u64>;
     fn done(&self, seq: u64) -> Result<bool>;
-    fn read(&self, image: &mut Image) -> Result<()>;
+    fn read(&self, image: &mut Image, pass: Pass) -> Result<()>;
     fn release(self) -> Result<()>;
 }
 
 fn execute(device: impl Device, mut expected: Image, budget: Duration) -> Result<()> {
     device.upload(&expected)?;
     let mut actual = [[0; 1024]; 4];
-    for &pass in PASSES {
+    for pass in passes() {
         device.state()?;
         let start = Instant::now();
         let submitted = device.submit(pass);
@@ -192,10 +216,12 @@ fn execute(device: impl Device, mut expected: Image, budget: Duration) -> Result
             if start.elapsed() >= budget {
                 return Err(Error::Timeout);
             }
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::sleep(Duration::from_micros(100));
         }
-        device.read(&mut actual)?;
+        let elapsed = start.elapsed().as_micros();
+        let read = device.read(&mut actual, pass);
         device.state()?;
+        read?;
         reference(pass, &mut expected);
         for (word, (&expected, &actual)) in expected
             .as_flattened()
@@ -211,7 +237,7 @@ fn execute(device: impl Device, mut expected: Image, budget: Duration) -> Result
                 });
             }
         }
-        eprintln!("TD-GPU-SELFTEST {pass:?} ok fence={seq}");
+        eprintln!("TD-GPU-SELFTEST {pass:?} ok fence={seq} submit_to_fence_us={elapsed}");
     }
     device.release()
 }

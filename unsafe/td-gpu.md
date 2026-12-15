@@ -34,21 +34,24 @@ or act on a handle that has already been freed.
 | --- | --- | --- |
 | VERSION | 0xc0406400 | 64 bytes with a live writable 16-byte name and no date or description |
 | GEM_CLOSE | 0x40086409 | 8 bytes naming only the diagnostic object |
-| GEM_CREATE | 0xc0206440 | 32 bytes for four CPU-accessible GTT pages |
+| GEM_CREATE | 0xc0206440 | 32 bytes for 3229 CPU-accessible GTT pages |
 | GEM_MMAP | 0xc0086441 | 8 bytes exchanging their handle for a mapping offset |
 | CTX | 0xc0106442 | 16 bytes for normal allocation, QUERY_STATE2 and free |
-| CS | 0xc0186444 | 24 bytes pointing to two live chunk pointers, their headers, one BO list with a single entry and one 256-byte compute IB descriptor |
+| CS | 0xc0186444 | 24 bytes pointing to two live chunk pointers, their headers, one BO list with a single entry and one descriptor for a fixed 256-byte or 768-byte compute IB |
 | INFO | 0x40206445 | 32 bytes pointing to a writable 40-byte HW_IP_INFO result for compute instance zero |
-| GEM_VA | 0x40406448 | 64 bytes for one page at a time, MAP or UNMAP only |
+| GEM_VA | 0x40406448 | 64 bytes for one of six fixed ranges, MAP or UNMAP only |
 | WAIT_CS | 0xc0206449 | 32 bytes polling the returned fence on that context and ring zero |
 
 ## mmap (9) and munmap (11)
 
-The second exception is `Compute::transfer`. It maps exactly 16384
+The second exception is `Compute::transfer`. It maps exactly 13,225,984
 bytes at the page-aligned GEM offset with MAP_SHARED, read-write for
 upload and read-only for verification. The mapping exists only inside
-that function. Raw volatile u32 accesses cover one aligned word per
-element of a fixed-size host array. No Rust reference is constructed
+that function. Raw volatile u32 accesses stay below BYTES/4 words.
+The first four pages correspond to the fixed host array. The remaining
+1200 source and 2025 output pages are generated on upload and verified
+on readback without a second allocation. A mismatch still unmaps the
+CPU view before returning. No Rust reference is constructed
 over device memory. The same address and byte count go to munmap before
 return. A mapping fault terminates only the diagnostic process.
 

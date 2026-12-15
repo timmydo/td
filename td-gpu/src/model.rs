@@ -11,10 +11,33 @@ const VECTOR: usize = 256;
 // RSRC1.VGPRS=0 in Wave32 allocates eight vector registers.
 type Registers = [Option<u32>; VECTOR + 8];
 
+#[cfg(test)]
+mod storage {
+    use super::*;
+    pub(super) fn hits(len: usize) -> Vec<bool> {
+        vec![false; len]
+    }
+    pub(super) fn desktop_image(image: &Image) -> Vec<u32> {
+        image
+            .as_flattened()
+            .iter()
+            .copied()
+            .chain((0..desktop::WORDS).map(desktop::initial))
+            .collect()
+    }
+}
+
 fn word(va: u64, access: u32) -> usize {
     let relative = va.checked_sub(BASE).unwrap();
     assert_eq!(relative % 4, 0);
-    let page = (relative / PAGE) as usize;
+    let mut end = 0;
+    let page = sys::LENGTHS
+        .iter()
+        .position(|len| {
+            end += len;
+            relative < end
+        })
+        .unwrap();
     assert_eq!(sys::ACCESS[page] & access, access, "GPU access at {va:#x}");
     (relative / 4) as usize
 }
@@ -23,14 +46,15 @@ fn pair(lo: u32, hi: u32) -> u64 {
     u64::from(lo) | (u64::from(hi) << 32)
 }
 
-fn lane(memory: &mut Image, code: &[u32], mut r: Registers) -> Option<usize> {
+fn lane(memory: &mut [u32], code: &[u32], mut r: Registers) -> Option<usize> {
     let mut pc = code.iter().copied();
     let mut store = None;
     let mut pending = [None; 8];
     let mut store_pending = false;
+    let mut loads_pending = false;
     while let Some(op) = pc.next() {
         let w = op as usize;
-        let loads_pending = pending.iter().any(Option::is_some);
+
         let read = |i: usize| r[i].unwrap_or_else(|| panic!("undefined register {i}"));
         match op {
             0xbfb00000 => {
@@ -39,6 +63,7 @@ fn lane(memory: &mut Image, code: &[u32], mut r: Registers) -> Option<usize> {
             }
             0xbc7c0000 => store_pending = false,
             0xbf8903f7 => {
+                loads_pending = false;
                 for (reg, load) in r[VECTOR..].iter_mut().zip(&mut pending) {
                     if load.is_some() {
                         *reg = load.take();
@@ -51,16 +76,17 @@ fn lane(memory: &mut Image, code: &[u32], mut r: Registers) -> Option<usize> {
                 assert!(s < 106 && s.is_multiple_of(2) && args & (1 << 23) == 0);
                 let address = pair(read(s), read(s + 1)) + u64::from(read(VECTOR + (args & 255)));
                 if op == 0xdc520000 {
-                    assert!((SOURCE..OUTPUT + PAGE).contains(&address));
+                    assert!(address >= SOURCE);
                     assert_eq!(args & 0xff00, 0);
                     let dst = args >> 24;
                     assert!(pending[dst].is_none());
-                    pending[dst] = Some(memory.as_flattened()[word(address, READ)]);
+                    pending[dst] = Some(memory[word(address, READ)]);
+                    loads_pending = true;
                     r[VECTOR + dst] = None;
                 } else {
                     assert!(!loads_pending && store.is_none() && args >> 24 == 0);
                     let index = word(address, WRITE);
-                    memory.as_flattened_mut()[index] = read(VECTOR + ((args >> 8) & 255));
+                    memory[index] = read(VECTOR + ((args >> 8) & 255));
                     store_pending = true;
                     store = Some(index);
                 }
@@ -120,11 +146,11 @@ fn lane(memory: &mut Image, code: &[u32], mut r: Registers) -> Option<usize> {
     panic!("missing S_ENDPGM")
 }
 
-fn dispatch(memory: &mut Image, sh: &[Option<u32>], dimensions: &[u32]) -> usize {
+fn dispatch(memory: &mut [u32], sh: &[Option<u32>], dimensions: &[u32]) -> usize {
     let &[nx, ny, 1, 0x8005] = dimensions else {
         panic!("unexpected dispatch")
     };
-    assert!((1..=3).contains(&nx) && (1..=4).contains(&ny));
+    assert!((1..=60).contains(&nx) && (1..=1080).contains(&ny));
     let reg = |i: usize| sh[i].unwrap_or_else(|| panic!("missing SH register {i:#x}"));
     let check = |start: usize, expected: &[u32]| {
         for (i, &value) in expected.iter().enumerate() {
@@ -140,7 +166,7 @@ fn dispatch(memory: &mut Image, sh: &[Option<u32>], dimensions: &[u32]) -> usize
     let address = pair(reg(0x20c), reg(0x20d)) << 8;
     assert!((BASE..IB).contains(&address) && address.is_multiple_of(SLOT));
     let start = word(address, FETCH);
-    let code: [u32; 64] = memory.as_flattened()[start..start + 64].try_into().unwrap();
+    let code: [u32; 64] = memory[start..start + 64].try_into().unwrap();
     let users = ((reg(0x213) >> 1) & 31) as usize;
     assert!(matches!(users, 5 | 7));
     check(0x212, &[0x6000_0000, 0x180 | (users as u32) << 1]);
@@ -152,15 +178,14 @@ fn dispatch(memory: &mut Image, sh: &[Option<u32>], dimensions: &[u32]) -> usize
     for (n, field) in initial[128..=192].iter_mut().enumerate() {
         *field = Some(n as u32);
     }
-    let mut hits = [false; 1024];
+    let mut hits = storage::hits(memory.len());
     for y in 0..ny {
         initial[users + 1] = Some(y);
         for x in 0..nx {
             initial[users] = Some(x);
             for local in 0..reg(0x207) {
                 initial[VECTOR] = Some(local);
-                if let Some(index) = lane(memory, &code, initial) {
-                    let pixel = index - word(OUTPUT, WRITE);
+                if let Some(pixel) = lane(memory, &code, initial) {
                     assert!(!hits[pixel], "duplicate output word {pixel}");
                     hits[pixel] = true;
                 }
@@ -172,19 +197,29 @@ fn dispatch(memory: &mut Image, sh: &[Option<u32>], dimensions: &[u32]) -> usize
 
 pub(super) fn run(memory: &mut Image, pass: Pass) -> usize {
     let [flags, address, bytes, target] = sys::ib_descriptor(pass);
-    assert_eq!((flags, bytes, target), (1 << 38, (1 << 32) | SLOT, 0));
+    let len = pass.bytes();
+    assert_eq!((flags, bytes, target), (1 << 38, (1 << 32) | len, 0));
     assert_eq!(address, IB + pass.offset());
-    assert!(address + SLOT <= SOURCE);
-    word(address + SLOT - 4, FETCH);
+    assert!(address + len <= SOURCE);
+    word(address + len - 4, FETCH);
     let start = word(address, FETCH);
     let count = (bytes as u32 / 4) as usize;
-    let ib: [u32; 64] = memory.as_flattened()[start..start + count]
-        .try_into()
-        .unwrap();
-    execute_ib(memory, &ib)
+    let commands = memory[1];
+    let ib = &commands[start - 1024..start - 1024 + count];
+    if pass != Pass::Desktop {
+        return execute_ib(memory.as_flattened_mut(), ib);
+    }
+    let mut all = storage::desktop_image(memory);
+    let writes = execute_ib(&mut all, ib);
+    assert_eq!(writes, 1920 * 1080 + 1280 * 720 + 799 * 440 + 640 * 449);
+    assert_eq!(&all[..4096], memory.as_flattened());
+    for (i, &actual) in all[4096..].iter().enumerate() {
+        assert_eq!(actual, desktop::expected(i, pass), "desktop word {i}");
+    }
+    writes
 }
 
-fn execute_ib(memory: &mut Image, mut packets: &[u32]) -> usize {
+fn execute_ib(memory: &mut [u32], mut packets: &[u32]) -> usize {
     let mut sh = [None; 0x300];
     let mut writes = 0;
     loop {
@@ -229,12 +264,19 @@ fn execute_ib(memory: &mut Image, mut packets: &[u32]) -> usize {
 }
 
 #[test]
+fn desktop_on_gfx1151_matches_every_reference_word() {
+    let mut memory = [[0; 1024]; 4];
+    prepare(Chip::Gfx1151, &mut memory).unwrap();
+    run(&mut memory, Pass::Desktop);
+}
+
+#[test]
 fn diagnostic_executes_each_pass_against_the_independent_reference() {
     for chip in [Chip::Gfx1103, Chip::Gfx1151] {
         let mut memory = [[0; 1024]; 4];
         prepare(chip, &mut memory).unwrap();
         let mut expected = memory;
-        for &pass in PASSES {
+        for &pass in SINGLE {
             assert_eq!(
                 run(&mut memory, pass),
                 usize::from(WIDTH) * usize::from(HEIGHT)
@@ -347,7 +389,7 @@ fn render(memory: &mut Image, scene: Scene, damage: Rect, layers: &[Layer], slot
     let end = word(IB + words.len() as u64 * 4 - 4, FETCH);
     memory.as_flattened_mut()[start..=end].copy_from_slice(words);
     let page = memory[1];
-    assert!(execute_ib(memory, &page[..words.len()]) > 0);
+    assert!(execute_ib(memory.as_flattened_mut(), &page[..words.len()]) > 0);
 }
 
 #[test]
@@ -381,7 +423,7 @@ fn a_lost_invalidation_is_not_covered_up_by_serial_execution() {
     let mut ib = [0; 128];
     let len = td_gpu::batch::encode(&steps, &mut ib).unwrap().len();
     ib[58] = 0;
-    execute_ib(&mut memory, &ib[..len]);
+    execute_ib(memory.as_flattened_mut(), &ib[..len]);
 }
 
 #[test]

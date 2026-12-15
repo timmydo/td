@@ -1,0 +1,123 @@
+//! Full-size offscreen scene. Generate and verify the large regions
+//! word by word so the helper needs only its four small host pages.
+use super::{over, Error, Image, Pass, Result, CANARY, COLOR, OUTPUT, PAGE};
+use td_gpu::{
+    batch,
+    scene::{Layer, Rect, Scene, Step},
+    Blit, Chip, Target,
+};
+
+const VIDEO: usize = 1280 * 720;
+pub(super) const INPUT_WORDS: usize = VIDEO + 640 * 480;
+pub(super) const OUTPUT_WORDS: usize = 1920 * 1080;
+pub(super) const WORDS: usize = INPUT_WORDS + OUTPUT_WORDS;
+const INPUT: u64 = OUTPUT + PAGE;
+const SCREEN: u64 = INPUT + 4 * INPUT_WORDS as u64;
+
+pub(super) fn encode(chip: Chip, image: &mut Image) -> Result<()> {
+    let output = Target {
+        base: SCREEN,
+        bytes: 4 * OUTPUT_WORDS as u64,
+        pitch: 1920 * 4,
+        width: 1920,
+        height: 1080,
+    };
+    let video = Target {
+        base: INPUT,
+        bytes: 4 * VIDEO as u64,
+        pitch: 1280 * 4,
+        width: 1280,
+        height: 720,
+    };
+    let popup = Target {
+        base: INPUT + 4 * VIDEO as u64,
+        bytes: 640 * 480 * 4,
+        pitch: 640 * 4,
+        width: 640,
+        height: 480,
+    };
+    let layers = [
+        Layer {
+            source: video,
+            x: 160,
+            y: 96,
+            mode: Blit::Copy,
+        },
+        Layer {
+            source: video,
+            x: -481,
+            y: 640,
+            mode: Blit::Copy,
+        },
+        Layer {
+            source: popup,
+            x: 1103,
+            y: 631,
+            mode: Blit::Over,
+        },
+    ];
+    let scene = Scene {
+        chip,
+        programs: super::BASE,
+        output,
+        background: COLOR,
+    };
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        width: output.width,
+        height: output.height,
+    };
+    let mut steps = [const { Step::Unused }; 4];
+    let plan = scene
+        .plan(rect, &layers, &mut steps)
+        .map_err(|_| Error::Encoding)?;
+    let [_, commands, ..] = image;
+    let start = Pass::Desktop.offset() as usize / 4;
+    let space = commands.get_mut(start..).ok_or(Error::Encoding)?;
+    let ib = batch::encode(plan, space).map_err(|_| Error::Encoding)?;
+    if ib.len() != Pass::Desktop.bytes() as usize / 4 {
+        return Err(Error::Encoding);
+    }
+    Ok(())
+}
+
+fn video(i: usize) -> u32 {
+    let x = (i % 1280) as u8;
+    let y = (i / 1280) as u8;
+    u32::from_le_bytes([x, y, x ^ y, 0x5a])
+}
+fn popup(i: usize) -> u32 {
+    let a = (i as u8).wrapping_mul(37);
+    u32::from_le_bytes([a / 2, a / 3, a, a])
+}
+
+pub(super) fn initial(i: usize) -> u32 {
+    if i < VIDEO {
+        video(i)
+    } else if i < INPUT_WORDS {
+        popup(i - VIDEO)
+    } else {
+        CANARY
+    }
+}
+
+/// Destination coordinates, independent of the planner's intersections.
+pub(super) fn expected(i: usize, pass: Pass) -> u32 {
+    if i < INPUT_WORDS || pass != Pass::Desktop {
+        return initial(i);
+    }
+    let p = i - INPUT_WORDS;
+    let (x, y) = (p % 1920, p / 1920);
+    let mut rgb = if y >= 640 && x < 799 {
+        video((y - 640) * 1280 + x + 481) & 0x00ffffff
+    } else if (160..1440).contains(&x) && (96..816).contains(&y) {
+        video((y - 96) * 1280 + x - 160) & 0x00ffffff
+    } else {
+        0x006723e1
+    };
+    if (1103..1743).contains(&x) && y >= 631 {
+        rgb = over(rgb, popup((y - 631) * 640 + x - 1103));
+    }
+    rgb
+}

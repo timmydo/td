@@ -1,5 +1,5 @@
 //! Linux x86-64 amdgpu boundary for the fixed diagnostic (unsafe/td-gpu.md).
-use super::{Chip, Device, Error, Image, Pass, Result, BASE, IB, PAGE, SLOT};
+use super::{desktop, Chip, Device, Error, Image, Pass, Result, BASE, IB, PAGE, SLOT};
 use std::mem::size_of_val;
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -149,15 +149,24 @@ pub(super) fn probe(card: BorrowedFd<'_>) -> Result<Chip> {
     identify(info)
 }
 
-const BYTES: usize = size_of::<Image>();
+const BYTES: usize = size_of::<Image>() + 4 * desktop::WORDS;
+pub(super) const LENGTHS: &[u64] = &[
+    PAGE,
+    PAGE,
+    PAGE,
+    PAGE,
+    desktop::INPUT_WORDS as u64 * 4,
+    desktop::OUTPUT_WORDS as u64 * 4,
+];
 // Both the shader cores and the command processor perform execute fetches.
-pub(super) const ACCESS: &[u32] = &[2 | 8, 2 | 8, 2, 2 | 4]; // code RX, IB RX, source R, output RW
+pub(super) const ACCESS: &[u32] = &[2 | 8, 2 | 8, 2, 2 | 4, 2, 2 | 4];
+const _: () = assert!(LENGTHS.len() == ACCESS.len() && BYTES == 13_225_984);
 
 pub(super) fn ib_descriptor(pass: Pass) -> [u64; 4] {
     [
         pair(0, 1 << 6),
         IB + pass.offset(),
-        pair(SLOT as u32, COMPUTE),
+        pair(pass.bytes() as u32, COMPUTE),
         0,
     ]
 }
@@ -188,8 +197,8 @@ impl<'a> Compute<'a> {
     }
 
     fn bind(&self, map: bool) -> Result<()> {
-        for (index, &flags) in ACCESS.iter().enumerate() {
-            let offset = PAGE * index as u64;
+        let mut offset = 0;
+        for (&flags, &length) in ACCESS.iter().zip(LENGTHS) {
             let op = if map { pair(1, flags) } else { pair(2, 0) };
             ioctl(
                 self.card,
@@ -199,12 +208,13 @@ impl<'a> Compute<'a> {
                     op,
                     BASE + offset,
                     offset,
-                    PAGE,
+                    length,
                     0,
                     0,
                     0,
                 ],
             )?;
+            offset += length;
         }
         Ok(())
     }
@@ -213,7 +223,7 @@ impl<'a> Compute<'a> {
     fn transfer(&self, transfer: Transfer<'_>) -> Result<()> {
         let prot = match transfer {
             Transfer::Upload(_) => 3,
-            Transfer::Read(_) => 1,
+            Transfer::Read(..) => 1,
         };
         let address = syscall(
             SYS_MMAP,
@@ -230,19 +240,39 @@ impl<'a> Compute<'a> {
             return Err(Error::Mapping);
         }
         let data = address as *mut u32;
-        // SAFETY: mmap returns a page-aligned mapping of the whole fresh
-        // object. Each loop visits exactly BYTES/4 aligned words. No
-        // reference into the mapping escapes or overlaps a device write.
+        let mut result = Ok(());
+        // SAFETY: the whole object is mapped, page aligned, with the
+        // requested protections. Both loops stay within its word count.
+        // The GPU is idle and no reference is formed into the mapping.
         unsafe {
             match transfer {
                 Transfer::Upload(image) => {
-                    for (i, &word) in image.as_flattened().iter().enumerate() {
+                    let words = image
+                        .as_flattened()
+                        .iter()
+                        .copied()
+                        .chain((0..desktop::WORDS).map(desktop::initial));
+                    for (i, word) in words.take(BYTES / 4).enumerate() {
                         data.wrapping_add(i).write_volatile(word);
                     }
                 }
-                Transfer::Read(image) => {
-                    for (i, word) in image.as_flattened_mut().iter_mut().enumerate() {
-                        *word = data.wrapping_add(i).read_volatile();
+                Transfer::Read(image, pass) => {
+                    let head = image.as_flattened_mut();
+                    for i in 0..BYTES / 4 {
+                        let actual = data.wrapping_add(i).read_volatile();
+                        if let Some(word) = head.get_mut(i) {
+                            *word = actual;
+                        } else {
+                            let expected = desktop::expected(i - head.len(), pass);
+                            if actual != expected {
+                                result = Err(Error::Mismatch {
+                                    word: i,
+                                    expected,
+                                    actual,
+                                });
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -250,13 +280,13 @@ impl<'a> Compute<'a> {
         if syscall(SYS_MUNMAP, [address as usize, BYTES, 0, 0, 0, 0]) != 0 {
             return Err(Error::Mapping);
         }
-        Ok(())
+        result
     }
 }
 
 enum Transfer<'a> {
     Upload(&'a Image),
-    Read(&'a mut Image),
+    Read(&'a mut Image, Pass),
 }
 
 impl Device for Compute<'_> {
@@ -271,8 +301,8 @@ impl Device for Compute<'_> {
     fn upload(&self, image: &Image) -> Result<()> {
         self.transfer(Transfer::Upload(image))
     }
-    fn read(&self, image: &mut Image) -> Result<()> {
-        self.transfer(Transfer::Read(image))
+    fn read(&self, image: &mut Image, pass: Pass) -> Result<()> {
+        self.transfer(Transfer::Read(image, pass))
     }
 
     fn submit(&self, pass: Pass) -> Result<u64> {

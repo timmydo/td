@@ -178,17 +178,20 @@ descriptor on standard input once per session. Before device access
 the helper arms a parent death signal with prctl and confirms its
 supervisor is alive through the stdout pipe. The diagnostic borrows
 it, checks the node, driver, compute ring, alignments and discovered
-IP, then creates a normal-priority context and one 16 KiB GTT object.
+IP, then creates a normal-priority context and one 13,225,984-byte GTT object.
 The [Linux boundary](../unsafe/td-gpu.md) owns the nine DRM requests,
 the syscall instruction and transfers through the GEM mapping.
 
-Map four GPU pages starting at 4 GiB without replacement. Both the
+Map six contiguous GPU ranges starting at 4 GiB without replacement.
+Four 4 KiB pages hold code, commands and the small scene's input and
+output. Then come 1200 read-only source pages and 2025 read-write output
+pages for the desktop scene. Both the
 shader and indirect buffer pages require GPU read and execute access.
 The command processor fetches the indirect buffer as instructions.
-Only the output page is GPU-writable. Both pixel pages are
+Only the two output ranges are GPU-writable. All pixel data is
 non-executable. Each program
-has its own 256-byte slot padded with S_CODE_END. Each indirect buffer
-has its own 256-byte slot padded with a type 3 NOP. Every IB starts by restoring compute
+has its own 256-byte slot padded with S_CODE_END. Three 256-byte IBs
+and one 768-byte IB each end with a type 3 NOP. Every IB starts by restoring compute
 resource limits, all eight static thread masks, scratch ring size,
 dispatch interleave and user accumulators to their reset values.
 This keeps scheduling independent of prior users of the shared queue.
@@ -201,9 +204,17 @@ readback. Any flags, error, timeout or mismatch end the test.
 
 Fill 65 by 4 pixels, copy an XRGB layer, then blend a different
 ARGB layer over it. Source and destination rows contain 72 and 80
-words respectively. Compare all four pages against a scalar CPU
+words respectively. Compare all six ranges against a scalar CPU
 reference after each pass, including the right edge, unused rows,
-input, code and commands. Only a successful run unmaps and releases
+input, code and commands. The fourth submission uses one batch for a
+1920×1080 fill, two placements of a 1280×720 opaque image and an
+overlapping 640×480 translucent popup. Clipping one placement at the
+left edge leaves 799 pixels and a partial final wave. Both that window
+and the popup extend below the output. Generate and compare the large
+ranges word by word.
+Each reported time runs from before submission to observing a clean
+fence. It includes polling delay and excludes readback and comparison.
+Only a successful run unmaps and releases
 the object and frees the context. Failure can retain that single
 allocation and context until the DRM file closes. Nothing in this
 test is presented or reused for a display frame.

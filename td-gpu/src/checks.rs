@@ -9,6 +9,8 @@ enum Fault {
     Reset,
     Corrupt,
     FailedWait,
+    ReadMismatch,
+    ResetAfterRead,
 }
 struct Fake {
     image: RefCell<Image>,
@@ -24,7 +26,9 @@ impl Device for &Fake {
         Ok(())
     }
     fn state(&self) -> Result<()> {
-        if self.fault == Fault::Reset && self.submits.get() > 0 {
+        if (self.fault == Fault::Reset && self.submits.get() > 0)
+            || (self.fault == Fault::ResetAfterRead && self.reads.get() > 0)
+        {
             Err(Error::Reset(5))
         } else {
             Ok(())
@@ -43,8 +47,15 @@ impl Device for &Fake {
         }
         Ok(self.fault != Fault::Busy)
     }
-    fn read(&self, image: &mut Image) -> Result<()> {
+    fn read(&self, image: &mut Image, _pass: Pass) -> Result<()> {
         self.reads.set(self.reads.get() + 1);
+        if matches!(self.fault, Fault::ReadMismatch | Fault::ResetAfterRead) {
+            return Err(Error::Mismatch {
+                word: 4096,
+                expected: 5,
+                actual: 7,
+            });
+        }
         *image = *self.image.borrow();
         if self.fault == Fault::Corrupt {
             image[3][65] = 0;
@@ -60,9 +71,19 @@ impl Device for &Fake {
 #[test]
 fn execution_requires_fence_and_clean_context_before_read_or_reuse() {
     for (fault, expected, reads) in [
-        (Fault::None, Ok(()), 3),
+        (Fault::None, Ok(()), 4),
         (Fault::Busy, Err(Error::Timeout), 0),
         (Fault::Reset, Err(Error::Reset(5)), 0),
+        (Fault::ResetAfterRead, Err(Error::Reset(5)), 1),
+        (
+            Fault::ReadMismatch,
+            Err(Error::Mismatch {
+                word: 4096,
+                expected: 5,
+                actual: 7,
+            }),
+            1,
+        ),
         (Fault::FailedWait, Err(Error::Fence), 0),
         (
             Fault::Corrupt,
@@ -87,26 +108,42 @@ fn execution_requires_fence_and_clean_context_before_read_or_reuse() {
         };
         assert_eq!(execute(&fake, image, budget), expected);
         assert_eq!(fake.reads.get(), reads);
-        assert_eq!(fake.submits.get(), if expected.is_ok() { 3 } else { 1 });
+        assert_eq!(fake.submits.get(), if expected.is_ok() { 4 } else { 1 });
         assert_eq!(fake.released.get(), expected.is_ok());
     }
 }
 
 #[test]
 fn command_processor_and_shader_fetches_require_executable_pages() {
-    let access = |va: u64| sys::ACCESS[((va - BASE) / PAGE) as usize];
+    let access = |va: u64| {
+        let mut end = BASE;
+        sys::ACCESS[sys::LENGTHS
+            .iter()
+            .position(|len| {
+                end += len;
+                va < end
+            })
+            .unwrap()]
+    };
     for chip in [Chip::Gfx1103, Chip::Gfx1151] {
         let mut image = [[0; 1024]; 4];
         prepare(chip, &mut image).unwrap();
-        for &pass in PASSES {
+        for pass in passes() {
             let [flags, ib, size_and_engine, target] = sys::ib_descriptor(pass);
             assert_eq!(flags, 1 << 38);
             assert_eq!(target, 0);
             assert_eq!(ib, IB + pass.offset());
-            assert_eq!(size_and_engine, (1 << 32) | SLOT);
+            assert_eq!(size_and_engine, (1 << 32) | pass.bytes());
             // The command processor fetches the IB before shader launch.
             assert_eq!(access(ib), 2 | 8, "IB fetch at {ib:#x}");
-            assert_eq!(access(ib + SLOT - 1), 2 | 8);
+            assert_eq!(access(ib + pass.bytes() - 1), 2 | 8);
+            if pass == Pass::Desktop {
+                assert_eq!(ib, IB + 768);
+                assert_eq!(pass.bytes(), 768);
+                assert!(image[1][384..].iter().all(|&w| w == 0));
+                assert!(image[0][192..].iter().all(|&w| w == 0xbf9f0000));
+                continue;
+            }
             let lo = pass.offset() as usize / 4 + COMPUTE_PREAMBLE.len() + 2;
             let program = (u64::from(image[1][lo + 1]) << 40) | (u64::from(image[1][lo]) << 8);
             assert_eq!(program, BASE + pass.offset());
@@ -116,6 +153,20 @@ fn command_processor_and_shader_fetches_require_executable_pages() {
         }
         assert_eq!(access(SOURCE), 2);
         assert_eq!(access(OUTPUT), 2 | 4);
+        let start = OUTPUT + PAGE;
+        let screen = start + 4915200;
+        assert_eq!((access(start), access(screen - 4)), (2, 2));
+        assert_eq!((access(screen), access(screen + 8294400 - 4)), (6, 6));
+        for &pass in SINGLE {
+            for i in [
+                0,
+                desktop::INPUT_WORDS - 1,
+                desktop::INPUT_WORDS,
+                desktop::WORDS - 1,
+            ] {
+                assert_eq!(desktop::expected(i, pass), desktop::initial(i));
+            }
+        }
     }
 }
 
@@ -125,7 +176,7 @@ fn scene_slots_are_padded_and_independent() {
         let mut image = [[0; 1024]; 4];
         prepare(chip, &mut image).unwrap();
         assert_ne!(image[2][..512], image[2][512..]);
-        for &pass in PASSES {
+        for (&pass, len) in SINGLE.iter().zip([11, 18, 61]) {
             let i = pass.offset() as usize / 4;
             let [code, ib, _, _] = &image;
             assert_eq!(
@@ -139,11 +190,6 @@ fn scene_slots_are_padded_and_independent() {
             let n = 21 + if pass == Pass::Fill { 28 } else { 30 };
             assert_eq!(ib[i + n], 0xc0001000 | ((62 - n as u32) << 16));
             assert!(ib[i + n + 1..i + 64].iter().all(|w| *w == 0));
-            let len = match pass {
-                Pass::Fill => 11,
-                Pass::Copy => 18,
-                Pass::Over => 61,
-            };
             assert_eq!(code[i + len - 1], 0xbfb00000);
             assert!(code[i + len..i + 64].iter().all(|w| *w == 0xbf9f0000));
             reference(pass, &mut image);
@@ -179,6 +225,7 @@ mod confinement {
             "scene.rs",
             "frames.rs",
             "batch.rs",
+            "desktop.rs",
             "tests.rs",
             "checks.rs",
             "model.rs",
@@ -204,6 +251,7 @@ mod confinement {
             (include_str!("scene.rs"), ""),
             (include_str!("frames.rs"), ""),
             (include_str!("batch.rs"), ""),
+            (include_str!("desktop.rs"), ""),
             (include_str!("sys.rs"), ""),
         ] {
             let code = compact(file);
@@ -234,6 +282,9 @@ mod confinement {
             assert_eq!(code.matches(pattern).count(), count, "{pattern}");
         }
         for required in [
+            "letmutoffset=0;for(&flags,&length)inACCESS.iter().zip(LENGTHS)",
+            "for(i,word)inwords.take(BYTES/4).enumerate(){data.wrapping_add(i).write_volatile(word);}",
+            "foriin0..BYTES/4{letactual=data.wrapping_add(i).read_volatile();",
             "syscall(SYS_IOCTL,[card.as_raw_fd()asusize,opasusize,words.as_mut_ptr()asusize,0,0,0,]",
             "syscall(SYS_PRCTL,[1,9,0,0,0,0])",
             "syscall(SYS_MMAP,[0,BYTES,prot,1,self.card.as_raw_fd()asusize,self.offset,]",
@@ -244,7 +295,7 @@ mod confinement {
             "Request::Create,[BYTESasu64,PAGE,2,1]",
             "Request::Info,[info.as_mut_ptr()asu64,pair(40,2),u64::from(COMPUTE),0]",
             "letop=ifmap{pair(1,flags)}else{pair(2,0)}",
-            "Request::Va,[u64::from(self.handle),op,BASE+offset,offset,PAGE,0,0,0,]",
+            "Request::Va,[u64::from(self.handle),op,BASE+offset,offset,length,0,0,0,],)?;offset+=length;",
             "Request::Wait,[seq,0,u64::from(COMPUTE),pair(0,self.ctx)]",
             "letib=ib_descriptor(pass);",
             "letcommands=[pair(1,8),ib.as_ptr()asu64];",
@@ -280,7 +331,12 @@ mod confinement {
         ] {
             assert!(sys.contains(line));
         }
-        assert_eq!(sys::ACCESS, &[10, 10, 2, 6]);
+        assert_eq!(sys::ACCESS, &[10, 10, 2, 6, 2, 6]);
+        assert_eq!(sys::LENGTHS, &[4096, 4096, 4096, 4096, 4915200, 8294400]);
+        assert_eq!(
+            sys::LENGTHS.iter().sum::<u64>() as usize,
+            size_of::<Image>() + desktop::WORDS * 4
+        );
         assert_eq!(size_of::<Image>(), 16384);
         for (request, count) in [
             ("Request::Version", 3),
