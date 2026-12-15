@@ -1,6 +1,7 @@
 //! The machine's extra-volume table: `/var/lib/td/volumes/table`.
 
 use crate::setting::{name, Change, Kind, Mode, Uuid};
+use td_std::prelude::*;
 
 pub const HEADER: &str = "td-volumes-v1";
 pub const MAX_ROWS: usize = 16;
@@ -31,15 +32,21 @@ impl Table {
         }
         let mut table = Self::default();
         for line in lines {
-            let words: Vec<&str> = line.split(' ').collect();
-            let [volume, uuid, kind, mode] = words.as_slice() else {
+            let mut words = line.split(' ');
+            let (Some(volume), Some(uuid), Some(kind), Some(mode), None) = (
+                words.next(),
+                words.next(),
+                words.next(),
+                words.next(),
+                words.next(),
+            ) else {
                 return Err(format!("malformed volume row {line:?}"));
             };
             if !name(volume) {
                 return Err(format!("invalid volume name {volume:?}"));
             }
             table.insert(Row {
-                name: (*volume).into(),
+                name: volume.into(),
                 uuid: Uuid::parse(uuid)?,
                 kind: Kind::parse(kind)?,
                 mode: Mode::parse(mode)?,

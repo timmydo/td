@@ -1649,6 +1649,14 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
         return;
     }
 
+    // The disk service compiles the shared volume settings and table.
+    if (p.starts_with("td-disks/") || p.starts_with("td-disks-model/")) && !p.contains("..") {
+        sel.add_preflight("cargo-test");
+        sel.add_target("check");
+        sel.add_target("recipe-checks");
+        return;
+    }
+
     // The disk usage analyzer the same way: td-dua-test runs the static
     // binary's headless modes, a scanned preview frame among them.
     if (p.starts_with("td-dua/") || p.starts_with("td-dua-model/") || p.starts_with("td-desktop/"))
@@ -3332,6 +3340,7 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     // The disk usage analyzer as well: td-dua-test runs its headless modes.
     assert_target!("td-dua/src/window.rs", "check");
     assert_target!("td-dua/src/treemap.rs", "recipe-checks");
+    assert_target!("td-disks-model/src/table.rs", "recipe-checks");
     assert_target!("td-dua-model/src/lib.rs", "recipe-checks");
     assert_preflight!("td-dua/src/scan.rs", "cargo-test");
     assert_target!("td-dua/Cargo.lock", "recipe-checks");

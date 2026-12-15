@@ -1,7 +1,5 @@
-//! Bounded extra-volume changes shared with the secure-attention description.
-//!
-//! td-authd compiles this file into its consent description, so it stays
-//! std-only and names nothing outside itself.
+// Bounded extra-volume changes shared with the secure-attention description.
+// Keep this file self-contained for td-authd.
 
 pub const MAX_NAME: usize = 16;
 /// The settings intake carries at most 79 payload bytes, `volume ` among
@@ -101,8 +99,8 @@ impl Uuid {
     }
 }
 
-impl std::fmt::Display for Uuid {
-    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Uuid {
+    fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         for (index, byte) in self.0.iter().enumerate() {
             if matches!(index, 4 | 6 | 8 | 10) {
                 out.write_str("-")?;

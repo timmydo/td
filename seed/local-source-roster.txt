@@ -15,7 +15,7 @@ td-awk-source td-awk td-alloc,td-regex,td-std
 td-cloud-fixture-source td-cloud-fixture
 td-desktop-peer-source td-desktop-peer td-alloc,td-std,td-fs
 td-desktop-source td-desktop td-alloc,td-desktop-protocol,td-fs,td-remote,td-draw,td-widgets,td-keyboard,td-encoding,td-ui,td-font,td-coverage,td-pixels,td-math,td-std,td-compositor
-td-disks-source td-disks td-btrfs,td-btrfs-format,td-fs,td-std
+td-disks-source td-disks td-btrfs,td-btrfs-format,td-disks-model,td-fs,td-std
 td-dmabuf-probe-source td-dmabuf-probe
 td-dua-source td-dua td-calendar,td-civil,td-json,td-std,td-alloc,td-dua-model,td-draw,td-widgets,td-keyboard,td-encoding,td-ui,td-font,td-coverage,td-pixels,td-math,td-compositor
 td-editor-source td-editor td-calendar,td-civil,td-remote,td-alloc,td-draw,td-widgets,td-keyboard,td-encoding,td-ui,td-font,td-coverage,td-pixels,td-math,td-std,td-compositor,td-fs,td-test-compositor

@@ -12,6 +12,7 @@ clippy-all-targets = true
 
 [dependencies]
 td-btrfs = { path = "../td-btrfs" }
+td-disks-model = { path = "../td-disks-model" }
 td-fs = { path = "../td-fs" }
 
 [lints.rust]

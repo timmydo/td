@@ -9,6 +9,11 @@ owner did not name. It also mounts removable media for the session
 owner, without a consent, while the session is unlocked ("Removable
 media" below).
 
+The `no_std` crate `td-disks-model` parses volume settings and
+validates and formats the table. It compiles the same
+`td-disks/src/setting.rs` as the consent description. The service
+owns device access, table replacement and mounting.
+
 ## What a volume is
 
 An extra volume is a Btrfs or ext4 filesystem, named by its filesystem

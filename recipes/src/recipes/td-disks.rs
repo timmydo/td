@@ -3,7 +3,13 @@ use crate::types::Recipe;
 pub fn recipe() -> Recipe {
     Recipe::rust("td-disks", "0.1.0")
         .local_source("td-disks")
-        .local_source_trees(&["td-btrfs", "td-btrfs-format", "td-fs", "td-std"])
+        .local_source_trees(&[
+            "td-btrfs",
+            "td-btrfs-format",
+            "td-disks-model",
+            "td-fs",
+            "td-std",
+        ])
         .build_root()
         .native_inputs(&["rust-toolchain", "td-link", "glibc-x86-64"])
         .cargo_subdir("td-disks")

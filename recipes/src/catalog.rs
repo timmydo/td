@@ -708,6 +708,7 @@ mod tests {
                 "td-desktop-peer",
                 "td-desktop-protocol",
                 "td-disks",
+                "td-disks-model",
                 "td-dom",
                 "td-draw",
                 "td-dua",
