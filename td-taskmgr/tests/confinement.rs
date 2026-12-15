@@ -16,7 +16,6 @@ fn source_inventory_and_parser_boundary_are_closed() {
         "worker.rs",
         "view.rs",
         "plots.rs",
-        "device_selection.rs",
         "ui.rs",
         "window.rs",
         "control.rs",
@@ -35,6 +34,7 @@ fn source_inventory_and_parser_boundary_are_closed() {
         "budget.rs",
         "contributors.rs",
         "device_data.rs",
+        "device_selection.rs",
         "format.rs",
         "hierarchy.rs",
         "history.rs",
@@ -72,7 +72,6 @@ fn source_inventory_and_parser_boundary_are_closed() {
     for name in model.iter().copied().chain([
         "view.rs",
         "plots.rs",
-        "device_selection.rs",
         "ui.rs",
         "control.rs",
         "actions.rs",

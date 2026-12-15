@@ -7,12 +7,17 @@ pub enum Error {
     Limit,
     Allocation,
 }
-impl core::fmt::Display for Error {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(match self {
+impl Error {
+    pub fn message(self) -> &'static str {
+        match self {
             Self::Limit => "model memory budget exhausted",
             Self::Allocation => "model allocation failed",
-        })
+        }
+    }
+}
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.message())
     }
 }
 impl core::error::Error for Error {}

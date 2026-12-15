@@ -3887,6 +3887,7 @@ td-svc/src/table.rs	unchecked-growth-or-clone	39
 td-taskmgr-model/src/budget.rs	direct-reservation	2
 td-taskmgr-model/src/budget.rs	heap-owner	1
 td-taskmgr-model/src/budget.rs	unchecked-growth-or-clone	6
+td-taskmgr-model/src/device_selection.rs	unchecked-growth-or-clone	2
 td-taskmgr-model/src/hierarchy.rs	unchecked-growth-or-clone	1
 td-taskmgr-model/src/history.rs	unchecked-growth-or-clone	1
 td-taskmgr-model/src/identities.rs	unchecked-growth-or-clone	4
@@ -3905,8 +3906,6 @@ td-taskmgr/src/action_worker.rs	allocating-conversion	1
 td-taskmgr/src/action_worker.rs	heap-owner	1
 td-taskmgr/src/collector.rs	direct-reservation	1
 td-taskmgr/src/collector.rs	unchecked-growth-or-clone	10
-td-taskmgr/src/device_selection.rs	allocating-conversion	1
-td-taskmgr/src/device_selection.rs	unchecked-growth-or-clone	2
 td-taskmgr/src/devices.rs	direct-reservation	3
 td-taskmgr/src/devices.rs	unchecked-growth-or-clone	13
 td-taskmgr/src/linux_read.rs	allocating-conversion	1

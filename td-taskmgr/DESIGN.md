@@ -593,10 +593,9 @@ collector's own monotonic origin for sample-age calculations.
 visible samples, retains a selected observed process, breaks ties by key and
 keeps series order by key. Retained named keys keep their palette slots; new
 names take free slots. Missing observations and unknown/overflowing Other
-observed totals stay gaps. The window implements device selection, checked
-selected-device sums, search/sibling ordering and the visible tree or flat
-ranking
-projection. Process controls use a separate bounded action worker.
+observed totals stay gaps. The model retains device selection and computes checked
+selected-device sums. The window drives search, sibling ordering and
+the visible tree or flat ranking projection. Process controls use a separate bounded action worker.
 
 The affected-check mapping runs the discovered standalone crate and
 workspace lock/test/Clippy preflight. The target recipe stages td-taskmgr, td-taskmgr-model,

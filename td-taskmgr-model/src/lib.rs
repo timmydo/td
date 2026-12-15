@@ -15,3 +15,4 @@ pub mod search;
 pub mod snapshot;
 
 pub mod device_data;
+pub mod device_selection;

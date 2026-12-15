@@ -1,7 +1,7 @@
 //! Explicit retained device membership; sums never silently include new layers.
 use crate::budget::{Budget, Charge, MemoryString, MemoryVec};
-use crate::devices::{self, Disk, Network, Object, Sample};
-use std::sync::Arc;
+use crate::device_data::{self as devices, Disk, Network, Object, Sample};
+use td_std::sync::Arc;
 #[derive(Debug)]
 struct NetworkKey {
     index: Option<u32>,
@@ -41,21 +41,22 @@ pub struct Selection {
     disk_chosen: bool,
     _charge: Charge,
 }
-fn error(e: impl std::fmt::Display) -> String {
-    e.to_string()
-}
+
 impl Selection {
-    pub fn new(budget: &Arc<Budget>) -> Result<Self, String> {
+    pub fn new(budget: &Arc<Budget>) -> Result<Self, &'static str> {
         Ok(Self {
             budget: Arc::clone(budget),
-            networks: MemoryVec::new(budget, 256).map_err(error)?,
-            disks: MemoryVec::new(budget, 1024).map_err(error)?,
+            networks: MemoryVec::new(budget, devices::INTERFACES)
+                .map_err(crate::budget::Error::message)?,
+            disks: MemoryVec::new(budget, devices::DISKS).map_err(crate::budget::Error::message)?,
             network_chosen: false,
             disk_chosen: false,
-            _charge: budget.charge(std::mem::size_of::<Self>()).map_err(error)?,
+            _charge: budget
+                .charge(core::mem::size_of::<Self>())
+                .map_err(crate::budget::Error::message)?,
         })
     }
-    pub fn initialize(&mut self, sample: &Sample) -> Result<(), String> {
+    pub fn initialize(&mut self, sample: &Sample) -> Result<(), &'static str> {
         if !self.network_chosen {
             if let Some(index) = devices::default_network(&sample.networks) {
                 self.toggle_network(sample, index)?;
@@ -73,8 +74,8 @@ impl Selection {
                 .find(|network| key.matches(sample, network))
             {
                 if key.name.as_str() != network.name.as_str() {
-                    key.name =
-                        MemoryString::new(&self.budget, network.name.as_str()).map_err(error)?;
+                    key.name = MemoryString::new(&self.budget, network.name.as_str())
+                        .map_err(crate::budget::Error::message)?;
                 }
             }
         }
@@ -104,7 +105,7 @@ impl Selection {
     pub fn disk_names(&self) -> impl Iterator<Item = &str> {
         self.disks.iter().map(|d| d.name.as_str())
     }
-    pub fn toggle_network(&mut self, sample: &Sample, index: usize) -> Result<(), String> {
+    pub fn toggle_network(&mut self, sample: &Sample, index: usize) -> Result<(), &'static str> {
         let network = sample
             .networks
             .get(index)
@@ -116,7 +117,8 @@ impl Selection {
         {
             self.networks.remove(index);
         } else {
-            let name = MemoryString::new(&self.budget, network.name.as_str()).map_err(error)?;
+            let name = MemoryString::new(&self.budget, network.name.as_str())
+                .map_err(crate::budget::Error::message)?;
             self.networks
                 .push(NetworkKey {
                     index: network.ifindex,
@@ -128,12 +130,13 @@ impl Selection {
         self.network_chosen = true;
         Ok(())
     }
-    pub fn toggle_disk(&mut self, sample: &Sample, index: usize) -> Result<(), String> {
+    pub fn toggle_disk(&mut self, sample: &Sample, index: usize) -> Result<(), &'static str> {
         let disk = sample.disks.get(index).ok_or("disk no longer observed")?;
         if let Some(index) = self.disks.iter().position(|key| key.matches(disk)) {
             self.disks.remove(index);
         } else {
-            let name = MemoryString::new(&self.budget, disk.name.as_str()).map_err(error)?;
+            let name = MemoryString::new(&self.budget, disk.name.as_str())
+                .map_err(crate::budget::Error::message)?;
             self.disks
                 .push(DiskKey {
                     major: disk.major,

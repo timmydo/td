@@ -1248,13 +1248,13 @@ impl State {
                     self.devices.toggle_disk(devices, self.device_focus)
                 }
             } else {
-                Err("Device observations unavailable".into())
+                Err("Device observations unavailable")
             }
         } else {
-            Err("No retained observation".into())
+            Err("No retained observation")
         };
         if let Err(why) = result {
-            self.note(&why);
+            self.note(why);
         } else {
             self.refresh(false);
             self.dirty = true;

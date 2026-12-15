@@ -7,7 +7,7 @@ pub use td_taskmgr_model::{
 
 pub mod collector;
 pub mod control;
-pub mod device_selection;
+pub use td_taskmgr_model::device_selection;
 pub mod devices;
 pub mod linux_read;
 pub mod model;
