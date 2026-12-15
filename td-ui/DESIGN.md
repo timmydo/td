@@ -1961,7 +1961,10 @@ and the packed RGB body from the original XRGB storage.
   unchanged and supplies no size.
 - The no_std `Router` checks the server offer namespace first, then
   routes fixed ids and client slots. It applies seat capabilities,
-  pointer events, selection changes and retirement barriers. The host
+  pointer events, selection changes and retirement barriers. It takes
+  keymap and source send rights from one host `EventStream`, clears
+  offers on keyboard focus loss and withdraws a cancelled source before
+  reporting cancellation. The host
   sends registry binds and word requests and tries to show the cursor
   before delivering a live pointer enter. Display may wait for ARGB or
   a storage retry. Retired pointers still require a
@@ -1996,8 +1999,9 @@ and the packed RGB body from the original XRGB storage.
   a keymap's right dropped unread, and its replacement is a fresh id.
   On removal of the bound seat, `Globals::removed_in` releases the keyboard,
   pointer, selection devices and seat. It forgets the global and reports
-  `SeatRemoved` only after successful release. Keymaps are the client's one right consumer
-  (`unsafe/td-ui.md`): format 1 only, a regular file covering the advertised
+  `SeatRemoved` only after successful release. Keymaps and selection
+  sends consume rights (`unsafe/td-ui.md`). The keymap reader accepts
+  only format 1 and requires a regular file covering the advertised
   1..=1 MiB extent read positionally at zero, so the compositor's shared
   offset never moves, UTF-8 with one trailing NUL, compiled whole by
   `keyboard` before any press translates (the compiler's own `parse` takes
@@ -2079,7 +2083,7 @@ and the packed RGB body from the original XRGB storage.
   from a complete keyboard event. Its `KeyboardState` owns focus, repeat
   and modifier transitions. A complete keymap event consumes one right
   even on a retired keyboard. Only the live keyboard calls the host
-  reader. On focus loss the host calls `Selections::clear_in` to
+  reader. On focus loss the router calls `Selections::clear_in` to
   clear the clipboard then the primary selection. Device release in
   `Selections` clears offers and withdraws the live source before the
   device destructor. The binding stays available for late offers.

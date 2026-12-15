@@ -126,7 +126,9 @@ to the write callback until the first successful write. It retries only
 ordinary bytes after a short write. Interrupted calls transfer nothing. The complete message has one five-second write deadline, including
 retries, capped by the startup deadline while the consumer holds one.
 
-The client consumes received rights through two pops. The keyboard event
+The no_std client router consumes received rights through two calls to
+`EventStream::pop_right`. The private host adapter draws both from the
+connection's FIFO. The keyboard event
 handler pops exactly one per `wl_keyboard.keymap`, including unsupported
 formats and events queued on a retired keyboard. A retired keyboard's
 descriptor is dropped unread. For an active keyboard, `client::read_keymap`

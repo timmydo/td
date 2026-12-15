@@ -8,7 +8,7 @@
 //! and `handle` hands their events back untouched. Errors are strings, as
 //! the transport's are.
 
-use crate::data::{Board, Offer, SourceAction};
+use crate::data::{Board, Offer};
 use crate::keyboard::{Keymap, Stroke};
 use crate::repeat::Input;
 use crate::wayland::{try_backing_file, Connection, PoolError, Result, IDLE_WAIT, WRITE_DEADLINE};
@@ -23,7 +23,8 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use td_widgets::client::{
-    outcome, Events, Globals, Objects, Request, Route, Router, Seat, SurfaceState, TurnWait, Turns,
+    EventStream, Events, Globals, Objects, Request, Route, Router, Seat, SurfaceState, TurnWait,
+    Turns,
 };
 use td_widgets::frames::{self, FrameBuffer, ReleaseError};
 use td_widgets::present::{
@@ -127,6 +128,22 @@ pub struct Client<T: Tag> {
     pool_diagnostics: td_alloc::Alloc,
     frame_retry: PoolRetry,
     cursor_retry: PoolRetry,
+}
+
+struct Stream<'a>(&'a mut Connection);
+
+impl EventStream for Stream<'_> {
+    type Right = OwnedFd;
+    fn request(&mut self, request: Request<'_>) -> Result<()> {
+        self.0
+            .send_encoded(&request.encode_in(&EVENT_STORAGE)?, None)
+    }
+    fn pop_right(&mut self) -> Option<OwnedFd> {
+        self.0.pop_descriptor()
+    }
+    fn keymap(right: OwnedFd, format: u32, size: u32) -> Result<Keymap> {
+        read_keymap(right, format, size)
+    }
 }
 
 struct PoolOutput<'a> {
@@ -471,15 +488,12 @@ impl<T: Tag> Client<T> {
     pub fn bind(&mut self, name: &str, version: u32, id: u32) -> Result<()> {
         self.globals
             .bind_in(&EVENT_STORAGE, name, version, |global| {
-                Self::send_request(
-                    &mut self.connection,
-                    Request::Bind {
-                        global,
-                        name,
-                        version,
-                        id,
-                    },
-                )
+                Stream(&mut self.connection).request(Request::Bind {
+                    global,
+                    name,
+                    version,
+                    id,
+                })
             })
     }
 
@@ -490,10 +504,6 @@ impl<T: Tag> Client<T> {
     }
     pub fn preferred_buffer_scale(&self) -> u32 {
         self.surface.buffer_scale()
-    }
-
-    fn send_request(connection: &mut Connection, request: Request<'_>) -> Result<()> {
-        connection.send_encoded(&request.encode_in(&EVENT_STORAGE)?, None)
     }
 
     /// Asks for the primary selection beside the clipboard. Called before
@@ -626,69 +636,20 @@ impl<T: Tag> Client<T> {
     /// source. The primary selection has none: the widget window never
     /// offers it.
     pub fn withdraw_selection(&mut self) -> Result<bool> {
-        self.withdraw(Board::Clipboard)
-    }
-
-    fn withdraw(&mut self, board: Board) -> Result<bool> {
         self.seat.selections.withdraw_in(
             &EVENT_STORAGE,
             &mut self.objects,
-            board,
+            Board::Clipboard,
             |id, opcode, words| self.connection.words(id, opcode, words),
         )
     }
 
-    fn clear_selections(&mut self) -> Result<()> {
-        self.seat
-            .selections
-            .clear_in(&EVENT_STORAGE, &mut self.objects, |id, opcode, words| {
-                self.connection.words(id, opcode, words)
-            })
-    }
-
-    /// A source's events: a send pops its right and hands it on when the
-    /// source is live and the MIME supported, in any ASCII case, or drops
-    /// exactly it; cancellation destroys the live source. A retired
-    /// source's sends drop their rights.
-    fn source_event(&mut self, board: Board, message: &Message) -> Result<Handled> {
-        let live = self.seat.selections.source(board);
-        let action = board.route_source_in(&EVENT_STORAGE, message, live, || {
-            self.connection.pop_descriptor()
-        })?;
-        Ok(match action {
-            SourceAction::Send(right) => outcome(board, ClipboardEvent::Send(right)),
-            SourceAction::Cancel => {
-                self.withdraw(board)?;
-                outcome(board, ClipboardEvent::Cancelled)
-            }
-            SourceAction::Ignore => Handled::Done,
-        })
-    }
-
-    /// The live keyboard's events are applied to its state; a retired
-    /// keyboard's are schema-checked and drained, a keymap's right dropped
-    /// unread. `now` retimes an armed repeat when the timing changes.
-    fn keyboard_event(&mut self, message: &Message, now: u64) -> Result<Handled> {
-        let event = self.seat.keys.dispatch_in(
-            &EVENT_STORAGE,
-            message,
-            self.seat.keyboard,
-            now,
-            || self.connection.pop_descriptor(),
-            read_keymap,
-        )?;
-        if matches!(event, Some(KeyboardEvent::Focus(false))) {
-            self.clear_selections()?;
-        }
-        Ok(event.map_or(Handled::Done, Handled::Keyboard))
-    }
-
     pub fn set_title(&mut self, title: &str) -> Result<()> {
-        Self::send_request(&mut self.connection, Request::Title(title))
+        Stream(&mut self.connection).request(Request::Title(title))
     }
 
     pub fn set_app_id(&mut self, app_id: &str) -> Result<()> {
-        Self::send_request(&mut self.connection, Request::AppId(app_id))
+        Stream(&mut self.connection).request(Request::AppId(app_id))
     }
 
     /// Commits the surface's pending state.
@@ -878,15 +839,12 @@ impl<T: Tag> Client<T> {
         if let (Some(tag), Some((global, _))) = (tag, self.find_global(NAME, 1)) {
             if self.visible_text.is_none() {
                 let object = self.allocate(tag)?;
-                Self::send_request(
-                    &mut self.connection,
-                    Request::Bind {
-                        global,
-                        name: NAME,
-                        version: 1,
-                        id: object,
-                    },
-                )?;
+                Stream(&mut self.connection).request(Request::Bind {
+                    global,
+                    name: NAME,
+                    version: 1,
+                    id: object,
+                })?;
                 self.visible_text = Some((global, object));
             }
             enabled = self
@@ -981,9 +939,12 @@ impl<T: Tag> Client<T> {
             presentation: &mut self.frames.presentation,
             cursor: self.cursor_image.as_mut(),
         };
-        match router.route_in(&EVENT_STORAGE, message, |request| {
-            Self::send_request(&mut self.connection, request)
-        })? {
+        match router.route_in(
+            &EVENT_STORAGE,
+            message,
+            now,
+            &mut Stream(&mut self.connection),
+        )? {
             Route::Deliver(event) => Ok(event),
             Route::ShowCursor(event) => {
                 self.show_cursor()?;
@@ -999,8 +960,6 @@ impl<T: Tag> Client<T> {
                 })?;
                 Ok(Handled::Done)
             }
-            Route::Keyboard => self.keyboard_event(message, now),
-            Route::Source(board) => self.source_event(board, message),
         }
     }
 }

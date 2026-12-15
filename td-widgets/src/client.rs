@@ -1,7 +1,7 @@
 //! Wayland objects, registry, frame slots, configure and keyboard events.
 
 use crate::clipboard::ClipboardEvent;
-use crate::data::Board;
+use crate::data::{Board, SourceAction};
 use crate::present::{CursorImage, Presentation};
 use crate::wire::{Cursor, Message};
 use core::time::Duration;
@@ -1143,6 +1143,15 @@ pub fn unexpected_event_in(admission: &dyn td_alloc::Reservations, message: &Mes
     .unwrap_or_default()
 }
 
+/// The router borrows the transport for one event. Both descriptor
+/// consumers draw from its single queue.
+pub trait EventStream {
+    type Right;
+    fn request(&mut self, request: Request<'_>) -> Result<(), String>;
+    fn pop_right(&mut self) -> Option<Self::Right>;
+    fn keymap(right: Self::Right, format: u32, size: u32) -> Result<Keymap, String>;
+}
+
 /// The protocol state borrowed for one message. Server offers have
 /// their own namespace and must be tried before the client object table.
 pub struct Router<'a, T: Tag> {
@@ -1159,17 +1168,16 @@ pub enum Route<R> {
     Deliver(Handled<R>),
     ShowCursor(Handled<R>),
     BufferRelease,
-    Keyboard,
-    Source(Board),
 }
 
 impl<T: Tag> Router<'_, T> {
-    fn object_in<R>(
+    fn object_in<S: EventStream>(
         &mut self,
         admission: &(dyn td_alloc::Reservations + Sync),
         message: &Message,
-        send: impl FnMut(u32, u16, &[u32]) -> Result<(), String>,
-    ) -> Result<Route<R>, String> {
+        now: u64,
+        stream: &mut S,
+    ) -> Result<Route<S::Right>, String> {
         let event = self.objects.route_in(
             admission,
             message,
@@ -1177,11 +1185,44 @@ impl<T: Tag> Router<'_, T> {
             self.presentation.callback,
             self.surface.prefer_buffer_scale,
         )?;
+        let send = |id, opcode, words: &[u32]| stream.request(Request::Words(id, opcode, words));
         let outcome = match event {
             ObjectEvent::Ignore => Handled::Done,
             ObjectEvent::App => Handled::Unhandled,
-            ObjectEvent::Keyboard => return Ok(Route::Keyboard),
-            ObjectEvent::Source(board) => return Ok(Route::Source(board)),
+            ObjectEvent::Keyboard => {
+                let event = self.seat.keys.dispatch_in(
+                    admission,
+                    message,
+                    self.seat.keyboard,
+                    now,
+                    || stream.pop_right(),
+                    S::keymap,
+                )?;
+                if matches!(event, Some(KeyboardEvent::Focus(false))) {
+                    self.seat.selections.clear_in(
+                        admission,
+                        self.objects,
+                        |id, opcode, words| stream.request(Request::Words(id, opcode, words)),
+                    )?;
+                }
+                event.map_or(Handled::Done, Handled::Keyboard)
+            }
+            ObjectEvent::Source(board) => {
+                let live = self.seat.selections.source(board);
+                match board.route_source_in(admission, message, live, || stream.pop_right())? {
+                    SourceAction::Send(right) => outcome(board, ClipboardEvent::Send(right)),
+                    SourceAction::Cancel => {
+                        self.seat.selections.withdraw_in(
+                            admission,
+                            self.objects,
+                            board,
+                            |id, opcode, words| stream.request(Request::Words(id, opcode, words)),
+                        )?;
+                        outcome(board, ClipboardEvent::Cancelled)
+                    }
+                    SourceAction::Ignore => Handled::Done,
+                }
+            }
             ObjectEvent::CursorRelease => {
                 if !self
                     .cursor
@@ -1248,12 +1289,14 @@ impl<T: Tag> Router<'_, T> {
         Ok(Route::Deliver(outcome))
     }
 
-    pub fn route_in<R>(
+    pub fn route_in<S: EventStream>(
         &mut self,
         admission: &(dyn td_alloc::Reservations + Sync),
         message: &Message,
-        mut send: impl FnMut(Request<'_>) -> Result<(), String>,
-    ) -> Result<Route<R>, String> {
+        now: u64,
+        stream: &mut S,
+    ) -> Result<Route<S::Right>, String> {
+        let mut send = |request: Request<'_>| stream.request(request);
         if let Some(board) = self.seat.selections.offer_board(message.object) {
             self.seat
                 .selections
@@ -1303,11 +1346,7 @@ impl<T: Tag> Router<'_, T> {
                     }
                 }
             }
-            _ => {
-                return self.object_in(admission, message, |id, opcode, words| {
-                    send(Request::Words(id, opcode, words))
-                })
-            }
+            _ => return self.object_in(admission, message, now, stream),
         }
         Ok(Route::Deliver(Handled::Done))
     }
@@ -1857,6 +1896,95 @@ mod tests {
         globals
     }
 
+    #[derive(Default)]
+    struct Stream {
+        right: Option<u32>,
+        pops: usize,
+        fail_pong: bool,
+        sent: usize,
+    }
+
+    impl EventStream for Stream {
+        type Right = u32;
+        fn request(&mut self, request: Request<'_>) -> Result<(), String> {
+            self.sent += 1;
+            if self.fail_pong {
+                assert_eq!(request, Request::Words(WM, 3, &[27]));
+                return Err("transport".into());
+            }
+            Ok(())
+        }
+        fn pop_right(&mut self) -> Option<u32> {
+            self.pops += 1;
+            self.right.take()
+        }
+        fn keymap(right: u32, format: u32, size: u32) -> Result<Keymap, String> {
+            assert_eq!((right, format, size), (42, 1, 7));
+            Err("invalid keymap".into())
+        }
+    }
+
+    #[test]
+    fn routing_validates_before_popping_and_drops_a_retired_sources_destination() {
+        let storage = td_alloc::Alloc::UNLIMITED;
+        let mut router = Router {
+            globals: &mut advertised(),
+            objects: &mut Objects::<bool>::default(),
+            seat: &mut Seat::default(),
+            presentation: &mut Presentation::default(),
+            cursor: None,
+            surface: &mut SurfaceState::default(),
+        };
+        let mut stream = Stream {
+            right: Some(42),
+            ..Default::default()
+        };
+        let mut sync = event(0, &[1]);
+        sync.object = SYNC;
+        router.route_in(&storage, &sync, 0, &mut stream).unwrap();
+        let mut caps = event(0, &[2]);
+        caps.object = router.seat.id.unwrap();
+        router.route_in(&storage, &caps, 0, &mut stream).unwrap();
+        let mut map = event(0, &[1]);
+        map.object = router.seat.keyboard.unwrap();
+        assert!(router.route_in(&storage, &map, 0, &mut stream).is_err());
+        assert_eq!(stream.pops, 0);
+        map.payload.extend_from_slice(&7u32.to_ne_bytes());
+        assert!(matches!(router.route_in(&storage, &map, 0, &mut stream),
+            Ok(Route::Deliver(Handled::Keyboard(KeyboardEvent::Keymap(Err(error))))) if error == "invalid keymap"));
+        assert_eq!(stream.pops, 1);
+        let board = Board::Clipboard;
+        let source = router
+            .seat
+            .selections
+            .publish_in(&storage, router.objects, board, 3, |_| Ok(()))
+            .unwrap();
+        let mut body = crate::wire::Builder::new();
+        body.string("text/plain").unwrap();
+        let mut bytes = body.message(source, board.send()).unwrap();
+        let send = crate::wire::take(&mut bytes).unwrap().unwrap();
+        stream.right = Some(43);
+        assert!(matches!(
+            router.route_in(&storage, &send, 0, &mut stream),
+            Ok(Route::Deliver(Handled::Clipboard(ClipboardEvent::Send(43))))
+        ));
+        let mut cancel = event(2, &[]);
+        cancel.object = source;
+        assert!(matches!(
+            router.route_in(&storage, &cancel, 0, &mut stream),
+            Ok(Route::Deliver(Handled::Clipboard(
+                ClipboardEvent::Cancelled
+            )))
+        ));
+        assert_eq!(router.seat.selections.source(board), None);
+        stream.right = Some(44);
+        assert!(matches!(
+            router.route_in(&storage, &send, 0, &mut stream),
+            Ok(Route::Deliver(Handled::Done))
+        ));
+        assert_eq!((stream.pops, stream.right), (3, None));
+    }
+
     #[test]
     fn routing_consumes_valid_callbacks_and_cursor_releases_once() {
         let storage = td_alloc::Alloc::UNLIMITED;
@@ -1878,31 +2006,31 @@ mod tests {
         let mut message = event(0, &[]);
         message.object = frame;
         assert!(router
-            .route_in::<()>(&storage, &message, |_| Ok(()))
+            .route_in(&storage, &message, 0, &mut Stream::default())
             .is_err());
         assert_eq!(router.presentation.callback, Some(frame));
         message.payload = 1u32.to_ne_bytes().to_vec();
         assert!(matches!(
-            router.route_in::<()>(&storage, &message, |_| Ok(())),
+            router.route_in(&storage, &message, 0, &mut Stream::default()),
             Ok(Route::Deliver(Handled::FrameDone))
         ));
         assert_eq!(router.presentation.callback, None);
         assert_eq!(router.objects.get(frame), Some(Kind::Retired));
         assert!(router
-            .route_in::<()>(&storage, &message, |_| Ok(()))
+            .route_in(&storage, &message, 0, &mut Stream::default())
             .is_err());
         message.object = buffer;
         assert!(router
-            .route_in::<()>(&storage, &message, |_| Ok(()))
+            .route_in(&storage, &message, 0, &mut Stream::default())
             .is_err());
         message.payload.clear();
         assert!(matches!(
-            router.route_in::<()>(&storage, &message, |_| Ok(())),
+            router.route_in(&storage, &message, 0, &mut Stream::default()),
             Ok(Route::Deliver(Handled::Done))
         ));
         assert_eq!(
             router
-                .route_in::<()>(&storage, &message, |_| Ok(()))
+                .route_in(&storage, &message, 0, &mut Stream::default())
                 .unwrap_err(),
             "unexpected cursor buffer release"
         );
@@ -1922,11 +2050,13 @@ mod tests {
         };
         let mut sync = event(0, &[1]);
         sync.object = SYNC;
-        router.route_in::<()>(&storage, &sync, |_| Ok(())).unwrap();
+        router
+            .route_in(&storage, &sync, 0, &mut Stream::default())
+            .unwrap();
         let mut caps = event(0, &[1]);
         caps.object = router.seat.id.unwrap();
         assert!(matches!(
-            router.route_in::<()>(&storage, &caps, |_| Ok(())),
+            router.route_in(&storage, &caps, 0, &mut Stream::default()),
             Ok(Route::Deliver(Handled::Capabilities {
                 pointer: true,
                 keyboard: false
@@ -1935,21 +2065,25 @@ mod tests {
         let mut enter = event(0, &[42, SURFACE, 0, 0]);
         enter.object = router.seat.pointer.unwrap();
         assert!(matches!(
-            router.route_in::<()>(&storage, &enter, |_| Ok(())),
+            router.route_in(&storage, &enter, 0, &mut Stream::default()),
             Ok(Route::ShowCursor(Handled::Pointer(
                 crate::pointer::Event::Enter { serial: 42, .. }
             )))
         ));
         assert_eq!(router.seat.enter, Some(42));
         caps.payload = 0u32.to_ne_bytes().to_vec();
-        router.route_in::<()>(&storage, &caps, |_| Ok(())).unwrap();
+        router
+            .route_in(&storage, &caps, 0, &mut Stream::default())
+            .unwrap();
         assert!(matches!(
-            router.route_in::<()>(&storage, &enter, |_| Ok(())),
+            router.route_in(&storage, &enter, 0, &mut Stream::default()),
             Ok(Route::Deliver(Handled::Done))
         ));
         assert_eq!(router.seat.enter, None);
         enter.payload.clear();
-        assert!(router.route_in::<()>(&storage, &enter, |_| Ok(())).is_err());
+        assert!(router
+            .route_in(&storage, &enter, 0, &mut Stream::default())
+            .is_err());
     }
 
     #[test]
@@ -1965,29 +2099,30 @@ mod tests {
         };
         let mut ping = event(0, &[27]);
         ping.object = WM;
-        assert!(router.route_in::<()>(&storage, &ping, |_| Ok(())).is_err());
+        assert!(router
+            .route_in(&storage, &ping, 0, &mut Stream::default())
+            .is_err());
         let mut sync = event(0, &[1]);
         sync.object = SYNC;
         assert!(matches!(
-            router.route_in::<()>(&storage, &sync, |_| Ok(())),
+            router.route_in(&storage, &sync, 0, &mut Stream::default()),
             Ok(Route::Deliver(Handled::Bound))
         ));
-        let mut sent = 0;
-        let result = router.route_in::<()>(&storage, &ping, |request| {
-            sent += 1;
-            assert_eq!(request, Request::Words(WM, 3, &[27]));
-            Err("transport".into())
-        });
-        assert_eq!(sent, 1);
+        let mut stream = Stream {
+            fail_pong: true,
+            ..Default::default()
+        };
+        let result = router.route_in(&storage, &ping, 0, &mut stream);
+        assert_eq!(stream.sent, 1);
         assert_eq!(result.unwrap_err(), "transport");
         let mut format = event(0, &[0]);
         format.object = SHM;
         assert!(matches!(
-            router.route_in::<()>(&storage, &format, |_| Ok(())),
+            router.route_in(&storage, &format, 0, &mut Stream::default()),
             Ok(Route::ShowCursor(Handled::Done))
         ));
         assert!(matches!(
-            router.route_in::<()>(&storage, &format, |_| Ok(())),
+            router.route_in(&storage, &format, 0, &mut Stream::default()),
             Ok(Route::Deliver(Handled::Done))
         ));
     }

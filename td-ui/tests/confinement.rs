@@ -125,11 +125,11 @@ fn source_inventory_and_shared_mounts_are_closed() {
         assert_eq!(
             text.matches(".pop_descriptor()").count(),
             match name.as_str() {
-                "client.rs" => 3,
+                "client.rs" => 2,
                 "wayland.rs" => 1,
                 _ => 0,
             },
-            "pops: the transport's own test, the client's accessor, keymap reader and send: {name}"
+            "pops: the transport's own test, the client's accessor and router adapter: {name}"
         );
         for support in [".unconfigure(", ".input_mut(", ".generation_for_test("] {
             assert_eq!(
@@ -574,20 +574,14 @@ fn complete_raw_layer_and_its_sole_caller_are_pinned() {
     let client = client.split("#[cfg(test)]").next().unwrap();
     assert_eq!(
         client.matches(".pop_descriptor()").count(),
-        3,
-        "the consumer's pop, the keymap consumer and the send"
+        2,
+        "the consumer's pop and the router's stream"
     );
-    assert_eq!(
-        client
-            .matches("outcome(board, ClipboardEvent::Send(right))")
-            .count(),
-        1
+    assert!(
+        compact(client).contains("fnpop_right(&mutself)->Option<OwnedFd>{self.0.pop_descriptor()}")
     );
-    assert_eq!(client.matches("ClipboardEvent::Send(").count(), 1);
     assert_eq!(client.matches("read_keymap").count(), 2);
-    assert!(compact(client).contains(
-        "self.seat.keys.dispatch_in(&EVENT_STORAGE,message,self.seat.keyboard,now,||self.connection.pop_descriptor(),read_keymap,)?"
-    ));
+    assert!(compact(client).contains("fnkeymap(right:OwnedFd,format:u32,size:u32)->Result<Keymap>{read_keymap(right,format,size)}"));
     assert_eq!(client.matches("File::from(fd)").count(), 1);
     assert_eq!(client.matches("td_widgets::client::keymap_in(").count(), 1);
     assert!(client.contains("file.read_exact_at(bytes, 0)"));
@@ -596,6 +590,18 @@ fn complete_raw_layer_and_its_sole_caller_are_pinned() {
         .split("#[cfg(test)]")
         .next()
         .unwrap();
+    let routed = compact(policy);
+    assert_eq!(policy.matches(".pop_right()").count(), 2);
+    assert!(routed.contains("self.seat.keys.dispatch_in(admission,message,self.seat.keyboard,now,||stream.pop_right(),S::keymap,)?"));
+    assert!(routed.contains("board.route_source_in(admission,message,live,||stream.pop_right())?"));
+    assert_eq!(
+        policy
+            .matches("outcome(board, ClipboardEvent::Send(right))")
+            .count(),
+        1
+    );
+    assert_eq!(policy.matches("ClipboardEvent::Send(").count(), 1);
+    assert!(!client.contains("ClipboardEvent::Send("));
     assert_eq!(policy.matches("read(right, format, size)").count(), 1);
     assert_eq!(policy.matches("Keymap::parse(source)").count(), 1);
     assert!(policy.contains("if size == 0 || size > 1024 * 1024 {"));
