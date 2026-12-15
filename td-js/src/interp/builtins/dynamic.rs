@@ -180,6 +180,21 @@ impl Engine {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_script(&mut self, h: &mut dyn Host, v: Value) -> X<Value> {
+        self.allow_dynamic(h)?;
+        self.rooted(|e| {
+            let s = e.flat_string(h, v)?;
+            let mut text = e.text_buffer()?;
+            e.append_string(h, &mut text, s)?;
+            let source = e.encode_text(h, &text)?;
+            let program = e.compile_dynamic(&source, false, false, false)?;
+            let stop = e.heap.frames.len();
+            e.install(program)?;
+            e.run_nested(h, stop)
+        })
+    }
+
     pub(crate) fn perform_eval(
         &mut self,
         h: &mut dyn Host,

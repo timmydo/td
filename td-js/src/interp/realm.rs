@@ -769,3 +769,23 @@ fn describe_symbol(name: &str, out: &mut [u8; 32]) -> usize {
     }
     n
 }
+
+#[cfg(test)]
+impl Engine {
+    pub(crate) fn install_test262(&mut self) -> X<()> {
+        let global = self.intr_obj(I::Global)?;
+        let host = self.namespace(global, "$262")?;
+        let key = self.key(K::Str("global"))?;
+        self.heap
+            .define_own(host, key, global.into(), Attrs::DEFAULT)?;
+        for (name, native) in [
+            ("gc", Native::TestGc),
+            ("evalScript", Native::TestScript),
+            ("detachArrayBuffer", Native::TestDetach),
+        ] {
+            let key = self.key(K::Str(name))?;
+            self.put_native(host, key, native, METHOD)?;
+        }
+        Ok(())
+    }
+}

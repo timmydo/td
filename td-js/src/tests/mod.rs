@@ -11,6 +11,9 @@ mod heap;
 mod interp;
 mod mutator;
 mod run;
+#[path = "../../../engine/src/sha256.rs"]
+mod sha256;
+mod test262;
 mod tree;
 mod value;
 

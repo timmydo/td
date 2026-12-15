@@ -5,7 +5,7 @@ for the core subset ("Parser"), the values, heap and collector
 ("Values and the heap", "Collection", "Strings"), and the compiler,
 validator and interpreter for the core subset ("Compiler",
 "Interpreter", "Bounded work", "The host") and the core built-ins
-("Built-ins") are built, each passage
+("Built-ins") and test262 runner ("Testing") are built, each passage
 saying what is still to come.**
 Every other passage states the target contract of td's own JavaScript
 engine and the web bindings td-web runs it through; "Stages" gives the
@@ -714,8 +714,9 @@ As built:
 - **Number** (§21.1) also has its constants, predicates, formatting
   methods and `parseInt` and `parseFloat`, the same functions as the
   globals. The global `isNaN` and `isFinite` coerce their arguments.
-  Formatting rounds once from the exact finite decimal expansion,
-  using at most 768 significant digits in fixed storage.
+  Specified precision rounds once from the exact finite decimal
+  expansion, using at most 768 significant digits in fixed storage.
+  Default en-US grouping rounds the shortest form to three places.
 - **Math** (§21.3): constants and functions, including `random` from
   the top 53 bits of a fresh host word, separate from the hash key.
 - **String** (§22.1): `fromCharCode`, `fromCodePoint`, `raw`, indexed
@@ -1540,19 +1541,18 @@ landing that builds its part:
 fixtures, each citing the specification section it holds, as td-html's
 do (td-html/DESIGN.md, "Test contract and work order").
 
-- **test262**, ECMAScript's conformance suite, pinned by its upstream
-  archive URL at a commit and its SHA-256 as a source pin read only by
-  td-js's conformance and fuzzing checks, as OpenSSH's pin serves only
-  td-ssh-test's peer (UPDATING.md, "Source pins"): never shipped, never
-  an input to a shipped output (TRUST.md, "Pinned upstream data"). A
-  runner td-js writes, over std, gives it the host test262 asks for
-  (`$262` with `evalScript`, `detachArrayBuffer` and `gc`; `print`;
-  `$DONE` for async tests) and reads each test's front matter. It runs
-  the suite but `intl402`, `staging` and the tests of features left out
-  ("Scope"), against expectations committed beside the crate: a test
-  that newly fails is red, and one that newly passes is red too until
-  the expectations say so, so the file always says exactly where td-js
-  stands.
+- **test262** is a separate, explicitly invoked offline check against
+  the upstream pin in TEST262.md. Ordinary tests check runner behavior
+  and ledger structure without the corpus.
+  Only the test build loads the corpus (TRUST.md, "Pinned upstream
+  data"). Its host supplies `print`, `$262.global`, `$262.evalScript`
+  and `$262.gc`. Buffer detachment rejects non-buffers until typed
+  arrays land. The async harness reports `$DONE` through print.
+  The runner accounts for modules and missing async completions
+  separately pending those language stages. It skips `intl402`,
+  `staging` and the features excluded in "Scope". Each file and mode
+  has a committed expectation. Both gains and losses fail the check
+  until reviewed. An engine fault always fails it.
 - **Fuzzing**, by generators td writes, seeded: grammar-based programs,
   mutations of test262's tests, and parse-print-parse round trips. The
   checks run each with fixed seeds; longer runs are by hand, in agent

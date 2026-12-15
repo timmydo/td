@@ -18,12 +18,18 @@ macro_rules! natives {
         #[repr(u32)]
         pub(crate) enum Native {
             $($variant,)*
+            #[cfg(test)] TestGc,
+            #[cfg(test)] TestScript,
+            #[cfg(test)] TestDetach,
         }
 
         /// Each built-in's function `name`, `length` and whether it has
         /// [[Construct]], in `Native`'s order.
         pub(crate) const TABLE: &[(Native, &str, u8, bool)] = &[
             $((Native::$variant, $name, $length, $ctor),)*
+            #[cfg(test)] (Native::TestGc, "gc", 0, false),
+            #[cfg(test)] (Native::TestScript, "evalScript", 1, false),
+            #[cfg(test)] (Native::TestDetach, "detachArrayBuffer", 1, false),
         ];
     };
 }
@@ -375,8 +381,18 @@ impl Engine {
             | N::GlobalIsFinite => self.numeric_builtin(host, n, &a),
             N::JsonParse
             | N::JsonStringify => self.json_builtin(host, n, &a),
+            #[cfg(test)]
+            N::TestGc => {
+                self.heap.collect()?;
+                Ok(Value::UNDEFINED)
+            }
+            #[cfg(test)]
+            N::TestScript => self.test_script(host, self.arg(&a, 0)?),
+            #[cfg(test)]
+            N::TestDetach => Err(self.type_error("Expected an ArrayBuffer")),
             N::Eval => self.perform_eval(host, self.arg(&a, 0)?, false),
             N::Noop => Ok(Value::UNDEFINED),
+
             N::Print => self.print(host, &a),
             N::ThrowTypeError => Err(self.type_error(
                 "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them",

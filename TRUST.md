@@ -191,9 +191,9 @@ those programs' local source, not a seed. Adding a pin of
 this class is a reviewed pin; data a td program would execute or load as
 code belongs to no class here and needs an amendment to this file.
 One such amendment is test corpora a td-built interpreter executes
-only in its own checks, td-sh's vendored Oils spec scripts and, to
-come, ECMAScript's test262 (td-sh/spec/README, td-js/DESIGN.md
-"Testing"), taken into this class though they are code: committed byte
+only in its own checks, td-sh's vendored Oils spec scripts and
+ECMAScript's test262 (td-sh/spec/README, td-js/TEST262.md), taken
+into this class though they are code: committed byte
 for byte with their pin, or a source pin only those checks read, never
 an input to a shipped output, never shipped, and executed by nothing
 but the interpreter under test.
