@@ -168,6 +168,7 @@ fn only_the_kvm_module_owns_raw_resources() {
             "user_tcp.rs",
             "vbe.rs",
             "virtio.rs",
+            "vm_port.rs",
             "xhci.rs"
         ]
         .map(String::from)

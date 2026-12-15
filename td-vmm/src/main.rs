@@ -27,6 +27,7 @@ mod user_net;
 mod user_tcp;
 mod vbe;
 mod virtio;
+mod vm_port;
 mod xhci;
 
 use std::{
@@ -112,7 +113,7 @@ fn run() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
     let usage = || {
         invalid(
-            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO [--cdrom-bus ahci] | --usb-ro RAW | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--install-bus virtio|nvme|ahci] [--net isolated|user|pair-server|pair-client|feed-guest|feed-server] [--dns ADDRESS] [--cloud azure|ec2] [--endpoint-dir DIR DEVICE INODE] [--control SOCKET] [--sound silent|NEW-WAV (up to twice)] [--sound-hotplug SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--pointer SOCKET] [--serial-input SOCKET] [--acpi] [--tpm STATE] [--side-serial FILE] [--cut-at LINE] [--rtc-base YYYY-MM-DDTHH:MM:SSZ] [--memory-mib 256..16384] [--cpus 1..8]",
+            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO [--cdrom-bus ahci] | --usb-ro RAW | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--install-bus virtio|nvme|ahci] [--net isolated|user|pair-server|pair-client|feed-guest|feed-server] [--dns ADDRESS] [--cloud azure|ec2] [--endpoint-dir DIR DEVICE INODE] [--control SOCKET] [--sound silent|NEW-WAV (up to twice)] [--sound-hotplug SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--pointer SOCKET] [--vm-port SOCKET] [--serial-input SOCKET] [--acpi] [--tpm STATE] [--side-serial FILE] [--cut-at LINE] [--rtc-base YYYY-MM-DDTHH:MM:SSZ] [--memory-mib 256..16384] [--cpus 1..8]",
         )
     };
     let first = args.next().ok_or_else(usage)?;
@@ -133,6 +134,7 @@ fn run() -> io::Result<()> {
     let mut sound = [None, None];
     let mut hotplug = None;
     let mut pointer = None;
+    let mut vm_port = None;
     let mut keyboard = None;
     let mut serial_input = None;
     let mut cpus = None;
@@ -224,6 +226,8 @@ fn run() -> io::Result<()> {
             keyboard = Some(path);
         } else if flag == "--pointer" && pointer.is_none() {
             pointer = Some(path);
+        } else if flag == "--vm-port" && vm_port.is_none() {
+            vm_port = Some(path);
         } else if flag == "--sound-hotplug" && hotplug.is_none() {
             hotplug = Some(path);
         } else if flag == "--sound" {
@@ -317,6 +321,13 @@ fn run() -> io::Result<()> {
         interface,
         bytes.min(boot::LOW_LIMIT),
     )?;
+    if vm_port.is_some() {
+        bus.vm_port = Some(modern::Function::with_backend(
+            vm_port::Port::default(),
+            bytes.min(boot::LOW_LIMIT),
+            0xe000_3000,
+        ));
+    }
     if pointer.is_some() {
         bus.pointer = Some(modern::Function::with_backend(
             pointer::Tablet::default(),
@@ -400,6 +411,7 @@ fn run() -> io::Result<()> {
             serial_input: endpoint(&serial_input)?,
             hotplug: endpoint(&hotplug)?,
             pointer: endpoint(&pointer)?,
+            vm_port: endpoint(&vm_port)?,
         },
         tpm,
         acpi.then_some(cpus),

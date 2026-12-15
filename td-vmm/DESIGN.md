@@ -75,6 +75,32 @@ the bus lock the monitor writes to posted event buffers and signals the
 shared IRQ 11. It waits for room for a whole report, drops input when the
 driver is disabled, and never opens a host input device.
 
+`--vm-port SOCKET` adds a modern virtio console device in PCI slot 10.
+It requires MULTIPORT and exposes one named serial port, `org.td.vm.1`,
+independent of the UARTs. Queues 2 and 3 carry control messages. The
+device announces port zero on device readiness and sends its name and
+host-open status on port readiness. It never designates a system console.
+Without the option there is no such device or socket.
+
+The host end is a relay listening on a private mode-0600 Unix stream
+socket. It stays open to the guest between supervisor conversations.
+Until the guest opens the port the relay closes incoming connections.
+Each pass accepts up to 16 connections and keeps only the last accepted.
+Replacement, observed disconnect, guest close, loss of bus mastering and
+reset discard staged bytes. Disconnect is detected on the next socket
+read or write. Already read input can still reach the guest after a
+timeout, even if it was waiting for receive buffers. With no client the
+relay consumes and discards guest output. The supervisor and compositor
+own framing, request IDs and timeouts (`td-vm/DESIGN.md`).
+
+One worker polls the socket without blocking outside the bus lock.
+Under that lock it serves at most one chain each on queues 0 (guest
+receive) and 1 (guest transmit) per pass, using the shared IRQ 11.
+It holds up to 4096 bytes from the host and one guest write of at most
+131,200 bytes. Partial transfers retain their suffix and stop further
+reads in that direction until there is room. The worker sleeps 5 ms
+when neither data queue makes progress.
+
 With either boot path, `--keyboard SOCKET` attaches one untranslated AT
 keyboard on i8042 ports 0x60/0x64, IRQ 1. The Linux atkbd driver
 registers a normal evdev keyboard. Each datagram at the private
@@ -851,7 +877,7 @@ port and MMIO exits across vCPUs. Guest execution proceeds on other
 cores while an exit is handled. On a multicore machine the first
 vCPU to finish terminates the monitor process, including peers that
 may remain halted inside KVM. Reset and soft-off flush the console.
-A disk operation still in flight at reset may be incomplete. The audio clock, the storage worker and the link, PCIe slot, keyboard, pointer and serial receivers can set their respective VM IRQ levels. The registered RAM mapping outlives
+A disk operation still in flight at reset may be incomplete. The audio clock, the storage worker and the link, PCIe slot, keyboard, pointer, VM port and serial receivers can set their respective VM IRQ levels. The registered RAM mapping outlives
 the VM and all vCPU descriptors. Userspace borrows RAM before registration and the
 vCPU run page between synchronous runs. All exit-data ranges are checked
 against the mapping. The optional disk is an explicitly named regular file.
@@ -865,8 +891,9 @@ and its connect threads open host TCP and UDP sockets through `std`,
 adding no raw call. Virtio, NVMe, AHCI and USB
 storage use positioned reads and writes on the memory file. The
 playback timer serves
-the transmit queue and the pointer receiver serves the event queue
-concurrently with guest execution. Other queues run on vCPU exits. The
+the sound transmit queue, the pointer receiver serves the event queue
+and the VM port relay serves its data queues concurrently with guest
+execution. Other queues run on vCPU exits. The
 display worker reads only the direct-boot framebuffer aperture or the
 dedicated firmware video buffer through a cloned descriptor. A client supplies no address or length. No
 Rust slice aliases memory registered with KVM. The syscall inventory is recorded in

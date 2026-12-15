@@ -131,6 +131,7 @@ pub(super) struct Bus {
     next_disk: usize,
     slots: [Option<Device>; 3],
     pub(super) pointer: Option<crate::pointer::Device>,
+    pub(super) vm_port: Option<crate::vm_port::Device>,
     pub(super) port_slot: Option<crate::pcie::Port>,
     pub(super) sound: [Option<crate::sound::Device>; 2],
     storage: [Option<Storage>; 2],
@@ -302,6 +303,7 @@ impl Bus {
             usb,
             sound: [None, None],
             pointer: None,
+            vm_port: None,
             port_slot: None,
             address: 0,
             firmware: false,
@@ -442,8 +444,8 @@ impl Bus {
 
     // A receive thread can wake a halted vCPU. It never touches the
     // network's descriptor rings: the vCPU thread does, when it exits to
-    // inspect the interrupt. The pointer, sound and storage workers serve
-    // their own devices' rings.
+    // inspect the interrupt. The pointer, sound, VM port and storage
+    // workers serve their own devices' rings.
     pub(super) fn stage(&mut self, frame: &[u8]) {
         let Some(Some(device)) = self.slots.last() else {
             return;
@@ -557,6 +559,7 @@ impl Bus {
             source(c.as_ref().is_some_and(|c| c.interrupt()));
         }
         source(self.usb.as_ref().is_some_and(|c| c.interrupt()));
+        source(self.vm_port.as_ref().is_some_and(|p| p.interrupt()));
         bits
     }
 
@@ -571,6 +574,7 @@ impl Bus {
         if self.slots.iter().all(Option::is_none)
             && self.sound.iter().all(Option::is_none)
             && self.pointer.is_none()
+            && self.vm_port.is_none()
             && self.storage.iter().all(Option::is_none)
             && self.usb.is_none()
         {
@@ -604,6 +608,11 @@ impl Bus {
                         controller.config(offset, word, read)?;
                     } else if let Some(Some(device)) = self.slots.get_mut(index) {
                         device.config(offset, word, read)?;
+                    }
+                }
+                0x80005000 => {
+                    if let Some(port) = &mut self.vm_port {
+                        port.config(offset, word, read, mem)?;
                     }
                 }
                 0x80004800 => {

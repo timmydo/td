@@ -49,7 +49,11 @@ a terminal exit and process termination. CPU startup and entry failures
 take the same lock before terminating. The optional pointer receiver
 writes complete virtio-input events into bounds-checked guest buffers
 through the RAM file under the bus lock. It borrows the VM descriptor
-for IRQ 11 and never receives the vCPU. The storage worker serves a
+for IRQ 11 and never receives the vCPU. The optional VM port relay
+also borrows only the VM and RAM descriptors. It exchanges bytes with
+its nonblocking host socket outside the bus lock. Under the lock it
+transfers bounded data through the RAM file and drives IRQ 11 while
+the driver is ready and bus mastering enabled. The storage worker serves a
 notified virtio disk queue: under the bus lock it copies the queue's
 ring and cursor and duplicates the disk's descriptor, then reads
 descriptors, transfers sectors and writes used entries through the RAM

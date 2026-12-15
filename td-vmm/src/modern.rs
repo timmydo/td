@@ -7,6 +7,8 @@ use std::{fs::File, io};
 
 pub(super) trait Backend<const N: usize> {
     const ID: u16;
+    /// Device-specific feature bits required in addition to VERSION_1.
+    const REQUIRED: u32 = 0;
     const CLASS: [u8; 4];
     const CONFIG_LEN: usize;
     fn config(&mut self, offset: usize, data: &mut [u8], write: bool);
@@ -235,11 +237,12 @@ impl<B: Backend<N>, const N: usize> Function<B, N> {
         }
         if !write {
             let mut cfg = [0; 0x101];
-            store(
-                &mut cfg,
-                4,
-                &u32::from(self.feature_select == 1).to_le_bytes(),
-            )?;
+            let features = match self.feature_select {
+                0 => B::REQUIRED,
+                1 => 1,
+                _ => 0,
+            };
+            store(&mut cfg, 4, &features.to_le_bytes())?;
             store(&mut cfg, 0, &self.feature_select.to_le_bytes())?;
             store(&mut cfg, 8, &self.driver_select.to_le_bytes())?;
             if let Some(features) = self.negotiated.get(self.driver_select as usize) {
@@ -281,7 +284,7 @@ impl<B: Backend<N>, const N: usize> Function<B, N> {
             }
             (20, 1) => {
                 let mut status = value(data)? as u8;
-                if status & 8 != 0 && self.negotiated != [0, 1] {
+                if status & 8 != 0 && self.negotiated != [B::REQUIRED, 1] {
                     status &= !8;
                 }
                 self.status = status;

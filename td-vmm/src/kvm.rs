@@ -533,6 +533,11 @@ pub(super) fn execute(
         .transpose()?;
     let receiver = bus.receiver()?;
     let router = bus.router();
+    let vm_listener = endpoints
+        .vm_port
+        .as_ref()
+        .map(crate::vm_port::listen)
+        .transpose()?;
     let pointer_socket = endpoints
         .pointer
         .as_ref()
@@ -599,6 +604,14 @@ pub(super) fn execute(
                     set_irq(&vm, [4, u32::from(level)])
                 }) {
                     eprintln!("td-vmm: serial receiver: {e}");
+                    std::process::exit(1);
+                }
+            })?;
+        }
+        if let Some(listener) = vm_listener {
+            std::thread::Builder::new().spawn_scoped(scope, || {
+                if let Err(e) = shared.vm_port(listener, &vm, mem) {
+                    eprintln!("td-vmm: VM port: {e}");
                     std::process::exit(1);
                 }
             })?;
@@ -721,6 +734,38 @@ impl SharedBus {
         self.bus
             .lock()
             .map_err(|_| invalid("virtio bus lock poisoned"))
+    }
+    fn vm_port(
+        &self,
+        listener: std::os::unix::net::UnixListener,
+        vm: &File,
+        mem: &File,
+    ) -> io::Result<()> {
+        let mut relay = crate::vm_port::Relay::new();
+        while !self.stopped.load(std::sync::atomic::Ordering::Acquire) {
+            {
+                let bus = self.lock()?;
+                let Some(port) = &bus.vm_port else {
+                    return Ok(());
+                };
+                relay.synchronize(port);
+            }
+            relay.poll(&listener)?;
+            let mut bus = self.lock()?;
+            let before = bus.irq();
+            let Some(port) = &mut bus.vm_port else {
+                return Ok(());
+            };
+            let progress = relay.transfer(port, mem)?;
+            if before != bus.irq() {
+                set_irq(vm, bus.irq())?;
+            }
+            drop(bus);
+            if !progress {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        Ok(())
     }
     fn pointer(
         &self,
@@ -1088,6 +1133,9 @@ fn handle_exit(
                 let deadline = bus.sound_deadline();
                 bus.sound_access(addr, data, write != 0, mem)?;
                 bus.storage_access(addr, data, write != 0, mem)?;
+                if let Some(port) = &mut bus.vm_port {
+                    port.access(addr, data, write != 0, mem)?;
+                }
                 if let Some(pointer) = &mut bus.pointer {
                     pointer.access(addr, data, write != 0, mem)?;
                     if write != 0 {
