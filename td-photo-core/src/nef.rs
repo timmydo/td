@@ -6,7 +6,8 @@
 //! allocation or indexes a buffer. Nothing here reads a file, the
 //! environment or a clock.
 
-use std::fmt;
+use core::fmt;
+use td_std::prelude::*;
 
 use crate::tiff::{self, kind, tag, Endian, Entry, Ifd, Reader, Visited};
 
@@ -80,7 +81,7 @@ impl fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Channel {

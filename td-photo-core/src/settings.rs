@@ -3,7 +3,8 @@
 //! between sessions. Bytes come in, text goes out; `main` reads and
 //! writes the file.
 
-use std::fmt;
+use core::fmt;
+use td_std::prelude::*;
 
 use crate::image::MAX_AXIS;
 use crate::jpeg::QUALITY;
@@ -105,7 +106,7 @@ impl fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 
 const FORMAT_KEY: &str = "format";
 const QUALITY_KEY: &str = "quality";
@@ -161,7 +162,7 @@ impl Settings {
         if bytes.len() > MAX_BYTES {
             return Err(Error::TooLong);
         }
-        let text = std::str::from_utf8(bytes).map_err(|_| Error::Utf8)?;
+        let text = core::str::from_utf8(bytes).map_err(|_| Error::Utf8)?;
         let mut lines = text.lines();
         if lines.next() != Some(HEADER) {
             return Err(Error::Header);
@@ -173,19 +174,19 @@ impl Settings {
             let (key, value) = line.split_once(' ').ok_or(Error::Line(number))?;
             match key {
                 FORMAT_KEY => {
-                    if std::mem::replace(&mut format, true) {
+                    if core::mem::replace(&mut format, true) {
                         return Err(Error::Repeated(FORMAT_KEY));
                     }
                     settings.format = parse_format(value).ok_or(Error::Value(FORMAT_KEY))?;
                 }
                 QUALITY_KEY => {
-                    if std::mem::replace(&mut quality, true) {
+                    if core::mem::replace(&mut quality, true) {
                         return Err(Error::Repeated(QUALITY_KEY));
                     }
                     settings.quality = parse_quality(value).ok_or(Error::Value(QUALITY_KEY))?;
                 }
                 LONG_EDGE_KEY => {
-                    if std::mem::replace(&mut long_edge, true) {
+                    if core::mem::replace(&mut long_edge, true) {
                         return Err(Error::Repeated(LONG_EDGE_KEY));
                     }
                     settings.long_edge =

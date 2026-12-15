@@ -1,0 +1,28 @@
+[package]
+name = "td-photo-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Photo decoding, development and export over caller-supplied workers"
+
+[workspace]
+
+[package.metadata.td-gate]
+clippy-all-targets = true
+
+[dependencies]
+td-alloc = { path = "../td-alloc" }
+td-av1 = { path = "../td-av1" }
+td-civil = { path = "../td-civil" }
+td-jpeg = { path = "../td-jpeg" }
+td-math = { path = "../td-math" }
+td-std = { path = "../td-std" }
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"

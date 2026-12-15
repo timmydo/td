@@ -743,6 +743,7 @@ mod tests {
                 "td-pdf-paint",
                 "td-pdf-view",
                 "td-photo",
+                "td-photo-core",
                 "td-picture",
                 "td-pixels",
                 "td-png",

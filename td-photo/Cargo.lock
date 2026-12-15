@@ -96,11 +96,23 @@ version = "0.1.0"
 dependencies = [
  "td-alloc",
  "td-av1",
- "td-civil",
  "td-fs",
  "td-jpeg",
+ "td-photo-core",
  "td-test-compositor",
  "td-ui",
+]
+
+[[package]]
+name = "td-photo-core"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
+ "td-av1",
+ "td-civil",
+ "td-jpeg",
+ "td-math",
+ "td-std",
 ]
 
 [[package]]

@@ -2,7 +2,8 @@
 //! the rule that dates an import. Bytes and names come in, values and
 //! lines go out; `main` is where files are opened and written.
 
-use std::fmt;
+use core::fmt;
+use td_std::prelude::*;
 
 use crate::tiff::{tag, Reader};
 
@@ -97,7 +98,7 @@ impl fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 
 /// The keys this version knows. Any other key is kept verbatim.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -466,7 +467,7 @@ pub fn effective_look<'a>(own: Option<&'a str>, default: Option<&'a str>) -> Opt
 /// STEM` line, a look stem and not `NO_LOOK`; why it is refused
 /// otherwise.
 pub fn parse_default_look(bytes: &[u8]) -> Result<String, &'static str> {
-    let text = std::str::from_utf8(bytes).map_err(|_| "not UTF-8")?;
+    let text = core::str::from_utf8(bytes).map_err(|_| "not UTF-8")?;
     let mut lines = text.lines();
     if lines.next() != Some(DEFAULT_LOOK_HEADER) {
         return Err("first line is not `td-photo default-look 1`");
@@ -579,7 +580,7 @@ impl Sidecar {
         if bytes.len() > MAX_SIDECAR_BYTES {
             return Err(Error::TooLong);
         }
-        let text = std::str::from_utf8(bytes).map_err(|_| Error::Utf8)?;
+        let text = core::str::from_utf8(bytes).map_err(|_| Error::Utf8)?;
         // The newline ending the last line is not an empty line after it.
         let mut lines = text.strip_suffix('\n').unwrap_or(text).split('\n');
         if lines.next() != Some(SIDECAR_HEADER) {
@@ -1051,11 +1052,11 @@ pub fn roll_folder(taken: Option<&str>) -> String {
         return UNDATED.to_string();
     };
     let bytes = taken.as_bytes();
-    let number = |range: std::ops::Range<usize>| {
+    let number = |range: core::ops::Range<usize>| {
         bytes
             .get(range)
             .filter(|digits| digits.iter().all(u8::is_ascii_digit))
-            .and_then(|digits| std::str::from_utf8(digits).ok())
+            .and_then(|digits| core::str::from_utf8(digits).ok())
             .and_then(|digits| digits.parse::<u32>().ok())
     };
     let separator = |at: usize, byte: u8| bytes.get(at) == Some(&byte);

@@ -6,7 +6,7 @@ use crate::types::Recipe;
 /// face and its Wayland wire codec by relative `#[path]` and embeds the licence
 /// notices under `td-compositor/assets`, so those trees are staged beside
 /// td-photo and cargo compiles exactly what the crate names: the td-editor and
-/// td-taskmgr shape. Its lock lists only itself, td-alloc, td-av1, td-calendar, td-civil,
+/// td-taskmgr shape. Its lock lists only itself, td-photo-core, td-alloc, td-av1, td-calendar, td-civil,
 /// td-jpeg, td-std, td-ui, td-font, td-pixels, td-draw, td-keyboard, td-widgets, td-encoding, td-coverage and td-math (td-ui's) and
 /// the dev-only td-fs and
 /// td-test-compositor, each
@@ -18,6 +18,7 @@ pub fn recipe() -> Recipe {
     Recipe::rust("td-photo", "0.1.0")
         .local_source("td-photo")
         .local_source_trees(&[
+            "td-photo-core",
             "td-av1",
             "td-calendar",
             "td-civil",
@@ -57,6 +58,7 @@ mod tests {
         assert_eq!(
             r.local_source_trees,
             Some(vec![
+                "td-photo-core".into(),
                 "td-av1".into(),
                 "td-calendar".into(),
                 "td-civil".into(),

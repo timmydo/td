@@ -1625,7 +1625,7 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
 
     // The photo tool the same way: td-photo-test runs the static binary's
     // verbs over a synthetic frame in the sandbox.
-    if p.starts_with("td-photo/") && !p.contains("..") {
+    if (p.starts_with("td-photo/") || p.starts_with("td-photo-core/")) && !p.contains("..") {
         sel.add_preflight("cargo-test");
         sel.add_target("check");
         sel.add_target("recipe-checks");
@@ -11849,6 +11849,7 @@ mod tests {
             "td-photo/Cargo.lock",
             "td-photo/src/develop.rs",
             "td-photo/tests/nef.rs",
+            "td-photo-core/src/develop.rs",
         ] {
             let output = path_output(&root, path);
             assert!(

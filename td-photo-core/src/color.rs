@@ -3,7 +3,8 @@
 //! construction yields, and the sRGB transfer through a 65536-entry table.
 //! Nothing here reads a file, the environment or a clock.
 
-use std::fmt;
+use core::fmt;
+use td_std::prelude::*;
 
 pub type Matrix = [[f32; 3]; 3];
 
@@ -34,7 +35,7 @@ impl fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 
 pub fn multiply(a: &Matrix, b: &Matrix) -> Matrix {
     let mut out = [[0.0f32; 3]; 3];
@@ -118,7 +119,7 @@ pub fn srgb_encode(linear: f32) -> f32 {
     if x <= 0.003_130_8 {
         12.92 * x
     } else {
-        1.055 * x.powf(1.0 / 2.4) - 0.055
+        1.055 * td_math::f64::pow(f64::from(x), f64::from(1.0f32 / 2.4)) as f32 - 0.055
     }
 }
 

@@ -13,6 +13,7 @@
 
 use crate::nef::Facts;
 use crate::tiff::{kind, tag};
+use td_std::prelude::*;
 
 /// The longest text written, in bytes before its NUL.
 pub const MAX_TEXT: usize = 255;

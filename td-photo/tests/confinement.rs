@@ -2,8 +2,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 //! Source-level contracts the compiler cannot express: the crate's file
-//! inventory, that it forbids `unsafe` and declares the calendar and the
-//! toolkit as its only dependencies, that its pure modules reach no file,
+//! inventory, that it forbids `unsafe` and declares the photo core and the
+//! expected siblings, that its pure modules reach no file,
 //! environment, clock, network or process and the window opens no file,
 //! which files name which toolkit modules, that photo pixels reach a frame through one blitter,
 //! and the budgets DESIGN.md names, by value.
@@ -28,9 +28,10 @@ fn names(dir: &str, extension: &str) -> BTreeSet<String> {
         .collect()
 }
 
-const PURE: &[&str] = &[
+const PURE: &[&str] = &["av1.rs", "develop.rs", "image.rs", "jpeg.rs", "ui.rs"];
+const CORE: &[&str] = &[
+    "lib.rs",
     "auto.rs",
-    "av1.rs",
     "avif.rs",
     "camera.rs",
     "color.rs",
@@ -45,8 +46,14 @@ const PURE: &[&str] = &[
     "nef.rs",
     "settings.rs",
     "tiff.rs",
-    "ui.rs",
 ];
+
+fn modules_under_test() -> impl Iterator<Item = String> {
+    PURE.iter().map(|name| format!("src/{name}")).chain(
+        CORE.iter()
+            .map(|name| format!("../td-photo-core/src/{name}")),
+    )
+}
 
 #[test]
 fn source_inventory_is_closed() {
@@ -57,6 +64,11 @@ fn source_inventory_is_closed() {
         .map(|s| s.to_string())
         .collect();
     assert_eq!(names("src", "rs"), expected);
+    assert_eq!(
+        names("../td-photo-core/src", "rs"),
+        CORE.iter().map(|s| s.to_string()).collect()
+    );
+    assert!(!root().join("../td-photo-core/build.rs").exists());
     let tests: BTreeSet<String> = [
         "auto.rs",
         "av1.rs",
@@ -95,8 +107,17 @@ fn source_inventory_is_closed() {
 fn the_crate_forbids_unsafe_and_includes_nothing() {
     assert!(read("src/lib.rs").starts_with("#![forbid(unsafe_code)]"));
     assert!(read("src/main.rs").starts_with("#![forbid(unsafe_code)]"));
-    for name in PURE.iter().chain(["lib.rs", "main.rs", "window.rs"].iter()) {
-        let text = read(&format!("src/{name}")).replace("#![forbid(unsafe_code)]", "");
+    let core = read("../td-photo-core/src/lib.rs");
+    assert!(core.contains("#![forbid(unsafe_code)]"));
+    assert!(core.contains("#![cfg_attr(not(test), no_std)]"));
+    for name in
+        modules_under_test().chain(["src/lib.rs", "src/main.rs", "src/window.rs"].map(String::from))
+    {
+        let mut text = read(&name);
+        if name == "../td-photo-core/src/lib.rs" {
+            text = text.replacen("#![cfg_attr(not(test), no_std)]", "", 1);
+        }
+        let text = text.replace("#![forbid(unsafe_code)]", "");
         assert!(!text.contains("unsafe"), "{name} names unsafe");
         assert!(!text.contains("include!"), "{name} uses include!");
         assert!(!text.contains("include_bytes!"), "{name} embeds bytes");
@@ -112,9 +133,9 @@ fn the_manifest_declares_the_calendar_the_decoder_and_the_toolkit_and_joins_the_
     // The five siblings, in the one spelling the lock guard admits.
     assert!(
         manifest.contains(
-            "\n[dependencies]\ntd-alloc = { path = \"../td-alloc\" }\ntd-av1 = { path = \"../td-av1\" }\ntd-civil = { path = \"../td-civil\" }\ntd-jpeg = { path = \"../td-jpeg\" }\ntd-ui = { path = \"../td-ui\" }\n"
+            "\n[dependencies]\ntd-alloc = { path = \"../td-alloc\" }\ntd-av1 = { path = \"../td-av1\" }\ntd-jpeg = { path = \"../td-jpeg\" }\ntd-photo-core = { path = \"../td-photo-core\" }\ntd-ui = { path = \"../td-ui\" }\n"
         ),
-        "the allocation policy, AV1 arithmetic, civil calendar, JPEG decoder and toolkit by path"
+        "the allocation policy, AV1 arithmetic, photo core, JPEG decoder and toolkit by path"
     );
     // And the file helpers and the native harness, for the tests alone.
     assert!(
@@ -147,8 +168,16 @@ fn the_manifest_declares_the_calendar_the_decoder_and_the_toolkit_and_joins_the_
     ] {
         assert!(manifest.contains(&format!("{lint} = \"deny\"")), "{lint}");
     }
+    let core = read("../td-photo-core/Cargo.toml");
+    assert_eq!(core.matches("path =").count(), 6);
+    for dep in [
+        "td-alloc", "td-av1", "td-civil", "td-jpeg", "td-math", "td-std",
+    ] {
+        assert!(core.contains(&format!("{dep} = {{ path = \"../{dep}\" }}\n")));
+    }
     let lock = read("Cargo.lock");
-    assert_eq!(lock.matches("[[package]]").count(), 18);
+    assert!(lock.contains("name = \"td-photo-core\""));
+    assert_eq!(lock.matches("[[package]]").count(), 19);
     assert!(lock.contains("name = \"td-widgets\""));
     assert!(lock.contains("name = \"td-keyboard\""));
     assert!(lock.contains("name = \"td-pixels\""));
@@ -175,8 +204,8 @@ fn the_manifest_declares_the_calendar_the_decoder_and_the_toolkit_and_joins_the_
 
 #[test]
 fn pure_modules_reach_no_file_environment_clock_network_or_process() {
-    for name in PURE {
-        let text = read(&format!("src/{name}"));
+    for name in modules_under_test() {
+        let text = read(&name);
         for forbidden in [
             "std::fs",
             "std::env",
@@ -269,10 +298,10 @@ fn pure_modules_reach_no_file_environment_clock_network_or_process() {
     );
     // Only `develop` spreads work across threads, with scoped threads
     // that cannot outlive the call.
-    for name in PURE {
-        let text = read(&format!("src/{name}"));
+    for name in modules_under_test() {
+        let text = read(&name);
         let spawns = text.matches("thread::").count();
-        if *name == "develop.rs" {
+        if name == "src/develop.rs" {
             assert!(spawns > 0);
             assert!(!text.contains("thread::spawn("), "unscoped spawn");
             assert!(text.contains("thread::scope"));
@@ -310,9 +339,9 @@ fn the_toolkit_is_named_only_where_the_design_says() {
             .collect()
     }
     let set = |names: &[&str]| names.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
-    for name in PURE.iter().chain(["lib.rs"].iter()) {
-        let text = read(&format!("src/{name}"));
-        let expected = if *name == "ui.rs" {
+    for name in modules_under_test().chain([String::from("src/lib.rs")]) {
+        let text = read(&name);
+        let expected = if name == "src/ui.rs" {
             set(&[
                 "CELL_HEIGHT",
                 "CELL_WIDTH",
@@ -446,7 +475,7 @@ fn budgets_are_the_documented_values() {
     assert!(main.contains("const MAX_EXPORT_NAMES: u32 = 1000;"));
     let jpeg = read("src/jpeg.rs");
     assert!(jpeg.contains("crate::develop::bands("));
-    assert!(jpeg.contains("pub const QUALITY: u8 = 92;"));
+    assert!(read("../td-photo-core/src/jpeg.rs").contains("pub const QUALITY: u8 = 92;"));
     assert_eq!(td_photo::nef::MAX_RAW_SAMPLES, 128 << 20);
     assert_eq!(td_photo::nef::MAX_SUB_IFDS, 16);
     assert_eq!(td_photo::develop::MAX_THREADS, 16);

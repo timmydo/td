@@ -4,7 +4,8 @@
 //! expects, and the photo's Exif (`exif`) as a metadata item describing
 //! it. `av1` makes the picture; this wraps its OBUs.
 
-use crate::av1::{self, Geometry};
+use td_av1::intra::{self as av1, Geometry};
+use td_std::prelude::*;
 
 /// The picture item's identifier.
 const ITEM: u16 = 1;

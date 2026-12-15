@@ -115,7 +115,14 @@ fn the_srgb_transfer_is_monotone_with_pinned_endpoints() {
     assert_eq!(t.encode(MIDDLE_GREY), 119);
     let mut last = 0u8;
     for i in 0..=65535u32 {
-        let v = t.encode(i as f32 / 65535.0);
+        let x = i as f32 / 65535.0;
+        let v = t.encode(x);
+        let reference = if x <= 0.003_130_8 {
+            12.92 * x
+        } else {
+            1.055 * x.powf(1.0 / 2.4) - 0.055
+        };
+        assert_eq!(v, (reference * 255.0 + 0.5) as u8, "transfer at {i}");
         assert!(v >= last, "not monotone at {i}");
         last = v;
     }

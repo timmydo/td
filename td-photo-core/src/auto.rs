@@ -6,6 +6,7 @@
 use crate::color::{srgb_encode, LUMA};
 use crate::image::Rgb8;
 use crate::look::contrast_curve;
+use td_std::prelude::*;
 
 /// The exposure, in stops, a photo whose key is `KEY` is given.
 const BASE: f64 = 1.0;
@@ -51,6 +52,10 @@ pub struct Auto {
     pub contrast: i32,
 }
 
+fn log2(value: f64) -> f64 {
+    td_math::f64::ln(value) * core::f64::consts::LOG2_E
+}
+
 /// The sRGB decode of each 8-bit value.
 fn linear_table() -> [f64; 256] {
     let mut table = [0.0; 256];
@@ -59,7 +64,7 @@ fn linear_table() -> [f64; 256] {
         *slot = if v <= 0.040_45 {
             v / 12.92
         } else {
-            ((v + 0.055) / 1.055).powf(2.4)
+            td_math::f64::pow((v + 0.055) / 1.055, 2.4)
         };
     }
     table
@@ -99,11 +104,11 @@ pub fn choose(frame: &Rgb8) -> Option<Auto> {
     if luminance.is_empty() {
         return None;
     }
-    let log_sum: f64 = luminance.iter().map(|y| y.max(FLOOR).log2()).sum();
+    let log_sum: f64 = luminance.iter().map(|y| log2(y.max(FLOOR))).sum();
     let key = log_sum / luminance.len() as f64;
     let highlight = percentile(&mut luminance, HIGHLIGHT)?;
-    let stops = (BASE + ADAPT * (KEY.log2() - key)).min((HEADROOM / highlight.max(FLOOR)).log2());
-    let exposure = ((stops * 100.0).round() as i32).clamp(EXPOSURE.0, EXPOSURE.1);
+    let stops = (BASE + ADAPT * (log2(KEY) - key)).min(log2(HEADROOM / highlight.max(FLOOR)));
+    let exposure = (td_math::f64::round(stops * 100.0) as i32).clamp(EXPOSURE.0, EXPOSURE.1);
     contrast_for(&mut luminance, exposure)
 }
 
@@ -123,7 +128,7 @@ pub fn choose_spot(frame: &Rgb8, x: u32, y: u32, unit: u32) -> Option<Auto> {
     if luminance.len() != w.checked_mul(h)? {
         return None;
     }
-    let side = ((SPOT * w.max(h) as f64).round() as usize).max(1);
+    let side = (td_math::f64::round(SPOT * w.max(h) as f64) as usize).max(1);
     let centre = |f: u32, n: usize| {
         ((u64::from(f) * n as u64 / u64::from(unit)) as usize).min(n.saturating_sub(1))
     };
@@ -138,8 +143,9 @@ pub fn choose_spot(frame: &Rgb8, x: u32, y: u32, unit: u32) -> Option<Auto> {
         .filter_map(|index| luminance.get(index).copied())
         .collect();
     let median = percentile(&mut spot, 0.5)?;
-    let stops = (SPOT_KEY / median.max(FLOOR)).log2();
-    let exposure = ((stops * 100.0).round() as i32).clamp(SPOT_EXPOSURE.0, SPOT_EXPOSURE.1);
+    let stops = log2(SPOT_KEY / median.max(FLOOR));
+    let exposure =
+        (td_math::f64::round(stops * 100.0) as i32).clamp(SPOT_EXPOSURE.0, SPOT_EXPOSURE.1);
     contrast_for(&mut luminance, exposure)
 }
 
@@ -148,7 +154,7 @@ pub fn choose_spot(frame: &Rgb8, x: u32, y: u32, unit: u32) -> Option<Auto> {
 fn contrast_for(luminance: &mut [f64], exposure: i32) -> Option<Auto> {
     let low = percentile(luminance, 0.1)?;
     let high = percentile(luminance, 0.9)?;
-    let gain = 2f64.powf(f64::from(exposure) / 100.0);
+    let gain = td_math::f64::pow(2.0, f64::from(exposure) / 100.0);
     let encode = |x: f64| f64::from(srgb_encode(x as f32));
     // The spread each contrast gives, the first closest to `SPREAD` taken:
     // the display of a percentile is the curve's image of it, the develop

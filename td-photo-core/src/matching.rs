@@ -6,7 +6,8 @@
 //! the camera). Pure: 8-bit pixels in, a
 //! look's text out; `main` develops the photos and writes the file.
 
-use std::fmt::Write as _;
+use core::fmt::Write as _;
+use td_std::prelude::*;
 
 use crate::color::LUMA;
 use crate::image::Rgb8;
@@ -66,7 +67,7 @@ pub fn decode(value: u8) -> f32 {
     if v <= 0.040_45 {
         v / 12.92
     } else {
-        ((v + 0.055) / 1.055).powf(2.4)
+        td_math::f64::pow(f64::from((v + 0.055) / 1.055), f64::from(2.4f32)) as f32
     }
 }
 
@@ -86,7 +87,9 @@ fn luma(rgb: [f32; 3]) -> f32 {
 /// The quantile `q` of `sorted`, the nearest rank.
 fn quantile(sorted: &[f32], q: f32) -> Option<f32> {
     let last = sorted.len().checked_sub(1)?;
-    sorted.get((q * last as f32).round() as usize).copied()
+    sorted
+        .get(td_math::f64::round(f64::from(q * last as f32)) as usize)
+        .copied()
 }
 
 /// Chroma relative to luminance, `(max - min) / Y`: what `saturation`
@@ -166,7 +169,7 @@ pub fn fit(pairs: &[(&Rgb8, &Rgb8)]) -> Option<Fit> {
     let saturation = wanted.map_or(1.0, |ratio| ratio.clamp(0.0, 2.0));
     Some(Fit {
         points,
-        saturation: (saturation * 100.0).round() / 100.0,
+        saturation: td_math::f64::round(f64::from(saturation * 100.0)) as f32 / 100.0,
         wanted,
     })
 }

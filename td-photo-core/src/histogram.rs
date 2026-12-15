@@ -2,6 +2,7 @@
 //! each 8-bit value, per channel, and the columns the pane paints of it.
 
 use crate::image::Rgb8;
+use td_std::prelude::*;
 
 /// One bin per 8-bit value.
 pub const BINS: usize = 256;
@@ -81,7 +82,9 @@ impl Histogram {
         means
             .iter()
             .map(|(column, _)| {
-                column.map(|mean| ((mean / top).min(1.0) * f64::from(height)).round() as u32)
+                column.map(|mean| {
+                    td_math::f64::round((mean / top).min(1.0) * f64::from(height)) as u32
+                })
             })
             .collect()
     }

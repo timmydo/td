@@ -63,7 +63,7 @@ palette; the `export` verb and the window's `export` action are in,
 `delete-rejected` with them, and the export view with its settings and
 the picks' export close the export increment, AVIF included. The crate
 is packaged: the `td-photo` target recipe builds it static over the
-staged td-av1, td-calendar, td-civil, td-jpeg, td-ui and td-compositor trees, the image
+staged td-photo-core, td-av1, td-calendar, td-civil, td-jpeg, td-ui and td-compositor trees, the image
 copies its output and links `/bin/td-photo`, and `td-photo-test` runs
 the built binary's verbs over a synthetic frame (Packaging below).
 
@@ -91,11 +91,19 @@ unbounded read.
 
 Production code has no `unwrap`, `expect`, panics or panicking indexing;
 the crate root forbids `unsafe`, and its confinement tests pin that
-td-ui, td-civil (the calendar the EXIF date is checked against),
+td-ui, td-photo-core (the in-memory photo pipeline),
 td-alloc (the unlimited reservation policy for photo buffers),
 td-jpeg (the preview decoder and the export encoder), and td-av1 (shared
 AV1 coding and arithmetic) are its only
 dependencies and which files name which of td-ui's modules.
+
+The `no_std` td-photo-core owns the decoders, sidecar and look formats,
+colour, development, thumbnail selection, histogram, metering, shrinker,
+Exif and AVIF container. Its dependencies are td-alloc, td-av1, td-civil
+(for calendar validation), td-jpeg, td-math and td-std. The host supplies
+the scoped queue and single-precision lighting and exposure operations
+through `develop::Runner`. The PPM writer, encoder worker adapters and
+UI stay in td-photo.
 
 ## Workflow
 
@@ -2398,14 +2406,14 @@ thumbnail is not ready paints a neutral placeholder and its name, never blocks.
 - The decoded sample of the 14-bit lossless tree is what dcraw decodes;
   the pinned real-frame fixture is the oracle and a change that moves it
   is a codec change.
-- No `unsafe`, no dependency other than td-alloc, td-av1, td-ui, td-civil and td-jpeg, no
-  `include!`, no build script.
+- Neither crate uses `unsafe`, `include!`, a build script or dependencies
+  beyond those listed under Purpose and trust position.
 
 ## Test contract
 
 `tests/confinement.rs` pins the source inventory, that the crate root
-forbids `unsafe`, that the manifest declares td-alloc, td-av1, td-ui, td-civil and td-jpeg
-as its only dependencies (and a pure module names only td-civil's month
+forbids `unsafe`, that both manifests declare the specified siblings
+as their only production dependencies (and a pure module names only td-civil's month
 length), the native case and the trusted test root
 (the window binds its control socket under the harness's directory in
 `/tmp`, and td-ui's socket refuses an ancestor the gate's rootless
@@ -3125,7 +3133,7 @@ all-target Clippy.
 ## Packaging
 
 The target recipe `td-photo` (`recipes/src/recipes/td-photo.rs`) builds
-the crate with cargo on td's Rust toolchain, staging the `td-alloc`,
+the crate with cargo on td's Rust toolchain, staging the `td-photo-core`, `td-alloc`,
 `td-av1`, `td-calendar`, `td-civil`, `td-fs`, `td-jpeg`, `td-std`, `td-ui`, `td-draw`, `td-keyboard`, `td-widgets`, `td-encoding`, `td-font`,
 `td-coverage`, `td-pixels`, `td-math`,
 `td-compositor` and `td-test-compositor` trees beside it so the calendar
@@ -3133,7 +3141,7 @@ and the decoder resolve, the toolkit's `#[path]` mounts and embedded
 notices resolve as the sources name them, and the tests'
 dev-dependencies resolve, links the binary fully static and splits its
 debug companion: the td-editor and td-taskmgr shape, with a lock that
-lists only td-photo, td-alloc, td-av1, td-calendar, td-civil, td-jpeg, td-std, td-ui,
+lists only td-photo, td-photo-core, td-alloc, td-av1, td-calendar, td-civil, td-jpeg, td-std, td-ui,
 td-draw (its drawing commands), td-keyboard, td-widgets, td-encoding, td-pixels, td-font (td-ui's reader), td-coverage and td-math (its rasterizer and
 arithmetic) and the dev-only td-fs and td-test-compositor.
 The system image

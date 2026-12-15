@@ -5,7 +5,8 @@
 //! with offsets relative to itself. Nothing here reads a file, the
 //! environment or a clock.
 
-use std::fmt;
+use core::fmt;
+use td_std::prelude::*;
 
 /// The largest slice a reader accepts.
 pub const MAX_FILE_BYTES: usize = 512 << 20;
@@ -52,7 +53,7 @@ impl fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Endian {
@@ -421,7 +422,7 @@ impl<'a> Reader<'a> {
         let bytes = self.bytes(entry)?;
         let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
         let text = bytes.get(..end).ok_or(Error::Overflow)?;
-        std::str::from_utf8(text)
+        core::str::from_utf8(text)
             .map(str::trim)
             .map_err(|_| Error::NotAscii { tag: entry.tag })
     }

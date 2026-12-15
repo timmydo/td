@@ -264,9 +264,9 @@ mod tests {
              &mutio::stdin().lock(),&mutio::stdout().lock(),"
         ));
         assert!(replay.contains("scratch.request_into(&mutsession,bytes,reply)"));
-        let look = include_str!("../../../td-photo/src/look.rs");
+        let look = include_str!("../../../td-photo-core/src/look.rs");
         assert!(look.contains("\"mono\","), "the mono look is not built in");
-        let library = include_str!("../../../td-photo/src/library.rs");
+        let library = include_str!("../../../td-photo-core/src/library.rs");
         assert!(library.contains("Self::Exposure => \"exposure\""));
     }
 }

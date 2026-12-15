@@ -4,7 +4,8 @@
 //! log-spaced domain, so a pixel costs table loads and a few multiplies.
 //! Pure: bytes in, a `Look` out; `main` reads the files.
 
-use std::fmt;
+use core::fmt;
+use td_std::prelude::*;
 
 use crate::color::{self, Matrix, LUMA, MIDDLE_GREY};
 
@@ -43,7 +44,7 @@ impl fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 
 /// What a `curve` applies to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,7 +96,7 @@ fn node_x(key: u32) -> f32 {
     let octave = i32::try_from(key >> MANTISSA_BITS).unwrap_or(0);
     let exponent = octave - i32::try_from(EXPONENTS).unwrap_or(0);
     let mantissa = (key & MANTISSA_MASK) as f32 / (1u32 << MANTISSA_BITS) as f32;
-    2f32.powi(exponent) * (1.0 + mantissa)
+    f32::from_bits(((127 + exponent) as u32) << 23) * (1.0 + mantissa)
 }
 
 /// One over the first node's input, `2^EXPONENTS`: the multiply that
@@ -207,8 +208,10 @@ pub fn tone_curve(tone: Tone) -> impl Fn(f64) -> f64 {
             HIGHLIGHTS_RECOVER
         };
     move |y: f64| {
-        let p = y.max(0.0).sqrt();
-        let p = p + shadows * p * p * (1.0 - p).powi(8);
+        let p = td_math::f64::sqrt(y.max(0.0));
+        let square = (1.0 - p) * (1.0 - p);
+        let fourth = square * square;
+        let p = p + shadows * p * p * (fourth * fourth);
         let p = p + highlights * p * p * p * (1.0 - p);
         let p = p + whites * ENDS * p * p * p;
         let q = 1.0 - p;
@@ -265,27 +268,27 @@ fn luma(rgb: [f32; 3]) -> f32 {
 fn tone(contrast: f32, toe: f32, shoulder: f32) -> impl Fn(f64) -> f64 {
     let g = f64::from(MIDDLE_GREY);
     let contrast = f64::from(contrast);
-    let grey_c = g.powf(contrast);
+    let grey_c = td_math::f64::pow(g, contrast);
     let k = ((g - grey_c).abs() > 1e-9).then(|| grey_c * (1.0 - g) / (g - grey_c));
-    let toe_power = 2f64.powf(f64::from(toe));
-    let shoulder_power = 2f64.powf(f64::from(shoulder));
+    let toe_power = td_math::f64::pow(2.0, f64::from(toe));
+    let shoulder_power = td_math::f64::pow(2.0, f64::from(shoulder));
     move |x: f64| {
         let x = x.clamp(0.0, 1.0);
         let y = match k {
             None => x,
             Some(k) => {
-                let xc = x.powf(contrast);
+                let xc = td_math::f64::pow(x, contrast);
                 (1.0 + k) * xc / (xc + k)
             }
         };
         let y = y.clamp(0.0, 1.0);
         if y < g {
             let v = 1.0 - y / g;
-            g * (y / g).powf(1.0 + (toe_power - 1.0) * v * v)
+            g * td_math::f64::pow(y / g, 1.0 + (toe_power - 1.0) * v * v)
         } else {
             let u = (1.0 - y) / (1.0 - g);
             let w = 1.0 - u;
-            1.0 - (1.0 - g) * u.powf(1.0 + (shoulder_power - 1.0) * w * w)
+            1.0 - (1.0 - g) * td_math::f64::pow(u, 1.0 + (shoulder_power - 1.0) * w * w)
         }
     }
 }
@@ -295,7 +298,7 @@ fn tone(contrast: f32, toe: f32, shoulder: f32) -> impl Fn(f64) -> f64 {
 /// to the tone's range, with no toe or shoulder; the identity at zero.
 pub fn contrast_curve(hundredths: i32) -> impl Fn(f64) -> f64 {
     tone(
-        2f32.powf(hundredths as f32 / 100.0).clamp(0.5, 3.0),
+        (td_math::f64::pow(2.0, f64::from(hundredths as f32 / 100.0)) as f32).clamp(0.5, 3.0),
         0.0,
         0.0,
     )
@@ -348,7 +351,7 @@ fn monotone_cubic(points: &[(f32, f32)]) -> impl Fn(f64) -> f64 {
         );
         let norm = alpha * alpha + beta * beta;
         if norm > 9.0 {
-            let tau = 3.0 / norm.sqrt();
+            let tau = 3.0 / td_math::f64::sqrt(norm);
             if let Some(t) = tangents.get_mut(i) {
                 *t = tau * alpha * d;
             }
@@ -407,7 +410,7 @@ impl Look {
         if bytes.len() > MAX_LOOK_BYTES {
             return Err(Error::Size);
         }
-        let text = match std::str::from_utf8(bytes) {
+        let text = match core::str::from_utf8(bytes) {
             Ok(text) => text,
             Err(e) => return line_error(line_of(bytes, e.valid_up_to()), NOT_TEXT),
         };
