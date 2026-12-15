@@ -17,6 +17,14 @@ prefix or requires an exact size and complete input. `adler32`, the
 checksum zlib framing ends with, is public for a caller that frames
 raw streams itself, as td-woff does a WOFF table's (td-woff/DESIGN.md).
 
+`decompress_gzip_checked` performs the same bounded gzip decode with
+allocation-free `GzipError` diagnostics. Append up to the specified
+number of new bytes to caller storage. Restore the previous contents
+on failure and retain any capacity. Report reservation refusal in
+the raw decoder and in member aggregation as
+`GzipError::Deflate(RawError::Allocation)`. The String adapter renders
+these diagnostics for existing callers.
+
 `decompress_raw_prefix_checked` uses allocation-free `RawError` values.
 `decompress_raw_prefix_preallocated_checked` first reserves the caller's
 validated output bound once, for formats such as PNG that know it. Nonzero

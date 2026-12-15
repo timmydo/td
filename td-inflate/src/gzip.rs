@@ -84,70 +84,131 @@ pub fn decompress_bytes_with_limit(
     input: &[u8],
     max_output_bytes: usize,
 ) -> Result<Vec<u8>, String> {
-    require_input_size(input.len(), "gzip")?;
+    let mut out = Vec::new();
+    decompress_gzip_checked(admission, input, max_output_bytes, &mut out)
+        .map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+/// Bounded gzip decoding with allocation-free failures.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GzipError {
+    Deflate(RawError),
+    Message(&'static str),
+    InputLimit(usize),
+    MemberLimit,
+    Flags(u8),
+    HeaderCrc(u16, u16),
+    Crc(u32, u32),
+    Size(u32, u32),
+    Unterminated(&'static str),
+}
+
+impl core::fmt::Display for GzipError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Deflate(error) => error.fmt(f),
+            Self::Message(message) => f.write_str(message),
+            Self::InputLimit(len) => InputLimit("gzip", *len).fmt(f),
+            Self::MemberLimit => write!(
+                f,
+                "gzip member count exceeds {MAX_GZIP_MEMBERS} member limit"
+            ),
+            Self::Flags(flags) => write!(f, "gzip reserved flag bits set: 0x{flags:02x}"),
+            Self::HeaderCrc(got, want) => write!(
+                f,
+                "gzip header CRC mismatch: got {got:04x}, want {want:04x}"
+            ),
+            Self::Crc(got, want) => write!(f, "gzip CRC mismatch: got {got:08x}, want {want:08x}"),
+            Self::Size(got, want) => write!(f, "gzip size mismatch: got {got}, want {want}"),
+            Self::Unterminated(what) => write!(f, "{what} is not nul-terminated"),
+        }
+    }
+}
+
+impl core::error::Error for GzipError {}
+
+impl From<RawError> for GzipError {
+    fn from(error: RawError) -> Self {
+        Self::Deflate(error)
+    }
+}
+
+impl From<&'static str> for GzipError {
+    fn from(message: &'static str) -> Self {
+        Self::Message(message)
+    }
+}
+
+/// Append at most `max_output_bytes` and restore the original length on error.
+/// Return allocation refusal as `GzipError::Deflate(RawError::Allocation)`.
+pub fn decompress_gzip_checked(
+    admission: &impl allocation::Reservations,
+    input: &[u8],
+    max_output_bytes: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), GzipError> {
+    let start = out.len();
+    let result = append_gzip(admission, input, max_output_bytes, out);
+    if result.is_err() {
+        out.truncate(start);
+    }
+    result
+}
+
+fn append_gzip(
+    admission: &impl allocation::Reservations,
+    input: &[u8],
+    mut remaining: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), GzipError> {
+    require_input_size(input.len()).map_err(GzipError::InputLimit)?;
     if input.is_empty() {
-        return Err("empty gzip stream".to_string());
+        return Err("empty gzip stream".into());
     }
     let mut pos = 0usize;
-    let mut out = Vec::new();
     let mut members = 0usize;
     let mut blocks = 0usize;
     while pos < input.len() {
-        members = members
-            .checked_add(1)
-            .ok_or_else(|| "gzip member count overflow".to_string())?;
+        members = members.checked_add(1).ok_or("gzip member count overflow")?;
         if members > MAX_GZIP_MEMBERS {
-            return Err(format!(
-                "gzip member count exceeds {MAX_GZIP_MEMBERS} member limit"
-            ));
+            return Err(GzipError::MemberLimit);
         }
         let payload_start = parse_gzip_header(input, pos)?;
         let payload = range_from(input, payload_start)?;
-        let remaining = max_output_bytes
-            .checked_sub(out.len())
-            .ok_or_else(|| "gzip output exceeded configured limit".to_string())?;
         let remaining_blocks = MAX_DEFLATE_BLOCKS
             .checked_sub(blocks)
-            .ok_or_else(|| "DEFLATE block budget underflow".to_string())?;
+            .ok_or("DEFLATE block budget underflow")?;
         let (member, consumed, member_blocks) =
             decompress_raw_prefix_bounded(admission, payload, remaining, remaining_blocks)?;
         blocks = blocks
             .checked_add(member_blocks)
-            .ok_or_else(|| "DEFLATE block count overflow".to_string())?;
+            .ok_or("DEFLATE block count overflow")?;
         let trailer_pos = payload_start
             .checked_add(consumed)
-            .ok_or_else(|| "gzip member offset overflow".to_string())?;
+            .ok_or("gzip member offset overflow")?;
         let trailer = range(input, trailer_pos, 8)?;
         let want_crc = u32_le(trailer, 0)?;
         let want_size = u32_le(trailer, 4)?;
         let got_crc = crc32(&member);
         if got_crc != want_crc {
-            return Err(format!(
-                "gzip CRC mismatch: got {got_crc:08x}, want {want_crc:08x}"
-            ));
+            return Err(GzipError::Crc(got_crc, want_crc));
         }
-        let got_size = u32::try_from(member.len())
-            .map_err(|_| "gzip member size did not fit u32".to_string())?;
+        let got_size =
+            u32::try_from(member.len()).map_err(|_| "gzip member size did not fit u32")?;
         if got_size != want_size {
-            return Err(format!(
-                "gzip size mismatch: got {got_size}, want {want_size}"
-            ));
+            return Err(GzipError::Size(got_size, want_size));
         }
-        let new_len = out
-            .len()
-            .checked_add(member.len())
-            .ok_or_else(|| "gzip output length overflow".to_string())?;
-        if new_len > max_output_bytes {
-            return Err(format!("gzip output exceeds {max_output_bytes} byte limit"));
-        }
-        allocation::reserve_vec(admission, &mut out, member.len())
+        remaining = remaining
+            .checked_sub(member.len())
+            .ok_or("gzip output exceeded configured limit")?;
+        allocation::extend_from_slice_in(admission, out, &member)
             .map_err(|_| RawError::Allocation)?;
-        out.extend_from_slice(&member);
         pos = trailer_pos
             .checked_add(8)
-            .ok_or_else(|| "gzip trailer offset overflow".to_string())?;
+            .ok_or("gzip trailer offset overflow")?;
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Decode the zlib framing used by HTTP's `deflate` content coding.
@@ -157,7 +218,7 @@ pub fn decompress_zlib_with_limit(
     input: &[u8],
     limit: usize,
 ) -> Result<Vec<u8>, String> {
-    require_input_size(input.len(), "zlib")?;
+    require_input_size(input.len()).map_err(|n| InputLimit("zlib", n).to_string())?;
     let cmf = byte(input, 0)?;
     let flg = byte(input, 1)?;
     if cmf & 15 != 8 || cmf >> 4 > 7 || (u16::from(cmf) * 256 + u16::from(flg)) % 31 != 0 {
@@ -307,37 +368,43 @@ pub fn decompress_raw_exact(
     Ok(output)
 }
 
-fn require_input_size(len: usize, what: &str) -> Result<(), String> {
-    let len = u64::try_from(len).map_err(|_| format!("{what} input length did not fit u64"))?;
-    if len > MAX_GZIP_INPUT_BYTES {
-        return Err(format!(
-            "{what} input is too large: {len} bytes exceeds {MAX_GZIP_INPUT_BYTES} byte limit"
-        ));
+struct InputLimit(&'static str, usize);
+impl core::fmt::Display for InputLimit {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "{} input is too large: {} bytes exceeds {MAX_GZIP_INPUT_BYTES} byte limit",
+            self.0, self.1
+        )
+    }
+}
+
+fn require_input_size(len: usize) -> Result<(), usize> {
+    if u64::try_from(len).map_or(true, |n| n > MAX_GZIP_INPUT_BYTES) {
+        return Err(len);
     }
     Ok(())
 }
 
-fn parse_gzip_header(input: &[u8], start: usize) -> Result<usize, String> {
+fn parse_gzip_header(input: &[u8], start: usize) -> Result<usize, GzipError> {
     let fixed = range(input, start, 10)?;
     if byte(fixed, 0)? != 0x1f || byte(fixed, 1)? != 0x8b {
-        return Err("bad gzip magic".to_string());
+        return Err("bad gzip magic".into());
     }
     if byte(fixed, 2)? != 8 {
-        return Err("gzip member is not DEFLATE-compressed".to_string());
+        return Err("gzip member is not DEFLATE-compressed".into());
     }
     let flags = byte(fixed, 3)?;
     if flags & 0xe0 != 0 {
-        return Err(format!("gzip reserved flag bits set: 0x{flags:02x}"));
+        return Err(GzipError::Flags(flags));
     }
-    let mut pos = start
-        .checked_add(10)
-        .ok_or_else(|| "gzip header offset overflow".to_string())?;
+    let mut pos = start.checked_add(10).ok_or("gzip header offset overflow")?;
     if flags & 0x04 != 0 {
         let xlen = usize::from(u16_le(input, pos)?);
         pos = pos
             .checked_add(2)
             .and_then(|p| p.checked_add(xlen))
-            .ok_or_else(|| "gzip extra field offset overflow".to_string())?;
+            .ok_or("gzip extra field offset overflow")?;
         let _ = range(input, start, pos.saturating_sub(start))?;
     }
     if flags & 0x08 != 0 {
@@ -349,16 +416,14 @@ fn parse_gzip_header(input: &[u8], start: usize) -> Result<usize, String> {
     if flags & 0x02 != 0 {
         let got = u16_le(input, pos)?;
         let header = range(input, start, pos.saturating_sub(start))?;
-        let want = u16::try_from(crc32(header) & 0xffff)
-            .map_err(|_| "gzip header CRC did not fit u16".to_string())?;
+        let want =
+            u16::try_from(crc32(header) & 0xffff).map_err(|_| "gzip header CRC did not fit u16")?;
         if got != want {
-            return Err(format!(
-                "gzip header CRC mismatch: got {got:04x}, want {want:04x}"
-            ));
+            return Err(GzipError::HeaderCrc(got, want));
         }
         pos = pos
             .checked_add(2)
-            .ok_or_else(|| "gzip header CRC offset overflow".to_string())?;
+            .ok_or("gzip header CRC offset overflow")?;
     }
     Ok(pos)
 }
@@ -1120,34 +1185,25 @@ impl Huffman {
     }
 }
 
-fn byte(input: &[u8], pos: usize) -> Result<u8, String> {
-    input
-        .get(pos)
-        .copied()
-        .ok_or_else(|| "unexpected EOF".to_string())
+fn byte(input: &[u8], pos: usize) -> Result<u8, &'static str> {
+    input.get(pos).copied().ok_or("unexpected EOF")
 }
 
-fn range(input: &[u8], start: usize, len: usize) -> Result<&[u8], String> {
-    let end = start
-        .checked_add(len)
-        .ok_or_else(|| "range offset overflow".to_string())?;
-    input
-        .get(start..end)
-        .ok_or_else(|| "unexpected EOF".to_string())
+fn range(input: &[u8], start: usize, len: usize) -> Result<&[u8], &'static str> {
+    let end = start.checked_add(len).ok_or("range offset overflow")?;
+    input.get(start..end).ok_or("unexpected EOF")
 }
 
-fn range_from(input: &[u8], start: usize) -> Result<&[u8], String> {
-    input
-        .get(start..)
-        .ok_or_else(|| "range start out of bounds".to_string())
+fn range_from(input: &[u8], start: usize) -> Result<&[u8], &'static str> {
+    input.get(start..).ok_or("range start out of bounds")
 }
 
-fn u16_le(input: &[u8], pos: usize) -> Result<u16, String> {
+fn u16_le(input: &[u8], pos: usize) -> Result<u16, &'static str> {
     let bytes = range(input, pos, 2)?;
     Ok(u16::from(byte(bytes, 0)?) | (u16::from(byte(bytes, 1)?) << 8))
 }
 
-fn u32_le(input: &[u8], pos: usize) -> Result<u32, String> {
+fn u32_le(input: &[u8], pos: usize) -> Result<u32, &'static str> {
     let bytes = range(input, pos, 4)?;
     Ok(u32::from(byte(bytes, 0)?)
         | (u32::from(byte(bytes, 1)?) << 8)
@@ -1155,17 +1211,17 @@ fn u32_le(input: &[u8], pos: usize) -> Result<u32, String> {
         | (u32::from(byte(bytes, 3)?) << 24))
 }
 
-fn skip_zero_terminated(input: &[u8], pos: usize, what: &str) -> Result<usize, String> {
+fn skip_zero_terminated(input: &[u8], pos: usize, what: &'static str) -> Result<usize, GzipError> {
     let tail = range_from(input, pos)?;
     for (offset, b) in tail.iter().enumerate() {
         if *b == 0 {
             return pos
                 .checked_add(offset)
                 .and_then(|p| p.checked_add(1))
-                .ok_or_else(|| format!("{what} offset overflow"));
+                .ok_or(GzipError::Message("gzip string offset overflow"));
         }
     }
-    Err(format!("{what} is not nul-terminated"))
+    Err(GzipError::Unterminated(what))
 }
 
 #[cfg(test)]
@@ -1303,12 +1359,43 @@ mod tests {
         // The six-byte first member grows the aggregate once; the next
         // six bytes need another grow on the pinned allocator.
         let two = gz.repeat(2);
-        for (input, attempts) in [(&gz[..], 1), (&two[..], 2), (&two[..], 3)] {
+        for (input, attempts) in [
+            (&gz[..], 0),
+            (&gz[..], 1),
+            (&two[..], 0),
+            (&two[..], 1),
+            (&two[..], 2),
+            (&two[..], 3),
+        ] {
+            assert_eq!(
+                decompress_gzip_checked(
+                    &allocation::Alloc::new(attempts),
+                    input,
+                    12,
+                    &mut Vec::new()
+                ),
+                Err(GzipError::Deflate(RawError::Allocation))
+            );
             assert_eq!(
                 decompress_bytes(&allocation::Alloc::new(attempts), input).unwrap_err(),
                 RawError::Allocation.to_string()
             );
         }
+        let mut out = b"start".to_vec();
+        assert_eq!(
+            decompress_gzip_checked(&allocation::Alloc::UNLIMITED, &two, 11, &mut out),
+            Err(GzipError::Deflate(RawError::OutputLimit(5)))
+        );
+        assert_eq!(out, b"start");
+        let mut broken = two.clone();
+        *broken.last_mut().unwrap() = 1;
+        assert!(matches!(
+            decompress_gzip_checked(&allocation::Alloc::UNLIMITED, &broken, 12, &mut out),
+            Err(GzipError::Size(..))
+        ));
+        assert_eq!(out, b"start");
+        decompress_gzip_checked(&allocation::Alloc::UNLIMITED, &two, 12, &mut out).unwrap();
+        assert_eq!(out, b"starthello\nhello\n");
         assert_eq!(
             decompress_bytes(&allocation::Alloc::new(2), &gz).unwrap(),
             b"hello\n"
@@ -1756,10 +1843,45 @@ mod tests {
     fn in_memory_inputs_are_bounded_before_parsing() {
         let limit = usize::try_from(MAX_GZIP_INPUT_BYTES).unwrap();
 
-        assert!(require_input_size(limit, "test").is_ok());
-        assert!(require_input_size(limit + 1, "test")
-            .unwrap_err()
-            .contains("input is too large"));
+        assert!(require_input_size(limit).is_ok());
+        assert_eq!(
+            require_input_size(limit + 1).map_err(GzipError::InputLimit),
+            Err(GzipError::InputLimit(limit + 1))
+        );
+    }
+
+    #[test]
+    fn gzip_framing_errors_without_storage() {
+        let gz = hex_bytes("1f8b08000000000000ff03000000000000000000");
+        let check = |input: &[u8]| {
+            let mut out = Vec::new();
+            let err = decompress_gzip_checked(&allocation::Alloc::new(0), input, 0, &mut out)
+                .unwrap_err();
+            assert!(out.is_empty());
+            assert!(!err.to_string().is_empty());
+            err
+        };
+        assert_eq!(check(b""), GzipError::Message("empty gzip stream"));
+        assert_eq!(check(&[0; 10]), GzipError::Message("bad gzip magic"));
+        assert_eq!(
+            check(&gz.repeat(MAX_GZIP_MEMBERS + 1)),
+            GzipError::MemberLimit
+        );
+        let mut bad = gz.clone();
+        bad[3] = 32;
+        assert_eq!(check(&bad), GzipError::Flags(32));
+        bad[3] = 2;
+        assert!(matches!(check(&bad), GzipError::HeaderCrc(..)));
+        for flags in [8, 16] {
+            bad[3] = flags;
+            assert!(matches!(check(&bad[..10]), GzipError::Unterminated(_)));
+        }
+        bad[3] = 0;
+        bad[12] = 1;
+        assert_eq!(check(&bad), GzipError::Crc(0, 1));
+        bad[12] = 0;
+        bad[16] = 1;
+        assert_eq!(check(&bad), GzipError::Size(0, 1));
     }
 
     #[test]
