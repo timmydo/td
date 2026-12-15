@@ -248,6 +248,8 @@ opcodes! {
     YieldResult = [Reg, Reg],
     /// Iterator, cached next, value and completion kind.
     Delegate = [Reg, Reg, Reg, Reg],
+    /// Operand and result, kind of the incoming completion.
+    Await = [Reg, Reg],
     Return = [Reg],
     Throw = [Reg],
     /// The exception a handler caught.
@@ -308,6 +310,9 @@ pub enum CodeKind {
     Normal,
     Generator,
     GeneratorMethod,
+    Async,
+    AsyncArrow,
+    AsyncMethod,
     Arrow,
     Method,
     Getter,
@@ -332,10 +337,21 @@ impl CodeKind {
     pub fn generator(self) -> bool {
         matches!(self, Self::Generator | Self::GeneratorMethod)
     }
+    pub fn arrow(self) -> bool {
+        matches!(self, Self::Arrow | Self::AsyncArrow)
+    }
+    pub fn is_async(self) -> bool {
+        matches!(self, Self::Async | Self::AsyncArrow | Self::AsyncMethod)
+    }
     pub fn method(self) -> bool {
         !matches!(
             self,
-            Self::Script | Self::Arrow | Self::Normal | Self::Generator
+            Self::Script
+                | Self::Arrow
+                | Self::AsyncArrow
+                | Self::Normal
+                | Self::Generator
+                | Self::Async
         )
     }
 }

@@ -184,6 +184,7 @@ pub(crate) enum I {
     IteratorProto,
     GeneratorProto,
     GeneratorFunctionProto,
+    AsyncFunctionProto,
     ArrayIteratorProto,
     StringIteratorProto,
     ErrorProto,
@@ -1003,7 +1004,11 @@ impl Engine {
     pub(crate) fn execute(&mut self, host: &mut dyn Host, stop: usize) -> X<Value> {
         loop {
             match self.run(host, stop) {
-                Err(Abrupt::Throw) => self.unwind(stop)?,
+                Err(Abrupt::Throw) => {
+                    if let Flow::Exit(v) = self.unwind(host, stop)? {
+                        return Ok(v);
+                    }
+                }
                 done => return done,
             }
         }
@@ -1064,8 +1069,8 @@ impl Engine {
     }
 
     /// Pops frames to the innermost handler of the exception, above
-    /// `stop`; none there, the exception goes on to the caller.
-    fn unwind(&mut self, stop: usize) -> X<()> {
+    /// `stop`. An async frame rejects its promise at this boundary.
+    fn unwind(&mut self, host: &mut dyn Host, stop: usize) -> X<Flow> {
         loop {
             if self.heap.frames.len() <= stop {
                 return Err(Abrupt::Throw);
@@ -1117,10 +1122,16 @@ impl Engine {
                     self.fuel = self.fuel.saturating_sub(FUEL_BACK_EDGE);
                     self.checkpoint()?;
                 }
-                return Ok(());
+                return Ok(Flow::Frame);
             }
             if let Some(owner) = self.frame()?.continuation {
                 self.complete_frame(owner)?;
+            }
+            if self.frame()?.code.kind.is_async() {
+                let promise = self.async_result()?;
+                self.reject_promise(host, promise, self.heap.thrown)?;
+                self.heap.thrown = Value::UNDEFINED;
+                return self.return_to_caller(promise.into(), stop);
             }
             self.heap.frames.pop();
             if self.heap.frames.len() > stop {
@@ -1335,7 +1346,7 @@ impl Engine {
             self.set_abs(new_target_at, new_target)?;
         } else {
             self.set_abs(new_target_at, Value::UNDEFINED)?;
-            if !code.strict && code.kind != CodeKind::Arrow {
+            if !code.strict && !code.kind.arrow() {
                 // OrdinaryCallBindThis (§10.2.1.2): sloppy code's `this` is
                 // the global object for undefined and null, else an object.
                 let this = self.abs(this_at)?;
@@ -1384,6 +1395,10 @@ impl Engine {
         }
         if let Some(a) = arguments {
             self.set_abs(off(base, code.arguments_reg)?, a.into())?;
+        }
+        if code.kind.is_async() {
+            let promise = self.pending_promise()?;
+            self.set_abs(off(at, code.nparams)?, promise.into())?;
         }
         // Past the frame's registers lie only arguments beyond its
         // parameters, which `arguments` already holds if it is made (apply
@@ -1803,6 +1818,7 @@ impl Engine {
             | Op::New
             | Op::RestProps
             | Op::CopyProps
+            | Op::Await
             | Op::GeneratorStart
             | Op::Yield
             | Op::YieldResult
@@ -2244,6 +2260,11 @@ impl Engine {
                     .ok_or_else(fault)?;
                 self.make_closure(base, a(0)?, child)?;
             }
+            Op::Await => {
+                let value = self.reg(base, a(0)?)?;
+                self.suspend_async(host, value, a(0)?, a(1)?)?;
+                return self.return_to_caller(self.async_result()?.into(), stop);
+            }
             Op::GeneratorStart => return self.new_generator(host, base, stop),
             Op::Yield | Op::YieldResult => {
                 let owner = self.frame()?.continuation.ok_or_else(fault)?;
@@ -2328,7 +2349,43 @@ impl Engine {
         Ok(Flow::Next)
     }
 
+    fn async_result(&self) -> X<ObjRef> {
+        let f = self.frame()?;
+        self.reg(f.base, off(REG_PARAMS, f.code.nparams)?)?
+            .object()
+            .ok_or_else(fault)
+    }
+
+    fn suspend_async(&mut self, host: &mut dyn Host, value: Value, dst: u32, mode: u32) -> X<()> {
+        // PromiseResolve can throw synchronously. Save only after it
+        // succeeds, with the original handler chain still active.
+        self.rooted(|e| {
+            let promise = e.intrinsic_promise_resolve(host, value)?;
+            e.tpush(promise.into())?;
+            let owner = match e.frame()?.continuation {
+                Some(owner) => owner,
+                None => {
+                    let owner = e
+                        .heap
+                        .alloc_class(None, Class::Continuation(Continuation::Executing))?;
+                    e.frame_mut()?.continuation = Some(owner);
+                    owner
+                }
+            };
+            e.save_frame(host, owner, dst, mode)?;
+            e.attach_reaction(promise, crate::heap::promise::Reaction::Await(owner))
+        })
+    }
+
     fn leave(&mut self, host: &mut dyn Host, v: Value, stop: usize) -> X<Flow> {
+        if self.frame()?.code.kind.is_async() {
+            let promise = self.async_result()?;
+            if let Some(owner) = self.frame()?.continuation {
+                self.complete_frame(owner)?;
+            }
+            self.resolve_promise(host, promise, v)?;
+            return self.return_to_caller(promise.into(), stop);
+        }
         if let Some(owner) = self.frame()?.continuation {
             self.complete_frame(owner)?;
             let result = self.iterator_result(host, v, true)?;
@@ -2385,7 +2442,9 @@ impl Engine {
             _ => return Err(fault()),
         };
         let env = self.frame()?.env;
-        let proto = self.intr_obj(if kind.generator() {
+        let proto = self.intr_obj(if kind.is_async() {
+            I::AsyncFunctionProto
+        } else if kind.generator() {
             I::GeneratorFunctionProto
         } else {
             I::FunctionProto

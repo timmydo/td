@@ -1,33 +1,7 @@
 //! ClassDefinitionEvaluation, DefineField, SuperCall and PrivateGet
 //! (§15.7, §7.3, §13.3 and §6.2). Exercise each path with the heap
 //! checked at every collection and with one fuel unit per slice.
-use super::run::{engine, Opts, TestHost};
-use crate::Outcome;
-
-#[track_caller]
-pub(super) fn cases(list: &[(&str, &str)]) {
-    for &(src, want) in list {
-        for stress in [false, true] {
-            let (_, mut e) = engine(Opts {
-                stress,
-                verify: stress,
-                ..Opts::default()
-            });
-            let mut host = TestHost::default();
-            let fuel = if stress { 1 } else { u64::MAX / 4 };
-            let mut out = e.run_script(&mut host, src.as_bytes(), fuel).unwrap();
-            while out == Outcome::Suspended {
-                out = e.resume(&mut host, fuel).unwrap()
-            }
-            assert_eq!(
-                (out, host.out.as_str()),
-                (Outcome::Normal, want),
-                "{src}: {}",
-                super::run::display(&e, e.result().unwrap())
-            );
-        }
-    }
-}
+use super::run::cases;
 
 #[test]
 fn classes_with_patterns_and_iterators() {
@@ -129,10 +103,18 @@ fn invalid_class_elements() {
         let src = format!("class C{{{s}}}");
         assert_eq!(super::err(&src), crate::ParseErrorKind::Unexpected, "{src}");
     }
-    for s in ["*m(){}", "static *constructor(){}", "get\n*m(){}"] {
+    for s in [
+        "*m(){}",
+        "static *constructor(){}",
+        "get\n*m(){}",
+        "async m(){}",
+        "async\nm(){}",
+        "async #m(){return await this.x}",
+        "static async constructor(){}",
+    ] {
         super::ok(&format!("class C{{{s}}}"));
     }
-    for s in ["async m(){}", "static async m(){}"] {
+    for s in ["async *m(){}", "static async *#m(){}"] {
         let src = format!("class C{{{s}}}");
         assert!(
             matches!(super::err(&src), crate::ParseErrorKind::NotSupported(_)),

@@ -211,6 +211,7 @@ pub enum Kind {
     },
     Paren(NodeId),
     Sequence(List),
+    Await(NodeId),
     Unary {
         op: UnaryOp,
         argument: NodeId,
@@ -274,6 +275,7 @@ pub enum Kind {
 pub struct Function {
     pub kind: FunctionKind,
     pub generator: bool,
+    pub is_async: bool,
     pub name: Option<Atom>,
     /// Formal parameters, including initializers and a final rest binding.
     pub params: List,

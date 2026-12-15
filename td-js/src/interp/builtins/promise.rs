@@ -3,6 +3,7 @@ mod combine;
 
 use super::super::natives::{Args, Native as N};
 use super::{fault, Abrupt, Class, Engine, ErrorKind, Host, ObjRef, Value, I, X};
+use crate::bytecode::{FIN_NORMAL, FIN_THROW, NO_REG};
 use crate::heap::promise::{Capture, Reaction, Record};
 use crate::heap::{Attrs, PropertyKey};
 
@@ -53,60 +54,83 @@ impl Engine {
     }
 
     pub(crate) fn drain_jobs(&mut self, h: &mut dyn Host) -> X<()> {
-        while let Some(job) = self.intr(I::FirstJob)?.object() {
+        loop {
+            // A restored async function can exhaust a slice just like
+            // the script. Finish that job before taking the next one.
+            if !self.heap.frames.is_empty() {
+                self.execute(h, 0)?;
+                self.trunc(0);
+            }
+            let Some(job) = self.intr(I::FirstJob)?.object() else {
+                return Ok(());
+            };
             self.checkpoint()?;
             self.charge(h, super::super::FUEL_CALL as u32)?;
-            let r = self.rooted(|e| {
-                e.tpush(job.into())?;
-                let Record::Job {
-                    promise,
-                    reaction,
-                    next,
-                } = e.promise_record(job)?
-                else {
-                    return Err(fault());
-                };
-                if let Some(next) = next {
-                    e.set_intr(I::FirstJob, next.into())?;
-                } else {
-                    e.clear_jobs()?;
+            let Record::Job {
+                promise,
+                reaction,
+                next,
+            } = self.promise_record(job)?
+            else {
+                return Err(fault());
+            };
+            if let Some(next) = next {
+                self.set_intr(I::FirstJob, next.into())?;
+            } else {
+                self.clear_jobs()?;
+            }
+            let r = match reaction {
+                Reaction::Await(owner) => {
+                    let Record::Settled { value, rejected } = self.promise_record(promise)? else {
+                        return Err(fault());
+                    };
+                    // The job roots both the saved frame and its input
+                    // until the restored registers take over.
+                    let root = self.heap.root(job.into())?;
+                    let result = self.restore_frame(
+                        h,
+                        owner,
+                        0,
+                        NO_REG,
+                        value,
+                        if rejected { FIN_THROW } else { FIN_NORMAL },
+                    );
+                    self.heap.unroot(root)?;
+                    result
                 }
-                e.run_job(h, promise, reaction)
-            });
+                Reaction::Thenable { receiver, then } => self.rooted(|e| {
+                    e.tpush(job.into())?;
+                    e.run_executor(h, promise, then, receiver)
+                }),
+                Reaction::Then {
+                    yes,
+                    no,
+                    resolve,
+                    reject,
+                } => self.rooted(|e| {
+                    e.tpush(job.into())?;
+                    let Record::Settled { value, rejected } = e.promise_record(promise)? else {
+                        return Err(fault());
+                    };
+                    let handler = if rejected { no } else { yes };
+                    let (f, arg) = if !e.callable(handler)? {
+                        (if rejected { reject } else { resolve }, value)
+                    } else {
+                        match e.call(h, handler, U, &[value]) {
+                            Ok(v) => (resolve, v),
+                            Err(Abrupt::Throw) => (reject, e.take_exception()?),
+                            Err(e) => return Err(e),
+                        }
+                    };
+                    e.call(h, f, U, &[arg])?;
+                    Ok(())
+                }),
+            };
             // A custom capability's resolving function can itself throw.
             // The job has no caller. Leave the script completion intact.
             match r {
                 Err(Abrupt::Throw) => self.heap.thrown = U,
                 other => other?,
-            }
-        }
-        Ok(())
-    }
-
-    fn run_job(&mut self, h: &mut dyn Host, promise: ObjRef, reaction: Reaction) -> X<()> {
-        match reaction {
-            Reaction::Thenable { receiver, then } => self.run_executor(h, promise, then, receiver),
-            Reaction::Then {
-                yes,
-                no,
-                resolve,
-                reject,
-            } => {
-                let Record::Settled { value, rejected } = self.promise_record(promise)? else {
-                    return Err(fault());
-                };
-                let handler = if rejected { no } else { yes };
-                let (f, arg) = if !self.callable(handler)? {
-                    (if rejected { reject } else { resolve }, value)
-                } else {
-                    match self.call(h, handler, U, &[value]) {
-                        Ok(v) => (resolve, v),
-                        Err(Abrupt::Throw) => (reject, self.take_exception()?),
-                        Err(e) => return Err(e),
-                    }
-                };
-                self.call(h, f, U, &[arg])?;
-                Ok(())
             }
         }
     }

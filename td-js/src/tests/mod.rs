@@ -2,6 +2,7 @@
 //! for round trips, and seeded generators.
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 
+mod async_fn;
 mod builtins;
 mod classes;
 mod early;

@@ -1241,6 +1241,16 @@ impl Emitter<'_> {
                 self.add(W::Bind(done))?;
                 self.add(W::FreeTo(base))?;
             }
+            Kind::Await(argument) => {
+                let mode = self.temp()?;
+                let done = self.label()?;
+                self.add(W::Expr(argument, dst))?;
+                self.add_op(Op::Await, &[dst, mode])?;
+                self.add_op(Op::JumpIfInt, &[mode, FIN_NORMAL, done])?;
+                self.add_op(Op::Throw, &[dst])?;
+                self.add(W::Bind(done))?;
+                self.add(W::FreeTo(base))?;
+            }
             Kind::Function(_) => self.closure_expr(node, dst)?,
             Kind::Unary { op, argument } => match op {
                 UnaryOp::Typeof => {

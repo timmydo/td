@@ -5,8 +5,9 @@ for the core subset ("Parser"), the values, heap and collector
 ("Values and the heap", "Collection", "Strings"), and the compiler,
 validator and interpreter for the core subset ("Compiler",
 "Interpreter", "Bounded work", "The host") and the core built-ins
-("Built-ins"), classes, generators, promises and test262 runner
-("Testing") are built, each passage saying what is still to come.**
+("Built-ins"), classes, generators, promises, async functions and
+the test262 runner ("Testing") are built, each passage saying what
+is still to come.**
 Every other passage states the target contract of td's own JavaScript
 engine and the web bindings td-web runs it through; "Stages" gives the
 order the parts land in and how large each is. A document that cites a
@@ -157,10 +158,10 @@ U+FEFF and the seventeen Zs space separators.
 
 The parser takes a Script (§16.1) of the core subset and gives a syntax
 tree: every statement of §14 but `for await` and `with`;
-function and generator declarations and expressions, arrow functions
-with either body, and ordinary and generator methods, getters and
-setters in object literals, each with parameters including defaults and rest, and a trailing comma where
-allowed; class declarations and expressions (§15.7) with methods,
+ordinary, generator and async function declarations, expressions and
+methods, ordinary and async arrows with either body, and getters
+and setters in object literals, each with parameters including
+defaults and rest, and a trailing comma where allowed; class declarations and expressions (§15.7) with methods,
 fields and static blocks, private names and `super`; `var`, `let` and
 `const`; array and object destructuring in declarations, assignments,
 parameters, loops and catch clauses; template literals, tagged or
@@ -211,9 +212,9 @@ another (an `if`'s branch, a loop's body, a label's statement, a
 grammar wants where it stands, and again at most when a `}` turns out
 to close a template substitution, when a `/` was looked at before the
 grammar knew whether an operand stands there, when a "use strict"
-directive changes what the next token may be, or when `let` at a
-statement's or a `for` head's start, or `async` at a `for` head's
-start, is an identifier and it and the next token are read again.
+directive changes what the next token may be, or when `let` or
+`async` at the start of a statement or a `for` head is an identifier
+and it and the next token are read again.
 Each step does constant work beyond the tokens it takes and the
 list it finishes, so a parse is
 linear in its source, and the work it did (tokens lexed, steps taken,
@@ -272,9 +273,16 @@ expression is an early error. A nested function has its own grammar
 for yield. Only ordinary function declarations participate in Annex
 B's extra binding for sloppy blocks.
 
+Async functions, methods and arrows admit `await` at unary precedence
+(§15.8, §15.9). A call of the unescaped name `async` with no line
+break before the opening parenthesis can become an async arrow head
+when followed by `=>`. The parser checks for forbidden `await` in the
+parameters, including in defaults and computed keys. Nested functions
+have their own grammar.
+
 To come, each with the stage that parses it, refused until then as
-"not supported yet" with its span (`Feature`): async functions and
-arrows, and `for await`; modules, `import()` and `import.meta`; the `with`
+"not supported yet" with its span (`Feature`): async generators
+and `for await`; modules, `import()` and `import.meta`; the `with`
 statement in sloppy code; and Annex B's syntax: function declarations
 labelled or as an `if` statement's branch, duplicate function
 declarations in a sloppy block, a `var` redeclaring a catch parameter,
@@ -359,9 +367,9 @@ from another live one:
   interpreter also roots, for the length of one instruction, the values
   a conversion made and still holds (a primitive `valueOf` gave, a
   string being joined).
-- **The frame stack**: each frame's code, environment and active
-  generator. A suspended generator holds its own registers, code and
-  environments, traced through the generator object.
+- **The frame stack** keeps each frame's code, environment and active
+  continuation live. Suspended registers, code and environments are
+  traced through the generator object or a promise reaction.
 - **The exception in flight**, from its throw to the handler's `Catch`.
 - **Pins**: each heap operation pins the references it was given for
   its length, so its own collections keep them. A caller roots only
@@ -673,6 +681,21 @@ loop caches the delegate's `next`, looks up `throw` or `return` as
 needed and forwards each unfinished result object unchanged. Calls
 to delegate methods share the native callback limit.
 
+Each async call reserves a result promise in the register after its
+parameters before evaluating defaults. The call runs synchronously
+until it returns, throws or suspends at an `await`. A return resolves
+that promise, adopting thenables. An exception escaping the frame
+rejects it, including during parameter initialization. Both paths
+return the promise to the caller.
+
+`await` applies PromiseResolve with the intrinsic Promise constructor.
+A synchronous exception here goes through the current handlers.
+Otherwise the engine saves the frame as for a generator and attaches
+a reaction to the awaited promise. The reaction restores the frame
+as a job even for a fulfilled promise. A rejection resumes with a
+throw at the await site, so ordinary handlers, iterator closing and
+pending `finally` completions apply.
+
 The operators follow ECMA-262 §7.1, §7.2 and §13 over the heap's
 values: ToPrimitive through OrdinaryToPrimitive, ToNumber with
 StringToNumber's grammar, ToString with Number::toString, abstract and
@@ -785,6 +808,10 @@ As built:
   `undefined`), restricted `caller` and `arguments` accessors, `apply`,
   `bind` (bound functions, §10.4.1, their `length` and `bound` name),
   `call`, `toString`, `@@hasInstance`.
+- **AsyncFunction** (§27.7). Async functions, methods and arrows
+  inherit from its prototype and have no construct operation. The
+  constructor observes the host's string compilation policy and
+  parses parameters separately as `Function` does.
 - **GeneratorFunction** (§27.3) and generators (§27.5). The constructor
   uses the same string compilation policy and parameter checks as
   `Function`. A generator function is callable only, with its own
@@ -941,8 +968,9 @@ to the task that forced it, counting toward its slices and
   instruction boundary in its function, every constant, name, inner
   function and scope in its tables, every inner function after its
   parent (installation goes last first), generator operations confined
-  to generator code, and the `arguments` register past the fixed
-  registers and incoming parameters. A parameter map
+  to generator code, await confined to async code, and the `arguments`
+  register past the fixed registers, incoming parameters and any
+  result promise. A parameter map
   index must be in range in sloppy code with simple parameters and
   an `arguments` register. It gives each reachable
   instruction one static scope state, the same however it is reached:
@@ -977,11 +1005,14 @@ fuel check with no built-in's frame below it in the interpreter, so
 the task can be resumed exactly there; one that runs out inside a
 built-in, or a built-in's callback, ends at the next such check, while
 the deadline and the cancel flag are honoured at once wherever they
-are seen. Promise jobs run after a script returns or throws. They share
-its fuel, slices, deadline and `SLOW_TASK`, so a job that queues itself
-forever is a slow task like any. A job runs as a built-in callback.
-A slice may end between jobs, with the script completion still rooted.
-A regular expression's match keeps its backtracking state explicitly, so one out of fuel
+are seen. Promise jobs after a script returns or throws are part of
+its task, under its fuel, slices, deadline and `SLOW_TASK`, so a job
+that queues itself forever is a slow task like any. Promise handlers
+run as built-in callbacks. A slice may end between jobs or inside a
+resumed async function, with the script completion still rooted.
+The next job waits for that function to finish or await again.
+A regular expression's
+match keeps its backtracking state explicitly, so one out of fuel
 returns to the interpreter, which suspends at that instruction and
 resumes the match. Between slices the content thread answers the window
 ("Threads"): a stop, a freeze, a relayout of the last laid page. A task

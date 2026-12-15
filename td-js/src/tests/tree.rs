@@ -158,7 +158,8 @@ pub(crate) fn dump(p: &Parsed, id: NodeId) -> String {
                 .map(|id| dump(p, id))
                 .collect();
             format!(
-                "({k}{}{name}{} ({}){})",
+                "({}{k}{}{name}{} ({}){})",
+                if f.is_async { "async " } else { "" },
                 if f.generator { "*" } else { "" },
                 if f.strict { " strict" } else { "" },
                 params.join(" "),
@@ -232,6 +233,7 @@ pub(crate) fn dump(p: &Parsed, id: NodeId) -> String {
         }
         Kind::Paren(e) => format!("(paren {})", dump(p, e)),
         Kind::Sequence(l) => format!("(,{})", items(p, l)),
+        Kind::Await(e) => format!("(await {})", dump(p, e)),
         Kind::Unary { op, argument } => format!("({} {})", op.text(), dump(p, argument)),
         Kind::Update {
             op,
@@ -653,6 +655,9 @@ fn expr(p: &Parsed, id: NodeId, out: &mut String) {
                         let Kind::Function(f) = kind(p, value) else {
                             panic!("not a method");
                         };
+                        if f.is_async {
+                            out.push_str("async ");
+                        }
                         if f.generator {
                             out.push('*');
                         }
@@ -671,26 +676,35 @@ fn expr(p: &Parsed, id: NodeId, out: &mut String) {
                 expr(p, e, out);
             }
         }
-        Kind::Function(f) => match f.kind {
-            crate::FunctionKind::Arrow | crate::FunctionKind::ArrowExpression => {
-                params(p, f.params, out);
-                out.push_str(" => ");
-                if f.kind == crate::FunctionKind::Arrow {
+        Kind::Await(e) => {
+            out.push_str("await ");
+            expr(p, e, out);
+        }
+        Kind::Function(f) => {
+            if f.is_async {
+                out.push_str("async ");
+            }
+            match f.kind {
+                crate::FunctionKind::Arrow | crate::FunctionKind::ArrowExpression => {
+                    params(p, f.params, out);
+                    out.push_str(" => ");
+                    if f.kind == crate::FunctionKind::Arrow {
+                        body(p, f.body, out);
+                    } else {
+                        expr(p, list(p, f.body)[0], out);
+                    }
+                }
+                _ => {
+                    out.push_str(if f.generator { "function*" } else { "function" });
+                    if let Some(n) = f.name {
+                        write!(out, " {}", atom(p, n)).unwrap();
+                    }
+                    params(p, f.params, out);
+                    out.push(' ');
                     body(p, f.body, out);
-                } else {
-                    expr(p, list(p, f.body)[0], out);
                 }
             }
-            _ => {
-                out.push_str(if f.generator { "function*" } else { "function" });
-                if let Some(n) = f.name {
-                    write!(out, " {}", atom(p, n)).unwrap();
-                }
-                params(p, f.params, out);
-                out.push(' ');
-                body(p, f.body, out);
-            }
-        },
+        }
         Kind::Paren(e) => {
             out.push('(');
             expr(p, e, out);
@@ -917,6 +931,7 @@ pub(crate) fn same(a: &Parsed, x: NodeId, b: &Parsed, y: NodeId) -> bool {
                 delegate: e,
             },
         ) => d == e && opts(x, y),
+        (K::Await(x), K::Await(y)) => same(a, x, b, y),
         (K::Return(x), K::Return(y)) => opts(x, y),
         (
             K::Try {
@@ -951,6 +966,7 @@ pub(crate) fn same(a: &Parsed, x: NodeId, b: &Parsed, y: NodeId) -> bool {
             f.kind == g.kind
                 && f.strict == g.strict
                 && f.generator == g.generator
+                && f.is_async == g.is_async
                 && opt_atoms(f.name, g.name)
                 && lists(f.params, g.params)
                 && lists(f.body, g.body)

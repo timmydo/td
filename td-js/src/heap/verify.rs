@@ -6,7 +6,7 @@
 
 use super::arena::{Arena, State, NONE};
 use super::object::{Class, Props, INLINE_SLOTS, MAX_SHAPE_PROPERTIES, MAX_TRANSITIONS};
-use super::promise::{Capture, Record};
+use super::promise::{Capture, Reaction, Record};
 use super::string::{Units, MAX_ROPE_DEPTH, MAX_STRING};
 use super::{Edge, Heap};
 use crate::value::{ObjRef, Ref, StrRef, Value};
@@ -291,8 +291,16 @@ impl Heap {
                 _ => false,
             },
             Record::Job {
-                promise: p, next, ..
-            } => promise(p) && next.is_none_or(job),
+                promise: p,
+                reaction,
+                next,
+            } => {
+                let valid_owner = match reaction {
+                    Reaction::Await(o) => matches!(class(o), Some(Class::Continuation(_))),
+                    _ => true,
+                };
+                valid_owner && promise(p) && next.is_none_or(job)
+            }
             Record::Group { values, .. } => matches!(class(values), Some(Class::Array { .. })),
             Record::Function(_, capture) => match capture {
                 Capture::Resolve(p) => p.is_none_or(promise),

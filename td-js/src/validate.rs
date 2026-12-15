@@ -157,7 +157,10 @@ fn validate(program: &Program, index: usize, budget: &Budget) -> V<()> {
         return Err(Invalid::Bounds("bytecode length"));
     }
     let nregs = unit.nregs;
-    if nregs > MAX_REGISTERS || nregs < REG_PARAMS.saturating_add(unit.nparams) {
+    let incoming = REG_PARAMS
+        .saturating_add(unit.nparams)
+        .saturating_add(u32::from(unit.kind.is_async()));
+    if nregs > MAX_REGISTERS || nregs < incoming {
         return Err(Invalid::Bounds("registers"));
     }
     if unit.length > unit.nparams
@@ -166,11 +169,10 @@ fn validate(program: &Program, index: usize, budget: &Budget) -> V<()> {
     {
         return Err(Invalid::Bounds("formal parameters"));
     }
-    // Keep the arguments object separate from the fixed registers and
-    // the incoming parameter values. The prologue uses both together.
+    // The prologue needs the arguments object, the fixed registers,
+    // the incoming parameters and any async result promise together.
     if unit.arguments_reg != NO_REG
-        && (unit.arguments_reg >= nregs
-            || unit.arguments_reg < REG_PARAMS.saturating_add(unit.nparams))
+        && (unit.arguments_reg >= nregs || unit.arguments_reg < incoming)
     {
         return Err(Invalid::Bounds("arguments register"));
     }
@@ -217,6 +219,9 @@ fn validate(program: &Program, index: usize, budget: &Budget) -> V<()> {
             Op::GeneratorStart | Op::Yield | Op::YieldResult | Op::Delegate
         ) && !unit.kind.generator()
         {
+            return Err(Invalid::Opcode(pc32));
+        }
+        if op == Op::Await && !unit.kind.is_async() {
             return Err(Invalid::Opcode(pc32));
         }
         let next = pc.checked_add(op.len()).ok_or(Invalid::Truncated(pc32))?;

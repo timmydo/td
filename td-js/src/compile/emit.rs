@@ -894,6 +894,11 @@ impl Emitter<'_> {
             return Err(CompileError::TooLarge);
         }
         self.max_reg = self.next_reg;
+        if ck.is_async() {
+            // The result promise follows the incoming parameters and
+            // stays live through the prologue and every suspension.
+            self.temp()?;
+        }
 
         // The function's own name, in a scope of its own outside the body.
         if name_scope != NONE {
@@ -1290,7 +1295,7 @@ impl Emitter<'_> {
         }
         let (name_prefix, name) = get(&self.func_name, f)?;
         let name = match (name, kind) {
-            (NameSrc::None, CodeKind::Normal | CodeKind::Generator) => {
+            (NameSrc::None, CodeKind::Normal | CodeKind::Generator | CodeKind::Async) => {
                 match kind_name(self.ast, self.an, f)? {
                     Some(a) => NameSrc::Atom(a),
                     None => NameSrc::None,

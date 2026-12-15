@@ -131,7 +131,7 @@ impl Feature {
     #[must_use]
     pub fn message(self) -> &'static str {
         match self {
-            Feature::Async => "async functions are not supported yet",
+            Feature::Async => "async iteration is not supported yet",
             Feature::Modules => "modules are not supported yet",
             Feature::With => "with statements are not supported yet",
             Feature::AnnexB => "this legacy (Annex B) syntax is not supported yet",

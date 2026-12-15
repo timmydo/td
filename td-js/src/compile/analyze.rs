@@ -192,6 +192,7 @@ fn push_children(ast: &Ast, node: NodeId, stack: &mut BudgetVec<Item>) -> R<()> 
     let mut list = crate::ast::List::default();
     match kind(ast, node)? {
         Kind::Spread { argument: e, .. }
+        | Kind::Await(e)
         | Kind::Expression(e)
         | Kind::Throw(e)
         | Kind::Paren(e)
@@ -641,10 +642,16 @@ impl Declarer<'_> {
                 let name = fun.name.map(|a| a.0);
                 if fun.kind == FunctionKind::Declaration {
                     let atom = name.ok_or(CompileError::Internal)?;
-                    let b = self.declare_function(atom, node, !fun.generator)?;
+                    let b = self.declare_function(atom, node, !fun.generator && !fun.is_async)?;
                     *get_mut(&mut self.a.node_ref, node.0)? = b;
                 }
-                let ck = if fun.generator {
+                let ck = if fun.is_async {
+                    match fun.kind {
+                        FunctionKind::Arrow | FunctionKind::ArrowExpression => CodeKind::AsyncArrow,
+                        FunctionKind::Method => CodeKind::AsyncMethod,
+                        _ => CodeKind::Async,
+                    }
+                } else if fun.generator {
                     if fun.kind == FunctionKind::Method {
                         CodeKind::GeneratorMethod
                     } else {
@@ -705,7 +712,7 @@ impl Declarer<'_> {
                         *get_mut(&mut self.a.node_ref, id.0)? = b;
                     }
                 }
-                if ck != CodeKind::Arrow {
+                if !ck.arrow() {
                     if !has_arguments_param && self.a.arguments_atom != NONE {
                         let b = self.declare_var(self.a.arguments_atom, BindKind::Arguments)?;
                         get_mut(&mut self.a.funcs, f)?.arguments_b = b;
@@ -971,7 +978,7 @@ fn resolve(
                 Kind::This | Kind::NewTarget => {
                     let this = matches!(kind(ast, node)?, Kind::This);
                     let mut f = cur_func;
-                    while get(&a.funcs, f)?.kind == CodeKind::Arrow {
+                    while get(&a.funcs, f)?.kind.arrow() {
                         f = get(&a.funcs, f)?.parent;
                     }
                     let rec = get(&a.funcs, f)?;

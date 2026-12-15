@@ -265,13 +265,10 @@ fn arrow_parameters() {
     ok("({a}) => 1");
     ok("([a]) => 1");
     ok("({a} = b) => 1");
-    assert_eq!(err("async (a) => 1"), K::NotSupported(Feature::Async));
-    assert_eq!(err("async a => 1"), K::NotSupported(Feature::Async));
-    assert_eq!(err("async () => 1"), K::NotSupported(Feature::Async));
-    assert_eq!(
-        err("async /* a */ (a) => 1"),
-        K::NotSupported(Feature::Async)
-    );
+    ok("async (a) => 1");
+    ok("async a => 1");
+    ok("async () => 1");
+    ok("async /* a */ (a) => 1");
     // AsyncArrowHead is `async` unescaped (§5.1.5) with no line
     // terminator before its parameters (§15.9); any other call before
     // `=>` is no arrow's parameters.
@@ -289,6 +286,91 @@ fn arrow_parameters() {
     ok("(yield, let, static) => 1;");
     assert_eq!(err("() => { return; }; return;"), K::ReturnOutside);
     ok("() => { return 1; };");
+}
+
+#[test]
+fn async_for_in_target() {
+    ok("for (async in obj) {}");
+    ok("for (async\nin obj) {}");
+    ok("async function f() { for (async in {}) {} }");
+}
+
+#[test]
+fn async_generator_expression_binding() {
+    assert_eq!(err("(async function* yield() {})"), K::Unexpected);
+}
+
+// Async parameters reserve await, including in defaults and computed
+// bindings. Nested functions have their own grammar (§15.8 and §15.9).
+#[test]
+fn await_contexts() {
+    for src in [
+        "async function await(awaited){return await awaited}",
+        "async function f(a,a){}",
+        "async function f(){await 1; (x)=>x; (function await(await){return await});}",
+        "async function f(){class C{async [await x](){return await y}}}",
+        "async (x = function(await){return await}) => await x",
+        "async (x = class { m(){return await} }) => x",
+        "async (x = class { x = function(await){return await} }) => x",
+        "(x = class { x = await }) => x",
+        "async (x = async () => await 1) => await x()",
+        "async ({await:x}, ...xs) => await x",
+        "async function f(x = {async m(){await x}}) {}",
+        "async function f(){return (await x) ** 2}",
+        "function f(x=await){return await(x)}",
+        "async(await, ...xs,)",
+    ] {
+        ok(src);
+    }
+    for src in [
+        "(async function await(){})",
+        "async function f(await){}",
+        "async function f(a = await foo()){}",
+        "async function f(){var await}",
+        "async function f(){aw\\u0061it}",
+        "async function f(){await:;}",
+        "async function f(){function await(){}}",
+        "async function f(){(a = await x) => 1}",
+        "async function f(){async (a = await x) => 1}",
+        "async function f(){new await x}",
+        "async function f(){await x ** 2}",
+        "async await => {}",
+        "async (aw\\u0061it) => {}",
+        "async ({await}) => {}",
+        "async (x = await(1)) => {}",
+        "async (x = class { x = await }) => x",
+        "async (x = class { static x = await }) => x",
+        "async (x = class { x = (b = await) => 1 }) => x",
+        "async (x = (...await) => 1) => {}",
+        "async (x = await => 1) => {}",
+        "async ({[await]: x}) => x",
+        "async (...xs,) => {}",
+        "async (...xs, y) => {}",
+        "async x\n=> {}",
+        "async (x)\n=> {}",
+        "async?.(x) => 1",
+        "x + async y => 1",
+        "({async x: 1})",
+        "({async\nx(){}})",
+        "({async x(p = await 1){}})",
+        "class C{async #f(await){}}",
+        "class C{async f}",
+        "async (a,a) => 1",
+        "async function f(){let\nawait 0}",
+    ] {
+        assert!(
+            matches!(
+                err(src),
+                K::Unexpected
+                    | K::InvalidArrowParameters
+                    | K::InvalidAssignmentTarget
+                    | K::UnaryBeforeExponent
+                    | K::LineBreakBeforeArrow
+                    | K::DuplicateParameter
+            ),
+            "{src}"
+        );
+    }
 }
 
 // §13.6.1 and §13.13.1: `**` after a unary operator, `??` beside `||`
@@ -596,10 +678,7 @@ fn for_in_heads() {
     assert_eq!(err("for (a of b, c);"), K::Unexpected);
     assert_eq!(err("for (async of c);"), K::InvalidAssignmentTarget);
     assert_eq!(err("for (async\nof c);"), K::InvalidAssignmentTarget);
-    assert_eq!(
-        err("for (async of => {}; ; ) {}"),
-        K::NotSupported(Feature::Async)
-    );
+    ok("for (async of => {}; ; ) {}");
     ok(r"for (\u0061sync of c); for (\u006cet of c);");
     assert_eq!(err("for (let.p of c);"), K::InvalidAssignmentTarget);
     assert_eq!(err("for (a() of b);"), K::InvalidAssignmentTarget);
@@ -640,10 +719,7 @@ fn declarations_in_statement_positions() {
     ] {
         assert_eq!(err(src), K::FunctionInStatement, "{src}");
     }
-    assert_eq!(
-        err("async function f() {}"),
-        K::NotSupported(Feature::Async)
-    );
+    ok("async function f() {}");
     ok("if (a) async\nfunction f() {}");
     assert_eq!(err("if (a) const b = 1;"), K::LexicalInStatement);
     assert_eq!(err("while (a) const b = 1;"), K::LexicalInStatement);
@@ -677,8 +753,8 @@ fn try_needs_a_handler() {
 #[test]
 fn refusals_name_their_feature() {
     for (src, feature) in [
-        ("async function f() {}", Feature::Async),
-        ("({async m() {}})", Feature::Async),
+        ("async function* f() {}", Feature::Async),
+        ("({async *m() {}})", Feature::Async),
         ("for await (a of b);", Feature::Async),
         ("import('a')", Feature::Modules),
         ("with (a) b;", Feature::With),

@@ -102,6 +102,14 @@ pub(crate) struct NameRec {
     pub span: Span,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Mode {
+    Ordinary,
+    Generator,
+    Async,
+    AsyncGenerator,
+}
+
 /// One function being parsed, or the script.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FnCtx {
@@ -112,8 +120,11 @@ pub(crate) struct FnCtx {
     pub method: bool,
     pub derived: bool,
     pub no_arguments: bool,
-    pub generator: bool,
+    pub mode: Mode,
+    // A cover becomes an arrow head only at `=>`. Record these uses
+    // per function so nested bodies do not count against its parameters.
     pub last_yield: Option<Span>,
+    pub last_await: Option<Span>,
     pub await_reserved: bool,
     /// Parameters must be unique whatever the strictness: arrows and
     /// methods (UniqueFormalParameters).
@@ -174,6 +185,7 @@ impl Parser<'_, '_> {
         &mut self,
         kind: Option<FunctionKind>,
         name: Option<NameRec>,
+        mode: Mode,
     ) -> Result<(), ParseError> {
         let parent = self.fn_ctx().copied();
         let strict = parent.map_or(self.options_strict, |p| p.strict);
@@ -211,9 +223,11 @@ impl Parser<'_, '_> {
             no_arguments: matches!(kind, Some(FunctionKind::Field | FunctionKind::StaticBlock))
                 || kind.is_none() && self.eval.no_arguments
                 || arrow && parent.is_some_and(|p| p.no_arguments),
-            generator: false,
+            mode,
             last_yield: None,
-            await_reserved: kind == Some(FunctionKind::StaticBlock)
+            last_await: None,
+            await_reserved: mode == Mode::Async
+                || kind == Some(FunctionKind::StaticBlock)
                 || kind == Some(FunctionKind::Field) && parent.is_some_and(|p| p.await_reserved),
             new_target,
             unique,

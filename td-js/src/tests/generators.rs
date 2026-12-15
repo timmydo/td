@@ -1,6 +1,6 @@
 //! GeneratorDeclarationInstantiation, YieldExpression and GeneratorResume
 //! (§15.5, §27.3, §27.5), in slices with collection at every safepoint.
-use super::classes::cases;
+use super::run::cases;
 
 #[test]
 fn instantiation_and_resume() {

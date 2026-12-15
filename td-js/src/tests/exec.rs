@@ -30,6 +30,27 @@ fn sliced(src: &str, slice: u64, o: Opts) -> (String, Outcome, String, usize) {
     (host.out, outcome, result, suspensions)
 }
 
+#[test]
+fn resumed_await_runs_in_slices_before_the_next_job() {
+    let src = "
+        (async () => {
+            await 0;
+            let i = 0;
+            while (i < 100) i++;
+            print(i);
+            await 1;
+            print(3);
+        })();
+        Promise.resolve().then(() => print(2));
+        throw 'script';
+    ";
+    let (out, status, result, suspensions) = sliced(src, 1, Opts::default());
+    assert!(suspensions >= 100);
+    assert_eq!(out, "100\n2\n3\n");
+    assert_eq!(status, Outcome::Threw);
+    assert_eq!(result, "script");
+}
+
 const PROGRAM: &str = "
     function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
     var s = '';
@@ -596,6 +617,23 @@ fn fresh(src: &str) -> (Budget, Engine, Program) {
     let (b, mut e) = engine(Opts::default());
     let p = e.compile_for_test(src);
     (b, e, p)
+}
+
+#[test]
+fn validator_checks_async_registers_and_code_kind() {
+    use crate::bytecode::{CodeKind, REG_PARAMS};
+    let (_b, _e, mut p) = fresh("async function f(x) { return await arguments[0] }");
+    assert_eq!(validate(&p), Ok(()));
+    let args = p.units[1].arguments_reg;
+    let promise = REG_PARAMS + p.units[1].nparams;
+    p.units[1].arguments_reg = promise;
+    assert_eq!(validate(&p), Err(Invalid::Bounds("arguments register")));
+    p.units[1].arguments_reg = args;
+    p.units[1].kind = CodeKind::Normal;
+    assert!(matches!(validate(&p), Err(Invalid::Opcode(_))));
+    p.units[1].kind = CodeKind::Async;
+    p.units[1].nregs = promise;
+    assert_eq!(validate(&p), Err(Invalid::Bounds("registers")));
 }
 
 const VALIDATED: &str = "

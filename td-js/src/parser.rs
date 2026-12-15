@@ -22,7 +22,9 @@ use crate::ast::{
     PropertyKind, Text, UnaryOp, UpdateOp,
 };
 use crate::lexer::{Checkpoint, Goal, Lexer, Options};
-use crate::scope::{AtomInfo, FnCtx, Label, LabelKind, LexKind, LexUndo, NameRec, Scope, VarUndo};
+use crate::scope::{
+    AtomInfo, FnCtx, Label, LabelKind, LexKind, LexUndo, Mode, NameRec, Scope, VarUndo,
+};
 use crate::syntax_error::{Feature, ParseError, ParseErrorKind as K};
 use crate::token::{Cooked, Part, Punct, Span, Token, TokenKind, Word, WordClass};
 use pattern::Site;
@@ -199,7 +201,6 @@ pub(crate) fn parse_dynamic(
         trailing_comma: false,
         last_legacy: None,
         lex_strict: options.strict,
-        statement_body: None,
     };
     let result = parser.script(source.len()).and_then(|root| {
         // Direct eval can name the enclosing function's implicit binding.
@@ -238,10 +239,6 @@ pub(crate) struct Parser<'a, 's> {
     last_legacy: Option<Span>,
     /// What the lexer was last told about strictness.
     lex_strict: bool,
-    /// The start of the expression statement being parsed where only a
-    /// Statement may stand (not a StatementListItem), whose lookahead
-    /// refuses `async function` (§14.5).
-    statement_body: Option<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -325,6 +322,7 @@ pub(crate) enum ListKind {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Prefix {
+    Await,
     Unary(UnaryOp),
     Update(UpdateOp),
 }
@@ -349,6 +347,14 @@ pub(crate) struct Suffix {
 pub(crate) enum CallKind {
     New,
     Call { optional: bool },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PropertyHead {
+    Plain,
+    Get,
+    Set,
+    Method(Mode),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -448,7 +454,7 @@ pub(crate) enum Frame {
     PropKey {
         o: ObjectState,
         start: u32,
-        kind: PropertyKind,
+        kind: PropertyHead,
     },
     PropValue {
         o: ObjectState,
@@ -760,7 +766,7 @@ impl Parser<'_, '_> {
     // ---- the loop ----
 
     fn script(&mut self, len: usize) -> R<NodeId> {
-        self.enter_function(None, None)?;
+        self.enter_function(None, None, Mode::Ordinary)?;
         let body = match self.run(Want::List(ListKind::Script))? {
             Ret::List(list) => list,
             Ret::Node(_) => return Err(self.internal()),
@@ -826,7 +832,9 @@ impl Parser<'_, '_> {
             Want::Assign { no_in } => {
                 let t = self.peek(REGEXP)?;
                 let start = t.span.start;
-                if is_word(&t, Word::Yield) && self.fn_ctx().is_some_and(|c| c.generator) {
+                if is_word(&t, Word::Yield)
+                    && self.fn_ctx().is_some_and(|c| c.mode == Mode::Generator)
+                {
                     self.bump();
                     let Some(ctx) = self.s.fns.last_mut() else {
                         return Err(self.internal());
@@ -1101,7 +1109,8 @@ impl Parser<'_, '_> {
                         params,
                         body,
                         strict: ctx.strict,
-                        generator: ctx.generator,
+                        generator: ctx.mode == Mode::Generator,
+                        is_async: ctx.mode == Mode::Async,
                     }),
                     start,
                 )
@@ -1400,7 +1409,8 @@ impl Parser<'_, '_> {
                         params,
                         body: list,
                         strict: ctx.strict,
-                        generator: ctx.generator,
+                        generator: ctx.mode == Mode::Generator,
+                        is_async: ctx.mode == Mode::Async,
                     }),
                     start,
                 )
@@ -1688,7 +1698,7 @@ impl Parser<'_, '_> {
 
     /// Checks a Name as an Identifier (§13.1.1); `binding` adds the rules
     /// of a BindingIdentifier.
-    fn check_identifier(&self, t: &Token, binding: bool) -> R<()> {
+    fn check_identifier(&mut self, t: &Token, binding: bool) -> R<()> {
         let TokenKind::Name { word, escaped, .. } = t.kind else {
             return Err(self.unexpected(t));
         };
@@ -1697,11 +1707,15 @@ impl Parser<'_, '_> {
         };
         let strict = self.strict();
         if self.fn_ctx().is_some_and(|c| {
-            c.generator && word == Word::Yield
+            c.mode == Mode::Generator && word == Word::Yield
                 || c.no_arguments && word == Word::Arguments
                 || c.await_reserved && word == Word::Await
         }) {
             return Self::fail(K::Unexpected, t.span);
+        }
+        if word == Word::Await {
+            // The cover may turn out to be an async arrow's parameters.
+            self.note_await(t.span)?;
         }
         let kind = match word.class() {
             WordClass::Reserved => match word {
@@ -1722,6 +1736,14 @@ impl Parser<'_, '_> {
             Some(kind) => Self::fail(kind, t.span),
             None => Ok(()),
         }
+    }
+
+    fn note_await(&mut self, span: Span) -> R<()> {
+        let Some(ctx) = self.s.fns.last_mut() else {
+            return Err(self.internal());
+        };
+        ctx.last_await = Some(span);
+        Ok(())
     }
 
     /// Takes a BindingIdentifier (§13.1).
@@ -1784,7 +1806,9 @@ impl Parser<'_, '_> {
             let value = self.reduce(ops_base, 0, value)?;
             return self.after_binary(start, no_in, value);
         };
-        if op == BinaryOp::Exp && matches!(self.kind(value), Some(Kind::Unary { .. })) {
+        if op == BinaryOp::Exp
+            && matches!(self.kind(value), Some(Kind::Unary { .. } | Kind::Await(_)))
+        {
             return Self::fail(K::UnaryBeforeExponent, self.span_of(value));
         }
         let left = self.reduce(ops_base, op.precedence(), value)?;
@@ -1859,6 +1883,16 @@ impl Parser<'_, '_> {
         if is_punct(&t, Punct::Arrow) {
             return self.arrow(start, no_in, value, &t);
         }
+        if !t.newline_before && is_identifier_name(&t) && self.async_identifier(value) {
+            let name = self.binding(&t)?;
+            let param = self.node(Kind::Identifier(name), t.span)?;
+            let params = self.list_of_one(param)?;
+            let arrow = self.peek(DIV)?;
+            if !is_punct(&arrow, Punct::Arrow) {
+                return Err(self.unexpected(&arrow));
+            }
+            return self.arrow_body(start, no_in, params, Mode::Async, &arrow);
+        }
         if let Some(op) = assign_op(&t) {
             self.check_target(value, op == AssignOp::Assign)?;
             self.bump();
@@ -1905,55 +1939,61 @@ impl Parser<'_, '_> {
         }
     }
 
-    /// `=>` after what the parser took as an expression: its parameters
-    /// are the expression read as ArrowFormalParameters (§15.3,
-    /// CoverParenthesizedExpressionAndArrowParameterList).
+    fn async_identifier(&self, id: NodeId) -> bool {
+        matches!(self.kind(id), Some(Kind::Identifier(_)))
+            && self.lexer.text(self.span_of(id)) == "async"
+    }
+
+    /// Read the cover as ArrowFormalParameters or AsyncArrowHead
+    /// (§15.3, §15.9). Only an unescaped `async` with no intervening
+    /// line break may introduce a parenthesized async arrow head.
     fn arrow(&mut self, start: u32, no_in: bool, value: NodeId, arrow: &Token) -> R<Step> {
-        let span = self.span_of(value);
-        if self
-            .fn_ctx()
-            .and_then(|c| c.last_yield)
-            .is_some_and(|s| s.start >= start)
-        {
-            return Self::fail(K::InvalidArrowParameters, span);
-        }
-        let base = self.stack_len()?;
-        let kind = self.kind(value);
-        if let Some(Kind::Call { callee, .. }) = kind {
-            // AsyncArrowHead (§15.9): `async` unescaped (§5.1.5), with no
-            // line terminator before its parameters; any other call is
-            // no arrow's parameters.
-            let head = self.span_of(callee);
-            if matches!(self.kind(callee), Some(Kind::Identifier(_)))
-                && self.lexer.text(head) == "async"
-                && !self.lexer.newline_at(head.end)
+        let (params, mode) = match self.kind(value) {
+            Some(Kind::Call {
+                callee,
+                arguments,
+                optional: false,
+            }) if self.async_identifier(callee)
+                && !self.lexer.newline_at(self.span_of(callee).end) =>
             {
-                return Err(Self::not_supported(Feature::Async, span));
+                (arguments, Mode::Async)
             }
-        }
-        // What returns here unparenthesized as an Identifier, a Paren or
-        // `()` is the whole expression so far: anything before it would
-        // have made another node.
-        match kind {
-            Some(Kind::Identifier(_)) => self.s.stack.try_push(value)?,
-            Some(Kind::EmptyParens) => {}
-            Some(Kind::Paren(inner)) => match self.kind(inner) {
-                Some(Kind::Sequence(list)) => {
-                    for i in 0..list.len {
-                        let item = self.list_item(list, i)?;
-                        self.arrow_param(item)?;
-                    }
-                }
-                _ => self.arrow_param(inner)?,
-            },
-            _ => return Self::fail(K::InvalidArrowParameters, span),
-        }
+            Some(Kind::Identifier(_)) => (self.list_of_one(value)?, Mode::Ordinary),
+            Some(Kind::EmptyParens) => (List::default(), Mode::Ordinary),
+            Some(Kind::Paren(inner)) => {
+                let params = match self.kind(inner) {
+                    Some(Kind::Sequence(list)) => list,
+                    _ => self.list_of_one(inner)?,
+                };
+                (params, Mode::Ordinary)
+            }
+            _ => return Self::fail(K::InvalidArrowParameters, self.span_of(value)),
+        };
+        self.arrow_body(start, no_in, params, mode, arrow)
+    }
+
+    fn arrow_body(
+        &mut self,
+        start: u32,
+        no_in: bool,
+        params: List,
+        mode: Mode,
+        arrow: &Token,
+    ) -> R<Step> {
         if arrow.newline_before {
             return Self::fail(K::LineBreakBeforeArrow, arrow.span);
         }
+        let parent = self.fn_ctx().ok_or_else(|| self.internal())?;
+        let in_head = |s: &Span| s.start >= start;
+        if let Some(span) = parent.last_yield.filter(in_head).or_else(|| {
+            parent
+                .last_await
+                .filter(|s| in_head(s) && (mode == Mode::Async || parent.mode == Mode::Async))
+        }) {
+            return Self::fail(K::InvalidArrowParameters, span);
+        }
         self.bump();
-        let params = self.finish_list(base)?;
-        self.enter_function(Some(FunctionKind::Arrow), None)?;
+        self.enter_function(Some(FunctionKind::Arrow), None, mode)?;
         self.declare_parameters(params)?;
         let t = self.peek(REGEXP)?;
         if is_punct(&t, Punct::LBrace) {
@@ -1969,11 +2009,6 @@ impl Parser<'_, '_> {
             self.push_frame(Frame::ArrowConcise { start, params })?;
             Ok(Step::Start(Want::Assign { no_in }))
         }
-    }
-
-    fn arrow_param(&mut self, item: NodeId) -> R<()> {
-        self.s.stack.try_push(item)?;
-        Ok(())
     }
 
     fn spread_or_assignment(&mut self, no_in: bool) -> R<Step> {
@@ -2026,7 +2061,10 @@ impl Parser<'_, '_> {
                     target,
                     ..
                 }) => target,
-                Some(Kind::Spread { argument, .. }) if i + 1 == params.len => argument,
+                Some(Kind::Spread {
+                    argument,
+                    comma: false,
+                }) if i + 1 == params.len => argument,
                 _ => item,
             };
             self.pattern(target, Site::Parameter)?;
@@ -2036,6 +2074,7 @@ impl Parser<'_, '_> {
 
     fn resume_prefix(&mut self, start: u32, op: Prefix, argument: NodeId) -> R<Step> {
         match op {
+            Prefix::Await => self.done(Kind::Await(argument), start),
             Prefix::Unary(op) => {
                 if op == UnaryOp::Delete {
                     let mut id = argument;
@@ -2095,6 +2134,10 @@ impl Parser<'_, '_> {
                 escaped: false,
                 ..
             } => match w {
+                Word::Await if self.fn_ctx().is_some_and(|c| c.mode == Mode::Async) => {
+                    self.note_await(t.span)?;
+                    Some(Prefix::Await)
+                }
                 Word::Delete => Some(Prefix::Unary(UnaryOp::Delete)),
                 Word::Void => Some(Prefix::Unary(UnaryOp::Void)),
                 Word::Typeof => Some(Prefix::Unary(UnaryOp::Typeof)),
@@ -2173,7 +2216,7 @@ impl Parser<'_, '_> {
                         Word::False => Some(Kind::Boolean(false)),
                         Word::Function => {
                             self.bump();
-                            return self.function_expression(t.span.start);
+                            return self.function_expression(t.span.start, false);
                         }
                         Word::Class => return self.class_start(t, false),
                         Word::Super => return self.super_expr(t),
@@ -2200,17 +2243,9 @@ impl Parser<'_, '_> {
                 self.bump();
                 if word == Some(Word::Async) && !escaped {
                     let next = self.peek(DIV)?;
-                    if !next.newline_before
-                        && (is_word(&next, Word::Function) || is_identifier_name(&next))
-                    {
-                        // Where only a Statement may stand, an async
-                        // function is refused whatever the stage.
-                        if is_word(&next, Word::Function)
-                            && self.statement_body == Some(t.span.start)
-                        {
-                            return Self::fail(K::FunctionInStatement, t.span);
-                        }
-                        return Err(Self::not_supported(Feature::Async, t.span));
+                    if !next.newline_before && is_word(&next, Word::Function) {
+                        self.bump();
+                        return self.function_expression(t.span.start, true);
                     }
                 }
                 Kind::Identifier(atom)
@@ -2356,7 +2391,7 @@ impl Parser<'_, '_> {
             }
             TokenKind::Punct(Punct::Star) => {
                 self.bump();
-                self.key(o, start, PropertyKind::Method)
+                self.key(o, start, PropertyHead::Method(Mode::Generator))
             }
             TokenKind::Name {
                 word: Some(w @ (Word::Get | Word::Set | Word::Async)),
@@ -2374,20 +2409,23 @@ impl Parser<'_, '_> {
                 );
                 if plain || (w == Word::Async && next.newline_before) {
                     let key = self.node(Kind::Name(atom), t.span)?;
-                    return self.after_key(o, start, PropertyKind::Init, key, false, Some(*t));
+                    return self.after_key(o, start, PropertyHead::Plain, key, false, Some(*t));
                 }
                 match w {
-                    Word::Get => self.key(o, start, PropertyKind::Get),
-                    Word::Set => self.key(o, start, PropertyKind::Set),
-                    _ => Err(Self::not_supported(Feature::Async, t.span)),
+                    Word::Get => self.key(o, start, PropertyHead::Get),
+                    Word::Set => self.key(o, start, PropertyHead::Set),
+                    _ => {
+                        let mode = self.function_mode(true)?;
+                        self.key(o, start, PropertyHead::Method(mode))
+                    }
                 }
             }
-            _ => self.key(o, start, PropertyKind::Init),
+            _ => self.key(o, start, PropertyHead::Plain),
         }
     }
 
     /// A PropertyName (§13.2.5) and what follows it.
-    fn key(&mut self, o: ObjectState, start: u32, kind: PropertyKind) -> R<Option<Step>> {
+    fn key(&mut self, o: ObjectState, start: u32, kind: PropertyHead) -> R<Option<Step>> {
         let t = self.peek(DIV)?;
         let key = match t.kind {
             TokenKind::Name { .. } => {
@@ -2416,19 +2454,19 @@ impl Parser<'_, '_> {
         &mut self,
         o: ObjectState,
         start: u32,
-        kind: PropertyKind,
+        kind: PropertyHead,
         key: NodeId,
         computed: bool,
         ident: Option<Token>,
     ) -> R<Option<Step>> {
         let t = self.peek(DIV)?;
-        if kind == PropertyKind::Method && !is_punct(&t, Punct::LParen) {
-            return Err(self.unexpected(&t));
-        }
-        if matches!(kind, PropertyKind::Get | PropertyKind::Set) {
-            if !is_punct(&t, Punct::LParen) {
-                return Err(self.unexpected(&t));
-            }
+        if kind != PropertyHead::Plain || is_punct(&t, Punct::LParen) {
+            let (kind, fkind, mode) = match kind {
+                PropertyHead::Get => (PropertyKind::Get, FunctionKind::Getter, Mode::Ordinary),
+                PropertyHead::Set => (PropertyKind::Set, FunctionKind::Setter, Mode::Ordinary),
+                PropertyHead::Method(mode) => (PropertyKind::Method, FunctionKind::Method, mode),
+                PropertyHead::Plain => (PropertyKind::Method, FunctionKind::Method, Mode::Ordinary),
+            };
             self.push_frame(Frame::PropMethod {
                 o,
                 start,
@@ -2436,12 +2474,7 @@ impl Parser<'_, '_> {
                 computed,
                 kind,
             })?;
-            let fkind = if kind == PropertyKind::Get {
-                FunctionKind::Getter
-            } else {
-                FunctionKind::Setter
-            };
-            return self.function_rest(fkind, start, None, false).map(Some);
+            return self.function_rest(fkind, start, None, mode).map(Some);
         }
         match t.kind {
             TokenKind::Punct(Punct::Colon) => {
@@ -2453,22 +2486,6 @@ impl Parser<'_, '_> {
                     computed,
                 })?;
                 Ok(Some(Step::Start(Want::Assign { no_in: false })))
-            }
-            TokenKind::Punct(Punct::LParen) => {
-                self.push_frame(Frame::PropMethod {
-                    o,
-                    start,
-                    key,
-                    computed,
-                    kind: PropertyKind::Method,
-                })?;
-                self.function_rest(
-                    FunctionKind::Method,
-                    start,
-                    None,
-                    kind == PropertyKind::Method,
-                )
-                .map(Some)
             }
             TokenKind::Punct(Punct::Comma | Punct::RBrace) => {
                 let Some(ident) = ident else {
@@ -2824,69 +2841,70 @@ impl Parser<'_, '_> {
 
     // ---- functions ----
 
-    fn function_expression(&mut self, start: u32) -> R<Step> {
-        let mut t = self.peek(DIV)?;
-        let generator = is_punct(&t, Punct::Star);
-        if generator {
+    fn function_mode(&mut self, is_async: bool) -> R<Mode> {
+        if is_punct(&self.peek(DIV)?, Punct::Star) {
             self.bump();
-            t = self.peek(DIV)?;
-        }
-        if generator
-            && matches!(
-                t.kind,
-                TokenKind::Name {
-                    word: Some(Word::Yield),
-                    ..
-                }
-            )
-        {
-            return Self::fail(K::Unexpected, t.span);
-        }
-        let name = if matches!(t.kind, TokenKind::Name { .. }) {
-            // A FunctionExpression's own name has the inner grammar's
-            // [~Await] and [~Yield] even inside a static block or generator.
-            let atom = if matches!(
-                t.kind,
-                TokenKind::Name {
-                    word: Some(Word::Await),
-                    ..
-                }
-            ) || !self.strict()
-                && matches!(
-                    t.kind,
-                    TokenKind::Name {
-                        word: Some(Word::Yield),
-                        ..
-                    }
-                ) {
-                let a = self.intern(&t)?;
-                self.bump();
-                a
+            Ok(if is_async {
+                Mode::AsyncGenerator
             } else {
-                self.binding(&t)?
+                Mode::Generator
+            })
+        } else {
+            Ok(if is_async {
+                Mode::Async
+            } else {
+                Mode::Ordinary
+            })
+        }
+    }
+
+    fn function_expression(&mut self, start: u32, is_async: bool) -> R<Step> {
+        let mode = self.function_mode(is_async)?;
+        let t = self.peek(DIV)?;
+        let name = if let TokenKind::Name { word, .. } = t.kind {
+            // The expression's own name follows the inner grammar,
+            // unlike a declaration's name (§15.2, §15.5, §15.8).
+            let atom = match word {
+                Some(Word::Await) if is_async => return Self::fail(K::Unexpected, t.span),
+                Some(Word::Yield) if matches!(mode, Mode::Generator | Mode::AsyncGenerator) => {
+                    return Self::fail(K::Unexpected, t.span)
+                }
+                Some(Word::Await) | Some(Word::Yield)
+                    if word == Some(Word::Await) || !self.strict() =>
+                {
+                    let atom = self.intern(&t)?;
+                    self.bump();
+                    atom
+                }
+                _ => self.binding(&t)?,
             };
             Some(NameRec { atom, span: t.span })
         } else {
             None
         };
-        self.function_rest(FunctionKind::Expression, start, name, generator)
+        self.function_rest(FunctionKind::Expression, start, name, mode)
     }
 
     /// A function's parameters and body, at its `(` (§15.1, §15.2,
-    /// §15.4).
+    /// §15.4, §15.5, §15.8).
     fn function_rest(
         &mut self,
         kind: FunctionKind,
         start: u32,
         name: Option<NameRec>,
-        generator: bool,
+        mode: Mode,
     ) -> R<Step> {
         self.expect(Punct::LParen, DIV)?;
-        self.enter_function(Some(kind), name)?;
-        let Some(ctx) = self.s.fns.last_mut() else {
-            return Err(self.internal());
-        };
-        ctx.generator = generator;
+        if mode == Mode::AsyncGenerator {
+            return Err(Self::not_supported(
+                Feature::Async,
+                Span {
+                    start,
+                    end: self.prev_end,
+                },
+            ));
+        }
+        self.enter_function(Some(kind), name, mode)?;
         let base = self.stack_len()?;
         self.parameters(start, base, kind, name.map(|n| n.atom), false)
     }
@@ -2943,7 +2961,11 @@ impl Parser<'_, '_> {
         }
         self.bump();
         let params = self.finish_list(base)?;
-        if let Some(span) = self.fn_ctx().and_then(|c| c.last_yield) {
+        let ctx = self.fn_ctx().ok_or_else(|| self.internal())?;
+        if let Some(span) = ctx
+            .last_yield
+            .or(ctx.last_await.filter(|_| ctx.mode == Mode::Async))
+        {
             return Self::fail(K::Unexpected, span);
         }
         self.declare_parameters(params)?;
@@ -3098,7 +3120,18 @@ impl Parser<'_, '_> {
                 self.bump();
                 self.declaration(DeclKind::Const, start, false)
             }
-            Word::Function => self.function_declaration(&t, place),
+            Word::Function => self.function_declaration(&t, place, false),
+            Word::Async => {
+                let mark = self.mark().ok_or_else(|| self.internal())?;
+                self.bump();
+                let next = self.peek(DIV)?;
+                if !next.newline_before && is_word(&next, Word::Function) {
+                    self.function_declaration(&t, place, true)
+                } else {
+                    self.rewind(mark);
+                    self.expression_statement(start, place)
+                }
+            }
             // A ClassDeclaration is a Declaration, never a Statement or
             // a LabelledItem (§14, §14.13).
             Word::Class if place != Place::Item => Self::fail(K::LexicalInStatement, t.span),
@@ -3206,7 +3239,6 @@ impl Parser<'_, '_> {
     }
 
     fn expression_statement(&mut self, start: u32, place: Place) -> R<Step> {
-        self.statement_body = (place != Place::Item).then_some(start);
         self.push_frame(Frame::ExprStmt { start, place })?;
         Ok(Step::Start(Want::Expr {
             no_in: false,
@@ -3340,10 +3372,10 @@ impl Parser<'_, '_> {
         )
     }
 
-    fn function_declaration(&mut self, t: &Token, place: Place) -> R<Step> {
+    fn function_declaration(&mut self, t: &Token, place: Place, is_async: bool) -> R<Step> {
         let refusal = match place {
             Place::Item => None,
-            Place::IfBody | Place::LabelItem if !self.strict() => {
+            Place::IfBody | Place::LabelItem if !self.strict() && !is_async => {
                 Some(K::NotSupported(Feature::AnnexB))
             }
             _ => Some(K::FunctionInStatement),
@@ -3360,22 +3392,17 @@ impl Parser<'_, '_> {
             }
             return Self::fail(kind, t.span);
         }
-        let mut n = self.peek(DIV)?;
-        let generator = is_punct(&n, Punct::Star);
-        if generator {
-            self.bump();
-            n = self.peek(DIV)?;
-        }
+        let mode = self.function_mode(is_async)?;
+        let n = self.peek(DIV)?;
         let atom = self.binding(&n)?;
         if self.at_function_top() {
             self.declare_var(atom, n.span)?;
         } else {
-            // Annex B admits duplicate block declarations only for
-            // ordinary functions. A generator has let's lexical rules.
-            let kind = if generator {
-                LexKind::Let
-            } else {
+            // Only a plain block function qualifies for Annex B.
+            let kind = if mode == Mode::Ordinary {
                 LexKind::Function
+            } else {
+                LexKind::Let
             };
             self.declare_lexical(atom, kind, n.span)?;
         }
@@ -3383,7 +3410,7 @@ impl Parser<'_, '_> {
             FunctionKind::Declaration,
             t.span.start,
             Some(NameRec { atom, span: n.span }),
-            generator,
+            mode,
         )
     }
 
@@ -3466,14 +3493,11 @@ impl Parser<'_, '_> {
             if is_word(&next, Word::Of) {
                 // An async arrow with parameter `of` can start a
                 // three-clause for statement, but not a for-of.
-                if !next.newline_before {
-                    self.bump();
-                    let after = self.peek(DIV)?;
-                    if is_punct(&after, Punct::Arrow) && !after.newline_before {
-                        return Err(Self::not_supported(Feature::Async, t.span));
-                    }
+                self.bump();
+                let after = self.peek(DIV)?;
+                if next.newline_before || !is_punct(&after, Punct::Arrow) || after.newline_before {
+                    return Self::fail(K::InvalidAssignmentTarget, t.span);
                 }
-                return Self::fail(K::InvalidAssignmentTarget, t.span);
             }
             self.rewind(mark);
         }

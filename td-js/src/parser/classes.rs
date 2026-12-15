@@ -20,8 +20,7 @@ pub(crate) struct Element {
     static_: bool,
     computed: bool,
     kind: FunctionKind,
-    unsupported: Option<Feature>,
-    generator: bool,
+    mode: Mode,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -125,7 +124,11 @@ impl Parser<'_, '_> {
             }
             Continuation::Value(mut s, e, key) => {
                 let function = if e.kind == FunctionKind::Field {
-                    self.leave_function()?;
+                    // Field initializers inherit the enclosing Await
+                    // grammar even in a prospective async arrow head.
+                    if let Some(span) = self.leave_function()?.last_await {
+                        self.note_await(span)?;
+                    }
                     let body = self.list_of_one(value)?;
                     let node = self.class_function(e.start, e.kind, body)?;
                     self.semicolon()?;
@@ -152,6 +155,7 @@ impl Parser<'_, '_> {
                 body,
                 strict: true,
                 generator: false,
+                is_async: false,
             }),
             start,
         )
@@ -232,8 +236,7 @@ impl Parser<'_, '_> {
                 static_: false,
                 computed: false,
                 kind: FunctionKind::Method,
-                unsupported: None,
-                generator: false,
+                mode: Mode::Ordinary,
             };
             let mut taken = false;
             if is_word(&t, Word::Static) {
@@ -245,7 +248,7 @@ impl Parser<'_, '_> {
                     e.static_ = true;
                     let key = self.node(Kind::Hole, t.span)?;
                     self.push_frame(Frame::Class(Continuation::Value(s, e, key)))?;
-                    self.enter_function(Some(e.kind), None)?;
+                    self.enter_function(Some(e.kind), None, Mode::Ordinary)?;
                     self.push_frame(Frame::FnBody {
                         start: e.start,
                         kind: e.kind,
@@ -269,7 +272,7 @@ impl Parser<'_, '_> {
                 let star = is_punct(&next, Punct::Star);
                 if starts_key(next) && !(next.newline_before && (async_ || star)) {
                     if async_ {
-                        e.unsupported = Some(Feature::Async);
+                        e.mode = Mode::Async;
                     } else if star {
                         return Err(self.unexpected(&next));
                     } else {
@@ -285,8 +288,7 @@ impl Parser<'_, '_> {
                 }
             }
             if is_punct(&t, Punct::Star) {
-                self.bump();
-                e.generator = true;
+                e.mode = self.function_mode(e.mode == Mode::Async)?;
                 t = self.peek(DIV)?;
             }
             let key = match t.kind {
@@ -333,15 +335,12 @@ impl Parser<'_, '_> {
             return Self::fail(K::Unexpected, self.span_of(key));
         }
         let next = self.peek(DIV)?;
-        if let Some(feature) = e.unsupported {
-            if constructor && !e.static_ || !is_punct(&next, Punct::LParen) {
-                return Self::fail(K::Unexpected, self.span_of(key));
-            }
-            return Err(Self::not_supported(feature, self.span_of(key)));
-        }
         if is_punct(&next, Punct::LParen) {
             if constructor && !e.static_ {
-                if e.generator || e.kind != FunctionKind::Method || s.constructor.is_some() {
+                if e.mode != Mode::Ordinary
+                    || e.kind != FunctionKind::Method
+                    || s.constructor.is_some()
+                {
                     return Self::fail(K::Unexpected, self.span_of(key));
                 }
                 e.kind = if s.parent.is_some() {
@@ -351,18 +350,16 @@ impl Parser<'_, '_> {
                 };
             }
             self.push_frame(Frame::Class(Continuation::Value(s, e, key)))?;
-            return self
-                .function_rest(e.kind, e.start, None, e.generator)
-                .map(Some);
+            return self.function_rest(e.kind, e.start, None, e.mode).map(Some);
         }
-        if e.generator || constructor || e.kind != FunctionKind::Method {
+        if e.mode != Mode::Ordinary || constructor || e.kind != FunctionKind::Method {
             return Self::fail(K::Unexpected, self.span_of(key));
         }
         e.kind = FunctionKind::Field;
         if is_punct(&next, Punct::Eq) {
             self.bump();
             self.push_frame(Frame::Class(Continuation::Value(s, e, key)))?;
-            self.enter_function(Some(e.kind), None)?;
+            self.enter_function(Some(e.kind), None, Mode::Ordinary)?;
             return Ok(Some(Step::Start(Want::Assign { no_in: false })));
         }
         let f = self.class_function(e.start, e.kind, List::default())?;

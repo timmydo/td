@@ -93,6 +93,31 @@ pub(crate) fn engine(o: Opts) -> (Budget, Engine) {
     (budget, engine)
 }
 
+#[track_caller]
+pub(super) fn cases(list: &[(&str, &str)]) {
+    for &(src, want) in list {
+        for stress in [false, true] {
+            let (_, mut e) = engine(Opts {
+                stress,
+                verify: stress,
+                ..Opts::default()
+            });
+            let mut host = TestHost::default();
+            let fuel = if stress { 1 } else { u64::MAX / 4 };
+            let mut out = e.run_script(&mut host, src.as_bytes(), fuel).unwrap();
+            while out == Outcome::Suspended {
+                out = e.resume(&mut host, fuel).unwrap()
+            }
+            assert_eq!(
+                (out, host.out.as_str()),
+                (Outcome::Normal, want),
+                "{src}: {}",
+                display(&e, e.result().unwrap())
+            );
+        }
+    }
+}
+
 pub(crate) fn run(src: &str) -> Run {
     run_opts(src, Opts::default())
 }

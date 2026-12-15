@@ -526,6 +526,11 @@ impl Engine {
         self.make_symbol_statics()?;
         self.make_iterators()?;
         self.make_generators()?;
+        self.make_function_proto(
+            I::AsyncFunctionProto,
+            Native::AsyncFunctionCtor,
+            "AsyncFunction",
+        )?;
         let ap = self.intr_obj(I::ArrayProto)?;
         let ctor = self
             .heap

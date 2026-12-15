@@ -101,7 +101,10 @@ fn object_literals() {
         err("({__proto__:null,...a,__proto__:null})"),
         K::DuplicateProto
     );
-    assert_eq!(err("({async m() {}})"), K::NotSupported(Feature::Async));
+    assert_eq!(
+        expr("({async m() {}})"),
+        "(paren (object (method-of m (async method ()))))"
+    );
     assert_eq!(err("({#a: 1})"), K::Unexpected);
 }
 
@@ -279,6 +282,26 @@ fn conditional_assignment_sequence() {
     );
 }
 
+// §15.8–15.9 Async functions, methods, arrow heads and await precedence.
+#[test]
+fn async_functions() {
+    assert_eq!(
+        expr("async x => await f(x) + 2"),
+        "(async arrow= (x) (+ (await (call f x)) 2))"
+    );
+    assert_eq!(
+        expr("async (a, b,) => { return await await a }"),
+        "(async arrow (a b) (return (await (await a))))"
+    );
+    assert_eq!(
+        expr("(async function f(x){return await x})"),
+        "(paren (async function-expr f (x) (return (await x))))"
+    );
+    let p = super::ok("async function f(x){return await x} let a = async x => await x; ({async [k](){ await a() }})");
+    let q = super::ok(&super::tree::print(&p));
+    assert!(super::tree::same(&p, p.root, &q, q.root));
+}
+
 // §15.3 Arrow functions, through
 // CoverParenthesizedExpressionAndArrowParameterList (§13.2).
 #[test]
@@ -332,8 +355,8 @@ fn functions() {
     tree("function* g() {}");
     tree("(function* () {})");
     assert_eq!(
-        err("async function f() {}"),
-        K::NotSupported(Feature::Async)
+        tree("async function f() {}"),
+        "(script (async function f ()))"
     );
     tree("function f(a = 1) {}");
     tree("function f(...a) {}");
