@@ -3009,8 +3009,9 @@ The no_std `td_widgets::clipboard::Offered` checks device, focus, press
 serial, send state and length before publishing. Local refusal preserves
 the offer. A failed publication drops it. An accepted send acquires a
 separate owner and a busy source drops the next endpoint unopened.
-The window and `Outgoing::begin_owned` retain this owner through every send;
-source cancellation leaves an already started send's owner alive, and release,
+The no_std session starts and steps a host `Destination` and cancels it
+on withdrawal or device loss. The destination keeps the accepted text
+throughout the send, including after source cancellation. Release,
 withdrawal, replacement, completion and errors drop their respective owners.
 The legacy Arc entry points share the no_std `td-widgets::transfer::Sender`
 with budget-owned text. It advances by bytes, including across partial

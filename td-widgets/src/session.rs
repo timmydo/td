@@ -1,7 +1,8 @@
 //! A widget window borrowed for one event, turn or draw.
-use crate::clipboard::{Cancel, Device, Transfers, WindowClipboard};
+use crate::clipboard::{Cancel, ClipboardEvent, Device, Transfers, WindowClipboard};
+use crate::transfer::Source;
 use crate::window::{
-    finish_callback, Action, Clipboard, Control, Flow, Handler, Input, PointerContext, View,
+    finish_callback, Action, Clipboard, Control, Flow, Handler, Input, PointerContext, Turn, View,
 };
 use td_keyboard::keyboard::Held;
 use td_std::string::String;
@@ -13,9 +14,17 @@ pub trait Themes {
     fn advance(&mut self) -> Result<()>;
 }
 
-pub trait Host: Device + Control {
-    type SendError;
-    fn cancel_send(transfer: Self::Outgoing) -> core::result::Result<(), Self::SendError>;
+/// The host owns the destination and restores it on completion or cancellation.
+pub trait Destination: Sized {
+    type Right;
+    type Error;
+    fn begin(right: Self::Right, text: Source, now: u64) -> Option<Self>;
+    fn expired(&self, now: u64) -> bool;
+    fn step(&mut self, now: u64) -> core::result::Result<bool, Self::Error>;
+    fn cancel(self) -> core::result::Result<(), Self::Error>;
+}
+
+pub trait Host: Device<Outgoing: Destination> + Control {
     fn arm(&mut self, key: u32, now: u64);
     fn cancel_repeat(&mut self);
     fn pointer_state(&self) -> (bool, Held);
@@ -64,13 +73,31 @@ impl<H: Handler, C: Host> Session<'_, H, C> {
             self.client,
             self.handler,
             self.board,
-            C::cancel_send,
+            C::Outgoing::cancel,
             flow,
             result,
         )? {
             self.show_keys()?;
         }
         Ok(())
+    }
+
+    pub fn clipboard(&mut self, event: ClipboardEvent<<C::Outgoing as Destination>::Right>) {
+        self.board.event(
+            event,
+            |right, text| C::Outgoing::begin(right, text, self.clock),
+            C::Outgoing::cancel,
+            |why| self.handler.notice(why),
+        );
+    }
+
+    pub fn send_copy(&mut self, now: u64, turn: Turn) {
+        self.board.write(
+            turn,
+            |outgoing| outgoing.expired(now),
+            |outgoing| outgoing.step(now),
+            |why| self.handler.notice(why),
+        );
     }
 
     pub fn cancel_paste(&mut self, reason: Cancel) {
@@ -197,7 +224,7 @@ mod tests {
 
     impl Device for Display {
         type Incoming = Vec<u8>;
-        type Outgoing = ();
+        type Outgoing = Send;
         type Error = &'static str;
         fn access(&self) -> Access {
             Access {
@@ -244,11 +271,30 @@ mod tests {
             self.closed = true;
         }
     }
-    impl Host for Display {
-        type SendError = ();
-        fn cancel_send(_: ()) -> core::result::Result<(), ()> {
+    struct Send(u64, Source);
+    impl Destination for Send {
+        type Right = u64;
+        type Error = ();
+        fn begin(right: u64, text: Source, now: u64) -> Option<Self> {
+            assert_eq!(now, 27);
+            Some(Self(right, text))
+        }
+        fn expired(&self, now: u64) -> bool {
+            now >= self.0
+        }
+        fn step(&mut self, now: u64) -> core::result::Result<bool, ()> {
+            assert_eq!(&*self.1, "copy");
+            if self.expired(now) {
+                Err(())
+            } else {
+                Ok(true)
+            }
+        }
+        fn cancel(self) -> core::result::Result<(), ()> {
             Ok(())
         }
+    }
+    impl Host for Display {
         fn arm(&mut self, key: u32, now: u64) {
             self.armed = Some((key, now));
         }
@@ -323,6 +369,27 @@ mod tests {
             storage: &storage,
             theme: &mut (),
         })
+    }
+
+    #[test]
+    fn cancelled_sources_keep_an_accepted_send_until_completion_or_expiry() -> Result<()> {
+        for (turn, now, failed) in [(Turn::Idle, 29, false), (Turn::Busy, 30, true)] {
+            run(|window| {
+                window.deliver_with(Some(1), |_, clipboard| {
+                    assert_eq!(clipboard.copy("copy".into()), Ok(()));
+                    Flow::Continue
+                })?;
+                window.clipboard(ClipboardEvent::Send(30));
+                window.clipboard(ClipboardEvent::Cancelled);
+                window.send_copy(28, Turn::Busy);
+                assert!(window.board.pending());
+                window.send_copy(now, turn);
+                assert!(!window.board.pending());
+                assert_eq!(window.handler.calls.len(), usize::from(failed));
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     #[test]

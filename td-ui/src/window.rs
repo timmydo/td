@@ -17,7 +17,7 @@
 //! input.
 
 use crate::client::{App, Client, ClipboardEvent, Handled, KeyboardEvent, Tag};
-use crate::clipboard::{Incoming, Outgoing, PasteError};
+use crate::clipboard::{Incoming, Outgoing, PasteError, Text};
 use crate::keys::Help;
 use crate::prose::Faces;
 use crate::raster::Surface;
@@ -29,7 +29,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
 use td_widgets::clipboard::{Access, Cancel, Device, StartError, Transfers};
-use td_widgets::session::{Host, Session, Themes};
+use td_widgets::session::{Destination, Host, Session, Themes};
 use td_widgets::window::{Action, Presenter, Submission, Turn, TurnTarget, View};
 
 type Result<T> = std::result::Result<T, String>;
@@ -112,6 +112,23 @@ impl td_widgets::window::Control for Client<Object> {
     }
 }
 
+impl Destination for Outgoing {
+    type Right = std::os::fd::OwnedFd;
+    type Error = std::io::Error;
+    fn begin(right: Self::Right, text: Text, now: u64) -> Option<Self> {
+        Outgoing::begin_text(right, text, now).ok()
+    }
+    fn expired(&self, now: u64) -> bool {
+        Outgoing::expired(self, now)
+    }
+    fn step(&mut self, now: u64) -> std::io::Result<bool> {
+        Outgoing::step(self, now)
+    }
+    fn cancel(self) -> std::io::Result<()> {
+        Outgoing::cancel(self)
+    }
+}
+
 impl Themes for Kept {
     fn advance(&mut self) -> Result<()> {
         Kept::advance(self)
@@ -124,10 +141,6 @@ impl Host for Client<Object> {
     }
     fn cancel_repeat(&mut self) {
         Client::cancel_repeat(self);
-    }
-    type SendError = std::io::Error;
-    fn cancel_send(transfer: Outgoing) -> std::io::Result<()> {
-        transfer.cancel()
     }
     fn pointer_state(&self) -> (bool, crate::keyboard::Held) {
         (self.entered().is_some(), self.input().held())
@@ -265,23 +278,6 @@ impl<'h, H: Handler> Window<'h, H> {
             .keyboard_in(&WINDOW_STORAGE, &event, |why| self.handler.notice(why));
         self.act(action)
     }
-
-    /// The client's clipboard outcomes: the window's half of each.
-    fn clipboard(&mut self, event: ClipboardEvent) {
-        self.board.event(
-            event,
-            |right, text| Outgoing::begin_text(right, text, self.clock).ok(),
-            Outgoing::cancel,
-            |why| self.handler.notice(why),
-        );
-    }
-
-    /// The data device went with its seat or its manager: the transfers
-    /// end and the text behind the source is dropped.
-    fn release_clipboard(&mut self) {
-        self.board
-            .release(Outgoing::cancel, |why| self.handler.notice(why));
-    }
 }
 
 impl<H: Handler> TurnTarget for Window<'_, H> {
@@ -321,12 +317,7 @@ impl<H: Handler> TurnTarget for Window<'_, H> {
     }
 
     fn send_copy(&mut self, now: u64, turn: Turn) {
-        self.board.write(
-            turn,
-            |outgoing| outgoing.expired(now),
-            |outgoing| outgoing.step(now),
-            |why| self.handler.notice(why),
-        );
+        self.session().send_copy(now, turn);
     }
 
     fn repeat_key(&mut self, now: u64) -> Result<()> {
@@ -384,7 +375,7 @@ impl<H: Handler> App for Window<'_, H> {
             }
             Handled::Keyboard(event) => self.keyboard(event)?,
             Handled::Pointer(event) => self.session().pointer(event)?,
-            Handled::Clipboard(event) => self.clipboard(event),
+            Handled::Clipboard(event) => self.session().clipboard(event),
             // The widget window never asks for the primary selection.
             Handled::Primary(_) => {}
             Handled::Capabilities { keyboard, pointer } => {
@@ -398,7 +389,7 @@ impl<H: Handler> App for Window<'_, H> {
             // The client released the data device with the seat.
             Handled::SeatRemoved => {
                 self.session().reset_pointer()?;
-                self.release_clipboard();
+                self.session().clipboard(ClipboardEvent::Released);
                 self.lose_focus()?;
             }
             Handled::GlobalRemoved { required: true, .. } => {
