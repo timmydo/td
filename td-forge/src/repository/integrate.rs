@@ -68,6 +68,34 @@ pub(crate) fn run(
     mut args: impl Iterator<Item = OsString>,
     mut out: impl Write,
 ) -> Result<(), Failure> {
+    if matches!(command, "approve" | "candidate-status") {
+        let ticket = args.next().ok_or(Failure::Usage)?;
+        let ticket = checks::digest(arg(&ticket)?)?;
+        if command == "candidate-status" && args.next().is_none() {
+            return status(path, &ticket, out);
+        }
+        let ("approve", Some(id), Some(n), Some(e), None) =
+            (command, args.next(), args.next(), args.next(), args.next())
+        else {
+            return Err(Failure::Usage);
+        };
+        let result = arg(&id)?;
+        if Id::from_hex(Format::Sha1, result).is_none()
+            && Id::from_hex(Format::Sha256, result).is_none()
+        {
+            return Err(Failure::Usage);
+        }
+        let pass = Pass {
+            attempt: revision_number(arg(&n)?)?,
+            evidence: checks::digest(arg(&e)?)?,
+        };
+        return connect(|db| {
+            Objects::open(path, &db.ready.store_id, false)?;
+            let epoch = db.ready.store_epoch;
+            let guard = pass.guard(&ticket, &epoch, result);
+            apply(db, "approve", &guard)
+        });
+    }
     if matches!(command, "prepare" | "candidate-log") {
         let (Some(topic), Some(pin)) = (args.next(), args.next()) else {
             return Err(Failure::Usage);
@@ -309,4 +337,103 @@ impl Request<'_> {
         .and_then(|()| out.flush())
         .map_err(Failure::Prepared)
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Pass {
+    attempt: u64,
+    evidence: [u8; 32],
+}
+
+impl Pass {
+    fn guard<'a>(
+        &'a self,
+        ticket: &'a [u8; 32],
+        epoch: &'a [u8; 16],
+        result: &'a str,
+    ) -> [Arg<'a>; 5] {
+        [
+            Arg::Value(Bytes(ticket)),
+            Arg::Value(Bytes(epoch)),
+            Arg::Value(Text(result)),
+            Arg::Value(Uint(self.attempt)),
+            Arg::Value(Bytes(&self.evidence)),
+        ]
+    }
+}
+
+fn approved(db: &mut Db<'_>, ticket: &[u8; 32]) -> Result<Option<Pass>, Failure> {
+    let mut result = None;
+    db.query("approval", &[Arg::Value(Bytes(ticket))], |r| {
+        result = Some(Pass {
+            attempt: number(&r, 0)?,
+            evidence: bytes(&r, 1)?,
+        });
+        Ok(())
+    })?;
+    Ok(result)
+}
+
+fn status(path: &Path, ticket: &[u8; 32], mut out: impl Write) -> Result<(), Failure> {
+    connect(|db| {
+        Objects::open(path, &db.ready.store_id, false)?;
+        db.snapshot(|db| {
+            let mut key = None;
+            let epoch = db.ready.store_epoch;
+            db.query(
+                "eligibility",
+                &[Arg::Value(Bytes(ticket)), Arg::Value(Bytes(&epoch))],
+                |r| {
+                    let Some(Value::Bool(current)) = r.get(2) else {
+                        return Err(invalid().into());
+                    };
+                    key = Some((number(&r, 0)?, bytes::<32>(&r, 1)?, current));
+                    Ok(())
+                },
+            )?;
+            let (revision, context, current) = key.ok_or(Failure::MissingCandidate)?;
+            let mut state = "unchecked";
+            let mut attempt = 0;
+            let mut digest = None;
+            db.query(
+                "latest",
+                &[Arg::Value(Uint(revision)), Arg::Value(Bytes(&context))],
+                |r| {
+                    attempt = number(&r, 0)?;
+                    state = match text(&r, 1)? {
+                        "pass" => "pass",
+                        "fail" => "fail",
+                        "running" => "running",
+                        _ => return Err(invalid().into()),
+                    };
+                    if state != "running" {
+                        digest = Some(bytes::<32>(&r, 2)?);
+                    }
+                    Ok(())
+                },
+            )?;
+            let approval = approved(db, ticket)?;
+            if !current {
+                state = "stale";
+            } else if let Some(p) = approval {
+                state = if state == "pass" && p.attempt == attempt && Some(p.evidence) == digest {
+                    "approved"
+                } else {
+                    "stale"
+                };
+            }
+            write!(out, "{state} {attempt} ")?;
+            if let Some(d) = digest {
+                write!(out, "{}", Id::Sha256(d))?;
+            } else {
+                out.write_all(b"-")?;
+            }
+            if let Some(p) = approval {
+                writeln!(out, " {} {}", p.attempt, Id::Sha256(p.evidence))?;
+            } else {
+                writeln!(out, " 0 -")?;
+            }
+            Ok(out.flush()?)
+        })
+    })
 }

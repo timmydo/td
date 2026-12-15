@@ -111,6 +111,14 @@ table attempts {
         or (state in ('pass', 'fail') and evidence is not null)),
 }
 
+table approvals {
+    ticket bytes(32),
+    attempt u64,
+    evidence bytes(32),
+    primary key (ticket),
+    check (attempt > 0),
+}
+
 table decisions {
     revision u64,
     sequence u64,
@@ -326,4 +334,36 @@ command prepare(name text(211), revision u64, tip text(64), previous u64,
         values ($revision, $previous + 1, $ticket, $epoch, $name, $tip, $through, $against,
             $result, $tree, $who, $decision, $policy, p.scope, p.suite, $context);
     update branches set prepared = $previous + 1 where name = $name;
+}
+
+query eligibility(ticket bytes(32), epoch bytes(16)) for forge {
+    select c.revision, c.context,
+        c.epoch = $epoch and
+        exists(select b.name from branches as b where b.name = c.topic and
+            b.submission = c.revision and b.tip = c.tip and b.prepared = c.sequence
+            and b.disposition = 'pending' and b.decision = c.decision) and
+        exists(select m.name from branches as m where m.name = 'refs/heads/main'
+            and m.tip = c.against) and
+        exists(select p.version from protection as p where p.singleton = 1 and p.version = c.policy)
+    from candidates as c using by_ticket where c.ticket = $ticket
+}
+
+query approval(ticket bytes(32)) for forge {
+    select attempt, evidence from approvals where ticket = $ticket
+}
+
+command approve(ticket bytes(32), epoch bytes(16), result text(64),
+                      attempt u64, evidence bytes(32)) for forge {
+    require one candidates using by_ticket where ticket = $ticket and epoch = $epoch
+        and result = $result else stale;
+    let c = select topic, tip, revision, sequence, against, decision, policy, context
+        from candidates using by_ticket where ticket = $ticket;
+    require one branches where name = c.topic and submission = c.revision and tip = c.tip
+        and prepared = c.sequence and decision = c.decision and disposition = 'pending' else stale;
+    require one branches where name = 'refs/heads/main' and tip = c.against else stale;
+    require one protection where singleton = 1 and version = c.policy else stale;
+    require one attempts where revision = c.revision and context = c.context and attempt = $attempt
+        and state = 'pass' and latest = true and evidence = $evidence else stale;
+    require none approvals where ticket = $ticket else stale;
+    insert approvals (ticket, attempt, evidence) values ($ticket, $attempt, $evidence);
 }

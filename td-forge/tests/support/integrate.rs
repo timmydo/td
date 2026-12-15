@@ -151,3 +151,116 @@ fn preparation_race_retry_and_policy_rotation() {
     assert_eq!(log.lines().count(), 33);
     assert!(log.lines().last().unwrap().starts_with("33 "));
 }
+
+const EVIDENCE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+impl Plan {
+    fn status(&self, f: &Fixture) -> String {
+        f.run(&["candidate-status", "repo", &self.ticket])
+    }
+    fn pass(&self, f: &Fixture, pin: &str, previous: u64) {
+        let next = (previous + 1).to_string();
+        assert_eq!(
+            f.run(&[
+                "start-check",
+                "repo",
+                TOPIC,
+                pin,
+                &self.context,
+                &previous.to_string()
+            ]),
+            format!("{next}\n")
+        );
+        f.run(&[
+            "finish-check",
+            "repo",
+            TOPIC,
+            pin,
+            &self.context,
+            &next,
+            "pass",
+            EVIDENCE,
+        ]);
+    }
+    fn approve(&self, f: &Fixture, attempt: &str) {
+        f.run(&[
+            "approve",
+            "repo",
+            &self.ticket,
+            &self.tip,
+            attempt,
+            EVIDENCE,
+        ]);
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn approve_one_current_pass_and_recheck_on_retry() {
+    let (mut f, base) = start("sha1", "candidate");
+    let tip = f.submit("one");
+    let pin = format!("3:{tip}");
+    let p = prepare(&f, &pin, &base, &tip, "0");
+    let approve = ["approve", "repo", &p.ticket, &tip, "1", EVIDENCE];
+    assert_eq!(p.status(&f), "unchecked 0 - 0 -\n");
+    f.reject(&approve);
+    p.pass(&f, &pin, 0);
+    f.reject(&["approve", "repo", &p.ticket, &base, "1", EVIDENCE]);
+    f.reject(&["approve", "repo", &p.ticket, &tip, "1", SUITE]);
+    f.reject(&["approve", "repo", &p.ticket, &tip, "2", EVIDENCE]);
+    assert_eq!(p.status(&f), format!("pass 1 {EVIDENCE} 0 -\n"));
+    f.race(&approve);
+    f.db.restart();
+    f.reject(&approve);
+    assert_eq!(
+        p.status(&f),
+        format!("approved 1 {EVIDENCE} 1 {EVIDENCE}\n")
+    );
+    f.run(&["start-check", "repo", TOPIC, &pin, &p.context, "1"]);
+    assert_eq!(p.status(&f), format!("stale 2 - 1 {EVIDENCE}\n"));
+    let second = ["approve", "repo", &p.ticket, &tip, "2", EVIDENCE];
+    f.reject(&second);
+    f.run(&[
+        "finish-check",
+        "repo",
+        TOPIC,
+        &pin,
+        &p.context,
+        "2",
+        "pass",
+        EVIDENCE,
+    ]);
+    f.reject(&second);
+    assert_eq!(p.status(&f), format!("stale 2 {EVIDENCE} 1 {EVIDENCE}\n"));
+    let q = prepare(&f, &pin, &base, &tip, "1");
+    q.approve(&f, "2");
+    f.run(&["mark-review", "repo", TOPIC, &pin, "0", "deferred"]);
+    f.reject(&["prepare", "repo", TOPIC, &pin, &base, &tip, WHO, "2"]);
+    f.run(&["mark-review", "repo", TOPIC, &pin, "1", "pending"]);
+    assert!(q.status(&f).starts_with("stale "));
+    let r = prepare(&f, &pin, &base, &tip, "2");
+    f.run(&["protect-main", "repo", &base, "1", "topic", SUITE]);
+    f.reject(&["approve", "repo", &r.ticket, &tip, "2", EVIDENCE]);
+    assert!(r.status(&f).starts_with("stale "));
+    let s = prepare(&f, &pin, &base, &tip, "3");
+    assert_eq!(s.status(&f), "unchecked 0 - 0 -\n");
+    f.run(&["start-check", "repo", TOPIC, &pin, &s.context, "0"]);
+    assert_eq!(s.status(&f), "running 1 - 0 -\n");
+    f.run(&[
+        "finish-check",
+        "repo",
+        TOPIC,
+        &pin,
+        &s.context,
+        "1",
+        "fail",
+        EVIDENCE,
+    ]);
+    assert_eq!(s.status(&f), format!("fail 1 {EVIDENCE} 0 -\n"));
+    f.reject(&["approve", "repo", &s.ticket, &tip, "1", EVIDENCE]);
+    let r = f
+        .command(&["candidate-status", "repo", SUITE])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&r.stderr).contains("candidate not found"));
+}

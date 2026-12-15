@@ -815,6 +815,27 @@ and discard outstanding requests. An attempt number can recur after
 rollback. A fresh push always starts with no results, even if its
 tip matches an older submission.
 
+### Approval
+
+`candidate-status REPO TICKET` reads one snapshot and prints
+`STATE ATTEMPT EVIDENCE APPROVED_ATTEMPT APPROVED_EVIDENCE`.
+Use 0 for an absent attempt and `-` for absent evidence. A current
+candidate starts with its check state (`unchecked`, `running`, `fail`
+or `pass`). Only `approved` binds an explicit operator approval to the
+current pass. `stale` means the candidate or its approval has been
+displaced. The last two fields preserve the historical approval.
+
+After inspecting the diff, commit series and evidence, the trusted
+local integrator may run `approve REPO TICKET RESULT ATTEMPT EVIDENCE`.
+Require the exact candidate ID, latest passing attempt and evidence.
+Check the active submission, preparation, pending decision number,
+main tip, policy and epoch in the same transaction as the approval.
+Approve each ticket only once. A retry displaces the pass immediately.
+Defer or request changes to withdraw approval. Returning to pending
+requires another preparation and fresh approval. Inspect status after
+a lost reply. Approval alone changes no refs and has no network or
+worker interface. Restrict the operator role to the human integrator.
+
 ### Private review triage
 
 `triage REPO CONTEXT` lists the inbox in name order with a single
