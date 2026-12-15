@@ -4571,9 +4571,7 @@ fn content_tree(root: &Path) -> Option<String> {
 
 /// The paths that differ between trees `from` and `to`, renames as their
 /// two halves. None when git cannot compare them, either is not an object
-/// name, or any path maps to nothing (`mapped_paths`): documentation is
-/// such a path, and tests read it (td-login its threat model, the builder
-/// AGENTS.md), so a tree that differs in one vouches for no command.
+/// name, or a path has neither a mapping nor a known design owner.
 fn tree_delta(root: &Path, from: &str, to: &str) -> Option<Vec<String>> {
     if !git_object_name(from) || !git_object_name(to) {
         return None;
@@ -4588,16 +4586,20 @@ fn tree_delta(root: &Path, from: &str, to: &str) -> Option<Vec<String>> {
         .filter(|p| !p.is_empty())
         .map(|p| String::from_utf8(p.to_vec()).ok())
         .collect::<Option<Vec<String>>>()?;
-    let roster = discover_gate_crates(root).ok()?;
-    (!changed.is_empty() && mapped_paths(root, &roster, &changed).len() == changed.len())
-        .then_some(changed)
+    let roster = discover_gate_crates(root);
+    let crates = roster.as_ref().ok()?;
+    // Tests can read their crate's design. Keep it in the delta for the
+    // whole-crate reader closure. Other ignored paths still block reuse.
+    let comparable = changed.iter().all(|path| {
+        path.strip_suffix("/DESIGN.md")
+            .is_some_and(|owner| crates.iter().any(|c| c.name == owner))
+            || mapped_path(root, &roster, path)
+    });
+    (!changed.is_empty() && comparable).then_some(changed)
 }
 
-/// The cargo commands, as `canon` spells them, a diff over `changed` does
-/// not select: every command this tree's preflight knows
-/// (`cargo_test_cmds_all`) but those `cargo_test_cmds` selects. A command
-/// it does not know is never cleared. None when the selection fails, which
-/// clears nothing.
+/// Given the complete list validated by `tree_delta`, clear only known
+/// commands outside its selection. A selection error clears nothing.
 fn cleared_preflights(
     admission: &allocation::Alloc,
     memo: Option<&mut ReaderGraphMemo>,
@@ -4606,11 +4608,13 @@ fn cleared_preflights(
     canon: &impl Fn(&str) -> String,
 ) -> Option<std::collections::HashSet<String>> {
     let known = cargo_test_cmds_all(admission, root).ok()?;
-    let owed: std::collections::HashSet<String> = cargo_test_cmds(admission, memo, root, changed)
-        .ok()?
-        .iter()
-        .map(|c| canon(c))
-        .collect();
+    let roster = discover_gate_crates(root).ok()?;
+    let owed: std::collections::HashSet<String> =
+        narrow_cargo_commands(admission, memo, root, &roster, changed)
+            .ok()?
+            .iter()
+            .map(|c| canon(c))
+            .collect();
     Some(
         known
             .iter()
@@ -6589,6 +6593,34 @@ fn pinned_edges(readers: &[(String, Vec<String>)], name: &str, pinned: &[&str]) 
     count == pinned.len()
 }
 
+fn mapped_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, path: &str) -> bool {
+    let mut selection = Selection::default();
+    map_path(root, roster, path, &mut selection);
+    !selection.preflights.is_empty() || !selection.targets.is_empty() || !selection.notes.is_empty()
+}
+
+/// Branch selection drops ignored paths. Journal comparisons supply
+/// their entire validated delta directly to `narrow_cargo_commands`.
+fn cargo_test_cmds(
+    admission: &allocation::Alloc,
+    memo: Option<&mut ReaderGraphMemo>,
+    root: &Path,
+    changed: &[String],
+) -> Result<Vec<String>, String> {
+    let roster = discover_gate_crates(root);
+    match roster {
+        Ok(ref crates) => {
+            let active: Vec<_> = changed
+                .iter()
+                .filter(|path| mapped_path(root, &roster, path))
+                .cloned()
+                .collect();
+            narrow_cargo_commands(admission, memo, root, crates, &active)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// The subset of the derived command list a diff over `changed` can actually
 /// invalidate.
 ///
@@ -6606,25 +6638,22 @@ fn pinned_edges(readers: &[(String, Vec<String>)], name: &str, pinned: &[&str]) 
 /// the rule does not recognise — shared recipe machinery, a crate-leg builder
 /// source, `engine/`, an unmapped path, a `..`, an empty diff — takes the whole
 /// list, so every unknown fails safe.
-fn cargo_test_cmds(
+fn narrow_cargo_commands(
     admission: &allocation::Alloc,
     memo: Option<&mut ReaderGraphMemo>,
     root: &Path,
+    roster: &[GateCrate],
     changed: &[String],
 ) -> Result<Vec<String>, String> {
     let all = cargo_test_cmds_all(admission, root)?;
-    let roster = discover_gate_crates(root)?;
-    // A documentation-only path must not broaden a mixed code diff either.
-    let active = mapped_paths(root, &roster, changed);
-    let changed = active.as_slice();
-    let Some(mut selected) = changed_roster_crates(&roster, changed) else {
+    let Some(mut selected) = changed_roster_crates(roster, changed) else {
         return Ok(all);
     };
     let uncached;
     let graph = match memo {
-        Some(owner) => owner.graph(root, &roster)?,
+        Some(owner) => owner.graph(root, roster)?,
         None => {
-            uncached = crate_reader_graph(root, &roster)?;
+            uncached = crate_reader_graph(root, roster)?;
             &uncached
         }
     };
@@ -6637,9 +6666,11 @@ fn cargo_test_cmds(
         }
     }
     let readers = &graph.readers;
-    close_over_changed_readers(root, &roster, &mut selected, readers, changed)?;
-    // A workspace path beside the one crate still owes its workspace legs.
-    let workspace = changed.iter().any(|p| workspace_only_change(p));
+    close_over_changed_readers(root, roster, &mut selected, readers, changed)?;
+    // A design or workspace path still owes the workspace legs.
+    let workspace = changed
+        .iter()
+        .any(|p| workspace_only_change(p) || p.ends_with("/DESIGN.md"));
     let exempt = match selected.as_slice() {
         [only] if !workspace => WORKSPACE_EXEMPT.iter().find(|(name, _)| name == only),
         _ => None,
@@ -6686,23 +6717,6 @@ fn cargo_test_cmds(
         true => Ok(narrowed),
         false => Ok(all),
     }
-}
-
-/// The paths of `changed` that select anything at all: a path that maps to
-/// no preflight, target or note (documentation) owes no cargo command.
-fn mapped_paths(root: &Path, roster: &[GateCrate], changed: &[String]) -> Vec<String> {
-    let routing_roster = Ok(roster.to_vec());
-    changed
-        .iter()
-        .filter(|path| {
-            let mut selection = Selection::default();
-            map_path(root, &routing_roster, path, &mut selection);
-            !selection.preflights.is_empty()
-                || !selection.targets.is_empty()
-                || !selection.notes.is_empty()
-        })
-        .cloned()
-        .collect()
 }
 
 /// The builder files that decide how a roster crate's legs are built or
@@ -12763,6 +12777,7 @@ mod tests {
             vec![git.clone()],
             vec![forge.clone(), git.clone()],
             vec![git.clone(), forge.clone()],
+            vec![git.clone(), forge.clone(), "td-forge/DESIGN.md".into()],
         ] {
             let commands = cargo_test_cmds(&root, &paths).unwrap();
             assert_eq!(commands.len(), 7, "{commands:?}");
@@ -13296,13 +13311,9 @@ mod tests {
         assert_eq!(cold.empty, wanted.len());
     }
 
-    /// Between two real trees of this repository: a difference in a test's
-    /// documentation vouches for nothing, a crate's own source clears every
-    /// command but that crate's and its readers', the commands are spelled
-    /// without this binary's path, and a name git would read as an option is
-    /// never asked.
+    /// Compare real trees, including documents read by tests.
     #[test]
-    fn a_tree_delta_clears_what_the_narrowing_leaves_and_no_documentation() {
+    fn a_tree_delta_keeps_design_readers_and_rejects_unmapped_documents() {
         let root = repo_root();
         let Some(base) = preflight_git(&root, &["rev-parse", "HEAD^{tree}"], None)
             .and_then(|out| String::from_utf8(out).ok())
@@ -13348,9 +13359,10 @@ mod tests {
             Some(vec![probe.to_string()])
         );
         let canon = canonical_preflight();
+        let mut memo = ReaderGraphMemo::default();
         let cleared = cleared_preflights(
             &allocation::Alloc::UNLIMITED,
-            None,
+            Some(&mut memo),
             &root,
             &[probe.to_string()],
             &canon,
@@ -13377,6 +13389,64 @@ mod tests {
             .and_then(|exe| shell_quote(&exe))
             .unwrap();
         assert!(known.iter().all(|c| !c.contains(&me)), "{me} in a command");
+
+        let design = with("td-firstboot/DESIGN.md", b"changed design\n");
+        for from in [&base, &code] {
+            let paths = tree_delta(&root, from, &design).unwrap();
+            assert_eq!(tree_delta(&root, &design, from).as_ref(), Some(&paths));
+            let reused = cleared_preflights(
+                &allocation::Alloc::UNLIMITED,
+                Some(&mut memo),
+                &root,
+                &paths,
+                &canon,
+            )
+            .unwrap();
+            // Even a reader of just the hostname parser stays due.
+            for command in &reused {
+                let name = cmd_manifest_crate(command).expect("workspace checks must run");
+                assert!(!matches!(name, "td-firstboot" | "td-compositor" | "td-web"));
+                if from == &code {
+                    assert_ne!(name, "td-login");
+                }
+            }
+            assert!(reused
+                .iter()
+                .any(|c| cmd_manifest_crate(c) == Some("td-db-server")));
+        }
+        assert_eq!(tree_delta(&root, &design, &doc), None);
+        // Source-only workspace exemptions cannot clear a design change.
+        for owner in ["td-forge", "td-mta"] {
+            let design = with(&format!("{owner}/DESIGN.md"), b"change\n");
+            let paths = tree_delta(&root, &base, &design).unwrap();
+            let reused = cleared_preflights(
+                &allocation::Alloc::UNLIMITED,
+                Some(&mut memo),
+                &root,
+                &paths,
+                &canon,
+            )
+            .unwrap();
+            assert!(
+                reused
+                    .iter()
+                    .all(|c| cmd_manifest_crate(c).is_some_and(|name| name != owner)),
+                "{owner}"
+            );
+            assert!(
+                reused
+                    .iter()
+                    .any(|c| cmd_manifest_crate(c) == Some("td-png")),
+                "{owner}"
+            );
+        }
+        for path in [
+            "DESIGN.md",
+            "td-firstboot/src/DESIGN.md",
+            "td-missing/DESIGN.md",
+        ] {
+            assert_eq!(tree_delta(&root, &base, &with(path, b"other\n")), None);
+        }
 
         // A path the rule does not recognise owes everything.
         let stray = with("td-preflight-probe.txt", b"stray\n");

@@ -183,13 +183,19 @@ again if it reds, then also on each tree whose pass vouched for it here;
 the run began. A command whose newest verdict on this tree is `fail`
 runs, and no pass on any tree answers for it. Trimming ages verdicts out
 oldest first, a `fail` with the rest. Otherwise it is not run again when it
-passed on this host on this tree, or on a tree that differs from this
-one only in paths that map to a check and whose `cargo_test_cmds`
-narrowing leaves it out. A difference in a path no rule maps, such as
-documentation, clears nothing, since tests read documentation (td-login
-its threat model, the builder AGENTS.md); so does any path the narrowing
-does not recognise, and a command it does not know carries only on the
-identical tree. Of the newest 64 trees with a standing pass, the eight
+passed on this host on this tree, or on a comparable tree whose
+changed paths leave it out of the Cargo selection.
+
+For journal comparisons a `DESIGN.md` directly inside a roster crate
+counts as a whole-crate change, even when branch selection ignores it.
+Tests in td-photo and td-pdf read their designs. The owner, its
+transitive readers, the workspace and formatting still run for that
+comparison. Every other path must map to a check. Unmapped documents
+such as td-login's threat model and AGENTS.md still prevent reuse, as
+does any path the narrowing does not recognise. An unknown command
+carries only on the identical tree.
+
+Of the newest 64 trees with a standing pass, the eight
 nearest are weighed. A host file is trimmed to its newest 4 MiB once it
 holds twice that. The key adds what picks and configures the toolchain:
 the `rustc` cargo would run, `cargo`, `clippy`, `rustfmt` and `cc`
