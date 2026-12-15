@@ -20,7 +20,7 @@ fn relative(v: f64, len: u64) -> u64 {
 
 impl Engine {
     // An array-like can have ordinary keys all the way up to 2^53-2.
-    fn position(&mut self, i: u64) -> X<Key> {
+    pub(super) fn position(&mut self, i: u64) -> X<Key> {
         if i < u32::MAX as u64 {
             Ok(Key::Index(i as u32))
         } else {

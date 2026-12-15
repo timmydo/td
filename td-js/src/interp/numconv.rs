@@ -146,7 +146,7 @@ impl Writer<'_> {
     }
 }
 
-fn is_str_whitespace(unit: u16) -> bool {
+pub(crate) fn is_str_whitespace(unit: u16) -> bool {
     char::from_u32(u32::from(unit)).is_some_and(|c| is_whitespace(c) || is_line_terminator(c))
 }
 

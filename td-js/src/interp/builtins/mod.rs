@@ -9,6 +9,7 @@ mod error;
 mod function;
 mod object;
 mod primitive;
+mod string;
 mod text;
 
 use super::props::{Desc, Key, Own};

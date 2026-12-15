@@ -753,3 +753,52 @@ fn array_callback_order() {
  ("var a=[1,2];var seen='';Object.defineProperty(a,0,{get(){seen+='g';return 1},set(v){seen+=v}});a.reverse();print(seen,a[1])","g2 1\n"),
  ]);
 }
+
+/// §22.1.3. Coercion order, single-alignment matching and surrogate pairs.
+#[test]
+fn string_hooks_and_boundaries() {
+    cases(&[
+        (r#"var log='';'xy'.split({toString(){log+='s';return 'x'}},{valueOf(){log+='l';return 0}}); print(log,'abc'.endsWith('ac'),'abc'.replace('ax','!'),'abc'.padEnd(Infinity,''))"#,"ls false abc abc\n"),
+        (r#"print('\ud800\ud800\udc00'.toWellFormed().codePointAt(1),'\udc00\ud800'.toWellFormed().charCodeAt(1),'\ud800\udc00'.localeCompare('\ue000'),'x'.trimLeft==='x'.trimStart)"#,"65536 65533 1 true\n"),
+        ("print('a'.replaceAll({[Symbol.match]:true,get flags(){return {toString(){return 'g'}}},toString(){return 'a'}},'b'))","b\n"),
+    ]);
+    throws(&[
+        (
+            "'a'.replaceAll({[Symbol.match]:true,flags:''},'b')",
+            "TypeError: replaceAll requires a global pattern",
+        ),
+        (
+            "'a'.includes({[Symbol.match]:true})",
+            "TypeError: Search string must not be a regular expression",
+        ),
+    ]);
+}
+
+/// §22.1.2 and §22.1.3 operate on UTF-16 including isolated surrogates.
+#[test]
+fn string_units_and_boundaries() {
+    cases(&[
+("var s=String.fromCodePoint(128578);print(s.length,s.codePointAt(0),s.charCodeAt(1),s.at(-1)===s[1],s.at(2),s.charCodeAt(-1))","2 128578 56898 true undefined NaN\n"),
+("var t=String.fromCharCode(-1,55296,0);print(t.charCodeAt(0),t.isWellFormed(),t.toWellFormed().charCodeAt(1),String.fromCodePoint(65536).isWellFormed())","65535 false 65533 true\n"),
+("print('abc'.slice(-2),'abc'.substr(-2,1),'abc'.substring(3,1),'  ab  '.trim(),'x'.padStart(4,'ab'),'x'.padEnd(4,'ab'),'abc'.repeat(2))","bc b bc ab abax xaba abcabc\n"),
+("print(String.raw({raw:['a','b','c']},1,2),'abc'.concat(2,'f'),String.prototype.charAt.call(12,1))","a1b2c abc2f 2\n"),
+]);
+    throws(&[
+        (
+            "String.fromCodePoint(1.5)",
+            "RangeError: Invalid code point",
+        ),
+        ("'x'.repeat(Infinity)", "RangeError: Invalid count value"),
+    ]);
+}
+/// §22.1.3, literal search and replacement, GetSubstitution and symbol hooks.
+#[test]
+fn string_search_and_replacement() {
+    cases(&[
+("print('aabaaba'.indexOf('aba'),'ababa'.lastIndexOf('aba',2),'abc'.lastIndexOf('',NaN),'abc'.includes('bc',2),'abc'.startsWith('abd'),'abc'.endsWith('ab',2))","1 2 3 false false true\n"),
+("print('ababa'.split('aba').join('|'),'ab'.split('',1),''.split('').length,'a,,'.split(',').length,'abc'.split(undefined,0).length)","|ba a 0 3 0\n"),
+("print('aba'.replace('b','[$&][$' + String.fromCharCode(96) + \"][$'][$$]\"),'aa'.replaceAll('', '-'),'aaaa'.replaceAll('aa','b'))","a[b][a][a][$]a -a-a- bb\n"),
+("print('abcabc'.replaceAll('bc',(s,i,t)=>({toString(){return i+t.length}})), 'a'.split({[Symbol.split](s,n){return s+n}},2))","a7a10 a2\n"),
+("print('a'.replace({get [Symbol.replace](){return function(s,x){return s+x}}},'b'),'aaa'.replaceAll('aa',''))","ab a\n"),
+]);
+}

@@ -49,6 +49,63 @@ const CONSTRUCTORS: &[(Native, I, &str)] = &[
 /// Methods on prototypes (by the table) or on constructors (by global
 /// name): where, the key, and the built-in.
 const PROTO_METHODS: &[(I, K, Native)] = &[
+    (
+        I::StringProto,
+        K::Str("localeCompare"),
+        Native::StringLocaleCompare,
+    ),
+    (I::StringProto, K::Str("at"), Native::StringAt),
+    (I::StringProto, K::Str("charAt"), Native::StringCharAt),
+    (
+        I::StringProto,
+        K::Str("charCodeAt"),
+        Native::StringCharCodeAt,
+    ),
+    (
+        I::StringProto,
+        K::Str("codePointAt"),
+        Native::StringCodePointAt,
+    ),
+    (I::StringProto, K::Str("concat"), Native::StringConcat),
+    (I::StringProto, K::Str("endsWith"), Native::StringEndsWith),
+    (I::StringProto, K::Str("includes"), Native::StringIncludes),
+    (I::StringProto, K::Str("indexOf"), Native::StringIndexOf),
+    (
+        I::StringProto,
+        K::Str("lastIndexOf"),
+        Native::StringLastIndexOf,
+    ),
+    (I::StringProto, K::Str("padEnd"), Native::StringPadEnd),
+    (I::StringProto, K::Str("padStart"), Native::StringPadStart),
+    (I::StringProto, K::Str("repeat"), Native::StringRepeat),
+    (I::StringProto, K::Str("replace"), Native::StringReplace),
+    (
+        I::StringProto,
+        K::Str("replaceAll"),
+        Native::StringReplaceAll,
+    ),
+    (I::StringProto, K::Str("slice"), Native::StringSlice),
+    (I::StringProto, K::Str("split"), Native::StringSplit),
+    (
+        I::StringProto,
+        K::Str("startsWith"),
+        Native::StringStartsWith,
+    ),
+    (I::StringProto, K::Str("substr"), Native::StringSubstr),
+    (I::StringProto, K::Str("substring"), Native::StringSubstring),
+    (I::StringProto, K::Str("trim"), Native::StringTrim),
+    (I::StringProto, K::Str("trimEnd"), Native::StringTrimEnd),
+    (I::StringProto, K::Str("trimStart"), Native::StringTrimStart),
+    (
+        I::StringProto,
+        K::Str("isWellFormed"),
+        Native::StringIsWellFormed,
+    ),
+    (
+        I::StringProto,
+        K::Str("toWellFormed"),
+        Native::StringToWellFormed,
+    ),
     (I::ArrayProto, K::Str("at"), Native::ArrayAt),
     (I::ArrayProto, K::Str("concat"), Native::ArrayConcat),
     (I::ArrayProto, K::Str("copyWithin"), Native::ArrayCopyWithin),
@@ -162,6 +219,9 @@ const PROTO_METHODS: &[(I, K, Native)] = &[
 ];
 
 const STATIC_METHODS: &[(&str, &str, Native)] = &[
+    ("String", "fromCharCode", Native::StringFromCharCode),
+    ("String", "fromCodePoint", Native::StringFromCodePoint),
+    ("String", "raw", Native::StringRaw),
     ("Array", "from", Native::ArrayFrom),
     ("Array", "isArray", Native::ArrayIsArray),
     ("Array", "of", Native::ArrayOf),
@@ -361,6 +421,14 @@ impl Engine {
             let target = self.intr_obj(target)?;
             let key = self.key(key)?;
             self.put_native(target, key, native, METHOD)?;
+        }
+        let strings = self.intr_obj(I::StringProto)?;
+        for (alias, original) in [("trimLeft", "trimStart"), ("trimRight", "trimEnd")] {
+            let key = self.key(K::Str(original))?;
+            let method = self.heap.get_own(strings, key)?.ok_or_else(super::fault)?.0;
+            let key = self.key(K::Str(alias))?;
+            self.heap
+                .define_own(strings, key, method, Attrs::new(METHOD))?;
         }
         for &(owner, name, native) in STATIC_METHODS {
             let owner_key = self.key(K::Str(owner))?;

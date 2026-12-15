@@ -699,8 +699,8 @@ As built:
   `description`, `@@toPrimitive`, `@@toStringTag`, and the thirteen
   well-known symbols), **Error** and the six NativeErrors (§20.5:
   `message`, `cause` through InstallErrorCause, `toString`; a NativeError
-  constructor's prototype is `Error`); **Number** and **String** as far
-  as their constructors and their wrappers' own `toString` and
+  constructor's prototype is `Error`); the **Number** and **String**
+  constructors and their wrappers' own `toString` and
   `valueOf`: `Number.prototype.toString` in any radix, its integer part
   by repeated division and its fraction to the double's precision,
   rounded half to even, as the major engines lay it out (the
@@ -712,6 +712,15 @@ As built:
   merge. Flattening uses an explicit stack bounded by `MAX_FRAMES`.
   A recursive join of an active receiver contributes an empty string.
   Iterable inputs to `from` and the iterator methods come with iterators.
+- **String** (§22.1): `fromCharCode`, `fromCodePoint`, `raw`, indexed
+  access and UTF-16 well-formedness, concatenation, padding, repetition,
+  trimming, slicing (including Annex B's `substr`), literal searches,
+  split and replacement with substitutions, callbacks and symbol hooks.
+  Literal matching uses a budgeted prefix table. Case mapping and
+  normalization await td-unicode, pattern matching awaits RegExp.
+  `localeCompare` compares code points, and `trimLeft` and `trimRight`
+  alias `trimStart` and `trimEnd`. The Annex B HTML methods remain
+  with the rest of Annex B.
 - Primitive wrapper objects and ToObject (§7.1.18): a primitive's
   properties are looked up on its wrapper's prototype, with the
   primitive as the receiver (a setter there runs with it as `this`); a
@@ -726,8 +735,7 @@ To come, each with its stage: the `Function` constructor and `eval`
 (with `eval` in the core subset; until then `Function(...)` throws a
 SyntaxError saying so); a closure's source text from
 `Function.prototype.toString`, which until then gives the built-in form
-with the closure's name; String's prototype methods,
-`String.fromCharCode` and `fromCodePoint`; Number's statics and
+with the closure's name; Number's statics and
 `toFixed`, `toPrecision` and `toExponential`; the global `parseInt`,
 `parseFloat`, `isNaN` and `isFinite`; Math, with td-math's gaps filled
 under td-math/DESIGN.md; JSON; `Object.fromEntries` and `groupBy`, and
