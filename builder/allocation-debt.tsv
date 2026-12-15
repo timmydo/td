@@ -1708,7 +1708,7 @@ td-editor-model/src/menu.rs	allocating-conversion	2
 td-editor-model/src/menu.rs	direct-reservation	1
 td-editor-model/src/menu.rs	unchecked-growth-or-clone	6
 td-editor-model/src/replace.rs	allocating-conversion	1
-td-editor-model/src/replace.rs	allocation-macro	5
+td-editor-model/src/replace.rs	allocation-macro	3
 td-editor-model/src/replace.rs	unchecked-growth-or-clone	4
 td-editor-model/src/search.rs	allocation-macro	1
 td-editor-model/src/search.rs	unchecked-growth-or-clone	1

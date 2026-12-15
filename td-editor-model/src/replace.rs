@@ -1,6 +1,7 @@
 //! Bounded literal replacement entry; edits use the ordinary controller.
 
 use crate::Result;
+use core::fmt;
 use td_std::prelude::*;
 use td_widgets::editor::{Controller, Event};
 use td_widgets::editor_model::{Command, Editor, TabId};
@@ -154,21 +155,28 @@ impl Prompt {
         }
     }
 
-    pub fn notice(&self, paused: Option<&str>) -> String {
-        fn tail(text: &str) -> String {
+    pub fn notice<'a>(
+        &self,
+        paused: Option<&str>,
+        storage: &'a mut [u8],
+    ) -> core::result::Result<&'a str, fmt::Error> {
+        fn tail(text: &str) -> impl fmt::Display + '_ {
             let start = text.char_indices().rev().nth(23).map_or(0, |(at, _)| at);
-            format!(
-                "{}{}",
-                if start == 0 { "" } else { "..." },
-                text.get(start..).unwrap_or_default()
-            )
+            fmt::from_fn(move |out| {
+                write!(
+                    out,
+                    "{}{}",
+                    if start == 0 { "" } else { "..." },
+                    text.get(start..).unwrap_or_default()
+                )
+            })
         }
-        format!(
+        td_alloc::format_into(storage, format_args!(
             "{}\nFind {} {}\nWith {} {}\nTab: field; Return: find next\nAlt+R: replace; Alt+A: replace all\nEsc/Ctrl+G: close; Ctrl+U: clear",
             paused.unwrap_or(&self.status),
             if self.with { " " } else { ">" }, tail(&self.query),
             if self.with { ">" } else { " " }, tail(&self.replacement),
-        )
+        ))
     }
 }
 
@@ -193,7 +201,10 @@ mod tests {
         prompt.type_chord("Tab", &mut history);
         prompt.type_chord("λ", &mut history);
         prompt.apply(&mut ui, &mut history, Action::One).unwrap();
-        assert!(prompt.notice(None).contains("Select a match"));
+        assert!(prompt
+            .notice(None, &mut [0; 512])
+            .unwrap()
+            .contains("Select a match"));
         assert_eq!(ui.editor().document(1).unwrap().text(), "é é");
         prompt.apply(&mut ui, &mut history, Action::Find).unwrap();
         assert_eq!(ui.editor().document(1).unwrap().selection().range(), 0..2);
@@ -203,9 +214,12 @@ mod tests {
         prompt.apply(&mut ui, &mut history, Action::Find).unwrap();
         assert_eq!(ui.editor().document(1).unwrap().selection().range(), 3..5);
         prompt.apply(&mut ui, &mut history, Action::Find).unwrap();
-        assert!(prompt.notice(None).contains("End;"));
+        assert!(prompt.notice(None, &mut [0; 512]).unwrap().contains("End;"));
         prompt.apply(&mut ui, &mut history, Action::Find).unwrap();
-        assert!(prompt.notice(None).contains("Wrapped;"));
+        assert!(prompt
+            .notice(None, &mut [0; 512])
+            .unwrap()
+            .contains("Wrapped;"));
         prompt.type_chord("C-u", &mut history); // Empty replacement deletes.
         prompt.apply(&mut ui, &mut history, Action::One).unwrap();
         assert_eq!(ui.editor().document(1).unwrap().text(), "λ ");
@@ -242,7 +256,10 @@ mod tests {
         assert_eq!(ui.editor().document(1).unwrap().text(), "λλa");
         assert_eq!(ui.editor().document(1).unwrap().selection().caret, 5);
         assert_eq!(ui.editor().document(1).unwrap().history_depth(), (1, 0));
-        assert!(prompt.notice(None).contains("Replaced 2"));
+        assert!(prompt
+            .notice(None, &mut [0; 512])
+            .unwrap()
+            .contains("Replaced 2"));
         ui.dispatch(Event::Edit {
             tab: 1,
             revision: 1,
@@ -266,7 +283,10 @@ mod tests {
         let mut prompt = Prompt::new(ui.editor(), 1, 0, &history).unwrap();
         for action in [Action::One, Action::All, Action::Find] {
             prompt.apply(&mut ui, &mut history, action).unwrap();
-            assert!(prompt.notice(None).contains("nonempty"));
+            assert!(prompt
+                .notice(None, &mut [0; 512])
+                .unwrap()
+                .contains("nonempty"));
         }
         for _ in 0..QUERY_BYTES {
             prompt.type_chord("λ", &mut history);
@@ -295,11 +315,17 @@ mod tests {
         let before = ui.generation();
         prompt.apply(&mut ui, &mut history, Action::All).unwrap();
         assert_eq!(ui.generation(), before);
-        assert!(prompt.notice(None).contains("No matches"));
+        assert!(prompt
+            .notice(None, &mut [0; 512])
+            .unwrap()
+            .contains("No matches"));
         prompt.type_chord("C-u", &mut history);
         prompt.type_chord("x", &mut history);
         prompt.apply(&mut ui, &mut history, Action::All).unwrap();
-        assert!(prompt.notice(None).contains("text unchanged"));
+        assert!(prompt
+            .notice(None, &mut [0; 512])
+            .unwrap()
+            .contains("text unchanged"));
         assert_eq!(ui.editor().document(1).unwrap().text(), "x");
         assert_eq!(ui.editor().document(1).unwrap().revision(), 0);
         assert_eq!(ui.editor().document(1).unwrap().history_depth(), (0, 0));
@@ -315,7 +341,10 @@ mod tests {
         prompt.replacement = "y".repeat(QUERY_BYTES);
         let before = format!("{:?}", ui.editor());
         prompt.apply(&mut ui, &mut history, Action::All).unwrap(); // > 16 MiB.
-        assert!(prompt.notice(None).contains("refused: limit"));
+        assert!(prompt
+            .notice(None, &mut [0; 512])
+            .unwrap()
+            .contains("refused: limit"));
         assert_eq!(format!("{:?}", ui.editor()), before);
         assert!(prompt.target(controller("x").editor()).is_err());
         ui.dispatch(Event::Edit {
@@ -371,11 +400,20 @@ mod tests {
                 caret: 1
             }
         );
-        assert!(prompt.notice(None).contains("1 match; text unchanged."));
+        assert!(prompt
+            .notice(None, &mut [0; 512])
+            .unwrap()
+            .contains("1 match; text unchanged."));
         prompt.type_chord("Tab", &mut history);
-        assert!(prompt.notice(None).contains("1 match; text unchanged."));
+        assert!(prompt
+            .notice(None, &mut [0; 512])
+            .unwrap()
+            .contains("1 match; text unchanged."));
         prompt.type_chord("y", &mut history);
-        assert!(!prompt.notice(None).contains("text unchanged"));
+        assert!(!prompt
+            .notice(None, &mut [0; 512])
+            .unwrap()
+            .contains("text unchanged"));
     }
 
     #[test]
@@ -390,7 +428,9 @@ mod tests {
         for _ in 0..24 {
             prompt.type_chord("é", &mut history);
         }
-        let notice = prompt.notice(None);
+        assert!(prompt.notice(None, &mut [0; 16]).is_err());
+        let mut storage = [0; 512];
+        let notice = prompt.notice(None, &mut storage).unwrap();
         assert!(notice.contains(&format!("Find   ...{}", "λ".repeat(24))));
         assert!(notice.contains(&format!("With > {}", "é".repeat(24))));
         assert!(!notice.contains(&"é".repeat(25)));
@@ -399,7 +439,7 @@ mod tests {
             Some("Replace paused: restore seat/keymap."),
             Some("Replace paused: focus; tap Shift."),
         ] {
-            let notice = prompt.notice(pause);
+            let notice = prompt.notice(pause, &mut storage).unwrap();
             assert_eq!(notice.lines().count(), 6);
             assert!(notice.lines().all(|line| line.chars().count() <= 38));
             assert!(notice.ends_with("Esc/Ctrl+G: close; Ctrl+U: clear"));

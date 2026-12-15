@@ -2937,7 +2937,8 @@ impl Window {
         let number_notice = self.number_notice(&mut number_storage);
         let mut command_storage = [0; 512];
         let command_notice = self.command_notice(&mut command_storage);
-        let replace_notice = self.replace_notice();
+        let mut replace_storage = [0; 512];
+        let replace_notice = self.replace_notice(&mut replace_storage);
         let closing_notice = self.closing_notice();
         let conflict_notice = self.conflict_notice();
         let prompt = if self.quitting {
@@ -2955,7 +2956,7 @@ impl Window {
         } else if search_notice.is_some() {
             search_notice.as_deref()
         } else if replace_notice.is_some() {
-            replace_notice.as_deref()
+            replace_notice
         } else {
             None
         };
@@ -4570,7 +4571,7 @@ impl Window {
         })
     }
 
-    fn replace_notice(&self) -> Option<String> {
+    fn replace_notice<'a>(&self, storage: &'a mut [u8]) -> Option<&'a str> {
         self.replace.as_ref().map(|prompt| {
             let paused = if self.client.keyboard().is_none() || self.client.input().map.is_none() {
                 Some("Replace paused: restore seat/keymap.")
@@ -4579,7 +4580,9 @@ impl Window {
             } else {
                 None
             };
-            prompt.notice(paused)
+            prompt
+                .notice(paused, storage)
+                .unwrap_or("Replace unavailable")
         })
     }
 
@@ -14211,8 +14214,14 @@ mod tests {
         w.chord("x", false).unwrap();
         let device = w.client.keyboard().unwrap();
         w.event(message(device, 2, &[2, SURFACE])).unwrap();
-        assert!(w.replace_notice().unwrap().contains("Replace paused"));
-        assert!(w.replace_notice().unwrap().contains("Find > x"));
+        assert!(w
+            .replace_notice(&mut [0; 512])
+            .unwrap()
+            .contains("Replace paused"));
+        assert!(w
+            .replace_notice(&mut [0; 512])
+            .unwrap()
+            .contains("Find > x"));
         focus(&mut w, device);
         w.ui.dispatch(Event::New).unwrap();
         w.chord("M-a", false).unwrap();
