@@ -1,0 +1,98 @@
+//! Promise internal slots (§27.2). Jobs link into one list at a time:
+//! on a pending promise, then on the engine's FIFO. Each job reads the
+//! value from its source promise, so settlement can splice in a whole list.
+use crate::interp::Native;
+use crate::value::{ObjRef, Value};
+
+#[derive(Clone, Copy)]
+pub(crate) enum Reaction {
+    Thenable {
+        receiver: Value,
+        then: Value,
+    },
+    Then {
+        yes: Value,
+        no: Value,
+        resolve: Value,
+        reject: Value,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Capture {
+    // Both resolving functions consult the resolve function's slot.
+    Resolve(Option<ObjRef>),
+    Reject(ObjRef),
+    Executor { resolve: Value, reject: Value },
+    Finally { constructor: Value, callback: Value },
+    Thunk(Value),
+    Element { group: ObjRef, index: u32 },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Record {
+    Pending {
+        first: Option<ObjRef>,
+        last: Option<ObjRef>,
+    },
+    Settled {
+        value: Value,
+        rejected: bool,
+    },
+    Job {
+        promise: ObjRef,
+        reaction: Reaction,
+        next: Option<ObjRef>,
+    },
+    Function(Native, Capture),
+    Group {
+        kind: Native,
+        values: ObjRef,
+        remaining: u32,
+        finish: Value,
+    },
+}
+
+impl Record {
+    pub(crate) const PENDING: Self = Self::Pending {
+        first: None,
+        last: None,
+    };
+    pub(crate) fn edges(self) -> [Value; 6] {
+        let u = Value::UNDEFINED;
+        let obj = |v: Option<ObjRef>| v.map_or(u, Value::from);
+        let (a, b) = match self {
+            Self::Pending { first, last } => (obj(first), obj(last)),
+            Self::Settled { value, .. } => (value, u),
+            Self::Job {
+                promise,
+                reaction,
+                next,
+            } => {
+                let [a, b, c, d] = match reaction {
+                    Reaction::Thenable { receiver, then } => [receiver, then, u, u],
+                    Reaction::Then {
+                        yes,
+                        no,
+                        resolve,
+                        reject,
+                    } => [yes, no, resolve, reject],
+                };
+                return [promise.into(), a, b, c, d, obj(next)];
+            }
+            Self::Function(_, capture) => match capture {
+                Capture::Resolve(p) => (obj(p), u),
+                Capture::Reject(f) => (f.into(), u),
+                Capture::Executor { resolve, reject } => (resolve, reject),
+                Capture::Finally {
+                    constructor,
+                    callback,
+                } => (constructor, callback),
+                Capture::Thunk(v) => (v, u),
+                Capture::Element { group, .. } => (group.into(), u),
+            },
+            Self::Group { values, finish, .. } => (values.into(), finish),
+        };
+        [a, b, u, u, u, u]
+    }
+}

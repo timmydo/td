@@ -26,6 +26,12 @@ enum K {
 /// Each constructor: its built-in, its prototype in the table (made
 /// before), and its global name.
 const CONSTRUCTORS: &[(Native, I, &str)] = &[
+    (Native::PromiseCtor, I::PromiseProto, "Promise"),
+    (
+        Native::AggregateErrorCtor,
+        I::AggregateErrorProto,
+        "AggregateError",
+    ),
     (Native::ArrayCtor, I::ArrayProto, "Array"),
     (Native::ObjectCtor, I::ObjectProto, "Object"),
     (Native::FunctionCtor, I::FunctionProto, "Function"),
@@ -49,6 +55,9 @@ const CONSTRUCTORS: &[(Native, I, &str)] = &[
 /// Methods on prototypes (by the table) or on constructors (by global
 /// name): where, the key, and the built-in.
 const PROTO_METHODS: &[(I, K, Native)] = &[
+    (I::PromiseProto, K::Str("then"), Native::PromiseThen),
+    (I::PromiseProto, K::Str("catch"), Native::PromiseCatch),
+    (I::PromiseProto, K::Str("finally"), Native::PromiseFinally),
     (
         I::StringProto,
         K::Str("localeCompare"),
@@ -259,6 +268,13 @@ const PROTO_METHODS: &[(I, K, Native)] = &[
 ];
 
 const STATIC_METHODS: &[(&str, &str, Native)] = &[
+    ("Promise", "resolve", Native::PromiseResolve),
+    ("Promise", "reject", Native::PromiseReject),
+    ("Promise", "race", Native::PromiseRace),
+    ("Promise", "all", Native::PromiseAll),
+    ("Promise", "allSettled", Native::PromiseAllSettled),
+    ("Promise", "any", Native::PromiseAny),
+    ("Promise", "withResolvers", Native::PromiseWithResolvers),
     ("Number", "isFinite", Native::NumberIsFinite),
     ("Number", "isInteger", Native::NumberIsInteger),
     ("Number", "isNaN", Native::NumberIsNaN),
@@ -357,6 +373,7 @@ impl Engine {
             (I::NumberProto, Class::Primitive(Value::int(0))),
             (I::StringProto, Class::Primitive(empty)),
             (I::SymbolProto, Class::Ordinary),
+            (I::PromiseProto, Class::Ordinary),
         ] {
             let p = self.heap.alloc_class(Some(object_proto), class)?;
             self.set_intr(slot, p.into())?;
@@ -391,6 +408,7 @@ impl Engine {
         let error_proto = self.intr_obj(I::ErrorProto)?;
         for (slot, name) in [
             (I::ErrorProto, "Error"),
+            (I::AggregateErrorProto, "AggregateError"),
             (I::EvalErrorProto, "EvalError"),
             (I::RangeErrorProto, "RangeError"),
             (I::ReferenceErrorProto, "ReferenceError"),
@@ -434,6 +452,9 @@ impl Engine {
         for &(native, proto, name) in CONSTRUCTORS {
             let key = self.key(K::Str(name))?;
             let f = self.put_native(global, key, native, METHOD)?;
+            if native == Native::PromiseCtor {
+                self.set_intr(I::PromiseCtor, f.into())?;
+            }
             let proto = self.intr_obj(proto)?;
             let key = PropertyKey::String(self.intr_atom(I::Prototype)?);
             self.heap.define_own(f, key, proto.into(), fixed)?;
@@ -450,7 +471,8 @@ impl Engine {
         for &(native, _, name) in CONSTRUCTORS {
             let is_native_error = matches!(
                 native,
-                Native::EvalErrorCtor
+                Native::AggregateErrorCtor
+                    | Native::EvalErrorCtor
                     | Native::RangeErrorCtor
                     | Native::ReferenceErrorCtor
                     | Native::SyntaxErrorCtor
@@ -511,6 +533,17 @@ impl Engine {
             .ok_or_else(super::fault)?;
         let species = self.key(K::Sym(I::SymSpecies))?;
         self.put_accessor(ctor, species, Some(Native::ArraySpecies), None)?;
+        self.put_accessor(
+            self.intr_obj(I::PromiseCtor)?,
+            species,
+            Some(Native::ArraySpecies),
+            None,
+        )?;
+        let promise = self.intr_obj(I::PromiseProto)?;
+        let key = self.key(K::Sym(I::SymToStringTag))?;
+        let tag = self.heap.intern_str("Promise")?;
+        self.heap
+            .define_own(promise, key, tag.into(), Attrs::new(Attrs::CONFIGURABLE))?;
         let exclusions = self.heap.alloc_object(None)?;
         let key = self.key(K::Sym(I::SymUnscopables))?;
         self.heap

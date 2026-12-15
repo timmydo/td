@@ -5,8 +5,8 @@ for the core subset ("Parser"), the values, heap and collector
 ("Values and the heap", "Collection", "Strings"), and the compiler,
 validator and interpreter for the core subset ("Compiler",
 "Interpreter", "Bounded work", "The host") and the core built-ins
-("Built-ins"), classes and test262 runner ("Testing") are built, each passage
-saying what is still to come.**
+("Built-ins"), classes, promises and test262 runner ("Testing") are built,
+each passage saying what is still to come.**
 Every other passage states the target contract of td's own JavaScript
 engine and the web bindings td-web runs it through; "Stages" gives the
 order the parts land in and how large each is. A document that cites a
@@ -294,12 +294,13 @@ its kind and is checked against it: objects, strings, symbols, shapes
 and environments; `BigInt` digits join with the stage that makes them.
 The object arena holds ordinary objects, functions (a closure holding
 its environment and its code; a built-in, its number), arrays, array
-and string iterators, and the
+and string iterators, promises and their resolving functions, and the
 engine's hidden objects no script value ever names: a function's
 compiled code, immutable once made and shared by its closures; an
 accessor property's getter and setter; a `for`-`in` enumeration's
-state. Keeping code there rather than in an arena of its own lets a
-handle scope root it while it is installed. Each
+state, pending reactions, queued jobs and promise combinator records.
+Keeping code in the object arena lets a handle scope root it while it
+is installed. Each
 arena is a vector of slots under the heap's budget, each slot live,
 free (on a free list, reused last-freed first) or retired.
 
@@ -402,8 +403,9 @@ callbacks queued as host jobs, after a collection.
 As built, the roots are the root table (the realm's intrinsics among
 its entries), the open handle scopes, the register stack, the frame
 stack, the exception in flight, the current operation's pins and the
-root shape; the job and timer queues and the DOM join with the stages
-that make them, as do the weak collections. A string or a symbol is
+root shape. The realm roots its promise job queue. The timer queues
+and the DOM join with the stages that make them, as do the weak
+collections. A string or a symbol is
 marked where it is reached, a rope's pieces over a stack as deep as a
 rope may be, a symbol's description with it; objects, shapes and
 environments go through the stack. Every object,
@@ -801,6 +803,18 @@ As built:
   `localeCompare` compares code points, and `trimLeft` and `trimRight`
   alias `trimStart` and `trimEnd`. The Annex B HTML methods remain
   with the rest of Annex B.
+- **Promise** (§27.2) and **AggregateError** (§20.5.7). The constructor
+  calls its executor synchronously. Each pair of resolving functions
+  shares a slot consumed before reading a thenable's `then`. The
+  thenable call is a job with a fresh pair. A pending promise holds its
+  reactions in registration order. Settlement stores the result and
+  appends the whole list to the realm's FIFO queue. Later reactions go
+  directly to the queue. Chaining through `then`, `catch` and `finally`
+  supports species constructors. The statics are `resolve`, `reject`,
+  `withResolvers`, `all`, `allSettled`, `any` and `race`. Combinators
+  read the constructor's `resolve` once and close the iterator on a
+  failure processing an item. Until delivery, holes in a private array
+  mark which per-item callbacks can still contribute a result.
 - **JSON** (§25.5): `parse` builds realm objects directly, including
   own `__proto__` data properties and UTF-16 code units. `stringify`
   supports property lists, space, replacers and `toJSON`. Parsing and
@@ -932,10 +946,11 @@ fuel check with no built-in's frame below it in the interpreter, so
 the task can be resumed exactly there; one that runs out inside a
 built-in, or a built-in's callback, ends at the next such check, while
 the deadline and the cancel flag are honoured at once wherever they
-are seen. The promise jobs run after each task are part of it, under
+are seen. Promise jobs run after a script returns or throws. They share
 its fuel, slices, deadline and `SLOW_TASK`, so a job that queues itself
-forever is a slow task like any. A regular expression's
-match keeps its backtracking state explicitly, so one out of fuel
+forever is a slow task like any. A job runs as a built-in callback.
+A slice may end between jobs, with the script completion still rooted.
+A regular expression's match keeps its backtracking state explicitly, so one out of fuel
 returns to the interpreter, which suspends at that instruction and
 resumes the match. Between slices the content thread answers the window
 ("Threads"): a stop, a freeze, a relayout of the last laid page. A task
@@ -987,9 +1002,7 @@ td-js asks nothing of the system; its host trait supplies:
   "Timing");
 - random bits, for `Math.random`'s generator, the property-hash keys
   and `crypto.getRandomValues`;
-- the job queues: promise jobs, which td-js runs to empty after each
-  task within that task's bounds ("Suspension"), and the host's tasks
-  and timers, whose order is the host's;
+- the host's tasks and timers, whose order is the host's;
 - module loading: the source of a module specifier resolved against its
   referrer, or a refusal, asynchronously;
 - a print sink, for the test runner's `print` and the console;
@@ -1011,8 +1024,11 @@ that never parsed or compiled throwing its SyntaxError), suspended
 meanwhile), or terminated: out of memory, an engine fault, past the
 deadline or cancelled. After out of memory or a fault the engine
 refuses every later task; after a deadline or a cancel it runs the
-next. The wall clock, the job queues and module
-loading join with the stages that use them.
+next, dropping jobs still queued for the terminated task. The engine
+drains promise jobs before reporting the script's completion. An
+exception escaping a job leaves that completion unchanged. There is
+no host notification of unhandled rejections yet. The wall clock,
+host task queues and module loading join with the stages that use them.
 
 ## Regular expressions
 
@@ -1638,9 +1654,9 @@ do (td-html/DESIGN.md, "Test contract and work order").
   data"). Its host supplies `print`, `$262.global`, `$262.evalScript`
   and `$262.gc`. Buffer detachment rejects non-buffers until typed
   arrays land. The async harness reports `$DONE` through print.
-  The runner accounts for modules and missing async completions
-  separately pending those language stages. It skips `intl402`,
-  `staging` and the features excluded in "Scope". Each file and mode
+  The runner checks for one successful async completion after the
+  promise queue drains. It accounts for modules separately. It skips
+  `intl402`, `staging` and the features excluded in "Scope". Each file and mode
   has a committed expectation. Both gains and losses fail the check
   until reviewed. An engine fault always fails it.
 - **Fuzzing**, by generators td writes, seeded: grammar-based programs,

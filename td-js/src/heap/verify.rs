@@ -6,9 +6,10 @@
 
 use super::arena::{Arena, State, NONE};
 use super::object::{Class, Props, INLINE_SLOTS, MAX_SHAPE_PROPERTIES, MAX_TRANSITIONS};
+use super::promise::{Capture, Record};
 use super::string::{Units, MAX_ROPE_DEPTH, MAX_STRING};
 use super::{Edge, Heap};
-use crate::value::{Ref, StrRef, Value};
+use crate::value::{ObjRef, Ref, StrRef, Value};
 
 /// What the verifier found broken, and where.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -263,9 +264,61 @@ impl Heap {
         )
     }
 
+    fn verify_promise(&self, record: Record, index: u32) -> Result<(), Corrupt> {
+        let class = |o: ObjRef| self.objects.get(o.0).map(|o| &o.class);
+        let job = |o| matches!(class(o), Some(Class::Promise(Record::Job { .. })));
+        let promise = |o| {
+            matches!(
+                class(o),
+                Some(Class::Promise(
+                    Record::Pending { .. } | Record::Settled { .. }
+                ))
+            )
+        };
+        let valid = match record {
+            Record::Pending { first, last } => match (first, last) {
+                (None, None) => true,
+                (Some(head), Some(tail)) => {
+                    job(head)
+                        && matches!(
+                            class(tail),
+                            Some(Class::Promise(Record::Job { next: None, .. }))
+                        )
+                }
+                _ => false,
+            },
+            Record::Job {
+                promise: p, next, ..
+            } => promise(p) && next.is_none_or(job),
+            Record::Group { values, .. } => matches!(class(values), Some(Class::Array { .. })),
+            Record::Function(_, capture) => match capture {
+                Capture::Resolve(p) => p.is_none_or(promise),
+                Capture::Reject(f) => matches!(
+                    class(f),
+                    Some(Class::Promise(Record::Function(_, Capture::Resolve(_))))
+                ),
+                Capture::Element { group, .. } => {
+                    matches!(class(group), Some(Class::Promise(Record::Group { .. })))
+                }
+                _ => true,
+            },
+            Record::Settled { .. } => true,
+        };
+        if !valid {
+            return fail("promise record link", index);
+        }
+        Ok(())
+    }
+
     fn verify_class(&self, class: &Class, index: u32) -> Result<(), Corrupt> {
         match class {
             Class::Ordinary | Class::Native(_) | Class::Error => {}
+            Class::Promise(r) => {
+                for v in r.edges() {
+                    self.live_value(v, "promise record", index)?;
+                }
+                self.verify_promise(*r, index)?;
+            }
             Class::Arguments { env, slots, links } => {
                 if slots.iter().flatten().count() != *links as usize
                     || env.is_some() != (*links != 0)

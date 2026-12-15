@@ -35,6 +35,27 @@ macro_rules! natives {
 }
 
 natives! {
+    AggregateErrorCtor = "AggregateError", 2, true;
+    PromiseCtor = "Promise", 1, true;
+    PromiseThen = "then", 2, false;
+    PromiseCatch = "catch", 1, false;
+    PromiseFinally = "finally", 1, false;
+    PromiseResolve = "resolve", 1, false;
+    PromiseReject = "reject", 1, false;
+    PromiseRace = "race", 1, false;
+    PromiseAll = "all", 1, false;
+    PromiseAllSettled = "allSettled", 1, false;
+    PromiseAny = "any", 1, false;
+    PromiseWithResolvers = "withResolvers", 0, false;
+    PromiseFulfill = "", 1, false;
+    PromiseFail = "", 1, false;
+    PromiseExecutor = "", 2, false;
+    PromiseThenFinally = "", 1, false;
+    PromiseCatchFinally = "", 1, false;
+    PromiseValueThunk = "", 0, false;
+    PromiseThrower = "", 0, false;
+    PromiseOnValue = "", 1, false;
+    PromiseOnReason = "", 1, false;
     IteratorIdentity = "[Symbol.iterator]", 0, false;
     ArrayKeys = "keys", 0, false;
     ArrayValues = "values", 0, false;
@@ -285,6 +306,26 @@ impl Engine {
         use Native as N;
         let n = native(id)?;
         match n {
+            N::PromiseCtor
+            | N::PromiseThen
+            | N::PromiseCatch
+            | N::PromiseFinally
+            | N::PromiseResolve
+            | N::PromiseReject
+            | N::PromiseRace
+            | N::PromiseAll
+            | N::PromiseAllSettled
+            | N::PromiseAny
+            | N::PromiseWithResolvers
+            | N::PromiseFulfill
+            | N::PromiseFail
+            | N::PromiseExecutor
+            | N::PromiseThenFinally
+            | N::PromiseCatchFinally
+            | N::PromiseValueThunk
+            | N::PromiseThrower
+            | N::PromiseOnValue
+            | N::PromiseOnReason => self.promise_builtin(host, n, &a),
             N::IteratorIdentity => Ok(a.this),
             N::ArrayKeys
             | N::ArrayValues
@@ -494,6 +535,7 @@ impl Engine {
             | N::StringToString
             | N::StringValueOf => self.primitive_builtin(host, n, &a),
             N::ErrorCtor
+            | N::AggregateErrorCtor
             | N::EvalErrorCtor
             | N::RangeErrorCtor
             | N::ReferenceErrorCtor

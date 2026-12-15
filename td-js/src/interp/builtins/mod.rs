@@ -13,6 +13,7 @@ mod json;
 mod numeric;
 mod object;
 mod primitive;
+mod promise;
 mod string;
 mod text;
 mod unicode;

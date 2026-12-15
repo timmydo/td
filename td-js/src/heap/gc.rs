@@ -227,6 +227,12 @@ impl Heap {
         let class = &self.objects.live_at(index).ok_or(Fault::Corrupt)?.class;
         let (pair, len) = match class {
             Class::Ordinary | Class::Native(_) | Class::Error => return Ok(()),
+            Class::Promise(r) => {
+                for v in r.edges() {
+                    self.mark_value(v)?;
+                }
+                return Ok(());
+            }
             Class::Arguments { env, .. } => {
                 if let Some(e) = *env {
                     self.mark_env(e)?;

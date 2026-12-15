@@ -10,6 +10,7 @@ impl Engine {
     pub(crate) fn error_builtin(&mut self, host: &mut dyn Host, n: Native, a: &Args) -> X<Value> {
         let default = match n {
             Native::ErrorCtor => I::ErrorProto,
+            Native::AggregateErrorCtor => I::AggregateErrorProto,
             Native::EvalErrorCtor => I::EvalErrorProto,
             Native::RangeErrorCtor => I::RangeErrorProto,
             Native::ReferenceErrorCtor => I::ReferenceErrorProto,
@@ -26,8 +27,9 @@ impl Engine {
             a.new_target
         };
         let o = self.construct_from(host, new_target, default, Class::Error)?;
-        let message = self.arg(a, 0)?;
-        let options = self.arg(a, 1)?;
+        let offset = u32::from(n == Native::AggregateErrorCtor);
+        let message = self.arg(a, offset)?;
+        let options = self.arg(a, offset + 1)?;
         self.rooted(|e| {
             e.tpush(o.into())?;
             let hidden = Attrs::new(Attrs::WRITABLE | Attrs::CONFIGURABLE);
@@ -45,6 +47,18 @@ impl Engine {
                     let k = PropertyKey::String(e.intr_atom(I::Cause)?);
                     e.heap.define_own(o, k, cause, hidden)?;
                 }
+            }
+            if n == Native::AggregateErrorCtor {
+                let errors = e.arg(a, 0)?;
+                let method = e.iterator_method(host, errors)?;
+                e.tpush(method)?;
+                let values = e.new_array()?;
+                e.tpush(values.into())?;
+                e.consume_iterable(host, errors, method, |e, _, value, _| {
+                    e.array_append(values, value)
+                })?;
+                let key = PropertyKey::String(e.intr_atom(I::Errors)?);
+                e.heap.define_own(o, key, values.into(), hidden)?;
             }
             Ok(o.into())
         })

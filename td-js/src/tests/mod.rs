@@ -11,6 +11,7 @@ mod grammar;
 mod heap;
 mod interp;
 mod mutator;
+mod promises;
 pub(crate) mod run;
 #[path = "../../../td-unicode/examples/support/unicode_inputs.rs"]
 pub(crate) mod unicode_inputs;

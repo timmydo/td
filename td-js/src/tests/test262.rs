@@ -154,6 +154,7 @@ fn negative(e: &Engine, error: &str) -> bool {
     };
     let proto = e.heap().proto(obj).unwrap();
     let expected = match error {
+        "AggregateError" => I::AggregateErrorProto,
         "URIError" => I::UriErrorProto,
         "Error" => I::ErrorProto,
         "SyntaxError" => I::SyntaxErrorProto,
@@ -422,6 +423,10 @@ fn host_and_modes() {
     assert_eq!(case("/*---\nflags: [raw]\n---*/\nundeclared=1"), "P");
     assert_eq!(case("/*---\nflags: [async,noStrict]\n---*/\n$DONE()"), "P");
     assert_eq!(case("/*---\nflags: [async]\n---*/"), "AA");
+    assert_eq!(
+        case("/*---\nflags: [async]\n---*/\nPromise.resolve().then($DONE)"),
+        "PP"
+    );
     assert_eq!(
         case("/*---\nnegative:\n  phase: runtime\n  type: TypeError\n---*/\nnull.x"),
         "PP"

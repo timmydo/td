@@ -81,6 +81,7 @@ pub enum Class {
     Code(BudgetShared<Code>),
     /// A built-in function, by its number.
     Native(u32),
+    Promise(super::promise::Record),
     /// An Array exotic object (§10.4.2): its dense elements, holes the TDZ
     /// marker, and its `length`, at least as many; indices past the dense
     /// ones live as ordinary properties.
@@ -441,8 +442,8 @@ impl Heap {
         proto: Option<ObjRef>,
         class: Class,
     ) -> Result<ObjRef, Termination> {
-        let mut pins = [Edge::Value(proto.map_or(Value::NULL, Value::from)); 6];
-        let [_, first, second, home_pin, fields_pin, key_pin] = &mut pins;
+        let mut pins = [Edge::Value(proto.map_or(Value::NULL, Value::from)); 7];
+        let [_, first, second, home_pin, fields_pin, key_pin, next_pin] = &mut pins;
         match &class {
             Class::Closure {
                 env,
@@ -473,6 +474,15 @@ impl Heap {
             Class::Bound { target, this, .. } => {
                 *first = Edge::Value(*target);
                 *second = Edge::Value(*this);
+            }
+            Class::Promise(record) => {
+                let [a, b, c, d, e, f] = record.edges();
+                *first = Edge::Value(a);
+                *second = Edge::Value(b);
+                *home_pin = Edge::Value(c);
+                *fields_pin = Edge::Value(d);
+                *key_pin = Edge::Value(e);
+                *next_pin = Edge::Value(f);
             }
             Class::Primitive(v) => *first = Edge::Value(*v),
             _ => {}

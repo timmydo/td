@@ -26,6 +26,7 @@ use crate::bytecode::{
 };
 use crate::compile::{compile, CompileError, Const, NameSrc, Program};
 use crate::heap::object::Class;
+use crate::heap::promise::Record;
 use crate::heap::{Attrs, Fault, Heap, HeapOptions, PropertyKey, Rooted, StrView, Termination};
 use crate::parser::{ParseOptions, Scratch};
 use crate::syntax_error::ParseErrorKind;
@@ -58,7 +59,7 @@ pub const FUEL_ALLOC: i64 = 4;
 pub const FUEL_CALL: i64 = 16;
 pub const FUEL_BACK_EDGE: i64 = 4;
 
-/// What td-js asks of its host (td-js/DESIGN.md, "The host"). The job
+/// What td-js asks of its host (td-js/DESIGN.md, "The host"). The host task
 /// queues, module loading and wall clock join with the
 /// stages that need them.
 pub trait Host {
@@ -165,6 +166,18 @@ pub(crate) enum I {
     FunctionProto,
     ArrayProto,
     ArrayValues,
+    PromiseProto,
+    PromiseCtor,
+    AggregateErrorProto,
+    FirstJob,
+    LastJob,
+    Then,
+    Resolve,
+    Reject,
+    Promise,
+    Errors,
+    Reason,
+    Status,
     IteratorProto,
     ArrayIteratorProto,
     StringIteratorProto,
@@ -243,6 +256,13 @@ pub(crate) enum I {
 }
 
 const ATOMS: &[(I, &str)] = &[
+    (I::Then, "then"),
+    (I::Resolve, "resolve"),
+    (I::Reject, "reject"),
+    (I::Promise, "promise"),
+    (I::Errors, "errors"),
+    (I::Reason, "reason"),
+    (I::Status, "status"),
     (I::Length, "length"),
     (I::Prototype, "prototype"),
     (I::Constructor, "constructor"),
@@ -335,6 +355,8 @@ pub struct Engine {
     pub(crate) native_depth: u32,
     joining: [Value; MAX_NATIVE_DEPTH as usize + 1],
     running: bool,
+    /// A completed script whose checkpoint may still be suspended.
+    draining: Option<Outcome>,
     dead: Option<Termination>,
 }
 
@@ -379,6 +401,7 @@ impl Engine {
             native_depth: 0,
             joining: [Value::UNDEFINED; MAX_NATIVE_DEPTH as usize + 1],
             running: false,
+            draining: None,
             dead: None,
         };
         engine.make_realm().map_err(|e| match e {
@@ -598,8 +621,24 @@ impl Engine {
     fn slice(&mut self, host: &mut dyn Host, fuel: u64) -> Result<Outcome, Termination> {
         self.fuel = i64::try_from(fuel).unwrap_or(i64::MAX);
         self.native_depth = 0;
-        let r = self.execute(host, 0);
-        self.finish(r)
+        if self.draining.is_none() {
+            let r = self.execute(host, 0);
+            let outcome = self.finish(r)?;
+            if outcome == Outcome::Suspended {
+                return Ok(outcome);
+            }
+            self.draining = Some(outcome);
+            self.running = true;
+        }
+        match self.drain_jobs(host) {
+            Ok(()) => {
+                self.running = false;
+                self.draining
+                    .take()
+                    .ok_or(Termination::Fault(Fault::Corrupt))
+            }
+            Err(e) => self.finish(Err(e)),
+        }
     }
 
     fn finish(&mut self, r: X<Value>) -> Result<Outcome, Termination> {
@@ -616,12 +655,16 @@ impl Engine {
             }
             Err(Abrupt::Suspend) => return Ok(Outcome::Suspended),
             Err(Abrupt::Term(t)) => {
-                self.heap.frames.clear();
+                self.draining = None;
                 self.heap.truncate_registers(0);
                 self.heap.thrown = Value::UNDEFINED;
                 self.running = false;
                 if matches!(t, Termination::OutOfMemory | Termination::Fault(_)) {
+                    self.heap.frames.clear();
                     self.dead = Some(t);
+                } else if let Err(fault) = self.abort_task() {
+                    self.dead = Some(fault);
+                    return Err(fault);
                 }
                 return Err(t);
             }
@@ -630,6 +673,13 @@ impl Engine {
         self.heap.truncate_registers(0);
         self.running = false;
         Ok(outcome)
+    }
+
+    /// Discard work from a cancelled or expired task before reusing the engine.
+    fn abort_task(&mut self) -> Result<(), Termination> {
+        self.heap.frames.clear();
+        self.clear_jobs()
+            .map_err(|_| Termination::Fault(Fault::Corrupt))
     }
 
     /// A script that never ran: its early error as a thrown SyntaxError.
@@ -1077,7 +1127,10 @@ impl Engine {
         };
         Ok(matches!(
             self.heap.class(o)?,
-            Class::Closure { code: Some(_), .. } | Class::Native(_) | Class::Bound { .. }
+            Class::Closure { code: Some(_), .. }
+                | Class::Native(_)
+                | Class::Promise(Record::Function(..))
+                | Class::Bound { .. }
         ))
     }
 
@@ -1129,6 +1182,7 @@ impl Engine {
                         ..
                     } => Callee::Closure(*code, *env),
                     Class::Native(id) => Callee::Native(*id),
+                    Class::Promise(Record::Function(id, _)) => Callee::Native(*id as u32),
                     Class::Bound { target, this, args } => {
                         Callee::Bound(*target, *this, args.len())
                     }
@@ -1598,14 +1652,16 @@ impl Engine {
             ErrorKind::Uri => I::UriErrorProto,
         })?;
         let e = self.heap.alloc_class(Some(proto), Class::Error)?;
-        // The error is rooted as the exception while its message is made.
-        self.heap.thrown = e.into();
-        let text = units.get(..len).ok_or_else(fault)?;
-        let message = self.heap.alloc_string(StrView::Utf16(text))?;
-        let key = PropertyKey::String(self.intr_atom(I::Message)?);
-        let attrs = Attrs::new(Attrs::WRITABLE | Attrs::CONFIGURABLE);
-        self.heap.define_own(e, key, message.into(), attrs)?;
-        Ok(e)
+        // A rejection reason need never be thrown.
+        self.rooted(|engine| {
+            engine.tpush(e.into())?;
+            let text = units.get(..len).ok_or_else(fault)?;
+            let message = engine.heap.alloc_string(StrView::Utf16(text))?;
+            let key = PropertyKey::String(engine.intr_atom(I::Message)?);
+            let attrs = Attrs::new(Attrs::WRITABLE | Attrs::CONFIGURABLE);
+            engine.heap.define_own(e, key, message.into(), attrs)?;
+            Ok(e)
+        })
     }
 
     /// A value as an error message shows it, without running script.

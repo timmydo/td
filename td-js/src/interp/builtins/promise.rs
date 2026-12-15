@@ -1,0 +1,514 @@
+//! Promise resolution, jobs and chaining (§27.2).
+mod combine;
+
+use super::super::natives::{Args, Native as N};
+use super::{fault, Abrupt, Class, Engine, ErrorKind, Host, ObjRef, Value, I, X};
+use crate::heap::promise::{Capture, Reaction, Record};
+use crate::heap::{Attrs, PropertyKey};
+
+const U: Value = Value::UNDEFINED;
+
+#[derive(Clone, Copy)]
+struct Capability {
+    promise: Value,
+    resolve: Value,
+    reject: Value,
+}
+
+impl Engine {
+    fn promise_record(&self, o: ObjRef) -> X<Record> {
+        match self.heap.class(o)? {
+            Class::Promise(r) => Ok(*r),
+            _ => Err(fault()),
+        }
+    }
+    fn record_mut(&mut self, o: ObjRef) -> X<&mut Record> {
+        match self.heap.class_mut(o)? {
+            Class::Promise(r) => Ok(r),
+            _ => Err(fault()),
+        }
+    }
+
+    // The queue is rooted by the realm even between slices.
+    fn link(&mut self, tail: ObjRef, head: ObjRef) -> X<()> {
+        let Record::Job { next, .. } = self.record_mut(tail)? else {
+            return Err(fault());
+        };
+        *next = Some(head);
+        Ok(())
+    }
+
+    fn enqueue(&mut self, first: ObjRef, last: ObjRef) -> X<()> {
+        if let Some(tail) = self.intr(I::LastJob)?.object() {
+            self.link(tail, first)?;
+        } else {
+            self.set_intr(I::FirstJob, first.into())?;
+        }
+        self.set_intr(I::LastJob, last.into())
+    }
+
+    pub(crate) fn clear_jobs(&mut self) -> X<()> {
+        self.set_intr(I::FirstJob, U)?;
+        self.set_intr(I::LastJob, U)
+    }
+
+    pub(crate) fn drain_jobs(&mut self, h: &mut dyn Host) -> X<()> {
+        while let Some(job) = self.intr(I::FirstJob)?.object() {
+            self.checkpoint()?;
+            self.charge(h, super::super::FUEL_CALL as u32)?;
+            let r = self.rooted(|e| {
+                e.tpush(job.into())?;
+                let Record::Job {
+                    promise,
+                    reaction,
+                    next,
+                } = e.promise_record(job)?
+                else {
+                    return Err(fault());
+                };
+                if let Some(next) = next {
+                    e.set_intr(I::FirstJob, next.into())?;
+                } else {
+                    e.clear_jobs()?;
+                }
+                e.run_job(h, promise, reaction)
+            });
+            // A custom capability's resolving function can itself throw.
+            // The job has no caller. Leave the script completion intact.
+            match r {
+                Err(Abrupt::Throw) => self.heap.thrown = U,
+                other => other?,
+            }
+        }
+        Ok(())
+    }
+
+    fn run_job(&mut self, h: &mut dyn Host, promise: ObjRef, reaction: Reaction) -> X<()> {
+        match reaction {
+            Reaction::Thenable { receiver, then } => self.run_executor(h, promise, then, receiver),
+            Reaction::Then {
+                yes,
+                no,
+                resolve,
+                reject,
+            } => {
+                let Record::Settled { value, rejected } = self.promise_record(promise)? else {
+                    return Err(fault());
+                };
+                let handler = if rejected { no } else { yes };
+                let (f, arg) = if !self.callable(handler)? {
+                    (if rejected { reject } else { resolve }, value)
+                } else {
+                    match self.call(h, handler, U, &[value]) {
+                        Ok(v) => (resolve, v),
+                        Err(Abrupt::Throw) => (reject, self.take_exception()?),
+                        Err(e) => return Err(e),
+                    }
+                };
+                self.call(h, f, U, &[arg])?;
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn attach_reaction(&mut self, p: ObjRef, reaction: Reaction) -> X<()> {
+        let job = self.heap.alloc_class(
+            None,
+            Class::Promise(Record::Job {
+                promise: p,
+                reaction,
+                next: None,
+            }),
+        )?;
+        match self.promise_record(p)? {
+            Record::Pending { first, last } => {
+                if let Some(tail) = last {
+                    self.link(tail, job)?;
+                }
+                *self.record_mut(p)? = Record::Pending {
+                    first: first.or(Some(job)),
+                    last: Some(job),
+                };
+                Ok(())
+            }
+            Record::Settled { .. } => self.enqueue(job, job),
+            _ => Err(fault()),
+        }
+    }
+
+    fn settle(&mut self, p: ObjRef, value: Value, rejected: bool) -> X<()> {
+        let Record::Pending { first, last } = self.promise_record(p)? else {
+            return Err(fault());
+        };
+        *self.record_mut(p)? = Record::Settled { value, rejected };
+        if let Some(first) = first {
+            self.enqueue(first, last.ok_or_else(fault)?)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reject_promise(&mut self, _h: &mut dyn Host, p: ObjRef, reason: Value) -> X<()> {
+        self.settle(p, reason, true)
+    }
+
+    fn take_exception(&mut self) -> X<Value> {
+        let v = self.heap.thrown;
+        self.tpush(v)?;
+        self.heap.thrown = U;
+        Ok(v)
+    }
+
+    pub(crate) fn resolve_promise(&mut self, h: &mut dyn Host, p: ObjRef, v: Value) -> X<()> {
+        if v == Value::from(p) {
+            let error = self.make_error(
+                ErrorKind::Type,
+                &[super::Piece::S("Promise cannot resolve itself")],
+            )?;
+            return self.reject_promise(h, p, error.into());
+        }
+        if v.object().is_some() {
+            let then = match self.get(h, v, self.intr_key(I::Then)?) {
+                Ok(then) => then,
+                Err(Abrupt::Throw) => {
+                    let reason = core::mem::replace(&mut self.heap.thrown, U);
+                    return self.reject_promise(h, p, reason);
+                }
+                Err(e) => return Err(e),
+            };
+            if self.callable(then)? {
+                let reaction = Reaction::Thenable { receiver: v, then };
+                let job = self.heap.alloc_class(
+                    None,
+                    Class::Promise(Record::Job {
+                        promise: p,
+                        reaction,
+                        next: None,
+                    }),
+                )?;
+                return self.enqueue(job, job);
+            }
+        }
+        self.settle(p, v, false)
+    }
+
+    pub(crate) fn pending_promise(&mut self) -> X<ObjRef> {
+        let proto = self.intr_obj(I::PromiseProto)?;
+        Ok(self
+            .heap
+            .alloc_class(Some(proto), Class::Promise(Record::PENDING))?)
+    }
+
+    fn promise_object(&self, v: Value) -> X<Option<ObjRef>> {
+        if let Some(o) = v.object() {
+            if matches!(
+                self.heap.class(o)?,
+                Class::Promise(Record::Pending { .. } | Record::Settled { .. })
+            ) {
+                return Ok(Some(o));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Creates a rooted builtin with internal slots, no public captures.
+    fn promise_function(&mut self, n: N, capture: Capture) -> X<Value> {
+        let proto = self.intr_obj(I::FunctionProto)?;
+        let f = self
+            .heap
+            .alloc_class(Some(proto), Class::Promise(Record::Function(n, capture)))?;
+        self.tpush(f.into())?;
+        self.name_native(f, n)?;
+        Ok(f.into())
+    }
+
+    fn resolving_functions(&mut self, p: ObjRef) -> X<Capability> {
+        let resolve = self.promise_function(N::PromiseFulfill, Capture::Resolve(Some(p)))?;
+        let reject = self.promise_function(
+            N::PromiseFail,
+            Capture::Reject(resolve.object().ok_or_else(fault)?),
+        )?;
+        Ok(Capability {
+            promise: p.into(),
+            resolve,
+            reject,
+        })
+    }
+
+    /// NewPromiseCapability (§27.2.1.5). The triple stays rooted.
+    fn capability(&mut self, h: &mut dyn Host, c: Value) -> X<Capability> {
+        if c == self.intr(I::PromiseCtor)? {
+            let p = self.pending_promise()?;
+            self.tpush(p.into())?;
+            return self.resolving_functions(p);
+        }
+        if !self.constructor(h, c)? {
+            return Err(self.type_error("Expected a promise constructor"));
+        }
+        let executor = self.promise_function(
+            N::PromiseExecutor,
+            Capture::Executor {
+                resolve: U,
+                reject: U,
+            },
+        )?;
+        let promise = self.invoke(h, c, U, &[executor], true)?;
+        self.tpush(promise)?;
+        let Record::Function(_, Capture::Executor { resolve, reject }) =
+            self.promise_record(executor.object().ok_or_else(fault)?)?
+        else {
+            return Err(fault());
+        };
+        if !self.callable(resolve)? || !self.callable(reject)? {
+            return Err(self.type_error("Invalid promise capability"));
+        }
+        Ok(Capability {
+            promise,
+            resolve,
+            reject,
+        })
+    }
+
+    fn run_executor(
+        &mut self,
+        h: &mut dyn Host,
+        p: ObjRef,
+        executor: Value,
+        receiver: Value,
+    ) -> X<()> {
+        let cap = self.resolving_functions(p)?;
+        match self.call(h, executor, receiver, &[cap.resolve, cap.reject]) {
+            Err(Abrupt::Throw) => {
+                let reason = self.take_exception()?;
+                self.resolve_once(h, cap.resolve.object().ok_or_else(fault)?, reason, true)
+            }
+            r => r.map(|_| ()),
+        }
+    }
+
+    fn resolve_once(
+        &mut self,
+        h: &mut dyn Host,
+        resolve: ObjRef,
+        value: Value,
+        reject: bool,
+    ) -> X<()> {
+        let Record::Function(_, Capture::Resolve(slot)) = self.record_mut(resolve)? else {
+            return Err(fault());
+        };
+        if let Some(p) = slot.take() {
+            self.tpush(p.into())?;
+            if reject {
+                self.reject_promise(h, p, value)?;
+            } else {
+                self.resolve_promise(h, p, value)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn promise_species(&mut self, h: &mut dyn Host, v: Value) -> X<Value> {
+        let c = self.get(h, v, self.intr_key(I::Constructor)?)?;
+        if !c.is_undefined() {
+            if c.object().is_none() {
+                return Err(self.type_error("Expected a constructor object"));
+            }
+            self.tpush(c)?;
+            let s = self.get(h, c, self.sym_key(I::SymSpecies)?)?;
+            if !s.is_undefined() && !s.is_null() {
+                self.tpush(s)?;
+                if !self.constructor(h, s)? {
+                    return Err(self.type_error("Promise species is not a constructor"));
+                }
+                return Ok(s);
+            }
+        }
+        self.intr(I::PromiseCtor)
+    }
+
+    pub(crate) fn intrinsic_promise_resolve(
+        &mut self,
+        h: &mut dyn Host,
+        value: Value,
+    ) -> X<ObjRef> {
+        self.rooted(|e| {
+            let c = e.intr(I::PromiseCtor)?;
+            if let Some(p) = e.promise_object(value)? {
+                if e.get(h, value, e.intr_key(I::Constructor)?)? == c {
+                    return Ok(p);
+                }
+            }
+            let p = e.pending_promise()?;
+            e.tpush(p.into())?;
+            e.resolve_promise(h, p, value)?;
+            Ok(p)
+        })
+    }
+
+    fn promise_resolve(&mut self, h: &mut dyn Host, c: Value, value: Value) -> X<Value> {
+        if c.object().is_none() {
+            return Err(self.type_error("Expected an object"));
+        }
+        if c == self.intr(I::PromiseCtor)? {
+            return Ok(self.intrinsic_promise_resolve(h, value)?.into());
+        }
+        if self.promise_object(value)?.is_some()
+            && self.get(h, value, self.intr_key(I::Constructor)?)? == c
+        {
+            return Ok(value);
+        }
+        let cap = self.capability(h, c)?;
+        self.call(h, cap.resolve, U, &[value])?;
+        Ok(cap.promise)
+    }
+
+    fn invoke_then(&mut self, h: &mut dyn Host, v: Value, args: &[Value]) -> X<Value> {
+        let then = self.get(h, v, self.intr_key(I::Then)?)?;
+        self.call(h, then, v, args)
+    }
+
+    pub(crate) fn promise_builtin(&mut self, h: &mut dyn Host, n: N, a: &Args) -> X<Value> {
+        self.rooted(|e| e.promise_method(h, n, a))
+    }
+
+    fn promise_method(&mut self, h: &mut dyn Host, n: N, a: &Args) -> X<Value> {
+        let x = self.arg(a, 0)?;
+        let y = self.arg(a, 1)?;
+        let this = a.this;
+        match n {
+            N::PromiseCtor => {
+                if a.new_target.is_undefined() || !self.callable(x)? {
+                    return Err(self.type_error("Promise requires new and a callable executor"));
+                }
+                let p = self.construct_from(
+                    h,
+                    a.new_target,
+                    I::PromiseProto,
+                    Class::Promise(Record::PENDING),
+                )?;
+                self.tpush(p.into())?;
+                self.run_executor(h, p, x, U)?;
+                Ok(p.into())
+            }
+            N::PromiseResolve => self.promise_resolve(h, this, x),
+            N::PromiseReject => {
+                let cap = self.capability(h, this)?;
+                self.call(h, cap.reject, U, &[x])?;
+                Ok(cap.promise)
+            }
+            N::PromiseWithResolvers => {
+                let cap = self.capability(h, this)?;
+                let obj = self
+                    .heap
+                    .alloc_object(Some(self.intr_obj(I::ObjectProto)?))?;
+                self.tpush(obj.into())?;
+                for (key, v) in [
+                    (I::Promise, cap.promise),
+                    (I::Resolve, cap.resolve),
+                    (I::Reject, cap.reject),
+                ] {
+                    self.heap.define_own(
+                        obj,
+                        PropertyKey::String(self.intr_atom(key)?),
+                        v,
+                        Attrs::DEFAULT,
+                    )?;
+                }
+                Ok(obj.into())
+            }
+            N::PromiseAll | N::PromiseAllSettled | N::PromiseAny | N::PromiseRace => {
+                self.combine(h, n, this, x)
+            }
+            N::PromiseThen => {
+                let Some(p) = self.promise_object(this)? else {
+                    return Err(self.type_error("Expected a Promise"));
+                };
+                let c = self.promise_species(h, this)?;
+                let cap = self.capability(h, c)?;
+                self.attach_reaction(
+                    p,
+                    Reaction::Then {
+                        yes: x,
+                        no: y,
+                        resolve: cap.resolve,
+                        reject: cap.reject,
+                    },
+                )?;
+                Ok(cap.promise)
+            }
+            N::PromiseCatch => self.invoke_then(h, this, &[U, x]),
+            N::PromiseFinally => {
+                if this.object().is_none() {
+                    return Err(self.type_error("Expected an object"));
+                }
+                let constructor = self.promise_species(h, this)?;
+                if !self.callable(x)? {
+                    return self.invoke_then(h, this, &[x, x]);
+                }
+                let capture = Capture::Finally {
+                    constructor,
+                    callback: x,
+                };
+                let yes = self.promise_function(N::PromiseThenFinally, capture)?;
+                let no = self.promise_function(N::PromiseCatchFinally, capture)?;
+                self.invoke_then(h, this, &[yes, no])
+            }
+            _ => self.promise_callback(h, n, a.callee, x, y),
+        }
+    }
+    fn promise_callback(
+        &mut self,
+        h: &mut dyn Host,
+        n: N,
+        callee: Value,
+        x: Value,
+        y: Value,
+    ) -> X<Value> {
+        let f = callee.object().ok_or_else(fault)?;
+        let Record::Function(_, capture) = self.promise_record(f)? else {
+            return Err(fault());
+        };
+        match capture {
+            Capture::Resolve(_) => self.resolve_once(h, f, x, false)?,
+            Capture::Reject(resolve) => self.resolve_once(h, resolve, x, true)?,
+            Capture::Executor { resolve, reject } => {
+                if !resolve.is_undefined() || !reject.is_undefined() {
+                    return Err(self.type_error("Capability already initialized"));
+                }
+                *self.record_mut(f)? = Record::Function(
+                    n,
+                    Capture::Executor {
+                        resolve: x,
+                        reject: y,
+                    },
+                );
+            }
+            Capture::Finally {
+                constructor,
+                callback,
+            } => {
+                let result = self.call(h, callback, U, &[])?;
+                self.tpush(result)?;
+                let promise = self.promise_resolve(h, constructor, result)?;
+                self.tpush(promise)?;
+                let thunk = if n == N::PromiseThenFinally {
+                    N::PromiseValueThunk
+                } else {
+                    N::PromiseThrower
+                };
+                let handler = self.promise_function(thunk, Capture::Thunk(x))?;
+                return self.invoke_then(h, promise, &[handler]);
+            }
+            Capture::Thunk(v) => {
+                if n == N::PromiseThrower {
+                    self.heap.thrown = v;
+                    return Err(Abrupt::Throw);
+                }
+                return Ok(v);
+            }
+            Capture::Element { group, index } => {
+                return self.combine_element(h, group, index, x, n == N::PromiseOnReason)
+            }
+        }
+        Ok(U)
+    }
+}

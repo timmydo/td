@@ -11,6 +11,7 @@
 pub(crate) mod arena;
 mod gc;
 pub(crate) mod object;
+pub(crate) mod promise;
 pub(crate) mod string;
 mod verify;
 

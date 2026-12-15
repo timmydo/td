@@ -120,7 +120,7 @@ impl Engine {
                 }
                 ""
             }
-            Class::Bound { .. } => "",
+            Class::Bound { .. } | Class::Promise(crate::heap::promise::Record::Function(..)) => "",
             _ => {
                 return Err(self
                     .type_error("Function.prototype.toString requires that 'this' be a Function"))
