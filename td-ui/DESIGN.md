@@ -891,9 +891,10 @@ to `PathBuf`, handles file I/O and owns the display connection.
   the frame or pointer image. The event loop keeps servicing input and other
   work, writes the storage error directly once per pending operation, and retries at
   one-second intervals. The no_std `Retry` decides when to defer and
-  report. The host classifies storage errors and keeps any named file.
-  If unlinking the empty pool file runs out of space,
-  the retry reuses that file after checking its identity. A released buffer
+  report. The host classifies storage errors and compares device and
+  inode. On a deferred unlink failure, the no_std `endpoint::Residual`
+  retains the empty file and its name. Retry and cleanup skip the path
+  if the identity check finds a mismatch. A released buffer
   of the wrong size is retired before allocating its replacement. A partial
   frame stays private and forces a full
   repaint on retry. Initial presentation and frame scrubbing still propagate

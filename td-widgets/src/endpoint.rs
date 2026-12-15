@@ -115,10 +115,85 @@ pub fn create_pool_in<F, E>(
     Err(CreateError::Other("Wayland pool filename collision budget"))
 }
 
+/// A failed unlink leaves the empty file and its name together. The
+/// name may no longer refer to that file by the next attempt.
+pub struct Residual<P, F>(Option<(P, F)>);
+
+impl<P, F> Default for Residual<P, F> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<P, F> Residual<P, F> {
+    pub fn retain(&mut self, path: P, file: F) {
+        self.0 = Some((path, file));
+    }
+
+    /// Retry only a verified match. On an inspection error, transfer
+    /// both owners to the caller's normal unlink failure path.
+    pub fn take_matching<E>(
+        &mut self,
+        same: impl FnOnce(&P, &F) -> Result<bool, E>,
+    ) -> Result<Option<(P, F)>, (P, F, E)> {
+        let Some((path, file)) = self.0.take() else {
+            return Ok(None);
+        };
+        match same(&path, &file) {
+            Ok(true) => Ok(Some((path, file))),
+            Ok(false) => Ok(None),
+            Err(error) => Err((path, file, error)),
+        }
+    }
+
+    /// Best effort. Keep both owners for another try on either failure.
+    pub fn cleanup<E>(
+        &mut self,
+        same: impl FnOnce(&P, &F) -> Result<bool, E>,
+        remove: impl FnOnce(&P) -> Result<(), E>,
+    ) {
+        if let Some((path, file)) = &self.0 {
+            match same(path, file) {
+                Ok(false) => self.0 = None,
+                Ok(true) if remove(path).is_ok() => self.0 = None,
+                _ => {}
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use td_alloc::Alloc;
+
+    #[test]
+    fn residual_rechecks_identity_before_reuse_and_cleanup() {
+        let mut pool = Residual::default();
+        let same = |p: &u32, f: &u32| Ok::<_, u32>(p == f);
+        let fail = |_: &u32, _: &u32| Err(9u32);
+        let mut removed = Vec::new();
+        let mut remove = |p: &u32| {
+            removed.push(*p);
+            Ok(())
+        };
+        pool.retain(1, 2);
+        pool.cleanup(same, &mut remove);
+        assert_eq!(pool.take_matching(fail), Ok(None));
+        pool.retain(2, 3);
+        assert_eq!(pool.take_matching(same), Ok(None));
+        pool.retain(4, 4);
+        pool.cleanup(fail, &mut remove);
+        assert_eq!(pool.take_matching(fail), Err((4, 4, 9)));
+        assert_eq!(pool.take_matching(same), Ok(None));
+        pool.retain(5, 5);
+        pool.cleanup(same, |_| Err(7));
+        assert_eq!(pool.take_matching(same), Ok(Some((5, 5))));
+        pool.retain(6, 6);
+        pool.cleanup(same, &mut remove);
+        assert_eq!(pool.take_matching(fail), Ok(None));
+        assert_eq!(removed, [6]);
+    }
 
     #[test]
     fn creation_retries_only_collisions_with_one_path_reservation() {

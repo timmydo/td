@@ -178,7 +178,7 @@ impl frames::Output<File> for FrameOutput<'_> {
 #[derive(Default)]
 struct PoolRetry {
     timer: Retry<Instant>,
-    named: Option<(PathBuf, File)>,
+    named: td_widgets::endpoint::Residual<PathBuf, File>,
 }
 
 fn same_pool(path: &std::path::Path, file: &File) -> std::io::Result<bool> {
@@ -199,13 +199,10 @@ impl Drop for PoolRetry {
 
 impl PoolRetry {
     fn cleanup(&mut self) {
-        if let Some((path, file)) = &self.named {
-            match same_pool(path, file) {
-                Ok(false) => self.named = None,
-                Ok(true) if std::fs::remove_file(path).is_ok() => self.named = None,
-                _ => {}
-            }
-        }
+        self.named.cleanup(
+            |path, file| same_pool(path, file),
+            |path| std::fs::remove_file(path),
+        );
     }
 
     fn backing(
@@ -213,14 +210,11 @@ impl PoolRetry {
         directory: &std::path::Path,
         size: usize,
     ) -> std::result::Result<File, PoolError> {
-        if let Some((path, file)) = self.named.take() {
-            match same_pool(&path, &file) {
-                Ok(true) => return crate::wayland::unlink_and_size(path, file, size),
-                Err(error) => return Err(PoolError::Unlink(path, file, error)),
-                Ok(false) => {}
-            }
+        match self.named.take_matching(|path, file| same_pool(path, file)) {
+            Ok(Some((path, file))) => crate::wayland::unlink_and_size(path, file, size),
+            Ok(None) => try_backing_file(&EVENT_STORAGE, directory, size),
+            Err((path, file, error)) => Err(PoolError::Unlink(path, file, error)),
         }
-        try_backing_file(&EVENT_STORAGE, directory, size)
     }
 
     fn failed(
@@ -244,7 +238,7 @@ impl PoolRetry {
                                 path.display()
                             );
                         }
-                        self.named = Some((path, file));
+                        self.named.retain(path, file);
                     }
                     other if report => {
                         let _ = writeln!(
