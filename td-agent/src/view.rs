@@ -83,6 +83,7 @@ pub enum View {
     SetLimits(crate::cost::Limits),
     SetDefaultRouting(String),
     SetDefaultModel(String),
+    SetDesktopModel(String),
     OpenNewTemplate(Option<String>),
     FocusComposer,
     /// What came of a `Request::ListFolders`: for the window that asked, so
@@ -317,6 +318,7 @@ impl Port {
             | View::SetJailless(_)
             | View::SetLimits(_)
             | View::SetDefaultRouting(_)
+            | View::SetDesktopModel(_)
             | View::SetDefaultModel(_) => {
                 // Said every turn, most of these, and worth saying when changed:
                 // a window at the far end of ssh pays for each.
@@ -765,6 +767,10 @@ impl Port {
         self.say(View::SetDefaultRouting(routing.into()));
     }
 
+    pub fn set_desktop_model(&mut self, model: String) {
+        self.say(View::SetDesktopModel(model));
+    }
+
     pub fn set_default_model(&mut self, model: &str) {
         self.say(View::SetDefaultModel(model.into()));
     }
@@ -859,6 +865,7 @@ impl App {
             View::SetLimits(limits) => self.set_limits(limits),
             View::SetDefaultRouting(routing) => self.set_default_routing(&routing),
             View::SetDefaultModel(model) => self.set_default_model(&model),
+            View::SetDesktopModel(model) => self.set_desktop_model(model),
             View::OpenNewTemplate(remote) => self.open_new_template(remote.as_deref()),
             View::FocusComposer => self.focus_composer(),
             View::Folders(answer) => self.folders(answer),

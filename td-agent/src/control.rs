@@ -38,7 +38,7 @@ impl ErrorCode for Refusal {
 }
 
 /// The window's actions, each its default chord; `set-key`, `model`,
-/// `default-model`, `export-diagnostics` and `delete-conversation` have
+/// `default-model`, `desktop-model`, `export-diagnostics` and `delete-conversation` have
 /// none, and are menu items.
 pub const BINDINGS: &[Binding] = &[
     Binding {
@@ -180,6 +180,12 @@ pub const BINDINGS: &[Binding] = &[
         help: "Conversation > Model...: open the picker of the open conversation's model: type to filter, Return chooses, Escape cancels.",
     },
     Binding {
+        name: "desktop-model",
+        chord: None,
+        arguments: "",
+        help: "Conversation > Desktop model...: choose a model for Super+A with audio, images and tools.",
+    },
+    Binding {
         name: "default-model",
         chord: None,
         arguments: "",
@@ -251,6 +257,7 @@ impl Controller for Remote<'_> {
                 | "delete-conversation"
                 | "compact-conversation"
                 | "default-model"
+                | "desktop-model"
                 | "show-archived"
                 | "show-activity"
         ) {
@@ -263,6 +270,7 @@ impl Controller for Remote<'_> {
                 "delete-conversation" => self.app.open_delete(),
                 "compact-conversation" => self.app.compact(None),
                 "default-model" => self.app.open_default_picker(),
+                "desktop-model" => self.app.open_desktop_picker(),
                 "show-archived" => self.app.toggle_archived(),
                 "show-activity" => self.app.toggle_activity(),
                 _ => self.app.export_diagnostics(),
@@ -669,6 +677,7 @@ mod tests {
             price: String::new(),
             usable: true,
             reasoning: true,
+            desktop: id == "m/new",
         };
         app.set_offers(vec![offer("m/conv"), offer("m/new")], "medium");
         let mut remote = Remote { app: &mut app };
@@ -687,6 +696,8 @@ mod tests {
             remote.app.take_requests(),
             [Request::SetDefault("m/new".into())]
         );
+        assert!(driven::request(&mut remote, b"1\t4\taction\tdesktop-model").ends_with("changed"));
+        assert!(snapshot(&remote).contains("picker=m/new\tpicking=desktop\t"));
     }
 
     /// `delete-conversation` asks, and the state says where the
@@ -723,6 +734,7 @@ mod tests {
             price: String::new(),
             usable: true,
             reasoning: true,
+            desktop: false,
         };
         app.set_offers(vec![offer("m/default"), offer("m/conv")], "medium");
         let mut remote = Remote { app: &mut app };

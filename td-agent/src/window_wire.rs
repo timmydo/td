@@ -629,6 +629,7 @@ fn offer_row_json(offer: &Offer) -> Json {
         field("price", text(&offer.price)),
         field("usable", Json::Bool(offer.usable)),
         field("reasoning", Json::Bool(offer.reasoning)),
+        field("desktop", Json::Bool(offer.desktop)),
     ])
 }
 
@@ -637,6 +638,7 @@ fn offer_row_from(value: &Json) -> Result<Offer, String> {
         id: string(value, "id")?,
         price: string(value, "price")?,
         usable: flag(value, "usable")?,
+        desktop: flag(value, "desktop")?,
         reasoning: flag(value, "reasoning")?,
     })
 }
@@ -1028,7 +1030,14 @@ pub fn encode_view(view: &View) -> Vec<u8> {
         View::SetDefaultRouting(routing) => {
             ("set_default_routing", vec![field("routing", text(routing))])
         }
-        View::SetDefaultModel(model) => ("set_default_model", vec![field("model", text(model))]),
+        View::SetDefaultModel(model) | View::SetDesktopModel(model) => (
+            if matches!(view, View::SetDesktopModel(_)) {
+                "set_desktop_model"
+            } else {
+                "set_default_model"
+            },
+            vec![field("model", text(model))],
+        ),
         View::OpenNewTemplate(remote) => {
             ("open_new_template", vec![field("remote", optional(remote))])
         }
@@ -1248,6 +1257,7 @@ pub fn decode_view(bytes: &[u8]) -> Result<View, String> {
         }),
         Some("set_default_routing") => View::SetDefaultRouting(string(value, "routing")?),
         Some("set_default_model") => View::SetDefaultModel(string(value, "model")?),
+        Some("set_desktop_model") => View::SetDesktopModel(string(value, "model")?),
         Some("open_new_template") => View::OpenNewTemplate(maybe(value, "remote")?),
         Some("focus_composer") => View::FocusComposer,
         Some("bye") => View::Bye(string(value, "why")?),
@@ -1398,7 +1408,14 @@ pub fn encode_request(request: &Request) -> Vec<u8> {
                 field("number", Json::from(*number)),
             ],
         ),
-        Request::SetDefault(model) => ("set_default", vec![field("model", text(model))]),
+        Request::SetDefault(model) | Request::SetDesktop(model) => (
+            if matches!(request, Request::SetDesktop(_)) {
+                "set_desktop"
+            } else {
+                "set_default"
+            },
+            vec![field("model", text(model))],
+        ),
         Request::SetPrompt {
             ask,
             name,
@@ -1622,6 +1639,7 @@ fn request_from(value: &Json) -> Result<Request, String> {
             number: number(value, "number")?,
         },
         Some("set_default") => Request::SetDefault(string(value, "model")?),
+        Some("set_desktop") => Request::SetDesktop(string(value, "model")?),
         Some("set_prompt") => Request::SetPrompt {
             ask: ask_number(value)?,
             name: prompt_name(value)?,
@@ -2125,6 +2143,7 @@ mod tests {
                     price: "$1".into(),
                     usable: true,
                     reasoning: false,
+                    desktop: true,
                 }],
                 "high".into(),
             ),
@@ -2213,6 +2232,7 @@ mod tests {
             }),
             View::SetDefaultRouting("fast".into()),
             View::SetDefaultModel("a/b".into()),
+            View::SetDesktopModel("a/b".into()),
             View::OpenNewTemplate(None),
             View::OpenNewTemplate(Some("https://github.com/a/b".into())),
             View::FocusComposer,
@@ -2373,6 +2393,7 @@ mod tests {
                 number: 2,
             },
             Request::SetDefault("a/b".into()),
+            Request::SetDesktop("a/b".into()),
             Request::SetPrompt {
                 ask: 7,
                 name: crate::prompts::Name::JevRequest,
@@ -2515,6 +2536,7 @@ mod tests {
             View::SetLimits(..) => "SetLimits",
             View::SetDefaultRouting(..) => "SetDefaultRouting",
             View::SetDefaultModel(..) => "SetDefaultModel",
+            View::SetDesktopModel(..) => "SetDesktopModel",
             View::OpenNewTemplate(..) => "OpenNewTemplate",
             View::FocusComposer => "FocusComposer",
             View::Bye(_) => "Bye",
@@ -2559,6 +2581,7 @@ mod tests {
             Request::Kill { .. } => "Kill",
             Request::Output { .. } => "Output",
             Request::SetDefault(..) => "SetDefault",
+            Request::SetDesktop(..) => "SetDesktop",
             Request::SetPrompt { .. } => "SetPrompt",
             Request::ListPrompts => "ListPrompts",
             Request::SetAllAllowed { .. } => "SetAllAllowed",

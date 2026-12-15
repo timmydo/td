@@ -43,6 +43,7 @@ pub struct Offer {
     pub usable: bool,
     /// Whether it takes a reasoning effort.
     pub reasoning: bool,
+    pub desktop: bool,
 }
 
 impl Offer {
@@ -52,6 +53,7 @@ impl Offer {
             price: model.pricing.map(price).unwrap_or_default(),
             usable: model.supports("tools") && model.supports("max_tokens"),
             reasoning: model.supports("reasoning"),
+            desktop: model.desktop_capable(),
         }
     }
 }
@@ -160,6 +162,45 @@ impl Picker {
         };
         Self::over(surface, rect, title, entries, left_out, current, &note)
             .map_err(|e| format!("the model picker: {e}"))
+    }
+
+    pub fn desktop(
+        surface: Surface,
+        rect: Rect,
+        offers: &[Offer],
+        current: &str,
+    ) -> Result<Self, String> {
+        let mut sorted = Vec::new();
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let error = |s: &str| td_alloc::string_in(&admission, s).unwrap_or_default();
+        if offers.is_empty() {
+            return Err(error(
+                "No models known yet. The provider list has not been fetched.",
+            ));
+        }
+        for offer in offers.iter().filter(|o| o.desktop) {
+            td_alloc::push_in(&admission, &mut sorted, offer)
+                .map_err(|_| error("Cannot allocate the desktop model list."))?;
+        }
+        sorted.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        let (entries, left_out) = entries(
+            sorted
+                .iter()
+                .map(|o| (o.id.as_str(), o.price.as_str(), true)),
+            current,
+        );
+        if entries.is_empty() {
+            return Err(error("No desktop models available. Check the provider list for audio, image and tool support."));
+        }
+        Self::over(
+            surface,
+            rect,
+            "Desktop model   Type to filter, Return chooses, Escape cancels",
+            entries,
+            left_out,
+            current,
+            "Super+A   Audio, images and tools   Chat settings stay separate",
+        )
     }
 
     /// The picker over a new conversation's workspace templates, `rows`
@@ -371,6 +412,7 @@ mod tests {
             price: "$3/$15".into(),
             usable,
             reasoning: true,
+            desktop: false,
         }
     }
 
@@ -392,6 +434,26 @@ mod tests {
             chord,
             repeat: false,
         })
+    }
+
+    #[test]
+    fn desktop_filters_and_reports_an_unknown_list_or_a_small_surface() {
+        let mut list = offers();
+        let pick =
+            |s: Surface, list: &[Offer]| Picker::desktop(s, s.bounds(), list, "openai/gpt-6");
+        assert!(pick(surface(), &[])
+            .unwrap_err()
+            .contains("not been fetched"));
+        assert!(pick(surface(), &list)
+            .unwrap_err()
+            .contains("No desktop models"));
+        list[0].desktop = true;
+        list[3].desktop = true;
+        let picker = pick(surface(), &list).unwrap();
+        assert_eq!(picker.listing().entries().len(), 2);
+        assert_eq!(picker.selected(), Some("openai/gpt-6"));
+        let small = Surface::new(32, 32, Scale::default()).unwrap();
+        assert!(!pick(small, &list).unwrap_err().is_empty());
     }
 
     #[test]

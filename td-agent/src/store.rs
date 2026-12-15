@@ -35,6 +35,7 @@ const MAX_META: u64 = 64 * 1024;
 pub const MAX_PREFIX: u64 = 1024 * 1024;
 /// The file holding the window's default model.
 const DEFAULT_MODEL: &str = "default-model";
+const DESKTOP_MODEL: &str = "desktop-model";
 /// The name a conversation's directory takes while it is deleted.
 const DELETING: &str = ".deleting-";
 /// The longest log loaded; a longer one is refused rather than read.
@@ -616,6 +617,23 @@ impl StateDir {
             id => Some(crate::config::model_id("model", id.strip_prefix(' ')?).ok()?),
         };
         Some((model, over))
+    }
+
+    pub fn desktop_model(&self) -> Option<String> {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let bytes = read_bounded(
+            &crate::review_workspace::joined_path(&admission, &self.root, Path::new(DESKTOP_MODEL))
+                .ok()?,
+            crate::config::MAX_NAME as u64 + 1,
+        )
+        .ok()?;
+        let id = std::str::from_utf8(&bytes).ok()?;
+        crate::config::model_id("desktop model", id.strip_suffix('\n').unwrap_or(id)).ok()
+    }
+
+    pub fn save_desktop_model(&self, model: &str) -> Result<(), String> {
+        crate::config::model_id("desktop model", model)?;
+        replace(&self.root, DESKTOP_MODEL, model.as_bytes())
     }
 
     /// Saves the default model, set over the configuration's `model` key
@@ -5108,9 +5126,21 @@ pub mod tests {
         let state = scratch.state();
         assert_eq!(state.load_default_model(), None);
         state.save_default_model("a/b", None).unwrap();
+        assert_eq!(state.desktop_model(), None);
+        state.save_desktop_model("c/d").unwrap();
+        assert_eq!(state.desktop_model().as_deref(), Some("c/d"));
+        std::fs::write(state.root().join(super::DESKTOP_MODEL), b"c/d\n").unwrap();
+        assert!(state.save_desktop_model("bad id").is_err());
+        assert_eq!(state.desktop_model().as_deref(), Some("c/d"));
         assert_eq!(state.load_default_model(), Some(("a/b".into(), None)));
         // The longest ids round-trip.
         let longest = "m".repeat(crate::config::MAX_NAME);
+        std::fs::write(
+            state.root().join(super::DESKTOP_MODEL),
+            format!("{longest}\n"),
+        )
+        .unwrap();
+        assert_eq!(state.desktop_model().as_deref(), Some(longest.as_str()));
         state.save_default_model(&longest, Some(&longest)).unwrap();
         assert_eq!(
             state.load_default_model(),

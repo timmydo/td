@@ -272,6 +272,7 @@ enum Picking {
     Model,
     /// The default model.
     Default,
+    Desktop,
     /// A new conversation's workspace template.
     Template,
     /// A template made in the window, to edit or remove.
@@ -479,7 +480,10 @@ pub enum Request {
     Received,
     /// A far window's first word: which it is, and whether a person asked for
     /// this connection, as only that may displace another window.
-    Claim { token: String, asked: bool },
+    Claim {
+        token: String,
+        asked: bool,
+    },
     /// Open this conversation in its own process; the one open before is
     /// closed.
     Open(Id),
@@ -573,7 +577,10 @@ pub enum Request {
     /// Store the OpenRouter key from the key dialog, replacing a stored
     /// one only when `replace` says so; the session answers through
     /// `key_saved`, `key_exists` or `key_refused`.
-    SaveKey { secret: Secret, replace: bool },
+    SaveKey {
+        secret: Secret,
+        replace: bool,
+    },
     /// Write the diagnostics archive, from File → Export diagnostics.
     Export,
     /// Write one conversation's diagnostics archive, from its row's
@@ -581,25 +588,44 @@ pub enum Request {
     ExportConversation(Id),
     /// Show what request `request` of conversation `id` and its reply
     /// carried (DESIGN.md §4, the Debug button).
-    Debug { id: Id, request: u64 },
+    Debug {
+        id: Id,
+        request: u64,
+    },
     /// Delete this conversation for good, as the human confirmed.
     Delete(Id),
     /// Archive this conversation, or bring it back, from its row's menu.
-    Archive { id: Id, archived: bool },
+    Archive {
+        id: Id,
+        archived: bool,
+    },
     /// Kill conversation `id`'s background process `number`, from its
     /// row's menu (DESIGN.md §12).
-    Kill { id: Id, number: u64 },
+    Kill {
+        id: Id,
+        number: u64,
+    },
     /// Read the output of conversation `id`'s background process
     /// `number`; the session answers through `show_output`.
-    Output { id: Id, number: u64 },
+    Output {
+        id: Id,
+        number: u64,
+    },
     /// Make this the default model, from Conversation → Default model….
     SetDefault(String),
+    SetDesktop(String),
     /// Put conversation `conversation`'s workspace in this mode, from
     /// Conversation → Auto mode in this workspace (DESIGN.md §11).
-    SetMode { conversation: Id, mode: Mode },
+    SetMode {
+        conversation: Id,
+        mode: Mode,
+    },
     /// Allow all calls in `conversation`, or stop, from Conversation > Allow
     /// all in this conversation (DESIGN.md §11).
-    SetAllAllowed { conversation: Id, on: bool },
+    SetAllAllowed {
+        conversation: Id,
+        on: bool,
+    },
     /// Mark conversation `conversation`'s workspace as trusting the
     /// project instructions of `digest`, which its card showed, or as
     /// trusting none, from the card's chord (DESIGN.md §11).
@@ -612,7 +638,10 @@ pub enum Request {
     Workspace(Id),
     /// The human answered the loss card of conversation `id`: delete it
     /// and its workspace (`remove`), or keep both (DESIGN.md §7).
-    Remove { id: Id, remove: bool },
+    Remove {
+        id: Id,
+        remove: bool,
+    },
     /// The human admitted `remotes` on the admission card, so template
     /// `template`'s workspace can be made (DESIGN.md §7).
     Admit {
@@ -636,7 +665,9 @@ pub enum Request {
     },
     /// The open conversation's routing as the human chose it; none is the
     /// default.
-    Route { routing: Option<String> },
+    Route {
+        routing: Option<String>,
+    },
 }
 
 impl Request {
@@ -869,6 +900,7 @@ pub struct App {
     stream_plain: bool,
     /// The model a conversation with none of its own uses.
     default_model: String,
+    desktop_model: String,
     /// Each model's context length, as the models list gives it.
     contexts: Vec<(String, u64)>,
     /// The configuration's reasoning effort.
@@ -1094,6 +1126,7 @@ impl App {
             restyled: (0, false),
             stream_plain: false,
             default_model: String::new(),
+            desktop_model: String::new(),
             contexts: Vec::new(),
             effort: String::new(),
             offers: Vec::new(),
@@ -1977,6 +2010,11 @@ impl App {
         self.refresh_list();
     }
 
+    /// Select this desktop model on the next opening.
+    pub fn set_desktop_model(&mut self, model: String) {
+        self.desktop_model = model;
+    }
+
     /// The default model is now `model`.
     pub fn set_default_model(&mut self, model: &str) {
         self.default_model = model.to_string();
@@ -1995,6 +2033,7 @@ impl App {
         match (&self.picker, self.picking) {
             (None, _) => "none",
             (Some(_), Picking::Default) => "default",
+            (Some(_), Picking::Desktop) => "desktop",
             (Some(_), Picking::Model) => "conversation",
             (Some(_), Picking::Template) => "template",
             (Some(_), Picking::Edit) => "edit-template",
@@ -5284,6 +5323,7 @@ impl App {
             menu::Action::Delete => self.open_delete(),
             menu::Action::Compact => self.compact(None),
             menu::Action::DefaultModel => self.open_default_picker(),
+            menu::Action::DesktopModel => self.open_desktop_picker(),
             menu::Action::AutoMode => {
                 if let (true, Some(id), Some(mode)) =
                     (self.live, self.book.active.clone(), self.workspace_mode())
@@ -5814,6 +5854,19 @@ impl App {
         self.show_picker(opened, Picking::Model);
     }
 
+    pub fn open_desktop_picker(&mut self) {
+        if self.modal() {
+            return;
+        }
+        let current = if self.desktop_model.is_empty() {
+            &self.default_model
+        } else {
+            &self.desktop_model
+        };
+        let opened = Picker::desktop(self.surface, body(self.surface), &self.offers, current);
+        self.show_picker(opened, Picking::Desktop);
+    }
+
     /// Opens the model picker for the default model, which a conversation
     /// with no model of its own uses (DESIGN.md §4).
     pub fn open_default_picker(&mut self) {
@@ -6280,8 +6333,13 @@ impl App {
                     self.close_picker();
                 }
                 match picking {
-                    Picking::Default => {
-                        self.requests.push(Request::SetDefault(name));
+                    Picking::Desktop | Picking::Default => {
+                        let request = if picking == Picking::Desktop {
+                            Request::SetDesktop(name)
+                        } else {
+                            Request::SetDefault(name)
+                        };
+                        self.requests.push(request);
                         self.touch();
                     }
                     Picking::Model => self.choose(Some(name), self.wanted().1),
@@ -13223,6 +13281,7 @@ pub mod tests {
             id: id.into(),
             price: "$1/$2".into(),
             usable: true,
+            desktop: false,
             reasoning,
         };
         vec![
@@ -15136,11 +15195,34 @@ pub mod tests {
     /// session to make it the default, not the open conversation's.
     #[test]
     fn the_default_model_is_chosen_through_its_own_picker() {
+        let mut desktop = app();
+        desktop.set_offers(
+            ["m/ordinary", "m/voice", "m/other"]
+                .map(|id| crate::picker::Offer {
+                    id: id.into(),
+                    price: String::new(),
+                    usable: true,
+                    reasoning: false,
+                    desktop: id != "m/ordinary",
+                })
+                .to_vec(),
+            "medium",
+        );
+        desktop.set_desktop_model("m/voice".into());
+        desktop.menu_action(menu::Action::DesktopModel);
+        assert_eq!(desktop.picking(), "desktop");
+        assert_eq!(desktop.picker().unwrap().selected(), Some("m/voice"));
+        key(&mut desktop, "Return");
+        assert_eq!(
+            desktop.take_requests(),
+            [Request::SetDesktop("m/voice".into())]
+        );
         let mut app = app();
         let offer = |id: &str| crate::picker::Offer {
             id: id.into(),
             price: String::new(),
             usable: true,
+            desktop: false,
             reasoning: true,
         };
         app.set_offers(vec![offer("m/conv"), offer("m/new")], "medium");

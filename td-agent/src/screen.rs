@@ -91,12 +91,16 @@ fn prepare(
     id: &Id,
     admission: &td_alloc::Alloc,
     client: &Client,
+    desktop_model: Option<&str>,
     models: &Models,
     ledger: &mut Ledger,
 ) -> Work {
     let model = models
-        .find(&client.model)
+        .find(desktop_model.unwrap_or(&client.model))
         .ok_or("Model unavailable. Check the td-agent model list.")?;
+    if desktop_model.is_some() && !model.desktop_capable() {
+        return Err("Choose a compatible desktop model in td-agent.");
+    }
     if !model.takes_pictures() {
         return Err("Choose a model that accepts pictures in td-agent.");
     }
@@ -567,6 +571,7 @@ impl Worker {
     pub fn start(
         client: &Client,
         key: Option<&Secret>,
+        desktop_model: Option<&str>,
         models: &Models,
         ledger: &mut Ledger,
     ) -> Option<Self> {
@@ -577,7 +582,7 @@ impl Worker {
             .transpose()
             .ok()?;
         let id = Id::random().ok()?;
-        let work = prepare(&id, &admission, client, models, ledger);
+        let work = prepare(&id, &admission, client, desktop_model, models, ledger);
         let endpoint = Path::new(ENDPOINT);
         let handle = std::thread::Builder::new().spawn(move || match work {
             Ok(request) => ask(endpoint, &admission, &request, &base, key.as_ref()),
@@ -1024,14 +1029,53 @@ data: [DONE]
         .unwrap();
         let mut ledger = Ledger::load(None, None, store::now());
         client.limits.turn = Some(0);
-        assert!(prepare(&id, &admission, &client, &models, &mut ledger).is_err());
+        assert!(prepare(&id, &admission, &client, None, &models, &mut ledger).is_err());
         assert_eq!(ledger.today(store::now()), 0);
         client.limits.turn = None;
-        let request = prepare(&id, &admission, &client, &models, &mut ledger).unwrap();
+        let request = prepare(&id, &admission, &client, None, &models, &mut ledger).unwrap();
         assert!(request.reserved > 0);
         assert_eq!(ledger.today(store::now()), request.reserved);
         let mut text = models;
         text.models[0].input_modalities.push("audio".into());
+        assert!(!text.models[0].desktop_capable());
+        assert!(prepare(
+            &id,
+            &admission,
+            &client,
+            Some("provider/test"),
+            &text,
+            &mut ledger
+        )
+        .is_err());
+        text.models[0].supported_parameters.push("tools".into());
+        for missing in ["tools", "max_tokens", "image", "audio", "price", "output"] {
+            let mut m = text.models[0].clone();
+            m.input_modalities.retain(|s| s != missing);
+            m.supported_parameters.retain(|s| s != missing);
+            if missing == "price" {
+                m.pricing = None;
+            }
+            if missing == "output" {
+                m.max_completion_tokens = Some(0);
+            }
+            assert!(!m.desktop_capable(), "{missing}");
+        }
+        assert!(text.models[0].desktop_capable());
+        let another = Client {
+            model: "ordinary/model".into(),
+            ..Client::default()
+        };
+        let mut chosen = Ledger::load(None, None, store::now());
+        let desktop = prepare(
+            &id,
+            &admission,
+            &another,
+            Some("provider/test"),
+            &text,
+            &mut chosen,
+        )
+        .unwrap();
+        assert_eq!(desktop.model, "provider/test");
         let high = Some(u64::MAX);
         let low = Some(u64::MAX / 2);
         for (turn, conversation, limit) in [
@@ -1043,23 +1087,23 @@ data: [DONE]
             client.limits.turn = turn;
             client.limits.conversation = conversation;
             let mut ledger = Ledger::load(None, None, store::now());
-            let voice = prepare(&id, &admission, &client, &text, &mut ledger).unwrap();
+            let voice = prepare(&id, &admission, &client, None, &text, &mut ledger).unwrap();
             assert!(voice.audio && voice.reserved > request.reserved);
             assert_eq!(voice.task_limit, limit);
         }
         text.models[0].max_completion_tokens = Some(128);
         assert_eq!(
-            prepare(&id, &admission, &client, &text, &mut ledger)
+            prepare(&id, &admission, &client, None, &text, &mut ledger)
                 .unwrap()
                 .output,
             128
         );
         text.models[0].supported_parameters.clear();
-        assert!(prepare(&id, &admission, &client, &text, &mut ledger).is_err());
+        assert!(prepare(&id, &admission, &client, None, &text, &mut ledger).is_err());
         text.models[0]
             .supported_parameters
             .push("max_tokens".into());
         text.models[0].input_modalities = vec!["text".into()];
-        assert!(prepare(&id, &admission, &client, &text, &mut ledger).is_err());
+        assert!(prepare(&id, &admission, &client, None, &text, &mut ledger).is_err());
     }
 }

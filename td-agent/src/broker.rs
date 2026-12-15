@@ -302,6 +302,7 @@ pub struct Session {
     state: StateDir,
     ledger: Ledger,
     screen_models: Models,
+    desktop_model: Option<String>,
     models_loading: bool,
     fetcher: Option<Fetcher>,
     client: Client,
@@ -392,6 +393,29 @@ struct Removal {
     repositories: crate::workspace::Repositories,
     held: Vec<crate::supervisor::Pending>,
     survey: Option<Receiver<Vec<crate::removal::Found>>>,
+}
+
+fn save_desktop(state: &StateDir, models: &Models, model: &str) -> Result<(), String> {
+    if !models.find(model).is_some_and(|m| m.desktop_capable()) {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        return Err(td_alloc::string_in(
+            &admission,
+            "Model unavailable. Check image, audio and tool support.",
+        )
+        .unwrap_or_default());
+    }
+    state.save_desktop_model(model)
+}
+
+fn wanted_models(client: &Client, desktop: Option<&String>) -> Vec<String> {
+    let mut wanted = client.wanted();
+    let admission = td_alloc::Alloc::UNLIMITED;
+    if let Some(id) = desktop.filter(|id| !wanted.contains(id)) {
+        if let Ok(name) = td_alloc::string_in(&admission, id) {
+            let _ = td_alloc::push_in(&admission, &mut wanted, name);
+        }
+    }
+    wanted
 }
 
 impl Session {
@@ -597,6 +621,7 @@ impl Session {
                     .supervisor
                     .answer(&conversation, &Down::Resumed { turn, choice }),
                 Request::SetDefault(model) => self.set_default(model),
+                Request::SetDesktop(model) => self.set_desktop(model),
                 Request::SetMode { conversation, mode } => self.set_mode(&conversation, mode),
                 Request::SetAllAllowed { conversation, on } => {
                     self.set_all_allowed(&conversation, on)
@@ -2615,6 +2640,38 @@ impl Session {
         }
     }
 
+    fn wanted_models(&self) -> Vec<String> {
+        wanted_models(&self.client, self.desktop_model.as_ref())
+    }
+
+    fn screen_id(&self) -> &str {
+        self.desktop_model.as_deref().unwrap_or(&self.client.model)
+    }
+
+    fn set_desktop(&mut self, model: String) {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let Ok(id) = td_alloc::string_in(&admission, &model) else {
+            return;
+        };
+        if let Err(e) = save_desktop(&self.state, &self.screen_models, &model) {
+            logged!("td-agent: the desktop model: {e}");
+            if let Ok(note) = td_alloc::format_in(
+                &admission,
+                format_args!("Could not save the desktop model. {e}"),
+            ) {
+                self.view.note(note);
+            }
+            return;
+        }
+        self.desktop_model = Some(id);
+        if let Ok(note) =
+            td_alloc::format_in(&admission, format_args!("Desktop model set to {model}"))
+        {
+            self.view.note(note);
+        }
+        self.view.set_desktop_model(model);
+    }
+
     fn show_models(&mut self, models: Models) {
         // Every model's, since a conversation may be given any.
         let contexts = models
@@ -2813,21 +2870,22 @@ impl Session {
             }
             if wake {
                 screen_requested = true;
-                if !self.models_loading && self.screen_models.find(&self.client.model).is_none() {
+                if !self.models_loading && self.screen_models.find(self.screen_id()).is_none() {
                     self.models_loading = self
                         .fetcher
                         .as_ref()
-                        .is_some_and(|f| f.jobs.send(Job::Models(self.client.wanted())).is_ok());
+                        .is_some_and(|f| f.jobs.send(Job::Models(self.wanted_models())).is_ok());
                 }
             }
             if screen_requested
-                && (!self.models_loading || self.screen_models.find(&self.client.model).is_some())
+                && (!self.models_loading || self.screen_models.find(self.screen_id()).is_some())
             {
                 if let Some(slot) = workers.iter_mut().find(|slot| slot.is_none()) {
                     screen_requested = false;
                     *slot = crate::screen::Worker::start(
                         &self.client,
                         self.supervisor.screen_key(),
+                        self.desktop_model.as_deref(),
                         &self.screen_models,
                         &mut self.ledger,
                     );
@@ -3276,6 +3334,14 @@ pub fn run(
             logged!("td-agent: the default model: {e}");
         }
     }
+    let desktop_model = state.desktop_model();
+    let desktop_alloc = td_alloc::Alloc::UNLIMITED;
+    if let Some(model) = desktop_model
+        .as_ref()
+        .and_then(|id| td_alloc::string_in(&desktop_alloc, id).ok())
+    {
+        view.set_desktop_model(model);
+    }
     view.set_models(&client.model, Vec::new());
     view.set_offers(Vec::new(), &client.reasoning_effort);
     view.set_default_routing(&client.routing);
@@ -3321,6 +3387,7 @@ pub fn run(
         ledger,
         models_loading: false,
         screen_models: Models::default(),
+        desktop_model,
         fetcher,
         client,
         model_key,
@@ -3385,11 +3452,9 @@ pub fn run(
         Ok(None) => {}
         Err(e) => session.view.note(format!("the models cache: {e}")),
     }
+    let wanted = session.wanted_models();
     if let Some(fetcher) = session.fetcher.as_mut() {
-        session.models_loading = fetcher
-            .jobs
-            .send(Job::Models(session.client.wanted()))
-            .is_ok();
+        session.models_loading = fetcher.jobs.send(Job::Models(wanted)).is_ok();
         fetcher.credit(Instant::now());
     }
     // Nothing is made here: with none yet, the human starts one.
@@ -4402,6 +4467,30 @@ mod tests {
                 (other, pushing(None)),
             ]
         );
+    }
+
+    #[test]
+    fn desktop_choice_is_checked_before_persistence_and_lookup_is_unique() {
+        let scratch = crate::store::tests::Scratch::new("desktop-choice");
+        let state = scratch.state();
+        let models=super::Models::from_provider(br#"{"data":[{"id":"m/other"},{"id":"m/desktop","architecture":{"input_modalities":["audio","image"]},"supported_parameters":["tools","max_tokens"],"pricing":{"prompt":"0.000001","completion":"0.000001"}}]}"#).unwrap();
+        super::save_desktop(&state, &models, "m/desktop").unwrap();
+        for id in ["m/other", "m/missing"] {
+            assert!(super::save_desktop(&state, &models, id).is_err());
+        }
+        let chosen = state.desktop_model().unwrap();
+        assert_eq!(chosen, "m/desktop");
+        let mut client = Client::default();
+        for _ in 0..2 {
+            assert_eq!(
+                super::wanted_models(&client, Some(&chosen))
+                    .iter()
+                    .filter(|s| **s == chosen)
+                    .count(),
+                1
+            );
+            client.model = chosen.clone();
+        }
     }
 
     #[test]

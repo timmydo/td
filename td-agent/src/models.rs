@@ -113,6 +113,15 @@ impl Model {
     pub fn takes_pictures(&self) -> bool {
         self.input_modalities.is_empty() || self.input_modalities.iter().any(|m| m == "image")
     }
+    pub fn desktop_capable(&self) -> bool {
+        self.supports("tools")
+            && self.supports("max_tokens")
+            && self.pricing.is_some()
+            && self.max_completion_tokens != Some(0)
+            && ["image", "audio"]
+                .iter()
+                .all(|kind| self.input_modalities.iter().any(|m| m == kind))
+    }
 }
 
 /// The models list.

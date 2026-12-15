@@ -68,6 +68,8 @@ pub enum Action {
     ExportRow,
     /// Choose the model new conversations start with.
     DefaultModel,
+    /// Choose the model used by the desktop prompt.
+    DesktopModel,
     /// Show archived conversations in the list, or hide them again.
     ShowArchived,
     /// Show each tool call and result in the transcript, or fold a step's
@@ -122,6 +124,8 @@ pub const EFFORT: &str = "Effort";
 pub const ROUTING: &str = "Routing";
 /// The Conversation menu's item that chooses the default model.
 pub const DEFAULT_MODEL: &str = "Default model\u{2026}";
+/// The Conversation menu's desktop prompt model.
+pub const DESKTOP_MODEL: &str = "Desktop model…";
 /// The Conversation menu's item that asks to delete the open one.
 pub const DELETE: &str = "Delete conversation\u{2026}";
 /// The Conversation menu's item, checked while archived conversations
@@ -259,11 +263,16 @@ pub fn menu(surface: Surface, state: State<'_>, revision: u64) -> Result<Menu, m
         ),
         item: Item::Action(Action::AllowAll),
     });
-    nodes.push(Node {
-        parent: Some(conversation),
-        row: row(DEFAULT_MODEL, "", true, false),
-        item: Item::Action(Action::DefaultModel),
-    });
+    for (label, action) in [
+        (DEFAULT_MODEL, Action::DefaultModel),
+        (DESKTOP_MODEL, Action::DesktopModel),
+    ] {
+        nodes.push(Node {
+            parent: Some(conversation),
+            row: row(label, "", true, false),
+            item: Item::Action(action),
+        });
+    }
     nodes.push(Node {
         parent: Some(conversation),
         row: row(COMPACT, "", state.open, false),
@@ -510,6 +519,7 @@ mod tests {
         // Any conversation open is deleted; nothing is with none open.
         assert!(enabled(OPENED, DELETE) && !enabled(closed, DELETE));
         // The default is chosen with or without one open.
+        assert!(enabled(closed, DESKTOP_MODEL) && enabled(OPENED, DESKTOP_MODEL));
         assert!(enabled(closed, DEFAULT_MODEL) && enabled(OPENED, DEFAULT_MODEL));
         // Show archived is checked while they show.
         let checked = |state: State<'static>| {

@@ -947,7 +947,7 @@ reusing any outstanding launch that has yet to check in.
 Before opening a local window the installed program asks whether it
 should wake the broker, using the one-use launch indication in
 td-compositor/DESIGN.md. This wake carries no content and takes over
-no window. Each step reserves one turn against the default model's
+no window. Each step reserves one turn against the desktop model's
 listed prices and all three spending limits, using the maximum desktop
 pixel count divided by 750 plus 26624 input tokens and at most 1024 output
 tokens, capped by the model. Models listing audio input reserve another
@@ -2225,6 +2225,12 @@ window too (below).
   transcript naming the model and effort (or `no reasoning`) `from the
   next request`; the
   history tools show the event to a model as the person's choice.
+- **Desktop model…** in Conversation opens a separate finder for Super+A.
+  List only priced models advertising image and audio input, tools,
+  max_tokens and a nonzero output budget. The broker checks this again
+  on selection and saves the validated ID in `desktop-model` in the
+  state directory. Use the regular default until a desktop model is
+  selected. Conversations keep their existing model settings.
 - **The default model.** `Default model…`, an item of the same menu,
   on with or without a conversation open, opens the same picker titled
   for the default, the default marked and selected. A model chosen
@@ -2251,7 +2257,8 @@ window too (below).
   the picker through the item's own path; the state holds `picker` (the
   selected model, `nothing`, or `none` when closed), `query` (the
   filter), `model` and `effort`; and `default-model`, which opens the
-  default's picker, `picking` (`default`, `conversation`, `template`
+  default's picker, and `desktop-model`, which opens the desktop picker.
+  The state includes `picking` (`desktop`, `default`, `conversation`, `template`
   for the template chooser of §7, or `none`) and `default`, the default
   model.
 
