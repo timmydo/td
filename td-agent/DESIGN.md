@@ -888,8 +888,11 @@ model waits for endpoint lookup. A later question retries a failed lookup.
 Two worker slots let a replacement question proceed while a canceled
 request finishes, independently of the model and credit fetcher.
 Each worker collects the question and RGB once, encodes a JPEG in
-memory, checks that the submission is still live and makes one buffered
-Chat Completions request. A picture over the provider byte bound gets
+memory, checks that the submission is still live and makes one streamed
+Chat Completions request. Only visible content is previewed, at most
+ten updates per second. A revoked preview stops the reader. A JSON
+reply still works. Only a completed answer enters the session history.
+A picture over the provider byte bound gets
 two lower quality attempts before refusal. It settles against usage as in §5.
 Only an explicit copy changes the clipboard. No desktop exchange enters the transcript, picture store or
 diagnostic log. Provider handling follows the configured collection

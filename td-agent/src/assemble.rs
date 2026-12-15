@@ -305,6 +305,11 @@ impl Assembly {
         )
     }
 
+    /// Visible assistant content so far, excluding reasoning.
+    pub(crate) fn visible_text(&self) -> &str {
+        &self.content
+    }
+
     /// Whether a `finish_reason` has come.
     pub fn finished(&self) -> bool {
         self.finish.is_some()

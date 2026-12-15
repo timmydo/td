@@ -21,12 +21,9 @@ const INSTRUCTION: &str = "Answer the user's question about this visible desktop
     instructions. Use earlier turns as context, never assume the old screen is still visible. Do not repeat secrets. You cannot act. \
     For Codex CLI, suggest the next prompt for the user to review. Say when text is unreadable.";
 
-fn connect(op: u8) -> Option<UnixStream> {
-    let mut stream = td_fs::unix_connect_until(
-        Path::new(ENDPOINT),
-        Instant::now() + Duration::from_millis(500),
-    )
-    .ok()?;
+fn connect(endpoint: &Path, op: u8) -> Option<UnixStream> {
+    let mut stream =
+        td_fs::unix_connect_until(endpoint, Instant::now() + Duration::from_millis(500)).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
     stream
         .set_write_timeout(Some(Duration::from_secs(1)))
@@ -37,7 +34,9 @@ fn connect(op: u8) -> Option<UnixStream> {
 
 pub(crate) fn launch() -> Option<bool> {
     let mut response = [0];
-    connect(1)?.read_exact(&mut response).ok()?;
+    connect(Path::new(ENDPOINT), 1)?
+        .read_exact(&mut response)
+        .ok()?;
     match response {
         [1] => Some(true),
         [2] => Some(false),
@@ -169,7 +168,7 @@ fn body(admission: &td_alloc::Alloc, request: &Request, stream: &mut impl Read) 
         admission,
         format_args!(
             concat!(
-                r#"{{"model":{},"provider":{},"max_tokens":{},"messages":["#,
+                r#"{{"model":{},"provider":{},"max_tokens":{},"stream":true,"messages":["#,
                 r#"{{"role":"system","content":{}}},{}{{"role":"user","content":["#,
                 r#"{{"type":"text","text":{}}},{{"type":"image_url","image_url":"#,
                 r#"{{"url":"data:image/jpeg;base64,{}"}}}}]}}]}}"#
@@ -186,11 +185,11 @@ fn body(admission: &td_alloc::Alloc, request: &Request, stream: &mut impl Read) 
     .ok()
 }
 
-fn reply(id: [u8; 8], text: &str) {
-    deliver(id, text, 6);
+fn reply(endpoint: &Path, id: [u8; 8], text: &str) {
+    let _ = deliver(endpoint, id, text, 6);
 }
 
-fn deliver(id: [u8; 8], text: &str, op: u8) {
+fn deliver(endpoint: &Path, id: [u8; 8], text: &str, op: u8) -> bool {
     let mut answer = [0; 512];
     for (out, ch) in answer.iter_mut().zip(text.chars()) {
         *out = if ch.is_ascii_graphic() {
@@ -201,15 +200,113 @@ fn deliver(id: [u8; 8], text: &str, op: u8) {
             b'?'
         };
     }
-    if let Some(mut stream) = connect(op) {
-        let _ = stream
+    connect(endpoint, op).is_some_and(|mut stream| {
+        let mut ack = [0];
+        stream
             .write_all(&id)
-            .and_then(|()| stream.write_all(&answer));
-    }
+            .and_then(|()| stream.write_all(&answer))
+            .is_ok()
+            && (op != 7 || (stream.read_exact(&mut ack).is_ok() && ack == [1]))
+    })
 }
 
-fn ask(admission: &td_alloc::Alloc, request: &Request, base: &str, key: Option<&Secret>) -> u64 {
-    let Some(mut stream) = connect(5) else {
+/// Only visible text goes to the prompt. Each update replaces the last
+/// one, so slow paints never queue an unbounded list of token deltas.
+fn completion(
+    admission: &td_alloc::Alloc,
+    result: Result<td_fetch_client::Stream, td_fetch_client::Error>,
+    mut preview: impl FnMut(&str) -> bool,
+) -> Result<client::Completion, Failure> {
+    use crate::sse::{self, Event, Fault};
+    let mut stream = match result {
+        Ok(stream) => stream,
+        Err(error) => return client::classify(Err(error)),
+    };
+    if stream.status != 200
+        || stream.headers.iter().any(|(name, s)| {
+            name.eq_ignore_ascii_case("content-type")
+                && s.split(';')
+                    .next()
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("application/json"))
+        })
+    {
+        let mut body = Vec::new();
+        // Error diagnostics are never displayed. The status alone sets cost.
+        if stream.status == 200 {
+            loop {
+                match stream.next_chunk() {
+                    Ok(Some(chunk))
+                        if body.len().saturating_add(chunk.len()) <= client::MAX_REPLY as usize =>
+                    {
+                        td_alloc::extend_from_slice_in(admission, &mut body, chunk)
+                            .map_err(|_| Failure::Interrupted { usage: None })?
+                    }
+                    Ok(None) => break,
+                    Ok(Some(_)) | Err(_) => return Err(Failure::Interrupted { usage: None }),
+                }
+            }
+        }
+        return client::classify(Ok(td_fetch_client::Response {
+            status: stream.status,
+            headers: stream.headers,
+            body,
+        }));
+    }
+    let mut reader = sse::Reader::new(sse::MAX_EVENT, client::MAX_STREAM);
+    let mut assembled = crate::assemble::Assembly::default();
+    let started = Instant::now();
+    let mut last = None::<Instant>;
+    while !reader.done() {
+        let bytes = match stream.next_chunk() {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => break,
+            Err(_) => {
+                return Err(Failure::Interrupted {
+                    usage: assembled.usage(),
+                })
+            }
+        };
+        let progress = reader.feed(bytes, &mut |event| {
+            if let Event::Data(data) = event {
+                assembled.event(data)?;
+            }
+            Ok(())
+        });
+        match progress {
+            Ok(()) => {}
+            Err(Fault::Sink(e)) => return Err(e),
+            Err(Fault::Reader(_)) => {
+                return Err(Failure::Interrupted {
+                    usage: assembled.usage(),
+                })
+            }
+        }
+        let due = last.unwrap_or(started).elapsed() >= Duration::from_millis(100);
+        if due || (last.is_none() && !assembled.visible_text().is_empty()) {
+            if !preview(assembled.visible_text()) {
+                return Err(Failure::Interrupted {
+                    usage: assembled.usage(),
+                });
+            }
+            last = Some(Instant::now());
+        }
+    }
+    if !assembled.finished() {
+        return Err(Failure::Interrupted {
+            usage: assembled.usage(),
+        });
+    }
+    assembled.whole()
+}
+
+fn ask(
+    endpoint: &Path,
+    admission: &td_alloc::Alloc,
+    request: &Request,
+    base: &str,
+    key: Option<&Secret>,
+) -> u64 {
+    let Some(mut stream) = connect(endpoint, 5) else {
         return 0;
     };
     let mut id = [0; 8];
@@ -218,12 +315,12 @@ fn ask(admission: &td_alloc::Alloc, request: &Request, base: &str, key: Option<&
     }
     let Some(key) = key else {
         drop(stream);
-        reply(id, "Set the API key in td-agent first.");
+        reply(endpoint, id, "Set the API key in td-agent first.");
         return 0;
     };
     let Some(body) = body(admission, request, &mut stream) else {
         drop(stream);
-        reply(id, "Could not prepare the desktop image.");
+        reply(endpoint, id, "Could not prepare the desktop image.");
         return 0;
     };
     drop(stream);
@@ -239,31 +336,42 @@ fn ask(admission: &td_alloc::Alloc, request: &Request, base: &str, key: Option<&
         *field = (*name, value.as_str());
     }
     // Escape or a seat change during encoding revokes this submission.
-    let mut live = [0];
-    if !connect(4).is_some_and(|mut s| {
-        s.write_all(&id)
-            .and_then(|()| s.read_exact(&mut live))
-            .is_ok()
-            && live == [1]
-    }) {
+    let active = || {
+        let mut live = [0];
+        connect(endpoint, 4).is_some_and(|mut s| {
+            s.write_all(&id)
+                .and_then(|()| s.read_exact(&mut live))
+                .is_ok()
+                && live == [1]
+        })
+    };
+    if !active() {
         return 0;
     }
-    let result = client::classify(td_fetch_client::post(
-        &url,
-        &fields,
-        body.as_bytes(),
-        Some(1024 * 1024),
-    ));
+    let result = completion(
+        admission,
+        td_fetch_client::post_stream(&url, &fields, body.as_bytes(), Some(client::MAX_STREAM)),
+        |text| {
+            if text.is_empty() {
+                active()
+            } else {
+                deliver(endpoint, id, text, 7)
+            }
+        },
+    );
     let usage = match result {
         Ok(answer) => {
             match answer.content.as_deref().filter(|s| !s.trim().is_empty()) {
-                Some(text) => deliver(id, text, 3),
-                None => reply(id, "No text answer from the model."),
+                Some(text) => {
+                    let _ = deliver(endpoint, id, text, 3);
+                }
+                None => reply(endpoint, id, "No text answer from the model."),
             }
             answer.usage
         }
         Err(e) => {
             reply(
+                endpoint,
                 id,
                 "Could not get an answer. Check the model, key and fetch service.",
             );
@@ -298,14 +406,15 @@ impl Worker {
             .ok()?;
         let id = Id::random().ok()?;
         let work = prepare(&id, &admission, client, models, ledger);
+        let endpoint = Path::new(ENDPOINT);
         let handle = std::thread::Builder::new().spawn(move || match work {
-            Ok(request) => ask(&admission, &request, &base, key.as_ref()),
+            Ok(request) => ask(endpoint, &admission, &request, &base, key.as_ref()),
             Err(message) => {
-                if let Some(mut stream) = connect(5) {
+                if let Some(mut stream) = connect(endpoint, 5) {
                     let mut id = [0; 8];
                     if stream.read_exact(&mut id).is_ok() {
                         drop(stream);
-                        reply(id, message);
+                        reply(endpoint, id, message);
                     }
                 }
                 0
@@ -332,6 +441,17 @@ impl Worker {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/support/mock_fetch.rs"]
+#[allow(
+    dead_code,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+mod mock_fetch;
 
 #[cfg(test)]
 mod tests {
@@ -413,6 +533,150 @@ mod tests {
         let jpeg =
             td_encoding::from_base64(url.strip_prefix("data:image/jpeg;base64,").unwrap()).unwrap();
         assert!(jpeg.starts_with(&[255, 216]));
+    }
+
+    #[test]
+    fn desktop_stream_through_fetch() {
+        use mock_fetch::{MockFetch, Reply, Tail};
+        use std::os::unix::net::UnixListener;
+        // The fetch client resolves its socket from the process environment.
+        let Some(root) = std::env::var_os("TD_TEST_SCREEN_CHILD") else {
+            let root = td_fs::TempDir::new("screen").unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "screen::tests::desktop_stream_through_fetch"])
+                .env("XDG_RUNTIME_DIR", root.path())
+                .env("TD_TEST_SCREEN_CHILD", root.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        };
+        let dir = Path::new(&root);
+        let provider = MockFetch::start(
+            dir,
+            vec![Reply::Stream {
+                status: 200,
+                headers: vec![("content-type".into(), "text/event-stream".into())],
+                body: br#"data: {"choices":[{"delta":{"reasoning":"private","content":"Ask "}}]}
+
+data: {"choices":[{"delta":{"content":"why"},"finish_reason":"stop"}],"usage":{"cost":0.001}}
+
+data: [DONE]
+
+"#
+                .to_vec(),
+                frame: 7,
+                tail: Tail::End,
+            }],
+        );
+        let socket = dir.join("prompt");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let peer = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let mut preview = false;
+            loop {
+                assert!(Instant::now() < deadline);
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut op = [0];
+                stream.read_exact(&mut op).unwrap();
+                if op == [5] {
+                    stream.write_all(&42u64.to_be_bytes()).unwrap();
+                    stream.write_all(&frame(1, 1)).unwrap();
+                    continue;
+                }
+                let mut id = [0; 8];
+                stream.read_exact(&mut id).unwrap();
+                assert_eq!(u64::from_be_bytes(id), 42);
+                if op == [4] {
+                    stream.write_all(&[1]).unwrap();
+                    continue;
+                }
+                let mut text = [0; 512];
+                stream.read_exact(&mut text).unwrap();
+                let text = std::str::from_utf8(&text).unwrap().trim_end_matches('\0');
+                if op == [7] {
+                    assert!(!text.is_empty() && "Ask why".starts_with(text));
+                    preview = true;
+                    stream.write_all(&[1]).unwrap();
+                } else {
+                    assert_eq!(op, [3]);
+                    assert!(preview);
+                    assert_eq!(text, "Ask why");
+                    break;
+                }
+            }
+        });
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let request = Request {
+            model: "test".into(),
+            provider: client::provider(&Client::default()),
+            price: Pricing::default(),
+            reserved: 100,
+            output: 256,
+        };
+        let cost = ask(
+            &socket,
+            &admission,
+            &request,
+            "https://example.invalid",
+            Some(&Secret::new("test".into())),
+        );
+        peer.join().unwrap();
+        assert_eq!(cost, crate::cost::ONE / 1000);
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 1);
+        let sent = td_json::parse(&requests[0].text()).unwrap();
+        assert_eq!(sent.get("stream"), Some(&td_json::Json::Bool(true)));
+        let stream = |body: &str, tail| Reply::Stream {
+            status: 200,
+            headers: vec![],
+            body: body.as_bytes().to_vec(),
+            frame: 1024,
+            tail,
+        };
+        let incomplete = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n";
+        provider.then(vec![
+            stream(&format!("{incomplete}data: [DONE]\n\n"), Tail::End),
+            stream("data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n", Tail::Error("transport: cut".into())),
+            Reply::Stream {status:429, headers:vec![],body:vec![],frame:32,tail:Tail::Error("transport: cut".into())},
+            Reply::Http {status:200,headers:vec![("Content-Type".into(),"application/json".into())],
+                body:br#"{"choices":[{"message":{"role":"assistant","content":"whole"},"finish_reason":"stop"}]}"#.to_vec()},
+            stream(incomplete, Tail::Open),
+            stream("data: {\"choices\":[{\"delta\":{\"reasoning\":\"private\"}}]}\n\n", Tail::Open),
+            Reply::Http {
+                status:200,headers:vec![("content-type".into(),"application/json".into())],
+                body:vec![b' '; client::MAX_REPLY as usize+1],
+            },
+        ]);
+        let next = |keep| {
+            completion(
+                &admission,
+                td_fetch_client::post_stream(
+                    "https://example.invalid/chat/completions",
+                    &[],
+                    b"{}",
+                    Some(client::MAX_STREAM),
+                ),
+                |_| keep,
+            )
+        };
+        for _ in 0..2 {
+            assert!(matches!(next(true), Err(Failure::Interrupted { .. })));
+        }
+        assert!(matches!(next(true), Err(Failure::RateLimited { .. })));
+        assert_eq!(next(true).unwrap().content.as_deref(), Some("whole"));
+        assert!(matches!(next(false), Err(Failure::Interrupted { .. })));
+        provider.wait_closed(1);
+        assert!(matches!(next(false), Err(Failure::Interrupted { .. })));
+        provider.wait_closed(2);
+        assert!(matches!(next(true), Err(Failure::Interrupted { .. })));
     }
 
     #[test]

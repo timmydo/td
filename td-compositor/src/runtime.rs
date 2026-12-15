@@ -6529,6 +6529,7 @@ impl Runtime {
             return Ok(());
         };
         if launched {
+            prompt.preview(&[]);
             prompt.pending = Some((
                 id,
                 Instant::now() + Duration::from_secs(90),
@@ -6586,6 +6587,19 @@ impl Runtime {
                 .is_some_and(|(request, until, pixels)| {
                     *request == id && Instant::now() < *until && pixels.is_none()
                 })
+    }
+
+    pub(crate) fn preview_agent(&mut self, id: u64, answer: &[u8]) -> Result<bool, String> {
+        if !self.agent_live(id) {
+            return Ok(false);
+        }
+        if let Some(p) = self.prompt_mut() {
+            p.preview(answer);
+            if self.asking() {
+                self.repaint()?;
+            }
+        }
+        Ok(true)
     }
 
     pub(crate) fn answer_agent(
@@ -10686,9 +10700,24 @@ mod tests {
         );
         assert_eq!(fetch(1), [0]);
         assert!(fetch(5).is_empty());
-        let mut rt = runtime.into_inner().unwrap();
         let id = u64::from_be_bytes(response[..8].try_into().unwrap());
+        let (server, mut client) = UnixStream::pair().unwrap();
+        client.write_all(&[7]).unwrap();
+        client.write_all(&id.to_be_bytes()).unwrap();
+        client.write_all(&[b'x'; 512]).unwrap();
+        crate::screenshot::deliver(server, &runtime).unwrap();
+        let mut ack = [0];
+        client.read_exact(&mut ack).unwrap();
+        assert_eq!(ack, [1]);
+        let mut rt = runtime.into_inner().unwrap();
+        assert_eq!(rt.prompt_mut().unwrap().answer(), &[b'x'; 512]);
+        rt.prompt_action(ScreenshotAction::CopyAnswer).unwrap();
+        assert_eq!(rt.prompt_mut().unwrap().copied, Some(false));
         rt.answer_agent(id + 1, b"stale", true).unwrap();
+        assert!(!rt.preview_agent(id + 1, b"stale").unwrap());
+        assert!(rt.preview_agent(id, b"ans").unwrap());
+        assert_eq!(rt.prompt_mut().unwrap().answer(), b"ans");
+        assert_eq!(rt.prompt_mut().unwrap().history, [[0; 768]; 3]);
         assert!(rt.prompt_mut().unwrap().pending.is_some());
         assert!(!rt.screenshot(ScreenshotAction::Pause).unwrap());
         assert!(!rt.scene.modal());
@@ -10701,6 +10730,7 @@ mod tests {
             press: (0, 0),
             escaped: false,
         });
+        assert!(rt.preview_agent(id, b"answ").unwrap());
         rt.answer_agent(id, b"answer", true).unwrap();
         rt.dragging = None;
         assert!(rt.screenshot(ScreenshotAction::Ask).unwrap());
@@ -10711,7 +10741,9 @@ mod tests {
         rt.screenshot(ScreenshotAction::Type(b'b')).unwrap();
         rt.screenshot(ScreenshotAction::Submit).unwrap();
         assert!(rt.agent_waiting());
+        assert!(rt.prompt_mut().unwrap().answer().is_empty());
         assert!(!rt.screenshot(ScreenshotAction::Cancel).unwrap());
+        assert!(!rt.preview_agent(id, b"late").unwrap());
         assert!(rt.take_agent_capture().is_none());
         assert_eq!(rt.agent_launch(), 2);
         assert_eq!(rt.agent_launch(), 0);

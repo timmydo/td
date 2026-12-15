@@ -187,6 +187,10 @@ impl Prompt {
         self.success = false;
         self.pending = None;
         self.question.fill(0);
+        self.preview(answer);
+    }
+
+    pub fn preview(&mut self, answer: &[u8]) {
         self.answer.fill(0);
         for (out, b) in self
             .answer
@@ -443,7 +447,7 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
             return crate::control::write_answer(&mut stream, &[launch], deadline);
         }
         [5] => {}
-        [3] | [4] | [6] => {
+        [3] | [4] | [6] | [7] => {
             let mut id = [0; 8];
             stream.read_exact(&mut id).map_err(|_| String::new())?;
             if request == [4] {
@@ -467,6 +471,13 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
                     return Ok(());
                 }
                 rest = rest.get_mut(count..).ok_or_else(String::new)?;
+            }
+            if request == [7] {
+                let live = runtime
+                    .lock()
+                    .map_err(|_| String::new())?
+                    .preview_agent(u64::from_be_bytes(id), &answer)?;
+                return crate::control::write_answer(&mut stream, &[u8::from(live)], deadline);
             }
             return runtime.lock().map_err(|_| String::new())?.answer_agent(
                 u64::from_be_bytes(id),

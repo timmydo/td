@@ -763,6 +763,9 @@ one byte, 1 or 0. Opcode 3 takes the number and 512 zero-padded answer
 bytes. Opcode 6 carries a failure in that format and leaves history
 unchanged. Only a matching live prompt accepts a reply. Processing the model
 request belongs to td-agent (its DESIGN.md, "Desktop questions").
+Opcode 7 takes the same fields as a reply and replaces the visible preview
+without committing history or enabling copy. It returns the same liveness
+byte as opcode 4. Closing the session rejects later previews.
 
 The viewer uses F7 and a separate prompt on the remote seat. A local
 prompt and viewer attachment exclude each other. The viewer prompt
