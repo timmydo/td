@@ -117,13 +117,6 @@ impl WindowClipboard<'_> {
     }
 }
 
-fn keyboard_notice(storage: &dyn td_alloc::Reservations, why: &str) -> Option<String> {
-    if why.is_empty() {
-        return None;
-    }
-    td_alloc::format_in(storage, format_args!("keyboard: {why}")).ok()
-}
-
 type Board = Transfers<Incoming, Outgoing>;
 
 /// The window owns no Wayland objects of its own.
@@ -190,8 +183,6 @@ pub struct Window<'h, H: Handler> {
     /// when the window was given one.
     theme: Kept,
     clock: u64,
-    /// Whether the handler was last told it has keyboard focus.
-    focused: bool,
     board: Board,
 }
 
@@ -207,7 +198,6 @@ impl<'h, H: Handler> Window<'h, H> {
             view: View::new_in(&WINDOW_STORAGE)?,
             theme: Kept::default(),
             clock: 0,
-            focused: false,
             board: Board::default(),
         })
     }
@@ -312,18 +302,9 @@ impl<'h, H: Handler> Window<'h, H> {
         Ok(())
     }
 
-    /// Keyboard focus as the handler is told it: a change only, so a
-    /// keyboard that was never there is not a loss. A paste in flight
-    /// follows the focus the selection did.
-    fn focus(&mut self, focused: bool) -> Result<()> {
-        if self.focused == focused {
-            return Ok(());
-        }
-        self.focused = focused;
-        if !focused {
-            self.cancel_paste(Cancel::Focus);
-        }
-        self.deliver(Input::Focus(focused))
+    fn lose_focus(&mut self) -> Result<()> {
+        let action = self.view.focus(false);
+        self.act(action)
     }
 
     fn cancel_paste(&mut self, reason: Cancel) {
@@ -409,6 +390,9 @@ impl<'h, H: Handler> Window<'h, H> {
             Action::CancelRepeat => self.client.cancel_repeat(),
             Action::Ignore => {}
             Action::Deliver { serial, input, arm } => {
+                if matches!(input, Input::Focus(false)) {
+                    self.cancel_paste(Cancel::Focus);
+                }
                 self.deliver_with(serial, |handler, clipboard| handler.input(input, clipboard))?;
                 if let Some(key) = self.view.arm_after_input(self.client.closed(), arm) {
                     self.client.arm(key, self.clock);
@@ -419,26 +403,10 @@ impl<'h, H: Handler> Window<'h, H> {
     }
 
     fn keyboard(&mut self, event: KeyboardEvent) -> Result<()> {
-        match event {
-            KeyboardEvent::Key {
-                serial,
-                key,
-                stroke,
-            } => {
-                let action = self.view.key(serial, key, &stroke);
-                self.act(action)?;
-            }
-            KeyboardEvent::Focus(focused) => self.focus(focused)?,
-            KeyboardEvent::Keymap(Err(why)) | KeyboardEvent::Refused(why) => {
-                let message = keyboard_notice(&WINDOW_STORAGE, &why);
-                self.handler
-                    .notice(message.as_deref().unwrap_or("keyboard: storage refused"));
-            }
-            // The widget window has no hint layer yet: held roles reach a
-            // handler only under a key and a press, and Control as `hover`.
-            KeyboardEvent::Keymap(Ok(())) | KeyboardEvent::Ready | KeyboardEvent::Held(_) => {}
-        }
-        Ok(())
+        let action = self
+            .view
+            .keyboard_in(&WINDOW_STORAGE, &event, |why| self.handler.notice(why));
+        self.act(action)
     }
 
     fn pointer(&mut self, event: pointer::Event) -> Result<()> {
@@ -479,7 +447,7 @@ impl<'h, H: Handler> Window<'h, H> {
     fn receive_paste(&mut self, now: u64, turn: Turn) -> Result<()> {
         match self.board.paste.receive(
             turn,
-            self.focused,
+            self.view.focused(),
             |incoming| incoming.expired(now),
             |incoming| incoming.read_step(&WINDOW_STORAGE, now),
             Incoming::into_bytes,
@@ -563,14 +531,14 @@ impl<H: Handler> App for Window<'_, H> {
                     self.reset_pointer()?;
                 }
                 if !keyboard {
-                    self.focus(false)?;
+                    self.lose_focus()?;
                 }
             }
             // The client released the data device with the seat.
             Handled::SeatRemoved => {
                 self.reset_pointer()?;
                 self.release_clipboard();
-                self.focus(false)?;
+                self.lose_focus()?;
             }
             Handled::GlobalRemoved { required: true, .. } => {
                 return Err(td_alloc::string_in(
@@ -685,7 +653,7 @@ pub fn run_with_prose<H: Handler>(
 }
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::clipboard::PasteError;
     use std::io;
     use td_widgets::clipboard::Notice;
 
@@ -706,14 +674,5 @@ mod tests {
                 .render(&mut scratch),
             "paste failed: storage refused"
         );
-    }
-    #[test]
-    fn keyboard_refusal_needs_no_second_allocation() {
-        assert_eq!(
-            keyboard_notice(&WINDOW_STORAGE, "bad map").as_deref(),
-            Some("keyboard: bad map")
-        );
-        assert_eq!(keyboard_notice(&WINDOW_STORAGE, ""), None);
-        assert_eq!(keyboard_notice(&td_alloc::Alloc::new(0), "bad map"), None);
     }
 }

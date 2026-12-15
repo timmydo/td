@@ -379,6 +379,7 @@ pub struct View {
     keys: crate::keys::Overlay,
     pub pointer: Pointer,
     title: Title,
+    focused: bool,
 }
 
 impl View {
@@ -392,11 +393,59 @@ impl View {
             keys: Default::default(),
             pointer: Pointer::default(),
             title: Title::default(),
+            focused: false,
         })
     }
 
     pub fn help(&self) -> crate::keys::Help {
         self.keys.help()
+    }
+
+    /// Focus as reported to the handler, distinct from a keyboard's
+    /// current modifier snapshot.
+    pub fn focused(&self) -> bool {
+        self.focused
+    }
+
+    pub fn focus(&mut self, focused: bool) -> Action<'static> {
+        if self.focused == focused {
+            return Action::Ignore;
+        }
+        self.focused = focused;
+        Action::Deliver {
+            serial: None,
+            input: Input::Focus(focused),
+            arm: None,
+        }
+    }
+
+    pub fn keyboard_in<'a>(
+        &mut self,
+        admission: &dyn td_alloc::Reservations,
+        event: &'a crate::client::KeyboardEvent,
+        notice: impl FnOnce(&str),
+    ) -> Action<'a> {
+        use crate::client::KeyboardEvent;
+        match event {
+            KeyboardEvent::Key {
+                serial,
+                key,
+                stroke,
+            } => self.key(*serial, *key, stroke),
+            KeyboardEvent::Focus(focused) => self.focus(*focused),
+            KeyboardEvent::Keymap(Err(why)) | KeyboardEvent::Refused(why) => {
+                let message = if why.is_empty() {
+                    None
+                } else {
+                    td_alloc::format_in(admission, format_args!("keyboard: {why}")).ok()
+                };
+                notice(message.as_deref().unwrap_or("keyboard: storage refused"));
+                Action::Ignore
+            }
+            KeyboardEvent::Keymap(Ok(())) | KeyboardEvent::Ready | KeyboardEvent::Held(_) => {
+                Action::Ignore
+            }
+        }
     }
 
     pub fn pointer_context(
@@ -1048,6 +1097,62 @@ mod tests {
             }
             Ok(self.result)
         }
+    }
+
+    #[test]
+    fn keyboard_focus_changes_once_and_refusals_keep_the_keyboard_prefix() -> Result<(), String> {
+        use crate::client::KeyboardEvent;
+        let storage = td_alloc::Alloc::UNLIMITED;
+        let mut view = View::new_in(&storage)?;
+        assert_eq!(view.focus(false), Action::Ignore);
+        let none = td_alloc::Alloc::new(0);
+        assert_eq!(
+            view.keyboard_in(&none, &KeyboardEvent::Focus(true), |_| {}),
+            Action::Deliver {
+                serial: None,
+                input: Input::Focus(true),
+                arm: None
+            }
+        );
+        assert!(view.focused());
+        assert_eq!(view.focus(true), Action::Ignore);
+        assert_eq!(
+            view.focus(false),
+            Action::Deliver {
+                serial: None,
+                input: Input::Focus(false),
+                arm: None
+            }
+        );
+        assert!(!view.focused());
+        for (admission, event, expected) in [
+            (
+                &storage,
+                KeyboardEvent::Keymap(Err("bad map".into())),
+                "keyboard: bad map",
+            ),
+            (
+                &storage,
+                KeyboardEvent::Refused(String::new()),
+                "keyboard: storage refused",
+            ),
+            (
+                &none,
+                KeyboardEvent::Refused("bad key".into()),
+                "keyboard: storage refused",
+            ),
+        ] {
+            let mut seen = false;
+            assert_eq!(
+                view.keyboard_in(admission, &event, |message| {
+                    seen = true;
+                    assert_eq!(message, expected);
+                }),
+                Action::Ignore
+            );
+            assert!(seen);
+        }
+        Ok(())
     }
 
     #[test]

@@ -2937,6 +2937,7 @@ which closes the window by answering `Flow::Quit` or keeps it by
 answering `Flow::Continue`, to ask about what a close would lose, and
 hears the request again when it is repeated. Focus is delivered as a
 change only, so a keyboard that was never there is not a loss; the
+no_std `View` tracks the focus reported to the handler. The
 seat's removal and the keyboard capability's loss are one focus loss,
 and the seat's removal, or the pointer capability's loss, ends a held
 button without a release and drops the wheel's accumulation. A press
