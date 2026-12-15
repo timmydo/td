@@ -472,6 +472,7 @@ const TARGET_STATIC_RECIPES: &[(&str, &str)] = &[
     ("td-std/src", "recipes/src/recipes/td-sh.rs"),
     ("td-svc/src", "recipes/src/recipes/td-svc.rs"),
     ("td-txt/src", "recipes/src/recipes/td-txt.rs"),
+    ("td-txt-model/src", "recipes/src/recipes/td-txt.rs"),
     ("td-regex/src", "recipes/src/recipes/td-txt.rs"),
     ("td-std/src", "recipes/src/recipes/td-txt.rs"),
     ("td-util/src", "recipes/src/recipes/td-util.rs"),
@@ -1419,7 +1420,7 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
     // not here. spec/ holds corpus DATA (no standalone shell scripts), so no
     // shell-syntax preflight.
     if pattern_matches(
-        "td-awk/*|td-awk/src/*|td-awk/tests/*|td-txt/*|td-txt/src/*|td-txt/tests/*|td-txt/examples/*|td-txt/spec/*|td-txt/spec/gnu-grep/*|td-txt/spec/gnu-sed/*|td-txt/Cargo.toml|td-txt/Cargo.lock",
+        "td-awk/*|td-awk/src/*|td-awk/tests/*|td-txt/*|td-txt/src/*|td-txt-model/*|td-txt-model/src/*|td-txt/tests/*|td-txt/examples/*|td-txt/spec/*|td-txt/spec/gnu-grep/*|td-txt/spec/gnu-sed/*|td-txt/Cargo.toml|td-txt/Cargo.lock",
         p,
     ) {
         sel.add_preflight("cargo-test");
@@ -3149,6 +3150,8 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     // vendored GNU suites in the two subdirectories).
     assert_target!("td-awk/src/lib.rs", "recipe-checks");
     assert_preflight!("td-awk/tests/awk.rs", "cargo-test");
+    assert_target!("td-txt-model/src/glob.rs", "check");
+    assert_target!("td-txt-model/src/glob.rs", "recipe-checks");
     assert_target!("td-txt/src/main.rs", "check");
     assert_target!("td-txt/src/main.rs", "recipe-checks");
     assert_target!("td-txt/src/lib.rs", "check");
@@ -8186,6 +8189,7 @@ mod tests {
             ["td-authd", "td-compositor", "td-vm-guest"]
         );
         assert_eq!(readers_of("td-sh-syntax"), ["td-sh"]);
+        assert_eq!(readers_of("td-txt-model"), ["td-txt"]);
         assert!(readers_of("td-sh").is_empty(), "{readers:?}");
         for (read, its_readers) in &readers {
             assert!(!its_readers.contains(read), "{read} reads itself");

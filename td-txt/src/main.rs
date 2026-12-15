@@ -16,6 +16,8 @@
 //! driven by `../tests/conformance.rs`. That corpus, not this file, is the
 //! contract.
 
+#[path = "../../td-txt-model/src/glob.rs"]
+mod glob;
 mod grep;
 // The engine is the td-regex crate's code, shared with td-mail; it names
 // its heap types through the td-std dependency.
@@ -183,6 +185,7 @@ mod tests {
         let marker = concat!("#[cfg", "(test)]");
         for name in [
             "src/main.rs",
+            "../td-txt-model/src/glob.rs",
             "src/grep.rs",
             "../td-regex/src/regex.rs",
             "src/sed.rs",

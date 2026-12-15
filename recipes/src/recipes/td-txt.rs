@@ -56,8 +56,12 @@ use crate::types::{Recipe, Step};
 const MAIN_RS: &str = include_str!("../../../td-txt/src/main.rs");
 
 // (staged path, source text): each module where rustc resolves it from
-// `{src}/td-txt/src/main.rs` — `mod NAME;` beside it, `regex` at its `#[path]`.
+// `{src}/td-txt/src/main.rs` — `mod NAME;` beside it, shared files at their `#[path]`.
 const MODULES: &[(&str, &str)] = &[
+    (
+        "{src}/td-txt-model/src/glob.rs",
+        include_str!("../../../td-txt-model/src/glob.rs"),
+    ),
     (
         "{src}/td-txt/src/grep.rs",
         include_str!("../../../td-txt/src/grep.rs"),
@@ -80,7 +84,12 @@ pub fn recipe() -> Recipe {
     let rustc = "{in:rust-toolchain}/bin/rustc";
 
     let mut steps = Vec::new();
-    for directory in ["{src}/td-txt/src", "{src}/td-regex/src", "{src}/td-std/src"] {
+    for directory in [
+        "{src}/td-txt/src",
+        "{src}/td-txt-model/src",
+        "{src}/td-regex/src",
+        "{src}/td-std/src",
+    ] {
         steps.push(Step::MkDir {
             path: directory.into(),
         });
