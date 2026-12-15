@@ -5,7 +5,6 @@ use crate::history::SampleId;
 use crate::projection::{self, Expansion, Key, Projection, Sort};
 use crate::snapshot::Snapshot;
 use std::cell::RefCell;
-use std::fmt::Write;
 type CachedCells = MemoryVec<(Key, [Text<32>; 8], Text<4096>)>;
 use std::sync::Arc;
 use td_ui::raster::{Draw, Rect, Surface};
@@ -202,52 +201,8 @@ impl View {
                     .take(geometry.visible())
                     .enumerate()
                 {
-                    let mut cells = [Text::<32>::default(); 8];
-                    if let Key::Process(key) = row.id {
-                        if let Ok(index) =
-                            snapshot.processes().binary_search_by_key(&key, |p| p.key)
-                        {
-                            if let Some(p) = snapshot.processes().get(index) {
-                                let node = snapshot.ancestry().get(index);
-                                cells = [
-                                    Text::number(Some(u64::from(p.key.pid))),
-                                    Text::number(p.uid.map(u64::from)),
-                                    Text::new(std::str::from_utf8(&[p.state]).unwrap_or("?")),
-                                    Text::percent(p.cpu, false),
-                                    Text::cpu_time(p.cpu_time_ms),
-                                    Text::bytes(p.rss, false),
-                                    Text::percent(
-                                        node.and_then(|n| n.cpu.value()),
-                                        node.is_some_and(|n| n.cpu.partial),
-                                    ),
-                                    Text::bytes(
-                                        node.and_then(|n| n.rss.value()),
-                                        node.is_some_and(|n| n.rss.partial),
-                                    ),
-                                ];
-                            }
-                        }
-                    }
                     let projected = self.projection.rows().get(first + offset);
-                    let mut name = Text::<4096>::default();
-                    if projected.is_some_and(|r| r.exception) {
-                        let _ = name.write_str("[selected outside search] ");
-                    } else if projected.is_some_and(|r| r.context) {
-                        let _ = name.write_str("[context] ");
-                    }
-                    let text = match row.id {
-                        Key::Unavailable => "Parent unavailable",
-                        Key::Process(key) => snapshot
-                            .processes()
-                            .binary_search_by_key(&key, |p| p.key)
-                            .ok()
-                            .and_then(|i| names.get(i))
-                            .map(|n| n.name())
-                            .unwrap_or("No longer observed"),
-                    };
-                    // Leave room for the explicit search label without splitting UTF-8.
-                    let bounded = Text::<4000>::truncated(text);
-                    let _ = name.write_str(bounded.as_str());
+                    let (cells, name) = row.id.cells(snapshot, &names, projected);
                     values
                         .push((row.id, cells, name))
                         .map_err(|_| "visible cell limit")?;

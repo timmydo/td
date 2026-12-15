@@ -65,6 +65,66 @@ pub struct Row {
     pub context: bool,
     pub exception: bool,
 }
+impl Key {
+    /// Format one visible row while the caller holds the identity table.
+    pub fn cells(
+        self,
+        snapshot: &Snapshot<impl IdentityLock>,
+        names: &Names<'_>,
+        projected: Option<&Row>,
+    ) -> ([crate::format::Text<32>; 8], crate::format::Text<4096>) {
+        use crate::format::Text;
+        use core::fmt::Write;
+        let index = match self {
+            Key::Unavailable => None,
+            Key::Process(key) => snapshot
+                .processes()
+                .binary_search_by_key(&key, |p| p.key)
+                .ok(),
+        };
+        let mut cells = [Text::<32>::default(); 8];
+        if let Some(index) = index {
+            if let Some(p) = snapshot.processes().get(index) {
+                let node = snapshot.ancestry().get(index);
+                cells = [
+                    Text::number(Some(u64::from(p.key.pid))),
+                    Text::number(p.uid.map(u64::from)),
+                    Text::new(core::str::from_utf8(&[p.state]).unwrap_or("?")),
+                    Text::percent(p.cpu, false),
+                    Text::cpu_time(p.cpu_time_ms),
+                    Text::bytes(p.rss, false),
+                    Text::percent(
+                        node.and_then(|n| n.cpu.value()),
+                        node.is_some_and(|n| n.cpu.partial),
+                    ),
+                    Text::bytes(
+                        node.and_then(|n| n.rss.value()),
+                        node.is_some_and(|n| n.rss.partial),
+                    ),
+                ];
+            }
+        }
+        let mut name = Text::<4096>::default();
+        if projected.is_some_and(|r| r.exception) {
+            let _ = name.write_str("[selected outside search] ");
+        } else if projected.is_some_and(|r| r.context) {
+            let _ = name.write_str("[context] ");
+        }
+        let text = match self {
+            Key::Unavailable => "Parent unavailable",
+            Key::Process(_) => index
+                .and_then(|i| names.get(i))
+                .map(|n| n.name())
+                .unwrap_or("No longer observed"),
+        };
+        // Leave room for the explicit search label without splitting UTF-8.
+        let bounded = Text::<4000>::truncated(text);
+        let _ = name.write_str(bounded.as_str());
+
+        (cells, name)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     Budget(BudgetError),
