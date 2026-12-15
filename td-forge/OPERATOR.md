@@ -207,6 +207,26 @@ those paths. The worker discards the checkout and writable build
 outputs. Never seed it with unchecked verdicts or a writable shared
 target directory. See the [isolation contract](DESIGN.md#optional-ready-runner).
 
+For reusable build outputs add `--build-cache "$snapshot"` immediately
+before `--connect`. Prepare the snapshot from a separate trusted
+main build with matching tools. Stop writers and collection on
+that source and copy the three directories together into a new
+private directory. Run the example as the trusted main build
+account. Set `snapshot` to a fresh location.
+
+```sh
+ladder="$HOME/.td/build-daemon/ladder-shared-v1"
+mkdir -m 700 "$snapshot"
+cp -a --reflink=auto -- "$ladder/build-cache" "$ladder/seed-db" \
+    "$ladder/seed-store" "$snapshot/"
+```
+
+Install this snapshot under the worker account with that account
+owning the copy. Refresh it only between worker runs. Put the
+installed snapshot and scratch on the same reflink-capable filesystem
+for copy-on-write. Otherwise allow space for a full copy per job. The worker needs a compatible `/bin/cp` when
+using this option. Leave it off for a cold build.
+
 The forge saves each report with the private repository. Include
 these objects in the [logical backup](DESIGN.md#backing-up-a-repository).
 A second machine receives the verified full report when assigned

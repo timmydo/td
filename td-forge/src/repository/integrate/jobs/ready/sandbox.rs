@@ -19,6 +19,48 @@ const RUNTIME: &[&str] = &[
     "/etc/os-release",
 ];
 
+// Expose only immutable inputs from an operator's quiescent snapshot.
+const CACHE: &[(&str, &str)] = &[
+    ("build-cache", "/warm/build-cache"),
+    ("seed-db", "/warm/seed-db"),
+    ("seed-store", "/warm/seed-store"),
+];
+
+pub(super) fn mount_cache(root: &Path, mut mount: impl FnMut(&Path, &str)) -> Result<(), Failure> {
+    directory(root)?;
+    for &(name, dest) in CACHE {
+        let mut buf = [0; 4096];
+        let source = child_path(root, name, &mut buf)?;
+        if !source.symlink_metadata()?.is_dir() {
+            return Err(invalid().into());
+        }
+        mount(source, dest);
+    }
+    Ok(())
+}
+
+fn seed_cache() -> io::Result<Option<File>> {
+    if !Path::new("/warm").try_exists()? {
+        return Ok(None);
+    }
+    let dest = "home/.td/build-daemon/ladder-shared-v1";
+    fs::create_dir_all(dest)?;
+    // No hard links back to the trusted snapshot. Prefer copy-on-write.
+    let mut copy = Command::new("/bin/cp");
+    copy.args(["-a", "--reflink=auto", "--"]);
+    for &(_, src) in CACHE {
+        copy.arg(src);
+    }
+    if !copy.arg(dest).status()?.success() {
+        return Err(io::Error::other("cannot copy ready cache"));
+    }
+    // Keep unused outputs alive between checks as each adds its own roots.
+    let guard = File::create_new("home/.td/build-daemon/ladder-shared-v1.lock")?;
+    guard.lock_shared()?;
+    writeln!(io::stderr().lock(), "td-forge: seeded private build cache")?;
+    Ok(Some(guard))
+}
+
 pub(super) struct Run {
     pub verdict: &'static str,
     pub output: [u8; 32],
@@ -60,6 +102,11 @@ pub(super) fn check(
         if Path::new(path).try_exists()? {
             cmd.args(["--store-item-at", path, path]);
         }
+    }
+    if let Some(cache) = config.cache.as_deref().filter(|_| request.prior.is_none()) {
+        mount_cache(Path::new(cache), |path, dest| {
+            cmd.arg("--store-item-at").arg(path).arg(dest);
+        })?;
     }
     cmd.arg("--store-item-at")
         .arg(passwd)
@@ -219,6 +266,11 @@ pub(crate) fn child() -> Result<std::process::ExitCode, Failure> {
     run_git(&["checkout", "--detach", job.result])?;
     verify("HEAD", job.result)?;
     verify("HEAD^{tree}", job.tree)?;
+    let _cache_reader = if job.prior.is_none() {
+        seed_cache()?
+    } else {
+        None
+    };
     if job.prior.is_none() && Path::new("repo/.cargo/config.toml").try_exists()? {
         fs::create_dir("repo/target")?;
         fs::create_dir("repo/target/release")?;
@@ -241,6 +293,21 @@ pub(crate) fn child() -> Result<std::process::ExitCode, Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reject_partial_and_redirected_cache() -> io::Result<()> {
+        let root = td_fs::TempDir::new("forge-cache")?;
+        let check = || mount_cache(root.path(), |_, _| {});
+        for name in ["build-cache", "seed-db", "seed-store"] {
+            assert!(check().is_err());
+            fs::create_dir(root.join(name))?;
+        }
+        assert!(check().is_ok());
+        fs::remove_dir(root.join("seed-store"))?;
+        std::os::unix::fs::symlink("seed-db", root.join("seed-store"))?;
+        assert!(check().is_err());
+        Ok(())
+    }
 
     #[test]
     fn capture_hashes_every_byte_and_keeps_the_end() {

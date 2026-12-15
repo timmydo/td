@@ -15,6 +15,7 @@ pub(super) struct Config {
     sources: OsString,
     tools: OsString,
     scratch: OsString,
+    cache: Option<OsString>,
     reports: File,
     suite: [u8; 32],
 }
@@ -31,7 +32,7 @@ impl Config {
             Some(tools),
             Some(scratch),
             Some(reports),
-            None,
+            option,
         ) = (
             args.next(),
             args.next(),
@@ -49,6 +50,21 @@ impl Config {
                 return Err(Failure::Usage);
             }
         }
+        let cache = match option {
+            None => None,
+            Some(flag) if flag == "--build-cache" => {
+                let path = args.next().ok_or(Failure::Usage)?;
+                if args.next().is_some()
+                    || !Path::new(&path).is_absolute()
+                    || arg(&path)?.len() > 1024
+                {
+                    return Err(Failure::Usage);
+                }
+                sandbox::mount_cache(Path::new(&path), |_, _| {})?;
+                Some(path)
+            }
+            _ => return Err(Failure::Usage),
+        };
         let suite = checks::digest(arg(suite)?)?;
         for dir in [&objects, &sources, &tools, &scratch] {
             directory(Path::new(dir))?;
@@ -69,6 +85,7 @@ impl Config {
             sources,
             tools,
             scratch: scratch.into_os_string(),
+            cache,
             reports: directory(Path::new(&reports))?,
             suite,
         })

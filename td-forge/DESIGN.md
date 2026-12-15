@@ -942,7 +942,7 @@ its sockets, publish keys and other submissions away from the worker.
 
 ### Optional ready runner
 
-`ready-runner SUITE BUILDER OBJECTS SOURCES TOOLCHAIN SCRATCH REPORTS`
+`ready-runner SUITE BUILDER OBJECTS SOURCES TOOLCHAIN SCRATCH REPORTS [--build-cache DIR]`
 implements the check transport for candidate and split policies.
 The operator supplies fixed absolute paths to a private worker running
 as an unprivileged development account. Use a trusted, stable td-builder
@@ -967,6 +967,20 @@ Each job gets fresh writable build and verdict state. Supervise the
 whole process group, limit resources and clean abandoned scratch
 after fencing dead workers. This shares the worker kernel. Use a
 dedicated build VM when that trust boundary is inappropriate.
+
+Optionally start each full check with a trusted build cache. Supply
+an absolute path to a consistent offline snapshot from trusted main.
+Use just its `build-cache`, `seed-db` and `seed-store` directories
+from [the shared ladder](../BUILD-CACHE.md). Mount them read-only.
+The inner helper copies them into the job's private ladder using
+the worker's existing `/bin/cp -a --reflink=auto`. Keep the snapshot
+stable, owned by the builder and free of unrelated files. Never
+import verdicts, daemon connections, scratch, personal data or
+unreviewed output. Never write back from a job. Use an independent
+trusted process to refresh the snapshot. Hold the private ladder's
+ordinary shared build lock throughout ready so automatic collection
+defers until the disposable job exits. Keep explicit eviction off.
+A record check skips these mounts and copies. No scheduler decision depends on the cache.
 
 Only the inner helper uses Git. Initialize a clean checkout with
 the pinned base, verify and unbundle even an already known tip,
@@ -1000,7 +1014,7 @@ machine to a fixed `serve-ready REPO NAME IDENTITY SUITE` on
 the forge. On the builder run:
 
 ```text
-work-ready SUITE one|live BUILDER OBJECTS SOURCES TOOLCHAIN SCRATCH REPORTS --connect TRANSPORT [ARG ...]
+work-ready SUITE one|live BUILDER OBJECTS SOURCES TOOLCHAIN SCRATCH REPORTS [--build-cache DIR] --connect TRANSPORT [ARG ...]
 ```
 
 Both modes offer a live slot until assigned. Use `one` to exit

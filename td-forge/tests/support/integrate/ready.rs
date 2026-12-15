@@ -45,6 +45,10 @@ fn isolated_ready_and_record() {
     for (format, pass) in [("sha1", true), ("sha256", false)] {
         let (f, base) = start(format, "split");
         let (_guard, [builder, objects, cache, tools, scratch, reports]) = inputs(&f);
+        let seed = f.scratch.join("snapshot");
+        for dir in ["seed-store", "seed-db", "build-cache"] {
+            fs::create_dir_all(seed.join(dir)).unwrap();
+        }
         let tip = docs(&f, pass);
         let plan = prepare(&f, &format!("3:{tip}"), &base, &tip, "0");
         let cmd = [
@@ -61,6 +65,8 @@ fn isolated_ready_and_record() {
             &tools,
             &scratch,
             &reports,
+            "--build-cache",
+            seed.to_str().unwrap(),
         ];
         for stage in if pass {
             vec!["full", "record"]
@@ -77,6 +83,10 @@ fn isolated_ready_and_record() {
             let bytes = fs::read(Path::new(&reports).join(digest)).unwrap();
             assert_eq!(Id::Sha256(Sha256::digest(&bytes)).to_string(), digest);
             let log = String::from_utf8_lossy(&bytes);
+            assert_eq!(
+                log.contains("td-forge: seeded private build cache"),
+                stage == "full"
+            );
             assert!(
                 log.contains(&format!("{id} {stage} {}", plan.ticket)),
                 "{log}"
@@ -141,6 +151,11 @@ fn selected_code_runs_with_only_private_writes() {
     ] {
         fs::write(root.join(path), "").unwrap();
     }
+    let seed = root.join("snapshot");
+    for name in ["build-cache", "seed-store", "seed-db", "check-memo"] {
+        fs::create_dir_all(seed.join(name)).unwrap();
+        fs::write(seed.join(name).join("fixture"), "clean").unwrap();
+    }
     let os_release = Path::new("/etc/os-release").exists();
     fs::write(
         root.join("tests/start.sh"),
@@ -157,6 +172,20 @@ fn main() {{
     assert!(!std::path::Path::new("{reports}/private").exists());
     assert_eq!(std::fs::read_to_string("/sources/input").unwrap(),"warm");
     assert!(std::fs::write("/sources/input","changed").is_err());
+    let local=std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".td/build-daemon/ladder-shared-v1");
+    let lock=std::fs::File::open(local.with_file_name("ladder-shared-v1.lock")).unwrap();
+    assert!(matches!(lock.try_lock(),Err(std::fs::TryLockError::WouldBlock)));
+    lock.try_lock_shared().unwrap();
+    for name in ["build-cache","seed-store","seed-db"] {{
+        let copy=local.join(name).join("fixture");
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(),"clean");
+        std::fs::write(copy,"private").unwrap();
+        let original=std::path::Path::new("/warm").join(name).join("fixture");
+        assert!(std::fs::write(&original,"changed").is_err());
+        assert_eq!(std::fs::read_to_string(original).unwrap(),"clean");
+    }}
+    assert!(!local.join("check-memo/fixture").exists());
+    assert!(!std::path::Path::new("/warm/check-memo/fixture").exists());
     println!("isolated compiled test passed");
 }}
 RUST
@@ -181,21 +210,31 @@ RUST
     f.git(&["commit","-m","exercise the start preflight\n\nReviewed-by: agy/gemini-4-neon-high\nReview-effort: high\nChecks: test fixture"]);
     let tip = f.push();
     prepare(&f, &format!("3:{tip}"), &base, &tip, "0");
+    f.run(&["set-builder", "repo", "warm", "0", "1", "1"]);
     let line = f.run(&[
-        "run-check",
-        "repo",
+        "work-ready",
         SUITE,
-        "--",
-        SERVER,
-        "ready-runner",
-        SUITE,
+        "one",
         &builder,
         &objects,
         &cache,
         &tools,
         &scratch,
         &reports,
+        "--build-cache",
+        seed.to_str().unwrap(),
+        "--connect",
+        SERVER,
+        "serve-ready",
+        "repo",
+        "warm",
+        "Scheduler <s@example.test>",
+        SUITE,
     ]);
+    assert_eq!(
+        fs::read_to_string(seed.join("build-cache/fixture")).unwrap(),
+        "clean"
+    );
     let log = fs::read_to_string(Path::new(&reports).join(line.split_whitespace().last().unwrap()))
         .unwrap();
     assert!(
@@ -230,6 +269,20 @@ fn refuses_bad_candidate_and_unverifiable_prior() {
     f.reject(&["ready-child", "extra"]);
     f.reject(&["ready-runner", SUITE]);
     let (_guard, args) = inputs(&f);
+    for tail in [
+        vec!["--build-cache"],
+        vec!["--bad", "/bad"],
+        vec!["--build-cache", "relative"],
+        vec!["--build-cache", "/bad", "extra"],
+    ] {
+        let output = f
+            .command(&["ready-runner", SUITE])
+            .args(&args)
+            .args(tail)
+            .output()
+            .unwrap();
+        assert!(!output.status.success() && output.stderr.starts_with(b"usage:"));
+    }
     let tip = docs(&f, true);
     let plan = prepare(&f, &format!("3:{tip}"), &base, &tip, "0");
     let line = f.run(&["claim-check", "repo", SUITE]);
