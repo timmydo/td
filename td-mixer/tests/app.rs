@@ -497,6 +497,25 @@ fn a_full_queue_keeps_actions_in_order() {
     assert_eq!(gone.flush(|_| Err("gone")), Err("gone"));
 }
 
+#[test]
+fn a_step_superseding_a_queued_mute_sets_the_level_first() {
+    let mut app = App::new(surface());
+    let mut muted = snapshot(100, 30);
+    muted.master = Some(level(100, true));
+    answer(&mut app, muted, 0);
+    for chord in ["m", "m", "Left"] {
+        key(&mut app, chord);
+        app.flush(|job| Ok::<_, ()>(Some(job))).unwrap();
+    }
+    assert_eq!(
+        sent(&mut app),
+        [
+            Job::Level(Target::Master, 95),
+            Job::Mute(Target::Master, false)
+        ]
+    );
+}
+
 /// A level replaced while the worker's queue is full keeps its place
 /// before the unmute asked after it.
 #[test]

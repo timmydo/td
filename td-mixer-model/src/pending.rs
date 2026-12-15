@@ -100,6 +100,19 @@ impl Pending {
         if td_alloc::reserve_vec(admission, &mut self.waiting, needed).is_err() {
             return false;
         }
+        // An earlier toggle may occupy a slot before the new level.
+        // Reuse its capacity, but defer the unmute until after the level.
+        if let (Job::Level(target, _), Some(unmute @ Job::Mute(other, false))) = (&job, &next) {
+            if target == other
+                && self
+                    .waiting
+                    .iter()
+                    .take_while(|old| !supersedes(&job, old))
+                    .any(|old| supersedes(unmute, old))
+            {
+                self.waiting.retain(|old| !supersedes(unmute, old));
+            }
+        }
         for job in core::iter::once(job).chain(next) {
             show(snapshot, &job);
             if let Some(slot) = self
@@ -115,6 +128,7 @@ impl Pending {
         true
     }
 }
+
 fn supersedes(new: &Job, old: &Job) -> bool {
     match (new, old) {
         (Job::Choose(_), Job::Choose(_)) => true,

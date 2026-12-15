@@ -754,8 +754,9 @@ each snapshot, which carries changes made elsewhere too, replaces what
 the panel shows, with the actions it has not yet answered shown over it,
 so an older answer never undoes a newer action. Of the actions waiting,
 a newer level, mute or choice of output replaces the older one for the
-same thing in its place, so a drag or a held key sends where it ended
-and a level stays before the unmute that follows it. While a choice of
+same thing in its place. A paired unmute that would precede its level
+moves to the end of the queue. A drag or a held key sends where it ended
+and a muted step queues the new level before its unmute. While a choice of
 output is unanswered, the playing output's level and mute do not move:
 the level shown is still the output's being left. Its scripted tests pin
 the reads and their bounds, the order of a batch, every refusal said
