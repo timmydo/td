@@ -23,7 +23,7 @@ use crate::buffer::{DamageRect, DamageRegion};
 use crate::output::{
     CursorFault, CursorImage, CursorPlaneSize, CursorUpdate, Damage, Fourcc, FrameId, FrameTarget,
     FrameView, Output, OutputBackend, OutputDimensions, OutputId, OutputScale, OutputTransform,
-    ResetState, StagedCursor, Submission, DRM_FORMAT_XRGB8888,
+    ResetState, StagedCursor, Submission, DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888,
 };
 use crate::sys;
 
@@ -214,6 +214,8 @@ pub struct PlaneShape {
     pub modifier_pairs: ModifierPairs,
     /// Its `zpos` bounds, or `None` when it has no range-typed `zpos`.
     pub zpos: Option<(u64, u64)>,
+    /// The property id only for a writable range.
+    writable_zpos: Option<u32>,
     /// The CRTC it is on now, or zero for none.
     pub crtc_id: u32,
     /// The ids of the properties an atomic commit sets on it.
@@ -229,7 +231,15 @@ pub enum ModifierPairs {
     /// The blob could not be read or did not parse.
     Unreadable,
     /// The format-and-modifier pairs the blob admits.
-    Count(usize),
+    Known(PlaneFormats),
+}
+
+/// The pair count and the two linear layouts td can currently composite.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PlaneFormats {
+    count: usize,
+    linear_xrgb: bool,
+    linear_argb: bool,
 }
 
 const NO_PLANE: PlaneShape = PlaneShape {
@@ -238,6 +248,7 @@ const NO_PLANE: PlaneShape = PlaneShape {
     formats: 0,
     modifier_pairs: ModifierPairs::Absent,
     zpos: None,
+    writable_zpos: None,
     crtc_id: 0,
     properties: PlaneProperties::NONE,
 };
@@ -398,7 +409,15 @@ impl std::fmt::Display for Planes {
             }
             write!(f, "{}/{}/f{}", shape.id, shape.kind.name(), shape.formats)?;
             match shape.modifier_pairs {
-                ModifierPairs::Count(pairs) => write!(f, "/p{pairs}")?,
+                ModifierPairs::Known(pairs) => {
+                    write!(f, "/p{}", pairs.count)?;
+                    if pairs.linear_xrgb {
+                        f.write_str("+XR24")?;
+                    }
+                    if pairs.linear_argb {
+                        f.write_str("+AR24")?;
+                    }
+                }
                 ModifierPairs::Absent => f.write_str("/p-")?,
                 ModifierPairs::Unreadable => f.write_str("/p?")?,
             }
@@ -411,15 +430,14 @@ impl std::fmt::Display for Planes {
     }
 }
 
-/// How many format-and-modifier pairs an `IN_FORMATS` blob admits, or
-/// `None` when the blob is malformed.
+/// The pairs an `IN_FORMATS` blob admits, or `None` when malformed.
 ///
 /// The blob is `struct drm_format_modifier_blob` (24 bytes: version, flags,
 /// format count and offset, modifier count and offset), an array of `u32`
 /// formats, and an array of 24-byte `struct drm_format_modifier`: a `u64`
 /// bitmask over the 64 formats starting at its `offset`, the offset, padding,
 /// and the `u64` modifier.
-pub fn in_formats_pairs(blob: &[u8]) -> Option<usize> {
+fn in_formats_pairs(blob: &[u8]) -> Option<PlaneFormats> {
     const HEADER: usize = 24;
     const RECORD: usize = 24;
     let word = |at: usize| -> Option<u32> {
@@ -430,7 +448,7 @@ pub fn in_formats_pairs(blob: &[u8]) -> Option<usize> {
         let bytes = blob.get(at..at.checked_add(8)?)?;
         Some(u64::from_le_bytes(bytes.try_into().ok()?))
     };
-    if blob.len() < HEADER || word(0)? != 1 {
+    if blob.len() < HEADER || word(0)? != 1 || word(4)? != 0 {
         return None;
     }
     let count_formats = usize::try_from(word(8)?).ok()?;
@@ -439,10 +457,15 @@ pub fn in_formats_pairs(blob: &[u8]) -> Option<usize> {
     let modifiers_offset = usize::try_from(word(20)?).ok()?;
     let formats_end = formats_offset.checked_add(count_formats.checked_mul(4)?)?;
     let modifiers_end = modifiers_offset.checked_add(count_modifiers.checked_mul(RECORD)?)?;
-    if formats_end > blob.len() || modifiers_end > blob.len() {
+    if formats_offset < HEADER
+        || modifiers_offset < HEADER
+        || formats_end > blob.len()
+        || modifiers_end > blob.len()
+        || (formats_offset < modifiers_end && modifiers_offset < formats_end)
+    {
         return None;
     }
-    let mut pairs = 0usize;
+    let mut pairs = PlaneFormats::default();
     for index in 0..count_modifiers {
         let record = modifiers_offset.checked_add(index.checked_mul(RECORD)?)?;
         let mask = quad(record)?;
@@ -454,7 +477,20 @@ pub fn in_formats_pairs(blob: &[u8]) -> Option<usize> {
         } else {
             mask & ((1u64 << listed) - 1)
         };
-        pairs = pairs.checked_add(usize::try_from(in_range.count_ones()).ok()?)?;
+        pairs.count = pairs
+            .count
+            .checked_add(usize::try_from(in_range.count_ones()).ok()?)?;
+        if quad(record.checked_add(16)?)? != crate::buffer::DRM_FORMAT_MOD_LINEAR {
+            continue;
+        }
+        let mut bits = in_range;
+        while bits != 0 {
+            let index = base.checked_add(usize::try_from(bits.trailing_zeros()).ok()?)?;
+            let format = word(formats_offset.checked_add(index.checked_mul(4)?)?)?;
+            pairs.linear_xrgb |= format == DRM_FORMAT_XRGB8888.value();
+            pairs.linear_argb |= format == DRM_FORMAT_ARGB8888.value();
+            bits &= bits - 1;
+        }
     }
     Some(pairs)
 }
@@ -551,7 +587,11 @@ fn read_plane_properties(card: &File, plane_id: u32) -> Result<PlaneShape, sys::
         let property = sys::drm_property(card, *property_id, &mut bounds)?;
         match classify(&property, *value, property.values(&bounds)) {
             PropertyUse::Kind(kind) => shape.kind = kind,
-            PropertyUse::Zpos(low, high) => shape.zpos = Some((low, high)),
+            PropertyUse::Zpos(low, high) => {
+                shape.zpos = Some((low, high));
+                shape.writable_zpos =
+                    (property.flags & sys::DRM_MODE_PROP_IMMUTABLE == 0).then_some(*property_id);
+            }
             PropertyUse::InFormats(blob_id) => {
                 // An unreadable blob leaves this plane's pairs unknown rather
                 // than costing every plane its description.
@@ -559,7 +599,7 @@ fn read_plane_properties(card: &File, plane_id: u32) -> Result<PlaneShape, sys::
                 shape.modifier_pairs = sys::drm_property_blob(card, blob_id, &mut blob)
                     .ok()
                     .and_then(in_formats_pairs)
-                    .map_or(ModifierPairs::Unreadable, ModifierPairs::Count);
+                    .map_or(ModifierPairs::Unreadable, ModifierPairs::Known);
             }
             PropertyUse::Control(control) => shape.properties.record(control, *property_id),
             PropertyUse::Ignored => {}
@@ -732,6 +772,24 @@ impl PlaneControl {
     }
 }
 
+/// What the driver would accept above the current primary, without a modeset.
+#[derive(Debug, Eq, PartialEq)]
+enum OverlayProbe {
+    None,
+    Accepted(u32, u64),
+    Refused(u32, sys::DrmFailure),
+}
+
+impl std::fmt::Display for OverlayProbe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::None => f.write_str("none"),
+            Self::Accepted(id, z) => write!(f, "{id}/z{z}/ok"),
+            Self::Refused(id, failure) => write!(f, "{id}/{failure}"),
+        }
+    }
+}
+
 /// An overlay plane the backend keeps off: the two properties that do it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct OverlayControl {
@@ -801,6 +859,77 @@ impl KmsControls {
 
     fn overlays(&self) -> &[OverlayControl] {
         self.overlays.get(..self.overlays_len).unwrap_or_default()
+    }
+
+    /// Try each cleared linear RGB plane between the primary and the
+    /// cursor. The primary stays lit. Only the back buffer and a cursor
+    /// image are named, and only in test commits.
+    fn probe_overlay(
+        &self,
+        planes: &Planes,
+        (width, height): (u32, u32),
+        back: u32,
+        cursor: CursorState,
+        mut test: impl FnMut(sys::AtomicRequest) -> Result<(), sys::DrmFailure>,
+    ) -> OverlayProbe {
+        let shape = |id| planes.shapes().iter().find(|shape| shape.id == id);
+        let Some((_, primary_top)) = shape(self.primary.id).and_then(|p| p.zpos) else {
+            return OverlayProbe::None;
+        };
+        let Some((cursor_bottom, _)) = self.cursor.and_then(|c| shape(c.plane.id)?.zpos) else {
+            return OverlayProbe::None;
+        };
+        let (Ok(bar), Ok(top)) = (
+            u32::try_from(crate::bar::BAR_HEIGHT),
+            i32::try_from(crate::bar::BAR_HEIGHT),
+        ) else {
+            return OverlayProbe::None;
+        };
+        let Some(rows) = height.checked_sub(bar).filter(|rows| *rows > 0) else {
+            return OverlayProbe::None;
+        };
+        let mut result = OverlayProbe::None;
+        for cleared in self.overlays() {
+            let Some(overlay) = shape(cleared.id) else {
+                continue;
+            };
+            let (ModifierPairs::Known(formats), Some((low, high))) =
+                (overlay.modifier_pairs, overlay.zpos)
+            else {
+                continue;
+            };
+            let z = low.max(primary_top.saturating_add(1));
+            if !formats.linear_xrgb
+                || z > high
+                || z >= cursor_bottom
+                || (overlay.writable_zpos.is_none() && low != high)
+            {
+                continue;
+            }
+            let Ok(control) = PlaneControl::from_shape(overlay) else {
+                continue;
+            };
+            let build = || {
+                let mut request = sys::AtomicRequest::new();
+                control.place(
+                    &mut request,
+                    self.crtc.id,
+                    back,
+                    (0, 0, width, rows),
+                    (0, top, width, rows),
+                )?;
+                if let Some(property) = overlay.writable_zpos {
+                    request.set(overlay.id, property, z)?;
+                }
+                self.cursor(&mut request, cursor)?;
+                Ok(request)
+            };
+            match build().and_then(&mut test) {
+                Ok(()) => return OverlayProbe::Accepted(overlay.id, z),
+                Err(failure) => result = OverlayProbe::Refused(overlay.id, failure),
+            }
+        }
+        result
     }
 
     /// The whole lit state: `mode_blob` on the CRTC, the driven connector
@@ -1504,6 +1633,10 @@ fn refused(what: &str, failure: sys::DrmFailure) -> String {
 }
 
 impl CardCrtc {
+    fn test(&mut self, request: sys::AtomicRequest) -> Result<(), sys::DrmFailure> {
+        self.commit(request, sys::AtomicMode::Test)
+    }
+
     fn commit(
         &mut self,
         mut request: sys::AtomicRequest,
@@ -1595,7 +1728,7 @@ impl ScanoutCrtc for CardCrtc {
     fn test_cursor(&mut self, cursor: CursorState) -> Result<(), sys::DrmFailure> {
         let mut request = sys::AtomicRequest::new();
         self.controls.cursor(&mut request, cursor)?;
-        self.commit(request, sys::AtomicMode::Test)
+        self.test(request)
     }
 }
 
@@ -1655,6 +1788,21 @@ struct CursorImages<M> {
     /// is asked of the plane again.
     abandoned: bool,
     clear_tried: bool,
+}
+
+fn cursor_probe<M: ScanoutMemory>(
+    [first, _]: &[M; 2],
+    size: CursorPlaneSize,
+) -> Option<CursorState> {
+    Some(CursorState::Shown {
+        fb_id: first.fb_id(),
+        x: 0,
+        y: 0,
+        width: u32::try_from(size.width).ok()?,
+        height: u32::try_from(size.height).ok()?,
+        hot_x: 0,
+        hot_y: 0,
+    })
 }
 
 /// What the cursor plane probe found, for the KMS marker: one
@@ -1963,24 +2111,13 @@ impl<C: ScanoutCrtc, M: ScanoutMemory> SwapChain<C, M> {
             };
             pixels.fill(0);
         }
-        let (Ok(width), Ok(height)) = (u32::try_from(size.width), u32::try_from(size.height))
-        else {
+        let Some(probe) = cursor_probe(&images, size) else {
             return (
                 self,
                 CursorReport::Unavailable(sys::DrmFailure::Refused {
                     operation: "CURSOR_SIZE",
                 }),
             );
-        };
-        let [first, _] = &images;
-        let probe = CursorState::Shown {
-            fb_id: first.fb_id(),
-            x: 0,
-            y: 0,
-            width,
-            height,
-            hot_x: 0,
-            hot_y: 0,
         };
         if let Err(failure) = self.crtc.test_cursor(probe) {
             return (self, CursorReport::Unavailable(failure));
@@ -2855,12 +2992,26 @@ pub fn open_kms(path: &Path) -> Result<(Kms, FlipEvents, String), String> {
         scanout.mode.vscan,
         scanout.mode.flags,
     );
-    let (chain, cursor) = match cursor {
+    let (mut chain, cursor) = match cursor {
         Ok((images, size)) => chain.with_cursor(images, size),
         Err(report) => (chain, report),
     };
+    let overlay = match chain
+        .cursor
+        .as_ref()
+        .and_then(|images| cursor_probe(&images.buffers, images.size))
+    {
+        Some(probe) if discovery.driver == "amdgpu" => controls.probe_overlay(
+            &discovery.planes,
+            (width, height),
+            fbs.1,
+            probe,
+            |request| chain.crtc.test(request),
+        ),
+        _ => OverlayProbe::None,
+    };
     let described = format!(
-        "{} fb={},{} modeset=ok atomic=1 primary={} cursor={cursor} cursor-plane={}",
+        "{} fb={},{} modeset=ok atomic=1 primary={} cursor={cursor} cursor-plane={} overlay-test={overlay}",
         discovery.describe(),
         fbs.0,
         fbs.1,
@@ -3290,7 +3441,7 @@ mod tests {
     fn in_formats_follows_the_aligned_modifier_offset() {
         let blob = in_formats_blob(&[1, 2, 3], &[(0b111, 0, 0)]);
         assert_eq!(blob.get(20..24), Some(&40u32.to_le_bytes()[..]));
-        assert_eq!(in_formats_pairs(&blob), Some(3));
+        assert_eq!(in_formats_pairs(&blob).unwrap().count, 3);
     }
 
     #[test]
@@ -3300,8 +3451,42 @@ mod tests {
             &[1, 2, 3],
             &[(0b111, 0, 0), (0b101, 0, 0x0200_0000_0000_0001)],
         );
-        assert_eq!(in_formats_pairs(&blob), Some(5));
-        assert_eq!(in_formats_pairs(&in_formats_blob(&[1], &[])), Some(0));
+        assert_eq!(in_formats_pairs(&blob).unwrap().count, 5);
+        assert_eq!(
+            in_formats_pairs(&in_formats_blob(&[1], &[])),
+            Some(PlaneFormats::default())
+        );
+    }
+
+    #[test]
+    fn linear_formats_require_the_exact_format_and_modifier_pair() {
+        let mut formats = [0; 66];
+        formats[0] = DRM_FORMAT_XRGB8888.value();
+        formats[65] = DRM_FORMAT_ARGB8888.value();
+        let parse = |records| in_formats_pairs(&in_formats_blob(&formats, records)).unwrap();
+        assert_eq!(
+            parse(&[(1, 0, 1 << 32), (0b10, 64, 0)]),
+            PlaneFormats {
+                count: 2,
+                linear_xrgb: false,
+                linear_argb: true
+            }
+        );
+        assert_eq!(
+            parse(&[(1, 0, 0), (1 << 63, 2, 0)]),
+            PlaneFormats {
+                count: 2,
+                linear_xrgb: true,
+                linear_argb: true
+            }
+        );
+        assert_eq!(
+            parse(&[(0b10, 0, 0), (1, 65, 1)]),
+            PlaneFormats {
+                count: 2,
+                ..PlaneFormats::default()
+            }
+        );
     }
 
     /// A mask bit past the listed formats names nothing, and a record whose
@@ -3309,7 +3494,7 @@ mod tests {
     #[test]
     fn in_formats_ignores_bits_past_the_listed_formats() {
         let blob = in_formats_blob(&[1, 2], &[(u64::MAX, 0, 0), (u64::MAX, 5, 0)]);
-        assert_eq!(in_formats_pairs(&blob), Some(2));
+        assert_eq!(in_formats_pairs(&blob).unwrap().count, 2);
     }
 
     #[test]
@@ -3323,6 +3508,11 @@ mod tests {
         let mut past = blob.clone();
         past[20..24].copy_from_slice(&u32::MAX.to_le_bytes());
         assert_eq!(in_formats_pairs(&past), None);
+        for (at, value) in [(4, 1u32), (12, 8), (20, 8), (20, 24), (12, 28)] {
+            let mut invalid = blob.clone();
+            invalid[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            assert_eq!(in_formats_pairs(&invalid), None);
+        }
     }
 
     #[test]
@@ -3336,7 +3526,11 @@ mod tests {
             id: 31,
             kind: PlaneKind::Primary,
             formats: 12,
-            modifier_pairs: ModifierPairs::Count(24),
+            modifier_pairs: ModifierPairs::Known(PlaneFormats {
+                count: 24,
+                linear_xrgb: true,
+                linear_argb: true,
+            }),
             zpos: Some((0, 0)),
             ..NO_PLANE
         };
@@ -3358,7 +3552,7 @@ mod tests {
         };
         assert_eq!(
             planes.to_string(),
-            "31/primary/f12/p24/z0-0,33/cursor/f1/p-/z-,35/overlay/f2/p?/z1-254"
+            "31/primary/f12/p24+XR24+AR24/z0-0,33/cursor/f1/p-/z-,35/overlay/f2/p?/z1-254"
         );
         let none = Planes { len: 0, ..planes };
         assert_eq!(none.to_string(), "none");
@@ -3459,7 +3653,10 @@ mod tests {
                 id: 32,
                 kind: PlaneKind::Primary,
                 formats: 6,
-                modifier_pairs: ModifierPairs::Count(6),
+                modifier_pairs: ModifierPairs::Known(PlaneFormats {
+                    count: 6,
+                    ..PlaneFormats::default()
+                }),
                 zpos: None,
                 ..NO_PLANE
             })
@@ -4817,6 +5014,121 @@ mod tests {
             overlays,
             overlays_len: 1,
         }
+    }
+
+    /// The T14s zpos ranges, with synthetic property ids and format support.
+    fn overlay_setup() -> (KmsControls, Planes, CursorState) {
+        let mut planes = Planes::empty();
+        for (id, kind, crtc, base, range) in [
+            (32, PlaneKind::Primary, 29, 100, (2, 2)),
+            (34, PlaneKind::Cursor, 29, 400, (255, 255)),
+            (35, PlaneKind::Overlay, 0, 300, (0, 254)),
+            (36, PlaneKind::Overlay, 29, 500, (4, 254)),
+            (37, PlaneKind::Overlay, 99, 600, (0, 254)),
+        ] {
+            planes
+                .add(PlaneShape {
+                    zpos: Some(range),
+                    writable_zpos: Some(base + 12),
+                    modifier_pairs: ModifierPairs::Known(PlaneFormats {
+                        count: 1,
+                        linear_xrgb: true,
+                        linear_argb: false,
+                    }),
+                    ..placeable(id, kind, crtc, base)
+                })
+                .unwrap();
+        }
+        let mut kms = controls();
+        (kms.overlays, kms.overlays_len) = overlays_to_clear(&planes, kms.crtc.id).unwrap();
+        let cursor = CursorState::Shown {
+            fb_id: 51,
+            x: 0,
+            y: 0,
+            width: 64,
+            height: 64,
+            hot_x: 0,
+            hot_y: 0,
+        };
+        (kms, planes, cursor)
+    }
+
+    #[test]
+    fn an_overlay_probe_uses_the_back_buffer_below_the_bar_with_a_cursor() {
+        let (kms, planes, cursor) = overlay_setup();
+        let mut tried = Vec::new();
+        let refused = sys::DrmFailure::Refused { operation: "TEST" };
+        let result = kms.probe_overlay(&planes, (1920, 1200), 42, cursor, |request| {
+            tried.push(request.entries().collect::<Vec<_>>());
+            if tried.len() == 1 {
+                Err(refused)
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(result, OverlayProbe::Accepted(36, 4));
+        assert_eq!(result.to_string(), "36/z4/ok");
+        assert_eq!(tried.len(), 2);
+        for (entries, id, base, z) in [(&tried[0], 35, 300, 3), (&tried[1], 36, 500, 4)] {
+            let values = [42, 29, 0, 0, 1920 << 16, 1176 << 16, 0, 24, 1920, 1176];
+            for (i, value) in values.into_iter().enumerate() {
+                assert_eq!(entries[i], (id, base + i as u32, value));
+            }
+            assert_eq!(entries[10], (id, base + 12, z));
+            let mut image = sys::AtomicRequest::new();
+            kms.cursor(&mut image, cursor).unwrap();
+            assert!(entries[11..].iter().copied().eq(image.entries()));
+        }
+        let failed = kms.probe_overlay(&planes, (1920, 1200), 42, cursor, |_| Err(refused));
+        assert_eq!(failed, OverlayProbe::Refused(36, refused));
+    }
+
+    #[test]
+    fn a_fixed_overlay_needs_no_zpos_write_and_a_missing_placement_cannot_mask_a_refusal() {
+        let (kms, mut planes, cursor) = overlay_setup();
+        planes.shapes[2].zpos = Some((3, 3));
+        planes.shapes[2].writable_zpos = None;
+        planes.shapes[3].properties.record(PlaneProperty::SrcW, 0);
+        let refused = sys::DrmFailure::Refused { operation: "TEST" };
+        let result = kms.probe_overlay(&planes, (1920, 1200), 42, cursor, |request| {
+            assert_eq!(request.entries().filter(|(id, _, _)| *id == 35).count(), 10);
+            assert!(!request.entries().any(|(_, property, _)| property == 312));
+            Err(refused)
+        });
+        assert_eq!(result, OverlayProbe::Refused(35, refused));
+        planes.shapes[2].zpos = Some((3, 4));
+        assert_eq!(
+            kms.probe_overlay(&planes, (1920, 1200), 42, cursor, |_| panic!(
+                "unexpected probe"
+            )),
+            OverlayProbe::None
+        );
+    }
+
+    #[test]
+    fn a_probe_needs_a_linear_plane_strictly_between_primary_and_cursor() {
+        let (kms, mut planes, cursor) = overlay_setup();
+        let skipped = |planes: &Planes| {
+            let result = kms.probe_overlay(planes, (1920, 1200), 42, cursor, |_| {
+                panic!("unexpected probe")
+            });
+            assert_eq!(result, OverlayProbe::None);
+        };
+        planes.shapes[2].zpos = Some((0, 2));
+        planes.shapes[3].zpos = Some((255, 255));
+        skipped(&planes);
+        planes.shapes[2].zpos = Some((0, 254));
+        planes.shapes[2].modifier_pairs = ModifierPairs::Known(PlaneFormats {
+            count: 1,
+            linear_argb: true,
+            linear_xrgb: false,
+        });
+        skipped(&planes);
+        planes.shapes[2].modifier_pairs = ModifierPairs::Unreadable;
+        skipped(&planes);
+        planes.shapes[2].modifier_pairs = planes.shapes[3].modifier_pairs;
+        planes.shapes[0].zpos = None;
+        skipped(&planes);
     }
 
     /// The lit state names the mode blob, routes the driven connector and

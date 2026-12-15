@@ -3109,6 +3109,11 @@ pub struct MappedRegion {
         // built by `KmsControls` for the backend's one CRTC.
         assert_eq!(occurrences(drm, "sys::drm_atomic_commit("), 2);
         assert_eq!(occurrences(drm, "self.commit(request, "), 4);
+        assert!(drm.contains("chain.crtc.test(request)"));
+        assert!(drm
+            .contains(r#"Some(probe) if discovery.driver == "amdgpu" => controls.probe_overlay("#));
+        assert_eq!(occurrences(drm, ".test(request)"), 2);
+        assert_eq!(occurrences(drm, "sys::AtomicMode::Test"), 1);
         let production_main = production(MAIN);
         let bar = production(include_str!("bar.rs"));
         assert_eq!(occurrences(bar, "sys::"), 1);
@@ -3429,7 +3434,7 @@ pub struct MappedRegion {
         let lit = "driver=virtio_gpu connector=Virtual-1#36 status=connected crtc=35 \
                    encoder=37 mode=4x3@60 name=4x3 preferred=true mm=0x0 \
                    planes=33/primary/f6/p6/z- fb=40,41 modeset=ok atomic=1 primary=33 \
-                   cursor=none cursor-plane=none";
+                   cursor=none cursor-plane=none overlay-test=none";
         let mut out = Vec::new();
         super::announce_kms_ready(&mut out, lit, &chain).unwrap();
         assert_eq!(

@@ -182,8 +182,9 @@ SCREEN (applications/hardware-rendering.md, "Atomic KMS and planes").
   for the first lit state, a wake, a stalled frame's recovery, off and
   the restore; `Flip`, a nonblocking commit with `PAGE_FLIP_EVENT`, for
   each frame and each cursor change committed alone; and `Test`,
-  `TEST_ONLY` alone, which asks whether the cursor plane takes an image
-  before it is used. No caller composes another flag, so
+  `TEST_ONLY` alone, which tests the cursor image and, on amdgpu,
+  the cursor together with the compositor's spare dumb buffer on a
+  cleared overlay plane. No caller composes another flag, so
   `PAGE_FLIP_ASYNC` arrives by amendment. The kernel only READS the three arrays and the
   per-object counts it points at, and it reads as many properties as the
   counts add up to: `AtomicRequest` holds all four in fixed storage (32
@@ -297,7 +298,7 @@ it cannot refuse a rostered constant on an open card.
 planes, or whose CRTC has no primary plane free for it with every
 property a commit sets, fails the start: an atomic commit has nothing
 else to name. An unreadable `IN_FORMATS` blob costs only that plane's
-pair count.
+pair count and its linear format tags.
 
 The pointer rides the driven CRTC's cursor plane on the plane's own
 properties, in the atomic commits above (td-compositor/DESIGN.md, "The

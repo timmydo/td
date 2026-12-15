@@ -1164,7 +1164,7 @@ mod tests {
         );
         assert!(
             drm.contains(
-                r#""{} fb={},{} modeset=ok atomic=1 primary={} cursor={cursor} cursor-plane={}""#
+                r#""{} fb={},{} modeset=ok atomic=1 primary={} cursor={cursor} cursor-plane={} overlay-test={overlay}""#
             ),
             "open_kms no longer describes the swap chain and its cursor plane the way the \
              boot check reads them"

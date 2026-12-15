@@ -5214,8 +5214,8 @@ The DRM twenty-three are reached only from `drm.rs`.
   `DROP_MASTER`, `MODE_GETCRTC`, which saves the CRTC and reads a modeset
   back, and `MODE_ADDFB2` and `MODE_RMFB`.
 - **Three commit**: `MODE_ATOMIC` makes a modeset, queues a frame or a
-  cursor change, turns the CRTC off or tests a cursor image, with flags an
-  `AtomicMode` arm chooses; `MODE_CREATEPROPBLOB` and
+  cursor change, turns the CRTC off or tests cursor and overlay images,
+  with flags chosen by `AtomicMode`. `MODE_CREATEPROPBLOB` and
   `MODE_DESTROYPROPBLOB` hold the mode a CRTC's `MODE_ID` names.
 - **Six read planes and properties**: `SET_CLIENT_CAP` (atomic, and a
   virtual driver's cursor plane with its hotspot), `MODE_GETPLANERESOURCES`,
@@ -5261,6 +5261,15 @@ pitch, since one frame is rendered at it and copied into either.
   on none, which nothing is placed on yet, and detaches any other connector
   the saved state routed to the CRTC, so the driven connector is the
   CRTC's only one.
+- **Overlay probe.** After the modeset, amdgpu with a working cursor
+  plane gets a `TEST_ONLY` request per eligible overlay until one passes.
+  Each uses the spare linear XRGB8888 dumb buffer unscaled below the
+  bar, the cursor test image and the live primary. Only cleared planes
+  advertising that layout with all placement properties qualify. The
+  test requires a zpos strictly above the primary range and below the
+  cursor range. It sets a writable zpos and accepts an immutable one
+  only at a known fixed position. No client buffer enters
+  KMS. The result is diagnostic and changes no displayed state.
 - **Commits.** The modeset is one blocking commit with `ALLOW_MODESET`:
   the mode blob, `ACTIVE`, the connector's routing, the primary plane
   filled at the mode's size, the cursor plane as staged, and the overlays
@@ -5602,16 +5611,21 @@ use, read after the atomic capability (`applications/hardware-rendering.md`,
 
 - Each plane is `id/kind/fFORMATS/pPAIRS/zMIN-MAX`, with `-` for an
   absent `IN_FORMATS` or `zpos` and `p?` for an `IN_FORMATS` blob that
-  could not be read or parsed.
+  could not be read or parsed. A known count carries `+XR24` for
+  linear XRGB8888 and `+AR24` for linear ARGB8888 when the blob names
+  the exact pair. A format listed only for a tiled layout gets no tag.
 - The field reads `none` when the CRTC has no usable plane, or
   `unavailable/REASON` when the card would not describe them. Either
   fails the start, since an atomic commit needs the primary plane, and
   so does a primary plane missing a property the commits set
   (`REASON/missing`).
-- On real hardware the line records each plane's counts and zpos range,
-  in the `wayland` log. Plane assignment's host tests need each plane's
-  format and modifier lists as well, which a later increment records in
-  full.
+- On real hardware the line records each plane's counts, linear RGB
+  support and zpos range in the `wayland` log. Plane assignment's host
+  tests will also need the complete lists of formats and modifiers.
+
+`overlay-test=` reports `ID/zPOSITION/ok` on acceptance, the last
+plane id and failure on refusal, or `none` when the probe had no
+candidate. A pass does not establish that other layouts will work.
 
 `TD-COMPOSITOR-FLIP-OK
 cookie=... flip=ok` follows, once per process, the first completion the

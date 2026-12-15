@@ -229,6 +229,8 @@ const DRM_MODE_OBJECT_PLANE: u32 = 0xeeee_eeee;
 const DRM_PROP_NAME_LEN: usize = 32;
 /// `DRM_MODE_PROP_RANGE`: an unsigned range whose two values are its bounds.
 pub const DRM_MODE_PROP_RANGE: u32 = 1 << 1;
+/// The kernel rejects writes even when the value would not change.
+pub const DRM_MODE_PROP_IMMUTABLE: u32 = 1 << 2;
 /// `enum drm_plane_type`, the value of a plane's immutable `type` property.
 pub const DRM_PLANE_TYPE_OVERLAY: u64 = 0;
 pub const DRM_PLANE_TYPE_PRIMARY: u64 = 1;
