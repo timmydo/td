@@ -103,8 +103,17 @@ fn trial(
     let db = native.then(Database::start);
     let run = db.as_ref().map_or(Path::new(""), Database::run);
     let forge = |args: &[&str]| {
-        let output = Command::new(SERVER)
+        let mut cmd = Command::new(SERVER);
+        cmd.env_clear();
+        let publishing = args.first() == Some(&"publish");
+        if publishing || std::env::var_os("TD_FORGE_TIMINGS").is_some() {
+            cmd.env("TD_FORGE_TIMINGS", "1");
+        }
+        let output = cmd
             .current_dir(root)
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("TD_FORGE_RUN", run)
             .args(args)
             .output()
@@ -114,6 +123,11 @@ fn trial(
             "{args:?}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        if publishing {
+            assert!(String::from_utf8_lossy(&output.stderr)
+                .lines()
+                .any(|s| s.starts_with("td-forge-stage verify-suffix ")));
+        }
         super::print_timings(&output.stderr);
         output.stdout
     };
@@ -590,6 +604,7 @@ fn trial(
         integration_trial(
             root,
             &repo,
+            baseline,
             [base, last],
             native.then_some(pin.as_str()),
             &forge,
@@ -604,15 +619,58 @@ const MAIN: &str = "refs/heads/main";
 fn integration_trial(
     root: &Path,
     repo: &Path,
+    baseline: &Path,
     [base, last]: [&str; 2],
     pin: Option<&str>,
     forge: &impl Fn(&[&str]) -> Vec<u8>,
     times: &mut Samples,
 ) {
+    let remote = root.join("publication.git");
+    let dest = remote.to_str().unwrap();
+    git(
+        root,
+        &[
+            "clone",
+            "--bare",
+            "--local",
+            baseline.to_str().unwrap(),
+            dest,
+        ],
+    );
+    git(&remote, &["update-ref", MAIN, base]);
+    git(&remote, &["symbolic-ref", "HEAD", MAIN]);
+    git(&remote, &["update-ref", "-d", BASE, base]);
+    assert!(
+        !super::git_output(&remote, &["cat-file", "-e", last], Path::new(""))
+            .status
+            .success()
+    );
+    let verify = || {
+        assert_eq!(git(&remote, &["show-ref"]), format!("{last} {MAIN}\n"));
+        git(&remote, &["fsck", "--strict"]);
+    };
     let Some(pin) = pin else {
         git(repo, &["update-ref", MAIN, base]);
         times.measure("land-ff", || git(repo, &["update-ref", MAIN, last, base]));
         assert_eq!(git(repo, &["rev-parse", MAIN]).trim(), last);
+        times.measure("publish-ff", || {
+            git(
+                repo,
+                &[
+                    "-c",
+                    "protocol.version=0",
+                    "push",
+                    "--thin",
+                    dest,
+                    &format!("{MAIN}:{MAIN}"),
+                ],
+            );
+            assert_eq!(
+                git(repo, &["-c", "protocol.version=0", "ls-remote", dest, MAIN]),
+                format!("{last}\t{MAIN}\n")
+            );
+        });
+        verify();
         return;
     };
     let bundle = root.join("main.bundle");
@@ -651,6 +709,27 @@ fn integration_trial(
         .any(|l| l == format!("{last} {MAIN}")));
     assert_eq!(count, packs(root).len());
     forge(&["fsck", "repo", MAIN, last]);
+    let recv = super::receiver();
+    forge(&[
+        "add-mirror",
+        "repo",
+        "peer",
+        ticket,
+        last,
+        base,
+        "--",
+        &recv,
+        dest,
+    ]);
+    times.measure("publish-ff", || {
+        forge(&[
+            "publish", "repo", "peer", ticket, last, "0", "--", &recv, dest,
+        ])
+    });
+    assert!(String::from_utf8(forge(&["mirror-status", "repo", "peer"]))
+        .unwrap()
+        .contains(&format!(" {last} 0 - - ")));
+    verify();
 }
 
 const SENTINEL: &str = ".td-forge-landing-benchmark";

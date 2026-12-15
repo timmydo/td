@@ -280,6 +280,25 @@ fn validate_batch_before_opening_bundles() {
 
 const UPLOAD: &str = r#"--upload-pack="$TD_FORGE_TEST" upload-pack"#;
 
+fn receiver() -> String {
+    let output = Command::new("git")
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .arg("--exec-path")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let helpers = std::path::PathBuf::from(String::from_utf8(output.stdout).unwrap().trim_end());
+    std::iter::once(helpers)
+        .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))
+        .map(|dir| dir.join("git-receive-pack"))
+        .find(|file| file.is_absolute() && file.is_file())
+        .unwrap()
+        .into_os_string()
+        .into_string()
+        .unwrap()
+}
+
 fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(git_bytes(dir, args)).unwrap()
 }

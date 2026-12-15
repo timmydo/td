@@ -10,21 +10,6 @@ fn landed(f: &Fixture, base: &str, n: u64, message: &str) -> Plan {
     p
 }
 
-fn receiver() -> String {
-    std::env::split_paths(&std::env::var_os("PATH").unwrap())
-        .chain(std::iter::once_with(|| {
-            let output = Command::new("git").arg("--exec-path").output().unwrap();
-            assert!(output.status.success());
-            std::path::PathBuf::from(String::from_utf8(output.stdout).unwrap().trim_end())
-        }))
-        .map(|dir| dir.join("git-receive-pack"))
-        .find(|file| file.is_absolute() && file.is_file())
-        .unwrap()
-        .into_os_string()
-        .into_string()
-        .unwrap()
-}
-
 #[test]
 #[ignore = "requires host Git"]
 fn bind_first_landing_and_order_destinations() {

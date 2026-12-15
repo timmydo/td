@@ -1460,7 +1460,7 @@ Warm both Git merges once before the three timings so Git can
 reuse the loose result trees in all three.
 Check the raw bytes, including headers for the empty first step.
 
-Finally compare the fast-forward step (`land-ff`) with
+Then compare the fast-forward step (`land-ff`) with
 `git update-ref refs/heads/main NEW OLD`. Both have received the
 complete topic. Use the initial push pack for the main bundle body
 to model a shared root. Import main, prepare, record synthetic
@@ -1470,6 +1470,17 @@ This compares operator latency. Git performs a ref compare-and-swap.
 The forge also verifies the additional packs, reuses the index,
 checks policy and records the landing and inbox transition.
 Check that no new pack is stored in this shared-root case.
+
+For `publish-ff` start each destination as a fresh local bare copy
+of a repository containing only the base history. Require the final
+commit to be absent. Compare Git's thin push and v0 ls-remote readback
+with native publication and a second receive-pack discovery. Both
+update main at the same stock Git peer implementation. Registration
+is outside the timing. The forge includes recording its attempt and
+acknowledgement. Always enable stage timing for the native push
+to check that it verifies a suffix. Verify the sole resulting ref and run strict fsck
+outside the measurement. Measure local processes without SSH or
+network latency.
 
 Check the expected refs, the cloned and fetched
 tips and run `git fsck --strict` outside the timings.
