@@ -1074,19 +1074,31 @@ that range and `diff-commit` with `git diff-tree --root` for the
 first submitted commit. Compare `diff-series` with the same revision
 list passed to `git diff-tree --stdin`. Use ranges within the series
 and diff limits.
+
+Before advancing the target, compare fast-forward candidate output
+(`landing-series-ff`) to Git's ordered commit batch and incremental
+export (`landing-bundle-ff`) to `git bundle create --version=3` over
+the same range. Create Git's temporary candidate ref outside the
+timing. Check the prerequisite and advertised ref. Verify and fetch
+each bundle with Git in a fresh worker clone holding only the base
+history. Check the resulting tip and run strict fsck there.
+Report bundle sizes because the pack encodings differ.
+
 For `review-overlap`, after the fetch and storage measurements,
 advance the target from `HEAD~2` to a new parallel commit with the
-tree of `HEAD~1` plus a target-only file. Create it in the disposable clone only. Compare
-with `git merge-base` and two recursive `git diff-tree --name-only -z`
-calls followed by a component-wise comparison of the two lists.
+tree of `HEAD~1` plus a target-only file. Create it in the
+disposable source clone only. Compare with `git merge-base` and two
+recursive `git diff-tree --name-only -z` calls followed by a component-wise comparison of the two lists.
 On the same fixture compare `landing-trees` against two
 `git merge-tree --write-tree` calls with explicit merge bases.
 The first step leaves the parallel target tree unchanged, so use
 that same target for the second call. Check both IDs against the
 source trees with the extra file added by `git mktree`.
-Compare `landing-diff` with the raw Git diff from the
-parallel target to the expected final tree. This times a full forge preview
-against Git with the resulting tree already known for the diff.
+For `landing-diff` and `landing-diff-series`, include both merges
+on the Git side followed by one net or two per-step raw diffs.
+Warm both Git merges once before the three timings so Git can
+reuse the loose result trees in all three.
+Check the raw bytes, including headers for the empty first step.
 Check the expected refs, the cloned and fetched
 tips and run `git fsck --strict` outside the timings.
 

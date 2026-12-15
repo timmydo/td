@@ -90,6 +90,7 @@ fn fork(repo: &Path, base: &str) {
 
 fn trial(
     source: &Path,
+    baseline: &Path,
     format: &str,
     [base, first, last]: [&str; 3],
     native: bool,
@@ -257,6 +258,16 @@ fn trial(
     assert_eq!(changes, super::raw_diff(source, base, last));
     let range = format!("{base}..{last}");
     let linear = git(source, &["rev-list", "--merges", "-1", &range]).is_empty();
+    let pin = if native && linear {
+        let inbox = String::from_utf8(forge(&["inbox", "repo"])).unwrap();
+        let row = inbox
+            .lines()
+            .find(|line| line.split_whitespace().nth(1) == Some(TOPIC))
+            .unwrap();
+        format!("{}:{last}", row.split_whitespace().next().unwrap())
+    } else {
+        String::new()
+    };
     if linear {
         let common = times.measure("review-base", || {
             if native {
@@ -274,6 +285,104 @@ fn trial(
             }
         });
         assert_eq!(commits, super::git_series(source, base, last));
+        const WHO: &str = "Integrator <i@example.test> 1760000000 +0230";
+        const CANDIDATE: &str = "refs/heads/candidate";
+        let candidate = times.measure("landing-series-ff", || {
+            if native {
+                forge(&["landing-series", "repo", TOPIC, &pin, BASE, base, last, WHO])
+            } else {
+                super::git_series(&repo, base, last)
+            }
+        });
+        assert_eq!(candidate, commits);
+        // Git names the advertised tip by a ref. Create it outside
+        // the timing and remove it before the target advance.
+        if !native {
+            git(&repo, &["update-ref", CANDIDATE, last]);
+        }
+        let bundle = times.measure("landing-bundle-ff", || {
+            if native {
+                forge(&[
+                    "landing-bundle",
+                    "repo",
+                    TOPIC,
+                    &pin,
+                    BASE,
+                    base,
+                    last,
+                    WHO,
+                    last,
+                ])
+            } else {
+                super::git_bytes(
+                    &repo,
+                    &[
+                        "bundle",
+                        "create",
+                        "--version=3",
+                        "-",
+                        &format!("^{base}"),
+                        CANDIDATE,
+                    ],
+                )
+            }
+        });
+        if !native {
+            git(&repo, &["update-ref", "-d", CANDIDATE, last]);
+        }
+        println!("  candidate bundle bytes: {}", bundle.len());
+        let path = root.join("candidate.bundle");
+        fs::write(&path, &bundle).unwrap();
+        let path = path.to_str().unwrap();
+        git(
+            root,
+            &[
+                "clone",
+                "--bare",
+                "--shared",
+                "--no-tags",
+                baseline.to_str().unwrap(),
+                "worker",
+            ],
+        );
+        let worker = root.join("worker");
+        assert!(
+            !super::git_output(&worker, &["cat-file", "-e", first], Path::new(""))
+                .status
+                .success()
+        );
+        git(&worker, &["bundle", "verify", path]);
+        assert_eq!(
+            git(&worker, &["bundle", "list-heads", path]),
+            format!("{last} {CANDIDATE}\n")
+        );
+        let end = bundle.windows(2).position(|b| b == b"\n\n").unwrap();
+        // A prerequisite subject can contain non-UTF-8 bytes.
+        let header = bundle.get(..end).unwrap();
+        let mut required = header
+            .split(|&b| b == b'\n')
+            .filter_map(|line| line.strip_prefix(b"-"));
+        assert_eq!(
+            required
+                .next()
+                .unwrap()
+                .split(u8::is_ascii_whitespace)
+                .next(),
+            Some(base.as_bytes())
+        );
+        assert!(required.next().is_none());
+        git(
+            &worker,
+            &[
+                "fetch",
+                "--no-auto-maintenance",
+                "--no-tags",
+                path,
+                &format!("{CANDIDATE}:{CANDIDATE}"),
+            ],
+        );
+        assert_eq!(git(&worker, &["rev-parse", CANDIDATE]).trim(), last);
+        git(&worker, &["fsck", "--strict"]);
         let files = times.measure("diff-commit", || {
             if native {
                 forge(&["diff-commit", "repo", TOPIC, last, first])
@@ -407,33 +516,28 @@ fn trial(
         assert_eq!(common, git_overlap(source, last, target));
         // The first step is already present. The second step must
         // carry the target-only sentinel into the resulting tree.
-        let pin = if native {
-            let inbox = String::from_utf8(forge(&["inbox", "repo"])).unwrap();
-            let row = inbox
-                .lines()
-                .find(|line| line.split_whitespace().nth(1) == Some(TOPIC))
-                .unwrap();
-            format!("{}:{last}", row.split_whitespace().next().unwrap())
-        } else {
-            String::new()
+        let merge = |old: &str, new: &str| {
+            git(
+                &repo,
+                &[
+                    "merge-tree",
+                    "--write-tree",
+                    &format!("--merge-base={old}"),
+                    target,
+                    new,
+                ],
+            )
         };
+        if !native {
+            // Give each timed Git invocation the same warm object store.
+            assert_eq!(merge(base, first), tree);
+            assert_eq!(merge(first, last), final_tree);
+        }
         let expected = format!("{first} {tree}{last} {final_tree}");
         let trees = times.measure("landing-trees", || {
             if native {
                 forge(&["landing-trees", "repo", TOPIC, &pin, BASE, target, last])
             } else {
-                let merge = |old: &str, new: &str| {
-                    git(
-                        &repo,
-                        &[
-                            "merge-tree",
-                            "--write-tree",
-                            &format!("--merge-base={old}"),
-                            target,
-                            new,
-                        ],
-                    )
-                };
                 format!(
                     "{first} {a}{last} {b}",
                     a = merge(base, first),
@@ -443,14 +547,32 @@ fn trial(
             }
         });
         assert_eq!(trees, expected.as_bytes());
-        let diff = times.measure("landing-diff", || {
-            if native {
-                forge(&["landing-diff", "repo", TOPIC, &pin, BASE, target, last])
+        let changes = super::raw_diff(source, target, final_tree.trim());
+        for op in ["landing-diff", "landing-diff-series"] {
+            let per_step = op == "landing-diff-series";
+            let diff = times.measure(op, || {
+                if native {
+                    return forge(&[op, "repo", TOPIC, &pin, BASE, target, last]);
+                }
+                let a = merge(base, first);
+                let b = merge(first, last);
+                if !per_step {
+                    return super::raw_diff(&repo, target, b.trim());
+                }
+                let mut out = format!("{first}\0").into_bytes();
+                out.extend(super::raw_diff(&repo, target, a.trim()));
+                out.extend(format!("{last}\0").into_bytes());
+                out.extend(super::raw_diff(&repo, a.trim(), b.trim()));
+                out
+            });
+            if per_step {
+                let mut expected = format!("{first}\0{last}\0").into_bytes();
+                expected.extend_from_slice(&changes);
+                assert_eq!(diff, expected);
             } else {
-                super::raw_diff(&repo, target, final_tree.trim())
+                assert_eq!(diff, changes);
             }
-        });
-        assert_eq!(diff, super::raw_diff(source, target, final_tree.trim()));
+        }
     }
 }
 
@@ -571,6 +693,27 @@ fn median(v: &mut [Duration], rounds: usize) -> f64 {
 #[ignore = "set TD_FORGE_BENCH_REPO to compare release binaries"]
 fn compare_git() {
     with_source(|source, format, tips, rounds| {
+        let seed = TempDir::new("forge-baseline").unwrap();
+        let baseline = seed.path();
+        let [base, _, _] = tips;
+        git(
+            baseline,
+            &[
+                "init",
+                "--bare",
+                "-b",
+                "base",
+                &format!("--object-format={format}"),
+            ],
+        );
+        git(
+            source,
+            &[
+                "push",
+                baseline.to_str().unwrap(),
+                &format!("{base}:{BASE}"),
+            ],
+        );
         let mut stock = Samples::default();
         let mut forge = Samples::default();
         for round in 0..rounds {
@@ -582,6 +725,7 @@ fn compare_git() {
                 );
                 trial(
                     source,
+                    baseline,
                     format,
                     tips,
                     native,
