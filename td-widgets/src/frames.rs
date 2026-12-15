@@ -594,6 +594,89 @@ mod tests {
     }
 
     #[test]
+    fn cursor_recovery_never_retries_a_partial_publication() {
+        use crate::present::{CursorOutput, Retry};
+        #[derive(Default)]
+        struct Cursor {
+            retry: Retry<u64>,
+            opens: usize,
+            sent: usize,
+            recovered: usize,
+            cleaned: usize,
+        }
+        impl Output<u32> for Cursor {
+            type Error = ();
+            fn due(&self) -> bool {
+                true
+            }
+            fn backing(&mut self, _: usize) -> Result<u32, ()> {
+                self.opens += 1;
+                if self.opens == 1 {
+                    Err(())
+                } else {
+                    Ok(8)
+                }
+            }
+            fn write(&mut self, _: &u32, _: u64, _: &[u8]) -> Result<(), ()> {
+                Ok(())
+            }
+            fn written(&mut self) {
+                self.retry.clear();
+            }
+            fn recover(&mut self, state: &Presentation, _: ()) -> Result<(), String> {
+                assert!(state.may_retry());
+                self.recovered += 1;
+                self.retry.defer(|_| 5);
+                Ok(())
+            }
+            fn send(&mut self, _: u32, _: u16, _: &[u32], _: Option<&u32>) -> Result<(), String> {
+                self.sent += 1;
+                if self.sent == 2 {
+                    Err("send".into())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        impl CursorOutput<u32> for Cursor {
+            type Deadline = u64;
+            fn retry(&mut self) -> &mut Retry<u64> {
+                &mut self.retry
+            }
+            fn cleanup(&mut self) {
+                self.cleaned += 1;
+            }
+        }
+        let storage = td_alloc::Alloc::UNLIMITED;
+        let mut protocol = crate::client::Protocol::<bool, Memory>::new_in(&storage).unwrap();
+        let mut output = Cursor::default();
+        protocol.frames.presentation.retry_live_pools = true;
+        protocol.frames.presentation.presented = Some(10);
+        protocol.seat.pointer = Some(5);
+        protocol.surface.argb = true;
+        protocol
+            .show_cursor_in(&storage, || 1, &mut output)
+            .unwrap();
+        assert_eq!(output.cleaned, 1);
+        protocol.seat.enter = Some(9);
+        for now in [2, 4] {
+            protocol
+                .show_cursor_in(&storage, || now, &mut output)
+                .unwrap();
+        }
+        assert_eq!((output.opens, output.sent, output.recovered), (1, 0, 1));
+        assert_eq!(
+            protocol
+                .show_cursor_in(&storage, || 5, &mut output)
+                .unwrap_err(),
+            "send"
+        );
+        assert_eq!((output.opens, output.sent, output.recovered), (2, 2, 1));
+        assert!(!output.retry.pending());
+        assert!(protocol.cursor_image.is_none());
+    }
+
+    #[test]
     fn a_full_pool_does_no_work_until_release_and_then_reuses_storage() {
         #[derive(Default)]
         struct Sink {

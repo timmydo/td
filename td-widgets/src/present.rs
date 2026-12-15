@@ -274,6 +274,8 @@ pub fn cursor_action<'a, D: Copy + Ord>(
 }
 
 pub trait CursorOutput<F>: crate::frames::Output<F> {
+    type Deadline: Copy + Ord;
+    fn retry(&mut self) -> &mut Retry<Self::Deadline>;
     fn cleanup(&mut self);
 }
 
@@ -627,6 +629,7 @@ mod tests {
             written: usize,
             sent: usize,
             cleaned: usize,
+            retry: Retry<u64>,
         }
         impl crate::frames::Output<u32> for Sink {
             type Error = ();
@@ -667,6 +670,10 @@ mod tests {
             }
         }
         impl CursorOutput<u32> for Sink {
+            type Deadline = u64;
+            fn retry(&mut self) -> &mut Retry<u64> {
+                &mut self.retry
+            }
             fn cleanup(&mut self) {
                 self.cleaned += 1;
             }

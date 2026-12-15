@@ -24,9 +24,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use td_widgets::client::{EventStream, Events, Protocol, Request, TurnWait, Turns};
 use td_widgets::frames::{self, FrameBuffer};
-use td_widgets::present::{
-    cursor_action, BufferState, CursorError, CursorImage, CursorOutput, Layout, Presentation, Retry,
-};
+use td_widgets::present::{BufferState, CursorImage, CursorOutput, Layout, Presentation, Retry};
 
 static EVENT_STORAGE: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 
@@ -197,6 +195,10 @@ impl frames::Output<File> for PoolOutput<'_> {
 }
 
 impl CursorOutput<File> for PoolOutput<'_> {
+    type Deadline = Instant;
+    fn retry(&mut self) -> &mut Retry<Instant> {
+        &mut self.retry.timer
+    }
     fn cleanup(&mut self) {
         self.retry.cleanup();
     }
@@ -740,16 +742,9 @@ impl<T: Tag> Client<T> {
     /// one immutable ARGB pool on the first call. Nothing happens until
     /// the pointer is inside and ARGB was advertised.
     fn show_cursor(&mut self) -> Result<()> {
-        let action = cursor_action(
-            self.protocol.cursor_image.as_ref(),
-            &self.protocol.seat,
-            self.protocol.surface.argb,
-            &mut self.cursor_retry.timer,
-            Instant::now,
-        );
-        match action.apply_in(
+        self.protocol.show_cursor_in(
             &EVENT_STORAGE,
-            &mut self.protocol.objects,
+            Instant::now,
             &mut PoolOutput {
                 diagnostics: &self.pool_diagnostics,
                 operation: "write Wayland cursor",
@@ -758,20 +753,7 @@ impl<T: Tag> Client<T> {
                 retry: &mut self.cursor_retry,
                 directory: &self.temporary,
             },
-        ) {
-            Ok(Some(image)) => self.protocol.cursor_image = Some(image),
-            Ok(None) => {}
-            Err(CursorError::Message(message)) => return Err(message),
-            Err(CursorError::Storage(error)) => {
-                return self.cursor_retry.failed(
-                    &self.pool_diagnostics,
-                    error,
-                    &self.temporary,
-                    &self.protocol.frames.presentation,
-                )
-            }
-        }
-        Ok(())
+        )
     }
 
     /// Whether `present` can submit now: configured, XRGB advertised, no

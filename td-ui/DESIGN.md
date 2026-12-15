@@ -1943,6 +1943,8 @@ and the packed RGB body from the original XRGB storage.
   The no_std `CursorAction::apply_in` writes all cursor pixels through
   the same host output as frames before publishing the pool. Only a
   storage failure before publication can defer the cursor.
+  `Protocol::show_cursor_in` uses the current pointer and enter serial
+  on retry and retains the image only after a complete publication.
   The no_std `CursorImage` sets the role before attaching, retains the
   ids after a single release and refuses a second release.
   Later calls only re-send `set_cursor` with the new

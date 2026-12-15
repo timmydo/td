@@ -1184,6 +1184,33 @@ impl<T: Tag, B: crate::frames::FrameBuffer> Protocol<T, B> {
         )
     }
 
+    /// Retry against the current pointer enter. A file failure can be
+    /// deferred, but an incomplete request sequence is terminal.
+    pub fn show_cursor_in<O: crate::present::CursorOutput<B::File>>(
+        &mut self,
+        admission: &dyn td_alloc::Reservations,
+        now: impl FnOnce() -> O::Deadline,
+        output: &mut O,
+    ) -> Result<(), String> {
+        use crate::present::{cursor_action, CursorError};
+        let action = cursor_action(
+            self.cursor_image.as_ref(),
+            &self.seat,
+            self.surface.argb,
+            output.retry(),
+            now,
+        );
+        match action.apply_in(admission, &mut self.objects, output) {
+            Ok(Some(image)) => self.cursor_image = Some(image),
+            Ok(None) => {}
+            Err(CursorError::Message(message)) => return Err(message),
+            Err(CursorError::Storage(error)) => {
+                return output.recover(&self.frames.presentation, error)
+            }
+        }
+        Ok(())
+    }
+
     /// A release completes its pending scrub before the next event.
     pub fn handle_in<S: EventStream>(
         &mut self,
