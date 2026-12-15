@@ -204,7 +204,7 @@ fn read_index(
     Ok(Index::open(
         admission,
         snapshot.tip,
-        &bytes,
+        bytes,
         &prefix,
         snapshot.size,
         trailer,

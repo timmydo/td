@@ -113,13 +113,14 @@ impl Tip<'_> {
                 },
             )?;
         }
-        let index = Index::ordered(
-            admission,
+        let offsets = positions(admission, records.iter().map(|r| r.offset))?;
+        let index = Index {
             tip,
-            self.format,
-            12 + section.data.len(),
-            records,
-        )?;
+            format: self.format,
+            end: 12 + section.data.len(),
+            rows: Rows::Verified(records),
+            offsets,
+        };
         self.open_reader(admission, tip, Source::Memory(pack, index), hash)
     }
 
@@ -407,8 +408,81 @@ pub struct Index {
     tip: Id,
     format: Format,
     end: usize,
-    records: Vec<Record>,
-    offsets: Vec<(usize, usize)>,
+    rows: Rows,
+    offsets: Vec<Position>,
+}
+
+enum Rows {
+    Verified(Vec<Record>),
+    V2(Vec<u8>),
+}
+
+// Both fields fit in 32 bits under MAX_PACK and MAX_ENTRIES. Sorting
+// the high word first orders extents without touching the ID table.
+#[derive(Clone, Copy, Ord, PartialOrd, Eq, PartialEq)]
+struct Position(u64);
+
+impl Position {
+    fn offset(self) -> usize {
+        (self.0 >> 32) as usize
+    }
+    fn row(self) -> usize {
+        self.0 as u32 as usize
+    }
+}
+
+fn positions(
+    admission: &impl Reservations,
+    entries: impl ExactSizeIterator<Item = usize>,
+) -> Result<Vec<Position>, Error> {
+    const {
+        assert!(MAX_PACK <= u32::MAX as usize);
+        assert!(MAX_ENTRIES <= u32::MAX as usize);
+    }
+    if entries.len() > MAX_ENTRIES {
+        return Err(Error::Index);
+    }
+    let mut offsets = with_capacity_in(admission, entries.len())?;
+    for (i, offset) in entries.enumerate() {
+        if offset >= MAX_PACK {
+            return Err(Error::Index);
+        }
+        push_in(
+            admission,
+            &mut offsets,
+            Position(((offset as u64) << 32) | i as u64),
+        )?;
+    }
+    offsets.sort_unstable();
+    if offsets.first().map(|r| r.offset()) != Some(12)
+        || offsets
+            .windows(2)
+            .any(|pair| matches!(pair, [a,b] if a.offset()==b.offset()))
+    {
+        return Err(Error::Index);
+    }
+    Ok(offsets)
+}
+
+fn check_names<const N: usize>(ids: &[[u8; N]], table: [u32; 256]) -> Result<(), Error> {
+    let mut start = 0;
+    for (prefix, end) in table.into_iter().enumerate() {
+        let end = end as usize;
+        let bucket = ids.get(start..end).ok_or(Error::Index)?;
+        if let (Some(first), Some(last)) = (bucket.first(), bucket.last()) {
+            if first.first() != Some(&(prefix as u8))
+                || last.first() != Some(&(prefix as u8))
+                || !bucket.is_sorted_by(|a, b| a < b)
+            {
+                return Err(Error::Index);
+            }
+        }
+        start = end;
+    }
+    if start != ids.len() {
+        return Err(Error::Index);
+    }
+    Ok(())
 }
 
 impl Index {
@@ -417,12 +491,13 @@ impl Index {
     pub fn open(
         admission: &impl Reservations,
         tip: Tip<'_>,
-        mut index: &[u8],
+        encoded: Vec<u8>,
         prefix: &[u8; 12],
         pack_len: usize,
         trailer: &[u8],
         hash: impl Fn(Format, &[u8]) -> Id,
     ) -> Result<Self, Error> {
+        let mut index = encoded.as_slice();
         let format = tip.format;
         let width = format.width();
         let count = tip.entry_count(prefix, pack_len)?;
@@ -445,62 +520,59 @@ impl Index {
         for n in &mut table {
             *n = u32::from_be_bytes(bytes(&mut index)?);
         }
-        let mut ids = take(&mut index, count * width)?;
-        let mut crcs = take(&mut index, count * 4)?;
-        let mut records = with_capacity_in::<Record>(admission, count)?;
-        let end = pack_len - width;
-        for _ in 0..count {
-            let id = Id::read(format, &mut ids)?;
-            let crc = u32::from_be_bytes(bytes(&mut crcs)?);
-            let offset = u32::from_be_bytes(bytes(&mut index)?) as usize;
-            if !(12..end).contains(&offset) || records.last().is_some_and(|prev| prev.id >= id) {
-                return Err(Error::Index);
-            }
-            push_in(
-                admission,
-                &mut records,
-                Record {
-                    id,
-                    offset,
-                    crc: Some(crc),
-                },
-            )?;
+        let ids = take(&mut index, count * width)?;
+        match format {
+            Format::Sha1 => check_names(ids.as_chunks::<20>().0, table)?,
+            Format::Sha256 => check_names(ids.as_chunks::<32>().0, table)?,
         }
-        if table != fanout(records.iter().map(|r| r.id))? {
+        take(&mut index, count * 4)?;
+        let entries = take(&mut index, count * 4)?.as_chunks::<4>().0;
+        let end = pack_len - width;
+        let offsets = positions(
+            admission,
+            entries.iter().map(|v| u32::from_be_bytes(*v) as usize),
+        )?;
+        if offsets.last().is_some_and(|r| r.offset() >= end) {
             return Err(Error::Index);
         }
         let tip = Id::from_hex(format, tip.id).ok_or(Error::Tip)?;
-        let index = Self::ordered(admission, tip, format, end, records)?;
+        let index = Self {
+            tip,
+            format,
+            end,
+            rows: Rows::V2(encoded),
+            offsets,
+        };
         index.named(tip).map_err(|_| Error::Tip)?;
         Ok(index)
     }
 
-    fn ordered(
-        admission: &impl Reservations,
-        tip: Id,
-        format: Format,
-        end: usize,
-        records: Vec<Record>,
-    ) -> Result<Self, Error> {
-        let mut offsets = with_capacity_in(admission, records.len())?;
-        for (i, r) in records.iter().enumerate() {
-            push_in(admission, &mut offsets, (r.offset, i))?;
+    fn record(&self, i: usize) -> Result<Record, Error> {
+        match &self.rows {
+            Rows::Verified(rows) => rows.get(i).copied().ok_or(Error::Index),
+            Rows::V2(bytes) => {
+                let count = self.offsets.len();
+                if i >= count {
+                    return Err(Error::Index);
+                }
+                let width = self.format.width();
+                let mut input = bytes.get(HEADER + i * width..).ok_or(Error::Index)?;
+                let id = Id::read(self.format, &mut input)?;
+                let crc = HEADER + count * width + i * 4;
+                let word = |at: usize| {
+                    bytes
+                        .get(at..)?
+                        .first_chunk()
+                        .copied()
+                        .map(u32::from_be_bytes)
+                };
+                Ok(Record {
+                    id,
+                    crc: Some(word(crc).ok_or(Error::Index)?),
+                    offset: word(crc + count * 4).ok_or(Error::Index)? as usize,
+                })
+            }
         }
-        offsets.sort_unstable();
-        if offsets.first().map(|r| r.0) != Some(12)
-            || offsets
-                .windows(2)
-                .any(|pair| matches!(pair, [a,b] if a.0 == b.0))
-        {
-            return Err(Error::Index);
-        }
-        Ok(Self {
-            tip,
-            format,
-            end,
-            records,
-            offsets,
-        })
     }
 
     /// Read only the named entry and its chain. The callback fills the
@@ -521,21 +593,35 @@ impl Directory for Index {
         self.format
     }
     fn named(&self, id: Id) -> Result<usize, Error> {
-        let i = self
-            .records
-            .binary_search_by_key(&id, |r| r.id)
-            .map_err(|_| Error::Missing)?;
-        Ok(self.records.get(i).ok_or(Error::Index)?.offset)
+        let pos = match &self.rows {
+            Rows::Verified(rows) => rows.binary_search_by_key(&id, |r| r.id),
+            Rows::V2(bytes) => {
+                if id.as_bytes().len() != self.format.width() {
+                    return Err(Error::Missing);
+                }
+                let end = HEADER + self.offsets.len() * self.format.width();
+                let ids = bytes.get(HEADER..end).ok_or(Error::Index)?;
+                match id {
+                    Id::Sha1(raw) => ids.as_chunks::<20>().0.binary_search(&raw),
+                    Id::Sha256(raw) => ids.as_chunks::<32>().0.binary_search(&raw),
+                }
+            }
+        }
+        .map_err(|_| Error::Missing)?;
+        Ok(self.record(pos)?.offset)
     }
 
     fn extent(&self, offset: usize) -> Result<(Record, usize), Error> {
         let pos = self
             .offsets
-            .binary_search_by_key(&offset, |r| r.0)
+            .binary_search_by_key(&offset, |r| r.offset())
             .map_err(|_| Error::Delta)?;
-        let (_, i) = *self.offsets.get(pos).ok_or(Error::Index)?;
-        let record = *self.records.get(i).ok_or(Error::Index)?;
-        let end = self.offsets.get(pos + 1).map_or(self.end, |next| next.0);
+        let i = self.offsets.get(pos).ok_or(Error::Index)?.row();
+        let record = self.record(i)?;
+        let end = self
+            .offsets
+            .get(pos + 1)
+            .map_or(self.end, |next| next.offset());
         Ok((record, end))
     }
 }
@@ -648,11 +734,50 @@ trait Directory {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::super::tests::{hash, mixed, pack, whole, TIP};
     use super::*;
     use td_alloc::Alloc;
+
+    #[test]
+    fn validate_names_within_and_across_fanout_buckets() {
+        let mut table = [3; 256];
+        *table.first_mut().unwrap() = 2;
+        let valid = [[0, 1], [0, 2], [1, 0]];
+        assert_eq!(check_names(&valid, table), Ok(()));
+        for bad in [
+            [[0, 2], [0, 2], [1, 0]],
+            [[0, 2], [0, 1], [1, 0]],
+            [[0, 1], [1, 0], [1, 1]],
+        ] {
+            assert_eq!(check_names(&bad, table), Err(Error::Index));
+        }
+        assert_eq!(check_names(&valid, [2; 256]), Err(Error::Index));
+        *table.first_mut().unwrap() = 0;
+        assert_eq!(
+            check_names(&[[0, 1], [1, 0], [1, 1]], table),
+            Err(Error::Index)
+        );
+        *table.first_mut().unwrap() = 2;
+        assert!(matches!(
+            positions(&Alloc::new(0), 0..MAX_ENTRIES + 1),
+            Err(Error::Index)
+        ));
+        assert!(matches!(
+            positions(&Alloc::new(1), [12, usize::MAX].into_iter()),
+            Err(Error::Index)
+        ));
+        for n in [0, 1, 2, 4, u32::MAX] {
+            *table.last_mut().unwrap() = n;
+            assert_eq!(check_names(&valid, table), Err(Error::Index));
+        }
+        let a = Alloc::new(1);
+        assert!(matches!(
+            positions(&a, [12, 13, 12].into_iter()),
+            Err(Error::Index)
+        ));
+    }
 
     #[test]
     fn path_bounds_and_component_rules() {
@@ -710,7 +835,7 @@ mod tests {
             Index::open(
                 &a,
                 TIP,
-                &index_bytes,
+                index_bytes.clone(),
                 full.first_chunk().unwrap(),
                 full.len(),
                 full.last_chunk::<20>().unwrap(),
@@ -735,7 +860,13 @@ mod tests {
             ));
         }
         let mut bad = open();
-        bad.records.first_mut().unwrap().crc = Some(0);
+        for i in [bad.offsets.len(), usize::MAX] {
+            assert!(matches!(bad.record(i), Err(Error::Index)));
+        }
+        let Rows::V2(bytes) = &mut bad.rows else {
+            panic!()
+        };
+        *bytes.get_mut(HEADER + bad.offsets.len() * 20).unwrap() ^= 1;
         assert!(matches!(
             TIP.v2_reader(&a, bad, &read, digest),
             Err(Error::Checksum)
@@ -854,7 +985,7 @@ mod tests {
         let mut index = Index::open(
             &a,
             TIP,
-            &bytes,
+            bytes,
             data.first_chunk().unwrap(),
             data.len(),
             data.last_chunk::<20>().unwrap(),
@@ -889,7 +1020,14 @@ mod tests {
         // An inconsistent name table must not redirect a lookup or a
         // REF_DELTA dependency to a different, correctly hashed object.
         let other = index.named(Id::Sha1([3; 20])).unwrap();
-        index.records.first_mut().unwrap().offset = other;
+        let Rows::V2(bytes) = &mut index.rows else {
+            panic!()
+        };
+        let first = HEADER + index.offsets.len() * 24;
+        bytes
+            .get_mut(first..first + 4)
+            .unwrap()
+            .copy_from_slice(&(other as u32).to_be_bytes());
         for n in [1, 2] {
             assert_eq!(
                 index.lookup(

@@ -1719,7 +1719,7 @@ mod tests {
         let index = Index::open(
             &a,
             TIP,
-            &bytes,
+            bytes,
             full.first_chunk().unwrap(),
             full.len(),
             full.last_chunk::<20>().unwrap(),
@@ -1782,7 +1782,7 @@ mod tests {
             Index::open(
                 a,
                 TIP,
-                bytes,
+                bytes.to_vec(),
                 pack.first_chunk().unwrap(),
                 pack.len(),
                 pack.last_chunk::<20>().unwrap(),

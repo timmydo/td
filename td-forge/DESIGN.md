@@ -162,7 +162,9 @@ full lowercase hexadecimal ID. It accepts no ref, path or shorthand.
 Use this only as a local operator command. It can read every indexed
 object. On open td-git checks the index checksum and pack binding,
 fanout, ID order and offset bounds, then builds an in-memory offset
-order for this pack. The pack limit keeps every offset within 31 bits.
+order for this pack. Search the original ID table directly. Use one
+64-bit sort key per object for its pack offset and index row. The
+pack limit keeps every offset within 31 bits.
 Lookup reads only the named entry and its bases, checking each entry's
 CRC before inflation, then checking zlib streams, delta bounds and each
 canonical ID before returning any bytes. It does not check unrelated
