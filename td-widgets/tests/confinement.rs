@@ -213,6 +213,7 @@ mod test_fonts;"#;
                     | "pointer.rs"
                     | "present.rs"
                     | "selection.rs"
+                    | "session.rs"
                     | "endpoint.rs"
                     | "entry_model.rs"
                     | "inbox.rs"
@@ -321,6 +322,7 @@ mod test_fonts;"#;
             "raster.rs",
             "rich.rs",
             "selection.rs",
+            "session.rs",
             "split.rs",
             "text.rs",
             "theme.rs",

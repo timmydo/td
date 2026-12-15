@@ -2860,8 +2860,10 @@ input events and default dimensions from `td-widgets::window`.
 Its pointer state translates decoded events into handler input and key
 list actions. It remembers motion and Control hover separately across
 gesture resets, including the change to no position for each.
-The window supplies the current modifiers, focus and pause
-state and limits clipboard serials to delivered presses.
+The no_std `td_widgets::session::Session` borrows the window for one
+operation. It delivers callbacks, finishes their requests and updates
+motion before hover. The client supplies the pointer presence and
+modifiers. Only delivered presses carry a clipboard serial.
 The client gets its fixed cursor image through `wayland` from
 `td-widgets::pointer`. The `Handler` names the toplevel and its
 title, reads each `Input`, is polled every turn with the loop's clock,

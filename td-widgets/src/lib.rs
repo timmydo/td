@@ -60,6 +60,7 @@ pub mod raster;
 pub mod reportable;
 pub mod rich;
 pub mod selection;
+pub mod session;
 pub mod split;
 pub mod text;
 pub mod theme;

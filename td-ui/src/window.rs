@@ -30,7 +30,8 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
 use td_widgets::clipboard::{Access, Cancel, Device, StartError, Transfers};
-use td_widgets::window::{Action, PointerContext, Presenter, Submission, Turn, TurnTarget, View};
+use td_widgets::session::{Host, Session};
+use td_widgets::window::{Action, Presenter, Submission, Turn, TurnTarget, View};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -109,6 +110,16 @@ impl td_widgets::window::Control for Client<Object> {
     }
     fn close(&mut self) {
         Client::close(self);
+    }
+}
+
+impl Host for Client<Object> {
+    type SendError = std::io::Error;
+    fn cancel_send(transfer: Outgoing) -> std::io::Result<()> {
+        transfer.cancel()
+    }
+    fn pointer_state(&self) -> (bool, crate::keyboard::Held) {
+        (self.entered().is_some(), self.input().held())
     }
 }
 
@@ -216,123 +227,20 @@ impl<'h, H: Handler> Window<'h, H> {
         self.view.frame.surface()
     }
 
-    /// Hands the handler an input, unless the window is closed: a handler
-    /// that quit hears nothing more, not even the resize or focus loss
-    /// that followed the input it quit on. A clipboard request the
-    /// connection refused is the loop's error once the input is handled.
-    fn deliver(&mut self, input: Input<'_>) -> Result<()> {
-        self.deliver_with(None, |handler, clipboard| handler.input(input, clipboard))
-    }
-
-    /// `deliver`, the handler told by `tell`, and the same edges asked
-    /// after it.
-    fn deliver_with(
-        &mut self,
-        serial: Option<u32>,
-        tell: impl FnOnce(&mut H, &mut dyn Clipboard) -> Flow,
-    ) -> Result<()> {
-        if self.client.closed() {
-            return Ok(());
+    fn session(&mut self) -> Session<'_, H, Client<Object>> {
+        Session {
+            client: &mut self.client,
+            handler: self.handler,
+            view: &mut self.view,
+            board: &mut self.board,
+            clock: self.clock,
+            storage: &WINDOW_STORAGE,
         }
-        let Window {
-            client,
-            handler,
-            board,
-            clock,
-            ..
-        } = self;
-        let mut clipboard = WindowClipboard::new_in(&WINDOW_STORAGE, client, board, serial, *clock);
-        let flow = tell(handler, &mut clipboard);
-        let result = clipboard.finish(|message| handler.notice(message));
-        self.after_handler(flow, result)
-    }
-
-    /// Take the same requests after input and after polling.
-    fn after_handler(&mut self, flow: Flow, result: Result<()>) -> Result<()> {
-        if td_widgets::window::finish_callback(
-            &mut self.client,
-            self.handler,
-            &mut self.board,
-            Outgoing::cancel,
-            flow,
-            result,
-        )? {
-            self.show_keys()?;
-        }
-        Ok(())
     }
 
     fn lose_focus(&mut self) -> Result<()> {
         let action = self.view.focus(false);
         self.act(action)
-    }
-
-    fn cancel_paste(&mut self, reason: Cancel) {
-        self.board
-            .cancel_paste(reason, |why| self.handler.notice(why));
-    }
-
-    /// Ends a held button without a release.
-    fn cancel_pointer(&mut self) -> Result<()> {
-        if self.view.pointer.cancel() {
-            self.deliver(Input::CancelPointer)?;
-        }
-        Ok(())
-    }
-
-    fn reset_pointer(&mut self) -> Result<()> {
-        if self.view.pointer.reset() {
-            self.deliver(Input::CancelPointer)?;
-        }
-        Ok(())
-    }
-
-    fn pointer_context(&self) -> PointerContext {
-        self.view
-            .pointer_context(self.client.entered().is_some(), self.client.input().held())
-    }
-
-    /// Tells the handler where the pointer is with no button held, or
-    /// that it no longer is: a change only.
-    fn moved(&mut self) {
-        if !self.client.closed() {
-            if let Some(at) = self.view.pointer.motion_change(self.pointer_context()) {
-                self.handler.motion(at);
-            }
-        }
-    }
-
-    /// Tells the handler where the pointer is while Control is held over
-    /// the surface, as the keyboard's synchronized state reports it while
-    /// the window has focus, or that it no longer is: a change only.
-    fn hover(&mut self) -> Result<()> {
-        if let Some(at) = self.view.pointer.hover_change(self.pointer_context()) {
-            self.deliver(Input::Hover(at))?;
-        }
-        Ok(())
-    }
-
-    /// Opens the key list from its top with the handler's keys as they
-    /// are now, then the window's own. A drag under way ends first, as
-    /// the list takes the pointer; a closed window opens nothing.
-    fn show_keys(&mut self) -> Result<()> {
-        if self.client.closed() {
-            return Ok(());
-        }
-        self.cancel_pointer()?;
-        // The cancellation callback can quit the window.
-        if self.client.closed() {
-            return Ok(());
-        }
-        if self
-            .view
-            .open_keys_in(&WINDOW_STORAGE, self.handler.keys())
-            .is_err()
-        {
-            self.handler.notice("key list storage refused");
-        }
-        self.moved();
-        Ok(())
     }
 
     fn next_theme(&mut self) {
@@ -343,17 +251,20 @@ impl<'h, H: Handler> Window<'h, H> {
 
     fn act(&mut self, action: Action<'_>) -> Result<()> {
         match action {
-            Action::Middle(x, y) => self.deliver_with(None, |handler, _| handler.middle(x, y))?,
+            Action::Middle(x, y) => self
+                .session()
+                .deliver_with(None, |handler, _| handler.middle(x, y))?,
             Action::Theme => self.next_theme(),
-            Action::OpenKeys => self.show_keys()?,
+            Action::OpenKeys => self.session().show_keys()?,
             Action::Arm(key) => self.client.arm(key, self.clock),
             Action::CancelRepeat => self.client.cancel_repeat(),
             Action::Ignore => {}
             Action::Deliver { serial, input, arm } => {
                 if matches!(input, Input::Focus(false)) {
-                    self.cancel_paste(Cancel::Focus);
+                    self.session().cancel_paste(Cancel::Focus);
                 }
-                self.deliver_with(serial, |handler, clipboard| handler.input(input, clipboard))?;
+                self.session()
+                    .deliver_with(serial, |handler, clipboard| handler.input(input, clipboard))?;
                 if let Some(key) = self.view.arm_after_input(self.client.closed(), arm) {
                     self.client.arm(key, self.clock);
                 }
@@ -404,7 +315,7 @@ impl<H: Handler> TurnTarget for Window<'_, H> {
 
     fn poll(&mut self, now: u64) -> Result<()> {
         let flow = self.handler.poll(now);
-        self.after_handler(flow, Ok(()))
+        self.session().after_handler(flow, Ok(()))
     }
 
     fn schedule_wait(&mut self, now: u64) {
@@ -427,7 +338,7 @@ impl<H: Handler> TurnTarget for Window<'_, H> {
             Incoming::into_bytes,
         ) {
             Ok(None) => {}
-            Ok(Some(payload)) => self.deliver(payload.input())?,
+            Ok(Some(payload)) => self.session().deliver(payload.input())?,
             Err(notice) => self.handler.notice(notice.render(&mut [0; 128])),
         }
         Ok(())
@@ -476,15 +387,15 @@ impl<H: Handler> App for Window<'_, H> {
                 let resize = self
                     .view
                     .bind_in(&WINDOW_STORAGE, &mut self.client, self.handler)?;
-                self.deliver(resize)?;
+                self.session().deliver(resize)?;
             }
             Handled::Configure { size, serial } => {
                 if let Some(surface) = self
                     .view
                     .configure_in(&WINDOW_STORAGE, size, |why| self.handler.notice(why))
                 {
-                    self.cancel_pointer()?;
-                    self.deliver(Input::Resize(surface))?;
+                    self.session().cancel_pointer()?;
+                    self.session().deliver(Input::Resize(surface))?;
                 }
                 self.client.acknowledge(serial)?;
             }
@@ -492,8 +403,8 @@ impl<H: Handler> App for Window<'_, H> {
             // editor drops its own: a handler that keeps the window
             // asks again.
             Handled::CloseRequested => {
-                self.cancel_paste(Cancel::Close);
-                self.deliver(Input::Close)?;
+                self.session().cancel_paste(Cancel::Close);
+                self.session().deliver(Input::Close)?;
             }
             Handled::Keyboard(event) => self.keyboard(event)?,
             Handled::Pointer(event) => self.pointer(event)?,
@@ -502,7 +413,7 @@ impl<H: Handler> App for Window<'_, H> {
             Handled::Primary(_) => {}
             Handled::Capabilities { keyboard, pointer } => {
                 if !pointer {
-                    self.reset_pointer()?;
+                    self.session().reset_pointer()?;
                 }
                 if !keyboard {
                     self.lose_focus()?;
@@ -510,7 +421,7 @@ impl<H: Handler> App for Window<'_, H> {
             }
             // The client released the data device with the seat.
             Handled::SeatRemoved => {
-                self.reset_pointer()?;
+                self.session().reset_pointer()?;
                 self.release_clipboard();
                 self.lose_focus()?;
             }
@@ -534,8 +445,7 @@ impl<H: Handler> App for Window<'_, H> {
         }
         // Whatever moved the pointer, Control, focus or the devices: the
         // motion first, then the hover.
-        self.moved();
-        self.hover()
+        self.session().update_pointer()
     }
 
     fn end_turn(&mut self, now: u64, idle: bool) -> Result<()> {
@@ -557,10 +467,9 @@ impl<H: Handler> App for Window<'_, H> {
             // A paint can advance a handler's hit targets before the file
             // write fails. Discard gestures aimed at the old frame.
             self.client.cancel_repeat();
-            self.reset_pointer()?;
-            self.cancel_paste(Cancel::Deferred);
-            self.moved();
-            self.hover()?;
+            self.session().reset_pointer()?;
+            self.session().cancel_paste(Cancel::Deferred);
+            self.session().update_pointer()?;
         }
         Ok(())
     }
