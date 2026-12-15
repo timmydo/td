@@ -13,9 +13,101 @@ pub trait FrameBuffer {
     fn parts(&mut self) -> (&mut BufferState, &Self::File);
 }
 
+/// Host operations used between buffer selection and surface commit.
+pub trait Output<F> {
+    type Error;
+    fn backing(&mut self, size: usize) -> Result<F, Self::Error>;
+    fn write(&mut self, file: &F, offset: u64, rows: &[u8]) -> Result<(), Self::Error>;
+    fn written(&mut self);
+    fn send(&mut self, id: u32, opcode: u16, words: &[u32], file: Option<&F>)
+        -> Result<(), String>;
+}
+
+pub struct Frames<B> {
+    pub presentation: Presentation,
+    buffers: Vec<B>,
+    repaint: td_draw::Repaint,
+}
+
+impl<B: FrameBuffer> Frames<B> {
+    pub fn new_in(admission: &dyn td_alloc::Reservations) -> Result<Self, String> {
+        Ok(Self {
+            presentation: Presentation::default(),
+            buffers: td_alloc::with_capacity_in(admission, crate::client::BUFFERS)
+                .map_err(|_| String::new())?,
+            repaint: td_draw::Repaint::default(),
+        })
+    }
+
+    pub fn buffers(&self) -> &[B] {
+        &self.buffers
+    }
+    pub fn buffers_mut(&mut self) -> &mut [B] {
+        &mut self.buffers
+    }
+    pub fn pixels(&self) -> &[u8] {
+        self.repaint.pixels()
+    }
+    pub fn scrub<E>(
+        &mut self,
+        zero: impl FnMut(&B::File, usize) -> Result<(), E>,
+    ) -> Result<(), E> {
+        scrub(&mut self.repaint, &mut self.buffers, zero)
+    }
+
+    /// An eligible turn can still be blocked on all three buffers. Never
+    /// start painting until the matching backing file is available.
+    pub fn present_in<T: Tag, O: Output<B::File>>(
+        &mut self,
+        admission: &dyn td_alloc::Reservations,
+        objects: &mut Objects<T>,
+        extent: (usize, usize),
+        geometry: Geometry,
+        paint: impl FnOnce(&mut [u8], bool) -> Result<td_draw::Changed, String>,
+        output: &mut O,
+    ) -> Result<bool, FrameError<O::Error>> {
+        let Some(plan) = prepare_in(
+            admission,
+            objects,
+            &mut self.buffers,
+            extent.0,
+            extent.1,
+            |id, op, words| output.send(id, op, words, None),
+        )
+        .map_err(FrameError::Message)?
+        else {
+            return Ok(false);
+        };
+        let fresh = plan
+            .new_bytes()
+            .map(|size| output.backing(size))
+            .transpose()
+            .map_err(FrameError::Backing)?;
+        let written = plan.paint_in(
+            admission,
+            &mut self.repaint,
+            &mut self.buffers,
+            fresh,
+            paint,
+            |file, offset, rows| output.write(file, offset, rows),
+        )?;
+        output.written();
+        written
+            .submit_in(
+                admission,
+                objects,
+                &mut self.presentation,
+                geometry,
+                |id, op, words, file| output.send(id, op, words, file),
+            )
+            .map_err(FrameError::Message)?;
+        Ok(true)
+    }
+}
+
 /// A reusable index refers to the current pool only. Consume the plan
 /// before mutating the pool again.
-pub struct FramePlan {
+struct FramePlan {
     surface: td_draw::Surface,
     layout: Layout,
     reusable: Option<usize>,
@@ -28,7 +120,7 @@ enum Target<F> {
 
 /// Hold the pool exclusively until submission so the written file
 /// cannot be replaced or attached by another frame.
-pub struct Written<'a, B: FrameBuffer> {
+struct Written<'a, B: FrameBuffer> {
     buffers: &'a mut Vec<B>,
     target: Target<B::File>,
     layout: Layout,
@@ -39,7 +131,7 @@ pub struct Written<'a, B: FrameBuffer> {
 impl<B: FrameBuffer> Written<'_, B> {
     /// Publish a fresh buffer only after all pixel writes succeeded. Keep
     /// the frame stamp even if the commit fails, but never attach on error.
-    pub fn submit_in<T: Tag>(
+    fn submit_in<T: Tag>(
         self,
         admission: &dyn td_alloc::Reservations,
         objects: &mut Objects<T>,
@@ -90,19 +182,20 @@ impl<B: FrameBuffer> Written<'_, B> {
 }
 
 #[derive(Debug)]
-pub enum PaintFailure<E> {
-    Paint(String),
+pub enum FrameError<E> {
+    Message(String),
+    Backing(E),
     Update(td_draw::UpdateError<E>),
 }
 
 impl FramePlan {
-    pub fn new_bytes(&self) -> Option<usize> {
+    fn new_bytes(&self) -> Option<usize> {
         self.reusable.is_none().then(|| self.layout.bytes())
     }
 
     /// A failed write may have modified any prefix. Invalidate both
     /// histories so the next attempt repaints and writes every row.
-    pub fn paint_in<'a, B: FrameBuffer, E>(
+    fn paint_in<'a, B: FrameBuffer, E>(
         self,
         admission: &dyn td_alloc::Reservations,
         repaint: &mut td_draw::Repaint,
@@ -110,9 +203,9 @@ impl FramePlan {
         fresh: Option<B::File>,
         paint: impl FnOnce(&mut [u8], bool) -> Result<td_draw::Changed, String>,
         mut write: impl FnMut(&B::File, u64, &[u8]) -> Result<(), E>,
-    ) -> Result<Written<'a, B>, PaintFailure<E>> {
+    ) -> Result<Written<'a, B>, FrameError<E>> {
         let error =
-            |why| PaintFailure::Paint(td_alloc::string_in(admission, why).unwrap_or_default());
+            |why| FrameError::Message(td_alloc::string_in(admission, why).unwrap_or_default());
         let (state, file) = match (self.reusable, fresh.as_ref()) {
             (None, Some(file)) => (None, file),
             (Some(index), None) => {
@@ -129,8 +222,8 @@ impl FramePlan {
             repaint
                 .paint_in(admission, self.surface, paint)
                 .map_err(|why| match why {
-                    td_draw::PaintError::Paint(message) => PaintFailure::Paint(message),
-                    td_draw::PaintError::Storage => PaintFailure::Paint(String::new()),
+                    td_draw::PaintError::Paint(message) => FrameError::Message(message),
+                    td_draw::PaintError::Storage => FrameError::Message(String::new()),
                     td_draw::PaintError::FrameCount => error("frame count"),
                     td_draw::PaintError::Surface(_) => error("frame size"),
                 })?;
@@ -140,7 +233,7 @@ impl FramePlan {
             if let Some(state) = state {
                 state.invalidate();
             }
-            return Err(PaintFailure::Update(why));
+            return Err(FrameError::Update(why));
         }
         Ok(Written {
             buffers,
@@ -155,7 +248,7 @@ impl FramePlan {
     }
 }
 
-pub fn prepare_in<B: FrameBuffer, T: Tag>(
+fn prepare_in<B: FrameBuffer, T: Tag>(
     admission: &dyn td_alloc::Reservations,
     objects: &mut Objects<T>,
     buffers: &mut Vec<B>,
@@ -194,7 +287,7 @@ pub fn prepare_in<B: FrameBuffer, T: Tag>(
 
 /// Attempt every scrub, retaining the first error. Busy buffers remain
 /// pending until release or final cleanup.
-pub fn scrub<B: FrameBuffer, E>(
+fn scrub<B: FrameBuffer, E>(
     repaint: &mut td_draw::Repaint,
     buffers: &mut [B],
     mut zero: impl FnMut(&B::File, usize) -> Result<(), E>,
@@ -280,6 +373,68 @@ mod tests {
         fn parts(&mut self) -> (&mut BufferState, &u32) {
             (&mut self.state, &self.id)
         }
+    }
+
+    #[test]
+    fn a_full_pool_does_no_work_until_release_and_then_reuses_storage() {
+        #[derive(Default)]
+        struct Sink {
+            opened: u32,
+            written: u32,
+            sent: u32,
+        }
+        impl Output<u32> for Sink {
+            type Error = ();
+            fn backing(&mut self, size: usize) -> Result<u32, ()> {
+                assert_eq!(size, 16);
+                self.opened += 1;
+                Ok(11 + (self.opened - 1) * 3)
+            }
+            fn write(&mut self, _: &u32, _: u64, _: &[u8]) -> Result<(), ()> {
+                Ok(())
+            }
+            fn written(&mut self) {
+                self.written += 1;
+            }
+            fn send(&mut self, _: u32, _: u16, _: &[u32], _: Option<&u32>) -> Result<(), String> {
+                self.sent += 1;
+                Ok(())
+            }
+        }
+        let storage = td_alloc::Alloc::UNLIMITED;
+        assert!(Frames::<Memory>::new_in(&td_alloc::Alloc::new(0)).is_err());
+        let mut frames = Frames::<Memory>::new_in(&storage).unwrap();
+        let mut objects = Objects::<bool>::default();
+        let mut sink = Sink::default();
+        let mut painted = 0;
+        for turn in 0..5 {
+            if turn == 4 {
+                release(frames.buffers_mut(), 11, |_, _| Ok::<_, ()>(())).unwrap();
+            }
+            let submitted = frames
+                .present_in(
+                    &storage,
+                    &mut objects,
+                    (2, 2),
+                    Geometry::new(2, 2).unwrap(),
+                    |_, _| {
+                        painted += 1;
+                        Ok(td_draw::Changed::All)
+                    },
+                    &mut sink,
+                )
+                .unwrap();
+            assert_eq!(submitted, turn != 3);
+            if submitted {
+                let id = frames.presentation.callback.unwrap();
+                frames.presentation.complete(&mut objects, id).unwrap();
+            }
+        }
+        assert_eq!(
+            (sink.opened, painted, sink.written, sink.sent),
+            (3, 4, 4, 29)
+        );
+        assert_eq!(frames.presentation.presented, Some(11));
     }
 
     #[test]
@@ -409,7 +564,7 @@ mod tests {
         );
         assert!(matches!(
             result,
-            Err(PaintFailure::Update(td_draw::UpdateError::Write(9)))
+            Err(FrameError::Update(td_draw::UpdateError::Write(9)))
         ));
         assert_eq!(offsets, [0, 24]);
         assert_eq!(buffers.first().unwrap().state.held(), None);

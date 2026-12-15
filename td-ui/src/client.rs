@@ -29,7 +29,7 @@ use td_widgets::client::{
 };
 use td_widgets::frames::{self, FrameBuffer, ReleaseError};
 use td_widgets::present::{
-    cursor_action, BufferState, CursorAction, CursorImage, Geometry, Layout, Presentation, Retry,
+    cursor_action, BufferState, CursorAction, CursorImage, Geometry, Layout, Retry,
 };
 
 static EVENT_STORAGE: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
@@ -181,9 +181,7 @@ pub struct Client<T: Tag> {
     connection: Connection,
     globals: Globals,
     objects: Objects<T>,
-    buffers: Vec<Buffer>,
-    repaint: td_draw::Repaint,
-    presentation: Presentation,
+    frames: frames::Frames<Buffer>,
     surface: SurfaceState,
     cursor_image: Option<CursorImage>,
     seat: Seat,
@@ -193,6 +191,35 @@ pub struct Client<T: Tag> {
     pool_diagnostics: td_alloc::Alloc,
     frame_retry: PoolRetry,
     cursor_retry: PoolRetry,
+}
+
+struct FrameOutput<'a> {
+    connection: &'a mut Connection,
+    retry: &'a mut PoolRetry,
+    directory: &'a std::path::Path,
+}
+
+impl frames::Output<File> for FrameOutput<'_> {
+    type Error = PoolError;
+
+    fn backing(&mut self, size: usize) -> std::result::Result<File, PoolError> {
+        self.retry.backing(self.directory, size)
+    }
+    fn write(
+        &mut self,
+        file: &File,
+        offset: u64,
+        rows: &[u8],
+    ) -> std::result::Result<(), PoolError> {
+        write_pixels(file, rows, offset, "write Wayland frame")
+    }
+    fn written(&mut self) {
+        self.retry.timer.clear();
+    }
+    fn send(&mut self, id: u32, opcode: u16, words: &[u32], file: Option<&File>) -> Result<()> {
+        self.connection
+            .words_with(&EVENT_STORAGE, id, opcode, words, file)
+    }
 }
 
 #[derive(Default)]
@@ -301,10 +328,7 @@ impl<T: Tag> Client<T> {
             connection: Connection::new(stream)?,
             globals: Globals::default(),
             objects: Objects::default(),
-            buffers: td_alloc::with_capacity_in(&EVENT_STORAGE, BUFFERS)
-                .map_err(|_| String::new())?,
-            repaint: td_draw::Repaint::default(),
-            presentation: Presentation::default(),
+            frames: frames::Frames::new_in(&EVENT_STORAGE)?,
             surface: Default::default(),
             pool_diagnostics,
             frame_retry: PoolRetry::default(),
@@ -838,7 +862,7 @@ impl<T: Tag> Client<T> {
     /// Acknowledges a configure after its size was applied.
     pub fn acknowledge(&mut self, serial: u32) -> Result<()> {
         self.connection.words(XDG_SURFACE, 4, &[serial])?;
-        self.presentation.configured = true;
+        self.frames.presentation.configured = true;
         Ok(())
     }
 
@@ -855,12 +879,12 @@ impl<T: Tag> Client<T> {
 
     /// The buffer the last `present` attached, until another replaces it.
     pub fn presented(&self) -> Option<u32> {
-        self.presentation.presented
+        self.frames.presentation.presented
     }
 
     /// At least one configure was acknowledged.
     pub fn configured(&self) -> bool {
-        self.presentation.configured
+        self.frames.presentation.configured
     }
 
     /// Test support, public because a consumer's tests are another crate:
@@ -868,35 +892,35 @@ impl<T: Tag> Client<T> {
     /// consumer's tests can check what it refuses until then.
     #[doc(hidden)]
     pub fn unconfigure(&mut self) {
-        self.presentation.configured = false;
+        self.frames.presentation.configured = false;
     }
 
     /// `run` returns once this is set.
     pub fn closed(&self) -> bool {
-        self.presentation.closed
+        self.frames.presentation.closed
     }
 
     /// Ends the window. A buffer a scrub left for its release is zeroed
     /// now: no release will come, and the window no longer shows it.
     pub fn close(&mut self) {
-        self.presentation.closed = true;
-        for buffer in &mut self.buffers {
+        self.frames.presentation.closed = true;
+        for buffer in self.frames.buffers_mut() {
             buffer.finish_scrub();
         }
     }
 
     /// The outstanding frame callback, if a presented frame awaits it.
     pub fn frame_callback(&self) -> Option<u32> {
-        self.presentation.callback
+        self.frames.presentation.callback
     }
 
     pub fn buffers(&self) -> &[Buffer] {
-        &self.buffers
+        self.frames.buffers()
     }
 
     /// The bytes of the last painted frame.
     pub fn pixels(&self) -> &[u8] {
-        self.repaint.pixels()
+        self.frames.pixels()
     }
 
     /// The cursor surface and buffer ids once the pointer image exists.
@@ -906,7 +930,7 @@ impl<T: Tag> Client<T> {
 
     /// Keep an already mapped session alive when local frame storage fills.
     pub fn retry_live_pool_writes(&mut self) {
-        self.presentation.retry_live_pools = true;
+        self.frames.presentation.retry_live_pools = true;
     }
 
     pub(crate) fn frame_deferred(&self) -> bool {
@@ -953,7 +977,7 @@ impl<T: Tag> Client<T> {
                     &self.pool_diagnostics,
                     error,
                     &self.temporary,
-                    self.presentation.may_retry(),
+                    self.frames.presentation.may_retry(),
                 )
             }
         };
@@ -975,7 +999,8 @@ impl<T: Tag> Client<T> {
     /// Whether `present` can submit now: configured, XRGB advertised, no
     /// frame callback outstanding, not closed.
     pub fn can_present(&self) -> bool {
-        self.presentation
+        self.frames
+            .presentation
             .ready(self.surface.xrgb, &self.frame_retry.timer, Instant::now)
     }
 
@@ -1027,72 +1052,41 @@ impl<T: Tag> Client<T> {
         if !self.can_present() {
             return Ok(false);
         }
-        let Some(plan) = frames::prepare_in(
+        let result = self.frames.present_in(
             &EVENT_STORAGE,
             &mut self.objects,
-            &mut self.buffers,
-            width,
-            height,
-            |id, op, words| self.connection.words(id, op, words),
-        )?
-        else {
-            return Ok(false);
-        };
-        let fresh = if let Some(size) = plan.new_bytes() {
-            match self.frame_retry.backing(&self.temporary, size) {
-                Ok(file) => Some(file),
-                Err(error) => {
-                    self.frame_retry.failed(
-                        &self.pool_diagnostics,
-                        error,
-                        &self.temporary,
-                        self.presentation.may_retry(),
-                    )?;
-                    return Ok(false);
-                }
-            }
-        } else {
-            None
-        };
-        let written = match plan.paint_in(
-            &EVENT_STORAGE,
-            &mut self.repaint,
-            &mut self.buffers,
-            fresh,
-            paint,
-            |file, offset, rows| write_pixels(file, rows, offset, "write Wayland frame"),
-        ) {
-            Ok(written) => written,
-            Err(frames::PaintFailure::Paint(message)) => return Err(message),
-            Err(frames::PaintFailure::Update(error)) => {
-                let error = match error {
-                    td_draw::UpdateError::Raster => PoolError::Other("raster rows"),
-                    td_draw::UpdateError::Write(error) => error,
-                };
-                self.frame_retry.failed(
-                    &self.pool_diagnostics,
-                    error,
-                    &self.temporary,
-                    self.presentation.may_retry(),
-                )?;
-                return Ok(false);
-            }
-        };
-        self.frame_retry.timer.clear();
-        written.submit_in(
-            &EVENT_STORAGE,
-            &mut self.objects,
-            &mut self.presentation,
+            (width, height),
             geometry,
-            |id, opcode, words, right| {
-                self.connection
-                    .words_with(&EVENT_STORAGE, id, opcode, words, right)
+            paint,
+            &mut FrameOutput {
+                connection: &mut self.connection,
+                retry: &mut self.frame_retry,
+                directory: &self.temporary,
             },
+        );
+        let error = match result {
+            Ok(submitted) => {
+                if submitted {
+                    self.connection.set_startup_deadline(None);
+                }
+                return Ok(submitted);
+            }
+            Err(frames::FrameError::Message(message)) => return Err(message),
+            Err(
+                frames::FrameError::Backing(error)
+                | frames::FrameError::Update(td_draw::UpdateError::Write(error)),
+            ) => error,
+            Err(frames::FrameError::Update(td_draw::UpdateError::Raster)) => {
+                PoolError::Other("raster rows")
+            }
+        };
+        self.frame_retry.failed(
+            &self.pool_diagnostics,
+            error,
+            &self.temporary,
+            self.frames.presentation.may_retry(),
         )?;
-        // Occluded surfaces may receive no callback until visible. Only the
-        // initial handshake and submission have a deadline.
-        self.connection.set_startup_deadline(None);
-        Ok(true)
+        Ok(false)
     }
 
     /// Zeroes the frames kept, as a lock asks: the raster's pixels with
@@ -1100,7 +1094,8 @@ impl<T: Tag> Client<T> {
     /// now; a buffer still attached is zeroed when it is released. Copies
     /// the compositor made of a frame are its own.
     pub fn scrub_frames(&mut self) -> Result<()> {
-        frames::scrub(&mut self.repaint, &mut self.buffers, zero)
+        self.frames
+            .scrub(zero)
             .map_err(|e| e.into_message(&self.pool_diagnostics, &self.temporary))
     }
 
@@ -1173,7 +1168,7 @@ impl<T: Tag> Client<T> {
                 &EVENT_STORAGE,
                 message,
                 self.seat.id,
-                self.presentation.callback,
+                self.frames.presentation.callback,
                 self.surface.prefer_buffer_scale,
             )? {
                 ObjectEvent::Ignore => Ok(Handled::Done),
@@ -1188,17 +1183,20 @@ impl<T: Tag> Client<T> {
                     Ok(Handled::Done)
                 }
                 ObjectEvent::FrameDone => {
-                    self.presentation
+                    self.frames
+                        .presentation
                         .complete(&mut self.objects, id)
                         .map_err(event_error)?;
                     Ok(Handled::FrameDone)
                 }
                 ObjectEvent::BufferRelease => {
-                    frames::release(&mut self.buffers, id, zero).map_err(|error| match error {
-                        ReleaseError::Missing => event_error("missing buffer"),
-                        ReleaseError::Duplicate => event_error("duplicate buffer release"),
-                        ReleaseError::Zero(e) => {
-                            e.into_message(&self.pool_diagnostics, &self.temporary)
+                    frames::release(self.frames.buffers_mut(), id, zero).map_err(|error| {
+                        match error {
+                            ReleaseError::Missing => event_error("missing buffer"),
+                            ReleaseError::Duplicate => event_error("duplicate buffer release"),
+                            ReleaseError::Zero(e) => {
+                                e.into_message(&self.pool_diagnostics, &self.temporary)
+                            }
                         }
                     })?;
                     Ok(Handled::Done)
@@ -1306,7 +1304,7 @@ pub fn run<A: App>(app: &mut A) -> Result<()> {
         .set_startup_deadline(Some(Instant::now() + INITIAL_DEADLINE));
     client.connection.words(DISPLAY, 1, &[REGISTRY])?;
     client.connection.words(DISPLAY, 0, &[SYNC])?;
-    while !app.client().presentation.closed {
+    while !app.client().frames.presentation.closed {
         app.client().connection.budget(WRITE_DEADLINE)?;
         app.client().connection.set_wait(IDLE_WAIT);
         dispatch.begin_turn();
@@ -1330,7 +1328,7 @@ pub fn run<A: App>(app: &mut A) -> Result<()> {
                 .ok_or_else(|| event_error("missing Wayland event"))?;
             app.tick(now()?)?;
             app.event(message)?;
-            if app.client().presentation.closed {
+            if app.client().frames.presentation.closed {
                 break;
             }
         }
@@ -1343,7 +1341,7 @@ pub fn run<A: App>(app: &mut A) -> Result<()> {
         let client = app.client();
         let next = dispatch
             .finish_turn(
-                client.presentation.closed,
+                client.frames.presentation.closed,
                 client.connection.wait(),
                 IDLE_WAIT,
                 [client.frame_retry.timer, client.cursor_retry.timer],
@@ -1410,7 +1408,7 @@ mod tests {
         let (stream, _peer) = UnixStream::pair().unwrap();
         let mut ordinary = Client::<Never>::new(stream, directory.to_owned()).unwrap();
         ordinary.surface.xrgb = true;
-        ordinary.presentation.configured = true;
+        ordinary.frames.presentation.configured = true;
         assert_eq!(
             ordinary.present(2, 2, &mut |_| Ok(())).unwrap_err(),
             expected
@@ -1426,14 +1424,14 @@ mod tests {
             )
             .unwrap();
             client.surface.xrgb = true;
-            client.presentation.configured = true;
+            client.frames.presentation.configured = true;
             let message = client.present(2, 2, &mut |_| Ok(())).unwrap_err();
             let direct =
                 crate::wayland::backing_file_in(&td_alloc::Alloc::new(attempts), directory, 16)
                     .unwrap_err();
             assert_eq!(direct, message);
-            assert!(client.buffers.is_empty());
-            assert!(client.presentation.presented.is_none());
+            assert!(client.buffers().is_empty());
+            assert!(client.frames.presentation.presented.is_none());
             if !message.is_empty() {
                 assert_eq!(message, expected);
                 assert!(attempts > 0);
@@ -1451,7 +1449,7 @@ mod tests {
             let (stream, _peer) = UnixStream::pair().unwrap();
             let mut client = Client::<Never>::new(stream, std::env::temp_dir()).unwrap();
             client.surface.xrgb = true;
-            client.presentation.configured = true;
+            client.frames.presentation.configured = true;
             for _ in 0..3 {
                 assert!(client
                     .present(2, 2, &mut |pixels| {
@@ -1468,7 +1466,7 @@ mod tests {
             }
             for index in 0..2 {
                 let release = Message {
-                    object: client.buffers[index].id,
+                    object: client.frames.buffers_mut()[index].id,
                     opcode: 0,
                     payload: Vec::new(),
                 };
@@ -1478,20 +1476,20 @@ mod tests {
                 .write(true)
                 .open("/dev/full")
                 .unwrap();
-            let original = std::mem::replace(&mut client.buffers[0].file, full);
+            let original = std::mem::replace(&mut client.frames.buffers_mut()[0].file, full);
             assert!(client.scrub_frames().is_err());
-            client.buffers[0].file = original;
+            client.frames.buffers_mut()[0].file = original;
             let pixels = |b: &Buffer| {
                 let mut pixels = [9; 16];
                 b.file.read_exact_at(&mut pixels, 0).unwrap();
                 pixels
             };
-            assert_eq!(pixels(&client.buffers[1]), [0; 16]);
-            assert_eq!(pixels(&client.buffers[2]), [9; 16]);
-            let attached = client.buffers[2].file.try_clone().unwrap();
+            assert_eq!(pixels(&client.frames.buffers_mut()[1]), [0; 16]);
+            assert_eq!(pixels(&client.frames.buffers_mut()[2]), [9; 16]);
+            let attached = client.frames.buffers_mut()[2].file.try_clone().unwrap();
             if explicit_close {
                 client.close();
-                for buffer in &client.buffers {
+                for buffer in client.buffers() {
                     assert_eq!(pixels(buffer), [0; 16]);
                 }
             }
@@ -1514,7 +1512,7 @@ mod tests {
             )
             .unwrap();
             client.surface.xrgb = true;
-            client.presentation.configured = true;
+            client.frames.presentation.configured = true;
             assert!(client.present(2, 2, &mut |_| Ok(())).unwrap());
             client.temporary = directory.to_owned();
             client.seat.pointer = Some(client.allocate_kind(Kind::Pointer).unwrap());
@@ -1523,7 +1521,7 @@ mod tests {
             {
                 let cursor = client.show_cursor().unwrap_err();
                 assert_eq!(cursor.contains("create Wayland pool"), attempts > 0);
-                let buffer = &mut client.buffers[0];
+                let buffer = &mut client.frames.buffers_mut()[0];
                 buffer.file = std::fs::OpenOptions::new()
                     .write(true)
                     .open("/dev/full")
@@ -1543,7 +1541,7 @@ mod tests {
                 );
                 client.pool_diagnostics = td_alloc::Alloc::new(1);
                 client.close();
-                assert!(!client.buffers[0].state.available());
+                assert!(!client.frames.buffers_mut()[0].state.available());
                 assert!(td_alloc::Reservations::admit_allocation(&client.pool_diagnostics).is_ok());
             }
         }
@@ -1583,7 +1581,7 @@ mod tests {
                 .unwrap();
         client.retry_live_pool_writes();
         client.surface.xrgb = true;
-        client.presentation.configured = true;
+        client.frames.presentation.configured = true;
         assert!(client
             .present(2, 2, &mut |p| {
                 p.fill(1);
@@ -1591,13 +1589,16 @@ mod tests {
             })
             .unwrap());
         let original = client.presented();
-        client.presentation.callback = None;
-        assert!(client.buffers[0].state.release(|| Ok::<_, ()>(())).unwrap());
+        client.frames.presentation.callback = None;
+        assert!(client.frames.buffers_mut()[0]
+            .state
+            .release(|| Ok::<_, ()>(()))
+            .unwrap());
         let full = std::fs::OpenOptions::new()
             .write(true)
             .open("/dev/full")
             .unwrap();
-        let file = std::mem::replace(&mut client.buffers[0].file, full);
+        let file = std::mem::replace(&mut client.frames.buffers_mut()[0].file, full);
         client.pool_diagnostics = td_alloc::Alloc::new(1);
         assert!(!{
             client.present(2, 2, &mut |p| {
@@ -1608,10 +1609,10 @@ mod tests {
         .unwrap());
         assert!(td_alloc::Reservations::admit_allocation(&client.pool_diagnostics).is_ok());
         assert_eq!(client.presented(), original);
-        assert!(client.presentation.callback.is_none());
+        assert!(client.frames.presentation.callback.is_none());
         assert!(!client.can_present());
-        assert!(client.buffers[0].state.held().is_none());
-        client.buffers[0].file = file;
+        assert!(client.frames.buffers_mut()[0].state.held().is_none());
+        client.frames.buffers_mut()[0].file = file;
         client.frame_retry.timer.defer(|_| Instant::now());
         assert!(client
             .present_changed(2, 2, &mut |p, held| {
@@ -1621,7 +1622,7 @@ mod tests {
             })
             .unwrap());
         let mut contents = [0; 16];
-        client.buffers[0]
+        client.frames.buffers_mut()[0]
             .file
             .read_exact_at(&mut contents, 0)
             .unwrap();
@@ -1682,7 +1683,7 @@ mod tests {
         let mut handler = Presses::default();
         let (socket, _peer) = UnixStream::pair().unwrap();
         let mut w = Window::new(&mut handler, socket, std::env::temp_dir()).unwrap();
-        w.client().presentation.configured = true;
+        w.client().frames.presentation.configured = true;
         w.client().surface.xrgb = true;
         let pointer = w.client().allocate_kind(Kind::Pointer).unwrap();
         w.client().seat.pointer = Some(pointer);
@@ -1691,15 +1692,15 @@ mod tests {
         w.draw().unwrap();
         let callback = w.client().frame_callback().unwrap();
         w.event(message(callback, 0, &[0])).unwrap();
-        let id = w.client().buffers[0].id;
+        let id = w.client().frames.buffers_mut()[0].id;
         w.event(message(id, 0, &[])).unwrap();
         let full = File::options().write(true).open("/dev/full").unwrap();
-        let original = std::mem::replace(&mut w.client().buffers[0].file, full);
+        let original = std::mem::replace(&mut w.client().frames.buffers_mut()[0].file, full);
         w.draw().unwrap();
         assert!(w.client().frame_deferred());
         w.event(press()).unwrap();
         assert_eq!(w.handler().0, 0);
-        w.client().buffers[0].file = original;
+        w.client().frames.buffers_mut()[0].file = original;
         w.client().frame_retry.timer.defer(|_| Instant::now());
         w.draw().unwrap();
         w.event(press()).unwrap();
