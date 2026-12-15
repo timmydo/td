@@ -1,6 +1,7 @@
 //! Local protected main and operator integration policy.
 use super::*;
 mod jobs;
+pub(crate) use jobs::worker;
 mod land;
 mod mirror;
 mod queue;
@@ -68,11 +69,18 @@ fn apply(db: &mut Db<'_>, name: &str, args: &[Arg<'_>]) -> Result<(), Failure> {
 
 fn program_args(
     mut args: impl Iterator<Item = OsString>,
-    mut visit: impl FnMut(OsString) -> Result<(), Failure>,
+    visit: impl FnMut(OsString) -> Result<(), Failure>,
 ) -> Result<(), Failure> {
     if args.next().as_deref() != Some(std::ffi::OsStr::new("--")) {
         return Err(Failure::Usage);
     }
+    program_words(args, visit)
+}
+
+fn program_words(
+    args: impl Iterator<Item = OsString>,
+    mut visit: impl FnMut(OsString) -> Result<(), Failure>,
+) -> Result<(), Failure> {
     let mut count = 0;
     for arg in args {
         if count >= 32 || arg.len() > 1024 || (count == 0 && !Path::new(&arg).is_absolute()) {
@@ -132,7 +140,13 @@ pub(crate) fn run(
     }
     if matches!(
         command,
-        "check-queue" | "run-check" | "retry-check" | "claim-check" | "complete-check" | "job-log"
+        "serve-check"
+            | "check-queue"
+            | "run-check"
+            | "retry-check"
+            | "claim-check"
+            | "complete-check"
+            | "job-log"
     ) {
         return jobs::run(admission, command, path, args, out);
     }

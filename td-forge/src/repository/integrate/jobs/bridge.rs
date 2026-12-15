@@ -2,12 +2,20 @@
 use super::*;
 use std::process::{Command, Stdio};
 
-struct Report {
+#[derive(PartialEq)]
+pub(super) struct Report {
     verdict: &'static str,
     evidence: [u8; 32],
 }
 
-fn read(mut input: impl Read, id: Id) -> Option<Report> {
+impl Report {
+    pub(super) fn send(&self, id: Id, mut out: impl Write) -> io::Result<()> {
+        writeln!(out, "{id} {} {}", self.verdict, Id::Sha256(self.evidence))?;
+        out.flush()
+    }
+}
+
+pub(super) fn read(mut input: impl Read, id: Id) -> Option<Report> {
     let mut bytes = [0; 135];
     input.read_exact(&mut bytes).ok()?;
     crate::require_eof(input).ok()?;
@@ -70,9 +78,23 @@ pub(super) fn dispatch(
     program: &[OsString],
     job: Job<'_>,
     bundle: Vec<u8>,
-    mut out: impl Write,
+    out: impl Write,
 ) -> Result<(), Failure> {
     let id = Id::Sha256(job.id);
+    let report = execute(program, id, |mut stream| {
+        job.write(&mut stream)?;
+        stream.write_all(&bundle)?;
+        drop(bundle);
+        Ok(())
+    })?;
+    record(path, job, report, out)
+}
+
+pub(super) fn execute(
+    program: &[OsString],
+    id: Id,
+    send: impl FnOnce(std::process::ChildStdin) -> io::Result<()>,
+) -> Result<Report, Failure> {
     let failure = || Failure::CheckTransport(id);
     let (bin, args) = program.split_first().ok_or_else(failure)?;
     let mut child = Command::new(bin)
@@ -85,11 +107,7 @@ pub(super) fn dispatch(
         .spawn()
         .map_err(|_| failure())?;
     let result = (|| {
-        let mut stream = child.stdin.take()?;
-        job.write(&mut stream).ok()?;
-        stream.write_all(&bundle).ok()?;
-        drop(stream);
-        drop(bundle);
+        send(child.stdin.take()?).ok()?;
         read(child.stdout.take()?, id)
     })();
     if result.is_none() {
@@ -98,7 +116,16 @@ pub(super) fn dispatch(
     if !child.wait().map_err(|_| failure())?.success() {
         return Err(failure());
     }
-    let report = result.ok_or_else(failure)?;
+    result.ok_or_else(failure)
+}
+
+pub(super) fn record(
+    path: &Path,
+    job: Job<'_>,
+    report: Report,
+    out: impl Write,
+) -> Result<(), Failure> {
+    let id = Id::Sha256(job.id);
     finish(
         path,
         Some(job.queue),
@@ -112,14 +139,9 @@ pub(super) fn dispatch(
             "td-forge: could not confirm job {id}, inspect job-log"
         );
     })?;
-    writeln!(
-        out,
-        "{id} {} {}",
-        report.verdict,
-        Id::Sha256(report.evidence)
-    )
-    .and_then(|_| out.flush())
-    .map_err(|e| Failure::CheckDelivered(id, e))
+    report
+        .send(id, out)
+        .map_err(|e| Failure::CheckDelivered(id, e))
 }
 
 #[cfg(test)]

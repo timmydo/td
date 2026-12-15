@@ -4,6 +4,9 @@ use std::{
     io::{self, Read},
 };
 fn main() {
+    if env::args().nth(1).as_deref() == Some("peer") {
+        return peer(&env::args().nth(2).unwrap());
+    }
     assert!(env::vars_os().next().is_none());
     assert_eq!(env::current_dir().unwrap(), std::path::Path::new("/"));
     let mut args = env::args().skip(1);
@@ -46,5 +49,54 @@ fn main() {
         "short" => print!("{id} pass {proof}"),
         "long" => println!("{id} pass {}", proof.repeat(100)),
         _ => println!("{id} {mode} {proof}"),
+    }
+}
+
+fn peer(mode: &str) {
+    use std::io::Write;
+    let mut input = io::stdin().lock();
+    let mut hello = [0; 49];
+    input.read_exact(&mut hello).unwrap();
+    let mut output = io::stdout().lock();
+    output.write_all(b"td-forge check 1\n").unwrap();
+    if mode == "idle-exit" {
+        output.write_all(&[0, 0]).unwrap();
+        output.flush().unwrap();
+        std::process::exit(2);
+    }
+    let id = "c".repeat(64);
+    let line = format!(
+        "{id} full t topic pin src through against result tree scope {} key 1 0 -\n",
+        "a".repeat(64)
+    );
+    let data = if mode == "bad" {
+        b"X v3 git bundle\n"
+    } else {
+        b"# v3 git bundle\n"
+    };
+    output
+        .write_all(&(line.len() as u16).to_be_bytes())
+        .unwrap();
+    output
+        .write_all(&(data.len() as u64).to_be_bytes())
+        .unwrap();
+    output.write_all(line.as_bytes()).unwrap();
+    if mode == "short" {
+        return;
+    }
+    output.write_all(data).unwrap();
+    output.flush().unwrap();
+    let mut report = String::new();
+    input.read_to_string(&mut report).unwrap();
+    if mode == "mismatch" {
+        report = report.replace("pass", "fail");
+    }
+    if mode == "extra" {
+        report.push('x');
+    }
+    output.write_all(report.as_bytes()).unwrap();
+    output.flush().unwrap();
+    if mode == "exit" {
+        std::process::exit(2);
     }
 }

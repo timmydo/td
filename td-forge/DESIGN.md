@@ -955,6 +955,46 @@ stops the process. Reconcile any outstanding jobs before replacing
 them. A restart skips live claims. Multiple processes can share one
 protected queue.
 
+### Outbound check workers
+
+A trusted builder can volunteer one slot without accepting inbound
+connections. The forge operator binds an authenticated transport
+session to `serve-check REPO IDENTITY SUITE`. Fix these arguments
+on the forge. Only enroll builders trusted to see this repository's
+private submissions and attest checks for the configured suite. The
+session authorizes one claim and a verdict for that job only. A
+contributor or an untrusted checkout cannot hold this authority.
+
+Run `work-checks SUITE once|SECONDS -- RUNNER [ARG ...] --connect
+TRANSPORT [ARG ...]` on the builder. Each program follows the
+check transport argument bounds. The reserved word `--connect`
+ends the runner arguments. The transport inherits the local service
+environment and directory. Use it to connect to the fixed endpoint,
+for example over SSH. The runner gets the same empty environment,
+working directory and private job stream as the trusted bridge.
+Require the same isolation and independent report retention. No
+checkout, runner or transport is selected by the submitted branch.
+The client needs no forge storage or database role.
+
+The client sends ASCII `td-forge check 1` and LF followed by the
+32 raw suite bytes. Require that suite before automatic preparation.
+Claim at most one eligible job using the same rules as `run-check`.
+The response starts with the same magic line and a big-endian u16
+job line length. Zero means idle and EOF. Otherwise send a big-endian
+u64 bundle size, the exact job line including LF (at most 2048 bytes)
+and the bundle (pack limit plus at most 512 bytes). Check framing,
+job ID and suite before invoking the runner. The runner must validate
+all pinned inputs and verify the report. Send its validated result
+line and close the request. The forge requires EOF before recording
+and echoes the recorded result. Require a matching receipt, EOF and
+successful transport exit before printing the result locally.
+
+A continuous worker sleeps 1 to 3600 seconds between polls. Stop on
+errors and use a supervisor for restart, deadlines and process group
+cleanup. A disconnect can strand a running claim or lose the receipt.
+Inspect both logs before replacing any attempt. The builder cannot
+retry or choose a job, approve, publish or change policy.
+
 ### Approval
 
 `candidate-status REPO TICKET` reads one snapshot and prints

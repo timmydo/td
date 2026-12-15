@@ -1,6 +1,8 @@
 //! Only the trusted operator can claim or attest check work.
 use super::*;
 mod bridge;
+mod pull;
+pub(crate) use pull::worker;
 
 struct Retry {
     ticket: [u8; 32],
@@ -113,8 +115,14 @@ impl Job<'_> {
     }
 }
 
+enum Route<'a> {
+    Program(&'a [OsString]),
+    Worker(&'a [u8]),
+}
+
 enum Dispatch<'a> {
     Print,
+    Offer,
     One(&'a [OsString]),
     AllFull(&'a [OsString]),
     AllRecords(&'a [OsString]),
@@ -169,7 +177,7 @@ fn claim(
             continue;
         };
         let program = match dispatch {
-            Dispatch::Print => None,
+            Dispatch::Print | Dispatch::Offer => None,
             Dispatch::One(argv) => Some(argv),
             Dispatch::AllFull(argv) if prerequisite.is_none() => Some(argv),
             Dispatch::AllRecords(argv) if prerequisite.is_some() => Some(argv),
@@ -187,10 +195,16 @@ fn claim(
             prepared,
             prerequisite,
         };
-        let input = if let Some(program) = program {
+        let mut buf = [0; pull::HEADER];
+        let input = if !matches!(dispatch, Dispatch::Print) {
             match Ticket::load(admission, path, &prepared.ticket, |_, _, _, _, _| Ok(())) {
                 Ok((ticket, selected, ())) => {
-                    Some((program, bridge::prepare(admission, ticket, selected)?))
+                    let bundle = bridge::prepare(admission, ticket, selected)?;
+                    let route = match program {
+                        Some(p) => Route::Program(p),
+                        None => Route::Worker(pull::frame(&job, bundle.len(), &mut buf)?),
+                    };
+                    Some((route, bundle))
                 }
                 Err(Failure::Refs(refs::Error::Stale)) => continue,
                 Err(e) => return Err(e),
@@ -202,6 +216,10 @@ fn claim(
             Ok(()) => {
                 let Some((program, bundle)) = input else {
                     return job.write(out).map_err(Failure::CheckStarted);
+                };
+                let program = match program {
+                    Route::Program(p) => p,
+                    Route::Worker(header) => return pull::offer(path, job, header, bundle, out),
                 };
                 let result = bridge::dispatch(path, program, job, bundle, &mut out);
                 if matches!(dispatch, Dispatch::One(_)) {
@@ -218,6 +236,9 @@ fn claim(
     }
     if retry.is_some() {
         return Err(refs::Error::Stale.into());
+    }
+    if matches!(dispatch, Dispatch::Offer) {
+        pull::idle(out)?;
     }
     Ok(())
 }
@@ -307,6 +328,16 @@ fn program(
     Ok(argv)
 }
 
+fn interval(mode: &str) -> Result<Option<std::time::Duration>, Failure> {
+    match mode {
+        "once" => Ok(None),
+        n => match revision_number(n)? {
+            seconds @ 1..=3600 => Ok(Some(std::time::Duration::from_secs(seconds))),
+            _ => Err(Failure::Usage),
+        },
+    }
+}
+
 fn watch(
     admission: &impl Reservations,
     path: &Path,
@@ -318,13 +349,7 @@ fn watch(
         return Err(Failure::Usage);
     };
     let suite = checks::digest(arg(&suite)?)?;
-    let interval = match arg(&mode)? {
-        "once" => None,
-        n => match revision_number(n)? {
-            seconds @ 1..=3600 => Some(std::time::Duration::from_secs(seconds)),
-            _ => return Err(Failure::Usage),
-        },
-    };
+    let interval = interval(arg(&mode)?)?;
     let argv = program(admission, args)?;
     loop {
         schedule::prepare(
@@ -352,6 +377,22 @@ pub(super) fn run(
     out: impl Write,
 ) -> Result<(), Failure> {
     let first = args.next().ok_or(Failure::Usage)?;
+    if command == "serve-check" {
+        let (Some(suite), None) = (args.next(), args.next()) else {
+            return Err(Failure::Usage);
+        };
+        let suite = checks::digest(arg(&suite)?)?;
+        schedule::committer(arg(&first)?, &mut [0; 1024])?;
+        pull::accept(&suite)?;
+        schedule::prepare(
+            admission,
+            path,
+            arg(&first)?,
+            schedule::Mode::Automatic(&suite),
+            io::sink(),
+        )?;
+        return claim(admission, path, &suite, None, Dispatch::Offer, out);
+    }
     if command == "check-queue" {
         return watch(admission, path, arg(&first)?, args, out);
     }

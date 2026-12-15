@@ -11,6 +11,18 @@ pub(super) enum Mode<'a> {
     Automatic(&'a [u8; 32]),
 }
 
+pub(super) fn committer<'a>(identity: &str, buf: &'a mut [u8; 1024]) -> Result<&'a [u8], Failure> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| invalid())?
+        .as_secs();
+    let who = format_into(buf, format_args!("{identity} {now} +0000"))
+        .map_err(|_| Failure::Usage)?
+        .as_bytes();
+    td_git::object::Committer::parse(who).ok_or(Failure::Usage)?;
+    Ok(who)
+}
+
 pub(super) fn prepare(
     admission: &impl Reservations,
     path: &Path,
@@ -18,21 +30,14 @@ pub(super) fn prepare(
     mode: Mode<'_>,
     mut out: impl Write,
 ) -> Result<(), Failure> {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| invalid())?
-        .as_secs();
     let mut buf = [0; 1024];
-    let who = format_into(&mut buf, format_args!("{identity} {now} +0000"))
-        .map_err(|_| Failure::Usage)?
-        .as_bytes();
-    td_git::object::Committer::parse(who).ok_or(Failure::Usage)?;
+    let who = committer(identity, &mut buf)?;
     let view = match mode {
         Mode::Manual => queue::View::Plain,
         Mode::Automatic(_) => queue::View::Blockers,
     };
     let queue = queue::select(admission, path, view)?;
-    if matches!(mode,Mode::Automatic(s) if *s != queue.policy.suite) {
+    if matches!(mode, Mode::Automatic(s) if *s != queue.policy.suite) {
         return Err(refs::Error::Stale.into());
     }
     let mut main = [0; 64];

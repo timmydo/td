@@ -1066,3 +1066,183 @@ fn browser_distinguishes_reused_check_inputs_from_the_current_result() {
         );
     }
 }
+
+fn worker(f: &Fixture, bin: &str, suite: &str, mode: &str, interval: &str) -> Command {
+    let dir = f.scratch.path().to_str().unwrap();
+    f.command(&[
+        "work-checks",
+        suite,
+        interval,
+        "--",
+        bin,
+        dir,
+        mode,
+        EVIDENCE,
+        "--connect",
+        SERVER,
+        "serve-check",
+        "repo",
+        IDENTITY,
+        SUITE,
+    ])
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn outbound_worker_checks_one_ticket_without_approval() {
+    for format in ["sha1", "sha256"] {
+        let (f, _) = start(format, "split");
+        let bin = bridge(f.scratch.path());
+        let run = || {
+            let output = worker(&f, &bin, SUITE, "pass", "once").output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+        assert!(run().is_empty());
+        let tip = f.submit("one");
+        let pin = format!("3:{tip}");
+        assert!(!worker(&f, &bin, EVIDENCE, "pass", "once")
+            .status()
+            .unwrap()
+            .success());
+        assert!(f.run(&["candidate-log", "repo", TOPIC, &pin]).is_empty());
+        for stage in ["full", "record"] {
+            let receipt = run();
+            let job = fs::read_to_string(f.scratch.join("bridge.job")).unwrap();
+            assert!(job.contains(&format!(" {stage} ")));
+            assert_eq!(
+                receipt,
+                format!(
+                    "{} pass {EVIDENCE}\n",
+                    job.split_whitespace().next().unwrap()
+                )
+            );
+            f.git(&["bundle", "verify", "bridge.bundle"]);
+        }
+        assert!(run().is_empty());
+        let p = latest(&f, &pin);
+        assert!(p.status(&f).starts_with("pass "));
+        f.reject(&p.land());
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn competing_outbound_workers_and_runner_loss() {
+    use std::process::Stdio;
+    let (f, base) = start("sha1", "topic");
+    let bin = bridge(f.scratch.path());
+    let first = f.submit("first");
+    also_submit(&f, &base);
+    f.run(PREPARE);
+    let spawn = || {
+        worker(&f, &bin, SUITE, "pass", "once")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let [a, b] = [spawn(), spawn()].map(|p| {
+        let r = p.wait_with_output().unwrap();
+        assert!(r.status.success() && !r.stdout.is_empty());
+        r.stdout
+    });
+    assert_ne!(a, b);
+    assert_eq!(f.run(&["queue", "repo"]).matches(" pass ").count(), 2);
+    let next = f.submit("second");
+    assert_ne!(first, next);
+    let r = worker(&f, &bin, SUITE, "exit", "once").output().unwrap();
+    assert!(!r.status.success() && r.stdout.is_empty());
+    assert!(f.run(&["queue", "repo"]).contains(" running "));
+    assert_eq!(f.run(CLAIM), "");
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn worker_reports_job_on_partial_delivery_or_lost_confirmation() {
+    let (f, base) = start("sha1", "candidate");
+    let bin = bridge(f.scratch.path());
+    let dir = f.scratch.path().to_str().unwrap();
+    for mode in ["bad", "short", "mismatch", "extra", "exit", "idle-exit"] {
+        let r = f
+            .command(&[
+                "work-checks",
+                SUITE,
+                "once",
+                "--",
+                &bin,
+                dir,
+                "pass",
+                EVIDENCE,
+                "--connect",
+                &bin,
+                "peer",
+                mode,
+            ])
+            .output()
+            .unwrap();
+        assert!(!r.status.success() && r.stdout.is_empty(), "{mode}");
+        let err = String::from_utf8_lossy(&r.stderr);
+        if mode != "idle-exit" {
+            assert!(err.contains(&"c".repeat(64)), "{mode} {err}");
+        }
+        if mode == "exit" {
+            assert!(err.contains("committed"));
+        }
+        if matches!(mode, "bad" | "short") {
+            assert!(!f.scratch.join("bridge.job").exists());
+        }
+    }
+    f.submit("one");
+    let failed = worker(&f, &bin, SUITE, "fail", "once").output().unwrap();
+    assert!(failed.status.success() && String::from_utf8_lossy(&failed.stdout).contains(" fail "));
+    assert!(f.run(&["queue", "repo"]).contains(" fail "));
+    f.run(&["protect-main", "repo", &base, "1", "candidate", EVIDENCE]);
+    assert!(!worker(&f, &bin, SUITE, "pass", "once")
+        .output()
+        .unwrap()
+        .status
+        .success());
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn worker_rejects_invalid_configuration_before_dispatch() {
+    let (f, _) = start("sha1", "candidate");
+    f.submit("first");
+    for args in [
+        &[
+            "work-checks",
+            SUITE,
+            "once",
+            "--",
+            "relative",
+            "--connect",
+            SERVER,
+        ][..],
+        &[
+            "work-checks",
+            SUITE,
+            "once",
+            "--",
+            SERVER,
+            "--connect",
+            "relative",
+        ],
+        &["work-checks", SUITE, "once", "--", SERVER],
+        &["work-checks", SUITE, "0", "--", SERVER, "--connect", SERVER],
+        &["serve-check", "repo", IDENTITY, SUITE, "extra"],
+        &["serve-check", "repo", IDENTITY, SUITE],
+    ] {
+        f.reject(args);
+    }
+    assert!(f.run(&["queue", "repo"]).contains(" unprepared "));
+    let bad = f
+        .command(&["serve-check", "repo", "invalid", SUITE])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("usage:"));
+}
