@@ -351,12 +351,34 @@ pub struct Loaded {
     pub same_version: bool,
 }
 
+/// Larger batches and merge steps halve on a bound. At one row or
+/// one merge unit only a cold read can benefit from another send.
+/// Keep the program and its uploads in place while its pages warm.
+fn run_slice(
+    smallest: bool,
+    pages: u32,
+    mut send: impl FnMut() -> Result<Outcome, FileError>,
+) -> Result<Outcome, FileError> {
+    if !smallest {
+        return send();
+    }
+    // No other writer or reader between sends (DESIGN.md §12).
+    for _ in 0..u64::from(pages).div_ceil(td_db::txn::MAX_READS).max(1) {
+        let o = send()?;
+        if !matches!(o, Outcome::Aborted(Abort::ReadBudget { .. })) {
+            return Ok(o);
+        }
+    }
+    Err(refused(Refusal::Engine("storage read budget")))
+}
+
 /// Run `p` as the admin's transaction with no receipt.
 fn run<S: Storage + Copy, C: Clock>(
     engine: &mut Engine<'_, S, C>,
     p: &dyn Program,
     version: u64,
     floor: i64,
+    smallest: bool,
 ) -> Result<Outcome, FileError> {
     // As the writer does between groups: the space a batch frees comes
     // back only through a checkpoint.
@@ -380,15 +402,17 @@ fn run<S: Storage + Copy, C: Clock>(
         deadline_ns: u64::MAX,
         program: p,
     };
-    match engine.run_group(&[Request::Txn(r)]) {
-        Ok(o) => Ok(o
-            .results()
-            .first()
-            .copied()
-            .unwrap_or(Outcome::Rejected(Error::Failed))),
-        Err(e) if engine.failed() => Err(FileError::Store(e)),
-        Err(e) => Ok(Outcome::Rejected(e)),
-    }
+    run_slice(smallest, engine.cache().txn_pages(), || {
+        match engine.run_group(&[Request::Txn(r)]) {
+            Ok(o) => Ok(o
+                .results()
+                .first()
+                .copied()
+                .unwrap_or(Outcome::Rejected(Error::Failed))),
+            Err(e) if engine.failed() => Err(FileError::Store(e)),
+            Err(e) => Ok(Outcome::Rejected(e)),
+        }
+    })
 }
 
 fn outcome_message(o: &Outcome) -> &'static str {
@@ -682,7 +706,7 @@ impl<'a, 'd, S: Storage + Copy, C: Clock> Loader<'a, 'd, '_, S, C> {
             let o = {
                 let batch = self.pending.get(..at).unwrap_or_default();
                 let p = self.ex.import_rows(t, batch, ups, &refusal);
-                run(self.engine, &p, self.version, self.floor)?
+                run(self.engine, &p, self.version, self.floor, take == 1)?
             };
             drop(tickets);
             match o {
@@ -758,7 +782,13 @@ impl<'a, 'd, S: Storage + Copy, C: Clock> Loader<'a, 'd, '_, S, C> {
                 }
                 let o = {
                     let p = self.ex.trigram_merge(i, self.merge_slice);
-                    run(self.engine, &p, self.version, self.floor)?
+                    run(
+                        self.engine,
+                        &p,
+                        self.version,
+                        self.floor,
+                        self.merge_slice == 1,
+                    )?
                 };
                 match o {
                     Outcome::Committed(_) => {
@@ -2179,3 +2209,6 @@ fn write_store_export(
     file::sync_parent(out)?;
     Ok(r)
 }
+
+#[cfg(test)]
+mod tests;

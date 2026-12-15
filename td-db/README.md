@@ -966,7 +966,7 @@ The answer is an `Outcome`, and `outcome.class(resend)` says what to do
 | `Class` | Meaning | What to do |
 | --- | --- | --- |
 | `Committed` | Durable at `commit_seq`. | Read results with `wire::results`. |
-| `NotApplied` | Definitely not applied: an abort, `Denied`, `TooLarge`, `SchemaChanged`, or a request that did not encode. | Fix the cause; do not resend as is. |
+| `NotApplied` | Definitely not applied: an abort, `Denied`, `TooLarge`, `SchemaChanged`, or a request that did not encode. | For `ReadBudget` a bounded resend can use the cached pages (§12). Otherwise fix the cause first. |
 | `Retry` | Not applied, and no earlier send exists: `Busy`, or the request was not wholly sent. | Send the same request again after a pause, on a new connection if this one failed. |
 | `Resolve` | Unknown: the answer was lost, or `Deadline`, `Corrupt` or `Fatal`, or an answer `txn` does not take (such as `Barrier`), which also leaves the connection unusable. | Call `resolve` with the operation's id, epoch and expiry, on a new connection if this one failed. |
 

@@ -4854,7 +4854,12 @@ checks application references outside the inventory.
    nothing, so two imports of one export number its rows alike; the
    numbers, as every index tree, are outside the state digest. A batch
    past a transaction's bounds, or past the whole log ring, runs again
-   halved; `Busy` for trigram pending rows merges them first, and
+   halved. At one row or one merge unit, only `ReadBudget` warrants
+   resending the same program to warm the cache. The loader keeps
+   its uploads for up to ceil(`txn_pages` / 256) sends in all
+   (section 12). Exhaustion reports the storage read budget.
+   A fixed bound ends the import.
+   `Busy` for trigram pending rows merges them first, and
    trigram indexes are merged before each batch while they need it and
    at the end; `Busy` for space or for a full log checkpoints; `Space`
    refuses the import, a larger `--size` the remedy. A row the target
@@ -5064,7 +5069,7 @@ before it was set keep their binding.
 | Cascade depth below a deleted row | 4 |
 | Values an expression program holds at once | 128 |
 | Plans of a schema | 4 MiB: at most 38,836 expressions, 108 B each |
-| Storage reads | 4,096 per query, a cut past them; 256 per transaction |
+| Storage reads | 4,096 per query, a cut past them; 256 per transaction send, then `ReadBudget` |
 | Distinct pages a transaction reads | half the cache frames, `Ready`'s `txn_pages`: 4,096 by default, 512 at 1,024 frames; one more aborts `Footprint` |
 | Row visits per transaction | 65,536 (section 12), a command's head get one |
 | Cursors a transaction holds open | 16 |
