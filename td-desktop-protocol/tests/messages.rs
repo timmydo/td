@@ -114,7 +114,7 @@ fn text_limit_is_in_bytes_and_invalid_utf8_is_refused() {
         fields.concat()
     })
     .unwrap();
-    assert_eq!(message.len(), MAX_REQUEST);
+    assert_eq!(message.len(), MAX_TEXT + 9);
     assert_eq!(
         Request::decode(&message).unwrap(),
         (Request::WriteText {
@@ -161,4 +161,24 @@ fn reply_status_text_and_unknown_discriminants() {
     assert!(!emitted);
     assert!(Request::decode(&[2, 0, 42, 2]).is_err());
     assert!(Request::decode(&[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]).is_err());
+}
+
+#[test]
+fn voice_is_one_bounded_even_clip_with_an_explicit_mode() {
+    let pcm = vec![0; MAX_REQUEST - 2];
+    for navigate in [false, true] {
+        let request = Request::Voice {
+            navigate,
+            pcm: &pcm,
+        };
+        let mut message = request.with_bytes(|f| f.concat()).unwrap();
+        assert_eq!(Request::decode(&message), Ok(request));
+        message.push(0);
+        assert!(Request::decode(&message).is_err());
+        message.truncate(3203);
+        assert!(Request::decode(&message).is_err());
+        message.truncate(3202);
+        *message.get_mut(1).unwrap() = 2;
+        assert!(Request::decode(&message).is_err());
+    }
 }

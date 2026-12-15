@@ -25,11 +25,37 @@ type Result<T> = std::result::Result<T, String>;
 struct Command {
     bytes: Vec<u8>,
     copy: Option<u32>,
+    voice: bool,
 }
 enum Update {
     Connected(Link),
-    Reply(u32, Option<u32>, Vec<u8>),
+    Voice(bool, Vec<u8>),
+    Reply(u32, Option<u32>, bool, Vec<u8>),
     End(String),
+}
+
+// One local compositor submission per connection. The SSH peer never
+// requests a recording and receives no microphone handle.
+fn listen_voice(updates: td_alloc::BudgetShared<SyncSender<Update>>) -> Option<()> {
+    use std::io::{Read, Write};
+    let endpoint = std::path::Path::new("/run/td-compositor/1000/agent-picture");
+    loop {
+        let mut stream =
+            td_fs::unix_connect_until(endpoint, std::time::Instant::now() + Duration::from_secs(1))
+                .ok()?;
+        stream.write_all(&[10]).ok()?;
+        let mut header = [0; 5];
+        stream.read_exact(&mut header).ok()?;
+        let [mode, a, b, c, d] = header;
+        let len = u32::from_be_bytes([a, b, c, d]) as usize;
+        if mode > 1 || !td_desktop_protocol::valid_voice(len) {
+            return None;
+        }
+        let mut pcm = td_alloc::filled_vec(updates.budget(), len, 0u8).ok()?;
+        stream.set_read_timeout(Some(Duration::from_secs(4))).ok()?;
+        stream.read_exact(&mut pcm).ok()?;
+        updates.send(Update::Voice(mode == 1, pcm)).ok()?;
+    }
 }
 
 fn connect(
@@ -43,7 +69,10 @@ fn connect(
         &RemoteProgram::parse("/bin/td-desktop")?,
         &["--serve"],
         transport::options(),
-        &[td_desktop_protocol::NATIVE_VERSION],
+        &[
+            td_desktop_protocol::NATIVE_VERSION,
+            td_desktop_protocol::SIZED_VERSION,
+        ],
     )
     .map_err(diagnostic)?;
     for (channel, commands) in [(transport::DISPLAY, display), (transport::CONTROL, control)] {
@@ -61,7 +90,7 @@ fn connect(
                     {
                         Ok(reply) => {
                             if updates
-                                .send(Update::Reply(channel, command.copy, reply))
+                                .send(Update::Reply(channel, command.copy, command.voice, reply))
                                 .is_err()
                             {
                                 break;
@@ -153,6 +182,7 @@ impl View {
 }
 
 struct Viewer {
+    voice: Option<td_alloc::BudgetShared<SyncSender<Update>>>,
     title: String,
     paused: bool,
     client: Client<Object>,
@@ -201,6 +231,7 @@ pub fn run(host: Host, match_size: bool) -> Result<()> {
     let (control, commands) = mpsc::sync_channel(64);
     let (tx, updates) = mpsc::sync_channel(4);
     let tx = td_alloc::BudgetShared::new(&budget, tx).map_err(|_| String::new())?;
+    let voice = Some(tx.try_clone().map_err(|_| String::new())?);
     std::thread::Builder::new()
         .spawn(move || {
             if let Err(error) = connect(host, &tx, frames, commands) {
@@ -209,6 +240,7 @@ pub fn run(host: Host, match_size: bool) -> Result<()> {
         })
         .map_err(diagnostic)?;
     let mut viewer = Viewer {
+        voice,
         title,
         paused: false,
         client,
@@ -331,6 +363,7 @@ impl Viewer {
         };
         sender
             .try_send(Command {
+                voice: matches!(request, Request::Voice { .. }),
                 bytes: transport::encode(&self.budget, request)?,
                 copy,
             })
@@ -459,21 +492,62 @@ impl Viewer {
         Ok(())
     }
 
+    fn register_voice(&mut self) {
+        if self.client.bound()
+            && self
+                .link
+                .as_ref()
+                .is_some_and(|link| link.version() == td_desktop_protocol::VERSION)
+        {
+            if let Some(sender) = self.voice.take() {
+                if let Err(error) = std::thread::Builder::new().spawn(move || listen_voice(sender))
+                {
+                    eprintln!("td-desktop: cannot receive voice prompts: {error}");
+                }
+            }
+        }
+    }
+
     fn update(&mut self, update: Update) -> Result<()> {
         match update {
+            Update::Voice(navigate, pcm) => {
+                // The local prompt owns keyboard focus until it hands us
+                // the clip. The compositor has checked the selected tile.
+                if self.shown.is_some() && !self.paused {
+                    self.client.set_title(&self.title)?;
+                    self.submit(
+                        Request::Voice {
+                            navigate,
+                            pcm: &pcm,
+                        },
+                        None,
+                    )?;
+                } else {
+                    self.client
+                        .set_title("td-desktop — voice discarded, desktop unavailable")?;
+                }
+            }
             Update::Connected(link) => {
+                if link.version() != td_desktop_protocol::VERSION {
+                    self.voice = None;
+                }
                 if self.match_size && link.version() == td_desktop_protocol::NATIVE_VERSION {
                     self.match_size = false;
                     eprintln!("td-desktop: this host uses its native desktop size");
                 }
                 self.link = Some(link);
+                self.register_voice();
                 if self.client.bound() {
                     self.client.set_title(&self.title)?;
                 }
             }
             Update::End(why) => return Err(why),
-            Update::Reply(channel, serial, bytes) => {
+            Update::Reply(channel, serial, voice, bytes) => {
                 let reply = Reply::decode(&bytes).map_err(diagnostic)?;
+                if voice && reply == Reply::Unavailable {
+                    self.client
+                        .set_title("td-desktop — voice unavailable on remote desktop")?;
+                }
                 if channel == transport::DISPLAY {
                     if reply == Reply::Applied && self.frame.is_some() {
                         self.pending_frame = false;
@@ -599,6 +673,7 @@ impl App for Viewer {
                 }
             }
             Handled::Bound => {
+                self.register_voice();
                 self.bind_scale()?;
                 self.client.set_title(if self.link.is_some() {
                     &self.title

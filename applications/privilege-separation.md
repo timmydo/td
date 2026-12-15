@@ -6,14 +6,14 @@ trust boundary and lists every part; read it first.
 | component | uid | why |
 |---|---|---|
 | `td-svc` | root | the supervisor |
-| `td-seatd` | root, oneshot, and the `[seat-watch]` daemon (`td-seatd watch`) | assigns `/dev/fb0`, the DRM card it selects when present, its eligible amdgpu render node, and `/dev/input/event*`, at boot and, through `watch`, each event node that appears later; makes human `/run/user/1000`, compositor `/run/td-compositor/1000`, and audio `/run/td-audio`; assigns only `/dev/snd/pcmC*D*p` playback nodes and `/dev/snd/controlC*` card control nodes to `audio`, at boot, at each audio start and, through `watch`, each that appears later |
+| `td-seatd` | root, oneshot, and the `[seat-watch]` daemon (`td-seatd watch`) | assigns `/dev/fb0`, the DRM card it selects when present, its eligible amdgpu render node, and `/dev/input/event*`, at boot and, through `watch`, each event node that appears later; makes human `/run/user/1000`, compositor `/run/td-compositor/1000`, audio `/run/td-audio` and voice `/run/td-voice`; assigns `/dev/snd/pcmC*D*p` playback, `/dev/snd/pcmC*D*c` capture and `/dev/snd/controlC*` card control nodes to `audio`, at boot, at each audio start and, through `watch`, each that appears later |
 | `td-compositor` | 993 (`tdc1000`) | owns display/input devices and the private root authority endpoint |
 | `td-busd` | 992 (`tdb1000`) | protected runtime and explicit kernel-UID admission |
 | `td-portal` | 991 (`tdp1000`) | owns the credential store and reads a fixed read-only Downloads view |
 | `td-jail` (stage 0/1) | 1000 | fully unprivileged — resolve, register, unshare. It writes only under `~/.td/app` (`applications/packages.md#writable-state-stays-in-the-home-directory`), where `td-firstboot` may already have placed a first configuration as the user's own files; packages are read-only store paths (`applications/packages.md#where-packages-live`) |
 | `td-authd` | root | fixed human terminal and task-manager launcher |
 | `td-jail` | 1000 | it *is* the boundary; it holds nothing |
-| `td-audio` | **`audio`** | `applications/audio.md#the-daemon-and-its-account` — dedicated audio uid |
+| `td-audio` | **`audio`** | `applications/audio.md#the-daemon-and-its-account` — dedicated audio uid. The separate voice socket accepts only the compositor uid for microphone prompts |
 | the app | 1000, identity-mapped | upstream's model; see below |
 
 The personal notebook reserves UID/GID 989 (`tdv1000`) separately from

@@ -5,7 +5,7 @@ const CARD_WIDTH: usize = 620;
 const CARD_PADDING: usize = 24;
 const TITLE_TOP: usize = 18;
 const FIRST_ROW_TOP: usize = 48;
-const ROW_STEP: usize = 21;
+const ROW_STEP: usize = 20;
 const BOTTOM_PADDING: usize = 10;
 const KEYS_LEFT: usize = 20;
 const ACTION_LEFT: usize = 280;
@@ -77,6 +77,10 @@ pub const CHORDS: &[Row] = &[
     Row {
         keys: "SUPER+A",
         action: "ASK TD-AGENT ABOUT SCREEN",
+    },
+    Row {
+        keys: "SUPER+SHIFT+A",
+        action: "VOICE PROMPT",
     },
 ];
 
@@ -336,7 +340,7 @@ mod tests {
         );
         // The paired card, `Super+l`'s row included, fits 800x600 whole
         // too, and the title clears the first row by more than a row gap.
-        assert_eq!(card_height(true), 541);
+        assert_eq!(card_height(true), 538);
         assert!(card_height(true) <= 600 - CARD_PADDING * 2);
         const _: () = assert!(TITLE_TOP + ROW_STEP < FIRST_ROW_TOP);
     }

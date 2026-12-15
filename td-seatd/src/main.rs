@@ -114,6 +114,12 @@ const PLAYBACK_NODES: NodeClass = NodeClass {
     may_be_absent: true,
 };
 
+const CAPTURE_NODES: NodeClass = NodeClass {
+    name: |name| pcm_name(name, 'c'),
+    nodes: "capture devices",
+    ..PLAYBACK_NODES
+};
+
 /// `/dev/snd/controlC<card>`, the audio account's: the card mixer td-audio
 /// sets its output stage through (applications/audio.md#reaching-the-hardware, "The card's mixer").
 const CONTROL_NODES: NodeClass = NodeClass {
@@ -429,17 +435,19 @@ fn decimal_component(value: &str) -> bool {
 
 /// The playback PCM nodes `td-audio` is allowed to open.
 ///
-/// Sequencer, timer and capture nodes stay root-owned: v1 exposes no capture
-/// protocol, so granting them would be authority with no supported use. The
-/// card control nodes are a class of their own, `control_name`.
+/// Capture has a separate scan so its count cannot displace playback.
 fn playback_name(name: &str) -> bool {
+    pcm_name(name, 'p')
+}
+
+fn pcm_name(name: &str, direction: char) -> bool {
     let Some(rest) = name.strip_prefix("pcmC") else {
         return false;
     };
     let Some((card, rest)) = rest.split_once('D') else {
         return false;
     };
-    let Some(device) = rest.strip_suffix('p') else {
+    let Some(device) = rest.strip_suffix(direction) else {
         return false;
     };
     decimal_component(card) && decimal_component(device)
@@ -808,6 +816,7 @@ fn settled(path: &Path, class: NodeClass, account: Account, require_char: bool) 
 fn watch(assignment: Assignment) -> Result<(), String> {
     let mut input = NodeWatch::default();
     let mut playback = NodeWatch::default();
+    let mut capture = NodeWatch::default();
     let mut control = NodeWatch::default();
     loop {
         let (assigned, said) = input.tick(
@@ -820,6 +829,8 @@ fn watch(assignment: Assignment) -> Result<(), String> {
             playback.tick(Path::new(SOUND_DIR), PLAYBACK_NODES, assignment.audio, true);
         let (cards, refused) =
             control.tick(Path::new(SOUND_DIR), CONTROL_NODES, assignment.audio, true);
+        let (microphones, unavailable) =
+            capture.tick(Path::new(SOUND_DIR), CAPTURE_NODES, assignment.audio, true);
         for line in assigned
             .into_iter()
             .chain(said)
@@ -827,6 +838,8 @@ fn watch(assignment: Assignment) -> Result<(), String> {
             .chain(failed)
             .chain(cards)
             .chain(refused)
+            .chain(microphones)
+            .chain(unavailable)
         {
             let _ = writeln!(std::io::stderr().lock(), "td-seatd: watch: {line}");
         }
@@ -1174,11 +1187,8 @@ fn assign(
     })
 }
 
-/// Give the audio account every playback node and card control node in
-/// `sound_dir`; how many of each were assigned. A playback node that will
-/// not be assigned fails the call, as audio cannot play without it; a
-/// control node that will not is said under `context` and the rest go on,
-/// since the daemon plays without the card's mixer and says so itself.
+/// Assign playback, capture and card control nodes to the audio account.
+/// Return playback and control counts. Only playback failures abort.
 fn assign_audio(
     sound_dir: &Path,
     account: Account,
@@ -1188,6 +1198,22 @@ fn assign_audio(
     let playback = sound_paths(sound_dir, PLAYBACK_NODES)?;
     for path in &playback {
         assign_node(path, PLAYBACK_NODES, account, require_char)?;
+    }
+    let report_capture = |error: String| {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "td-seatd: {context}: capture: {error}"
+        );
+    };
+    match sound_paths(sound_dir, CAPTURE_NODES) {
+        Ok(nodes) => {
+            for path in nodes {
+                if let Err(error) = assign_node(&path, CAPTURE_NODES, account, require_char) {
+                    report_capture(error);
+                }
+            }
+        }
+        Err(error) => report_capture(error),
     }
     let mut assigned = 0;
     let say = |error: String| {
@@ -1218,6 +1244,17 @@ fn exec_audio(args: &[String]) -> Result<(), String> {
         true,
         "exec-audio",
     )?;
+    // The playback runtime is mounted wholesale inside application jails.
+    let voice = Account {
+        uid: options.assignment.audio.uid,
+        gid: options.assignment.compositor.gid,
+    };
+    if let Err(error) = prepare_audio_directory(Path::new("/run/td-voice"), voice, 0o750, true) {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "td-seatd: exec-audio: voice: {error}"
+        );
+    }
     // Without it the daemon plays and keeps nothing, which it says too.
     if let Err(error) = prepare_audio_state(Path::new(AUDIO_STATE), options.assignment.audio, true)
     {
@@ -2249,7 +2286,10 @@ mod tests {
         );
         let source = include_str!("main.rs");
         let production = source.split("#[cfg(test)]").next().unwrap();
-        assert_eq!(production.matches("assign_node(").count(), 5);
+        assert_eq!(production.matches("assign_node(").count(), 6);
+        assert!(production.contains("assign_node(&path, CAPTURE_NODES, account, require_char)"));
+        assert!(production
+            .contains("capture.tick(Path::new(SOUND_DIR), CAPTURE_NODES, assignment.audio, true)"));
         assert!(production.contains(
             "        assign_node(path, INPUT_NODES, assignment.compositor, require_char)?;\n"
         ));
@@ -2379,6 +2419,10 @@ mod tests {
 
     #[test]
     fn playback_names_exclude_capture_and_control_devices() {
+        assert!((CAPTURE_NODES.name)("pcmC12D34c"));
+        for name in ["pcmC0D0p", "pcmCD0c", "controlC0", "pcmC0D0c.bak"] {
+            assert!(!(CAPTURE_NODES.name)(name));
+        }
         for good in ["pcmC0D0p", "pcmC12D34p"] {
             assert!(playback_name(good), "{good}");
         }
@@ -2462,6 +2506,7 @@ mod tests {
             fs::write(snd.join(name), b"").unwrap();
         }
         unix_fs::symlink(root.path().join("target"), snd.join("controlC1")).unwrap();
+        unix_fs::symlink(root.path().join("target"), snd.join("pcmC1D0c")).unwrap();
         assert_eq!(assign_audio(&snd, account, false, "test").unwrap(), (1, 1));
         verify_owner_mode(&snd.join("pcmC0D0p"), account, 0o600).unwrap();
         verify_owner_mode(&snd.join("controlC0"), account, 0o600).unwrap();
@@ -2770,6 +2815,7 @@ mod tests {
             b"untouched".to_vec()
         );
         assert_eq!(fs::read(sound.join("pcmC0D0c")).unwrap(), b"capture");
+        verify_owner_mode(&sound.join("pcmC0D0c"), assignment.audio, 0o600).unwrap();
         assert_eq!(fs::read(sound.join("controlC0")).unwrap(), b"control");
         verify_owner_mode(&sound.join("controlC0"), assignment.audio, 0o600).unwrap();
         verify_owner_mode(&dev.join("dri/card0"), assignment.compositor, 0o600).unwrap();
@@ -3076,6 +3122,9 @@ mod tests {
         let exec = production.split("fn exec_audio(").nth(1).unwrap();
         let exec = exec.split("\n}\n").next().unwrap();
         let playback = exec.find("assign_audio(").unwrap();
+        let voice = exec.find("if let Err(error) = prepare_audio_directory(Path::new(\"/run/td-voice\"), voice, 0o750, true)").unwrap();
+        assert!(exec.contains("uid: options.assignment.audio.uid,"));
+        assert!(exec.contains("gid: options.assignment.compositor.gid,"));
         let state = exec
             .find(
                 "if let Err(error) = prepare_audio_state(Path::new(AUDIO_STATE), \
@@ -3083,7 +3132,7 @@ mod tests {
             )
             .unwrap();
         let program = exec.find("Command::new(options.program)").unwrap();
-        assert!(playback < state && state < program);
+        assert!(playback < voice && voice < state && state < program);
         assert_eq!(exec.matches("prepare_audio_state(").count(), 1);
     }
 }

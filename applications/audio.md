@@ -403,7 +403,7 @@ level is the daemon's (its default 100%), and the card adds no
 attenuation of its own, so a first sound plays as loud as that level
 says. The node is the whole card's mixer, not only these elements: a
 compromised daemon could set any element on it, an input's loopback into
-the output included, though it still cannot open a capture node. The
+the output included. It can also open capture nodes. The
 kernel's own headphone auto-mute, which turns the speaker pin off while
 a headphone is plugged in, is left to the kernel.
 
@@ -432,13 +432,12 @@ and `td-mixer` names the port beside the output's description.
 **The microphone mute.** A laptop's mic-mute key and LED (the
 ThinkPad's `platform::micmute`, under `audio-micmute`) are the capture
 side's twin: the LED shows the codec's `Capture Switch`, which boots
-off. v1 records nothing, so the daemon's one input setting is a mute: a
+off. The daemon keeps a mute
 flag in the mixer, unmuted at every start and not kept (the state file's
 exact shape is a previous deployment's too, and a line it does not know
 would cost it every level). Starting unmuted turns every capture switch
 on where the kernel left it off, and a restart forgets a mute the human
-set; with no capture node reachable that costs nothing, and capture,
-when it comes, must decide this afresh. The daemon writes the mute to
+set. A restart also ends any recording. The daemon writes the mute to
 every capture switch, `Capture Switch` and `<input> Capture Switch` on
 the mixer interface, of each offered output's card that has a capture
 device, once per card: at start, on each change, and when an output
@@ -447,7 +446,7 @@ its capture switches alone, with no gain described. A card that will not
 take it, a control node left root's say, is tried again after a rescan
 period that doubles with each failure up to 64 seconds, or at once when
 the mute asked for changes or an output appears, and is said once,
-named, until every card follows. No capture gain and no capture node is
+named, until every card follows. No capture gain is
 touched, and a capture-only card (a USB microphone with no playback, a
 DMIC behind a driver td does not build) is not an offered output and is
 not told. A controller or the compositor is shown it as one source,
@@ -458,6 +457,25 @@ controller and the compositor hear from any connection. A player is
 shown no source and hears of none, as above. The compositor's mic-mute
 key, `td-mixer`'s Microphone row and `td-audio mic` set it, and `td-audio
 watch` prints its changes.
+
+**Desktop voice prompts.** Only the compositor's output role can
+open one clip on the separate `/run/td-voice/record` socket. At daemon
+start td-seatd creates the directory with owner audio, group tdc1000
+and mode 0750, outside the playback mount. The daemon checks kernel
+peer credentials on the 0666 socket. Each pass drains up to the native
+accept limit when idle. A single worker holds the capture device.
+Byte 2 starts recording, byte 1 ends the clip and requests delivery.
+Closing cancels. A mute interrupts capture even if cleared again in
+the same pass. The worker discards an unfinished clip at 12 seconds.
+
+Use a duplex PCM on the active output, otherwise the first offered
+duplex PCM. Verify identity and configure 48 kHz S16_LE interleaved
+stereo as for playback. Prepare and start explicitly. Read nonblocking
+on the worker and average three frames into each 16 kHz mono sample.
+Return a big-endian u32 byte count and 3200 to 384000 bytes of little
+endian PCM. EOF without a complete reply means failure. Only a local
+voice shortcut opens this socket. The compositor owns the indicator,
+destination and cancellation (td-compositor/DESIGN.md, “Desktop questions”).
 
 **Device discovery reads `/proc/asound/pcm`, not `/proc/asound/cards`.**
 The difference is exactly what discovery needs: `cards` lists *cards* —
@@ -756,8 +774,8 @@ runtime directory, and v1 needs no `/proc` lineage. Keeping `/dev/snd`
 owned by `audio` rather than by the seat user also *enforces* mediation:
 no uid-1000 process, jailed or not, can open the PCM behind the daemon's
 back, which is what makes the daemon's policy the actual policy. A
-compromise yields audio — playback disruption, and capture once capture
-exists — and not the user's files, sockets or session.
+compromise yields audio — playback disruption and microphone access while the daemon
+runs — and not the user's files, sockets or session.
 
 **Three consequences of that separate uid are the cost side of the
 decision, not arguments against it.**
@@ -781,11 +799,12 @@ daemon, which then plays and keeps nothing. That makes
 a compromised daemon could fill `/var` through it or keep data there
 across reboots; its own file is bounded at 16 KiB when read, but nothing
 quotas the directory. It recognizes only
-`/dev/snd/pcmC<card>D<device>p`, caps the scan at 64 entries, and
-assigns those playback nodes mode 0600 to `audio`, and likewise each
+`/dev/snd/pcmC<card>D<device>p` and `pcmC<card>D<device>c` for PCM,
+caps each direction at 64 entries, and assigns both directions mode
+0600 to `audio` on boot, restart and hotplug. It likewise assigns each
 card's control node `/dev/snd/controlC<card>`, capped at ALSA's 32
 cards, for the card's mixer
-(`applications/audio.md#reaching-the-hardware`); capture, timer,
+(`applications/audio.md#reaching-the-hardware`). Timer,
 sequencer and unknown nodes retain their existing ownership. The locked
 account remains refused by `td-login exec-as`. A separate exact
 `exec-service-as` path admits only the service-only passwd marker and is
@@ -904,7 +923,7 @@ connection's sink input is absent to a player: inspecting it, setting its
 volume or muting it answers `NOENTITY`, as for an index nobody holds, and
 no server-wide subscription event reaches a player, a disconnect's removal
 included; its own streams' events arrive through its own session. The
-daemon never exposes another stream's samples and v1 exposes no capture
+daemon never exposes another stream's samples and Pulse exposes no capture
 source. A player can still tell that other connections and audio exist,
 among other ways from the shared sink's running state and its own stream's
 device latency, from gaps in the process-global sink-input and client
@@ -992,11 +1011,11 @@ a simultaneous hangup; losing the last output queues
 a backpressured client may observe EOF instead of that best-effort
 event.
 
-**No microphone in v1**: empty source list, `CREATE_RECORD_STREAM`
+**No microphone for Pulse players**: empty source list, `CREATE_RECORD_STREAM`
 refused with a real Pulse error, `/dev/snd` never bound into a jail, and
 the limitation reported explicitly when Firefox asks. This is a
 deliberate divergence from upstream, where granting the Pulse socket
-implicitly grants capture. When capture lands, `td-audio` mediates it
+implicitly grants capture. When application capture lands, `td-audio` mediates it
 itself: map `SO_PEERCRED` to the registered jail lineage and app id, ask
 `td-portal` for consent, delay the Pulse reply until consent or timeout,
 record a session or persistent decision, show a compositor-owned

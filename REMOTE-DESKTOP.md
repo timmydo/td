@@ -107,6 +107,13 @@ See td-agent/DESIGN.md, "Desktop questions", for scope and retention.
 On older hosts F7 can reach the focused application. Check for the
 prompt before typing.
 
+For voice, focus the viewer on an installed td machine and press
+Super+Shift+A. Check the card says remote desktop. Speak into the
+viewer machine's microphone for less than 12 seconds. Enter asks a
+question. Ctrl+Enter or the shortcut again runs a task. Escape discards
+the clip. The viewer sends the clip over SSH. The host supplies the
+screen and model. A foreign Wayland viewer supports typed prompts.
+
 By default `td-desktop HOST` matches the ordinary desktop to the viewer's
 content area. After a resize settles for 150 ms the next frame requests its
 pixel dimensions. Applications receive new layout configures. An unlocked
@@ -120,6 +127,11 @@ picture to fit the window. Both modes start the same SSH helper,
 The `td-desktop-protocol` codec uses `core` alone. Its encoders lend the
 validated fields, including the original text or pixel slice, to the
 transport in wire order. The transport owns framing, allocation and I/O.
+Version 4 adds request 10 on the control stream. A mode byte (0 for a
+question or 1 for a task) precedes 3200 to 384000 bytes of 16 kHz
+mono signed 16-bit little-endian PCM, always whole samples. No reply
+requests audio. The viewer registers for locally initiated voice clips
+only with a version 4 host. It also accepts versions 2 and 3.
 Version 3 supports sized frames. With a version 2 helper the viewer fits
 the native image automatically, using the same SSH connection. Update the
 viewer first when upgrading from a version 2 installation. Window matching

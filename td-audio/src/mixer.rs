@@ -348,6 +348,7 @@ pub struct Mixer {
     /// the input's one setting, which the daemon writes to each card's capture switches. Unmuted at
     /// start, and not kept across restarts.
     input_muted: bool,
+    pub(crate) input_interrupted: bool,
 }
 
 impl Mixer {
@@ -372,6 +373,7 @@ impl Mixer {
             next_id: 0,
             outputs: OutputSet::default(),
             input_muted: false,
+            input_interrupted: false,
         }
     }
 
@@ -405,6 +407,7 @@ impl Mixer {
     pub fn set_input_muted(&mut self, muted: bool) -> bool {
         let changed = self.input_muted != muted;
         self.input_muted = muted;
+        self.input_interrupted |= muted;
         changed
     }
 

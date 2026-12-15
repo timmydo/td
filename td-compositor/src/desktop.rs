@@ -151,7 +151,11 @@ pub(crate) fn start(path: &Path, runtime: Arc<Mutex<Runtime>>) -> Result<(), Str
                 if std::thread::Builder::new()
                     .spawn(move || {
                         let admission = crate::allocation::Alloc::UNLIMITED;
-                        let _ = session(&admission, stream, &active, &mut [0; MAX_REQUEST]);
+                        if let Ok(mut scratch) =
+                            crate::allocation::filled_vec(&admission, MAX_REQUEST, 0u8)
+                        {
+                            let _ = session(&admission, stream, &active, &mut scratch);
+                        }
                         if let Ok(mut rt) = active.lock() {
                             let _ = rt.detach_desktop();
                         }
@@ -200,7 +204,7 @@ pub(crate) fn session(
     admission: &impl crate::allocation::Reservations,
     mut stream: UnixStream,
     runtime: &Mutex<Runtime>,
-    scratch: &mut [u8; MAX_REQUEST],
+    scratch: &mut [u8],
 ) -> Result<(), String> {
     stream
         .set_write_timeout(Some(Duration::from_secs(10)))

@@ -37,6 +37,7 @@ const MAX_SUFFIX: u32 = 9;
 pub enum ScreenshotAction {
     Take,
     Ask,
+    Voice,
     Pause,
     Tab,
     CodexPrompt,
@@ -469,8 +470,121 @@ fn columns(width: usize) -> usize {
     (width.saturating_sub(16).min(800).saturating_sub(24) / crate::text::CELL_WIDTH).max(1)
 }
 
+pub(crate) struct Recording {
+    pub viewer: Option<crate::commit::Target>,
+    pub navigate: Option<bool>,
+    until: Instant,
+    stop: SyncSender<()>,
+    result: Receiver<Vec<u8>>,
+}
+
+impl Recording {
+    pub fn start(
+        admission: &impl crate::allocation::Reservations,
+        viewer: Option<crate::commit::Target>,
+    ) -> Option<Self> {
+        Self::begin(admission, viewer, || {
+            UnixStream::connect("/run/td-voice/record").ok()
+        })
+    }
+
+    pub fn begin(
+        admission: &impl crate::allocation::Reservations,
+        viewer: Option<crate::commit::Target>,
+        connect: impl FnOnce() -> Option<UnixStream> + Send + 'static,
+    ) -> Option<Self> {
+        let clip =
+            crate::allocation::filled_vec(admission, crate::desktop_wire::MAX_VOICE, 0u8).ok()?;
+        let (stop, commands) = mpsc::sync_channel(1);
+        let (send, result) = mpsc::sync_channel(1);
+        let until = Instant::now() + Duration::from_secs(12);
+        thread::Builder::new()
+            .spawn(move || {
+                let pcm = Self::capture(connect()?, commands, until, clip)?;
+                send.send(pcm).ok()
+            })
+            .ok()?;
+        Some(Self {
+            viewer,
+            navigate: None,
+            until,
+            stop,
+            result,
+        })
+    }
+
+    // Drain the reply independently of repaint cadence. Losing the prompt
+    // closes the command channel, which hangs up without requesting PCM.
+    fn capture(
+        mut stream: UnixStream,
+        commands: Receiver<()>,
+        until: Instant,
+        mut clip: Vec<u8>,
+    ) -> Option<Vec<u8>> {
+        use std::io::{ErrorKind, Read};
+        if Instant::now() >= until
+            || matches!(
+                commands.try_recv(),
+                Err(mpsc::TryRecvError::Disconnected) | Ok(())
+            )
+        {
+            return None;
+        }
+        stream.set_nonblocking(true).ok()?;
+        stream.write_all(&[2]).ok()?;
+        loop {
+            if Instant::now() >= until {
+                return None;
+            }
+            match commands.recv_timeout(Duration::from_millis(10)) {
+                Ok(()) => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            match stream.read(&mut [0]) {
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => (),
+                _ => return None,
+            }
+        }
+        stream.write_all(&[1]).ok()?;
+        stream.set_nonblocking(false).ok()?;
+        stream.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
+        let mut header = [0; 4];
+        stream.read_exact(&mut header).ok()?;
+        let len = u32::from_be_bytes(header) as usize;
+        if !crate::desktop_wire::valid_voice(len) {
+            return None;
+        }
+        clip.truncate(len);
+        stream.read_exact(&mut clip).ok()?;
+        Some(clip)
+    }
+
+    pub fn stop(&mut self, navigate: bool) -> bool {
+        if self.navigate.is_some() {
+            return true;
+        }
+        self.navigate = Some(navigate);
+        self.until = Instant::now() + Duration::from_secs(5);
+        self.stop.try_send(()).is_ok()
+    }
+
+    pub fn poll(&self) -> Result<Option<Vec<u8>>, ()> {
+        if Instant::now() >= self.until {
+            return Err(());
+        }
+        match self.result.try_recv() {
+            Ok(pcm) => Ok(Some(pcm)),
+            Err(mpsc::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::TryRecvError::Disconnected) => Err(()),
+        }
+    }
+}
+
 /// The prompt owns one submission. The pixels leave it at most once.
 pub(crate) struct Prompt {
+    pub recording: Option<Recording>,
+    pub audio: Vec<u8>,
     pub question: [u8; 256],
     pub pending: Option<(u64, Instant, Option<Capture>)>,
     answer: [u8; 512],
@@ -491,6 +605,8 @@ impl Prompt {
     pub fn new() -> Self {
         Self {
             question: [0; 256],
+            recording: None,
+            audio: Vec::new(),
             pending: None,
             answer: [0; 512],
             history: [[0; 768]; 3],
@@ -596,6 +712,8 @@ impl Prompt {
     }
 
     pub fn finish(&mut self, answer: &[u8]) {
+        self.recording = None;
+        self.audio = Vec::new();
         self.task = None;
         self.draft = None;
         self.choices = None;
@@ -713,6 +831,26 @@ impl Prompt {
                 card,
             )
         };
+        if let Some(recording) = &self.recording {
+            line(
+                0,
+                if recording.navigate.is_some() {
+                    "TD-AGENT   Preparing voice prompt..."
+                } else if recording.viewer.is_some() {
+                    "MIC ON   Voice to remote desktop   12s limit"
+                } else {
+                    "MIC ON   Voice to local desktop   12s limit"
+                },
+                accent,
+            );
+            line(1, "Enter ask   Ctrl+Enter run task   Esc discard", accent);
+            line(
+                2,
+                "Super+Shift+A run task   Shares voice and screen",
+                accent,
+            );
+            return;
+        }
         if let Some(draft) = &self.draft {
             let heading = if !draft.fits(width, height) {
                 "Enlarge window to review"
@@ -966,7 +1104,16 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
             let launch = runtime.lock().map_err(|_| String::new())?.agent_launch();
             return crate::control::write_answer(&mut stream, &[launch], deadline);
         }
-        [8] => {}
+        [9] => {}
+        [10] => {
+            if let Some(owner) = crate::quit_target::Target::capture(&stream) {
+                runtime
+                    .lock()
+                    .map_err(|_| String::new())?
+                    .register_viewer_voice(stream, &owner);
+            }
+            return Ok(());
+        }
         [3] | [4] | [6] | [7] => {
             let mut id = [0; 8];
             stream.read_exact(&mut id).map_err(|_| String::new())?;
@@ -1007,18 +1154,20 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
         }
         _ => return Ok(()),
     }
-    let Some((id, question, capture, history, context)) = runtime
-        .lock()
-        .map_err(|_| String::new())?
-        .take_agent_capture()
-    else {
-        return Ok(());
+    let (id, question, capture, history, context, audio) = {
+        let mut rt = runtime.lock().map_err(|_| String::new())?;
+        let Some((id, question, capture, history, context)) = rt.take_agent_capture() else {
+            return Ok(());
+        };
+        (id, question, capture, history, context, rt.agent_audio()?)
     };
     crate::control::write_answer(&mut stream, &id.to_be_bytes(), deadline)?;
     crate::control::write_answer(&mut stream, &question, deadline)?;
     crate::control::write_answer(&mut stream, history.as_flattened(), deadline)?;
     crate::control::write_answer(&mut stream, &(context.len() as u32).to_be_bytes(), deadline)?;
     crate::control::write_answer(&mut stream, context.as_bytes(), deadline)?;
+    crate::control::write_answer(&mut stream, &(audio.len() as u32).to_be_bytes(), deadline)?;
+    crate::control::write_answer(&mut stream, &audio, deadline)?;
     let (width, height) = (capture.width, capture.height);
     let pixels = capture.into_rgb()?;
     crate::control::write_answer(&mut stream, &(width as u32).to_be_bytes(), deadline)?;

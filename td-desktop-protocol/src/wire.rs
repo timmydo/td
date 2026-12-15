@@ -1,10 +1,16 @@
 pub const PROGRAM: &str = "td-desktop";
 pub const NATIVE_VERSION: u32 = 2;
-pub const VERSION: u32 = 3;
+pub const SIZED_VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 pub const MAX_TEXT: usize = 64 * 1024;
 pub const MAX_PIXELS: usize = 4096 * 2160;
 pub const MAX_REPLY: usize = 1 + 8 + 4 + MAX_PIXELS * 4;
-pub const MAX_REQUEST: usize = 9 + MAX_TEXT;
+pub const MAX_VOICE: usize = 12 * 16000 * 2;
+pub const MAX_REQUEST: usize = 2 + MAX_VOICE;
+
+pub fn valid_voice(size: usize) -> bool {
+    (3200..=MAX_VOICE).contains(&size) && size.is_multiple_of(2)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Invalid;
@@ -31,6 +37,10 @@ pub struct Position {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request<'a> {
+    Voice {
+        navigate: bool,
+        pcm: &'a [u8],
+    },
     Frame,
     /// Linux evdev keycode, as sent by wl_keyboard.key, and its transition.
     Key {
@@ -130,6 +140,16 @@ impl<'a> Request<'a> {
     pub fn decode(mut bytes: &'a [u8]) -> Result<Self, Invalid> {
         let request = match take(&mut bytes)? {
             [1] => Self::Frame,
+            [10] => {
+                let [mode] = take(&mut bytes)?;
+                if mode > 1 || !valid_voice(bytes.len()) {
+                    return Err(Invalid);
+                }
+                return Ok(Self::Voice {
+                    navigate: mode == 1,
+                    pcm: bytes,
+                });
+            }
             [2] => {
                 let code = u16::from_be_bytes(take(&mut bytes)?);
                 let down = match take(&mut bytes)? {
@@ -183,6 +203,9 @@ impl<'a> Request<'a> {
                 emit(&[&[9], &width.to_be_bytes(), &height.to_be_bytes()])
             }
             Self::Frame => emit(&[&[1]]),
+            Self::Voice { navigate, pcm } if valid_voice(pcm.len()) => {
+                emit(&[&[10, u8::from(navigate)], pcm])
+            }
             Self::Key { code, down } => {
                 let [hi, lo] = code.to_be_bytes();
                 emit(&[&[2, hi, lo, u8::from(down)]])

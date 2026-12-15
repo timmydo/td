@@ -1079,6 +1079,7 @@ pub struct Runtime {
     /// the launcher can activate the service-owned application without spawning
     /// a second process over its state.
     application_ready: Option<ApplicationReady>,
+    voice_delivery: Option<std::sync::mpsc::Receiver<()>>,
     /// Per-connection monotonic counters. The dispatch thread owns the live
     /// objects; atomics let the runtime snapshot the matching client at the
     /// exact painted-content transition without taking a client-local lock.
@@ -1087,6 +1088,7 @@ pub struct Runtime {
         (
             Arc<ClientResourceHighWater>,
             Option<crate::quit_target::Target>,
+            Option<std::os::unix::net::UnixStream>,
         ),
     >,
     /// Each live surface's generation, stamped from `next_surface_generation`
@@ -1399,6 +1401,7 @@ impl Runtime {
             resume_frames: ResumeFrames::default(),
             compound_settle: None,
             application_ready: None,
+            voice_delivery: None,
             client_resources: BTreeMap::new(),
             surface_generations: BTreeMap::new(),
             next_surface_generation: 1,
@@ -1499,7 +1502,8 @@ impl Runtime {
                 "client {client} registered resource telemetry more than once"
             ));
         }
-        self.client_resources.insert(client, (resources, None));
+        self.client_resources
+            .insert(client, (resources, None, None));
         if self.headless_output.is_some() {
             self.headless_commits
                 .insert(client, ClientCommit::default());
@@ -1508,8 +1512,22 @@ impl Runtime {
     }
 
     pub(crate) fn set_quit_target(&mut self, client: u64, target: crate::quit_target::Target) {
-        if let Some((_, slot)) = self.client_resources.get_mut(&client) {
+        if let Some((_, slot, _)) = self.client_resources.get_mut(&client) {
             *slot = Some(target);
+        }
+    }
+
+    pub(crate) fn register_viewer_voice(
+        &mut self,
+        stream: std::os::unix::net::UnixStream,
+        owner: &crate::quit_target::Target,
+    ) {
+        if let Some((_, _, slot)) = self
+            .client_resources
+            .values_mut()
+            .find(|(_, peer, _)| peer.as_ref().is_some_and(|p| p.same_human_process(owner)))
+        {
+            *slot = Some(stream);
         }
     }
 
@@ -2571,14 +2589,14 @@ impl Runtime {
             self.disconnect_client(client);
             return;
         }
-        if let Some((resources, _)) = self.client_resources.get(&client) {
+        if let Some((resources, _, _)) = self.client_resources.get(&client) {
             resources.mail_waiting.store(true, Ordering::Release);
         }
     }
 
     /// What runtime-applied commits left for `client`'s dispatch thread.
     pub(crate) fn take_client_mail(&mut self, client: u64) -> Vec<ClientMail> {
-        if let Some((resources, _)) = self.client_resources.get(&client) {
+        if let Some((resources, _, _)) = self.client_resources.get(&client) {
             resources.mail_waiting.store(false, Ordering::Release);
         }
         self.client_mail.remove(&client).unwrap_or_default()
@@ -6361,6 +6379,7 @@ impl Runtime {
         // The sampler's tick is also what moves a pending launch's state
         // and time on, and brings root's installed set to the card.
         let launch = self.refresh_launch()
+            | self.advance_voice()
             | self.refresh_installed()
             | self.scene.refresh_sandboxes()
             | self.advance_desktop_task(Instant::now())
@@ -7217,7 +7236,186 @@ impl Runtime {
         Ok(())
     }
 
+    fn voice_destination(&self) -> Result<Option<crate::commit::Target>, ()> {
+        let Some(key) = self
+            .scene
+            .focused()
+            .filter(|&k| self.scene.app_id(k) == Some("td-desktop"))
+        else {
+            return Ok(None);
+        };
+        if self.voice_delivery.is_some() {
+            return Err(());
+        }
+        self.client_resources
+            .get(&key.client)
+            .and_then(|r| r.2.as_ref())
+            .ok_or(())?;
+        Ok(Some(crate::commit::Target {
+            key,
+            generation: self.surface_generation(key),
+        }))
+    }
+
+    fn begin_voice(&mut self) {
+        self.poll_voice_delivery();
+        if self.prompt_mut().is_none_or(|p| {
+            p.pending.is_some()
+                || p.task.is_some()
+                || p.apps.is_some()
+                || p.draft.is_some()
+                || p.question != [0; 256]
+        }) {
+            return;
+        }
+        let destination = self.voice_destination();
+        let recording = destination
+            .ok()
+            .and_then(|viewer| crate::screenshot::Recording::start(&self.admission, viewer));
+        if let Some(p) = self.prompt_mut() {
+            p.finish(if destination.is_err() {
+                b"Viewer voice unavailable. Check both desktops are up to date."
+            } else if recording.is_none() {
+                b"Microphone unavailable. Check td-audio."
+            } else {
+                b""
+            });
+            p.recording = recording;
+        }
+    }
+
+    fn poll_voice_delivery(&mut self) -> bool {
+        if let Some(rx) = &self.voice_delivery {
+            use std::sync::mpsc::TryRecvError;
+            match rx.try_recv() {
+                Ok(()) => self.voice_delivery = None,
+                Err(TryRecvError::Disconnected) => {
+                    self.voice_delivery = None;
+                    return !self.session_locked()
+                        && crate::allocation::string_in(
+                            &self.admission,
+                            "Viewer voice delivery failed",
+                        )
+                        .is_ok_and(|message| self.notice(message));
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        false
+    }
+
+    fn advance_voice(&mut self) -> bool {
+        self.poll_voice_delivery() | self.poll_recording()
+    }
+
+    fn poll_recording(&mut self) -> bool {
+        let Some(r) = self
+            .scene
+            .screenshot
+            .prompt
+            .as_mut()
+            .and_then(|p| p.recording.as_mut())
+        else {
+            return false;
+        };
+        let viewer = r.viewer;
+        let mode = r.navigate;
+        let valid = self.agent_scene_available() && self.voice_destination() == Ok(viewer);
+        let Some(p) = self.prompt_mut() else {
+            return false;
+        };
+        let result = if valid {
+            p.recording.as_mut().ok_or(()).and_then(|r| r.poll())
+        } else {
+            Err(())
+        };
+        let pcm = match result {
+            Ok(None) => return false,
+            Err(()) => {
+                p.finish(b"Recording discarded. Check mute, window and 12 second limit.");
+                return true;
+            }
+            Ok(Some(clip)) => clip,
+        };
+        p.recording = None;
+        let navigate = mode == Some(true);
+        if let Some(target) = viewer {
+            let (delivered, result) = std::sync::mpsc::sync_channel(1);
+            let sent = self
+                .client_resources
+                .get_mut(&target.key.client)
+                .and_then(|r| r.2.take())
+                .is_some_and(|mut stream| {
+                    std::thread::Builder::new()
+                        .spawn(move || {
+                            use std::io::Write;
+                            stream
+                                .set_write_timeout(Some(Duration::from_secs(3)))
+                                .ok()?;
+                            stream.write_all(&[u8::from(navigate)]).ok()?;
+                            stream.write_all(&(pcm.len() as u32).to_be_bytes()).ok()?;
+                            stream.write_all(&pcm).ok()?;
+                            delivered.send(()).ok()
+                        })
+                        .is_ok()
+                });
+            if sent {
+                self.voice_delivery = Some(result);
+                self.scene.screenshot.close();
+                let _ = self.chooser_closed();
+            } else if let Some(p) = self.prompt_mut() {
+                p.finish(b"Viewer unavailable.");
+            }
+        } else if self.submit_voice(pcm, navigate).is_err() {
+            if let Some(p) = self.prompt_mut() {
+                p.finish(b"Voice submission failed.");
+            }
+        }
+        true
+    }
+
+    fn submit_voice(&mut self, pcm: Vec<u8>, navigate: bool) -> Result<(), String> {
+        let p = self.prompt_mut().ok_or_else(String::new)?;
+        p.finish(&[]);
+        p.audio = pcm;
+        let instruction = b"Use my attached spoken request. If unclear, ask for clarification.";
+        if let Some(start) = p.question.get_mut(..instruction.len()) {
+            start.copy_from_slice(instruction);
+        }
+        self.submit_prompt(navigate)
+    }
+
+    pub(crate) fn agent_audio(&self) -> Result<Vec<u8>, String> {
+        let p = self
+            .desktop
+            .prompt
+            .as_ref()
+            .or(self.scene.screenshot.prompt.as_ref())
+            .ok_or_else(String::new)?;
+        crate::allocation::copy_vec(&self.admission, &p.audio).map_err(|_| String::new())
+    }
+
     fn prompt_action(&mut self, action: ScreenshotAction) -> Result<(), String> {
+        if let Some(p) = self.prompt_mut().filter(|p| p.recording.is_some()) {
+            match action {
+                ScreenshotAction::Voice | ScreenshotAction::Navigate | ScreenshotAction::Submit => {
+                    if !p
+                        .recording
+                        .as_mut()
+                        .is_some_and(|r| r.stop(action != ScreenshotAction::Submit))
+                    {
+                        p.finish(b"Recording failed. Check microphone and mute.");
+                    }
+                    return Ok(());
+                }
+                ScreenshotAction::Backspace | ScreenshotAction::PointerPress => {
+                    p.finish(b"Recording discarded.");
+                    return Ok(());
+                }
+                ScreenshotAction::Tab | ScreenshotAction::Pause => p.finish(&[]),
+                _ => return Ok(()),
+            }
+        }
         if let Some(p) = self
             .prompt_mut()
             .filter(|p| p.choices.is_some() || p.apps.is_some() || p.task.is_some())
@@ -7225,7 +7423,11 @@ impl Runtime {
             match action {
                 ScreenshotAction::Pause | ScreenshotAction::Tab => p.finish(&[]),
                 ScreenshotAction::Backspace | ScreenshotAction::PointerPress => {
-                    let question = p.question;
+                    let question = if p.audio.is_empty() {
+                        p.question
+                    } else {
+                        [0; 256]
+                    };
                     p.finish(&[]);
                     p.question = question;
                     return Ok(());
@@ -7506,7 +7708,7 @@ impl Runtime {
     }
 
     fn ask_local(&mut self, action: ScreenshotAction) -> Result<bool, String> {
-        if action == ScreenshotAction::Ask {
+        if action == ScreenshotAction::Ask || action == ScreenshotAction::Voice && !self.asking() {
             if self.scene.modal()
                 || self.scene.portal_modal().is_some()
                 || !self.agent_capture_allowed()
@@ -7521,6 +7723,18 @@ impl Runtime {
                 .get_or_insert_with(crate::screenshot::Prompt::new)
                 .resume();
             self.cancel_drag_under_overlay();
+            if action == ScreenshotAction::Voice {
+                self.begin_voice();
+            }
+        } else if action == ScreenshotAction::Voice
+            && self
+                .scene
+                .screenshot
+                .prompt
+                .as_ref()
+                .is_some_and(|p| p.recording.is_none())
+        {
+            self.begin_voice();
         } else if action == ScreenshotAction::Cancel {
             self.scene.screenshot.close();
             self.chooser_closed()?;
@@ -7552,7 +7766,7 @@ impl Runtime {
         }
         let destination = match action {
             ScreenshotAction::Take => return self.take_screenshot(),
-            ScreenshotAction::Ask => return self.ask_local(action),
+            ScreenshotAction::Ask | ScreenshotAction::Voice => return self.ask_local(action),
             ScreenshotAction::Pause
             | ScreenshotAction::Navigate
             | ScreenshotAction::PointerPress
@@ -9121,6 +9335,32 @@ impl Runtime {
             }
         }
         match req {
+            Request::Voice { navigate, pcm } => {
+                if !crate::desktop_wire::valid_voice(pcm.len())
+                    || !self.agent_capture_enabled
+                    || self.desktop.launcher.is_some()
+                    || !self.desktop_action_idle()
+                    || self.desktop.prompt.as_ref().is_some_and(|p| {
+                        p.pending.is_some()
+                            || p.task.is_some()
+                            || p.apps.is_some()
+                            || p.draft.is_some()
+                            || p.question != [0; 256]
+                    })
+                {
+                    return Ok(Reply::Unavailable);
+                }
+                let clip =
+                    crate::allocation::copy_vec(admission, pcm).map_err(|_| String::new())?;
+                if !self.viewer_asking() {
+                    self.desktop_menu_key(admission, 65, true)?;
+                    self.desktop_menu_key(admission, 65, false)?;
+                }
+                if !self.viewer_asking() {
+                    return Ok(Reply::Unavailable);
+                }
+                self.submit_voice(clip, navigate)?;
+            }
             Request::Key { code, down }
                 if (1..256).contains(&code)
                     && (self.keyboard_target().is_some()
@@ -11601,12 +11841,14 @@ mod tests {
             response
         };
         assert_eq!(fetch(1), [1]);
-        let response = fetch(8);
+        let response = fetch(9);
         assert_eq!(response[8], b'a');
         let end = 2572 + u32::from_be_bytes(response[2568..2572].try_into().unwrap()) as usize;
         assert!(std::str::from_utf8(&response[2572..end])
             .unwrap()
             .contains("Firefox"));
+        assert_eq!(&response[end..end + 4], &[0; 4]);
+        let end = end + 4;
         assert_eq!(&response[end..end + 4], &120u32.to_be_bytes());
         assert_eq!(&response[end + 4..end + 8], &80u32.to_be_bytes());
         assert_eq!(
@@ -11619,7 +11861,7 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert_eq!(fetch(1), [0]);
-        assert!(fetch(8).is_empty());
+        assert!(fetch(9).is_empty());
         let id = u64::from_be_bytes(response[..8].try_into().unwrap());
         let (server, mut client) = UnixStream::pair().unwrap();
         client.write_all(&[7]).unwrap();
@@ -11689,6 +11931,180 @@ mod tests {
         rt.commit(key, surface([1, 2, 3, 0])).unwrap();
         rt.set_application_id(key, name).unwrap();
         key
+    }
+
+    fn test_microphone(
+        rt: &mut Runtime,
+        viewer: Option<crate::commit::Target>,
+    ) -> std::os::unix::net::UnixStream {
+        use std::io::Read;
+        let (client, mut mic) = std::os::unix::net::UnixStream::pair().unwrap();
+        mic.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        rt.prompt_mut().unwrap().recording =
+            crate::screenshot::Recording::begin(&DESKTOP_ALLOWANCE, viewer, move || Some(client));
+        let mut control = [0];
+        mic.read_exact(&mut control).unwrap();
+        assert_eq!(control, [2]);
+        mic
+    }
+
+    fn wait_voice(rt: &mut Runtime) {
+        let end = Instant::now() + Duration::from_secs(2);
+        while !rt.advance_voice() {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn desktop_voice_question_and_task_use_the_same_submission_on_both_seats() {
+        use crate::desktop_wire::{Reply, Request};
+        use std::io::{Read, Write};
+        for remote in [false, true] {
+            for navigate in [false, true] {
+                let (mut rt, _) = recorded(remote);
+                let enrolled = login(&[1, 1, 7, 7, 7, 7]).current().unwrap();
+                if remote {
+                    rt.first_paint(Some(&enrolled), None).unwrap();
+                    assert!(rt.attach_desktop());
+                }
+                let queue = app_launcher(&mut rt);
+                app_window(&mut rt, 1, "td-news");
+                let pcm = [42; 3200];
+                if remote {
+                    let req = Request::Voice {
+                        navigate,
+                        pcm: &pcm,
+                    };
+                    assert_eq!(
+                        rt.desktop_input(&DESKTOP_ALLOWANCE, req).unwrap(),
+                        Reply::Applied
+                    );
+                    assert_eq!(
+                        rt.desktop_input(&DESKTOP_ALLOWANCE, req).unwrap(),
+                        Reply::Unavailable
+                    );
+                    assert!(rt.scene.locked());
+                } else {
+                    rt.screenshot(ScreenshotAction::Ask).unwrap();
+                    let mut mic = test_microphone(&mut rt, None);
+                    rt.screenshot(if navigate {
+                        ScreenshotAction::Voice
+                    } else {
+                        ScreenshotAction::Submit
+                    })
+                    .unwrap();
+                    let mut control = [0];
+                    mic.read_exact(&mut control).unwrap();
+                    assert_eq!(control, [1]);
+                    mic.write_all(&3200u32.to_be_bytes()).unwrap();
+                    assert!(!rt.advance_voice());
+                    mic.write_all(&pcm).unwrap();
+                    wait_voice(&mut rt);
+                }
+                assert!(queue.program().is_some());
+                let (id, _, _, _, context) = rt.take_agent_capture().unwrap();
+                assert_eq!(context.starts_with("Navigation choices\n"), navigate);
+                assert_eq!(rt.agent_audio().unwrap(), pcm);
+                rt.answer_agent(id, if navigate { b"DONE Heard" } else { b"Heard" }, true)
+                    .unwrap();
+                let p = rt.prompt_mut().unwrap();
+                assert_eq!(p.answer(), b"Heard");
+                assert!(p.audio.is_empty() && p.recording.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn desktop_voice_delivery_is_bound_to_the_focused_viewer_surface() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        for changed in [false, true] {
+            let (mut rt, _) = recorded(false);
+            let queue = app_launcher(&mut rt);
+            let window = app_window(&mut rt, 1, "td-desktop");
+            rt.register_client_resources(1, Arc::new(ClientResourceHighWater::default()))
+                .unwrap();
+            let (server, mut viewer) = UnixStream::pair().unwrap();
+            rt.client_resources.get_mut(&1).unwrap().2 = Some(server);
+            let dest = rt.voice_destination().unwrap();
+            assert_eq!(dest.unwrap().key, window);
+            rt.screenshot(ScreenshotAction::Ask).unwrap();
+            let mut mic = test_microphone(&mut rt, dest);
+            rt.screenshot(ScreenshotAction::Voice).unwrap();
+            mic.read_exact(&mut [0]).unwrap();
+            mic.write_all(&3200u32.to_be_bytes()).unwrap();
+            mic.write_all(&[7; 3200]).unwrap();
+            if changed {
+                rt.set_application_id(window, "td-mail").unwrap();
+            }
+            wait_voice(&mut rt);
+            assert!(queue.program().is_none());
+            if changed {
+                assert!(rt.prompt_mut().unwrap().audio.is_empty());
+                rt.unregister_client_resources(1);
+                assert_eq!(viewer.read(&mut [0; 1]).unwrap(), 0);
+            } else {
+                viewer
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut response = [0; 3205];
+                viewer.read_exact(&mut response).unwrap();
+                assert_eq!(response[0], 1);
+                assert_eq!(&response[1..5], &3200u32.to_be_bytes());
+                assert_eq!(&response[5..], &[7; 3200]);
+                assert!(!rt.asking());
+                assert_eq!(viewer.read(&mut [0]).unwrap(), 0);
+                let (next, _viewer) = UnixStream::pair().unwrap();
+                rt.client_resources.get_mut(&1).unwrap().2 = Some(next);
+                // Registration can precede the very next status tick.
+                assert!(!rt.poll_voice_delivery());
+                assert_eq!(rt.voice_destination(), Ok(dest));
+            }
+        }
+    }
+
+    #[test]
+    fn desktop_voice_delivery_failure_does_not_delay_local_recording_failure() {
+        let (mut rt, _) = recorded(false);
+        let _queue = app_launcher(&mut rt);
+        rt.screenshot(ScreenshotAction::Ask).unwrap();
+        drop(test_microphone(&mut rt, None));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while rt
+            .prompt_mut()
+            .unwrap()
+            .recording
+            .as_ref()
+            .unwrap()
+            .poll()
+            .is_ok()
+        {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        rt.voice_delivery = Some(rx);
+        drop(tx);
+        assert!(rt.advance_voice());
+        assert_eq!(
+            rt.take_notice().as_deref(),
+            Some("Viewer voice delivery failed")
+        );
+        assert!(rt.prompt_mut().unwrap().recording.is_none());
+    }
+
+    #[test]
+    fn desktop_voice_cancel_drops_the_microphone_and_never_wakes_the_agent() {
+        use std::io::Read;
+        let (mut rt, _) = recorded(false);
+        let queue = app_launcher(&mut rt);
+        rt.screenshot(ScreenshotAction::Ask).unwrap();
+        let mut mic = test_microphone(&mut rt, None);
+        rt.screenshot(ScreenshotAction::Cancel).unwrap();
+        assert_eq!(mic.read(&mut [0]).unwrap(), 0);
+        assert!(!rt.advance_voice());
+        assert!(queue.program().is_none());
     }
 
     #[test]

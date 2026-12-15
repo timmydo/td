@@ -1,4 +1,4 @@
-# `td-audio` — the ALSA playback back end
+# `td-audio` — the ALSA playback and capture back end
 
 One surface record of `UNSAFE.md`, which holds the rule and the
 roster; read it first.
@@ -25,7 +25,8 @@ device together; and `getsockopt(2)`, pinned to
 `SOL_SOCKET`/`SO_PEERCRED` with a 12-byte `struct ucred`, which is how
 `applications/audio.md#the-daemon-and-its-account` authorizes a peer.
 Everything else rides `std`: the PCM node is an ordinary `std::fs::File`
-opened `O_WRONLY|O_NONBLOCK`, `/proc/asound/pcm` and each card's `id`
+opened nonblocking with `O_WRONLY` for playback or `O_RDONLY` for
+capture. `/proc/asound/pcm` and each card's `id`
 are ordinary reads, and the socket is a
 `std::os::unix::net::UnixListener`. There is no descriptor adoption and
 no mapping — the plain shape td-kexec, td-netd, td-init, td-login,
@@ -142,10 +143,11 @@ site is pinned WHOLE, and each composer is used only where a request
 constant is declared, so an operation outside the roster has nowhere to
 be written.
 
-**No capture.** `READI_FRAMES` and `READN_FRAMES` are outside the surface,
-which is what makes `applications/audio.md#the-daemon-and-its-account`'s
-"no microphone in v1" a property of the code rather than a policy that
-could be forgotten.
+**Desktop voice.** Capture uses an ordinary nonblocking file read on
+the verified capture PCM and the existing configure, prepare and
+start requests. The compositor-only socket uses the same peer check
+as the native socket. Neither `READI_FRAMES` nor `READN_FRAMES` is
+admitted. See applications/audio.md, “Desktop voice prompts”.
 
 **The request numbers are composed from the pinned struct lengths.** The
 size field of an `_IOC` request encodes how many bytes the kernel copies, so

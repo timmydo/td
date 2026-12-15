@@ -40,6 +40,18 @@ fn live_pid(fdinfo: &str) -> Option<u32> {
 }
 
 impl Target {
+    pub(crate) fn same_human_process(&self, other: &Self) -> bool {
+        self.application.is_none()
+            && other.application.is_none()
+            && self.pid == other.pid
+            && self
+                .directory
+                .metadata()
+                .ok()
+                .zip(other.directory.metadata().ok())
+                .is_some_and(|(a, b)| a.ino() == b.ino())
+    }
+
     pub(crate) fn capture(stream: &UnixStream) -> Option<Self> {
         let uid = sys::peer_uid(stream).ok()?;
         let application = if uid == session::HUMAN_UID {

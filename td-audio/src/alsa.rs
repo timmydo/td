@@ -64,6 +64,33 @@ impl Default for Request {
     }
 }
 
+/// Open only the capture half of an offered duplex device.
+pub(crate) fn microphone(card: u32, device: u32) -> io::Result<File> {
+    let mut buffer = [0; 64];
+    let path =
+        crate::allocation::format_into(&mut buffer, format_args!("/dev/snd/pcmC{card}D{device}c"))
+            .map_err(|_| io::ErrorKind::InvalidInput)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(path)?;
+    let fd = file.as_raw_fd();
+    let mut info = PcmInfo::zeroed();
+    sys::info(fd, &mut info)?;
+    let id = info.identity()?;
+    if sys::pversion(fd)? >> 16 != PCM_PROTOCOL_MAJOR
+        || id.stream != 1
+        || u32::try_from(id.card) != Ok(card)
+        || id.device != device
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    configure(fd, Request::default())?;
+    sys::prepare(fd)?;
+    sys::start(fd)?;
+    Ok(file)
+}
+
 /// A configured playback PCM.
 pub struct AlsaSink {
     file: File,

@@ -45,10 +45,7 @@ pub struct Playback {
     /// How many playback substreams the device has. At least one, or this is
     /// not a `Playback`.
     pub subdevices: u32,
-    /// How many capture substreams it has, if any. Recorded but unused:
-    /// applications/audio.md#the-daemon-and-its-account ships no microphone in v1, and this is what
-    /// makes "the hardware has one and td declines to open it" a visible fact rather than an
-    /// absence.
+    /// Capture substreams on this same device.
     pub capture_subdevices: u32,
 }
 

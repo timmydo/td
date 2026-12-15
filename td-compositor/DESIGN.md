@@ -59,11 +59,11 @@ and verifies the published node again. It accepts root-owned mode
 0600 with group 0 or 983, or an already complete assignment. A failed
 assignment is logged and does not block display startup. Other render
 nodes stay root's. seatd also
-assigns only playback PCM nodes to the dedicated audio account and
-creates `/run/td-audio`;
+assigns playback, capture and mixer nodes to the audio account and
+creates `/run/td-audio` and `/run/td-voice`.
 `applications/audio.md#the-daemon-and-its-account` owns that boundary.
 There is no multi-user arbitration, VT switching or live seat
-reassignment, and no hotplug but evdev's. Deployment reboot discards
+reassignment. The watcher handles evdev and audio hotplug. Deployment reboot discards
 earlier open descriptors. "Input hotplug (target)", under "Physical
 secure attention", specifies evdev hotplug and records the repository
 owner's decisions on it.
@@ -211,9 +211,9 @@ muted=yes`; a mic-mute key that fails is any audio key's failure, `NO
 AUDIO` and `TD-VOLUME unavailable`, which no oracle presses it for. The
 bar's field keeps showing the output, since only an output reading sets
 it. Like the other audio keys it works while locked, so the locked
-machine's microphone can be unmuted by anyone at it: v1 records nothing,
-and capture, when it comes, must decide whether a locked screen admits
-only muting.
+machine's microphone can be unmuted by anyone at it. Lock closes the
+recording prompt. A remote viewer supplies its own audio. Neither a
+locked screen nor remote input can start local microphone capture.
 
 A status bar owns the top 24 rows. It is BUILT IN rather than a client,
 because a client would need a way to be placed and to reserve space —
@@ -667,6 +667,7 @@ binding in this list but Print is ONE chord on `Super`:
   it the client's;
 - Super+A with no other modifiers opens the desktop question prompt
   on installed sessions ("Desktop questions" below).
+- Super+Shift+A opens or submits a voice task on the physical seat.
 - Print (evdev's `KEY_SYSRQ`, or `KEY_PRINT` where a keyboard sends it
   apart), with or without modifiers and never a client's, takes a
   screenshot and puts up its card ("Screenshots" below): `C` or either
@@ -723,8 +724,8 @@ keymap, so the glyph names (`?`, `V`, `T`) are literals — remapping a key in
 `keys.rs` would make the sheet lie with the suite green. The card is
 sized FROM the table too, so adding a row cannot push the last one past the
 bottom edge, and every pixel is clipped to it on an output too small to
-hold it. Its rows are 21 pixels apart. The paired card fits all twenty-three rows
-on an 800x600 output at a height of 541 pixels.
+hold it. Its rows are 20 pixels apart. The paired card fits all twenty-four rows
+on an 800x600 output at a height of 538 pixels.
 
 ### Desktop questions
 
@@ -741,6 +742,28 @@ to a status badge. The same shortcut resumes. Submitted work can finish
 while paused. Ctrl+C copies the answer into the host's text selection.
 Escape ends the session, including its last three successful text
 exchanges. A viewer attaching clears a paused local session.
+
+Super+Shift+A starts one microphone clip from an empty local prompt
+or opens that prompt first. Its card identifies the destination.
+Enter ends recording and asks a question. Ctrl+Enter or the shortcut
+again submits a task. Escape, a pointer press, Backspace or pausing
+discards the recording. Closing the prompt cancels the worker that
+connects and reads the clip. Check the result on status ticks.
+The worker uses the separate
+compositor connection in applications/audio.md, “Desktop voice prompts”.
+The model receives the original audio again at each step. A spoken
+question leaves only a generic voice marker and answer in history.
+
+When the focused tile identifies as td-desktop, require a viewer
+connection registered through agent-picture opcode 10. Match its kernel
+peer to the human Wayland client by process ID and pinned proc directory
+inode. Check the same focus, surface generation and app ID at delivery.
+Write one mode byte (0 question or 1 task), a big-endian u32 byte length
+and that many PCM bytes to the viewer. It registers again for the next
+clip. The app ID is a claim. A human process can present its own viewer
+and receive clips explicitly directed there. The remote seat accepts
+the bounded clip on its ordinary desktop connection and never opens a
+microphone (REMOTE-DESKTOP.md).
 
 Ctrl+P fills an empty question with a request for the next Codex
 prompt. It takes the same Enter and shares the same picture and
@@ -888,11 +911,13 @@ opcode byte.
 All integers are big endian. After a fixed Agent launch, 1 consumes a
 ten-second launch indication and returns one byte (0 ordinary window,
 1 wake broker, 2 canceled). A simultaneous ordinary launch can consume
-the indication. Opcode 8 collects a live submission once or gets EOF.
+the indication. Opcode 9 collects a live submission once or gets EOF.
 The response holds a u64 request number, 256 zero-padded question bytes,
 three prior question and answer pairs of 256 and 512 zero-padded bytes
 each in chronological order, unused pairs first, a u32 byte length
-and up to 20480 bytes of UTF-8 window context, then u32 width and height and packed RGB. Opcode 4 with that number checks
+and up to 20480 bytes of UTF-8 window context, a u32 clip length (zero
+for text), the mono PCM bytes, then u32 width and height and packed
+RGB. Opcode 4 with that number checks
 that the collected request is still active before dispatch, returning
 one byte, 1 or 0. Opcode 3 takes the number and 512 zero-padded answer
 bytes. Opcode 6 carries a failure in that format and leaves history
@@ -7894,8 +7919,10 @@ either way.
 reported sets and listing state: each `pcmC<card>D<device>p` entry that
 is not already a character device of ALSA's major 116 owned by `audio`
 with mode 0600 receives the boot playback assignment, one function
-shared with `assign` and `exec-audio`, whose major check is new for
-both. It handles at most 1024 entries (ALSA allots 256 minors) and the
+shared with `assign` and `exec-audio`. A separate scan does the same
+for the capture suffix `c` with its own bound of 64 nodes. A capture
+assignment failure leaves playback available.
+It handles at most 1024 entries (ALSA allots 256 minors) and the
 boot scan's limit of 64 playback nodes; where the boot scan refuses a
 larger directory, the watcher handles the first 64 in read order,
 reporting either cap once per transition. As for input, a cut listing

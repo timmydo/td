@@ -721,7 +721,15 @@ impl KeyBindings {
             if self.asking {
                 let meta = self.pressed(KEY_LEFTMETA) || self.pressed(KEY_RIGHTMETA);
                 decision.screenshot = if event.code == KEY_A && meta {
-                    Some(ScreenshotAction::Pause)
+                    if !control
+                        && !self.pressed(KEY_LEFTALT)
+                        && !self.pressed(KEY_RIGHTALT)
+                        && (self.pressed(KEY_LEFTSHIFT) || self.pressed(KEY_RIGHTSHIFT))
+                    {
+                        Some(ScreenshotAction::Voice)
+                    } else {
+                        Some(ScreenshotAction::Pause)
+                    }
                 } else if event.code == KEY_ESC || (event.code == KEY_G && control) {
                     Some(ScreenshotAction::Cancel)
                 } else if !meta && !self.pressed(KEY_LEFTALT) && !self.pressed(KEY_RIGHTALT) {
@@ -752,14 +760,15 @@ impl KeyBindings {
         // Require the exact sharing chord. Print still takes any modifiers.
         let share = event.code == KEY_A
             && meta
-            && !shift
             && !self.pressed(KEY_LEFTCTRL)
             && !self.pressed(KEY_RIGHTCTRL)
             && !self.pressed(KEY_LEFTALT)
             && !self.pressed(KEY_RIGHTALT);
         if share || event.code == KEY_SYSRQ || event.code == KEY_PRINT {
             self.consumed.insert(physical);
-            decision.screenshot = Some(if share {
+            decision.screenshot = Some(if share && shift {
+                ScreenshotAction::Voice
+            } else if share {
                 ScreenshotAction::Ask
             } else {
                 ScreenshotAction::Take
@@ -4763,6 +4772,9 @@ fn deliver_pointer_frame<T: InputTarget>(
         bindings.commit_pointer_device(device, pressed, &[]);
         return finish_attention(runtime, bindings);
     }
+    if bindings.asking && !runtime.asking() {
+        bindings.settle_screenshot(Some(false));
+    }
     let mut buttons = bindings.pointer_device_changes(device, &frame.buttons, frame.time);
     // The launcher is asked only about THIS device's own presses. The seat's
     // changes are no guide while an overlay withholds presses: those never
@@ -4830,7 +4842,7 @@ fn deliver_screenshot<T: InputTarget>(
     bindings: &mut KeyBindings,
     action: ScreenshotAction,
 ) -> Result<(), String> {
-    if action == ScreenshotAction::Ask {
+    if matches!(action, ScreenshotAction::Ask | ScreenshotAction::Voice) {
         bindings.asking = true;
     }
     let answer = runtime.screenshot(action);
@@ -8336,7 +8348,7 @@ mod tests {
 
         fn screenshot(&mut self, action: ScreenshotAction) -> Result<bool, String> {
             self.screenshots.push(action);
-            self.screenshot_up = action == ScreenshotAction::Take;
+            self.screenshot_up = matches!(action, ScreenshotAction::Take | ScreenshotAction::Voice);
             if let Some(error) = self.screenshot_error.take() {
                 self.screenshot_up = false;
                 return Err(error);
@@ -9202,6 +9214,7 @@ mod tests {
                 Bound::Launcher(_) | Bound::Pointer(_, Pointing::Launcher) => "OPEN LAUNCHER",
                 Bound::Help(_) => "THIS HELP",
                 Bound::Screenshot(ScreenshotAction::Ask) => "ASK TD-AGENT ABOUT SCREEN",
+                Bound::Screenshot(ScreenshotAction::Voice) => "VOICE PROMPT",
                 Bound::Screenshot(_) => "SCREENSHOT",
                 Bound::Close => "CLOSE WINDOW",
                 Bound::ForceQuit => "FORCE QUIT APP",
@@ -9308,6 +9321,11 @@ mod tests {
                 &[KEY_LEFTMETA],
                 KEY_A,
                 Bound::Screenshot(ScreenshotAction::Ask),
+            ),
+            (
+                &[KEY_LEFTMETA, KEY_LEFTSHIFT],
+                KEY_A,
+                Bound::Screenshot(ScreenshotAction::Voice),
             ),
             (&[KEY_LEFTMETA], KEY_L, Bound::Lock),
             (&[KEY_LEFTMETA, KEY_LEFTSHIFT], KEY_Q, Bound::ForceQuit),
@@ -9739,6 +9757,20 @@ mod tests {
         assert_eq!(
             bindings.feed(key(KEY_ENTER, KEY_PRESS)).screenshot,
             Some(ScreenshotAction::Navigate)
+        );
+    }
+
+    #[test]
+    fn desktop_voice_shortcut_remains_available_inside_the_prompt() {
+        let mut target = RecordingTarget::default();
+        let mut bindings = KeyBindings::default();
+        deliver_screenshot(&mut target, &mut bindings, ScreenshotAction::Voice).unwrap();
+        assert!(bindings.asking && bindings.screenshot_open);
+        press(&mut bindings, KEY_LEFTMETA);
+        press(&mut bindings, KEY_LEFTSHIFT);
+        assert_eq!(
+            bindings.feed(key(KEY_A, KEY_PRESS)).screenshot,
+            Some(ScreenshotAction::Voice)
         );
     }
 

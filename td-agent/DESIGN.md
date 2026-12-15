@@ -867,6 +867,16 @@ The remote equivalent is F7 in
 supplies the picture, model, key, provider policy and spending account.
 `td-agent --remote HOST` still attaches a conversation window.
 
+Super+Shift+A on td opens a voice prompt. Speak for less than 12 seconds.
+Enter submits a question. Ctrl+Enter or Super+Shift+A again submits a
+desktop task. Escape discards it. Focus td-desktop for a voice prompt
+to the remote machine. The card shows the destination before sending.
+Use a model listing both audio and image input. The user message sends
+the clip directly as base64 WAV in an `input_audio` part alongside
+the screen. There is no transcript step. Each follow-up model call
+for a task receives the same clip. Audio stays in memory for the task
+and only a generic voice marker takes its place in the text history.
+
 The same compositor render works across native and foreign clients.
 For example, tile td-mail beside td-news and ask which claims in the
 message the article supports. Include Firefox to compare the visible
@@ -940,7 +950,9 @@ td-compositor/DESIGN.md. This wake carries no content and takes over
 no window. Each step reserves one turn against the default model's
 listed prices and all three spending limits, using the maximum desktop
 pixel count divided by 750 plus 26624 input tokens and at most 1024 output
-tokens, capped by the model. For a task both the turn and conversation
+tokens, capped by the model. Models listing audio input reserve another
+4096 prompt tokens for a possible clip. This is an estimate. Separate
+provider audio charges can differ. For a task both the turn and conversation
 limits must also cover the current reservation times the round number.
 The model must support max_tokens. A missing
 model waits for endpoint lookup. A later question retries a failed lookup.

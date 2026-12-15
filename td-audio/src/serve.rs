@@ -32,6 +32,97 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// applications/audio.md#the-daemon-and-its-account: "its socket lives at `/run/td-audio/native`".
 pub const SOCKET_PATH: &str = "/run/td-audio/native";
 
+const VOICE_PATH: &str = "/run/td-voice/record";
+const CLIP_BYTES: usize = 12 * 16000 * 2;
+
+fn voice_listener() -> io::Result<UnixListener> {
+    let path = Path::new(VOICE_PATH);
+    remove_stale_socket(path)?;
+    let listener = UnixListener::bind(path)?;
+    listener.set_nonblocking(true)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(SOCKET_MODE))?;
+    Ok(listener)
+}
+
+/// Three stereo 48 kHz frames per mono 16 kHz sample. Keep the partial
+/// sum across reads because a period need not be divisible by three.
+#[derive(Default)]
+struct Mono {
+    sum: i32,
+    frames: u8,
+    bytes: usize,
+}
+
+impl Mono {
+    fn downsample(&mut self, stereo: &[u8], out: &mut [u8]) -> io::Result<()> {
+        let (frames, tail) = stereo.as_chunks::<4>();
+        if !tail.is_empty() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        for &[a, b, c, d] in frames {
+            self.sum +=
+                i32::from(i16::from_le_bytes([a, b])) + i32::from(i16::from_le_bytes([c, d]));
+            self.frames += 1;
+            if self.frames == 3 {
+                let end = self.bytes + 2;
+                out.get_mut(self.bytes..end)
+                    .ok_or(io::ErrorKind::InvalidData)?
+                    .copy_from_slice(&((self.sum / 6) as i16).to_le_bytes());
+                self.bytes = end;
+                self.frames = 0;
+                self.sum = 0;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn record(mut stream: UnixStream, card: u32, device: u32, mut clip: Vec<u8>) -> io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+    let mut begin = [0];
+    stream.read_exact(&mut begin)?;
+    if begin != [2] {
+        return Ok(());
+    }
+    stream.set_nonblocking(true)?;
+    let start = Instant::now();
+    let mut file = crate::alsa::microphone(card, device)?;
+    let mut mono = Mono::default();
+    let mut buffer = [0; 8192];
+    loop {
+        if start.elapsed() >= Duration::from_secs(12) {
+            return Ok(());
+        }
+        let mut stop = [0];
+        match stream.read(&mut stop) {
+            Ok(1) if stop == [1] => break,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
+            _ => return Ok(()),
+        }
+        match file.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(n) => mono.downsample(
+                buffer.get(..n).ok_or(io::ErrorKind::InvalidData)?,
+                &mut clip,
+            )?,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(5))
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    drop(file);
+    if mono.bytes < 3200 {
+        return Ok(());
+    }
+    stream.set_nonblocking(false)?;
+    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+    stream.write_all(&(mono.bytes as u32).to_be_bytes())?;
+    stream.write_all(clip.get(..mono.bytes).ok_or(io::ErrorKind::InvalidData)?)
+}
+
 /// applications/audio.md#the-daemon-and-its-account: "the socket is 0666", because the gate is
 /// `SO_PEERCRED` and not the mode. A 0600 socket would exclude the jailed app this exists to serve.
 pub const SOCKET_MODE: u32 = 0o666;
@@ -485,6 +576,8 @@ struct Rescanning {
 pub struct Server<S: AudioSink> {
     admission: crate::allocation::Alloc,
     listener: UnixListener,
+    voice: Option<UnixListener>,
+    recorder: Option<(UnixStream, std::thread::JoinHandle<()>)>,
     path: PathBuf,
     clients: Vec<Client>,
     /// The human's level per player application, by `PLAYER_APPLICATIONS`
@@ -563,6 +656,16 @@ impl<S: AudioSink> Server<S> {
             path: path.to_path_buf(),
             clients: Vec::new(),
             app_levels: [UNITY_LEVEL; PLAYER_APPLICATIONS.len()],
+            voice: if path == Path::new(SOCKET_PATH) && policy.output_uid.is_some() {
+                voice_listener()
+                    .inspect_err(|error| {
+                        let _ = writeln!(io::stderr().lock(), "td-audio: {VOICE_PATH}: {error}");
+                    })
+                    .ok()
+            } else {
+                None
+            },
+            recorder: None,
             mixer: Mixer::with_target_floor(spec, target_floor_frames),
             sink,
             open: None,
@@ -712,6 +815,62 @@ impl<S: AudioSink> Server<S> {
         }
     }
 
+    fn service_voice(&mut self) {
+        let muted = self.mixer.input_muted() | std::mem::take(&mut self.mixer.input_interrupted);
+        if let Some((socket, worker)) = &self.recorder {
+            if muted {
+                let _ = socket.shutdown(std::net::Shutdown::Both);
+            }
+            if worker.is_finished() {
+                self.recorder = None;
+            } else {
+                // Leave an immediate restart queued until the old PCM closes.
+                return;
+            }
+        }
+        let Some(listener) = &self.voice else { return };
+        for _ in 0..MAX_ACCEPTS_PER_PASS {
+            let (stream, _) = match listener.accept() {
+                Ok(pair) => pair,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            if muted || self.input.is_none() {
+                continue;
+            }
+            let Ok(peer) = sys::peer_credentials(stream.as_raw_fd()) else {
+                continue;
+            };
+            if self.policy.role_with_browser(&peer, self.policy.browser()) == Some(Role::Output) {
+                self.start_voice(stream);
+                break;
+            }
+        }
+    }
+
+    fn start_voice(&mut self, stream: UnixStream) {
+        let outputs = self.mixer.outputs();
+        let Some(pcm) = std::iter::once(outputs.active())
+            .chain(outputs.entries())
+            .filter_map(|e| e.playback.as_ref())
+            .find(|p| p.capture_subdevices != 0)
+        else {
+            return;
+        };
+        let (card, device) = (pcm.card, pcm.device);
+        let Ok(clip) = crate::allocation::filled_vec(&self.admission, CLIP_BYTES, 0u8) else {
+            return;
+        };
+        let Ok(cancel) = stream.try_clone() else {
+            return;
+        };
+        if let Ok(worker) = std::thread::Builder::new().spawn(move || {
+            let _ = record(stream, card, device, clip);
+        }) {
+            self.recorder = Some((cancel, worker));
+        }
+    }
+
     /// One trip round the loop. `true` means the device is gone.
     pub fn pass(&mut self) -> io::Result<bool> {
         self.wait()?;
@@ -731,6 +890,7 @@ impl<S: AudioSink> Server<S> {
             return Ok(true);
         }
         self.read_clients();
+        self.service_voice();
         // Consume the poll snapshot before accepting. A full-table admission
         // may evict an idle client and shift the vector; doing that first
         // would apply an old fd's readiness to whichever client shifted into
@@ -958,16 +1118,24 @@ impl<S: AudioSink> Server<S> {
             };
             self.poll.push(client.fd(), interest)?;
         }
-        if self.has_device_work() {
-            if let Some(fd) = self.sink.raw_fd() {
-                self.poll.push(fd, Interest::WRITE)?;
+        // Keep every client's index stable. Only poll the second listener
+        // when we can accept, otherwise a queued restart spins the mixer.
+        let sink = self.sink.raw_fd().filter(|_| self.has_device_work());
+        let voice = self.voice.as_ref().filter(|_| self.recorder.is_none());
+        for (fd, interest) in [
+            (sink, Interest::WRITE),
+            (voice.map(AsRawFd::as_raw_fd), Interest::READ),
+        ] {
+            if let Some(fd) = fd {
+                self.poll.push(fd, interest)?;
             }
         }
         let deferred = self
             .clients
             .iter()
             .any(|client| client.session.input_deferred());
-        self.poll.wait(if deferred { 0 } else { WAIT_MS })?;
+        let timeout = if self.recorder.is_some() { 10 } else { WAIT_MS };
+        self.poll.wait(if deferred { 0 } else { timeout })?;
         Ok(())
     }
 
@@ -2034,6 +2202,12 @@ impl<S: AudioSink> Server<S> {
     /// `DRAIN` exists for exactly this, and stopping with audio in the ring truncates whatever was
     /// playing. The bound inside `drain_all` is what keeps a wedged card from hanging shutdown.
     pub fn shutdown(&mut self) {
+        if let Some((stream, _)) = self.recorder.take() {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+        if self.voice.take().is_some() && self.path == Path::new(SOCKET_PATH) {
+            let _ = std::fs::remove_file(VOICE_PATH);
+        }
         let _ = self.mixer.drain_all(&mut self.sink, 64);
         let _ = self.sink.drain();
         let generation = self.mixer.outputs().generation();
@@ -2139,6 +2313,16 @@ fn report_disconnect(
 #[cfg(test)]
 pub(crate) mod tests {
     #![allow(clippy::unwrap_used)]
+    #[test]
+    fn voice_mixes_complete_stereo_frames_across_periods_and_stops_at_capacity() {
+        let mut mono = super::Mono::default();
+        let mut out = [0; 2];
+        mono.downsample(&[6, 0, 0, 0], &mut out).unwrap();
+        mono.downsample(&[12, 0, 0, 0, 0, 0, 0, 0], &mut out)
+            .unwrap();
+        assert_eq!(i16::from_le_bytes(out), 3);
+        assert!(mono.downsample(&[0; 12], &mut out).is_err());
+    }
     use super::*;
     use crate::proto::command;
     use crate::sink::{AudioSink, MemorySink, Wait};
@@ -2182,6 +2366,81 @@ pub(crate) mod tests {
         )
         .unwrap();
         (server, path)
+    }
+
+    #[test]
+    fn only_an_unmuted_output_peer_can_begin_voice_and_mute_revokes_it() {
+        let dir = td_fs::TempDir::new("td-voice").unwrap();
+        let path = dir.path().join("voice");
+        let mut server = Server::bind(
+            crate::allocation::Alloc::UNLIMITED,
+            &dir.path().join("native"),
+            MemorySink::new(Spec::fixed(), 8192, 1024),
+            Policy::for_uid(own_uid()).with_output_uid(own_uid()),
+        )
+        .unwrap()
+        .with_input(record_input);
+        let found = vec![crate::device::Output {
+            playback: crate::device::Playback {
+                card: 23,
+                device: 0,
+                id: "test".into(),
+                name: "test".into(),
+                subdevices: 1,
+                capture_subdevices: 1,
+            },
+            key: "test:0".into(),
+            name: "test".into(),
+        }];
+        server.offer(
+            OutputSet::discovered(&crate::UNLIMITED, found, 0).unwrap(),
+            memory_output,
+        );
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        server.voice = Some(listener);
+        let connect = || {
+            let socket = UnixStream::connect(&path).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_millis(500)))
+                .unwrap();
+            socket
+        };
+        // Controller takes precedence over a conflicting output UID.
+        let mut controller = connect();
+        server.wait().unwrap();
+        assert!(server.poll.readiness(1).readable);
+        server.service_voice();
+        assert!(server.recorder.is_none());
+        assert_eq!(controller.read(&mut [0]).unwrap(), 0);
+        server.policy.allowed_uids.clear();
+        server.mixer.set_input_muted(true);
+        let mut muted = connect();
+        server.service_voice();
+        assert!(server.recorder.is_none());
+        assert_eq!(muted.read(&mut [0]).unwrap(), 0);
+        server.mixer.set_input_muted(false);
+        let mut active = connect();
+        server.service_voice();
+        assert!(server.recorder.is_some());
+        server.mixer.set_input_muted(true);
+        server.mixer.set_input_muted(false);
+        server.service_voice();
+        assert_eq!(active.read(&mut [0]).unwrap(), 0);
+        let mut retry = connect();
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while server
+            .recorder
+            .as_ref()
+            .is_some_and(|(_, worker)| !worker.is_finished())
+        {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        server.service_voice();
+        assert!(server.recorder.is_some());
+        server.shutdown();
+        assert_eq!(retry.read(&mut [0]).unwrap(), 0);
     }
 
     #[test]
