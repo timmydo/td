@@ -689,6 +689,10 @@ past `MAX_FRAMES` steps); one call passes at most `MAX_ARGUMENTS`
 
 As built:
 
+- The URI globals (§19.2.6) encode Unicode scalars as UTF-8 and check
+  percent sequences strictly. A malformed sequence or a lone surrogate
+  during encoding throws URIError. Annex B's `escape` and `unescape`
+  work on UTF-16 units, including unpaired surrogates.
 - **Object** (§20.1): the constructor; `assign`, `create`,
   `defineProperty`, `defineProperties`, `entries`, `freeze`,
   `fromEntries`, `groupBy`,

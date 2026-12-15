@@ -1161,3 +1161,19 @@ fn destructuring() {
         ("let out; function f({a=1},b=()=>a){var a=9;out=b}f({});print(out()); function g([a]){var a; return a} print(g([8]))","1\n8\n"),
     ]);
 }
+
+// §19.2.6 and Annex B.2.1. URI operations use scalar values, while
+// escape and unescape preserve individual UTF-16 code units.
+#[test]
+fn uri_globals() {
+    cases(&[
+        ("let p=Object.getOwnPropertyDescriptor(globalThis,'encodeURI');print(p.value.name,p.value.length,p.enumerable,p.writable,p.configurable)", "encodeURI 1 false true true\n"),
+        ("print(decodeURIComponent('%C2%A2'));for(let f of [()=>new encodeURI(),()=>decodeURI(Symbol()),()=>decodeURI('%F0%80%80%80'),()=>decodeURI('%C2%20')])try{f()}catch(e){print(e.name)}", "¢\nTypeError\nTypeError\nURIError\nURIError\n"),
+        ("let s=';/?:@&=+$,#';print(encodeURI(s),encodeURIComponent(s),decodeURI('%2f%3F%23%25'),decodeURIComponent('%2f%3F%23%25'))",";/?:@&=+$,# %3B%2F%3F%3A%40%26%3D%2B%24%2C%23 %2f%3F%23% /?#%\n"),
+        ("let s='€😀\\0';print(encodeURIComponent(s),decodeURI(encodeURI(s))===s,encodeURIComponent(\"!'()*~ -._\"))","%E2%82%AC%F0%9F%98%80%00 true !'()*~%20-._\n"),
+        ("print(escape(' \\u00ff€😀\\ud800/@!'),unescape('%uD800').charCodeAt(0),unescape('%U0000 %u1 %zz %25u0031'))","%20%FF%u20AC%uD83D%uDE00%uD800/@%21 55296 %U0000 %u1 %zz %u0031\n"),
+        ("let x={toString(){print('convert');return '%41'}};print(decodeURI(x),encodeURI(),decodeURI('\\ud800').charCodeAt(0))","convert\nA undefined 55296\n"),
+        ("for(let s of ['%','%e','%2g','%80','%c0%80','%E0%80%80','%ED%A0%80','%F4%90%80%80','%C2a','%F0%A0%AE'])try{decodeURI(s)}catch(e){print(e instanceof URIError)}","true\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n"),
+        ("for(let s of ['\\ud800','\\udc00','\\ud800a'])try{encodeURIComponent(s)}catch(e){print(e.name)}", "URIError\nURIError\nURIError\n"),
+    ]);
+}

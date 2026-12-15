@@ -156,6 +156,12 @@ natives! {
     MathTan = "tan", 1, false;
     MathTanh = "tanh", 1, false;
     MathTrunc = "trunc", 1, false;
+    EncodeURI = "encodeURI", 1, false;
+    EncodeComponent = "encodeURIComponent", 1, false;
+    DecodeURI = "decodeURI", 1, false;
+    DecodeComponent = "decodeURIComponent", 1, false;
+    Escape = "escape", 1, false;
+    Unescape = "unescape", 1, false;
     GlobalIsNaN = "isNaN", 1, false;
     GlobalIsFinite = "isFinite", 1, false;
     JsonParse = "parse", 2, false;
@@ -350,6 +356,12 @@ impl Engine {
             | N::StringFromCharCode
             | N::StringFromCodePoint
             | N::StringRaw => self.string_builtin(host, n, &a),
+            N::EncodeURI
+            | N::EncodeComponent
+            | N::DecodeURI
+            | N::DecodeComponent
+            | N::Escape
+            | N::Unescape => self.uri(host, n, self.arg(&a, 0)?),
             N::NumberLocale
             | N::NumberToFixed
             | N::NumberToPrecision

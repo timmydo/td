@@ -633,6 +633,12 @@ impl Engine {
                 .define_own(global, key, func, Attrs::new(METHOD))?;
         }
         for (name, native) in [
+            ("encodeURI", Native::EncodeURI),
+            ("encodeURIComponent", Native::EncodeComponent),
+            ("decodeURI", Native::DecodeURI),
+            ("decodeURIComponent", Native::DecodeComponent),
+            ("escape", Native::Escape),
+            ("unescape", Native::Unescape),
             ("eval", Native::Eval),
             ("isNaN", Native::GlobalIsNaN),
             ("isFinite", Native::GlobalIsFinite),

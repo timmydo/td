@@ -305,6 +305,7 @@ const WELL_KNOWN: &[(I, &str)] = &[
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ErrorKind {
     Eval,
+    Uri,
     Type,
     Reference,
     Range,
@@ -1552,6 +1553,7 @@ impl Engine {
             ErrorKind::Range => I::RangeErrorProto,
             ErrorKind::Syntax => I::SyntaxErrorProto,
             ErrorKind::Eval => I::EvalErrorProto,
+            ErrorKind::Uri => I::UriErrorProto,
         })?;
         let e = self.heap.alloc_class(Some(proto), Class::Error)?;
         // The error is rooted as the exception while its message is made.
