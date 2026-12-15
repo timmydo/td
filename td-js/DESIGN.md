@@ -5,7 +5,7 @@ for the core subset ("Parser"), the values, heap and collector
 ("Values and the heap", "Collection", "Strings"), and the compiler,
 validator and interpreter for the core subset ("Compiler",
 "Interpreter", "Bounded work", "The host") and the core built-ins
-("Built-ins") and test262 runner ("Testing") are built, each passage
+("Built-ins"), classes and test262 runner ("Testing") are built, each passage
 saying what is still to come.**
 Every other passage states the target contract of td's own JavaScript
 engine and the web bindings td-web runs it through; "Stages" gives the
@@ -160,8 +160,11 @@ tree: every statement of §14 but `for await` and `with`;
 function declarations and expressions, arrow functions with either
 body, and methods, getters and setters in object literals, each with
 parameters including defaults and rest, and a trailing comma where
-allowed; `var`, `let` and `const`; array and object destructuring
-in declarations, assignments, parameters, loops and catch clauses; template literals, tagged or not; array literals
+allowed; class declarations and expressions (§15.7) with methods,
+fields and static blocks, private names and `super`; `var`, `let` and
+`const`; array and object destructuring in declarations, assignments,
+parameters, loops and catch clauses; template literals, tagged or
+not; array literals
 with holes, spread in arrays and argument lists, object literals with
 spread and identifier, string, numeric, BigInt
 and computed keys and shorthand properties; every operator of §13 at
@@ -254,9 +257,17 @@ in an open function and its innermost open label, a scope, function
 or label leaving restores what it overwrote, and a clock stamping
 scopes and `var`s tells whether a `var` came inside a scope.
 
+Class bodies, heritage and computed keys are strict. After parsing,
+private names resolve against the innermost enclosing declaration,
+including later declarations in the same body. A missing declaration
+is an early error. The private scope begins at the body.
+A getter and setter may share a private name only when both are static
+or both are instance members. An arrow inherits its enclosing method's
+permission to use `super` and a field or static block's restriction on
+`arguments`.
+
 To come, each with the stage that parses it, refused until then as
-"not supported yet" with its span (`Feature`): classes, `super` and
-private names; generators; async functions and arrows, and `for
+"not supported yet" with its span (`Feature`): generators; async functions and arrows, and `for
 await`; modules, `import()` and `import.meta`; the `with`
 statement in sloppy code; and Annex B's syntax: function declarations
 labelled or as an `if` statement's branch, duplicate function
@@ -266,7 +277,8 @@ such syntax anyway, the specific error is reported, not "not supported
 yet": a generator or async function where only a statement may stand,
 Annex B admitting a plain function alone, and a getter's parameter or
 a setter's second or rest one, of whatever form. Direct eval inherits its caller's
-strictness and permission for `new.target`.
+strictness, private scope and permissions for `new.target`, `super`
+and `arguments`.
 
 ## Values and the heap
 
@@ -656,6 +668,28 @@ loss of writability severs the link. A non-writable data property
 keeps the value at that point. After the last link goes, the map
 releases its environment. Strict functions and non-simple parameter
 lists use unmapped arguments (§10.4.4.6).
+
+A class evaluates its keys once, installs methods, initializes its
+inner immutable name and runs its static initializers in source order.
+Instance initialization runs before the base constructor's body or
+after binding the result of `super()` in a derived constructor. A
+default derived constructor forwards the original arguments directly.
+Field initializers and static blocks run in ordinary bytecode frames.
+Private methods and accessors precede the fields. Each class evaluation
+binds fresh private keys, stored as symbols inaccessible to script.
+Each branded object holds a separate hidden property table. Reflection
+and prototype lookup see only the object's public properties.
+
+A method's closure records its home object. A method environment
+retains the closure, `this` and `new.target` so arrows and direct eval
+share the same receiver and can resolve the current super base. The
+derived receiver starts as a hole and may be initialized only once.
+The collector traces those references, initializer lists, private
+tables and member keys along with the rest of the object graph.
+For computed references, including `super[key]`, td-js follows
+the deferred key conversion in the pinned test262 suite. This differs
+from ECMAScript 2024. The read or write converts the key once after
+the base is known. Deleting a super reference throws before conversion.
 
 The errors the interpreter throws are objects of the error prototypes,
 with [[ErrorData]], and their `message`. A callback a built-in runs (an

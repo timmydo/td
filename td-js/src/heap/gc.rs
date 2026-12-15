@@ -190,6 +190,7 @@ impl Heap {
         let object = self.objects.live_at(index).ok_or(Fault::Corrupt)?;
         let len = object.len;
         let proto = object.proto;
+        let private = object.private;
         let shape = match &object.props {
             Props::Shaped(s) => Some(*s),
             Props::Dict(_) => None,
@@ -198,6 +199,9 @@ impl Heap {
             self.mark_shape(s)?;
         }
         if let Some(p) = proto {
+            self.mark_value(p.into())?;
+        }
+        if let Some(p) = private {
             self.mark_value(p.into())?;
         }
         self.trace_class(index)?;
@@ -231,8 +235,19 @@ impl Heap {
             }
             Class::Primitive(v) | Class::Iterator { target: v, .. } => ([*v, Value::UNDEFINED], 0),
             Class::Bound { target, this, args } => ([*target, *this], args.len()),
-            Class::Closure { env, code } => {
-                let (env, code) = (*env, *code);
+            Class::Closure {
+                env,
+                code,
+                home,
+                fields,
+                key,
+                ..
+            } => {
+                let (env, code, home, fields, key) = (*env, *code, *home, *fields, *key);
+                self.mark_value(key)?;
+                for obj in [home, fields].into_iter().flatten() {
+                    self.mark_value(obj.into())?;
+                }
                 if let Some(e) = env {
                     self.mark_env(e)?;
                 }
@@ -290,7 +305,7 @@ impl Heap {
         let env = self.envs.live_at(index).ok_or(Fault::Corrupt)?;
         let parent = env.parent;
         let len = env.slots.len();
-        if let Some(obj) = env.names {
+        for obj in [env.names, env.method].into_iter().flatten() {
             self.mark_value(obj.into())?
         }
         if let Some(p) = parent {

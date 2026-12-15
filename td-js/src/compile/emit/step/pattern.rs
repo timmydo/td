@@ -121,33 +121,37 @@ impl Emitter<'_> {
         };
         let v = self.temp()?;
         let t = bare(self.ast, target)?;
-        let store = match kind(self.ast, t)? {
-            Kind::Identifier(atom) => {
-                if let Some(d) = default.filter(|_| t == target) {
-                    self.hint(d, 0, NameSrc::Atom(atom.0))?;
+        let store = if let Some((o, k, _, set)) = self.special_member(t, None)? {
+            Self::op3(set, &[o, k, v])
+        } else {
+            match kind(self.ast, t)? {
+                Kind::Identifier(atom) => {
+                    if let Some(d) = default.filter(|_| t == target) {
+                        self.hint(d, 0, NameSrc::Atom(atom.0))?;
+                    }
+                    self.prepare_store(self.node_ref(t)?, atom.0, v, init)?
                 }
-                self.prepare_store(self.node_ref(t)?, atom.0, v, init)?
+                Kind::Pattern { .. } => W::Pattern {
+                    target: t,
+                    src: v,
+                    init,
+                },
+                Kind::Member {
+                    object, property, ..
+                } => {
+                    let o = self.temp()?;
+                    self.add(W::Expr(object, o))?;
+                    let name = self.atom(property.0)?;
+                    Self::op3(Op::SetProp, &[o, name, v])
+                }
+                Kind::Index { object, index, .. } => {
+                    let (o, k) = (self.temp()?, self.temp()?);
+                    self.add(W::Expr(object, o))?;
+                    self.add(W::Expr(index, k))?;
+                    Self::op3(Op::SetElem, &[o, k, v])
+                }
+                _ => return Err(CompileError::Internal),
             }
-            Kind::Pattern { .. } => W::Pattern {
-                target: t,
-                src: v,
-                init,
-            },
-            Kind::Member {
-                object, property, ..
-            } => {
-                let o = self.temp()?;
-                self.add(W::Expr(object, o))?;
-                let name = self.atom(property.0)?;
-                Self::op3(Op::SetProp, &[o, name, v])
-            }
-            Kind::Index { object, index, .. } => {
-                let (o, k) = (self.temp()?, self.temp()?);
-                self.add(W::Expr(object, o))?;
-                self.add(W::Expr(index, k))?;
-                Self::op3(Op::SetElem, &[o, k, v])
-            }
-            _ => return Err(CompileError::Internal),
         };
         match from {
             Input::Iterator { it, next, done } if rest => {

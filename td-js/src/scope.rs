@@ -25,6 +25,8 @@ const _: () = assert!(MAX_SOURCE <= u32::MAX as usize / 4);
 pub(crate) struct AtomInfo {
     pub hash: u64,
     pub word: Option<Word>,
+    /// An unresolved private use already queued for direct eval.
+    pub eval_private: bool,
     /// The innermost open scope declaring the atom lexically, plus one.
     pub lex: u32,
     pub lex_kind: LexKind,
@@ -48,6 +50,9 @@ pub(crate) enum LexKind {
     Function,
     Param,
     CatchParam,
+    PrivateGetter(bool),
+    PrivateSetter(bool),
+    Private,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -104,6 +109,10 @@ pub(crate) struct FnCtx {
     /// `return` is allowed: not the script.
     pub function: bool,
     pub new_target: bool,
+    pub method: bool,
+    pub derived: bool,
+    pub no_arguments: bool,
+    pub await_reserved: bool,
     /// Parameters must be unique whatever the strictness: arrows and
     /// methods (UniqueFormalParameters).
     pub unique: bool,
@@ -171,18 +180,37 @@ impl Parser<'_, '_> {
             Some(FunctionKind::Arrow | FunctionKind::ArrowExpression)
         );
         let new_target = match kind {
-            None => self.eval_target,
+            None => self.eval.target,
             Some(_) if arrow => parent.is_some_and(|p| p.new_target),
             Some(_) => true,
         };
-        let unique = arrow
-            || matches!(
-                kind,
-                Some(FunctionKind::Method | FunctionKind::Getter | FunctionKind::Setter)
-            );
+        let method = matches!(
+            kind,
+            Some(
+                FunctionKind::Method
+                    | FunctionKind::Getter
+                    | FunctionKind::Setter
+                    | FunctionKind::Constructor
+                    | FunctionKind::Derived
+                    | FunctionKind::Field
+                    | FunctionKind::StaticBlock
+            )
+        );
+        let unique = method || arrow;
         let ctx = FnCtx {
             strict,
-            function: kind.is_some(),
+            function: kind.is_some() && kind != Some(FunctionKind::StaticBlock),
+            method: method
+                || kind.is_none() && self.eval.method
+                || arrow && parent.is_some_and(|p| p.method),
+            derived: kind == Some(FunctionKind::Derived)
+                || kind.is_none() && self.eval.derived
+                || arrow && parent.is_some_and(|p| p.derived),
+            no_arguments: matches!(kind, Some(FunctionKind::Field | FunctionKind::StaticBlock))
+                || kind.is_none() && self.eval.no_arguments
+                || arrow && parent.is_some_and(|p| p.no_arguments),
+            await_reserved: kind == Some(FunctionKind::StaticBlock)
+                || kind == Some(FunctionKind::Field) && parent.is_some_and(|p| p.await_reserved),
             new_target,
             unique,
             non_simple: false,
@@ -569,6 +597,7 @@ impl Parser<'_, '_> {
             word,
             lex: 0,
             lex_kind: LexKind::Let,
+            eval_private: false,
             decl: 0,
             var_fn: 0,
             var_stamp: 0,

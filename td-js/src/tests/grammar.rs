@@ -103,7 +103,7 @@ fn object_literals() {
     );
     assert_eq!(err("({*g() {}})"), K::NotSupported(Feature::Generators));
     assert_eq!(err("({async m() {}})"), K::NotSupported(Feature::Async));
-    assert_eq!(err("({#a: 1})"), K::NotSupported(Feature::Classes));
+    assert_eq!(err("({#a: 1})"), K::Unexpected);
 }
 
 // §13.2.8 Template literals, and the TemplateTail goal re-lexed after a
@@ -168,10 +168,10 @@ fn member_call_and_new() {
     assert_eq!(expr("f(...a)"), "(call f (... a))");
     assert_eq!(err("f(...a,,)"), K::Unexpected);
     assert_eq!(err("f(a,,)"), K::Unexpected);
-    assert_eq!(err("a.#b"), K::NotSupported(Feature::Classes));
+    assert_eq!(err("a.#b"), K::Unexpected);
     assert_eq!(err("a.1"), K::Unexpected);
     assert_eq!(err("a."), K::UnexpectedEnd);
-    assert_eq!(err("super.a"), K::NotSupported(Feature::Super));
+    assert_eq!(err("super.a"), K::Unexpected);
     assert_eq!(err("import('a')"), K::NotSupported(Feature::Modules));
     assert_eq!(err("import.meta"), K::NotSupported(Feature::Modules));
 }
@@ -346,8 +346,8 @@ fn functions() {
     tree("function f(...a) {}");
     tree("function f([a]) {}");
     tree("function f({a}) {}");
-    assert_eq!(err("class A {}"), K::NotSupported(Feature::Classes));
-    assert_eq!(err("(class {})"), K::NotSupported(Feature::Classes));
+    super::ok("class A {}");
+    super::ok("(class {})");
 }
 
 // §14.3 Declarations and the variable statement.

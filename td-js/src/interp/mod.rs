@@ -13,6 +13,7 @@
 //! only ends with no such loop below it.
 
 mod builtins;
+mod classes;
 mod natives;
 mod numconv;
 mod ops;
@@ -108,6 +109,7 @@ pub(crate) struct Frame {
     pub(crate) env: Option<EnvRef>,
     /// Environments pushed in this frame and not popped.
     pub(crate) env_depth: u32,
+    strict_class: bool,
     pub(crate) base: u32,
     /// The next instruction.
     pub(crate) pc: u32,
@@ -469,7 +471,7 @@ impl Engine {
     }
 
     fn prepare(&mut self, source: &[u8]) -> Result<Prepared, Termination> {
-        self.compile_text(source, false, &[], false, false)
+        self.compile_text(source, false, &[], Default::default(), false)
     }
 
     fn compile_text(
@@ -477,7 +479,7 @@ impl Engine {
         source: &[u8],
         strict: bool,
         lone: &[(usize, u16)],
-        target: bool,
+        eval: crate::parser::EvalContext,
         constructor: bool,
     ) -> Result<Prepared, Termination> {
         let options = ParseOptions {
@@ -490,7 +492,7 @@ impl Engine {
             &mut self.ast,
             &mut self.scratch,
             lone,
-            target,
+            eval,
         ) {
             Ok(root) => root,
             Err(e) => {
@@ -795,7 +797,7 @@ impl Engine {
 
     fn function_name(&mut self, prefix: u8, src: NameSrc) -> X<Value> {
         let base = match src {
-            NameSrc::None => self.intr_atom(I::Empty)?,
+            NameSrc::Field | NameSrc::Computed(_) | NameSrc::None => self.intr_atom(I::Empty)?,
             NameSrc::Atom(a) => self.intern_ast(AstText::Atom(a))?,
             NameSrc::Text(t) => self.intern_ast(AstText::Text(t))?,
             NameSrc::Number(x) => self.number_atom(x)?,
@@ -832,6 +834,7 @@ impl Engine {
             code,
             env: None,
             env_depth: 0,
+            strict_class: false,
             base,
             pc: 0,
             ret: NO_REG,
@@ -920,6 +923,11 @@ impl Engine {
 
     fn frame(&self) -> X<&Frame> {
         self.heap.frames.last().ok_or_else(fault)
+    }
+
+    fn strict(&self) -> X<bool> {
+        let f = self.frame()?;
+        Ok(f.code.strict || f.strict_class)
     }
 
     fn frame_mut(&mut self) -> X<&mut Frame> {
@@ -1034,6 +1042,9 @@ impl Engine {
                 };
                 let end = base.checked_add(nregs).ok_or_else(fault)?;
                 self.fit_registers(end)?;
+                // An expression in this frame cannot contain its own
+                // handler. An abrupt exit leaves any active class.
+                self.frame_mut()?.strict_class = false;
                 self.frame_mut()?.pc = target;
                 // A handler at or before the throwing instruction is a back
                 // edge as a backward jump is: a loop made only of a throw
@@ -1079,15 +1090,26 @@ impl Engine {
         &mut self,
         host: &mut dyn Host,
         base: u32,
-        mut argc: u32,
+        argc: u32,
         ret: u32,
         construct: bool,
     ) -> X<Entered> {
-        let mut new_target = if construct {
+        let new_target = if construct {
             self.abs(base)?
         } else {
             Value::UNDEFINED
         };
+        self.enter_target(host, base, argc, ret, construct, new_target)
+    }
+    fn enter_target(
+        &mut self,
+        host: &mut dyn Host,
+        base: u32,
+        mut argc: u32,
+        ret: u32,
+        construct: bool,
+        mut new_target: Value,
+    ) -> X<Entered> {
         let mut steps = 0usize;
         let (code_obj, env, callee) = loop {
             steps += 1;
@@ -1104,6 +1126,7 @@ impl Engine {
                     Class::Closure {
                         code: Some(code),
                         env,
+                        ..
                     } => Callee::Closure(*code, *env),
                     Class::Native(id) => Callee::Native(*id),
                     Class::Bound { target, this, args } => {
@@ -1211,7 +1234,10 @@ impl Engine {
             Class::Code(c) => c.try_clone().map_err(oom)?,
             _ => return Err(fault()),
         };
-        if construct && code.kind != CodeKind::Normal {
+        if !construct && code.kind.class() {
+            return Err(self.type_error("Class constructor requires new"));
+        }
+        if construct && !code.kind.constructor() {
             return Err(self.throw(
                 ErrorKind::Type,
                 &[Piece::V(callee), Piece::S(" is not a constructor")],
@@ -1223,9 +1249,13 @@ impl Engine {
         let this_at = off(base, REG_THIS)?;
         let new_target_at = off(base, REG_NEW_TARGET)?;
         if construct {
-            let proto = self.proto_from_ctor(host, new_target, I::ObjectProto)?;
-            let this = self.heap.alloc_object(Some(proto))?;
-            self.set_abs(this_at, this.into())?;
+            if code.kind.derived() {
+                self.set_abs(this_at, Value::HOLE)?;
+            } else {
+                let proto = self.proto_from_ctor(host, new_target, I::ObjectProto)?;
+                let this = self.heap.alloc_object(Some(proto))?;
+                self.set_abs(this_at, this.into())?;
+            }
             self.set_abs(new_target_at, new_target)?;
         } else {
             self.set_abs(new_target_at, Value::UNDEFINED)?;
@@ -1294,6 +1324,7 @@ impl Engine {
             code,
             env,
             env_depth: 0,
+            strict_class: false,
             base,
             pc: 0,
             ret,
@@ -1688,6 +1719,7 @@ impl Engine {
         let next = pc.checked_add(op.len() as u32).ok_or_else(fault)?;
         let cost = match op {
             Op::Call
+            | Op::SuperCall
             | Op::Eval
             | Op::New
             | Op::RestProps
@@ -1697,13 +1729,20 @@ impl Engine {
             | Op::IterSkip
             | Op::IterClose
             | Op::IterCloseThrow => FUEL_CALL,
-            Op::NewObject
+            Op::Class
+            | Op::PrivateName
+            | Op::NewObject
             | Op::NewArray
             | Op::MakeClosure
             | Op::PushEnv
             | Op::CopyEnv
             | Op::ForInStart => FUEL_ALLOC,
-            Op::GetProp
+            Op::GetPrivate
+            | Op::SetPrivate
+            | Op::GetSuper
+            | Op::SetSuper
+            | Op::HasPrivate
+            | Op::GetProp
             | Op::SetProp
             | Op::GetElem
             | Op::SetElem
@@ -1791,6 +1830,10 @@ impl Engine {
                         )?;
                     }
                     _ => {
+                        if code.kind.method() {
+                            self.heap.env_mut(env)?.method =
+                                Some(self.abs(base)?.object().ok_or_else(fault)?);
+                        }
                         *self
                             .heap
                             .env_mut(env)?
@@ -1995,7 +2038,7 @@ impl Engine {
                 let key = code.consts.get(a(1)? as usize).copied().ok_or_else(fault)?;
                 let key = self.key_of(host, key, true)?;
                 let v = self.reg(base, a(2)?)?;
-                self.set(host, o, key, v, code.strict)?;
+                self.set(host, o, key, v, self.strict()?)?;
             }
             Op::GetElem => {
                 let o = self.reg(base, a(1)?)?;
@@ -2017,7 +2060,7 @@ impl Engine {
                 let key = self.reg(base, a(1)?)?;
                 let key = self.key_of(host, key, true)?;
                 let v = self.reg(base, a(2)?)?;
-                self.set(host, o, key, v, code.strict)?;
+                self.set(host, o, key, v, self.strict()?)?;
             }
             Op::DeleteProp | Op::DeleteElem => {
                 let o = self.reg(base, a(1)?)?;
@@ -2033,10 +2076,10 @@ impl Engine {
                     ));
                 }
                 let key = self.key_of(host, key, false)?;
-                let done = self.delete(o, key, code.strict)?;
+                let done = self.delete(o, key, self.strict()?)?;
                 self.set_reg(base, a(0)?, Value::bool(done))?;
             }
-            Op::Call | Op::Eval | Op::New => {
+            Op::Call | Op::Eval | Op::New | Op::SuperCall => {
                 let ret = base.checked_add(a(0)?).ok_or_else(fault)?;
                 let call = base.checked_add(a(1)?).ok_or_else(fault)?;
                 let direct_eval =
@@ -2057,7 +2100,18 @@ impl Engine {
                     self.set_abs(ret, value)?;
                     return Ok(Flow::Next);
                 }
-                return Ok(match self.enter(host, call, argc, ret, op == Op::New)? {
+                let entered = if op == Op::SuperCall {
+                    let argc = if a(2)? == crate::bytecode::FORWARD_ARGS {
+                        self.forward_args(host, call, self.reg(base, code.arguments_reg)?)?
+                    } else {
+                        argc
+                    };
+                    let target = self.super_target(host)?;
+                    self.enter_target(host, call, argc, ret, true, target)?
+                } else {
+                    self.enter(host, call, argc, ret, op == Op::New)?
+                };
+                return Ok(match entered {
                     Entered::Frame => Flow::Frame,
                     Entered::Value(v) => {
                         // A built-in reached through `apply` or a bound
@@ -2071,6 +2125,34 @@ impl Engine {
                     }
                 });
             }
+            Op::StrictClass | Op::EndStrictClass => {
+                self.frame_mut()?.strict_class = op == Op::StrictClass
+            }
+            Op::Class
+            | Op::PrivateName
+            | Op::ComputedName
+            | Op::FieldName
+            | Op::SetHome
+            | Op::SetFields
+            | Op::PublicElement
+            | Op::PrivateElement
+            | Op::Fields
+            | Op::PrivateMethods
+            | Op::NextField
+            | Op::FieldValue
+            | Op::GetPrivate
+            | Op::SetPrivate
+            | Op::HasPrivate
+            | Op::CheckThis
+            | Op::SuperThis
+            | Op::SuperBase
+            | Op::GetSuper
+            | Op::SetSuper
+            | Op::DeleteSuper
+            | Op::SuperCtor
+            | Op::BindThis => {
+                self.class_op(host, base, code, op, a)?;
+            }
             Op::MakeClosure => {
                 let child = code
                     .children
@@ -2081,7 +2163,7 @@ impl Engine {
             }
             Op::Return => {
                 let v = self.reg(base, a(0)?)?;
-                return self.leave(v, stop);
+                return self.leave(host, v, stop);
             }
             Op::Throw => {
                 self.heap.thrown = self.reg(base, a(0)?)?;
@@ -2142,8 +2224,19 @@ impl Engine {
         Ok(Flow::Next)
     }
 
-    fn leave(&mut self, v: Value, stop: usize) -> X<Flow> {
+    fn leave(&mut self, host: &mut dyn Host, v: Value, stop: usize) -> X<Flow> {
+        let v = if self.frame()?.code.kind.derived() && v.object().is_none() {
+            if !v.is_undefined() {
+                Err(self.type_error("Derived constructor returned a primitive"))
+            } else {
+                self.super_this(host)
+            }
+        } else {
+            Ok(v)
+        };
         let frame = self.heap.frames.pop().ok_or_else(fault)?;
+        // Constructor result checks happen outside the body's handlers.
+        let v = v?;
         let v = if frame.construct && v.object().is_none() {
             self.abs(off(frame.base, REG_THIS)?)?
         } else {
@@ -2179,6 +2272,10 @@ impl Engine {
             Class::Closure {
                 env,
                 code: Some(child),
+                home: None,
+                fields: None,
+                key: Value::UNDEFINED,
+                private: false,
             },
         )?;
         self.set_reg(base, dst, f.into())?;
@@ -2246,7 +2343,6 @@ impl Engine {
         if self.frame()?.env.is_some()
             && self.dynamic_op(
                 host,
-                code,
                 base,
                 op,
                 key,
@@ -2331,11 +2427,12 @@ impl Engine {
                 self.set_reg(base, a(0)?, r)?;
             }
             Op::Resolve => {
-                let depth = if code.strict && lexical.is_none() && !self.has(host, global, gkey)? {
-                    -1.0
-                } else {
-                    0.0
-                };
+                let depth =
+                    if self.strict()? && lexical.is_none() && !self.has(host, global, gkey)? {
+                        -1.0
+                    } else {
+                        0.0
+                    };
                 self.set_reg(base, a(0)?, Value::number(depth))?;
             }
             Op::PutResolved | Op::SetGlobal => {
@@ -2355,10 +2452,10 @@ impl Engine {
                         self.heap.set_own(lex, key, v)?;
                     }
                     None => {
-                        if code.strict && !self.has(host, global, gkey)? {
+                        if self.strict()? && !self.has(host, global, gkey)? {
                             return Err(undeclared(self));
                         }
-                        self.set(host, global.into(), gkey, v, code.strict)?;
+                        self.set(host, global.into(), gkey, v, self.strict()?)?;
                     }
                 }
             }

@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 
 mod builtins;
+mod classes;
 mod early;
 mod exec;
 mod generate;

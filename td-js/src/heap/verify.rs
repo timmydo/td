@@ -95,7 +95,7 @@ impl Heap {
             let Some(env) = self.envs.live_at(index) else {
                 continue;
             };
-            if let Some(obj) = env.names {
+            for obj in [env.names, env.method].into_iter().flatten() {
                 self.live_value(obj.into(), "environment names", index)?;
             }
             if let Some(p) = env.parent {
@@ -192,6 +192,9 @@ impl Heap {
             }
             if let Some(p) = object.proto {
                 self.live_value(p.into(), "prototype", index)?;
+            }
+            if let Some(p) = object.private {
+                self.live_value(p.into(), "private properties", index)?;
             }
             self.verify_class(&object.class, index)?;
             match &object.props {
@@ -294,7 +297,18 @@ impl Heap {
                     self.live_value(value, "bound argument", index)?;
                 }
             }
-            Class::Closure { env, code } => {
+            Class::Closure {
+                env,
+                code,
+                home,
+                fields,
+                key,
+                ..
+            } => {
+                self.live_value(*key, "element key", index)?;
+                for obj in [*home, *fields].into_iter().flatten() {
+                    self.live_value(obj.into(), "class metadata", index)?;
+                }
                 if let Some(e) = env {
                     self.live_edge(Edge::Env(*e), "closure environment", index)?;
                 }

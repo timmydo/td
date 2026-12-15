@@ -436,6 +436,10 @@ fn host_and_modes() {
     );
     assert_eq!(
         case("/*---\nnegative:\n  phase: parse\n  type: SyntaxError\n---*/\nclass C{}"),
+        "FF"
+    );
+    assert_eq!(
+        case("/*---\nnegative:\n  phase: parse\n  type: SyntaxError\n---*/\nfunction* f(){}"),
         "UU"
     );
     assert_eq!(case("/*---\nflags: [module]\n---*/"), "M");

@@ -226,8 +226,17 @@ fn validate(program: &Program, index: usize, budget: &Budget) -> V<()> {
                 Operand::Child => (v as usize) < unit.children.len(),
                 Operand::Scope => (v as usize) < unit.scopes.len(),
                 Operand::Count => match op {
-                    Op::Call | Op::Eval | Op::New => {
+                    Op::Call | Op::Eval | Op::New | Op::SuperCall => {
                         let base = operand(ops, pc, 1).ok_or(Invalid::Truncated(pc32))?;
+                        let v = if op == Op::SuperCall
+                            && v == crate::bytecode::FORWARD_ARGS
+                            && unit.kind == crate::bytecode::CodeKind::DefaultDerived
+                            && unit.arguments_reg != NO_REG
+                        {
+                            0
+                        } else {
+                            v
+                        };
                         base.checked_add(3)
                             .and_then(|b| {
                                 b.checked_add(if v == crate::bytecode::SPREAD_ARGS {

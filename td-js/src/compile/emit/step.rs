@@ -2,6 +2,7 @@
 //! the items that emit them, control transfers through the `finally`
 //! blocks they leave (§14.15.3), and the function's end.
 
+mod classes;
 mod pattern;
 use super::{
     anonymous_function, bare, get, len32, push, Ctl, CtlKind, Emitter, FinJump, NameSrc, FIN_JUMPS,
@@ -126,6 +127,15 @@ impl Emitter<'_> {
     /// Names an anonymous function by where it is defined (§8.4.5
     /// NamedEvaluation).
     fn hint(&mut self, value: NodeId, prefix: u8, src: NameSrc) -> R<()> {
+        if let Kind::Class {
+            name: None, body, ..
+        } = kind(self.ast, bare(self.ast, value)?)?
+        {
+            let Kind::ClassBody { constructor, .. } = kind(self.ast, body)? else {
+                return Err(CompileError::Internal);
+            };
+            return self.hint_ctor(constructor, src);
+        }
         if !anonymous_function(self.ast, value)? {
             return Ok(());
         }
@@ -234,6 +244,19 @@ impl Emitter<'_> {
                 }
                 self.add(W::FreeTo(base))?;
             }
+            W::EndStrictClass => {
+                self.strict = false;
+                self.op(Op::EndStrictClass, &[])?;
+            }
+            W::ClassBody { node, dst, parent } => self.class_body(node, dst, parent)?,
+            W::Element {
+                node,
+                ctor,
+                proto,
+                fields,
+                statics,
+            } => self.class_element(node, ctor, proto, fields, statics)?,
+            W::Initialize { list, this } => self.initializers(list, this)?,
             W::Prop { prop, dst } => self.property(prop, dst)?,
             W::Declare(d, dk) => self.declarator(d, dk)?,
             W::DeleteIn(n, dst) => self.delete(n, dst)?,
@@ -267,6 +290,21 @@ impl Emitter<'_> {
                     self.add_op(Op::Move, &[self.completion, t])?;
                     self.add(W::FreeTo(base))?;
                 }
+            }
+            Kind::Class {
+                declaration: true,
+                name: Some(a),
+                ..
+            } => {
+                let t = self.temp()?;
+                self.add(W::Expr(node, t))?;
+                self.add(W::Store {
+                    b: self.node_ref(node)?,
+                    atom: a.0,
+                    src: t,
+                    init: true,
+                })?;
+                self.add(W::FreeTo(t))?;
             }
             Kind::Declaration {
                 kind: dk,
@@ -1046,6 +1084,10 @@ impl Emitter<'_> {
     fn store_target(&mut self, target: NodeId, src: u32) -> R<()> {
         let t = bare(self.ast, target)?;
         let base = self.next_reg;
+        if let Some((o, k, _, set)) = self.special_member(t, None)? {
+            self.add_op(set, &[o, k, src])?;
+            return self.add(W::FreeTo(base));
+        }
         match kind(self.ast, t)? {
             Kind::Identifier(atom) => {
                 let b = self.node_ref(t)?;
@@ -1089,7 +1131,8 @@ impl Emitter<'_> {
             Kind::Boolean(true) => self.op(Op::LoadTrue, &[dst])?,
             Kind::Boolean(false) => self.op(Op::LoadFalse, &[dst])?,
             Kind::Null => self.op(Op::LoadNull, &[dst])?,
-            Kind::Identifier(atom) => {
+            Kind::Class { .. } => self.class_expr(node, dst)?,
+            Kind::Private(atom) | Kind::Identifier(atom) => {
                 let b = self.node_ref(node)?;
                 self.load(b, atom.0, dst)?;
             }
@@ -1106,7 +1149,7 @@ impl Emitter<'_> {
                     .get(binding.scope as usize)
                     .ok_or(CompileError::Internal)?
                     .func;
-                if owner == self.func {
+                if owner == self.func && !binding.captured {
                     let r = if binding.kind == BindKind::This {
                         REG_THIS
                     } else {
@@ -1115,6 +1158,9 @@ impl Emitter<'_> {
                     self.op(Op::Move, &[dst, r])?;
                 } else {
                     self.load(b, NONE, dst)?;
+                }
+                if binding.kind == BindKind::This {
+                    self.op(Op::CheckThis, &[dst])?;
                 }
             }
             Kind::Template {
@@ -1156,10 +1202,7 @@ impl Emitter<'_> {
                     self.add(W::Prop { prop: p, dst })?;
                 }
             }
-            Kind::Function(_) => {
-                let k = self.child(node)?;
-                self.op(Op::MakeClosure, &[dst, k])?;
-            }
+            Kind::Function(_) => self.closure_expr(node, dst)?,
             Kind::Unary { op, argument } => match op {
                 UnaryOp::Typeof => {
                     let a = bare(ast, argument)?;
@@ -1202,6 +1245,17 @@ impl Emitter<'_> {
                 prefix,
                 argument,
             } => self.update(op, prefix, argument, dst)?,
+            Kind::Binary {
+                op: BinaryOp::In,
+                left,
+                right,
+            } if matches!(kind(ast, left)?, Kind::Private(_)) => {
+                let t = self.temp()?;
+                self.add(W::Expr(left, dst))?;
+                self.add(W::Expr(right, t))?;
+                self.add_op(Op::HasPrivate, &[dst, dst, t])?;
+                self.add(W::FreeTo(base))?;
+            }
             Kind::Binary { op, left, right } => match binary_op(op) {
                 Some(o) => {
                     let t = self.temp()?;
@@ -1271,6 +1325,8 @@ impl Emitter<'_> {
                 let (call, argc) = self.call_space(args, first)?;
                 let c = bare(ast, callee)?;
                 match kind(ast, c)? {
+                    Kind::Super => self.add_op(Op::SuperCtor, &[call])?,
+                    _ if self.special_get(c, call, Some(call + 1))? => {}
                     Kind::Member {
                         object,
                         property,
@@ -1314,7 +1370,12 @@ impl Emitter<'_> {
                 let direct = !optional
                     && site.is_none()
                     && matches!(kind(ast,c)?,Kind::Identifier(atom) if ast.atom(atom).iter().copied().eq("eval".encode_utf16()));
-                self.add_op(if direct { Op::Eval } else { Op::Call }, &[dst, call, argc])?;
+                if matches!(kind(ast, c)?, Kind::Super) {
+                    self.add_op(Op::SuperCall, &[dst, call, argc])?;
+                    self.after_super(dst)?;
+                } else {
+                    self.add_op(if direct { Op::Eval } else { Op::Call }, &[dst, call, argc])?;
+                }
                 self.add(W::FreeTo(base))?;
             }
             Kind::New { callee, arguments } => {
@@ -1323,6 +1384,9 @@ impl Emitter<'_> {
                 self.add(W::Expr(callee, call))?;
                 self.arguments(args, call, argc, 0)?;
                 self.add_op(Op::New, &[dst, call, argc])?;
+                self.add(W::FreeTo(base))?;
+            }
+            _ if self.special_get(node, dst, None)? => {
                 self.add(W::FreeTo(base))?;
             }
             Kind::Member {
@@ -1375,6 +1439,13 @@ impl Emitter<'_> {
         let base = self.next_reg;
         let a = bare(ast, arg)?;
         match kind(ast, a)? {
+            Kind::Index { object, .. } | Kind::Member { object, .. }
+                if matches!(kind(ast, object)?, Kind::Super) =>
+            {
+                self.special_member(a, None)?;
+                self.add_op(Op::DeleteSuper, &[])?;
+                self.add(W::FreeTo(base))?;
+            }
             Kind::Chain(inner) => {
                 let (short, end) = (self.label()?, self.label()?);
                 self.add(W::PushChain(short))?;
@@ -1443,6 +1514,18 @@ impl Emitter<'_> {
             Op::Dec
         };
         let t = bare(ast, argument)?;
+        if let Some((o, k, get, set)) = self.special_member(t, None)? {
+            if get == Op::GetSuper {
+                self.element_key_once(o, k)?;
+            }
+            let (old, new) = (self.temp()?, self.temp()?);
+            self.add_op(get, &[old, o, k])?;
+            self.add_op(Op::ToNumeric, &[old, old])?;
+            self.add_op(step, &[new, old])?;
+            self.add_op(set, &[o, k, new])?;
+            self.add_op(Op::Move, &[dst, if prefix { new } else { old }])?;
+            return self.add(W::FreeTo(base));
+        }
         match kind(ast, t)? {
             Kind::Identifier(atom) => {
                 let b = self.node_ref(t)?;
@@ -1496,6 +1579,13 @@ impl Emitter<'_> {
         let t = bare(ast, target)?;
         let arith = assign_op(op);
         let logical = logical_jump(op);
+        if let Some((o, k, get, set)) = self.special_member(t, None)? {
+            if get == Op::GetSuper && op != AssignOp::Assign {
+                self.element_key_once(o, k)?;
+            }
+            self.member_assign(op, value, dst, (get, set), o, k)?;
+            return self.add(W::FreeTo(base));
+        }
         match kind(ast, t)? {
             Kind::Pattern { .. } => {
                 self.add(W::Expr(value, dst))?;
@@ -1690,29 +1780,40 @@ impl Emitter<'_> {
                 self.add_op(Op::SetProtoLiteral, &[dst, t])?;
             }
             PropertyKind::Init | PropertyKind::Shorthand | PropertyKind::Method => {
-                if pk != PropertyKind::Shorthand {
-                    self.hint(value, 0, src)?;
-                }
                 let t = self.temp()?;
                 match key_const {
                     Some(c) => {
+                        if pk != PropertyKind::Shorthand {
+                            self.hint(value, 0, src)?;
+                        }
                         let c = self.constant(c)?;
                         self.add(W::Expr(value, t))?;
+                        if pk == PropertyKind::Method {
+                            self.add_op(Op::SetHome, &[t, dst])?;
+                        }
                         self.add_op(Op::DefineField, &[dst, c, t])?;
                     }
                     None => {
                         let k = self.temp()?;
+                        self.hint(value, 0, NameSrc::Computed(k))?;
                         self.add(W::Expr(key, k))?;
                         self.add_op(Op::ToKey, &[k, k])?;
                         self.add(W::Expr(value, t))?;
+                        if pk == PropertyKind::Method {
+                            self.add_op(Op::SetHome, &[t, dst])?;
+                        }
                         self.add_op(Op::DefineElem, &[dst, k, t])?;
                     }
                 }
             }
             PropertyKind::Get | PropertyKind::Set => {
                 let getter = pk == PropertyKind::Get;
-                self.hint(value, if getter { 1 } else { 2 }, src)?;
                 let k = self.temp()?;
+                if computed {
+                    self.hint(value, 0, NameSrc::Computed(k))?;
+                } else {
+                    self.hint(value, if getter { 1 } else { 2 }, src)?;
+                }
                 let f = self.temp()?;
                 match key_const {
                     Some(c) => {
@@ -1725,6 +1826,7 @@ impl Emitter<'_> {
                     }
                 }
                 self.add(W::Expr(value, f))?;
+                self.add_op(Op::SetHome, &[f, dst])?;
                 let op = if getter {
                     Op::DefineGetter
                 } else {

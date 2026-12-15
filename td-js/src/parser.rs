@@ -15,6 +15,7 @@
 //! work beyond the tokens it takes and the list it finishes, so a parse
 //! is linear in the source.
 
+mod classes;
 mod pattern;
 use crate::ast::{
     AssignOp, Ast, Atom, BinaryOp, DeclKind, Function, FunctionKind, Kind, List, Node, NodeId,
@@ -58,6 +59,7 @@ impl ParseOptions {
 /// The parser's working storage, the caller's to make and reuse; each
 /// parse clears it, its growth charged to the budget it was made from.
 pub struct Scratch {
+    private: BudgetVec<classes::PrivateEvent>,
     pub(crate) frames: BudgetVec<Frame>,
     pub(crate) stack: BudgetVec<NodeId>,
     pub(crate) ops: BudgetVec<OpEntry>,
@@ -87,6 +89,7 @@ pub struct Work {
 impl Scratch {
     pub fn new(budget: &Budget) -> Result<Scratch, BudgetError> {
         Ok(Scratch {
+            private: BudgetVec::new(budget)?,
             frames: BudgetVec::new(budget)?,
             stack: BudgetVec::new(budget)?,
             ops: BudgetVec::new(budget)?,
@@ -114,6 +117,7 @@ impl Scratch {
     /// parse built: a name table grown for more names than it held is let
     /// go, so a large parse does not make every later one zero it.
     fn clear(&mut self) {
+        self.private.clear();
         self.frames.clear();
         self.stack.clear();
         self.ops.clear();
@@ -146,7 +150,16 @@ pub fn parse_script(
     ast: &mut Ast,
     scratch: &mut Scratch,
 ) -> Result<NodeId, ParseError> {
-    parse_dynamic(source, options, ast, scratch, &[], false)
+    parse_dynamic(source, options, ast, scratch, &[], EvalContext::default())
+}
+
+#[derive(Default, Clone, Copy)]
+pub(crate) struct EvalContext {
+    pub direct: bool,
+    pub target: bool,
+    pub method: bool,
+    pub derived: bool,
+    pub no_arguments: bool,
 }
 
 pub(crate) fn parse_dynamic(
@@ -155,7 +168,7 @@ pub(crate) fn parse_dynamic(
     ast: &mut Ast,
     scratch: &mut Scratch,
     lone: &[(usize, u16)],
-    new_target: bool,
+    eval: EvalContext,
 ) -> Result<NodeId, ParseError> {
     ast.clear();
     scratch.clear();
@@ -173,7 +186,7 @@ pub(crate) fn parse_dynamic(
     })?;
     lexer.lone = lone;
     let mut parser = Parser {
-        eval_target: new_target,
+        eval,
         lexer,
         ast,
         s: scratch,
@@ -217,7 +230,7 @@ pub(crate) struct Parser<'a, 's> {
     depth: u32,
     pub(crate) clock: u32,
     pub(crate) key: [u64; 2],
-    pub(crate) eval_target: bool,
+    pub(crate) eval: EvalContext,
     pub(crate) options_strict: bool,
     /// A cover's parenthesized list ended with a comma (§13.2.1).
     trailing_comma: bool,
@@ -372,6 +385,7 @@ pub(crate) struct ForState {
 /// What a parent does with its child's result.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Frame {
+    Class(classes::Continuation),
     Seq {
         start: u32,
         base: u32,
@@ -599,7 +613,8 @@ impl Frame {
     fn nests(&self) -> bool {
         matches!(
             self,
-            Frame::CondThen { .. }
+            Frame::Class(_)
+                | Frame::CondThen { .. }
                 | Frame::CondElse { .. }
                 | Frame::AssignRhs { .. }
                 | Frame::Prefix { .. }
@@ -745,6 +760,7 @@ impl Parser<'_, '_> {
             Ret::List(list) => list,
             Ret::Node(_) => return Err(self.internal()),
         };
+        self.check_private()?;
         let strict = self.strict();
         let end = u32::try_from(len).map_err(|_| self.too_large())?;
         self.node(Kind::Script { body, strict }, Span { start: 0, end })
@@ -829,6 +845,7 @@ impl Parser<'_, '_> {
             Ret::List(list) => return self.resume_list(frame, list),
         };
         match frame {
+            Frame::Class(c) => self.resume_class(c, value),
             Frame::Seq {
                 start,
                 base,
@@ -1628,6 +1645,11 @@ impl Parser<'_, '_> {
             return Ok(());
         };
         let strict = self.strict();
+        if self.fn_ctx().is_some_and(|c| {
+            c.no_arguments && word == Word::Arguments || c.await_reserved && word == Word::Await
+        }) {
+            return Self::fail(K::Unexpected, t.span);
+        }
         let kind = match word.class() {
             WordClass::Reserved => match word {
                 Word::Yield if strict => Some(K::StrictReservedWord),
@@ -1955,6 +1977,16 @@ impl Parser<'_, '_> {
     fn resume_prefix(&mut self, start: u32, op: Prefix, argument: NodeId) -> R<Step> {
         match op {
             Prefix::Unary(op) => {
+                if op == UnaryOp::Delete {
+                    let mut id = argument;
+                    while let Some(Kind::Paren(inner) | Kind::Chain(inner)) = self.kind(id) {
+                        id = inner;
+                    }
+                    if matches!(self.kind(id), Some(Kind::Index {index,..}) if matches!(self.kind(index),Some(Kind::Private(_))))
+                    {
+                        return Self::fail(K::Unexpected, self.span_of(id));
+                    }
+                }
                 if op == UnaryOp::Delete && self.strict() {
                     let mut id = argument;
                     while let Some(Kind::Paren(inner)) = self.kind(id) {
@@ -1988,6 +2020,9 @@ impl Parser<'_, '_> {
 
     fn start_unary(&mut self) -> R<Step> {
         let t = self.peek(REGEXP)?;
+        if matches!(t.kind, TokenKind::PrivateName { .. }) {
+            return self.private_in(t);
+        }
         let op = match t.kind {
             TokenKind::Punct(Punct::Bang) => Some(Prefix::Unary(UnaryOp::Not)),
             TokenKind::Punct(Punct::Tilde) => Some(Prefix::Unary(UnaryOp::BitNot)),
@@ -2080,8 +2115,8 @@ impl Parser<'_, '_> {
                             self.bump();
                             return self.function_expression(t.span.start);
                         }
-                        Word::Class => return Err(Self::not_supported(Feature::Classes, t.span)),
-                        Word::Super => return Err(Self::not_supported(Feature::Super, t.span)),
+                        Word::Class => return self.class_start(t, false),
+                        Word::Super => return self.super_expr(t),
                         Word::Import => {
                             // Only ImportCall and ImportMeta begin with
                             // `import` in a Script (§13.3); past it, the
@@ -2154,9 +2189,6 @@ impl Parser<'_, '_> {
                     proto: false,
                     cover: None,
                 });
-            }
-            TokenKind::PrivateName { .. } => {
-                return Err(Self::not_supported(Feature::Classes, t.span))
             }
             _ => return Err(self.unexpected(&t)),
         };
@@ -2306,9 +2338,6 @@ impl Parser<'_, '_> {
                 self.bump();
                 self.push_frame(Frame::PropKey { o, start, kind })?;
                 return Ok(Some(Step::Start(Want::Assign { no_in: false })));
-            }
-            TokenKind::PrivateName { .. } => {
-                return Err(Self::not_supported(Feature::Classes, t.span))
             }
             _ => return Err(self.unexpected(&t)),
         };
@@ -2564,6 +2593,9 @@ impl Parser<'_, '_> {
                     return self.start_template(&t, true);
                 }
                 TokenKind::Punct(Punct::LParen) => {
+                    if pending_new && self.kind(s.node) == Some(Kind::Super) {
+                        return Err(self.unexpected(&t));
+                    }
                     let call = if pending_new {
                         CallKind::New
                     } else {
@@ -2621,11 +2653,22 @@ impl Parser<'_, '_> {
     /// `.name` or `?.name`, the dot taken.
     fn member(&mut self, object: NodeId, optional: bool) -> R<NodeId> {
         let t = self.peek(DIV)?;
+        if matches!(t.kind, TokenKind::PrivateName { .. }) {
+            if self.kind(object) == Some(Kind::Super) {
+                return Err(self.unexpected(&t));
+            }
+            let index = self.private_name(t, true)?;
+            return self.node_from(
+                Kind::Index {
+                    object,
+                    index,
+                    optional,
+                },
+                self.start_of(object),
+            );
+        }
         match t.kind {
             TokenKind::Name { .. } => {}
-            TokenKind::PrivateName { .. } => {
-                return Err(Self::not_supported(Feature::Classes, t.span))
-            }
             _ => return Err(self.unexpected(&t)),
         }
         let property = self.intern(&t)?;
@@ -2716,7 +2759,21 @@ impl Parser<'_, '_> {
             return Err(Self::not_supported(Feature::Generators, t.span));
         }
         let name = if matches!(t.kind, TokenKind::Name { .. }) {
-            let atom = self.binding(&t)?;
+            // A FunctionExpression's own name has the inner grammar's
+            // [~Await] even in a static block (§15.2).
+            let atom = if matches!(
+                t.kind,
+                TokenKind::Name {
+                    word: Some(Word::Await),
+                    ..
+                }
+            ) {
+                let a = self.intern(&t)?;
+                self.bump();
+                a
+            } else {
+                self.binding(&t)?
+            };
             Some(NameRec { atom, span: t.span })
         } else {
             None
@@ -2886,6 +2943,23 @@ impl Parser<'_, '_> {
             } => Some(w),
             _ => None,
         };
+        if matches!(
+            t.kind,
+            TokenKind::Name {
+                word: Some(Word::Arguments),
+                ..
+            }
+        ) && self.fn_ctx().is_some_and(|c| c.no_arguments)
+        {
+            // ContainsArguments excludes label identifiers.
+            let label = self.intern(&t)?;
+            self.bump();
+            if !is_punct(&self.peek(DIV)?, Punct::Colon) {
+                return Self::fail(K::Unexpected, t.span);
+            }
+            let n = self.node(Kind::Identifier(label), t.span)?;
+            return self.resume_expression_statement(start, place, n);
+        }
         match keyword {
             Some(Word::Do | Word::While | Word::For) => self.resolve_labels(LabelKind::Loop),
             _ if is_identifier_name(&t) => {}
@@ -2924,7 +2998,7 @@ impl Parser<'_, '_> {
             // A ClassDeclaration is a Declaration, never a Statement or
             // a LabelledItem (§14, §14.13).
             Word::Class if place != Place::Item => Self::fail(K::LexicalInStatement, t.span),
-            Word::Class => Err(Self::not_supported(Feature::Classes, t.span)),
+            Word::Class => self.class_start(t, true),
             Word::If => {
                 self.bump();
                 self.expect(Punct::LParen, DIV)?;
@@ -3205,7 +3279,15 @@ impl Parser<'_, '_> {
         let next = self.peek(DIV)?;
         let mut label = None;
         if is_identifier_name(&next) && !next.newline_before {
-            self.check_identifier(&next, false)?;
+            if !matches!(
+                next.kind,
+                TokenKind::Name {
+                    word: Some(Word::Arguments),
+                    ..
+                }
+            ) {
+                self.check_identifier(&next, false)?;
+            }
             let atom = self.intern(&next)?;
             self.bump();
             let kind = match self.find_label(atom) {

@@ -141,6 +141,11 @@ pub(crate) fn dump(p: &Parsed, id: NodeId) -> String {
                 crate::FunctionKind::Method => "method",
                 crate::FunctionKind::Getter => "getter",
                 crate::FunctionKind::Setter => "setter",
+                crate::FunctionKind::Constructor => "constructor",
+                crate::FunctionKind::Derived => "derived",
+                crate::FunctionKind::DefaultDerived => "default-derived",
+                crate::FunctionKind::Field => "field",
+                crate::FunctionKind::StaticBlock => "static-block",
             };
             let name = f.name.map_or(String::new(), |n| format!(" {}", atom(p, n)));
             let params: Vec<String> = list(p, f.params)
@@ -155,6 +160,11 @@ pub(crate) fn dump(p: &Parsed, id: NodeId) -> String {
             )
         }
         Kind::Identifier(a) | Kind::Name(a) => atom(p, a),
+        Kind::Class { .. }
+        | Kind::ClassBody { .. }
+        | Kind::ClassElement { .. }
+        | Kind::Private(_)
+        | Kind::Super => source(p, node.span).to_string(),
         Kind::This => "this".into(),
         Kind::Null => "null".into(),
         Kind::Boolean(b) => b.to_string(),

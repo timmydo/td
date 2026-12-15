@@ -176,6 +176,11 @@ fn code_kind(kind: FunctionKind) -> CodeKind {
         FunctionKind::Method => CodeKind::Method,
         FunctionKind::Getter => CodeKind::Getter,
         FunctionKind::Setter => CodeKind::Setter,
+        FunctionKind::Constructor => CodeKind::Constructor,
+        FunctionKind::Derived => CodeKind::Derived,
+        FunctionKind::DefaultDerived => CodeKind::DefaultDerived,
+        FunctionKind::StaticBlock => CodeKind::StaticBlock,
+        FunctionKind::Field => CodeKind::Field,
     }
 }
 
@@ -209,6 +214,28 @@ fn push_children(ast: &Ast, node: NodeId, stack: &mut BudgetVec<Item>) -> R<()> 
         Kind::TaggedTemplate { tag, quasi } => kids = [Some(tag), Some(quasi), None, None],
         Kind::Pattern { items: l, .. } | Kind::Array(l) | Kind::Object(l) | Kind::Sequence(l) => {
             list = l
+        }
+        Kind::Class { parent, body, .. } => kids = [parent, Some(body), None, None],
+        Kind::ClassBody {
+            constructor,
+            elements,
+            ..
+        } => {
+            kids[0] = Some(constructor);
+            list = elements;
+        }
+        Kind::ClassElement {
+            key,
+            value,
+            computed,
+            ..
+        } => {
+            kids = [
+                (computed || matches!(kind(ast, key)?, Kind::Private(_))).then_some(key),
+                Some(value),
+                None,
+                None,
+            ];
         }
         Kind::Property {
             key,
@@ -582,6 +609,34 @@ impl Declarer<'_> {
     fn declare_node(&mut self, node: NodeId, stack: &mut BudgetVec<Item>) -> R<()> {
         let ast = self.ast;
         match kind(ast, node)? {
+            Kind::Class {
+                declaration,
+                name,
+                body,
+                ..
+            } => {
+                if declaration {
+                    let a = name.ok_or(CompileError::Internal)?;
+                    let b = self.declare_lexical(a.0, BindKind::Let)?;
+                    *get_mut(&mut self.a.node_ref, node.0)? = b;
+                }
+                self.enter_block(node, stack)?;
+                if let Some(a) = name {
+                    let b = self.bind(self.cur_scope, a.0, BindKind::Const)?;
+                    *get_mut(&mut self.a.node_ref, body.0)? = b;
+                }
+                push_children(ast, node, stack)?;
+            }
+            Kind::ClassBody { private, .. } => {
+                self.enter_block(node, stack)?;
+                for &key in ast.list(private) {
+                    let Kind::Private(a) = kind(ast, key)? else {
+                        return Err(CompileError::Internal);
+                    };
+                    self.bind(self.cur_scope, a.0, BindKind::Const)?;
+                }
+                push_children(ast, node, stack)?;
+            }
             Kind::Function(fun) => {
                 let name = fun.name.map(|a| a.0);
                 if fun.kind == FunctionKind::Declaration {
@@ -649,6 +704,10 @@ impl Declarer<'_> {
                     }
                     let this = self.bind(s, NONE, BindKind::This)?;
                     let nt = self.bind(s, NONE, BindKind::NewTarget)?;
+                    if ck.method() {
+                        get_mut(&mut self.a.bindings, this)?.captured = true;
+                        get_mut(&mut self.a.bindings, nt)?.captured = true;
+                    }
                     let rec = get_mut(&mut self.a.funcs, f)?;
                     rec.this_b = this;
                     rec.new_target_b = nt;
@@ -881,7 +940,12 @@ fn resolve(
                 }
             }
             Item::Visit(node) => match kind(ast, node)? {
-                Kind::Identifier(atom) => {
+                Kind::Class { .. } | Kind::ClassBody { .. } => {
+                    push(stack, Item::ExitScope(mark(&undo)?))?;
+                    enter(a, *get(&a.node_scope, node.0)?, &mut current, &mut undo)?;
+                    push_children(ast, node, stack)?;
+                }
+                Kind::Identifier(atom) | Kind::Private(atom) => {
                     let b = current.get(atom.0 as usize).copied().unwrap_or(NONE);
                     *get_mut(&mut a.node_ref, node.0)? = b;
                     if b != NONE {

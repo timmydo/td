@@ -72,6 +72,10 @@ pub enum Class {
     Closure {
         env: Option<EnvRef>,
         code: Option<ObjRef>,
+        home: Option<ObjRef>,
+        fields: Option<ObjRef>,
+        key: Value,
+        private: bool,
     },
     /// A function's compiled code, never a value script holds.
     Code(BudgetShared<Code>),
@@ -151,6 +155,7 @@ pub(crate) enum Props {
 pub struct Object {
     pub(crate) props: Props,
     pub(crate) proto: Option<ObjRef>,
+    pub(crate) private: Option<ObjRef>,
     pub(crate) class: Class,
     /// Slots in use: the shape's property count, or the dictionary's
     /// entries, deleted ones included.
@@ -200,6 +205,7 @@ pub struct Symbol {
 pub struct Env {
     pub(crate) names: Option<ObjRef>,
     pub(crate) variable: bool,
+    pub(crate) method: Option<ObjRef>,
     pub(crate) context: [Option<u32>; 2],
     pub(crate) parent: Option<EnvRef>,
     pub(crate) slots: BudgetVec<Value>,
@@ -317,7 +323,7 @@ impl Heap {
         self.objects.get(r.0).ok_or(Fault::StaleHandle.into())
     }
 
-    fn obj_mut(&mut self, r: ObjRef) -> Result<&mut Object, Termination> {
+    pub(crate) fn obj_mut(&mut self, r: ObjRef) -> Result<&mut Object, Termination> {
         self.objects.get_mut(r.0).ok_or(Fault::StaleHandle.into())
     }
 
@@ -350,6 +356,7 @@ impl Heap {
 
     fn new_object(&self, proto: Option<ObjRef>, class: Class) -> Object {
         Object {
+            private: None,
             props: Props::Shaped(self.root_shape),
             proto,
             class,
@@ -408,6 +415,10 @@ impl Heap {
                 Class::Closure {
                     env: Some(env),
                     code: None,
+                    home: None,
+                    fields: None,
+                    key: Value::UNDEFINED,
+                    private: false,
                 },
             );
             h.insert_object(object)
@@ -422,7 +433,7 @@ impl Heap {
     }
 
     /// A new object of `class`. Its referents must be reachable already
-    /// or among the pins: `proto`, a closure's environment and code, an
+    /// or among the pins: `proto`, all closure edges and an
     /// accessor's pair are pinned here; what else a class holds (a code's
     /// constants, an enumeration's keys) the caller roots.
     pub(crate) fn alloc_class(
@@ -430,29 +441,40 @@ impl Heap {
         proto: Option<ObjRef>,
         class: Class,
     ) -> Result<ObjRef, Termination> {
-        let mut pins = [Edge::Value(proto.map_or(Value::NULL, Value::from)); 3];
+        let mut pins = [Edge::Value(proto.map_or(Value::NULL, Value::from)); 6];
+        let [_, first, second, home_pin, fields_pin, key_pin] = &mut pins;
         match &class {
-            Class::Closure { env, code } => {
+            Class::Closure {
+                env,
+                code,
+                home,
+                fields,
+                key,
+                ..
+            } => {
+                *home_pin = Edge::Value(home.map_or(Value::NULL, Value::from));
+                *fields_pin = Edge::Value(fields.map_or(Value::NULL, Value::from));
+                *key_pin = Edge::Value(*key);
                 if let Some(e) = env {
-                    pins[1] = Edge::Env(*e);
+                    *first = Edge::Env(*e);
                 }
                 if let Some(c) = code {
-                    pins[2] = Edge::Value((*c).into());
+                    *second = Edge::Value((*c).into());
                 }
             }
-            Class::Arguments { env: Some(e), .. } => pins[1] = Edge::Env(*e),
+            Class::Arguments { env: Some(e), .. } => *first = Edge::Env(*e),
             Class::Accessor { get, set } => {
-                pins[1] = Edge::Value(*get);
-                pins[2] = Edge::Value(*set);
+                *first = Edge::Value(*get);
+                *second = Edge::Value(*set);
             }
             Class::ForIn { target, .. } | Class::Iterator { target, .. } => {
-                pins[1] = Edge::Value(*target)
+                *first = Edge::Value(*target)
             }
             Class::Bound { target, this, .. } => {
-                pins[1] = Edge::Value(*target);
-                pins[2] = Edge::Value(*this);
+                *first = Edge::Value(*target);
+                *second = Edge::Value(*this);
             }
-            Class::Primitive(v) => pins[1] = Edge::Value(*v),
+            Class::Primitive(v) => *first = Edge::Value(*v),
             _ => {}
         }
         self.pinned(&pins, |h| {
@@ -1006,6 +1028,7 @@ impl Heap {
                     slots,
                     names: None,
                     variable: false,
+                    method: None,
                     context: [None; 2],
                 })
                 .map_err(|_| Fault::Corrupt)?;

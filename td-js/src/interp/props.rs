@@ -273,6 +273,15 @@ impl Engine {
     /// [[Get]] with `base` the receiver (§7.3.2, §10.1.8). `base` must be
     /// rooted.
     pub(crate) fn get(&mut self, host: &mut dyn Host, base: Value, key: Key) -> X<Value> {
+        self.get_from(host, base, key, base)
+    }
+    pub(super) fn get_from(
+        &mut self,
+        host: &mut dyn Host,
+        base: Value,
+        key: Key,
+        receiver: Value,
+    ) -> X<Value> {
         let mut at = match base.kind() {
             ValueKind::Object => base.object().ok_or_else(fault)?,
             ValueKind::String => {
@@ -301,7 +310,7 @@ impl Engine {
                     if getter.is_undefined() {
                         return Ok(Value::UNDEFINED);
                     }
-                    return self.call(host, getter, base, &[]);
+                    return self.call(host, getter, receiver, &[]);
                 }
                 Own::None => match self.heap.proto(at)? {
                     Some(p) => at = p,
@@ -372,6 +381,16 @@ impl Engine {
         key: Key,
         v: Value,
     ) -> X<bool> {
+        self.set_from(host, base, key, v, base)
+    }
+    pub(super) fn set_from(
+        &mut self,
+        host: &mut dyn Host,
+        base: Value,
+        key: Key,
+        v: Value,
+        receiver: Value,
+    ) -> X<bool> {
         let mut at = match base.object() {
             Some(o) => o,
             None => {
@@ -400,7 +419,7 @@ impl Engine {
                     if setter.is_undefined() {
                         return Ok(false);
                     }
-                    self.call(host, setter, base, &[v])?;
+                    self.call(host, setter, receiver, &[v])?;
                     return Ok(true);
                 }
                 Own::None => match self.heap.proto(at)? {
@@ -409,7 +428,7 @@ impl Engine {
                 },
             }
         }
-        let Some(o) = base.object() else {
+        let Some(o) = receiver.object() else {
             return Ok(false);
         };
         // The receiver's own property, found again: an accessor met on

@@ -23,6 +23,8 @@ pub const MAX_TABLE: usize = 1 << 20;
 pub const ROOT: u32 = u32::MAX;
 /// No register.
 pub const NO_REG: u32 = u32::MAX;
+/// A default derived constructor forwards the original arguments.
+pub const FORWARD_ARGS: u32 = u32::MAX - 1;
 
 /// The fixed registers of every frame.
 pub const REG_CALLEE: u32 = 0;
@@ -203,6 +205,35 @@ opcodes! {
     Eval = [Reg, Reg, Count],
     New = [Reg, Reg, Count],
     MakeClosure = [Reg, Child],
+    /// Heritage and computed keys execute in strict code even
+    /// when embedded in a sloppy script or function.
+    StrictClass = [],
+    EndStrictClass = [],
+    // §15.7. The class constructor and the prototype it creates.
+    Class = [Reg, Reg, Reg],
+    PrivateName = [Reg, Name],
+    ComputedName = [Reg, Reg],
+    FieldName = [Reg],
+    SetHome = [Reg, Reg],
+    SetFields = [Reg, Reg],
+    PublicElement = [Reg, Reg, Reg],
+    PrivateElement = [Reg, Reg, Reg],
+    Fields = [Reg],
+    PrivateMethods = [Reg, Reg],
+    NextField = [Reg, Reg, Reg],
+    FieldValue = [Reg, Reg, Reg],
+    GetPrivate = [Reg, Reg, Reg],
+    SetPrivate = [Reg, Reg, Reg],
+    HasPrivate = [Reg, Reg, Reg],
+    CheckThis = [Reg],
+    SuperThis = [Reg],
+    SuperBase = [Reg],
+    GetSuper = [Reg, Reg, Reg],
+    SetSuper = [Reg, Reg, Reg],
+    DeleteSuper = [],
+    SuperCtor = [Reg],
+    SuperCall = [Reg, Reg, Count],
+    BindThis = [Reg],
     Return = [Reg],
     Throw = [Reg],
     /// The exception a handler caught.
@@ -265,6 +296,26 @@ pub enum CodeKind {
     Method,
     Getter,
     Setter,
+    Constructor,
+    Derived,
+    DefaultDerived,
+    Field,
+    StaticBlock,
+}
+
+impl CodeKind {
+    pub fn constructor(self) -> bool {
+        self == Self::Normal || self.class()
+    }
+    pub fn class(self) -> bool {
+        self == Self::Constructor || self.derived()
+    }
+    pub fn derived(self) -> bool {
+        matches!(self, Self::Derived | Self::DefaultDerived)
+    }
+    pub fn method(self) -> bool {
+        !matches!(self, Self::Script | Self::Arrow | Self::Normal)
+    }
 }
 
 /// One function's compiled code, installed in the heap as a hidden object

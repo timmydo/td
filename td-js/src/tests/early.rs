@@ -663,7 +663,7 @@ fn declarations_in_statement_positions() {
         assert_eq!(err(src), K::LexicalInStatement, "{src}");
         assert_eq!(strict(src), K::LexicalInStatement, "{src}");
     }
-    assert_eq!(err("{ class A {} }"), K::NotSupported(Feature::Classes));
+    ok("{ class A {} }");
     ok("if (a) { function f() {} } while (a) { let b; }");
 }
 
@@ -677,15 +677,12 @@ fn try_needs_a_handler() {
 #[test]
 fn refusals_name_their_feature() {
     for (src, feature) in [
-        ("class A {}", Feature::Classes),
-        ("#a in b", Feature::Classes),
         ("function* g() {}", Feature::Generators),
         ("({*g() {}})", Feature::Generators),
         ("async function f() {}", Feature::Async),
         ("({async m() {}})", Feature::Async),
         ("for await (a of b);", Feature::Async),
         ("import('a')", Feature::Modules),
-        ("super.a", Feature::Super),
         ("with (a) b;", Feature::With),
         ("if (a) function f() {}", Feature::AnnexB),
     ] {
@@ -703,7 +700,7 @@ fn every_error_has_a_message() {
         Lex(ErrorKind::InvalidCharacter),
         Unexpected,
         UnexpectedEnd,
-        NotSupported(Feature::Classes),
+        NotSupported(Feature::Generators),
         TooDeep,
         OutOfMemory,
         TooLarge,
@@ -795,11 +792,9 @@ fn every_error_has_a_message() {
         }
     }
     let features = [
-        Feature::Classes,
         Feature::Generators,
         Feature::Async,
         Feature::Modules,
-        Feature::Super,
         Feature::With,
         Feature::AnnexB,
     ];
@@ -826,7 +821,7 @@ fn error_spans() {
     assert_eq!(span("x\n=> 1"), "=>");
     assert_eq!(span("'\\07'; 'use strict'"), "\\07");
     assert_eq!(span("`\\u{`"), "\\u{");
-    assert_eq!(span("class A {}"), "class");
+    assert_eq!(span("class A { #constructor }"), "#constructor");
     assert_eq!(span("-a ** b"), "-a");
     // `import` begins ImportCall and ImportMeta in a Script (§13.3.10,
     // §13.3.12), so what follows it is the first token no production

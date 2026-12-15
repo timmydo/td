@@ -133,6 +133,27 @@ pub enum Kind {
     Identifier(Atom),
     /// An IdentifierName as a property's key, not a reference.
     Name(Atom),
+    /// A class's name is in scope even in the heritage expression.
+    Class {
+        declaration: bool,
+        name: Option<Atom>,
+        parent: Option<NodeId>,
+        body: NodeId,
+    },
+    /// Private names are in scope only within the class body.
+    ClassBody {
+        constructor: NodeId,
+        elements: List,
+        private: List,
+    },
+    ClassElement {
+        key: NodeId,
+        computed: bool,
+        static_: bool,
+        value: NodeId,
+    },
+    Private(Atom),
+    Super,
     This,
     Null,
     Boolean(bool),
@@ -268,6 +289,11 @@ pub enum FunctionKind {
     Method,
     Getter,
     Setter,
+    Constructor,
+    Derived,
+    DefaultDerived,
+    Field,
+    StaticBlock,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

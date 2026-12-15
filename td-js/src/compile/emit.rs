@@ -39,6 +39,10 @@ pub(crate) enum Const {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum NameSrc {
     None,
+    /// Use the enclosing initializer's field key at run time.
+    Field,
+    /// Register holding an object literal's computed key.
+    Computed(u32),
     Atom(u32),
     Text(Text),
     Number(f64),
@@ -175,6 +179,23 @@ enum W {
     ArrayElem {
         expr: NodeId,
         dst: u32,
+    },
+    EndStrictClass,
+    ClassBody {
+        node: NodeId,
+        dst: u32,
+        parent: u32,
+    },
+    Element {
+        node: NodeId,
+        ctor: u32,
+        proto: u32,
+        fields: u32,
+        statics: u32,
+    },
+    Initialize {
+        list: u32,
+        this: u32,
     },
     Prop {
         prop: NodeId,
@@ -659,24 +680,25 @@ impl Emitter<'_> {
     }
 
     fn bind_eval(&mut self, id: u32, slot: u32) -> R<()> {
-        if !self.an.dynamic {
-            return Ok(());
-        }
         let b = self
             .an
             .bindings
             .get(id as usize)
             .ok_or(CompileError::Internal)?;
         let kind = b.kind;
+        let ck = self
+            .an
+            .funcs
+            .get(self.func as usize)
+            .ok_or(CompileError::Internal)?
+            .kind;
+        if !self.an.dynamic
+            && !(ck.method() && matches!(kind, BindKind::This | BindKind::NewTarget))
+        {
+            return Ok(());
+        }
         if matches!(kind, BindKind::This | BindKind::NewTarget) {
-            if self
-                .an
-                .funcs
-                .get(self.func as usize)
-                .ok_or(CompileError::Internal)?
-                .kind
-                != CodeKind::Script
-            {
+            if ck != CodeKind::Script {
                 self.op(
                     Op::BindContext,
                     &[slot, u32::from(kind == BindKind::NewTarget)],
@@ -910,6 +932,9 @@ impl Emitter<'_> {
             uses_arguments,
             simple && !strict && uses_arguments,
         )?;
+        if ck == CodeKind::Constructor {
+            self.base_fields()?;
+        }
         if initialize {
             for (i, &p) in self.ast.list(params).iter().enumerate() {
                 let r = REG_PARAMS + i as u32;
@@ -921,6 +946,13 @@ impl Emitter<'_> {
         }
         if param_scope != NONE {
             self.function_scope(scope, ck, uses_arguments, false)?;
+        }
+
+        if ck == CodeKind::DefaultDerived {
+            if self.arguments_reg == NO_REG {
+                self.arguments_reg = self.temp()?;
+            }
+            self.forward_super()?;
         }
 
         // Hoisted functions (§10.2.11 step 36), and a script's globals
@@ -953,7 +985,7 @@ impl Emitter<'_> {
         let body_nodes = self.ast.list(body);
         let concise = matches!(
             kind(self.ast, fnode)?,
-            Kind::Function(fun) if fun.kind == FunctionKind::ArrowExpression
+            Kind::Function(fun) if fun.kind == FunctionKind::ArrowExpression || fun.kind == FunctionKind::Field && fun.body.len > 0
         );
         push(&mut self.work, W::End)?;
         if concise {

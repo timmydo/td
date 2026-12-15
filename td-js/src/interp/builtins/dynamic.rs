@@ -4,7 +4,7 @@ use super::super::{
     fault, off, oom, Engine, ErrorKind, Host, Piece, Prepared, I, MAX_FRAMES, MAX_NATIVE_DEPTH, X,
 };
 use crate::ast::{Kind, NodeId};
-use crate::bytecode::{Code, Op, REG_NEW_TARGET, REG_THIS};
+use crate::bytecode::{CodeKind, Op, REG_NEW_TARGET, REG_THIS};
 use crate::heap::{Attrs, PropertyKey};
 use crate::value::EnvRef;
 use crate::{ObjRef, StrView, Termination, Value};
@@ -96,11 +96,11 @@ impl Engine {
         &mut self,
         source: &Source,
         strict: bool,
-        target: bool,
+        eval: crate::parser::EvalContext,
         constructor: bool,
     ) -> X<crate::compile::Program> {
         let compile =
-            |e: &mut Self| e.compile_text(&source.bytes, strict, &source.lone, target, constructor);
+            |e: &mut Self| e.compile_text(&source.bytes, strict, &source.lone, eval, constructor);
         let result = match compile(self) {
             Err(Termination::OutOfMemory) => {
                 self.heap.collect()?;
@@ -159,7 +159,7 @@ impl Engine {
             // Parse the parameters separately. A comment or delimiter in
             // one input cannot consume tokens in the other.
             let parameters = e.encode_text(h, &text)?;
-            drop(e.compile_dynamic(&parameters, false, false, true)?);
+            drop(e.compile_dynamic(&parameters, false, Default::default(), true)?);
             drop(parameters);
             text.truncate(text.len().saturating_sub(3));
             if let Some(s) = body {
@@ -168,7 +168,7 @@ impl Engine {
             e.heap
                 .retry(|_| Ok(text.try_extend_from_slice(&[10, 125, 41])?))?;
             let source = e.encode_text(h, &text)?;
-            let program = e.compile_dynamic(&source, false, false, true)?;
+            let program = e.compile_dynamic(&source, false, Default::default(), true)?;
             let stop = e.heap.frames.len();
             e.install(program)?;
             let f = e.run_nested(h, stop)?;
@@ -188,7 +188,7 @@ impl Engine {
             let mut text = e.text_buffer()?;
             e.append_string(h, &mut text, s)?;
             let source = e.encode_text(h, &text)?;
-            let program = e.compile_dynamic(&source, false, false, false)?;
+            let program = e.compile_dynamic(&source, false, Default::default(), false)?;
             let stop = e.heap.frames.len();
             e.install(program)?;
             e.run_nested(h, stop)
@@ -206,14 +206,25 @@ impl Engine {
         };
         self.allow_dynamic(h)?;
         self.rooted(|e| {
-            let strict = direct && e.frame()?.code.strict;
+            let strict = direct && e.strict()?;
             let parent = if direct { e.frame()?.env } else { None };
             let mut cur = parent;
             let mut context = None;
+            let mut eval = crate::parser::EvalContext {
+                direct,
+                ..Default::default()
+            };
             while let Some(env) = cur {
                 e.charge(h, 1)?;
                 let record = e.heap.env(env)?;
                 if let [Some(this), Some(target)] = record.context {
+                    eval.target = true;
+                    if let Some(method) = record.method {
+                        eval.method = true;
+                        let kind = e.closure_kind(method)?;
+                        eval.derived = kind.derived();
+                        eval.no_arguments = matches!(kind, CodeKind::Field | CodeKind::StaticBlock);
+                    }
                     context = Some((e.heap.env_get(env, this)?, e.heap.env_get(env, target)?));
                     break;
                 }
@@ -223,7 +234,24 @@ impl Engine {
             e.append_string(h, &mut text, s)?;
             let source = e.encode_text(h, &text)?;
             drop(text);
-            let program = e.compile_dynamic(&source, strict, context.is_some(), false)?;
+            let program = e.compile_dynamic(&source, strict, eval, false)?;
+            // These must resolve even in dead code, before installation.
+            'private: while let Some(a) = e.scratch.take_required_private() {
+                if let Some(key) = e.heap.lookup_atom(StrView::Utf16(e.ast.atom(a))) {
+                    let mut cur = parent;
+                    while let Some(env) = cur {
+                        e.charge(h, 1)?;
+                        let record = e.heap.env(env)?;
+                        if let Some(names) = record.names {
+                            if e.heap.get_own(names, PropertyKey::String(key))?.is_some() {
+                                continue 'private;
+                            }
+                        }
+                        cur = record.parent;
+                    }
+                }
+                return Err(e.throw(ErrorKind::Syntax, &[Piece::S("Undeclared private name")]));
+            }
             let stop = e.heap.frames.len();
             e.install(program)?;
             let base = e.frame()?.base;
@@ -251,11 +279,9 @@ impl Engine {
     // In a private record, enumerable entries point at compiled slots
     // (low bits encode var, lexical, constant, function name). Other
     // entries store eval declarations directly. Only vars are deletable.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn dynamic_op(
         &mut self,
         h: &mut dyn Host,
-        code: &Code,
         base: u32,
         op: Op,
         key: PropertyKey,
@@ -319,7 +345,7 @@ impl Engine {
                 None => None,
             };
             if entry.is_none() && target.is_some() {
-                if code.strict {
+                if self.strict()? {
                     return Err(self.throw(
                         ErrorKind::Reference,
                         &[Piece::S("Binding no longer exists")],
@@ -388,7 +414,7 @@ impl Engine {
                     op,
                     Op::SetGlobal | Op::PutResolved | Op::DeclFunc | Op::SetAnnex
                 ) {
-                    if mode == 3 && !code.strict {
+                    if mode == 3 && !self.strict()? {
                         return Ok(true);
                     }
                     if mode >= 2 {

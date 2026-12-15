@@ -1,7 +1,7 @@
 //! Array exotic objects and generic array-like methods (§23.1).
 use super::super::natives::{Args, Native as N};
 use super::super::props::Key;
-use super::super::{fault, CodeKind, Engine, ErrorKind, Host, Piece, I, X};
+use super::super::{fault, Engine, ErrorKind, Host, Piece, I, X};
 use crate::heap::{object::Class, PropertyKey};
 use crate::value::Value;
 use td_alloc::BudgetVec;
@@ -109,7 +109,7 @@ impl Engine {
         self.set_length_to(h, arr, n as u32)?;
         Ok(arr.into())
     }
-    fn constructor(&mut self, h: &mut dyn Host, mut v: Value) -> X<bool> {
+    pub(crate) fn constructor(&mut self, h: &mut dyn Host, mut v: Value) -> X<bool> {
         for _ in 0..=self.heap.counts().objects {
             self.charge(h, 1)?;
             let Some(o) = v.object() else {
@@ -119,7 +119,7 @@ impl Engine {
                 Class::Native(id) => return Ok(super::super::natives::is_constructor(*id)),
                 Class::Closure { code: Some(c), .. } => {
                     return Ok(
-                        matches!(self.heap.class(*c)?,Class::Code(c) if c.kind==CodeKind::Normal),
+                        matches!(self.heap.class(*c)?,Class::Code(c) if c.kind.constructor()),
                     )
                 }
                 Class::Bound { target, .. } => v = *target,
