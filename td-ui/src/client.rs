@@ -22,7 +22,7 @@ use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
-use td_widgets::client::{EventStream, Events, Protocol, Request, TurnWait, Turns};
+use td_widgets::client::{EventStream, Events, Protocol, Request, Turns};
 use td_widgets::frames::{self, FrameBuffer};
 use td_widgets::present::{BufferState, CursorImage, CursorOutput, Layout, Presentation, Retry};
 
@@ -1006,10 +1006,14 @@ impl<A: App> Events for Driver<'_, A> {
         self.0.descriptor_wait();
     }
 
-    fn deliver(&mut self, now: u64, message: Message) -> Result<bool> {
-        self.0.tick(now)?;
-        self.0.event(message)?;
-        Ok(self.0.client().closed())
+    fn tick(&mut self, now: u64) -> Result<()> {
+        self.0.tick(now)
+    }
+    fn event(&mut self, message: Message) -> Result<()> {
+        self.0.event(message)
+    }
+    fn closed(&mut self) -> bool {
+        self.0.client().closed()
     }
 }
 
@@ -1017,9 +1021,6 @@ impl<A: App> Turns for Driver<'_, A> {
     type Deadline = Instant;
     fn request(&mut self, id: u32, opcode: u16, words: &[u32]) -> Result<()> {
         self.0.client().connection.words(id, opcode, words)
-    }
-    fn closed(&mut self) -> bool {
-        self.0.client().closed()
     }
     fn begin(&mut self, budget: Duration, idle: Duration) -> Result<()> {
         self.0.client().connection.begin_turn(budget, idle)
@@ -1040,13 +1041,11 @@ impl<A: App> Turns for Driver<'_, A> {
     fn wait(&mut self) -> Duration {
         self.0.client().connection.wait()
     }
-    fn receive(&mut self, next: TurnWait) -> Result<()> {
-        let connection = &mut self.0.client().connection;
-        connection.set_wait(next.wait);
-        if next.read {
-            connection.read_more()?;
-        }
-        Ok(())
+    fn set_wait(&mut self, wait: Duration) {
+        self.0.client().connection.set_wait(wait);
+    }
+    fn read_more(&mut self) -> Result<()> {
+        self.0.client().connection.read_more()
     }
 }
 

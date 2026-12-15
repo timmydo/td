@@ -37,22 +37,23 @@ pub trait Events {
     fn descriptors(&mut self) -> usize;
     fn cancel_repeat(&mut self);
     fn descriptor_wait(&mut self);
-    /// Tick and deliver one event. Return whether the consumer closed.
-    fn deliver(&mut self, now: u64, message: Message) -> Result<bool, String>;
+    fn tick(&mut self, now: u64) -> Result<(), String>;
+    fn event(&mut self, message: Message) -> Result<(), String>;
+    fn closed(&mut self) -> bool;
 }
 
 /// Operations that can touch the transport, clock or application state.
 pub trait Turns: Events {
     type Deadline: Copy + Ord;
     fn request(&mut self, id: u32, opcode: u16, words: &[u32]) -> Result<(), String>;
-    fn closed(&mut self) -> bool;
     fn begin(&mut self, budget: Duration, idle: Duration) -> Result<(), String>;
     fn end(&mut self, now: u64, idle: bool) -> Result<(), String>;
     fn retry_cursor(&mut self) -> Result<(), String>;
     fn draw(&mut self) -> Result<(), String>;
     fn retries(&mut self) -> [crate::present::Retry<Self::Deadline>; 2];
     fn wait(&mut self) -> Duration;
-    fn receive(&mut self, next: TurnWait) -> Result<(), String>;
+    fn set_wait(&mut self, wait: Duration);
+    fn read_more(&mut self) -> Result<(), String>;
 }
 
 /// Start the registry roundtrip under the host's startup deadline, then
@@ -87,7 +88,10 @@ pub fn run_in<D: Turns>(
                 &mut elapsed,
             )
             .map_err(|why| td_alloc::string_in(admission, why).unwrap_or_default())?;
-        driver.receive(next)?;
+        driver.set_wait(next.wait);
+        if next.read {
+            driver.read_more()?;
+        }
     }
     Ok(())
 }
@@ -118,7 +122,9 @@ impl Dispatch {
                 break;
             }
             let message = self.take().ok_or_else(|| error("missing Wayland event"))?;
-            if events.deliver(millis_in(admission, elapsed())?, message)? {
+            events.tick(millis_in(admission, elapsed())?)?;
+            events.event(message)?;
+            if events.closed() {
                 break;
             }
         }
@@ -2746,6 +2752,8 @@ mod tests {
         invalid: bool,
         checks: Vec<&'static str>,
         waits: usize,
+        tick: Option<u64>,
+        fail_tick: bool,
         delivered: Vec<(u64, Message)>,
         steps: Vec<&'static str>,
     }
@@ -2777,9 +2785,21 @@ mod tests {
             self.checks.push("wait");
             self.waits += 1;
         }
-        fn deliver(&mut self, now: u64, message: Message) -> Result<bool, String> {
-            self.delivered.push((now, message));
-            Ok(true)
+        fn tick(&mut self, now: u64) -> Result<(), String> {
+            self.steps.push("tick");
+            if self.fail_tick {
+                return Err("tick failed".into());
+            }
+            self.tick = Some(now);
+            Ok(())
+        }
+        fn event(&mut self, message: Message) -> Result<(), String> {
+            self.steps.push("event");
+            self.delivered.push((self.tick.take().unwrap(), message));
+            Ok(())
+        }
+        fn closed(&mut self) -> bool {
+            !self.delivered.is_empty()
         }
     }
 
@@ -2798,9 +2818,6 @@ mod tests {
                 }
             }
             Ok(())
-        }
-        fn closed(&mut self) -> bool {
-            !self.delivered.is_empty()
         }
         fn begin(&mut self, budget: Duration, idle: Duration) -> Result<(), String> {
             assert_eq!(budget, Duration::from_secs(2));
@@ -2829,10 +2846,13 @@ mod tests {
         fn wait(&mut self) -> Duration {
             Duration::from_millis(20)
         }
-        fn receive(&mut self, next: TurnWait) -> Result<(), String> {
-            assert_eq!(next.wait, Duration::from_millis(9));
-            assert_eq!(next.read, self.missing);
-            self.steps.push(if next.read { "read" } else { "stop" });
+        fn set_wait(&mut self, wait: Duration) {
+            assert_eq!(wait, Duration::from_millis(9));
+            self.steps.push("wait");
+        }
+        fn read_more(&mut self) -> Result<(), String> {
+            assert!(self.missing);
+            self.steps.push("read");
             self.missing = false;
             Ok(())
         }
@@ -2856,11 +2876,33 @@ mod tests {
         assert_eq!(
             queue.steps,
             [
-                "registry", "sync", "begin", "busy", "cursor", "draw", "read", "begin", "idle",
-                "cursor", "draw", "stop"
+                "registry", "sync", "begin", "busy", "cursor", "draw", "wait", "read", "begin",
+                "tick", "event", "idle", "cursor", "draw", "wait"
             ]
         );
         assert_eq!((queue.reads, queue.waits), (1, 1));
+    }
+
+    #[test]
+    fn a_failed_tick_stops_before_delivery_draw_or_wait() {
+        let mut queue = Queue {
+            fail_tick: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            run_in(
+                &td_alloc::Alloc::new(0),
+                &mut queue,
+                Duration::from_secs(2),
+                Duration::from_millis(30),
+                || Duration::from_millis(7),
+                Some
+            )
+            .unwrap_err(),
+            "tick failed"
+        );
+        assert_eq!(queue.steps, ["registry", "sync", "begin", "tick"]);
+        assert!(queue.delivered.is_empty());
     }
 
     #[test]
