@@ -70,11 +70,7 @@ impl Press {
             return None;
         }
         value.drain(..ATTENTION.len());
-        let named = !value.is_empty()
-            && value
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-        named.then_some(Press::Attention(value))
+        td_svc_model::values::name_syntax(&value).then_some(Press::Attention(value))
     }
 }
 

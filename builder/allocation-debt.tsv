@@ -3882,7 +3882,7 @@ td-svc/src/supervise.rs	allocation-macro	127
 td-svc/src/supervise.rs	heap-owner	2
 td-svc/src/supervise.rs	unchecked-growth-or-clone	48
 td-svc/src/table.rs	allocating-conversion	6
-td-svc/src/table.rs	allocation-macro	41
+td-svc/src/table.rs	allocation-macro	32
 td-svc/src/table.rs	unchecked-growth-or-clone	39
 td-taskmgr-model/src/budget.rs	direct-reservation	2
 td-taskmgr-model/src/budget.rs	heap-owner	1

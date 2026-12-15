@@ -45,61 +45,16 @@ pub struct Unit {
     pub unless_exists: Option<String>,
 }
 
-/// Where a unit's processes are accounted.
-///
-/// A unit that hands its process to another cgroup cannot be bounded by one of
-/// its own, and the table is where a reader looks to find out which is which —
-/// so it is declared rather than guessed from the `exec=` line.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Cgroup {
-    /// Its own leaf under `/sys/fs/cgroup/system`, created before it starts.
-    #[default]
-    Service,
-    /// The uid-1000 session leaf. `td-login` joins it before dropping
-    /// privilege, so the process leaves any leaf td-svc might have made — which
-    /// is why declaring this refuses limits rather than writing inert ones.
-    Session,
-}
-
-/// What a requested stop ends.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Stop {
-    /// The unit's containment: TERM, then KILL at `stop-timeout`.
-    #[default]
-    Group,
-    /// The containment as for `Group`, then the whole service leaf through
-    /// its `cgroup.kill` at the KILL deadline; the stop finishes only once
-    /// `cgroup.events` reads `populated 0`. Reaches descendants that left the
-    /// process group, such as sessions that `setsid()`.
-    Leaf,
-}
-
-/// The controls written into a unit's leaf before it starts.
-///
-/// `None` is "unbounded", not "default": cgroup v2's own default is `max`, and
-/// writing a number nobody chose is how a service acquires a limit its author
-/// never reasoned about.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Limits {
-    /// `memory.max`, in bytes.
-    pub memory_max: Option<u64>,
-    /// `pids.max`.
-    pub pids_max: Option<u64>,
-    /// `cpu.weight`, 1..=10000. A share under contention, never a ceiling.
-    pub cpu_weight: Option<u32>,
-}
-
-impl Limits {
-    pub fn is_empty(&self) -> bool {
-        self.memory_max.is_none() && self.pids_max.is_none() && self.cpu_weight.is_none()
-    }
-}
-
+use td_svc_model::values::{
+    is_safe_component, name_syntax, parse_bool, parse_bytes, parse_count, parse_duration,
+    parse_weight, DEFAULT_ONESHOT_TIMEOUT, DEFAULT_READY_TIMEOUT, MAX_LEAF_NAME,
+};
+pub use td_svc_model::values::{Cgroup, Limits, Stop, DEFAULT_STOP_TIMEOUT};
 impl Unit {
     /// The path component this unit's leaf is named by, or `None` when it has
     /// no leaf of its own.
     ///
-    /// The name is already `[A-Za-z0-9_-]` with no leading `-` and no `.`, so
+    /// The name is already `[A-Za-z0-9_-]` with no `.`, so
     /// what this returns is a single path component that cannot collide with a
     /// cgroup interface file. It is re-checked here anyway: this is the value
     /// that becomes a directory under `/sys/fs/cgroup`, and the check that
@@ -115,27 +70,6 @@ impl Unit {
         Some(&self.name)
     }
 }
-
-/// The longest name cgroupfs will accept as a directory, so the longest a unit
-/// may be named. Exceeding it fails with `ENAMETOOLONG` at boot; refused at
-/// `check` time instead.
-const MAX_LEAF_NAME: usize = 255;
-
-/// One path component: not empty, not `.` or `..`, and no separator.
-fn is_safe_component(name: &str) -> bool {
-    !name.is_empty() && name != "." && name != ".." && !name.contains('/')
-}
-
-pub const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(30);
-pub const DEFAULT_STOP_TIMEOUT: Duration = Duration::from_secs(10);
-/// Every oneshot gets a deadline whether or not it declares one.
-///
-/// Without a default, a oneshot that HANGS never settles, and everything
-/// ordered after it waits forever — the console included. That is I5's worst
-/// outcome reached at runtime, from a table `check` passes as clean, with none
-/// of the three console defences engaged: they all reason about the graph, and
-/// this is a stall.
-pub const DEFAULT_ONESHOT_TIMEOUT: Duration = Duration::from_secs(90);
 
 impl Default for Unit {
     fn default() -> Self {
@@ -243,24 +177,6 @@ pub fn split_argv(text: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// An hour. Every duration this table carries is a supervision deadline, and a
-/// deadline longer than this is a mistake — but more concretely, an unbounded
-/// one reaches `Instant + Duration`, which PANICS on overflow, and `panic=abort`
-/// makes that the end of the supervisor.
-const MAX_DURATION_SECS: u64 = 3600;
-
-fn parse_duration(value: &str) -> Result<Duration, String> {
-    let seconds: u64 = value
-        .parse()
-        .map_err(|_| format!("'{value}' is not a whole number of seconds"))?;
-    if seconds > MAX_DURATION_SECS {
-        return Err(format!(
-            "{seconds}s exceeds the {MAX_DURATION_SECS}s ceiling for a supervision deadline"
-        ));
-    }
-    Ok(Duration::from_secs(seconds))
-}
-
 fn parse_list(value: &str) -> Vec<String> {
     value
         .split(',')
@@ -308,10 +224,7 @@ pub fn parse(text: &str) -> (Vec<Unit>, Vec<String>) {
                 problems.push(format!("line {number}: empty unit name"));
                 continue;
             }
-            if !name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-            {
+            if !name_syntax(name) {
                 problems.push(format!(
                     "line {number}: unit name '{name}' must be [A-Za-z0-9_-]"
                 ));
@@ -437,6 +350,7 @@ struct Stanza {
 }
 
 fn apply(unit: &mut Unit, key: &str, value: &str, stanza: &mut Stanza) -> Result<(), String> {
+    let diagnostic = |err| format!("{err}");
     match key {
         "type" => {
             // Set only on success. Marking it seen first would admit a unit
@@ -508,13 +422,13 @@ fn apply(unit: &mut Unit, key: &str, value: &str, stanza: &mut Stanza) -> Result
             };
             stanza.saw_stop = true;
         }
-        "memory-max" => unit.limits.memory_max = Some(parse_bytes(value)?),
-        "pids-max" => unit.limits.pids_max = Some(parse_count(value)?),
-        "cpu-weight" => unit.limits.cpu_weight = Some(parse_weight(value)?),
-        "console" => unit.console = parse_bool(value)?,
-        "timeout" => unit.timeout = Some(parse_duration(value)?),
-        "ready-timeout" => unit.ready_timeout = parse_duration(value)?,
-        "stop-timeout" => unit.stop_timeout = parse_duration(value)?,
+        "memory-max" => unit.limits.memory_max = Some(parse_bytes(value).map_err(diagnostic)?),
+        "pids-max" => unit.limits.pids_max = Some(parse_count(value).map_err(diagnostic)?),
+        "cpu-weight" => unit.limits.cpu_weight = Some(parse_weight(value).map_err(diagnostic)?),
+        "console" => unit.console = parse_bool(value).map_err(diagnostic)?,
+        "timeout" => unit.timeout = Some(parse_duration(value).map_err(diagnostic)?),
+        "ready-timeout" => unit.ready_timeout = parse_duration(value).map_err(diagnostic)?,
+        "stop-timeout" => unit.stop_timeout = parse_duration(value).map_err(diagnostic)?,
         "unless-exists" => {
             // Absolute for the reason `log=` is: td-svc's directory is PID 1's.
             if !value.starts_with('/') {
@@ -525,77 +439,6 @@ fn apply(unit: &mut Unit, key: &str, value: &str, stanza: &mut Stanza) -> Result
         other => return Err(format!("unknown key '{other}'")),
     }
     Ok(())
-}
-
-/// A byte count with an optional `K`, `M` or `G` suffix, all binary.
-///
-/// No `max`: leaving the key out is how a unit says unbounded, and a second
-/// spelling for it would be a value that reads as a limit and is not one. No
-/// bare `0` either — `memory.max=0` kills the service on its first page, which
-/// is never what a table meant to say.
-fn parse_bytes(value: &str) -> Result<u64, String> {
-    // `strip_suffix` rather than `&value[..value.len() - 1]`: the slice is
-    // provably in bounds and on a char boundary here, but it is still the
-    // panicking construct AGENTS.md refuses, and this says the same thing.
-    let (digits, scale) = match value.strip_suffix('K') {
-        Some(digits) => (digits, 1024u64),
-        None => match value.strip_suffix('M') {
-            Some(digits) => (digits, 1024 * 1024),
-            None => match value.strip_suffix('G') {
-                Some(digits) => (digits, 1024 * 1024 * 1024),
-                None => (value, 1),
-            },
-        },
-    };
-    let number: u64 = digits
-        .parse()
-        .map_err(|_| format!("expected a byte count like 64M, got '{value}'"))?;
-    if number == 0 {
-        return Err(format!(
-            "'{value}' is zero; omit the key for unbounded rather than writing a \
-             limit no process can start under"
-        ));
-    }
-    number
-        .checked_mul(scale)
-        .ok_or_else(|| format!("'{value}' overflows a byte count"))
-}
-
-/// A positive count. Zero is refused for the same reason a zero byte limit is.
-fn parse_count(value: &str) -> Result<u64, String> {
-    let number: u64 = value
-        .parse()
-        .map_err(|_| format!("expected a count, got '{value}'"))?;
-    if number == 0 {
-        return Err(format!(
-            "'{value}' is zero; a unit that may hold no process cannot start"
-        ));
-    }
-    Ok(number)
-}
-
-/// `cpu.weight` takes 1..=10000 and the kernel refuses anything else, so this
-/// refuses it here, where the diagnostic can name the unit and the table line.
-fn parse_weight(value: &str) -> Result<u32, String> {
-    let number: u32 = value
-        .parse()
-        .map_err(|_| format!("expected a cpu weight, got '{value}'"))?;
-    if !(1..=10_000).contains(&number) {
-        return Err(format!("cpu weight '{value}' is outside 1..=10000"));
-    }
-    Ok(number)
-}
-
-/// `yes`/`no`, and nothing else.
-///
-/// No `true`/`1`/`on` synonyms: every spelling admitted is a spelling the next
-/// reader has to know, and a rejected value says what it wanted.
-fn parse_bool(value: &str) -> Result<bool, String> {
-    match value {
-        "yes" => Ok(true),
-        "no" => Ok(false),
-        other => Err(format!("expected yes or no, got '{other}'")),
-    }
 }
 
 /// Per-unit checks that need the whole stanza, run as it closes.
@@ -978,42 +821,6 @@ mod tests {
         let g = units.first().expect("one unit");
         assert!(g.limits.is_empty());
         assert_eq!(g.limits.memory_max, None);
-    }
-
-    /// Sizes take a binary suffix, and refuse what cannot be honoured. Zero is
-    /// the one that matters: `memory.max=0` kills the service on its first page.
-    #[test]
-    fn a_size_is_binary_and_never_zero() {
-        for (text, want) in [
-            ("512", 512u64),
-            ("1K", 1024),
-            ("2M", 2 << 20),
-            ("1G", 1 << 30),
-        ] {
-            assert_eq!(parse_bytes(text), Ok(want), "{text}");
-        }
-        for bad in [
-            "0",
-            "0M",
-            "",
-            "M",
-            "-1",
-            "64MB",
-            "1.5M",
-            "99999999999999999999G",
-        ] {
-            assert!(parse_bytes(bad).is_err(), "{bad} was accepted");
-        }
-        assert!(
-            parse_count("0").is_err(),
-            "a unit may not hold zero processes"
-        );
-        assert_eq!(parse_count("32"), Ok(32));
-        for bad in ["0", "10001", "-1", "x"] {
-            assert!(parse_weight(bad).is_err(), "cpu weight {bad} was accepted");
-        }
-        assert_eq!(parse_weight("1"), Ok(1));
-        assert_eq!(parse_weight("10000"), Ok(10_000));
     }
 
     /// `cgroup=` takes the two placements and no third spelling.
