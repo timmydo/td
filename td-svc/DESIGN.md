@@ -956,6 +956,10 @@ ready — the failure is silent and looks exactly like success.
 
 ## 6. Restart policy
 
+`td-svc-model` owns restart eligibility, failure counts, delays and the
+reporting threshold. It uses `core` and forbids unsafe code. The supervisor
+samples uptime, schedules retries and writes the diagnostics.
+
 ```
 delay = min(BASE * 2^(consecutive_failures - 1), CAP)
 BASE = 100ms   CAP = 5min   MIN_UPTIME = 1s

@@ -16,4 +16,9 @@ version = "0.1.0"
 dependencies = [
  "td-fs",
  "td-source-scan",
+ "td-svc-model",
 ]
+
+[[package]]
+name = "td-svc-model"
+version = "0.1.0"

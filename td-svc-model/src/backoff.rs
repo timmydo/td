@@ -4,7 +4,45 @@
 //! server; local supervision has no herd, and a dependency-free crate has no
 //! RNG to draw from anyway.
 
-use std::time::Duration;
+use core::time::Duration;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// Runs to completion. Ready when it exits 0.
+    Oneshot,
+    /// Runs until it stops. Ready when spawned, or when `ready=` succeeds.
+    Daemon,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Restart {
+    Always,
+    OnFailure,
+    Never,
+}
+
+impl Restart {
+    pub fn retries(self, kind: Kind, success: bool) -> bool {
+        kind == Kind::Daemon
+            && match self {
+                Self::Always => true,
+                Self::OnFailure => !success,
+                Self::Never => false,
+            }
+    }
+}
+
+pub fn after_failure(previous: u32) -> u32 {
+    previous.saturating_add(1)
+}
+
+/// A prolonged crash and a short clean exit both count as failures.
+pub fn next_count(previous: u32, brief: bool, success: bool) -> u32 {
+    if brief || !success {
+        after_failure(previous)
+    } else {
+        0
+    }
+}
 
 /// First retry delay. PID 1's flat one second is a long time to wait for a
 /// service that failed on a transient; the cap is what protects the console.
@@ -13,7 +51,7 @@ pub const BASE: Duration = Duration::from_millis(100);
 /// a serial console until the diagnostics that would explain it are gone.
 pub const CAP: Duration = Duration::from_secs(300);
 /// A run shorter than this counts as a fast failure. A service that stays up
-/// this long has its failure count reset.
+/// this long and exits cleanly has its failure count reset.
 pub const MIN_UPTIME: Duration = Duration::from_secs(1);
 
 /// How long to wait before restart number `fast_failures` (1-based).
@@ -41,6 +79,23 @@ pub fn should_report(fast_failures: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_long_clean_runs_reset_and_only_daemons_retry() {
+        assert_eq!(next_count(8, false, true), 0);
+        assert_eq!(next_count(8, true, true), 9);
+        assert_eq!(next_count(8, false, false), 9);
+        assert_eq!(next_count(u32::MAX, true, false), u32::MAX);
+        for policy in [Restart::Always, Restart::OnFailure, Restart::Never] {
+            for success in [true, false] {
+                assert!(!policy.retries(Kind::Oneshot, success));
+                assert_eq!(
+                    policy.retries(Kind::Daemon, success),
+                    policy == Restart::Always || (!success && policy == Restart::OnFailure)
+                );
+            }
+        }
+    }
 
     #[test]
     fn the_delay_doubles_from_base_until_it_reaches_the_cap() {

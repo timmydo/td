@@ -19,7 +19,7 @@
 //! would use. `td-svc run [-f FILE] [--ctrl-alt-del reboot|attention=UNIT]`
 //! supervises; the option says what a Ctrl-Alt-Del press does (DESIGN.md §9).
 
-mod backoff;
+use td_svc_model::backoff;
 mod cad;
 mod cgroup;
 mod control;
@@ -703,8 +703,8 @@ mod confinement {
         }
         assert_eq!(
             declared.len(),
-            13,
-            "expected thirteen modules beside the crate root"
+            12,
+            "expected twelve modules beside the crate root"
         );
         // ...and nothing scanned is orphaned: a file present but declared by no
         // `mod` line is either dead or reached a way this scan does not model.
@@ -716,7 +716,7 @@ mod confinement {
         }
     }
 
-    /// `src/` holds these fourteen files and nothing else.
+    /// `src/` holds these thirteen files and nothing else.
     ///
     /// The scan above proves every `mod` line has a file and every file has a
     /// `mod` line, which is a closed loop that says nothing about WHICH files:
@@ -727,13 +727,12 @@ mod confinement {
     /// skipping them: `src/sys.inc` is invisible to a `.rs`-only scan and
     /// compiles perfectly well through the constructs refused below.
     #[test]
-    fn src_holds_exactly_the_fourteen_scanned_modules() {
+    fn src_holds_exactly_the_thirteen_scanned_modules() {
         let scan::Tree { rs, other } = walk();
         let paths: Vec<&str> = rs.iter().map(|(p, _)| p.as_str()).collect();
         assert_eq!(
             paths,
             [
-                "backoff.rs",
                 "cad.rs",
                 "cgroup.rs",
                 "control.rs",

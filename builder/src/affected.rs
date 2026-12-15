@@ -471,6 +471,7 @@ const TARGET_STATIC_RECIPES: &[(&str, &str)] = &[
     ("td-sh-syntax/src", "recipes/src/recipes/td-sh.rs"),
     ("td-std/src", "recipes/src/recipes/td-sh.rs"),
     ("td-svc/src", "recipes/src/recipes/td-svc.rs"),
+    ("td-svc-model/src", "recipes/src/recipes/td-svc.rs"),
     ("td-txt/src", "recipes/src/recipes/td-txt.rs"),
     ("td-txt-model/src", "recipes/src/recipes/td-txt.rs"),
     ("td-regex/src", "recipes/src/recipes/td-txt.rs"),
@@ -1845,7 +1846,7 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
         return;
     }
 
-    // td-svc: the target-built service supervisor, a standalone std-only crate
+    // td-svc: the target-built service supervisor and its no_std policy crate
     // OUTSIDE the engine workspace — same routing as td-login/td-init, and the
     // an unsafe exception (UNSAFE.md, td-svc): it `#![deny(unsafe_code)]`s with ONE scoped allow on
     // src/sys.rs's `syscall2`, carrying `kill(2)` alone. DESIGN.md beside it is
@@ -1859,7 +1860,7 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
     // recipes/src/recipes/ are routed by the recipes arm above, and DESIGN.md by
     // the docs arm — no gate can check prose, so prose alone reds nothing.
     if pattern_matches(
-        "td-svc/*|td-svc/src/*|td-svc/Cargo.toml|td-svc/Cargo.lock",
+        "td-svc/*|td-svc/src/*|td-svc-model/*|td-svc-model/src/*|td-svc/Cargo.toml|td-svc/Cargo.lock",
         p,
     ) {
         sel.add_preflight("cargo-test");
@@ -2349,6 +2350,7 @@ const BOOT_CRATES: &[&str] = &[
     "td-sh",
     "td-sh-syntax",
     "td-svc",
+    "td-svc-model",
     "td-tpm",
     "td-vmm",
     "td-vtpm",
@@ -3239,6 +3241,8 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     // include_str!'d into the td-svc recipe, so the host cargo preflight
     // and the recipe-checks static-link proof both apply. DESIGN.md is normative prose
     // and routes as docs, like td-login's THREAT-MODEL.md.
+    assert_target!("td-svc-model/src/backoff.rs", "check");
+    assert_target!("td-svc-model/src/backoff.rs", "recipe-checks");
     assert_target!("td-svc/src/main.rs", "check");
     assert_target!("td-svc/src/main.rs", "recipe-checks");
     assert_target!("td-svc/src/supervise.rs", "check");
@@ -8224,6 +8228,7 @@ mod tests {
             "td-boot/src/protocol.rs",
             "td-login/src/main.rs",
             "td-svc/src/main.rs",
+            "td-svc-model/src/backoff.rs",
             "td-kexec/Cargo.toml",
             "td-install/Cargo.lock",
             "td-install-vm-test/src/main.rs",

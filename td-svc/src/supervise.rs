@@ -14,7 +14,7 @@ use crate::backoff;
 use crate::cgroup;
 use crate::order;
 use crate::procfs::{self, Containment};
-use crate::table::{Kind, Restart, Stop, Unit};
+use crate::table::{Kind, Stop, Unit};
 use std::io;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1366,7 +1366,7 @@ impl Runtime {
         // `record_start_failure` have already incremented `fast_failures`, this
         // runs BEFORE the attempt that might. Unifying the spellings would move
         // the loud spawn off the escalation attempt, and no test would notice.
-        let report = backoff::should_report(service.fast_failures.saturating_add(1));
+        let report = backoff::should_report(backoff::after_failure(service.fast_failures));
 
         // BEFORE the build, because the build decides whether to wire pipes
         // and that decision has to know whether anything will read them.
@@ -1620,9 +1620,8 @@ impl Runtime {
         service.started = None;
         service.deadline = None;
         service.kill_at = None;
-        service.fast_failures = service.fast_failures.saturating_add(1);
-        let restarts =
-            service.unit.kind == Kind::Daemon && !matches!(service.unit.restart, Restart::Never);
+        service.fast_failures = backoff::after_failure(service.fast_failures);
+        let restarts = service.unit.restart.retries(service.unit.kind, false);
         if !restarts {
             // Nothing will retry it, so say so once and stop.
             service.phase = Phase::Failed;
@@ -3749,12 +3748,7 @@ impl Runtime {
             return;
         }
 
-        let should_restart = match restart {
-            Restart::Always => true,
-            Restart::OnFailure => !success,
-            Restart::Never => false,
-        };
-        if !should_restart {
+        if !restart.retries(kind, success) {
             service.phase = if success { Phase::Ready } else { Phase::Failed };
             service.retry_at = None;
             return;
@@ -3762,11 +3756,7 @@ impl Runtime {
         // The count resets only on a run that lasted AND ended cleanly. Resetting
         // on any long run let a daemon that crashes just over MIN_UPTIME restart
         // at the base delay forever, escalating never and logging never.
-        if brief || !success {
-            service.fast_failures = service.fast_failures.saturating_add(1);
-        } else {
-            service.fast_failures = 0;
-        }
+        service.fast_failures = backoff::next_count(service.fast_failures, brief, success);
         let delay = backoff::delay(service.fast_failures);
         let report = backoff::should_report(service.fast_failures);
         service.retry_at = Instant::now().checked_add(delay);

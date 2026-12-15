@@ -7,20 +7,7 @@
 
 use std::time::Duration;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Kind {
-    /// Runs to completion. Ready when it exits 0.
-    Oneshot,
-    /// Runs until it stops. Ready when spawned, or when `ready=` succeeds.
-    Daemon,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Restart {
-    Always,
-    OnFailure,
-    Never,
-}
+pub use td_svc_model::backoff::{Kind, Restart};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unit {

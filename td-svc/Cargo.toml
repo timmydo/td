@@ -2,12 +2,15 @@
 name = "td-svc"
 version = "0.1.0"
 edition = "2021"
-description = "Static dependency-free service supervisor for td (ordering, backoff, log capture, shutdown)"
+description = "Static service supervisor for td (ordering, backoff, log capture, shutdown)"
 license = "MIT"
 
 # How builder/src/affected.rs gates this crate; absent keys take the defaults.
 [package.metadata.td-gate]
 clippy-all-targets = true
+
+[dependencies]
+td-svc-model = { path = "../td-svc-model" }
 
 [[bin]]
 name = "td-svc"
@@ -31,7 +34,7 @@ td-fs = { path = "../td-fs" }
 [workspace]
 
 # td-svc is a TARGET-built userland program, NOT part of the control-plane
-# engine: a standalone crate with zero external dependencies (pure std), so the
+# engine: a standalone crate with zero external dependencies, so the
 # engine's one-workspace-lock gate never inspects it. The recipe compiles
 # src/main.rs directly with rustc; this manifest exists so the same source is an
 # independently `cargo clippy`/`cargo test`-able crate.

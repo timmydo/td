@@ -47,9 +47,20 @@ use crate::types::{Recipe, Step};
 // of td-svc's is on it.
 const MAIN_RS: &str = include_str!("../../../td-svc/src/main.rs");
 
+// Build the same policy crate Cargo checks on the host.
+const MODEL: &[(&str, &str)] = &[
+    (
+        "td-svc-model/src/backoff",
+        include_str!("../../../td-svc-model/src/backoff.rs"),
+    ),
+    (
+        "td-svc-model/src/lib",
+        include_str!("../../../td-svc-model/src/lib.rs"),
+    ),
+];
+
 // (module basename, source text). rustc resolves `mod NAME;` to `{src}/NAME.rs`.
 const MODULES: &[(&str, &str)] = &[
-    ("backoff", include_str!("../../../td-svc/src/backoff.rs")),
     ("cad", include_str!("../../../td-svc/src/cad.rs")),
     ("cgroup", include_str!("../../../td-svc/src/cgroup.rs")),
     ("control", include_str!("../../../td-svc/src/control.rs")),
@@ -88,9 +99,9 @@ pub fn recipe() -> Recipe {
     let rustc = "{in:rust-toolchain}/bin/rustc";
 
     let mut steps = Vec::new();
-    steps.push(Step::MkDir {
-        path: "{out}/bin".into(),
-    });
+    for path in ["{out}/bin", "{src}/td-svc-model/src"] {
+        steps.push(Step::MkDir { path: path.into() });
+    }
     steps.push(Step::WriteFile {
         path: "{src}/main.rs".into(),
         content: MAIN_RS.into(),
@@ -98,40 +109,57 @@ pub fn recipe() -> Recipe {
     });
     // Every module `main.rs` declares must sit beside it so `rustc src/main.rs`
     // can resolve `mod NAME;` from the filesystem.
-    for (name, source) in MODULES {
+    for (name, source) in MODULES.iter().chain(MODEL) {
         steps.push(Step::WriteFile {
             path: format!("{{src}}/{name}.rs"),
             content: (*source).into(),
             exec: false,
         });
     }
-    steps.push(
-        target_rustc(
-            "{src}",
-            rustc,
-            &[
-                "--edition",
-                "2021",
-                "-C",
-                "opt-level=s",
-                "--target",
-                "x86_64-unknown-linux-gnu",
-                "-C",
-                "target-feature=+crt-static",
-                "-C",
-                "relocation-model=static",
-                // Mirror the crate's [profile.release] (cargo never sees this
-                // direct rustc build): abort — not unwind — on panic. The
-                // shared target policy deliberately preserves symbols.
-                "-C",
-                "panic=abort",
-                "-o",
-                "{out}/bin/td-svc",
-                "{src}/main.rs",
-            ],
-        )
-        .env("SOURCE_DATE_EPOCH", "1"),
-    );
+    for args in [
+        &[
+            "--edition",
+            "2021",
+            "-C",
+            "opt-level=s",
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "-C",
+            "target-feature=+crt-static",
+            "-C",
+            "relocation-model=static",
+            "-C",
+            "panic=abort",
+            "--crate-name",
+            "td_svc_model",
+            "--crate-type",
+            "rlib",
+            "-o",
+            "{root}/libtd_svc_model.rlib",
+            "{src}/td-svc-model/src/lib.rs",
+        ][..],
+        &[
+            "--edition",
+            "2021",
+            "-C",
+            "opt-level=s",
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "-C",
+            "target-feature=+crt-static",
+            "-C",
+            "relocation-model=static",
+            "-C",
+            "panic=abort",
+            "--extern",
+            "td_svc_model={root}/libtd_svc_model.rlib",
+            "-o",
+            "{out}/bin/td-svc",
+            "{src}/main.rs",
+        ],
+    ] {
+        steps.push(target_rustc("{src}", rustc, args).env("SOURCE_DATE_EPOCH", "1"));
+    }
     steps.push(Step::Require {
         paths: vec!["{out}/bin/td-svc".into()],
         exec: true,
@@ -184,7 +212,7 @@ mod tests {
     #[test]
     fn embedded_rust_does_not_contain_live_recipe_templates() {
         for (name, source) in std::iter::once(("main", MAIN_RS))
-            .chain(MODULES.iter().copied())
+            .chain(MODULES.iter().chain(MODEL).copied())
             .chain(std::iter::once((
                 "pair-tests",
                 include_str!("../../../td-svc/tests/pair.rs"),
@@ -205,6 +233,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn stages_the_complete_policy_library() {
+        let root = MODEL
+            .iter()
+            .find(|(n, _)| *n == "td-svc-model/src/lib")
+            .unwrap()
+            .1;
+        let mut declared = vec!["td-svc-model/src/lib".to_owned()];
+        for line in root.lines() {
+            if let Some(name) = line
+                .trim()
+                .strip_prefix("pub mod ")
+                .and_then(|s| s.strip_suffix(';'))
+            {
+                declared.push(format!("td-svc-model/src/{name}"));
+            }
+        }
+        assert!(declared.len() > 1);
+        declared.sort_unstable();
+        let mut staged: Vec<_> = MODEL.iter().map(|(name, _)| *name).collect();
+        staged.sort_unstable();
+        assert_eq!(staged, declared);
     }
 
     /// `MODULES` and `main.rs`'s `mod` lines must agree exactly.
