@@ -51,12 +51,13 @@ pub enum Unit {
     Never,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClassItem {
     Ch(char),
     Range(char, char),
     /// `[:alpha:]` and friends.
-    Named(String),
+    Named(&'static str),
+    Unknown,
 }
 
 /// ash hands `fnmatch` a pattern in which QUOTING IS ITSELF a backslash escape
@@ -225,17 +226,17 @@ fn compile_class(chars: &[char], start: usize) -> Option<(Unit, usize)> {
         }
         // `[:alpha:]`
         if c == '[' && matches!(chars.get(i + 1), Some(':')) {
-            let mut name = String::new();
+            let start = i + 2;
             let mut j = i + 2;
             loop {
                 let &n = chars.get(j)?;
                 if n == ':' && matches!(chars.get(j + 1), Some(']')) {
                     break;
                 }
-                name.push(n);
                 j += 1;
             }
-            items.push(ClassItem::Named(name));
+            let name = class_name(chars.get(start..j)?, |c| *c);
+            items.push(name.map_or(ClassItem::Unknown, ClassItem::Named));
             i = j + 2;
             continue;
         }
@@ -269,22 +270,15 @@ fn escaped_at(chars: &[char], i: usize) -> Option<(char, usize)> {
 /// never matches it: glibc reports `[[:bogus:]]` as a bad pattern, and a
 /// silently-empty class is worse than a diagnostic in the NEGATED case, where
 /// it matches everything instead of nothing.
-pub fn is_class_name(name: &str) -> bool {
-    matches!(
-        name,
-        "alpha"
-            | "digit"
-            | "alnum"
-            | "upper"
-            | "lower"
-            | "space"
-            | "blank"
-            | "punct"
-            | "print"
-            | "graph"
-            | "cntrl"
-            | "xdigit"
-    )
+pub fn class_name<T>(input: &[T], value: fn(&T) -> char) -> Option<&'static str> {
+    const NAMES: &[&str] = &[
+        "alpha", "digit", "alnum", "upper", "lower", "space", "blank", "punct", "print", "graph",
+        "cntrl", "xdigit",
+    ];
+    NAMES
+        .iter()
+        .copied()
+        .find(|name| name.len() == input.len() && input.iter().map(value).eq(name.chars()))
 }
 
 fn named_matches(name: &str, c: char) -> bool {
@@ -313,6 +307,7 @@ pub fn class_matches(negated: bool, items: &[ClassItem], c: char) -> bool {
         ClassItem::Ch(x) => *x == c,
         ClassItem::Range(lo, hi) => *lo <= c && c <= *hi,
         ClassItem::Named(n) => named_matches(n, c),
+        ClassItem::Unknown => false,
     });
     hit != negated
 }
@@ -520,6 +515,15 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn unknown_glob_classes_keep_their_place_in_the_bracket() {
+        assert!(!matches(&pat("[[:bogus:]]"), "a"));
+        assert!(matches(&pat("[![:bogus:]]"), "a"));
+        assert!(matches(&pat("[[:bogus:]a]"), "a"));
+        assert!(matches(&pat("[[:xdigit:]]"), "F"));
+        assert!(!matches(&pat("[[:αlpha:]]"), "a"));
     }
 
     fn pat(s: &str) -> Vec<Unit> {

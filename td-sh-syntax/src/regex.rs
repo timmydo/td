@@ -11,6 +11,7 @@
 use crate::allocation::{self, Error, Reservations};
 use crate::pattern::ClassItem;
 use crate::pattern::QChar;
+use td_std::borrow::Cow;
 use td_std::prelude::*;
 
 /// The parser's nesting bound, shared in spirit with the shell parser's own:
@@ -52,7 +53,7 @@ enum Boundary {
 /// said `is_alphanumeric()`, so changing what `[[:alnum:]]` covers would have
 /// moved `\w` and left `\b` behind, silently and with no test to catch it.
 fn is_word_char(c: char) -> bool {
-    crate::pattern::class_matches(false, &word_class(), c)
+    crate::pattern::class_matches(false, WORD_CLASS, c)
 }
 
 #[derive(Clone, Debug)]
@@ -112,7 +113,7 @@ pub struct Regex {
     groups: usize,
     prog: Vec<Inst>,
     /// Bracket expressions, referenced by index from `Inst::Class`.
-    classes: Vec<(bool, Vec<ClassItem>)>,
+    classes: Vec<(bool, Cow<'static, [ClassItem]>)>,
 }
 
 #[derive(Debug)]
@@ -171,19 +172,17 @@ struct Parser<'a> {
     groups: usize,
     /// Every bracket expression in the pattern, in the order met. `Node::Class`
     /// indexes this, and `Regex` takes it whole.
-    classes: Vec<(bool, Vec<ClassItem>)>,
+    classes: Vec<(bool, Cow<'static, [ClassItem]>)>,
 }
 
 /// `\w`'s members: `[[:alnum:]_]`.
-fn word_class() -> Vec<ClassItem> {
-    vec![ClassItem::Named("alnum".into()), ClassItem::Ch('_')]
-}
+const WORD_CLASS: &[ClassItem] = &[ClassItem::Named("alnum"), ClassItem::Ch('_')];
 
 impl Parser<'_> {
     /// Record a bracket expression and return the node that indexes it. The
     /// `\w`-family escapes are classes with no brackets written round them, so
     /// they arrive here rather than through `bracket`.
-    fn intern_class(&mut self, negated: bool, items: Vec<ClassItem>) -> Node {
+    fn intern_class(&mut self, negated: bool, items: Cow<'static, [ClassItem]>) -> Node {
         let at = self.classes.len();
         self.classes.push((negated, items));
         Node::Class(at)
@@ -373,10 +372,12 @@ impl Parser<'_> {
                     // as literals -- which is what an escape otherwise means --
                     // silently answered the wrong question: `\bfoo\b` matched
                     // the text "bfoob".
-                    'w' => Ok(self.intern_class(false, word_class())),
-                    'W' => Ok(self.intern_class(true, word_class())),
-                    's' => Ok(self.intern_class(false, vec![ClassItem::Named("space".into())])),
-                    'S' => Ok(self.intern_class(true, vec![ClassItem::Named("space".into())])),
+                    'w' => Ok(self.intern_class(false, Cow::Borrowed(WORD_CLASS))),
+                    'W' => Ok(self.intern_class(true, Cow::Borrowed(WORD_CLASS))),
+                    's' => {
+                        Ok(self.intern_class(false, Cow::Borrowed(&[ClassItem::Named("space")])))
+                    }
+                    'S' => Ok(self.intern_class(true, Cow::Borrowed(&[ClassItem::Named("space")]))),
                     // `\\`` and `\\'` are the buffer anchors. bash does not set
                     // `REG_NEWLINE`, so they are exactly `^` and `$` -- which
                     // also gets their repetition refused for free, since
@@ -434,17 +435,16 @@ impl Parser<'_> {
             };
             if q.c == ']' && !first {
                 self.i += 1;
-                return Ok(self.intern_class(negated, items));
+                return Ok(self.intern_class(negated, Cow::Owned(items)));
             }
             first = false;
             if q.c == '[' && matches!(self.pat.get(self.i + 1), Some(n) if n.c == ':') {
                 self.i += 2;
-                let mut name = String::new();
+                let start = self.i;
                 loop {
                     match self.pat.get(self.i) {
                         Some(n) if n.c == ':' => break,
-                        Some(n) => {
-                            name.push(n.c);
+                        Some(_) => {
                             self.i += 1;
                         }
                         None => return Err("unmatched `[:`".to_string()),
@@ -453,14 +453,26 @@ impl Parser<'_> {
                 if !matches!(self.pat.get(self.i + 1), Some(n) if n.c == ']') {
                     return Err("unmatched `[:`".to_string());
                 }
+                let raw = self.pat.get(start..self.i).unwrap_or_default();
                 self.i += 2;
                 // Refused rather than left to never match. The negated form is
                 // why: `[^[:bogus:]]` as an empty class matches EVERY
                 // character, so a typo silently takes the branch it was written
                 // to exclude. glibc reports it, measured, and so does this.
-                if !crate::pattern::is_class_name(&name) {
+                let Some(name) = crate::pattern::class_name(raw, |q| q.c) else {
+                    struct Name<'a>(&'a [QChar]);
+                    impl core::fmt::Display for Name<'_> {
+                        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                            use core::fmt::Write;
+                            for q in self.0 {
+                                f.write_char(q.c)?;
+                            }
+                            Ok(())
+                        }
+                    }
+                    let name = Name(raw);
                     return Err(format!("unknown character class `[:{name}:]`"));
-                }
+                };
                 items.push(ClassItem::Named(name));
                 continue;
             }
