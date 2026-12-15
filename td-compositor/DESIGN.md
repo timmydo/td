@@ -2410,14 +2410,17 @@ a DRM fourcc would satisfy or fail by accident. `ShmSnapshot::new` and
 in their namespace, so the predicate never meets a value it cannot answer
 for. `opacity` answers the same question once per
 buffer, every pixel or those whose alpha is `u8::MAX`, so the renderer can
-copy an opaque row whole and blend only a row that needs it; a test holds
-the two answers together, and randomized tests hold the renderer's row
-paths byte-equal to the per-pixel ones over crops, clips, strides and
-alphas. Because a tile layer drawn from an `Opaque` buffer overwrites
-every byte it draws, the background is not painted under up to sixteen
-such layers a paint; a render must therefore not depend on what the
-frame held before, which a test checks over two frames of noise. Cost is
-the third, and it has a part of its own below.
+copy the opaque prefix of a row four pixels at a time. Starting at the
+first group containing a translucent pixel or a short final group, it
+handles one pixel at a time. Each opaque pixel lands with its fourth
+byte cleared. A test holds the two answers together, and randomized tests
+hold the renderer's row paths byte-equal to the per-pixel ones over
+crops, clips, strides and alphas. Because a tile layer drawn from an
+`Opaque` buffer overwrites every byte it draws, the renderer skips
+the background under up to sixteen such layers per paint. A render
+must therefore be independent of what the frame held before, which
+a test checks over two frames of noise. Cost is the third, and it
+has a part of its own below.
 
 `wl_surface.set_opaque_region` is honoured. The region is double-buffered
 surface state like the input region: copied at the request, cached by a

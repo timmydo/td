@@ -5108,13 +5108,29 @@ fn frame_span(
 /// a zero fourth byte, a translucent one is blended premultiplied and leaves
 /// the frame's fourth byte alone.
 fn composite_row(target: &mut [u8], source: &[u8], opacity: Opacity) {
+    // Copy the opaque prefix in groups of four, even on unaligned crops.
+    // Leave the first mixed group and everything after it to the pixel loop.
+    const ALPHA: u128 = 0xff00_0000_ff00_0000_ff00_0000_ff00_0000;
+    let mut copied = 0;
+    for (to, from) in target
+        .as_chunks_mut::<16>()
+        .0
+        .iter_mut()
+        .zip(source.as_chunks::<16>().0)
+    {
+        let word = u128::from_le_bytes(*from);
+        if opacity == Opacity::Alpha && word & ALPHA != ALPHA {
+            break;
+        }
+        *to = (word & !ALPHA).to_le_bytes();
+        copied += 16;
+    }
+    let (Some(target), Some(source)) = (target.get_mut(copied..), source.get(copied..)) else {
+        return;
+    };
     let target = target.as_chunks_mut::<4>().0;
     let source = source.as_chunks::<4>().0;
-    let opaque = match opacity {
-        Opacity::Opaque => true,
-        Opacity::Alpha => source.iter().all(|[_, _, _, alpha]| *alpha == u8::MAX),
-    };
-    if opaque {
+    if opacity == Opacity::Opaque {
         for (to, [blue, green, red, _]) in target.iter_mut().zip(source) {
             *to = [*blue, *green, *red, 0];
         }
@@ -12336,6 +12352,47 @@ mod tests {
             }
         }
         Surface::from_shm_pixels(width, height, pixels, format).unwrap()
+    }
+
+    #[test]
+    fn packed_rows_clear_only_opaque_alpha_bytes_and_blend_the_tail() {
+        for pixels in 0..=13 {
+            for translucent in 0..=pixels {
+                let mut source = vec![0x77; 1 + 4 * pixels];
+                for (i, p) in source[1..].as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    *p = [i as u8, 13, 17, if i == translucent { 85 } else { 255 }];
+                }
+                for opacity in [Opacity::Opaque, Opacity::Alpha] {
+                    let mut frame = vec![30; 4 * pixels + 5];
+                    let mut expected = frame.clone();
+                    let row = &mut expected[3..3 + 4 * pixels];
+                    for (i, p) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        *p = if i == translucent && opacity == Opacity::Alpha {
+                            [i as u8 + 20, 33, 37, 30]
+                        } else {
+                            [i as u8, 13, 17, 0]
+                        };
+                    }
+                    composite_row(&mut frame[3..3 + 4 * pixels], &source[1..], opacity);
+                    assert_eq!(frame, expected, "{pixels}, {translucent}, {opacity:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_rows_stop_at_the_shorter_slice() {
+        for (dst_len, src_len) in [(20, 32), (32, 20), (0, 32), (32, 0)] {
+            for opacity in [Opacity::Opaque, Opacity::Alpha] {
+                let mut frame = [30; 36];
+                let mut expected = frame;
+                for pixel in expected[..dst_len.min(src_len)].as_chunks_mut::<4>().0 {
+                    *pixel = [255, 255, 255, 0];
+                }
+                composite_row(&mut frame[..dst_len], &[255; 32][..src_len], opacity);
+                assert_eq!(frame, expected, "{dst_len}, {src_len}, {opacity:?}");
+            }
+        }
     }
 
     #[test]
