@@ -4,6 +4,7 @@ mod land;
 mod mirror;
 mod queue;
 mod review;
+mod schedule;
 
 #[derive(Clone, Copy)]
 enum Scope {
@@ -99,6 +100,12 @@ pub(crate) fn run(
         };
         let ticket = checks::digest(arg(&ticket)?)?;
         return review::audit(path, &ticket, out);
+    }
+    if command == "prepare-queue" {
+        let (Some(who), None) = (args.next(), args.next()) else {
+            return Err(Failure::Usage);
+        };
+        return schedule::prepare(admission, path, arg(&who)?, out);
     }
     if command == "queue" {
         if args.next().is_some() {
@@ -237,7 +244,7 @@ pub(crate) fn run(
             who: who.as_encoded_bytes(),
             previous: previous_number(arg(&prev)?)?,
         };
-        return request.prepare(admission, path, out);
+        return request.prepare(admission, path, None, out);
     }
     if command == "main-policy" && args.next().is_none() {
         return connect(|db| {
@@ -358,6 +365,7 @@ impl Request<'_> {
         &self,
         admission: &impl Reservations,
         path: &Path,
+        expected: Option<(&queue::Queue, u64)>,
         mut out: impl Write,
     ) -> Result<(), Failure> {
         use td_git::object::{Commit, Committer};
@@ -388,6 +396,14 @@ impl Request<'_> {
                 Ok((p, decision.ok_or(refs::Error::Stale)?))
             },
         )?;
+        if expected.is_some_and(|(queue, n)| {
+            n != decision
+                || queue.policy.version != policy.version
+                || queue.ready.store_id != pair.ready.store_id
+                || queue.ready.store_epoch != pair.ready.store_epoch
+        }) {
+            return Err(refs::Error::Stale.into());
+        }
         let (base, id, tree) = pair.inspect(admission, |topic, target| {
             let mut commits = Vec::new();
             let base = topic.landing_series(target, last, who, &mut commits)?;

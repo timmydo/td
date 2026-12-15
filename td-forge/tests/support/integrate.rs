@@ -2,6 +2,8 @@ use super::*;
 
 #[path = "integrate/review.rs"]
 mod review;
+#[path = "integrate/schedule.rs"]
+mod schedule;
 
 #[test]
 #[ignore = "requires host Git"]

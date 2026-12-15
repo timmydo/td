@@ -1223,6 +1223,27 @@ Use the current disposition to decide whether to prepare anything.
 Discard partial output on error. Recheck the ticket and inspect the
 evidence before approval.
 
+### Queue preparation
+
+Run `prepare-queue REPO IDENTITY` periodically or after pushes and
+landings. Give a Git name and email such as `I. Example <i@example.org>`.
+Use one UTC timestamp for this pass. Scan the protected queue once.
+Prepare the full tip of each new pending submission or remaining suffix
+after a prefix lands. Refresh displaced preparations through the same
+selected commit. Leave a current approval or an unapproved ticket
+alone, even on check failure or retry. Retrying an approved check
+displaces the approval and requires fresh preparation. Skip non-pending rows. Recheck the store, epoch, policy,
+decision and preparation numbers and both input pins before committing
+each preparation independently.
+
+Emit `STATE TOPIC REV:TIP` for each attempted preparation. Inspect
+`queue` or `candidate-log` for the resulting ticket. A pass can report
+`prepared`, `moved`, `conflict`, `empty`, `nonlinear`, `headers` or
+`limit`. Moved inputs wait for another pass. Inspect conflicts,
+unsupported history and replay limits individually with the CLI.
+No failure grants approval or changes refs. A store or output error
+can leave earlier preparations committed. It is safe to repeat a pass.
+
 ### Private review CGI
 
 `review-cgi REPO HOST ACTOR` handles one request for a single protected

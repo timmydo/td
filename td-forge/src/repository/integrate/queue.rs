@@ -98,6 +98,7 @@ impl Item {
 }
 
 pub(super) struct Queue {
+    pub(super) ready: td_db_client::wire::Ready,
     pub(super) main: Id,
     pub(super) policy: Policy,
     pub(super) items: Vec<Item>,
@@ -128,6 +129,7 @@ pub(super) fn read(admission: &impl Reservations, path: &Path) -> Result<Queue, 
                 item.resolve(db, format)?;
             }
             Ok(Queue {
+                ready: db.ready,
                 main,
                 policy,
                 items,
@@ -144,6 +146,7 @@ pub(super) fn list(
         main,
         policy,
         items,
+        ..
     } = read(admission, path)?;
     writeln!(
         out,
