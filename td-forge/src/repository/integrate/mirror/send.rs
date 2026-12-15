@@ -13,14 +13,31 @@ struct Source {
     head: Head,
 }
 
+fn suffix(bases: &[Id], old: Option<Id>, thin: bool) -> Option<usize> {
+    let old = old.filter(|_| thin)?;
+    bases.iter().position(|b| *b == old)
+}
+
 impl Source {
     fn write(
         &self,
         admission: &(impl Reservations + Sync),
         tip: Tip<'_>,
         header: &[u8],
+        suffix_start: Option<usize>,
         mut out: impl Write,
     ) -> Result<(), Failure> {
+        if let Some(i) = suffix_start {
+            return self
+                .objects
+                .send_suffix(admission, &self.head, tip, i, header, &mut out)
+                .map_err(|e| match e {
+                    Failure::Io(err) if err.kind() == io::ErrorKind::BrokenPipe => {
+                        Failure::MirrorTransport
+                    }
+                    other => other,
+                });
+        }
         let pack = self
             .objects
             .load_snapshot(admission, &self.head, pack::MAX_PACK)?;
@@ -63,14 +80,20 @@ fn exchange(
             d.advertise(packet).ok_or(Failure::MirrorTransport)?;
         }
         let (action, command) = d.finish(old, &mut buf).ok_or(Failure::MirrorTransport)?;
-        if let (Action::Send { .. }, Some(source)) = (action, send) {
+        if let (Action::Send { thin }, Some(source)) = (action, send) {
             let mut header = [0; MAX_PAYLOAD + 8];
             let header = format_into(
                 &mut header,
                 format_args!("{:04x}{command}0000", command.len() + 4),
             )
             .map_err(|_| invalid())?;
-            source.write(admission, tip, header.as_bytes(), &mut output)?;
+            source.write(
+                admission,
+                tip,
+                header.as_bytes(),
+                suffix(&source.head.bases, old, thin),
+                &mut output,
+            )?;
             drop(output);
             let mut status = [0; MAX_PAYLOAD];
             if !accepted(
@@ -181,6 +204,16 @@ fn confirm(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_pack_unless_thin_and_at_an_exact_boundary() {
+        let old = Id::Sha1([1; 20]);
+        let other = Id::Sha1([2; 20]);
+        assert_eq!(suffix(&[old], Some(old), false), None);
+        assert_eq!(suffix(&[other], Some(old), true), None);
+        assert_eq!(suffix(&[other, old], Some(old), true), Some(1));
+        assert_eq!(suffix(&[old], None, true), None);
+    }
 
     #[test]
     fn a_successful_report_requires_fresh_discovery() {

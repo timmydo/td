@@ -886,6 +886,7 @@ fn landing_pages_survive_main_checkpoint() {
         ));
         if n == 64 {
             p.export(&f);
+            mirror::after_checkpoint(&f, &onto, &p);
         }
         if n == 0 {
             early = Some((p.export(&f), p));

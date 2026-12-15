@@ -707,14 +707,26 @@ impl Objects {
         out: &mut impl Write,
     ) -> Result<(), Failure> {
         let base = *head.bases.get(i).ok_or_else(invalid)?;
+        let mut buf = [0; 256];
+        let header = pack::candidate_header(&mut buf, tip.format(), base, head.id)?;
+        self.send_suffix(admission, head, tip, i, header.as_bytes(), out)
+    }
+
+    pub(super) fn send_suffix(
+        &self,
+        admission: &impl Reservations,
+        head: &Head,
+        tip: td_git::Tip<'_>,
+        i: usize,
+        header: &[u8],
+        out: &mut impl Write,
+    ) -> Result<(), Failure> {
         let (mut snapshot, size) = self.pin(admission, head, pack::MAX_PACK)?;
         if !tip.accepts_pack(&snapshot.prefix, size) {
             return Err(invalid().into());
         }
-        snapshot.verify_since(head, i)?;
-        let mut buf = [0; 256];
-        let header = pack::candidate_header(&mut buf, tip.format(), base, head.id)?;
-        snapshot.send_since(admission, tip, i, header.as_bytes(), out)
+        timed("verify-suffix", || snapshot.verify_since(head, i))?;
+        snapshot.send_since(admission, tip, i, header, out)
     }
 
     pub fn upload(

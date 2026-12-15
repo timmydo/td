@@ -993,8 +993,13 @@ entire process group. There is no built-in timeout.
 
 Read the historical main event and ordered pack references together
 and disconnect before starting the transport. Require the advertised
-main to match EXPECTED before sending any update. Verify the entire
-landed snapshot as for `landed-bundle` before writing any pack bytes.
+main to match EXPECTED before sending any update. For an exact
+increment boundary, verify and send just the remaining increments
+as in a thin fetch. Their omitted bases are reachable from EXPECTED.
+The original receive and landing establish the closure. This skips
+scrubbing the omitted history. For creation, no-thin, or a missing
+boundary after a checkpoint, verify the entire landed snapshot as
+for `landed-bundle` before writing any pack bytes.
 After a positive status, start a fresh discovery and require the exact
 result. Only then acknowledge this generation and advance EXPECTED
 together, requiring the original store, epoch, binding and previous

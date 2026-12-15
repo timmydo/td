@@ -365,3 +365,68 @@ fn reconcile_an_already_published_ref_and_refuse_divergence() {
         .run(&["mirror-status", "repo", "other"])
         .contains(&a.ticket));
 }
+
+#[test]
+#[ignore = "requires host Git"]
+fn send_only_verified_increments_at_known_boundaries() {
+    for format in ["sha1", "sha256"] {
+        let (f, base) = start(format, "topic");
+        let mut data = Vec::new();
+        for i in 0..1024u32 {
+            data.extend_from_slice(&Sha256::digest(&i.to_be_bytes()));
+        }
+        fs::write(f.scratch.join("data"), &data).unwrap();
+        f.git(&["add", "data"]);
+        let p = landed(&f, &base, 3, "large");
+        bare(&f, "small", format);
+        register(&f, "small", &p, "-");
+        send(&f, "small", &p);
+        f.git(&["-C", "small", "config", "receive.maxInputSize", "4096"]);
+        *data.get_mut(16000).unwrap() ^= 1;
+        fs::write(f.scratch.join("data"), &data).unwrap();
+        f.git(&["add", "data"]);
+        f.submit("edit");
+        let prior = packs(f.scratch.path());
+        let q = landed(&f, &p.tip, 6, "second increment");
+        let pack = packs(f.scratch.path())
+            .into_iter()
+            .find(|file| !prior.contains(file))
+            .unwrap();
+        let original = fs::read(&pack).unwrap();
+        let mut bad = original.clone();
+        // Reassembly discards the original trailer. Git never sees it.
+        *bad.last_mut().unwrap() ^= 1;
+        fs::write(&pack, bad).unwrap();
+        let failed = f
+            .command(&[
+                "publish",
+                "repo",
+                "small",
+                &q.ticket,
+                &q.tip,
+                "--",
+                &receiver(),
+                "small",
+            ])
+            .output()
+            .unwrap();
+        assert!(!failed.status.success() && failed.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("Checksum"));
+        assert_eq!(f.git(&["-C", "small", "rev-parse", MAIN]), p.tip);
+        fs::write(&pack, original).unwrap();
+        send(&f, "small", &q);
+        assert_eq!(
+            git_bytes(&f.scratch.join("small"), &["show", "main:data"]),
+            data
+        );
+        let r = landed(&f, &q.tip, 8, "single increment");
+        send(&f, "small", &r);
+    }
+}
+
+pub(super) fn after_checkpoint(f: &Fixture, base: &str, p: &Plan) {
+    bare(f, "checkpoint", "sha1");
+    f.git(&["push", "checkpoint", &format!("{base}:{MAIN}")]);
+    register(f, "checkpoint", p, base);
+    send(f, "checkpoint", p);
+}
