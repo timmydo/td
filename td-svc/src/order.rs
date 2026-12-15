@@ -2,6 +2,7 @@
 //! their downstream reported rather than silently started or silently dropped.
 
 use crate::table::Unit;
+use td_svc_model::ordering::{resolve, Node, State};
 
 /// Why a unit is not in the start order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,8 +63,7 @@ impl Plan {
 /// itself. The graphs here are a dozen nodes; the clarity is worth more than
 /// the asymptotics of Tarjan.
 pub fn plan(units: &[Unit]) -> Plan {
-    let names: Vec<&str> = units.iter().map(|u| u.name.as_str()).collect();
-    let index = |name: &str| names.iter().position(|n| *n == name);
+    let index = |name: &str| units.iter().position(|u| u.name == name);
 
     // Dependencies that name nothing are their own failure, distinct from a
     // cycle: the unit is unstartable but nothing is wrong with the graph.
@@ -83,70 +83,39 @@ pub fn plan(units: &[Unit]) -> Plan {
 
     // edges[d] = units that must start after d.
     let mut edges: Vec<Vec<usize>> = vec![Vec::new(); units.len()];
-    let mut indegree: Vec<usize> = vec![0; units.len()];
     for (i, unit) in units.iter().enumerate() {
         if unusable.get(i).copied().unwrap_or(false) {
             continue;
         }
         for dep in deps_of(unit) {
             let Some(d) = index(dep) else { continue };
-            // The edge is built even when `d` is itself unusable. `d` is
-            // pre-placed and so never decrements this indegree, which is
-            // exactly right: a unit whose dependency can never run must not
-            // start, and it lands in the residual as Blocked rather than
-            // being quietly promoted to indegree 0.
+            // A missing prerequisite never releases its outgoing edges.
             if let Some(e) = edges.get_mut(d) {
                 e.push(i);
             }
-            if let Some(n) = indegree.get_mut(i) {
-                *n += 1;
-            }
         }
     }
 
-    let mut order: Vec<String> = Vec::new();
-    let mut placed: Vec<bool> = unusable.clone();
-    loop {
-        // Declaration order, not a queue: the first eligible unit wins, so the
-        // plan is a pure function of the table.
-        // A plain loop, not an iterator search: this file is embedded verbatim
-        // into the recipe, and the ladder guard scans that text for host-tool
-        // names that the search combinator happens to share.
-        let mut next = None;
-        for i in 0..units.len() {
-            if !placed.get(i).copied().unwrap_or(true) && indegree.get(i).copied() == Some(0) {
-                next = Some(i);
-                break;
-            }
-        }
-        let Some(i) = next else { break };
-        if let Some(slot) = placed.get_mut(i) {
-            *slot = true;
-        }
+    let mut nodes: Vec<_> = edges
+        .iter()
+        .zip(unusable)
+        .map(|(outgoing, missing)| Node::new(outgoing, missing))
+        .collect();
+    let mut order = Vec::new();
+    resolve(&mut nodes, |i| {
         if let Some(unit) = units.get(i) {
             order.push(unit.name.clone());
         }
-        for &j in edges.get(i).map(Vec::as_slice).unwrap_or(&[]) {
-            if let Some(n) = indegree.get_mut(j) {
-                *n = n.saturating_sub(1);
-            }
-        }
-    }
-
-    // Whatever Kahn could not place is in a cycle or behind one.
-    for i in 0..units.len() {
-        if placed.get(i).copied().unwrap_or(true) {
-            continue;
-        }
-        let Some(unit) = units.get(i) else { continue };
-        let why = if reaches_itself(i, &edges) {
-            Skip::InCycle
-        } else {
-            Skip::Blocked(blocker(i, units, &unusable, &placed))
+    });
+    for (i, (unit, node)) in units.iter().zip(&nodes).enumerate() {
+        let why = match node.state() {
+            State::Missing | State::Placed => continue,
+            State::InCycle => Skip::InCycle,
+            State::Blocked => Skip::Blocked(blocker(i, units, &nodes).into()),
         };
         skipped.push((unit.name.clone(), why));
     }
-    skipped.sort_by_key(|(name, _)| names.iter().position(|n| n == name).unwrap_or(usize::MAX));
+    skipped.sort_by_key(|(name, _)| index(name).unwrap_or(usize::MAX));
 
     // DESIGN.md I5: a unit that provides a console is never skippable — not by
     // `requires=`, and not by the graph either. A typo in an unrelated stanza,
@@ -178,45 +147,21 @@ fn deps_of(unit: &Unit) -> impl Iterator<Item = &String> {
     unit.after.iter().chain(unit.requires.iter())
 }
 
-/// Can `start` be reached from itself by following edges? That is exactly the
-/// question "is this node ON a cycle", as opposed to merely downstream of one.
-fn reaches_itself(start: usize, edges: &[Vec<usize>]) -> bool {
-    let mut seen = vec![false; edges.len()];
-    let mut stack = vec![start];
-    let mut first = true;
-    while let Some(node) = stack.pop() {
-        if node == start && !first {
-            return true;
-        }
-        first = false;
-        if seen.get(node).copied().unwrap_or(true) {
-            continue;
-        }
-        if let Some(slot) = seen.get_mut(node) {
-            *slot = true;
-        }
-        for &next in edges.get(node).map(Vec::as_slice).unwrap_or(&[]) {
-            stack.push(next);
-        }
-    }
-    false
-}
-
 /// Name one unplaced dependency, so the diagnostic points somewhere useful
 /// rather than saying only "blocked".
-fn blocker(i: usize, units: &[Unit], unusable: &[bool], placed: &[bool]) -> String {
+fn blocker<'a>(i: usize, units: &'a [Unit], nodes: &[Node<'_>]) -> &'a str {
     let Some(unit) = units.get(i) else {
-        return "?".into();
+        return "?";
     };
     for dep in deps_of(unit) {
         let Some(d) = units.iter().position(|u| &u.name == dep) else {
-            return dep.clone();
+            return dep;
         };
-        if unusable.get(d).copied().unwrap_or(false) || !placed.get(d).copied().unwrap_or(true) {
-            return dep.clone();
+        if nodes.get(d).is_some_and(|n| n.state() != State::Placed) {
+            return dep;
         }
     }
-    "?".into()
+    "?"
 }
 
 #[cfg(test)]
