@@ -43,8 +43,15 @@ pub trait Output<F> {
     fn backing(&mut self, size: usize) -> Result<F, Self::Error>;
     fn write(&mut self, file: &F, offset: u64, rows: &[u8]) -> Result<(), Self::Error>;
     fn written(&mut self);
+    /// Return success only if the host deferred the failed operation.
+    fn recover(&mut self, presentation: &Presentation, error: Self::Error) -> Result<(), String>;
     fn send(&mut self, id: u32, opcode: u16, words: &[u32], file: Option<&F>)
         -> Result<(), String>;
+}
+
+pub trait FrameOutput<F>: Output<F> {
+    fn submitted(&mut self);
+    fn invalid(&self, reason: &'static str) -> String;
 }
 
 /// The raster extent is in pixels. Window geometry uses surface units.
@@ -109,9 +116,39 @@ impl<B: FrameBuffer> Frames<B> {
         result
     }
 
+    /// End the startup deadline only once the full commit succeeds.
+    /// Only local file creation and pixel writes can enter recovery.
+    pub fn present_in<T: Tag, O: FrameOutput<B::File>>(
+        &mut self,
+        admission: &dyn td_alloc::Reservations,
+        objects: &mut Objects<T>,
+        request: FrameRequest,
+        paint: impl FnOnce(&mut [u8], bool) -> Result<td_draw::Changed, String>,
+        output: &mut O,
+    ) -> Result<bool, String> {
+        match self.try_present_in(admission, objects, request, paint, output) {
+            Ok(submitted) => {
+                if submitted {
+                    output.submitted();
+                }
+                Ok(submitted)
+            }
+            Err(FrameError::Message(message)) => Err(message),
+            Err(
+                FrameError::Backing(error) | FrameError::Update(td_draw::UpdateError::Write(error)),
+            ) => {
+                output.recover(&self.presentation, error)?;
+                Ok(false)
+            }
+            Err(FrameError::Update(td_draw::UpdateError::Raster)) => {
+                Err(output.invalid("raster rows"))
+            }
+        }
+    }
+
     /// An eligible turn can still be blocked on all three buffers. Never
     /// start painting until the matching backing file is available.
-    pub fn present_in<T: Tag, O: Output<B::File>>(
+    fn try_present_in<T: Tag, O: Output<B::File>>(
         &mut self,
         admission: &dyn td_alloc::Reservations,
         objects: &mut Objects<T>,
@@ -241,7 +278,7 @@ impl<B: FrameBuffer> Written<'_, B> {
 }
 
 #[derive(Debug)]
-pub enum FrameError<E> {
+enum FrameError<E> {
     Message(String),
     Backing(E),
     Update(td_draw::UpdateError<E>),
@@ -561,17 +598,39 @@ mod tests {
         #[derive(Default)]
         struct Sink {
             deferred: bool,
+            full: bool,
+            recovered: u32,
+            submitted: u32,
             opened: u32,
             written: u32,
             sent: u32,
         }
+        impl FrameOutput<u32> for Sink {
+            fn submitted(&mut self) {
+                self.submitted += 1;
+            }
+            fn invalid(&self, reason: &'static str) -> String {
+                reason.into()
+            }
+        }
         impl Output<u32> for Sink {
+            fn recover(&mut self, state: &Presentation, _: ()) -> Result<(), String> {
+                self.recovered += 1;
+                if state.presented.is_some() {
+                    Ok(())
+                } else {
+                    Err("startup".into())
+                }
+            }
             type Error = ();
             fn due(&self) -> bool {
                 !self.deferred
             }
             fn backing(&mut self, size: usize) -> Result<u32, ()> {
                 assert_eq!(size, 16);
+                if self.full {
+                    return Err(());
+                }
                 self.opened += 1;
                 Ok(11 + (self.opened - 1) * 3)
             }
@@ -607,17 +666,15 @@ mod tests {
                     sink,
                 )
             };
-        assert!(matches!(
-            try_blocked(
-                &mut frames,
-                &mut sink,
-                FrameRequest {
-                    geometry: (0, 2),
-                    ..request
-                }
-            ),
-            Err(FrameError::Message(_))
-        ));
+        assert!(try_blocked(
+            &mut frames,
+            &mut sink,
+            FrameRequest {
+                geometry: (0, 2),
+                ..request
+            }
+        )
+        .is_err());
         assert!(!try_blocked(&mut frames, &mut sink, request).unwrap());
         frames.presentation.configured = true;
         assert!(!try_blocked(
@@ -632,8 +689,30 @@ mod tests {
         sink.deferred = true;
         assert!(!try_blocked(&mut frames, &mut sink, request).unwrap());
         sink.deferred = false;
+        sink.full = true;
+        assert_eq!(
+            try_blocked(&mut frames, &mut sink, request).unwrap_err(),
+            "startup"
+        );
+        sink.full = false;
+        assert_eq!((sink.submitted, sink.recovered), (0, 1));
         assert_eq!((sink.opened, sink.sent), (0, 0));
         for turn in 0..5 {
+            if turn == 1 {
+                sink.full = true;
+                assert_eq!(
+                    frames.present_in(
+                        &storage,
+                        &mut objects,
+                        request,
+                        |_, _| Err(String::new()),
+                        &mut sink
+                    ),
+                    Ok(false)
+                );
+                sink.full = false;
+                assert_eq!((sink.submitted, sink.recovered), (1, 2));
+            }
             if turn == 4 {
                 frames.release(11, |_, _| Ok::<_, ()>(())).unwrap();
             }
@@ -659,6 +738,7 @@ mod tests {
             (sink.opened, painted, sink.written, sink.sent),
             (3, 4, 4, 29)
         );
+        assert_eq!((sink.submitted, sink.recovered), (4, 2));
         assert_eq!(frames.presentation.presented, Some(11));
     }
 

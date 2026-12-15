@@ -139,6 +139,7 @@ impl EventStream for Stream<'_> {
 }
 
 struct PoolOutput<'a> {
+    diagnostics: &'a td_alloc::Alloc,
     operation: &'static str,
     description: Option<(u32, &'a Cell<Option<&'a mut FrameText>>)>,
     connection: &'a mut Connection,
@@ -146,8 +147,21 @@ struct PoolOutput<'a> {
     directory: &'a std::path::Path,
 }
 
+impl frames::FrameOutput<File> for PoolOutput<'_> {
+    fn submitted(&mut self) {
+        self.connection.set_startup_deadline(None);
+    }
+    fn invalid(&self, reason: &'static str) -> String {
+        PoolError::Other(reason).into_message(self.diagnostics, self.directory)
+    }
+}
+
 impl frames::Output<File> for PoolOutput<'_> {
     type Error = PoolError;
+    fn recover(&mut self, presentation: &Presentation, error: PoolError) -> Result<()> {
+        self.retry
+            .failed(self.diagnostics, error, self.directory, presentation)
+    }
     fn due(&self) -> bool {
         self.retry.timer.due(Instant::now)
     }
@@ -737,6 +751,7 @@ impl<T: Tag> Client<T> {
             &EVENT_STORAGE,
             &mut self.protocol.objects,
             &mut PoolOutput {
+                diagnostics: &self.pool_diagnostics,
                 operation: "write Wayland cursor",
                 description: None,
                 connection: &mut self.connection,
@@ -857,7 +872,7 @@ impl<T: Tag> Client<T> {
         paint: &mut DescribedPaint<'_>,
     ) -> Result<bool> {
         let description = Cell::new(object.map(|_| &mut self.frame_text));
-        let result = self.protocol.frames.present_in(
+        self.protocol.frames.present_in(
             &EVENT_STORAGE,
             &mut self.protocol.objects,
             frames::FrameRequest {
@@ -875,36 +890,14 @@ impl<T: Tag> Client<T> {
                 Ok(changed)
             },
             &mut PoolOutput {
+                diagnostics: &self.pool_diagnostics,
                 operation: "write Wayland frame",
                 description: object.map(|id| (id, &description)),
                 connection: &mut self.connection,
                 retry: &mut self.frame_retry,
                 directory: &self.temporary,
             },
-        );
-        let error = match result {
-            Ok(submitted) => {
-                if submitted {
-                    self.connection.set_startup_deadline(None);
-                }
-                return Ok(submitted);
-            }
-            Err(frames::FrameError::Message(message)) => return Err(message),
-            Err(
-                frames::FrameError::Backing(error)
-                | frames::FrameError::Update(td_draw::UpdateError::Write(error)),
-            ) => error,
-            Err(frames::FrameError::Update(td_draw::UpdateError::Raster)) => {
-                PoolError::Other("raster rows")
-            }
-        };
-        self.frame_retry.failed(
-            &self.pool_diagnostics,
-            error,
-            &self.temporary,
-            &self.protocol.frames.presentation,
-        )?;
-        Ok(false)
+        )
     }
 
     /// Zeroes the frames kept, as a lock asks: the raster's pixels with

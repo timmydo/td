@@ -630,6 +630,9 @@ mod tests {
         }
         impl crate::frames::Output<u32> for Sink {
             type Error = ();
+            fn recover(&mut self, _: &Presentation, _: ()) -> Result<(), String> {
+                Err(String::new())
+            }
             fn due(&self) -> bool {
                 true
             }

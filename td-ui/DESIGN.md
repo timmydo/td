@@ -1909,6 +1909,9 @@ and the packed RGB body from the original XRGB storage.
   marks it attached only on success and excludes pending scrubs from reuse.
   A written frame borrows the pool exclusively until submission. New
   buffers are published after all their pixel writes succeed.
+  `Frames::present_in` sends only backing and write failures to
+  recovery. It asks the host to clear the startup deadline only
+  after the surface commit succeeds.
   The no_std `td_widgets::frames` scrubs all released buffers even on
   an error, retaining the first failure. It finishes pending scrubs on
   release. `frames::zero` covers the exact file extent in positional
