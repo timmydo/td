@@ -923,10 +923,10 @@ fn a_txn_of_its_most_calls_commits_and_names_each() {
     assert!(f.stop(child).success());
 }
 
-/// Protocol 3 cannot decode Handles. Refuse it at Hello.
+/// Protocol 4 cannot decode ReadBudget. Refuse it at Hello.
 #[test]
 fn a_hello_of_the_previous_protocol_is_denied() {
-    assert_eq!(wire::PROTOCOL, 4);
+    assert_eq!(wire::PROTOCOL, 5);
     let f = Fixture::new(Some(V1), &config(""));
     let child = f.start();
     let dg = digest(V1.as_bytes());
@@ -934,7 +934,7 @@ fn a_hello_of_the_previous_protocol_is_denied() {
     raw.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
     let mut b = vec![0u8; BUF];
     let n = wire::Request::Hello {
-        protocol: 3,
+        protocol: 4,
         digest: &dg,
         name: "old",
     }
@@ -5010,7 +5010,7 @@ fn rows_txn(c: &mut Client<'_, Sock>, e: [u8; 16], from: u32, step: u32, v: Opti
     let budget = matches!(
         o,
         Outcome::Aborted {
-            reason: wire::AbortReason::Budget,
+            reason: wire::AbortReason::ReadBudget,
             ..
         }
     );
@@ -5055,6 +5055,12 @@ fn a_transaction_past_half_the_cache_is_aborted_footprint() {
         );
         assert!(matches!(o, Outcome::Committed { .. }), "{o:?}");
     }
+    // Start cold so the first send must reach the read limit.
+    drop(app);
+    assert!(f.stop(child).success());
+    let child = f.start();
+    let mut app = connect(&f, "app", &s, &b);
+    assert_eq!(app.hello(&dg, "app").unwrap().store_epoch, e);
     // 1,024 rows ten apart, each on a leaf of its own: past 512 pages.
     let ids: Vec<Value<'_>> = (0..1024u32)
         .map(|i| Value::Uint((i * STRIDE).into()))
@@ -5081,11 +5087,11 @@ fn a_transaction_past_half_the_cache_is_aborted_footprint() {
     }
     let footprint = (wire::AbortReason::Footprint, 0);
     let first = ends.iter().position(|e| *e == footprint).unwrap();
-    assert!(first <= 1, "{ends:?}");
+    assert_eq!(first, 1, "{ends:?}");
     assert!(
         ends[..first]
             .iter()
-            .all(|e| *e == (wire::AbortReason::Budget, 0)),
+            .all(|e| *e == (wire::AbortReason::ReadBudget, 0)),
         "{ends:?}"
     );
     assert!(ends[first..].iter().all(|e| *e == footprint), "{ends:?}");

@@ -59,9 +59,9 @@ window's length.
 - **Capacity/owner**: an operator or maintenance command fails.
 - **Handles** refuses a query page that would exceed the snapshot's
   distinct blob handle limit.
-- **Budget**, **Footprint**, **Busy**, **Space**: td-db's own
+- **Budget**, **ReadBudget**, **Footprint**, **Busy**, **Space**: td-db's own
   outcomes (td-db DESIGN.md §12, §16). The client classifies `Busy`
-  as retry and an aborted `Budget` or `Footprint` as not applied;
+  as retry and aborted budgets and `Footprint` as not applied;
   td-mta's facade decides what follows.
 
 "Test" names a test only where mutation shows that it drives the number.
@@ -378,9 +378,9 @@ statements above cap ("Category 3").
 | `td_db::log::MAX_TXN_PAYLOAD`, `td_db_plan::LOG_MAX` | 4 MiB; 4 MiB | log payload a Txn | 1 | Budget | a smaller batch | td-db `every_program_bound_holds_at_and_one_past` (`MAX_TXN_PAYLOAD`) |
 | `td_db::log::MAX_PAYLOAD` | 8 MiB | log payload a group | 1 | the writer starts another group; one Txn, at most 4 MiB, always fits | n/a | none |
 | `td_db::blob::MAX_BLOB_CHANGES`, `td_db_plan::BLOB_CHANGES_MAX` | 1,024; 1,024 | blob changes a Txn | 1 | Budget | fit.rs keeps destroys under it | td-db `every_program_bound_holds_at_and_one_past` (`MAX_BLOB_CHANGES`) |
-| `td_db_server::exec::FK_CHECKS`, `td_db_server::exec::FK_BYTES` | 16,384; 512 KiB | foreign key checks a Txn queues, distinct ones once, and their bytes | 1 | Budget, deterministic | a smaller batch. fit.rs checks flags and destroys. Replica keywords can exhaust the byte budget below the frame limit (841 full-width keys alone) | none |
-| `td_db::txn::MAX_READS` | 256 | storage reads a Txn's send | 3 | Budget, not applied. A send's pins go when it returns, so a resend hits the pages earlier sends loaded that are still cached (td-db DESIGN.md §12). A Txn of P distinct pages, P at most txn_pages (below): with none of its pages evicted between sends it commits by its ceil(P/256)th send; with e < 256 evicted between two sends it still gains 256 - e pages a send and commits, taking more sends; with e >= 256 between every two sends it never progresses, Budget at every send ("Category 3") | resending, while other work evicts fewer than 256 of its pages between sends | td-db `a_program_past_the_frames_is_refused_not_resent_for_ever` (256) |
-| Distinct pages a Txn's program reaches (td-db's Cache::txn_pages, sent in Ready's txn_pages) | half the cache frames: 4,096 at 8,192, 512 at 1,024 | pages a run pins, the directory's and overflow pages included | 1 | `Aborted(Footprint, call)` at the page past them, before it is read, at every send that reaches it: deterministic and distinct from Budget, so it ends the resends ("Category 3") | a smaller request, or a larger cache | td-db `a_program_past_the_frames_is_refused_not_resent_for_ever` (the half) |
+| `td_db_server::exec::FK_CHECKS`, `td_db_server::exec::FK_BYTES` | 16,384; 512 KiB | foreign key checks a Txn queues, distinct ones once, and their bytes | 1 | Budget, deterministic | a smaller batch. fit.rs checks flags and destroys. Replica keywords can exhaust the byte budget below the frame limit (841 full-width keys alone) | td-db-server `full_foreign_key_queues_abort_budget_at_the_call` (FK_CHECKS, FK_BYTES) |
+| `td_db::txn::MAX_READS` | 256 | storage reads a Txn's send | 3 | ReadBudget, not applied. A send's pins go when it returns, so a resend hits the pages earlier sends loaded that are still cached (td-db DESIGN.md §12). A Txn of P distinct pages, P at most txn_pages (below): with none of its pages evicted between sends it commits by its ceil(P/256)th send; with e < 256 evicted between two sends it still gains 256 - e pages a send and commits, taking more sends; with e >= 256 between every two sends it never progresses, ReadBudget at every send ("Category 3") | resending, while other work evicts fewer than 256 of its pages between sends | td-db `a_program_past_the_frames_is_refused_not_resent_for_ever` (256) |
+| Distinct pages a Txn's program reaches (td-db's Cache::txn_pages, sent in Ready's txn_pages) | half the cache frames: 4,096 at 8,192, 512 at 1,024 | pages a run pins, the directory's and overflow pages included | 1 | `Aborted(Footprint, call)` at the page past them, before it is read, at every send that reaches it: deterministic and distinct from ReadBudget, so it ends the resends ("Category 3") | a smaller request, or a larger cache | td-db `a_program_past_the_frames_is_refused_not_resent_for_ever` (the half) |
 | `td_db_client::wire::TXN_PAGES_MAX` | 2,097,152 | the most txn_pages a Ready may carry, half the server's most cache frames (4,194,304) | 1 | the client refuses a Ready past it as malformed | n/a | none |
 | `td_db::txn::MAX_CURSORS` | 16 | cursors a Txn holds open | 1 | Budget | n/a; td-mta's statements open fewer | none |
 | `td_db::log::MAX_RESULT`, `td_db_client::wire::RESULT_MAX` | 16 KiB; 16 KiB | a Txn's result | 1 | Budget | statements return less (`attempt_claim` returns a sequence, not addresses) | none |
@@ -444,15 +444,14 @@ not change, so their Test cells cite nothing:
   at the default cache. What remains is load: pages are unpinned
   between sends, and a Txn whose pages other work evicts faster than
   256 a send does not progress; td-db does not pin across sends. The
-  facade, not yet written, must bound its Budget resends (the load
+  facade must bound its ReadBudget resends (the load
   harness allows 16) and must treat Footprint as final.
 - **Budget that is not about reads.** Visits, row writes, tree
   operations, log payload, a result past 16 KiB (`MAX_RESULT`), cursors,
   blob changes and queued foreign key checks (16,384 checks or 512 KiB)
-  past their bounds also answer `Aborted(Budget, call)`,
-  deterministically. A facade that resends on Budget so that reads
-  converge loops on these. td-mta must bound its resends, or td-db must
-  answer the two differently.
+  past their bounds answer `Aborted(Budget, call)`,
+  deterministically. These are final for that request. The load
+  harness resends only `ReadBudget` to warm the cache.
 - **Trigram merges that cannot finish.** Search-row inserts answer Busy
   while 1,024 rows pend and only merge steps drain them; a merge step
   that cannot commit leaves search preparation Busy for good.

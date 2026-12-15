@@ -271,8 +271,8 @@ impl<'s> Builder<'s> {
     /// first pass not done, fewer where a pending trigram index's rows
     /// would pass their cap or the engine's bounds would not hold the
     /// next row's worst case. The step after the last pass's end marks
-    /// the builds done. A step aborted `Budget` (its storage reads) is
-    /// run again smaller, as a merge step is.
+    /// the builds done. On `ReadBudget`, `Budget` or `Footprint` the
+    /// writer halves the slice down to one row.
     pub fn build_step<'x>(&'x mut self, slice: u32) -> BuildStep<'x, 's> {
         BuildStep {
             b: RefCell::new(self),

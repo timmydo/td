@@ -22,7 +22,7 @@ use crate::schema::{Body, Param, Schema, Statement};
 use core::fmt;
 
 /// The protocol `Hello` presents.
-pub const PROTOCOL: u16 = 4;
+pub const PROTOCOL: u16 = 5;
 /// The largest length word: what follows it, kind, flags and zero
 /// included.
 pub const FRAME_MAX: usize = 256 << 10;
@@ -1108,7 +1108,7 @@ pub enum AbortReason {
     /// undeclared one (a unique key, a check, a foreign key, an
     /// overflow).
     Constraint(u16),
-    /// A run-time bound.
+    /// A fixed transaction bound. Resending unchanged cannot help.
     Budget,
     /// The transaction's deadline, in the queue (call 0) or as it ran.
     Deadline,
@@ -1132,6 +1132,9 @@ pub enum AbortReason {
     Footprint,
     /// The page would exceed the snapshot's distinct blob handle limit.
     Handles,
+    /// Only a transaction's storage reads for one send ran out.
+    /// The cache may retain those pages for a bounded retry.
+    ReadBudget,
 }
 
 impl AbortReason {
@@ -1148,6 +1151,7 @@ impl AbortReason {
             AbortReason::EpochChanged => 8,
             AbortReason::Footprint => 9,
             AbortReason::Handles => 10,
+            AbortReason::ReadBudget => 11,
         }
     }
 
@@ -1157,6 +1161,7 @@ impl AbortReason {
             self,
             AbortReason::Constraint(_)
                 | AbortReason::Budget
+                | AbortReason::ReadBudget
                 | AbortReason::Deadline
                 | AbortReason::Footprint
         )
@@ -1297,6 +1302,7 @@ impl<'a> Answer<'a> {
                     8 => AbortReason::EpochChanged,
                     9 => AbortReason::Footprint,
                     10 => AbortReason::Handles,
+                    11 => AbortReason::ReadBudget,
                     _ => return Err(WireError::Range("abort reason")),
                 };
                 if code != 0 && !matches!(reason, AbortReason::Constraint(_)) {

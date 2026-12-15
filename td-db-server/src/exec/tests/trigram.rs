@@ -1649,7 +1649,7 @@ fn run_bare(
 
 /// Run merge or vacuum steps of index `ii` at `slice` until no slice
 /// or pass is under way and nothing is due, every step committing: one
-/// aborted `Budget` runs once more, as the writer would, its pages now
+/// aborted `ReadBudget` runs once more, as the writer would, its pages now
 /// cached, so only a step past its visits fails. The steps.
 fn steps_bare(
     e: &mut Eng<'_>,
@@ -1662,7 +1662,7 @@ fn steps_bare(
         if vacuum || n % 8 == 0 {
             e.checkpoint().unwrap();
         }
-        let mut o = Outcome::Aborted(Abort::Budget { call: 0 });
+        let mut o = Outcome::Aborted(Abort::ReadBudget { call: 0 });
         for _ in 0..2 {
             o = if vacuum {
                 let prog = ex.trigram_vacuum(ii as u32, slice);
@@ -1673,7 +1673,7 @@ fn steps_bare(
                 let r = req(e, &prog);
                 e.run_group(&[Request::Txn(r)]).unwrap().results()[0]
             };
-            if !matches!(o, Outcome::Aborted(Abort::Budget { .. })) {
+            if !matches!(o, Outcome::Aborted(Abort::ReadBudget { .. })) {
                 break;
             }
         }

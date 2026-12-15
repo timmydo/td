@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, RwLock, TryLockError};
 
 /// Storage reads a caller may still make: each cache miss takes one,
-/// and a miss with none left is [`Error::Budget`] with nothing read, so
+/// and a miss with none left is [`Error::ReadBudget`] with nothing read, so
 /// what was read before stays cached (DESIGN.md §12).
 ///
 /// A program's reads also pin ([`Reads::pinned`]): each distinct page
@@ -85,7 +85,7 @@ impl Reads {
                 self.left.set(left);
                 Ok(())
             }
-            None => Err(Error::Budget),
+            None => Err(Error::ReadBudget),
         }
     }
 

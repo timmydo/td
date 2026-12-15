@@ -992,7 +992,8 @@ sending the fenced op: Aborted { reason: Abandoned, call: 0 } class NotApplied
 
 An `Aborted { reason, call }` names the call that stopped. Its
 `AbortReason` is `Constraint(code)` (a `require ... else` code, or 0
-for a key, check, foreign key or overflow), `Budget` (a run-time bound),
+for a key, check, foreign key or overflow), `Budget` (a fixed bound),
+`ReadBudget` (another cache miss would exceed this send's reads),
 `Deadline`, `Space` (full store or fragmented upload), `Invalid`, `Expired`,
 `Abandoned`, `Mismatch` (another operation holds that id),
 `EpochChanged` or `Footprint`. A program over `Ready`'s
@@ -1847,9 +1848,11 @@ schema it was 154,736,935 bytes (resident 229 MiB, 136 threads); with
 the quick start's 32 connections and 2,048 cache frames, 74,823,463.
 The main levers are `connections` (each slot has about 821 KiB of
 buffers and a 1 MiB thread stack) and `cache-frames` (8,280 bytes each).
-A transaction stopped `Aborted(Budget)` by its 256 storage reads leaves
-what it read cached, so sending it again gets further. One whose
-program reads more distinct pages than half of `cache-frames`, the
+A transaction stopped by its 256 storage reads gets
+`Aborted(ReadBudget)`. A bounded resend can make progress while
+those pages stay cached. A fixed `Budget` refusal, including a
+foreign key limit, needs a smaller transaction. A program that
+reads more distinct pages than half of `cache-frames`, the
 `txn_pages` that `Ready`'s limits report, is `Aborted(Footprint)`
 instead, at that page and at every send after: send a smaller
 transaction, or serve it with a larger cache (§12, the resend

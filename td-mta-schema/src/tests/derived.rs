@@ -2248,7 +2248,7 @@ fn wide_text(seed: u64, n: usize) -> Vec<u8> {
 #[test]
 fn derived_txns_are_bounded_by_uploads_and_the_frame() {
     // The server's cache: at the harness's 1,024 frames the widest
-    // search Txn below is refused Busy("transaction exceeds the cache").
+    // search Txn below aborts with Footprint when sent alone.
     with_world_frames(160, 8192, |m, db, e| {
         let mut w = World::default();
         let a1 = bid(1, 0, 0x11);

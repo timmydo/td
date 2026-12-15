@@ -356,6 +356,14 @@ fn a_page_the_server_miscounts_or_mistypes_is_refused() {
         (
             many,
             vec![Answer::Aborted {
+                reason: AbortReason::ReadBudget,
+                call: 0,
+            }],
+            WireError::Unexpected(Kind::Aborted),
+        ),
+        (
+            many,
+            vec![Answer::Aborted {
                 reason: AbortReason::Expired,
                 call: 0,
             }],
@@ -479,6 +487,24 @@ fn transactions_classify_as_designed() {
         (
             Answer::Aborted {
                 reason: AbortReason::Constraint(3),
+                call: 2,
+            },
+            "Unknown",
+            Resolve,
+            Resolve,
+        ),
+        (
+            Answer::Aborted {
+                reason: AbortReason::ReadBudget,
+                call: 1,
+            },
+            "Aborted",
+            NotApplied,
+            Resolve,
+        ),
+        (
+            Answer::Aborted {
+                reason: AbortReason::ReadBudget,
                 call: 2,
             },
             "Unknown",

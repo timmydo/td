@@ -17,7 +17,7 @@ use crate::log::Op;
 
 /// Rows one transaction may reach through gets and cursors.
 pub const MAX_VISITS: u64 = 65_536;
-/// Cache misses one transaction may take; the next is `Budget`.
+/// Cache misses per send. The next miss aborts with `ReadBudget`.
 pub const MAX_READS: u64 = 256;
 /// Table rows one transaction may put or delete.
 pub const MAX_ROW_WRITES: u64 = 8_192;
@@ -124,7 +124,7 @@ impl Tx<'_> {
     }
 
     /// The call the program is running, which the engine's own aborts
-    /// (`Budget`, `Deadline`) name.
+    /// (`Budget`, `ReadBudget`, `Footprint`, `Deadline`) name.
     pub fn set_call(&mut self, call: u16) {
         self.access.set_call(call);
     }

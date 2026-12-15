@@ -4,8 +4,9 @@
 //! between groups it runs one maintenance step, in the order §12, §14
 //! and §15 give: a checkpoint when due, the pending migration's next
 //! work, receipts past their horizon, then each trigram index's merge
-//! before its vacuum. A step aborted `Budget` or `Footprint` runs again
-//! with half its slice; one that fails at its smallest backs off. Admin requests run
+//! before its vacuum. A step aborted `Budget`, `ReadBudget` or `Footprint`
+//! runs again with half its slice. A failure at the smallest slice
+//! backs off. Admin requests run
 //! here one at a time: a checkpoint, the last `Prepare` frame,
 //! `Activate`'s begin, cancel and activation, and `Grow`. Before each
 //! maintenance step it calls the engine's growth step and logs what
@@ -177,6 +178,7 @@ fn outcome_message(o: &Outcome) -> &'static str {
         Outcome::Committed(_) => "committed",
         Outcome::Aborted(Abort::SchemaChanged) => "the schema changed",
         Outcome::Aborted(Abort::Budget { .. }) => "a bound",
+        Outcome::Aborted(Abort::ReadBudget { .. }) => "storage read budget",
         Outcome::Aborted(Abort::Footprint { .. }) => "transaction exceeds read or write limits",
         Outcome::Aborted(Abort::Constraint { .. }) => "a constraint",
         Outcome::Aborted(_) => "aborted",
@@ -1441,16 +1443,18 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
         Ok(())
     }
 
-    /// Whether a step's slice is what to halve: it ended `Budget`, or
+    /// Whether a step's slice is what to halve: a budget abort or
     /// `Footprint`, whose read or write cost a smaller slice can cut.
     fn over(o: &Outcome) -> bool {
         matches!(
             o,
-            Outcome::Aborted(Abort::Budget { .. } | Abort::Footprint { .. })
+            Outcome::Aborted(
+                Abort::Budget { .. } | Abort::ReadBudget { .. } | Abort::Footprint { .. }
+            )
         )
     }
 
-    /// Halve `slice` after a `Budget` or `Footprint` abort, double it
+    /// Halve `slice` on `Budget`, `ReadBudget` or `Footprint`, double it
     /// back toward `max` after a commit. A step that aborts at a slice
     /// of 1, or fails, backs its kind off for a while: true then.
     fn pace(slice: &mut u32, ok: bool, budget: bool, max: u32) -> bool {
@@ -1690,6 +1694,23 @@ fn ticket_bits(args: Args<'_>, tickets: &[Option<super::Held<'_>>]) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_cost_bounds_reduce_a_maintenance_slice() {
+        for reason in [
+            Abort::Budget { call: 0 },
+            Abort::ReadBudget { call: 0 },
+            Abort::Footprint { call: 0 },
+        ] {
+            assert!(Writer::over(&Outcome::Aborted(reason)));
+        }
+        for reason in [
+            Abort::Constraint { call: 0, code: 1 },
+            Abort::Deadline { call: 0 },
+        ] {
+            assert!(!Writer::over(&Outcome::Aborted(reason)));
+        }
+    }
 
     #[test]
     fn a_slice_halves_on_budget_and_a_stuck_one_backs_off() {

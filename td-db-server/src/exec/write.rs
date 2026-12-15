@@ -873,7 +873,13 @@ impl Executor<'_> {
 
     /// Queue a check: the parent's key, and the child's key (a parent
     /// check) or path prefix (a child check); once per distinct check.
-    fn fk_push(&mut self, cx: &Ctx<'_>, c: FkCheck, key: &[u8], extra: &[u8]) -> Result<(), Fail> {
+    pub(super) fn fk_push(
+        &mut self,
+        cx: &Ctx<'_>,
+        c: FkCheck,
+        key: &[u8],
+        extra: &[u8],
+    ) -> Result<(), Fail> {
         self.st.spent.fk_checks += 1;
         // A check is its parent, child path, child table and foreign
         // key, and its bytes: two foreign keys of a table to one parent,

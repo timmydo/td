@@ -48,8 +48,8 @@
 //! general rule (its DESIGN.md §12, the resend contract) is what
 //! remains: a Txn whose program reads more distinct pages than half the
 //! server's cache frames, `Ready`'s `txn_pages` (4,096 at the default),
-//! ends `Footprint` at that page and at every send, never Budget for
-//! ever; one within them commits after a bounded number of Budget
+//! ends `Footprint` at that page and at every send, never ReadBudget for
+//! ever; one within them commits after a bounded number of ReadBudget
 //! resends. The fit does not count pages, which its snapshot cannot
 //! see: they depend on where the batch's rows lie.
 

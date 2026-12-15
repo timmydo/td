@@ -1597,6 +1597,40 @@ fn a_count_holds_one_row_even_at_the_select_limit() {
 }
 
 #[test]
+fn full_foreign_key_queues_abort_budget_at_the_call() {
+    // Fill the slots with short keys, then the bytes with longer ones.
+    for (n, width) in [(16_384u32, 4usize), (1024, 512)] {
+        small_world(|_, _, ex, w| {
+            let st = w.st("put_c");
+            let bytes = wire_args(w.s, st, &[u(1), u(1), u(1)]);
+            let args = decoded(w.s, st, &bytes);
+            let cx = Ctx {
+                args: &args,
+                uploads: &[],
+                caller: "r",
+                call: 3,
+                plan: *ex.p.statement(st).unwrap(),
+                query: false,
+                resume: &[],
+            };
+            let mut key = vec![0; width];
+            for i in 0..n {
+                key[..4].copy_from_slice(&i.to_be_bytes());
+                ex.fk_push(&cx, FkCheck::default(), &key, &[]).unwrap();
+            }
+            // A duplicate costs neither a slot nor bytes.
+            ex.fk_push(&cx, FkCheck::default(), &key, &[]).unwrap();
+            assert_eq!(ex.st.fk_n, n as usize);
+            // The next distinct key needs just one slot and one byte.
+            assert_eq!(
+                ex.fk_push(&cx, FkCheck::default(), &[1], &[]),
+                Err(Fail::Stop(Stop::Abort(Abort::Budget { call: 3 })))
+            );
+        });
+    }
+}
+
+#[test]
 fn the_derived_bounds_and_the_engines_hold() {
     small_world(|_, e, ex, w| {
         let r = "r";

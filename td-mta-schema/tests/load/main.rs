@@ -336,7 +336,7 @@ fn load_phase(o: &Opts) {
     let inbox = msgs.iter().filter(|m| m.mailbox == 0).count();
     let threads = msgs.iter().filter(|m| m.new_thread).count();
     say(format!(
-        "generated {} messages ({} in the Inbox, {} threads, {} of bodies, largest {}) in {gen_s:.1} s: {} commits, {} Busy answers, {} Budget retries",
+        "generated {} messages ({} in the Inbox, {} threads, {} of bodies, largest {}) in {gen_s:.1} s: {} commits, {} Busy answers, {} ReadBudget retries",
         msgs.len(),
         inbox,
         threads,
@@ -386,7 +386,7 @@ fn load_phase(o: &Opts) {
         );
     }
     say(format!(
-        "mixed workload, {:.0} s, 3 readers, a writer, a receiver, a relay: {} commits, {} Busy answers, longest Busy wait {} ms, {} Budget retries, {} connections replaced to drop abandoned uploads",
+        "mixed workload, {:.0} s, 3 readers, a writer, a receiver, a relay: {} commits, {} Busy answers, longest Busy wait {} ms, {} ReadBudget retries, {} connections replaced to drop abandoned uploads",
         t1.elapsed().as_secs_f64(),
         log.commits.load(Ordering::Relaxed) - commits0,
         log.busy.load(Ordering::Relaxed) - busy0,

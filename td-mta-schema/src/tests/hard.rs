@@ -3086,10 +3086,7 @@ fn destroy_past(
     } else {
         let last = calls.len() - 1;
         match end {
-            End::Other(o) => assert!(
-                o.contains(&format!("Budget {{ call: {last} }}")),
-                "{at}: {o}"
-            ),
+            End::Other(o) => assert_eq!(o, format!("Aborted(Budget {{ call: {last} }})"), "{at}"),
             o => panic!("{at}: {o:?}"),
         }
     }
@@ -3457,7 +3454,7 @@ fn the_largest_fitting_destroy_commits() {
         let counted = super::counters::stored(m, e, &id(ACCOUNT));
         let end = m.txn(e, FRONTEND, &p.calls);
         assert!(
-            matches!(&end, End::Other(o) if o.contains("Budget")),
+            matches!(&end, End::Other(o) if o.starts_with("Aborted(Budget {")),
             "{end:?}"
         );
         assert_eq!(state(m, e, ACCOUNT), before);
@@ -3523,7 +3520,7 @@ fn a_destroy_of_emails_in_seven_mailboxes_is_refused() {
         let before = state(m, e, ACCOUNT);
         let end = m.txn(e, FRONTEND, &p.calls);
         assert!(
-            matches!(&end, End::Other(o) if o.contains("Budget")),
+            matches!(&end, End::Other(o) if o.starts_with("Aborted(Budget {")),
             "{end:?}"
         );
         assert_eq!(state(m, e, ACCOUNT), before);

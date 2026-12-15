@@ -229,8 +229,11 @@ pub enum Abort {
     /// The program aborted at call `call` with a constraint: the
     /// schema's declared abort `code`, or 0 for an undeclared one.
     Constraint { call: u16, code: u16 },
-    /// A run-time bound (DESIGN.md §12) stopped call `call`.
+    /// A fixed transaction bound (DESIGN.md §12) stopped call `call`.
     Budget { call: u16 },
+    /// The storage reads for one send ran out. A bounded retry can
+    /// use pages the send left cached.
+    ReadBudget { call: u16 },
     /// The program exceeded its page allowance at `call` or the
     /// transaction alone exceeded a writer limit during application
     /// (call 0). Do not resend it unchanged (DESIGN.md §12).
@@ -4606,10 +4609,13 @@ impl<S: Storage + Copy, C: Clock> Engine<'_, S, C> {
         Ok(())
     }
 
-    /// Stop the transaction: a bound is its `Budget` abort, the cache's
-    /// its `Footprint`.
+    /// A cache miss past this send's allowance aborts `ReadBudget`,
+    /// a page past its pin limit `Footprint`, a fixed bound `Budget`.
     fn halt(&mut self, s: Stop) -> Stop {
         let s = match s {
+            Stop::Error(Error::ReadBudget) => Stop::Abort(Abort::ReadBudget {
+                call: self.run.call,
+            }),
             Stop::Error(Error::Budget) => Stop::Abort(Abort::Budget {
                 call: self.run.call,
             }),
@@ -13962,6 +13968,19 @@ mod tests {
         assert_eq!(once(&mut e, &put), alone);
         assert_eq!(db.take_presses(), (false, false));
 
+        // A queued release can make room. Refuse transiently and
+        // ask for the checkpoint that could free it.
+        {
+            let mut free = e.free_set().unwrap();
+            let block = free.alloc_low().unwrap();
+            free.release(block, 1, 1, 0).unwrap();
+        }
+        assert_eq!(
+            once(&mut e, &put),
+            Outcome::Rejected(Error::Busy(BUSY_RELEASES))
+        );
+        assert_eq!(db.take_presses(), (true, true));
+
         // Room for one put and its directory update in a fresh group.
         let need = (OP_BLOCKS + btree::put_blocks(1, 1)) as usize;
         {
@@ -14255,7 +14274,7 @@ mod tests {
         assert!((1_000..1_100).contains(&reads), "{reads} clock reads");
     }
 
-    /// The 257th cache miss of a transaction aborts it `Budget` unread;
+    /// The 257th cache miss of a transaction aborts it `ReadBudget` unread;
     /// the 256 pages it read stay cached, so the retry reads the rest and
     /// commits.
     #[test]
@@ -14293,7 +14312,7 @@ mod tests {
         let before = reads();
         assert_eq!(
             one(&mut e, Request::Txn(t)),
-            Outcome::Aborted(Abort::Budget { call: 1 })
+            Outcome::Aborted(Abort::ReadBudget { call: 1 })
         );
         assert_eq!(reads() - before, MAX_READS);
         let before = reads();
@@ -14378,7 +14397,7 @@ mod tests {
             pages.push(e.pages());
             assert_eq!(e.cache().pinned(), 0);
         }
-        let budget = Outcome::Aborted(Abort::Budget { call: 1 });
+        let budget = Outcome::Aborted(Abort::ReadBudget { call: 1 });
         let refused = Outcome::Aborted(Abort::Footprint { call: 1 });
         // The first send's 256 reads, beside the directory's pages open
         // left cached; the second reads past them and stops at the

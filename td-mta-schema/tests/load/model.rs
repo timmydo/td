@@ -260,7 +260,7 @@ impl Model<'_> {
             deadline_ns: u64::MAX,
             program: &prog,
         };
-        // Run again after `Budget`, as a client resends it: the pages
+        // Run again after `ReadBudget`, as a client resends it: the pages
         // its cache misses loaded stay (td-db DESIGN.md §12).
         let mut tries = 0;
         loop {
@@ -272,7 +272,9 @@ impl Model<'_> {
             match o.results() {
                 [Outcome::Committed(_)] => return Ok(true),
                 [Outcome::Rejected(td_db::error::Error::Busy(_))] => return Ok(false),
-                [Outcome::Aborted(Abort::Budget { .. })] if tries < BUDGET_RETRIES => tries += 1,
+                [Outcome::Aborted(Abort::ReadBudget { .. })] if tries < BUDGET_RETRIES => {
+                    tries += 1
+                }
                 r => {
                     return Err(format!(
                         "the model refused commit {} ({}): {r:?}",
@@ -286,8 +288,9 @@ impl Model<'_> {
 
     /// Merge trigram rows as the server's writer does between groups,
     /// so the model's inserts are never refused for pending rows. As
-    /// the writer paces it, a step's slice halves on a `Budget` abort
-    /// and doubles back after a commit; a `Busy` step runs again after
+    /// the writer paces it, a step's slice halves on `Budget`,
+    /// `ReadBudget` or `Footprint` and doubles back after a commit.
+    /// A `Busy` step runs again after
     /// a checkpoint. Each step is tried a bounded number of times.
     fn merge(&mut self) -> Result<(), String> {
         let trigram: Vec<u32> = (0..self.s.indexes().len())
@@ -335,7 +338,11 @@ impl Model<'_> {
                             continue;
                         }
                         [Outcome::Rejected(td_db::error::Error::Busy(_))] => true,
-                        [Outcome::Aborted(Abort::Budget { .. })] => {
+                        [Outcome::Aborted(
+                            Abort::Budget { .. }
+                            | Abort::ReadBudget { .. }
+                            | Abort::Footprint { .. },
+                        )] => {
                             slice = (slice / 2).max(1);
                             false
                         }

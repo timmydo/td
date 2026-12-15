@@ -43,9 +43,10 @@ pub enum Error {
     Space,
     /// A fixed queue or table is full; the operation may succeed later.
     Busy(&'static str),
-    /// A transaction reached a run-time bound (DESIGN.md §12): it aborts
-    /// with `Budget`.
+    /// A fixed transaction bound aborts the call with `Budget` (DESIGN.md §12).
     Budget,
+    /// A cache miss would exceed the storage reads of one send.
+    ReadBudget,
     /// A transaction's program reached more distinct pages than its
     /// cache may pin (DESIGN.md §12): it aborts with `Footprint`.
     Footprint,
@@ -133,6 +134,7 @@ impl fmt::Display for Error {
             Error::Alloc => f.write_str("allocation refused"),
             Error::Space => f.write_str("no space in the store"),
             Error::Busy(what) => write!(f, "busy: {what}"),
+            Error::ReadBudget => f.write_str("transaction over its storage read budget"),
             Error::Budget => f.write_str("transaction over its budget"),
             Error::Footprint => {
                 f.write_str("transaction reads more pages than it may pin, half the cache")

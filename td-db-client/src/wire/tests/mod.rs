@@ -521,6 +521,10 @@ fn every_frame_round_trips() {
                 call: 1,
             },
             Answer::Aborted {
+                reason: AbortReason::ReadBudget,
+                call: 33,
+            },
+            Answer::Aborted {
                 reason: AbortReason::Deadline,
                 call: 0,
             },
@@ -1164,8 +1168,8 @@ fn malformed_frames_are_refused_by_rule() {
             WireError::Range("result"),
         ),
         (
-            "abort reason 11",
-            aborted(11, 0, 0),
+            "abort reason 12",
+            aborted(12, 0, 0),
             WireError::Range("abort reason"),
         ),
         (
@@ -1177,6 +1181,16 @@ fn malformed_frames_are_refused_by_rule() {
             "a code beside Handles",
             aborted(10, 0, 1),
             WireError::Range("abort code"),
+        ),
+        (
+            "a code beside ReadBudget",
+            aborted(11, 1, 1),
+            WireError::Range("abort code"),
+        ),
+        (
+            "a ReadBudget call past the frame limit",
+            aborted(11, CALLS_MAX as u16, 0),
+            WireError::Range("abort call"),
         ),
         (
             "a code beside a footprint",

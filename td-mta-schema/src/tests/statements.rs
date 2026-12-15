@@ -1450,7 +1450,7 @@ fn a_flag_batch_fits_one_txn_by_its_memberships() {
         let before = dumps(m, e);
         let end = m.txn(e, FRONTEND, &p.calls);
         assert!(
-            matches!(&end, End::Other(o) if o.contains("Budget")),
+            matches!(&end, End::Other(o) if o.starts_with("Aborted(Budget {")),
             "{end:?}"
         );
         assert_eq!(dumps(m, e), before);
@@ -1684,7 +1684,7 @@ fn flag_fit_reserves_the_full_keyword_keys() {
         let before = dumps(m, e);
         let end = m.txn(e, FRONTEND, &calls);
         assert!(
-            matches!(&end, End::Other(o) if o.contains("Budget")),
+            matches!(&end, End::Other(o) if o.starts_with("Aborted(Budget {")),
             "{end:?}"
         );
         assert_eq!(dumps(m, e), before);

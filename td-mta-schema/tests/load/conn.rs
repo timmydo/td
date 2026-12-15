@@ -226,7 +226,7 @@ pub struct Log {
     pub busy: AtomicU64,
     pub commits: AtomicU64,
     pub longest_busy_ms: AtomicU64,
-    /// Transactions resent after a `Budget` abort.
+    /// Transactions resent after a `ReadBudget` abort.
     pub budget_retries: AtomicU64,
     /// Connections replaced to drop an abandoned transaction's tickets.
     pub abandoned: AtomicU64,
@@ -280,14 +280,14 @@ fn gone_or_wrong(what: &str, e: &Error) -> Fail {
 /// finding: a Busy storm.
 pub const BUSY_LIMIT: Duration = Duration::from_secs(120);
 
-/// How often a transaction is resent after a `Budget` abort before
+/// How often a transaction is resent after a `ReadBudget` abort before
 /// that is a finding. td-db's writer aborts a transaction's 257th
 /// cache miss before it reads, keeping the pages it loaded, so that
 /// a resend proceeds (td-db DESIGN.md §12): each resend may load
 /// 256 more, and past half the cache's frames, 4,096 pages at the
 /// default, it ends `Footprint`, a finding, so 16 sends, 15 resends,
-/// reach one end or the other on a quiet store. Another bound aborts
-/// every resend alike.
+/// reach one end or the other on a quiet store. Other bounds
+/// terminate the request immediately.
 pub const BUDGET_RETRIES: u32 = 16;
 
 pub struct Sock(pub UnixStream);
@@ -648,7 +648,7 @@ impl<'s> Conn<'s> {
                     return Ok(End::Refused(call, code));
                 }
                 Outcome::Aborted {
-                    reason: AbortReason::Budget,
+                    reason: AbortReason::ReadBudget,
                     ..
                 } if budget_retries < BUDGET_RETRIES => {
                     // A new operation: nothing of the aborted one

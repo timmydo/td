@@ -438,8 +438,9 @@ impl<'s> Executor<'s> {
     /// units, 1 to [`MERGE_SLICE`]: a posting list rewritten, or a
     /// pending part deleted once the slice's lists are done; and stops
     /// short of any list or part whose worst case the engine's bounds
-    /// no longer hold. A step aborted `Budget` (its storage reads) is
-    /// run again smaller. Its scratch is the executor's own.
+    /// no longer hold. On `ReadBudget`, `Budget` or `Footprint` the
+    /// writer halves the slice down to one unit. The executor provides
+    /// the scratch space.
     pub fn trigram_merge<'x>(&'x mut self, index: u32, slice: u32) -> Merge<'x, 's> {
         Merge {
             exec: RefCell::new(self),

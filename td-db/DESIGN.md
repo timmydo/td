@@ -1697,8 +1697,9 @@ exist, and the key and value limits. A refusal stops the program
 with `Stop::Error`; the program stops itself with `Stop::Abort`, a
 declared constraint (`Constraint(call, code)`, the schema's
 `abort NAME = N`, code 0 for an undeclared one), and the engine's
-bounds stop it with `Budget` or `Deadline`, each naming the call
-`Tx::set_call` last set. The first stop sticks: every later call
+bounds stop it with `Budget`, `ReadBudget`, `Footprint` or `Deadline`.
+During execution each names the call last set by `Tx::set_call`.
+The first stop sticks: every later call
 returns it and the engine answers it whatever the program returns, an
 abort `Aborted` and a refusal `Rejected`, with nothing applied and the
 group going on; a fatal error fails the store.
@@ -1803,17 +1804,21 @@ delete, creation and drop, a rewrite counted again); 4 MiB of log
 payload, counted per call from the record's fixed cost and once more
 exactly when the program returns; 16 cursors open at once; 8,192
 distinct trees created or dropped; 1,024 blob changes; a 16 KiB result. One
-past any aborts `Budget`. A visit is one each: a get; a row of the tree
+past the storage reads aborts `ReadBudget`, past the others `Budget`.
+A visit is one each: a get; a row of the tree
 a cursor reads within its range; an overlay entry a cursor passes or
 yields (a row only the overlay holds, a delete, a dropped tree's stale
 row); a cursor's end, and each step after it. So an index entry and the
 row it leads to, read by the planner, are two. A cache miss in the
 writer stalls every commit, so the 257th aborts before it reads; the
-pages loaded stay cached and a retry proceeds.
+pages loaded stay cached and a retry proceeds. Only `ReadBudget`
+permits a bounded resend to warm the cache. A `Budget` abort,
+including the count and byte limits on queued foreign key checks,
+requires a change to the request or state.
 
 That is the resend contract, and it binds every operation: every
 transaction td-db admits commits within a bounded number of sends or
-is refused deterministically, never aborts `Budget` at every send.
+is refused deterministically, never aborts `ReadBudget` at every send.
 Each send reads at most 256 pages the cache lacks, so sends converge
 only while the pages earlier sends read are still cached. Two rules
 hold that:
@@ -1839,7 +1844,7 @@ hold that:
   may be refused and another, grouped otherwise, commit.
   Half leaves, beside the quarter an open group's unsealed pages may
   pin when a transaction starts, a quarter of the frames for readers
-  and the program's own loads. `Footprint` is not `Budget`: the same
+  and the program's own loads. After `Footprint`, the same
   request at the same cache size ends the same way, and a client sends
   a smaller one, or a larger cache serves it.
 
@@ -1893,14 +1898,14 @@ and a vacuum step makes some 65,000 calls.
 
 The engine's own answer per request is `Committed(commit_seq)`;
 `Aborted` with `EpochChanged`, `Expired`, `Mismatch`, `Abandoned`, or
-the transaction's `Constraint`, `Budget`, `Footprint` or `Deadline` and its
+the transaction's `Constraint`, `Budget`, `ReadBudget`, `Footprint` or `Deadline` and its
 call (0 for application), or its `SchemaChanged` (section 15);
 `Rejected` with an engine refusal, nothing applied (`Invalid`, `Space`,
 `Busy`); and, for `Resolve`, `Absent` or `Forgotten`.
 
 The server answers a `Txn` `Committed(commit_seq, results)`;
 `Aborted(reason, call, code)`, the reason one of `Constraint` (with
-its declared code, or 0), `Budget`, `Deadline`, `Space`, `Invalid`,
+its declared code, or 0), `Budget`, `ReadBudget`, `Deadline`, `Space`, `Invalid`,
 `Expired`, `Abandoned`, `Mismatch`, `EpochChanged` or `Footprint`;
 `SchemaChanged`, a frame of its own; or a refusal such as `Busy`.
 Section 16,
@@ -2847,7 +2852,7 @@ against a step's 256 storage reads.
   last part goes off the counter's pending. The progress (scope, the slice's
   bound, next list, rows finished, and each row's number and the part its
   next list starts in) is a row, so a step decides from the group's state
-  alone (section 12). A step that aborts `Budget` on its 256 storage reads
+  alone (section 12). A step that aborts `ReadBudget` on its 256 storage reads
   is run again smaller, the pages it read then cached. An overflow row
   merges into the overflow list, so it leaves pending like any other. Each
   rewrite adds its new numbers to the counter's total and drops none.
@@ -3120,7 +3125,7 @@ client may hold (section 12).
   planned insert bound, the visits, tree operations and log left no
   longer hold beside its tail (two puts and their log), and takes no
   row a pending trigram index's cap (1,024) would refuse. A step
-  aborted `Budget` on its transaction's 256 storage reads applied
+  aborted `ReadBudget` on its transaction's 256 storage reads applied
   nothing; the writer runs it again with a smaller slice, down to one
   row, as it does a merge step.
 - **Maintenance**: while a migration is pending an active schema's
@@ -3281,7 +3286,7 @@ checkpoint when due; the pending migration's next work (a pending
 trigram merge, a build step, a program command); receipts past their
 horizon and those of roles the catalog no longer names (section 12);
 each active trigram index's merge before its vacuum (section 14). A
-step aborted `Budget` runs again with half its slice, and a committed
+step aborted `Budget`, `ReadBudget` or `Footprint` runs again with half its slice, and a committed
 one doubles it back toward its ceiling. One that still aborts at a slice
 of one, or fails otherwise, backs its kind (the migration's work, or the
 trigram steps) off for a second, so that the other kinds still run. Dead
@@ -3774,7 +3779,7 @@ withheld; `Corrupt` bit 0, a blob is named. Bodies:
 
 | Frame | Body |
 | --- | --- |
-| `Hello` | `protocol:u16` (4) `digest[32]` `name` |
+| `Hello` | `protocol:u16` (5) `digest[32]` `name` |
 | `Begin` | `max_age_ms:u32`, 1 to 300,000 |
 | `Query` | `statement:u16` arguments [continuation] |
 | `Txn` | `op_id[16] epoch[16] expires_ms:u64 deadline_ms:u32 n:u16` then `n` calls of `statement:u16` arguments |
@@ -3813,8 +3818,9 @@ bytes, a `Committed` result at most 16 KiB and empty when withheld,
 `Done`'s rows at most 65,536. An abort's reasons are 0 `Constraint`
 (its code the declared abort code, or 0), 1 `Budget`, 2 `Deadline`,
 3 `Space`, 4 `Invalid`, 5 `Expired`, 6 `Abandoned`, 7 `Mismatch`,
-8 `EpochChanged`, 9 `Footprint`, 10 `Handles`. Only the first three and
-`Footprint` name a call. Only the first names a code. `SchemaChanged` is
+8 `EpochChanged`, 9 `Footprint`, 10 `Handles`, 11 `ReadBudget`. Only the
+first three, `Footprint` and `ReadBudget` name a call, only the first
+a code. `SchemaChanged` is
 a separate frame.
 
 | Request | Answer |

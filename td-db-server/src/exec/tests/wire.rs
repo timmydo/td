@@ -24,6 +24,24 @@ use td_db_client::wire::{
     TxnHead, BODY_MAX, BUF, HEAD, PROTOCOL,
 };
 
+#[test]
+fn budget_answers_keep_the_reason_and_call_on_the_wire() {
+    for (abort, reason) in [
+        (Abort::ReadBudget { call: 7 }, AbortReason::ReadBudget),
+        (Abort::Budget { call: 7 }, AbortReason::Budget),
+    ] {
+        let mut buf = vec![0; BUF];
+        let n = answer::txn(&Outcome::Aborted(abort), None)
+            .encode(&mut buf)
+            .unwrap();
+        let (head, body) = wire::split(&buf[..n]).unwrap();
+        assert_eq!(
+            Answer::decode(head, body).unwrap(),
+            Answer::Aborted { reason, call: 7 }
+        );
+    }
+}
+
 /// A store served to one role over in-memory connections.
 struct Server<'a, 'd, 's> {
     e: &'a mut Eng<'d>,
