@@ -1258,58 +1258,27 @@ fn ifs_text(sh: &Shell) -> &str {
 /// Pathname expansion. With no match (or `set -f`) the field is used as written,
 /// which is what POSIX requires and what scripts rely on.
 fn glob_field(sh: &Shell, field: &[QChar]) -> Vec<String> {
-    if sh.opts.noglob || !pattern::has_meta(field) {
+    if sh.opts.noglob {
         return vec![QChar::text(field)];
     }
     let mut matched = glob_walk(sh, field);
     if matched.is_empty() {
         return vec![QChar::text(field)];
     }
-    matched.sort();
+    matched.sort_unstable();
     matched
 }
 
-/// Split a flattened pattern into path components. A `/` separates whether or
-/// not a backslash precedes it -- ash's `expmeta` scan reaches the slash through
-/// the escape and still treats it as the component boundary -- and that
-/// backslash is dropped, so `dir\/*` walks `dir/` rather than looking for a
-/// directory whose name ends in a backslash.
-fn glob_components(chars: &[char]) -> Vec<Vec<char>> {
-    let mut comps = Vec::new();
-    let mut cur = Vec::new();
-    let mut i = 0usize;
-    while let Some(&c) = chars.get(i) {
-        match (c, chars.get(i + 1)) {
-            ('\\', Some('/')) => {
-                comps.push(std::mem::take(&mut cur));
-                i += 2;
-            }
-            ('\\', Some(&n)) => {
-                cur.push('\\');
-                cur.push(n);
-                i += 2;
-            }
-            ('/', _) => {
-                comps.push(std::mem::take(&mut cur));
-                i += 1;
-            }
-            _ => {
-                cur.push(c);
-                i += 1;
-            }
-        }
-    }
-    comps.push(cur);
-    comps
-}
-
 fn glob_walk(sh: &Shell, field: &[QChar]) -> Vec<String> {
-    let comps = glob_components(&pattern::preglob(field));
+    let chars = pattern::preglob(field);
+    if !pattern::has_meta_chars(&chars) {
+        return Vec::new();
+    }
     // A trailing separator selects directories only. Belt-and-braces on Linux,
     // where the trailing slash left ON the path below makes the kernel refuse to
     // stat anything else -- this states the rule locally instead of resting on
     // that, and on the slash surviving `resolve`.
-    let trailing_slash = comps.len() > 1 && comps.last().is_some_and(Vec::is_empty);
+    let trailing_slash = chars.last() == Some(&'/');
 
     // The result is built out of the ORIGINAL text, separators included, as
     // ash's `expmeta` builds `expdir`. Repeated slashes are therefore copied
@@ -1318,7 +1287,7 @@ fn glob_walk(sh: &Shell, field: &[QChar]) -> Vec<String> {
     // component is what roots the walk, so absoluteness needs no flag.
     let mut results: Vec<String> = vec![String::new()];
     let mut globbed = false;
-    for (i, comp) in comps.iter().enumerate() {
+    for (i, comp) in pattern::path_components(&chars).enumerate() {
         if i > 0 {
             for r in &mut results {
                 r.push('/');
@@ -1367,17 +1336,15 @@ fn glob_walk(sh: &Shell, field: &[QChar]) -> Vec<String> {
     }
     // The trailing separator is already on the path, the empty final component
     // having carried it, so this only decides WHICH results survive.
+    results.retain(|p| {
+        let full = sh.resolve(p);
+        if trailing_slash {
+            full.is_dir()
+        } else {
+            full.symlink_metadata().is_ok()
+        }
+    });
     results
-        .into_iter()
-        .filter(|p| {
-            let full = sh.resolve(p);
-            if trailing_slash {
-                full.is_dir()
-            } else {
-                full.symlink_metadata().is_ok()
-            }
-        })
-        .collect()
 }
 
 /// Assignment values take tilde expansion after `=` and after every unquoted
@@ -1697,30 +1664,6 @@ mod tests {
         sh.params.clear();
         assert!(fields(&mut sh, "\"$@\"").is_empty());
         assert_eq!(fields(&mut sh, "\"$*\""), vec![""]);
-    }
-
-    /// An escaped slash still SEPARATES -- ash's `expmeta` scan reaches it
-    /// through the escape -- and the backslash it carried is dropped.
-    #[test]
-    fn an_escaped_slash_is_still_a_component_separator() {
-        let split = |s: &str| {
-            super::glob_components(&s.chars().collect::<Vec<_>>())
-                .iter()
-                .map(|c| c.iter().collect::<String>())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(split("dir/*"), vec!["dir", "*"]);
-        assert_eq!(split("dir\\/*"), vec!["dir", "*"]);
-        // The escape is kept on anything that is NOT a slash, because the
-        // matcher still has to read it as an escape.
-        assert_eq!(split("d\\ir/*"), vec!["d\\ir", "*"]);
-        // A doubled backslash is a literal backslash, so the slash after it is
-        // an ordinary separator and the pair survives into the component.
-        assert_eq!(split("dir\\\\/*"), vec!["dir\\\\", "*"]);
-        assert_eq!(split("/a/b"), vec!["", "a", "b"]);
-        assert_eq!(split("a/"), vec!["a", ""]);
-        // A trailing backslash has nothing to pair with and is kept whole.
-        assert_eq!(split("a\\"), vec!["a\\"]);
     }
 
     #[test]

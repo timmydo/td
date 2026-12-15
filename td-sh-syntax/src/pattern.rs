@@ -76,17 +76,28 @@ pub fn preglob(pat: &[QChar]) -> Vec<char> {
     out
 }
 
+/// Split a flattened pattern into path components. A `/` separates whether or
+/// not a backslash precedes it -- ash's `expmeta` scan reaches the slash through
+/// the escape and still treats it as the component boundary -- and that
+/// backslash is dropped, so `dir\/*` walks `dir/` rather than looking for a
+/// directory whose name ends in a backslash.
+pub fn path_components(chars: &[char]) -> impl Iterator<Item = &[char]> {
+    let mut parts = chars.split(|c| *c == '/').peekable();
+    core::iter::from_fn(move || {
+        let part = parts.next()?;
+        // Only an odd run has an unpaired escape before this slash.
+        let escapes = part.iter().rev().take_while(|c| **c == '\\').count();
+        if parts.peek().is_some() && escapes % 2 == 1 {
+            return part.strip_suffix(&['\\']);
+        }
+        Some(part)
+    })
+}
+
 /// True when the pattern can match something other than itself — the cheap test
 /// that decides whether a field needs pathname expansion at all. A backslash
 /// escapes what follows, so `a\*b` has NO metacharacter and is left alone rather
 /// than globbed; ash reaches the same answer the same way.
-pub fn has_meta(pat: &[QChar]) -> bool {
-    has_meta_chars(&preglob(pat))
-}
-
-/// `has_meta` on an already-flattened pattern, for callers that split the
-/// `preglob` stream themselves -- pathname expansion, whose components are cut
-/// out of it.
 pub fn has_meta_chars(chars: &[char]) -> bool {
     let mut i = 0usize;
     while let Some(&c) = chars.get(i) {
@@ -591,8 +602,35 @@ mod tests {
         assert!(!matches(&pat("[a\\-z]"), "b"));
     }
 
+    /// An escaped slash still SEPARATES -- ash's `expmeta` scan reaches it
+    /// through the escape -- and the backslash it carried is dropped.
+    #[test]
+    fn an_escaped_slash_is_still_a_component_separator() {
+        let split = |s: &str| {
+            super::path_components(&s.chars().collect::<Vec<_>>())
+                .map(|c| c.iter().collect::<String>())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(split("dir/*"), vec!["dir", "*"]);
+        assert_eq!(split("dir\\/*"), vec!["dir", "*"]);
+        // The escape is kept on anything that is NOT a slash, because the
+        // matcher still has to read it as an escape.
+        assert_eq!(split("d\\ir/*"), vec!["d\\ir", "*"]);
+        // A doubled backslash is a literal backslash, so the slash after it is
+        // an ordinary separator and the pair survives into the component.
+        assert_eq!(split("dir\\\\/*"), vec!["dir\\\\", "*"]);
+        assert_eq!(split("/a/b"), vec!["", "a", "b"]);
+        assert_eq!(split("a/"), vec!["a", ""]);
+        assert_eq!(split("//a///"), vec!["", "", "a", "", "", ""]);
+        assert_eq!(split(r"日\\\//x"), vec![r"日\\", "", "x"]);
+        assert_eq!(split(""), vec![""]);
+        // A trailing backslash has nothing to pair with and is kept whole.
+        assert_eq!(split("a\\"), vec!["a\\"]);
+    }
+
     #[test]
     fn has_meta_honours_the_escape() {
+        let has_meta = |q: &[QChar]| has_meta_chars(&preglob(q));
         // `a\*b` has no metacharacter, so the field is left alone instead of
         // being globbed -- without this the pattern would match a file named
         // `a*b` and the word would change under pathname expansion.
