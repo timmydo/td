@@ -195,6 +195,33 @@ pub(super) fn bundle(
     expected: &str,
     mut out: impl Write,
 ) -> Result<(), Failure> {
+    let (tip, bytes) = materialize(admission, path, ticket, expected)?;
+    tip.verify_with(admission, &bytes, crate::hash, &crate::workers::Threads)?;
+    let mut buf = [0; 128];
+    out.write_all(header(tip, &mut buf)?)?;
+    out.write_all(&bytes)?;
+    Ok(out.flush()?)
+}
+
+pub(super) fn header<'a>(tip: td_git::Tip<'_>, buf: &'a mut [u8]) -> Result<&'a [u8], Failure> {
+    Ok(format_into(
+        buf,
+        format_args!(
+            "# v3 git bundle\n@object-format={}\n{} {MAIN}\n\n",
+            tip.format().name(),
+            tip.id()
+        ),
+    )
+    .map_err(|_| invalid())?
+    .as_bytes())
+}
+
+pub(super) fn materialize<'a>(
+    admission: &(impl Reservations + Sync),
+    path: &Path,
+    ticket: &[u8; 32],
+    expected: &'a str,
+) -> Result<(td_git::Tip<'a>, Vec<u8>), Failure> {
     let (objects, format, head) = connect(|db| {
         let objects = Objects::open(path, &db.ready.store_id, false)?;
         db.snapshot(|db| {
@@ -214,12 +241,5 @@ pub(super) fn bundle(
     }
     let tip = td_git::Tip::from_ref(format, expected, MAIN).ok_or_else(invalid)?;
     let bytes = objects.load_snapshot(admission, &head, pack::MAX_PACK)?;
-    tip.verify_with(admission, &bytes, crate::hash, &crate::workers::Threads)?;
-    writeln!(
-        out,
-        "# v3 git bundle\n@object-format={}\n{expected} {MAIN}\n",
-        format.name()
-    )?;
-    out.write_all(&bytes)?;
-    Ok(out.flush()?)
+    Ok((tip, bytes))
 }

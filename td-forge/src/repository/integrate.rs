@@ -100,6 +100,39 @@ pub(crate) fn run(
         };
         return land::history(path, after, out);
     }
+    if command == "publish-public" {
+        let (Some(ticket), Some(result), Some(old), Some(dest), None) = (
+            args.next(),
+            args.next(),
+            args.next(),
+            args.next(),
+            args.next(),
+        ) else {
+            return Err(Failure::Usage);
+        };
+        let ticket = checks::digest(arg(&ticket)?)?;
+        let expected = arg(&result)?;
+        let format = [Format::Sha1, Format::Sha256]
+            .into_iter()
+            .find(|f| Id::from_hex(*f, expected).is_some())
+            .ok_or(Failure::Usage)?;
+        let old = match arg(&old)? {
+            text if text == expected => return Err(refs::Error::Stale.into()),
+            "-" => None,
+            text => Some(Id::from_hex(format, text).ok_or(Failure::Usage)?),
+        };
+        let (tip, pack) = land::materialize(admission, path, &ticket, expected)?;
+        let mut buf = [0; 128];
+        crate::snapshot::public::publish(
+            admission,
+            Path::new(&dest),
+            old,
+            tip,
+            land::header(tip, &mut buf)?,
+            &pack,
+        )?;
+        return Ok(());
+    }
     if matches!(command, "land" | "landed-bundle") {
         let (Some(token), Some(id), None) = (args.next(), args.next(), args.next()) else {
             return Err(Failure::Usage);

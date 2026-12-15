@@ -1,0 +1,138 @@
+//! Atomic selection of an independently verified, wholly public main.
+use super::*;
+use td_git::refs;
+
+const CURRENT: &str = "current";
+
+fn slot(root: &File, name: char, init: bool) -> io::Result<File> {
+    let mut buf = [0; 64];
+    let path = Path::new(
+        format_into(
+            &mut buf,
+            format_args!("/proc/self/fd/{}/{name}", root.as_raw_fd()),
+        )
+        .map_err(|_| invalid())?,
+    );
+    if init {
+        return create(path);
+    }
+    use std::os::unix::fs::MetadataExt;
+    let meta = path.symlink_metadata()?;
+    if !meta.is_dir() {
+        return Err(invalid());
+    }
+    let file = directory(path)?;
+    let opened = file.metadata()?;
+    if meta.dev() != opened.dev() || meta.ino() != opened.ino() {
+        return Err(invalid());
+    }
+    Ok(file)
+}
+
+pub(crate) fn init(path: &Path) -> Result<(), Failure> {
+    let root = create(path)?;
+    slot(&root, 'a', true)?;
+    slot(&root, 'b', true)?;
+    install(&root, CURRENT, b"-\n", &[])?;
+    root.sync_all()?;
+    Ok(())
+}
+
+struct Active<'a> {
+    name: char,
+    id: Id,
+    data: Snapshot<'a>,
+}
+
+fn active<'a>(root: &File, buf: &'a mut [u8; 512]) -> Result<Option<Active<'a>>, Failure> {
+    let (mut file, len) = open(root, CURRENT)?;
+    let mut value = [0; 67];
+    let raw = value
+        .get_mut(..usize::try_from(len).map_err(|_| invalid())?)
+        .ok_or_else(invalid)?;
+    file.read_exact(raw)?;
+    require_eof(file)?;
+    if raw == b"-\n" {
+        return Ok(None);
+    }
+    let [name @ (b'a' | b'b'), b' ', text @ .., b'\n'] = &*raw else {
+        return Err(invalid().into());
+    };
+    let name = char::from(*name);
+    let dir = slot(root, name, false)?;
+    let data = snapshot(&dir, buf)?;
+    if data.tip.reference() != "refs/heads/main" || data.tip.id().as_bytes() != text {
+        return Err(invalid().into());
+    }
+    let id = Id::from_hex(data.tip.format(), data.tip.id()).ok_or_else(invalid)?;
+    Ok(Some(Active { name, id, data }))
+}
+
+pub(crate) fn publish(
+    admission: &(impl Reservations + Sync),
+    path: &Path,
+    old: Option<Id>,
+    tip: Tip<'_>,
+    header: &[u8],
+    bytes: &[u8],
+) -> Result<(), Failure> {
+    let root = directory(path)?;
+    // Slot A is permanent. Serialize publishers without blocking readers.
+    let a = slot(&root, 'a', false)?;
+    a.lock()?;
+    // Make a previous interrupted rename durable before recycling a slot.
+    root.sync_all()?;
+    let mut buf = [0; 512];
+    let before = active(&root, &mut buf)?;
+    let id = Id::from_hex(tip.format(), tip.id()).ok_or_else(invalid)?;
+    if before.as_ref().map(|p| p.id) != old || old == Some(id) {
+        return Err(refs::Error::Stale.into());
+    }
+    let verified = tip.verify_with(admission, bytes, hash, &crate::workers::Threads)?;
+    if old.is_some_and(|previous| {
+        !verified
+            .objects()
+            .iter()
+            .any(|o| o.id == previous && o.kind == pack::Kind::Commit)
+    }) {
+        return Err(refs::Error::Stale.into());
+    }
+    let index = verified.encode_index(admission)?;
+    drop(verified);
+    let name = if before.is_some_and(|p| p.name == 'a') {
+        'b'
+    } else {
+        'a'
+    };
+    let target = slot(&root, name, false)?;
+    store(&target, header, bytes, &index, tip.format())?;
+    target.sync_all()?;
+    let mut text = [0; 67];
+    let selector = format_into(&mut text, format_args!("{name} {id}\n")).map_err(|_| invalid())?;
+    root.lock()?;
+    let result = install(&root, CURRENT, selector.as_bytes(), &[]);
+    drop(root);
+    Ok(result?)
+}
+
+fn pin<'a>(path: &Path, buf: &'a mut [u8; 512]) -> Result<Option<Snapshot<'a>>, Failure> {
+    let root = directory(path)?;
+    root.lock_shared()?;
+    Ok(active(&root, buf)?.map(|p| p.data))
+}
+
+pub(crate) fn status(path: &Path, mut out: impl Write) -> Result<(), Failure> {
+    let mut buf = [0; 512];
+    if let Some(data) = pin(path, &mut buf)? {
+        writeln!(out, "{} {}", data.tip.format().name(), data.tip.id())?;
+    } else {
+        writeln!(out, "-")?;
+    }
+    Ok(out.flush()?)
+}
+
+pub(crate) fn upload(path: &Path, input: impl Read, out: impl Write) -> Result<(), Failure> {
+    let mut buf = [0; 512];
+    let data = pin(path, &mut buf)?.ok_or(Failure::MissingBranch)?;
+    send(data, input, out)
+}

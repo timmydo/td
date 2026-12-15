@@ -942,6 +942,47 @@ it on any error and run `import-bundle` into a fresh separate snapshot
 directory before serving it. Never serve a private candidate bundle.
 This export neither contacts a remote nor acknowledges publication.
 
+### Public main
+
+`init-public DIR` creates a dedicated empty public store under a
+trusted parent. Keep it physically separate from every private store.
+The operator owns the directory and all writes. Use a local filesystem
+with working directory sync, atomic rename and advisory file locking.
+Keep the paths stable. The directories are mode 0700 and the files
+0600 before umask. Give readers a read-only mount of this store alone
+with the owner UID mapped into the isolated reader. Each replacement
+creates a new private file. Never serve the directory as static files.
+
+`publish-public REPO TICKET RESULT OLD DIR` selects a completed
+landing by ticket and result. It authorizes the entire reachable
+history for public distribution. OLD is the current public commit
+ID or `-` for first publication. Require an exact match and a change.
+Verify a standalone snapshot as for `landed-bundle`. Require the
+previous public commit in its verified closure. This permits skipping
+forward to a selected landing and refuses rewinds. This command
+writes only public Git data. It creates no links to private storage,
+records no mirror progress and changes no database state.
+
+The permanent directories `a` and `b` alternate as snapshot slots.
+`current` contains a dash or the slot letter, a space and its tip,
+followed by LF. The publisher locks directory a exclusively, syncs
+the root to settle a prior interrupted switch and checks the selector
+against the active head. Write the inactive slot by synced replacements
+in the immutable snapshot format. Sync it before taking the exclusive
+root lock to replace and sync `current`. After interruption inspect
+the selected tip before retrying. A failed switch can leave a visible
+new tip of uncertain durability. Incomplete inactive files are replaced
+on the next advance. Budget space for both slots, temporary files and
+files still held open by readers.
+
+`public-status DIR` prints `-` or `FORMAT ID`. It checks selection
+and head binding only. `upload-public DIR` serves the active snapshot
+as for `upload-pack`. An empty store cannot be cloned. Both commands
+pin the active files under a shared root lock and release it before
+client I/O. A later switch can reuse the slot while the old pack
+descriptor remains readable. Neither command needs the private store
+or a database connection.
+
 ### Mirror destinations
 
 `add-mirror REPO NAME TICKET RESULT OLD -- PROGRAM [ARG ...]` registers

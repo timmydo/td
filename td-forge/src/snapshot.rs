@@ -10,6 +10,8 @@ use td_git::pack::{self, Id, Index};
 use td_git::Tip;
 use td_primitives::sha::{Digest, Sha256};
 
+pub(crate) mod public;
+
 const HEAD: &str = "snapshot.head";
 const PACK: &str = "snapshot.pack";
 const INDEX: &str = "snapshot.idx";
@@ -57,13 +59,15 @@ pub(super) fn import(
     let index = tip
         .verify_with(admission, &pack, hash, &crate::workers::Threads)?
         .encode_index(admission)?;
-    let width = tip.format().width();
+    let format = tip.format();
     let header = buf
         .get(..meta.len() as usize - pack.len())
         .ok_or_else(invalid)?;
-    let trailer = pack.get(pack.len() - width..).ok_or_else(invalid)?;
-    let digest = binding(header, pack.len() as u64, trailer);
+    let dir = create(dest)?;
+    store(&dir, header, &pack, &index, format)
+}
 
+fn create(dest: &Path) -> io::Result<File> {
     let parent = dest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -76,9 +80,25 @@ pub(super) fn import(
         Err(e) if e.kind() == io::ErrorKind::InvalidInput => {}
         result => result?,
     }
-    install(&dir, PACK, &pack, &[])?;
-    install(&dir, INDEX, &index, &[])?;
-    install(&dir, HEAD, header, &digest)?;
+    Ok(dir)
+}
+
+fn store(
+    dir: &File,
+    header: &[u8],
+    pack: &[u8],
+    index: &[u8],
+    format: td_git::Format,
+) -> Result<(), Failure> {
+    let start = pack.len().checked_sub(format.width()).ok_or_else(invalid)?;
+    let digest = binding(
+        header,
+        pack.len() as u64,
+        pack.get(start..).ok_or_else(invalid)?,
+    );
+    install(dir, PACK, pack, &[])?;
+    install(dir, INDEX, index, &[])?;
+    install(dir, HEAD, header, &digest)?;
     Ok(())
 }
 
@@ -125,6 +145,10 @@ fn snapshot<'a>(dir: &File, buf: &'a mut [u8; 512]) -> Result<Snapshot<'a>, Fail
 pub(super) fn upload(dir: &File, input: impl Read, out: impl Write) -> Result<(), Failure> {
     let mut buf = [0; 512];
     let snapshot = snapshot(dir, &mut buf)?;
+    send(snapshot, input, out)
+}
+
+fn send(snapshot: Snapshot<'_>, input: impl Read, out: impl Write) -> Result<(), Failure> {
     let size = (snapshot.size + snapshot.header.len()) as u64;
     Ok(serve(
         snapshot.header.chain(snapshot.pack),
