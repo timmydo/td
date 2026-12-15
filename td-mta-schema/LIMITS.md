@@ -392,8 +392,8 @@ statements above cap ("Category 3").
 | `td_db_plan::QUERY_READS` | 4,096 | storage reads a query page | 1 | the page ends partial with a continuation | the next page | none |
 | `td_db::blob::DEFAULT_BLOB_MAX`, `td_db_server::config::Config.blob_max`, `td_db::blob::BLOB_MAX_CEILING`, `td_db_client::wire::BLOB_MAX` | 64 MiB; 64 MiB; 1 GiB; 1 GiB | a blob's size, by default and at most | 1 | the upload is refused | a configured larger `blob_max` | none |
 | `td_db::blob::MAX_RUNS` | 64 | extents a blob's upload may take | 2 | Space when this upload would need too many runs | shrink the upload, free larger runs or grow the store | td-db `a_fragmented_upload_fits_exactly_64_runs`; sustained: none |
-| `td_db::freeset::RELEASE_RUNS` | 65,536 | runs the release queue holds | 3 | Busy for a Txn whose lost blobs' extents need more, each time it runs ("Category 3") | nothing for that Txn | none |
-| `td_db::freeset::GROUP_ALLOCS` | 65,536 | blocks one writer group may allocate | 3 | the affected Txn alone receives Busy `group allocations`. If it exceeds the bound alone, retrying never helps ("Category 3") | a smaller Txn | none |
+| `td_db::freeset::RELEASE_RUNS` | 65,536 | runs the release queue holds | 2 | Footprint for a transaction alone exceeding an empty queue, Busy with earlier releases or group members | a smaller transaction, or checkpoint and retry for Busy | none; sustained: none |
+| `td_db::freeset::GROUP_ALLOCS` | 65,536 | blocks one writer group may allocate | 2 | Footprint for a transaction exceeding it alone, Busy after other members | a smaller transaction, or retry in a fresh group for Busy | none; sustained: none |
 | `td_db::engine::RESERVE_MAX` | 335,544 | the largest space reserve in blocks, 2% of the grid (2.56 GiB), held back from ordinary writes | 2 | Space for writes while free space is under the reserve | deletes, checkpoints, growth | td-db `space_reserve_breakpoints`; sustained: none |
 | `td_db::log::MAX_COUNT`, `td_db_server::server::writer::GROUP` | 64; 64 | Txns a log entry holds, and the writer's group | 1 | the writer starts another group | n/a | none |
 | `td_db_client::wire::ROWS_MAX` | 65,536 | rows a query page yields at most | 1 | the page ends | the next page | none |
@@ -409,7 +409,7 @@ statements above cap ("Category 3").
 | `td_db_server::config::Role.idle_ms`, `td_db_server::config::Config.write_timeout_ms` | 60,000; 10,000 | ms a role's connection may idle, and a write to a client may take | 1 | the server closes the connection; td-mta connects again | a new connection | none |
 | `td_db_server::server::conn::HELD_WRITE` | 1,000 | ms per Rows frame sent while holding an executor, or the configured write timeout if shorter | 1 | the server closes the connection | a new connection | none |
 | `td_db_server::config::EXECUTORS_DEFAULT`, `td_db_server::server::EXEC_WAIT` | 16; 100 | executors the connections' queries share; ms a query waits for one | 2 | a query finding none free waits at most 100 ms, within its deadline, then Busy: shared, so one client's queries refuse another's | an executor given back | none; sustained: none |
-| `td_db::cache::MIN_FRAMES`, `td_db::cache::DEFAULT_FRAMES`, `td_db_server::config::Config.cache_frames` | 1,024; 8,192; 8,192 | cache frames at least and by default (64 MiB) | 3 | half of them bound two things: a Txn program's distinct pages read, refused `Aborted(Footprint, call)` deterministically (above), and its unsealed pages written, with those its group holds, refused Busy (`BUSY_TXN_CACHE`) at every run when it needs more than half alone ("Category 3", Busy that never clears) | a larger cache | none |
+| `td_db::cache::MIN_FRAMES`, `td_db::cache::DEFAULT_FRAMES`, `td_db_server::config::Config.cache_frames` | 1,024; 8,192; 8,192 | minimum and default frames, half for reads and half for unsealed writes | 2 | Footprint for excessive reads or a transaction alone exceeding the write limit, Busy for write pressure after other group members | a larger cache or a smaller transaction, fresh group for Busy | none; sustained: none |
 | `td_db::layout::DEFAULT_STORE`, `td_db_server::config::MAX_SIZE_DEFAULT`, `td_db_server::config::GROW_STEP_DEFAULT`, `td_db::layout::MAX_STORE`, `td_db::layout::DEFAULT_LOG` | 8 GiB; 64 GiB; 1 GiB; 1,024 GiB; 256 MiB | a store file's size by default, grown to `max-size` in steps, never past 1 TiB however `max-size` is raised; its log area, the ring half of it | 2 | Space, or a full log refusing a Txn unrun | checkpoints free the ring; growth or an operator frees space | none; sustained: none |
 
 ## PostgreSQL-era td-mta caps the port carries
@@ -453,13 +453,6 @@ not change, so their Test cells cite nothing:
   deterministically. A facade that resends on Budget so that reads
   converge loops on these. td-mta must bound its resends, or td-db must
   answer the two differently.
-- **Busy that never clears.** A Txn losing the last reference to blobs
-  whose extents exceed the release queue's 65,536 runs, or whose
-  unsealed pages written need more than half the cache frames
-  (`BUSY_TXN_CACHE`), is refused Busy each time it runs (DESIGN.md §12),
-  as is one whose group needs more than 65,536 new blocks
-  (`GROUP_ALLOCS`, `Busy("group allocations")`) when it runs alone.
-  Busy is the client's retry.
 - **Trigram merges that cannot finish.** Search-row inserts answer Busy
   while 1,024 rows pend and only merge steps drain them; a merge step
   that cannot commit leaves search preparation Busy for good.

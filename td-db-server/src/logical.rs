@@ -395,7 +395,7 @@ fn outcome_message(o: &Outcome) -> &'static str {
     match o {
         Outcome::Committed(_) => "committed",
         Outcome::Aborted(Abort::Budget { .. }) => "a bound",
-        Outcome::Aborted(Abort::Footprint { .. }) => "more pages than a transaction may pin",
+        Outcome::Aborted(Abort::Footprint { .. }) => "transaction exceeds read or write limits",
         Outcome::Aborted(Abort::Constraint { .. }) => "a constraint",
         Outcome::Aborted(Abort::SchemaChanged) => "the schema changed",
         Outcome::Aborted(Abort::Deadline { .. }) => "a deadline",

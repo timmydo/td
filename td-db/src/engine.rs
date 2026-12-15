@@ -231,9 +231,9 @@ pub enum Abort {
     Constraint { call: u16, code: u16 },
     /// A run-time bound (DESIGN.md §12) stopped call `call`.
     Budget { call: u16 },
-    /// The program reached more distinct pages than half the cache's
-    /// frames at call `call` (DESIGN.md §12): at this cache size it can
-    /// never commit, so it is not to be sent again as it is.
+    /// The program exceeded its page allowance at `call` or the
+    /// transaction alone exceeded a writer limit during application
+    /// (call 0). Do not resend it unchanged (DESIGN.md §12).
     Footprint { call: u16 },
     /// The program was compiled for another schema than the store's
     /// (DESIGN.md §15): an activation committed since its caller
@@ -783,6 +783,8 @@ pub struct Engine<'d, S: Storage + Copy, C: Clock> {
     /// Releases pending when the current transaction began: only those
     /// can a checkpoint free, the transaction's own going if it fails.
     txn_pending: usize,
+    /// Bulk generations count as pending but take no release queue slots.
+    txn_queue_empty: bool,
     /// Ops being applied are the engine's own or replayed: the engine's
     /// trees may be created.
     engine_ops: bool,
@@ -1014,6 +1016,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             txn_changed: false,
             txn_leave: Leave::None,
             txn_pending: 0,
+            txn_queue_empty: true,
             engine_ops: false,
             digests: [[0; 32]; GROUP_MAX],
             answers: td_alloc::filled_vec(admission, GROUP_MAX * MAX_RESULT, 0)?,
@@ -1529,7 +1532,19 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                 }
                 Err(e) if fatal(&e) => return Err(self.fail(e)),
                 Err(e) => {
-                    out.set(i, Outcome::Rejected(e));
+                    // A fresh group and an empty queue give this
+                    // transaction the entire respective allowance.
+                    let full = match e {
+                        Error::Busy(BUSY_TXN_CACHE | BUSY_GROUP_ALLOCS) => true,
+                        Error::Busy(BUSY_RELEASES) => self.txn_queue_empty,
+                        _ => false,
+                    };
+                    let refusal = if full && g.len == 0 && matches!(member, Member::Txn(_)) {
+                        Outcome::Aborted(Abort::Footprint { call: 0 })
+                    } else {
+                        Outcome::Rejected(e)
+                    };
+                    out.set(i, refusal);
                     // A refusal before the request changed anything
                     // leaves the group as it was.
                     if self.txn_changed || self.writer.must_discard() {
@@ -1706,7 +1721,11 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                 })?;
         }
         self.txn_changed = false;
-        self.txn_pending = self.db.free_set()?.pending_releases();
+        {
+            let free = self.db.free_set()?;
+            self.txn_pending = free.pending_releases();
+            self.txn_queue_empty = free.release_room() == free.release_cap();
+        }
         self.group.begin_txn()?;
         let r = self.apply_member_ops(reqs, member, seq, now, guard);
         self.engine_ops = false;
@@ -2532,7 +2551,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             .checkpoint_need
             .saturating_add(owed.saturating_mul(OP_RELEASES))
             .saturating_add(releases);
-        if let Err(e) = self.keep_room(&free, need_blocks, need_releases) {
+        if let Err(e) = self.keep_room(&free, need_blocks, need_releases, !self.txn_queue_empty) {
             // What the group holds comes back with the refusal: the
             // need is of free blocks before it, as a request sent again
             // finds them (DESIGN.md §16, "Growth").
@@ -2581,7 +2600,13 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
     /// Refuse unless `free` has `blocks` available and room for
     /// `releases`, each counting a checkpoint's own need: what every
     /// write keeps so that a checkpoint can always run.
-    fn keep_room(&mut self, free: &FreeSet, blocks: u64, releases: u64) -> Result<(), Error> {
+    fn keep_room(
+        &mut self,
+        free: &FreeSet,
+        blocks: u64,
+        releases: u64,
+        press_queue: bool,
+    ) -> Result<(), Error> {
         if free.available() < blocks {
             if self.txn_pending > 0 {
                 self.db.press();
@@ -2593,7 +2618,11 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             });
         }
         if (free.release_room() as u64) < releases {
-            self.db.press_queue();
+            // A transaction that filled an empty queue cannot benefit
+            // from a checkpoint. Do not revoke a hold for it.
+            if press_queue {
+                self.db.press_queue();
+            }
             return Err(Error::Busy(BUSY_RELEASES));
         }
         Ok(())
@@ -4454,7 +4483,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         // and replay again.
         let mut free = self.db.free_set()?;
         let need = self.checkpoint_need;
-        self.keep_room(&free, need, need)?;
+        self.keep_room(&free, need, need, true)?;
         self.writer.end_group(&mut free)?;
         drop(free);
         self.next_lsn = entry_end(h)?;
@@ -9548,7 +9577,10 @@ mod tests {
             one(&mut e, Request::Txn(d)),
             Outcome::Aborted(Abort::Abandoned)
         );
-        assert!(matches!(one(&mut e, Request::Txn(b)), Outcome::Rejected(_)));
+        assert_eq!(
+            one(&mut e, Request::Txn(b)),
+            Outcome::Aborted(Abort::Footprint { call: 0 })
+        );
         check(&e);
     }
 
@@ -10848,7 +10880,10 @@ mod tests {
                 ..plain(&e)
             })])
             .unwrap();
-        assert!(matches!(o.results()[0], Outcome::Rejected(_)));
+        assert_eq!(
+            o.results()[0],
+            Outcome::Aborted(Abort::Footprint { call: 0 })
+        );
         assert_eq!(e.free_set().unwrap().reserved(), y_blocks);
         let t = TxnRequest {
             program: &Ops {
@@ -11747,9 +11782,13 @@ mod tests {
         let r = o.results();
         // Space an upload took may refuse the later members instead.
         let space = Outcome::Rejected(Error::Space);
-        let busy = Outcome::Rejected(Error::Busy(BUSY_TXN_CACHE));
+        let cache = if matches!(r[0], Outcome::Committed(_)) {
+            Outcome::Rejected(Error::Busy(BUSY_TXN_CACHE))
+        } else {
+            Outcome::Aborted(Abort::Footprint { call: 0 })
+        };
         assert!(
-            r[1] == busy || (act == MidGroup::Reserve && r[1] == space),
+            r[1] == cache || (act == MidGroup::Reserve && r[1] == space),
             "{act:?} at {at}: {r:?}"
         );
         assert!(
@@ -13897,10 +13936,58 @@ mod tests {
         check_structure(&e);
     }
 
+    #[test]
+    fn writer_limits_distinguish_solo_from_shared_pressure() {
+        let s = sim(23);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
+        let create = Prog(|tx: &mut Tx<'_>| tx.tree_new(16, 0));
+        assert!(matches!(once(&mut e, &create), Outcome::Committed(_)));
+        e.checkpoint().unwrap();
+        e.checkpoint().unwrap();
+        let put = Prog(|tx: &mut Tx<'_>| tx.put(Write::Row, 16, b"k", b"v"));
+        let alone = Outcome::Aborted(Abort::Footprint { call: 0 });
+        // A bulk release takes no slots. A refusal must not press for
+        // a checkpoint or for revocation of a hold pinning it.
+        {
+            let mut free = e.free_set().unwrap();
+            let block = free.alloc_low().unwrap();
+            free.release_bulk(block, 1).unwrap();
+            assert_eq!(free.bulk_pending(), 1);
+            assert_eq!(free.release_room(), free.release_cap());
+            free.cap_release_queue(1);
+        }
+        assert_eq!(db.take_presses(), (false, false));
+        assert_eq!(once(&mut e, &put), alone);
+        assert_eq!(db.take_presses(), (false, false));
+
+        // Room for one put and its directory update in a fresh group.
+        let need = (OP_BLOCKS + btree::put_blocks(1, 1)) as usize;
+        {
+            let mut free = e.free_set().unwrap();
+            free.cap_release_queue(RELEASE_RUNS);
+            free.cap_group_allocs(need - 1);
+        }
+        assert_eq!(once(&mut e, &put), alone);
+        e.free_set().unwrap().cap_group_allocs(need);
+        let next = Prog(|tx: &mut Tx<'_>| tx.put(Write::Row, 16, b"n", b"v"));
+        let group = [Request::Txn(with(&e, &put)), Request::Txn(with(&e, &next))];
+        let out = e.run_group(&group).unwrap();
+        assert!(matches!(out.results()[0], Outcome::Committed(_)));
+        assert_eq!(
+            out.results()[1],
+            Outcome::Rejected(Error::Busy(BUSY_GROUP_ALLOCS))
+        );
+        assert!(matches!(once(&mut e, &next), Outcome::Committed(_)));
+        e.checkpoint().unwrap();
+        check_structure(&e);
+    }
+
     /// A last reference's extents never take the release-queue room a
     /// checkpoint and the owed directory updates need: its manifest
     /// delete releases a sealed page first, so with room for exactly
-    /// the extents beside those needs the loss is refused `Busy`. The
+    /// the extents beside those needs the loss is refused. The
     /// extents are checked again after the delete, which like every
     /// guard counts its tree's directory update once more, so the loss
     /// commits only with room for that update and the delete's
@@ -13989,7 +14076,13 @@ mod tests {
                 if matches!(l, Outcome::Committed(_)) {
                     break;
                 }
-                assert_eq!(l, Outcome::Rejected(Error::Busy(BUSY_RELEASES)), "{room}");
+                let alone = q == 0 && (lose_first || !matches!(p, Outcome::Committed(_)));
+                let want = if alone {
+                    Outcome::Aborted(Abort::Footprint { call: 0 })
+                } else {
+                    Outcome::Rejected(Error::Busy(BUSY_RELEASES))
+                };
+                assert_eq!(l, want, "{room}");
                 assert!(blob_head_of(&e, &id).is_some(), "{room}");
                 if matches!(p, Outcome::Committed(_)) {
                     beside += 1;
@@ -14016,7 +14109,7 @@ mod tests {
                 .cap_release_queue(q + owes + runs + more);
             match once(&mut e, &lose) {
                 Outcome::Committed(_) => break,
-                o => assert_eq!(o, Outcome::Rejected(Error::Busy(BUSY_RELEASES)), "{more}"),
+                o => assert_eq!(o, Outcome::Aborted(Abort::Footprint { call: 0 }), "{more}"),
             }
             assert!(blob_head_of(&e, &id).is_some());
             more += 1;
@@ -14416,6 +14509,16 @@ mod tests {
                 );
                 assert_eq!(e.answer_result(0), Some(&b"1"[..]));
                 assert!(rows(&e, 16).contains_key(&b"first"[..]));
+                // The preceding member might have taken the room.
+                // The same refusal in a fresh group is final.
+                for _ in 0..2 {
+                    let out = e.run_group(&[Request::Txn(with(&e, &h))]).unwrap();
+                    assert_eq!(
+                        out.results(),
+                        [Outcome::Aborted(Abort::Footprint { call: 0 })]
+                    );
+                }
+                assert_eq!(rows(&e, 16).len(), 1);
             } else {
                 assert_eq!(r.err(), Some(REAPPLY_DIFFERS), "{mode:?}");
                 assert!(e.failed() && db.failed());

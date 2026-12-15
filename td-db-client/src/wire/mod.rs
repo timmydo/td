@@ -1126,9 +1126,9 @@ pub enum AbortReason {
     Mismatch,
     /// It named another store epoch.
     EpochChanged,
-    /// Its program reached more distinct pages than the server's cache
-    /// lets one transaction pin, `Ready`'s `txn_pages`: sent again as it
-    /// is, it ends the same way.
+    /// Its program reached more pages than `Ready`'s `txn_pages` or it
+    /// alone exceeded the writer's cache, allocation or release limit
+    /// during application (call 0). Do not resend it unchanged.
     Footprint,
     /// The page would exceed the snapshot's distinct blob handle limit.
     Handles,

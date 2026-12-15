@@ -1615,8 +1615,13 @@ and its extents, at most 64, queued for release under the
 release-queue guard, checked before the manifest's deletes and again
 after them, since the pages they replace may have taken the room. A
 transaction losing the last reference to 1,024 blobs of 64 extents
-each would need the whole 65,536-run queue, and is refused `Busy`
-each time it runs, as one needing more than half the cache is. A blob
+each would need the whole 65,536-run queue and leave no room for
+the checkpoint. A transaction refused during application as the
+first member of a group for exceeding the release queue (empty at
+its start), the group's allocation limit or the unsealed half of the
+cache aborts `Footprint` at call 0. A prior group member or, for the
+queue, earlier queued releases could account for that pressure, so
+those refusals stay `Busy`. Bulk releases occupy no queue slots. A blob
 has 64 extents only when its upload found no larger free run; one
 uploaded into contiguous free blocks has one. Replay and the archive
 apply a record's ops without counting them.
@@ -1733,9 +1738,13 @@ within half the cache, and that blocks, release-queue room and group
 allocations remain for the operation (none for a drop's pages, section
 6), for one directory update per tree the group changed, this one
 included, and for a checkpoint after it, and beyond those the part of
-the space reserve the transaction may not use (section 6); otherwise the
-transaction aborts with `Busy` (or `Space` when no release from before
-it is waiting). A transaction refused before it changed anything is
+the space reserve the transaction may not use (section 6). A write
+exceeding a fresh group's allocation or cache allowance, or its
+initially empty release queue, aborts `Footprint` at call 0. An empty
+queue refusal does not press for a checkpoint or revocation of a hold.
+A block shortage with no releases pending before the transaction
+answers `Space`. Other pressure answers `Busy`.
+A transaction refused before it changed anything is
 rejected alone and its group continues. On a refusal part way through,
 or any other discard-class error mid-transaction, the engine discards
 the group (section 8, "Writer failure") and applies the group's earlier
@@ -1884,8 +1893,8 @@ and a vacuum step makes some 65,000 calls.
 
 The engine's own answer per request is `Committed(commit_seq)`;
 `Aborted` with `EpochChanged`, `Expired`, `Mismatch`, `Abandoned`, or
-a program's `Constraint`, `Budget`, `Footprint` or `Deadline` and its
-call, or its `SchemaChanged` (section 15);
+the transaction's `Constraint`, `Budget`, `Footprint` or `Deadline` and its
+call (0 for application), or its `SchemaChanged` (section 15);
 `Rejected` with an engine refusal, nothing applied (`Invalid`, `Space`,
 `Busy`); and, for `Resolve`, `Absent` or `Forgotten`.
 

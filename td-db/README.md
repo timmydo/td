@@ -995,9 +995,11 @@ An `Aborted { reason, call }` names the call that stopped. Its
 for a key, check, foreign key or overflow), `Budget` (a run-time bound),
 `Deadline`, `Space` (full store or fragmented upload), `Invalid`, `Expired`,
 `Abandoned`, `Mismatch` (another operation holds that id),
-`EpochChanged` or `Footprint` (the program read more distinct pages
-than `Ready`'s `limits.txn_pages`, half the server's cache; sent again
-unchanged it ends the same way).
+`EpochChanged` or `Footprint`. A program over `Ready`'s
+`limits.txn_pages` (half the cache) gets `Footprint` at that call.
+A transaction that alone exceeds the writer's allocation, unsealed
+cache or release queue limit gets `Footprint` during application,
+at call 0. Reduce the transaction before retrying.
 
 ### Uploads and blobs
 
@@ -1851,8 +1853,11 @@ program reads more distinct pages than half of `cache-frames`, the
 `txn_pages` that `Ready`'s limits report, is `Aborted(Footprint)`
 instead, at that page and at every send after: send a smaller
 transaction, or serve it with a larger cache (§12, the resend
-contract). Size the cache at twice the pages your largest transaction
-reads.
+contract). During application the unsealed writes also have half
+the cache. Size it for the larger of the read and write allowances
+needed. A transaction exceeding a fresh group's allocation allowance
+or filling an empty release queue can also get `Footprint` at call 0.
+Shrink the transaction for these fixed limits.
 The free set is sized at start for `max-size`: 96 KiB for each GiB of
 it, 6 MiB at the default 64 GiB and 96 MiB at the 1 TiB ceiling, of
 which the part past the store's size is touched only as the store

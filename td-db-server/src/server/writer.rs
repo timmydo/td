@@ -177,7 +177,7 @@ fn outcome_message(o: &Outcome) -> &'static str {
         Outcome::Committed(_) => "committed",
         Outcome::Aborted(Abort::SchemaChanged) => "the schema changed",
         Outcome::Aborted(Abort::Budget { .. }) => "a bound",
-        Outcome::Aborted(Abort::Footprint { .. }) => "more pages than a transaction may pin",
+        Outcome::Aborted(Abort::Footprint { .. }) => "transaction exceeds read or write limits",
         Outcome::Aborted(Abort::Constraint { .. }) => "a constraint",
         Outcome::Aborted(_) => "aborted",
         Outcome::Rejected(Error::Invalid(m)) => m,
@@ -1442,7 +1442,7 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
     }
 
     /// Whether a step's slice is what to halve: it ended `Budget`, or
-    /// `Footprint`, whose pages a smaller slice reads fewer of.
+    /// `Footprint`, whose read or write cost a smaller slice can cut.
     fn over(o: &Outcome) -> bool {
         matches!(
             o,

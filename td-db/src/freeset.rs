@@ -218,6 +218,8 @@ pub struct FreeSet {
     low: u64,
     /// While a writer group is marked: every block `alloc_low` gave it.
     allocs: Vec<u64>,
+    #[cfg(test)]
+    alloc_cap: usize,
     marked: Option<ReleaseMark>,
     /// Bulk-released blocks: the open generation, which drops join...
     bulk: Bits,
@@ -307,6 +309,8 @@ impl FreeSet {
             releases: Vec::new(),
             low: 0,
             allocs: Vec::new(),
+            #[cfg(test)]
+            alloc_cap: GROUP_ALLOCS,
             marked: None,
             bulk: Bits::default(),
             bulk_count: 0,
@@ -363,6 +367,8 @@ impl FreeSet {
             releases: td_alloc::with_capacity_in(admission, RELEASE_RUNS)?,
             low: grid_first,
             allocs: td_alloc::with_capacity_in(admission, GROUP_ALLOCS)?,
+            #[cfg(test)]
+            alloc_cap: GROUP_ALLOCS,
             marked: None,
             bulk: bits()?,
             bulk_count: 0,
@@ -522,7 +528,7 @@ impl FreeSet {
 
     /// The lowest free grid block, made live: a page.
     pub fn alloc_low(&mut self) -> Result<u64, Error> {
-        if self.marked.is_some() && self.allocs.len() >= GROUP_ALLOCS {
+        if self.marked.is_some() && self.group_alloc_room() == 0 {
             return Err(Error::Busy(BUSY_GROUP_ALLOCS));
         }
         let found = self
@@ -587,9 +593,18 @@ impl FreeSet {
         self.release_cap = runs.min(RELEASE_RUNS);
     }
 
+    #[cfg(test)]
+    pub(crate) fn cap_group_allocs(&mut self, blocks: usize) {
+        self.alloc_cap = blocks.min(GROUP_ALLOCS);
+    }
+
     /// Allocations a marked group can still make.
     pub fn group_alloc_room(&self) -> usize {
-        GROUP_ALLOCS.saturating_sub(self.allocs.len())
+        #[cfg(test)]
+        let cap = self.alloc_cap;
+        #[cfg(not(test))]
+        let cap = GROUP_ALLOCS;
+        cap.saturating_sub(self.allocs.len())
     }
 
     /// Whether a marked group has made half the allocations, or logged
