@@ -280,7 +280,8 @@ read of another object. The arenas are typed, so a reference names
 its kind and is checked against it: objects, strings, symbols, shapes
 and environments; `BigInt` digits join with the stage that makes them.
 The object arena holds ordinary objects, functions (a closure holding
-its environment and its code; a built-in, its number), arrays, and the
+its environment and its code; a built-in, its number), arrays, array
+and string iterators, and the
 engine's hidden objects no script value ever names: a function's
 compiled code, immutable once made and shared by its closures; an
 accessor property's getter and setter; a `for`-`in` enumeration's
@@ -670,6 +671,7 @@ As built:
 
 - **Object** (§20.1): the constructor; `assign`, `create`,
   `defineProperty`, `defineProperties`, `entries`, `freeze`,
+  `fromEntries`, `groupBy`,
   `getOwnPropertyDescriptor(s)`, `getOwnPropertyNames`,
   `getOwnPropertySymbols`, `getPrototypeOf`, `hasOwn`, `is`,
   `isExtensible`, `isFrozen`, `isSealed`, `keys`, `preventExtensions`,
@@ -704,13 +706,20 @@ As built:
   by repeated division and its fraction to the double's precision,
   rounded half to even, as the major engines lay it out (the
   specification leaves the form to the implementation).
-- **Array** (§23.1): the constructor, `isArray`, `of`, the array-like
-  path of `from`, the species accessor, unscopables and all non-iterator
+- **Array** (§23.1): the constructor, `isArray`, `of`, `from`, the
+  species accessor, unscopables and all
   prototype methods. Generic operations take lengths up to 2⁵³ − 1.
   Sorting collects into rooted registers before a stable bottom-up
   merge. Flattening uses an explicit stack bounded by `MAX_FRAMES`.
   A recursive join of an active receiver contributes an empty string.
-  Iterable inputs to `from` and the iterator methods come with iterators.
+- **Synchronous iteration** (§7.4, §22.1.5, §23.1.5, §27.1): array
+  `keys`, `values` and `entries`, with `values` the iterator method on
+  arrays and arguments objects. String iterators yield one code point
+  per step. Each iterator holds its source until completion, refuses
+  re-entry while executing a step and completes on an exception.
+  `Array.from`, `Object.fromEntries` and `Object.groupBy` cache `next`,
+  closing the iterator if processing an item throws. The original
+  exception takes precedence over any thrown by `return`.
 - **Number** (§21.1) also has its constants, predicates, formatting
   methods and `parseInt` and `parseFloat`, the same functions as the
   globals. The global `isNaN` and `isFinite` coerce their arguments.
@@ -758,11 +767,8 @@ The Function constructor parses the parameters separately and checks
 the combined source is a single function covering the entire wrapper.
 All of these calls share the engine's budget, fuel and recursion bound.
 
-To come with the rest of the language are `Object.fromEntries` and `groupBy`, and
-the iterators (`keys`, `values`, `entries` and `@@iterator` on arrays,
-strings and arguments), which come with the rest of the language's
-iterators; mapped arguments (§10.4.4.7) with the rest of the language;
-an error's `stack`.
+Mapped arguments (§10.4.4.7) and an error's `stack` come with the
+rest of the language.
 
 Each pass over arguments charges per argument, including copying the
 arguments of a bound function, gathering and moving an array-like for

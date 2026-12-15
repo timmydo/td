@@ -35,6 +35,15 @@ macro_rules! natives {
 }
 
 natives! {
+    IteratorIdentity = "[Symbol.iterator]", 0, false;
+    ArrayKeys = "keys", 0, false;
+    ArrayValues = "values", 0, false;
+    ArrayEntries = "entries", 0, false;
+    ArrayNext = "next", 0, false;
+    StringIterator = "[Symbol.iterator]", 0, false;
+    StringNext = "next", 0, false;
+    ObjectFromEntries = "fromEntries", 1, false;
+    ObjectGroupBy = "groupBy", 2, false;
     ArrayAt = "at", 1, false;
     ArrayConcat = "concat", 1, false;
     ArrayCopyWithin = "copyWithin", 2, false;
@@ -265,6 +274,15 @@ impl Engine {
         use Native as N;
         let n = native(id)?;
         match n {
+            N::IteratorIdentity => Ok(a.this),
+            N::ArrayKeys
+            | N::ArrayValues
+            | N::ArrayEntries
+            | N::ArrayNext
+            | N::StringIterator
+            | N::StringNext
+            | N::ObjectFromEntries
+            | N::ObjectGroupBy => self.iterator_builtin(host, n, &a),
             N::ArrayAt
             | N::ArrayConcat
             | N::ArrayCopyWithin

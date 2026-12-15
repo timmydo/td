@@ -57,6 +57,14 @@ impl PropertyKey {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Iteration {
+    Keys,
+    Values,
+    Entries,
+    String,
+}
+
 pub enum Class {
     Ordinary,
     /// A function's object: the environment it closes over and its code,
@@ -88,6 +96,14 @@ pub enum Class {
         target: Value,
         keys: BudgetVec<Value>,
         next: u32,
+    },
+    /// Iterator closure (§23.1.5.1, §22.1.5). A completed iterator
+    /// releases its source by resetting it to undefined.
+    Iterator {
+        target: Value,
+        kind: Iteration,
+        next: u64,
+        executing: bool,
     },
     /// A bound function (§10.4.1): its target, the `this` and the leading
     /// arguments it calls the target with. `alloc_class` pins the target
@@ -423,7 +439,9 @@ impl Heap {
                 pins[1] = Edge::Value(*get);
                 pins[2] = Edge::Value(*set);
             }
-            Class::ForIn { target, .. } => pins[1] = Edge::Value(*target),
+            Class::ForIn { target, .. } | Class::Iterator { target, .. } => {
+                pins[1] = Edge::Value(*target)
+            }
             Class::Bound { target, this, .. } => {
                 pins[1] = Edge::Value(*target);
                 pins[2] = Edge::Value(*this);

@@ -49,7 +49,7 @@ impl Engine {
         }
         Ok(Some(self.get(h, o, k)?))
     }
-    fn read_item(&mut self, h: &mut dyn Host, o: Value, i: u64) -> X<Value> {
+    pub(super) fn read_item(&mut self, h: &mut dyn Host, o: Value, i: u64) -> X<Value> {
         self.read_at(h, o, i, false)?.ok_or_else(fault)
     }
     fn write_at(
@@ -190,6 +190,27 @@ impl Engine {
         }
         if n == ArrayFrom && !y.is_undefined() && !self.callable(y)? {
             return Err(self.type_error("Array.from mapper is not callable"));
+        }
+        if n == ArrayFrom {
+            if let Some(method) = self.get_method(h, x, self.sym_key(I::SymIterator)?)? {
+                self.tpush(method)?;
+                let out = if self.constructor(h, a.this)? {
+                    self.invoke(h, a.this, Value::UNDEFINED, &[], true)?
+                } else {
+                    self.new_array()?.into()
+                };
+                self.tpush(out)?;
+                let len = self.consume_iterable(h, x, method, |e, h, v, i| {
+                    let value = if y.is_undefined() {
+                        v
+                    } else {
+                        e.call(h, y, e.arg(a, 2)?, &[v, number(i)])?
+                    };
+                    e.write_at(h, out, i, Some(value), true)
+                })?;
+                self.write_length(h, out, len)?;
+                return Ok(out);
+            }
         }
         if matches!(n, ArraySort | ArrayToSorted) && !x.is_undefined() && !self.callable(x)? {
             return Err(self.type_error("Comparator must be a function or undefined"));

@@ -162,6 +162,10 @@ pub(crate) enum I {
     ObjectProto,
     FunctionProto,
     ArrayProto,
+    ArrayValues,
+    IteratorProto,
+    ArrayIteratorProto,
+    StringIteratorProto,
     ErrorProto,
     TypeErrorProto,
     ReferenceErrorProto,
@@ -230,6 +234,9 @@ pub(crate) enum I {
     Callee,
     Default,
     Join,
+    Next,
+    Done,
+    Return,
     Count,
 }
 
@@ -272,6 +279,9 @@ const ATOMS: &[(I, &str)] = &[
     (I::Callee, "callee"),
     (I::Default, "default"),
     (I::Join, "join"),
+    (I::Next, "next"),
+    (I::Done, "done"),
+    (I::Return, "return"),
 ];
 
 /// The well-known symbols (§6.1.5.1) and their descriptions.
@@ -1376,6 +1386,10 @@ impl Engine {
             } else {
                 self.heap.define_own(obj, key, callee, attrs)?;
             }
+            let iterator = self.intr(I::SymIterator)?.symbol().ok_or_else(fault)?;
+            let values = self.intr(I::ArrayValues)?;
+            self.heap
+                .define_own(obj, PropertyKey::Symbol(iterator), values, attrs)?;
             Ok(())
         })();
         self.trunc(mark);

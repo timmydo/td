@@ -125,6 +125,7 @@ const PROTO_METHODS: &[(I, K, Native)] = &[
     (I::ArrayProto, K::Str("at"), Native::ArrayAt),
     (I::ArrayProto, K::Str("concat"), Native::ArrayConcat),
     (I::ArrayProto, K::Str("copyWithin"), Native::ArrayCopyWithin),
+    (I::ArrayProto, K::Str("entries"), Native::ArrayEntries),
     (I::ArrayProto, K::Str("every"), Native::ArrayEvery),
     (I::ArrayProto, K::Str("fill"), Native::ArrayFill),
     (I::ArrayProto, K::Str("filter"), Native::ArrayFilter),
@@ -147,6 +148,7 @@ const PROTO_METHODS: &[(I, K, Native)] = &[
         K::Str("lastIndexOf"),
         Native::ArrayLastIndexOf,
     ),
+    (I::ArrayProto, K::Str("keys"), Native::ArrayKeys),
     (I::ArrayProto, K::Str("map"), Native::ArrayMap),
     (I::ArrayProto, K::Str("pop"), Native::ArrayPop),
     (I::ArrayProto, K::Str("push"), Native::ArrayPush),
@@ -171,6 +173,7 @@ const PROTO_METHODS: &[(I, K, Native)] = &[
     (I::ArrayProto, K::Str("toSorted"), Native::ArrayToSorted),
     (I::ArrayProto, K::Str("toSpliced"), Native::ArrayToSpliced),
     (I::ArrayProto, K::Str("unshift"), Native::ArrayUnshift),
+    (I::ArrayProto, K::Str("values"), Native::ArrayValues),
     (I::ArrayProto, K::Str("with"), Native::ArrayWith),
     (
         I::ObjectProto,
@@ -253,6 +256,8 @@ const STATIC_METHODS: &[(&str, &str, Native)] = &[
     ("Object", "defineProperties", Native::ObjectDefineProperties),
     ("Object", "entries", Native::ObjectEntries),
     ("Object", "freeze", Native::ObjectFreeze),
+    ("Object", "fromEntries", Native::ObjectFromEntries),
+    ("Object", "groupBy", Native::ObjectGroupBy),
     (
         "Object",
         "getOwnPropertyDescriptor",
@@ -476,6 +481,7 @@ impl Engine {
             self.put_native(global, key, Native::Print, METHOD)?;
         }
         self.make_symbol_statics()?;
+        self.make_iterators()?;
         let ap = self.intr_obj(I::ArrayProto)?;
         let ctor = self
             .heap
@@ -491,6 +497,7 @@ impl Engine {
         for name in [
             "at",
             "copyWithin",
+            "entries",
             "fill",
             "find",
             "findIndex",
@@ -499,9 +506,11 @@ impl Engine {
             "flat",
             "flatMap",
             "includes",
+            "keys",
             "toReversed",
             "toSorted",
             "toSpliced",
+            "values",
             "with",
         ] {
             let key = self.key(K::Str(name))?;
@@ -558,6 +567,40 @@ impl Engine {
         }
         let key = self.key(K::Sym(I::SymHasInstance))?;
         self.put_native(function_proto, key, Native::FunctionHasInstance, 0)?;
+        Ok(())
+    }
+
+    fn make_iterators(&mut self) -> X<()> {
+        let object = self.intr_obj(I::ObjectProto)?;
+        let proto = self.heap.alloc_object(Some(object))?;
+        self.set_intr(I::IteratorProto, proto.into())?;
+        let iterator = self.key(K::Sym(I::SymIterator))?;
+        self.put_native(proto, iterator, Native::IteratorIdentity, METHOD)?;
+        let tag = self.key(K::Sym(I::SymToStringTag))?;
+        for (slot, name, next) in [
+            (I::ArrayIteratorProto, "Array Iterator", Native::ArrayNext),
+            (
+                I::StringIteratorProto,
+                "String Iterator",
+                Native::StringNext,
+            ),
+        ] {
+            let p = self.heap.alloc_object(Some(proto))?;
+            self.set_intr(slot, p.into())?;
+            let key = self.key(K::Str("next"))?;
+            self.put_native(p, key, next, METHOD)?;
+            let name = self.heap.intern_str(name)?;
+            self.heap
+                .define_own(p, tag, name.into(), Attrs::new(Attrs::CONFIGURABLE))?;
+        }
+        let array = self.intr_obj(I::ArrayProto)?;
+        let key = self.key(K::Str("values"))?;
+        let values = self.heap.get_own(array, key)?.ok_or_else(super::fault)?.0;
+        self.set_intr(I::ArrayValues, values)?;
+        self.heap
+            .define_own(array, iterator, values, Attrs::new(METHOD))?;
+        let string = self.intr_obj(I::StringProto)?;
+        self.put_native(string, iterator, Native::StringIterator, METHOD)?;
         Ok(())
     }
 

@@ -223,7 +223,7 @@ impl Heap {
         let class = &self.objects.live_at(index).ok_or(Fault::Corrupt)?.class;
         let (pair, len) = match class {
             Class::Ordinary | Class::Native(_) | Class::Error | Class::Arguments => return Ok(()),
-            Class::Primitive(v) => ([*v, Value::UNDEFINED], 0),
+            Class::Primitive(v) | Class::Iterator { target: v, .. } => ([*v, Value::UNDEFINED], 0),
             Class::Bound { target, this, args } => ([*target, *this], args.len()),
             Class::Closure { env, code } => {
                 let (env, code) = (*env, *code);

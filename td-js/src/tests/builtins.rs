@@ -1007,3 +1007,94 @@ fn host_dynamic_policy() {
 fn eval_nested_catch() {
     cases(&[("function f(){try{try{throw 3}catch(e){try{return eval('e')}catch(x){}}}finally{print('finally')}} print(f())","finally\n3\n"),("for(let i=0;i<1;i++){try{eval('throw 1')}catch(e){try{eval('var u');continue}catch(ignore){}throw e}} print('ok')","ok\n")]);
 }
+
+/// §23.1.5, §22.1.5, §10.4.4.6, §27.1.3. Iterator prototypes, brands,
+/// re-entry, live lengths, and Unicode code point boundaries.
+#[test]
+fn iterator_methods() {
+    cases(&[
+        (
+            "let a=[4], i=a.entries();print(i[Symbol.iterator]()===i, Object.prototype.toString.call(i), i.next().value); a.push(7);print(i.next().value,i.next().done);a.push(8);print(i.next().done)",
+            "true [object Array Iterator] 0,4\n1,7 true\ntrue\n",
+        ),
+        (
+            "let o={get 0(){throw 1},length:2};print(Array.from(Array.prototype.keys.call(o)))",
+            "0,1\n",
+        ),
+        (
+            "let it=Array.prototype.values.call({get length(){try{it.next()}catch(e){print(e.name)}return 1},get 0(){throw 4}});try{it.next()}catch(e){print(e,it.next().done)}",
+            "TypeError\n4 true\n",
+        ),
+        (
+            "let a=[];let f=a.values; print(f===a[Symbol.iterator]);Array.prototype.values=42; (function(){print(arguments[Symbol.iterator]===f,Array.from(arguments))})(2,3)",
+            "true\ntrue 2,3\n",
+        ),
+        (
+            r"let s='a\uD800\uD800\uDC00\uDC00z'; print(Array.from(s,x=>x.codePointAt(0)));let it=s[Symbol.iterator]();print(Object.prototype.toString.call(it),it[Symbol.iterator]()===it)",
+            "97,55296,65536,56320,122\n[object String Iterator] true\n",
+        ),
+    ]);
+    throws(&[
+        (
+            "[].values().next.call(''[Symbol.iterator]())",
+            "TypeError: Incompatible iterator receiver",
+        ),
+        (
+            "''[Symbol.iterator]().next.call([][Symbol.iterator]())",
+            "TypeError: Incompatible iterator receiver",
+        ),
+    ]);
+}
+
+/// §7.4, §23.1.2.1. Iterator method before construction, cached next,
+/// late return, and throw completion priority even under collection.
+#[test]
+fn iterator_consumers() {
+    cases(&[
+        (
+            "function C(){print('ctor',arguments.length)}let src={get [Symbol.iterator](){print('get');return function(){print('call',this===src);return [6,8].values()}}};let out=Array.from.call(C,src,(v,i)=>i+v);print(out.length,out[1],out instanceof C)",
+            "get\nctor 0\ncall true\n2 9 true\n",
+        ),
+        (
+            "let src={[Symbol.iterator](){return this},get next(){print('once');let i=0;return ()=>({done:i===2,get value(){return {v:++i}}})}};print(Array.from(src,x=>x.v))",
+            "once\n1,2\n",
+        ),
+        (
+            "let it=[1].values();try{Array.from(it,()=>{it.return=function(){print('return');throw 2};throw {v:1}})}catch(e){print(e.v)}",
+            "return\n1\n",
+        ),
+        (
+            "let it={[Symbol.iterator](){return this},next(){return {get value(){throw 1}}},return(){print('wrong')}};try{Array.from(it)}catch(e){print(e)}",
+            "1\n",
+        ),
+    ]);
+    throws(&[
+        (
+            "Array.from({[Symbol.iterator](){return 3}})",
+            "TypeError: Iterator is not an object",
+        ),
+        (
+            "Array.from({[Symbol.iterator](){return this},next(){return 4}})",
+            "TypeError: Iterator result is not an object",
+        ),
+    ]);
+}
+
+/// §20.1.2 Object.fromEntries and Object.groupBy.
+#[test]
+fn iterator_collection() {
+    cases(&[
+        (
+            "let k=Symbol();let a=Object.fromEntries([['__proto__',2],[k,3],{get 0(){return {toString(){print('key');return 'zz'}}},get 1(){print('value');return {x:8}}}]);print(Object.getPrototypeOf(a)===Object.prototype,a.__proto__,a[k],a.zz.x)",
+            "value\nkey\ntrue 2 3 8\n",
+        ),
+        (
+            "let k=Symbol();let g=Object.groupBy('abca',(x,i)=>i===1?k:x==='a'?'__proto__':0);print(Object.getPrototypeOf(g),g[k],g.__proto__,g[0])",
+            "null b a,a c\n",
+        ),
+        (
+            "let it=[1].values();it.return=()=>print('closed');try{Object.fromEntries(it)}catch(e){print(e.name)};it=[1].values();it.return=()=>print('closed');try{Object.groupBy(it,()=>({toString(){throw 1}}))}catch(e){print(e)}",
+            "closed\nTypeError\nclosed\n1\n",
+        ),
+    ]);
+}

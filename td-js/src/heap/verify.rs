@@ -312,6 +312,23 @@ impl Heap {
                 self.live_value(*get, "getter", index)?;
                 self.live_value(*set, "setter", index)?;
             }
+            Class::Iterator {
+                target, kind, next, ..
+            } => {
+                self.live_value(*target, "iterator source", index)?;
+                if *next > (1 << 53) - 1
+                    || (!target.is_undefined()
+                        && match kind {
+                            super::object::Iteration::String => target
+                                .string()
+                                .and_then(|s| self.str_ref(s).ok()?.view())
+                                .is_none_or(|s| *next > s.len() as u64),
+                            _ => target.object().is_none(),
+                        })
+                {
+                    return fail("invalid iterator", index);
+                }
+            }
             Class::ForIn { target, keys, next } => {
                 self.live_value(*target, "enumerated object", index)?;
                 if *next as usize > keys.len() {

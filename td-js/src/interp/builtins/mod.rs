@@ -8,6 +8,7 @@ mod array;
 mod dynamic;
 mod error;
 mod function;
+mod iterator;
 mod json;
 mod numeric;
 mod object;
