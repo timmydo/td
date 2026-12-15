@@ -8759,6 +8759,8 @@ fn image_config_from_json(cj: &json::Json) -> oci::ImageConfig {
 #[derive(Debug)]
 struct HostSandboxArgs {
     expose_cwd: bool,
+    /// Fixed short job paths without the interactive host's account or daemon.
+    job_cwd: bool,
     /// `--store-from DIR`: bind DIR (an unpacked store, e.g. a captured seed or the
     /// `/td/store` harness) instead of the host `/gnu/store`.
     store_from: Option<String>,
@@ -8809,6 +8811,7 @@ struct HostSandboxArgs {
 fn parse_host_sandbox_args(args: &[String]) -> Result<HostSandboxArgs, String> {
     let mut i = 2usize;
     let mut expose_cwd = false;
+    let mut job_cwd = false;
     let mut store_from: Option<String> = None;
     let mut store_at: Option<String> = None;
     let mut store_items: Vec<(String, Option<String>)> = Vec::new();
@@ -8816,6 +8819,7 @@ fn parse_host_sandbox_args(args: &[String]) -> Result<HostSandboxArgs, String> {
     while i < args.len() && args[i] != "--" {
         match args[i].as_str() {
             "--expose-cwd" => expose_cwd = true,
+            "--job-cwd" => job_cwd = true,
             "--no-daemon" => no_daemon = true,
             "--store-from" => {
                 i += 1;
@@ -8853,11 +8857,12 @@ fn parse_host_sandbox_args(args: &[String]) -> Result<HostSandboxArgs, String> {
         return Err("--store-at requires --store-from".to_string());
     }
     // args[i] is now "--" (or we ran off the end); the command follows it.
-    if i >= args.len() || i + 1 >= args.len() {
-        return Err("usage: td-builder host-sandbox [--expose-cwd] [--store-from DIR [--store-at DEST]] [--store-item PATH]... [--store-item-at SRC DEST]... [--no-daemon] -- CMD ARGS...".to_string());
+    if (expose_cwd && job_cwd) || i >= args.len() || i + 1 >= args.len() {
+        return Err("usage: td-builder host-sandbox [--expose-cwd|--job-cwd] [--store-from DIR [--store-at DEST]] [--store-item PATH]... [--store-item-at SRC DEST]... [--no-daemon] -- CMD ARGS...".to_string());
     }
     Ok(HostSandboxArgs {
         expose_cwd,
+        job_cwd,
         store_from,
         store_at,
         store_items,
@@ -11736,6 +11741,7 @@ fn dispatch(args: Vec<String>) -> ExitCode {
         // `--expose-cwd` it adds the full loop env (worktree + host tokens,
         // caller PATH + TD_CHECK_*/TD_DAEMON_* preserved, chdir into the
         // cwd) so a real rung runs as under `guix shell -C`.
+        // `--job-cwd` instead maps just the job to /job with caller PATH.
         //
         // GUIX-LESS provisioning (host-sandbox-stage0 inc2 — the full-suite VM):
         //   --store-from DIR : bind DIR (an UNPACKED SEED store, e.g.
@@ -11763,7 +11769,7 @@ fn dispatch(args: Vec<String>) -> ExitCode {
         //                      appears at its canonical /td/store path.
         // Without --store-from/--store-item the sandbox binds no host store.
         // Usage:
-        //   host-sandbox [--expose-cwd] [--store-from DIR [--store-at DEST]] [--store-item PATH]... [--store-item-at SRC DEST]... [--no-daemon] -- CMD ARGS...
+        //   host-sandbox [--expose-cwd|--job-cwd] [--store-from DIR [--store-at DEST]] [--store-item PATH]... [--store-item-at SRC DEST]... [--no-daemon] -- CMD ARGS...
         Some("host-sandbox") if args.len() >= 4 => {
             let parsed = match parse_host_sandbox_args(&args) {
                 Ok(p) => p,
@@ -11774,6 +11780,7 @@ fn dispatch(args: Vec<String>) -> ExitCode {
             };
             let HostSandboxArgs {
                 expose_cwd,
+                job_cwd,
                 store_from,
                 store_at,
                 store_items,
@@ -11783,7 +11790,15 @@ fn dispatch(args: Vec<String>) -> ExitCode {
             } = parsed;
             let _daemon_bind_compat = no_daemon;
             let run = || -> Result<std::process::ExitStatus, String> {
-                let home = std::env::var("HOME").unwrap_or_else(|_| "/home/td".to_string());
+                let copy = |s: &str| {
+                    td_engine::allocation::string_in(&td_engine::allocation::Alloc::UNLIMITED, s)
+                        .map_err(|_| String::new())
+                };
+                let home = if job_cwd {
+                    copy("/job/home")?
+                } else {
+                    std::env::var("HOME").unwrap_or_else(|_| "/home/td".to_string())
+                };
                 // The base exposure set is the requested store (ro). /dev is NOT bound — host_shell builds a
                 // minimal synthetic /dev (standard char devices + shm + pts + fd
                 // links, like `guix shell -C`) instead of leaking the host device
@@ -11838,20 +11853,21 @@ fn dispatch(args: Vec<String>) -> ExitCode {
                 let mut workdir = String::new();
                 let mut extra_env: Vec<(String, String)> = Vec::new();
                 let mut check_scratch: Option<HostSandboxScratch> = None;
-                if expose_cwd {
+                if expose_cwd || job_cwd {
                     let cwd = std::env::current_dir()
                         .map_err(|e| e.to_string())?
                         .to_string_lossy()
                         .into_owned();
-                    // Worktree (rw, like guix shell -C's shared cwd). HOME is a
-                    // dir on the writable root tmpfs, so no HOME tmpfs.
+                    // Keep job-local Unix socket paths independent of the host path.
+                    let allocated = host_sandbox_scratch(Path::new(&cwd))?;
+                    let dest = job_cwd.then(|| copy("/job")).transpose()?;
+                    workdir = copy(dest.as_deref().unwrap_or(&cwd))?;
                     binds.push(sandbox::Bind {
-                        src: cwd.clone(),
-                        dest: None,
+                        src: cwd,
+                        dest,
                         readonly: false,
                         ro_optional: false,
                     });
-                    let allocated = host_sandbox_scratch(Path::new(&cwd))?;
                     binds.push(sandbox::Bind {
                         src: allocated.tmp.to_string_lossy().into_owned(),
                         dest: Some("/tmp".to_string()),
@@ -11859,6 +11875,12 @@ fn dispatch(args: Vec<String>) -> ExitCode {
                         ro_optional: false,
                     });
                     check_scratch = Some(allocated);
+                    path_env = std::env::var("PATH").unwrap_or_default();
+                } else {
+                    tmpfs.push("/tmp".to_string());
+                    tmpfs.push(home.clone());
+                }
+                if expose_cwd {
                     let mut sandbox_host_runtime = None;
                     if let Ok(runtime) = std::env::var(crate::check_memory::HOST_RUNTIME_ENV) {
                         if !runtime.is_empty() && Path::new(&runtime).is_dir() {
@@ -11924,8 +11946,6 @@ fn dispatch(args: Vec<String>) -> ExitCode {
                             ro_optional: false,
                         });
                     }
-                    path_env = std::env::var("PATH").unwrap_or_default();
-                    workdir = cwd;
                     for (k, v) in std::env::vars() {
                         // TD_DAEMON_* = the shared build daemon's socket (TD_DAEMON_SOCKET) the
                         // corpus build submits to. TD_CHECK_* includes the
@@ -11958,9 +11978,6 @@ fn dispatch(args: Vec<String>) -> ExitCode {
                             .push((crate::check_memory::HOST_RUNTIME_ENV.to_string(), runtime));
                         extra_env.push((crate::check_memory::TOKEN_DIR_ENV.to_string(), token_dir));
                     }
-                } else {
-                    tmpfs.push("/tmp".to_string());
-                    tmpfs.push(home.clone());
                 }
                 let scratch = match &check_scratch {
                     Some(allocated) => allocated.namespace.clone(),
@@ -11974,8 +11991,9 @@ fn dispatch(args: Vec<String>) -> ExitCode {
                     let _ = std::fs::remove_dir_all(&scratch);
                     std::fs::create_dir_all(&scratch).map_err(|e| e.to_string())?;
                 }
+                let host_env = (!job_cwd).then_some(extra_env.as_slice());
                 let result = sandbox::host_shell(
-                    &cmd, &cmd_args, &binds, &tmpfs, &path_env, &home, &workdir, &extra_env,
+                    &cmd, &cmd_args, &binds, &tmpfs, &path_env, &home, &workdir, host_env,
                     &ro_dirs, &scratch, false,
                 )
                 .map_err(|e| e.to_string());
@@ -12037,7 +12055,7 @@ fn dispatch(args: Vec<String>) -> ExitCode {
                     &path_env,
                     &home,
                     "",
-                    &[],
+                    Some(&[]),
                     &[],
                     &scratch,
                     false,
@@ -13279,6 +13297,12 @@ daemon build START (2/2 active)
             .chain(argv.iter().map(|s| s.to_string()))
             .collect();
         parse_host_sandbox_args(&v)
+    }
+
+    #[test]
+    fn job_cwd_and_expose_cwd_are_mutually_exclusive() {
+        assert!(hs(&["--job-cwd", "--", "true"]).is_ok_and(|p| p.job_cwd && !p.expose_cwd));
+        assert!(hs(&["--expose-cwd", "--job-cwd", "--", "true"]).is_err());
     }
 
     #[test]

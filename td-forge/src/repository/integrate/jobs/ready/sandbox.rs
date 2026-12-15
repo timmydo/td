@@ -78,26 +78,22 @@ pub(super) fn check(
     let mut request_path = [0; 4096];
     let path = child_path(dir, "claim", &mut request_path)?;
     File::create_new(path)?.write_all(request.line.as_bytes())?;
-    let mut home = [0; 4096];
-    let home = child_path(dir, "home", &mut home)?;
     // Cargo with an empty environment falls back to getpwuid.
     let mut account = [0; 4096];
     let passwd = child_path(dir, "passwd", &mut account)?;
     let meta = dir.metadata()?;
     writeln!(
         File::create_new(passwd)?,
-        "builder:x:{}:{}:builder:{}:/bin/sh",
+        "builder:x:{}:{}:builder:/job/home:/bin/sh",
         meta.uid(),
-        meta.gid(),
-        home.display()
+        meta.gid()
     )?;
     let mut cmd = Command::new(&config.builder);
     cmd.current_dir(dir)
         .env_clear()
         .env("PATH", PATH)
-        .env("HOME", home)
         .stdin(Stdio::null())
-        .args(["host-sandbox", "--no-daemon", "--expose-cwd"]);
+        .args(["host-sandbox", "--job-cwd"]);
     for path in RUNTIME {
         if Path::new(path).try_exists()? {
             cmd.args(["--store-item-at", path, path]);
@@ -232,6 +228,8 @@ fn verify(expr: &str, expected: &str) -> io::Result<()> {
 
 pub(crate) fn child() -> Result<std::process::ExitCode, Failure> {
     if std::env::var("TD_HOST_SANDBOX").as_deref() != Ok("1")
+        || std::env::var("HOME").as_deref() != Ok("/job/home")
+        || std::env::current_dir()? != Path::new("/job")
         || std::env::current_exe()? != Path::new("/tools/td-forge")
     {
         return Err(Failure::Usage);

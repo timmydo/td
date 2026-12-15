@@ -69,7 +69,7 @@ impl Config {
         for dir in [&objects, &sources, &tools, &scratch] {
             directory(Path::new(dir))?;
         }
-        // host-sandbox exposes the getcwd path even through a symlink.
+        // Check the backing directory even when configured via a symlink.
         let scratch = std::fs::canonicalize(scratch)?;
         if scratch.as_os_str().len() > 1024
             || scratch.starts_with("/tmp")

@@ -2030,8 +2030,7 @@ fn proc_fd_name(storage: &mut [u8; 32], fd: std::os::fd::RawFd) -> io::Result<&s
 /// standard char devices + shm + a private devpts + fd symlinks, matching
 /// `guix shell -C` — NOT the host device tree); the host filesystem is otherwise
 /// gone. `path_env` is the full PATH; an empty value stays empty. `home` is HOME;
-/// `workdir` is the cwd to enter after pivot (empty → `/`); `extra_env` is
-/// caller-preserved env (e.g. the `TD_CHECK_*`/`TD_DAEMON_*` knobs). Runs `cmd args` and
+/// `workdir` is the cwd to enter after pivot (empty → `/`). Runs `cmd args` and
 /// returns its exit status. Unshares
 /// NEWUSER|NEWNS|NEWPID|NEWNET|NEWIPC|NEWUTS and runs the command as PID 1 of the
 /// new PID namespace with a private /proc mounted by that PID-1 process — full
@@ -2040,6 +2039,9 @@ fn proc_fd_name(storage: &mut [u8; 32], fd: std::os::fd::RawFd) -> io::Result<&s
 /// uid/gid use the IDENTITY map (host uid → itself) so the host daemon's
 /// peer-cred check still sees the real host uid, and its own network namespace
 /// (loopback brought up) matches `guix shell -C`'s offline posture.
+///
+/// `host_env`: forward terminal and login names plus these entries.
+/// Use None for jobs that must only receive the fixed environment.
 ///
 /// `ro_dirs`: absolute in-sandbox directories to lock READ-ONLY (a recursive
 /// self-bind, then a non-recursive ro remount of the top mount) after all
@@ -2060,7 +2062,7 @@ pub fn host_shell(
     path_env: &str,
     home: &str,
     workdir: &str,
-    extra_env: &[(String, String)],
+    host_env: Option<&[(String, String)]>,
     ro_dirs: &[String],
     scratch: &Path,
     test_kvm: bool,
@@ -2211,16 +2213,14 @@ pub fn host_shell(
     command.env("HOME", home);
     command.env("TMPDIR", "/tmp");
     command.env("TD_HOST_SANDBOX", "1");
-    // Caller-preserved env (e.g. the TD_CHECK_*/TD_DAEMON_* knobs).
-    for (k, v) in extra_env {
-        command.env(k, v);
-    }
-    // Generic terminal/identity env the gate bodies may read (TERM for terminal
-    // output; USER/LOGNAME for any per-user path). Harmless, and keeps behaviour
-    // identical to the outer shell.
-    for k in ["TERM", "USER", "LOGNAME"] {
-        if let Ok(v) = std::env::var(k) {
+    if let Some(extra_env) = host_env {
+        for (k, v) in extra_env {
             command.env(k, v);
+        }
+        for k in ["TERM", "USER", "LOGNAME"] {
+            if let Ok(v) = std::env::var(k) {
+                command.env(k, v);
+            }
         }
     }
 

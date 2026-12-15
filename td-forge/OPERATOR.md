@@ -176,6 +176,9 @@ worker process group, including its memory, disk use and runtime.
 Set the following absolute paths.
 
 - `builder` is a trusted executable built from reviewed source.
+  It must support `host-sandbox --job-cwd`, which mounts the job
+  at `/job` with a private home at `/job/home`. The forge runs
+  checks in `/job/repo`.
 - `tools` is a prepared Rust sysroot with Cargo and the check tools.
   Use real binaries that work under an empty home. For full td
   checks include the native static standard library on td, or

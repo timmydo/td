@@ -18,11 +18,11 @@ fn inputs(f: &Fixture) -> (TempDir, [String; 6]) {
     let tools = std::path::PathBuf::from(String::from_utf8(rustc.stdout).unwrap().trim());
     let alias = scratch.join("link");
     std::os::unix::fs::symlink(scratch.path(), &alias).unwrap();
-    let input = scratch.join("jobs");
-    fs::create_dir(&input).unwrap();
+    let name = "jobs".repeat(32);
+    fs::create_dir(scratch.join(&name)).unwrap();
     (
         scratch,
-        [builder, base, cache, tools, alias.join("jobs"), reports]
+        [builder, base, cache, tools, alias.join(name), reports]
             .map(|p| p.to_str().unwrap().to_string()),
     )
 }
@@ -108,6 +108,40 @@ fn isolated_ready_and_record() {
 }
 
 #[test]
+#[ignore = "requires Linux host sandbox"]
+fn direct_job_sandbox_omits_host_environment() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let scratch = TempDir::new_in(&root.join("target/release"), "job-test").unwrap();
+    let mut cmd = Command::new(root.join("target/release/td-builder"));
+    cmd.current_dir(scratch.path())
+        .env_clear()
+        .env("PATH", "/bin:/usr/bin")
+        .env("HOME", root)
+        .env("TD_CHECK_HOST_RUNTIME", root)
+        .args(["host-sandbox", "--job-cwd"]);
+    for key in [
+        "TERM",
+        "USER",
+        "LOGNAME",
+        "TD_CHECK_TEST",
+        "TD_DAEMON_SOCKET",
+    ] {
+        cmd.env(key, "outside");
+    }
+    for path in ["/bin", "/usr", "/lib", "/lib64", "/td/store"] {
+        if Path::new(path).exists() {
+            cmd.args(["--store-item-at", path, path]);
+        }
+    }
+    let output = cmd.args(["--", "env"]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let vars = String::from_utf8(output.stdout).unwrap();
+    assert!(vars.lines().any(|v| v == "HOME=/job/home"), "{vars}");
+    assert!(vars.lines().any(|v| v == "TMPDIR=/tmp"), "{vars}");
+    assert!(!vars.contains("outside"), "{vars}");
+}
+
+#[test]
 #[ignore = "requires host Git"]
 fn selected_code_runs_with_only_private_writes() {
     let (f, base) = start("sha1", "candidate");
@@ -163,6 +197,11 @@ fn selected_code_runs_with_only_private_writes() {
             r#"rustc -C linker-features=-lld --crate-name probe - -o probe <<'RUST' && ./probe
 fn main() {{
     assert!(std::env::var_os("TD_FORGE_RUN").is_none());
+    assert_eq!(std::env::var("HOME").unwrap(), "/job/home");
+    let cwd=std::env::current_dir().unwrap();
+    std::fs::create_dir(".daemon-budget-scratch").unwrap();
+    let _listener=std::os::unix::net::UnixListener::bind(cwd.join(".daemon-budget-scratch/sock")).unwrap();
+    assert_eq!(cwd,std::path::Path::new("/job/repo"));
     assert_eq!(std::path::Path::new("/etc/os-release").exists(),{os_release});
     assert!(!std::path::Path::new("../claim").exists());
     assert!(!std::path::Path::new("../candidate.bundle").exists());

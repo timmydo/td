@@ -451,7 +451,7 @@ fn jailed(admission: &allocation::Alloc) -> Result<()> {
             .ok_or("invalid PostgreSQL binary path")?,
         "/tmp",
         "/work",
-        &env,
+        Some(&env),
         &[],
         &job,
         false,

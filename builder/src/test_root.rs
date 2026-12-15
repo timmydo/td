@@ -215,7 +215,7 @@ pub fn run(program: &str, args: &[String]) -> io::Result<ExitStatus> {
         &std::env::var("PATH").unwrap_or_default(),
         &std::env::var("HOME").unwrap_or_else(|_| "/".into()),
         &text(&cwd)?,
-        &env,
+        Some(&env),
         &[],
         &scratch.0,
         std::env::var_os(ENV).as_deref() == Some("kvm".as_ref()),

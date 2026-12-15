@@ -954,9 +954,11 @@ runtime, check rules and reuse policy in the suite digest. Keep the
 inputs stable for the entire exchange. Do not use a Flathub runtime.
 
 The runner checks the claim grammar, suite, prior proof and exact v3
-bundle header. It invokes the trusted builder's Linux `host-sandbox`
-per job, with a new job directory, empty environment apart from fixed
-runtime settings, private home, private /tmp and offline networking.
+bundle header. It invokes the trusted builder's Linux `host-sandbox
+--job-cwd` per job. It mounts the private job directory at `/job` so
+that Unix socket paths fit even on deeply nested hosts. It supplies a
+private `/job/home`, an empty environment apart from fixed
+runtime settings, private `/tmp` and offline networking.
 Expose the machine's trusted system runtime (/bin, /usr, /lib, /lib64,
 /td/store and /etc/os-release where present), a synthetic account
 for tools that clear HOME, the two trusted programs, base objects,

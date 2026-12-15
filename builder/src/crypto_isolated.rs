@@ -1973,7 +1973,7 @@ fn enter(
         "",
         "/tmp",
         "/tmp",
-        &[],
+        Some(&[]),
         &[],
         scratch,
         false,
