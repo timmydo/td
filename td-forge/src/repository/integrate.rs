@@ -62,11 +62,41 @@ fn arg(s: &std::ffi::OsStr) -> Result<&str, Failure> {
 }
 
 pub(crate) fn run(
+    admission: &impl Reservations,
     command: &str,
     path: &Path,
     mut args: impl Iterator<Item = OsString>,
     mut out: impl Write,
 ) -> Result<(), Failure> {
+    if matches!(command, "prepare" | "candidate-log") {
+        let (Some(topic), Some(pin)) = (args.next(), args.next()) else {
+            return Err(Failure::Usage);
+        };
+        let pin = Pin::parse(&topic, &pin)?;
+        if command == "candidate-log" {
+            if args.next().is_some() {
+                return Err(Failure::Usage);
+            }
+            return history(path, pin, out);
+        }
+        let (Some(against), Some(through), Some(who), Some(prev), None) = (
+            args.next(),
+            args.next(),
+            args.next(),
+            args.next(),
+            args.next(),
+        ) else {
+            return Err(Failure::Usage);
+        };
+        let request = Request {
+            pin,
+            against: arg(&against)?,
+            through: arg(&through)?,
+            who: who.as_encoded_bytes(),
+            previous: previous_number(arg(&prev)?)?,
+        };
+        return request.prepare(admission, path, out);
+    }
     if command == "main-policy" && args.next().is_none() {
         return connect(|db| {
             Objects::open(path, &db.ready.store_id, false)?;
@@ -121,4 +151,162 @@ pub(crate) fn run(
             ],
         )
     })
+}
+
+const MAIN: &str = "refs/heads/main";
+
+fn history(path: &Path, pin: Pin<'_>, mut out: impl Write) -> Result<(), Failure> {
+    connect(|db| {
+        Objects::open(path, &db.ready.store_id, false)?;
+        db.snapshot(|db| {
+            pin.require_event(db)?;
+            let mut after = 0;
+            loop {
+                let mut count = 0;
+                db.query(
+                    "plans",
+                    &[Arg::Value(Uint(pin.revision)), Arg::Value(Uint(after))],
+                    |r| {
+                        after = number(&r, 0)?;
+                        writeln!(
+                            out,
+                            "{after} {} {} {} {} {} {} {} {} {} {}",
+                            Id::Sha256(bytes(&r, 1)?),
+                            text(&r, 2)?,
+                            text(&r, 3)?,
+                            text(&r, 4)?,
+                            text(&r, 5)?,
+                            number(&r, 6)?,
+                            number(&r, 7)?,
+                            text(&r, 8)?,
+                            Id::Sha256(bytes(&r, 9)?),
+                            Id::Sha256(bytes(&r, 10)?)
+                        )?;
+                        count += 1;
+                        Ok(())
+                    },
+                )?;
+                if count < 32 {
+                    return Ok(());
+                }
+            }
+        })?;
+        Ok(out.flush()?)
+    })
+}
+
+fn same_store(db: &Db<'_>, pair: &Pair<'_>) -> Result<(), Failure> {
+    if db.ready.store_id != pair.ready.store_id || db.ready.store_epoch != pair.ready.store_epoch {
+        return Err(refs::Error::Stale.into());
+    }
+    Ok(())
+}
+
+struct Request<'a> {
+    pin: Pin<'a>,
+    against: &'a str,
+    through: &'a str,
+    who: &'a [u8],
+    previous: u64,
+}
+
+impl Request<'_> {
+    fn prepare(
+        &self,
+        admission: &impl Reservations,
+        path: &Path,
+        mut out: impl Write,
+    ) -> Result<(), Failure> {
+        use td_git::object::{Commit, Committer};
+        let sequence = self.previous.checked_add(1).ok_or(Failure::Usage)?;
+        let last = self.pin.parse_id(self.through)?;
+        self.pin.parse_id(self.against)?;
+        let who = Committer::parse(self.who).ok_or(Failure::Usage)?;
+        let lease = [
+            Arg::Value(Text(self.pin.name)),
+            Arg::Value(Uint(self.pin.revision)),
+            Arg::Value(Text(self.pin.tip)),
+        ];
+        let (pair, (policy, decision)) = select_with(
+            admission,
+            path,
+            (self.pin.name, self.pin.tip),
+            (MAIN, self.against),
+            Some(&self.pin),
+            |db| {
+                let p = policy(db)?.ok_or(refs::Error::Stale)?;
+                let mut decision = None;
+                db.query("preparation", &lease, |r| {
+                    if number(&r, 1)? == self.previous {
+                        decision = Some(number(&r, 0)?);
+                    }
+                    Ok(())
+                })?;
+                Ok((p, decision.ok_or(refs::Error::Stale)?))
+            },
+        )?;
+        let (id, tree) = pair.inspect(admission, |topic, target| {
+            let mut commits = Vec::new();
+            topic.landing_series(target, last, who, &mut commits)?;
+            let rev = commits.last().ok_or_else(invalid)?;
+            let commit = Commit::parse(pair.tip.format(), &rev.body).ok_or_else(invalid)?;
+            Ok((rev.id, commit.tree))
+        })?;
+        let mut hash = Sha256::new();
+        hash.update(b"td-forge suite v1\0");
+        hash.update(&pair.ready.store_id);
+        hash.update(&pair.ready.store_epoch);
+        hash.update(&policy.version.to_be_bytes());
+        hash.update(&policy.suite);
+        hash.update(&self.pin.revision.to_be_bytes());
+        hash.update(last.as_bytes());
+        if matches!(policy.scope, Scope::Candidate) {
+            hash.update(pair.target.id.as_bytes());
+            hash.update(id.as_bytes());
+        }
+        let context = hash.finalize();
+        let mut token = [0u8; 32];
+        td_primitives::random::fill(&mut token).map_err(|_| io::Error::other("candidate ID"))?;
+        let mut a = [0; 64];
+        let mut b = [0; 64];
+        let result = format_into(&mut a, format_args!("{id}")).map_err(|_| invalid())?;
+        let tree = format_into(&mut b, format_args!("{tree}")).map_err(|_| invalid())?;
+        let [topic, revision, tip] = lease;
+        connect(|db| {
+            same_store(db, &pair)?;
+            apply(
+                db,
+                "prepare",
+                &[
+                    topic,
+                    revision,
+                    tip,
+                    Arg::Value(Uint(self.previous)),
+                    Arg::Value(Bytes(&token)),
+                    Arg::Value(Bytes(&pair.ready.store_epoch)),
+                    Arg::Value(Text(self.through)),
+                    Arg::Value(Text(self.against)),
+                    Arg::Value(Text(result)),
+                    Arg::Value(Text(tree)),
+                    Arg::Value(Bytes(self.who)),
+                    Arg::Value(Uint(decision)),
+                    Arg::Value(Uint(policy.version)),
+                    Arg::Value(Bytes(&context)),
+                ],
+            )
+        })?;
+        writeln!(
+            out,
+            "{sequence} {} {} {} {result} {tree} {decision} {} {} {} {}",
+            Id::Sha256(token),
+            self.through,
+            self.against,
+            policy.version,
+            policy.scope.name(),
+            Id::Sha256(policy.suite),
+            Id::Sha256(context)
+        )
+        .and_then(|()| out.flush())
+        .map_err(Failure::Prepared)
+    }
 }

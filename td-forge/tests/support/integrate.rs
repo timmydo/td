@@ -47,3 +47,107 @@ fn protect_main_and_serialize_policy_replacements() {
         );
     }
 }
+
+const WHO: &str = "Integrator <i@example.test> 1760000000 +0230";
+const SUITE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+fn start(format: &str, scope: &str) -> (Fixture, String) {
+    let f = Fixture::new(format);
+    let base = f.git(&["rev-parse", "HEAD"]);
+    f.run(&["protect-main", "repo", &base, "0", scope, SUITE]);
+    f.run(&["fork-ref", "repo", MAIN, &base, TOPIC]);
+    f.git(&["checkout", "-b", "work"]);
+    (f, base)
+}
+
+#[derive(Debug)]
+struct Plan {
+    ticket: String,
+    tip: String,
+    context: String,
+}
+fn prepare(f: &Fixture, pin: &str, base: &str, last: &str, prev: &str) -> Plan {
+    let row = f.run(&["prepare", "repo", TOPIC, pin, base, last, WHO, prev]);
+    let fields: Vec<_> = row.split_whitespace().collect();
+    let [n, token, through, against, candidate, tree, _, _, _, _, ctx]: &[&str; 11] =
+        fields.as_slice().try_into().unwrap();
+    assert_eq!(*through, last);
+    assert_eq!(*against, base);
+    assert_eq!(n.parse::<u64>().unwrap(), prev.parse::<u64>().unwrap() + 1);
+    assert_eq!(token.len(), 64);
+    assert_eq!(tree.len(), base.len());
+    assert_eq!(ctx.len(), 64);
+    assert!(f
+        .run(&["candidate-log", "repo", TOPIC, pin])
+        .ends_with(&row));
+    Plan {
+        ticket: token.to_string(),
+        tip: candidate.to_string(),
+        context: ctx.to_string(),
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn preparation_is_pinned_and_durable() {
+    for format in ["sha1", "sha256"] {
+        let (mut f, base) = start(format, "topic");
+        let tip = f.submit("one");
+        let pin = format!("3:{tip}");
+        let a = prepare(&f, &pin, &base, &tip, "0");
+        assert_eq!(a.tip, tip);
+        f.reject(&["prepare", "repo", TOPIC, &pin, &base, &tip, WHO, "0"]);
+        f.reject(&["prepare", "repo", TOPIC, &pin, &base, &base, WHO, "1"]);
+        let b = prepare(&f, &pin, &base, &tip, "1");
+        assert_ne!(a.ticket, b.ticket);
+        assert_eq!(a.context, b.context);
+        let log = f.run(&["candidate-log", "repo", TOPIC, &pin]);
+        assert_eq!(log.lines().count(), 2);
+        f.db.restart();
+        f.submit("new work");
+        f.reject(&["prepare", "repo", TOPIC, &pin, &base, &tip, WHO, "2"]);
+        assert_eq!(f.run(&["candidate-log", "repo", TOPIC, &pin]), log);
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn preparation_race_retry_and_policy_rotation() {
+    let (f, base) = start("sha1", "candidate");
+    let first = f.submit("first");
+    let tip = f.submit("last");
+    let pin = format!("4:{tip}");
+    f.race(&["prepare", "repo", TOPIC, &pin, &base, &first, WHO, "0"]);
+    let p = prepare(&f, &pin, &base, &tip, "1");
+    let log = f.run(&["candidate-log", "repo", TOPIC, &pin]);
+    assert!(log.contains(&format!(
+        "{} 0 1 candidate {SUITE}",
+        f.git(&["rev-parse", "HEAD^{tree}"])
+    )));
+    assert!(!log.lines().next().unwrap().contains(&p.context));
+    f.run(&["protect-main", "repo", &base, "1", "candidate", SUITE]);
+    let q = prepare(&f, &pin, &base, &tip, "2");
+    assert_ne!(p.context, q.context);
+    check_full(
+        &f.db,
+        f.scratch.path(),
+        &["prepare", "repo", TOPIC, &pin, &base, &tip, WHO, "3"],
+    );
+    f.reject(&["candidate-log", "repo", TOPIC, &format!("3:{tip}")]);
+    f.reject(&["prepare", "/dev/null", TOPIC, &pin, &base, &tip, WHO, "4"]);
+    for n in 4..33 {
+        f.run(&[
+            "prepare",
+            "repo",
+            TOPIC,
+            &pin,
+            &base,
+            &tip,
+            WHO,
+            &n.to_string(),
+        ]);
+    }
+    let log = f.run(&["candidate-log", "repo", TOPIC, &pin]);
+    assert_eq!(log.lines().count(), 33);
+    assert!(log.lines().last().unwrap().starts_with("33 "));
+}

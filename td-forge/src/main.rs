@@ -195,6 +195,7 @@ enum Failure {
     Database(td_db_client::client::Error),
     Uncertain(td_db_client::client::Error),
     Committed(io::Error),
+    Prepared(io::Error),
     CheckStarted(io::Error),
     Usage,
 }
@@ -276,8 +277,10 @@ fn run() -> Result<(), Failure> {
     };
     let admission = Alloc::UNLIMITED;
     let out = io::stdout().lock();
-    if let Some(op @ ("main-policy" | "protect-main")) = command.to_str() {
-        return repository::integrate::run(op, Path::new(&path), args, out);
+    if let Some(op @ ("main-policy" | "protect-main" | "prepare" | "candidate-log")) =
+        command.to_str()
+    {
+        return repository::integrate::run(&admission, op, Path::new(&path), args, out);
     }
     if let Some(op @ ("start-check" | "finish-check" | "check-status" | "check-log")) =
         command.to_str()
@@ -562,10 +565,11 @@ fn main() -> ExitCode {
                 Failure::PathLimit => writeln!(err, "td-forge: repository path exceeds 4096 bytes or 64 components"),
                 Failure::Config => writeln!(err, "td-forge: set TD_FORGE_RUN to the absolute td-db run directory"),
                 Failure::Database(e) => writeln!(err, "td-forge: database: {e}"),
-                Failure::Uncertain(e) => writeln!(err, "td-forge: unknown transaction outcome ({e}), inspect ref-log and show-ref for refs or check-log for checks or review-log for review decisions or main-policy for protection before retrying"),
+                Failure::Uncertain(e) => writeln!(err, "td-forge: unknown transaction outcome ({e}), inspect ref-log and show-ref for refs or check-log for checks or review-log for review decisions or main-policy and candidate-log for integration before retrying"),
                 Failure::CheckStarted(e) => writeln!(err, "td-forge: check started but attempt delivery failed ({e}), inspect check-log before retrying"),
+                Failure::Prepared(e) => writeln!(err, "td-forge: candidate committed but status delivery failed ({e}), inspect candidate-log"),
                 Failure::Committed(e) => writeln!(err, "td-forge: branch committed but status delivery failed ({e}), check ref-log and show-ref"),
-                Failure::Usage => writeln!(err, "usage: td-forge upload-pack FILE|DIR | verify-bundle FILE | import-bundle FILE DIR | cat-object DIR ID | cat-path REPO REF EXPECTED PATH | cat-paths REPO REF EXPECTED PATH... | cat-blobs REPO REF EXPECTED ID... | diff-paths REPO REF EXPECTED BASE | diff-commit REPO REF EXPECTED COMMIT | diff-series REPO REF EXPECTED BASE | landing-trees|landing-diff|landing-diff-series REPO TOPIC REV:TIP TARGET AGAINST THROUGH | landing-series REPO TOPIC REV:TIP TARGET AGAINST THROUGH COMMITTER | landing-bundle REPO TOPIC REV:TIP TARGET AGAINST THROUGH COMMITTER CANDIDATE | review-base REPO TOPIC EXPECTED TARGET AGAINST | review-overlap REPO TOPIC EXPECTED TARGET AGAINST | series REPO REF EXPECTED BASE | init REPO sha1|sha256 | update-refs REPO REF OLD BUNDLE [REF OLD BUNDLE ...] | fork-ref REPO SOURCE EXPECTED TOPIC | fsck REPO REF EXPECTED | show-ref REPO | ref-log REPO | inbox REPO | submission-log REPO TOPIC | main-policy REPO | protect-main REPO EXPECTED PREVIOUS topic|candidate SUITE | start-check REPO TOPIC REV:TIP CONTEXT PREVIOUS | finish-check REPO TOPIC REV:TIP CONTEXT ATTEMPT pass|fail EVIDENCE | check-status REPO TOPIC REV:TIP CONTEXT | check-log REPO TOPIC REV:TIP CONTEXT | triage REPO CONTEXT | mark-review REPO TOPIC REV:TIP PREVIOUS pending|deferred|changes|rejected | review-log REPO TOPIC REV:TIP | upload-ref REF REPO | receive-pack REF REPO"),
+                Failure::Usage => writeln!(err, "usage: td-forge upload-pack FILE|DIR | verify-bundle FILE | import-bundle FILE DIR | cat-object DIR ID | cat-path REPO REF EXPECTED PATH | cat-paths REPO REF EXPECTED PATH... | cat-blobs REPO REF EXPECTED ID... | diff-paths REPO REF EXPECTED BASE | diff-commit REPO REF EXPECTED COMMIT | diff-series REPO REF EXPECTED BASE | landing-trees|landing-diff|landing-diff-series REPO TOPIC REV:TIP TARGET AGAINST THROUGH | landing-series REPO TOPIC REV:TIP TARGET AGAINST THROUGH COMMITTER | landing-bundle REPO TOPIC REV:TIP TARGET AGAINST THROUGH COMMITTER CANDIDATE | review-base REPO TOPIC EXPECTED TARGET AGAINST | review-overlap REPO TOPIC EXPECTED TARGET AGAINST | series REPO REF EXPECTED BASE | init REPO sha1|sha256 | update-refs REPO REF OLD BUNDLE [REF OLD BUNDLE ...] | fork-ref REPO SOURCE EXPECTED TOPIC | fsck REPO REF EXPECTED | show-ref REPO | ref-log REPO | inbox REPO | submission-log REPO TOPIC | prepare REPO TOPIC REV:TIP AGAINST THROUGH COMMITTER PREVIOUS | candidate-log REPO TOPIC REV:TIP | main-policy REPO | protect-main REPO EXPECTED PREVIOUS topic|candidate SUITE | start-check REPO TOPIC REV:TIP CONTEXT PREVIOUS | finish-check REPO TOPIC REV:TIP CONTEXT ATTEMPT pass|fail EVIDENCE | check-status REPO TOPIC REV:TIP CONTEXT | check-log REPO TOPIC REV:TIP CONTEXT | triage REPO CONTEXT | mark-review REPO TOPIC REV:TIP PREVIOUS pending|deferred|changes|rejected | review-log REPO TOPIC REV:TIP | upload-ref REF REPO | receive-pack REF REPO"),
             };
             ExitCode::FAILURE
         }

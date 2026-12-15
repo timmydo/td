@@ -656,6 +656,7 @@ pub(super) enum Review {
 type Reader<'a, A> = td_git::pack::Reader<'a, A, fn(Format, &[u8]) -> Id>;
 
 struct Pair<'a> {
+    ready: td_db_client::wire::Ready,
     objects: Objects,
     submission: Head,
     tip: td_git::Tip<'a>,
@@ -697,14 +698,25 @@ impl Pair<'_> {
 fn select_pair<'a>(
     admission: &impl Reservations,
     path: &Path,
+    topic: (&'a str, &'a str),
+    target: (&'a str, &'a str),
+    active: Option<&Pin<'_>>,
+) -> Result<Pair<'a>, Failure> {
+    select_with(admission, path, topic, target, active, |_| Ok(())).map(|(pair, ())| pair)
+}
+
+fn select_with<'a, T>(
+    admission: &impl Reservations,
+    path: &Path,
     (topic, expected): (&'a str, &'a str),
     (target, against): (&'a str, &'a str),
     active: Option<&Pin<'_>>,
-) -> Result<Pair<'a>, Failure> {
+    read: impl FnOnce(&mut Db<'_>) -> Result<T, Failure>,
+) -> Result<(Pair<'a>, T), Failure> {
     if !refs::valid_branch(topic) || !refs::valid_branch(target) {
         return Err(Failure::BadBranch);
     }
-    let (objects, format, submission, upstream) = timed("select", || {
+    let (ready, objects, format, submission, upstream, info) = timed("select", || {
         connect(|db| {
             let objects = Objects::open(path, &db.ready.store_id, false)?;
             db.snapshot(|db| {
@@ -716,19 +728,23 @@ fn select_pair<'a>(
                     branch(admission, db, format, topic)?.ok_or(Failure::MissingBranch)?;
                 let upstream =
                     branch(admission, db, format, target)?.ok_or(Failure::MissingBranch)?;
-                Ok((objects, format, submission, upstream))
+                Ok((db.ready, objects, format, submission, upstream, read(db)?))
             })
         })
     })?;
     let tip = checked_tip(format, topic, expected, &submission)?;
     let onto = checked_tip(format, target, against, &upstream)?;
-    Ok(Pair {
-        objects,
-        submission,
-        tip,
-        target: upstream,
-        onto,
-    })
+    Ok((
+        Pair {
+            ready,
+            objects,
+            submission,
+            tip,
+            target: upstream,
+            onto,
+        },
+        info,
+    ))
 }
 
 pub(super) fn review(

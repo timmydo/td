@@ -749,6 +749,34 @@ the resulting integration. Use `topic` only when the suite tests the
 submitted work independently of target movement. Rotate the policy for
 changed inputs, even when restoring a previous definition.
 
+### Durable preparations
+
+`prepare REPO TOPIC REV:TIP AGAINST THROUGH COMMITTER PREVIOUS`
+prepares a candidate for protected main using the same replay as
+`landing-series`. Require a pending review. Compare PREVIOUS to the
+last preparation number for this revision, initially 0. Recheck the
+active pin, decision number, main ID, store identity, epoch and policy
+version after replay. Success records the inputs, exact result and
+committer in td-db without writing packs or moving refs. Each new
+preparation supersedes the previous one, even for identical inputs.
+
+Output is one line. `candidate-log REPO TOPIC REV:TIP` prints these
+lines oldest first, also for historical submissions. Inspect it after
+a lost reply. A log entry is historical evidence only.
+
+```text
+NUMBER TICKET THROUGH AGAINST RESULT TREE DECISION VERSION SCOPE SUITE CONTEXT
+```
+
+TICKET is a fresh random 32-byte identifier in lowercase hex. CONTEXT
+is the check key to use with the check commands below. It binds the
+suite, version, store identity and epoch, submission revision and
+selection. Candidate checks additionally bind the main and result
+IDs. Topic checks may carry over to another preparation of the same
+selection after a clean replay. Rotating policy, restoring a backup,
+selecting a different prefix or pushing a new revision requires fresh
+evidence. Reuse of a check never carries over approval.
+
 ### Operator check results
 
 Use an inbox pin `REV:TIP` and a CONTEXT per check or suite. CONTEXT

@@ -38,10 +38,11 @@ table branches {
     series u64 default 0,
     submission u64 default 0,
     decision u64 default 0,
+    prepared u64 default 0,
     disposition text(8) default 'pending',
     primary key (name),
     check (disposition in ('pending', 'changes', 'deferred', 'rejected')),
-    check (submission > 0 or decision = 0),
+    check (submission > 0 or (decision = 0 and prepared = 0)),
     check (decision > 0 or disposition = 'pending'),
     index by_pack (pack),
     foreign key (pack) references external_objects,
@@ -70,6 +71,29 @@ table increments {
     primary key (series, generation),
     index by_pack (pack),
     foreign key (pack) references external_objects,
+}
+
+table candidates {
+    revision u64,
+    sequence u64,
+    ticket bytes(32),
+    epoch bytes(16),
+    topic text(211),
+    tip text(64),
+    through text(64),
+    against text(64),
+    result text(64),
+    tree text(64),
+    who bytes(..1024),
+    decision u64,
+    policy u64,
+    scope text(9),
+    suite bytes(32),
+    context bytes(32),
+    primary key (revision, sequence),
+    unique index by_ticket (ticket),
+    check (revision > 0 and sequence > 0 and policy > 0),
+    check (scope in ('topic', 'candidate')),
 }
 
 table attempts {
@@ -166,7 +190,7 @@ command publish(g u64, pos u8, name text(211), old text(64), tip text(64),
     insert branches (name, tip, pack, submission) values ($name, $tip, $pack, case when $received then $g else 0 end)
         on conflict update set tip = $tip, pack = $pack, series = 0,
             submission = case when $received then $g else 0 end,
-            decision = 0, disposition = 'pending';
+            decision = 0, prepared = 0, disposition = 'pending';
     insert events (generation, position, name, old_tip, new_tip, pack, submitted)
         values ($g, $pos, $name, $old, $tip, $pack, $received);
 }
@@ -180,7 +204,7 @@ command extend(g u64, pos u8, name text(211), old text(64), tip text(64),
     require one external_objects where digest = $pack and size = $size else wrong_size;
     insert increments (series, generation, pack) values ($series, $g, $pack);
     update branches set tip = $tip, series = $series, submission = $g,
-        decision = 0, disposition = 'pending' where name = $name;
+        decision = 0, prepared = 0, disposition = 'pending' where name = $name;
     insert events (generation, position, name, old_tip, new_tip, pack, series, submitted)
         values ($g, $pos, $name, $old, $tip, $root, $series, true);
 }
@@ -276,4 +300,30 @@ command mark_review(name text(211), revision u64, tip text(64),
     insert decisions (revision, sequence, disposition)
         values ($revision, $previous + 1, $disposition);
     update branches set decision = $previous + 1, disposition = $disposition where name = $name;
+}
+
+query preparation(name text(211), revision u64, tip text(64)) for forge {
+    select decision, prepared from branches
+    where name = $name and submission = $revision and $revision > 0 and tip = $tip and disposition = 'pending'
+}
+
+query plans(revision u64, after u64) for forge {
+    select sequence, ticket, through, against, result, tree, decision, policy, scope, suite, context
+    from candidates where revision = $revision and sequence > $after order by key limit 32
+}
+
+command prepare(name text(211), revision u64, tip text(64), previous u64,
+                ticket bytes(32), epoch bytes(16), through text(64), against text(64),
+                result text(64), tree text(64), who bytes(..1024), decision u64,
+                policy u64, context bytes(32)) for forge {
+    require one branches where name = $name and submission = $revision and tip = $tip
+        and $revision > 0 and prepared = $previous and decision = $decision and disposition = 'pending' else stale;
+    require one branches where name = 'refs/heads/main' and tip = $against else stale;
+    require one protection where singleton = 1 and version = $policy else stale;
+    let p = select scope, suite from protection where singleton = 1;
+    insert candidates (revision, sequence, ticket, epoch, topic, tip, through, against,
+        result, tree, who, decision, policy, scope, suite, context)
+        values ($revision, $previous + 1, $ticket, $epoch, $name, $tip, $through, $against,
+            $result, $tree, $who, $decision, $policy, p.scope, p.suite, $context);
+    update branches set prepared = $previous + 1 where name = $name;
 }
