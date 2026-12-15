@@ -12,11 +12,13 @@ pub(crate) enum Reaction {
         done: bool,
         close: Option<ObjRef>,
     },
+    AsyncReturn(ObjRef),
     Thenable {
         receiver: Value,
         then: Value,
     },
     Then {
+        intrinsic: bool,
         yes: Value,
         no: Value,
         resolve: Value,
@@ -27,12 +29,26 @@ pub(crate) enum Reaction {
 #[derive(Clone, Copy)]
 pub(crate) enum Capture {
     // Both resolving functions consult the resolve function's slot.
-    Resolve(Option<ObjRef>),
+    Resolve {
+        target: Option<ObjRef>,
+        // Only the intrinsic then receives this pair, so its discarded
+        // reaction also abandons the promise adopting its source.
+        adoption: bool,
+    },
     Reject(ObjRef),
-    Executor { resolve: Value, reject: Value },
-    Finally { constructor: Value, callback: Value },
+    Executor {
+        resolve: Value,
+        reject: Value,
+    },
+    Finally {
+        constructor: Value,
+        callback: Value,
+    },
     Thunk(Value),
-    Element { group: ObjRef, index: u32 },
+    Element {
+        group: ObjRef,
+        index: u32,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -79,19 +95,22 @@ impl Record {
                     Reaction::AsyncFromSync { target, close, .. } => {
                         [target.into(), obj(close), u, u]
                     }
-                    Reaction::Await(owner) => [owner.into(), u, u, u],
+                    Reaction::Await(owner) | Reaction::AsyncReturn(owner) => {
+                        [owner.into(), u, u, u]
+                    }
                     Reaction::Thenable { receiver, then } => [receiver, then, u, u],
                     Reaction::Then {
                         yes,
                         no,
                         resolve,
                         reject,
+                        ..
                     } => [yes, no, resolve, reject],
                 };
                 return [promise.into(), a, b, c, d, obj(next)];
             }
             Self::Function(_, capture) => match capture {
-                Capture::Resolve(p) => (obj(p), u),
+                Capture::Resolve { target, .. } => (obj(target), u),
                 Capture::Reject(f) => (f.into(), u),
                 Capture::Executor { resolve, reject } => (resolve, reject),
                 Capture::Finally {

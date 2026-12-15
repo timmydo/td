@@ -295,9 +295,47 @@ fn async_for_in_target() {
     ok("async function f() { for (async in {}) {} }");
 }
 
+// §15.6. A declaration binds its name in the enclosing grammar. An
+// expression binds its own name with both Yield and Await enabled.
 #[test]
-fn async_generator_expression_binding() {
-    assert_eq!(err("(async function* yield() {})"), K::Unexpected);
+fn async_generator_contexts() {
+    for src in [
+        "async function* yield(){} async function* await(){}",
+        "async function* f(a,a){yield await a}",
+        "async function* f(x = async function*(){yield await 1}){}",
+        "async function* f(){(function(await,yield){return await + yield})}",
+        "async function* f(){(function* await(){yield 1}); (async function yield(){await 1})}",
+        "async function* f(){({async *[yield await x](){yield* this}})}",
+        "async function* f(){for await (const item of items) yield await item}",
+    ] {
+        ok(src);
+    }
+    for src in [
+        "(async function* yield(){})",
+        "(async function* await(){})",
+        "(async function* yi\\u0065ld(){})",
+        "async function* f(yield){}",
+        "async function* f({await}){}",
+        "async function* f(x = yield 1){}",
+        "async function* f([x = await 0]){}",
+        "async function* f(){let yield}",
+        "async function* f(){let await}",
+        "async function* f(){function await(){}}",
+        "async function* f(){await yield 1}",
+        "async function* f(){yield*;}",
+        "({async *m({[yield 1]: x}){}})",
+        "class C{async *m(x = await value){}}",
+    ] {
+        assert_eq!(err(src), K::Unexpected, "{src}");
+    }
+    for src in [
+        "async function* f(){(x = yield 1) => x}",
+        "async function* f(){(x = await 1) => x}",
+        "async function* f(){async (x = yield 1) => x}",
+    ] {
+        assert_eq!(err(src), K::InvalidArrowParameters, "{src}");
+    }
+    assert_eq!(err("({async *m(a,a){}})"), K::DuplicateParameter);
 }
 
 // Async parameters reserve await, including in defaults and computed
@@ -769,8 +807,6 @@ fn for_await_heads() {
 #[test]
 fn refusals_name_their_feature() {
     for (src, feature) in [
-        ("async function* f() {}", Feature::Async),
-        ("({async *m() {}})", Feature::Async),
         ("import('a')", Feature::Modules),
         ("with (a) b;", Feature::With),
         ("if (a) function f() {}", Feature::AnnexB),
@@ -789,7 +825,7 @@ fn every_error_has_a_message() {
         Lex(ErrorKind::InvalidCharacter),
         Unexpected,
         UnexpectedEnd,
-        NotSupported(Feature::Async),
+        NotSupported(Feature::Modules),
         TooDeep,
         OutOfMemory,
         TooLarge,
@@ -880,14 +916,9 @@ fn every_error_has_a_message() {
             assert_ne!(kind.message(), other.message(), "{kind:?} {other:?}");
         }
     }
-    let features = [
-        Feature::Async,
-        Feature::Modules,
-        Feature::With,
-        Feature::AnnexB,
-    ];
-    for (i, f) in features.iter().enumerate() {
-        for g in features.iter().skip(i + 1) {
+    const FEATURES: &[Feature] = &[Feature::Modules, Feature::With, Feature::AnnexB];
+    for (i, f) in FEATURES.iter().enumerate() {
+        for g in FEATURES.iter().skip(i + 1) {
             assert_ne!(f.message(), g.message());
         }
     }

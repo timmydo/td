@@ -238,6 +238,10 @@ natives! {
     Eval = "eval", 1, false;
     FunctionCtor = "Function", 1, true;
     AsyncFunctionCtor = "AsyncFunction", 1, true;
+    AsyncGeneratorFunctionCtor = "AsyncGeneratorFunction", 1, true;
+    AsyncGeneratorNext = "next", 1, false;
+    AsyncGeneratorReturn = "return", 1, false;
+    AsyncGeneratorThrow = "throw", 1, false;
     GeneratorFunctionCtor = "GeneratorFunction", 1, true;
     GeneratorNext = "next", 1, false;
     GeneratorReturn = "return", 1, false;
@@ -525,8 +529,9 @@ impl Engine {
             | N::ObjectLookupGetter
             | N::ObjectLookupSetter => self.object_builtin(host, n, &a),
             // Entered directly on the interpreter's frame stack.
-            N::GeneratorNext | N::GeneratorThrow | N::GeneratorReturn => Err(fault()),
-            N::AsyncFunctionCtor | N::GeneratorFunctionCtor | N::FunctionCtor
+            N::GeneratorNext | N::GeneratorThrow | N::GeneratorReturn
+            | N::AsyncGeneratorNext | N::AsyncGeneratorThrow | N::AsyncGeneratorReturn => Err(fault()),
+            N::AsyncGeneratorFunctionCtor | N::AsyncFunctionCtor | N::GeneratorFunctionCtor | N::FunctionCtor
             | N::FunctionApply
             | N::FunctionBind
             | N::FunctionCall

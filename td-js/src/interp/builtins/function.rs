@@ -26,6 +26,12 @@ impl Engine {
             Native::AsyncFunctionCtor => {
                 self.dynamic_function(host, a, "(async function anonymous(", I::AsyncFunctionProto)
             }
+            Native::AsyncGeneratorFunctionCtor => self.dynamic_function(
+                host,
+                a,
+                "(async function* anonymous(",
+                I::AsyncGeneratorFunctionProto,
+            ),
             Native::GeneratorFunctionCtor => {
                 self.dynamic_function(host, a, "(function* anonymous(", I::GeneratorFunctionProto)
             }

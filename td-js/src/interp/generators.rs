@@ -6,12 +6,14 @@ use super::{
     Termination, Value, I, MAX_FRAMES, NO_REG, X,
 };
 use crate::bytecode::{FIN_NORMAL, FIN_RETURN, FIN_THROW, FIN_YIELD};
+use crate::heap::object::Requests;
 use crate::value::EnvRef;
 use td_alloc::{BudgetShared, BudgetVec};
 
 pub(crate) enum Continuation {
     Executing,
     Suspended(BudgetShared<SavedFrame>),
+    AwaitingReturn,
     Completed,
 }
 
@@ -23,7 +25,7 @@ pub(crate) struct SavedFrame {
     env_depth: u32,
     strict_class: bool,
     pc: u32,
-    value_reg: u32,
+    pub(super) value_reg: u32,
     mode_reg: u32,
 }
 
@@ -71,7 +73,7 @@ impl Engine {
             };
             Ok(BudgetShared::new(&heap.budget, saved)?)
         })?;
-        let Class::Continuation(state) = self.heap.class_mut(owner)? else {
+        let Class::Continuation(state, _) = self.heap.class_mut(owner)? else {
             return Err(fault());
         };
         *state = Continuation::Suspended(saved);
@@ -79,10 +81,33 @@ impl Engine {
     }
 
     pub(super) fn complete_frame(&mut self, owner: ObjRef) -> Result<(), Termination> {
-        let Class::Continuation(state) = self.heap.class_mut(owner)? else {
+        let Class::Continuation(state, _) = self.heap.class_mut(owner)? else {
             return Err(crate::heap::Fault::Corrupt.into());
         };
         *state = Continuation::Completed;
+        Ok(())
+    }
+
+    pub(super) fn abort_continuation(&mut self, owner: ObjRef) -> X<()> {
+        self.complete_frame(owner)?;
+        let Class::Continuation(_, requests) = self.heap.class_mut(owner)? else {
+            return Err(fault());
+        };
+        match *requests {
+            Requests::Function(p) => self.abandon_promise(p)?,
+            Requests::Pending { first, .. } => {
+                *requests = Requests::Idle;
+                let mut current = Some(first);
+                while let Some(request) = current {
+                    let Class::AsyncRequest(r) = self.heap.class(request)? else {
+                        return Err(fault());
+                    };
+                    current = r.next;
+                    self.abandon_promise(r.promise)?;
+                }
+            }
+            _ => {}
+        }
         Ok(())
     }
 
@@ -100,7 +125,7 @@ impl Engine {
         if self.heap.frames.len() >= MAX_FRAMES {
             return Err(self.throw(ErrorKind::Range, &[Piece::S("too much recursion")]));
         }
-        let Class::Continuation(Continuation::Suspended(saved)) = self.heap.class(owner)? else {
+        let Class::Continuation(Continuation::Suspended(saved), _) = self.heap.class(owner)? else {
             return Err(fault());
         };
         let saved = saved.try_clone().map_err(super::oom)?;
@@ -123,7 +148,7 @@ impl Engine {
             ret,
             construct: false,
         })?;
-        let Class::Continuation(state) = self.heap.class_mut(owner)? else {
+        let Class::Continuation(state, _) = self.heap.class_mut(owner)? else {
             return Err(fault());
         };
         *state = Continuation::Executing;
@@ -141,11 +166,16 @@ impl Engine {
 
     pub(super) fn new_generator(&mut self, h: &mut dyn Host, base: u32, stop: usize) -> X<Flow> {
         let callee = self.abs(base)?;
+        let (proto, requests) = if self.frame()?.code.kind.async_generator() {
+            (I::AsyncGeneratorProto, Requests::Idle)
+        } else {
+            (I::GeneratorProto, Requests::Direct)
+        };
         let owner = self.construct_from(
             h,
             callee,
-            I::GeneratorProto,
-            Class::Continuation(Continuation::Executing),
+            proto,
+            Class::Continuation(Continuation::Executing, requests),
         )?;
         self.frame_mut()?.continuation = Some(owner);
         self.save_frame(h, owner, NO_REG, NO_REG)?;
@@ -171,16 +201,16 @@ impl Engine {
         };
         let value = self.arg(a, 0)?;
         match self.heap.class(owner)? {
-            Class::Continuation(Continuation::Executing) => {
+            Class::Continuation(Continuation::Executing, Requests::Direct) => {
                 return Err(self.type_error("Generator is already executing"))
             }
-            Class::Continuation(Continuation::Suspended(f))
+            Class::Continuation(Continuation::Suspended(f), Requests::Direct)
                 if mode == FIN_NORMAL || f.value_reg != NO_REG =>
             {
                 self.restore_frame(h, owner, base, ret, value, mode)?;
                 return Ok(Entered::Frame);
             }
-            Class::Continuation(_) => self.complete_frame(owner)?,
+            Class::Continuation(_, Requests::Direct) => self.complete_frame(owner)?,
             _ => return Err(self.type_error("Incompatible generator receiver")),
         }
         if mode == FIN_THROW {

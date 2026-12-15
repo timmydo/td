@@ -48,9 +48,91 @@ impl Engine {
         self.set_intr(I::LastJob, last.into())
     }
 
-    pub(crate) fn clear_jobs(&mut self) -> X<()> {
-        self.set_intr(I::FirstJob, U)?;
-        self.set_intr(I::LastJob, U)
+    fn pop_job(&mut self, job: ObjRef) -> X<(ObjRef, Reaction)> {
+        let Record::Job {
+            promise,
+            reaction,
+            next,
+        } = self.promise_record(job)?
+        else {
+            return Err(fault());
+        };
+        self.set_intr(I::FirstJob, next.map_or(U, Value::from))?;
+        if next.is_none() {
+            self.set_intr(I::LastJob, U)?;
+        }
+        Ok((promise, reaction))
+    }
+
+    // Move dependent jobs onto the discard list without recursion or
+    // allocation. The promise stays pending. Only follow results whose
+    // sole producer we are discarding, never a user-supplied capability.
+    pub(crate) fn abandon_promise(&mut self, p: ObjRef) -> X<()> {
+        if let Record::Pending {
+            first: Some(first),
+            last: Some(last),
+        } = self.promise_record(p)?
+        {
+            *self.record_mut(p)? = Record::PENDING;
+            self.enqueue(first, last)?;
+        }
+        Ok(())
+    }
+
+    fn abandon_output(&mut self, reaction: Reaction) -> X<()> {
+        match reaction {
+            Reaction::AsyncFromSync { target, .. } => self.abandon_promise(target)?,
+            Reaction::Then {
+                intrinsic,
+                yes,
+                resolve,
+                ..
+            } => {
+                // The returned promise and the one adopting the source
+                // may both have waiting reactions.
+                if intrinsic {
+                    let f = resolve.object().ok_or_else(fault)?;
+                    if let Record::Function(
+                        _,
+                        Capture::Resolve {
+                            target: Some(p), ..
+                        },
+                    ) = self.promise_record(f)?
+                    {
+                        self.abandon_promise(p)?;
+                    }
+                }
+                if let Some(f) = yes.object() {
+                    if let Class::Promise(Record::Function(
+                        _,
+                        Capture::Resolve {
+                            target: Some(p),
+                            adoption: true,
+                        },
+                    )) = self.heap.class(f)?
+                    {
+                        self.abandon_promise(*p)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub(crate) fn abort_jobs(&mut self) -> X<()> {
+        while let Some(job) = self.intr(I::FirstJob)?.object() {
+            let (promise, reaction) = self.pop_job(job)?;
+            match reaction {
+                Reaction::Await(owner) | Reaction::AsyncReturn(owner) => {
+                    self.abort_continuation(owner)?
+                }
+                // Once invoked the thenable can retain its resolver.
+                Reaction::Thenable { .. } => self.abandon_promise(promise)?,
+                other => self.abandon_output(other)?,
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn drain_jobs(&mut self, h: &mut dyn Host) -> X<()> {
@@ -66,19 +148,7 @@ impl Engine {
             };
             self.checkpoint()?;
             self.charge(h, super::super::FUEL_CALL as u32)?;
-            let Record::Job {
-                promise,
-                reaction,
-                next,
-            } = self.promise_record(job)?
-            else {
-                return Err(fault());
-            };
-            if let Some(next) = next {
-                self.set_intr(I::FirstJob, next.into())?;
-            } else {
-                self.clear_jobs()?;
-            }
+            let (promise, reaction) = self.pop_job(job)?;
             let r = match reaction {
                 Reaction::AsyncFromSync {
                     target,
@@ -98,6 +168,13 @@ impl Engine {
                         let out = e.iterator_result(h, value, done)?;
                         e.resolve_promise(h, target, out)
                     }
+                }),
+                Reaction::AsyncReturn(owner) => self.rooted(|e| {
+                    e.tpush(job.into())?;
+                    let Record::Settled { value, rejected } = e.promise_record(promise)? else {
+                        return Err(fault());
+                    };
+                    e.complete_requests(h, owner, Some((value, rejected)))
                 }),
                 Reaction::Await(owner) => {
                     let Record::Settled { value, rejected } = self.promise_record(promise)? else {
@@ -126,6 +203,7 @@ impl Engine {
                     no,
                     resolve,
                     reject,
+                    ..
                 } => self.rooted(|e| {
                     e.tpush(job.into())?;
                     let Record::Settled { value, rejected } = e.promise_record(promise)? else {
@@ -149,6 +227,10 @@ impl Engine {
             // The job has no caller. Leave the script completion intact.
             match r {
                 Err(Abrupt::Throw) => self.heap.thrown = U,
+                Err(err @ Abrupt::Term(_)) => {
+                    self.abandon_output(reaction)?;
+                    return Err(err);
+                }
                 other => other?,
             }
         }
@@ -216,6 +298,10 @@ impl Engine {
                     let reason = core::mem::replace(&mut self.heap.thrown, U);
                     return self.reject_promise(h, p, reason);
                 }
+                Err(err @ Abrupt::Term(_)) => {
+                    self.abandon_promise(p)?;
+                    return Err(err);
+                }
                 Err(e) => return Err(e),
             };
             if self.callable(then)? {
@@ -264,8 +350,14 @@ impl Engine {
         Ok(f.into())
     }
 
-    fn resolving_functions(&mut self, p: ObjRef) -> X<Capability> {
-        let resolve = self.promise_function(N::PromiseFulfill, Capture::Resolve(Some(p)))?;
+    fn resolving_functions(&mut self, p: ObjRef, adoption: bool) -> X<Capability> {
+        let resolve = self.promise_function(
+            N::PromiseFulfill,
+            Capture::Resolve {
+                target: Some(p),
+                adoption,
+            },
+        )?;
         let reject = self.promise_function(
             N::PromiseFail,
             Capture::Reject(resolve.object().ok_or_else(fault)?),
@@ -282,7 +374,7 @@ impl Engine {
         if c == self.intr(I::PromiseCtor)? {
             let p = self.pending_promise()?;
             self.tpush(p.into())?;
-            return self.resolving_functions(p);
+            return self.resolving_functions(p, false);
         }
         if !self.constructor(h, c)? {
             return Err(self.type_error("Expected a promise constructor"));
@@ -318,11 +410,16 @@ impl Engine {
         executor: Value,
         receiver: Value,
     ) -> X<()> {
-        let cap = self.resolving_functions(p)?;
+        let adoption = self.is_native(executor, N::PromiseThen)?;
+        let cap = self.resolving_functions(p, adoption)?;
         match self.call(h, executor, receiver, &[cap.resolve, cap.reject]) {
             Err(Abrupt::Throw) => {
                 let reason = self.take_exception()?;
                 self.resolve_once(h, cap.resolve.object().ok_or_else(fault)?, reason, true)
+            }
+            Err(err @ Abrupt::Term(_)) if adoption => {
+                self.abandon_promise(p)?;
+                Err(err)
             }
             r => r.map(|_| ()),
         }
@@ -335,7 +432,9 @@ impl Engine {
         value: Value,
         reject: bool,
     ) -> X<()> {
-        let Record::Function(_, Capture::Resolve(slot)) = self.record_mut(resolve)? else {
+        let Record::Function(_, Capture::Resolve { target: slot, .. }) =
+            self.record_mut(resolve)?
+        else {
             return Err(fault());
         };
         if let Some(p) = slot.take() {
@@ -470,6 +569,7 @@ impl Engine {
                 self.attach_reaction(
                     p,
                     Reaction::Then {
+                        intrinsic: c == self.intr(I::PromiseCtor)?,
                         yes: x,
                         no: y,
                         resolve: cap.resolve,
@@ -511,7 +611,7 @@ impl Engine {
             return Err(fault());
         };
         match capture {
-            Capture::Resolve(_) => self.resolve_once(h, f, x, false)?,
+            Capture::Resolve { .. } => self.resolve_once(h, f, x, false)?,
             Capture::Reject(resolve) => self.resolve_once(h, resolve, x, true)?,
             Capture::Executor { resolve, reject } => {
                 if !resolve.is_undefined() || !reject.is_undefined() {

@@ -833,8 +833,7 @@ impl Parser<'_, '_> {
             Want::Assign { no_in } => {
                 let t = self.peek(REGEXP)?;
                 let start = t.span.start;
-                if is_word(&t, Word::Yield)
-                    && self.fn_ctx().is_some_and(|c| c.mode == Mode::Generator)
+                if is_word(&t, Word::Yield) && self.fn_ctx().is_some_and(|c| c.mode.is_generator())
                 {
                     self.bump();
                     let Some(ctx) = self.s.fns.last_mut() else {
@@ -1110,8 +1109,8 @@ impl Parser<'_, '_> {
                         params,
                         body,
                         strict: ctx.strict,
-                        generator: ctx.mode == Mode::Generator,
-                        is_async: ctx.mode == Mode::Async,
+                        generator: ctx.mode.is_generator(),
+                        is_async: ctx.mode.is_async(),
                     }),
                     start,
                 )
@@ -1411,8 +1410,8 @@ impl Parser<'_, '_> {
                         params,
                         body: list,
                         strict: ctx.strict,
-                        generator: ctx.mode == Mode::Generator,
-                        is_async: ctx.mode == Mode::Async,
+                        generator: ctx.mode.is_generator(),
+                        is_async: ctx.mode.is_async(),
                     }),
                     start,
                 )
@@ -1709,7 +1708,7 @@ impl Parser<'_, '_> {
         };
         let strict = self.strict();
         if self.fn_ctx().is_some_and(|c| {
-            c.mode == Mode::Generator && word == Word::Yield
+            c.mode.is_generator() && word == Word::Yield
                 || c.no_arguments && word == Word::Arguments
                 || c.await_reserved && word == Word::Await
         }) {
@@ -1990,7 +1989,7 @@ impl Parser<'_, '_> {
         if let Some(span) = parent.last_yield.filter(in_head).or_else(|| {
             parent
                 .last_await
-                .filter(|s| in_head(s) && (mode == Mode::Async || parent.mode == Mode::Async))
+                .filter(|s| in_head(s) && (mode.is_async() || parent.mode.is_async()))
         }) {
             return Self::fail(K::InvalidArrowParameters, span);
         }
@@ -2136,7 +2135,7 @@ impl Parser<'_, '_> {
                 escaped: false,
                 ..
             } => match w {
-                Word::Await if self.fn_ctx().is_some_and(|c| c.mode == Mode::Async) => {
+                Word::Await if self.fn_ctx().is_some_and(|c| c.mode.is_async()) => {
                     self.note_await(t.span)?;
                     Some(Prefix::Await)
                 }
@@ -2865,10 +2864,10 @@ impl Parser<'_, '_> {
         let t = self.peek(DIV)?;
         let name = if let TokenKind::Name { word, .. } = t.kind {
             // The expression's own name follows the inner grammar,
-            // unlike a declaration's name (§15.2, §15.5, §15.8).
+            // unlike a declaration's name (§15.2, §15.5, §15.6, §15.8).
             let atom = match word {
                 Some(Word::Await) if is_async => return Self::fail(K::Unexpected, t.span),
-                Some(Word::Yield) if matches!(mode, Mode::Generator | Mode::AsyncGenerator) => {
+                Some(Word::Yield) if mode.is_generator() => {
                     return Self::fail(K::Unexpected, t.span)
                 }
                 Some(Word::Await) | Some(Word::Yield)
@@ -2888,7 +2887,7 @@ impl Parser<'_, '_> {
     }
 
     /// A function's parameters and body, at its `(` (§15.1, §15.2,
-    /// §15.4, §15.5, §15.8).
+    /// §15.4, §15.5, §15.6, §15.8).
     fn function_rest(
         &mut self,
         kind: FunctionKind,
@@ -2897,15 +2896,6 @@ impl Parser<'_, '_> {
         mode: Mode,
     ) -> R<Step> {
         self.expect(Punct::LParen, DIV)?;
-        if mode == Mode::AsyncGenerator {
-            return Err(Self::not_supported(
-                Feature::Async,
-                Span {
-                    start,
-                    end: self.prev_end,
-                },
-            ));
-        }
         self.enter_function(Some(kind), name, mode)?;
         let base = self.stack_len()?;
         self.parameters(start, base, kind, name.map(|n| n.atom), false)
@@ -2966,7 +2956,7 @@ impl Parser<'_, '_> {
         let ctx = self.fn_ctx().ok_or_else(|| self.internal())?;
         if let Some(span) = ctx
             .last_yield
-            .or(ctx.last_await.filter(|_| ctx.mode == Mode::Async))
+            .or(ctx.last_await.filter(|_| ctx.mode.is_async()))
         {
             return Self::fail(K::Unexpected, span);
         }
@@ -3465,10 +3455,7 @@ impl Parser<'_, '_> {
         let t = self.peek(DIV)?;
         let asynchronous = is_word(&t, Word::Await);
         if asynchronous {
-            if !self
-                .fn_ctx()
-                .is_some_and(|c| matches!(c.mode, Mode::Async | Mode::AsyncGenerator))
-            {
+            if !self.fn_ctx().is_some_and(|c| c.mode.is_async()) {
                 return Err(self.unexpected(&t));
             }
             self.bump();

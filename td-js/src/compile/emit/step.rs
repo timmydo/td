@@ -463,6 +463,10 @@ impl Emitter<'_> {
                     Some(e) => self.add(W::Expr(e, t))?,
                     None => self.add_op(Op::LoadUndef, &[t])?,
                 }
+                if e.is_some() && self.async_generator()? {
+                    let mode = self.temp()?;
+                    self.await_value(t, mode)?;
+                }
                 self.add(W::Ret(t))?;
                 self.add(W::FreeTo(base))?;
             }
@@ -753,6 +757,43 @@ impl Emitter<'_> {
         }
         self.add(W::FreeTo(base))?;
         Ok(())
+    }
+
+    fn async_generator(&self) -> R<bool> {
+        Ok(self
+            .an
+            .funcs
+            .get(self.func as usize)
+            .ok_or(CompileError::Internal)?
+            .kind
+            .async_generator())
+    }
+
+    // A delegated yield resumes with the next request. Await a return
+    // input before forwarding it. A rejection, even a synchronous throw
+    // in PromiseResolve, goes to the delegate's throw method.
+    fn delegate_resume(&mut self, dst: u32, mode: u32, top: u32) -> R<()> {
+        let (start, catch) = (self.label()?, self.label()?);
+        self.add_op(Op::JumpIfInt, &[mode, FIN_RETURN, start])?;
+        self.add_op(Op::Jump, &[top])?;
+        self.add(W::Bind(start))?;
+        self.add_op(Op::Await, &[dst, mode])?;
+        self.add_op(Op::JumpIfInt, &[mode, FIN_THROW, top])?;
+        self.add_op(Op::LoadInt, &[mode, FIN_RETURN])?;
+        self.add_op(Op::Jump, &[top])?;
+        self.add(W::Bind(catch))?;
+        self.add(W::Handler {
+            start,
+            end: catch,
+            target: catch,
+            scope: self.state,
+        })?;
+        self.add_op(Op::Catch, &[dst])?;
+        if self.strict {
+            self.add_op(Op::StrictClass, &[])?;
+        }
+        self.add_op(Op::LoadInt, &[mode, FIN_THROW])?;
+        self.add_op(Op::Jump, &[top])
     }
 
     fn await_value(&mut self, value: u32, mode: u32) -> R<()> {
@@ -1269,6 +1310,7 @@ impl Emitter<'_> {
                 }
             }
             Kind::Yield { value, delegate } => {
+                let asynchronous = self.async_generator()?;
                 let mode = self.temp()?;
                 let done = self.label()?;
                 if let Some(e) = value {
@@ -1281,23 +1323,44 @@ impl Emitter<'_> {
                     // and an iterator result object otherwise (§15.5.5).
                     let (it, next) = (self.temp()?, self.temp()?);
                     let (top, finished) = (self.label()?, self.label()?);
-                    self.add_op(Op::IterStart, &[it, next, dst])?;
+                    let start = if asynchronous {
+                        Op::AsyncIterStart
+                    } else {
+                        Op::IterStart
+                    };
+                    self.add_op(start, &[it, next, dst])?;
                     self.add_op(Op::LoadUndef, &[dst])?;
                     self.add_op(Op::LoadInt, &[mode, FIN_NORMAL])?;
                     self.add(W::Bind(top))?;
                     self.add_op(Op::Delegate, &[it, next, dst, mode])?;
+                    if asynchronous {
+                        let completion = self.temp()?;
+                        self.await_value(dst, completion)?;
+                        self.add_op(Op::AsyncDelegateResult, &[dst, mode])?;
+                    }
                     self.add_op(Op::JumpIfInt, &[mode, FIN_NORMAL, done])?;
                     self.add_op(Op::JumpIfInt, &[mode, FIN_RETURN, finished])?;
-                    self.add_op(Op::YieldResult, &[dst, mode])?;
-                    self.add_op(Op::Jump, &[top])?;
+                    if asynchronous {
+                        self.add_op(Op::Yield, &[dst, mode])?;
+                        self.delegate_resume(dst, mode, top)?;
+                    } else {
+                        self.add_op(Op::YieldResult, &[dst, mode])?;
+                        self.add_op(Op::Jump, &[top])?;
+                    }
                     self.add(W::Bind(finished))?;
                 } else {
                     let returning = self.label()?;
+                    if asynchronous {
+                        self.await_value(dst, mode)?;
+                    }
                     self.add_op(Op::Yield, &[dst, mode])?;
                     self.add_op(Op::JumpIfInt, &[mode, FIN_NORMAL, done])?;
                     self.add_op(Op::JumpIfInt, &[mode, FIN_RETURN, returning])?;
                     self.add_op(Op::Throw, &[dst])?;
                     self.add(W::Bind(returning))?;
+                    if asynchronous {
+                        self.await_value(dst, mode)?;
+                    }
                 }
                 // A return exits any enclosing class expression.
                 if self.strict {

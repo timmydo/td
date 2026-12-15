@@ -12,6 +12,7 @@
 //! loop over the same stack, at most `MAX_NATIVE_DEPTH` deep; a slice
 //! only ends with no such loop below it.
 
+mod async_generators;
 mod builtins;
 mod classes;
 mod generators;
@@ -186,6 +187,8 @@ pub(crate) enum I {
     AsyncFromSyncIteratorProto,
     GeneratorProto,
     GeneratorFunctionProto,
+    AsyncGeneratorFunctionProto,
+    AsyncGeneratorProto,
     AsyncFunctionProto,
     ArrayIteratorProto,
     StringIteratorProto,
@@ -690,10 +693,11 @@ impl Engine {
     fn abort_task(&mut self) -> Result<(), Termination> {
         while let Some(frame) = self.heap.frames.pop() {
             if let Some(owner) = frame.continuation {
-                self.complete_frame(owner)?;
+                self.abort_continuation(owner)
+                    .map_err(|_| Termination::Fault(Fault::Corrupt))?;
             }
         }
-        self.clear_jobs()
+        self.abort_jobs()
             .map_err(|_| Termination::Fault(Fault::Corrupt))
     }
 
@@ -1112,8 +1116,8 @@ impl Engine {
                 };
                 let end = base.checked_add(nregs).ok_or_else(fault)?;
                 self.fit_registers(end)?;
-                // An expression in this frame cannot contain its own
-                // handler. An abrupt exit leaves any active class.
+                // Leaving a class ends strict evaluation. The internal
+                // yield* handler restores it if still inside the class.
                 self.frame_mut()?.strict_class = false;
                 self.frame_mut()?.pc = target;
                 // A handler at or before the throwing instruction is a back
@@ -1126,10 +1130,14 @@ impl Engine {
                 }
                 return Ok(Flow::Frame);
             }
+            if self.frame()?.code.kind.async_generator() && self.frame()?.continuation.is_some() {
+                let reason = core::mem::replace(&mut self.heap.thrown, Value::UNDEFINED);
+                return self.finish_async_generator(host, reason, true, stop);
+            }
             if let Some(owner) = self.frame()?.continuation {
                 self.complete_frame(owner)?;
             }
-            if self.frame()?.code.kind.is_async() {
+            if self.frame()?.code.kind.async_function() {
                 let promise = self.async_result()?;
                 self.reject_promise(host, promise, self.heap.thrown)?;
                 self.heap.thrown = Value::UNDEFINED;
@@ -1277,6 +1285,14 @@ impl Engine {
                     ) {
                         return self.resume_generator(host, n, &a, base, ret);
                     }
+                    if matches!(
+                        n,
+                        Native::AsyncGeneratorNext
+                            | Native::AsyncGeneratorReturn
+                            | Native::AsyncGeneratorThrow
+                    ) {
+                        return self.async_request(host, n, &a, base, ret);
+                    }
                     let v = self.call_native(host, id, a)?;
                     return Ok(Entered::Value(v));
                 }
@@ -1398,7 +1414,7 @@ impl Engine {
         if let Some(a) = arguments {
             self.set_abs(off(base, code.arguments_reg)?, a.into())?;
         }
-        if code.kind.is_async() {
+        if code.kind.async_function() {
             let promise = self.pending_promise()?;
             self.set_abs(off(at, code.nparams)?, promise.into())?;
         }
@@ -1824,6 +1840,7 @@ impl Engine {
             | Op::GeneratorStart
             | Op::Yield
             | Op::YieldResult
+            | Op::AsyncDelegateResult
             | Op::Delegate
             | Op::IterStart
             | Op::AsyncIterStart
@@ -2269,12 +2286,21 @@ impl Engine {
             Op::Await => {
                 let value = self.reg(base, a(0)?)?;
                 self.suspend_async(host, value, a(0)?, a(1)?)?;
-                return self.return_to_caller(self.async_result()?.into(), stop);
+                let promise = if code.kind.async_generator() {
+                    self.current_request(self.frame()?.continuation.ok_or_else(fault)?)?
+                        .promise
+                } else {
+                    self.async_result()?
+                };
+                return self.return_to_caller(promise.into(), stop);
             }
             Op::GeneratorStart => return self.new_generator(host, base, stop),
             Op::Yield | Op::YieldResult => {
                 let owner = self.frame()?.continuation.ok_or_else(fault)?;
                 let value = self.reg(base, a(0)?)?;
+                if code.kind.async_generator() {
+                    return self.async_yield(host, owner, a(0)?, a(1)?, stop);
+                }
                 let result = if op == Op::Yield {
                     self.iterator_result(host, value, false)?
                 } else {
@@ -2288,9 +2314,20 @@ impl Engine {
                 let next = self.reg(base, a(1)?)?;
                 let value = self.reg(base, a(2)?)?;
                 let mode = self.reg(base, a(3)?)?.as_int().ok_or_else(fault)?;
-                let (out, mode) = self.delegate(host, it, next, value, mode)?;
+                let (out, mode) = if code.kind.async_generator() {
+                    self.async_delegate(host, it, next, value, mode)?
+                } else {
+                    self.delegate(host, it, next, value, mode)?
+                };
                 self.set_reg(base, a(2)?, out)?;
                 self.set_reg(base, a(3)?, Value::int(mode))?;
+            }
+            Op::AsyncDelegateResult => {
+                let result = self.reg(base, a(0)?)?;
+                let mode = self.reg(base, a(1)?)?.as_int().ok_or_else(fault)?;
+                let (out, mode) = self.async_delegate_result(host, result, mode)?;
+                self.set_reg(base, a(0)?, out)?;
+                self.set_reg(base, a(1)?, Value::int(mode))?;
             }
             Op::Return => {
                 let v = self.reg(base, a(0)?)?;
@@ -2396,9 +2433,13 @@ impl Engine {
             let owner = match e.frame()?.continuation {
                 Some(owner) => owner,
                 None => {
-                    let owner = e
-                        .heap
-                        .alloc_class(None, Class::Continuation(Continuation::Executing))?;
+                    let owner = e.heap.alloc_class(
+                        None,
+                        Class::Continuation(
+                            Continuation::Executing,
+                            crate::heap::object::Requests::Function(e.async_result()?),
+                        ),
+                    )?;
                     e.frame_mut()?.continuation = Some(owner);
                     owner
                 }
@@ -2409,7 +2450,10 @@ impl Engine {
     }
 
     fn leave(&mut self, host: &mut dyn Host, v: Value, stop: usize) -> X<Flow> {
-        if self.frame()?.code.kind.is_async() {
+        if self.frame()?.code.kind.async_generator() {
+            return self.finish_async_generator(host, v, false, stop);
+        }
+        if self.frame()?.code.kind.async_function() {
             let promise = self.async_result()?;
             if let Some(owner) = self.frame()?.continuation {
                 self.complete_frame(owner)?;
@@ -2473,7 +2517,9 @@ impl Engine {
             _ => return Err(fault()),
         };
         let env = self.frame()?.env;
-        let proto = self.intr_obj(if kind.is_async() {
+        let proto = self.intr_obj(if kind.async_generator() {
+            I::AsyncGeneratorFunctionProto
+        } else if kind.is_async() {
             I::AsyncFunctionProto
         } else if kind.generator() {
             I::GeneratorFunctionProto
@@ -2499,7 +2545,9 @@ impl Engine {
         let key = PropertyKey::String(self.intr_atom(I::Name)?);
         self.heap.define_own(f, key, name, fixed)?;
         if kind == CodeKind::Normal || kind.generator() {
-            let object_proto = self.intr_obj(if kind.generator() {
+            let object_proto = self.intr_obj(if kind.async_generator() {
+                I::AsyncGeneratorProto
+            } else if kind.generator() {
                 I::GeneratorProto
             } else {
                 I::ObjectProto

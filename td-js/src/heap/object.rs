@@ -65,9 +65,30 @@ pub(crate) enum Iteration {
     String,
 }
 
+/// Only async generators have a queue. A pending queue includes the
+/// request currently executing or waiting on a promise.
+#[derive(Clone, Copy)]
+pub(crate) enum Requests {
+    Direct,
+    // A suspended async function has just one result, also needed if
+    // its owner loses the job that would have resumed it.
+    Function(ObjRef),
+    Idle,
+    Pending { first: ObjRef, last: ObjRef },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Request {
+    pub(crate) mode: i32,
+    pub(crate) value: Value,
+    pub(crate) promise: ObjRef,
+    pub(crate) next: Option<ObjRef>,
+}
+
 pub enum Class {
     Ordinary,
-    Continuation(crate::interp::Continuation),
+    Continuation(crate::interp::Continuation, Requests),
+    AsyncRequest(Request),
     /// A function's object: the environment it closes over and its code,
     /// a `Class::Code` object. One without code is no function.
     Closure {
@@ -484,6 +505,12 @@ impl Heap {
             Class::Bound { target, this, .. } => {
                 *first = Edge::Value(*target);
                 *second = Edge::Value(*this);
+            }
+            Class::Continuation(_, Requests::Function(p)) => *first = Edge::Value((*p).into()),
+            Class::AsyncRequest(request) => {
+                *first = Edge::Value(request.value);
+                *second = Edge::Value(request.promise.into());
+                *next_pin = Edge::Value(request.next.map_or(Value::UNDEFINED, Value::from));
             }
             Class::Promise(record) => {
                 let [a, b, c, d, e, f] = record.edges();

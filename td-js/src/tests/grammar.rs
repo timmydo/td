@@ -282,6 +282,27 @@ fn conditional_assignment_sequence() {
     );
 }
 
+// §15.6. Both grammar parameters apply in an async generator. Yield
+// takes an assignment expression while await takes a unary expression.
+#[test]
+fn async_generators() {
+    assert_eq!(
+        tree("async function* f(x){yield await x + 1; yield* await x}"),
+        "(script (async function* f (x) (expr (yield (+ (await x) 1))) (expr (yield* (await x)))))"
+    );
+    assert_eq!(
+        expr("(async function*(){return await (yield x)})"),
+        "(paren (async function-expr* () (return (await (paren (yield x))))))"
+    );
+    assert_eq!(
+        expr("({async *m(){yield\nawait x}})"),
+        "(paren (object (method-of m (async method* () (expr (yield _)) (expr (await x))))))"
+    );
+    let p = super::ok("async function *f(x){yield* await x} ({async *[k](){yield await f()}})");
+    let q = super::ok(&super::tree::print(&p));
+    assert!(super::tree::same(&p, p.root, &q, q.root));
+}
+
 // §15.8–15.9 Async functions, methods, arrow heads and await precedence.
 #[test]
 fn async_functions() {

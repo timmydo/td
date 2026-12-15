@@ -117,7 +117,6 @@ pub enum ParseErrorKind {
 /// "Stages", "Parser").
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Feature {
-    Async,
     Modules,
     /// The `with` statement.
     With,
@@ -131,7 +130,6 @@ impl Feature {
     #[must_use]
     pub fn message(self) -> &'static str {
         match self {
-            Feature::Async => "async generators are not supported yet",
             Feature::Modules => "modules are not supported yet",
             Feature::With => "with statements are not supported yet",
             Feature::AnnexB => "this legacy (Annex B) syntax is not supported yet",

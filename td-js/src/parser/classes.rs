@@ -288,7 +288,7 @@ impl Parser<'_, '_> {
                 }
             }
             if is_punct(&t, Punct::Star) {
-                e.mode = self.function_mode(e.mode == Mode::Async)?;
+                e.mode = self.function_mode(e.mode.is_async())?;
                 t = self.peek(DIV)?;
             }
             let key = match t.kind {

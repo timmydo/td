@@ -236,14 +236,36 @@ impl Heap {
                 }
                 return Ok(());
             }
-            Class::Continuation(crate::interp::Continuation::Suspended(f)) => {
-                let (code, env, eval, len) = (f.code_obj, f.env, f.eval, f.registers.len());
+            Class::AsyncRequest(r) => {
+                let (promise, value, next) = (r.promise, r.value, r.next);
+                if let Some(next) = next {
+                    self.mark_value(next.into())?;
+                }
+                ([promise.into(), value], 0)
+            }
+            Class::Continuation(state, requests) => {
+                let saved = match state {
+                    crate::interp::Continuation::Suspended(f) => {
+                        Some((f.code_obj, f.env, f.eval, f.registers.len()))
+                    }
+                    _ => None,
+                };
+                match *requests {
+                    super::object::Requests::Pending { first, last } => {
+                        self.mark_value(first.into())?;
+                        self.mark_value(last.into())?;
+                    }
+                    super::object::Requests::Function(p) => self.mark_value(p.into())?,
+                    _ => {}
+                }
+                let Some((code, env, eval, len)) = saved else {
+                    return Ok(());
+                };
                 for e in [env, eval].into_iter().flatten() {
                     self.mark_env(e)?;
                 }
                 ([code.into(), Value::UNDEFINED], len)
             }
-            Class::Continuation(_) => return Ok(()),
             Class::Arguments { env, .. } => {
                 if let Some(e) = *env {
                     self.mark_env(e)?;
@@ -284,7 +306,7 @@ impl Heap {
         }
         for i in 0..len {
             let value = match &self.objects.live_at(index).ok_or(Fault::Corrupt)?.class {
-                Class::Continuation(crate::interp::Continuation::Suspended(f)) => {
+                Class::Continuation(crate::interp::Continuation::Suspended(f), _) => {
                     f.registers.get(i).copied()
                 }
                 Class::ForIn { keys, .. } => keys.get(i).copied(),

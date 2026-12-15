@@ -159,7 +159,7 @@ fn validate(program: &Program, index: usize, budget: &Budget) -> V<()> {
     let nregs = unit.nregs;
     let incoming = REG_PARAMS
         .saturating_add(unit.nparams)
-        .saturating_add(u32::from(unit.kind.is_async()));
+        .saturating_add(u32::from(unit.kind.async_function()));
     if nregs > MAX_REGISTERS || nregs < incoming {
         return Err(Invalid::Bounds("registers"));
     }
@@ -229,6 +229,11 @@ fn validate(program: &Program, index: usize, budget: &Budget) -> V<()> {
                 | Op::AsyncIterUnpack
                 | Op::AsyncIterReturn
         ) && !unit.kind.is_async()
+        {
+            return Err(Invalid::Opcode(pc32));
+        }
+        if (op == Op::AsyncDelegateResult && !unit.kind.async_generator())
+            || (op == Op::YieldResult && unit.kind.async_generator())
         {
             return Err(Invalid::Opcode(pc32));
         }

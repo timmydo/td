@@ -525,7 +525,8 @@ impl Engine {
         }
         self.make_symbol_statics()?;
         self.make_iterators()?;
-        self.make_generators()?;
+        self.make_generators(false)?;
+        self.make_generators(true)?;
         self.make_function_proto(
             I::AsyncFunctionProto,
             Native::AsyncFunctionCtor,
@@ -651,31 +652,53 @@ impl Engine {
         Ok(p)
     }
 
-    fn make_generators(&mut self) -> X<()> {
-        let proto = self.make_function_proto(
-            I::GeneratorFunctionProto,
-            Native::GeneratorFunctionCtor,
-            "GeneratorFunction",
-        )?;
-        let iter = self
-            .heap
-            .alloc_object(Some(self.intr_obj(I::IteratorProto)?))?;
-        self.set_intr(I::GeneratorProto, iter.into())?;
+    fn make_generators(&mut self, asynchronous: bool) -> X<()> {
+        let (proto, parent, slot, name, methods) = if asynchronous {
+            (
+                self.make_function_proto(
+                    I::AsyncGeneratorFunctionProto,
+                    Native::AsyncGeneratorFunctionCtor,
+                    "AsyncGeneratorFunction",
+                )?,
+                I::AsyncIteratorProto,
+                I::AsyncGeneratorProto,
+                "AsyncGenerator",
+                [
+                    Native::AsyncGeneratorNext,
+                    Native::AsyncGeneratorReturn,
+                    Native::AsyncGeneratorThrow,
+                ],
+            )
+        } else {
+            (
+                self.make_function_proto(
+                    I::GeneratorFunctionProto,
+                    Native::GeneratorFunctionCtor,
+                    "GeneratorFunction",
+                )?,
+                I::IteratorProto,
+                I::GeneratorProto,
+                "Generator",
+                [
+                    Native::GeneratorNext,
+                    Native::GeneratorReturn,
+                    Native::GeneratorThrow,
+                ],
+            )
+        };
+        let iter = self.heap.alloc_object(Some(self.intr_obj(parent)?))?;
+        self.set_intr(slot, iter.into())?;
         let attrs = Attrs::new(Attrs::CONFIGURABLE);
         let key = PropertyKey::String(self.intr_atom(I::Prototype)?);
         self.heap.define_own(proto, key, iter.into(), attrs)?;
         let key = PropertyKey::String(self.intr_atom(I::Constructor)?);
         self.heap.define_own(iter, key, proto.into(), attrs)?;
-        for (name, n) in [
-            (I::Next, Native::GeneratorNext),
-            (I::Return, Native::GeneratorReturn),
-            (I::Throw, Native::GeneratorThrow),
-        ] {
-            let key = PropertyKey::String(self.intr_atom(name)?);
+        for (key, n) in [I::Next, I::Return, I::Throw].into_iter().zip(methods) {
+            let key = PropertyKey::String(self.intr_atom(key)?);
             self.put_native(iter, key, n, METHOD)?;
         }
         let key = self.key(K::Sym(I::SymToStringTag))?;
-        let tag = self.heap.intern_str("Generator")?;
+        let tag = self.heap.intern_str(name)?;
         self.heap.define_own(iter, key, tag.into(), attrs)?;
         Ok(())
     }

@@ -248,6 +248,8 @@ opcodes! {
     YieldResult = [Reg, Reg],
     /// Iterator, cached next, value and completion kind.
     Delegate = [Reg, Reg, Reg, Reg],
+    /// Interpret the awaited method result of an async yield*.
+    AsyncDelegateResult = [Reg, Reg],
     /// Operand and result, kind of the incoming completion.
     Await = [Reg, Reg],
     Return = [Reg],
@@ -319,6 +321,8 @@ pub enum CodeKind {
     Normal,
     Generator,
     GeneratorMethod,
+    AsyncGenerator,
+    AsyncGeneratorMethod,
     Async,
     AsyncArrow,
     AsyncMethod,
@@ -344,12 +348,18 @@ impl CodeKind {
         matches!(self, Self::Derived | Self::DefaultDerived)
     }
     pub fn generator(self) -> bool {
-        matches!(self, Self::Generator | Self::GeneratorMethod)
+        matches!(self, Self::Generator | Self::GeneratorMethod) || self.async_generator()
+    }
+    pub fn async_generator(self) -> bool {
+        matches!(self, Self::AsyncGenerator | Self::AsyncGeneratorMethod)
     }
     pub fn arrow(self) -> bool {
         matches!(self, Self::Arrow | Self::AsyncArrow)
     }
     pub fn is_async(self) -> bool {
+        self.async_function() || self.async_generator()
+    }
+    pub fn async_function(self) -> bool {
         matches!(self, Self::Async | Self::AsyncArrow | Self::AsyncMethod)
     }
     pub fn method(self) -> bool {
@@ -360,6 +370,7 @@ impl CodeKind {
                 | Self::AsyncArrow
                 | Self::Normal
                 | Self::Generator
+                | Self::AsyncGenerator
                 | Self::Async
         )
     }

@@ -5,9 +5,9 @@ for the core subset ("Parser"), the values, heap and collector
 ("Values and the heap", "Collection", "Strings"), and the compiler,
 validator and interpreter for the core subset ("Compiler",
 "Interpreter", "Bounded work", "The host") and the core built-ins
-("Built-ins"), classes, generators, promises, async functions and
-the test262 runner ("Testing") are built, each passage saying what
-is still to come.**
+("Built-ins"), classes, generators, promises, async functions,
+async generators, async iteration and the test262 runner ("Testing") are
+built, each passage saying what is still to come.**
 Every other passage states the target contract of td's own JavaScript
 engine and the web bindings td-web runs it through; "Stages" gives the
 order the parts land in and how large each is. A document that cites a
@@ -158,9 +158,9 @@ U+FEFF and the seventeen Zs space separators.
 
 The parser takes a Script (§16.1) of the core subset and gives a syntax
 tree: every statement of §14 but `with`;
-ordinary, generator and async function declarations, expressions and
-methods, ordinary and async arrows with either body, and getters
-and setters in object literals, each with parameters including
+ordinary, generator, async and async generator function declarations,
+expressions and methods, ordinary and async arrows with either body,
+and getters and setters in object literals, each with parameters including
 defaults and rest, and a trailing comma where allowed; class declarations and expressions (§15.7) with methods,
 fields and static blocks, private names and `super`; `var`, `let` and
 `const`; array and object destructuring in declarations, assignments,
@@ -279,12 +279,14 @@ break before the opening parenthesis can become an async arrow head
 when followed by `=>`. The parser checks for forbidden `await` in the
 parameters, including in defaults and computed keys. Their bodies
 admit `for await` with an `of` head (§14.7.5), including `async` as
-an assignment target. Nested functions have their own grammar.
+an assignment target. Async generators (§15.6) admit both `yield` and
+`await` in the body and neither in parameters. Nested functions have
+their own grammar.
 
 To come, each with the stage that parses it, refused until then as
-"not supported yet" with its span (`Feature`): async generators;
-modules, `import()` and `import.meta`; the `with`
-statement in sloppy code; and Annex B's syntax: function declarations
+"not supported yet" with its span (`Feature`): modules, `import()`
+and `import.meta`; the `with` statement in sloppy code; and Annex B's
+syntax: function declarations
 labelled or as an `if` statement's branch, duplicate function
 declarations in a sloppy block, a `var` redeclaring a catch parameter,
 and an initializer in a `for`-`in` head. Where the language refuses
@@ -313,8 +315,8 @@ and string iterators, promises and their resolving functions, and the
 engine's hidden objects no script value ever names: a function's
 compiled code, immutable once made and shared by its closures; an
 accessor property's getter and setter; a `for`-`in` enumeration's
-state, async-from-sync adapters, pending reactions, queued jobs and
-promise combinator records.
+state, async-from-sync adapters, async generator request queues,
+pending reactions, queued jobs and promise combinator records.
 Keeping code in the object arena lets a handle scope root it while it
 is installed. Each
 arena is a vector of slots under the heap's budget, each slot live,
@@ -687,11 +689,12 @@ throw goes through the surrounding handlers, a return through the
 compiler's existing return paths, including iterator close in
 destructuring and `for`-`of`, and any pending `finally`. A `yield*`
 loop caches the delegate's `next`, looks up `throw` or `return` as
-needed and forwards each unfinished result object unchanged. Calls
-to delegate methods share the native callback limit.
+needed and, for a synchronous generator, forwards each unfinished
+result object unchanged. Calls to delegate methods share the native
+callback limit.
 
-Each async call reserves a result promise in the register after its
-parameters before evaluating defaults. The call runs synchronously
+An async function or arrow reserves a result promise in the register
+after its parameters before evaluating defaults. It runs synchronously
 until it returns, throws or suspends at an `await`. A return resolves
 that promise, adopting thenables. An exception escaping the frame
 rejects it, including during parameter initialization. Both paths
@@ -704,6 +707,31 @@ a reaction to the awaited promise. The reaction restores the frame
 as a job even for a fulfilled promise. A rejection resumes with a
 throw at the await site, so ordinary handlers, iterator closing and
 pending `finally` completions apply.
+
+An async generator initializes its parameters synchronously like a
+generator. Each `next`, `return` or `throw` has its own result promise.
+A traced FIFO holds the active request across awaits and queues later
+ones, including calls from inside the generator. A plain yield awaits
+its value. An async `yield*` awaits each delegate method's result,
+then reads its `done` and `value` and yields or finishes accordingly.
+After a yield, a queued request can resume the frame in the same job.
+Resuming with a return awaits its input, so rejection throws at the
+yield site. A return expression also awaits before leaving enclosing
+handlers. Completion drains remaining requests in order, pausing to
+await each return value. The head leaves the queue before resolution,
+since the result's `then` getter can issue more requests. Cancelling a
+task completes an active generator or one whose queued resumption is
+discarded. Its abandoned requests stay unsettled. Later requests see
+the completed generator. Cleanup also discards dependent reactions on
+the engine's abandoned request and function results, adapter promises,
+unstarted thenable jobs and intrinsic `then` results. This includes
+adoption through the intrinsic `then`, where the resolver pair stays
+private. Cleanup splices these lists into the discarded job queue
+without allocation or recursion. It leaves externally controlled
+promises alone, including custom capabilities and resolvers a thenable
+could have retained. It does not infer abandonment across promise
+combinators. Other inputs may still settle a group. Where a required
+input never settles, the group and its waiters can remain pending.
 
 The operators follow ECMA-262 §7.1, §7.2 and §13 over the heap's
 values: ToPrimitive through OrdinaryToPrimitive, ToNumber with
@@ -827,6 +855,11 @@ As built:
   prototype inheriting the shared generator methods `next`, `return`
   and `throw`. These check the receiver and refuse re-entry while
   executing.
+- **AsyncGeneratorFunction** (§27.4) and async generators (§27.6).
+  The constructor follows the same compilation policy. These functions
+  are callable only. Their instances inherit from the async iterator
+  prototype through the shared async generator prototype. Its methods
+  reject the request promise on an incompatible receiver.
 - **Boolean** (§20.3), **Symbol** (§20.4: the constructor, `for`,
   `keyFor` over the GlobalSymbolRegistry, `toString`, `valueOf`,
   `description`, `@@toPrimitive`, `@@toStringTag`, and the thirteen
@@ -988,9 +1021,10 @@ to the task that forced it, counting toward its slices and
   function and scope in its tables, every inner function after its
   parent (installation goes last first), generator operations confined
   to generator code, await and async iteration confined to async
-  code, and the `arguments`
-  register past the fixed registers, incoming parameters and any
-  result promise. A parameter map
+  code, synchronous delegation yields confined to synchronous
+  generators, async delegation results confined to async generators, and
+  the `arguments` register past the fixed registers, incoming parameters
+  and any result promise. A parameter map
   index must be in range in sloppy code with simple parameters and
   an `arguments` register. It gives each reachable
   instruction one static scope state, the same however it is reached:
@@ -1029,8 +1063,8 @@ are seen. Promise jobs after a script returns or throws are part of
 its task, under its fuel, slices, deadline and `SLOW_TASK`, so a job
 that queues itself forever is a slow task like any. Promise handlers
 run as built-in callbacks. A slice may end between jobs or inside a
-resumed async function, with the script completion still rooted.
-The next job waits for that function to finish or await again.
+resumed async function or async generator, with the script completion
+still rooted. The next job waits for this one to finish or suspend.
 A regular expression's
 match keeps its backtracking state explicitly, so one out of fuel
 returns to the interpreter, which suspends at that instruction and

@@ -645,7 +645,13 @@ impl Declarer<'_> {
                     let b = self.declare_function(atom, node, !fun.generator && !fun.is_async)?;
                     *get_mut(&mut self.a.node_ref, node.0)? = b;
                 }
-                let ck = if fun.is_async {
+                let ck = if fun.is_async && fun.generator {
+                    if fun.kind == FunctionKind::Method {
+                        CodeKind::AsyncGeneratorMethod
+                    } else {
+                        CodeKind::AsyncGenerator
+                    }
+                } else if fun.is_async {
                     match fun.kind {
                         FunctionKind::Arrow | FunctionKind::ArrowExpression => CodeKind::AsyncArrow,
                         FunctionKind::Method => CodeKind::AsyncMethod,

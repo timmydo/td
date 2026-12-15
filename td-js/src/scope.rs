@@ -110,6 +110,16 @@ pub(crate) enum Mode {
     AsyncGenerator,
 }
 
+impl Mode {
+    pub(crate) fn is_generator(self) -> bool {
+        matches!(self, Self::Generator | Self::AsyncGenerator)
+    }
+
+    pub(crate) fn is_async(self) -> bool {
+        matches!(self, Self::Async | Self::AsyncGenerator)
+    }
+}
+
 /// One function being parsed, or the script.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FnCtx {
@@ -226,7 +236,7 @@ impl Parser<'_, '_> {
             mode,
             last_yield: None,
             last_await: None,
-            await_reserved: mode == Mode::Async
+            await_reserved: mode.is_async()
                 || kind == Some(FunctionKind::StaticBlock)
                 || kind == Some(FunctionKind::Field) && parent.is_some_and(|p| p.await_reserved),
             new_target,

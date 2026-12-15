@@ -301,17 +301,24 @@ impl Heap {
                         done,
                         close,
                     } => promise(target) && !(done && close.is_some()),
-                    Reaction::Await(o) => matches!(class(o), Some(Class::Continuation(_))),
+                    Reaction::Await(o) => matches!(class(o), Some(Class::Continuation(..))),
+                    Reaction::AsyncReturn(o) => matches!(
+                        class(o),
+                        Some(Class::Continuation(
+                            _,
+                            super::object::Requests::Pending { .. } | super::object::Requests::Idle
+                        ))
+                    ),
                     _ => true,
                 };
                 valid_owner && promise(p) && next.is_none_or(job)
             }
             Record::Group { values, .. } => matches!(class(values), Some(Class::Array { .. })),
             Record::Function(_, capture) => match capture {
-                Capture::Resolve(p) => p.is_none_or(promise),
+                Capture::Resolve { target, .. } => target.is_none_or(promise),
                 Capture::Reject(f) => matches!(
                     class(f),
-                    Some(Class::Promise(Record::Function(_, Capture::Resolve(_))))
+                    Some(Class::Promise(Record::Function(_, Capture::Resolve { .. })))
                 ),
                 Capture::Element { group, .. } => {
                     matches!(class(group), Some(Class::Promise(Record::Group { .. })))
@@ -335,7 +342,50 @@ impl Heap {
                 }
                 self.verify_promise(*r, index)?;
             }
-            Class::Continuation(crate::interp::Continuation::Suspended(f)) => {
+            Class::AsyncRequest(r) => {
+                self.live_value(r.value, "generator input", index)?;
+                if !matches!(
+                    self.objects.get(r.promise.0).map(|o| &o.class),
+                    Some(Class::Promise(
+                        Record::Pending { .. } | Record::Settled { .. }
+                    ))
+                ) {
+                    return fail("generator request promise", index);
+                }
+                if let Some(n) = r.next {
+                    if !matches!(
+                        self.objects.get(n.0).map(|o| &o.class),
+                        Some(Class::AsyncRequest(_))
+                    ) {
+                        return fail("generator request link", index);
+                    }
+                }
+            }
+            Class::Continuation(state, requests) => {
+                if let super::object::Requests::Function(p) = *requests {
+                    if !matches!(
+                        self.objects.get(p.0).map(|o| &o.class),
+                        Some(Class::Promise(
+                            Record::Pending { .. } | Record::Settled { .. }
+                        ))
+                    ) {
+                        return fail("async result promise", index);
+                    }
+                }
+                if let super::object::Requests::Pending { first, last } = *requests {
+                    if !matches!(
+                        self.objects.get(first.0).map(|o| &o.class),
+                        Some(Class::AsyncRequest(_))
+                    ) || !matches!(
+                        self.objects.get(last.0).map(|o| &o.class),
+                        Some(Class::AsyncRequest(r)) if r.next.is_none()
+                    ) {
+                        return fail("generator request queue", index);
+                    }
+                }
+                let crate::interp::Continuation::Suspended(f) = state else {
+                    return Ok(());
+                };
                 if !self.is_code(f.code_obj) {
                     return fail("suspended code", index);
                 }
@@ -346,7 +396,6 @@ impl Heap {
                     self.live_value(v, "suspended register", index)?;
                 }
             }
-            Class::Continuation(_) => {}
             Class::Arguments { env, slots, links } => {
                 if slots.iter().flatten().count() != *links as usize
                     || env.is_some() != (*links != 0)

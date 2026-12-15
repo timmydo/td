@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 
 mod async_fn;
+mod async_generators;
 mod async_iterator;
 mod builtins;
 mod classes;

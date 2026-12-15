@@ -111,15 +111,10 @@ fn invalid_class_elements() {
         "async\nm(){}",
         "async #m(){return await this.x}",
         "static async constructor(){}",
+        "async *m(){yield await super.n()}",
+        "static async *#m(){yield* await this.x}",
     ] {
         super::ok(&format!("class C{{{s}}}"));
-    }
-    for s in ["async *m(){}", "static async *#m(){}"] {
-        let src = format!("class C{{{s}}}");
-        assert!(
-            matches!(super::err(&src), crate::ParseErrorKind::NotSupported(_)),
-            "{src}"
-        );
     }
 }
 

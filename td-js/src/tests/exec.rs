@@ -655,6 +655,39 @@ fn validator_checks_async_registers_and_code_kind() {
     assert_eq!(validate(&p), Err(Invalid::Bounds("registers")));
 }
 
+#[test]
+fn validator_checks_async_generators() {
+    use crate::bytecode::REG_PARAMS;
+    let (_b, _e, mut p) = fresh("async function* f(x) { yield* arguments[0] }");
+    assert_eq!(validate(&p), Ok(()));
+    let incoming = REG_PARAMS + p.units[1].nparams;
+    p.units[1].arguments_reg = incoming;
+    assert_eq!(validate(&p), Ok(()));
+    p.units[1].arguments_reg -= 1;
+    assert_eq!(validate(&p), Err(Invalid::Bounds("arguments register")));
+    p.units[1].nregs = incoming - 1;
+    assert_eq!(validate(&p), Err(Invalid::Bounds("registers")));
+
+    for (src, from, to) in [
+        (
+            "async function f(){await 1}",
+            Op::Await,
+            Op::AsyncDelegateResult,
+        ),
+        ("function* f(){yield 1}", Op::Yield, Op::AsyncDelegateResult),
+        ("async function* f(){yield 1}", Op::Yield, Op::YieldResult),
+    ] {
+        let (_b, _e, mut p) = fresh(src);
+        let u = &mut p.units[1];
+        let (pc, _) = starts(&u.ops)
+            .into_iter()
+            .find(|&(_, o)| o == from)
+            .unwrap();
+        u.ops[pc] = to as u8;
+        assert_eq!(validate(&p), Err(Invalid::Opcode(pc as u32)));
+    }
+}
+
 const VALIDATED: &str = "
     var g = 1;
     function outer(a) {
