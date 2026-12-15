@@ -3075,7 +3075,8 @@ supplies the socket, clock values and unlimited attempts. A failed reservation d
 prefix and reports an out-of-memory error. Only a
 handler that asks for a picture receives one; decoding is the
 handler's, the toolkit holding no image format. Both
-transfers follow `td_widgets::window::Turn`. It schedules a poll, a
+transfers follow `td_widgets::window::Turn`. The no_std session implements
+`TurnTarget` over the host clock, repeat and wait operations. Each turn schedules a poll, a
 paste, a send, an idle turn's repeat and finally the wait calculation.
 A busy turn steps only expired transfers. Closing the window stops that
 sequence and skips the redraw query. The wait is at least one millisecond

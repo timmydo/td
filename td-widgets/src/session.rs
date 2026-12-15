@@ -2,7 +2,8 @@
 use crate::clipboard::{Cancel, ClipboardEvent, Device, Transfers, WindowClipboard};
 use crate::transfer::Source;
 use crate::window::{
-    finish_callback, Action, Clipboard, Control, Flow, Handler, Input, PointerContext, Turn, View,
+    finish_callback, Action, Clipboard, Control, Flow, Handler, Input, PointerContext, Turn,
+    TurnTarget, View,
 };
 use td_keyboard::keyboard::Held;
 use td_std::{string::String, vec::Vec};
@@ -38,6 +39,13 @@ pub trait Reader<E> {
 pub trait Host:
     Device<Outgoing: Destination, Incoming: Reader<<Self as Device>::Error>> + Control
 {
+    fn wait_ms(&self, now: u64) -> u64;
+    fn set_wait(&mut self, millis: u64);
+    fn repeat_chord_into<'a>(
+        &mut self,
+        now: u64,
+        storage: &'a mut [u8; td_keyboard::keyboard::KEY_BYTES],
+    ) -> Result<Option<&'a str>>;
     fn arm(&mut self, key: u32, now: u64);
     fn cancel_repeat(&mut self);
     fn pointer_state(&self) -> (bool, Held);
@@ -81,7 +89,7 @@ impl<H: Handler, C: Host> Session<'_, H, C> {
     }
 
     /// Take the same requests after input and after polling.
-    pub fn after_handler(&mut self, flow: Flow, result: Result<()>) -> Result<()> {
+    fn after_handler(&mut self, flow: Flow, result: Result<()>) -> Result<()> {
         if finish_callback(
             self.client,
             self.handler,
@@ -100,30 +108,6 @@ impl<H: Handler, C: Host> Session<'_, H, C> {
             event,
             |right, text| C::Outgoing::begin(right, text, self.clock),
             C::Outgoing::cancel,
-            |why| self.handler.notice(why),
-        );
-    }
-
-    pub fn receive_paste(&mut self, now: u64, turn: Turn) -> Result<()> {
-        match self.board.paste.receive(
-            turn,
-            self.view.focused(),
-            |incoming| incoming.expired(now),
-            |incoming| incoming.read_step(self.storage, now),
-            C::Incoming::into_bytes,
-        ) {
-            Ok(None) => {}
-            Ok(Some(payload)) => self.deliver(payload.input())?,
-            Err(notice) => self.handler.notice(notice.render(&mut [0; 128])),
-        }
-        Ok(())
-    }
-
-    pub fn send_copy(&mut self, now: u64, turn: Turn) {
-        self.board.write(
-            turn,
-            |outgoing| outgoing.expired(now),
-            |outgoing| outgoing.step(now),
             |why| self.handler.notice(why),
         );
     }
@@ -236,6 +220,59 @@ impl<H: Handler, C: Host> Session<'_, H, C> {
     }
 }
 
+impl<H: Handler, C: Host> TurnTarget for Session<'_, H, C> {
+    fn closed(&self) -> bool {
+        self.client.closed()
+    }
+
+    fn poll(&mut self, now: u64) -> Result<()> {
+        let flow = self.handler.poll(now);
+        self.after_handler(flow, Ok(()))
+    }
+
+    fn schedule_wait(&mut self, now: u64) {
+        let wait = Turn::wait_ms(
+            self.client.wait_ms(now),
+            self.handler.wait_ms(now),
+            self.board.pending(),
+        );
+        self.client.set_wait(wait);
+    }
+
+    fn receive_paste(&mut self, now: u64, turn: Turn) -> Result<()> {
+        match self.board.paste.receive(
+            turn,
+            self.view.focused(),
+            |incoming| incoming.expired(now),
+            |incoming| incoming.read_step(self.storage, now),
+            C::Incoming::into_bytes,
+        ) {
+            Ok(None) => {}
+            Ok(Some(payload)) => self.deliver(payload.input())?,
+            Err(notice) => self.handler.notice(notice.render(&mut [0; 128])),
+        }
+        Ok(())
+    }
+
+    fn send_copy(&mut self, now: u64, turn: Turn) {
+        self.board.write(
+            turn,
+            |outgoing| outgoing.expired(now),
+            |outgoing| outgoing.step(now),
+            |why| self.handler.notice(why),
+        );
+    }
+
+    fn repeat_key(&mut self, now: u64) -> Result<()> {
+        let mut storage = [0; td_keyboard::keyboard::KEY_BYTES];
+        if let Some(chord) = self.client.repeat_chord_into(now, &mut storage)? {
+            let action = self.view.repeat_key(chord);
+            self.act(action)?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,6 +284,8 @@ mod tests {
         closed: bool,
         serials: Vec<u32>,
         armed: Option<(u32, u64)>,
+        waits: Vec<u64>,
+        repeats: usize,
     }
 
     impl Device for Display {
@@ -341,6 +380,20 @@ mod tests {
         }
     }
     impl Host for Display {
+        fn wait_ms(&self, _: u64) -> u64 {
+            100
+        }
+        fn set_wait(&mut self, millis: u64) {
+            self.waits.push(millis);
+        }
+        fn repeat_chord_into<'a>(
+            &mut self,
+            _: u64,
+            _: &'a mut [u8; td_keyboard::keyboard::KEY_BYTES],
+        ) -> Result<Option<&'a str>> {
+            self.repeats += 1;
+            Ok(Some("a"))
+        }
         fn arm(&mut self, key: u32, now: u64) {
             self.armed = Some((key, now));
         }
@@ -394,6 +447,13 @@ mod tests {
                     self.calls.push("key");
                     assert_eq!(clipboard.copy("copy".into()), Ok(()));
                 }
+                Input::Key { repeat: true, .. } => {
+                    assert_eq!(
+                        clipboard.copy("copy".into()),
+                        Err(crate::clipboard::Refusal::NoSerial)
+                    );
+                    self.calls.push("repeat");
+                }
                 Input::Paste(text) => {
                     assert_eq!(text, "text");
                     assert!(!clipboard.pasting());
@@ -423,6 +483,27 @@ mod tests {
             clock: 27,
             storage: &storage,
             theme: &mut (),
+        })
+    }
+
+    #[test]
+    fn a_pending_paste_caps_the_busy_wait_then_precedes_idle_repeat() -> Result<()> {
+        run(|window| {
+            let focus = window.view.focus(true);
+            window.act(focus)?;
+            window.deliver_with(None, |_, clipboard| {
+                assert_eq!(clipboard.paste(), Ok(()));
+                Flow::Continue
+            })?;
+            Turn::Busy.finish(window, 27)?;
+            assert_eq!(window.client.waits, [10]);
+            assert_eq!(window.client.repeats, 0);
+            window.clock = 29;
+            Turn::Idle.finish(window, 29)?;
+            assert_eq!(window.handler.calls, ["input", "paste", "repeat"]);
+            assert_eq!(window.client.repeats, 1);
+            assert_eq!(window.client.waits, [10, 55]);
+            Ok(())
         })
     }
 

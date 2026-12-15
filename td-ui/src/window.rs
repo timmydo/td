@@ -30,7 +30,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 use td_widgets::clipboard::{Access, Cancel, Device, StartError, Transfers};
 use td_widgets::session::{Destination, Host, Reader, Session, Themes};
-use td_widgets::window::{Action, Presenter, Submission, Turn, TurnTarget, View};
+use td_widgets::window::{Action, Presenter, Submission, Turn, View};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -152,6 +152,19 @@ impl Themes for Kept {
 }
 
 impl Host for Client<Object> {
+    fn wait_ms(&self, now: u64) -> u64 {
+        Client::wait_ms(self, now)
+    }
+    fn set_wait(&mut self, millis: u64) {
+        self.connection().set_wait(Duration::from_millis(millis));
+    }
+    fn repeat_chord_into<'a>(
+        &mut self,
+        now: u64,
+        storage: &'a mut [u8; crate::keyboard::KEY_BYTES],
+    ) -> Result<Option<&'a str>> {
+        Client::repeat_chord_into(self, now, storage)
+    }
     fn arm(&mut self, key: u32, now: u64) {
         Client::arm(self, key, now);
     }
@@ -296,45 +309,6 @@ impl<'h, H: Handler> Window<'h, H> {
     }
 }
 
-impl<H: Handler> TurnTarget for Window<'_, H> {
-    fn closed(&self) -> bool {
-        self.client.closed()
-    }
-
-    fn poll(&mut self, now: u64) -> Result<()> {
-        let flow = self.handler.poll(now);
-        self.session().after_handler(flow, Ok(()))
-    }
-
-    fn schedule_wait(&mut self, now: u64) {
-        let wait = Turn::wait_ms(
-            self.client.wait_ms(now),
-            self.handler.wait_ms(now),
-            self.board.pending(),
-        );
-        self.client
-            .connection()
-            .set_wait(Duration::from_millis(wait));
-    }
-
-    fn receive_paste(&mut self, now: u64, turn: Turn) -> Result<()> {
-        self.session().receive_paste(now, turn)
-    }
-
-    fn send_copy(&mut self, now: u64, turn: Turn) {
-        self.session().send_copy(now, turn);
-    }
-
-    fn repeat_key(&mut self, now: u64) -> Result<()> {
-        let mut storage = [0; crate::keyboard::KEY_BYTES];
-        if let Some(chord) = self.client.repeat_chord_into(now, &mut storage)? {
-            let action = self.view.repeat_key(chord);
-            self.act(action)?;
-        }
-        Ok(())
-    }
-}
-
 impl<H: Handler> App for Window<'_, H> {
     type Tag = Object;
 
@@ -423,7 +397,7 @@ impl<H: Handler> App for Window<'_, H> {
     fn end_turn(&mut self, now: u64, idle: bool) -> Result<()> {
         self.clock = now;
         let turn = if idle { Turn::Idle } else { Turn::Busy };
-        turn.finish(self, now)
+        turn.finish(&mut self.session(), now)
     }
 
     fn draw(&mut self) -> Result<()> {
