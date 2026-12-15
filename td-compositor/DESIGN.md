@@ -1163,8 +1163,9 @@ can therefore catch up even if its last contents predate the current window.
 Initial, deferred, failed and whole-output paints require the full scene,
 as do compositor overlays, drag hints and private screens.
 
-A paint owed only by refilled client commits (see the wl_shm passage)
-redraws only their damage. Each such commit maps its buffer damage
+A paint owed only by wl_shm refills, in-place dmabuf swaps and landed
+dmabuf copies redraws only their damage. A swap adds no damage until
+the copy lands. Each update maps its buffer damage
 through every layer its surface is drawn as onto the output
 (`Scene::damage_on_output`) and adds it to `Runtime::owed_clip`. Every
 other request for a paint — `repaint`, `defer_repaint`, an ordinary
@@ -2672,10 +2673,15 @@ it draws a copy's bytes (`copier.rs`).
   surface had no snapshot of the same geometry to carry over, and after a
   failed copy.
 - **What is shown meanwhile.** A dmabuf replacing a surface of the same
-  geometry takes over its pixels — a dmabuf's snapshot moved, a copy's
-  bytes duplicated once — and shows them until its own copy lands, so a
+  geometry takes over its pixels and shows them until its own copy lands, so a
   client whose copy is outstanding or failed shows its last copied
   snapshot. With none, the renderer draws the placeholder above.
+  With a landed snapshot and unchanged dmabuf dimensions, format and
+  allocation size, the scene keeps the snapshot and replaces the buffer
+  and lease in place. The commit settles as an empty refill, preserving
+  its paint epoch and any other damage. The worker's landing owes the
+  pixel damage. Other replacements move a matching snapshot or duplicate
+  a shared memory surface's bytes once and settle through the usual store.
 - **A copy in flight** for the dmabuf a new one replaces lands in the new
   one, since the new buffer's damage was drawn against that frame; once a
   copy's buffer or a detach has come between, the surface's stream starts

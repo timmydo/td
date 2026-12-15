@@ -528,9 +528,9 @@ impl Deref for HeldDmabuf {
     }
 }
 
-/// What a committed buffer became: a surface of its own, or new bytes in
-/// the surface the scene already holds (`Surface::refill_target`) within
-/// the damage, in buffer pixels, that the refill read. It lives on the
+/// What a committed buffer became: a surface of its own or an in-place
+/// update with damage in buffer pixels. A dmabuf keeping its snapshot
+/// has no pixel damage until its copy lands. It lives on the
 /// stack for one commit, so the larger variant is held by value.
 #[allow(clippy::large_enum_variant)]
 pub enum Contents {
@@ -625,6 +625,29 @@ impl Surface {
             SurfaceBuffer::Shm(_) => false,
             SurfaceBuffer::Dmabuf(held) => held.snapshot.is_some(),
         }
+    }
+
+    /// Switch the backing and lease in place only when the scene charge
+    /// and the interpretation of the retained snapshot stay the same.
+    pub(crate) fn replace_dmabuf(
+        &mut self,
+        buffer: &Arc<DmabufBuffer>,
+        lease: Option<&Arc<LeaseToken>>,
+    ) -> bool {
+        let SurfaceBuffer::Dmabuf(held) = &mut self.buffer else {
+            return false;
+        };
+        if held.snapshot.is_none()
+            || held.width != buffer.width
+            || held.height != buffer.height
+            || held.fourcc != buffer.fourcc
+            || held.device_bytes != buffer.device_bytes
+        {
+            return false;
+        }
+        held.buffer = Arc::clone(buffer);
+        held.lease = lease.map(Arc::clone);
+        true
     }
 
     /// The pixels a dmabuf of `width` by `height` replacing this surface
@@ -1304,6 +1327,38 @@ mod tests {
         let mut copy = Surface::from_shm_pixels(2, 2, vec![5; 16], SHM_XRGB8888).unwrap();
         assert_eq!(copy.take_pixels_for(2, 2), Some(vec![5; 16]));
         assert_eq!(copy.linear_bytes(), Some(&[5u8; 16][..]));
+    }
+
+    #[test]
+    fn a_dmabuf_swap_preserves_snapshot_interpretation_and_charge() {
+        let make = |w, h, format, size| {
+            Arc::new(dmabuf(w, h, format, DRM_FORMAT_MOD_LINEAR, one(plane(0, 8, size))).unwrap())
+        };
+        let first = make(2, 2, DRM_FORMAT_XRGB8888, 64);
+        let second = make(2, 2, DRM_FORMAT_XRGB8888, 64);
+        let old = Arc::new(LeaseToken);
+        let new = Arc::new(LeaseToken);
+        let mut surface = Surface::dmabuf(Arc::clone(&first), Some(Arc::clone(&old)));
+        assert!(!surface.replace_dmabuf(&second, Some(&new)));
+        *surface.snapshot_target(2, 2).unwrap().0 = Some(vec![3; 16]);
+        for other in [
+            make(2, 2, DRM_FORMAT_ARGB8888, 64),
+            make(2, 2, DRM_FORMAT_XRGB8888, 128),
+            make(1, 2, DRM_FORMAT_XRGB8888, 64),
+            make(2, 1, DRM_FORMAT_XRGB8888, 64),
+        ] {
+            assert!(!surface.replace_dmabuf(&other, Some(&new)));
+            let (buffer, lease) = surface.held_dmabuf().unwrap();
+            assert!(Arc::ptr_eq(&buffer, &first));
+            assert!(Arc::ptr_eq(&lease.unwrap(), &old));
+        }
+        let charge = surface.charge();
+        assert!(surface.replace_dmabuf(&second, Some(&new)));
+        let (buffer, lease) = surface.held_dmabuf().unwrap();
+        assert!(Arc::ptr_eq(&buffer, &second));
+        assert!(Arc::ptr_eq(&lease.unwrap(), &new));
+        assert_eq!(surface.charge(), charge);
+        assert_eq!(surface.linear_bytes().unwrap(), &[3; 16]);
     }
 
     #[test]

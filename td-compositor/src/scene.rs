@@ -1663,10 +1663,9 @@ impl Scene {
         self.surfaces.get(&key)
     }
 
-    /// The same, to read a dmabuf's landed copy into its snapshot or move
-    /// that snapshot to the dmabuf replacing it. Neither changes what the
-    /// surface is charged: a dmabuf's charge counts its snapshot whether or
-    /// not one has landed.
+    /// The same, to fill or move a dmabuf snapshot, or replace the backing
+    /// and lease in place. The charge always includes the snapshot, and
+    /// an in-place replacement must preserve the charge.
     pub(crate) fn surface_mut(&mut self, key: SurfaceKey) -> Option<&mut Surface> {
         self.surfaces.get_mut(&key)
     }

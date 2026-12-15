@@ -2000,7 +2000,9 @@ impl Runtime {
     /// the commit's `damage`. The copy reads the whole buffer when nothing
     /// was carried over, when an expired fence owes a whole read, or when
     /// the commit named no damage or damage as large as the buffer; damage
-    /// wholly outside the buffer copies nothing.
+    /// wholly outside the buffer copies nothing. With a landed snapshot
+    /// and unchanged geometry, format and charge, the swap happens in
+    /// place and owes no pixel damage until the copy lands.
     pub(crate) fn dmabuf_contents(
         &mut self,
         key: SurfaceKey,
@@ -2010,14 +2012,27 @@ impl Runtime {
     ) -> Contents {
         let (width, height) = (buffer.width(), buffer.height());
         // A dismissed popup keeps what it showed: nothing is taken from it.
-        let previous = (!self.popup_dismissed(key))
+        let mut previous = (!self.popup_dismissed(key))
             .then(|| self.scene.surface_mut(key))
             .flatten();
         // A copy still in flight for a dmabuf this one replaces lands in
         // this one, since the damage here was drawn against that frame;
         // after anything else it would land stale pixels.
         let fresh = !previous.as_ref().is_some_and(|surface| surface.is_dmabuf());
-        let carried = previous.and_then(|surface| surface.take_pixels_for(width, height));
+        let (contents, has_pixels) = if previous
+            .as_mut()
+            .is_some_and(|surface| surface.replace_dmabuf(buffer, lease))
+        {
+            // The copy's landing owes the damage. This commit still owes
+            // its paint epoch, including any other changes in the batch.
+            (Contents::Refilled(DamageRegion::default()), true)
+        } else {
+            let carried = previous.and_then(|surface| surface.take_pixels_for(width, height));
+            let surface =
+                Surface::dmabuf_showing(Arc::clone(buffer), lease.map(Arc::clone), carried);
+            let has_pixels = surface.has_snapshot();
+            (Contents::Copied(surface), has_pixels)
+        };
         let owed = self.take_read_whole(key);
         let clipped = damage.clipped(width, height);
         let area = u64::try_from(width)
@@ -2027,15 +2042,11 @@ impl Runtime {
             .rects()
             .iter()
             .fold(0u64, |sum, rect| sum.saturating_add(rect.area()));
-        let whole = owed || carried.is_none() || damage.is_empty() || damaged >= area;
+        let whole = owed || !has_pixels || damage.is_empty() || damaged >= area;
         if whole || !clipped.is_empty() {
             self.queue_copy(key, &clipped, whole, fresh);
         }
-        Contents::Copied(Surface::dmabuf_showing(
-            Arc::clone(buffer),
-            lease.map(Arc::clone),
-            carried,
-        ))
+        contents
     }
 
     /// Queue a copy of the dmabuf `key` shows: `damage` joins the pending
@@ -13751,6 +13762,85 @@ mod tests {
         runtime
             .apply_contents(key, Some(Contents::Refilled(damage)), None, None)
             .unwrap();
+    }
+
+    #[test]
+    fn a_replacement_dmabuf_damages_the_output_only_when_its_copy_lands() {
+        use crate::buffer::DmabufBuffer;
+        let dir = crate::temp_dir::TempDir::new("td-runtime-dmabuf-clip").unwrap();
+        let fb = Framebuffer::test_file(&dir.path().join("fb"), 240, 240, 240 * 4).unwrap();
+        let runtime = Mutex::new(Runtime::new(fb));
+        let key = SurfaceKey {
+            client: 1,
+            object: 4,
+        };
+        let make = |value| {
+            let path = dir.path().join(format!("plane-{value}"));
+            std::fs::write(&path, vec![value; 100 * 100 * 4]).unwrap();
+            Arc::new(DmabufBuffer::over_file(
+                100,
+                100,
+                std::fs::File::open(path).unwrap(),
+            ))
+        };
+        let mut copier = crate::copier::FileCopier::default();
+        let copy = |copier: &mut crate::copier::FileCopier| {
+            assert_eq!(
+                crate::copier::copy_once(&runtime, key.client, copier).unwrap(),
+                crate::copier::Turn::Copied
+            );
+        };
+        let first = make(11);
+        let second = make(27);
+        let ceiling = BufferCeiling {
+            host_bytes: usize::MAX,
+            device_bytes: usize::MAX,
+        };
+        {
+            let mut rt = runtime.lock().unwrap();
+            rt.register_client_resources(key.client, Arc::new(ClientResourceHighWater::default()))
+                .unwrap();
+            let token = rt
+                .lease_dmabuf(key.client, 60, 7, first.charge(), ceiling)
+                .unwrap();
+            let contents = rt.dmabuf_contents(key, &first, Some(&token), &DamageRegion::default());
+            rt.apply_contents(key, Some(contents), None, None).unwrap();
+        }
+        copy(&mut copier);
+        {
+            let mut rt = runtime.lock().unwrap();
+            assert_eq!(rt.clipped_paints, 1);
+            let _ = rt.take_writes();
+            let damage = DamageRegion::whole(10, 10);
+            rt.begin_compound_commit().unwrap();
+            let token = rt
+                .lease_dmabuf(key.client, 61, 8, second.charge(), ceiling)
+                .unwrap();
+            let contents = rt.dmabuf_contents(key, &second, Some(&token), &damage);
+            rt.apply_contents(key, Some(contents), None, None).unwrap();
+            assert_eq!(rt.owed_clip, Some(DamageRegion::default()));
+            assert_eq!(rt.copy_pending(key), Some((damage, false)));
+            assert!(rt.take_lease_releases(key.client).is_empty());
+            rt.finish_compound_commit().unwrap();
+            assert_eq!(rt.clipped_paints, 2);
+            assert!(rt.take_writes().is_empty());
+            assert_eq!(
+                rt.take_lease_releases(key.client)
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+                [(60, 7)]
+            );
+            assert_eq!(rt.surface_bytes(key).unwrap()[0], 11);
+            assert!(shows_full_render(&rt));
+        }
+        copy(&mut copier);
+        let mut rt = runtime.lock().unwrap();
+        assert_eq!(rt.clipped_paints, 3);
+        assert!(rt.take_lease_releases(key.client).is_empty());
+        let pixels = rt.surface_bytes(key).unwrap();
+        assert_eq!(pixels[0], 27);
+        assert_eq!(pixels[40], 11);
+        assert!(shows_full_render(&rt));
     }
 
     /// A refilled commit redraws only its damage into the retained frame,
