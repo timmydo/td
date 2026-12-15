@@ -15,6 +15,7 @@ td-calendar = { path = "../td-calendar" }
 td-header = { path = "../td-header" }
 td-json = { path = "../td-json" }
 td-nfc = { path = "../td-nfc" }
+td-unicode = { path = "../td-unicode" }
 
 [lints.clippy]
 unwrap_used = "deny"

@@ -211,8 +211,8 @@ and String diagnostics, recorded in that same inventory. It is an explicit
 bootstrap debt admission, not an allocation-safe runtime boundary; migrating
 it requires migrating that whole scanner operation and its error paths.
 
-A budget-only crate (`BUDGET_ONLY_CRATES` in the guard: td-js and
-td-math) names neither `std` nor `alloc` in production, so no std heap
+A budget-only crate (`BUDGET_ONLY_CRATES` in the guard: td-js, td-math,
+td-nfc and td-unicode) names neither `std` nor `alloc` in production, so no std heap
 type, `vec!`, `format!`, `ToOwned` or `ToString` is in scope there. It
 still loads alloc through td-alloc, so alloc's inherent `[T]`, `str` and
 `CStr` methods (`to_vec`, `repeat`, `join`, `replace`, `concat`, `sort`,
@@ -238,7 +238,7 @@ owners those names are admitted growth and the guard does not count
 them there; the allocation macros and raw allocator calls still count.
 It holds the premise instead of trusting it: one library root declaring
 `no_std` among its leading attributes, no build script, binary or other
-target, no production `std`, `alloc`, `extern` or `include` name, no
+production target, no production `std`, `alloc`, `extern` or `include` name, no
 path attribute, no module declared inside a macro body or invocation
 (whose fragments could assemble a path attribute the scan cannot see),
 `core` only as a whole import or, outside any macro, as the root of a

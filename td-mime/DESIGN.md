@@ -2,9 +2,10 @@
 
 `td-mime` owns byte-level MIME interpretation, outgoing transfer encoding,
 and mail-header interpretation. The production library is `no_std`. It uses
-`core` and the local td-calendar, td-header, td-json and td-nfc primitives. It has no unsafe
+`core` and the local td-calendar, td-header, td-json, td-nfc and td-unicode
+primitives. It has no unsafe
 code, cryptographic backend, accounts, file access, network access or
-ambient clock. Cold corpus verification uses the engine SHA-256 source;
+ambient clock. Cold Unicode corpus verification in td-unicode uses the engine SHA-256 source;
 that verifier is outside the runtime library and adds no Cargo dependency.
 
 The library parses immutable resident bytes and emits bounded cursor turns

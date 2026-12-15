@@ -1,0 +1,23 @@
+[package]
+name = "td-unicode"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Pinned Unicode tables and allocation-free lookups"
+
+[workspace]
+
+[package.metadata.td-gate]
+clippy-all-targets = true
+
+[dev-dependencies]
+td-fs = { path = "../td-fs" }
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"

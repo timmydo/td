@@ -23,6 +23,7 @@ pub(crate) const LOCAL_SOURCES: &[&str] = &[
     "td-source-scan",
     "td-std",
     "td-tls-provider",
+    "td-unicode",
 ];
 
 /// td-crypto's external lines: td-tls-provider's rustls line exactly, so the
@@ -48,8 +49,9 @@ pub(crate) fn manifest_pin(name: &str, text: &str) -> Result<(), String> {
         "td-header" => "4e8dd9a6be096e9ffa65cbb26e71a8f3ec8a9c32c9d83211a1c490a43508aac9",
         "td-html" => "d892e3371345b68f8a95602c76bc80098b3933648bdf0c17e82619be6ace9063",
         "td-json" => "fe4375787cdad48840095c4ca776fc3d761170e5115a339d4dc6379129f0e120",
+        "td-unicode" => "35c8e540aaed88a68ee67bb2a9a602955a4099e40dcafd0f67b2864dc76e4dcd",
         "td-nfc" => "39d752d381e239345e4ba213ea2ce2fb4efb723a4ea9f16f1d8aa1f1173359cf",
-        "td-mime" => "93ced28a4c657224853d3a757b6a34311909a3715f1f3ef261be26ef539623f7",
+        "td-mime" => "fbd6ada3d4a91a6ca8a9958a404f055a9254bd0020a3b3f72abcd24cfb409762",
         "td-postgres" => "8a328fc8505ddebeda0abca7654013cf3e40228117d91c2abd919333a0a5d0dd",
         "td-primitives" => "0f4961da97adcf372ebebfd6e57e6411d6d5fe4d69cbb62d0b213aad8e4c16d0",
         "td-source-scan" => "a380afb246633ec088b69078cd005c4d86fbccc442fac738bce8aa2519abd3c1",
@@ -70,14 +72,15 @@ pub(crate) fn lock_pin(name: &str, text: &str) -> Result<(), String> {
         "td-calendar" => "2ff3499968dbcd6f344b770b95966f79ed4e049ec312fe3285bcc72365f85293",
         "td-civil" => "ec02ec2070400317abe5992803e9497f5cefe3e8337ccd566b04ad4fb6a6fae4",
         "td-crypto" => "63993ee6fdf15482e7a8493c2509e078aade1fe064bc65f46245999b368f66f2",
-        "td-mta" => "4741c5892ebac30562129a4a8c7045f60cc128dd4adab99890d321e15b4d1e34",
+        "td-mta" => "556f7c3de295f2101bbd099cd3cadbc428972e52ff87c457c493481eb5ce95ec",
         "td-encoding" => "ff47e0242e7ae8412bec4945e512f34af71dae371b5e2a75925f9aaa6f05e9cb",
         "td-fs" => "d907e7d97198344c058b8403d2a07c08174081bcd8af0f4d9e276c0131766fe2",
         "td-header" => "2862fd9186d5cdef3d645af0b43dee9f77ba51beee5d98219e5aae30db11eabc",
         "td-html" => "6b7524012354ff41ee5c6df66a33f0ac359dc93ec87b29cfe75c3658cc36a081",
         "td-json" => "6ac5a50e09d493979e6b7c43a4553489537e428e001be5b44e99942425a0a9d2",
+        "td-unicode" => "9aebff351c846be240eada06183b3efd5d2b7d501c22f707e21d050b02c32b1b",
         "td-nfc" => "6b447fb42d5b4e2aa2a02da0817647db6f178d445f8dc3861c7c9a011cce4695",
-        "td-mime" => "ae1b2170f032283494c5db772ff95a2c51cc1a64df59cb8db017e0990c8f84e1",
+        "td-mime" => "959581604be8f7342e98c1356b80e32bc43527173c5f0fd3e5b9365f6421c614",
         "td-postgres" => "855684a250346447ed532fb41d929cafccb26d191ba43d11c11aab9bcab68a0b",
         "td-primitives" => "388616b0ea8bc440730c90424f57a66dd8921b6c6b08ab2518d51d6da561fd13",
         "td-source-scan" => "1b14eed16717e72e43ad4e8bbc33976a11fc3039bff763852ca1cb1a23010542",
@@ -223,6 +226,7 @@ pub(crate) fn active_graph(root: &Path, name: &str, output: &str) -> Result<(), 
             "td-mime",
             "td-mta",
             "td-nfc",
+            "td-unicode",
             "td-postgres",
             "td-std",
         ]);
@@ -377,6 +381,7 @@ mod tests {
             "td-json",
             "td-mime",
             "td-nfc",
+            "td-unicode",
             "td-postgres",
             "td-primitives",
             "td-source-scan",
@@ -583,6 +588,7 @@ mod tests {
         let json = root.join("td-json").canonicalize().unwrap();
         let header = root.join("td-header").canonicalize().unwrap();
         let html = root.join("td-html").canonicalize().unwrap();
+        let unicode = root.join("td-unicode").canonicalize().unwrap();
         let nfc = root.join("td-nfc").canonicalize().unwrap();
         let mime = root.join("td-mime").canonicalize().unwrap();
         let fs = root.join("td-fs").canonicalize().unwrap();
@@ -591,7 +597,7 @@ mod tests {
         let postgres = root.join("td-postgres").canonicalize().unwrap();
         let std_facade = root.join("td-std").canonicalize().unwrap();
         let mailgraph = format!(
-            "{graph}td-alloc v0.1.0 ({})|\ntd-calendar v0.1.0 ({})|\ntd-civil v0.1.0 ({})|\ntd-mta v0.1.0 ({})|\ntd-json v0.1.0 ({})|\ntd-header v0.1.0 ({})|\ntd-html v0.1.0 ({})|\ntd-nfc v0.1.0 ({})|\ntd-mime v0.1.0 ({})|\ntd-fs v0.1.0 ({})|\ntd-encoding v0.1.0 ({})|\ntd-postgres v0.1.0 ({})|\ntd-std v0.1.0 ({})|\n",
+            "{graph}td-alloc v0.1.0 ({})|\ntd-calendar v0.1.0 ({})|\ntd-civil v0.1.0 ({})|\ntd-mta v0.1.0 ({})|\ntd-json v0.1.0 ({})|\ntd-header v0.1.0 ({})|\ntd-html v0.1.0 ({})|\ntd-nfc v0.1.0 ({})|\ntd-unicode v0.1.0 ({})|\ntd-mime v0.1.0 ({})|\ntd-fs v0.1.0 ({})|\ntd-encoding v0.1.0 ({})|\ntd-postgres v0.1.0 ({})|\ntd-std v0.1.0 ({})|\n",
             alloc.display(),
             calendar.display(),
             civil.display(),
@@ -600,6 +606,7 @@ mod tests {
             header.display(),
             html.display(),
             nfc.display(),
+            unicode.display(),
             mime.display(),
             fs.display(),
             encoding.display(),
@@ -645,6 +652,12 @@ mod tests {
             &root,
             "td-mta",
             &mailgraph.replace(&header.display().to_string(), "/wrong/header")
+        )
+        .is_err());
+        assert!(active_graph(
+            &root,
+            "td-mta",
+            &mailgraph.replace(&format!("td-unicode v0.1.0 ({})|\n", unicode.display()), "")
         )
         .is_err());
         assert!(active_graph(

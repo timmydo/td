@@ -1,7 +1,7 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 #![allow(clippy::unwrap_used, clippy::panic)]
-#[path = "../tools/unicode_inputs.rs"]
+#[path = "../../td-unicode/examples/support/unicode_inputs.rs"]
 mod inputs;
 use td_mime::{
     nfc::{Cursor, HeaderBudget, Scratch, Status},
@@ -31,9 +31,10 @@ fn normalize(input: &str, scratch: &mut Scratch) -> String {
 }
 #[test]
 fn complete_official_unicode_17_nfc_equations() {
-    let corpus =
-        inputs::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("unicode/17.0.0"))
-            .unwrap();
+    let corpus = inputs::load(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../td-unicode/unicode/17.0.0"),
+    )
+    .unwrap();
     let vectors = corpus
         .iter()
         .find(|i| i.pin.name == "NormalizationTest.txt")
@@ -98,9 +99,10 @@ fn complete_official_unicode_17_nfc_equations() {
 
 #[test]
 fn all_official_classes_replay_in_stable_order() {
-    let corpus =
-        inputs::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("unicode/17.0.0"))
-            .unwrap();
+    let corpus = inputs::load(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../td-unicode/unicode/17.0.0"),
+    )
+    .unwrap();
     let data = &corpus
         .iter()
         .find(|i| i.pin.name == "UnicodeData.txt")

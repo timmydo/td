@@ -1,9 +1,9 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 #![allow(clippy::unwrap_used, clippy::panic)]
-#[path = "../tools/unicode_inputs.rs"]
+#[path = "../examples/support/unicode_inputs.rs"]
 mod inputs;
-use td_mime::unicode;
+use td_unicode as unicode;
 
 #[test]
 fn every_official_hangul_vector_matches_and_composes_back() {

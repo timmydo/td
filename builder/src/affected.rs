@@ -1541,13 +1541,14 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
         return;
     }
 
-    // These recipe-free shared crates route through their mail reader. Std crates
+    // These recipe-free shared crates route through their readers. Std crates
     // use ordinary Cargo; only the admitted crates use `crypto-cargo`, which
     // enforces pinned manifests, locks, Cargo config and backend features.
     if (p.starts_with("td-crypto/")
         || p.starts_with("td-header/")
         || p.starts_with("td-mime/")
-        || p.starts_with("td-nfc/"))
+        || p.starts_with("td-nfc/")
+        || p.starts_with("td-unicode/"))
         && !p.contains("..")
     {
         sel.add_preflight("cargo-test");
@@ -12477,39 +12478,45 @@ mod tests {
     }
 
     #[test]
-    fn nfc_paths_run_shared_and_mail_consumers_without_distro_checks() {
+    fn unicode_paths_run_mail_consumers_without_distro_checks() {
         let root = repo_root();
         if !root.join("td-mta/Cargo.toml").is_file() {
             eprintln!("SKIP: builder-only sandbox has no mail sources");
             return;
         }
         let roster = discover_gate_crates(&root).unwrap();
-        assert!(roster.iter().any(|krate| krate.name == "td-nfc"));
-        for path in [
-            "td-nfc/src/lib.rs",
-            "td-nfc/Cargo.toml",
-            "td-nfc/Cargo.lock",
-        ] {
-            let commands = cargo_test_cmds(&root, &[path.to_string()]).unwrap();
-            for action in ["test", "clippy"] {
-                assert!(
-                    commands.iter().any(|command| command.contains(&format!(
-                        "cargo {action} --frozen --manifest-path td-nfc/Cargo.toml"
-                    ))),
-                    "{commands:?}"
-                );
-                assert!(
-                    commands.iter().any(|command| command.contains(&format!(
-                        " gate-crates crypto-cargo {action} --manifest-path td-mta/Cargo.toml"
-                    ))),
-                    "{commands:?}"
-                );
+        for name in ["td-nfc", "td-unicode"] {
+            assert!(roster.iter().any(|krate| krate.name == name));
+            for leaf in ["src/lib.rs", "Cargo.toml", "Cargo.lock"] {
+                let path = format!("{name}/{leaf}");
+                let commands = cargo_test_cmds(&root, std::slice::from_ref(&path)).unwrap();
+                for action in ["test", "clippy"] {
+                    for krate in [name, "td-mime"] {
+                        assert!(
+                            commands.iter().any(|command| command.contains(&format!(
+                                "cargo {action} --frozen --manifest-path {krate}/Cargo.toml"
+                            ))),
+                            "{commands:?}"
+                        );
+                    }
+                    assert!(
+                        commands.iter().any(|command| command.contains(&format!(
+                            " gate-crates crypto-cargo {action} --manifest-path td-mta/Cargo.toml"
+                        ))),
+                        "{commands:?}"
+                    );
+                }
+                assert!(!path_output(&root, &path).contains("td-builder check"));
             }
-            assert!(!path_output(&root, path).contains("td-builder check"));
-        }
-        assert!(path_output(&root, "td-nfc/DESIGN.md").contains("Selected checks: none"));
-        for path in ["td-nfc-x/src/lib.rs", "td-nfc/../td-sh/src/main.rs"] {
-            assert!(path_output(&root, path).contains("td-builder check"));
+            assert!(
+                path_output(&root, &format!("{name}/DESIGN.md")).contains("Selected checks: none")
+            );
+            for path in [
+                format!("{name}-x/src/lib.rs"),
+                format!("{name}/../td-sh/src/main.rs"),
+            ] {
+                assert!(path_output(&root, &path).contains("td-builder check"));
+            }
         }
     }
 
@@ -12862,9 +12869,12 @@ mod tests {
                 (path, text)
             })
             .collect();
-        // td-header, td-mime and td-nfc share the recipe-free routing arm until packaging gains
+        // These crates share the recipe-free routing arm until packaging gains
         // a consumer. Any such admission must revisit that arm too.
-        for name in names.into_iter().chain(["td-header", "td-mime", "td-nfc"]) {
+        for name in names
+            .into_iter()
+            .chain(["td-header", "td-mime", "td-nfc", "td-unicode"])
+        {
             for (path, text) in &texts {
                 assert!(
                     !text.contains(name),
@@ -12903,6 +12913,16 @@ mod tests {
                 consumers,
                 ["td-mime", "td-mta"],
                 "td-nfc gained a reader; revisit its affected-check mapping"
+            );
+            let consumers = readers
+                .iter()
+                .find(|(name, _)| name == "td-unicode")
+                .map(|(_, consumers)| consumers.as_slice())
+                .unwrap();
+            assert_eq!(
+                consumers,
+                ["td-mime"],
+                "td-unicode gained a reader; revisit its affected-check mapping"
             );
             let consumers = readers
                 .iter()

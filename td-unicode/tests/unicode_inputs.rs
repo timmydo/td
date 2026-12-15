@@ -1,12 +1,9 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 #![allow(clippy::unwrap_used, clippy::panic)]
-#[path = "../tools/unicode_inputs.rs"]
+#[path = "../examples/support/unicode_inputs.rs"]
 mod inputs;
-use std::{
-    path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use std::path::PathBuf;
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("unicode/17.0.0")
 }
@@ -29,40 +26,22 @@ fn committed_corpus_matches_every_approved_pin() {
     assert!(tests.text.starts_with("# NormalizationTest-17.0.0.txt\n"));
 }
 
-struct Scratch(PathBuf);
-impl Scratch {
-    fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "td-mime-unicode-inputs-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-}
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 #[test]
 fn missing_tampered_wrong_size_and_non_file_inputs_refuse() {
-    let temp = Scratch::new();
+    let temp = td_fs::TempDir::new("td-unicode-inputs").unwrap();
     let pin = *inputs::PINS.first().unwrap();
-    let path = temp.0.join(pin.name);
+    let path = temp.join(pin.name);
     assert_eq!(
-        inputs::load(&temp.0).err().unwrap().kind(),
+        inputs::load(&temp).err().unwrap().kind(),
         std::io::ErrorKind::NotFound
     );
     let bytes = std::fs::read(root().join(pin.name)).unwrap();
     std::fs::write(&path, &bytes).unwrap();
-    assert_eq!(inputs::read(&temp.0, pin).unwrap().text.as_bytes(), bytes);
+    assert_eq!(inputs::read(&temp, pin).unwrap().text.as_bytes(), bytes);
     let mut changed = bytes;
     *changed.first_mut().unwrap() ^= 1;
     std::fs::write(&path, &changed).unwrap();
-    let error = inputs::read(&temp.0, pin).err().unwrap();
+    let error = inputs::read(&temp, pin).err().unwrap();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     assert!(error.to_string().contains("SHA-256"));
     changed.pop();
@@ -73,7 +52,7 @@ fn missing_tampered_wrong_size_and_non_file_inputs_refuse() {
         .unwrap()
         .to_string()
         .contains("opened file differs"));
-    let error = inputs::read(&temp.0, pin).err().unwrap();
+    let error = inputs::read(&temp, pin).err().unwrap();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     assert!(error.to_string().contains("expected regular file"));
     changed.extend_from_slice(b"xx");
@@ -84,7 +63,7 @@ fn missing_tampered_wrong_size_and_non_file_inputs_refuse() {
         .unwrap()
         .to_string()
         .contains("opened file differs"));
-    let error = inputs::read(&temp.0, pin).err().unwrap();
+    let error = inputs::read(&temp, pin).err().unwrap();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     assert!(error.to_string().contains("expected regular file"));
     std::fs::remove_file(&path).unwrap();
@@ -95,12 +74,12 @@ fn missing_tampered_wrong_size_and_non_file_inputs_refuse() {
         .unwrap()
         .to_string()
         .contains("opened file differs"));
-    let error = inputs::read(&temp.0, pin).err().unwrap();
+    let error = inputs::read(&temp, pin).err().unwrap();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     assert!(error.to_string().contains("expected regular file"));
     std::fs::remove_dir(&path).unwrap();
     std::os::unix::fs::symlink(root().join(pin.name), &path).unwrap();
-    assert!(inputs::read(&temp.0, pin)
+    assert!(inputs::read(&temp, pin)
         .err()
         .unwrap()
         .to_string()

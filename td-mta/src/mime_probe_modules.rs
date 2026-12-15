@@ -155,9 +155,6 @@ pub mod structure;
 #[path = "../../td-mime/src/unfold.rs"]
 pub mod unfold;
 #[allow(unused)]
-#[path = "../../td-mime/src/unicode.rs"]
-pub mod unicode;
-#[allow(unused)]
 use attribute as mime_attribute;
 #[allow(unused)]
 use base64 as mime_base64;
@@ -201,6 +198,7 @@ use parameter_value as mime_value;
 use part_headers as mime_part_headers;
 #[allow(unused)]
 use quoted_printable as mime_qp;
+pub use td_mime::unicode;
 use td_mime::{buffer, time, work};
 #[allow(unused)]
 use unfold as mime_unfold;

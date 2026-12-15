@@ -1,7 +1,9 @@
 //! Fixed Unicode 17 lookups. Decomposition is recursive, without reordering.
-#[path = "unicode_tables.rs"]
-mod tables;
+#![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
+mod unicode_tables;
 use core::cmp::Ordering;
+use unicode_tables as tables;
 
 /// Table-free scalar classification; callers own filtering and diagnostics.
 pub fn is_noncharacter(value: char) -> bool {

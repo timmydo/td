@@ -74,9 +74,9 @@ input:
   cookies, storage and navigation through a host trait td-web
   implements, which also computes the SHA-256 digests a Content
   Security Policy's hashes are compared with.
-- **`td-unicode`**: the Unicode property tables td-js and td-ecma-regex
-  read, generated from the same pinned Unicode 17.0.0 data td-mime's
-  normalization tables are, into one crate both read (AGENTS.md
+- **`td-unicode`**: shared Unicode 17.0.0 tables. It supplies td-mime’s
+  normalization and simple lowercase tables, with identifier, case and
+  regular expression properties to come (AGENTS.md
   principle 2; td-mime/UNICODE.md, "Shared tables").
 
 None reaches the system: they are computation in td-web's process, so

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! Print deterministic Rust tables from an already-provisioned Unicode corpus.
-#[path = "../tools/unicode_generate.rs"]
+#[path = "support/unicode_generate.rs"]
 mod generator;
 use std::{
     io::{self, Write},

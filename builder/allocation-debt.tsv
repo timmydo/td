@@ -2387,14 +2387,6 @@ td-mime/tools/leap_generate.rs	allocating-conversion	4
 td-mime/tools/leap_generate.rs	allocation-macro	1
 td-mime/tools/leap_generate.rs	direct-reservation	2
 td-mime/tools/leap_generate.rs	unchecked-growth-or-clone	4
-td-mime/tools/unicode_generate.rs	allocating-conversion	4
-td-mime/tools/unicode_generate.rs	allocation-macro	2
-td-mime/tools/unicode_generate.rs	heap-owner	1
-td-mime/tools/unicode_generate.rs	unchecked-growth-or-clone	20
-td-mime/tools/unicode_inputs.rs	allocating-conversion	1
-td-mime/tools/unicode_inputs.rs	allocation-macro	2
-td-mime/tools/unicode_inputs.rs	direct-reservation	2
-td-mime/tools/unicode_inputs.rs	unchecked-growth-or-clone	1
 td-mta/src/account_configuration.rs	allocating-conversion	5
 td-mta/src/account_configuration.rs	direct-reservation	2
 td-mta/src/account_configuration.rs	unchecked-growth-or-clone	2

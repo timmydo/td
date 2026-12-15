@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! Verify the approved offline Unicode generator/test corpus.
-#[path = "../tools/unicode_inputs.rs"]
+#[path = "support/unicode_inputs.rs"]
 mod inputs;
 use std::{
     io::{self, Write},

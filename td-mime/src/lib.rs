@@ -53,6 +53,6 @@ pub mod quoted_printable;
 pub mod structure;
 pub mod time;
 pub mod unfold;
-pub mod unicode;
+pub use td_unicode as unicode;
 pub mod work;
 pub use structure::Limits;

@@ -429,7 +429,7 @@ fn walk(
 /// names are not counted: on td-alloc's owners they are admitted growth.
 /// The guard holds the premise (td-alloc/DESIGN.md, "Adoption and
 /// enforcement").
-const BUDGET_ONLY_CRATES: &[&str] = &["td-js", "td-math"];
+const BUDGET_ONLY_CRATES: &[&str] = &["td-js", "td-math", "td-nfc", "td-unicode"];
 /// The operations recognized by a method's name alone, which only a std
 /// collection could make allocate.
 const METHOD_OPERATIONS: &[&str] = &[
@@ -473,7 +473,7 @@ fn budget_only_crate(root: &Path, name: &str) -> Result<(), String> {
     budget_only_root(&lib).map_err(|error| format!("{name}/src/lib.rs: {error}"))
 }
 
-/// One library at `src/lib.rs`, no build script or other target, and
+/// One library at `src/lib.rs`, no build script or other production target, and
 /// dependencies among the budget-only crates and td-alloc. The reading
 /// is by line, so what TOML could spell past it is refused: a key before
 /// the first table, a quoted or dotted key (`"build"`, `lib.path`), and a

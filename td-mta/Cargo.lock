@@ -175,6 +175,7 @@ dependencies = [
  "td-header",
  "td-json",
  "td-nfc",
+ "td-unicode",
 ]
 
 [[package]]
@@ -223,6 +224,10 @@ dependencies = [
  "rustls",
  "td-primitives",
 ]
+
+[[package]]
+name = "td-unicode"
+version = "0.1.0"
 
 [[package]]
 name = "untrusted"

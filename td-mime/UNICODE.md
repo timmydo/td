@@ -1,9 +1,8 @@
 # Unicode data and bounded normalization
 
-This upstream data was approved for td-mta and moves with its parser into
-td-mime. It adds no Cargo
-crate, runtime file dependency, network fetch during a build, or Unicode
-library.
+td-unicode owns the Unicode data and tables shared by td-mime and
+other consumers. The tables add no third-party crate, runtime files or
+network fetch during a build.
 M06m supplies committed inputs and cold verification tooling; M06n generates
 compact tables reproducibly. M06o adds fixed runtime lookups and algorithmic
 Hangul. M06p supplies bounded NFC over resident valid UTF-8; M06t adds
@@ -29,8 +28,8 @@ notice.
 Retain the complete Unicode License V3 notice with generated tables and test
 material, including in distributed documentation. Its copyright line is
 `Copyright © 1991-2026 Unicode, Inc.`; this is separate from td's MIT
-license. The reviewed checkout provisions exact copies under unicode/17.0.0.
-The ordinary td-mime test suite checks every file's regular type, exact size,
+license. The reviewed checkout provisions exact copies under
+`td-unicode/unicode/17.0.0`. The ordinary td-unicode test suite checks every file's regular type, exact size,
 complete SHA-256 and UTF-8 before returning any corpus. The license is
 verified against its full approved digest. Tests do not consume Markdown;
 review checks this pin table against the compiled declarations. Final input
@@ -40,18 +39,18 @@ upstream corpora use compact Git binary summaries; their approved pins and
 byte-verifying tests are the review boundary. The license remains a normal
 text diff. No data is edited or normalized in transit.
 
-The cold examples/unicode_inputs.rs tool uses the same verifier. Build
+The cold td-unicode/examples/unicode_inputs.rs tool uses the same verifier. Build
 the cold examples with the committed lock:
 
 ```text
-cargo build --frozen --manifest-path td-mime/Cargo.toml --examples
+cargo build --frozen --manifest-path td-unicode/Cargo.toml --examples
 ```
 
 The current x86-64 GNU host with the default target directory can
 independently verify a supplied folder:
 
 ```text
-td-mime/target/debug/examples/unicode_inputs td-mime/unicode/17.0.0
+td-unicode/target/debug/examples/unicode_inputs td-unicode/unicode/17.0.0
 ```
 
 Verification failure exits unsuccessfully before printing any results. On
@@ -63,16 +62,16 @@ Input verification and table generation do not establish NFC conformance.
 
 ## Generated tables
 
-The cold examples/unicode_generate.rs tool first verifies the complete corpus,
+The cold td-unicode/examples/unicode_generate.rs tool first verifies the complete corpus,
 then emits deterministic Rust source on stdout. It does not write a source
 file itself. Capture a candidate from the repository root:
 
 ```text
-td-mime/target/debug/examples/unicode_generate td-mime/unicode/17.0.0 > td-mime/unicode/tables.rs.candidate
+td-unicode/target/debug/examples/unicode_generate td-unicode/unicode/17.0.0 > td-unicode/unicode/tables.rs.candidate
 ```
 
 Check the command succeeds and review the candidate before replacing
-src/unicode_tables.rs. Shell redirection creates or truncates the candidate
+td-unicode/src/unicode_tables.rs. Shell redirection creates or truncates the candidate
 before verification; any failure can leave it empty or partly written. Keep
 candidates outside src so they cannot enter portable source staging.
 
@@ -130,13 +129,13 @@ locale collation, or the IANA i;unicode-casemap algorithm.
 
 ## Shared tables
 
-To come, for td's JavaScript engine (td-js/DESIGN.md, "Unicode
-tables"): one shared `no_std` crate, `td-unicode`, holds every table
-generated from this pin, and td-mime, td-js and td-ecma-regex read them
-there (AGENTS.md principle 2). The landing that makes it moves this
-document's committed inputs, generator, verifier and tables into it
-whole, td-mime reading its tables from it, so one generation and one
-copy of the inputs remain. It adds, from the same Unicode 17.0.0
+The shared `no_std` crate td-unicode owns the committed inputs, verifier,
+generator, generated tables and checked runtime lookups. td-mime
+re-exports these lookups under its unicode module and uses them with
+td-nfc. Its mail-specific cursor and admission policy stay in td-mime.
+The 58,720-byte payload above covers the mail tables alone.
+
+For td-js and td-ecma-regex (td-js/DESIGN.md, "Unicode tables"), add, from the same Unicode 17.0.0
 release and under the same rules (exact size and SHA-256 checked by the
 ordinary tests, offline generation compared byte for byte, no ambient
 tables): the derived core and binary properties, `PropList.txt`, the
@@ -307,7 +306,7 @@ Initial grammar and complete field admission remain caller-owned; whole-field
 response publication and worker/RSS qualification remain open.
 
 M06bz extracts this same engine into std-only td-nfc; the old mail engine is
-removed in the same landing. The mail crate retained all Unicode 17 tables, source
+removed in the same landing. The mail crate uses td-unicode’s shared tables and retains source
 validation/decoding/filtering, canonical decomposition and class lookups. Pure
 Copy source checkpoints retain exact decoder/pending-decomposition identity;
 separate generic admission borrows the original mail budgets/credit and uses

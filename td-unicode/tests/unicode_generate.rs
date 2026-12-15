@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 #![allow(clippy::unwrap_used, clippy::panic)]
-#[path = "../tools/unicode_generate.rs"]
+#[path = "../examples/support/unicode_generate.rs"]
 mod generator;
 #[path = "../src/unicode_tables.rs"]
 mod tables;

@@ -128,7 +128,7 @@ handles. Each adapter keeps its tests in one named child directory. The
 ### 3.2 Shared parsing libraries
 
 `td-mime` owns byte-level MIME and header parsing, transfer decoding,
-charset handling, Unicode tables, normalization adapters and mail-header
+charset handling, normalization adapters over td-unicode and mail-header
 interpretation; its [design](../td-mime/DESIGN.md) owns the shared
 contract. Mail retains admitted body extents, pooled snapshot custody,
 scheduling, request selection and protocol publication. Service adapters
@@ -827,9 +827,9 @@ API.md sections 1.143 to 1.146 specify these stages, and sections 1.133 to
 
 ### 3.10 Generated data tables
 
-td-mime contains owned tables generated from the approved, checksummed
+td-mime reads td-unicode’s tables generated from the approved, checksummed
 Unicode 17.0 inputs in [UNICODE.md](../td-mime/UNICODE.md). They add no
-Cargo dependency or runtime data fetch. The approved corpus and license
+external dependency or runtime data fetch. The approved corpus and license
 live in the checkout and are verified by the ordinary offline test suite
 and a cold tooling example. Table generation is reproducible offline;
 runtime uses fixed lookups and bounded NFC over resident valid UTF-8,

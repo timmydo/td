@@ -62,7 +62,8 @@ Dropping a cursor releases its exclusive borrow but proves no erasure.
 Standalone fixtures qualify stable ordering, equal-class blocking, short and
 long segment replay, one/32-transition quanta, the three-cell fixture
 admission sweep, cached/fresh refusal, workspace layout and live ownership.
-td-mime owns the pinned Unicode/source fixtures, decomposition checkpoint
+td-mime uses td-unicode’s pinned Unicode inputs and owns source fixtures,
+decomposition checkpoint
 adversaries and aggregate/job deadline adapters. Mail retains the allocation
 probe and service resource ceilings.
 No generic engine fixture claims full Unicode database or whole-worker,

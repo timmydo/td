@@ -1,0 +1,16 @@
+# Shared Unicode 17 tables
+
+td-unicode is a `no_std` library over core. Its production lookups use
+immutable tables and fixed scalar storage, without allocation or a
+runtime dependency on upstream files. Callers own any work budget.
+
+[UNICODE.md](../td-mime/UNICODE.md) owns the data pins, Unicode License
+V3 notice and offline regeneration contract for all consumers. The cold
+examples share their verifier and generator with the integration tests.
+The complete canonical decomposition returned by `decompose` has one
+to four scalars in source order. The caller orders combining classes
+and applies canonical pair composition with blocking, as td-mime does
+through td-nfc. Hangul decomposition and composition are algorithmic.
+Simple lowercase maps one scalar to one scalar. A compiled mapping
+outside the generated bounds returns `InvalidTable`. Noncharacter
+classification uses the scalar value directly.

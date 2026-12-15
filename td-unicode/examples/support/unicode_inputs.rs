@@ -5,7 +5,7 @@ use std::{
     io::{self, Read},
     path::Path,
 };
-#[path = "../../engine/src/sha256.rs"]
+#[path = "../../../engine/src/sha256.rs"]
 #[allow(dead_code)]
 mod sha256;
 
