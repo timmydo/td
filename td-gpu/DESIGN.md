@@ -1,8 +1,8 @@
 # GFX11 compute encoding
 
-`td-gpu` is a core-only, allocation-free encoder. It takes numbers and
-returns words. It opens no device, accepts no descriptors, and submits
-nothing. The compositor has no dependency on this crate yet. The
+`td-gpu` contains a core-only, allocation-free encoder and a separate
+Linux offscreen diagnostic. The library forbids unsafe code. Only
+the diagnostic submits work on a card inherited from the compositor. The
 integration contract lives in
 [Hardware rendering](../applications/hardware-rendering.md#td-gpu-the-compositors-gpu-backend).
 
@@ -94,9 +94,39 @@ and mask headers, and AMD's
 [SH register addresses](https://github.com/GPUOpen-Drivers/pal/blob/dev/src/core/hw/gfxip/gfx9/chip/gfx9_plus_merged_offset.h).
 Packet and instruction words serialize little-endian.
 
-This fragment alone cannot be submitted. Queue initialization, code
-padding and cache visibility, buffer residency, fences, reset handling
-and the independent fallback chain belong to the device integration.
-Before enabling composition, compare against recorded hardware packets
-and run the fixed-scene selftest on both targets. A word comparison
-or a CPU model of the lane addresses cannot certify execution.
+Before enabling live composition, compare against recorded hardware
+packets and run the fixed-scene selftest on both targets. A word
+comparison or a CPU model of the lane addresses cannot certify execution.
+
+## Offscreen diagnostic
+
+The compositor supplies a duplicate of its authenticated primary
+descriptor on standard input once per session. Before device access
+the helper arms a parent death signal with prctl and confirms its
+supervisor is alive through the stdout pipe. The diagnostic borrows
+it, checks the node, driver, compute ring, alignments and discovered
+IP, then creates a normal-priority context and one 16 KiB GTT object.
+The [Linux boundary](../unsafe/td-gpu.md) owns the nine DRM requests,
+the syscall instruction and transfers through the GEM mapping.
+
+Map four GPU pages starting at 4 GiB without replacement. Each program
+has its own 256-byte slot padded with S_CODE_END. Each indirect buffer
+has its own 256-byte slot padded with a type 3 NOP. Every IB starts by restoring compute
+resource limits, all eight static thread masks, scratch ring size,
+dispatch interleave and user accumulators to their reset values.
+This keeps scheduling independent of prior users of the shared queue.
+Pass the object
+in the residency list and set EMIT_MEM_SYNC for the kernel's acquire
+before the IB. The kernel emits the release and fence. Submit one pass
+at a time to compute ring zero. Poll its exact sequence for up to a
+second. Check QUERY_STATE2 before dispatch, on each poll and after
+readback. Any flags, error, timeout or mismatch end the test.
+
+Fill 65 by 4 pixels, copy an XRGB layer, then blend a different
+ARGB layer over it. Source and destination rows contain 72 and 80
+words respectively. Compare all four pages against a scalar CPU
+reference after each pass, including the right edge, unused rows,
+input, code and commands. Only a successful run unmaps and releases
+the object and frees the context. Failure can retain that single
+allocation and context until the DRM file closes. Nothing in this
+test is presented or reused for a display frame.

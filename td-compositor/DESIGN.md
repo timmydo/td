@@ -6620,6 +6620,27 @@ Direct development sockets remain mode 0600 in private runtime directories.
 publishes its own, [td-term/DESIGN.md](../td-term/DESIGN.md) §4);
 compositor application evidence uses the policy-aware `publish_while`.
 
+### Offscreen GPU diagnostic
+
+`td-compositor gpu-selftest` is an alias for `td-ctl gpu-selftest`.
+The verb takes no arguments. Only an unlocked paired session with an
+amdgpu reset context can queue the test. Admission consumes the one
+opportunity for that compositor process. A successful reply means the
+worker started. The worker launches the immutable sibling
+`td-gpu-selftest` with the environment cleared, a duplicate of the
+authenticated card on stdin, a private stdout pipe and stderr in the
+session log. The helper arms a parent death signal and confirms the
+supervisor still holds the pipe before GPU access. It never accepts
+a device, program or pixels from the
+requester.
+
+The supervisor holds no runtime lock while spawning or waiting. After
+five seconds it requests termination and reaps the child. A blocked
+kernel operation can delay that reap and retain the card. The fixed
+[diagnostic](../td-gpu/DESIGN.md#offscreen-diagnostic) uses private
+offscreen storage and reports its result in the log. It never paints,
+flips, imports client buffers or changes the renderer selection.
+
 ### One line in, one answer out
 
 One connection carries one request and one answer, then closes. The request is

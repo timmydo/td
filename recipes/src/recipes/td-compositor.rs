@@ -306,6 +306,25 @@ const PULSE: &[(&str, &str)] = &[
     ),
 ];
 
+const GPU: &[(&str, &str)] = &[
+    (
+        "td-gpu/src/lib.rs",
+        include_str!("../../../td-gpu/src/lib.rs"),
+    ),
+    (
+        "td-gpu/src/wave32.rs",
+        include_str!("../../../td-gpu/src/wave32.rs"),
+    ),
+    (
+        "td-gpu/src/main.rs",
+        include_str!("../../../td-gpu/src/main.rs"),
+    ),
+    (
+        "td-gpu/src/sys.rs",
+        include_str!("../../../td-gpu/src/sys.rs"),
+    ),
+];
+
 /// td-dmabuf-copy, the copy helper the compositor spawns from its own
 /// directory for CPU composition of client dmabufs: staged at the crate's
 /// own path and built beside the compositor as `bin/td-dmabuf-copy`.
@@ -383,6 +402,7 @@ pub fn recipe() -> Recipe {
         "{src}/td-pulse-protocol/src",
         "{src}/td-std/src",
         "{src}/td-dmabuf-copy/src",
+        "{src}/td-gpu/src",
     ] {
         steps.push(Step::MkDir {
             path: directory.into(),
@@ -393,6 +413,7 @@ pub fn recipe() -> Recipe {
         .chain(PULSE)
         .chain(STD)
         .chain(DMABUF_COPY)
+        .chain(GPU)
     {
         steps.push(Step::WriteFile {
             path: format!("{{src}}/{name}"),
@@ -542,6 +563,58 @@ pub fn recipe() -> Recipe {
             ],
         )
         .env("SOURCE_DATE_EPOCH", "1"),
+        target_rustc(
+            "{src}",
+            rustc,
+            &[
+                "--edition",
+                "2021",
+                "--crate-type",
+                "rlib",
+                "--crate-name",
+                "td_gpu",
+                "--target",
+                "x86_64-unknown-linux-gnu",
+                "-C",
+                "opt-level=s",
+                "-C",
+                "target-feature=+crt-static",
+                "-C",
+                "relocation-model=static",
+                "-C",
+                "panic=abort",
+                "-o",
+                "{src}/libtd_gpu.rlib",
+                "{src}/td-gpu/src/lib.rs",
+            ],
+        )
+        .env("SOURCE_DATE_EPOCH", "1"),
+        target_rustc(
+            "{src}",
+            rustc,
+            &[
+                "--edition",
+                "2021",
+                "--crate-name",
+                "td_gpu_selftest",
+                "--extern",
+                "td_gpu={src}/libtd_gpu.rlib",
+                "--target",
+                "x86_64-unknown-linux-gnu",
+                "-C",
+                "opt-level=s",
+                "-C",
+                "target-feature=+crt-static",
+                "-C",
+                "relocation-model=static",
+                "-C",
+                "panic=abort",
+                "-o",
+                "{out}/bin/td-gpu-selftest",
+                "{src}/td-gpu/src/main.rs",
+            ],
+        )
+        .env("SOURCE_DATE_EPOCH", "1"),
         // The copy helper, beside the compositor that spawns it from its own
         // directory (td-dmabuf-copy/DESIGN.md, "How it runs").
         target_rustc(
@@ -586,6 +659,7 @@ pub fn recipe() -> Recipe {
                 "{out}/bin/td-ui-demo".into(),
                 "{out}/bin/td-ctl".into(),
                 "{out}/bin/td-dmabuf-copy".into(),
+                "{out}/bin/td-gpu-selftest".into(),
             ],
             exec: true,
         },
@@ -634,6 +708,7 @@ pub fn recipe() -> Recipe {
             "{out}/bin/td-ui-demo",
             "{out}/bin/td-ctl",
             "{out}/bin/td-dmabuf-copy",
+            "{out}/bin/td-gpu-selftest",
         ]),
     ]);
 
@@ -657,7 +732,10 @@ mod tests {
 
     #[test]
     fn embedded_rust_does_not_contain_live_recipe_templates() {
-        for (name, source) in std::iter::once(("main", MAIN_RS)).chain(MODULES.iter().copied()) {
+        for (name, source) in std::iter::once(("main", MAIN_RS))
+            .chain(MODULES.iter().copied())
+            .chain(GPU.iter().copied())
+        {
             for template in [
                 "{root}",
                 "{src}",
@@ -869,6 +947,55 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn gpu_probe_is_a_separate_static_program() {
+        let steps = recipe().steps.unwrap_or_default();
+        let path = "{out}/bin/td-gpu-selftest";
+        for (name, body) in GPU {
+            if name.ends_with("/main.rs") || name.ends_with("/lib.rs") {
+                for module in body
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("mod ")?.strip_suffix(';'))
+                {
+                    if !matches!(module, "checks" | "tests") {
+                        let file = format!("td-gpu/src/{module}.rs");
+                        assert!(GPU.iter().any(|(path, _)| *path == file));
+                    }
+                }
+            }
+        }
+        let split = steps
+            .iter()
+            .position(|step| matches!(step,Step::SplitDebugTree{root,..} if root=="{out}"))
+            .unwrap();
+        assert!(steps
+            .iter()
+            .take(split)
+            .any(|step| matches!(step,Step::Run{argv,..}
+            if argv.iter().any(|arg|arg==path)
+            && argv.windows(2).any(|pair|pair==["-C","target-feature=+crt-static"])
+            && argv.windows(2).any(|pair|pair==["-C","panic=abort"]))));
+        for (file, body) in GPU {
+            let staged = format!("{{src}}/{file}");
+            assert!(steps
+                .iter()
+                .any(|step| matches!(step, Step::WriteFile { path, content, .. }
+                    if path == &staged && content == body)));
+        }
+        assert!(steps.iter().any(
+            |step| matches!(step,Step::Run{argv,..} if argv.iter().any(|arg|arg==path)
+            && argv.iter().any(|arg|arg=="td_gpu={src}/libtd_gpu.rlib")
+            && argv.iter().any(|arg|arg=="{src}/td-gpu/src/main.rs"))
+        ));
+        assert!(steps.iter().any(
+            |step| matches!(step,Step::Require{paths,exec:true} if paths.iter().any(|p|p==path))
+        ));
+        assert!(steps
+            .iter()
+            .any(|step| matches!(step,Step::AssertStatic{paths} if paths.iter().any(|p|p==path))));
     }
 
     /// The copy helper is staged whole — its root and every module it

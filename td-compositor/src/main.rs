@@ -208,6 +208,7 @@ fn usage() -> String {
      td-compositor headless --session-dir NEW_ABSOLUTE_PATH --width N --height N \
      [--input-control enabled] [--capture-control enabled] [--clipboard-control enabled] | \
      td-compositor probe-terminal-authority | \
+     td-compositor gpu-selftest | \
      td-compositor probe SOCKET | \
      td-compositor probe-application SOCKET ID RGB_A RGB_B [--quiet] | \
      td-compositor selftest\n\
@@ -261,6 +262,14 @@ impl Personality {
             Some("td-ui-demo") => Personality::Demo,
             Some("td-ctl") => Personality::Control,
             _ => Personality::Compositor,
+        }
+    }
+
+    fn for_args(self, args: &[OsString]) -> Self {
+        if self == Self::Compositor && args.first().is_some_and(|arg| arg == "gpu-selftest") {
+            Self::Control
+        } else {
+            self
         }
     }
 
@@ -602,7 +611,12 @@ fn run_compositor(options: RunOptions) -> Result<(), String> {
                 eprintln!("td-compositor: {error}");
             }
             let described = format!("{} {lit}", describe_output("kms", &kms));
-            (Runtime::new(kms), Some(flips), described)
+            let diagnostic = kms.diagnostic_card();
+            let mut runtime = Runtime::new(kms);
+            if options.terminal_authority {
+                runtime.diagnostic_card = diagnostic;
+            }
+            (runtime, Some(flips), described)
         }
     };
     let dmabuf_test_mode = dmabuf::boot_test_mode(Path::new("/proc/cmdline"));
@@ -1233,7 +1247,7 @@ fn main() {
     let args: Vec<OsString> = argv.collect();
     let jail_fixture =
         env::var_os("FLATPAK_ID").as_deref() == Some(client::JAIL_FIXTURE_ID.as_ref());
-    let personality = Personality::of(&executable, jail_fixture);
+    let personality = Personality::of(&executable, jail_fixture).for_args(&args);
     let result = match personality {
         Personality::Compositor => utf8_args(&args).and_then(|args| run(&args)),
         Personality::Demo => match utf8_args(&args) {
@@ -1323,6 +1337,12 @@ mod tests {
         }
         assert!(Personality::of("/bin/td-ctl", false) == Personality::Control);
         assert!(Personality::of("td-ctl", false) == Personality::Control);
+        let test = [OsString::from("gpu-selftest")];
+        assert_eq!(
+            Personality::Compositor.for_args(&test),
+            Personality::Control
+        );
+        assert_eq!(Personality::Demo.for_args(&test), Personality::Demo);
         assert!(
             Personality::of("/td/store/x-td-compositor/bin/td-ctl", false) == Personality::Control
         );

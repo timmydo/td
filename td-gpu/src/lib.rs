@@ -180,6 +180,33 @@ const NUM_THREAD_X: u32 = 0x207;
 const PGM_LO: u32 = 0x20c;
 const PGM_RSRC1: u32 = 0x212;
 const PGM_RSRC3: u32 = 0x228;
+/// Restore scheduling state at the start of every compute IB.
+pub const COMPUTE_PREAMBLE: &[u32] = &[
+    // RESOURCE_LIMITS, STATIC_THREAD_MGMT_SE0/1, TMPRING_SIZE, SE2/3.
+    set_sh(6),
+    0x215,
+    0,
+    u32::MAX,
+    u32::MAX,
+    0,
+    u32::MAX,
+    u32::MAX,
+    // STATIC_THREAD_MGMT_SE4..7 and DISPATCH_INTERLEAVE.
+    set_sh(5),
+    0x22b,
+    u32::MAX,
+    u32::MAX,
+    u32::MAX,
+    u32::MAX,
+    64,
+    // USER_ACCUM_0..3.
+    set_sh(4),
+    0x224,
+    0,
+    0,
+    0,
+    0,
+];
 const USER_DATA_0: u32 = 0x240;
 const WGP_MODE: u32 = 1 << 29;
 const MEM_ORDERED: u32 = 1 << 30;

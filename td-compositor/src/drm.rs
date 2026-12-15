@@ -2021,6 +2021,14 @@ struct Queued {
 /// The KMS backend as `run --card` builds it.
 pub type Kms = SwapChain<CardCrtc, ScanoutBuffer>;
 
+impl Kms {
+    /// Only amdgpu has a reset context. Reopening the card would lose
+    /// the authentication needed for command submission.
+    pub(crate) fn diagnostic_card(&self) -> Option<Arc<File>> {
+        self.crtc.reset_context.map(|_| Arc::clone(&self.crtc.card))
+    }
+}
+
 /// The first frame a swap chain queues. Not `FrameId::FIRST`: 1 is what a
 /// zeroed or defaulted `user_data` is likeliest to hold, and a kernel echoing
 /// a constant would then have its first completion accepted.

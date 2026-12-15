@@ -930,9 +930,9 @@ the helper, not the compositor.
 ## td-gpu: the compositor's GPU backend
 
 **Scope.** [`td-gpu`](../td-gpu/DESIGN.md) encodes solid fills, linear
-copies and source-over dispatches offline and forbids unsafe code. Device access
-will require an `UNSAFE.md` roster entry and an `unsafe/td-gpu.md`
-record. CPU composition remains active. The backend design below
+copies and source-over dispatches. A separate offscreen test submits
+them on the compositor's card through the [recorded Linux boundary](../unsafe/td-gpu.md).
+CPU composition remains active. The backend design below
 describes the intended integration. It composites the
 scene on GFX11 (gfx1103) and GFX11.5 (gfx1151) using compute dispatches
 only, which avoids the graphics pipeline's state. Every other GPU, and
@@ -1038,9 +1038,13 @@ overwrite a frame on glass.
   as documentation, never linked.
 - Host tests pin the encoders against encodings stated in those
   references and against recorded packet streams.
-- On hardware, `td-compositor gpu-selftest` composites a fixed scene
-  with `td-gpu` and with the CPU renderer and compares them, within
-  blend rounding, on both machines.
+- On each machine in an unlocked session, `td-compositor gpu-selftest`
+  or `td-ctl gpu-selftest` queues the diagnostic once. From SSH use
+  `td-ctl --socket /run/td-compositor/1000/td-control gpu-selftest`
+  for the default session. Check `/var/log/svc/wayland.log` for
+  `TD-GPU-SELFTEST` with the expected chip, all three completed fences
+  and a final `PASS`. Each pass must agree exactly with the scalar
+  reference. A command acknowledgement alone cannot establish that.
 
 ## Firefox
 

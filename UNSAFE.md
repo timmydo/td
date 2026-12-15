@@ -99,6 +99,9 @@ Per crate:
   instruction for three value-pinned calls that make and check a btrfs
   store file no-copy-on-write.
 - [`td-math`](unsafe/td-math.md) computes scalar square roots in SSE registers.
+- [`td-gpu`](unsafe/td-gpu.md) keeps its encoder safe. Its offscreen
+  diagnostic has one syscall instruction and one bounded transfer
+  through a private GEM mapping.
 - [`td-dmabuf-copy`](unsafe/td-dmabuf-copy.md), td-compositor's copy
   helper, confines itself with seccomp through one syscall instruction,
   adopts the descriptors a request carries at one site, and owns a
@@ -155,9 +158,6 @@ tables and filesystems are bytes at offsets, a device's size is a
 `seek`, and its sector size is a file under `/sys`;
 `td-install/DESIGN.md`'s D8 keeps it that way except for its one
 recorded surface (`unsafe/td-install.md`).
-
-[`td-gpu`](td-gpu/DESIGN.md) encodes compute instructions and packets
-offline and forbids unsafe code. It has no device access or mapping.
 
 `td-fido` (td-fido/DESIGN.md), the FIDO2 client td-secret and td-tpm
 depend on by path, forbids `unsafe` crate-wide and is not on the roster.
@@ -257,6 +257,7 @@ one.
 | [`td-pty`](unsafe/td-pty.md) | `ioctl(2)` with five value-pinned PTY and two termios requests, `setsid(2)` for a PTY child, `rt_sigprocmask(2)` and `rt_sigtimedwait(2)` over one compiled relay signal set; plus one scoped adoption of the slave and one scoped pre-exec hook |
 | [`td-db-server`](unsafe/td-db-server.md) | `fstatfs(2)`, and `ioctl(2)` pinned to `FS_IOC_GETFLAGS` and to `FS_IOC_SETFLAGS` adding only `FS_NOCOW_FL`, each on a borrowed store `File` |
 | [`td-math`](unsafe/td-math.md) | Scalar x86_64 SSE2 square roots |
+| [`td-gpu`](unsafe/td-gpu.md) | `prctl(2)` pinned to `PR_SET_PDEATHSIG` with `SIGKILL`, `ioctl(2)` with nine pinned requests on the inherited DRM card, `mmap(2)` and `munmap(2)` for one private GEM object, plus bounded volatile transfers through that mapping |
 | [`td-dmabuf-copy`](unsafe/td-dmabuf-copy.md) | `write(2)` on its socket, `recvmsg(2)`, `mmap(2)`/`munmap(2)` pinned to a read-only shared mapping of a received dmabuf, `ioctl(2)` with one value-pinned request (`DMA_BUF_IOCTL_SYNC`), `prctl(2)` pinned to `PR_SET_NO_NEW_PRIVS`, `seccomp(2)` with one operation and no flags; plus one received-descriptor adoption, one read-only mapping that lends no slice, and SSE4.1 streaming loads through it |
 
 Each surface's full record is its own file under `unsafe/`, named for

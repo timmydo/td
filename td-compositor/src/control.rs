@@ -110,6 +110,7 @@ pub enum Request {
     /// and what its client holds on fences: the state the dmabuf boot
     /// check reads (`DESIGN.md`, "A dmabuf is composited on the CPU").
     Dmabuf,
+    GpuSelftest,
     Workspace(u8),
     Send(u8),
     Focus(Direction),
@@ -386,6 +387,7 @@ pub const USAGE: &[(&str, &str)] = &[
         "dmabuf",
         "in the dmabuf test boot only, report what each window shows of a client dmabuf",
     ),
+    ("gpu-selftest", "queue the offscreen amdgpu test once per session and log the result"),
     ("workspace <1-9>", "show that workspace"),
     (
         "send <1-9>",
@@ -529,6 +531,7 @@ impl Request {
             "lock-state" => Request::LockState,
             "resume-state" => Request::ResumeState,
             "dmabuf" => Request::Dmabuf,
+            "gpu-selftest" => Request::GpuSelftest,
             "workspace" => Request::Workspace(workspace(words.next(), verb)?),
             "send" => send_request(&mut words, verb)?,
             "focus" => focus_request(&mut words, verb)?,
@@ -653,6 +656,7 @@ impl std::fmt::Display for Request {
             Request::LockState => out.write_str("lock-state"),
             Request::ResumeState => out.write_str("resume-state"),
             Request::Dmabuf => out.write_str("dmabuf"),
+            Request::GpuSelftest => out.write_str("gpu-selftest"),
             Request::Workspace(number) => write!(out, "workspace {number}"),
             Request::Send(number) => write!(out, "send {number}"),
             Request::Focus(direction) => write!(out, "focus {}", direction_word(direction)),
@@ -1328,6 +1332,21 @@ pub fn apply(runtime: &mut Runtime, request: Request) -> Result<Answer, String> 
             return Ok(Answer::NoSuchRequest(DMABUF_UNKNOWN));
         }
         Request::Dmabuf => return Ok(Answer::Report(dmabuf_report(runtime.dmabuf_windows()))),
+        Request::GpuSelftest => {
+            let Some(card) = take_diagnostic_card(runtime) else {
+                return Ok(Answer::GpuUnavailable);
+            };
+            let worker = std::thread::Builder::new().spawn(move || {
+                if let Err(error) = gpu_selftest(&card) {
+                    eprintln!("TD-GPU-SELFTEST FAIL supervisor {error}");
+                }
+            });
+            if let Err(error) = worker {
+                eprintln!("TD-GPU-SELFTEST FAIL start supervisor {error}");
+                return Ok(Answer::GpuStartFailed);
+            }
+            return Ok(Answer::Ok);
+        }
         Request::LockState => {
             let state = if runtime.session_locked() {
                 "locked"
@@ -1418,6 +1437,8 @@ pub fn apply(runtime: &mut Runtime, request: Request) -> Result<Answer, String> 
 #[derive(Debug)]
 pub enum Answer {
     Ok,
+    GpuUnavailable,
+    GpuStartFailed,
     InputDisabled,
     /// An application request reached a compositor without the paired
     /// authority, which alone can ask root.
@@ -1536,6 +1557,10 @@ fn apply_parsed(
     };
     match outcome {
         Ok(Answer::Ok) => "ok\n".to_string(),
+        Ok(Answer::GpuStartFailed) => "unavailable GPU test worker could not start\n".into(),
+        Ok(Answer::GpuUnavailable) => {
+            "unavailable GPU test needs an unlocked amdgpu session and runs once\n".into()
+        }
         Ok(Answer::InputDisabled) => "error input automation is disabled\n".into(),
         Ok(Answer::CaptureDisabled) => "error capture automation is disabled\n".into(),
         Ok(Answer::NoSuchRequest(line)) => line.into(),
@@ -1566,6 +1591,45 @@ fn apply_parsed(
         // fixed out-of-memory reply, allocating nothing more.
         Err(error) if error.is_empty() => String::new(),
         Err(error) => format!("unavailable {error}\n"),
+    }
+}
+
+fn take_diagnostic_card(runtime: &mut Runtime) -> Option<Arc<std::fs::File>> {
+    if runtime.session_locked() {
+        return None;
+    }
+    runtime.diagnostic_card.take()
+}
+
+/// No runtime lock or client data reaches the process supervisor.
+fn gpu_selftest(card: &std::fs::File) -> std::io::Result<()> {
+    use std::process::{Command, Stdio};
+    let mut path = std::env::current_exe()?;
+    path.set_file_name("td-gpu-selftest");
+    let mut child = Command::new(path)
+        .env_clear()
+        .stdin(Stdio::from(card.try_clone()?))
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    eprintln!("TD-GPU-SELFTEST FAIL helper exited {status}");
+                }
+                return Ok(());
+            }
+            Ok(None) if start.elapsed() < Duration::from_secs(5) => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            outcome => {
+                eprintln!("TD-GPU-SELFTEST FAIL supervisor timeout or wait error {outcome:?}");
+                let _ = child.kill();
+                child.wait()?;
+                return Ok(());
+            }
+        }
     }
 }
 
@@ -3238,6 +3302,31 @@ mod tests {
     }
 
     #[test]
+    fn gpu_selftest_accepts_no_operands_and_consumes_one_card_only_while_unlocked() {
+        assert!(Request::parse("gpu-selftest /dev/dri/card0").is_err());
+        let dir = crate::temp_dir::TempDir::new("td-ctl-gpu").unwrap();
+        let path = dir.join("fb");
+        let fb = crate::framebuffer::Framebuffer::test_file(&path, 240, 600, 240 * 4).unwrap();
+        let mut runtime = Runtime::new(fb);
+        assert!(matches!(
+            apply(&mut runtime, Request::GpuSelftest),
+            Ok(Answer::GpuUnavailable)
+        ));
+        let standin = Arc::new(std::fs::File::open(&path).unwrap());
+        runtime.diagnostic_card = Some(Arc::clone(&standin));
+        assert!(Arc::ptr_eq(
+            &take_diagnostic_card(&mut runtime).unwrap(),
+            &standin
+        ));
+        assert!(take_diagnostic_card(&mut runtime).is_none());
+        runtime.diagnostic_card = Some(standin);
+        runtime.enable_attention(true);
+        runtime.lock_session(&crate::input::test_origin()).unwrap();
+        assert!(take_diagnostic_card(&mut runtime).is_none());
+        assert!(runtime.diagnostic_card.is_some());
+    }
+
+    #[test]
     fn every_request_survives_the_round_trip_its_own_spelling_makes() {
         // `render` is what the client writes and `parse` is what the server
         // reads, so a variant they disagree about is one the binary cannot
@@ -3247,6 +3336,7 @@ mod tests {
             Request::LockState,
             Request::ResumeState,
             Request::Dmabuf,
+            Request::GpuSelftest,
             Request::Workspace(1),
             Request::Workspace(9),
             Request::Send(4),
