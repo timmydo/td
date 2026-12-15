@@ -6551,6 +6551,7 @@ const FORGE_EDGES: &[(&str, &[&str])] = &[
             "td-db-types",
             "td-fs",
             "td-git",
+            "td-inflate",
             "td-primitives",
         ],
     ),

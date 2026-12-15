@@ -13,6 +13,7 @@ td-db-client = { path = "../td-db-client" }
 td-db-types = { path = "../td-db-types" }
 td-primitives = { path = "../td-primitives" }
 td-git = { path = "../td-git" }
+td-inflate = { path = "../td-inflate" }
 td-fs = { path = "../td-fs" }
 
 [dev-dependencies]

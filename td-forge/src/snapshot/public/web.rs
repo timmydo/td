@@ -1,5 +1,6 @@
 //! One CGI invocation serves one request for a fixed public store.
 use super::*;
+mod smart;
 use std::env;
 use td_git::{
     object::Mode,
@@ -242,11 +243,13 @@ fn render(admission: &impl Reservations, path: &Path, query: &str) -> Result<Vec
 
 fn respond(mut out: impl Write, status: &str, body: &[u8]) -> Result<(), Failure> {
     write!(out, "Status: {status}\r\n")?;
-    if status.starts_with("405 ") {
-        out.write_all(b"Allow: GET\r\n")?;
-    }
     write!(out,"Content-Type: text/html; charset=utf-8\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\nContent-Length: {}\r\n\r\n",body.len())?;
     out.write_all(body)?;
+    Ok(out.flush()?)
+}
+
+fn method_error(mut out: impl Write, allowed: &str) -> Result<(), Failure> {
+    write!(out, "Status: 405 Method Not Allowed\r\nAllow: {allowed}\r\nCache-Control: no-store\r\nContent-Type: text/plain\r\nContent-Length: 0\r\n\r\n")?;
     Ok(out.flush()?)
 }
 
@@ -255,10 +258,13 @@ pub(crate) fn run(
     path: &Path,
     out: impl Write,
 ) -> Result<(), Failure> {
-    if env::var("REQUEST_METHOD").as_deref() != Ok("GET") {
-        return respond(out, "405 Method Not Allowed", b"Only GET is supported.");
-    }
     let info = env::var_os("PATH_INFO").unwrap_or_default();
+    if info == "/info/refs" || info == "/git-upload-pack" {
+        return smart::run(admission, path, info == "/info/refs", out);
+    }
+    if env::var("REQUEST_METHOD").as_deref() != Ok("GET") {
+        return method_error(out, "GET");
+    }
     if !info.is_empty() && info != "/" {
         return respond(out, "404 Not Found", b"Unknown route.");
     }

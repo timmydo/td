@@ -22,8 +22,8 @@ preparing a private submission, recording checks, approving and landing
 on protected main, publishing to independent Git destinations, and
 switching the public snapshot. The native publisher speaks receive-pack
 over an operator-supplied transport. A read-only CGI adapter serves
-the public browser. There is no built-in listener, login or
-background publisher.
+the public browser and Git protocol v2. There is no built-in login,
+listener or background publisher.
 
 Build from this checkout with stable Rust and Cargo on Linux. The
 repository's test runner needs td-builder for tests. A release build and
@@ -1006,9 +1006,9 @@ untrusted and discard incomplete output.
 ### Public browser
 
 `public-cgi DIR` serves one CGI request for a fixed, read-only
-public store. Configure the web server to pass an empty PATH_INFO
-or `/` and the raw QUERY_STRING. Use GET without a query for the
-current root, `tree=ID` for a pinned root, and `tree=ID&path=PATH`
+public store. For browser requests pass an empty PATH_INFO or `/`
+and the raw QUERY_STRING. Use GET without a query for the current
+root, `tree=ID` for a pinned root, and `tree=ID&path=PATH`
 or `file=ID&path=PATH` for entries. Encode bytes outside ASCII
 letters, digits and `-._~/` with percent escapes. Reject malformed
 routes. Return HTTP 409 if a link no longer identifies the active
@@ -1024,9 +1024,31 @@ database diagnostics.
 
 Isolate the viewer with a read-only mount of the public store and
 map its process UID to the public store owner so it can read owner-only
-files. Give it no private mounts or database access. The front end supplies HTTPS, time, request size,
-memory and concurrency limits. Pass no request-derived arguments
-and expose no files directly. This adapter opens no listener.
+files. Give it no private mounts or database access. The front
+end supplies HTTPS, time, request size, memory and concurrency limits.
+Pass no request-derived arguments and expose no files directly.
+This adapter opens no listener.
+
+### Smart HTTP for public main
+
+Mount the same CGI command at a fixed repository URL. For Git clients
+require protocol v2 (`HTTP_GIT_PROTOCOL=version=2`). Support
+`GET /info/refs?service=git-upload-pack` and `POST /git-upload-pack`
+only. Forward the path suffix as PATH_INFO and supply CONTENT_LENGTH,
+CONTENT_TYPE and any HTTP_CONTENT_ENCODING. Use identity or gzip.
+The encoded and decoded body limits are each 16 MiB. The front end
+must frame the body and limit its size before invoking CGI.
+
+Pin the current snapshot separately for each request. Discovery
+advertises ls-refs, fetch and the repository object format. List
+HEAD and main subject to ref prefixes. Reject a fetch unless every
+want matches this request's published main. Restart discovery after
+a switch. Bound requests to 1,048,576 data packets with payloads
+of at most 1,024 bytes. For a have round without done report NAK.
+With done and ofs-delta send a full pack in sideband channel one,
+at most 32 KiB of pack data per packet. No shallow, filtered, thin,
+write or arbitrary object requests are served. This is independent
+of the stateful v0 session used by `upload-public`.
 
 ### Mirror destinations
 

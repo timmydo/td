@@ -70,6 +70,7 @@ dependencies = [
  "td-db-types",
  "td-fs",
  "td-git",
+ "td-inflate",
  "td-primitives",
 ]
 

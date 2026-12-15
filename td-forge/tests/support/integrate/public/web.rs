@@ -123,3 +123,296 @@ fn raw_names_and_content_stay_data() {
         );
     }
 }
+
+// Minimal loopback fixture for the installed Git HTTP helper.
+fn over_http(f: &Fixture, args: impl FnOnce(&str) -> Vec<String>) {
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/project.git", listener.local_addr().unwrap());
+    struct Client(std::process::Child);
+    impl Drop for Client {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut git = Client(
+        git_command(f.scratch.path(), Path::new(""))
+            .args(args(&url))
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let stop = Instant::now() + Duration::from_secs(25);
+    loop {
+        if let Some(status) = git.0.try_wait().unwrap() {
+            assert!(status.success());
+            return;
+        }
+        assert!(Instant::now() < stop, "HTTP fixture timeout");
+        match listener.accept() {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(5))
+            }
+            other => relay(f, other.unwrap().0),
+        }
+    }
+}
+
+fn relay(f: &Fixture, mut stream: std::net::TcpStream) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::Stdio;
+    let timeout = Some(std::time::Duration::from_secs(5));
+    stream.set_read_timeout(timeout).unwrap();
+    stream.set_write_timeout(timeout).unwrap();
+    let mut reader = BufReader::new(&stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let mut first = line.split_whitespace();
+    let method = first.next().unwrap();
+    let target = first.next().unwrap().strip_prefix("/project.git").unwrap();
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let mut size = 0;
+    let mut content = String::new();
+    let mut encoding = String::new();
+    let mut protocol = String::new();
+    loop {
+        let mut header = String::new();
+        assert!(reader.read_line(&mut header).unwrap() > 0);
+        if header == "\r\n" {
+            break;
+        }
+        if let Some((key, value)) = header.split_once(':') {
+            if key.eq_ignore_ascii_case("content-length") {
+                size = value.trim().parse::<usize>().unwrap();
+            }
+            if key.eq_ignore_ascii_case("git-protocol") {
+                protocol = value.trim().to_owned();
+            }
+            if key.eq_ignore_ascii_case("content-encoding") {
+                encoding = value.trim().to_owned();
+            }
+            if key.eq_ignore_ascii_case("content-type") {
+                content = value.trim().to_owned();
+            }
+        }
+    }
+    assert!(size <= 64 * 1024);
+    let mut body = vec![0; size];
+    reader.read_exact(&mut body).unwrap();
+    let mut child = cgi(f, method, path, query)
+        .env("CONTENT_TYPE", content)
+        .env("HTTP_GIT_PROTOCOL", protocol)
+        .env("HTTP_CONTENT_ENCODING", encoding)
+        .env("CONTENT_LENGTH", size.to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&body).unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert!(result.status.success());
+    let response = result.stdout.strip_prefix(b"Status: ").unwrap();
+    if !response.starts_with(b"200 ") {
+        eprintln!(
+            "{} {:?} {}",
+            line,
+            String::from_utf8_lossy(&body),
+            String::from_utf8_lossy(response)
+        );
+    }
+    stream.write_all(b"HTTP/1.0 ").unwrap();
+    stream.write_all(response).unwrap();
+}
+
+#[test]
+#[ignore = "requires host Git HTTP client and loopback"]
+fn smart_http_public_clone_and_fetch() {
+    for format in ["sha1", "sha256"] {
+        let (f, base) = start(format, "topic");
+        let mut seed = 991u32;
+        let bytes: Vec<u8> = (0..98000)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 24) as u8
+            })
+            .collect();
+        fs::write(f.scratch.join("data"), &bytes).unwrap();
+        f.git(&["add", "data"]);
+        for n in 0..36 {
+            f.git(&["commit", "--allow-empty", "-m", &format!("seed {n}")]);
+        }
+        let p = next(&f, &base, 3, "first");
+        f.run(&["init-public", "site"]);
+        f.run(&publish(&p, "-"));
+        over_http(&f, |url| {
+            vec!["clone".into(), "--bare".into(), url.into(), "buyer".into()]
+        });
+        assert_eq!(
+            f.git(&["-C", "buyer", "show-ref"]),
+            format!("{} {MAIN}", p.tip)
+        );
+        let later = next(&f, &p.tip, 5, "second");
+        f.run(&publish(&later, &p.tip));
+        let hidden = f.submit("pending");
+        assert_eq!(
+            git_bytes(&f.scratch.join("buyer"), &["show", "main:data"]),
+            bytes
+        );
+        over_http(&f, |url| {
+            vec![
+                "-C".into(),
+                "buyer".into(),
+                "-c".into(),
+                "protocol.version=2".into(),
+                "fetch".into(),
+                url.into(),
+                format!("+{MAIN}:{MAIN}"),
+            ]
+        });
+        assert_eq!(
+            f.git(&["-C", "buyer", "show-ref"]),
+            format!("{} {MAIN}", later.tip)
+        );
+        assert!(!git_output(
+            &f.scratch.join("buyer"),
+            &["cat-file", "-e", &hidden],
+            Path::new("")
+        )
+        .status
+        .success());
+        f.git(&["-C", "buyer", "fsck", "--strict"]);
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn reject_stale_wants_and_bound_http_requests() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let (f, a) = files("sha1");
+    let post = |data: &[u8], size: usize, encoding: &str| {
+        let mut cmd = cgi(&f, "POST", "/git-upload-pack", "");
+        let mut child = cmd
+            .env("HTTP_GIT_PROTOCOL", "version=2")
+            .env("CONTENT_LENGTH", size.to_string())
+            .env("HTTP_CONTENT_ENCODING", encoding)
+            .env("CONTENT_TYPE", "application/x-git-upload-pack-request")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        if let Err(e) = child.stdin.take().unwrap().write_all(data) {
+            assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe);
+        }
+        let r = child.wait_with_output().unwrap();
+        assert!(r.status.success());
+        r.stdout
+    };
+    let body = b"0014command=ls-refs\n00010000";
+    let mut gz = vec![31, 139, 8, 0, 0, 0, 0, 0, 0, 3, 1];
+    let n = body.len() as u16;
+    gz.extend(n.to_le_bytes());
+    gz.extend((!n).to_le_bytes());
+    gz.extend(body);
+    gz.extend(0x57888450u32.to_le_bytes());
+    gz.extend((body.len() as u32).to_le_bytes());
+    let plain = post(body, body.len(), "");
+    assert!(plain.starts_with(b"Status: 200 "));
+    assert_eq!(post(&gz, gz.len(), "GZip"), plain);
+    fs::write(f.scratch.join("padding"), vec![0; 16 << 20]).unwrap();
+    let archive = git_bytes(
+        f.scratch.path(),
+        &["archive", "--format=tar.gz", "--add-file=padding", "HEAD"],
+    );
+    assert!(archive.len() < (16 << 20));
+    assert!(matches!(
+        td_inflate::decompress_gzip_checked(
+            &td_alloc::Alloc::new(128),
+            &archive,
+            16 << 20,
+            &mut Vec::new()
+        ),
+        Err(td_inflate::GzipError::Deflate(
+            td_inflate::RawError::OutputLimit(_)
+        ))
+    ));
+    assert!(post(&archive, archive.len(), "gzip").starts_with(b"Status: 400 "));
+    for (size, coding) in [
+        (body.len(), "gzip"),
+        (body.len() + 1, ""),
+        (body.len(), "unknown"),
+        (1 << 25, ""),
+    ] {
+        let input = if size > 1024 {
+            b"".as_slice()
+        } else {
+            body.as_slice()
+        };
+        assert!(post(input, size, coding).starts_with(b"Status: 400 "));
+    }
+    let ask = format!("0012command=fetch\n0001000eofs-delta\n0032want {}\n", a.tip);
+    let have = format!("{ask}0032have {}\n0000", a.tip);
+    let ack = post(have.as_bytes(), have.len(), "");
+    assert!(ack.ends_with(b"NAK\n0000"), "{ack:?}");
+    let done = format!("{ask}0009done\n0000");
+    assert!(post(done.as_bytes(), done.len(), "").starts_with(b"Status: 200 "));
+    let b = next(&f, &a.tip, 5, "advance");
+    f.run(&publish(&b, &a.tip));
+    let stale = post(done.as_bytes(), done.len(), "");
+    assert!(stale.starts_with(b"Status: 400 "));
+    assert!(!stale.windows(4).any(|w| w == b"PACK"));
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn smart_routes_before_publication() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let (f, _) = start("sha1", "topic");
+    f.run(&["init-public", "site"]);
+    let info = "/info/refs";
+    let service = "service=git-upload-pack";
+    let rpc = "/git-upload-pack";
+    let check = |cmd: &mut Command, status: &str| {
+        let output = cmd.output().unwrap();
+        assert!(output.status.success());
+        let reply = String::from_utf8(output.stdout).unwrap();
+        assert!(reply.starts_with(&format!("Status: {status} ")), "{reply}");
+        reply
+    };
+    let v2 = "HTTP_GIT_PROTOCOL";
+    check(&mut cgi(&f, "GET", info, service), "400");
+    check(cgi(&f, "GET", info, service).env(v2, "version=0"), "400");
+    check(cgi(&f, "GET", info, service).env(v2, "version=2"), "404");
+    check(&mut cgi(&f, "GET", info, "service=git-receive-pack"), "404");
+    assert!(check(&mut cgi(&f, "POST", info, service), "405").contains("Allow: GET\r\n"));
+    assert!(check(&mut cgi(&f, "GET", rpc, ""), "405").contains("Allow: POST\r\n"));
+    let media = "Application/X-Git-Upload-Pack-Request";
+    let body = b"0014command=ls-refs\n0000";
+    for (query, content, status) in [
+        ("", "text/plain", "400"),
+        ("x=1", media, "400"),
+        ("", media, "404"),
+    ] {
+        let mut child = cgi(&f, "POST", rpc, query)
+            .env(v2, "version=2")
+            .env("CONTENT_TYPE", content)
+            .env("CONTENT_LENGTH", body.len().to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        if let Err(e) = child.stdin.take().unwrap().write_all(body) {
+            assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe);
+        }
+        let r = child.wait_with_output().unwrap();
+        assert!(
+            r.status.success()
+                && r.stdout
+                    .starts_with(format!("Status: {status} ").as_bytes())
+        );
+    }
+}
