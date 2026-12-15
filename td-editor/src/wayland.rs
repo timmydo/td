@@ -2932,7 +2932,8 @@ impl Window {
             .collect();
         let close_notice = self.close_notice();
         let path_notice = self.path_notice();
-        let search_notice = self.search_notice();
+        let mut search_storage = [0; 1024];
+        let search_notice = self.search_notice(&mut search_storage);
         let mut number_storage = [0; 512];
         let number_notice = self.number_notice(&mut number_storage);
         let mut command_storage = [0; 512];
@@ -2954,7 +2955,7 @@ impl Window {
         } else if command_notice.is_some() {
             command_notice
         } else if search_notice.is_some() {
-            search_notice.as_deref()
+            search_notice
         } else if replace_notice.is_some() {
             replace_notice
         } else {
@@ -4787,7 +4788,7 @@ impl Window {
         Ok(())
     }
 
-    fn search_notice(&self) -> Option<String> {
+    fn search_notice<'a>(&self, storage: &'a mut [u8]) -> Option<&'a str> {
         self.search.as_ref().map(|prompt| {
             let paused = if self.client.keyboard().is_none() || self.client.input().map.is_none() {
                 "Find paused: keyboard unavailable; restore the seat/keymap.\n"
@@ -4796,7 +4797,7 @@ impl Window {
             } else {
                 ""
             };
-            format!("{paused}{}", prompt.notice())
+            prompt.notice(paused, storage).unwrap_or("Find unavailable")
         })
     }
 
@@ -6348,7 +6349,7 @@ mod tests {
         w.search_request("find", 1, 0).unwrap();
         w.chord("o", false).unwrap();
         w.event(message(keyboard, 2, &[0, SURFACE])).unwrap();
-        assert!(w.search_notice().unwrap().contains("paused"));
+        assert!(w.search_notice(&mut [0; 1024]).unwrap().contains("paused"));
         assert_eq!(w.search.as_ref().unwrap().text(), "o");
         focus(&mut w, keyboard);
         w.ui.dispatch(Event::New).unwrap();

@@ -1710,7 +1710,6 @@ td-editor-model/src/menu.rs	unchecked-growth-or-clone	6
 td-editor-model/src/replace.rs	allocating-conversion	1
 td-editor-model/src/replace.rs	allocation-macro	3
 td-editor-model/src/replace.rs	unchecked-growth-or-clone	4
-td-editor-model/src/search.rs	allocation-macro	1
 td-editor-model/src/search.rs	unchecked-growth-or-clone	1
 td-editor-model/src/spelling.rs	allocating-constructor	2
 td-editor-model/src/spelling.rs	allocating-conversion	1
@@ -1749,7 +1748,7 @@ td-editor/src/transfer.rs	allocating-conversion	1
 td-editor/src/transfer.rs	allocation-macro	1
 td-editor/src/transfer.rs	unchecked-growth-or-clone	1
 td-editor/src/wayland.rs	allocating-conversion	27
-td-editor/src/wayland.rs	allocation-macro	112
+td-editor/src/wayland.rs	allocation-macro	111
 td-editor/src/wayland.rs	heap-owner	1
 td-editor/src/wayland.rs	unchecked-growth-or-clone	21
 td-encoding/src/encoding.rs	allocating-constructor	3

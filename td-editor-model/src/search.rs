@@ -71,19 +71,23 @@ impl Prompt {
         self.target(editor).map(Some)
     }
 
-    pub fn notice(&self) -> String {
+    pub fn notice<'a>(
+        &self,
+        paused: &str,
+        storage: &'a mut [u8],
+    ) -> core::result::Result<&'a str, core::fmt::Error> {
         let start = self
             .text
             .char_indices()
             .rev()
             .nth(159)
             .map_or(0, |(at, _)| at);
-        format!(
-            "Find {}: literal, case-sensitive\nReturn: search; Escape/Ctrl+G: cancel; Ctrl+U: clear\n{}{}|",
+        td_alloc::format_into(storage, format_args!(
+            "{paused}Find {}: literal, case-sensitive\nReturn: search; Escape/Ctrl+G: cancel; Ctrl+U: clear\n{}{}|",
             if self.backward { "backward" } else { "forward" },
             if start != 0 { "..." } else { "" },
             self.text.get(start..).unwrap_or_default()
-        )
+        ))
     }
 
     pub fn type_chord(&mut self, chord: &str) {
@@ -143,6 +147,25 @@ mod tests {
     }
 
     #[test]
+    fn paused_notice_keeps_the_last_160_four_byte_scalars() {
+        let ui = controller("");
+        let mut prompt = Prompt::new(ui.editor(), 1, 0, String::new(), true).unwrap();
+        for _ in 0..161 {
+            prompt.type_chord("🦀");
+        }
+        let mut storage = [0; 1024];
+        let text = prompt
+            .notice(
+                "Find paused: focus the editor; tap and release Shift.\n",
+                &mut storage,
+            )
+            .unwrap();
+        assert!(text.starts_with("Find paused:"));
+        assert!(text.ends_with(&format!("...{}|", "🦀".repeat(160))));
+        assert!(prompt.notice("", &mut [0; 512]).is_err());
+    }
+
+    #[test]
     fn prompt_is_scalar_bounded_and_submits_only_its_original_intent() {
         let mut ui = controller("λ");
         let mut prompt = Prompt::new(ui.editor(), 1, 0, String::new(), false).unwrap();
@@ -163,7 +186,7 @@ mod tests {
         prompt.type_chord("z");
         assert_eq!(prompt.text.len(), QUERY_BYTES);
         assert_eq!(prompt.text.capacity(), capacity);
-        assert!(prompt.notice().contains("..."));
+        assert!(prompt.notice("", &mut [0; 1024]).unwrap().contains("..."));
         assert!(prompt.target(ui.editor()).is_ok());
         prompt.backward = true;
         assert!(prompt.target(ui.editor()).is_ok());
