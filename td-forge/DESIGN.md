@@ -991,6 +991,17 @@ publication can supersede the checked files during verification.
 After damage, take the store offline and rebuild under a fresh name
 from a known good landing. Never switch directly to the other slot.
 
+`public-tree DIR EXPECTED [PATH]` writes a single directory as
+`git ls-tree -z EXPECTED:PATH`. Omit PATH for the root. Limit output
+to 16 MiB. `public-file DIR EXPECTED PATH` writes the raw blob as
+`git cat-file blob EXPECTED:PATH`. Both require the current public ID,
+pin the pack and index together, and use the literal repository path
+and lookup limits of `cat-path`. Never follow a symlink or gitlink.
+The trusted store must contain the verified closure. The reader
+checks the v2 index and all accessed entries as for `cat-object`.
+Neither command writes until lookup succeeds. Treat the bytes as
+untrusted and discard incomplete output.
+
 ### Mirror destinations
 
 `add-mirror REPO NAME TICKET RESULT OLD -- PROGRAM [ARG ...]` registers

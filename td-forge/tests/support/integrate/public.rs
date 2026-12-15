@@ -262,3 +262,105 @@ fn verify_active_pack_and_index_without_database() {
         f.run(&["verify-public", "site", &b.tip]);
     }
 }
+
+fn files(format: &str) -> (Fixture, Plan) {
+    use std::os::unix::fs::symlink;
+    let (f, base) = start(format, "topic");
+    let root = f.scratch.path();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("src/code & text"), b"fn <main>() { 'x' }\n").unwrap();
+    fs::write(root.join("src/image"), [255, 0, 8]).unwrap();
+    fs::write(root.join("script"), b"executable").unwrap();
+    symlink("../repo", root.join("src/link")).unwrap();
+    f.git(&["add", "src", "script"]);
+    f.git(&["update-index", "--chmod=+x", "script"]);
+    f.git(&[
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        &format!("160000,{base},vendor"),
+    ]);
+    let p = next(&f, &base, 3, "public <title>");
+    f.run(&["init-public", "site"]);
+    f.run(&publish(&p, "-"));
+    (f, p)
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn browse_active_snapshot_against_git() {
+    for format in ["sha1", "sha256"] {
+        let (f, p) = files(format);
+        let root = f.scratch.path();
+        let read = |args: &[&str]| {
+            let r = f.command(args).env_remove("TD_FORGE_RUN").output().unwrap();
+            assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+            r.stdout
+        };
+        for (dir, refspec) in [(None, "HEAD"), (Some("src"), "HEAD:src")] {
+            let mut args = vec!["public-tree", "site", &p.tip];
+            args.extend(dir);
+            assert_eq!(read(&args), git_bytes(root, &["ls-tree", "-z", refspec]));
+            check_full(&f.db, root, &args);
+        }
+        for path in ["src/code & text", "src/image", "src/link", "script"] {
+            assert_eq!(
+                read(&["public-file", "site", &p.tip, path]),
+                git_bytes(root, &["cat-file", "blob", &format!("HEAD:{path}")])
+            );
+        }
+        for path in [
+            "vendor",
+            "src/link/file",
+            "src/..",
+            "../repo",
+            "src/.git",
+            "/src",
+            "",
+        ] {
+            for op in ["public-tree", "public-file"] {
+                f.reject(&[op, "site", &p.tip, path]);
+            }
+        }
+        check_full(&f.db, root, &["public-file", "site", &p.tip, "script"]);
+        f.run(&["init-public", "empty"]);
+        for op in ["public-file", "public-tree"] {
+            f.reject(&[op, "empty", &p.tip, "script"]);
+            f.reject(&[op, "site", &p.tip, "script", "extra"]);
+            for path in ["x".repeat(4097), "x/".repeat(64) + "x"] {
+                let response = f.command(&[op, "site", &p.tip, &path]).output().unwrap();
+                assert!(
+                    !response.status.success()
+                        && response.stdout.is_empty()
+                        && String::from_utf8_lossy(&response.stderr)
+                            .contains("repository path exceeds")
+                );
+            }
+        }
+        let bad = f
+            .command(&["public-tree", "site", &p.tip, "script"])
+            .output()
+            .unwrap();
+        assert!(
+            !bad.status.success() && String::from_utf8_lossy(&bad.stderr).contains("no directory")
+        );
+        f.reject(&["public-file", "site", &p.tip]);
+        f.reject(&["public-file", "site", &p.tip, "src"]);
+        f.reject(&["public-tree", "site", &p.tip, "src/link"]);
+        let b = next(&f, &p.tip, 5, "advance");
+        f.run(&publish(&b, &p.tip));
+        f.reject(&["public-tree", "site", &p.tip]);
+        f.reject(&["public-file", "site", &p.tip, "script"]);
+        let pack = root.join("site/b/snapshot.pack");
+        let mut bytes = fs::read(&pack).unwrap();
+        let i = bytes.len() - b.tip.len() / 2 - 1;
+        *bytes.get_mut(i).unwrap() ^= 1;
+        fs::write(&pack, &bytes).unwrap();
+        f.reject(&["public-tree", "site", &b.tip]);
+        *bytes.get_mut(i).unwrap() ^= 1;
+        fs::write(&pack, bytes).unwrap();
+        fs::write(root.join("site/b/snapshot.idx"), b"bad").unwrap();
+        f.reject(&["public-tree", "site", &b.tip]);
+        f.reject(&["public-file", "site", &b.tip, "script"]);
+    }
+}

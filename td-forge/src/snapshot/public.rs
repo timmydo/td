@@ -210,3 +210,44 @@ pub(crate) fn verify(
     }
     Ok(require_eof(index)?)
 }
+
+impl Indexed<'_> {
+    fn inspect<A: Reservations, T>(
+        self,
+        admission: &A,
+        op: impl FnOnce(&mut pack::Reader<'_, A, fn(td_git::Format, &[u8]) -> Id>) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        let index = read_index(admission, &self.data, self.index, self.len)?;
+        let read = |offset: usize, dst: &mut [u8]| {
+            self.data
+                .pack
+                .read_exact_at(dst, offset as u64)
+                .map_err(|_| pack::Error::Read)
+        };
+        let hash: fn(td_git::Format, &[u8]) -> Id = hash;
+        let mut reader = self.data.tip.v2_reader(admission, index, &read, hash)?;
+        op(&mut reader)
+    }
+}
+
+pub(crate) fn browse(
+    admission: &impl Reservations,
+    path: &Path,
+    expected: &str,
+    entry: Option<pack::RepoPath<'_>>,
+    tree: bool,
+    mut out: impl Write,
+) -> Result<(), Failure> {
+    let mut buf = [0; 512];
+    let bytes = indexed(path, expected, &mut buf)?.inspect(admission, |reader| {
+        if tree {
+            let mut rows = Vec::new();
+            reader.list_tree(entry, &mut rows)?;
+            Ok(rows)
+        } else {
+            Ok(reader.read_path(entry.ok_or(Failure::Usage)?)?.1)
+        }
+    })?;
+    out.write_all(&bytes)?;
+    Ok(out.flush()?)
+}

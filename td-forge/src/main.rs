@@ -493,6 +493,33 @@ fn run() -> Result<(), Failure> {
             name.to_str().ok_or(Failure::Usage)?,
         );
     }
+    if command == "public-file" || command == "public-tree" {
+        let expected = args.next().ok_or(Failure::Usage)?;
+        let entry = args.next();
+        if args.next().is_some() || (entry.is_none() && command == "public-file") {
+            return Err(Failure::Usage);
+        }
+        let expected = expected.to_str().ok_or(Failure::Usage)?;
+        let path_in_tree = entry
+            .as_ref()
+            .map(|s| pack::RepoPath::new(s.as_encoded_bytes()))
+            .transpose()
+            .map_err(|e| match e {
+                pack::Error::Limit => Failure::PathLimit,
+                pack::Error::NotFile if command == "public-tree" => {
+                    Failure::Pack(pack::Error::NotDirectory)
+                }
+                other => other.into(),
+            })?;
+        return snapshot::public::browse(
+            &admission,
+            Path::new(&path),
+            expected,
+            path_in_tree,
+            command == "public-tree",
+            out,
+        );
+    }
     let extra = args.next();
     if args.next().is_some() {
         return Err(Failure::Usage);
@@ -594,6 +621,7 @@ fn main() -> ExitCode {
             let mut err = io::stderr().lock();
             let _ = match e {
                 Failure::Io(e) => writeln!(err, "td-forge: {e}"),
+                Failure::Pack(pack::Error::NotDirectory) => writeln!(err, "td-forge: no directory at that repository path"),
                 Failure::Pack(pack::Error::NotFile) => writeln!(err, "td-forge: no file at that repository path"),
                 Failure::Pack(pack::Error::NonLinear) => writeln!(err, "td-forge: expected a linear commit series reaching a common base"),
                 Failure::Pack(e) => writeln!(err, "td-forge: pack rejected ({e:?})"),
@@ -622,7 +650,7 @@ fn main() -> ExitCode {
                 Failure::CheckStarted(e) => writeln!(err, "td-forge: check started but attempt delivery failed ({e}), inspect check-log before retrying"),
                 Failure::Prepared(e) => writeln!(err, "td-forge: candidate committed but status delivery failed ({e}), inspect candidate-log"),
                 Failure::Committed(e) => writeln!(err, "td-forge: branch committed but status delivery failed ({e}), check ref-log and show-ref"),
-                Failure::Usage => writeln!(err, "usage: td-forge upload-pack FILE|DIR | init-public DIR | publish-public REPO TICKET RESULT OLD DIR | public-status DIR | verify-public DIR EXPECTED | upload-public DIR | verify-bundle FILE | import-bundle FILE DIR | cat-object DIR ID | cat-path REPO REF EXPECTED PATH | cat-paths REPO REF EXPECTED PATH... | cat-blobs REPO REF EXPECTED ID... | diff-paths REPO REF EXPECTED BASE | diff-commit REPO REF EXPECTED COMMIT | diff-series REPO REF EXPECTED BASE | landing-trees|landing-diff|landing-diff-series REPO TOPIC REV:TIP TARGET AGAINST THROUGH | landing-series REPO TOPIC REV:TIP TARGET AGAINST THROUGH COMMITTER | landing-bundle REPO TOPIC REV:TIP TARGET AGAINST THROUGH COMMITTER CANDIDATE | review-base REPO TOPIC EXPECTED TARGET AGAINST | review-overlap REPO TOPIC EXPECTED TARGET AGAINST | series REPO REF EXPECTED BASE | init REPO sha1|sha256 | update-refs REPO REF OLD BUNDLE [REF OLD BUNDLE ...] | fork-ref REPO SOURCE EXPECTED TOPIC | fsck REPO REF EXPECTED | show-ref REPO | ref-log REPO | inbox REPO | queue REPO | submission-log REPO TOPIC | publish|publish-through REPO NAME TICKET RESULT PREVIOUS -- PROGRAM [ARG ...] | add-mirror REPO NAME TICKET RESULT OLD -- PROGRAM [ARG ...] | mirrors REPO [AFTER] | mirror-status REPO NAME | resume-mirror REPO NAME TOKEN -- PROGRAM [ARG ...] | mirror-log REPO NAME [AFTER] | landed-bundle REPO TICKET RESULT | landing-log REPO [AFTER] | land REPO TICKET RESULT | candidate-bundle|candidate-diff|candidate-diff-series|candidate-series REPO TICKET | approve REPO TICKET RESULT ATTEMPT EVIDENCE [RECORD_ATTEMPT RECORD_EVIDENCE] | candidate-status REPO TICKET | prepare REPO TOPIC REV:TIP AGAINST THROUGH COMMITTER PREVIOUS | candidate-log REPO TOPIC REV:TIP | main-policy REPO | protect-main REPO EXPECTED PREVIOUS topic|candidate|split SUITE | start-check REPO TOPIC REV:TIP CONTEXT PREVIOUS | finish-check REPO TOPIC REV:TIP CONTEXT ATTEMPT pass|fail EVIDENCE | check-status REPO TOPIC REV:TIP CONTEXT | check-log REPO TOPIC REV:TIP CONTEXT | triage REPO CONTEXT | mark-review REPO TOPIC REV:TIP PREVIOUS pending|deferred|changes|rejected | review-log REPO TOPIC REV:TIP | upload-ref REF REPO | receive-pack REF REPO"),
+                Failure::Usage => writeln!(err, "usage: td-forge upload-pack FILE|DIR | init-public DIR | publish-public REPO TICKET RESULT OLD DIR | public-status DIR | public-tree DIR EXPECTED [PATH] | public-file DIR EXPECTED PATH | verify-public DIR EXPECTED | upload-public DIR | verify-bundle FILE | import-bundle FILE DIR | cat-object DIR ID | cat-path REPO REF EXPECTED PATH | cat-paths REPO REF EXPECTED PATH... | cat-blobs REPO REF EXPECTED ID... | diff-paths REPO REF EXPECTED BASE | diff-commit REPO REF EXPECTED COMMIT | diff-series REPO REF EXPECTED BASE | landing-trees|landing-diff|landing-diff-series REPO TOPIC REV:TIP TARGET AGAINST THROUGH | landing-series REPO TOPIC REV:TIP TARGET AGAINST THROUGH COMMITTER | landing-bundle REPO TOPIC REV:TIP TARGET AGAINST THROUGH COMMITTER CANDIDATE | review-base REPO TOPIC EXPECTED TARGET AGAINST | review-overlap REPO TOPIC EXPECTED TARGET AGAINST | series REPO REF EXPECTED BASE | init REPO sha1|sha256 | update-refs REPO REF OLD BUNDLE [REF OLD BUNDLE ...] | fork-ref REPO SOURCE EXPECTED TOPIC | fsck REPO REF EXPECTED | show-ref REPO | ref-log REPO | inbox REPO | queue REPO | submission-log REPO TOPIC | publish|publish-through REPO NAME TICKET RESULT PREVIOUS -- PROGRAM [ARG ...] | add-mirror REPO NAME TICKET RESULT OLD -- PROGRAM [ARG ...] | mirrors REPO [AFTER] | mirror-status REPO NAME | resume-mirror REPO NAME TOKEN -- PROGRAM [ARG ...] | mirror-log REPO NAME [AFTER] | landed-bundle REPO TICKET RESULT | landing-log REPO [AFTER] | land REPO TICKET RESULT | candidate-bundle|candidate-diff|candidate-diff-series|candidate-series REPO TICKET | approve REPO TICKET RESULT ATTEMPT EVIDENCE [RECORD_ATTEMPT RECORD_EVIDENCE] | candidate-status REPO TICKET | prepare REPO TOPIC REV:TIP AGAINST THROUGH COMMITTER PREVIOUS | candidate-log REPO TOPIC REV:TIP | main-policy REPO | protect-main REPO EXPECTED PREVIOUS topic|candidate|split SUITE | start-check REPO TOPIC REV:TIP CONTEXT PREVIOUS | finish-check REPO TOPIC REV:TIP CONTEXT ATTEMPT pass|fail EVIDENCE | check-status REPO TOPIC REV:TIP CONTEXT | check-log REPO TOPIC REV:TIP CONTEXT | triage REPO CONTEXT | mark-review REPO TOPIC REV:TIP PREVIOUS pending|deferred|changes|rejected | review-log REPO TOPIC REV:TIP | upload-ref REF REPO | receive-pack REF REPO"),
             };
             ExitCode::FAILURE
         }

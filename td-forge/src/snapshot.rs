@@ -168,26 +168,8 @@ pub(super) fn cat(
     let snapshot = snapshot(dir, &mut buf)?;
     let format = snapshot.tip.format();
     let id = Id::from_hex(format, text).ok_or_else(invalid)?;
-    let (mut file, len) = open(dir, INDEX)?;
-    let mut prefix = [0; 12];
-    snapshot.pack.read_exact_at(&mut prefix, 0)?;
-    if len != snapshot.tip.index_length(&prefix, snapshot.size)? as u64 {
-        return Err(pack::Error::Index.into());
-    }
-    let mut bytes = filled_vec(admission, len as usize, 0).map_err(|_| pack::Error::Allocation)?;
-    file.read_exact(&mut bytes)?;
-    require_eof(file)?;
-    let trailer = snapshot.trailer.get(..format.width()).ok_or_else(invalid)?;
-    let index = Index::open(
-        admission,
-        snapshot.tip,
-        &bytes,
-        &prefix,
-        snapshot.size,
-        trailer,
-        hash,
-    )?;
-    drop(bytes);
+    let (file, len) = open(dir, INDEX)?;
+    let index = read_index(admission, &snapshot, file, len)?;
     let (_, body) = index.lookup(
         admission,
         id,
@@ -201,4 +183,31 @@ pub(super) fn cat(
     )?;
     out.write_all(&body)?;
     Ok(out.flush()?)
+}
+
+fn read_index(
+    admission: &impl Reservations,
+    snapshot: &Snapshot<'_>,
+    mut file: File,
+    len: u64,
+) -> Result<Index, Failure> {
+    let format = snapshot.tip.format();
+    let mut prefix = [0; 12];
+    snapshot.pack.read_exact_at(&mut prefix, 0)?;
+    if len != snapshot.tip.index_length(&prefix, snapshot.size)? as u64 {
+        return Err(pack::Error::Index.into());
+    }
+    let mut bytes = filled_vec(admission, len as usize, 0).map_err(|_| pack::Error::Allocation)?;
+    file.read_exact(&mut bytes)?;
+    require_eof(file)?;
+    let trailer = snapshot.trailer.get(..format.width()).ok_or_else(invalid)?;
+    Ok(Index::open(
+        admission,
+        snapshot.tip,
+        &bytes,
+        &prefix,
+        snapshot.size,
+        trailer,
+        hash,
+    )?)
 }
