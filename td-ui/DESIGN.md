@@ -928,7 +928,8 @@ to `PathBuf`, handles file I/O and owns the display connection.
   `descriptors` count, `needs_descriptor` for the keymap and send rights the
   client consumes, `connection` for the schedule inputs, and `handle`, which
   takes the consumer's clock, consumes what is the client's in an event and
-  returns `Handled`: `Done`, `Bound`, `Configure`, `CloseRequested`,
+  returns the no_std `Handled` specialized to an owned descriptor. Its
+  outcomes are `Done`, `Bound`, `Configure`, `CloseRequested`,
   `FrameDone`, `GlobalRemoved`, `Capabilities`, `SeatRemoved`, `Keyboard`
   with a `KeyboardEvent` (`Keymap`, `Focus`, `Ready`, `Key` with its serial,
   key and `Stroke`, `Refused`, `Held` with the roles a modifier snapshot
@@ -2861,10 +2862,12 @@ Its pointer state translates decoded events into handler input and key
 list actions. It remembers motion and Control hover separately across
 gesture resets, including the change to no position for each.
 The no_std `td_widgets::session::Session` borrows the window for one
-operation. It applies the view's actions, delivers callbacks and updates
-motion before hover. It asks the host to advance the theme or control
-repeat, arming a delivered press only after its callback completes. The client supplies the pointer presence and
-modifiers. Only delivered presses carry a clipboard serial.
+operation. It dispatches the client's decoded outcomes, applies the
+view's actions, delivers callbacks and updates motion before hover.
+It asks the host to advance the theme or control repeat, arming a
+delivered press only after its callback completes. The client supplies
+pointer presence and modifiers. Only delivered presses carry a
+clipboard serial.
 The client gets its fixed cursor image through `wayland` from
 `td-widgets::pointer`. The `Handler` names the toplevel and its
 title, reads each `Input`, is polled every turn with the loop's clock,

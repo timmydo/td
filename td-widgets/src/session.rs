@@ -1,10 +1,12 @@
 //! A widget window borrowed for one event, turn or draw.
+use crate::client::{Handled, KeyboardEvent};
 use crate::clipboard::{Cancel, ClipboardEvent, Device, Transfers, WindowClipboard};
 use crate::transfer::Source;
 use crate::window::{
     finish_callback, Action, Clipboard, Control, Flow, Handler, Input, PointerContext, Presenter,
     Turn, TurnTarget, View,
 };
+use crate::wire::Message;
 use td_keyboard::keyboard::Held;
 use td_std::{string::String, vec::Vec};
 
@@ -65,6 +67,49 @@ pub struct Session<'a, H, C: Host> {
 }
 
 impl<H: Handler, C: Host> Session<'_, H, C> {
+    pub fn event(
+        &mut self,
+        event: Handled<<C::Outgoing as Destination>::Right>,
+        message: &Message,
+    ) -> Result<()> {
+        match event {
+            Handled::Bound => self.bind()?,
+            Handled::Configure { size, serial } => self.configure(size, serial)?,
+            Handled::CloseRequested => self.close_requested()?,
+            Handled::Keyboard(event) => self.keyboard(event)?,
+            Handled::Pointer(event) => self.pointer(event)?,
+            Handled::Clipboard(event) => self.clipboard(event),
+            // The widget window never asks for the primary selection.
+            Handled::Primary(_) => {}
+            Handled::Capabilities { keyboard, pointer } => self.capabilities(keyboard, pointer)?,
+            Handled::SeatRemoved => self.seat_removed()?,
+            Handled::GlobalRemoved { required: true, .. } => {
+                return Err(td_alloc::string_in(
+                    self.storage,
+                    "required Wayland global was removed",
+                )
+                .unwrap_or_default())
+            }
+            Handled::Unhandled => {
+                return Err(crate::client::unexpected_event_in(self.storage, message))
+            }
+            // Input already in the socket can precede the recovered frame.
+            // The compositor orders its callback among those input events.
+            Handled::FrameDone => self.view.frame.frame_done(),
+            Handled::Done | Handled::GlobalRemoved { .. } => {}
+        }
+        // Whatever moved the pointer, Control, focus or the devices: the
+        // motion first, then the hover.
+        self.update_pointer()
+    }
+
+    fn keyboard(&mut self, event: KeyboardEvent) -> Result<()> {
+        let action = self
+            .view
+            .keyboard_in(self.storage, &event, |why| self.handler.notice(why));
+        self.act(action)
+    }
+
     pub fn draw(&mut self) -> Result<()> {
         if self.client.closed() {
             return Ok(());
@@ -85,13 +130,13 @@ impl<H: Handler, C: Host> Session<'_, H, C> {
         Ok(())
     }
 
-    pub fn bind(&mut self) -> Result<()> {
+    fn bind(&mut self) -> Result<()> {
         let resize = self.view.bind_in(self.storage, self.client, self.handler)?;
         self.deliver(resize)
     }
 
     /// A refused or unchanged extent still consumes its configure serial.
-    pub fn configure(&mut self, size: Option<(i32, i32)>, serial: u32) -> Result<()> {
+    fn configure(&mut self, size: Option<(i32, i32)>, serial: u32) -> Result<()> {
         if let Some(surface) = self
             .view
             .configure_in(self.storage, size, |why| self.handler.notice(why))
@@ -142,7 +187,7 @@ impl<H: Handler, C: Host> Session<'_, H, C> {
         Ok(())
     }
 
-    pub fn clipboard(&mut self, event: ClipboardEvent<<C::Outgoing as Destination>::Right>) {
+    fn clipboard(&mut self, event: ClipboardEvent<<C::Outgoing as Destination>::Right>) {
         self.board.event(
             event,
             |right, text| C::Outgoing::begin(right, text, self.clock),
@@ -152,12 +197,12 @@ impl<H: Handler, C: Host> Session<'_, H, C> {
     }
 
     /// Keeping the window after a close request requires a fresh paste.
-    pub fn close_requested(&mut self) -> Result<()> {
+    fn close_requested(&mut self) -> Result<()> {
         self.cancel_paste(Cancel::Close);
         self.deliver(Input::Close)
     }
 
-    pub fn capabilities(&mut self, keyboard: bool, pointer: bool) -> Result<()> {
+    fn capabilities(&mut self, keyboard: bool, pointer: bool) -> Result<()> {
         if !pointer {
             self.reset_pointer()?;
         }
@@ -168,7 +213,7 @@ impl<H: Handler, C: Host> Session<'_, H, C> {
     }
 
     /// The client released the data device with the seat.
-    pub fn seat_removed(&mut self) -> Result<()> {
+    fn seat_removed(&mut self) -> Result<()> {
         self.reset_pointer()?;
         self.clipboard(ClipboardEvent::Released);
         self.lose_focus()
@@ -253,7 +298,7 @@ impl<H: Handler, C: Host> Session<'_, H, C> {
         }
     }
 
-    pub fn act(&mut self, action: Action<'_>) -> Result<()> {
+    fn act(&mut self, action: Action<'_>) -> Result<()> {
         match action {
             Action::Middle(x, y) => self.deliver_with(None, |handler, _| handler.middle(x, y))?,
             Action::Theme => self.next_theme(),
@@ -274,14 +319,14 @@ impl<H: Handler, C: Host> Session<'_, H, C> {
         Ok(())
     }
 
-    pub fn pointer(&mut self, event: crate::pointer::Event) -> Result<()> {
+    fn pointer(&mut self, event: crate::pointer::Event) -> Result<()> {
         let (entered, held) = self.client.pointer_state();
         let action = self.view.pointer_in(self.storage, event, entered, held)?;
         self.act(action)
     }
 
     /// Motion precedes Control hover, including on device loss.
-    pub fn update_pointer(&mut self) -> Result<()> {
+    fn update_pointer(&mut self) -> Result<()> {
         self.moved();
         self.hover()
     }
@@ -629,6 +674,39 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_routes_notices_and_rejects_unknown_events_before_pointer_updates() -> Result<()> {
+        run(|window| {
+            let message = Message {
+                object: 123,
+                opcode: 45,
+                payload: Vec::new(),
+            };
+            assert_eq!(
+                window.event(Handled::Unhandled, &message),
+                Err("unexpected Wayland event 123:45".into())
+            );
+            assert_eq!(
+                window.event(
+                    Handled::GlobalRemoved {
+                        id: 42,
+                        required: true
+                    },
+                    &message
+                ),
+                Err("required Wayland global was removed".into())
+            );
+            assert!(window.handler.calls.is_empty());
+            window.event(
+                Handled::Keyboard(KeyboardEvent::Refused("key".into())),
+                &message,
+            )?;
+            window.event(Handled::Primary(ClipboardEvent::Send(7)), &message)?;
+            assert_eq!(window.handler.calls, ["notice", "motion"]);
+            Ok(())
+        })
+    }
+
+    #[test]
     fn a_request_to_close_or_a_lost_device_retires_the_paste_before_delivery() -> Result<()> {
         for seat in [true, false] {
             run(|window| {
@@ -726,7 +804,14 @@ mod tests {
                     "submitted"
                 ]
             );
-            window.view.frame.frame_done();
+            window.event(
+                Handled::FrameDone,
+                &Message {
+                    object: 3,
+                    opcode: 0,
+                    payload: Vec::new(),
+                },
+            )?;
             assert!(!window.view.frame.paused());
             Ok(())
         })

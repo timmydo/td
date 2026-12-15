@@ -107,51 +107,8 @@ impl Buffer {
 /// A selection event with an owned send descriptor.
 pub type ClipboardEvent = td_widgets::clipboard::ClipboardEvent<OwnedFd>;
 
-/// What `Client::handle` did with an event, and what the consumer does
-/// next. A send's right makes this incomparable; tests match on it.
-#[derive(Debug)]
-pub enum Handled {
-    /// Consumed by the client; nothing to do.
-    Done,
-    /// The initial roundtrip finished: the three globals are bound and the
-    /// fixed ids published. Bind the consumer's globals, set the title and
-    /// app id, then `commit` the initial surface state.
-    Bound,
-    /// `xdg_surface.configure`: apply the pending toplevel size, where a
-    /// zero axis keeps the current one, then `acknowledge` the serial.
-    Configure {
-        size: Option<(i32, i32)>,
-        serial: u32,
-    },
-    /// `xdg_toplevel.close`: `close` now, or after asking.
-    CloseRequested,
-    /// The frame callback of the last `present` fired.
-    FrameDone,
-    /// A registry global went away. A required one is still known to the
-    /// client: `forget_global` to recover, or return the error.
-    GlobalRemoved { id: u32, required: bool },
-    /// `wl_seat.capabilities`: the client now holds a keyboard and a
-    /// pointer as flagged, having created or released each. A consumer
-    /// drops what it kept for a device that went away.
-    Capabilities { keyboard: bool, pointer: bool },
-    /// The bound seat's global went away: its devices and the seat are
-    /// released and the global forgotten. A consumer releases what it
-    /// bound through the seat.
-    SeatRemoved,
-    /// The live keyboard's event, already applied to the keyboard state.
-    Keyboard(KeyboardEvent),
-    /// The live pointer's event; enter and leave named this surface, and
-    /// the pointer image follows enter serials.
-    Pointer(pointer::Event),
-    /// The clipboard's outcome: the seat's selection changed, the live
-    /// source must send its text, the live source was cancelled, or the
-    /// data device went with its manager's global.
-    Clipboard(ClipboardEvent),
-    /// The same for the primary selection, only after `want_primary`.
-    Primary(ClipboardEvent),
-    /// The object is the consumer's (`Kind::App`); dispatch it yourself.
-    Unhandled,
-}
+/// A decoded outcome owning any destination descriptor.
+pub type Handled = td_widgets::client::Handled<OwnedFd>;
 
 /// One display connection with its object table, registry, surface,
 /// buffers, seat and pointer image.

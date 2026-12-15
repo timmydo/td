@@ -16,7 +16,7 @@
 //! and copies and pastes through the [`Clipboard`] handed it with each
 //! input.
 
-use crate::client::{App, Client, Handled, KeyboardEvent, Tag};
+use crate::client::{App, Client, Tag};
 use crate::clipboard::{Incoming, Outgoing, PasteError, Text};
 use crate::keys::Help;
 use crate::prose::Faces;
@@ -30,7 +30,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 use td_widgets::clipboard::{Access, Device, StartError, Transfers};
 use td_widgets::session::{Destination, Host, Reader, Session, Themes};
-use td_widgets::window::{Action, Presenter, Submission, Turn, View};
+use td_widgets::window::{Presenter, Submission, Turn, View};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -297,17 +297,6 @@ impl<'h, H: Handler> Window<'h, H> {
             storage: &WINDOW_STORAGE,
         }
     }
-
-    fn act(&mut self, action: Action<'_>) -> Result<()> {
-        self.session().act(action)
-    }
-
-    fn keyboard(&mut self, event: KeyboardEvent) -> Result<()> {
-        let action = self
-            .view
-            .keyboard_in(&WINDOW_STORAGE, &event, |why| self.handler.notice(why));
-        self.act(action)
-    }
 }
 
 impl<H: Handler> App for Window<'_, H> {
@@ -329,40 +318,8 @@ impl<H: Handler> App for Window<'_, H> {
     }
 
     fn event(&mut self, message: Message) -> Result<()> {
-        match self.client.handle(&message, self.clock)? {
-            Handled::Bound => self.session().bind()?,
-            Handled::Configure { size, serial } => self.session().configure(size, serial)?,
-            Handled::CloseRequested => self.session().close_requested()?,
-            Handled::Keyboard(event) => self.keyboard(event)?,
-            Handled::Pointer(event) => self.session().pointer(event)?,
-            Handled::Clipboard(event) => self.session().clipboard(event),
-            // The widget window never asks for the primary selection.
-            Handled::Primary(_) => {}
-            Handled::Capabilities { keyboard, pointer } => {
-                self.session().capabilities(keyboard, pointer)?
-            }
-            Handled::SeatRemoved => self.session().seat_removed()?,
-            Handled::GlobalRemoved { required: true, .. } => {
-                return Err(td_alloc::string_in(
-                    &WINDOW_STORAGE,
-                    "required Wayland global was removed",
-                )
-                .unwrap_or_default())
-            }
-            Handled::Unhandled => {
-                return Err(td_widgets::client::unexpected_event_in(
-                    &WINDOW_STORAGE,
-                    &message,
-                ))
-            }
-            // Input already in the socket can precede the recovered frame.
-            // The compositor orders its callback among those input events.
-            Handled::FrameDone => self.view.frame.frame_done(),
-            Handled::Done | Handled::GlobalRemoved { .. } => {}
-        }
-        // Whatever moved the pointer, Control, focus or the devices: the
-        // motion first, then the hover.
-        self.session().update_pointer()
+        let event = self.client.handle(&message, self.clock)?;
+        self.session().event(event, &message)
     }
 
     fn end_turn(&mut self, now: u64, idle: bool) -> Result<()> {
