@@ -392,6 +392,48 @@ fn approval_requires_origin_and_fresh_checks() {
     );
 }
 
+fn race(f: &Fixture, body: &str) {
+    let mut a = submit(f, body);
+    let mut b = submit(f, body);
+    std::thread::scope(|s| {
+        let one = s.spawn(|| send(&mut a, body));
+        let two = send(&mut b, body);
+        let mut results = [one.join().unwrap(), two];
+        results.sort_by(|l, r| l.stdout.cmp(&r.stdout));
+        let [ok, stale] = results;
+        response(ok, 200);
+        response(stale, 409);
+    });
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn racing_prefix_decision_applies_to_the_whole_submission() {
+    for scope in ["topic", "candidate"] {
+        let (f, base) = start("sha256", scope);
+        let first = f.submit("first");
+        let last = f.submit("last");
+        let pin = format!("4:{last}");
+        let plan = prepare(&f, &pin, &base, &first, "0");
+        if scope == "candidate" {
+            plan.pass(&f, &pin, 0);
+        }
+        let key = format!("ticket={}", plan.ticket);
+        let html = get(&mut request(&f, &key), 200);
+        assert!(html.contains("Prefix only"));
+        race(&f, &form(&html, "rejected"));
+        assert_eq!(
+            f.run(&["review-audit", "repo", &plan.ticket]),
+            "4 rejected alex\n"
+        );
+        assert_eq!(f.run(&["review-log", "repo", TOPIC, &pin]), "1 rejected\n");
+        f.reject(&["prepare", "repo", TOPIC, &pin, &base, &last, WHO, "1"]);
+        let html = get(&mut request(&f, ""), 200);
+        assert!(html.contains("Rejected") && html.contains(&last));
+        get(&mut request(&f, &key), 409);
+    }
+}
+
 #[test]
 #[ignore = "requires host Git"]
 fn concurrent_reviews_and_cli_interoperate() {
@@ -404,30 +446,71 @@ fn concurrent_reviews_and_cli_interoperate() {
     p.pass(&f, &pin, 0);
     p.approve(&f, "1");
     let body = form(&get(&mut request(&f, &key), 200), "land");
-    let race = |body: &str| {
-        let mut a = submit(&f, body);
-        let mut b = submit(&f, body);
-        std::thread::scope(|s| {
-            let one = s.spawn(|| send(&mut a, body));
-            let two = send(&mut b, body);
-            let mut results = [one.join().unwrap(), two];
-            results.sort_by(|l, r| l.stdout.cmp(&r.stdout));
-            let [ok, stale] = results;
-            response(ok, 200);
-            response(stale, 409);
-        });
-    };
-    race(&body);
+    race(&f, &body);
     assert_eq!(f.run(&["review-audit", "repo", &p.ticket]), "4 land alex\n");
     assert!(get(&mut request(&f, ""), 200).contains("Prefix landed"));
     let q = prepare(&f, &pin, &p.tip, &last, "1");
     q.pass(&f, &pin, 0);
     let html = get(&mut request(&f, &format!("ticket={}", q.ticket)), 200);
-    race(&form(&html, "approve"));
+    race(&f, &form(&html, "approve"));
     f.run(&q.land());
     assert_eq!(
         f.run(&["review-audit", "repo", &q.ticket]),
         "4 approve alex\n"
     );
     f.reject(&["review-audit", "repo", EVIDENCE]);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn web_dispositions_are_bound_to_the_review() {
+    for action in ["deferred", "changes", "rejected"] {
+        let (f, base) = start("sha1", "split");
+        let tip = f.submit("one");
+        let pin = format!("3:{tip}");
+        let p = prepare(&f, &pin, &base, &tip, "0");
+        let key = format!("ticket={}", p.ticket);
+        let decision = || form(&get(&mut request(&f, &key), 200), action);
+        let before = f.run(&["ref-log", "repo"]);
+        let old = decision();
+        p.pass(&f, &pin, 0);
+        post(&f, &old, 409);
+        if action != "deferred" {
+            let awaiting = decision();
+            p.records().pass(&f, &pin, 0);
+            post(&f, &awaiting, 409);
+        }
+        if action == "changes" {
+            let html = get(&mut request(&f, &key), 200);
+            post(&f, &form(&html, "approve"), 200);
+            post(&f, &form(&html, action), 409);
+        }
+        let body = decision();
+        post(&f, &body, 200);
+        post(&f, &body, 409);
+        assert_eq!(
+            f.run(&["review-log", "repo", TOPIC, &pin]),
+            format!("1 {action}\n")
+        );
+        let history = if action == "changes" {
+            "3 approve alex\n"
+        } else {
+            ""
+        };
+        assert_eq!(
+            f.run(&["review-audit", "repo", &p.ticket]),
+            format!("{history}3 {action} alex\n")
+        );
+        assert_eq!(f.run(&["ref-log", "repo"]), before);
+        assert!(!get(&mut request(&f, ""), 200).contains(&key));
+        f.reject(&p.land());
+        f.run(&["mark-review", "repo", TOPIC, &pin, "1", "pending"]);
+        post(&f, &body, 409);
+        let q = prepare(&f, &pin, &base, &tip, "1");
+        let html = get(&mut request(&f, &format!("ticket={}", q.ticket)), 200);
+        let stale = form(&html, action);
+        f.submit("new work");
+        post(&f, &stale, 409);
+        assert_eq!(f.run(&["review-audit", "repo", &q.ticket]), "");
+    }
 }

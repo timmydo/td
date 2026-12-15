@@ -98,22 +98,36 @@ pub(super) fn buttons(
     let mut buf = [0; 512];
     let value = binding(&mut buf, token, result, state, checks)?;
     page.text("<h2>Your decision</h2>")?;
-    let (name, label) = match state {
+    page.text("<form method=\"post\" action=\"?\">")?;
+    let button = |page: &mut Page<'_, _>, name: &str, label: &str| {
+        page.markup(format_args!(
+            "<button name=\"{name}\" value=\"{value}\">{label}</button>"
+        ))
+    };
+    match state {
         "pass" => {
             page.text(
                 "<p>Approval records your decision. Main stays unchanged until you land.</p>",
             )?;
-            ("approve", "Approve this result")
+            button(page, "approve", "Approve this result")?;
         }
         "approved" => {
             page.markup(format_args!(
                 "<p>Advance main to <code>{result}</code>. Publication is separate.</p>"
             ))?;
-            ("land", "Land on main")
+            button(page, "land", "Land on main")?;
         }
-        _ => return page.text("<p>Approval requires passing checks.</p>"),
-    };
-    page.markup(format_args!("<form method=\"post\" action=\"?\"><button name=\"{name}\" value=\"{value}\">{label}</button></form>"))
+        _ => page.text("<p>Approval requires passing checks.</p>")?,
+    }
+    page.text("<details><summary>Other decisions</summary><p>Close this review for the entire submission, including any unselected commits. This withdraws any approval and leaves the branch intact. Send feedback separately.</p><div class=\"options\">")?;
+    for (name, label) in [
+        ("deferred", "Defer"),
+        ("changes", "Request changes"),
+        ("rejected", "Reject"),
+    ] {
+        button(page, name, label)?;
+    }
+    page.text("</div></details></form>")
 }
 
 pub(super) fn same_origin(host: &str) -> bool {
@@ -211,7 +225,10 @@ pub(super) fn submit(
     let mut buf = [0; 1024];
     let body = read(&mut buf)?;
     let (action, value) = body.split_once('=').ok_or(Failure::Usage)?;
-    if !matches!(action, "approve" | "land") {
+    if !matches!(
+        action,
+        "approve" | "land" | "deferred" | "changes" | "rejected"
+    ) {
         return Err(Failure::Usage);
     }
     let token = parse(value)?;
@@ -237,6 +254,44 @@ pub(super) fn submit(
             page.markup(format_args!("<h1>Landed on main</h1><p><code>{result}</code></p><a href=\"?\">Return to queue</a>"))?;
             land::run(page.admission, path, &token, result, Some(actor))
         }
+        ("changes" | "rejected" | "deferred", _) if !matches!(state, "stale" | "landed") => {
+            page.markup(format_args!(
+                "<h1>{}</h1><p>Main is unchanged.</p><a href=\"?\">Return to queue</a>",
+                label(action)
+            ))?;
+            disposition(path, &token, actor, action, &checks)
+        }
         _ => Err(refs::Error::Stale.into()),
     }
+}
+
+fn disposition(
+    path: &Path,
+    token: &[u8; 32],
+    actor: &str,
+    action: &str,
+    checks: &Checks,
+) -> Result<(), Failure> {
+    connect(|db| {
+        Objects::open(path, &db.ready.store_id, false)?;
+        let epoch = db.ready.store_epoch;
+        let record = checks.record.as_ref();
+        let change = CallIn {
+            statement: db.statement("disposition")?,
+            args: &[
+                Arg::Value(Bytes(token)),
+                Arg::Value(Bytes(&epoch)),
+                Arg::Value(Text(action)),
+                Arg::Value(Value::Bool(checks.approval.is_some())),
+                Arg::Value(Uint(checks.full.attempt)),
+                Arg::Value(Text(checks.full.state)),
+                Arg::Value(Uint(record.map_or(0, |c| c.attempt))),
+                Arg::Value(Text(record.map_or("none", |c| c.state))),
+            ],
+        };
+        if !commit(db, token, Some(actor), action, None, change)? {
+            return Err(refs::Error::Stale.into());
+        }
+        Ok(())
+    })
 }

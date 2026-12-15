@@ -1270,6 +1270,14 @@ use the same guarded approval and landing transactions as the CLI.
 Append the fixed actor in that same transaction. Neither action
 publishes. `review-audit REPO TICKET` lists committed browser actions
 as `REV ACTION ACTOR` in decision order, even after the ticket expires.
+Defer, request changes or reject from a current review, including
+one with an existing approval. Check the decision number, preparation,
+approval presence and latest attempt and state for each required check
+in the decision transaction. Finished attempts have immutable evidence.
+This disposition applies to the whole submission even on a prefix
+review. It invalidates the ticket and any approval. Returning to pending
+requires the CLI and a new preparation. Feedback is separate.
+
 Local CLI actions do not create web history. After a lost response
 inspect status and history before retrying.
 
@@ -1311,8 +1319,8 @@ No decision here approves a landing, sends feedback or changes a ref.
 
 `review-log REPO TOPIC REV:TIP` reads the recorded changes in order
 as `DECISION DISPOSITION`, including for a superseded or deleted topic.
-Use it after a lost reply. The history records a local operator's
-actions and has no authenticated user identity.
+Use it after a lost reply. For the actor on a browser decision, also consult
+`review-audit` on its ticket. CLI decisions carry no actor.
 
 ### Backing up a repository
 
