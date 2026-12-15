@@ -6674,6 +6674,19 @@ Direct development sockets remain mode 0600 in private runtime directories.
 publishes its own, [td-term/DESIGN.md](../td-term/DESIGN.md) §4);
 compositor application evidence uses the policy-aware `publish_while`.
 
+### Damage for compute output
+
+The CPU swap chain and the two private compute slots accumulate the
+same bounded damage regions independently. Each output reports every
+change, including paints displayed by CPU fallback. Unknown contents
+require a whole repaint. Compute takes the clipped bounding rectangle
+once so overlapping damage never blends a layer twice. A submitted
+slot starts accruing new damage immediately. Losing the submission or
+abandoning the result invalidates that slot. A reset invalidates both.
+Trusted drawing must be repaired before the slot is used again.
+This contract is exercised on the host. Live presentation stays on
+the CPU.
+
 ### Offscreen GPU diagnostic
 
 `td-compositor gpu-selftest` is an alias for `td-ctl gpu-selftest`.

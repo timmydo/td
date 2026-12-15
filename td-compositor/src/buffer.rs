@@ -981,7 +981,7 @@ impl DamageRect {
         width.saturating_mul(height)
     }
 
-    fn bounding(&self, other: &DamageRect) -> DamageRect {
+    pub(crate) fn bounding(&self, other: &DamageRect) -> DamageRect {
         DamageRect {
             x0: self.x0.min(other.x0),
             y0: self.y0.min(other.y0),
@@ -1023,6 +1023,14 @@ impl PartialEq for DamageRegion {
 impl Eq for DamageRegion {}
 
 impl DamageRegion {
+    /// None means that the previous contents cannot be trusted.
+    pub(crate) fn accrue(owed: &mut Option<Self>, changes: Option<&Self>) {
+        match (owed, changes) {
+            (Some(region), Some(changes)) => region.union(changes),
+            (slot, _) => *slot = None,
+        }
+    }
+
     pub fn add(&mut self, rect: DamageRect) {
         if rect.is_empty() || self.rects().iter().any(|held| held.contains(&rect)) {
             return;

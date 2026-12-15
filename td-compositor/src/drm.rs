@@ -2393,10 +2393,7 @@ impl<C: ScanoutCrtc + 'static, M: ScanoutMemory + 'static> OutputBackend for Swa
         // Each buffer now also lacks whatever this frame changed.
         let damage = self.damage.take();
         for slot in &mut self.buffers {
-            match (&mut slot.owed, &damage) {
-                (Some(owed), Some(damage)) => owed.union(damage),
-                (owed, _) => *owed = None,
-            }
+            DamageRegion::accrue(&mut slot.owed, damage.as_ref());
         }
         self.unfolded = false;
         let unchanged = self

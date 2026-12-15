@@ -28,6 +28,9 @@ td-pulse = { path = "../td-pulse" }
 # inflater name their types through.
 td-std = { path = "../td-std" }
 
+[dev-dependencies]
+td-gpu = { path = "../td-gpu" }
+
 [workspace]
 
 [lints.clippy]

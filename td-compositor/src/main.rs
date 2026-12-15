@@ -130,6 +130,8 @@ mod font;
 mod font_data;
 mod frame_clock;
 mod framebuffer;
+#[cfg(test)]
+mod gpu;
 mod headless;
 mod help;
 mod input;
@@ -1518,6 +1520,7 @@ mod confinement {
         ("font_data.rs", include_str!("font_data.rs")),
         ("frame_clock.rs", include_str!("frame_clock.rs")),
         ("framebuffer.rs", include_str!("framebuffer.rs")),
+        ("gpu.rs", include_str!("gpu.rs")),
         (
             "gregorian.rs",
             include_str!("../../td-calendar/src/gregorian.rs"),

@@ -108,6 +108,7 @@ const MODULES: &[(&str, &str)] = &[
         "font_data",
         include_str!("../../../td-compositor/src/font_data.rs"),
     ),
+    ("gpu", include_str!("../../../td-compositor/src/gpu.rs")),
     (
         "frame_clock",
         include_str!("../../../td-compositor/src/frame_clock.rs"),
@@ -593,8 +594,6 @@ pub fn recipe() -> Recipe {
                 "target-feature=+crt-static",
                 "-C",
                 "relocation-model=static",
-                "-C",
-                "panic=abort",
                 "-o",
                 "{src}/libtd_gpu.rlib",
                 "{src}/td-gpu/src/lib.rs",
@@ -683,6 +682,8 @@ pub fn recipe() -> Recipe {
                 "td_backlight={src}/libtd_backlight.rlib",
                 "--extern",
                 "td_pulse={src}/libtd_pulse.rlib",
+                "--extern",
+                "td_gpu={src}/libtd_gpu.rlib",
                 "-L",
                 "dependency={src}",
                 "--extern",
@@ -713,6 +714,7 @@ pub fn recipe() -> Recipe {
         Step::run("{root}", &["{root}/session-tests", "timezone::"]),
         Step::run("{root}", &["{root}/session-tests", "clock::"]),
         Step::run("{root}", &["{root}/session-tests", "bar::"]),
+        Step::run("{root}", &["{root}/session-tests", "gpu::"]),
         Step::run("{root}", &["{root}/session-tests", "audio::"]),
         split_target_debug("{out}"),
         Step::assert_static(&[
@@ -854,6 +856,7 @@ mod tests {
             "timezone::",
             "clock::",
             "bar::",
+            "gpu::",
         ] {
             assert!(runs
                 .iter()
@@ -965,6 +968,30 @@ mod tests {
     #[allow(clippy::unwrap_used)]
     fn gpu_probe_is_a_separate_static_program() {
         let steps = recipe().steps.unwrap_or_default();
+        let library = steps
+            .iter()
+            .position(|step| {
+                matches!(step, Step::Run{argv,..}
+            if argv.iter().any(|arg|arg=="{src}/td-gpu/src/lib.rs")
+            && !argv.iter().any(|arg|arg=="panic=abort"))
+            })
+            .unwrap();
+        let mut linked = 0;
+        for (index, step) in steps.iter().enumerate() {
+            if let Step::Run { argv, .. } = step {
+                if argv.iter().any(|arg| arg == "{src}/main.rs") {
+                    let gpu = argv
+                        .windows(2)
+                        .any(|pair| pair == ["--extern", "td_gpu={src}/libtd_gpu.rlib"]);
+                    assert_eq!(gpu, argv.iter().any(|arg| arg == "--test"));
+                    if gpu {
+                        assert!(index > library);
+                        linked += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(linked, 1);
         let path = "{out}/bin/td-gpu-selftest";
         for (name, body) in GPU {
             if name.ends_with("/main.rs") || name.ends_with("/lib.rs") {

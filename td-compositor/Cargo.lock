@@ -11,9 +11,14 @@ name = "td-compositor"
 version = "0.1.0"
 dependencies = [
  "td-backlight",
+ "td-gpu",
  "td-pulse",
  "td-std",
 ]
+
+[[package]]
+name = "td-gpu"
+version = "0.1.0"
 
 [[package]]
 name = "td-pulse"
