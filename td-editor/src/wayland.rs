@@ -2932,14 +2932,8 @@ impl Window {
             .collect();
         let close_notice = self.close_notice();
         let path_notice = self.path_notice();
-        let mut search_storage = [0; 1024];
-        let search_notice = self.search_notice(&mut search_storage);
-        let mut number_storage = [0; 512];
-        let number_notice = self.number_notice(&mut number_storage);
-        let mut command_storage = [0; 512];
-        let command_notice = self.command_notice(&mut command_storage);
-        let mut replace_storage = [0; 512];
-        let replace_notice = self.replace_notice(&mut replace_storage);
+        // Find shows up to 160 four-byte scalars plus instructions.
+        let mut entry_storage = [0; 1024];
         let closing_notice = self.closing_notice();
         let conflict_notice = self.conflict_notice();
         let prompt = if self.quitting {
@@ -2950,16 +2944,8 @@ impl Window {
             closing_notice.as_deref()
         } else if conflict_notice.is_some() {
             conflict_notice.as_deref()
-        } else if number_notice.is_some() {
-            number_notice
-        } else if command_notice.is_some() {
-            command_notice
-        } else if search_notice.is_some() {
-            search_notice
-        } else if replace_notice.is_some() {
-            replace_notice
         } else {
-            None
+            self.entry_notice(&mut entry_storage)
         };
         let status_notice = if prompt.is_none() {
             self.notice.as_deref()
@@ -4557,34 +4543,63 @@ impl Window {
 }
 
 impl Window {
-    fn command_notice<'a>(&self, storage: &'a mut [u8]) -> Option<&'a str> {
-        self.command.as_ref().map(|prompt| {
-            let paused = if self.client.keyboard().is_none() || self.client.input().map.is_none() {
+    fn entry_notice<'a>(&self, storage: &'a mut [u8]) -> Option<&'a str> {
+        let input = self.client.input();
+        let missing = self.client.keyboard().is_none() || input.map.is_none();
+        let unfocused = !input.focused || !input.synchronized;
+        if let Some(prompt) = &self.number {
+            let paused = if missing {
+                "keyboard unavailable; restore the seat/keymap.\n"
+            } else if unfocused {
+                "focus the editor; tap and release Shift.\n"
+            } else {
+                ""
+            };
+            return Some(
+                prompt
+                    .notice(paused, storage)
+                    .unwrap_or("Number unavailable"),
+            );
+        }
+        if let Some(prompt) = &self.command {
+            let paused = if missing {
                 "Command paused: keyboard unavailable; restore the seat/keymap.\n"
-            } else if !self.client.input().focused || !self.client.input().synchronized {
+            } else if unfocused {
                 "Command paused: focus the editor; tap and release Shift.\n"
             } else {
                 ""
             };
-            prompt
-                .notice(paused, storage)
-                .unwrap_or("Command unavailable")
-        })
-    }
-
-    fn replace_notice<'a>(&self, storage: &'a mut [u8]) -> Option<&'a str> {
-        self.replace.as_ref().map(|prompt| {
-            let paused = if self.client.keyboard().is_none() || self.client.input().map.is_none() {
+            return Some(
+                prompt
+                    .notice(paused, storage)
+                    .unwrap_or("Command unavailable"),
+            );
+        }
+        if let Some(prompt) = &self.search {
+            let paused = if missing {
+                "Find paused: keyboard unavailable; restore the seat/keymap.\n"
+            } else if unfocused {
+                "Find paused: focus the editor; tap and release Shift.\n"
+            } else {
+                ""
+            };
+            return Some(prompt.notice(paused, storage).unwrap_or("Find unavailable"));
+        }
+        if let Some(prompt) = &self.replace {
+            let paused = if missing {
                 Some("Replace paused: restore seat/keymap.")
-            } else if !self.client.input().focused || !self.client.input().synchronized {
+            } else if unfocused {
                 Some("Replace paused: focus; tap Shift.")
             } else {
                 None
             };
-            prompt
-                .notice(paused, storage)
-                .unwrap_or("Replace unavailable")
-        })
+            return Some(
+                prompt
+                    .notice(paused, storage)
+                    .unwrap_or("Replace unavailable"),
+            );
+        }
+        None
     }
 
     fn replace_request(&mut self, tab: td_ui::editor_model::TabId, revision: u64) -> Result<()> {
@@ -4704,21 +4719,6 @@ impl Window {
         Ok(())
     }
 
-    fn number_notice<'a>(&self, storage: &'a mut [u8]) -> Option<&'a str> {
-        self.number.as_ref().map(|prompt| {
-            let paused = if self.client.keyboard().is_none() || self.client.input().map.is_none() {
-                "keyboard unavailable; restore the seat/keymap.\n"
-            } else if !self.client.input().focused || !self.client.input().synchronized {
-                "focus the editor; tap and release Shift.\n"
-            } else {
-                ""
-            };
-            prompt
-                .notice(paused, storage)
-                .unwrap_or("Number unavailable")
-        })
-    }
-
     fn number_request(
         &mut self,
         tab: td_ui::editor_model::TabId,
@@ -4786,19 +4786,6 @@ impl Window {
         }
         self.number = Some(prompt);
         Ok(())
-    }
-
-    fn search_notice<'a>(&self, storage: &'a mut [u8]) -> Option<&'a str> {
-        self.search.as_ref().map(|prompt| {
-            let paused = if self.client.keyboard().is_none() || self.client.input().map.is_none() {
-                "Find paused: keyboard unavailable; restore the seat/keymap.\n"
-            } else if !self.client.input().focused || !self.client.input().synchronized {
-                "Find paused: focus the editor; tap and release Shift.\n"
-            } else {
-                ""
-            };
-            prompt.notice(paused, storage).unwrap_or("Find unavailable")
-        })
     }
 
     fn search_request(
@@ -6349,7 +6336,7 @@ mod tests {
         w.search_request("find", 1, 0).unwrap();
         w.chord("o", false).unwrap();
         w.event(message(keyboard, 2, &[0, SURFACE])).unwrap();
-        assert!(w.search_notice(&mut [0; 1024]).unwrap().contains("paused"));
+        assert!(w.entry_notice(&mut [0; 1024]).unwrap().contains("paused"));
         assert_eq!(w.search.as_ref().unwrap().text(), "o");
         focus(&mut w, keyboard);
         w.ui.dispatch(Event::New).unwrap();
@@ -6528,7 +6515,7 @@ mod tests {
             w.chord("2", true).unwrap();
             key(&mut w, keyboard, 28);
             assert!(w
-                .number_notice(&mut [0; 512])
+                .entry_notice(&mut [0; 1024])
                 .unwrap()
                 .contains("existing line"));
             assert_eq!(w.ui.editor().document(1).unwrap().selection().caret, 0);
@@ -6545,7 +6532,7 @@ mod tests {
             key(&mut w, keyboard, 28);
             assert!(w.number.is_some());
             assert!(w
-                .number_notice(&mut [0; 512])
+                .entry_notice(&mut [0; 1024])
                 .unwrap()
                 .contains("existing line"));
             let selection = w.ui.editor().document(1).unwrap().selection();
@@ -6579,7 +6566,7 @@ mod tests {
         w.number_request(1, 0, crate::number::Kind::Line).unwrap();
         w.chord("1", false).unwrap();
         w.event(message(keyboard, 2, &[0, SURFACE])).unwrap();
-        assert!(w.number_notice(&mut [0; 512]).unwrap().contains("paused"));
+        assert!(w.entry_notice(&mut [0; 1024]).unwrap().contains("paused"));
         focus(&mut w, keyboard);
         w.ui.dispatch(Event::New).unwrap();
         w.chord("Return", false).unwrap();
@@ -6606,7 +6593,7 @@ mod tests {
             key(&mut w, keyboard, 11); // zero
             key(&mut w, keyboard, 28);
             assert!(w
-                .number_notice(&mut [0; 512])
+                .entry_notice(&mut [0; 1024])
                 .unwrap()
                 .contains("Invalid line number"));
             w.event(message(keyboard, 2, &[0, SURFACE])).unwrap();
@@ -14097,13 +14084,13 @@ mod tests {
         w.chord("a", false).unwrap();
         w.chord("Return", false).unwrap();
         assert!(w
-            .command_notice(&mut [0; 512])
+            .entry_notice(&mut [0; 1024])
             .unwrap()
             .contains("Unknown/incomplete"));
         assert!(!w.ui.editor().document(tab).unwrap().auto_fill());
         w.chord("Tab", false).unwrap();
         assert!(w
-            .command_notice(&mut [0; 512])
+            .entry_notice(&mut [0; 1024])
             .unwrap()
             .contains("auto-fill-mode|"));
         w.chord("Return", true).unwrap();
@@ -14118,7 +14105,7 @@ mod tests {
         }
         assert!(w.command.is_none());
         assert!(w
-            .number_notice(&mut [0; 512])
+            .entry_notice(&mut [0; 1024])
             .unwrap()
             .contains("Fill Column"));
         for chord in ["4", "0", "Return"] {
@@ -14216,13 +14203,10 @@ mod tests {
         let device = w.client.keyboard().unwrap();
         w.event(message(device, 2, &[2, SURFACE])).unwrap();
         assert!(w
-            .replace_notice(&mut [0; 512])
+            .entry_notice(&mut [0; 1024])
             .unwrap()
             .contains("Replace paused"));
-        assert!(w
-            .replace_notice(&mut [0; 512])
-            .unwrap()
-            .contains("Find > x"));
+        assert!(w.entry_notice(&mut [0; 1024]).unwrap().contains("Find > x"));
         focus(&mut w, device);
         w.ui.dispatch(Event::New).unwrap();
         w.chord("M-a", false).unwrap();
@@ -14249,11 +14233,11 @@ mod tests {
             let device = w.client.keyboard().unwrap();
             w.event(message(device, 2, &[2, SURFACE])).unwrap();
             assert!(w
-                .command_notice(&mut [0; 512])
+                .entry_notice(&mut [0; 1024])
                 .unwrap()
                 .contains("Command paused"));
             assert!(w
-                .command_notice(&mut [0; 512])
+                .entry_notice(&mut [0; 1024])
                 .unwrap()
                 .contains("auto-fill-mode|"));
             focus(&mut w, device);
@@ -14302,7 +14286,7 @@ mod tests {
         );
         run(&mut w, "goto-line");
         assert!(w
-            .number_notice(&mut [0; 512])
+            .entry_notice(&mut [0; 1024])
             .unwrap()
             .contains("Go To Line"));
         for chord in ["1", "Return"] {
@@ -14346,7 +14330,7 @@ mod tests {
             w.open_menu(crate::menu::Group::Format).unwrap();
             w.activate_menu(index).unwrap();
             assert!(w
-                .number_notice(&mut [0; 512])
+                .entry_notice(&mut [0; 1024])
                 .unwrap()
                 .contains("At open: 72"));
             w.chord("2", true).unwrap();
@@ -14355,7 +14339,7 @@ mod tests {
             }
             assert!(w.number.is_some());
             assert!(w
-                .number_notice(&mut [0; 512])
+                .entry_notice(&mut [0; 1024])
                 .unwrap()
                 .contains("Invalid fill column"));
             assert_eq!(w.ui.editor().document(tab).unwrap().fill_column(), 72);
@@ -14365,7 +14349,7 @@ mod tests {
             let device = w.client.keyboard().unwrap();
             w.event(message(device, 2, &[2, SURFACE])).unwrap();
             assert!(w
-                .number_notice(&mut [0; 512])
+                .entry_notice(&mut [0; 1024])
                 .unwrap()
                 .contains("Fill Column paused"));
             focus(&mut w, device);

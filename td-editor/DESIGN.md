@@ -14,7 +14,8 @@ sort choices, named commands, numeric entry, literal search
 and replacement prompts, dictionary parsing, incremental scans and
 report validity. It uses the same td-widgets document types that
 td-ui re-exports. The editor keeps file reads, replay requests and
-window events. Its confinement tests check both source trees.
+window events. The window supplies one fixed buffer for the active
+command, number, search or replacement notice. Its confinement tests check both source trees.
 
 The safe document core and `td-editor --replay` are implemented. They cover
 UTF-8/file-format conversion, scalar edits and selection, bounded tabs and
