@@ -1,11 +1,12 @@
 //! Frame lifecycle over host-owned Wayland backing files.
 use crate::client::{frame_slot, FrameSlot, Objects, Tag};
-use crate::present::{BufferState, Layout};
+use crate::present::{BufferState, Geometry, Layout, Presentation};
 use td_std::{string::String, vec::Vec};
 
 /// Access to the file requires an exclusive borrow of its owner.
 pub trait FrameBuffer {
     type File;
+    fn from_file(id: u32, layout: Layout, file: Self::File) -> Self;
     fn id(&self) -> u32;
     fn layout(&self) -> Layout;
     fn state(&self) -> &BufferState;
@@ -20,16 +21,72 @@ pub struct FramePlan {
     reusable: Option<usize>,
 }
 
-pub enum Target<F> {
+enum Target<F> {
     Fresh(F),
     Reuse(usize),
 }
 
-pub struct Written<F> {
-    pub target: Target<F>,
-    pub layout: Layout,
-    pub frame: u64,
-    pub bands: Option<Vec<core::ops::Range<usize>>>,
+/// Hold the pool exclusively until submission so the written file
+/// cannot be replaced or attached by another frame.
+pub struct Written<'a, B: FrameBuffer> {
+    buffers: &'a mut Vec<B>,
+    target: Target<B::File>,
+    layout: Layout,
+    frame: u64,
+    bands: Option<Vec<core::ops::Range<usize>>>,
+}
+
+impl<B: FrameBuffer> Written<'_, B> {
+    /// Publish a fresh buffer only after all pixel writes succeeded. Keep
+    /// the frame stamp even if the commit fails, but never attach on error.
+    pub fn submit_in<T: Tag>(
+        self,
+        admission: &dyn td_alloc::Reservations,
+        objects: &mut Objects<T>,
+        presentation: &mut Presentation,
+        geometry: Geometry,
+        mut send: impl FnMut(u32, u16, &[u32], Option<&B::File>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let error = |why| td_alloc::string_in(admission, why).unwrap_or_default();
+        let buffers = self.buffers;
+        let index = match self.target {
+            Target::Fresh(file) => {
+                if buffers.len() >= crate::client::BUFFERS {
+                    return Err(error("buffer budget"));
+                }
+                td_alloc::reserve_vec(admission, buffers, 1).map_err(|_| String::new())?;
+                let id = self
+                    .layout
+                    .publish_frame_in(admission, objects, &file, &mut send)?;
+                let index = buffers.len();
+                td_alloc::push_in(admission, buffers, B::from_file(id, self.layout, file))
+                    .map_err(|_| String::new())?;
+                index
+            }
+            Target::Reuse(index) => index,
+        };
+        let buffer = buffers.get_mut(index).ok_or_else(|| error("buffer slot"))?;
+        let id = buffer.id();
+        let callback = buffer
+            .parts()
+            .0
+            .submit(self.frame, || {
+                let callback = objects
+                    .allocate(crate::client::Kind::Frame)
+                    .map_err(error)?;
+                geometry.submit(
+                    self.layout,
+                    id,
+                    callback,
+                    self.bands.as_deref(),
+                    |object, opcode, body| send(object, opcode, body, None),
+                )?;
+                Ok::<_, String>(callback)
+            })?
+            .ok_or_else(|| error("buffer unavailable"))?;
+        presentation.submitted(id, callback);
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -45,15 +102,15 @@ impl FramePlan {
 
     /// A failed write may have modified any prefix. Invalidate both
     /// histories so the next attempt repaints and writes every row.
-    pub fn paint_in<B: FrameBuffer, E>(
+    pub fn paint_in<'a, B: FrameBuffer, E>(
         self,
         admission: &dyn td_alloc::Reservations,
         repaint: &mut td_draw::Repaint,
-        buffers: &mut [B],
+        buffers: &'a mut Vec<B>,
         fresh: Option<B::File>,
         paint: impl FnOnce(&mut [u8], bool) -> Result<td_draw::Changed, String>,
         mut write: impl FnMut(&B::File, u64, &[u8]) -> Result<(), E>,
-    ) -> Result<Written<B::File>, PaintFailure<E>> {
+    ) -> Result<Written<'a, B>, PaintFailure<E>> {
         let error =
             |why| PaintFailure::Paint(td_alloc::string_in(admission, why).unwrap_or_default());
         let (state, file) = match (self.reusable, fresh.as_ref()) {
@@ -86,6 +143,7 @@ impl FramePlan {
             return Err(PaintFailure::Update(why));
         }
         Ok(Written {
+            buffers,
             target: match fresh {
                 Some(file) => Target::Fresh(file),
                 None => Target::Reuse(self.reusable.ok_or_else(|| error("buffer slot"))?),
@@ -202,6 +260,14 @@ mod tests {
 
     impl FrameBuffer for Memory {
         type File = u32;
+        fn from_file(id: u32, layout: Layout, file: u32) -> Self {
+            assert_eq!(file, id);
+            Self {
+                id,
+                layout,
+                state: BufferState::default(),
+            }
+        }
         fn id(&self) -> u32 {
             self.id
         }
@@ -217,6 +283,78 @@ mod tests {
     }
 
     #[test]
+    fn refused_slot_storage_sends_nothing_and_leaves_ids_free() {
+        let mut presentation = Presentation::default();
+        let mut objects = Objects::<bool>::default();
+        let mut buffers: Vec<Memory> = Vec::new();
+        let written = Written {
+            buffers: &mut buffers,
+            frame: 1,
+            target: Target::Fresh(11),
+            layout: Memory::new(11, 2).layout,
+            bands: None,
+        };
+        let mut sent = 0;
+        assert!(written
+            .submit_in(
+                &td_alloc::Alloc::new(0),
+                &mut objects,
+                &mut presentation,
+                Geometry::new(2, 2).unwrap(),
+                |_, _, _, _| {
+                    sent += 1;
+                    Ok(())
+                }
+            )
+            .is_err());
+        assert_eq!(sent, 0);
+        assert_eq!(objects.get(10), Some(crate::client::Kind::Free));
+    }
+
+    #[test]
+    fn only_a_complete_commit_attaches_the_written_buffer_and_arms_the_callback() {
+        let storage = td_alloc::Alloc::UNLIMITED;
+        let geometry = Geometry::new(2, 2).unwrap();
+        for fail in 1..=9 {
+            let mut presentation = Presentation::default();
+            let mut buffers: Vec<Memory> = td_alloc::with_capacity_in(&storage, 3).unwrap();
+            let mut objects = Objects::<bool>::default();
+            let written = Written {
+                buffers: &mut buffers,
+                frame: 9,
+                target: Target::Fresh(11),
+                layout: Memory::new(11, 2).layout,
+                bands: None,
+            };
+            let mut count = 0;
+            let sent = written.submit_in(
+                &storage,
+                &mut objects,
+                &mut presentation,
+                geometry,
+                |_, _, _, file| {
+                    count += 1;
+                    assert_eq!(file.is_some(), count == 1);
+                    if count == fail {
+                        Err(String::new())
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            assert_eq!(count, fail.min(8));
+            assert_eq!(sent.is_ok(), fail == 9);
+            assert_eq!(buffers.len(), usize::from(fail > 3));
+            if let Some(buffer) = buffers.first() {
+                assert_eq!(buffer.state.held(), Some(9));
+                assert_eq!(buffer.state.busy(), fail == 9);
+            }
+            assert_eq!(presentation.presented, (fail == 9).then_some(11));
+            assert_eq!(presentation.callback, (fail == 9).then_some(12));
+        }
+    }
+
+    #[test]
     fn a_partial_update_forces_a_full_repaint_and_a_full_rewrite() {
         let storage = td_alloc::Alloc::UNLIMITED;
         let mut repaint = td_draw::Repaint::default();
@@ -227,16 +365,16 @@ mod tests {
             layout,
             reusable: Some(0),
         };
-        let mut buffer = Memory {
+        let mut buffers = td_std::vec![Memory {
             id: 10,
             layout,
             state: BufferState::default(),
-        };
+        }];
         let first = plan()
             .paint_in(
                 &storage,
                 &mut repaint,
-                core::slice::from_mut(&mut buffer),
+                &mut buffers,
                 None,
                 |pixels, held| {
                     assert!(!held);
@@ -245,17 +383,16 @@ mod tests {
                 },
                 |_, _, _| Ok::<_, ()>(()),
             )
-            .unwrap();
-        buffer
-            .state
-            .submit(first.frame, || Ok::<_, ()>(()))
-            .unwrap();
+            .unwrap()
+            .frame;
+        let buffer = buffers.first_mut().unwrap();
+        buffer.state.submit(first, || Ok::<_, ()>(())).unwrap();
         buffer.state.release(|| Ok::<_, ()>(())).unwrap();
         let mut offsets = Vec::new();
         let result = plan().paint_in(
             &storage,
             &mut repaint,
-            core::slice::from_mut(&mut buffer),
+            &mut buffers,
             None,
             |_, held| {
                 assert!(held);
@@ -275,13 +412,13 @@ mod tests {
             Err(PaintFailure::Update(td_draw::UpdateError::Write(9)))
         ));
         assert_eq!(offsets, [0, 24]);
-        assert_eq!(buffer.state.held(), None);
+        assert_eq!(buffers.first().unwrap().state.held(), None);
         let mut runs = Vec::new();
         plan()
             .paint_in(
                 &storage,
                 &mut repaint,
-                core::slice::from_mut(&mut buffer),
+                &mut buffers,
                 None,
                 |_, held| {
                     assert!(!held);

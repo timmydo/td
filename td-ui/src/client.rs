@@ -60,6 +60,14 @@ pub struct Buffer {
 
 impl FrameBuffer for Buffer {
     type File = File;
+    fn from_file(id: u32, layout: Layout, file: File) -> Self {
+        Self {
+            id,
+            file,
+            layout,
+            state: BufferState::default(),
+        }
+    }
     fn id(&self) -> u32 {
         self.id
     }
@@ -1046,12 +1054,7 @@ impl<T: Tag> Client<T> {
         } else {
             None
         };
-        let frames::Written {
-            target,
-            layout,
-            frame,
-            bands,
-        } = match plan.paint_in(
+        let written = match plan.paint_in(
             &EVENT_STORAGE,
             &mut self.repaint,
             &mut self.buffers,
@@ -1076,30 +1079,16 @@ impl<T: Tag> Client<T> {
             }
         };
         self.frame_retry.timer.clear();
-        let index = match target {
-            frames::Target::Fresh(file) => self.create_buffer(layout, file)?,
-            frames::Target::Reuse(index) => index,
-        };
-        let buffer = self
-            .buffers
-            .get_mut(index)
-            .ok_or_else(|| event_error("buffer slot"))?;
-        let id = buffer.id;
-        let callback = buffer
-            .state
-            .submit(frame, || {
-                let callback = self.objects.allocate(Kind::Frame).map_err(event_error)?;
-                geometry.submit(
-                    layout,
-                    id,
-                    callback,
-                    bands.as_deref(),
-                    |object, opcode, body| self.connection.words(object, opcode, body),
-                )?;
-                Ok::<_, String>(callback)
-            })?
-            .ok_or_else(|| event_error("buffer unavailable"))?;
-        self.presentation.submitted(id, callback);
+        written.submit_in(
+            &EVENT_STORAGE,
+            &mut self.objects,
+            &mut self.presentation,
+            geometry,
+            |id, opcode, words, right| {
+                self.connection
+                    .words_with(&EVENT_STORAGE, id, opcode, words, right)
+            },
+        )?;
         // Occluded surfaces may receive no callback until visible. Only the
         // initial handshake and submission have a deadline.
         self.connection.set_startup_deadline(None);
@@ -1113,31 +1102,6 @@ impl<T: Tag> Client<T> {
     pub fn scrub_frames(&mut self) -> Result<()> {
         frames::scrub(&mut self.repaint, &mut self.buffers, zero)
             .map_err(|e| e.into_message(&self.pool_diagnostics, &self.temporary))
-    }
-
-    fn create_buffer(&mut self, layout: Layout, file: File) -> Result<usize> {
-        let buffer = layout.publish_frame_in(
-            &EVENT_STORAGE,
-            &mut self.objects,
-            &file,
-            |id, opcode, words, right| {
-                self.connection
-                    .words_with(&EVENT_STORAGE, id, opcode, words, right)
-            },
-        )?;
-        let index = self.buffers.len();
-        td_alloc::push_in(
-            &EVENT_STORAGE,
-            &mut self.buffers,
-            Buffer {
-                id: buffer,
-                file,
-                layout,
-                state: BufferState::default(),
-            },
-        )
-        .map_err(|_| String::new())?;
-        Ok(index)
     }
 
     /// Handles what is the client's in `message` and says what remains for

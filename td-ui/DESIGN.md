@@ -1897,6 +1897,8 @@ and the packed RGB body from the original XRGB storage.
   the buffer creation and pool destruction requests.
   The no_std `BufferState` records the written frame before submission,
   marks it attached only on success and excludes pending scrubs from reuse.
+  A written frame borrows the pool exclusively until submission. New
+  buffers are published after all their pixel writes succeed.
   The no_std `td_widgets::frames` scrubs all released buffers even on
   an error, retaining the first failure. It finishes pending scrubs on
   release. The host also retries them on close and drop.
