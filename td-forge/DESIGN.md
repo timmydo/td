@@ -967,20 +967,23 @@ command line only. Never put secrets in arguments.
 `mirror-status REPO NAME` returns one snapshot.
 
 ```text
-NAME STATE ACKNOWLEDGED EXPECTED NEXT TICKET RESULT BINDING
+NAME STATE ACKNOWLEDGED EXPECTED NEXT TICKET RESULT ATTEMPT BINDING
 ```
 
 ACKNOWLEDGED is the last confirmed landing generation, initially
 zero. EXPECTED is the required old remote tip or `-`. NEXT is the
 earliest pending generation. With no work it is zero and TICKET and
-RESULT are dashes. The state is `pending` with work, `current` without
-work, or `restore` after the store epoch changes. This is recorded
-progress only. The command makes no remote connection.
+RESULT are dashes. ATTEMPT is the latest attempt number, initially
+zero. The state is `pending` before attempting the next landing,
+`sending`, `retry` or `diverged` while it remains unconfirmed, or
+`current` with no work. An epoch change overrides these with `restore`.
+This is recorded progress only. The command makes no remote connection.
 
 ### Publish a landing
 
-`publish REPO NAME TICKET RESULT -- PROGRAM [ARG ...]` runs the bound
-transport to publish exactly the pending ticket. This is explicit
+`publish REPO NAME TICKET RESULT PREVIOUS -- PROGRAM [ARG ...]` runs
+the bound transport to publish exactly the pending ticket. Require
+PREVIOUS to equal ATTEMPT from `mirror-status`. This is explicit
 operator authorization for that destination and all Git history at
 RESULT. The transport must provide a stateful receive-pack session on
 standard input and output and exit successfully on completion. The
@@ -1002,14 +1005,42 @@ boundary after a checkpoint, verify the entire landed snapshot as
 for `landed-bundle` before writing any pack bytes.
 After a positive status, start a fresh discovery and require the exact
 result. Only then acknowledge this generation and advance EXPECTED
-together, requiring the original store, epoch, binding and previous
-acknowledgement. The observation is a point in time, not a remote lock.
+together. The start checks the binding, position and previous
+attempt. Completion checks store, epoch, active attempt, ticket
+and sending state. A remote observation supplies no lock.
 
-After interruption, read status and retry the same pending ticket.
+After interruption, read status and retry the same pending ticket
+using the latest attempt number.
 If the destination already advertises the result, acknowledge it
 without sending any pack. An unexpected tip or absence stops the
 update. Resolve divergence separately. No command forces a remote,
 rolls back main or publishes a topic. Serialize jobs per mirror.
+
+### Publication attempts
+
+Before starting a transport, record a numbered `sending` attempt in
+td-db. Require the same binding, epoch, acknowledgement and prior
+attempt. Only that attempt can record its outcome. Store a successful
+outcome together with the mirror advance. A retry marks any unfinished
+attempt `uncertain` and takes a new number. A late result cannot change
+its successor. This does not cancel a remote operation. Fence old
+processes before retrying. Reuse of an attempt number across a backup
+restore never authorizes an old publisher to finish.
+
+`mirror-log REPO NAME [AFTER]` shows attempts in order, starting
+strictly after the supplied attempt number or at the beginning.
+Each line is `ATTEMPT GENERATION TICKET OUTCOME OBSERVED`. Discard
+incomplete output. Look up the generation in the landing log for
+the previous and intended tips. For the first attempt the mirror
+may instead require absence.
+
+- `sent` and `observed` record the confirmed result after a push or
+  on initial discovery respectively.
+- `diverged` records the unexpected tip or `-` for absence. Only
+  retry deliberately after resolving the discrepancy.
+- `retry` records an unconfirmed outcome, including local pack errors,
+  receiver rejection, failed transport or missing readback. As with
+  `sending` and `uncertain`, the dash conveys no remote observation.
 
 ### Integration queue
 

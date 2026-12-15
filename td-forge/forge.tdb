@@ -140,10 +140,27 @@ table mirrors {
     epoch bytes(16),
     first_g u64,
     acknowledged u64 default 0,
+    attempt u64 default 0,
     expected text(64),
     primary key (name),
-    check (acknowledged = 0 or expected != '-'),
+    check (acknowledged = 0 or (expected != '-' and attempt > 0)),
     check (first_g > 0 and (acknowledged = 0 or acknowledged >= first_g)),
+}
+
+table deliveries {
+    name text(64),
+    attempt u64,
+    ticket bytes(32),
+    outcome text(10),
+    observed text(64),
+    primary key (name, attempt),
+    check (attempt > 0),
+    check ((outcome in ('sending', 'uncertain', 'retry') and observed = '-')
+        or outcome = 'diverged'
+        or (outcome in ('sent', 'observed') and observed != '-')),
+    foreign key (name) references mirrors,
+    index by_ticket (ticket),
+    foreign key (ticket) references landings,
 }
 
 table decisions {
@@ -503,7 +520,7 @@ command add_mirror(name text(64), binding bytes(32), epoch bytes(16), ticket byt
 }
 
 query mirror(name text(64)) for forge {
-    select binding, epoch, first_g, acknowledged, expected from mirrors where name = $name
+    select binding, epoch, first_g, acknowledged, expected, attempt from mirrors where name = $name
 }
 
 query next_landing(after u64) for forge {
@@ -513,14 +530,42 @@ query next_landing(after u64) for forge {
     where l.generation > $after order by key limit 1
 }
 
-command acknowledge(name text(64), binding bytes(32), epoch bytes(16), previous u64,
-                    g u64, ticket bytes(32), result text(64)) for forge {
+query delivery(name text(64), n u64) for forge {
+    select outcome from deliveries where name = $name and attempt = $n
+}
+
+query delivery_log(name text(64), after u64) for forge {
+    select d.attempt, l.generation, d.ticket, d.outcome, d.observed
+    from deliveries as d join landings as l on l.ticket = d.ticket
+    where d.name = $name and d.attempt > $after order by key limit 32
+}
+
+command start_delivery(name text(64), binding bytes(32), epoch bytes(16), previous u64,
+                       g u64, ticket bytes(32), last u64) for forge {
     require one mirrors where name = $name and binding = $binding and epoch = $epoch
-        and acknowledged = $previous and $g > $previous
+        and acknowledged = $previous and attempt = $last and $g > $previous
         and ($previous > 0 or $g = first_g) else stale;
     require none landings using by_generation
         where generation > $previous and generation < $g and $previous > 0 else stale;
     require one landings where ticket = $ticket and generation = $g else stale;
-    require one candidates using by_ticket where ticket = $ticket and result = $result else stale;
-    update mirrors set acknowledged = $g, expected = $result where name = $name;
+    update deliveries set outcome = 'uncertain'
+        where name = $name and attempt = $last and outcome = 'sending';
+    insert deliveries (name, attempt, ticket, outcome, observed)
+        values ($name, $last + 1, $ticket, 'sending', '-');
+    update mirrors set attempt = $last + 1 where name = $name;
+}
+
+command finish_delivery(name text(64), epoch bytes(16), n u64, ticket bytes(32),
+                        outcome text(10), observed text(64)) for forge {
+    require one mirrors where name = $name and epoch = $epoch and attempt = $n else stale;
+    require one deliveries where name = $name and attempt = $n and ticket = $ticket
+        and outcome = 'sending' else stale;
+    require one candidates using by_ticket where ticket = $ticket and
+        ($outcome in ('retry', 'diverged') or
+        ($outcome in ('sent', 'observed') and result = $observed)) else stale;
+    let l = select generation from landings where ticket = $ticket;
+    update mirrors set acknowledged = l.generation, expected = $observed
+        where name = $name and $outcome in ('sent', 'observed');
+    update deliveries set outcome = $outcome, observed = $observed
+        where name = $name and attempt = $n;
 }

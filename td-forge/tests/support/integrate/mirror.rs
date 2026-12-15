@@ -129,6 +129,7 @@ fn bind_first_landing_and_order_destinations() {
             "primary",
             &p.ticket,
             &tip,
+            "0",
             "--",
             &recv,
             "first.git",
@@ -195,10 +196,9 @@ fn unconfirmed_transport_and_concurrent_reconciliation() {
     f.run(&probe);
     let trace = f.scratch.join("trace");
     *probe.first_mut().unwrap() = "publish";
-    let mut args = probe.to_vec();
-    args.remove(5);
+    *probe.get_mut(5).unwrap() = "0";
     let output = f
-        .command(&args)
+        .command(&probe)
         .env("GIT_TRACE2_EVENT", &trace)
         .env("GIT_TRACE2_ENV_VARS", "TD_FORGE_RUN,GIT_TRACE2_EVENT")
         .output()
@@ -218,6 +218,7 @@ fn unconfirmed_transport_and_concurrent_reconciliation() {
         "peer",
         &plan.ticket,
         &plan.tip,
+        "0",
         "--",
         &recv,
         "peer",
@@ -253,12 +254,15 @@ fn register(f: &Fixture, path: &str, plan: &Plan, old: &str) {
 }
 
 fn send(f: &Fixture, path: &str, p: &Plan) {
+    let status = f.run(&["mirror-status", "repo", path]);
+    let previous = status.split_whitespace().nth(7).unwrap();
     f.run(&[
         "publish",
         "repo",
         path,
         &p.ticket,
         &p.tip,
+        previous,
         "--",
         &receiver(),
         path,
@@ -282,14 +286,14 @@ fn publish_in_order_and_keep_destinations_independent() {
         let b = landed(&f, &a.tip, 5, "second");
         let reject = |name: &str, p: &Plan, dest: &str| {
             f.reject(&[
-                "publish", "repo", name, &p.ticket, &p.tip, "--", &recv, dest,
+                "publish", "repo", name, &p.ticket, &p.tip, "0", "--", &recv, dest,
             ])
         };
         reject("primary", &b, "primary");
         reject("primary", &a, "backup");
         reject("backup", &a, "backup");
         f.reject(&[
-            "publish", "repo", "primary", &a.ticket, &b.tip, "--", &recv, "primary",
+            "publish", "repo", "primary", &a.ticket, &b.tip, "0", "--", &recv, "primary",
         ]);
         assert_eq!(
             git(&f.scratch.join("primary"), &["rev-parse", MAIN]).trim_end(),
@@ -353,6 +357,7 @@ fn reconcile_an_already_published_ref_and_refuse_divergence() {
         "other",
         &a.ticket,
         &a.tip,
+        "0",
         "--",
         &receiver(),
         "other",
@@ -404,6 +409,7 @@ fn send_only_verified_increments_at_known_boundaries() {
                 "small",
                 &q.ticket,
                 &q.tip,
+                "1",
                 "--",
                 &receiver(),
                 "small",
@@ -429,4 +435,158 @@ pub(super) fn after_checkpoint(f: &Fixture, base: &str, p: &Plan) {
     f.git(&["push", "checkpoint", &format!("{base}:{MAIN}")]);
     register(f, "checkpoint", p, base);
     send(f, "checkpoint", p);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn delivery_attempts_survive_restart_and_pin_the_outcome() {
+    let (mut f, base) = start("sha1", "topic");
+    let p = landed(&f, &base, 3, "one");
+    register(&f, "remote", &p, &base);
+    let log = ["mirror-log", "repo", "remote"];
+    let status = ["mirror-status", "repo", "remote"];
+    assert_eq!(f.run(&log), "");
+    let recv = receiver();
+    let mut publish = [
+        "publish", "repo", "remote", &p.ticket, &p.tip, "0", "--", &recv, "remote",
+    ];
+    f.reject(&publish);
+    let mut expected = format!("1 4 {} retry -\n", p.ticket);
+    assert_eq!(f.run(&log), expected);
+    f.db.restart();
+    assert!(f.run(&status).starts_with("remote retry 0 "));
+    bare(&f, "remote", "sha1");
+    f.reject(&publish);
+    *publish.get_mut(5).unwrap() = "1";
+    f.reject(&publish);
+    *publish.get_mut(5).unwrap() = "2";
+    expected.push_str(&format!("2 4 {} diverged -\n", p.ticket));
+    assert!(f.run(&status).starts_with("remote diverged 0 "));
+    let other = f.submit("unrelated");
+    f.git(&["push", "remote", &format!("{other}:{MAIN}")]);
+    f.reject(&publish);
+    expected.push_str(&format!("3 4 {} diverged {other}\n", p.ticket));
+    assert_eq!(f.run(&log), expected);
+    f.git(&["-C", "remote", "update-ref", MAIN, &p.tip, &other]);
+    send(&f, "remote", &p);
+    let last = format!("4 4 {} observed {}\n", p.ticket, p.tip);
+    expected.push_str(&last);
+    assert_eq!(f.run(&log), expected);
+    assert_eq!(f.run(&["mirror-log", "repo", "remote", "3"]), last);
+    assert_eq!(f.run(&["mirror-log", "repo", "remote", "4"]), "");
+    assert!(f.run(&status).starts_with("remote current 4 "));
+    f.reject(&publish);
+    assert_eq!(f.run(&log), expected);
+    check_full(&f.db, f.scratch.path(), &log);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn stale_completion_cannot_advance_or_replace_a_retry() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let (mut f, base) = start("sha256", "topic");
+    let p = landed(&f, &base, 3, "one");
+    let recv = receiver();
+    bare(&f, "peer", "sha256");
+    register(&f, "peer", &p, "-");
+    // Hold the first peer at its ref transaction. The retry has the
+    // ordinary short timeout and will finish before the first one.
+    let lock = f.scratch.join("peer/refs/heads/main.lock");
+    fs::write(&lock, []).unwrap();
+    let publish = |n: &str| {
+        f.command(&[
+            "publish", "repo", "peer", &p.ticket, &p.tip, n, "--", &recv, "peer",
+        ])
+    };
+    let status = ["mirror-status", "repo", "peer"];
+    let log = ["mirror-log", "repo", "peer"];
+    let mut child = publish("0")
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "core.filesRefLockTimeout")
+        .env("GIT_CONFIG_VALUE_0", "15000")
+        .stderr(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    let row = loop {
+        let row = f.run(&status);
+        if row.starts_with("peer sending ") {
+            break row;
+        }
+        assert!(child.try_wait().unwrap().is_none() && Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let binding = row.split_whitespace().last().unwrap();
+    assert_eq!(
+        row,
+        format!("peer sending 0 - 4 {} {} 1 {binding}\n", p.ticket, p.tip)
+    );
+    assert_eq!(f.run(&log), format!("1 4 {} sending -\n", p.ticket));
+    let stale = publish("0").output().unwrap();
+    assert!(!stale.status.success() && String::from_utf8_lossy(&stale.stderr).contains("Stale"));
+    assert!(!publish("1").status().unwrap().success());
+    fs::remove_file(lock).unwrap();
+    let late = child.wait_with_output().unwrap();
+    assert!(
+        !late.status.success() && String::from_utf8_lossy(&late.stderr).contains("Stale"),
+        "{late:?}"
+    );
+    assert_eq!(f.git(&["-C", "peer", "rev-parse", MAIN]), p.tip);
+    assert_eq!(
+        f.run(&status),
+        format!("peer retry 0 - 4 {} {} 2 {binding}\n", p.ticket, p.tip)
+    );
+    assert!(publish("2").status().unwrap().success());
+    let observed = format!(
+        "1 4 {} uncertain -\n2 4 {} retry -\n3 4 {} observed {}\n",
+        p.ticket, p.ticket, p.ticket, p.tip
+    );
+    assert_eq!(f.run(&log), observed);
+    let q = landed(&f, &p.tip, 5, "two");
+    send(&f, "peer", &q);
+    let history = format!("{observed}4 6 {} sent {}\n", q.ticket, q.tip);
+    assert_eq!(f.run(&log), history);
+    f.db.restore(f.scratch.path());
+    assert_eq!(f.run(&log), history);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn paged_attempts_and_full_width_divergence() {
+    let (f, base) = start("sha256", "topic");
+    let p = landed(&f, &base, 3, "one");
+    let recv = receiver();
+    bare(&f, "peer", "sha256");
+    register(&f, "peer", &p, "-");
+    f.git(&["push", "peer", &format!("{base}:{MAIN}")]);
+    for args in [
+        &["mirror-log", "repo", "unknown"][..],
+        &["mirror-log", "repo", ".bad"],
+        &["mirror-log", "repo", "peer", "01"],
+        &["mirror-log", "repo", "peer", "0", "extra"],
+    ] {
+        f.reject(args);
+    }
+    let mut expected = String::new();
+    for i in 0..33 {
+        f.reject(&[
+            "publish",
+            "repo",
+            "peer",
+            &p.ticket,
+            &p.tip,
+            &i.to_string(),
+            "--",
+            &recv,
+            "peer",
+        ]);
+        expected.push_str(&format!("{} 4 {} diverged {base}\n", i + 1, p.ticket));
+    }
+    assert_eq!(f.run(&["mirror-log", "repo", "peer"]), expected);
+    assert_eq!(
+        f.run(&["mirror-log", "repo", "peer", "32"]),
+        format!("33 4 {} diverged {base}\n", p.ticket)
+    );
 }

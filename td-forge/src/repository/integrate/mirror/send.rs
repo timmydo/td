@@ -130,19 +130,20 @@ pub(super) fn publish(
     name: &str,
     ticket: &[u8; 32],
     result: &str,
-    argv: &[OsString],
-    binding: &[u8; 32],
+    prior: u64,
+    (argv, binding): (&[OsString], &[u8; 32]),
 ) -> Result<(), Failure> {
-    let (ready, source, tip, previous, old, generation) = connect(|db| {
+    let (ready, source, tip, old, attempt) = connect(|db| {
         let objects = Objects::open(path, &db.ready.store_id, false)?;
-        db.snapshot(|db| {
+        let (source, tip, previous, old, generation, last) = db.snapshot(|db| {
             let (format, _) = current(db)?;
             let mirror = Mirror::read(db, format, name)?;
             if mirror.binding != *binding {
                 return Err(Failure::MirrorBinding);
             }
             let next = mirror.next.ok_or(refs::Error::Stale)?;
-            if mirror.restored
+            if mirror.attempt != prior
+                || mirror.restored
                 || &next.ticket != ticket
                 || next.result != Id::from_hex(format, result).ok_or(Failure::Usage)?
             {
@@ -158,35 +159,71 @@ pub(super) fn publish(
             .ok_or_else(invalid)?;
             let tip = checked_tip(format, MAIN, result, &head)?;
             Ok((
-                db.ready,
                 Source { objects, head },
                 tip,
                 mirror.confirmed,
                 mirror.expected,
                 next.generation,
+                mirror.attempt,
             ))
-        })
+        })?;
+        let attempt = last.checked_add(1).ok_or_else(invalid)?;
+        let epoch = db.ready.store_epoch;
+        apply(
+            db,
+            "start_delivery",
+            &[
+                Arg::Value(Text(name)),
+                Arg::Value(Bytes(binding)),
+                Arg::Value(Bytes(&epoch)),
+                Arg::Value(Uint(previous)),
+                Arg::Value(Uint(generation)),
+                Arg::Value(Bytes(ticket)),
+                Arg::Value(Uint(last)),
+            ],
+        )?;
+        Ok((db.ready, source, tip, old, attempt))
     })?;
-    let action = exchange(admission, argv, tip, old, Some(&source))?;
-    confirm(action, || exchange(admission, argv, tip, old, None))?;
+    let reply = deliver(admission, argv, tip, old, &source);
+    let mut buf = [0; 64];
+    let (outcome, observed) = match &reply {
+        Ok(sent) => (if *sent { "sent" } else { "observed" }, result),
+        Err(Failure::MirrorDiverged(Some(id))) => (
+            "diverged",
+            format_into(&mut buf, format_args!("{id}")).map_err(|_| invalid())?,
+        ),
+        Err(Failure::MirrorDiverged(None)) => ("diverged", "-"),
+        Err(_) => ("retry", "-"),
+    };
     connect(|db| {
         if db.ready.store_id != ready.store_id || db.ready.store_epoch != ready.store_epoch {
             return Err(refs::Error::Stale.into());
         }
         apply(
             db,
-            "acknowledge",
+            "finish_delivery",
             &[
                 Arg::Value(Text(name)),
-                Arg::Value(Bytes(binding)),
                 Arg::Value(Bytes(&ready.store_epoch)),
-                Arg::Value(Uint(previous)),
-                Arg::Value(Uint(generation)),
+                Arg::Value(Uint(attempt)),
                 Arg::Value(Bytes(ticket)),
-                Arg::Value(Text(result)),
+                Arg::Value(Text(outcome)),
+                Arg::Value(Text(observed)),
             ],
         )
-    })
+    })?;
+    reply.map(|_| ())
+}
+
+fn deliver(
+    admission: &(impl Reservations + Sync),
+    argv: &[OsString],
+    tip: Tip<'_>,
+    old: Option<Id>,
+    source: &Source,
+) -> Result<bool, Failure> {
+    let action = exchange(admission, argv, tip, old, Some(source))?;
+    confirm(action, || exchange(admission, argv, tip, old, None))
 }
 
 fn confirm(

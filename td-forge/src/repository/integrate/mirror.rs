@@ -37,6 +37,8 @@ struct Mirror {
     binding: [u8; 32],
     restored: bool,
     confirmed: u64,
+    attempt: u64,
+    pending: &'static str,
     expected: Option<Id>,
     next: Option<Landing>,
 }
@@ -57,6 +59,8 @@ impl Mirror {
                     binding: bytes(&r, 0)?,
                     restored: bytes::<16>(&r, 1)? != epoch,
                     confirmed: number(&r, 3)?,
+                    attempt: number(&r, 5)?,
+                    pending: "pending",
                     expected,
                     next: None,
                 },
@@ -64,8 +68,26 @@ impl Mirror {
             Ok(())
         })?;
         let (first, mut mirror) = entry.ok_or(Failure::MissingMirror)?;
-        if mirror.confirmed > 0 && mirror.expected.is_none() {
+        if mirror.confirmed > 0 && (mirror.expected.is_none() || mirror.attempt == 0) {
             return Err(invalid().into());
+        }
+        if mirror.attempt > 0 {
+            let mut state = None;
+            db.query(
+                "delivery",
+                &[Arg::Value(Text(name)), Arg::Value(Uint(mirror.attempt))],
+                |r| {
+                    state = Some(match text(&r, 0)? {
+                        "sent" | "observed" => "pending",
+                        "diverged" => "diverged",
+                        "sending" => "sending",
+                        "retry" => "retry",
+                        _ => return Err(invalid().into()),
+                    });
+                    Ok(())
+                },
+            )?;
+            mirror.pending = state.ok_or_else(invalid)?;
         }
         let after = mirror
             .confirmed
@@ -86,7 +108,7 @@ impl Mirror {
             });
             Ok(())
         })?;
-        if mirror.next.is_none() && mirror.confirmed == 0 {
+        if mirror.next.is_none() && (mirror.confirmed == 0 || mirror.pending != "pending") {
             return Err(invalid().into());
         }
         Ok(mirror)
@@ -96,7 +118,7 @@ impl Mirror {
         let state = if self.restored {
             "restore"
         } else if self.next.is_some() {
-            "pending"
+            self.pending
         } else {
             "current"
         };
@@ -117,7 +139,7 @@ impl Mirror {
         } else {
             write!(out, "0 - - ")?;
         }
-        writeln!(out, "{}", Id::Sha256(self.binding))?;
+        writeln!(out, "{} {}", self.attempt, Id::Sha256(self.binding))?;
         Ok(out.flush()?)
     }
 }
@@ -142,6 +164,14 @@ pub(super) fn run(
     {
         return Err(Failure::Usage);
     }
+    if command == "mirror-log" {
+        let after = match (args.next(), args.next()) {
+            (None, None) => 0,
+            (Some(n), None) => previous_number(arg(&n)?)?,
+            _ => return Err(Failure::Usage),
+        };
+        return history(path, name, after, out);
+    }
     if command == "mirror-status" {
         if args.next().is_some() {
             return Err(Failure::Usage);
@@ -165,11 +195,21 @@ pub(super) fn run(
         .find(|f| Id::from_hex(*f, result).is_some())
         .ok_or(Failure::Usage)?;
     if command == "publish" {
+        let raw = args.next().ok_or(Failure::Usage)?;
+        let prior = previous_number(arg(&raw)?)?;
         let mut argv = Vec::new();
         let binding = transport(args, |arg| {
             td_alloc::push_in(admission, &mut argv, arg).map_err(|_| refs::Error::Allocation.into())
         })?;
-        return send::publish(admission, path, name, &ticket, result, &argv, &binding);
+        return send::publish(
+            admission,
+            path,
+            name,
+            &ticket,
+            result,
+            prior,
+            (&argv, &binding),
+        );
     }
     let old = args.next().ok_or(Failure::Usage)?;
     let expected = arg(&old)?;
@@ -197,4 +237,38 @@ pub(super) fn run(
             ],
         )
     })
+}
+
+fn history(path: &Path, name: &str, mut after: u64, mut out: impl Write) -> Result<(), Failure> {
+    connect(|db| {
+        Objects::open(path, &db.ready.store_id, false)?;
+        db.snapshot(|db| {
+            let (format, _) = current(db)?;
+            let end = Mirror::read(db, format, name)?.attempt;
+            while after < end {
+                let previous = after;
+                db.query(
+                    "delivery_log",
+                    &[Arg::Value(Text(name)), Arg::Value(Uint(after))],
+                    |r| {
+                        after = number(&r, 0)?;
+                        writeln!(
+                            out,
+                            "{after} {} {} {} {}",
+                            number(&r, 1)?,
+                            Id::Sha256(bytes(&r, 2)?),
+                            text(&r, 3)?,
+                            text(&r, 4)?
+                        )?;
+                        Ok(())
+                    },
+                )?;
+                if after <= previous {
+                    return Err(invalid().into());
+                }
+            }
+            Ok(())
+        })
+    })?;
+    Ok(out.flush()?)
 }
