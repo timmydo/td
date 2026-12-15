@@ -20,7 +20,7 @@ const STATUS_A: u8 = 0x0a;
 const STATUS_B: u8 = 0x0b;
 const STATUS_C: u8 = 0x0c;
 const STATUS_D: u8 = 0x0d;
-const CENTURY: u8 = 0x32;
+pub(super) const CENTURY: u8 = 0x32;
 
 /// Register B: updates halted while the guest sets the time.
 const SET: u8 = 0x80;
@@ -171,11 +171,8 @@ impl Clock {
     /// Takes the time the registers hold as the guest's time. Fields that
     /// do not form a valid date leave the time as it was.
     ///
-    /// Linux writes the century register only when the FADT names it, and
-    /// td-vmm's does not; without it the kernel reads years below 70 as
-    /// 20xx and the rest as 19xx. A set that writes the year but not the
-    /// century applies that pivot, so the time a guest sets is the time it
-    /// reads back in either century.
+    /// Guests without ACPI may set only the two-digit year. Keep the
+    /// conventional 70 pivot for those writes.
     fn commit(&mut self, mut latch: [u8; 8]) {
         const YEAR_SLOT: u8 = 1 << 6;
         const CENTURY_SLOT: u8 = 1 << 7;

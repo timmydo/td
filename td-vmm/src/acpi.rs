@@ -479,7 +479,8 @@ fn fadt_table(out: &mut Out<'_>, facs: usize, dsdt: usize) -> Option<()> {
     // C2 and C3 latencies above their limits mark both states unsupported.
     out.u16(0x0fff)?;
     out.u16(0x0fff)?;
-    out.bytes(&[0; 9])?;
+    out.bytes(&[0; 8])?;
+    out.u8(crate::rtc::CENTURY)?;
     // Legacy devices and an i8042 keyboard controller are present.
     out.u16(0x0003)?;
     out.u8(0)?;
@@ -694,6 +695,7 @@ mod tests {
             [0xb000, 0xb004, 0xb008]
         );
         assert_eq!(fadt[88..92], [4, 2, 0, 4]);
+        assert_eq!(fadt[108], 0x32);
         assert_eq!(u16::from_le_bytes([fadt[109], fadt[110]]), 3);
         assert_eq!(read_u32(&fadt, 112), 0x35);
         assert!(fadt[116..].iter().all(|byte| *byte == 0));
@@ -931,6 +933,7 @@ mod tests {
             assert_eq!(RSDP_AT % 16, 0);
             let rsdt = table(&placed, u64::from(read_u32(rsdp, 16)), b"RSDT");
             let fadt = table(&placed, u64::from(read_u32(&rsdt, HEADER_LEN)), b"FACP");
+            assert_eq!(fadt[108], 0x32);
             table(&placed, u64::from(read_u32(&rsdt, HEADER_LEN + 4)), b"TPM2");
             table(&placed, u64::from(read_u32(&fadt, 40)), b"DSDT");
             table(&placed, u64::from(read_u32(&fadt, 36)), b"FACS");

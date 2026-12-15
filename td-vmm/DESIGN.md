@@ -172,9 +172,9 @@ The time registers read in the encoding register B selects: packed BCD
 or binary, 24-hour or 12-hour with the PM bit. Setting SET in register B
 halts updates: reads return the time latched then, and writes change the
 latch. Clearing SET takes the latch as the new time, with the weekday
-derived from the date and the century from register 0x32. td-vmm's FADT
-names no century register, so Linux never writes it: a set that writes
-the year but not the century reads years below 70 as 20xx and the rest
+derived from the date and the century from register 0x32. Both firmware and
+direct ACPI boots advertise register 0x32 in the FADT. A guest that
+sets the year without the century reads years below 70 as 20xx and the rest
 as 19xx, the pivot Linux applies when it reads the clock. Fields that do
 not form a valid date, are not valid BCD, or exceed 99 leave the time as
 it was. A time register written while SET is clear changes that field at
