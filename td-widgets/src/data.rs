@@ -7,7 +7,7 @@
 //! display, descriptor, environment or clock is accessed.
 
 use crate::wire::{Builder, Cursor, Message};
-use td_std::string::String;
+use td_std::{string::String, vec::Vec};
 
 static ADMISSION: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 fn owned(value: &str) -> Result<String, String> {
@@ -126,33 +126,33 @@ impl Board {
     }
 
     /// Encode a text receive directly from the selected offer.
-    pub fn text_request_in<'a>(
+    pub fn text_request_in(
         self,
-        admission: &'a (dyn td_alloc::Reservations + Sync),
+        admission: &(dyn td_alloc::Reservations + Sync),
         offers: Option<&Offers>,
-    ) -> Result<(u32, Builder<'a>), String> {
-        let (id, body, _) = self.request_in(admission, offers, Offer::mime)?;
-        Ok((id, body))
+    ) -> Result<Vec<u8>, String> {
+        self.request_in(admission, offers, Offer::mime)
+            .map(|(bytes, _)| bytes)
     }
 
     /// Keep the announced picture spelling for the consumer. Admit that
     /// copy before handing the completed request to the transport.
-    pub fn image_request_in<'a>(
+    pub fn image_request_in(
         self,
-        admission: &'a (dyn td_alloc::Reservations + Sync),
+        admission: &(dyn td_alloc::Reservations + Sync),
         offers: Option<&Offers>,
-    ) -> Result<(u32, Builder<'a>, String), String> {
-        let (id, body, mime) = self.request_in(admission, offers, Offer::image_mime)?;
+    ) -> Result<(Vec<u8>, String), String> {
+        let (bytes, mime) = self.request_in(admission, offers, Offer::image_mime)?;
         let retained = td_alloc::string_in(admission, mime).map_err(|_| String::new())?;
-        Ok((id, body, retained))
+        Ok((bytes, retained))
     }
 
-    fn request_in<'a, 'b>(
+    fn request_in<'a>(
         self,
-        admission: &'a (dyn td_alloc::Reservations + Sync),
-        offers: Option<&'b Offers>,
+        admission: &(dyn td_alloc::Reservations + Sync),
+        offers: Option<&'a Offers>,
         preferred: fn(&Offer) -> Option<&str>,
-    ) -> Result<(u32, Builder<'a>, &'b str), String> {
+    ) -> Result<(Vec<u8>, &'a str), String> {
         let id = offers.and_then(Offers::selection).ok_or_else(|| {
             td_alloc::format_in(admission, format_args!("no {} selection", self.name()))
                 .unwrap_or_default()
@@ -169,7 +169,7 @@ impl Board {
             })?;
         let mut body = Builder::new_in(admission);
         body.string(mime)?;
-        Ok((id, body, mime))
+        Ok((body.message(id, self.receive())?, mime))
     }
 
     /// An offer's destructor.
@@ -1093,11 +1093,13 @@ mod tests {
         for board in [Board::Clipboard, Board::Primary] {
             let one = td_alloc::Alloc::new(1);
             assert!(board.text_request_in(&zero, Some(&offers)).is_err());
-            let (object, body) = board.text_request_in(&one, Some(&offers)).unwrap();
-            let message = wire::take(&mut body.message(object, board.receive()).unwrap())
-                .unwrap()
-                .unwrap();
-            assert_eq!(message.object, id);
+            let mut bytes = board.text_request_in(&one, Some(&offers)).unwrap();
+            let message = wire::take(&mut bytes).unwrap().unwrap();
+            assert_eq!(
+                (message.object, message.opcode),
+                (id, if board == Board::Clipboard { 1 } else { 0 })
+            );
+            assert!(bytes.is_empty());
             assert_eq!(message.payload, text(0, "TEXT/plain;charset=UTF-8").payload);
         }
         for allowance in 0..2 {
@@ -1109,12 +1111,12 @@ mod tests {
             );
         }
         let two = td_alloc::Alloc::new(2);
-        let (object, body, spelling) = board.image_request_in(&two, Some(&offers)).unwrap();
+        let (mut bytes, spelling) = board.image_request_in(&two, Some(&offers)).unwrap();
         drop(offers);
         assert_eq!(spelling, "Image/PNG");
-        let message = wire::take(&mut body.message(object, board.receive()).unwrap())
-            .unwrap()
-            .unwrap();
+        let message = wire::take(&mut bytes).unwrap().unwrap();
+        assert_eq!((message.object, message.opcode), (id, 1));
+        assert!(bytes.is_empty());
         assert_eq!(message.payload, text(0, "Image/PNG").payload);
     }
 

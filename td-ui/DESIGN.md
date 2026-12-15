@@ -2038,7 +2038,10 @@ and the packed RGB body from the original XRGB storage.
   ignored, of which the two text spellings, in any ASCII case and up to
   `MIME_BYTES`, are kept as announced, the explicit UTF-8 one preferred and
   no other encoding or parameter form considered, and likewise the two
-  picture types, PNG preferred. The selection names a live
+  picture types, PNG preferred. The no_std board encodes the complete
+  receive request with the selected offer id and its original MIME
+  spelling. A picture request also retains that spelling before the
+  host sends the destination. The selection names a live
   offer or nothing and retires every other; keyboard leave, keyboard loss
   and the device's release retire every offer and clear the selection; a
   drag's offer is retired without accepting, finishing or selecting it, a

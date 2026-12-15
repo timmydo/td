@@ -584,18 +584,16 @@ impl<T: Tag> Client<T> {
     /// picture MIME, over `endpoint`; the MIME asked for.
     pub fn receive_image(&mut self, endpoint: &File) -> Result<String> {
         let board = Board::Clipboard;
-        let (offer, body, mime) =
+        let (bytes, mime) =
             board.image_request_in(&EVENT_STORAGE, self.protocol.seat.selections.offers(board))?;
-        self.connection
-            .send(offer, board.receive(), body, Some(endpoint))?;
+        self.connection.send_encoded(&bytes, Some(endpoint))?;
         Ok(mime)
     }
 
     fn receive_text(&mut self, board: Board, endpoint: &File) -> Result<()> {
-        let (offer, body) =
+        let bytes =
             board.text_request_in(&EVENT_STORAGE, self.protocol.seat.selections.offers(board))?;
-        self.connection
-            .send(offer, board.receive(), body, Some(endpoint))
+        self.connection.send_encoded(&bytes, Some(endpoint))
     }
 
     /// Offers text on the clipboard: a fresh source advertising both text
