@@ -1019,11 +1019,7 @@ impl<T: Tag> Client<T> {
         if !self.can_present() {
             return Ok(false);
         }
-        let Some(frames::FramePlan {
-            surface,
-            layout,
-            reusable,
-        }) = frames::prepare_in(
+        let Some(plan) = frames::prepare_in(
             &EVENT_STORAGE,
             &mut self.objects,
             &mut self.buffers,
@@ -1034,8 +1030,8 @@ impl<T: Tag> Client<T> {
         else {
             return Ok(false);
         };
-        let fresh = if reusable.is_none() {
-            match self.frame_retry.backing(&self.temporary, layout.bytes()) {
+        let fresh = if let Some(size) = plan.new_bytes() {
+            match self.frame_retry.backing(&self.temporary, size) {
                 Ok(file) => Some(file),
                 Err(error) => {
                     self.frame_retry.failed(
@@ -1050,53 +1046,39 @@ impl<T: Tag> Client<T> {
         } else {
             None
         };
-        let admission = td_alloc::Alloc::UNLIMITED;
-        let painted =
-            self.repaint
-                .paint_in(&admission, surface, paint)
-                .map_err(|error| match error {
-                    td_draw::PaintError::Paint(message) => message,
-                    td_draw::PaintError::Storage => String::new(),
-                    td_draw::PaintError::FrameCount => {
-                        td_alloc::string_in(&admission, "frame count").unwrap_or_default()
-                    }
-                    td_draw::PaintError::Surface(_) => {
-                        td_alloc::string_in(&admission, "frame size").unwrap_or_default()
-                    }
-                })?;
-        let buffer = reusable.and_then(|index| self.buffers.get(index));
-        let file = fresh
-            .as_ref()
-            .or_else(|| buffer.map(|b| &b.file))
-            .ok_or("buffer slot")?;
-        let written = painted
-            .write_stale(buffer.and_then(|b| b.state.held()), |offset, rows| {
-                write_pixels(file, rows, offset, "write Wayland frame")
-            })
-            .map_err(|error| match error {
-                td_draw::UpdateError::Raster => PoolError::Other("raster rows"),
-                td_draw::UpdateError::Write(error) => error,
-            });
-        let frame = painted.frame;
-        let bands = painted.bands;
-        if let Err(error) = written {
-            self.repaint.invalidate();
-            if let Some(buffer) = reusable.and_then(|index| self.buffers.get_mut(index)) {
-                buffer.state.invalidate();
+        let frames::Written {
+            target,
+            layout,
+            frame,
+            bands,
+        } = match plan.paint_in(
+            &EVENT_STORAGE,
+            &mut self.repaint,
+            &mut self.buffers,
+            fresh,
+            paint,
+            |file, offset, rows| write_pixels(file, rows, offset, "write Wayland frame"),
+        ) {
+            Ok(written) => written,
+            Err(frames::PaintFailure::Paint(message)) => return Err(message),
+            Err(frames::PaintFailure::Update(error)) => {
+                let error = match error {
+                    td_draw::UpdateError::Raster => PoolError::Other("raster rows"),
+                    td_draw::UpdateError::Write(error) => error,
+                };
+                self.frame_retry.failed(
+                    &self.pool_diagnostics,
+                    error,
+                    &self.temporary,
+                    self.presentation.may_retry(),
+                )?;
+                return Ok(false);
             }
-            self.frame_retry.failed(
-                &self.pool_diagnostics,
-                error,
-                &self.temporary,
-                self.presentation.may_retry(),
-            )?;
-            return Ok(false);
-        }
+        };
         self.frame_retry.timer.clear();
-        let index = if let Some(file) = fresh {
-            self.create_buffer(layout, file)?
-        } else {
-            reusable.ok_or_else(|| event_error("buffer slot"))?
+        let index = match target {
+            frames::Target::Fresh(file) => self.create_buffer(layout, file)?,
+            frames::Target::Reuse(index) => index,
         };
         let buffer = self
             .buffers

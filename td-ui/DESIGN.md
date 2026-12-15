@@ -1910,7 +1910,8 @@ and the packed RGB body from the original XRGB storage.
   zeroed by a scrub), otherwise only the pixel rows changed since the
   frame it holds, by the client's count of frames and the frame each
   row last changed in. The no_std `td_draw::Painted` supplies stale byte
-  runs at the original raster stride. A failed write invalidates both
+  runs at the original raster stride. The no_std `FramePlan` paints and
+  writes these runs through the host. A failed write invalidates both
   the repaint and the backing buffer’s frame. The no_std `Geometry` keeps window dimensions in
   surface coordinates and emits damage in buffer pixels, then requests
   the callback before committing. It damages the rows the paint answered,
