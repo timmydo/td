@@ -1956,7 +1956,9 @@ and the packed RGB body from the original XRGB storage.
   sends registry binds and word requests and tries to show the cursor
   before delivering a live pointer enter. Display may wait for ARGB or
   a storage retry. Retired pointers still require a
-  complete event and cannot request a cursor.
+  complete event and cannot request a cursor. The router validates
+  frame callbacks and cursor releases before consuming them. The host
+  handles backing file releases that may need a scrub.
 - The no_std `SurfaceState` tracks formats, preferred scale and toplevel
   state. A complete first ARGB format event prompts the host to show
   any waiting cursor. The host sends ping responses and applies the

@@ -944,34 +944,16 @@ impl<T: Tag> Client<T> {
             objects: &mut self.objects,
             seat: &mut self.seat,
             surface: &mut self.surface,
+            presentation: &mut self.frames.presentation,
+            cursor: self.cursor_image.as_mut(),
         };
-        match router.route_in(
-            &EVENT_STORAGE,
-            message,
-            self.frames.presentation.callback,
-            |request| Self::send_request(&mut self.connection, request),
-        )? {
+        match router.route_in(&EVENT_STORAGE, message, |request| {
+            Self::send_request(&mut self.connection, request)
+        })? {
             Route::Deliver(event) => Ok(event),
             Route::ShowCursor(event) => {
                 self.show_cursor()?;
                 Ok(event)
-            }
-            Route::CursorRelease => {
-                if !self
-                    .cursor_image
-                    .as_mut()
-                    .is_some_and(|image| image.release(id))
-                {
-                    return Err(event_error("unexpected cursor buffer release"));
-                }
-                Ok(Handled::Done)
-            }
-            Route::FrameDone => {
-                self.frames
-                    .presentation
-                    .complete(&mut self.objects, id)
-                    .map_err(event_error)?;
-                Ok(Handled::FrameDone)
             }
             Route::BufferRelease => {
                 self.frames.release(id, zero).map_err(|error| match error {

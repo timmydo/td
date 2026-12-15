@@ -2,6 +2,7 @@
 
 use crate::clipboard::ClipboardEvent;
 use crate::data::Board;
+use crate::present::{CursorImage, Presentation};
 use crate::wire::{Cursor, Message};
 use core::time::Duration;
 use td_keyboard::{
@@ -1126,15 +1127,15 @@ pub struct Router<'a, T: Tag> {
     pub objects: &'a mut Objects<T>,
     pub surface: &'a mut SurfaceState,
     pub seat: &'a mut Seat,
+    pub presentation: &'a mut Presentation,
+    pub cursor: Option<&'a mut CursorImage>,
 }
 
 #[derive(Debug)]
 pub enum Route<R> {
     Deliver(Handled<R>),
     ShowCursor(Handled<R>),
-    CursorRelease,
     BufferRelease,
-    FrameDone,
     Keyboard,
     Source(Board),
 }
@@ -1144,14 +1145,13 @@ impl<T: Tag> Router<'_, T> {
         &mut self,
         admission: &(dyn td_alloc::Reservations + Sync),
         message: &Message,
-        callback: Option<u32>,
         send: impl FnMut(u32, u16, &[u32]) -> Result<(), String>,
     ) -> Result<Route<R>, String> {
         let event = self.objects.route_in(
             admission,
             message,
             self.seat.id,
-            callback,
+            self.presentation.callback,
             self.surface.prefer_buffer_scale,
         )?;
         let outcome = match event {
@@ -1159,9 +1159,26 @@ impl<T: Tag> Router<'_, T> {
             ObjectEvent::App => Handled::Unhandled,
             ObjectEvent::Keyboard => return Ok(Route::Keyboard),
             ObjectEvent::Source(board) => return Ok(Route::Source(board)),
-            ObjectEvent::CursorRelease => return Ok(Route::CursorRelease),
+            ObjectEvent::CursorRelease => {
+                if !self
+                    .cursor
+                    .as_deref_mut()
+                    .is_some_and(|image| image.release(message.object))
+                {
+                    return Err(
+                        td_alloc::string_in(admission, "unexpected cursor buffer release")
+                            .unwrap_or_default(),
+                    );
+                }
+                Handled::Done
+            }
             ObjectEvent::BufferRelease => return Ok(Route::BufferRelease),
-            ObjectEvent::FrameDone => return Ok(Route::FrameDone),
+            ObjectEvent::FrameDone => {
+                self.presentation
+                    .complete(self.objects, message.object)
+                    .map_err(|why| td_alloc::string_in(admission, why).unwrap_or_default())?;
+                Handled::FrameDone
+            }
             ObjectEvent::Capabilities(bits) => {
                 let devices = self
                     .seat
@@ -1212,7 +1229,6 @@ impl<T: Tag> Router<'_, T> {
         &mut self,
         admission: &(dyn td_alloc::Reservations + Sync),
         message: &Message,
-        callback: Option<u32>,
         mut send: impl FnMut(Request<'_>) -> Result<(), String>,
     ) -> Result<Route<R>, String> {
         if let Some(board) = self.seat.selections.offer_board(message.object) {
@@ -1265,7 +1281,7 @@ impl<T: Tag> Router<'_, T> {
                 }
             }
             _ => {
-                return self.object_in(admission, message, callback, |id, opcode, words| {
+                return self.object_in(admission, message, |id, opcode, words| {
                     send(Request::Words(id, opcode, words))
                 })
             }
@@ -1819,23 +1835,75 @@ mod tests {
     }
 
     #[test]
+    fn routing_consumes_valid_callbacks_and_cursor_releases_once() {
+        let storage = td_alloc::Alloc::UNLIMITED;
+        let mut objects = Objects::<bool>::default();
+        let mut cursor =
+            CursorImage::create_in(&storage, &mut objects, &(), 2, 3, |_, _, _, _| Ok(())).unwrap();
+        let (_, buffer) = cursor.ids();
+        let frame = objects.allocate(Kind::Frame).unwrap();
+        let mut state = Presentation::default();
+        state.submitted(77, frame);
+        let mut router = Router {
+            globals: &mut Globals::default(),
+            objects: &mut objects,
+            seat: &mut Seat::default(),
+            surface: &mut SurfaceState::default(),
+            presentation: &mut state,
+            cursor: Some(&mut cursor),
+        };
+        let mut message = event(0, &[]);
+        message.object = frame;
+        assert!(router
+            .route_in::<()>(&storage, &message, |_| Ok(()))
+            .is_err());
+        assert_eq!(router.presentation.callback, Some(frame));
+        message.payload = 1u32.to_ne_bytes().to_vec();
+        assert!(matches!(
+            router.route_in::<()>(&storage, &message, |_| Ok(())),
+            Ok(Route::Deliver(Handled::FrameDone))
+        ));
+        assert_eq!(router.presentation.callback, None);
+        assert_eq!(router.objects.get(frame), Some(Kind::Retired));
+        assert!(router
+            .route_in::<()>(&storage, &message, |_| Ok(()))
+            .is_err());
+        message.object = buffer;
+        assert!(router
+            .route_in::<()>(&storage, &message, |_| Ok(()))
+            .is_err());
+        message.payload.clear();
+        assert!(matches!(
+            router.route_in::<()>(&storage, &message, |_| Ok(())),
+            Ok(Route::Deliver(Handled::Done))
+        ));
+        assert_eq!(
+            router
+                .route_in::<()>(&storage, &message, |_| Ok(()))
+                .unwrap_err(),
+            "unexpected cursor buffer release"
+        );
+        assert_eq!(router.presentation.presented, Some(77));
+    }
+
+    #[test]
     fn only_a_live_pointer_enter_requests_a_cursor_before_delivery() {
         let storage = td_alloc::Alloc::UNLIMITED;
         let mut router = Router {
             globals: &mut advertised(),
             objects: &mut Objects::<bool>::default(),
             seat: &mut Seat::default(),
+            presentation: &mut Presentation::default(),
+            cursor: None,
             surface: &mut SurfaceState::default(),
         };
         let mut sync = event(0, &[1]);
         sync.object = SYNC;
-        router
-            .route_in::<()>(&storage, &sync, None, |_| Ok(()))
-            .unwrap();
+        router.route_in::<()>(&storage, &sync, |_| Ok(())).unwrap();
         let mut caps = event(0, &[1]);
         caps.object = router.seat.id.unwrap();
         assert!(matches!(
-            router.route_in::<()>(&storage, &caps, None, |_| Ok(())),
+            router.route_in::<()>(&storage, &caps, |_| Ok(())),
             Ok(Route::Deliver(Handled::Capabilities {
                 pointer: true,
                 keyboard: false
@@ -1844,25 +1912,21 @@ mod tests {
         let mut enter = event(0, &[42, SURFACE, 0, 0]);
         enter.object = router.seat.pointer.unwrap();
         assert!(matches!(
-            router.route_in::<()>(&storage, &enter, None, |_| Ok(())),
+            router.route_in::<()>(&storage, &enter, |_| Ok(())),
             Ok(Route::ShowCursor(Handled::Pointer(
                 crate::pointer::Event::Enter { serial: 42, .. }
             )))
         ));
         assert_eq!(router.seat.enter, Some(42));
         caps.payload = 0u32.to_ne_bytes().to_vec();
-        router
-            .route_in::<()>(&storage, &caps, None, |_| Ok(()))
-            .unwrap();
+        router.route_in::<()>(&storage, &caps, |_| Ok(())).unwrap();
         assert!(matches!(
-            router.route_in::<()>(&storage, &enter, None, |_| Ok(())),
+            router.route_in::<()>(&storage, &enter, |_| Ok(())),
             Ok(Route::Deliver(Handled::Done))
         ));
         assert_eq!(router.seat.enter, None);
         enter.payload.clear();
-        assert!(router
-            .route_in::<()>(&storage, &enter, None, |_| Ok(()))
-            .is_err());
+        assert!(router.route_in::<()>(&storage, &enter, |_| Ok(())).is_err());
     }
 
     #[test]
@@ -1872,21 +1936,21 @@ mod tests {
             globals: &mut advertised(),
             objects: &mut Objects::<bool>::default(),
             seat: &mut Seat::default(),
+            presentation: &mut Presentation::default(),
+            cursor: None,
             surface: &mut SurfaceState::default(),
         };
         let mut ping = event(0, &[27]);
         ping.object = WM;
-        assert!(router
-            .route_in::<()>(&storage, &ping, None, |_| Ok(()))
-            .is_err());
+        assert!(router.route_in::<()>(&storage, &ping, |_| Ok(())).is_err());
         let mut sync = event(0, &[1]);
         sync.object = SYNC;
         assert!(matches!(
-            router.route_in::<()>(&storage, &sync, None, |_| Ok(())),
+            router.route_in::<()>(&storage, &sync, |_| Ok(())),
             Ok(Route::Deliver(Handled::Bound))
         ));
         let mut sent = 0;
-        let result = router.route_in::<()>(&storage, &ping, None, |request| {
+        let result = router.route_in::<()>(&storage, &ping, |request| {
             sent += 1;
             assert_eq!(request, Request::Words(WM, 3, &[27]));
             Err("transport".into())
@@ -1896,11 +1960,11 @@ mod tests {
         let mut format = event(0, &[0]);
         format.object = SHM;
         assert!(matches!(
-            router.route_in::<()>(&storage, &format, None, |_| Ok(())),
+            router.route_in::<()>(&storage, &format, |_| Ok(())),
             Ok(Route::ShowCursor(Handled::Done))
         ));
         assert!(matches!(
-            router.route_in::<()>(&storage, &format, None, |_| Ok(())),
+            router.route_in::<()>(&storage, &format, |_| Ok(())),
             Ok(Route::Deliver(Handled::Done))
         ));
     }
