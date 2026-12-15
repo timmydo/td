@@ -107,6 +107,7 @@ pub(crate) fn run(
             | "resume-mirror"
             | "publish"
             | "publish-through"
+            | "publish-queue"
     ) {
         return mirror::run(admission, command, path, args, out);
     }

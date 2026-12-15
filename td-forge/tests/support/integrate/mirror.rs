@@ -350,6 +350,9 @@ fn reconcile_an_already_published_ref_and_refuse_divergence() {
         "other",
     ]);
     assert!(review::view(&f, "mirrors=").contains("Diverged"));
+    let log = f.run(&["mirror-log", "repo", "other"]);
+    f.reject(&["publish-queue", "repo", "other", "--", &receiver(), "other"]);
+    assert_eq!(log, f.run(&["mirror-log", "repo", "other"]));
     assert_eq!(
         git(&f.scratch.join("other"), &["rev-parse", MAIN]).trim_end(),
         later
@@ -512,6 +515,8 @@ fn stale_completion_cannot_advance_or_replace_a_retry() {
     let status = ["mirror-status", "repo", "peer"];
     let log = ["mirror-log", "repo", "peer"];
     let (child, row) = held_transfer(&f, publish("0"));
+    f.reject(&["publish-queue", "repo", "peer", "--", &recv, "peer"]);
+    assert_eq!(f.run(&status), row);
     let binding = row.split_whitespace().last().unwrap();
     assert!(review::view(&f, "mirrors=").contains("Sending"));
     assert_eq!(
@@ -856,6 +861,14 @@ fn publish_through_stops_at_selection_and_resumes_after_partial_failure() {
 }
 
 pub(super) fn batch_limit(f: &Fixture, first: &Plan, end: &Plan, last: &Plan) {
+    bare(f, "timer", "sha1");
+    register(f, "timer", first, "-");
+    f.run(&["publish-queue", "repo", "timer", "--", &receiver(), "timer"]);
+    assert_eq!(f.git(&["-C", "timer", "rev-parse", MAIN]), end.tip);
+    assert_eq!(f.run(&["mirror-log", "repo", "timer"]).lines().count(), 32);
+    f.run(&["publish-queue", "repo", "timer", "--", &receiver(), "timer"]);
+    assert_eq!(f.git(&["-C", "timer", "rev-parse", MAIN]), last.tip);
+    assert_eq!(f.run(&["mirror-log", "repo", "timer"]).lines().count(), 33);
     bare(f, "offline", "sha1");
     register(f, "offline", first, "-");
     f.reject(&[
@@ -996,5 +1009,58 @@ fn private_review_reports_each_destination_without_transport_data() {
                 assert!(!page.contains(field));
             }
         }
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn publish_queue_is_bound_ordered_and_restartable() {
+    for format in ["sha1", "sha256"] {
+        let (mut f, base) = start(format, "topic");
+        let recv = receiver();
+        let run = ["publish-queue", "repo", "primary", "--", &recv, "primary"];
+        let log = ["mirror-log", "repo", "primary"];
+        let first = landed(&f, &base, 3, "one");
+        register(&f, "primary", &first, "-");
+        register(&f, "other", &first, "-");
+        let second = landed(&f, &first.tip, 5, "two");
+        f.reject(&["publish-queue", "repo", "primary", "--", &recv, "other"]);
+        f.reject(&["publish-queue", "repo", "primary"]);
+        assert!(f.run(&log).is_empty());
+        f.reject(&run);
+        assert!(f
+            .run(&["mirror-status", "repo", "primary"])
+            .contains(" retry "));
+        f.db.restart();
+        bare(&f, "primary", format);
+        if format == "sha256" {
+            f.git(&["push", "primary", &format!("{}:{MAIN}", first.tip)]);
+        }
+        assert!(f.run(&run).is_empty());
+        assert_eq!(f.git(&["-C", "primary", "rev-parse", MAIN]), second.tip);
+        let history = f.run(&log);
+        assert_eq!(history.lines().count(), 3);
+        let recovered = history.lines().nth(1).unwrap();
+        assert!(recovered.contains(&first.ticket));
+        assert!(recovered.contains(if format == "sha256" {
+            " observed "
+        } else {
+            " sent "
+        }));
+        assert!(history.lines().last().unwrap().contains(&second.ticket));
+        assert!(f.run(&["mirror-log", "repo", "other"]).is_empty());
+        fs::rename(f.scratch.join("primary"), f.scratch.join("away")).unwrap();
+        f.run(&run);
+        f.reject(&["publish-queue", "repo", "primary", "--", &recv, "other"]);
+        assert_eq!(f.run(&log), history);
+        fs::rename(f.scratch.join("away"), f.scratch.join("primary")).unwrap();
+        let third = landed(&f, &second.tip, 7, "three");
+        f.run(&run);
+        assert_eq!(f.git(&["-C", "primary", "rev-parse", MAIN]), third.tip);
+        f.db.restore(f.scratch.path());
+        f.reject(&run);
+        f.reject(&["publish-queue", "repo", "other", "--", &recv, "other"]);
+        assert!(f.run(&["mirror-log", "repo", "other"]).is_empty());
+        assert_eq!(f.run(&log).lines().count(), 4);
     }
 }

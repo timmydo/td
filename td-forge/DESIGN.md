@@ -1257,6 +1257,22 @@ failure and retain earlier acknowledgements. Read `mirror-status`
 and `mirror-log` before resuming with the new attempt number.
 Later landings beyond the selected endpoint remain pending.
 
+### Publish the pending queue
+
+`publish-queue REPO NAME -- PROGRAM [ARG ...]` explicitly authorizes
+the first page of pending protected landings for one bound destination
+at invocation. Use a separate timer per destination only if every
+future landing may go there. Registration, checks, approval and
+landing never start this command. The public snapshot is separate.
+
+Pin up to 32 landings and the current attempt in one local snapshot.
+Check the binding even when idle. Send in order with the same guards
+and readback as `publish-through`. With no work, return successfully
+without a connection. Stop at the first error. A later invocation
+can resume a retry, including a lost response. Refuse an outstanding
+send, divergence or a changed epoch requiring restore reconciliation.
+Inspect status and delivery history before intervening.
+
 ### Publication attempts
 
 Before starting a transport, record a numbered `sending` attempt in

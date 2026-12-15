@@ -263,6 +263,16 @@ pub(super) fn run(
         })?;
         Ok::<_, Failure>((argv, binding))
     };
+    if command == "publish-queue" {
+        let (argv, binding) = bound(args)?;
+        return send::Peer {
+            path,
+            name,
+            argv: &argv,
+            binding: &binding,
+        }
+        .batch(admission, None);
+    }
     if command == "resume-mirror" {
         let raw = args.next().ok_or(Failure::Usage)?;
         let token = checks::digest(arg(&raw)?)?;
@@ -289,7 +299,7 @@ pub(super) fn run(
             binding: &binding,
         };
         if command == "publish-through" {
-            return peer.through(admission, &ticket, result, prior);
+            return peer.batch(admission, Some((&ticket, result, prior)));
         }
         return peer.publish(admission, &ticket, result, prior, None);
     }

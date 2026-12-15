@@ -189,29 +189,37 @@ pub(super) struct Peer<'a> {
 }
 
 impl Peer<'_> {
-    pub(super) fn through(
+    pub(super) fn batch(
         &self,
         admission: &(impl Reservations + Sync),
-        ticket: &[u8; 32],
-        result: &str,
-        mut prior: u64,
+        selected: Option<(&[u8; 32], &str, u64)>,
     ) -> Result<(), Failure> {
-        let (ready, items) = connect(|db| {
+        let (ready, items, mut prior) = connect(|db| {
             Objects::open(self.path, &db.ready.store_id, false)?;
             db.snapshot(|db| {
                 let (format, _) = current(db)?;
-                let target = Id::from_hex(format, result).ok_or(Failure::Usage)?;
+                let target = match selected {
+                    Some((ticket, result, _)) => {
+                        Some((*ticket, Id::from_hex(format, result).ok_or(Failure::Usage)?))
+                    }
+                    None => None,
+                };
                 let mirror = Mirror::read(db, format, self.name)?;
                 if mirror.binding != *self.binding {
                     return Err(Failure::MirrorBinding);
                 }
-                if mirror.attempt != prior
+                if selected.is_some_and(|(_, _, prior)| mirror.attempt != prior)
                     || mirror.restore.is_some()
                     || !matches!(mirror.pending, "pending" | "retry")
                 {
                     return Err(refs::Error::Stale.into());
                 }
-                let first = mirror.next.ok_or(refs::Error::Stale)?;
+                let Some(first) = mirror.next else {
+                    if selected.is_some() {
+                        return Err(refs::Error::Stale.into());
+                    }
+                    return Ok((db.ready, Vec::new(), mirror.attempt));
+                };
                 let after = first.generation.checked_sub(1).ok_or_else(invalid)?;
                 let mut items = Vec::new();
                 let mut found = false;
@@ -224,13 +232,16 @@ impl Peer<'_> {
                     let id = Id::from_hex(format, tip).ok_or_else(invalid)?;
                     td_alloc::push_in(admission, &mut items, (key, id))
                         .map_err(|_| refs::Error::Allocation)?;
-                    found = &key == ticket && id == target;
+                    found = target == Some((key, id));
                     Ok(())
                 })?;
-                if !found {
+                if items.is_empty() {
+                    return Err(invalid().into());
+                }
+                if target.is_some() && !found {
                     return Err(refs::Error::Stale.into());
                 }
-                Ok((db.ready, items))
+                Ok((db.ready, items, mirror.attempt))
             })
         })?;
         for (key, id) in items {
