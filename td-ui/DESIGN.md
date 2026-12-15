@@ -890,7 +890,9 @@ to `PathBuf`, handles file I/O and owns the display connection.
   the first submitted frame a full pool filesystem or exhausted quota defers
   the frame or pointer image. The event loop keeps servicing input and other
   work, writes the storage error directly once per pending operation, and retries at
-  one-second intervals. If unlinking the empty pool file runs out of space,
+  one-second intervals. The no_std `Retry` decides when to defer and
+  report. The host classifies storage errors and keeps any named file.
+  If unlinking the empty pool file runs out of space,
   the retry reuses that file after checking its identity. A released buffer
   of the wrong size is retired before allocating its replacement. A partial
   frame stays private and forces a full

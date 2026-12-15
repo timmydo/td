@@ -29,7 +29,7 @@ use td_widgets::client::{
 };
 use td_widgets::frames::{self, FrameBuffer, ReleaseError};
 use td_widgets::present::{
-    cursor_action, BufferState, CursorAction, CursorImage, Geometry, Layout, Retry,
+    cursor_action, BufferState, CursorAction, CursorImage, Geometry, Layout, Presentation, Retry,
 };
 
 static EVENT_STORAGE: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
@@ -269,33 +269,36 @@ impl PoolRetry {
         admission: &td_alloc::Alloc,
         error: PoolError,
         directory: &std::path::Path,
-        retry: bool,
+        presentation: &Presentation,
     ) -> Result<()> {
-        if !retry || !error.full() {
-            return Err(error.into_message(admission, directory));
-        }
-        match error {
-            PoolError::Unlink(path, file, error) => {
-                if !self.timer.pending() {
-                    let _ = writeln!(
-                        std::io::stderr().lock(),
-                        "unlink pool {}: {error}; waiting for space",
-                        path.display()
-                    );
-                }
-                self.named = Some((path, file));
-            }
-            other if !self.timer.pending() => {
-                let _ = writeln!(
-                    std::io::stderr().lock(),
-                    "{}; waiting for space",
-                    other.describe(directory)
-                );
-            }
-            _ => {}
-        }
-        self.timer.defer(|delay| Instant::now() + delay);
-        Ok(())
+        self.timer
+            .recover(
+                presentation,
+                error,
+                PoolError::full,
+                |error, report| match error {
+                    PoolError::Unlink(path, file, error) => {
+                        if report {
+                            let _ = writeln!(
+                                std::io::stderr().lock(),
+                                "unlink pool {}: {error}; waiting for space",
+                                path.display()
+                            );
+                        }
+                        self.named = Some((path, file));
+                    }
+                    other if report => {
+                        let _ = writeln!(
+                            std::io::stderr().lock(),
+                            "{}; waiting for space",
+                            other.describe(directory)
+                        );
+                    }
+                    _ => {}
+                },
+                |delay| Instant::now() + delay,
+            )
+            .map_err(|error| error.into_message(admission, directory))
     }
 }
 
@@ -968,7 +971,7 @@ impl<T: Tag> Client<T> {
                     &self.pool_diagnostics,
                     error,
                     &self.temporary,
-                    self.frames.presentation.may_retry(),
+                    &self.frames.presentation,
                 )
             }
         };
@@ -1075,7 +1078,7 @@ impl<T: Tag> Client<T> {
             &self.pool_diagnostics,
             error,
             &self.temporary,
-            self.frames.presentation.may_retry(),
+            &self.frames.presentation,
         )?;
         Ok(false)
     }

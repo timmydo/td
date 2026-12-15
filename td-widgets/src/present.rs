@@ -27,6 +27,24 @@ impl<D: Copy + Ord> Retry<D> {
         self.deadline.is_none_or(|deadline| now() >= deadline)
     }
 
+    /// Let the host retain a file after unlink failure on every attempt,
+    /// reporting only the first error in a deferred operation.
+    pub fn recover<E>(
+        &mut self,
+        presentation: &Presentation,
+        error: E,
+        full: impl FnOnce(&E) -> bool,
+        deferred: impl FnOnce(E, bool),
+        after: impl FnOnce(Duration) -> D,
+    ) -> Result<(), E> {
+        if !presentation.may_retry() || !full(&error) {
+            return Err(error);
+        }
+        deferred(error, !self.pending());
+        self.defer(after);
+        Ok(())
+    }
+
     pub fn defer(&mut self, after: impl FnOnce(Duration) -> D) {
         self.deadline = Some(after(Duration::from_secs(1)));
     }
@@ -542,6 +560,35 @@ mod tests {
         );
         assert_eq!(objects.get(10), Some(Kind::Retired));
         assert_eq!(objects.get(11), Some(Kind::Buffer));
+    }
+
+    #[test]
+    fn live_storage_failures_retain_every_attempt_and_report_once_until_cleared() {
+        let mut state = Presentation {
+            retry_live_pools: true,
+            ..Default::default()
+        };
+        let mut retry = Retry::default();
+        let mut attempts = td_std::vec::Vec::new();
+        let mut retain = |error, report| attempts.push((error, report));
+        let seconds = Duration::from_secs;
+        let full = |error: &u32| *error != 0;
+        assert_eq!(retry.recover(&state, 1, full, &mut retain, |d| d), Err(1));
+        state.submitted(10, 11);
+        assert_eq!(retry.recover(&state, 0, full, &mut retain, |d| d), Err(0));
+        assert!(!retry.pending());
+        for time in 2..=3 {
+            retry
+                .recover(&state, time, full, &mut retain, |d| {
+                    seconds(u64::from(time)) + d
+                })
+                .unwrap();
+        }
+        assert!(!retry.due(|| seconds(3)));
+        assert!(retry.due(|| seconds(4)));
+        retry.clear();
+        retry.recover(&state, 4, full, &mut retain, |d| d).unwrap();
+        assert_eq!(attempts, [(2, true), (3, false), (4, true)]);
     }
 
     #[test]
