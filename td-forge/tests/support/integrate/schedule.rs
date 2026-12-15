@@ -3,7 +3,7 @@ use super::*;
 const IDENTITY: &str = "Scheduler <s@example.test>";
 const PREPARE: &[&str] = &["prepare-queue", "repo", IDENTITY];
 
-fn latest(f: &Fixture, pin: &str) -> Plan {
+pub(super) fn latest(f: &Fixture, pin: &str) -> Plan {
     let log = f.run(&["candidate-log", "repo", TOPIC, pin]);
     let row: Vec<_> = log.lines().last().unwrap().split_whitespace().collect();
     let [_, ticket, source, _, _, tip, _, _, _, _, _, context]: [&str; 12] =
@@ -849,7 +849,7 @@ fn periodic_scheduler_finds_later_work_and_stops_on_policy_change() {
         .contains(&format!(" {MAIN} {base} ")));
 }
 
-struct Service(std::process::Child);
+pub(super) struct Service(pub(super) std::process::Child);
 impl Drop for Service {
     fn drop(&mut self) {
         let _ = self.0.kill();

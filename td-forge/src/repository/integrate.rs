@@ -154,7 +154,9 @@ pub(crate) fn run(
     }
     if matches!(
         command,
-        "serve-builder"
+        "serve-ready"
+            | "check-report"
+            | "serve-builder"
             | "serve-check"
             | "check-queue"
             | "run-check"

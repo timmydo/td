@@ -181,6 +181,14 @@ table check_jobs {
     foreign key (revision, context, attempt) references attempts,
 }
 
+table check_reports {
+    job bytes(32),
+    digest bytes(32),
+    primary key (job),
+    unique index by_digest (digest),
+    foreign key (digest) references external_objects,
+}
+
 table web_actions {
     ticket bytes(32),
     stage u8,
@@ -487,6 +495,20 @@ command complete_check(job bytes(32), epoch bytes(16), verdict text(4), proof by
         and attempt = j.attempt and latest = true and state = 'running' else stale;
     update attempts set state = $verdict, evidence = $proof
         where revision = j.revision and context = j.context and attempt = j.attempt;
+}
+
+command keep_report(job bytes(32), proof bytes(32), size u64) for forge {
+    require one check_jobs using by_job where job = $job else stale;
+    let j = select revision, context, attempt from check_jobs using by_job where job = $job;
+    require one attempts where revision = j.revision and context = j.context
+        and attempt = j.attempt and evidence = $proof and state in ('pass', 'fail') else stale;
+    insert external_objects (digest, size) values ($proof, $size) on conflict ignore;
+    require one external_objects where digest = $proof and size = $size else wrong_size;
+    insert check_reports (job, digest) values ($job, $proof);
+}
+
+query check_report(job bytes(32)) for forge {
+    select digest from check_reports where job = $job
 }
 
 query job_origin(revision u64, context bytes(32), attempt u64) for forge {

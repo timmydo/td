@@ -2,10 +2,13 @@
 use super::*;
 mod record;
 mod sandbox;
+mod transfer;
 use record::{Record, Request};
 pub(crate) use sandbox::child;
+pub(in crate::repository::integrate) use transfer::read_report;
+pub(super) use transfer::Transfer;
 
-struct Config {
+pub(super) struct Config {
     builder: OsString,
     objects: OsString,
     sources: OsString,
@@ -16,7 +19,7 @@ struct Config {
 }
 
 impl Config {
-    fn parse(
+    pub(super) fn parse(
         suite: &std::ffi::OsStr,
         mut args: impl Iterator<Item = OsString>,
     ) -> Result<Self, Failure> {
@@ -103,7 +106,12 @@ fn drain(
     }
 }
 
-fn receive(job: &Request<'_>, dir: &Path, mut input: impl Read) -> Result<[u8; 32], Failure> {
+fn receive(
+    job: &Request<'_>,
+    dir: &Path,
+    mut input: impl Read,
+    expected: Option<u64>,
+) -> Result<[u8; 32], Failure> {
     let mut buf = [0; 512];
     let id = |s: &str| Id::from_hex(job.format, s).ok_or_else(invalid);
     let header =
@@ -123,7 +131,9 @@ fn receive(job: &Request<'_>, dir: &Path, mut input: impl Read) -> Result<[u8; 3
         &mut hash,
         |part| file.write_all(part),
     )?;
-    if !(1..=td_git::pack::MAX_PACK as u64).contains(&length) {
+    if !(1..=td_git::pack::MAX_PACK as u64).contains(&length)
+        || expected.is_some_and(|size| size != length + header.len() as u64)
+    {
         return Err(invalid().into());
     }
     file.flush()?;
@@ -135,6 +145,8 @@ fn execute(
     config: &Config,
     job: &Request<'_>,
     input: impl Read,
+    size: Option<u64>,
+    prior: Option<&[u8]>,
 ) -> Result<bridge::Report, Failure> {
     if job.suite != config.suite {
         return Err(refs::Error::Stale.into());
@@ -144,13 +156,25 @@ fn execute(
     drain(file, &mut hash, |_| Ok(()))?;
     let builder = hash.finalize();
     if let Some((attempt, digest)) = job.prior {
-        let data = record::load(admission, &config.reports, &digest)?;
-        if !Record::parse(&data)?.covers(job, &builder, attempt) {
+        let local;
+        let data = if let Some(bytes) = prior {
+            if Sha256::digest(bytes) != digest {
+                return Err(invalid().into());
+            }
+            bytes
+        } else {
+            local = record::load(admission, &config.reports, &digest)?;
+            &local
+        };
+        if !Record::parse(data)?.covers(job, &builder, attempt) {
             return Err(refs::Error::Stale.into());
+        }
+        if prior.is_some() {
+            record::retain(admission, &config.reports, data)?;
         }
     }
     let scratch = td_fs::TempDir::new_in(Path::new(&config.scratch), "forge-ready")?;
-    let bundle = receive(job, scratch.path(), input)?;
+    let bundle = receive(job, scratch.path(), input, size)?;
     let run = sandbox::check(admission, config, scratch.path(), job)?;
     scratch.cleanup()?;
     let report = record::encode(admission, job, builder, bundle, &run)?;
@@ -177,7 +201,7 @@ pub(crate) fn runner(
             let line =
                 std::str::from_utf8(buf.get(..n).ok_or_else(invalid)?).map_err(|_| invalid())?;
             let job = Request::parse(line)?;
-            return Ok(execute(admission, &config, &job, input)?.send(job.id, out)?);
+            return Ok(execute(admission, &config, &job, input, None, None)?.send(job.id, out)?);
         }
     }
     Err(invalid().into())

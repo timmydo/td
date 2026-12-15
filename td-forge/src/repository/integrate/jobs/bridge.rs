@@ -87,7 +87,7 @@ pub(super) fn dispatch(
         drop(bundle);
         Ok(())
     })?;
-    record(path, job, report, out)
+    record(path, job, report, None, out)
 }
 
 pub(super) fn execute(
@@ -123,6 +123,7 @@ pub(super) fn record(
     path: &Path,
     job: Job<'_>,
     report: Report,
+    retained: Option<u64>,
     out: impl Write,
 ) -> Result<(), Failure> {
     let id = Id::Sha256(job.id);
@@ -132,6 +133,7 @@ pub(super) fn record(
         &job.id,
         report.verdict,
         &report.evidence,
+        retained,
     )
     .inspect_err(|_| {
         let _ = writeln!(

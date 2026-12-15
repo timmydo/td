@@ -1,0 +1,234 @@
+//! Transfer only a claimed check's prerequisite and its own report.
+use super::*;
+
+pub(in crate::repository::integrate) fn report_digest(
+    db: &mut Db<'_>,
+    job: &[u8; 32],
+) -> Result<Option<[u8; 32]>, Failure> {
+    let mut result = None;
+    db.query("check_report", &[Arg::Value(Bytes(job))], |r| {
+        result = Some(bytes(&r, 0)?);
+        Ok(())
+    })?;
+    Ok(result)
+}
+
+pub(in crate::repository::integrate) fn read_report(
+    admission: &impl Reservations,
+    path: &Path,
+    job: &[u8; 32],
+) -> Result<Vec<u8>, Failure> {
+    let (store, digest) = connect(|db| {
+        let store = Objects::open(path, &db.ready.store_id, false)?;
+        Ok((store, report_digest(db, job)?.ok_or(refs::Error::Stale)?))
+    })?;
+    load(admission, &store, job, &digest)
+}
+
+fn load(
+    admission: &impl Reservations,
+    store: &Objects,
+    job: &[u8; 32],
+    digest: &[u8; 32],
+) -> Result<Vec<u8>, Failure> {
+    let data = record::load(admission, store.external(), digest)?;
+    if Record::parse(&data)?.request.id != Id::Sha256(*job) {
+        return Err(invalid().into());
+    }
+    Ok(data)
+}
+
+fn send(mut out: impl Write, bytes: &[u8]) -> io::Result<()> {
+    out.write_all(
+        &u32::try_from(bytes.len())
+            .map_err(|_| invalid())?
+            .to_be_bytes(),
+    )?;
+    out.write_all(bytes)
+}
+
+fn receive(admission: &impl Reservations, mut input: impl Read) -> Result<Vec<u8>, Failure> {
+    let mut buf = [0; 4];
+    input.read_exact(&mut buf)?;
+    let size = u32::from_be_bytes(buf) as usize;
+    if size > record::LIMIT {
+        return Err(invalid().into());
+    }
+    let mut data = td_alloc::filled_vec(admission, size, 0).map_err(|_| refs::Error::Allocation)?;
+    input.read_exact(&mut data)?;
+    Ok(data)
+}
+
+fn request(header: &[u8]) -> Result<Request<'_>, Failure> {
+    Request::parse(
+        std::str::from_utf8(header.strip_suffix(b"\n").ok_or_else(invalid)?)
+            .map_err(|_| invalid())?,
+    )
+}
+
+pub(in crate::repository::integrate::jobs) struct Transfer {
+    prior: Vec<u8>,
+    bundle: [u8; 32],
+}
+
+impl Transfer {
+    pub fn prior(
+        admission: &impl Reservations,
+        path: &Path,
+        job: &Job<'_>,
+    ) -> Result<Option<Vec<u8>>, Failure> {
+        let Some(pass) = job.prerequisite else {
+            return Ok(Some(Vec::new()));
+        };
+        let source = connect(|db| {
+            if db.ready.store_id != job.queue.ready.store_id
+                || db.ready.store_epoch != job.queue.ready.store_epoch
+            {
+                return Err(refs::Error::Stale.into());
+            }
+            db.snapshot(|db| {
+                let mut id = None;
+                db.query(
+                    "job_origin",
+                    &[
+                        Arg::Value(Uint(job.item.revision)),
+                        Arg::Value(Bytes(&job.prepared.context)),
+                        Arg::Value(Uint(pass.attempt)),
+                    ],
+                    |r| {
+                        id = Some(bytes(&r, 0)?);
+                        Ok(())
+                    },
+                )?;
+                let Some(id) = id else { return Ok(None) };
+                let Some(digest) = report_digest(db, &id)? else {
+                    return Ok(None);
+                };
+                if digest != pass.evidence {
+                    return Err(invalid().into());
+                }
+                Ok(Some(id))
+            })
+        })?;
+        let Some(id) = source else { return Ok(None) };
+        let store = Objects::open(path, &job.queue.ready.store_id, false)?;
+        Ok(Some(load(admission, &store, &id, &pass.evidence)?))
+    }
+
+    pub fn prepare(
+        job: &Job<'_>,
+        prior: Vec<u8>,
+        header: &[u8],
+        bundle: &[u8],
+    ) -> Result<Self, Failure> {
+        let current = request(header)?;
+        if let Some(pass) = job.prerequisite {
+            let full = Record::parse(&prior)?;
+            if !full.covers(&current, &full.builder, pass.attempt) {
+                return Err(invalid().into());
+            }
+        }
+        Ok(Self {
+            prior,
+            bundle: Sha256::digest(bundle),
+        })
+    }
+
+    pub fn send(&self, out: impl Write) -> io::Result<()> {
+        send(out, &self.prior)
+    }
+
+    fn verify(&self, header: &[u8], data: &[u8]) -> Result<&'static str, Failure> {
+        let report = Record::parse(data)?;
+        if report.request.line != request(header)?.line
+            || report.bundle != self.bundle
+            || (!self.prior.is_empty() && Record::parse(&self.prior)?.builder != report.builder)
+        {
+            return Err(invalid().into());
+        }
+        Ok(report.verdict)
+    }
+
+    pub fn accept(
+        &self,
+        admission: &impl Reservations,
+        path: &Path,
+        job: &Job<'_>,
+        header: &[u8],
+        mut input: impl Read,
+    ) -> Result<(bridge::Report, u64), Failure> {
+        let data = receive(admission, &mut input)?;
+        crate::require_eof(input)?;
+        let verdict = self.verify(header, &data)?;
+        let store = Objects::open(path, &job.queue.ready.store_id, false)?;
+        let evidence = record::retain(admission, store.external(), &data)?;
+        Ok((bridge::Report { verdict, evidence }, data.len() as u64))
+    }
+}
+
+impl Config {
+    pub(in crate::repository::integrate::jobs) fn exchange(
+        &self,
+        admission: &impl Reservations,
+        header: &[u8],
+        size: usize,
+        mut input: impl Read,
+        mut output: impl Write,
+    ) -> Result<bridge::Report, Failure> {
+        let job = request(header)?;
+        let prior = receive(admission, &mut input)?;
+        if job.prior.is_some() == prior.is_empty() {
+            return Err(invalid().into());
+        }
+        let result = execute(
+            admission,
+            self,
+            &job,
+            input.take(size as u64),
+            Some(size as u64),
+            Some(&prior),
+        )?;
+        let data = record::load(admission, &self.reports, &result.evidence)?;
+        send(&mut output, &data)?;
+        output.flush()?;
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_record_builder_and_frame() {
+        let sha = "a".repeat(64);
+        let tip = "b".repeat(40);
+        let base = "c".repeat(40);
+        let inputs=format!("{sha} refs/heads/work/test 1:{tip} {base} {tip} {base} {tip} {tip} split {sha} {sha} 1");
+        let output = Id::Sha256(Sha256::digest(b""));
+        let prior =
+            format!("td-forge ready 1\n{sha} full {inputs} 0 -\npass {sha} {sha} {output} 0 1\n")
+                .into_bytes();
+        let line = format!(
+            "{sha} record {inputs} 1 {}\n",
+            Id::Sha256(Sha256::digest(&prior))
+        );
+        let transfer = Transfer {
+            prior,
+            bundle: [0xaa; 32],
+        };
+        let reply = format!("td-forge ready 1\n{line}pass {sha} {sha} {output} 0 1\n");
+        assert!(transfer.verify(line.as_bytes(), reply.as_bytes()).is_ok());
+        assert!(transfer
+            .verify(
+                line.as_bytes(),
+                reply
+                    .replace(&format!("pass {sha}"), &format!("pass {}", "d".repeat(64)))
+                    .as_bytes()
+            )
+            .is_err());
+        let alloc = td_alloc::Alloc::UNLIMITED;
+        assert!(receive(&alloc, u32::MAX.to_be_bytes().as_slice()).is_err());
+        assert!(receive(&alloc, 1u32.to_be_bytes().as_slice()).is_err());
+    }
+}

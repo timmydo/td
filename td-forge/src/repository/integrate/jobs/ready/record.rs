@@ -4,7 +4,7 @@ use std::os::fd::AsRawFd;
 
 const MAGIC: &str = "td-forge ready 1\n";
 pub(super) const LOG: usize = 256 * 1024;
-const LIMIT: usize = LOG + 3072;
+pub(super) const LIMIT: usize = LOG + 3072;
 
 fn digest(s: &str) -> io::Result<[u8; 32]> {
     checks::digest(s).map_err(|_| invalid())
@@ -94,6 +94,7 @@ impl<'a> Request<'a> {
 
 pub(super) struct Record<'a> {
     pub request: Request<'a>,
+    pub bundle: [u8; 32],
     pub builder: [u8; 32],
     pub verdict: &'static str,
 }
@@ -115,7 +116,7 @@ impl<'a> Record<'a> {
             _ => return Err(invalid().into()),
         };
         let builder = digest(field()?)?;
-        digest(field()?)?;
+        let bundle = digest(field()?)?;
         let output = digest(field()?)?;
         let length = number_field(field()?)?;
         number_field(field()?)?;
@@ -129,6 +130,7 @@ impl<'a> Record<'a> {
         Ok(Self {
             request,
             builder,
+            bundle,
             verdict,
         })
     }

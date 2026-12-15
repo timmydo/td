@@ -143,6 +143,7 @@ pub(super) struct Slot<'a> {
     suite: &'a [u8; 32],
     ready: Ready,
     index: u64,
+    specific: bool,
     marker: File,
     preparing: File,
     busy: Cell<bool>,
@@ -156,7 +157,12 @@ fn check_suite(db: &mut Db<'_>, suite: &[u8; 32]) -> Result<(), Failure> {
 }
 
 impl<'a> Slot<'a> {
-    pub fn open(path: &Path, name: &'a str, suite: &'a [u8; 32]) -> Result<Self, Failure> {
+    pub fn open(
+        path: &Path,
+        name: &'a str,
+        suite: &'a [u8; 32],
+        specific: bool,
+    ) -> Result<Self, Failure> {
         builders::locked(path, |db, root| {
             check_suite(db, suite)?;
             let mut ordinal = None;
@@ -178,6 +184,7 @@ impl<'a> Slot<'a> {
                         suite,
                         ready: db.ready,
                         index,
+                        specific,
                         marker: presence,
                         preparing,
                         busy: Cell::new(false),
@@ -206,6 +213,13 @@ impl<'a> Slot<'a> {
         visit(db, root, |r, status| {
             let turn = number(&r, 5)?;
             highest = highest.max(turn);
+            if self.specific {
+                // Only this operator-pinned connection may take the retry.
+                if text(&r, 0)? == self.name && status.busy < number(&r, 4)? {
+                    version = Some(number(&r, 2)?);
+                }
+                return Ok(());
+            }
             let rank = (number(&r, 3)?, std::cmp::Reverse(turn));
             if status.first.is_some()
                 && status.busy < number(&r, 4)?
@@ -246,9 +260,11 @@ impl<'a> Slot<'a> {
         root: &File,
         job: &[u8; 32],
         claim: CallIn<'_>,
-    ) -> Result<(), Failure> {
+    ) -> Result<bool, Failure> {
         self.marker.set_modified(SystemTime::now())?;
-        let (version, turn) = self.selection(db, root)?.ok_or(refs::Error::Stale)?;
+        let Some((version, turn)) = self.selection(db, root)? else {
+            return Ok(false);
+        };
         let assign = CallIn {
             statement: db.statement("assign_builder")?,
             args: &[
@@ -265,6 +281,6 @@ impl<'a> Slot<'a> {
             .lock_shared()
             .map_err(|_| Failure::CheckTransport(Id::Sha256(*job)))?;
         self.busy.set(true);
-        Ok(())
+        Ok(true)
     }
 }

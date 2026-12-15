@@ -611,7 +611,8 @@ extends. Keep these derived files in the operator-only repository
 directory alongside `objects-<store id>`. Protect them as trusted
 verifier output. Never accept an index from a client. Its checksum
 detects damage but anyone who can rewrite the file can forge it.
-Fetch, backup and recovery need only the database and raw packs.
+Fetch needs only the database and raw packs. Back up and restore
+the retained check reports with them.
 
 - `verified-root-<pack SHA-256>` covers a complete pack, shared by
   forks that still point to it.
@@ -987,6 +988,50 @@ also require the original main, result and tree. Across tickets the
 forge supplies the original pass only for a clean replay under the
 same check context. A standalone deployment shares the trusted
 report directory between workers. Keep it private and back it up.
+
+### Shared ready reports
+
+Use a uniform pool for a ready suite. Bind each authenticated
+machine to a fixed `serve-ready REPO NAME IDENTITY SUITE` on
+the forge. On the builder run:
+
+```text
+work-ready SUITE one|live BUILDER OBJECTS SOURCES TOOLCHAIN SCRATCH REPORTS --connect TRANSPORT [ARG ...]
+```
+
+Both modes offer a live slot until assigned. Use `one` to exit
+after a receipt, `live` to reconnect immediately. The same
+priority, capacity, heartbeat and assignment rules apply. Only
+the operator may pin an explicit retry by appending `TICKET JOB
+running|fail` to the fixed server command for one connection.
+Reconcile the job log first. Only the designated connection can
+run that retry. Honor its machine's capacity and drain state even
+for a retry, but ignore idle slots and priority on that one
+assignment. No worker chooses its own assignment.
+Use a dedicated suite for this protocol. Manual or digest-only
+passes have no report to transfer. Skip their record jobs and
+require operator reconciliation.
+
+Send `td-forge check 3` and LF with the raw suite digest. Keep the
+live protocol's challenge and assignment frames. Between claim
+and bundle insert a big-endian u32 byte length and the retained
+full report (length zero for full work). Before claiming a record
+job, resolve that exact attempt by revision and context and verify
+the retained report. Send only that prerequisite to the assigned
+worker. Verify its digest and contents independently on the worker.
+In response send a u32 length, the new report and EOF. Bound each
+report to 256 KiB plus 3072 bytes. Verify the exact claim, bundle
+hash, output framing, builder continuity and digest of an uncut log.
+The authenticated worker attests execution and the complete log hash.
+
+Publish the immutable report in the private object directory first.
+Register it in `external_objects` and bind it to the job in the
+completion transaction. Uncommitted files cannot supply evidence.
+Return the normal receipt with the report's SHA-256. Reject receipt
+mismatches. On uncertain delivery inspect the logs before retrying.
+`check-report REPO JOB` returns the verified original bytes only
+for a registered job. Never interpret raw output on a terminal.
+Protect backups like the private review service.
 
 ### Unattended review preparation
 
@@ -1680,10 +1725,11 @@ Use it after a lost reply. For the actor on a browser decision, also consult
 
 ### Backing up a repository
 
-A complete logical backup consists of the export and the pack directory
+A complete logical backup consists of the export and the object directory
 selected by that export. The server can stay online during the copy.
 Keep the entire pair together and discard an unfinished backup.
-Builder policy, changes and assignments are part of the export.
+Builder policy, changes, assignments and report bindings are part
+of the export. The selected objects include both packs and reports.
 Empty builder lock files are local to the running endpoints and can
 be omitted from backup.
 

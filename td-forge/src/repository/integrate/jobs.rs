@@ -53,7 +53,7 @@ impl Job<'_> {
         }
     }
 
-    fn start(&self, path: &Path, slot: Option<&pool::Slot<'_>>) -> Result<(), Failure> {
+    fn start(&self, path: &Path, slot: Option<&pool::Slot<'_>>) -> Result<bool, Failure> {
         let full = self.prerequisite.unwrap_or(Pass {
             attempt: 0,
             evidence: [0; 32],
@@ -92,7 +92,8 @@ impl Job<'_> {
                     },
                 )
             } else {
-                apply(db, "claim_check", args)
+                apply(db, "claim_check", args)?;
+                Ok(true)
             }
         })
     }
@@ -129,13 +130,13 @@ impl Job<'_> {
 
 enum Route<'a> {
     Program(&'a [OsString]),
-    Worker(&'a [u8]),
+    Worker(&'a [u8], Option<ready::Transfer>),
 }
 
 enum Dispatch<'a> {
     Print,
     Offer,
-    Pool(&'a pool::Slot<'a>),
+    Pool(&'a pool::Slot<'a>, bool),
     One(&'a [OsString]),
     AllFull(&'a [OsString]),
     AllRecords(&'a [OsString]),
@@ -190,7 +191,7 @@ fn claim(
             continue;
         };
         let program = match dispatch {
-            Dispatch::Print | Dispatch::Offer | Dispatch::Pool(_) => None,
+            Dispatch::Print | Dispatch::Offer | Dispatch::Pool(..) => None,
             Dispatch::One(argv) => Some(argv),
             Dispatch::AllFull(argv) if prerequisite.is_none() => Some(argv),
             Dispatch::AllRecords(argv) if prerequisite.is_some() => Some(argv),
@@ -209,13 +210,27 @@ fn claim(
             prerequisite,
         };
         let mut buf = [0; pull::HEADER];
+        let proof = if matches!(dispatch, Dispatch::Pool(_, true)) {
+            let Some(bytes) = ready::Transfer::prior(admission, path, &job)? else {
+                continue;
+            };
+            Some(bytes)
+        } else {
+            None
+        };
         let input = if !matches!(dispatch, Dispatch::Print) {
             match Ticket::load(admission, path, &prepared.ticket, |_, _, _, _, _| Ok(())) {
                 Ok((ticket, selected, ())) => {
                     let bundle = bridge::prepare(admission, ticket, selected)?;
                     let route = match program {
                         Some(p) => Route::Program(p),
-                        None => Route::Worker(pull::frame(&job, bundle.len(), &mut buf)?),
+                        None => {
+                            let header = pull::frame(&job, bundle.len(), &mut buf)?;
+                            let transfer = proof
+                                .map(|prior| ready::Transfer::prepare(&job, prior, header, &bundle))
+                                .transpose()?;
+                            Route::Worker(header, transfer)
+                        }
                     };
                     Some((route, bundle))
                 }
@@ -225,7 +240,7 @@ fn claim(
         } else {
             None
         };
-        let slot = if let Dispatch::Pool(slot) = dispatch {
+        let slot = if let Dispatch::Pool(slot, _) = dispatch {
             slot.waiting(path)?;
             pull::ping(&mut out)?;
             Some(slot)
@@ -233,13 +248,16 @@ fn claim(
             None
         };
         match job.start(path, slot) {
-            Ok(()) => {
+            Ok(false) => return Ok(()),
+            Ok(true) => {
                 let Some((program, bundle)) = input else {
                     return job.write(out).map_err(Failure::CheckStarted);
                 };
                 let program = match program {
                     Route::Program(p) => p,
-                    Route::Worker(header) => return pull::offer(path, job, header, bundle, out),
+                    Route::Worker(header, transfer) => {
+                        return pull::offer(admission, path, job, header, bundle, transfer, out)
+                    }
                 };
                 let result = bridge::dispatch(path, program, job, bundle, &mut out);
                 if matches!(dispatch, Dispatch::One(_)) {
@@ -270,6 +288,7 @@ fn finish(
     job: &[u8; 32],
     verdict: &str,
     proof: &[u8; 32],
+    retained: Option<u64>,
 ) -> Result<(), Failure> {
     if !matches!(verdict, "pass" | "fail") {
         return Err(Failure::Usage);
@@ -282,16 +301,32 @@ fn finish(
         {
             return Err(io::Error::other("check queue store changed").into());
         }
-        apply(
-            db,
-            "complete_check",
-            &[
-                Arg::Value(Bytes(job)),
-                Arg::Value(Bytes(&epoch)),
-                Arg::Value(Text(verdict)),
-                Arg::Value(Bytes(proof)),
-            ],
-        )
+        let args = &[
+            Arg::Value(Bytes(job)),
+            Arg::Value(Bytes(&epoch)),
+            Arg::Value(Text(verdict)),
+            Arg::Value(Bytes(proof)),
+        ];
+        let Some(size) = retained else {
+            return apply(db, "complete_check", args);
+        };
+        if !db.txn(&[
+            CallIn {
+                statement: db.statement("complete_check")?,
+                args,
+            },
+            CallIn {
+                statement: db.statement("keep_report")?,
+                args: &[
+                    Arg::Value(Bytes(job)),
+                    Arg::Value(Bytes(proof)),
+                    Arg::Value(Uint(size)),
+                ],
+            },
+        ])? {
+            return Err(refs::Error::Stale.into());
+        }
+        Ok(())
     })
 }
 
@@ -398,32 +433,59 @@ pub(super) fn run(
     out: impl Write,
 ) -> Result<(), Failure> {
     let first = args.next().ok_or(Failure::Usage)?;
-    if command == "serve-builder" {
-        let (Some(identity), Some(suite), None) = (args.next(), args.next(), args.next()) else {
+    if command == "check-report" {
+        if args.next().is_some() {
             return Err(Failure::Usage);
+        }
+        let data = ready::read_report(admission, path, &checks::digest(arg(&first)?)?)?;
+        let mut out = out;
+        out.write_all(&data)?;
+        return Ok(out.flush()?);
+    }
+    if matches!(command, "serve-builder" | "serve-ready") {
+        let ready = command == "serve-ready";
+        let (Some(identity), Some(suite)) = (args.next(), args.next()) else {
+            return Err(Failure::Usage);
+        };
+        let retry = match (args.next(), args.next(), args.next(), args.next()) {
+            (None, None, None, None) => None,
+            (Some(t), Some(j), Some(state), None) if ready => {
+                Some(Retry::parse(arg(&t)?, arg(&j)?, arg(&state)?)?)
+            }
+            _ => return Err(Failure::Usage),
         };
         let identity = arg(&identity)?;
         let suite = checks::digest(arg(&suite)?)?;
         schedule::committer(identity, &mut [0; 1024])?;
         mirror::check_name(arg(&first)?)?;
-        pull::accept(&suite, true)?;
-        let slot = pool::Slot::open(path, arg(&first)?, &suite)?;
+        if ready
+            && matches!(
+                connect(policy)?.ok_or(refs::Error::Stale)?.scope,
+                Scope::Topic
+            )
+        {
+            return Err(Failure::Usage);
+        }
+        pull::accept(&suite, if ready { pull::READY } else { pull::LIVE })?;
+        let slot = pool::Slot::open(path, arg(&first)?, &suite, retry.is_some())?;
         let mut out = out;
         loop {
             if slot.selected(path)? {
-                schedule::prepare(
-                    admission,
-                    path,
-                    identity,
-                    schedule::Mode::Automatic(&suite),
-                    io::sink(),
-                )?;
+                if retry.is_none() {
+                    schedule::prepare(
+                        admission,
+                        path,
+                        identity,
+                        schedule::Mode::Automatic(&suite),
+                        io::sink(),
+                    )?;
+                }
                 claim(
                     admission,
                     path,
                     &suite,
-                    None,
-                    Dispatch::Pool(&slot),
+                    retry.as_ref(),
+                    Dispatch::Pool(&slot, ready),
                     &mut out,
                 )?;
                 if slot.busy() {
@@ -441,7 +503,7 @@ pub(super) fn run(
         };
         let suite = checks::digest(arg(&suite)?)?;
         schedule::committer(arg(&first)?, &mut [0; 1024])?;
-        pull::accept(&suite, false)?;
+        pull::accept(&suite, pull::MAGIC)?;
         schedule::prepare(
             admission,
             path,
@@ -487,6 +549,7 @@ pub(super) fn run(
             &checks::digest(arg(&first)?)?,
             arg(&verdict)?,
             &checks::digest(arg(&proof)?)?,
+            None,
         ),
         ("job-log", Some(pin), Some(key), None) => log(
             path,

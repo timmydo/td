@@ -2,8 +2,9 @@
 use super::*;
 use std::process::{Command, Stdio};
 
-const MAGIC: &[u8] = b"td-forge check 1\n";
-const LIVE: &[u8] = b"td-forge check 2\n";
+pub(super) const MAGIC: &[u8] = b"td-forge check 1\n";
+pub(super) const READY: &[u8] = b"td-forge check 3\n";
+pub(super) const LIVE: &[u8] = b"td-forge check 2\n";
 pub(super) const HEADER: usize = 2048;
 const MAX_BUNDLE: usize = td_git::pack::MAX_PACK + 512;
 
@@ -20,14 +21,10 @@ fn hello(input: &mut impl Read) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn accept(suite: &[u8; 32], live: bool) -> Result<(), Failure> {
+pub(super) fn accept(suite: &[u8; 32], protocol: &[u8]) -> Result<(), Failure> {
     let mut input = io::stdin().lock();
-    if live {
-        if receive::<{ LIVE.len() }>(&mut input)? != LIVE {
-            return Err(invalid().into());
-        }
-    } else {
-        hello(&mut input)?;
+    if receive::<{ MAGIC.len() }>(&mut input)? != protocol {
+        return Err(invalid().into());
     }
     if receive::<32>(&mut input)? != *suite {
         return Err(refs::Error::Stale.into());
@@ -64,10 +61,12 @@ pub(super) fn frame<'a>(
 }
 
 pub(super) fn offer(
+    admission: &impl Reservations,
     path: &Path,
     job: Job<'_>,
     header: &[u8],
     bundle: Vec<u8>,
+    transfer: Option<ready::Transfer>,
     mut out: impl Write,
 ) -> Result<(), Failure> {
     let id = Id::Sha256(job.id);
@@ -76,13 +75,27 @@ pub(super) fn offer(
         out.write_all(&(header.len() as u16).to_be_bytes())?;
         out.write_all(&(bundle.len() as u64).to_be_bytes())?;
         out.write_all(header)?;
+        if let Some(t) = &transfer {
+            t.send(&mut out)?;
+        }
         out.write_all(&bundle)?;
         drop(bundle);
         out.flush()
     };
     send().map_err(|_| Failure::CheckTransport(id))?;
-    let report = bridge::read(io::stdin().lock(), id).ok_or(Failure::CheckTransport(id))?;
-    bridge::record(path, job, report, out)
+    let (report, retained) = match transfer {
+        Some(t) => {
+            let (report, len) = t
+                .accept(admission, path, &job, header, io::stdin().lock())
+                .map_err(|_| Failure::CheckTransport(id))?;
+            (report, Some(len))
+        }
+        None => (
+            bridge::read(io::stdin().lock(), id).ok_or(Failure::CheckTransport(id))?,
+            None,
+        ),
+    };
+    bridge::record(path, job, report, retained, out)
 }
 
 fn header(bytes: &[u8], suite: &[u8; 32]) -> Result<Id, Failure> {
@@ -110,15 +123,24 @@ fn header(bytes: &[u8], suite: &[u8; 32]) -> Result<Id, Failure> {
     Ok(Id::Sha256(id))
 }
 
+enum Runner {
+    Program(Vec<OsString>),
+    Ready(ready::Config),
+}
+
 fn exchange(
     admission: &impl Reservations,
     suite: &[u8; 32],
-    runner: &[OsString],
+    runner: &Runner,
     live: bool,
     mut input: impl Read,
     mut output: impl Write,
 ) -> Result<Option<(Id, bridge::Report)>, Failure> {
-    output.write_all(if live { LIVE } else { MAGIC })?;
+    output.write_all(match runner {
+        Runner::Ready(_) => READY,
+        Runner::Program(_) if live => LIVE,
+        _ => MAGIC,
+    })?;
     output.write_all(suite)?;
     output.flush()?;
     let n = loop {
@@ -143,23 +165,31 @@ fn exchange(
         .ok_or_else(invalid)?;
     input.read_exact(line)?;
     let id = header(line, suite)?;
-    let mut bundle =
-        td_alloc::filled_vec(admission, size, 0).map_err(|_| refs::Error::Allocation)?;
-    input
-        .read_exact(&mut bundle)
-        .map_err(|_| Failure::CheckTransport(id))?;
-    if !bundle.starts_with(b"# v3 git bundle\n") {
-        return Err(Failure::CheckTransport(id));
-    }
-    let report = bridge::execute(runner, id, |mut pipe| {
-        pipe.write_all(line)?;
-        pipe.write_all(&bundle)?;
-        drop(bundle);
-        Ok(())
-    })?;
-    report
-        .send(id, &mut output)
-        .map_err(|_| Failure::CheckTransport(id))?;
+    let report = match runner {
+        Runner::Ready(config) => config
+            .exchange(admission, line, size, &mut input, &mut output)
+            .map_err(|_| Failure::CheckTransport(id))?,
+        Runner::Program(runner) => {
+            let mut bundle =
+                td_alloc::filled_vec(admission, size, 0).map_err(|_| refs::Error::Allocation)?;
+            input
+                .read_exact(&mut bundle)
+                .map_err(|_| Failure::CheckTransport(id))?;
+            if !bundle.starts_with(b"# v3 git bundle\n") {
+                return Err(Failure::CheckTransport(id));
+            }
+            let report = bridge::execute(runner, id, |mut pipe| {
+                pipe.write_all(line)?;
+                pipe.write_all(&bundle)?;
+                drop(bundle);
+                Ok(())
+            })?;
+            report
+                .send(id, &mut output)
+                .map_err(|_| Failure::CheckTransport(id))?;
+            report
+        }
+    };
     drop(output);
     let receipt = bridge::read(input, id).ok_or(Failure::CheckTransport(id))?;
     if receipt != report {
@@ -171,7 +201,7 @@ fn exchange(
 fn poll(
     admission: &impl Reservations,
     suite: &[u8; 32],
-    runner: &[OsString],
+    runner: &Runner,
     transport: &[OsString],
     live: bool,
     out: &mut impl Write,
@@ -272,27 +302,50 @@ impl Availability {
 
 pub(crate) fn worker(
     admission: &impl Reservations,
+    ready: bool,
     suite: &std::ffi::OsStr,
     mut args: impl Iterator<Item = OsString>,
     mut out: impl Write,
 ) -> Result<(), Failure> {
+    let suite_name = suite;
     let suite = checks::digest(arg(suite)?)?;
     let mode = args.next().ok_or(Failure::Usage)?;
     let live = mode == "live";
-    let delay = if live { None } else { interval(arg(&mode)?)? };
+    let delay = if ready {
+        if !live && mode != "one" {
+            return Err(Failure::Usage);
+        }
+        None
+    } else if live {
+        None
+    } else {
+        interval(arg(&mode)?)?
+    };
     let mut args = args.peekable();
     let gate = Availability::parse(&mut args)?;
-    if live && (gate.pause.is_some() || gate.probe.is_some()) {
+    if (live || ready) && (gate.pause.is_some() || gate.probe.is_some()) {
         return Err(Failure::Usage);
     }
-    let runner = program(admission, args.by_ref().take_while(|a| a != "--connect"))?;
+    let spec = args.by_ref().take_while(|a| a != "--connect");
+    let runner = if ready {
+        Runner::Ready(ready::Config::parse(suite_name, spec)?)
+    } else {
+        Runner::Program(program(admission, spec)?)
+    };
     let mut transport = Vec::new();
     program_words(args, |a| {
         td_alloc::push_in(admission, &mut transport, a).map_err(|_| refs::Error::Allocation.into())
     })?;
     loop {
         if gate.available()? {
-            poll(admission, &suite, &runner, &transport, live, &mut out)?;
+            poll(
+                admission,
+                &suite,
+                &runner,
+                &transport,
+                live || ready,
+                &mut out,
+            )?;
             if live {
                 continue;
             }
@@ -324,7 +377,16 @@ mod tests {
     fn bounded_frames_and_suite() {
         let suite = [0xab; 32];
         let admission = td_alloc::Alloc::UNLIMITED;
-        let request = |data: &[u8]| exchange(&admission, &suite, &[], false, data, io::sink());
+        let request = |data: &[u8]| {
+            exchange(
+                &admission,
+                &suite,
+                &Runner::Program(Vec::new()),
+                false,
+                data,
+                io::sink(),
+            )
+        };
         let mut frame = MAGIC.to_vec();
         assert!(request(&frame).is_err());
         frame.extend_from_slice(&[0, 0]);

@@ -1,4 +1,4 @@
-//! Immutable raw Git packs keyed by SHA-256 in both Git object formats.
+//! Immutable Git packs and reports keyed by SHA-256 in both Git object formats.
 use super::*;
 use crate::{bundle, copy_exact, hash, negotiate, Transfer};
 use std::fs;
@@ -208,6 +208,10 @@ impl Read for Bodies {
 }
 
 impl Objects {
+    pub(super) fn external(&self) -> &File {
+        &self.packs
+    }
+
     pub fn open(path: &Path, store: &[u8; 16], create: bool) -> io::Result<Self> {
         let mkdir = |p: &Path| fs::DirBuilder::new().mode(0o700).create(p);
         if create {

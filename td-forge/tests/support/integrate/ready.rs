@@ -277,3 +277,229 @@ fn refuses_bad_candidate_and_unverifiable_prior() {
     reject(&line, bundle);
     f.reject(&plan.land());
 }
+
+fn work(f: &Fixture, paths: &[String; 6], name: &str, retry: &[&str]) -> (String, String) {
+    let [builder, objects, cache, tools, scratch, reports] = paths;
+    if retry.is_empty() {
+        f.run(&["set-builder", "repo", name, "0", "9", "1"]);
+    }
+    let mut args = vec![
+        "work-ready",
+        SUITE,
+        "one",
+        builder,
+        objects,
+        cache,
+        tools,
+        scratch,
+        reports,
+        "--connect",
+        SERVER,
+        "serve-ready",
+        "repo",
+        name,
+        "Scheduler <s@example.test>",
+        SUITE,
+    ];
+    args.extend_from_slice(retry);
+    let receipt = f.run(&args);
+    let [job, state, digest]: [&str; 3] = receipt
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    let report = f.run(&["check-report", "repo", job]);
+    assert_eq!(state, "pass", "{report}");
+    assert_eq!(
+        report.as_bytes(),
+        fs::read(Path::new(reports).join(digest)).unwrap()
+    );
+    assert!(f.run(&["job-builder", "repo", job]).starts_with(name));
+    (job.to_owned(), digest.to_owned())
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn record_on_another_machine_after_main_moves() {
+    let (mut f, base) = start("sha1", "split");
+    let (_guard, mut paths) = inputs(&f);
+    let tip = docs(&f, true);
+    let pin = format!("3:{tip}");
+    let (job, digest) = work(&f, &paths, "desktop", &[]);
+    let full = f.run(&["check-report", "repo", &job]);
+    assert!(full.contains("READY:"));
+    let original = schedule::latest(&f, &pin);
+    fs::remove_dir_all(&paths[5]).unwrap();
+    let cache = f.scratch.path().join("second");
+    fs::create_dir(&cache).unwrap();
+    paths[5] = cache.to_str().unwrap().to_string();
+    advance_main(&f, &base, 5);
+    let (id, proof) = work(&f, &paths, "portable", &[]);
+    let replay = schedule::latest(&f, &pin);
+    assert_ne!(original.ticket, replay.ticket);
+    assert_eq!(original.context, replay.context);
+    let record = f.run(&["check-report", "repo", &id]);
+    assert!(record.contains("RECORD OK:") && record.contains(&digest));
+    assert_eq!(fs::read_to_string(cache.join(&digest)).unwrap(), full);
+    assert_ne!(proof, digest);
+    assert!(replay.status(&f).contains(&proof));
+    f.reject(&replay.land());
+    f.reject(&["check-report", "repo", &digest]);
+    f.db.restore(f.scratch.path());
+    assert_eq!(f.run(&["check-report", "repo", &id]), record);
+    assert_eq!(f.run(&["check-report", "repo", &job]), full);
+    fs::write(
+        repo_entry(f.scratch.path(), "objects-").join(&digest),
+        b"changed",
+    )
+    .unwrap();
+    f.reject(&["check-report", "repo", &job]);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn reject_wrong_bundle_report_and_retry() {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+    let (f, base) = start("sha256", "candidate");
+    let (_guard, paths) = inputs(&f);
+    let tip = docs(&f, true);
+    let plan = prepare(&f, &format!("3:{tip}"), &base, &tip, "0");
+    f.run(&["set-builder", "repo", "test", "0", "1", "1"]);
+    let mut child = f
+        .command(&[
+            "serve-ready",
+            "repo",
+            "test",
+            "Scheduler <s@example.test>",
+            SUITE,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut tx = child.stdin.take().unwrap();
+    let mut rx = child.stdout.take().unwrap();
+    tx.write_all(b"td-forge check 3\n").unwrap();
+    tx.write_all(&[0xaa; 32]).unwrap();
+    let mut frame = [0; 19];
+    rx.read_exact(&mut frame).unwrap();
+    assert_eq!(frame, b"td-forge check 1\n\0\0".as_slice());
+    tx.write_all(b"+").unwrap();
+    rx.read_exact(&mut frame).unwrap();
+    let header_len = u16::from_be_bytes(*frame.last_chunk().unwrap());
+    let mut len = [0; 8];
+    rx.read_exact(&mut len).unwrap();
+    let mut header = vec![0; header_len as usize];
+    rx.read_exact(&mut header).unwrap();
+    let line = String::from_utf8(header).unwrap();
+    let id = line.split_whitespace().next().unwrap();
+    let mut body = vec![0; 4 + u64::from_be_bytes(len) as usize];
+    rx.read_exact(&mut body).unwrap();
+    let output = Id::Sha256(Sha256::digest(b""));
+    let wrong = format!("td-forge ready 1\n{line}pass {SUITE} {EVIDENCE} {output} 0 1\n");
+    tx.write_all(&(wrong.len() as u32).to_be_bytes()).unwrap();
+    tx.write_all(wrong.as_bytes()).unwrap();
+    drop(tx);
+    assert!(!child.wait().unwrap().success());
+    assert!(plan.status(&f).starts_with("running "));
+    f.reject(&["check-report", "repo", id]);
+    let _high = live(&f, &paths, "priority", "100");
+    let (new, proof) = work(&f, &paths, "test", &[&plan.ticket, id, "running"]);
+    assert_ne!(id, new);
+    assert!(plan.status(&f).contains(&proof));
+    f.reject(&["complete-check", "repo", id, "pass", &proof]);
+}
+
+fn wait_for(mut predicate: impl FnMut() -> bool) {
+    let start = std::time::Instant::now();
+    while !predicate() {
+        assert!(start.elapsed().as_secs() < 60, "worker timeout");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+fn live(f: &Fixture, paths: &[String; 6], name: &str, priority: &str) -> schedule::Service {
+    f.run(&["set-builder", "repo", name, "0", priority, "1"]);
+    let worker = schedule::Service(
+        f.command(&["work-ready", SUITE, "live"])
+            .args(paths)
+            .args([
+                "--connect",
+                SERVER,
+                "serve-ready",
+                "repo",
+                name,
+                "Scheduler <s@example.test>",
+                SUITE,
+            ])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for(|| {
+        f.run(&["builder-status", "repo"])
+            .contains(&format!("{name} 1 0"))
+    });
+    worker
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn live_skips_manual_evidence_and_reconnects() {
+    let (f, base) = start("sha1", "split");
+    let (_guard, paths) = inputs(&f);
+    let tip = docs(&f, true);
+    let pin = format!("3:{tip}");
+    let plan = prepare(&f, &pin, &base, &tip, "0");
+    plan.pass(&f, &pin, 0);
+    let _worker = live(&f, &paths, "test", "10");
+    std::thread::sleep(std::time::Duration::from_millis(1400));
+    assert!(plan.status(&f).starts_with("await-record "));
+    fs::write(f.scratch.path().join("notes.md"), "New notes\n").unwrap();
+    f.git(&[
+        "commit",
+        "-a",
+        "-m",
+        "docs: follow up\n\nReview-waiver: docs-only\nChecks: prose",
+    ]);
+    let next = f.push();
+    let pin = format!("4:{next}");
+    wait_for(|| !f.run(&["candidate-log", "repo", TOPIC, &pin]).is_empty());
+    let latest = schedule::latest(&f, &pin);
+    wait_for(|| {
+        let s = latest.status(&f);
+        assert!(!s.contains("fail"), "{s}");
+        s.starts_with("pass ")
+    });
+    f.reject(&latest.land());
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn no_pool_protocol_downgrade() {
+    use std::io::Write;
+    use std::process::Stdio;
+    for (scope, server, version) in [
+        ("candidate", "serve-ready", 2),
+        ("split", "serve-builder", 3),
+        ("topic", "serve-ready", 3),
+    ] {
+        let (f, _) = start("sha1", scope);
+        f.run(&["set-builder", "repo", "test", "0", "3", "1"]);
+        let mut cmd = f
+            .command(&[server, "repo", "test", "Builder <b@example.test>", SUITE])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut tx = cmd.stdin.take().unwrap();
+        let _ = writeln!(tx, "td-forge check {version}");
+        let _ = tx.write_all(&[0xaa; 32]);
+        drop(tx);
+        let output = cmd.wait_with_output().unwrap();
+        assert!(!output.status.success() && output.stdout.is_empty());
+    }
+}
