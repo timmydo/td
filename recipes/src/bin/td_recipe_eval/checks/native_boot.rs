@@ -5820,14 +5820,10 @@ fn wav_sample(data: &[u8], frame: usize, channel: usize) -> Result<i16, String> 
 
 fn phase_independent_tone_correlation(
     data: &[u8],
-    frames: usize,
     channel: usize,
-    hertz: f64,
+    basis: &[(f64, f64); FIREFOX_AUDIO_FIT_WINDOW_FRAMES],
 ) -> Result<(f64, f64), String> {
-    let count = frames as f64;
-    if frames == 0 {
-        return Ok((0.0, 0.0));
-    }
+    let count = basis.len() as f64;
     let mut sum_sample = 0.0_f64;
     let mut sum_sample_sq = 0.0_f64;
     let mut sum_sine = 0.0_f64;
@@ -5836,11 +5832,8 @@ fn phase_independent_tone_correlation(
     let mut sum_cosine_sq = 0.0_f64;
     let mut sum_sample_sine = 0.0_f64;
     let mut sum_sample_cosine = 0.0_f64;
-    for relative in 0..frames {
+    for (relative, &(sine, cosine)) in basis.iter().enumerate() {
         let sample = f64::from(wav_sample(data, relative, channel)?);
-        let angle = std::f64::consts::TAU * hertz * relative as f64 / f64::from(FIREFOX_AUDIO_RATE);
-        let sine = angle.sin();
-        let cosine = angle.cos();
         sum_sample += sample;
         sum_sample_sq += sample * sample;
         sum_sine += sine;
@@ -5923,8 +5916,15 @@ fn fit_firefox_tone(data: &[u8], frames: usize) -> Result<FirefoxToneFit, String
     let steps =
         ((FIREFOX_AUDIO_MAX_HZ - FIREFOX_AUDIO_MIN_HZ) / FIREFOX_AUDIO_HZ_STEP).round() as u32;
     let mut best: Option<FirefoxToneFit> = None;
+    let mut basis = [(0.0, 0.0); FIREFOX_AUDIO_FIT_WINDOW_FRAMES];
     for step in 0..=steps {
         let hertz = FIREFOX_AUDIO_MIN_HZ + f64::from(step) * FIREFOX_AUDIO_HZ_STEP;
+        // Both channels measure phase relative to the start of each window.
+        for (relative, pair) in basis.iter_mut().enumerate() {
+            let angle =
+                std::f64::consts::TAU * hertz * relative as f64 / f64::from(FIREFOX_AUDIO_RATE);
+            *pair = (angle.sin(), angle.cos());
+        }
         let mut left_correlation = 0.0;
         let mut right_correlation = 0.0;
         let mut left_transient_windows = 0usize;
@@ -5942,20 +5942,8 @@ fn fit_firefox_tone(data: &[u8], frames: usize) -> Result<FirefoxToneFit, String
             let samples = data
                 .get(first_byte..last_byte)
                 .ok_or_else(|| "the bounded Firefox tone window is truncated".to_string())?;
-            let left_window = phase_independent_tone_correlation(
-                samples,
-                FIREFOX_AUDIO_FIT_WINDOW_FRAMES,
-                0,
-                hertz,
-            )?
-            .0;
-            let right_window = phase_independent_tone_correlation(
-                samples,
-                FIREFOX_AUDIO_FIT_WINDOW_FRAMES,
-                1,
-                hertz,
-            )?
-            .0;
+            let left_window = phase_independent_tone_correlation(samples, 0, &basis)?.0;
+            let right_window = phase_independent_tone_correlation(samples, 1, &basis)?.0;
             left_correlation += left_window;
             right_correlation += right_window;
             if left_window < FIREFOX_AUDIO_MIN_WINDOW_CORRELATION {
