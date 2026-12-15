@@ -559,6 +559,38 @@ fn integration_syntax_precedes_database_access() {
             "approve", "repo", SUITE, &id, "1", EVIDENCE, "1", SUITE, "extra",
         ],
         &["queue", "repo", "extra"],
+        &[
+            "add-mirror",
+            "repo",
+            "name",
+            SUITE,
+            "bad",
+            "-",
+            "--",
+            "/bin/a",
+        ],
+        &[
+            "add-mirror",
+            "repo",
+            "name",
+            SUITE,
+            &id,
+            SUITE,
+            "--",
+            "/bin/a",
+        ],
+        &["add-mirror", "repo", "name", SUITE, &id, "-", "--"],
+        &[
+            "add-mirror",
+            "repo",
+            "name",
+            SUITE,
+            &id,
+            "-",
+            "arg",
+            "/bin/a",
+        ],
+        &["mirror-status", "repo", "main", "extra"],
         &["landed-bundle", "repo", SUITE, "bad"],
         &["landed-bundle", "repo", SUITE, &id, "extra"],
         &["landing-log", "repo", "01"],
@@ -1260,3 +1292,6 @@ fn landed_bundle_contains_only_the_exact_public_history() {
         check_full(&f.db, f.scratch.path(), &export);
     }
 }
+
+#[path = "integrate/mirror.rs"]
+mod mirror;

@@ -940,6 +940,43 @@ it on any error and run `import-bundle` into a fresh separate snapshot
 directory before serving it. Never serve a private candidate bundle.
 This export neither contacts a remote nor acknowledges publication.
 
+### Mirror destinations
+
+`add-mirror REPO NAME TICKET RESULT OLD -- PROGRAM [ARG ...]` registers
+one destination for protected main. Select the first completed landing
+to publish by ticket and exact result. OLD must be its AGAINST or
+`-` for an absent main. Choose an ASCII name of 1–64 letters,
+digits, dots, underscores or hyphens starting with a letter or digit.
+Names are permanent. Registration alone runs no process.
+
+The registration covers this landing and all later landings in order.
+The landing log itself is the queue. Its insert is atomic with the
+advance of main regardless of the number of destinations. Each mirror
+has its own first generation and acknowledgement position. A missing
+acknowledgement leaves work pending even after a process restart.
+
+Only the operator supplies the transport. Use an absolute executable
+path and at most 32 arguments including the program, each at most
+1,024 bytes. Bind the exact argument vector by SHA-256 over
+`td-forge receive-pack argv v1`, NUL, then each argument prefixed by
+its big-endian u32 length. This distinguishes argument boundaries.
+Keep the executable, paths, working directory, environment, endpoint
+configuration and host identity stable. The digest detects a changed
+command line only. Never put secrets in arguments.
+
+`mirror-status REPO NAME` returns one snapshot.
+
+```text
+NAME STATE ACKNOWLEDGED EXPECTED NEXT TICKET RESULT BINDING
+```
+
+ACKNOWLEDGED is the last confirmed landing generation, initially
+zero. EXPECTED is the required old remote tip or `-`. NEXT is the
+earliest pending generation. With no work it is zero and TICKET and
+RESULT are dashes. The state is `pending` with work, `current` without
+work, or `restore` after the store epoch changes. This is recorded
+progress only. The command makes no remote connection.
+
 ### Integration queue
 
 Use `queue REPO` on a protected repository for an overview in one

@@ -134,6 +134,18 @@ table landings {
     foreign key (ticket) references approvals,
 }
 
+table mirrors {
+    name text(64),
+    binding bytes(32),
+    epoch bytes(16),
+    first_g u64,
+    acknowledged u64 default 0,
+    expected text(64),
+    primary key (name),
+    check (acknowledged = 0 or expected != '-'),
+    check (first_g > 0 and (acknowledged = 0 or acknowledged >= first_g)),
+}
+
 table decisions {
     revision u64,
     sequence u64,
@@ -477,4 +489,26 @@ query main_at(g u64) for forge {
     select new_tip, pack, series from events
     where generation = $g and position = 0
         and name = 'refs/heads/main' and submitted = false
+}
+
+command add_mirror(name text(64), binding bytes(32), epoch bytes(16), ticket bytes(32),
+                   result text(64), expected text(64)) for forge {
+    require none mirrors where name = $name else stale;
+    require one candidates using by_ticket where ticket = $ticket and result = $result
+        and ($expected = '-' or against = $expected) else stale;
+    require one landings where ticket = $ticket else stale;
+    let l = select generation from landings where ticket = $ticket;
+    insert mirrors (name, binding, epoch, first_g, expected)
+        values ($name, $binding, $epoch, l.generation, $expected);
+}
+
+query mirror(name text(64)) for forge {
+    select binding, epoch, first_g, acknowledged, expected from mirrors where name = $name
+}
+
+query next_landing(after u64) for forge {
+    select l.generation, l.ticket, c.against, c.result
+    from landings as l using by_generation
+        join candidates as c using by_ticket on c.ticket = l.ticket
+    where l.generation > $after order by key limit 1
 }
