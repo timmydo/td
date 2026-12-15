@@ -22,6 +22,8 @@ mod allocation;
 #[path = "../../td-txt-model/src/glob.rs"]
 mod glob;
 mod grep;
+#[path = "../../td-txt-model/src/listing.rs"]
+mod listing;
 #[path = "../../td-txt-model/src/selection.rs"]
 mod selection;
 // The engine is the td-regex crate's code, shared with td-mail; it names
@@ -193,6 +195,7 @@ mod tests {
             "../td-txt-model/src/glob.rs",
             "../td-alloc/src/lib.rs",
             "../td-txt-model/src/selection.rs",
+            "../td-txt-model/src/listing.rs",
             "src/grep.rs",
             "../td-regex/src/regex.rs",
             "src/sed.rs",

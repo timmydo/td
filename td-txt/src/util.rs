@@ -865,7 +865,7 @@ pub struct StdioBuf {
 
 impl StdioBuf {
     /// stdio's own default, and what a descriptor's answer must BEAT to be used.
-    const BUFSIZ: usize = 8192;
+    pub(crate) const BUFSIZ: usize = 8192;
     /// Stdio's own threshold for block-aligning a direct write rather than
     /// writing the whole of it.
     const ALIGN: usize = 128;
