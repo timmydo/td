@@ -16,6 +16,7 @@ td-av1 = { path = "../td-av1" }
 td-civil = { path = "../td-civil" }
 td-jpeg = { path = "../td-jpeg" }
 td-math = { path = "../td-math" }
+td-pixels = { path = "../td-pixels" }
 td-std = { path = "../td-std" }
 
 [lints.clippy]

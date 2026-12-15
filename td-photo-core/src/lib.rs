@@ -24,3 +24,5 @@ pub mod actions;
 pub mod zoom;
 
 pub mod grid;
+
+pub mod crop;

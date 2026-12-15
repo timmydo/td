@@ -112,6 +112,7 @@ dependencies = [
  "td-civil",
  "td-jpeg",
  "td-math",
+ "td-pixels",
  "td-std",
 ]
 

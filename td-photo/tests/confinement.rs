@@ -46,6 +46,7 @@ const CORE: &[&str] = &[
     "nef.rs",
     "settings.rs",
     "tiff.rs",
+    "crop.rs",
     "grid.rs",
     "zoom.rs",
     "actions.rs",
@@ -172,9 +173,15 @@ fn the_manifest_declares_the_calendar_the_decoder_and_the_toolkit_and_joins_the_
         assert!(manifest.contains(&format!("{lint} = \"deny\"")), "{lint}");
     }
     let core = read("../td-photo-core/Cargo.toml");
-    assert_eq!(core.matches("path =").count(), 6);
+    assert_eq!(core.matches("path =").count(), 7);
     for dep in [
-        "td-alloc", "td-av1", "td-civil", "td-jpeg", "td-math", "td-std",
+        "td-alloc",
+        "td-av1",
+        "td-civil",
+        "td-jpeg",
+        "td-math",
+        "td-pixels",
+        "td-std",
     ] {
         assert!(core.contains(&format!("{dep} = {{ path = \"../{dep}\" }}\n")));
     }

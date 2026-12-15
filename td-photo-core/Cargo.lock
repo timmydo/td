@@ -50,6 +50,15 @@ dependencies = [
  "td-civil",
  "td-jpeg",
  "td-math",
+ "td-pixels",
+ "td-std",
+]
+
+[[package]]
+name = "td-pixels"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
  "td-std",
 ]
 
