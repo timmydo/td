@@ -27,6 +27,7 @@ use td_widgets::client::{
     bind_request_in, event_word, frame_slot, Dispatch, FrameSlot, Globals, InitialRequest,
     ObjectEvent, Objects, Removal, Seat, SurfaceEvent, SurfaceState,
 };
+use td_widgets::frames::{self, FrameBuffer, ReleaseError};
 use td_widgets::present::{
     cursor_action, BufferState, CursorAction, CursorImage, Geometry, Layout, Presentation, Retry,
 };
@@ -53,11 +54,24 @@ pub const INITIAL_DEADLINE: Duration = Duration::from_secs(20);
 pub struct Buffer {
     id: u32,
     file: File,
-    width: usize,
-    height: usize,
-    /// The backing file's length.
-    bytes: usize,
+    layout: Layout,
     state: BufferState,
+}
+
+impl FrameBuffer for Buffer {
+    type File = File;
+    fn id(&self) -> u32 {
+        self.id
+    }
+    fn layout(&self) -> Layout {
+        self.layout
+    }
+    fn state(&self) -> &BufferState {
+        &self.state
+    }
+    fn parts(&mut self) -> (&mut BufferState, &File) {
+        (&mut self.state, &self.file)
+    }
 }
 
 impl Drop for Buffer {
@@ -69,7 +83,9 @@ impl Drop for Buffer {
 
 impl Buffer {
     fn finish_scrub(&mut self) {
-        let _ = self.state.finish_scrub(|| zero(&self.file, self.bytes));
+        let _ = self
+            .state
+            .finish_scrub(|| zero(&self.file, self.layout.bytes()));
     }
 
     pub fn id(&self) -> u32 {
@@ -77,7 +93,7 @@ impl Buffer {
     }
 
     pub fn size(&self) -> (usize, usize) {
-        (self.width, self.height)
+        self.layout.extent()
     }
 
     /// Attached and not yet released by the compositor.
@@ -1123,18 +1139,11 @@ impl<T: Tag> Client<T> {
     /// now; a buffer still attached is zeroed when it is released. Copies
     /// the compositor made of a frame are its own.
     pub fn scrub_frames(&mut self) -> Result<()> {
-        self.repaint.scrub();
-        let mut result = Ok(());
-        for buffer in &mut self.buffers {
-            let cleared = buffer.state.scrub(|| zero(&buffer.file, buffer.bytes));
-            result = result.and(cleared);
-        }
-        result.map_err(|e| e.into_message(&self.pool_diagnostics, &self.temporary))
+        frames::scrub(&mut self.repaint, &mut self.buffers, zero)
+            .map_err(|e| e.into_message(&self.pool_diagnostics, &self.temporary))
     }
 
     fn create_buffer(&mut self, layout: Layout, file: File) -> Result<usize> {
-        let (width, height) = layout.extent();
-        let size = layout.bytes();
         let buffer = layout.publish_frame_in(
             &EVENT_STORAGE,
             &mut self.objects,
@@ -1151,9 +1160,7 @@ impl<T: Tag> Client<T> {
             Buffer {
                 id: buffer,
                 file,
-                width,
-                height,
-                bytes: size,
+                layout,
                 state: BufferState::default(),
             },
         )
@@ -1251,18 +1258,13 @@ impl<T: Tag> Client<T> {
                     Ok(Handled::FrameDone)
                 }
                 ObjectEvent::BufferRelease => {
-                    let buffer = self
-                        .buffers
-                        .iter_mut()
-                        .find(|b| b.id == id)
-                        .ok_or_else(|| event_error("missing buffer"))?;
-                    let released = buffer
-                        .state
-                        .release(|| zero(&buffer.file, buffer.bytes))
-                        .map_err(|e| e.into_message(&self.pool_diagnostics, &self.temporary))?;
-                    if !released {
-                        return Err(event_error("duplicate buffer release"));
-                    }
+                    frames::release(&mut self.buffers, id, zero).map_err(|error| match error {
+                        ReleaseError::Missing => event_error("missing buffer"),
+                        ReleaseError::Duplicate => event_error("duplicate buffer release"),
+                        ReleaseError::Zero(e) => {
+                            e.into_message(&self.pool_diagnostics, &self.temporary)
+                        }
+                    })?;
                     Ok(Handled::Done)
                 }
                 ObjectEvent::Capabilities(bits) => self.capabilities(bits),

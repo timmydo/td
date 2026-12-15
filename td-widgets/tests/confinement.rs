@@ -207,6 +207,7 @@ mod test_fonts;"#;
                     | "open.rs"
                     | "viewer.rs"
                     | "font_search.rs"
+                    | "frames.rs"
                     | "pinned.rs"
                     | "outbox.rs"
                     | "pointer.rs"
@@ -303,6 +304,7 @@ mod test_fonts;"#;
             "entry_model.rs",
             "finder.rs",
             "font_search.rs",
+            "frames.rs",
             "inbox.rs",
             "keys.rs",
             "lib.rs",
