@@ -6,6 +6,7 @@
 //! a scene the toolkit paints; `main` owns the files.
 
 use std::fmt;
+use td_photo_core::grid;
 
 use td_ui::chrome::{Block, Button, Buttons, Item, List, Slider, Status, DISABLED, ROW};
 use td_ui::control::{self, decimal, ErrorCode};
@@ -5883,11 +5884,7 @@ impl Controller {
     /// of the cursor's photo.
     fn keep_cursor_shown(&mut self) {
         if self.position().is_none() {
-            // How many shown photos come before the cursor's in the roll.
-            let before = self.cursor.map_or(0, |index| {
-                self.shown.partition_point(|&shown| shown < index)
-            });
-            self.cursor = self.shown.get(before.saturating_sub(1)).copied();
+            self.cursor = grid::cursor(&self.shown, self.cursor);
             // The cursor left the photo the drag, crop-adjust, aspect lock and
             // look palette were for; end them.
             self.drag = None;
@@ -5919,9 +5916,7 @@ impl Controller {
         let Some(position) = self.position() else {
             return Err(Error::NoPhoto);
         };
-        let last = self.shown.len().saturating_sub(1) as i64;
-        let target = (position as i64).saturating_add(delta).clamp(0, last);
-        self.select(usize::try_from(target).map_err(|_| Error::NoPhoto)?)
+        self.select(grid::step(position, delta, self.shown.len()).ok_or(Error::NoPhoto)?)
     }
 
     fn select(&mut self, position: usize) -> Result<Outcome, Error> {
@@ -5948,13 +5943,7 @@ impl Controller {
     /// Scrolls the grid by whole rows, clamped to the roll; the cursor
     /// stays where it is.
     fn scroll(&mut self, rows: i64) -> Outcome {
-        let layout = self.layout();
-        let total = self.shown.len().div_ceil(layout.columns);
-        let last = total.saturating_sub(layout.rows) as i64;
-        let first = (self.first_row as i64)
-            .saturating_add(rows)
-            .clamp(0, last.max(0));
-        let first = usize::try_from(first).unwrap_or(0);
+        let first = self.grid().scroll(self.first_row, rows);
         if first == self.first_row {
             return Outcome::Ignored;
         }
@@ -5964,16 +5953,15 @@ impl Controller {
 
     /// Keeps the cursor's row on the area and the scroll inside the roll.
     fn reveal(&mut self) {
+        self.first_row = self.grid().reveal(self.first_row, self.position());
+    }
+
+    fn grid(&self) -> grid::Grid {
         let layout = self.layout();
-        let total = self.shown.len().div_ceil(layout.columns);
-        self.first_row = self.first_row.min(total.saturating_sub(layout.rows));
-        if let Some(position) = self.position() {
-            let row = position / layout.columns;
-            if row < self.first_row {
-                self.first_row = row;
-            } else if row >= self.first_row + layout.rows {
-                self.first_row = row + 1 - layout.rows;
-            }
+        grid::Grid {
+            columns: layout.columns,
+            rows: layout.rows,
+            count: self.shown.len(),
         }
     }
 
