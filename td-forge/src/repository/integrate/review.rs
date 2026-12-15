@@ -1,5 +1,7 @@
 //! One private CGI request, under a fixed integrator identity.
 use super::*;
+mod actions;
+pub(super) use actions::{commit, history};
 mod diff;
 mod lines;
 use crate::html::{Page, Render};
@@ -34,7 +36,7 @@ fn valid_actor(actor: &str) -> bool {
 fn respond(mut out: impl Write, status: &str, body: &[u8]) -> Result<(), Failure> {
     write!(out, "Status: {status}\r\n")?;
     if status.starts_with("405 ") {
-        out.write_all(b"Allow: GET\r\n")?;
+        out.write_all(b"Allow: GET, POST\r\n")?;
     }
     out.write_all(concat!("Content-Type: text/html; charset=utf-8\r\n",
         "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'\r\n",
@@ -46,7 +48,7 @@ fn respond(mut out: impl Write, status: &str, body: &[u8]) -> Result<(), Failure
 }
 
 pub(super) fn run(
-    admission: &impl Reservations,
+    admission: &(impl Reservations + Sync),
     path: &Path,
     host: &str,
     actor: &str,
@@ -65,9 +67,12 @@ pub(super) fn run(
     if !info.is_empty() && info != "/" {
         return respond(out, "404 Not Found", b"Unknown route.");
     }
-    if env::var("REQUEST_METHOD").as_deref() != Ok("GET") {
-        return respond(out, "405 Method Not Allowed", b"Unknown method.");
-    }
+    let post = match env::var("REQUEST_METHOD").as_deref() {
+        Ok("GET") => false,
+        Ok("POST") if actions::same_origin(host) => true,
+        Ok("POST") => return respond(out, "403 Forbidden", b"Access denied."),
+        _ => return respond(out, "405 Method Not Allowed", b"Unknown method."),
+    };
     let query = env::var_os("QUERY_STRING").unwrap_or_default();
     let mut page = Page {
         admission,
@@ -78,7 +83,12 @@ pub(super) fn run(
         page.text(include_str!("review.html"))?;
         page.escape(actor.as_bytes(), false)?;
         page.text("</span></header><main>")?;
-        if query.is_empty() {
+        if post {
+            if !query.is_empty() {
+                return Err(Failure::Usage);
+            }
+            actions::submit(&mut page, path, actor)?;
+        } else if query.is_empty() {
             inbox(&mut page, path)?;
         } else {
             let (token, choice) = diff::parse(query)?;
@@ -98,10 +108,20 @@ pub(super) fn run(
                 b"Review inputs changed. <a href=\"?\">Return to the queue</a>",
             )
         }
+        Err(Failure::Pack(Error::Limit)) if post => respond(
+            out,
+            "422 Unprocessable Content",
+            b"Review action exceeds repository limits.",
+        ),
         Err(Failure::Pack(Error::Limit)) => respond(
             out,
             "422 Unprocessable Content",
             b"Review exceeds the display limit. Use the CLI.",
+        ),
+        Err(_) if post => respond(
+            out,
+            "500 Internal Server Error",
+            b"Review action unavailable. Check the queue and audit log before retrying.",
         ),
         Err(_) => respond(out, "500 Internal Server Error", b"Review unavailable."),
     }
@@ -291,5 +311,7 @@ fn detail(
     if let Some(record) = &checks.record {
         check_info(page, "Result check", record, token)?;
     }
-    diff::render(page, &ticket, selected, Id::Sha256(*token), None)
+    diff::render(page, &ticket, selected, Id::Sha256(*token), None)?;
+    actions::buttons(page, token, ticket.result, state, &checks)?;
+    Ok(())
 }

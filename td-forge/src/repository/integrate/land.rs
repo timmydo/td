@@ -16,7 +16,12 @@ enum Update<'a> {
 }
 
 impl Advance<'_> {
-    fn commit(&self, db: &mut Db<'_>, update: Update<'_>) -> Result<(), Failure> {
+    fn commit(
+        &self,
+        db: &mut Db<'_>,
+        update: Update<'_>,
+        actor: Option<&str>,
+    ) -> Result<(), Failure> {
         let epoch = db.ready.store_epoch;
         let [ticket, epoch, result, attempt, evidence] =
             self.pass.guard(self.ticket, &epoch, self.result);
@@ -57,16 +62,20 @@ impl Advance<'_> {
                 Arg::Value(Uint(series)),
                 Arg::Value(Uint(inherit)),
             ];
-            if db.txn(&[
-                CallIn {
+            if review::commit(
+                db,
+                self.ticket,
+                actor,
+                "land",
+                Some(CallIn {
                     statement: advance,
                     args: &[Arg::Value(Uint(previous))],
-                },
+                }),
                 CallIn {
                     statement: land,
                     args: &args,
                 },
-            ])? {
+            )? {
                 return Ok(());
             }
         }
@@ -79,6 +88,7 @@ pub(super) fn run(
     path: &Path,
     token: &[u8; 32],
     result: &str,
+    actor: Option<&str>,
 ) -> Result<(), Failure> {
     let (ticket, selected, pass) =
         Ticket::load(admission, path, token, |db, revision, context, split| {
@@ -106,7 +116,7 @@ pub(super) fn run(
             {
                 return Err(refs::Error::Stale.into());
             }
-            change.commit(db, update)
+            change.commit(db, update, actor)
         })
     };
     let start = pair.target.parts.len();

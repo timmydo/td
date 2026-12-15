@@ -1,0 +1,242 @@
+//! A POST names one immutable result and the evidence shown on its page.
+use super::*;
+
+pub(in super::super) fn commit(
+    db: &mut Db<'_>,
+    ticket: &[u8; 32],
+    actor: Option<&str>,
+    action: &str,
+    advance: Option<CallIn<'_>>,
+    change: CallIn<'_>,
+) -> Result<bool, Failure> {
+    let Some(actor) = actor else {
+        return match advance {
+            Some(first) => db.txn(&[first, change]),
+            None => db.txn(&[change]),
+        };
+    };
+    let stage = if action == "approve" { 1 } else { 2 };
+    let audit = CallIn {
+        statement: db.statement("record_web")?,
+        args: &[
+            Arg::Value(Bytes(ticket)),
+            Arg::Value(Uint(stage)),
+            Arg::Value(Text(action)),
+            Arg::Value(Text(actor)),
+        ],
+    };
+    match advance {
+        Some(first) => db.txn(&[first, change, audit]),
+        None => db.txn(&[change, audit]),
+    }
+}
+
+pub(in super::super) fn history(
+    path: &Path,
+    ticket: &[u8; 32],
+    mut out: impl Write,
+) -> Result<(), Failure> {
+    connect(|db| {
+        Objects::open(path, &db.ready.store_id, false)?;
+        db.snapshot(|db| {
+            eligibility(db, ticket)?;
+            db.query("web_history", &[Arg::Value(Bytes(ticket))], |row| {
+                writeln!(
+                    out,
+                    "{} {} {}",
+                    number(&row, 0)?,
+                    text(&row, 1)?,
+                    text(&row, 2)?
+                )?;
+                Ok(())
+            })?;
+            Ok(())
+        })
+    })?;
+    Ok(out.flush()?)
+}
+
+fn bound(check: Option<&Check>) -> Pass {
+    Pass {
+        attempt: check.map_or(0, |c| c.attempt),
+        evidence: check.and_then(|c| c.evidence).unwrap_or([0; 32]),
+    }
+}
+
+fn binding<'a>(
+    buf: &'a mut [u8; 512],
+    token: &[u8; 32],
+    result: Id,
+    state: &str,
+    checks: &Checks,
+) -> Result<&'a str, Error> {
+    let full = bound(Some(&checks.full));
+    let record = bound(checks.record.as_ref());
+    format_into(
+        buf,
+        format_args!(
+            "{}.{result}.{state}.{}.{}.{}.{}.{}.{}",
+            Id::Sha256(*token),
+            checks.full.state,
+            full.attempt,
+            Id::Sha256(full.evidence),
+            checks.record.as_ref().map_or("none", |c| c.state),
+            record.attempt,
+            Id::Sha256(record.evidence)
+        ),
+    )
+    .map_err(|_| Error::Limit)
+}
+
+pub(super) fn buttons(
+    page: &mut Page<'_, impl Reservations>,
+    token: &[u8; 32],
+    result: Id,
+    state: &str,
+    checks: &Checks,
+) -> Render {
+    let mut buf = [0; 512];
+    let value = binding(&mut buf, token, result, state, checks)?;
+    page.text("<h2>Your decision</h2>")?;
+    let (name, label) = match state {
+        "pass" => {
+            page.text(
+                "<p>Approval records your decision. Main stays unchanged until you land.</p>",
+            )?;
+            ("approve", "Approve this result")
+        }
+        "approved" => {
+            page.markup(format_args!(
+                "<p>Advance main to <code>{result}</code>. Publication is separate.</p>"
+            ))?;
+            ("land", "Land on main")
+        }
+        _ => return page.text("<p>Approval requires passing checks.</p>"),
+    };
+    page.markup(format_args!("<form method=\"post\" action=\"?\"><button name=\"{name}\" value=\"{value}\">{label}</button></form>"))
+}
+
+pub(super) fn same_origin(host: &str) -> bool {
+    env::var("HTTP_ORIGIN")
+        .ok()
+        .as_deref()
+        .and_then(|s| s.strip_prefix("https://"))
+        == Some(host)
+        && env::var_os("HTTP_SEC_FETCH_SITE").is_none_or(|site| site == "same-origin")
+}
+
+fn read(buf: &mut [u8; 1024]) -> Result<&str, Failure> {
+    if !env::var("CONTENT_TYPE")
+        .is_ok_and(|s| s.eq_ignore_ascii_case("application/x-www-form-urlencoded"))
+        || env::var_os("HTTP_TRANSFER_ENCODING").is_some()
+        || env::var_os("HTTP_CONTENT_ENCODING").is_some_and(|s| !s.eq_ignore_ascii_case("identity"))
+    {
+        return Err(Failure::Usage);
+    }
+    let length = env::var("CONTENT_LENGTH").map_err(|_| Failure::Usage)?;
+    if !length.bytes().all(|c| c.is_ascii_digit()) {
+        return Err(Failure::Usage);
+    }
+    let count = length.parse::<usize>().map_err(|_| Failure::Usage)?;
+    let body = buf.get_mut(..count).ok_or(Failure::Usage)?;
+    io::stdin()
+        .lock()
+        .read_exact(body)
+        .map_err(|e| match e.kind() {
+            io::ErrorKind::UnexpectedEof => Failure::Usage,
+            _ => Failure::Io(e),
+        })?;
+    std::str::from_utf8(body).map_err(|_| Failure::Usage)
+}
+
+fn parse(value: &str) -> Result<[u8; 32], Failure> {
+    let mut fields = value.split('.');
+    let mut field = || fields.next().ok_or(Failure::Usage);
+    let token = checks::digest(field()?)?;
+    let id = field()?;
+    if Id::from_hex(Format::Sha1, id).is_none() && Id::from_hex(Format::Sha256, id).is_none() {
+        return Err(Failure::Usage);
+    }
+    if !matches!(
+        field()?,
+        "approved" | "pass" | "running" | "unchecked" | "fail" | "await-record"
+    ) {
+        return Err(Failure::Usage);
+    }
+    for record in [false, true] {
+        let state = field()?;
+        if !(matches!(state, "pass" | "running" | "unchecked" | "fail")
+            || (record && state == "none"))
+        {
+            return Err(Failure::Usage);
+        }
+        previous_number(field()?)?;
+        let evidence = field()?;
+        if matches!(state, "pass" | "fail") {
+            checks::digest(evidence)?;
+        } else if evidence.len() != 64 || !evidence.bytes().all(|b| b == b'0') {
+            return Err(Failure::Usage);
+        }
+    }
+    if fields.next().is_some() {
+        return Err(Failure::Usage);
+    }
+    Ok(token)
+}
+
+fn snapshot(path: &Path, token: &[u8; 32]) -> Result<(Id, Checks, &'static str), Failure> {
+    connect(|db| {
+        Objects::open(path, &db.ready.store_id, false)?;
+        db.snapshot(|db| {
+            let (checks, state) = read_status(db, token)?;
+            if matches!(state, "stale" | "landed") {
+                return Err(refs::Error::Stale.into());
+            }
+            let (format, _) = current(db)?;
+            let mut result = None;
+            db.query("ticket", &[Arg::Value(Bytes(token))], |row| {
+                result = Id::from_hex(format, text(&row, 4)?);
+                Ok(())
+            })?;
+            Ok((result.ok_or_else(invalid)?, checks, state))
+        })
+    })
+}
+
+pub(super) fn submit(
+    page: &mut Page<'_, impl Reservations + Sync>,
+    path: &Path,
+    actor: &str,
+) -> Result<(), Failure> {
+    let mut buf = [0; 1024];
+    let body = read(&mut buf)?;
+    let (action, value) = body.split_once('=').ok_or(Failure::Usage)?;
+    if !matches!(action, "approve" | "land") {
+        return Err(Failure::Usage);
+    }
+    let token = parse(value)?;
+    let (proposed, checks, state) = snapshot(path, &token)?;
+    if value != binding(&mut [0; 512], &token, proposed, state, &checks)? {
+        return Err(refs::Error::Stale.into());
+    }
+    let mut id = [0; 64];
+    let result = format_into(&mut id, format_args!("{}", proposed)).map_err(|_| invalid())?;
+    match (action, state) {
+        ("approve", "pass") => {
+            page.markup(format_args!("<h1>Approved</h1><p><code>{result}</code></p><a href=\"?ticket={}\">Review and land</a>",Id::Sha256(token)))?;
+            approve(
+                path,
+                &token,
+                result,
+                bound(Some(&checks.full)),
+                bound(checks.record.as_ref()),
+                Some(actor),
+            )
+        }
+        ("land", "approved") => {
+            page.markup(format_args!("<h1>Landed on main</h1><p><code>{result}</code></p><a href=\"?\">Return to queue</a>"))?;
+            land::run(page.admission, path, &token, result, Some(actor))
+        }
+        _ => Err(refs::Error::Stale.into()),
+    }
+}

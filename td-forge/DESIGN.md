@@ -23,8 +23,9 @@ on protected main, publishing to independent Git destinations, and
 switching the public snapshot. The native publisher speaks receive-pack
 over an operator-supplied transport. A read-only CGI adapter serves
 the public browser and Git protocol v2. A separate private CGI
-adapter shows the integration queue and check results. There is
-no built-in login, listener or background publisher.
+adapter shows the queue, checks and proposed changes. The integrator
+can approve and land a ticket there. There is no built-in login, listener
+or background publisher.
 
 Build from this checkout with stable Rust and Cargo on Linux. The
 repository's test runner needs td-builder for tests. A release build and
@@ -1251,6 +1252,26 @@ from one database snapshot. A displaced preparation returns 409.
 Display evidence digests only. Inspect the retained reports separately.
 Buffer the whole escaped page up to 2 MiB. Responses forbid caching,
 framing and scripts. Errors contain no database or path diagnostics.
+
+Only POST without a query can change state. Require an exact Origin
+of `https://HOST` and same-origin Fetch Metadata when Sec-Fetch-Site
+is present. No Referer fallback. The gateway must preserve the browser's
+Origin and Fetch Metadata, reject duplicate headers and ambiguous body
+framing, and provide the exact Content-Length. Accept at most 1024
+bytes of application/x-www-form-urlencoded
+input with no transfer encoding or compression. Use one named submit
+button. Bind it to the ticket, proposed result, state and both check
+states, attempts and evidence digests on that page. These are public
+to the reviewer. They confer no authority by themselves.
+
+Approve only a passing result. Landing takes a second explicit POST
+from an approved ticket. Recheck current inputs on submission, then
+use the same guarded approval and landing transactions as the CLI.
+Append the fixed actor in that same transaction. Neither action
+publishes. `review-audit REPO TICKET` lists committed browser actions
+as `REV ACTION ACTOR` in decision order, even after the ticket expires.
+Local CLI actions do not create web history. After a lost response
+inspect status and history before retrying.
 
 Replay once per request from both pinned heads and require
 the final commit to match the ticket. Show the result tree, source

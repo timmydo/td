@@ -40,7 +40,7 @@ fn response(output: std::process::Output, status: u16) -> String {
     }
     assert!(headers.contains(&format!("Content-Length: {}", body.len())));
     if status == 405 {
-        assert!(headers.contains("Allow: GET\r\n"));
+        assert!(headers.contains("Allow: GET, POST\r\n"));
     }
     body.to_owned()
 }
@@ -255,4 +255,179 @@ fn retargeted_review_uses_proposed_ids() {
     }
     let file = get(&mut request(&f, &format!("{key}&step=0&file=1")), 200);
     assert!(file.contains("+local") && file.contains("No final LF"));
+}
+
+fn form(html: &str, name: &str) -> String {
+    let (_, value) = html
+        .split_once(&format!("name=\"{name}\" value=\""))
+        .unwrap();
+    format!("{name}={}", value.split_once('"').unwrap().0)
+}
+
+fn submit(f: &Fixture, body: &str) -> Command {
+    let mut c = request(f, "");
+    c.env("REQUEST_METHOD", "POST")
+        .env("CONTENT_LENGTH", body.len().to_string())
+        .env("CONTENT_TYPE", "application/x-www-form-urlencoded")
+        .env("HTTP_ORIGIN", format!("https://{HOST}"));
+    c
+}
+fn send(c: &mut Command, body: &str) -> std::process::Output {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = c
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    if let Err(e) = child.stdin.take().unwrap().write_all(body.as_bytes()) {
+        assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe);
+    }
+    child.wait_with_output().unwrap()
+}
+fn post(f: &Fixture, body: &str, status: u16) -> String {
+    response(send(&mut submit(f, body), body), status)
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn approve_and_land_from_distinct_pages() {
+    for (fmt, scope) in [("sha1", "candidate"), ("sha256", "split")] {
+        let (mut f, base) = start(fmt, scope);
+        let tip = f.submit("one");
+        let pin = format!("3:{tip}");
+        let p = prepare(&f, &pin, &base, &tip, "0");
+        let key = format!("ticket={}", p.ticket);
+        let audit = ["review-audit", "repo", &p.ticket];
+        let before = f.run(&["ref-log", "repo"]);
+        p.pass(&f, &pin, 0);
+        if scope == "split" {
+            assert!(!get(&mut request(&f, &key), 200).contains("name=\"approve\""));
+            p.records().pass(&f, &pin, 0);
+        }
+        let html = get(&mut request(&f, &key), 200);
+        assert!(!html.contains("name=\"land\""));
+        let approve = form(&html, "approve");
+        post(&f, &approve.replace("approve=", "land="), 409);
+        post(&f, &approve.replace(&p.tip, &base), 409);
+        assert!(post(&f, &approve, 200).contains(&key));
+        assert_eq!(f.run(&audit), "3 approve alex\n");
+        post(&f, &approve, 409);
+        assert!(p.status(&f).starts_with("approved "));
+        assert_eq!(f.run(&["ref-log", "repo"]), before);
+        let land = form(&get(&mut request(&f, &key), 200), "land");
+        assert!(post(&f, &land, 200).contains(&p.tip));
+        f.db.restart();
+        post(&f, &land, 409);
+        assert_eq!(f.run(&audit), "3 approve alex\n3 land alex\n");
+        assert!(f
+            .run(&["ref-log", "repo"])
+            .ends_with(&format!("4 {MAIN} {base} {}\n", p.tip)));
+        assert!(get(&mut request(&f, ""), 200).contains("No submissions"));
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn approval_requires_origin_and_fresh_checks() {
+    let (f, base) = start("sha1", "split");
+    let tip = f.submit("two");
+    let pin = format!("3:{tip}");
+    let p = prepare(&f, &pin, &base, &tip, "0");
+    let key = format!("ticket={}", p.ticket);
+    p.pass(&f, &pin, 0);
+    p.records().pass(&f, &pin, 0);
+    let old = form(&get(&mut request(&f, &key), 200), "approve");
+    for (field, value, code) in [
+        ("HTTP_ORIGIN", "null", 403),
+        ("HTTP_ORIGIN", "https://review.example.org.other", 403),
+        ("HTTP_SEC_FETCH_SITE", "cross-site", 403),
+        ("REMOTE_USER", "guest", 403),
+        ("HTTP_TRANSFER_ENCODING", "chunked", 400),
+        ("HTTP_CONTENT_ENCODING", "gzip", 400),
+        ("CONTENT_TYPE", "text/plain", 400),
+        ("CONTENT_LENGTH", "1025", 400),
+        ("CONTENT_LENGTH", "999", 400),
+        ("QUERY_STRING", &key, 400),
+    ] {
+        response(send(submit(&f, &old).env(field, value), &old), code);
+    }
+    response(send(submit(&f, &old).env_remove("HTTP_ORIGIN"), &old), 403);
+    for body in [
+        format!("approve={}.garbage", p.ticket),
+        format!("approve={EVIDENCE}."),
+        old.replace(".pass.", ".bogus."),
+        old.replace(".1.", ".01."),
+        old.replace(&p.tip, "00"),
+        format!("{old}.extra"),
+    ] {
+        response(
+            send(submit(&f, &body).env_remove("TD_FORGE_RUN"), &body),
+            400,
+        );
+    }
+    post(&f, &format!("{old}&{old}"), 400);
+    post(&f, &old.replace("approve=", "push="), 400);
+    p.records().pass(&f, &pin, 1);
+    post(&f, &old, 409);
+    assert_eq!(f.run(&["review-audit", "repo", &p.ticket]), "");
+    let fresh = form(&get(&mut request(&f, &key), 200), "approve");
+    response(
+        send(
+            submit(&f, &fresh)
+                .env("HTTP_SEC_FETCH_SITE", "same-origin")
+                .env("CONTENT_TYPE", "Application/X-WWW-Form-Urlencoded")
+                .env("HTTP_CONTENT_ENCODING", "identity"),
+            &fresh,
+        ),
+        200,
+    );
+    let land = form(&get(&mut request(&f, &key), 200), "land");
+    p.pass(&f, &pin, 1);
+    post(&f, &land, 409);
+    assert_eq!(
+        f.run(&["review-audit", "repo", &p.ticket]),
+        "3 approve alex\n"
+    );
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn concurrent_reviews_and_cli_interoperate() {
+    let (f, base) = start("sha1", "topic");
+    let first = f.submit("one");
+    let last = f.submit("two");
+    let pin = format!("4:{last}");
+    let p = prepare(&f, &pin, &base, &first, "0");
+    let key = format!("ticket={}", p.ticket);
+    p.pass(&f, &pin, 0);
+    p.approve(&f, "1");
+    let body = form(&get(&mut request(&f, &key), 200), "land");
+    let race = |body: &str| {
+        let mut a = submit(&f, body);
+        let mut b = submit(&f, body);
+        std::thread::scope(|s| {
+            let one = s.spawn(|| send(&mut a, body));
+            let two = send(&mut b, body);
+            let mut results = [one.join().unwrap(), two];
+            results.sort_by(|l, r| l.stdout.cmp(&r.stdout));
+            let [ok, stale] = results;
+            response(ok, 200);
+            response(stale, 409);
+        });
+    };
+    race(&body);
+    assert_eq!(f.run(&["review-audit", "repo", &p.ticket]), "4 land alex\n");
+    assert!(get(&mut request(&f, ""), 200).contains("Prefix landed"));
+    let q = prepare(&f, &pin, &p.tip, &last, "1");
+    q.pass(&f, &pin, 0);
+    let html = get(&mut request(&f, &format!("ticket={}", q.ticket)), 200);
+    race(&form(&html, "approve"));
+    f.run(&q.land());
+    assert_eq!(
+        f.run(&["review-audit", "repo", &q.ticket]),
+        "4 approve alex\n"
+    );
+    f.reject(&["review-audit", "repo", EVIDENCE]);
 }

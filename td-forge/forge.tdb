@@ -113,6 +113,17 @@ table attempts {
         or (state in ('pass', 'fail') and evidence is not null)),
 }
 
+table web_actions {
+    ticket bytes(32),
+    stage u8,
+    action text(8),
+    actor text(64),
+    revision u64,
+    primary key (ticket, stage),
+    check (revision > 0 and actor != ''),
+    check ((stage = 1 and action = 'approve') or (stage = 2 and action = 'land')),
+}
+
 table approvals {
     ticket bytes(32),
     attempt u64,
@@ -392,6 +403,16 @@ query eligibility(ticket bytes(32), epoch bytes(16)) for forge {
         exists(select p.version from protection as p where p.singleton = 1 and p.version = c.policy),
         c.scope = 'split'
     from candidates as c using by_ticket where c.ticket = $ticket
+}
+
+command record_web(ticket bytes(32), stage u8, action text(8), actor text(64)) for forge {
+    let c = select revision from candidates using by_ticket where ticket = $ticket;
+    insert web_actions (ticket, stage, action, actor, revision)
+        values ($ticket, $stage, $action, $actor, c.revision);
+}
+
+query web_history(ticket bytes(32)) for forge {
+    select revision, action, actor from web_actions where ticket = $ticket order by key limit 2
 }
 
 query approval(ticket bytes(32)) for forge {
