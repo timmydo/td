@@ -528,6 +528,95 @@ fn the_cap_refuses_at_1024_until_a_merge() {
     });
 }
 
+/// Even the smallest merge cannot pass a damaged first part. Retrying
+/// a write does not free its own slot. Restoring that part lets the
+/// same merge and the same blocked insert make progress.
+#[test]
+fn a_stuck_merge_keeps_a_full_index_busy() {
+    tri_world(|_, e, ex, w| {
+        let rows: Rows = (0..1024).map(|i| row(1, i, "alpha")).collect();
+        put_rows(e, ex, w, &rows);
+        let tree = w.cat.indexes()[DOC] + PENDING;
+        let clean = dump(e, tree);
+        let (key, value) = clean.iter().next().unwrap();
+        raw(
+            e,
+            &[Op::Put {
+                tree,
+                key,
+                value: &[0; 5],
+            }],
+        );
+        let damaged = dump(e, tree);
+        let st = w.st("put");
+        let args = vec![u(1), u(1024), t("bravo")];
+        for slice in [MERGE_SLICE, 1, 1] {
+            assert_eq!(
+                merge_raw(e, ex, DOC, slice),
+                Outcome::Rejected(td_db::error::Error::Invalid(
+                    "a pending part of another shape"
+                ))
+            );
+            assert_eq!(
+                command(e, ex, "r", &[(st, &args, &[])]).0,
+                Outcome::Rejected(td_db::error::Error::Busy(BUSY_TRIGRAM))
+            );
+            let s = state(e, ex, DOC);
+            assert_eq!(s.pending, 1024);
+            assert!(s.needs_merge());
+            assert_eq!(dump(e, tree), damaged);
+            e.checkpoint().unwrap();
+        }
+        raw(e, &[Op::Put { tree, key, value }]);
+        check_state(e, &w.m, w.cat);
+        merge_all(e, ex, w, DOC, MERGE_SLICE);
+        w.both(e, ex, "r", &[("put", args)], &[]).unwrap();
+        search(e, ex, w, "find", &[u(1), t("bravo")]);
+    });
+}
+
+#[test]
+fn sustained_inserts_cross_the_pending_cap_and_drain() {
+    tri_world(|_, e, ex, w| {
+        let st = w.st("put");
+        let mut next = 0;
+        for _ in 0..33 {
+            let fill = 1024 - u64::from(state(e, ex, DOC).pending);
+            let rows: Rows = (next..next + fill).map(|i| row(1, i, "alpha")).collect();
+            put_rows(e, ex, w, &rows);
+            next += fill;
+            let args = vec![u(1), u(next), t("bravo")];
+            assert_eq!(
+                command(e, ex, "r", &[(st, &args, &[])]).0,
+                Outcome::Rejected(td_db::error::Error::Busy(BUSY_TRIGRAM))
+            );
+            // A 32-unit step frees some of the 64 rows. Retry the
+            // blocked insert before the rest of that slice finishes.
+            assert!(matches!(merge(e, ex, w, DOC, 32), Outcome::Committed(_)));
+            let partial = state(e, ex, DOC);
+            assert!(partial.merging && (1..1024).contains(&partial.pending));
+            w.both(e, ex, "r", &[("put", args)], &[]).unwrap();
+            next += 1;
+            assert!(matches!(
+                merge(e, ex, w, DOC, MERGE_SLICE),
+                Outcome::Committed(_)
+            ));
+            assert!(!state(e, ex, DOC).merging);
+            e.checkpoint().unwrap();
+        }
+        // Include two full turnovers before stopping the inserts.
+        assert!(next >= 3 * 1024);
+        assert!(next - u64::from(state(e, ex, DOC).pending) >= 2 * 1024);
+        merge_all(e, ex, w, DOC, MERGE_SLICE);
+        assert_eq!(state(e, ex, DOC).pending, 0);
+        assert_eq!(search(e, ex, w, "find", &[u(1), t("bravo")]), 33);
+        assert_eq!(
+            search(e, ex, w, "find", &[u(1), t("alpha")]),
+            next as usize - 33
+        );
+    });
+}
+
 #[test]
 fn merges_in_slices_with_writes_between() {
     tri_world(|_, e, ex, w| {
