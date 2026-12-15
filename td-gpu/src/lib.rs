@@ -1,0 +1,145 @@
+//! Offline GFX11 compute encoding. No submission or device access.
+#![no_std]
+#![forbid(unsafe_code)]
+
+mod wave32;
+
+/// GC IP version from the device, distinct from the compiler's gfx number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Chip {
+    Gfx1103,
+    Gfx1151,
+}
+
+impl Chip {
+    pub const fn from_gc(major: u32, minor: u32, revision: u32) -> Option<Self> {
+        match (major, minor, revision) {
+            (11, 0, 1) => Some(Self::Gfx1103),
+            (11, 5, 1) => Some(Self::Gfx1151),
+            _ => None,
+        }
+    }
+
+    /// One linear XRGB8888 fill. Both chips share these instructions and registers.
+    pub fn fill(self, program_va: u64, target: Target, rgb: [u8; 3]) -> Result<Fill, Error> {
+        let Target {
+            base,
+            bytes,
+            pitch,
+            width,
+            height,
+        } = target;
+        let width = u32::from(width);
+        let height = u32::from(height);
+        let row = width * 4;
+        if width == 0 || height == 0 || pitch < row || !pitch.is_multiple_of(4) {
+            return Err(Error::Geometry);
+        }
+        // The global store adds one unsigned 32-bit byte offset to the base.
+        let last = (height - 1)
+            .checked_mul(pitch)
+            .and_then(|y| y.checked_add(row - 1))
+            .ok_or(Error::Offset)?;
+        if u64::from(last) >= bytes {
+            return Err(Error::Length);
+        }
+        let program = span(program_va, 256, 256)?;
+        let output = span(base, bytes, 4)?;
+        if program.start < output.end && output.start < program.end {
+            return Err(Error::Overlap);
+        }
+
+        let [r, g, b] = rgb;
+        let color = u32::from_le_bytes([b, g, r, 0]);
+        let groups = width.div_ceil(32);
+        Ok(Fill {
+            program: wave32::FILL,
+            commands: [
+                set_sh(2),
+                PGM_LO,
+                (program_va >> 8) as u32,
+                (program_va >> 40) as u32,
+                set_sh(2),
+                PGM_RSRC1,
+                WGP_MODE | MEM_ORDERED,
+                (5 << 1) | TGID_X | TGID_Y,
+                set_sh(1),
+                PGM_RSRC3,
+                0,
+                set_sh(3),
+                NUM_THREAD_X,
+                32,
+                1,
+                1,
+                set_sh(5),
+                USER_DATA_0,
+                base as u32,
+                (base >> 32) as u32,
+                color,
+                pitch,
+                width,
+                DISPATCH_DIRECT,
+                groups,
+                height,
+                1,
+                CS_ENABLE | START_AT_ZERO | WAVE32,
+            ],
+        })
+    }
+}
+
+/// A compositor-owned linear span, starting at its top left. Pitch and length are bytes.
+#[derive(Clone, Copy, Debug)]
+pub struct Target {
+    pub base: u64,
+    pub bytes: u64,
+    pub pitch: u32,
+    pub width: u16,
+    pub height: u16,
+}
+
+/// Little-endian dwords. The PM4 fragment omits queue and cache management.
+#[derive(Debug)]
+pub struct Fill {
+    pub program: &'static [u32],
+    pub commands: [u32; 28],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Geometry,
+    Offset,
+    Length,
+    Address,
+    Overlap,
+}
+
+fn span(address: u64, bytes: u64, alignment: u64) -> Result<core::ops::Range<u64>, Error> {
+    let end = address.checked_add(bytes).ok_or(Error::Address)?;
+    if address == 0 || !address.is_multiple_of(alignment) || end > 1 << 47 {
+        return Err(Error::Address);
+    }
+    Ok(address..end)
+}
+
+// Type 3 compute packets count dwords after the first two. Register
+// offsets are in dwords relative to the SH register base (0x2c00).
+const fn set_sh(values: u32) -> u32 {
+    0xc000_7602 | (values << 16)
+}
+const NUM_THREAD_X: u32 = 0x207;
+const PGM_LO: u32 = 0x20c;
+const PGM_RSRC1: u32 = 0x212;
+const PGM_RSRC3: u32 = 0x228;
+const USER_DATA_0: u32 = 0x240;
+const WGP_MODE: u32 = 1 << 29;
+const MEM_ORDERED: u32 = 1 << 30;
+const TGID_X: u32 = 1 << 7;
+const TGID_Y: u32 = 1 << 8;
+const DISPATCH_DIRECT: u32 = 0xc003_1502;
+const CS_ENABLE: u32 = 1;
+const START_AT_ZERO: u32 = 1 << 2;
+const WAVE32: u32 = 1 << 15;
+
+#[cfg(test)]
+mod tests;

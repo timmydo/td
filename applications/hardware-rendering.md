@@ -929,8 +929,11 @@ the helper, not the compositor.
 
 ## td-gpu: the compositor's GPU backend
 
-**Scope.** `td-gpu` is a new crate with its own normative `DESIGN.md`
-and an `UNSAFE.md` roster entry, both created with it. It composites the
+**Scope.** [`td-gpu`](../td-gpu/DESIGN.md) encodes a solid fill and
+its compute dispatch offline and forbids unsafe code. Device access
+will require an `UNSAFE.md` roster entry and an `unsafe/td-gpu.md`
+record. CPU composition remains active. The backend design below
+describes the intended integration. It composites the
 scene on GFX11 (gfx1103) and GFX11.5 (gfx1151) using compute dispatches
 only, which avoids the graphics pipeline's state. Every other GPU, and
 any failure, uses the CPU path.
@@ -1208,8 +1211,8 @@ Each increment is independently landable and green:
 7. Measure CPU composition cost on both machines, windowed video at
    native resolution, and record it.
 8. Build `td-gpu`, in these steps:
-   - the crate, its `DESIGN.md` and roster entry;
-   - the encoders and selftest;
+   - the crate, its `DESIGN.md` and offline encoders;
+   - device access, its roster entry and the selftest;
    - composition;
    - tiled modifiers;
    - then NV12.

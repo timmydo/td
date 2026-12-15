@@ -156,6 +156,9 @@ tables and filesystems are bytes at offsets, a device's size is a
 `td-install/DESIGN.md`'s D8 keeps it that way except for its one
 recorded surface (`unsafe/td-install.md`).
 
+[`td-gpu`](td-gpu/DESIGN.md) encodes compute instructions and packets
+offline and forbids unsafe code. It has no device access or mapping.
+
 `td-fido` (td-fido/DESIGN.md), the FIDO2 client td-secret and td-tpm
 depend on by path, forbids `unsafe` crate-wide and is not on the roster.
 Nor is `td-fat` (td-fat/DESIGN.md), the ESP's FAT32 code td-install and
