@@ -87,10 +87,90 @@ pub fn pool_path_in(
     append_in(admission, path, name.as_bytes())
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub enum CreateError<E> {
+    Open(E),
+    Other(&'static str),
+}
+
+/// Each exclusive open consumes one serial. Only a name collision
+/// (`Ok(None)`) permits another attempt.
+pub fn create_pool_in<F, E>(
+    admission: &dyn Reservations,
+    directory: &[u8],
+    pid: u32,
+    mut serial: impl FnMut() -> Option<u64>,
+    mut create: impl FnMut(&[u8]) -> Result<Option<F>, E>,
+) -> Result<(Vec<u8>, F), CreateError<E>> {
+    let mut path = Vec::new();
+    for _ in 0..64 {
+        let next = serial().ok_or(CreateError::Other("pool name counter exhausted"))?;
+        path.clear();
+        pool_path_in(admission, &mut path, directory, pid, next)
+            .map_err(|_| CreateError::Other(""))?;
+        if let Some(file) = create(&path).map_err(CreateError::Open)? {
+            return Ok((path, file));
+        }
+    }
+    Err(CreateError::Other("Wayland pool filename collision budget"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use td_alloc::Alloc;
+
+    #[test]
+    fn creation_retries_only_collisions_with_one_path_reservation() {
+        let mut serials = 9..;
+        let mut calls = 0;
+        let result = create_pool_in(
+            &Alloc::new(1),
+            b"/x",
+            4,
+            || serials.next(),
+            |path| {
+                calls += 1;
+                assert_eq!(path, format!("/x/.td-ui-shm-4-{}", calls + 8).as_bytes());
+                Ok::<_, ()>((calls == 64).then_some(7))
+            },
+        );
+        assert_eq!(result, Ok((b"/x/.td-ui-shm-4-72".to_vec(), 7)));
+        let mut collisions = 0;
+        assert_eq!(
+            create_pool_in(
+                &Alloc::new(1),
+                b"",
+                1,
+                || serials.next(),
+                |_| {
+                    collisions += 1;
+                    Ok::<Option<()>, ()>(None)
+                }
+            ),
+            Err(CreateError::Other("Wayland pool filename collision budget"))
+        );
+        assert_eq!(collisions, 64);
+        let unlimited = Alloc::UNLIMITED;
+        let mut opens = 0;
+        let mut fail = |_: &[u8]| {
+            opens += 1;
+            Err::<Option<()>, _>(5)
+        };
+        assert_eq!(
+            create_pool_in(&Alloc::new(0), b"", 1, || serials.next(), &mut fail),
+            Err(CreateError::Other(""))
+        );
+        assert_eq!(
+            create_pool_in(&unlimited, b"", 1, || None, &mut fail),
+            Err(CreateError::Other("pool name counter exhausted"))
+        );
+        assert_eq!(
+            create_pool_in(&unlimited, b"", 1, || serials.next(), &mut fail),
+            Err(CreateError::Open(5))
+        );
+        assert_eq!(opens, 1);
+    }
 
     #[test]
     fn pool_collisions_reuse_space_across_serial_widths() {

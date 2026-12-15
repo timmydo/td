@@ -1808,9 +1808,10 @@ and the packed RGB body from the original XRGB storage.
   the runtime directory buffer under caller admission.
   `backing_file` creates a pool file with `create_new` and
   mode 0600 in the directory the consumer names, under a checked
-  process-local serial with 64 collision attempts. The no_std endpoint
-  module reserves the full pathname once for the largest serial and
-  reuses the bytes on each collision. The host unlinks the file at once and
+  process-local serial. The no_std `endpoint::create_pool_in` limits
+  exclusive opens to 64 attempts. It retries only name collisions and
+  reuses one pathname allocation sized for the largest serial.
+  The host unlinks the file at once and
   hands back the owned `File` through which alone it is sized and written;
   an unlink failure reports the residual name. The live client and scripted
   peer share the no_std `td-widgets::inbox` queue. It admits the bytes and

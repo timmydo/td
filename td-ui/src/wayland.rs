@@ -404,39 +404,33 @@ pub(crate) fn try_backing_file(
     size: usize,
 ) -> std::result::Result<File, PoolError> {
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
-    let mut bytes = Vec::new();
-    let pid = std::process::id();
-    for _ in 0..64 {
-        let serial = NEXT_FILE
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .map_err(|_| PoolError::Other("pool name counter exhausted"))?;
-        bytes.clear();
-        td_widgets::endpoint::pool_path_in(
-            storage,
-            &mut bytes,
-            directory.as_os_str().as_bytes(),
-            pid,
-            serial,
-        )
-        .map_err(|_| PoolError::Other(""))?;
-        match OpenOptions::new()
+    use td_widgets::endpoint::{create_pool_in, CreateError};
+    let (bytes, file) = create_pool_in(
+        storage,
+        directory.as_os_str().as_bytes(),
+        std::process::id(),
+        || {
+            NEXT_FILE
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                .ok()
+        },
+        |path| match OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(std::ffi::OsStr::from_bytes(&bytes))
+            .open(std::ffi::OsStr::from_bytes(path))
         {
-            Ok(file) => {
-                let path = PathBuf::from(OsString::from_vec(bytes));
-                return unlink_and_size(path, file, size);
-            }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                return Err(PoolError::Io("create Wayland pool", size, e));
-            }
-        }
-    }
-    Err(PoolError::Other("Wayland pool filename collision budget"))
+            Ok(file) => Ok(Some(file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(None),
+            Err(e) => Err(e),
+        },
+    )
+    .map_err(|error| match error {
+        CreateError::Open(e) => PoolError::Io("create Wayland pool", size, e),
+        CreateError::Other(reason) => PoolError::Other(reason),
+    })?;
+    unlink_and_size(PathBuf::from(OsString::from_vec(bytes)), file, size)
 }
 
 pub(crate) fn unlink_and_size(
