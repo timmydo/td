@@ -3,9 +3,10 @@ use crate::budget::{Budget, Charge, MemoryVec};
 use crate::contributors::Metric;
 use crate::format::Text;
 use crate::history::SampleId;
+use crate::snapshot::IdentityLock;
 use crate::snapshot::Snapshot;
-use std::cell::RefCell;
-use std::sync::Arc;
+use core::cell::RefCell;
+use td_std::sync::Arc;
 #[derive(Debug)]
 pub struct Ranking {
     pub sample: SampleId,
@@ -13,14 +14,14 @@ pub struct Ranking {
     rows: MemoryVec<usize>,
     pub selected: usize,
     pub first: usize,
-    pub(crate) cells: RefCell<MemoryVec<Text<64>>>,
+    cells: RefCell<MemoryVec<Text<64>>>,
     _charge: Charge,
 }
 impl Ranking {
     pub fn new(
         budget: &Arc<Budget>,
         sample: SampleId,
-        snapshot: &Snapshot,
+        snapshot: &Snapshot<impl IdentityLock>,
         metric: Metric,
     ) -> Result<Self, crate::budget::Error> {
         let mut rows = MemoryVec::new(budget, snapshot.processes().len())?;
@@ -47,11 +48,16 @@ impl Ranking {
             selected: 0,
             first: 0,
             cells: RefCell::new(MemoryVec::new(budget, 0)?),
-            _charge: budget.charge(std::mem::size_of::<Self>())?,
+            _charge: budget.charge(core::mem::size_of::<Self>())?,
         })
     }
-    pub(crate) fn reserve_paint(&mut self, rows: usize) -> Result<(), crate::budget::Error> {
+    pub fn reserve_paint(&mut self, rows: usize) -> Result<(), crate::budget::Error> {
         self.cells.get_mut().reserve(rows)
+    }
+    pub fn paint_cells(
+        &self,
+    ) -> Result<core::cell::RefMut<'_, MemoryVec<Text<64>>>, core::cell::BorrowMutError> {
+        self.cells.try_borrow_mut()
     }
     pub fn rows(&self) -> &[usize] {
         &self.rows

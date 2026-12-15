@@ -1,7 +1,7 @@
 //! Budgeted, immutable identity versions shared by retained snapshots.
 use crate::budget::{Budget, Error as BudgetError, MemoryString, MemoryVec};
 use crate::hierarchy::ProcessKey;
-use std::sync::Arc;
+use td_std::sync::Arc;
 pub const IDENTITIES: usize = 524288;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IdentityId {
@@ -47,8 +47,8 @@ pub enum Error {
     Limit,
     Budget(BudgetError),
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Invalid => f.write_str("invalid identity reference or roster"),
             Self::Limit => f.write_str("identity table limit reached"),
@@ -56,7 +56,7 @@ impl std::fmt::Display for Error {
         }
     }
 }
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 #[derive(Debug)]
 pub struct Identities {
     budget: Arc<Budget>,

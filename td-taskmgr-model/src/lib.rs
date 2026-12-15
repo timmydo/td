@@ -1,0 +1,15 @@
+//! Bounded task measurements, snapshot history and process projections.
+#![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
+
+pub mod budget;
+pub mod contributors;
+pub mod format;
+pub mod hierarchy;
+pub mod history;
+pub mod identities;
+pub mod parsers;
+pub mod projection;
+pub mod ranking;
+pub mod search;
+pub mod snapshot;

@@ -35,7 +35,7 @@ td-setup-source td-setup td-install,td-fs,td-alloc,td-draw,td-widgets,td-keyboar
 td-software-source td-software td-calendar,td-civil,td-fs,td-alloc,td-software-model,td-draw,td-widgets,td-keyboard,td-encoding,td-ui,td-font,td-coverage,td-pixels,td-math,td-std,td-compositor,engine
 td-ssh-interop-source td-ssh-interop td-firstboot
 td-ssh-source td-ssh td-alloc,td-primitives,td-encoding,td-std,td-login,td-fs,td-source-scan,engine
-td-taskmgr-source td-taskmgr td-alloc,td-draw,td-widgets,td-keyboard,td-encoding,td-ui,td-font,td-coverage,td-pixels,td-math,td-std,td-compositor,td-fs,td-test-compositor
+td-taskmgr-source td-taskmgr td-alloc,td-taskmgr-model,td-draw,td-widgets,td-keyboard,td-encoding,td-ui,td-font,td-coverage,td-pixels,td-math,td-std,td-compositor,td-fs,td-test-compositor
 td-term-source td-term td-fs,td-alloc,td-pty,td-draw,td-widgets,td-keyboard,td-encoding,td-ui,td-font,td-coverage,td-pixels,td-math,td-std,td-compositor
 td-time-source td-time td-calendar,td-civil,td-fs,td-std,engine
 td-web-source td-web td-adblock,td-av1,td-avif,td-busd,td-charset,td-calendar,td-civil,td-css,td-dom,td-fetch-client,td-fs,td-gif,td-html,td-jpeg,td-kv,td-kv-format,td-layout,td-math,td-page,td-picture,td-png,td-std,td-svg,td-svg-paint,td-alloc,td-draw,td-widgets,td-keyboard,td-encoding,td-ui,td-font,td-coverage,td-pixels,td-url,td-webp,td-util,td-compositor,engine,td-inflate,td-woff,td-test-compositor

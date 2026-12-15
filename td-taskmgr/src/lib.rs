@@ -1,22 +1,17 @@
 #![deny(unsafe_code)]
 
-pub mod budget;
+pub use td_taskmgr_model::{
+    budget, contributors, format, hierarchy, history, identities, parsers, projection, ranking,
+    search,
+};
+
 pub mod collector;
-pub mod contributors;
 pub mod control;
 pub mod device_selection;
 pub mod devices;
-pub mod format;
-pub mod hierarchy;
-pub mod history;
-pub mod identities;
 pub mod linux_read;
 pub mod model;
-pub mod parsers;
 pub mod plots;
-pub mod projection;
-pub mod ranking;
-pub mod search;
 pub mod snapshot;
 pub mod ui;
 pub mod view;

@@ -1,6 +1,6 @@
 //! Bounded search entry editing in UTF-8 byte coordinates.
 use crate::format::Text;
-use std::fmt::Write;
+use core::fmt::Write;
 #[derive(Debug, Default)]
 pub struct Search {
     text: Text<256>,

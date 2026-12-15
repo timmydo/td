@@ -772,6 +772,7 @@ mod tests {
                 "td-svg",
                 "td-svg-paint",
                 "td-taskmgr",
+                "td-taskmgr-model",
                 "td-term",
                 "td-test-compositor",
                 "td-time",

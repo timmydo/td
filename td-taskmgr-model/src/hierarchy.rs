@@ -1,6 +1,6 @@
 //! Snapshot-local ancestry and totals; display keys carry no authority.
 use crate::budget::{Budget, Error as BudgetError, MemoryVec};
-use std::sync::Arc;
+use td_std::sync::Arc;
 pub const ROWS: usize = 32768;
 pub const DEPTH: usize = 256;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -67,15 +67,15 @@ pub enum Error {
     InvalidRows,
     Budget(BudgetError),
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::InvalidRows => f.write_str("invalid snapshot process roster"),
             Self::Budget(error) => error.fmt(f),
         }
     }
 }
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 fn push<T>(rows: &mut MemoryVec<T>, value: T) -> Result<(), Error> {
     rows.push(value)
         .map_err(|_| Error::Budget(BudgetError::Limit))
@@ -182,7 +182,7 @@ impl Forest {
             push(&mut order, index)?;
         }
         order.sort_unstable_by_key(|index| {
-            std::cmp::Reverse(nodes.get(*index).map(|node| node.depth).unwrap_or(0))
+            core::cmp::Reverse(nodes.get(*index).map(|node| node.depth).unwrap_or(0))
         });
         for index in order.iter().copied() {
             let node = nodes.get(index).copied().ok_or(Error::InvalidRows)?;

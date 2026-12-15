@@ -1,9 +1,10 @@
 //! Visible, sibling-sorted projection of one immutable process snapshot.
 use crate::budget::{Budget, Error as BudgetError, MemoryVec};
 use crate::hierarchy::{ParentIssue, ProcessKey, DEPTH, ROWS};
+use crate::snapshot::IdentityLock;
 use crate::snapshot::{Names, Snapshot};
-use std::cmp::Ordering;
-use std::sync::Arc;
+use core::cmp::Ordering;
+use td_std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum Key {
@@ -70,8 +71,8 @@ pub enum Error {
     Invalid,
     Names,
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Budget(e) => e.fmt(f),
             Self::Invalid => f.write_str("invalid process projection"),
@@ -79,7 +80,7 @@ impl std::fmt::Display for Error {
         }
     }
 }
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 impl From<BudgetError> for Error {
     fn from(e: BudgetError) -> Self {
         Self::Budget(e)
@@ -132,7 +133,7 @@ impl Expansion {
         }
         Ok(())
     }
-    pub fn retain_snapshot(&mut self, snapshot: &Snapshot) {
+    pub fn retain_snapshot(&mut self, snapshot: &Snapshot<impl IdentityLock>) {
         self.collapsed.retain(|key| match key {
             Key::Unavailable => true,
             Key::Process(key) => snapshot
@@ -141,7 +142,7 @@ impl Expansion {
                 .is_ok(),
         });
     }
-    pub fn reveal(&mut self, snapshot: &Snapshot, key: ProcessKey) {
+    pub fn reveal(&mut self, snapshot: &Snapshot<impl IdentityLock>, key: ProcessKey) {
         let Ok(mut index) = snapshot.processes().binary_search_by_key(&key, |p| p.key) else {
             return;
         };
@@ -167,7 +168,13 @@ impl Expansion {
 pub struct Projection {
     rows: MemoryVec<Row>,
 }
-fn compare(snapshot: &Snapshot, names: &Names<'_>, a: usize, b: usize, sort: Sort) -> Ordering {
+fn compare(
+    snapshot: &Snapshot<impl IdentityLock>,
+    names: &Names<'_>,
+    a: usize,
+    b: usize,
+    sort: Sort,
+) -> Ordering {
     let Some((a_row, b_row)) = snapshot.processes().get(a).zip(snapshot.processes().get(b)) else {
         return a.cmp(&b);
     };
@@ -215,10 +222,15 @@ fn decimal_contains(mut number: u32, query: &str) -> bool {
     }
     bytes
         .get(start..)
-        .and_then(|b| std::str::from_utf8(b).ok())
+        .and_then(|b| core::str::from_utf8(b).ok())
         .is_some_and(|text| text.contains(query))
 }
-fn matches_query(snapshot: &Snapshot, names: &Names<'_>, index: usize, query: &str) -> bool {
+fn matches_query(
+    snapshot: &Snapshot<impl IdentityLock>,
+    names: &Names<'_>,
+    index: usize,
+    query: &str,
+) -> bool {
     query.is_empty()
         || names
             .get(index)
@@ -228,7 +240,11 @@ fn matches_query(snapshot: &Snapshot, names: &Names<'_>, index: usize, query: &s
                 || p.uid.is_some_and(|uid| decimal_contains(uid, query))
         })
 }
-fn parent(snapshot: &Snapshot, index: usize, root: Option<usize>) -> Option<usize> {
+fn parent(
+    snapshot: &Snapshot<impl IdentityLock>,
+    index: usize,
+    root: Option<usize>,
+) -> Option<usize> {
     if root == Some(index) {
         return None;
     }
@@ -236,7 +252,7 @@ fn parent(snapshot: &Snapshot, index: usize, root: Option<usize>) -> Option<usiz
     node.parent
         .or_else(|| (node.issue != ParentIssue::None).then_some(snapshot.processes().len()))
 }
-fn key(snapshot: &Snapshot, index: usize) -> Option<Key> {
+fn key(snapshot: &Snapshot<impl IdentityLock>, index: usize) -> Option<Key> {
     if index == snapshot.processes().len() {
         Some(Key::Unavailable)
     } else {
@@ -246,7 +262,7 @@ fn key(snapshot: &Snapshot, index: usize) -> Option<Key> {
 impl Projection {
     pub fn new(
         budget: &Arc<Budget>,
-        snapshot: &Snapshot,
+        snapshot: &Snapshot<impl IdentityLock>,
         sort: Sort,
         query: &str,
         selected: Option<ProcessKey>,
@@ -256,7 +272,7 @@ impl Projection {
     }
     pub fn for_root(
         budget: &Arc<Budget>,
-        snapshot: &Snapshot,
+        snapshot: &Snapshot<impl IdentityLock>,
         sort: Sort,
         query: &str,
         selected: Option<ProcessKey>,
@@ -277,7 +293,7 @@ impl Projection {
     #[allow(clippy::too_many_arguments)]
     fn build(
         budget: &Arc<Budget>,
-        snapshot: &Snapshot,
+        snapshot: &Snapshot<impl IdentityLock>,
         sort: Sort,
         query: &str,
         selected: Option<ProcessKey>,

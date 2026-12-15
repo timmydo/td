@@ -1612,7 +1612,7 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
     }
 
     // The task manager is a static target recipe with a realized-output check.
-    if p.starts_with("td-taskmgr/") && !p.contains("..") {
+    if (p.starts_with("td-taskmgr/") || p.starts_with("td-taskmgr-model/")) && !p.contains("..") {
         sel.add_preflight("cargo-test");
         sel.add_target("check");
         sel.add_target("recipe-checks");
@@ -11826,6 +11826,7 @@ mod tests {
             "td-taskmgr/Cargo.lock",
             "td-taskmgr/src/collector.rs",
             "td-taskmgr/tests/parsers.rs",
+            "td-taskmgr-model/src/parsers.rs",
         ] {
             let output = path_output(&root, path);
             assert!(

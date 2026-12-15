@@ -1353,7 +1353,7 @@ impl State {
         let Some(list) = self.ranking_list() else {
             return;
         };
-        let mut values = match ranking.cells.try_borrow_mut() {
+        let mut values = match ranking.paint_cells() {
             Ok(v) => v,
             Err(_) => {
                 label(

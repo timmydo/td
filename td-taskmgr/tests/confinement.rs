@@ -5,30 +5,20 @@ use std::path::Path;
 #[test]
 fn source_inventory_and_parser_boundary_are_closed() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let expected = [
-        "budget.rs",
+    let host = [
         "collector.rs",
-        "contributors.rs",
         "devices.rs",
-        "hierarchy.rs",
-        "history.rs",
-        "identities.rs",
         "lib.rs",
         "linux_read.rs",
         "main.rs",
         "model.rs",
-        "parsers.rs",
         "snapshot.rs",
         "worker.rs",
-        "projection.rs",
-        "format.rs",
         "view.rs",
         "plots.rs",
         "device_selection.rs",
-        "search.rs",
         "ui.rs",
         "window.rs",
-        "ranking.rs",
         "control.rs",
         "actions.rs",
         "action_plan.rs",
@@ -39,40 +29,61 @@ fn source_inventory_and_parser_boundary_are_closed() {
     ]
     .into_iter()
     .collect::<BTreeSet<_>>();
-    let mut actual = BTreeSet::new();
-    for entry in std::fs::read_dir(root.join("src")).unwrap() {
-        let entry = entry.unwrap();
-        assert!(entry.file_type().unwrap().is_file());
-        actual.insert(entry.file_name().into_string().unwrap());
+    let model_root = root.join("../td-taskmgr-model");
+    let model = [
+        "lib.rs",
+        "budget.rs",
+        "contributors.rs",
+        "format.rs",
+        "hierarchy.rs",
+        "history.rs",
+        "identities.rs",
+        "parsers.rs",
+        "projection.rs",
+        "ranking.rs",
+        "search.rs",
+        "snapshot.rs",
+    ]
+    .into_iter()
+    .collect::<BTreeSet<_>>();
+    for (dir, expected) in [(root, &host), (model_root.as_path(), &model)] {
+        assert!(!dir.join("build.rs").exists());
+        let mut actual = BTreeSet::new();
+        for entry in std::fs::read_dir(dir.join("src")).unwrap() {
+            let entry = entry.unwrap();
+            assert!(entry.file_type().unwrap().is_file());
+            actual.insert(entry.file_name().into_string().unwrap());
+        }
+        assert_eq!(
+            actual.iter().map(String::as_str).collect::<BTreeSet<_>>(),
+            *expected
+        );
     }
-    assert_eq!(
-        actual.iter().map(String::as_str).collect::<BTreeSet<_>>(),
-        expected
-    );
+    assert!(std::fs::read_to_string(model_root.join("src/lib.rs"))
+        .unwrap()
+        .contains("#![forbid(unsafe_code)]"));
     assert!(std::fs::read_to_string(root.join("src/lib.rs"))
         .unwrap()
         .contains("#![deny(unsafe_code)]"));
     assert!(std::fs::read_to_string(root.join("src/main.rs"))
         .unwrap()
         .contains("#![forbid(unsafe_code)]"));
-    for name in [
-        "parsers.rs",
-        "hierarchy.rs",
-        "contributors.rs",
-        "projection.rs",
-        "format.rs",
+    for name in model.iter().copied().chain([
         "view.rs",
         "plots.rs",
         "device_selection.rs",
-        "search.rs",
         "ui.rs",
-        "ranking.rs",
         "control.rs",
         "actions.rs",
         "action_plan.rs",
         "action_ui.rs",
-    ] {
-        let source = std::fs::read_to_string(root.join("src").join(name)).unwrap();
+    ]) {
+        let dir = if model.contains(name) {
+            model_root.as_path()
+        } else {
+            root
+        };
+        let source = std::fs::read_to_string(dir.join("src").join(name)).unwrap();
         for denied in [
             "std::fs",
             "std::process",
@@ -94,7 +105,6 @@ fn source_inventory_and_parser_boundary_are_closed() {
             assert!(!source.contains(denied), "{name}: {denied}");
         }
     }
-    assert!(!root.join("build.rs").exists());
 }
 
 #[test]
@@ -167,7 +177,10 @@ fn process_signal_surface_is_fixed_and_private() {
     assert!(production.contains("File::open(\"/proc/self\")"));
     assert!(production.contains("action_plan::caller(status, self.own_pid)"));
     assert!(production.contains("action_plan::protected(status, self.own_pid)"));
-    for entry in std::fs::read_dir(root.join("src")).unwrap() {
+    for entry in std::fs::read_dir(root.join("src"))
+        .unwrap()
+        .chain(std::fs::read_dir(root.join("../td-taskmgr-model/src")).unwrap())
+    {
         let entry = entry.unwrap();
         let name = entry.file_name();
         let name = name.to_str().unwrap();

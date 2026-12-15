@@ -1,4 +1,6 @@
 //! Bounded byte parsers, with no paths, clocks or platform encoding.
+use td_std::string::String;
+
 pub const AGGREGATE_BYTES: usize = 1024 * 1024;
 pub const PROCESS_BYTES: usize = 64 * 1024;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -7,8 +9,8 @@ pub enum Error {
     Malformed,
     Overflow,
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
             Self::Limit => "source exceeds byte limit",
             Self::Malformed => "malformed source",
@@ -16,7 +18,7 @@ impl std::fmt::Display for Error {
         })
     }
 }
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 pub fn unsigned(bytes: &[u8]) -> Option<u64> {
     if bytes.is_empty() {
         return None;
@@ -369,12 +371,12 @@ pub fn escaped_text(bytes: &[u8], output: &mut String, limit: usize) -> Result<b
     let hex = |n: u8| char::from(b"0123456789abcdef".get(n as usize).copied().unwrap_or(b'?'));
     let mut rest = bytes;
     while !rest.is_empty() {
-        let (text, invalid) = match std::str::from_utf8(rest) {
+        let (text, invalid) = match core::str::from_utf8(rest) {
             Ok(text) => (text, 0),
             Err(error) => {
                 let prefix = rest.get(..error.valid_up_to()).ok_or(Error::Malformed)?;
                 (
-                    std::str::from_utf8(prefix).map_err(|_| Error::Malformed)?,
+                    core::str::from_utf8(prefix).map_err(|_| Error::Malformed)?,
                     error
                         .error_len()
                         .unwrap_or(rest.len() - error.valid_up_to()),
@@ -392,7 +394,7 @@ pub fn escaped_text(bytes: &[u8], output: &mut String, limit: usize) -> Result<b
             } else if ch.is_control() || format_control || ch == '\\' {
                 append(ch.escape_default(), output, limit)
             } else {
-                append(std::iter::once(ch), output, limit)
+                append(core::iter::once(ch), output, limit)
             };
             if !fit {
                 return Ok(true);

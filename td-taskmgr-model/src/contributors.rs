@@ -1,5 +1,6 @@
 //! Bounded peak contributors with stable process keys and explicit gaps.
 use crate::hierarchy::ProcessKey;
+use crate::snapshot::IdentityLock;
 use crate::snapshot::{Process, Snapshot};
 pub const NAMED: usize = 8;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -8,7 +9,7 @@ pub enum Metric {
     Rss,
 }
 impl Metric {
-    pub(crate) fn value(self, process: &Process) -> Option<u64> {
+    pub fn value(self, process: &Process) -> Option<u64> {
         match self {
             Self::Cpu => process.cpu,
             Self::Rss => process.rss,
@@ -37,8 +38,8 @@ impl Contributors {
         Self { named, metric }
     }
 
-    pub fn choose<'a>(
-        samples: impl IntoIterator<Item = &'a Snapshot>,
+    pub fn choose<'a, L: IdentityLock + 'a>(
+        samples: impl IntoIterator<Item = &'a Snapshot<L>>,
         metric: Metric,
         selected: Option<ProcessKey>,
     ) -> Self {
@@ -114,7 +115,7 @@ impl Contributors {
     }
     /// Named observations keep their order; the final slot is Other observed.
     /// Missing named observations or unknown contributing metrics remain gaps.
-    pub fn values(&self, sample: &Snapshot) -> [Option<u64>; NAMED + 1] {
+    pub fn values(&self, sample: &Snapshot<impl IdentityLock>) -> [Option<u64>; NAMED + 1] {
         let mut result = [None; NAMED + 1];
         let mut other = Some(0u64);
         for process in sample.processes() {

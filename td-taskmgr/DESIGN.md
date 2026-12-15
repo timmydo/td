@@ -21,7 +21,7 @@ section records the completed delivery and the scope of its evidence.
 
 Version 1 is one self-contained Rust executable for Linux x86-64
 Wayland, on td and other distributions, including Guix. It uses std and
-the sibling td-ui crate, with a standalone Cargo.lock and no registry or
+the sibling td-ui and td-taskmgr-model crates, with a standalone Cargo.lock and no registry or
 git crates. The bitmap font and toolkit are compiled in. Its runtime
 assets are optional. The live window reads td-ui's pinned outline face
 from `/etc/fonts/jetbrains-mono-nerd` or, on a distribution that does
@@ -536,6 +536,12 @@ image integration. The default invocation opens the Wayland window using
 td-ui, in its pinned outline face or its compiled font. Process controls
 use the desktop caller's existing authority.
 
+The `no_std` td-taskmgr-model library owns measurement parsing, memory
+accounting, identity versions, snapshots, history, process trees, search,
+ranking and contributor selection. The host supplies an `IdentityLock`
+backed by its mutex. Poisoning refuses ordinary access and still permits
+the snapshot destructor to release each reference.
+
 `parsers` takes bounded bytes and explicit units. `linux_read` owns one
 charged reusable source buffer, descriptor-relative process-file reads and
 native-width auxiliary-vector decoding for runtime page size/tick frequency.
@@ -592,7 +598,7 @@ ranking
 projection. Process controls use a separate bounded action worker.
 
 The affected-check mapping runs the discovered standalone crate and
-workspace lock/test/Clippy preflight. The target recipe stages td-taskmgr,
+workspace lock/test/Clippy preflight. The target recipe stages td-taskmgr, td-taskmgr-model,
 td-ui and td-compositor, and the tests' dev-dependencies td-fs and
 td-test-compositor that cargo reads to resolve the lock, builds offline
 with td's Rust toolchain, and installs a static binary with

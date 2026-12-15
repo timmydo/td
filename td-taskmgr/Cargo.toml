@@ -23,6 +23,7 @@ indexing_slicing = "deny"
 
 [dependencies]
 td-ui = { path = "../td-ui" }
+td-taskmgr-model = { path = "../td-taskmgr-model" }
 
 [dev-dependencies]
 td-fs = { path = "../td-fs" }

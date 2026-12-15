@@ -1,5 +1,5 @@
 //! Fixed-capacity display text; formatting cannot grow model memory.
-use std::fmt::{self, Write};
+use core::fmt::{self, Write};
 #[derive(Clone, Copy, Debug)]
 pub struct Text<const N: usize> {
     bytes: [u8; N],
@@ -22,7 +22,7 @@ impl<const N: usize> Text<N> {
     pub fn as_str(&self) -> &str {
         self.bytes
             .get(..self.length)
-            .and_then(|b| std::str::from_utf8(b).ok())
+            .and_then(|b| core::str::from_utf8(b).ok())
             .unwrap_or("")
     }
     pub fn clear(&mut self) {

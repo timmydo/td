@@ -1,6 +1,6 @@
 //! Immutable observations, explicit time selection, and bounded retention.
 use crate::budget::{Budget, Error as BudgetError, MemoryVec};
-use std::sync::Arc;
+use td_std::sync::Arc;
 pub const SAMPLES: usize = 240;
 pub const WINDOW_NS: u64 = 120_000_000_000;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -38,8 +38,8 @@ pub enum Error {
     Exhausted,
     Budget(BudgetError),
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Time => f.write_str("observation time must increase"),
             Self::Exhausted => f.write_str("observation identifiers exhausted"),
@@ -47,7 +47,7 @@ impl std::fmt::Display for Error {
         }
     }
 }
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 #[derive(Debug)]
 pub struct History<T> {
     samples: MemoryVec<Sample<T>>,
