@@ -1847,7 +1847,7 @@ fn eval_cond(sh: &mut Shell, expr: &CondExpr) -> R<Result<bool, CondError>> {
                 // here rather than a string -- flattening it would lose it.
                 CondOp::Match | CondOp::NoMatch => {
                     let chars = expand::expand_pattern(sh, rhs)?;
-                    let units = pattern::compile(&chars);
+                    let units = pattern::compile(&sh.allowance, &chars).map_err(oom)?;
                     let hit = pattern::matches(&units, &left);
                     Ok(if matches!(op, CondOp::Match) {
                         hit
@@ -1956,7 +1956,7 @@ fn run_case(sh: &mut Shell, word: &Word, items: &[crate::ast::CaseItem]) -> R<()
     for item in items {
         for pat in &item.patterns {
             let chars = expand::expand_pattern(sh, pat)?;
-            let units = pattern::compile(&chars);
+            let units = pattern::compile(&sh.allowance, &chars).map_err(oom)?;
             if pattern::matches(&units, &subject) {
                 // A matched arm with NOTHING to run answers 0, not the status
                 // the `case` inherited: `evalcase` starts `status` at 0 and

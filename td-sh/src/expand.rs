@@ -7,6 +7,7 @@
 //! may split it). Collapsing to text before splitting is the classic way to get
 //! `x='a b'; f $x` and `f "$x"` both wrong.
 
+use crate::allocation;
 use crate::ast::{Elem, Param, ParamOp, Seg, Subscript, Word};
 use crate::exec::{command_subst, Shell, Sig, R};
 use crate::pattern;
@@ -22,7 +23,9 @@ pub fn expand_fields(sh: &mut Shell, w: &Word) -> R<Vec<String>> {
     let split = split_fields(&sh.allowance, ifs_text(sh), fields).map_err(exec::oom)?;
     let mut out = Vec::new();
     for field in split {
-        out.extend(glob_field(sh, &field));
+        let matches = glob_field(sh, &field)?;
+        allocation::reserve_vec(&sh.allowance, &mut out, matches.len()).map_err(exec::oom)?;
+        out.extend(matches);
     }
     Ok(out)
 }
@@ -194,7 +197,17 @@ pub fn expand_command_words(sh: &mut Shell, words: &[Word]) -> R<(Vec<String>, D
 /// Expansion in a context that takes exactly one word: a redirection target, a
 /// `case` subject, an assignment value. No splitting, no pathname expansion.
 pub fn expand_single(sh: &mut Shell, w: &Word) -> R<String> {
-    Ok(QChar::text(&expand_chars(sh, w, false, false)?))
+    expand_text(sh, w, false)
+}
+
+fn compile_pattern(sh: &mut Shell, pat: &Word) -> R<Vec<pattern::Unit>> {
+    let chars = expand_pattern(sh, pat)?;
+    pattern::compile(&sh.allowance, &chars).map_err(exec::oom)
+}
+
+fn expand_text(sh: &mut Shell, w: &Word, quoted: bool) -> R<String> {
+    let chars = expand_chars(sh, w, quoted, false)?;
+    QChar::text(&sh.allowance, &chars).map_err(exec::oom)
 }
 
 /// Like `expand_single` but keeping the quoting bits, so the result can be used
@@ -311,7 +324,7 @@ fn expand_raw(sh: &mut Shell, w: &Word, force_quoted: bool, splitting: bool) -> 
                 if q {
                     cur.quote(&sh.allowance).map_err(exec::oom)?;
                 }
-                let text = QChar::text(&expand_chars(sh, expr, false, false)?);
+                let text = expand_text(sh, expr, false)?;
                 let value = arith::eval(sh, &text)?;
                 cur.push_text(&sh.allowance, &value.to_string(), q, true)
                     .map_err(exec::oom)?;
@@ -345,7 +358,7 @@ fn expand_raw(sh: &mut Shell, w: &Word, force_quoted: bool, splitting: bool) -> 
 /// it does not call blank -- a Unicode space, which `trim` takes and arithmetic
 /// refuses.
 fn slice_arith(sh: &mut Shell, w: &Word) -> R<i64> {
-    let text = QChar::text(&expand_chars(sh, w, false, false)?);
+    let text = expand_text(sh, w, false)?;
     if text.trim().is_empty() {
         return Ok(0);
     }
@@ -636,7 +649,7 @@ fn expand_param(
         }
         Some(ParamOp::Assign { word, colon }) => {
             if raw.is_none() || (*colon && empty) {
-                let text = QChar::text(&expand_chars(sh, word, quoted, false)?);
+                let text = expand_text(sh, word, quoted)?;
                 match element {
                     Some(e) => {
                         let stored = crate::allocation::string_in(&sh.allowance, &text)
@@ -657,7 +670,7 @@ fn expand_param(
         }
         Some(ParamOp::Error { word, colon }) => {
             if raw.is_none() || (*colon && empty) {
-                let msg = QChar::text(&expand_chars(sh, word, quoted, false)?);
+                let msg = expand_text(sh, word, quoted)?;
                 let msg = if msg.is_empty() {
                     "parameter not set".to_string()
                 } else {
@@ -670,25 +683,25 @@ fn expand_param(
         Some(ParamOp::TrimPrefix { pat, longest }) => {
             check_set(sh, p, element)?;
             let mut subject = raw.unwrap_or_default();
-            let units = pattern::compile(&expand_pattern(sh, pat)?);
+            let units = compile_pattern(sh, pat)?;
             pattern::trim_prefix(&units, &mut subject, *longest);
             Some(subject)
         }
         Some(ParamOp::TrimSuffix { pat, longest }) => {
             check_set(sh, p, element)?;
             let mut subject = raw.unwrap_or_default();
-            let units = pattern::compile(&expand_pattern(sh, pat)?);
+            let units = compile_pattern(sh, pat)?;
             pattern::trim_suffix(&units, &mut subject, *longest);
             Some(subject)
         }
         Some(ParamOp::Replace { pat, repl, all }) => {
             check_set(sh, p, element)?;
             let subject = raw.unwrap_or_default();
-            let units = pattern::compile(&expand_pattern(sh, pat)?);
+            let units = compile_pattern(sh, pat)?;
             // The replacement is expanded even when the pattern turns out empty:
             // ash expands both before deciding, so `${v/$unset/${x:=y}}` still
             // assigns and a command substitution in it still runs.
-            let rep = QChar::text(&expand_chars(sh, repl, quoted, false)?);
+            let rep = expand_text(sh, repl, quoted)?;
             if units.is_empty() {
                 // No pattern: ash returns the value untouched rather than
                 // matching the empty string everywhere.
@@ -717,7 +730,7 @@ struct Element {
 /// and read the element. A subscript that is empty, or negative past element
 /// 0, is bash's `bad array subscript`.
 fn read_element(sh: &mut Shell, name: &str, index: &Word) -> R<Element> {
-    let text = QChar::text(&expand_chars(sh, index, false, false)?);
+    let text = expand_text(sh, index, false)?;
     let at = match text.trim().is_empty() {
         true => None,
         false => {
@@ -847,7 +860,7 @@ fn expand_elements(
         }
         Some(ParamOp::Error { word, colon }) => {
             if list_absent(sh, &list, *colon, star, quoted, splitting) {
-                let msg = QChar::text(&expand_chars(sh, word, quoted, false)?);
+                let msg = expand_text(sh, word, quoted)?;
                 let msg = if msg.is_empty() {
                     "parameter not set"
                 } else {
@@ -873,20 +886,20 @@ fn expand_elements(
             }
         }
         Some(ParamOp::TrimPrefix { pat, longest }) => {
-            let units = pattern::compile(&expand_pattern(sh, pat)?);
+            let units = compile_pattern(sh, pat)?;
             for (_, item) in &mut list {
                 pattern::trim_prefix(&units, item, *longest);
             }
         }
         Some(ParamOp::TrimSuffix { pat, longest }) => {
-            let units = pattern::compile(&expand_pattern(sh, pat)?);
+            let units = compile_pattern(sh, pat)?;
             for (_, item) in &mut list {
                 pattern::trim_suffix(&units, item, *longest);
             }
         }
         Some(ParamOp::Replace { pat, repl, all }) => {
-            let units = pattern::compile(&expand_pattern(sh, pat)?);
-            let rep = QChar::text(&expand_chars(sh, repl, quoted, false)?);
+            let units = compile_pattern(sh, pat)?;
+            let rep = expand_text(sh, repl, quoted)?;
             if !units.is_empty() {
                 for (_, item) in &mut list {
                     *item = pattern::replace(&sh.allowance, &units, item, &rep, *all)
@@ -1259,22 +1272,23 @@ fn ifs_text(sh: &Shell) -> &str {
 
 /// Pathname expansion. With no match (or `set -f`) the field is used as written,
 /// which is what POSIX requires and what scripts rely on.
-fn glob_field(sh: &Shell, field: &[QChar]) -> Vec<String> {
-    if sh.opts.noglob {
-        return vec![QChar::text(field)];
-    }
-    let mut matched = glob_walk(sh, field);
+fn glob_field(sh: &Shell, field: &[QChar]) -> R<Vec<String>> {
+    let mut matched = if sh.opts.noglob {
+        Vec::new()
+    } else {
+        glob_walk(sh, field)?
+    };
     if matched.is_empty() {
-        return vec![QChar::text(field)];
+        let literal = QChar::text(&sh.allowance, field).map_err(exec::oom)?;
+        allocation::push_in(&sh.allowance, &mut matched, literal).map_err(exec::oom)?;
     }
     matched.sort_unstable();
-    matched
+    Ok(matched)
 }
-
-fn glob_walk(sh: &Shell, field: &[QChar]) -> Vec<String> {
-    let chars = pattern::preglob(field);
+fn glob_walk(sh: &Shell, field: &[QChar]) -> R<Vec<String>> {
+    let chars = pattern::preglob(&sh.allowance, field).map_err(exec::oom)?;
     if !pattern::has_meta_chars(&chars) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     // A trailing separator selects directories only. Belt-and-braces on Linux,
     // where the trailing slash left ON the path below makes the kernel refuse to
@@ -1298,14 +1312,14 @@ fn glob_walk(sh: &Shell, field: &[QChar]) -> Vec<String> {
         if !pattern::has_meta_chars(comp) {
             // The literal components are PATHS, not patterns, so their escapes
             // are spent here rather than handed to the matcher.
-            let lit = pattern::unescape(comp);
+            let lit = pattern::unescape(&sh.allowance, comp).map_err(exec::oom)?;
             for r in &mut results {
                 r.push_str(&lit);
             }
             continue;
         }
         globbed = true;
-        let units = pattern::compile_chars(comp);
+        let units = pattern::compile_chars(&sh.allowance, comp).map_err(exec::oom)?;
         // A leading `.` is only matched by an explicit literal `.`, and ash
         // steps over ONE leading backslash before asking (ash.c:7957), so `\.f*`
         // reaches dotfiles exactly as `.f*` does.
@@ -1334,7 +1348,7 @@ fn glob_walk(sh: &Shell, field: &[QChar]) -> Vec<String> {
         results = next;
     }
     if !globbed {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     // The trailing separator is already on the path, the empty final component
     // having carried it, so this only decides WHICH results survive.
@@ -1346,7 +1360,7 @@ fn glob_walk(sh: &Shell, field: &[QChar]) -> Vec<String> {
             full.symlink_metadata().is_ok()
         }
     });
-    results
+    Ok(results)
 }
 
 /// Assignment values take tilde expansion after `=` and after every unquoted

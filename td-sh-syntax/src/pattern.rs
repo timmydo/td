@@ -29,8 +29,13 @@ impl QChar {
             .collect()
     }
 
-    pub fn text(chars: &[QChar]) -> String {
-        chars.iter().map(|q| q.c).collect()
+    pub fn text(a: &impl Reservations, chars: &[QChar]) -> Result<String, Error> {
+        let mut out = String::new();
+        allocation::reserve_string_in(a, &mut out, chars.len())?;
+        for q in chars {
+            allocation::push_str_in(a, &mut out, q.c.encode_utf8(&mut [0; 4]))?;
+        }
+        Ok(out)
     }
 }
 
@@ -67,15 +72,16 @@ pub enum ClassItem {
 /// shape that gets this right: looking at one `QChar` at a time cannot tell
 /// `\` + quoted `*` (literal backslash, then wildcard) from an unquoted `\*`
 /// (literal asterisk), and ash distinguishes them.
-pub fn preglob(pat: &[QChar]) -> Vec<char> {
-    let mut out = Vec::with_capacity(pat.len() * 2);
+pub fn preglob(a: &impl Reservations, pat: &[QChar]) -> Result<Vec<char>, Error> {
+    let mut out = Vec::new();
+    allocation::reserve_vec(a, &mut out, pat.len())?;
     for q in pat {
         if q.quoted {
-            out.push('\\');
+            allocation::push_in(a, &mut out, '\\')?;
         }
-        out.push(q.c);
+        allocation::push_in(a, &mut out, q.c)?;
     }
-    out
+    Ok(out)
 }
 
 /// Split a flattened pattern into path components. A `/` separates whether or
@@ -123,12 +129,12 @@ pub fn has_meta_chars(chars: &[char]) -> bool {
     false
 }
 
-pub fn compile(pat: &[QChar]) -> Vec<Unit> {
-    compile_chars(&preglob(pat))
+pub fn compile(a: &impl Reservations, pat: &[QChar]) -> Result<Vec<Unit>, Error> {
+    compile_chars(a, &preglob(a, pat)?)
 }
 
 /// `compile` on an already-flattened pattern. See `has_meta_chars`.
-pub fn compile_chars(chars: &[char]) -> Vec<Unit> {
+pub fn compile_chars(a: &impl Reservations, chars: &[char]) -> Result<Vec<Unit>, Error> {
     let mut units = Vec::new();
     let mut i = 0usize;
     while let Some(&c) = chars.get(i) {
@@ -139,43 +145,43 @@ pub fn compile_chars(chars: &[char]) -> Vec<Unit> {
             // `preglob`, which is what keeps them literal here.
             '\\' => match chars.get(i + 1) {
                 Some(&n) => {
-                    units.push(Unit::Lit(n));
+                    allocation::push_in(a, &mut units, Unit::Lit(n))?;
                     i += 2;
                 }
                 None => {
-                    units.push(Unit::Never);
+                    allocation::push_in(a, &mut units, Unit::Never)?;
                     i += 1;
                 }
             },
             '*' => {
                 // Collapse `**` so backtracking stays linear in the pattern.
                 if !matches!(units.last(), Some(Unit::Star)) {
-                    units.push(Unit::Star);
+                    allocation::push_in(a, &mut units, Unit::Star)?;
                 }
                 i += 1;
             }
             '?' => {
-                units.push(Unit::Any);
+                allocation::push_in(a, &mut units, Unit::Any)?;
                 i += 1;
             }
-            '[' => match compile_class(chars, i) {
+            '[' => match compile_class(a, chars, i)? {
                 Some((unit, next)) => {
-                    units.push(unit);
+                    allocation::push_in(a, &mut units, unit)?;
                     i = next;
                 }
                 // An unterminated `[` is a literal `[` (POSIX).
                 None => {
-                    units.push(Unit::Lit('['));
+                    allocation::push_in(a, &mut units, Unit::Lit('['))?;
                     i += 1;
                 }
             },
             _ => {
-                units.push(Unit::Lit(c));
+                allocation::push_in(a, &mut units, Unit::Lit(c))?;
                 i += 1;
             }
         }
     }
-    units
+    Ok(units)
 }
 
 /// A flattened pattern read as plain TEXT: every backslash escapes the next
@@ -183,27 +189,32 @@ pub fn compile_chars(chars: &[char]) -> Vec<Unit> {
 /// components around the wildcard before `opendir`ing them (ash.c:7873), which
 /// is why `d\ir/*` lists `dir/`. A TRAILING backslash has nothing to escape and
 /// stays, as ash's `*p == '\\' && p[1]` guard leaves it.
-pub fn unescape(chars: &[char]) -> String {
-    let mut out = String::with_capacity(chars.len());
+pub fn unescape(a: &impl Reservations, chars: &[char]) -> Result<String, Error> {
+    let mut out = String::new();
+    allocation::reserve_string_in(a, &mut out, chars.len())?;
     let mut i = 0usize;
     while let Some(&c) = chars.get(i) {
         match (c, chars.get(i + 1)) {
             ('\\', Some(&n)) => {
-                out.push(n);
+                allocation::push_str_in(a, &mut out, n.encode_utf8(&mut [0; 4]))?;
                 i += 2;
             }
             _ => {
-                out.push(c);
+                allocation::push_str_in(a, &mut out, c.encode_utf8(&mut [0; 4]))?;
                 i += 1;
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Parse a bracket expression starting at `start` (which holds `[`). Returns the
 /// unit and the index just past the closing `]`.
-fn compile_class(chars: &[char], start: usize) -> Option<(Unit, usize)> {
+fn compile_class(
+    a: &impl Reservations,
+    chars: &[char],
+    start: usize,
+) -> Result<Option<(Unit, usize)>, Error> {
     let mut i = start + 1;
     let mut negated = false;
     if matches!(chars.get(i), Some('!') | Some('^')) {
@@ -213,30 +224,38 @@ fn compile_class(chars: &[char], start: usize) -> Option<(Unit, usize)> {
     let mut items: Vec<ClassItem> = Vec::new();
     // A `]` in the first position is a literal member, not the terminator.
     if matches!(chars.get(i), Some(']')) {
-        items.push(ClassItem::Ch(']'));
+        allocation::push_in(a, &mut items, ClassItem::Ch(']'))?;
         i += 1;
     }
     loop {
-        let &c = chars.get(i)?;
+        let Some(&c) = chars.get(i) else {
+            return Ok(None);
+        };
         if c == ']' {
             if items.is_empty() {
-                return None;
+                return Ok(None);
             }
-            return Some((Unit::Class { negated, items }, i + 1));
+            return Ok(Some((Unit::Class { negated, items }, i + 1)));
         }
         // `[:alpha:]`
         if c == '[' && matches!(chars.get(i + 1), Some(':')) {
             let start = i + 2;
             let mut j = i + 2;
             loop {
-                let &n = chars.get(j)?;
+                let Some(&n) = chars.get(j) else {
+                    return Ok(None);
+                };
                 if n == ':' && matches!(chars.get(j + 1), Some(']')) {
                     break;
                 }
                 j += 1;
             }
-            let name = class_name(chars.get(start..j)?, |c| *c);
-            items.push(name.map_or(ClassItem::Unknown, ClassItem::Named));
+            let name = class_name(chars.get(start..j).unwrap_or_default(), |c| *c);
+            allocation::push_in(
+                a,
+                &mut items,
+                name.map_or(ClassItem::Unknown, ClassItem::Named),
+            )?;
             i = j + 2;
             continue;
         }
@@ -244,14 +263,18 @@ fn compile_class(chars: &[char], start: usize) -> Option<(Unit, usize)> {
         // them: `[a-\z]` is the range a..z, not `a..\` with a stray `z` beside
         // it. The high endpoint is the one that is easy to miss, because the
         // low one goes through this same step.
-        let (lo, j) = escaped_at(chars, i)?;
+        let Some((lo, j)) = escaped_at(chars, i) else {
+            return Ok(None);
+        };
         if matches!(chars.get(j), Some('-')) && !matches!(chars.get(j + 1), Some(']') | None) {
-            let (hi, k) = escaped_at(chars, j + 1)?;
-            items.push(ClassItem::Range(lo, hi));
+            let Some((hi, k)) = escaped_at(chars, j + 1) else {
+                return Ok(None);
+            };
+            allocation::push_in(a, &mut items, ClassItem::Range(lo, hi))?;
             i = k;
             continue;
         }
-        items.push(ClassItem::Ch(lo));
+        allocation::push_in(a, &mut items, ClassItem::Ch(lo))?;
         i = j;
     }
 }
@@ -447,6 +470,28 @@ pub fn trim_suffix(units: &[Unit], text: &mut String, longest: bool) {
 mod tests {
     use super::*;
 
+    fn compile(q: &[QChar]) -> Vec<Unit> {
+        let unlimited = allocation::Alloc::UNLIMITED;
+        super::compile(&unlimited, q).unwrap()
+    }
+
+    #[test]
+    fn allocation_failure_cannot_turn_a_class_into_a_literal() {
+        assert!(compile_class(&allocation::Alloc::new(0), &['[', 'x', ']'], 0).is_err());
+        let input = QChar::literal_str("[a-c[:digit:]xy]?");
+        assert!(QChar::text(&allocation::Alloc::new(0), &input).is_err());
+        for limit in 0..64 {
+            if let Ok(units) = super::compile(&allocation::Alloc::new(limit), &input) {
+                assert!(limit > 0);
+                assert!(matches(&units, "5日"));
+                assert!(matches(&units, "bé"));
+                assert!(!matches(&units, "Dé"));
+                return;
+            }
+        }
+        panic!("no successful compilation");
+    }
+
     fn replace(units: &[Unit], text: &str, repl: &str, all: bool) -> String {
         let unlimited = allocation::Alloc::UNLIMITED;
         super::replace(&unlimited, units, text, repl, all).unwrap()
@@ -558,7 +603,8 @@ mod tests {
     /// matched, so their escapes come off here.
     #[test]
     fn unescape_spends_the_escape_and_keeps_a_trailing_backslash() {
-        let u = |s: &str| unescape(&s.chars().collect::<Vec<_>>());
+        let unlimited = allocation::Alloc::UNLIMITED;
+        let u = |s: &str| unescape(&unlimited, &s.chars().collect::<Vec<_>>()).unwrap();
         assert_eq!(u("d\\ir"), "dir");
         assert_eq!(u("\\dir"), "dir");
         // A doubled backslash is one literal backslash, which is how a directory
@@ -677,7 +723,8 @@ mod tests {
 
     #[test]
     fn has_meta_honours_the_escape() {
-        let has_meta = |q: &[QChar]| has_meta_chars(&preglob(q));
+        let unlimited = allocation::Alloc::UNLIMITED;
+        let has_meta = |q: &[QChar]| has_meta_chars(&preglob(&unlimited, q).unwrap());
         // `a\*b` has no metacharacter, so the field is left alone instead of
         // being globbed -- without this the pattern would match a file named
         // `a*b` and the word would change under pathname expansion.

@@ -230,7 +230,11 @@ mod tests {
         for limit in 0..128 {
             if let Ok(parts) = split(&Alloc::new(limit)) {
                 assert!(limit > 0);
-                let words: Vec<_> = parts.iter().map(|p| QChar::text(p)).collect();
+                let unlimited = Alloc::UNLIMITED;
+                let words: Vec<_> = parts
+                    .iter()
+                    .map(|p| QChar::text(&unlimited, p).unwrap())
+                    .collect();
                 assert_eq!(words, ["", "a", "", "b", ""]);
                 return;
             }
