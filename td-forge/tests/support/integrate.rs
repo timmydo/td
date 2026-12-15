@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "integrate/builders.rs"]
+mod builders;
+
 #[path = "integrate/review.rs"]
 mod review;
 #[path = "integrate/schedule.rs"]
@@ -563,6 +566,11 @@ fn integration_syntax_precedes_database_access() {
         &[
             "approve", "repo", SUITE, &id, "1", EVIDENCE, "1", SUITE, "extra",
         ],
+        &["builders", "repo", "extra"],
+        &["builder-log", "repo", "../bad"],
+        &["builder-log", "repo", "a", "01"],
+        &["builder-log", "repo"],
+        &["set-builder", "repo", "a", "18446744073709551615", "0", "0"],
         &["queue", "repo", "extra"],
         &["resume-mirror", "repo", "name", "invalid", "--", "/bin/a"],
         &["resume-mirror", "repo", "name", SUITE, "--"],

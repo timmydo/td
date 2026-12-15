@@ -1,5 +1,6 @@
 //! Local protected main and operator integration policy.
 use super::*;
+mod builders;
 mod jobs;
 pub(crate) use jobs::worker;
 mod land;
@@ -118,6 +119,9 @@ pub(crate) fn run(
             | "publish-queue"
     ) {
         return mirror::run(admission, command, path, args, out);
+    }
+    if matches!(command, "builders" | "builder-log" | "set-builder") {
+        return builders::run(command, path, args, out);
     }
     if command == "review-cgi" {
         let (Some(host), Some(actor), None) = (args.next(), args.next(), args.next()) else {

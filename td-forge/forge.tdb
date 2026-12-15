@@ -25,6 +25,32 @@ table protection {
     check (scope in ('topic', 'candidate', 'split')),
 }
 
+table builders {
+    name text(64),
+    ordinal u64,
+    version u64,
+    priority u64,
+    capacity u64,
+    last_turn u64,
+    actor text(64),
+    primary key (name),
+    unique index by_number (ordinal),
+    check (name != '' and ordinal > 0 and ordinal <= 64 and version > 0 and actor != ''),
+    check (priority <= 65535 and capacity <= 16),
+}
+
+table builder_changes {
+    name text(64),
+    version u64,
+    priority u64,
+    capacity u64,
+    actor text(64),
+    primary key (name, version),
+    foreign key (name) references builders,
+    check (name != '' and version > 0 and actor != ''),
+    check (priority <= 65535 and capacity <= 16),
+}
+
 table external_objects {
     digest bytes(32),
     size u64,
@@ -211,6 +237,30 @@ table decisions {
     primary key (revision, sequence),
     check (revision > 0 and sequence > 0),
     check (disposition in ('pending', 'changes', 'deferred', 'rejected')),
+}
+
+query builders() for forge {
+    select name, ordinal, version, priority, capacity, last_turn, actor from builders order by key limit 64
+}
+
+query builder_log(name text(64), after u64) for forge {
+    select version, priority, capacity, actor from builder_changes
+    where name = $name and version > $after order by key limit 64
+}
+
+command configure_builder(name text(64), ordinal u64, previous u64, priority u64,
+                          capacity u64, actor text(64)) for forge {
+    require one protection where singleton = 1 and
+        ($previous = 0 or exists(select version from builders
+            where name = $name and version = $previous and ordinal = $ordinal)) else stale;
+    require none builders where name = $name and version != $previous else stale;
+    require none builders using by_number where ordinal = $ordinal and name != $name else stale;
+    insert builders (name, ordinal, version, priority, capacity, last_turn, actor)
+        values ($name, $ordinal, $previous + 1, $priority, $capacity, 0, $actor)
+        on conflict update set version = $previous + 1, priority = $priority,
+            capacity = $capacity, actor = $actor;
+    insert builder_changes (name, version, priority, capacity, actor)
+        values ($name, $previous + 1, $priority, $capacity, $actor);
 }
 
 query policy() for forge {

@@ -37,6 +37,9 @@ fn commands_reject_device_paths() {
         &["update-refs", "/dev/null", "refs/heads/test", "-", "bundle"],
         &["upload-ref", "refs/heads/test", "/dev/null"],
         &["receive-pack", "refs/heads/topic", "/dev/null"],
+        &["builders", "/dev/null"],
+        &["builder-log", "/dev/null", "a"],
+        &["set-builder", "/dev/null", "a", "0", "0", "1"],
         &["show-ref", "/dev/null"],
         &["diff-paths", "/dev/null", "refs/heads/a", "-", "-"],
         &[

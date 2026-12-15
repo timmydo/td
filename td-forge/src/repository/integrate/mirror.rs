@@ -151,7 +151,7 @@ impl Mirror {
     }
 }
 
-fn check_name(name: &str) -> Result<(), Failure> {
+pub(super) fn check_name(name: &str) -> Result<(), Failure> {
     if name.len() > 64
         || !name
             .as_bytes()

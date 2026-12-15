@@ -958,6 +958,25 @@ stops the process. Reconcile any outstanding jobs before replacing
 them. A restart skips live claims. Multiple processes can share one
 protected queue.
 
+### Builder policy
+
+On a protected repository, enroll a named machine with
+`set-builder REPO NAME 0 PRIORITY CAPACITY`. Use the same name grammar
+as mirrors. Higher numeric priority wins (0 to 65535). Capacity counts
+concurrent slots (0 to 16). Zero drains a builder. Keep up to 64 stable
+names per repository, including drained machines. Enrollment records a
+scheduling preference. The operator still binds the machine identity
+to a trusted transport separately.
+
+`builders REPO` lists NAME VERSION PRIORITY CAPACITY ACTOR in name order.
+Pass that exact version in place of zero to adjust the limits. Each
+successful edit increments the version and appends one change atomically.
+`builder-log REPO NAME [AFTER]` prints up to 64 VERSION PRIORITY CAPACITY
+ACTOR rows after the supplied version. The CLI actor is `operator`.
+Check both views after a lost response before retrying an edit. All
+writers use one stable private repository directory on a local Linux
+filesystem supporting advisory file locks.
+
 ### Outbound check workers
 
 A trusted builder can volunteer one slot without accepting inbound
