@@ -10,6 +10,7 @@ pub mod object;
 pub mod pack;
 pub mod push;
 pub mod refs;
+pub mod v2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Format {
