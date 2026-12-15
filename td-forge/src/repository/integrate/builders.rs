@@ -102,6 +102,28 @@ pub(super) fn run(
         let edit = Settings::parse(arg(&name)?, arg(&prior)?, arg(&priority)?, arg(&capacity)?)?;
         return edit.configure(path, "operator", |_| Ok(()));
     }
+    if command == "job-builder" {
+        let (Some(id), None) = (args.next(), args.next()) else {
+            return Err(Failure::Usage);
+        };
+        let id = checks::digest(arg(&id)?)?;
+        return connect(|db| {
+            Objects::open(path, &db.ready.store_id, false)?;
+            db.snapshot(|db| {
+                current(db)?;
+                db.query("job_builder", &[Arg::Value(Bytes(&id))], |r| {
+                    Ok(writeln!(
+                        out,
+                        "{} {} {}",
+                        text(&r, 0)?,
+                        number(&r, 1)?,
+                        number(&r, 2)?
+                    )?)
+                })
+            })?;
+            Ok(out.flush()?)
+        });
+    }
     let first = args.next();
     let log = if command == "builder-log" {
         let name = first.as_ref().ok_or(Failure::Usage)?;

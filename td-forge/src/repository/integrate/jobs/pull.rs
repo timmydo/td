@@ -3,6 +3,7 @@ use super::*;
 use std::process::{Command, Stdio};
 
 const MAGIC: &[u8] = b"td-forge check 1\n";
+const LIVE: &[u8] = b"td-forge check 2\n";
 pub(super) const HEADER: usize = 2048;
 const MAX_BUNDLE: usize = td_git::pack::MAX_PACK + 512;
 
@@ -19,11 +20,25 @@ fn hello(input: &mut impl Read) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn accept(suite: &[u8; 32]) -> Result<(), Failure> {
+pub(super) fn accept(suite: &[u8; 32], live: bool) -> Result<(), Failure> {
     let mut input = io::stdin().lock();
-    hello(&mut input)?;
+    if live {
+        if receive::<{ LIVE.len() }>(&mut input)? != LIVE {
+            return Err(invalid().into());
+        }
+    } else {
+        hello(&mut input)?;
+    }
     if receive::<32>(&mut input)? != *suite {
         return Err(refs::Error::Stale.into());
+    }
+    Ok(())
+}
+
+pub(super) fn ping(out: impl Write) -> Result<(), Failure> {
+    idle(out)?;
+    if receive::<1>(&mut io::stdin().lock())? != *b"+" {
+        return Err(invalid().into());
     }
     Ok(())
 }
@@ -99,19 +114,27 @@ fn exchange(
     admission: &impl Reservations,
     suite: &[u8; 32],
     runner: &[OsString],
+    live: bool,
     mut input: impl Read,
     mut output: impl Write,
 ) -> Result<Option<(Id, bridge::Report)>, Failure> {
-    output.write_all(MAGIC)?;
+    output.write_all(if live { LIVE } else { MAGIC })?;
     output.write_all(suite)?;
     output.flush()?;
-    hello(&mut input)?;
-    let n = usize::from(u16::from_be_bytes(receive(&mut input)?));
-    if n == 0 {
-        drop(output);
-        crate::require_eof(input)?;
-        return Ok(None);
-    }
+    let n = loop {
+        hello(&mut input)?;
+        let n = usize::from(u16::from_be_bytes(receive(&mut input)?));
+        if n != 0 {
+            break n;
+        }
+        if !live {
+            drop(output);
+            crate::require_eof(input)?;
+            return Ok(None);
+        }
+        output.write_all(b"+")?;
+        output.flush()?;
+    };
     let mut buf = [0; HEADER];
     let line = buf.get_mut(..n).ok_or_else(invalid)?;
     let size = usize::try_from(u64::from_be_bytes(receive(&mut input)?))
@@ -150,6 +173,7 @@ fn poll(
     suite: &[u8; 32],
     runner: &[OsString],
     transport: &[OsString],
+    live: bool,
     out: &mut impl Write,
 ) -> Result<(), Failure> {
     let (bin, args) = transport.split_first().ok_or(Failure::Usage)?;
@@ -164,6 +188,7 @@ fn poll(
             admission,
             suite,
             runner,
+            live,
             child.stdout.take().ok_or_else(invalid)?,
             child.stdin.take().ok_or_else(invalid)?,
         )
@@ -252,9 +277,14 @@ pub(crate) fn worker(
     mut out: impl Write,
 ) -> Result<(), Failure> {
     let suite = checks::digest(arg(suite)?)?;
-    let delay = interval(arg(&args.next().ok_or(Failure::Usage)?)?)?;
+    let mode = args.next().ok_or(Failure::Usage)?;
+    let live = mode == "live";
+    let delay = if live { None } else { interval(arg(&mode)?)? };
     let mut args = args.peekable();
     let gate = Availability::parse(&mut args)?;
+    if live && (gate.pause.is_some() || gate.probe.is_some()) {
+        return Err(Failure::Usage);
+    }
     let runner = program(admission, args.by_ref().take_while(|a| a != "--connect"))?;
     let mut transport = Vec::new();
     program_words(args, |a| {
@@ -262,7 +292,10 @@ pub(crate) fn worker(
     })?;
     loop {
         if gate.available()? {
-            poll(admission, &suite, &runner, &transport, &mut out)?;
+            poll(admission, &suite, &runner, &transport, live, &mut out)?;
+            if live {
+                continue;
+            }
         }
         let Some(delay) = delay else { return Ok(()) };
         std::thread::sleep(delay);
@@ -291,7 +324,7 @@ mod tests {
     fn bounded_frames_and_suite() {
         let suite = [0xab; 32];
         let admission = td_alloc::Alloc::UNLIMITED;
-        let request = |data: &[u8]| exchange(&admission, &suite, &[], data, io::sink());
+        let request = |data: &[u8]| exchange(&admission, &suite, &[], false, data, io::sink());
         let mut frame = MAGIC.to_vec();
         assert!(request(&frame).is_err());
         frame.extend_from_slice(&[0, 0]);

@@ -977,6 +977,50 @@ Check both views after a lost response before retrying an edit. All
 writers use one stable private repository directory on a local Linux
 filesystem supporting advisory file locks.
 
+### Connected pool
+
+Use a fixed `serve-builder REPO NAME IDENTITY SUITE` command at the
+authenticated endpoint on the forge. The transport supplies no policy
+arguments. Trust this identity with the same private data and check
+authority as a single outbound worker below. Use only these endpoints
+for automatic dispatch when enforcing pool limits. The standalone
+`serve-check` and operator check commands bypass the pool.
+
+One `work-checks SUITE live -- RUNNER [ARG ...] --connect TRANSPORT [ARG ...]`
+process offers one slot until stopped. There are no availability probes
+in live mode. The request uses `td-forge check 2` and LF followed by
+the same raw suite. Responses retain the version 1 framing below.
+A zero length now requests a single ASCII `+` in reply, keeping the
+stream open. Poll at one second intervals when idle. Challenge again
+after preparing a bundle, before claiming anything. Return one verdict,
+close and verify one receipt as below. Reconnect immediately on success.
+Stop on error and supervise restarts as for other workers.
+
+Each local endpoint reserves one of 16 slots per name on a single
+Linux forge host. Serialize enrollment, selection and dispatch on
+the trusted private repository directory with advisory file locks.
+Keep stable empty files `builder-ORDINAL-INDEX` there. Never replace
+or remove them while endpoints run. An exclusive lock indicates a
+waiting slot, a shared lock indicates a busy one. During local queue
+and bundle preparation the endpoint also holds an exclusive lock on
+the corresponding empty `.preparing` file. Refresh the timestamp and
+drop that lock before waiting for the peer. Ignore idle slots outside
+local preparation whose last heartbeat is older than 15 seconds.
+Endpoint exit releases both locks. Only the endpoint advances its
+timestamp. Bound local work with the service supervisor. No timer
+expires a check. Stop endpoints before repository restore.
+
+Among builders with fresh idle slots and room below their busy limit,
+prefer higher priority, then least recent assignment, then name.
+Offer to the first waiting slot on that machine. Prepare and transfer
+outside the directory lock. Recheck the winner under lock at claim.
+Advance its turn and record its name and policy version in the claim
+transaction. Hold the busy slot through completion. Limit changes leave
+active work alone. `builder-status REPO` shows NAME IDLE BUSY, including
+idle connections above the limit. Counts reflect live sessions.
+`job-builder REPO JOB` shows NAME VERSION TURN for a pool assignment,
+or nothing for an unknown or standalone job.
+
 ### Outbound check workers
 
 A trusted builder can volunteer one slot without accepting inbound
@@ -1799,16 +1843,14 @@ restore pending work.
 
 ### Builder deployment
 
-Prefer available local capacity. Run one outbound worker per
-configured slot on enrolled desktops and laptops. Keep each
-machine's power and activity policy local. A pause applies before
-the next connection. A builder needs no incoming listener. The forge
-stays available when personal machines are offline. With no worker,
-the submission waits. A trusted operator may still run preparation.
+Run the same outbound worker on desktops, laptops and hosted VMs.
+The operator starts machines and assigns priority. The forge does
+no provisioning. A running live worker always offers its slot,
+including on battery. A dedicated persistent VM can cover periods
+when personal machines are off. With no available slot the work
+waits. The operator may still run preparation.
 
-For capacity independent of personal machines use a dedicated
-persistent build VM separate from the forge, with the same outbound
-contract. Reuse the trusted builder's cache across disposable job
+Reuse the trusted builder's cache across disposable job
 environments on each host. Never share a writable cache or verdict
 store with the checkout. The runner owns isolation, exact base
 history, verified reports and delivery to a shared evidence store
@@ -1817,10 +1859,7 @@ the submitted tree. Stop and request a new full check if evidence
 cannot be verified. Do not give a job the host's transport,
 personal account files or publication keys.
 
-No capacity broker or automatic cloud provisioning is part of
-the portable forge. Only start cloud polling when cloud capacity
-is authorized. All active workers compete on the same conditional
-claim. Handle disconnections through the existing job log and
+Handle disconnections through the existing job log and
 explicit replacement. Elapsed time alone never authorizes reuse
 or destruction of an attempt.
 

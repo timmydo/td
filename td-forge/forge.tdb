@@ -153,6 +153,18 @@ table attempts {
         or (state in ('pass', 'fail') and evidence is not null)),
 }
 
+table builder_jobs {
+    job bytes(32),
+    name text(64),
+    version u64,
+    turn u64,
+    primary key (job),
+    unique index by_turn (turn),
+    index by_builder (name, version),
+    foreign key (name, version) references builder_changes,
+    check (turn > 0),
+}
+
 table check_jobs {
     revision u64,
     context bytes(32),
@@ -451,6 +463,18 @@ command claim_check(job bytes(32), ticket bytes(32), epoch bytes(16), suite byte
         values (c.revision, $context, $previous + 1, 'running');
     insert check_jobs (revision, context, attempt, job, ticket, stage)
         values (c.revision, $context, $previous + 1, $job, $ticket, $stage);
+}
+
+command assign_builder(job bytes(32), name text(64), version u64, turn u64) for forge {
+    require one check_jobs using by_job where job = $job else stale;
+    require one builders where name = $name and version = $version and capacity > 0
+        and last_turn < $turn else stale;
+    update builders set last_turn = $turn where name = $name;
+    insert builder_jobs (job, name, version, turn) values ($job, $name, $version, $turn);
+}
+
+query job_builder(job bytes(32)) for forge {
+    select name, version, turn from builder_jobs where job = $job
 }
 
 command complete_check(job bytes(32), epoch bytes(16), verdict text(4), proof bytes(32)) for forge {

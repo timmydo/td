@@ -5,6 +5,7 @@ mod jobs;
 pub(crate) use jobs::worker;
 mod land;
 mod mirror;
+mod pool;
 mod queue;
 mod review;
 mod schedule;
@@ -120,7 +121,16 @@ pub(crate) fn run(
     ) {
         return mirror::run(admission, command, path, args, out);
     }
-    if matches!(command, "builders" | "builder-log" | "set-builder") {
+    if command == "builder-status" {
+        if args.next().is_some() {
+            return Err(Failure::Usage);
+        }
+        return pool::status(admission, path, out);
+    }
+    if matches!(
+        command,
+        "job-builder" | "builders" | "builder-log" | "set-builder"
+    ) {
         return builders::run(command, path, args, out);
     }
     if command == "review-cgi" {
@@ -144,7 +154,8 @@ pub(crate) fn run(
     }
     if matches!(
         command,
-        "serve-check"
+        "serve-builder"
+            | "serve-check"
             | "check-queue"
             | "run-check"
             | "retry-check"

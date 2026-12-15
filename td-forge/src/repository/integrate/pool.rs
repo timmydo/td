@@ -1,0 +1,270 @@
+//! Local endpoints share a short directory lock for admission and dispatch.
+//! Slot locks die with their endpoints, even if the transport is interrupted.
+use super::*;
+use std::cell::Cell;
+use std::fs::{OpenOptions, TryLockError};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::time::{Duration, SystemTime};
+use td_db_client::wire::Ready;
+
+const SLOTS: u64 = 16;
+const FRESH: Duration = Duration::from_secs(15);
+
+fn marker(
+    root: &File,
+    ordinal: u64,
+    index: u64,
+    suffix: &str,
+    create: bool,
+) -> io::Result<Option<File>> {
+    let mut buf = [0; 96];
+    let p = Path::new(
+        format_into(
+            &mut buf,
+            format_args!(
+                "/proc/self/fd/{}/builder-{ordinal}-{index}{suffix}",
+                root.as_raw_fd()
+            ),
+        )
+        .map_err(|_| invalid())?,
+    );
+    match p.symlink_metadata() {
+        Ok(m) if m.is_file() && m.len() == 0 => {
+            Ok(Some(OpenOptions::new().read(true).write(create).open(p)?))
+        }
+        Ok(_) => Err(invalid()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if create {
+                Ok(Some(
+                    OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(p)?,
+                ))
+            } else {
+                Ok(None)
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn acquired(result: Result<(), TryLockError>) -> io::Result<bool> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(TryLockError::WouldBlock) => Ok(false),
+        Err(TryLockError::Error(e)) => Err(e),
+    }
+}
+
+// A long local replay must not be mistaken for an unanswered heartbeat.
+fn preparing(root: &File, ordinal: u64, index: u64) -> io::Result<bool> {
+    let Some(file) = marker(root, ordinal, index, ".preparing", false)? else {
+        return Ok(false);
+    };
+    Ok(!acquired(file.try_lock())?)
+}
+
+#[derive(Default)]
+pub(super) struct Activity {
+    pub idle: u64,
+    pub busy: u64,
+    first: Option<u64>,
+}
+
+impl Activity {
+    fn read(root: &File, ordinal: u64) -> io::Result<Self> {
+        let mut status = Self::default();
+        for index in 0..SLOTS {
+            let Some(file) = marker(root, ordinal, index, "", false)? else {
+                continue;
+            };
+            if acquired(file.try_lock())? {
+                continue;
+            }
+            if acquired(file.try_lock_shared())? {
+                status.busy += 1;
+            } else if file
+                .metadata()?
+                .modified()?
+                .elapsed()
+                .is_ok_and(|age| age <= FRESH)
+                || preparing(root, ordinal, index)?
+            {
+                status.idle += 1;
+                status.first.get_or_insert(index);
+            }
+        }
+        Ok(status)
+    }
+}
+
+pub(super) fn visit(
+    db: &mut Db<'_>,
+    root: &File,
+    mut visit: impl FnMut(Row<'_>, Activity) -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    db.query("builders", &[], |r| {
+        let activity = Activity::read(root, number(&r, 1)?)?;
+        visit(r, activity)
+    })
+}
+
+pub(super) fn status(
+    admission: &impl Reservations,
+    path: &Path,
+    mut out: impl Write,
+) -> Result<(), Failure> {
+    let rows = builders::locked(path, |db, root| {
+        db.snapshot(|db| {
+            current(db)?;
+            let mut rows = Vec::new();
+            visit(db, root, |r, status| {
+                let name = td_alloc::string_in(admission, text(&r, 0)?)
+                    .map_err(|_| refs::Error::Allocation)?;
+                td_alloc::push_in(admission, &mut rows, (name, status))
+                    .map_err(|_| refs::Error::Allocation)?;
+                Ok(())
+            })?;
+            Ok(rows)
+        })
+    })?;
+    for (name, status) in rows {
+        writeln!(out, "{name} {} {}", status.idle, status.busy)?;
+    }
+    Ok(out.flush()?)
+}
+
+pub(super) struct Slot<'a> {
+    name: &'a str,
+    suite: &'a [u8; 32],
+    ready: Ready,
+    index: u64,
+    marker: File,
+    preparing: File,
+    busy: Cell<bool>,
+}
+
+fn check_suite(db: &mut Db<'_>, suite: &[u8; 32]) -> Result<(), Failure> {
+    if !policy(db)?.is_some_and(|p| p.suite == *suite) {
+        return Err(refs::Error::Stale.into());
+    }
+    Ok(())
+}
+
+impl<'a> Slot<'a> {
+    pub fn open(path: &Path, name: &'a str, suite: &'a [u8; 32]) -> Result<Self, Failure> {
+        builders::locked(path, |db, root| {
+            check_suite(db, suite)?;
+            let mut ordinal = None;
+            db.query("builders", &[], |r| {
+                if text(&r, 0)? == name {
+                    ordinal = Some(number(&r, 1)?);
+                }
+                Ok(())
+            })?;
+            let ordinal = ordinal.ok_or(refs::Error::Stale)?;
+            for index in 0..SLOTS {
+                let presence = marker(root, ordinal, index, "", true)?.ok_or_else(invalid)?;
+                if acquired(presence.try_lock())? {
+                    let preparing =
+                        marker(root, ordinal, index, ".preparing", true)?.ok_or_else(invalid)?;
+                    presence.set_modified(SystemTime::now())?;
+                    return Ok(Self {
+                        name,
+                        suite,
+                        ready: db.ready,
+                        index,
+                        marker: presence,
+                        preparing,
+                        busy: Cell::new(false),
+                    });
+                }
+            }
+            Err(io::Error::other("builder connection limit").into())
+        })
+    }
+
+    pub fn busy(&self) -> bool {
+        self.busy.get()
+    }
+
+    // The query is in name order, so ties between unused machines are stable.
+    fn selection(&self, db: &mut Db<'_>, root: &File) -> Result<Option<(u64, u64)>, Failure> {
+        if db.ready.store_id != self.ready.store_id
+            || db.ready.store_epoch != self.ready.store_epoch
+        {
+            return Err(refs::Error::Stale.into());
+        }
+        check_suite(db, self.suite)?;
+        let mut highest = 0;
+        let mut best = None;
+        let mut version = None;
+        visit(db, root, |r, status| {
+            let turn = number(&r, 5)?;
+            highest = highest.max(turn);
+            let rank = (number(&r, 3)?, std::cmp::Reverse(turn));
+            if status.first.is_some()
+                && status.busy < number(&r, 4)?
+                && best.is_none_or(|b| rank > b)
+            {
+                best = Some(rank);
+                version = (text(&r, 0)? == self.name && status.first == Some(self.index))
+                    .then_some(number(&r, 2)?);
+            }
+            Ok(())
+        })?;
+        let next = highest.checked_add(1).ok_or_else(invalid)?;
+        Ok(version.map(|v| (v, next)))
+    }
+
+    pub fn selected(&self, path: &Path) -> Result<bool, Failure> {
+        builders::locked(path, |db, root| {
+            self.marker.set_modified(SystemTime::now())?;
+            let selected = self.selection(db, root)?.is_some();
+            if selected && !acquired(self.preparing.try_lock())? {
+                return Err(invalid().into());
+            }
+            Ok(selected)
+        })
+    }
+
+    pub fn waiting(&self, path: &Path) -> Result<(), Failure> {
+        let root = directory(path)?;
+        root.lock()?;
+        self.marker.set_modified(SystemTime::now())?;
+        self.preparing.unlock()?;
+        Ok(())
+    }
+
+    pub fn assign(
+        &self,
+        db: &mut Db<'_>,
+        root: &File,
+        job: &[u8; 32],
+        claim: CallIn<'_>,
+    ) -> Result<(), Failure> {
+        self.marker.set_modified(SystemTime::now())?;
+        let (version, turn) = self.selection(db, root)?.ok_or(refs::Error::Stale)?;
+        let assign = CallIn {
+            statement: db.statement("assign_builder")?,
+            args: &[
+                Arg::Value(Bytes(job)),
+                Arg::Value(Text(self.name)),
+                Arg::Value(Uint(version)),
+                Arg::Value(Uint(turn)),
+            ],
+        };
+        if !db.txn(&[claim, assign])? {
+            return Err(refs::Error::Stale.into());
+        }
+        self.marker
+            .lock_shared()
+            .map_err(|_| Failure::CheckTransport(Id::Sha256(*job)))?;
+        self.busy.set(true);
+        Ok(())
+    }
+}

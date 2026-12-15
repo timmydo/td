@@ -1,0 +1,265 @@
+use super::*;
+use std::time::{Duration, Instant};
+
+fn wait_for(mut ready: impl FnMut() -> bool) {
+    let until = Instant::now() + Duration::from_secs(25);
+    while !ready() {
+        assert!(Instant::now() < until, "builder deadline");
+        std::thread::sleep(Duration::from_millis(80));
+    }
+}
+
+fn live(f: &Fixture, bin: &str, name: &str, dir: &str, mode: &str) -> Service {
+    let path = f.scratch.path().join(dir);
+    std::fs::create_dir(&path).unwrap();
+    Service(
+        f.command(&[
+            "work-checks",
+            SUITE,
+            "live",
+            "--",
+            bin,
+            path.to_str().unwrap(),
+            mode,
+            EVIDENCE,
+            "--connect",
+            SERVER,
+            "serve-builder",
+            "repo",
+            name,
+            IDENTITY,
+            SUITE,
+        ])
+        .spawn()
+        .unwrap(),
+    )
+}
+
+fn status(f: &Fixture, expected: &str) {
+    wait_for(|| f.run(&["builder-status", "repo"]) == expected);
+}
+
+fn assigned(f: &Fixture, dir: &str, expected: &str) {
+    let file = f.scratch.path().join(dir).join("bridge.job");
+    wait_for(|| file.exists() && file.metadata().unwrap().len() > 0);
+    let job = std::fs::read_to_string(&file).unwrap();
+    let id = job.split_whitespace().next().unwrap();
+    assert_eq!(f.run(&["job-builder", "repo", id]), expected);
+    std::fs::remove_file(file).unwrap();
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn priority_draining_rotation_and_disconnect() {
+    let (f, _) = start("sha1", "topic");
+    let bin = bridge(f.scratch.path());
+    f.run(&["set-builder", "repo", "a", "0", "1", "1"]);
+    f.run(&["set-builder", "repo", "z", "0", "2", "1"]);
+    let _low = live(&f, &bin, "a", "low", "pass");
+    let high = live(&f, &bin, "z", "high", "pass");
+    let both = "a 1 0\nz 1 0\n";
+    status(&f, both);
+    f.submit("priority");
+    assigned(&f, "high", "z 1 1\n");
+    status(&f, both);
+    f.run(&["set-builder", "repo", "a", "1", "2", "1"]);
+    f.submit("equal priority");
+    assigned(&f, "low", "a 2 2\n");
+    status(&f, both);
+    f.submit("rotate");
+    assigned(&f, "high", "z 1 3\n");
+    status(&f, both);
+    f.run(&["set-builder", "repo", "z", "1", "99", "0"]);
+    f.submit("drained");
+    assigned(&f, "low", "a 2 4\n");
+    status(&f, both);
+    drop(high);
+    status(&f, "a 1 0\nz 0 0\n");
+    f.run(&["set-builder", "repo", "z", "2", "99", "1"]);
+    f.submit("offline");
+    assigned(&f, "low", "a 2 5\n");
+    status(&f, "a 1 0\nz 0 0\n");
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn saturated_machine_yields_without_preemption() {
+    let (f, base) = start("sha256", "topic");
+    let bin = bridge(f.scratch.path());
+    f.run(&["set-builder", "repo", "a", "0", "1", "1"]);
+    f.run(&["set-builder", "repo", "z", "0", "2", "1"]);
+    let _low = live(&f, &bin, "a", "low", "pass");
+    let _high = live(&f, &bin, "z", "high", "wait");
+    status(&f, "a 1 0\nz 1 0\n");
+    let _extra = live(&f, &bin, "z", "more", "pass");
+    status(&f, "a 1 0\nz 2 0\n");
+    f.submit("hold");
+    assigned(&f, "high", "z 1 1\n");
+    status(&f, "a 1 0\nz 1 1\n");
+    also_submit(&f, &base);
+    assigned(&f, "low", "a 1 2\n");
+    f.run(&["set-builder", "repo", "z", "1", "0", "0"]);
+    status(&f, "a 1 0\nz 1 1\n");
+    std::fs::write(f.scratch.path().join("high/release"), "").unwrap();
+    status(&f, "a 1 0\nz 2 0\n");
+    assert!(!f.scratch.path().join("more/bridge.job").exists());
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn recheck_limits_after_bundle_and_before_claim() {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+    let (f, _) = start("sha1", "topic");
+    f.run(&["set-builder", "repo", "z", "0", "2", "1"]);
+    let mut hello = b"td-forge check 2\n".to_vec();
+    hello.extend_from_slice(&[0xaa; 32]);
+    let connect = |name: &str| {
+        Service(
+            f.command(&["serve-builder", "repo", name, IDENTITY, SUITE])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    for (name, bytes) in [
+        ("unknown", hello.as_slice()),
+        ("z", b"td-forge check 1\n"),
+        ("z", &[0u8; 49]),
+    ] {
+        let mut peer = connect(name);
+        peer.0.stdin.take().unwrap().write_all(bytes).unwrap();
+        assert!(!peer.0.wait().unwrap().success());
+    }
+    let tip = f.submit("recheck");
+    let mut peer = connect("z");
+    peer.0.stdin.as_mut().unwrap().write_all(&hello).unwrap();
+    let ping = |peer: &mut Service| {
+        let mut frame = [0; 19];
+        peer.0
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut frame)
+            .unwrap();
+        assert_eq!(&frame, b"td-forge check 1\n\0\0");
+    };
+    ping(&mut peer);
+    let pin = format!("3:{tip}");
+    let plan = latest(&f, &pin);
+    f.run(&["set-builder", "repo", "z", "1", "2", "0"]);
+    peer.0.stdin.as_mut().unwrap().write_all(b"+").unwrap();
+    ping(&mut peer);
+    assert!(plan.status(&f).starts_with("unchecked "));
+    assert_eq!(f.run(&["job-log", "repo", TOPIC, &pin, &plan.context]), "");
+    // A stalled idle peer has a bounded lifetime even if its process lives.
+    let file = std::fs::File::options()
+        .write(true)
+        .open(f.scratch.path().join("repo/builder-1-0"))
+        .unwrap();
+    file.set_modified(std::time::UNIX_EPOCH).unwrap();
+    status(&f, "z 0 0\n");
+    let local = std::fs::File::open(f.scratch.path().join("repo/builder-1-0.preparing")).unwrap();
+    local.try_lock().unwrap();
+    status(&f, "z 1 0\n");
+    drop(local);
+    f.run(&["set-builder", "repo", "z", "2", "10", "1"]);
+    f.run(&["set-builder", "repo", "a", "0", "1", "1"]);
+    let _lower = live(&f, &bridge(f.scratch.path()), "a", "lower", "pass");
+    assigned(&f, "lower", "a 1 1\n");
+    status(&f, "a 1 0\nz 0 0\n");
+    peer.0.stdin.take().unwrap().write_all(b"-").unwrap();
+    assert!(!peer.0.wait().unwrap().success());
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn split_stage_moves_to_another_builder_without_a_second_full_run() {
+    let (f, _) = start("sha256", "split");
+    let bin = bridge(f.scratch.path());
+    f.run(&["set-builder", "repo", "desk", "0", "9", "1"]);
+    f.run(&["set-builder", "repo", "portable", "0", "1", "1"]);
+    let _first = live(&f, &bin, "desk", "full", "wait");
+    let _second = live(&f, &bin, "portable", "result", "pass");
+    status(&f, "desk 1 0\nportable 1 0\n");
+    let pin = format!("3:{}", f.submit("split"));
+    assigned(&f, "full", "desk 1 1\n");
+    f.run(&["set-builder", "repo", "desk", "1", "9", "0"]);
+    std::fs::write(f.scratch.path().join("full/release"), "").unwrap();
+    let record = f.scratch.path().join("result/bridge.job");
+    wait_for(|| {
+        std::fs::read_to_string(&record)
+            .is_ok_and(|line| line.ends_with(&format!(" 1 1 {EVIDENCE}")))
+    });
+    assert!(std::fs::read_to_string(record)
+        .unwrap()
+        .contains(" record "));
+    assigned(&f, "result", "portable 1 2\n");
+    status(&f, "desk 1 0\nportable 1 0\n");
+    let plan = latest(&f, &pin);
+    assert!(plan.status(&f).starts_with("pass "));
+    assert_eq!(
+        f.run(&["job-log", "repo", TOPIC, &pin, &plan.context])
+            .lines()
+            .count(),
+        1
+    );
+    f.reject(&plan.land());
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn live_limits_and_unassigned_jobs() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let (f, _) = start("sha1", "topic");
+    for flag in ["--when", "--pause-file"] {
+        f.reject(&[
+            "work-checks",
+            SUITE,
+            "live",
+            flag,
+            "/",
+            "--",
+            SERVER,
+            "--connect",
+            SERVER,
+        ]);
+    }
+    assert_eq!(f.run(&["job-builder", "repo", SUITE]), "");
+    f.submit("standalone");
+    f.run(PREPARE);
+    let line = f.run(CLAIM);
+    assert_eq!(
+        f.run(&[
+            "job-builder",
+            "repo",
+            line.split_whitespace().next().unwrap()
+        ]),
+        ""
+    );
+    f.run(&["set-builder", "repo", "desk", "0", "1", "1"]);
+    let _held: Vec<_> = (0..16)
+        .map(|i| {
+            let file = std::fs::File::create(f.scratch.path().join(format!("repo/builder-1-{i}")))
+                .unwrap();
+            file.lock().unwrap();
+            file
+        })
+        .collect();
+    let mut peer = f
+        .command(&["serve-builder", "repo", "desk", IDENTITY, SUITE])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = peer.stdin.take().unwrap();
+    input.write_all(b"td-forge check 2\n").unwrap();
+    input.write_all(&[0xaa; 32]).unwrap();
+    drop(input);
+    let result = peer.wait_with_output().unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("builder connection limit"));
+}

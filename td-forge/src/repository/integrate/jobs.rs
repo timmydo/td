@@ -52,7 +52,7 @@ impl Job<'_> {
         }
     }
 
-    fn start(&self, path: &Path) -> Result<(), Failure> {
+    fn start(&self, path: &Path, slot: Option<&pool::Slot<'_>>) -> Result<(), Failure> {
         let full = self.prerequisite.unwrap_or(Pass {
             attempt: 0,
             evidence: [0; 32],
@@ -65,23 +65,34 @@ impl Job<'_> {
             {
                 return Err(io::Error::other("check queue store changed").into());
             }
-            apply(
-                db,
-                "claim_check",
-                &[
-                    Arg::Value(Bytes(&self.id)),
-                    Arg::Value(Bytes(&self.prepared.ticket)),
-                    Arg::Value(Bytes(&epoch)),
-                    Arg::Value(Bytes(&self.queue.policy.suite)),
-                    Arg::Value(Text(self.stage())),
-                    Arg::Value(Bytes(self.context())),
-                    Arg::Value(Uint(full.attempt)),
-                    Arg::Value(Bytes(&full.evidence)),
-                    Arg::Value(Uint(self.attempt - 1)),
-                    Arg::Value(Bytes(&self.prior)),
-                    Arg::Value(Text(self.expected)),
-                ],
-            )
+            let args = &[
+                Arg::Value(Bytes(&self.id)),
+                Arg::Value(Bytes(&self.prepared.ticket)),
+                Arg::Value(Bytes(&epoch)),
+                Arg::Value(Bytes(&self.queue.policy.suite)),
+                Arg::Value(Text(self.stage())),
+                Arg::Value(Bytes(self.context())),
+                Arg::Value(Uint(full.attempt)),
+                Arg::Value(Bytes(&full.evidence)),
+                Arg::Value(Uint(self.attempt - 1)),
+                Arg::Value(Bytes(&self.prior)),
+                Arg::Value(Text(self.expected)),
+            ];
+            if let Some(slot) = slot {
+                let root = directory(path)?;
+                root.lock()?;
+                slot.assign(
+                    db,
+                    &root,
+                    &self.id,
+                    CallIn {
+                        statement: db.statement("claim_check")?,
+                        args,
+                    },
+                )
+            } else {
+                apply(db, "claim_check", args)
+            }
         })
     }
 
@@ -123,6 +134,7 @@ enum Route<'a> {
 enum Dispatch<'a> {
     Print,
     Offer,
+    Pool(&'a pool::Slot<'a>),
     One(&'a [OsString]),
     AllFull(&'a [OsString]),
     AllRecords(&'a [OsString]),
@@ -177,7 +189,7 @@ fn claim(
             continue;
         };
         let program = match dispatch {
-            Dispatch::Print | Dispatch::Offer => None,
+            Dispatch::Print | Dispatch::Offer | Dispatch::Pool(_) => None,
             Dispatch::One(argv) => Some(argv),
             Dispatch::AllFull(argv) if prerequisite.is_none() => Some(argv),
             Dispatch::AllRecords(argv) if prerequisite.is_some() => Some(argv),
@@ -212,7 +224,14 @@ fn claim(
         } else {
             None
         };
-        match job.start(path) {
+        let slot = if let Dispatch::Pool(slot) = dispatch {
+            slot.waiting(path)?;
+            pull::ping(&mut out)?;
+            Some(slot)
+        } else {
+            None
+        };
+        match job.start(path, slot) {
             Ok(()) => {
                 let Some((program, bundle)) = input else {
                     return job.write(out).map_err(Failure::CheckStarted);
@@ -230,6 +249,7 @@ fn claim(
                     Err(e) => return Err(e),
                 }
             }
+            Err(Failure::Refs(refs::Error::Stale)) if slot.is_some() => break,
             Err(Failure::Refs(refs::Error::Stale)) => continue,
             Err(e) => return Err(e),
         }
@@ -377,13 +397,50 @@ pub(super) fn run(
     out: impl Write,
 ) -> Result<(), Failure> {
     let first = args.next().ok_or(Failure::Usage)?;
+    if command == "serve-builder" {
+        let (Some(identity), Some(suite), None) = (args.next(), args.next(), args.next()) else {
+            return Err(Failure::Usage);
+        };
+        let identity = arg(&identity)?;
+        let suite = checks::digest(arg(&suite)?)?;
+        schedule::committer(identity, &mut [0; 1024])?;
+        mirror::check_name(arg(&first)?)?;
+        pull::accept(&suite, true)?;
+        let slot = pool::Slot::open(path, arg(&first)?, &suite)?;
+        let mut out = out;
+        loop {
+            if slot.selected(path)? {
+                schedule::prepare(
+                    admission,
+                    path,
+                    identity,
+                    schedule::Mode::Automatic(&suite),
+                    io::sink(),
+                )?;
+                claim(
+                    admission,
+                    path,
+                    &suite,
+                    None,
+                    Dispatch::Pool(&slot),
+                    &mut out,
+                )?;
+                if slot.busy() {
+                    return Ok(());
+                }
+                slot.waiting(path)?;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            pull::ping(&mut out)?;
+        }
+    }
     if command == "serve-check" {
         let (Some(suite), None) = (args.next(), args.next()) else {
             return Err(Failure::Usage);
         };
         let suite = checks::digest(arg(&suite)?)?;
         schedule::committer(arg(&first)?, &mut [0; 1024])?;
-        pull::accept(&suite)?;
+        pull::accept(&suite, false)?;
         schedule::prepare(
             admission,
             path,

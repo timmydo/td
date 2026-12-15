@@ -566,6 +566,9 @@ fn integration_syntax_precedes_database_access() {
         &[
             "approve", "repo", SUITE, &id, "1", EVIDENCE, "1", SUITE, "extra",
         ],
+        &["builder-status", "repo", "extra"],
+        &["job-builder", "repo", "x"],
+        &["serve-builder", "repo", "../bad", "A <a@test>", SUITE],
         &["builders", "repo", "extra"],
         &["builder-log", "repo", "../bad"],
         &["builder-log", "repo", "a", "01"],

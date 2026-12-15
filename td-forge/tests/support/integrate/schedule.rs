@@ -1401,3 +1401,6 @@ fn local_pause_and_availability_control_the_live_daemon() {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+#[path = "pool.rs"]
+mod pool;
