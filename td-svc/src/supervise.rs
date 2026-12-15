@@ -4086,7 +4086,7 @@ mod tests {
             .collect();
         assert!(
             matches!(crate::route(&mut argv), crate::Route::PairRun { left, right }
-            if left == unit.argv && Some(&right) == unit.pair_argv.as_ref())
+            if left == unit.argv && Some(right) == unit.pair_argv.as_deref())
         );
     }
 

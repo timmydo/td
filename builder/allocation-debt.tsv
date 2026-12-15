@@ -3872,8 +3872,8 @@ td-svc/src/order.rs	allocating-conversion	4
 td-svc/src/order.rs	allocation-macro	8
 td-svc/src/order.rs	heap-owner	1
 td-svc/src/order.rs	unchecked-growth-or-clone	15
-td-svc/src/pair.rs	allocating-conversion	5
-td-svc/src/pair.rs	allocation-macro	9
+td-svc/src/pair.rs	allocating-conversion	1
+td-svc/src/pair.rs	allocation-macro	7
 td-svc/src/procfs.rs	allocation-macro	3
 td-svc/src/procfs.rs	unchecked-growth-or-clone	3
 td-svc/src/supervise.rs	allocating-constructor	1

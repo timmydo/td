@@ -89,7 +89,7 @@ fn usage() -> String {
 /// What an argv means, split out so the routing is testable without running
 /// a supervisor.
 #[derive(Debug, PartialEq, Eq)]
-enum Route {
+enum Route<'a> {
     Check {
         path: String,
     },
@@ -103,12 +103,12 @@ enum Route {
     /// The early OOM killer (`oom.rs`): its own process, under its own unit.
     OomWatch,
     PairRun {
-        left: Vec<String>,
-        right: Vec<String>,
+        left: &'a [String],
+        right: &'a [String],
     },
     /// A `stop=leaf` leader's trampoline: exec `argv` once td-svc grants it.
     LeafExec {
-        argv: Vec<String>,
+        argv: &'a [String],
     },
     /// A request for the RUNNING supervisor, sent over the control socket.
     /// The verb and its argument travel verbatim — this process parses only
@@ -133,20 +133,20 @@ const CTL_VERBS: &[&str] = &[
     "halt",
 ];
 
-fn route(args: &mut [String]) -> Route {
+fn route(args: &mut [String]) -> Route<'_> {
     let Some(verb) = args.first() else {
         return Route::Usage("no subcommand".into());
     };
     if verb == pair::VERB {
         return match pair::parse(args.get(1..).unwrap_or(&[])) {
             Ok((left, right)) => Route::PairRun { left, right },
-            Err(why) => Route::Usage(why),
+            Err(why) => Route::Usage(why.into()),
         };
     }
     if verb == pair::LEAF_VERB {
         return match pair::parse_leaf(args.get(1..).unwrap_or(&[])) {
             Ok(argv) => Route::LeafExec { argv },
-            Err(why) => Route::Usage(why),
+            Err(why) => Route::Usage(why.into()),
         };
     }
     if verb == cad::SENTINEL_VERB {
@@ -309,7 +309,7 @@ fn main() -> ExitCode {
         },
         Route::PairRun { left, right } => {
             let result = pair::await_start(&mut std::io::stdin().lock())
-                .and_then(|()| pair::run(&left, &right));
+                .and_then(|()| pair::run(left, right));
             match result {
                 Ok(ended) => emit_err(&format!(
                     "td-svc: {} paired daemon exited ({}); stopping the pair\n",
@@ -320,7 +320,7 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
         Route::LeafExec { argv } => {
-            let why = pair::leaf_exec(&argv, &mut std::io::stdin().lock());
+            let why = pair::leaf_exec(argv, &mut std::io::stdin().lock());
             emit_err(&format!("td-svc: {why}\n"));
             ExitCode::FAILURE
         }

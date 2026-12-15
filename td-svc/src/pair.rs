@@ -7,53 +7,9 @@ use std::os::unix::net::UnixStream;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::time::Duration;
 
-pub const VERB: &str = "pair-run";
-/// The trampoline a `stop=leaf` leader runs through (DESIGN.md I7).
-pub const LEAF_VERB: &str = "leaf-exec";
-const MAX_ARGS: usize = 256;
-const MAX_BYTES: usize = 32 * 1024;
+use td_svc_model::launch::within_bounds;
+pub use td_svc_model::launch::{parse, parse_leaf, validate_command, LEAF_VERB, VERB};
 const START: u8 = 1;
-
-pub fn validate_command(argv: &[String]) -> Result<(), String> {
-    if !argv.first().is_some_and(|program| program.starts_with('/')) {
-        return Err("paired command needs an absolute executable path".into());
-    }
-    if !within_bounds(argv) {
-        return Err("paired command exceeds argument bounds or contains NUL".into());
-    }
-    Ok(())
-}
-
-/// The bounds every command td-svc hands to itself through `/proc/self/exe`
-/// keeps, a pair's two and a `stop=leaf` leader's.
-fn within_bounds(argv: &[String]) -> bool {
-    argv.len() <= MAX_ARGS
-        && !argv.iter().any(|arg| arg.contains('\0'))
-        && argv
-            .iter()
-            .try_fold(0usize, |size, arg| size.checked_add(arg.len()))
-            .is_some_and(|size| size <= MAX_BYTES)
-}
-
-pub fn parse(args: &[String]) -> Result<(Vec<String>, Vec<String>), String> {
-    let count_text = args.first().ok_or("pair-run needs an argument count")?;
-    let count = count_text
-        .parse::<usize>()
-        .map_err(|_| "invalid pair argument count")?;
-    if !(1..=MAX_ARGS).contains(&count) || count.to_string() != *count_text {
-        return Err("invalid pair argument count".into());
-    }
-    let left = args
-        .get(1..=count)
-        .ok_or("truncated first paired command")?;
-    let right = args
-        .get(count + 1..)
-        .filter(|args| !args.is_empty())
-        .ok_or("missing second paired command")?;
-    validate_command(left)?;
-    validate_command(right)?;
-    Ok((left.to_vec(), right.to_vec()))
-}
 
 pub fn command(left: &[String], right: &[String]) -> Result<Command, String> {
     validate_command(left)?;
@@ -82,21 +38,6 @@ pub fn leaf_command(argv: &[String]) -> Result<Command, String> {
     command.arg(LEAF_VERB).arg("--").args(argv);
     command.stdin(Stdio::piped());
     Ok(command)
-}
-
-/// `leaf-exec -- PROGRAM [ARG...]`, exactly, within a pair's bounds.
-pub fn parse_leaf(args: &[String]) -> Result<Vec<String>, String> {
-    match args.split_first() {
-        Some((separator, argv)) if separator == "--" && !argv.is_empty() => {
-            if !within_bounds(argv) {
-                return Err(format!(
-                    "{LEAF_VERB} command exceeds argument bounds or contains NUL"
-                ));
-            }
-            Ok(argv.to_vec())
-        }
-        _ => Err(format!("{LEAF_VERB} needs -- PROGRAM [ARG...]")),
-    }
 }
 
 /// The trampoline: wait for the grant, then become the unit's program, with
@@ -219,6 +160,7 @@ pub fn run(left: &[String], right: &[String]) -> Result<Ended, String> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+    use td_svc_model::launch::{MAX_ARGS, MAX_BYTES};
 
     /// A leaf leader's argv keeps the bounds a pair's does, at both ends.
     #[test]
@@ -226,7 +168,7 @@ mod tests {
         let leaf = |argv: Vec<String>| {
             let mut args = vec!["--".to_string()];
             args.extend(argv);
-            parse_leaf(&args)
+            parse_leaf(&args).map(<[String]>::to_vec)
         };
         let most = vec!["a".to_string(); MAX_ARGS];
         assert_eq!(leaf(most.clone()), Ok(most.clone()));
@@ -300,33 +242,6 @@ mod tests {
                 "{output}"
             );
         }
-    }
-
-    #[test]
-    fn wire_arguments_preserve_empty_values_and_separator_lookalikes() {
-        let input = args(&["4", "/first", "", "--", "1", "/second", "two words"]);
-        let (left, right) = parse(&input).unwrap();
-        assert_eq!(left, args(&["/first", "", "--", "1"]));
-        assert_eq!(right, args(&["/second", "two words"]));
-    }
-
-    #[test]
-    fn malformed_pair_arguments_fail_before_spawn() {
-        for input in [
-            vec![],
-            vec!["0", "/a", "/b"],
-            vec!["01", "/a", "/b"],
-            vec!["257", "/a", "/b"],
-            vec!["1", "/a"],
-            vec!["2", "/a"],
-            vec!["1", "relative", "/b"],
-            vec!["1", "/a", "relative"],
-            vec!["1", "/a", "/b\0c"],
-        ] {
-            assert!(parse(&args(&input)).is_err(), "{input:?}");
-        }
-        assert!(validate_command(&vec!["/a".into(); MAX_ARGS + 1]).is_err());
-        assert!(validate_command(&[format!("/{}", "a".repeat(MAX_BYTES))]).is_err());
     }
 
     #[test]
