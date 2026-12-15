@@ -623,6 +623,7 @@ fits a synthetic Parent unavailable root. Column widths preserve the
 CPU-per-core and shared-RSS basis labels.
 
 `plots` borrows the rolling history into charged visible chart caches.
+The model chooses axis bounds, units and labels from the visible peak.
 Missed handoffs insert an explicit gap between real observations rather
 than drawing a line across the missed interval. Each observation retains its
 original predecessor ID, so eviction holes also break the line without

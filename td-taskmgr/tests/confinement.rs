@@ -30,6 +30,7 @@ fn source_inventory_and_parser_boundary_are_closed() {
     .collect::<BTreeSet<_>>();
     let model_root = root.join("../td-taskmgr-model");
     let model = [
+        "axis.rs",
         "lib.rs",
         "budget.rs",
         "contributors.rs",

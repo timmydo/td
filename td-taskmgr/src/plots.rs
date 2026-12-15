@@ -8,33 +8,9 @@ use crate::hierarchy::ProcessKey;
 use crate::history::{History, WINDOW_NS};
 use std::fmt::Write;
 use std::sync::Arc;
+pub use td_taskmgr_model::axis::Kind;
 use td_ui::charts::{self, Axis, Chart, Mode, Series, Time};
 use td_ui::raster::{Rect, Surface};
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Kind {
-    Cpu,
-    Memory,
-    Network,
-    Disk,
-    ProcessCpu,
-    ProcessRss,
-    Swap,
-    Core(u32),
-}
-impl Kind {
-    pub fn title(self) -> &'static str {
-        match self {
-            Self::Cpu => "System CPU",
-            Self::Memory => "RAM used / available",
-            Self::Network => "Network: current namespace",
-            Self::Disk => "Disk read / write",
-            Self::ProcessCpu => "Process CPU (one-core basis)",
-            Self::ProcessRss => "Process RSS (shared pages counted)",
-            Self::Swap => "Swap used",
-            Self::Core(_) => "Logical CPU",
-        }
-    }
-}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Id {
     System(u8),
@@ -57,11 +33,7 @@ pub struct Plot {
     lines: MemoryVec<Line>,
     times: MemoryVec<u64>,
     labels: MemoryVec<Text<24>>,
-    maximum: u64,
-    maximum_label: Text<128>,
-    divisor: u64,
-    unit: &'static str,
-    decimals: u8,
+    scale: td_taskmgr_model::axis::Scale,
     _charge: Charge,
 }
 fn error(e: impl std::fmt::Display) -> String {
@@ -85,16 +57,13 @@ impl Plot {
         };
         // One explicit break between observations with a missed handoff.
         let count = visible().count().saturating_mul(2).saturating_sub(1);
+        let mut peak = 1;
         let mut this = Self {
             kind,
             lines: MemoryVec::new(budget, 9).map_err(error)?,
             times: MemoryVec::new(budget, count).map_err(error)?,
             labels: MemoryVec::new(budget, count).map_err(error)?,
-            maximum: 1,
-            maximum_label: Text::default(),
-            divisor: 1,
-            unit: "B/s",
-            decimals: 0,
+            scale: kind.scale(1),
             _charge: budget.charge(std::mem::size_of::<Self>()).map_err(error)?,
         };
         let metric = match kind {
@@ -292,42 +261,11 @@ impl Plot {
             for (line, value) in this.lines.iter_mut().zip(values) {
                 line.values.push(value).map_err(|_| "chart value limit")?;
                 if let Some(value) = value {
-                    this.maximum = this.maximum.max(value);
+                    peak = peak.max(value);
                 }
             }
         }
-        if matches!(kind, Kind::Cpu | Kind::Core(_)) {
-            this.maximum = 10000;
-        }
-        if matches!(kind, Kind::Cpu | Kind::Core(_) | Kind::ProcessCpu) {
-            this.unit = "%";
-            this.divisor = 100;
-            this.decimals = 2;
-            this.maximum_label = Text::percent(Some(this.maximum), false);
-        } else {
-            let memory = matches!(kind, Kind::Memory | Kind::Swap | Kind::ProcessRss);
-            let (divisor, unit) = if this.maximum >= 1 << 30 {
-                (1u64 << 30, if memory { "GiB" } else { "GiB/s" })
-            } else if this.maximum >= 1 << 20 {
-                (1 << 20, if memory { "MiB" } else { "MiB/s" })
-            } else if this.maximum >= 1 << 10 {
-                (1 << 10, if memory { "KiB" } else { "KiB/s" })
-            } else {
-                (1, if memory { "B" } else { "B/s" })
-            };
-            this.divisor = divisor;
-            this.unit = unit;
-            this.decimals = 1;
-            if let Some(maximum) = this.maximum.div_ceil(divisor).checked_mul(divisor) {
-                this.maximum = maximum;
-                this.maximum_label = Text::number(Some(maximum / divisor));
-            } else {
-                this.divisor = 1;
-                this.unit = if memory { "B" } else { "B/s" };
-                this.decimals = 0;
-                this.maximum_label = Text::number(Some(this.maximum));
-            }
-        }
+        this.scale = kind.scale(peak);
         Ok(this)
     }
     pub fn selection(&self, at: u64, series: Option<Id>) -> charts::Selection<Id> {
@@ -378,11 +316,11 @@ impl Plot {
             rect,
             Mode::Lines,
             Axis {
-                maximum: self.maximum,
-                divisor: self.divisor,
-                decimal_places: self.decimals,
-                maximum_label: self.maximum_label.as_str(),
-                unit: self.unit,
+                maximum: self.scale.maximum,
+                divisor: self.scale.divisor,
+                decimal_places: self.scale.decimals,
+                maximum_label: self.scale.maximum_label.as_str(),
+                unit: self.scale.unit,
             },
             times.get(..self.times.len()).ok_or(charts::Error::Limit)?,
             series.get(..self.lines.len()).ok_or(charts::Error::Limit)?,
@@ -604,8 +542,8 @@ mod tests {
             &devices,
         )
         .unwrap();
-        assert_eq!(plot.maximum, 2 << 30);
-        assert_eq!(plot.maximum_label.as_str(), "2");
-        assert_eq!(plot.divisor, 1 << 30);
+        assert_eq!(plot.scale.maximum, 2 << 30);
+        assert_eq!(plot.scale.maximum_label.as_str(), "2");
+        assert_eq!(plot.scale.divisor, 1 << 30);
     }
 }
