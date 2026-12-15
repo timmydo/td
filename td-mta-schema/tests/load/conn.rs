@@ -615,10 +615,14 @@ impl<'s> Conn<'s> {
         let mut op_id = [0u8; 16];
         op_id[..8].copy_from_slice(&self.tag);
         op_id[8..].copy_from_slice(&self.next.to_be_bytes());
+        let expiry = |now| {
+            td_mta_schema::receipt_expiry_ms(now)
+                .ok_or_else(|| Fail::Wrong("transaction expiry overflow".into()))
+        };
         let mut head = TxnHead {
             op_id,
             epoch: self.epoch,
-            expires_ms: self.clock_ms() + 3_600_000,
+            expires_ms: expiry(self.clock_ms())?,
             deadline_ms: 10_000,
         };
         let mut busy_since: Option<Instant> = None;
@@ -658,6 +662,7 @@ impl<'s> Conn<'s> {
                     self.log.budget_retries.fetch_add(1, Ordering::Relaxed);
                     self.next += 1;
                     head.op_id[8..].copy_from_slice(&self.next.to_be_bytes());
+                    head.expires_ms = expiry(self.clock_ms())?;
                 }
                 Outcome::Aborted { reason, call } => {
                     return Err(Fail::Wrong(format!(

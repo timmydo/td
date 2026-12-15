@@ -2,20 +2,20 @@
 
 Every fixed number on td-mta's storage path through td-db has a row
 here: every number of `statements.tdb`'s queries and commands, the
-constants of `src/fit.rs`, the td-db and td-db-server limits a td-mta
-request can reach, and the PostgreSQL-era td-mta caps the port copies.
-A number not listed is a defect in this document. `src/tests/limits.rs`
-reads the sources and fails unless each statement holding a number,
-each fit.rs constant and each td-db limit it knows is named by exactly
-one row that states exactly its values, and every name a row gives is
-one of them.
+constants of `src/fit.rs`, the operation expiry, the td-db and
+td-db-server limits a td-mta request can reach, and the PostgreSQL-era
+td-mta caps the port copies. A number not listed is a defect in this
+document. `src/tests/limits.rs` checks each statement holding a number,
+each fit.rs constant, the operation expiry and each td-db limit it
+knows. Each must have exactly one row stating its values. Every name
+a row gives must be one of them.
 
 ## How to read a row
 
 The first column names what a row covers, in backticks:
 
 - a query or command of `statements.tdb` by its name;
-- a fit.rs constant as `fit::NAME`;
+- a fit.rs constant as `fit::NAME`, the operation expiry by its Rust path;
 - a td-db constant by its Rust path, and a td-db-server default by its
   struct and field (`td_db_server::config::Config.connections`).
 
@@ -399,7 +399,8 @@ statements above cap ("Category 3").
 | `td_db_client::wire::ROWS_MAX` | 65,536 | rows a query page yields at most | 1 | the page ends | the next page | none |
 | `td_db::blob::MAX_UPLOADS`, `td_db_server::config::UPLOADS_PER_CONNECTION`, `td_db_server::config::UPLOADS_PER_ROLE`, `td_db::blob::MAX_RESERVED` | 16; 2; 4; 2 GiB | uploads in progress store-wide, a connection's, a role's by default, their reserved bytes | 2 | Busy for the next upload | an upload's end or its deadline | td-db-server `uploads_are_bounded_by_grant_connection_and_role` (`MAX_UPLOADS`, `UPLOADS_PER_CONNECTION`); sustained: none |
 | `td_db::blob::MAX_UPLOAD_MS`, `td_db_client::wire::UPLOAD_TIMEOUT_MAX_MS`, `td_db_server::config::Config.upload_timeout_ms` | 3,600,000; 3,600,000; 300,000 | an upload's deadline in ms: at most, and as served by default | 1 | the upload is abandoned | a new upload | none |
-| `td_db::receipt::DAY_MS`, `td_db::receipt::GRACE_MS`, `td_db::receipt::MAINTENANCE_RECEIPTS` | 86,400,000; 3,600,000; 1,024 | an operation's lifetime in ms, how long its receipt outlives its expiry, receipts a maintenance step deletes | 2 | engine receipts accumulate to the Txns of the expiry td-mta chooses plus an hour; at the store's size, Space for every write | maintenance in expiry order, a step a second or back to back while more remain | none; sustained: none |
+| `td_mta_schema::OPERATION_EXPIRY_MS` | 180,000 | a new mail operation's lifetime in ms on the store clock | 1 | Expired past the operation expiry without a receipt. Resends and Resolve keep the original expiry | a new operation | `statements::a_short_operation_expiry_preserves_the_original_receipt` |
+| `td_db::receipt::DAY_MS`, `td_db::receipt::GRACE_MS`, `td_db::receipt::MAINTENANCE_RECEIPTS` | 86,400,000; 3,600,000; 1,024 | maximum expiry ahead of the store clock and lifetime of a Resolve fence in ms, grace in ms after expiry, maximum receipts deleted per step | 2 | committed mail receipts become due three minutes plus one hour after issue, Resolve fences 25 hours after fencing. A full store can refuse writes with Space | maintenance in expiry order, a step a second or back to back while more remain | `statements::a_short_expiry_does_not_shorten_a_resolve_fence` (`DAY_MS`, `GRACE_MS`), `statements::short_receipts_drain_while_new_operations_commit` (`GRACE_MS`, `MAINTENANCE_RECEIPTS`); sustained: `statements::short_receipts_drain_while_new_operations_commit` (`GRACE_MS`, `MAINTENANCE_RECEIPTS`) |
 | `td_db_plan::TRIGRAM_MERGE_ABOVE`, `td_db_plan::TRIGRAM_PENDING_CAP` | 256; 1,024 | pending trigram rows past which merges run, and at which inserts refuse | 2 | Busy for `search_put`, search preparation and its backfill; new mail is not found by search until merges catch up ("Category 3") | merge steps between client groups | td-db-server `the_cap_refuses_at_1024_until_a_merge` (`TRIGRAM_MERGE_ABOVE`, `TRIGRAM_PENDING_CAP`), `a_stuck_merge_keeps_a_full_index_busy` (`TRIGRAM_PENDING_CAP`); sustained: `sustained_inserts_cross_the_pending_cap_and_drain` (`TRIGRAM_PENDING_CAP`) |
 | `td_db_server::exec::write::TRIGRAMS_MAX` | 65,536 | trigrams indexed a row | 1 | the row is `overflow`, found by scan rather than its postings | n/a | td-db-server `an_empty_body_a_full_set_and_an_overflow` |
 | `td_db_server::config::Config.statement_deadline_ms`, `td_db_client::wire::STATEMENT_DEADLINE_MAX_MS`, `td_db_client::wire::TXN_DEADLINE_MAX_MS`, `td_db_client::wire::WAIT_MAX_MS` | 5,000; 30,000; 10,000; 30,000 | a statement's deadline by default and at most, a Txn's at most, a `Wait`'s at most, in ms | 1 | a page or Txn ends Deadline (a Txn's is unknown, resolved by its receipt) | a retry | none |

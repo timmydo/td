@@ -2087,6 +2087,130 @@ fn repeated_route_claims_need_no_mail_receipt_slots() {
 }
 
 #[test]
+fn short_receipts_drain_while_new_operations_commit() {
+    with_fixture(|m, _, e, clock| {
+        let role = m.cat.roles()[usize::from(m.s.role(OWNER).unwrap())];
+        let calls = [("route_receipts_expire", vec![a(id(ACCOUNT)), s(ROUTE)])];
+        let op = |n: u128| n.to_be_bytes();
+        let mut now = NOW as u64;
+        m.expires_ms = crate::receipt_expiry_ms(now).unwrap();
+        let mut first = 1;
+        assert!(ok(m.txn_op(e, OWNER, op(first), &calls, &[])).is_empty());
+        for _ in 0..3 {
+            for n in first + 1..=first + 1024 {
+                assert!(ok(m.txn_op(e, OWNER, op(n), &calls, &[])).is_empty());
+            }
+            // Three minutes to expiry, then an hour to settle.
+            clock.advance_ms(3_780_000 - 1);
+            assert!(!e.needs_maintenance().unwrap());
+            clock.advance_ms(1);
+            now += 3_780_000;
+            assert!(e.needs_maintenance().unwrap());
+            e.checkpoint().unwrap();
+            let batch = e.maintain(&[]).unwrap();
+            assert_eq!(batch.deleted, 1024);
+            let expiry = m.expires_ms;
+            assert_eq!(batch.horizon, expiry);
+            assert!(batch.more);
+
+            // Begin the next cohort before the previous one has drained.
+            let next = first + 1025;
+            m.expires_ms = crate::receipt_expiry_ms(now).unwrap();
+            assert!(ok(m.txn_op(e, OWNER, op(next), &calls, &[])).is_empty());
+            let last = e.maintain(&[]).unwrap();
+            assert_eq!(last.deleted, 1);
+            assert_eq!(last.horizon, expiry);
+            assert_eq!(e.receipt_horizon().unwrap(), expiry);
+            assert!(!last.more);
+            assert!(!e.needs_maintenance().unwrap());
+            for n in first..next {
+                assert!(e.receipt(role, &op(n)).unwrap().is_none());
+            }
+            assert!(e.receipt(role, &op(next)).unwrap().is_some());
+            first = next;
+        }
+    });
+}
+
+#[test]
+fn a_short_expiry_does_not_shorten_a_resolve_fence() {
+    use td_db::engine::{Abort, Outcome, Request, ResolveRequest};
+    with_fixture(|m, _, e, clock| {
+        let role = m.cat.roles()[usize::from(m.s.role(RELAY).unwrap())];
+        let op_id = [0xAC; 16];
+        let request = Request::Resolve(ResolveRequest {
+            role,
+            op_id,
+            epoch: e.superblock().store_epoch,
+            expires_ms: crate::receipt_expiry_ms(NOW as u64).unwrap(),
+            holds: &|_| true,
+        });
+        let resolve = |e: &mut Eng<'_>| e.run_group(&[request]).unwrap().results()[0];
+        assert_eq!(resolve(e), Outcome::Absent);
+        let fence = e.receipt(role, &op_id).unwrap().unwrap();
+        assert_eq!(fence.expires_ms, NOW as u64 + 86_400_000);
+        clock.advance_ms(90_000_000 - 1);
+        assert!(!e.needs_maintenance().unwrap());
+        assert_eq!(resolve(e), Outcome::Aborted(Abort::Abandoned));
+        clock.advance_ms(1);
+        assert!(e.needs_maintenance().unwrap());
+        assert_eq!(e.maintain(&[]).unwrap().deleted, 1);
+        assert_eq!(resolve(e), Outcome::Forgotten);
+    });
+}
+
+#[test]
+fn a_short_operation_expiry_preserves_the_original_receipt() {
+    with_fixture(|m, _, e, clock| {
+        let calls = claim(ROUTE, 0, A_);
+        let op = [0xA9; 16];
+        let latest = u64::MAX - 180_000;
+        assert_eq!(crate::receipt_expiry_ms(latest), Some(u64::MAX));
+        assert_eq!(crate::receipt_expiry_ms(latest + 1), None);
+        m.expires_ms = crate::receipt_expiry_ms(NOW as u64).unwrap();
+        assert_eq!(m.expires_ms, NOW as u64 + 180_000);
+        let done = End::Committed(grant(1, NOW));
+        assert_eq!(m.txn_op(e, RELAY, op, &calls, &[]), done);
+        clock.advance_ms(180_000);
+        // At expiry the claim still runs and sees a stale generation.
+        assert_eq!(
+            m.txn_op(e, RELAY, [0xAB; 16], &calls, &[]),
+            End::Refused(1, m.code("stale"))
+        );
+        clock.advance_ms(1);
+        // A new operation cannot use the old expiry. The original
+        // request still resolves through its retained receipt.
+        assert_eq!(
+            m.txn_op(e, RELAY, [0xAA; 16], &calls, &[]),
+            End::Other("Aborted(Expired)".into())
+        );
+        assert_eq!(m.txn_op(e, RELAY, op, &calls, &[]), done);
+        use td_db::engine::{Abort, Outcome, Request, ResolveRequest};
+        let role = m.cat.roles()[usize::from(m.s.role(RELAY).unwrap())];
+        let seq = e.receipt(role, &op).unwrap().unwrap().commit_seq;
+        let epoch = e.superblock().store_epoch;
+        let mut resolve = |expires_ms| {
+            let request = Request::Resolve(ResolveRequest {
+                role,
+                epoch,
+                op_id: op,
+                expires_ms,
+                holds: &|_| true,
+            });
+            e.run_group(&[request]).unwrap().results()[0]
+        };
+        assert_eq!(resolve(m.expires_ms), Outcome::Committed(seq));
+        m.expires_ms += 1;
+        assert_eq!(resolve(m.expires_ms), Outcome::Aborted(Abort::Mismatch));
+        assert_eq!(
+            m.txn_op(e, RELAY, op, &calls, &[]),
+            End::Other("Aborted(Mismatch)".into())
+        );
+        assert_eq!(old_generation(m, e, ROUTE), 1);
+    });
+}
+
+#[test]
 fn route_claims_serialize_two_claimants() {
     with_fixture(|m, _, e, clock| {
         let code = |n: &str| m.code(n);

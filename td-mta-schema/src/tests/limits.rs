@@ -1,6 +1,6 @@
 //! LIMITS.md's ratchet. Every query and command of statements.tdb
-//! holding an integer literal, every fit.rs constant and every td-db
-//! limit named here is the name of exactly one table row, in its first
+//! holding an integer literal, every fit.rs constant, the operation
+//! expiry and every td-db limit here name exactly one row in its first
 //! column, and that row's second column states exactly its values, read
 //! from the sources themselves: a new number or limit cannot land
 //! unlisted, and a changed number cannot leave its row stale.
@@ -340,10 +340,14 @@ fn field(source: &str, opening: &str, name: &str) -> Result<u128, String> {
 }
 
 /// Every name the ratchet holds and its values: the statements with
-/// numbers, fit.rs's constants, td-db's named constants and defaults. A
-/// source the ratchet cannot read is a failure in `missing`.
+/// numbers, fit.rs's constants, the operation expiry and td-db's named
+/// constants and defaults. Unreadable sources go in `missing`.
 fn sources(missing: &mut Vec<String>) -> Vec<(String, Vec<u128>)> {
     let mut out = statements(STATEMENTS);
+    out.push((
+        "td_mta_schema::OPERATION_EXPIRY_MS".into(),
+        vec![u128::from(crate::OPERATION_EXPIRY_MS)],
+    ));
     for line in code(FIT, "//") {
         let Some(rest) = line.split("const ").nth(1) else {
             continue;
