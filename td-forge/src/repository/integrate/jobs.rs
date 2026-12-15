@@ -1,7 +1,30 @@
 //! Only the trusted operator can claim or attest check work.
 use super::*;
 
+struct Retry {
+    ticket: [u8; 32],
+    job: [u8; 32],
+    state: &'static str,
+}
+
+impl Retry {
+    fn parse(ticket: &str, job: &str, state: &str) -> Result<Self, Failure> {
+        Ok(Self {
+            ticket: checks::digest(ticket)?,
+            job: checks::digest(job)?,
+            state: match state {
+                "running" => "running",
+                "fail" => "fail",
+                _ => return Err(Failure::Usage),
+            },
+        })
+    }
+}
+
 struct Job<'a> {
+    attempt: u64,
+    prior: [u8; 32],
+    expected: &'static str,
     id: [u8; 32],
     queue: &'a queue::Queue,
     item: &'a queue::Item,
@@ -51,6 +74,9 @@ impl Job<'_> {
                     Arg::Value(Bytes(self.context())),
                     Arg::Value(Uint(full.attempt)),
                     Arg::Value(Bytes(&full.evidence)),
+                    Arg::Value(Uint(self.attempt - 1)),
+                    Arg::Value(Bytes(&self.prior)),
+                    Arg::Value(Text(self.expected)),
                 ],
             )
         })
@@ -61,7 +87,7 @@ impl Job<'_> {
         let policy = &self.queue.policy;
         write!(
             out,
-            "{} {} {} {} {}:{} {} {} {} {} {} {} {} {} 1 ",
+            "{} {} {} {} {}:{} {} {} {} {} {} {} {} {} {} ",
             Id::Sha256(self.id),
             self.stage(),
             Id::Sha256(p.ticket),
@@ -75,7 +101,8 @@ impl Job<'_> {
             p.tree,
             policy.scope.name(),
             Id::Sha256(policy.suite),
-            Id::Sha256(*self.context())
+            Id::Sha256(*self.context()),
+            self.attempt
         )?;
         match self.prerequisite {
             None => writeln!(out, "0 -")?,
@@ -89,9 +116,10 @@ fn claim(
     admission: &impl Reservations,
     path: &Path,
     suite: &[u8; 32],
+    retry: Option<&Retry>,
     dispatch: impl FnOnce(Job<'_>) -> Result<(), Failure>,
 ) -> Result<(), Failure> {
-    let queue = queue::read(admission, path)?;
+    let queue = queue::select(admission, path, retry.map(|r| &r.ticket))?;
     if &queue.policy.suite != suite {
         return Err(refs::Error::Stale.into());
     }
@@ -104,24 +132,35 @@ fn claim(
             continue;
         };
         let checks = &prepared.checks;
-        let prerequisite = match prepared.state {
-            "unchecked" => None,
-            "await-record"
-                if checks
-                    .record
-                    .as_ref()
-                    .is_some_and(|c| c.state == "unchecked") =>
-            {
+        if matches!(prepared.state, "stale" | "landed" | "approved")
+            || retry.is_some_and(|r| r.ticket != prepared.ticket)
+        {
+            continue;
+        }
+        let expected = retry.map_or("unchecked", |r| r.state);
+        let (selected, prerequisite) = if checks.full.state == expected {
+            (&checks.full, None)
+        } else if let Some(record) = checks
+            .record
+            .as_ref()
+            .filter(|r| r.state == expected && checks.full.state == "pass")
+        {
+            (
+                record,
                 Some(Pass {
                     attempt: checks.full.attempt,
                     evidence: checks.full.evidence.ok_or_else(invalid)?,
-                })
-            }
-            _ => continue,
+                }),
+            )
+        } else {
+            continue;
         };
         let mut id = [0; 32];
         td_primitives::random::fill(&mut id).map_err(|_| io::Error::other("job ID"))?;
         let job = Job {
+            attempt: selected.attempt.checked_add(1).ok_or_else(invalid)?,
+            prior: retry.map_or([0; 32], |r| r.job),
+            expected,
             id,
             queue: &queue,
             item,
@@ -133,6 +172,9 @@ fn claim(
             Err(Failure::Refs(refs::Error::Stale)) => continue,
             Err(e) => return Err(e),
         }
+    }
+    if retry.is_some() {
+        return Err(refs::Error::Stale.into());
     }
     Ok(())
 }
@@ -208,12 +250,29 @@ pub(super) fn run(
     out: impl Write,
 ) -> Result<(), Failure> {
     let first = args.next().ok_or(Failure::Usage)?;
+    if command == "retry-check" {
+        let (Some(ticket), Some(job), Some(state), None) =
+            (args.next(), args.next(), args.next(), args.next())
+        else {
+            return Err(Failure::Usage);
+        };
+        let retry = Retry::parse(arg(&ticket)?, arg(&job)?, arg(&state)?)?;
+        return claim(
+            admission,
+            path,
+            &checks::digest(arg(&first)?)?,
+            Some(&retry),
+            |job| job.write(out).map_err(Failure::CheckStarted),
+        );
+    }
     match (command, args.next(), args.next(), args.next()) {
-        ("claim-check", None, None, None) => {
-            claim(admission, path, &checks::digest(arg(&first)?)?, |job| {
-                job.write(out).map_err(Failure::CheckStarted)
-            })
-        }
+        ("claim-check", None, None, None) => claim(
+            admission,
+            path,
+            &checks::digest(arg(&first)?)?,
+            None,
+            |job| job.write(out).map_err(Failure::CheckStarted),
+        ),
         ("complete-check", Some(verdict), Some(proof), None) => finish(
             path,
             &checks::digest(arg(&first)?)?,

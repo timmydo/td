@@ -355,7 +355,8 @@ command finish_check(name text(211), revision u64, tip text(64), context bytes(3
 }
 
 command claim_check(job bytes(32), ticket bytes(32), epoch bytes(16), suite bytes(32),
-                    stage text(6), context bytes(32), full_attempt u64, full_evidence bytes(32)) for forge {
+                    stage text(6), context bytes(32), full_attempt u64, full_evidence bytes(32),
+                    previous u64, prior_job bytes(32), expected text(10)) for forge {
     require one candidates using by_ticket where ticket = $ticket and epoch = $epoch
         and suite = $suite and
         (($stage = 'full' and context = $context and $full_attempt = 0
@@ -372,11 +373,20 @@ command claim_check(job bytes(32), ticket bytes(32), epoch bytes(16), suite byte
         ($stage = 'full' or exists(select attempt from attempts
             where revision = c.revision and context = c.context and attempt = $full_attempt
                 and latest = true and state = 'pass' and evidence = $full_evidence)) else stale;
-    require none attempts where revision = c.revision and context = $context else stale;
+    require one candidates using by_ticket where ticket = $ticket and
+        ($previous = 0 or ($expected in ('running', 'fail') and
+            exists(select job from check_jobs where revision = c.revision and context = $context
+                and attempt = $previous and job = $prior_job and stage = $stage) and
+            exists(select attempt from attempts where revision = c.revision and context = $context
+                and attempt = $previous and latest = true and state = $expected))) else stale;
+    require none attempts where revision = c.revision and context = $context and attempt > $previous else stale;
+    update attempts set latest = false,
+        state = case when state = 'running' then 'superseded' else state end
+        where revision = c.revision and context = $context and attempt = $previous;
     insert attempts (revision, context, attempt, state)
-        values (c.revision, $context, 1, 'running');
+        values (c.revision, $context, $previous + 1, 'running');
     insert check_jobs (revision, context, attempt, job, ticket, stage)
-        values (c.revision, $context, 1, $job, $ticket, $stage);
+        values (c.revision, $context, $previous + 1, $job, $ticket, $stage);
 }
 
 command complete_check(job bytes(32), epoch bytes(16), verdict text(4), proof bytes(32)) for forge {
@@ -601,6 +611,12 @@ query landed_after(after u64) for forge {
 query queue() for forge {
     select name, submission, tip, decision, disposition, prepared
     from branches where submission > 0 order by key limit 1025 scan 128
+}
+
+query queued_ticket(ticket bytes(32)) for forge {
+    select b.name, b.submission, b.tip, b.decision, b.disposition, b.prepared
+    from candidates as c using by_ticket join branches as b on b.name = c.topic
+    where c.ticket = $ticket and b.submission = c.revision and b.prepared = c.sequence
 }
 
 query queued(revision u64, sequence u64) for forge {

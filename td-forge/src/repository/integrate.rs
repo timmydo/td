@@ -108,7 +108,10 @@ pub(crate) fn run(
         };
         return schedule::prepare(admission, path, arg(&who)?, out);
     }
-    if matches!(command, "claim-check" | "complete-check" | "job-log") {
+    if matches!(
+        command,
+        "retry-check" | "claim-check" | "complete-check" | "job-log"
+    ) {
         return jobs::run(admission, command, path, args, out);
     }
     if command == "queue" {

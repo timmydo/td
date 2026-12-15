@@ -114,6 +114,13 @@ pub(super) struct Queue {
 }
 
 pub(super) fn read(admission: &impl Reservations, path: &Path) -> Result<Queue, Failure> {
+    select(admission, path, None)
+}
+pub(super) fn select(
+    admission: &impl Reservations,
+    path: &Path,
+    ticket: Option<&[u8; 32]>,
+) -> Result<Queue, Failure> {
     connect(|db| {
         Objects::open(path, &db.ready.store_id, false)?;
         db.snapshot(|db| {
@@ -126,7 +133,14 @@ pub(super) fn read(admission: &impl Reservations, path: &Path) -> Result<Queue, 
             })?;
             let main = main.ok_or(Failure::MissingBranch)?;
             let mut items = Vec::new();
-            db.query("queue", &[], |r| {
+            let key;
+            let (query, args): (&str, &[Arg<'_>]) = if let Some(id) = ticket {
+                key = [Arg::Value(Bytes(id))];
+                ("queued_ticket", &key)
+            } else {
+                ("queue", &[])
+            };
+            db.query(query, args, |r| {
                 if items.len() == refs::MAX_BRANCHES {
                     return Err(refs::Error::Limit.into());
                 }

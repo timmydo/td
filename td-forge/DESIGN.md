@@ -885,7 +885,16 @@ Use `job-log REPO TOPIC REV:TIP KEY` for the recorded associations,
 including after the topic moves. Rows are `ATTEMPT JOB TICKET STAGE
 STATE EVIDENCE`. Manual attempts appear only in `check-log`. After
 lost output or a worker outage reconcile with both logs before retrying.
-Use `start-check` to supersede a stranded attempt explicitly.
+For a manual takeover use `start-check`.
+
+To replace a stranded or failed scheduled job, use
+`retry-check REPO SUITE TICKET JOB running|fail`. Supply the current
+ticket and the job and state observed in the log. Require the same
+latest attempt in that state at commit. Never replace a pass or manual
+attempt. Advance the attempt number and return a fresh claim line.
+A previous full job can belong to a displaced ticket only when the
+current ticket uses exactly the same check key. A result check is
+always ticket-specific. A late completion loses to a committed retry.
 
 ### Approval
 

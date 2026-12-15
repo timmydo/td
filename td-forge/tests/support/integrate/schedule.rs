@@ -217,6 +217,9 @@ fn conflict_does_not_displace_a_ticket() {
 const CLAIM: &[&str] = &["claim-check", "repo", SUITE];
 
 fn claim(f: &Fixture, p: &Plan, kind: &str) -> String {
+    claim_with_full(f, p, kind, "1")
+}
+fn claim_with_full(f: &Fixture, p: &Plan, kind: &str, expected_full: &str) -> String {
     let line = f.run(CLAIM);
     let fields: Vec<_> = line.split_ascii_whitespace().collect();
     let [job, stage, ticket, name, pin, source, through, against, result, tree, scope, suite, key, attempt, full, proof]: [&str;
@@ -230,7 +233,7 @@ fn claim(f: &Fixture, p: &Plan, kind: &str) -> String {
     if kind == "full" {
         assert_eq!((full, proof), ("0", "-"));
     } else {
-        assert_eq!((full, proof), ("1", EVIDENCE));
+        assert_eq!((full, proof), (expected_full, EVIDENCE));
     }
     assert_eq!(
         (stage, ticket, name, source, result, suite, attempt),
@@ -274,6 +277,7 @@ fn claims_require_current_epoch_and_recover_lost_output() {
     f.reject(&["complete-check", "repo", job, "pass", "00"]);
     f.db.restore(f.scratch.path());
     assert_eq!(row, f.run(&log));
+    f.reject(&["retry-check", "repo", SUITE, &p.ticket, job, "running"]);
     f.reject(&["complete-check", "repo", job, "pass", EVIDENCE]);
     assert_eq!(f.run(CLAIM), "");
     f.run(PREPARE);
@@ -409,6 +413,7 @@ fn competing_claims_and_displaced_jobs() {
     let output = a + &b;
     let job = output.split_ascii_whitespace().next().unwrap();
     f.run(&["start-check", "repo", TOPIC, &pin, &p.context, "1"]);
+    f.reject(&["retry-check", "repo", SUITE, &p.ticket, job, "running"]);
     f.reject(&["complete-check", "repo", job, "pass", EVIDENCE]);
     assert_eq!(f.run(CLAIM), "");
     f.run(&[
@@ -444,10 +449,113 @@ fn failed_and_manually_started_checks_are_not_retried() {
     let tip = f.submit("one");
     let pin = format!("3:{tip}");
     let p = prepare(&f, &pin, &base, &tip, "0");
-    p.pass(&f, &pin, 0);
+    f.run(&["start-check", "repo", TOPIC, &pin, &p.context, "0"]);
+    f.reject(&["retry-check", "repo", SUITE, &p.ticket, EVIDENCE, "running"]);
+    f.run(&[
+        "finish-check",
+        "repo",
+        TOPIC,
+        &pin,
+        &p.context,
+        "1",
+        "pass",
+        EVIDENCE,
+    ]);
     let job = claim(&f, &p, "record");
     f.run(&["complete-check", "repo", &job, "fail", EVIDENCE]);
     assert!(p.status(&f).starts_with("fail "));
     assert_eq!(f.run(CLAIM), "");
     assert_eq!(f.run(PREPARE), "");
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn retry_compares_the_observed_job_and_state() {
+    let (f, base) = start("sha1", "split");
+    let first = f.submit("one");
+    let pin = format!("3:{first}");
+    let p = prepare(&f, &pin, &base, &first, "0");
+    let job = claim(&f, &p, "full");
+    let retry = ["retry-check", "repo", SUITE, &p.ticket, &job, "running"];
+    f.reject(&["retry-check", "repo", SUITE, &p.ticket, EVIDENCE, "running"]);
+    f.reject(&["retry-check", "repo", SUITE, &p.ticket, &job, "fail"]);
+    let spawn = || {
+        f.command(&retry)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let results = [spawn(), spawn()].map(|child| child.wait_with_output().unwrap());
+    assert_eq!(results.iter().filter(|r| r.status.success()).count(), 1);
+    let line = String::from_utf8(
+        results
+            .into_iter()
+            .find(|r| r.status.success())
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert!(line.ends_with(" 2 0 -\n"));
+    let second = line.split_ascii_whitespace().next().unwrap();
+    assert_ne!(second, job);
+    f.reject(&retry);
+    f.reject(&["complete-check", "repo", &job, "pass", EVIDENCE]);
+    f.run(&["complete-check", "repo", second, "pass", EVIDENCE]);
+    f.reject(&["retry-check", "repo", SUITE, &p.ticket, second, "pass"]);
+    for state in ["running", "fail"] {
+        f.reject(&["retry-check", "repo", SUITE, &p.ticket, second, state]);
+    }
+    let record = claim_with_full(&f, &p, "record", "2");
+    f.run(&["complete-check", "repo", &record, "fail", EVIDENCE]);
+    f.reject(&["retry-check", "repo", SUITE, &p.ticket, &record, "running"]);
+    let row = f.run(&["retry-check", "repo", SUITE, &p.ticket, &record, "fail"]);
+    assert!(row.ends_with(&format!(" 2 2 {EVIDENCE}\n")));
+    let job = row.split_ascii_whitespace().next().unwrap();
+    f.run(&["complete-check", "repo", job, "pass", EVIDENCE]);
+    assert!(p.status(&f).starts_with("pass 2 "));
+    let log = f.run(&["job-log", "repo", TOPIC, &pin, &p.ticket]);
+    assert_eq!(log.lines().count(), 2);
+    assert!(log.contains("record fail") && log.contains("record pass"));
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn stranded_full_job_follows_context_across_clean_replay() {
+    let (f, base) = start("sha256", "split");
+    let tip = f.submit("one");
+    let pin = format!("3:{tip}");
+    let p = prepare(&f, &pin, &base, &tip, "0");
+    let first = claim(&f, &p, "full");
+    advance_main(&f, &base, 5);
+    f.run(PREPARE);
+    let q = latest(&f, &pin);
+    assert_eq!(p.context, q.context);
+    f.reject(&["retry-check", "repo", SUITE, &p.ticket, &first, "running"]);
+    let row = f.run(&["retry-check", "repo", SUITE, &q.ticket, &first, "running"]);
+    assert!(row.contains(&q.ticket) && row.ends_with(" 2 0 -\n"));
+    f.reject(&["complete-check", "repo", &first, "pass", EVIDENCE]);
+    let second = row.split_ascii_whitespace().next().unwrap();
+    assert_eq!(
+        f.run(&["job-log", "repo", TOPIC, &pin, &p.context]),
+        format!(
+            "1 {first} {} full superseded -\n2 {second} {} full running -\n",
+            p.ticket, q.ticket
+        )
+    );
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn split_job_cannot_retry_against_a_new_ticket() {
+    let (f, base) = start("sha1", "split");
+    let tip = f.submit("one");
+    let pin = format!("3:{tip}");
+    let p = prepare(&f, &pin, &base, &tip, "0");
+    p.pass(&f, &pin, 0);
+    let old = claim(&f, &p, "record");
+    let new = prepare(&f, &pin, &base, &tip, "1");
+    let current = claim(&f, &new, "record");
+    f.reject(&["retry-check", "repo", SUITE, &new.ticket, &old, "running"]);
+    f.run(&["complete-check", "repo", &current, "pass", EVIDENCE]);
 }
