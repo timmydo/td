@@ -35,7 +35,35 @@ pub enum Step {
     Wait,
 }
 
+/// Handler and endpoint operations for the end of a window turn.
+pub trait TurnTarget {
+    fn closed(&self) -> bool;
+    fn poll(&mut self, now: u64) -> Result<(), String>;
+    fn receive_paste(&mut self, now: u64, turn: Turn) -> Result<(), String>;
+    fn send_copy(&mut self, now: u64, turn: Turn);
+    fn repeat_key(&mut self, now: u64) -> Result<(), String>;
+    fn schedule_wait(&mut self, now: u64);
+}
+
 impl Turn {
+    /// Any callback may close the window. Check before each step so
+    /// withdrawal or quit takes effect before the next transfer.
+    pub fn finish(self, target: &mut impl TurnTarget, now: u64) -> Result<(), String> {
+        for step in self.steps() {
+            if target.closed() {
+                break;
+            }
+            match step {
+                Step::Poll => target.poll(now)?,
+                Step::Paste => target.receive_paste(now, self)?,
+                Step::Send => target.send_copy(now, self),
+                Step::Repeat => target.repeat_key(now)?,
+                Step::Wait => target.schedule_wait(now),
+            }
+        }
+        Ok(())
+    }
+
     /// Process queued focus, selection and close events before delivery,
     /// but never extend a deadline because the queue stays busy.
     pub fn transfer_due(self, expired: bool) -> bool {
@@ -1350,6 +1378,53 @@ mod tests {
         view.keys.open(Vec::new(), view.frame.surface());
         assert!(!draw(&mut view, &mut display, &mut handler)?);
         assert_eq!((handler.painted, handler.submitted), (4, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn closing_at_any_step_prevents_every_later_step() -> Result<(), String> {
+        struct Target {
+            steps: Vec<Step>,
+            limit: usize,
+        }
+        impl TurnTarget for Target {
+            fn closed(&self) -> bool {
+                self.steps.len() >= self.limit
+            }
+            fn poll(&mut self, now: u64) -> Result<(), String> {
+                assert_eq!(now, 17);
+                self.steps.push(Step::Poll);
+                Ok(())
+            }
+            fn receive_paste(&mut self, now: u64, _: Turn) -> Result<(), String> {
+                assert_eq!(now, 17);
+                self.steps.push(Step::Paste);
+                Ok(())
+            }
+            fn send_copy(&mut self, now: u64, _: Turn) {
+                assert_eq!(now, 17);
+                self.steps.push(Step::Send);
+            }
+            fn repeat_key(&mut self, now: u64) -> Result<(), String> {
+                assert_eq!(now, 17);
+                self.steps.push(Step::Repeat);
+                Ok(())
+            }
+            fn schedule_wait(&mut self, now: u64) {
+                assert_eq!(now, 17);
+                self.steps.push(Step::Wait);
+            }
+        }
+        for turn in [Turn::Idle, Turn::Busy] {
+            for limit in 0..=5 {
+                let mut target = Target {
+                    steps: Vec::new(),
+                    limit,
+                };
+                turn.finish(&mut target, 17)?;
+                assert!(target.steps.into_iter().eq(turn.steps().take(limit)));
+            }
+        }
         Ok(())
     }
 

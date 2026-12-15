@@ -2950,8 +2950,8 @@ presses and repeats independently. A press can change theme or open the
 key list. While the list is open, only movement through it arms repeat,
 and reaching its limit ends repeat. Paused input cancels a due repeat.
 The client drives the repeat clock. Only the physical press callback
-receives the serial. Every turn's end first
-polls the handler at the loop's clock, milliseconds since the loop
+receives the serial. The no_std `Turn::finish` checks for closure
+before each step. It first polls the handler at the loop's clock, milliseconds since the loop
 began, and asks for a withdrawal; then it steps the clipboard transfers,
 which may deliver a paste, and delivers a due repeat. A paste or repeat
 delivered there reaches the handler's next poll a turn later, up to its

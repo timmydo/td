@@ -31,7 +31,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use td_widgets::clipboard::{Access, Callback, Cancel, StartError, Transfers};
-use td_widgets::window::{Action, PointerContext, Presenter, Step, Submission, Turn, View};
+use td_widgets::window::{Action, PointerContext, Presenter, Submission, Turn, TurnTarget, View};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -443,6 +443,28 @@ impl<'h, H: Handler> Window<'h, H> {
         self.board
             .release(Outgoing::cancel, |why| self.handler.notice(why));
     }
+}
+
+impl<H: Handler> TurnTarget for Window<'_, H> {
+    fn closed(&self) -> bool {
+        self.client.closed()
+    }
+
+    fn poll(&mut self, now: u64) -> Result<()> {
+        let flow = self.handler.poll(now);
+        self.after_handler(flow, Ok(()))
+    }
+
+    fn schedule_wait(&mut self, now: u64) {
+        let wait = Turn::wait_ms(
+            self.client.wait_ms(now),
+            self.handler.wait_ms(now),
+            self.board.pending(),
+        );
+        self.client
+            .connection()
+            .set_wait(Duration::from_millis(wait));
+    }
 
     fn receive_paste(&mut self, now: u64, turn: Turn) -> Result<()> {
         match self.board.paste.receive(
@@ -567,31 +589,7 @@ impl<H: Handler> App for Window<'_, H> {
     fn end_turn(&mut self, now: u64, idle: bool) -> Result<()> {
         self.clock = now;
         let turn = if idle { Turn::Idle } else { Turn::Busy };
-        for step in turn.steps() {
-            if self.client.closed() {
-                break;
-            }
-            match step {
-                Step::Poll => {
-                    let flow = self.handler.poll(now);
-                    self.after_handler(flow, Ok(()))?;
-                }
-                Step::Paste => self.receive_paste(now, turn)?,
-                Step::Send => self.send_copy(now, turn),
-                Step::Repeat => self.repeat_key(now)?,
-                Step::Wait => {
-                    let wait = Turn::wait_ms(
-                        self.client.wait_ms(now),
-                        self.handler.wait_ms(now),
-                        self.board.pending(),
-                    );
-                    self.client
-                        .connection()
-                        .set_wait(Duration::from_millis(wait));
-                }
-            }
-        }
-        Ok(())
+        turn.finish(self, now)
     }
 
     fn draw(&mut self) -> Result<()> {
