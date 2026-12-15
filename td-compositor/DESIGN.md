@@ -737,6 +737,11 @@ the public scene described below, at the current desktop geometry up to
 excluded. The card shows the scope of sharing. At most one question is
 outstanding. Its pixels expire after 90 seconds or leave on first collection.
 The reply replaces the input, leaving the prompt open for another question.
+Tab or the opening shortcut pauses input capture and shrinks the prompt
+to a status badge. The same shortcut resumes. Submitted work can finish
+while paused. Ctrl+C copies the answer into the host's text selection.
+Escape ends the session, including its last three successful text
+exchanges. A viewer attaching clears a paused local session.
 
 If a question is canceled and replaced before its fixed launch checks
 in, the same launch handles the replacement. Opening a protected client
@@ -748,12 +753,15 @@ has no capture or input operation. Each connection sends one opcode byte.
 All integers are big endian. After a fixed Agent launch, 1 consumes a
 ten-second launch indication and returns one byte (0 ordinary window,
 1 wake broker, 2 canceled). A simultaneous ordinary launch can consume
-the indication. Opcode 2 collects a live submission once or gets EOF.
+the indication. Opcode 5 collects a live submission once or gets EOF.
 The response holds a u64 request number, 256 zero-padded question bytes,
+three prior question and answer pairs of 256 and 512 zero-padded bytes
+each in chronological order, unused pairs first, then
 u32 width and height and packed RGB. Opcode 4 with that number checks
 that the collected request is still active before dispatch, returning
 one byte, 1 or 0. Opcode 3 takes the number and 512 zero-padded answer
-bytes. Only a matching live prompt accepts a reply. Processing the model
+bytes. Opcode 6 carries a failure in that format and leaves history
+unchanged. Only a matching live prompt accepts a reply. Processing the model
 request belongs to td-agent (its DESIGN.md, "Desktop questions").
 
 The viewer uses F7 and a separate prompt on the remote seat. A local

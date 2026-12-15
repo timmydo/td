@@ -4417,6 +4417,7 @@ impl Scene {
     /// viewport.
     pub(crate) fn clip_allowed(&self) -> bool {
         !self.modal()
+            && self.screenshot.prompt.is_none()
             && self.hint.is_none()
             && self.portal_modal().is_none()
             && self.viewport.is_none()
@@ -4668,7 +4669,7 @@ impl Scene {
         height: usize,
         stride: usize,
     ) -> Result<(), String> {
-        if self.modal() || self.hint.is_some() {
+        if self.modal() || self.screenshot.prompt.is_some() || self.hint.is_some() {
             return self.render_display(frame, width, height, stride);
         }
         let rows = height.min(BAR_HEIGHT);

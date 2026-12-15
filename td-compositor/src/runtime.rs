@@ -6445,11 +6445,9 @@ impl Runtime {
     fn agent_capture_allowed(&self) -> bool {
         self.agent_capture_enabled
             && !self.resume_withholds()
-            && self.scene.portal_modal().is_none()
             && self.desktop.protected == 0
-            && self.dragging.is_none()
             && if self.desktop.prompt.is_some() {
-                self.desktop_available()
+                self.desktop_session_valid()
             } else {
                 !self.scene.private_screen() && !self.desktop.attached
             }
@@ -6463,18 +6461,47 @@ impl Runtime {
     }
 
     fn prompt_action(&mut self, action: ScreenshotAction) -> Result<(), String> {
+        if action == ScreenshotAction::Pause {
+            if let Some(p) = self.prompt_mut() {
+                p.paused = true;
+                p.copied = None;
+            }
+            return Ok(());
+        }
+        if action == ScreenshotAction::CopyAnswer {
+            let answer = self
+                .desktop
+                .prompt
+                .as_ref()
+                .or(self.scene.screenshot.prompt.as_ref())
+                .filter(|p| p.pending.is_none() && p.success)
+                .and_then(|p| crate::allocation::copy_vec(&self.admission, p.answer()).ok());
+            let copied = answer.is_some_and(|bytes| {
+                self.own_selection(
+                    bytes,
+                    OwnedKind::Text,
+                    &["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"],
+                    self.keyboard_target().map(|k| k.client),
+                )
+                .is_ok()
+            });
+            if let Some(p) = self.prompt_mut() {
+                p.copied = Some(copied);
+            }
+            return Ok(());
+        }
         if !self.prompt_mut().is_some_and(|p| p.edit(action)) {
             return Ok(());
         }
         let size = self.desktop_dimensions();
         let (width, height) = (size.width, size.height);
-        let pixels = self
-            .agent_capture_allowed()
-            .then(|| crate::desktop::geometry(width, height, 0))
-            .flatten()
-            .and_then(|_| {
-                crate::allocation::filled_vec(&self.admission, width * height * 4, 0u8).ok()
-            });
+        let pixels = (self.agent_capture_allowed()
+            && self.scene.portal_modal().is_none()
+            && self.dragging.is_none()
+            && (!self.desktop.attached || self.desktop_available()))
+        .then(|| crate::desktop::geometry(width, height, 0))
+        .flatten()
+        .and_then(|_| crate::allocation::filled_vec(&self.admission, width * height * 4, 0u8).ok());
         let Some(mut pixels) = pixels else {
             if let Some(p) = self.prompt_mut() {
                 p.finish(b"Desktop sharing unavailable");
@@ -6540,13 +6567,15 @@ impl Runtime {
                 .is_some_and(|(_, until, pixels)| Instant::now() < *until && pixels.is_some())
     }
 
-    pub(crate) fn take_agent_capture(&mut self) -> Option<(u64, [u8; 256], Capture)> {
+    pub(crate) fn take_agent_capture(
+        &mut self,
+    ) -> Option<(u64, [u8; 256], Capture, [[u8; 768]; 3])> {
         if !self.agent_waiting() {
             return None;
         }
         let p = self.prompt_mut()?;
         let (id, _, pixels) = p.pending.as_mut()?;
-        Some((*id, p.question, pixels.take()?))
+        Some((*id, p.question, pixels.take()?, p.history))
     }
 
     pub(crate) fn agent_live(&mut self, id: u64) -> bool {
@@ -6559,10 +6588,19 @@ impl Runtime {
                 })
     }
 
-    pub(crate) fn answer_agent(&mut self, id: u64, answer: &[u8]) -> Result<(), String> {
+    pub(crate) fn answer_agent(
+        &mut self,
+        id: u64,
+        answer: &[u8],
+        success: bool,
+    ) -> Result<(), String> {
         if self.agent_live(id) {
             if let Some(p) = self.prompt_mut() {
-                p.finish(answer);
+                if success {
+                    p.complete(answer);
+                } else {
+                    p.finish(answer);
+                }
                 if self.desktop.prompt.is_none() {
                     self.repaint()?;
                 }
@@ -6572,16 +6610,28 @@ impl Runtime {
     }
 
     pub(crate) fn asking(&self) -> bool {
-        self.scene.screenshot.prompt.is_some()
+        self.scene
+            .screenshot
+            .prompt
+            .as_ref()
+            .is_some_and(|p| !p.paused)
     }
 
     fn ask_local(&mut self, action: ScreenshotAction) -> Result<bool, String> {
         if action == ScreenshotAction::Ask {
-            if self.scene.modal() || !self.agent_capture_allowed() || self.desktop.attached {
+            if self.scene.modal()
+                || self.scene.portal_modal().is_some()
+                || !self.agent_capture_allowed()
+                || self.desktop.attached
+            {
                 self.input_notice("DESKTOP SHARING UNAVAILABLE")?;
                 return Ok(false);
             }
-            self.scene.screenshot.prompt = Some(crate::screenshot::Prompt::new());
+            self.scene
+                .screenshot
+                .prompt
+                .get_or_insert_with(crate::screenshot::Prompt::new)
+                .paused = false;
             self.cancel_drag_under_overlay();
         } else if action == ScreenshotAction::Cancel {
             self.scene.screenshot.close();
@@ -6601,15 +6651,17 @@ impl Runtime {
     /// is up afterwards, as `help` does, so the adapter routes the next key
     /// to it.
     pub fn screenshot(&mut self, action: ScreenshotAction) -> Result<bool, String> {
-        if self.scene.screenshot.prompt.is_some() {
+        if self.asking() {
             return self.ask_local(action);
         }
         let destination = match action {
             ScreenshotAction::Take => return self.take_screenshot(),
             ScreenshotAction::Ask => return self.ask_local(action),
-            ScreenshotAction::Type(_) | ScreenshotAction::Backspace | ScreenshotAction::Submit => {
-                return Ok(false)
-            }
+            ScreenshotAction::Pause
+            | ScreenshotAction::CopyAnswer
+            | ScreenshotAction::Type(_)
+            | ScreenshotAction::Backspace
+            | ScreenshotAction::Submit => return Ok(false),
             ScreenshotAction::Cancel => {
                 if self.scene.take_chooser().is_some() {
                     self.chooser_closed()?;
@@ -7648,14 +7700,18 @@ impl Runtime {
     // The renderer and device dispatcher keep their existing physical lock.
     // Only the authenticated desktop connection can select this input route.
     fn desktop_available(&self) -> bool {
-        self.desktop.attached
-            && self.desktop.protected == 0
-            && !self.scene.attention_visible()
+        self.desktop_session_valid()
             && self.scene.portal_modal().is_none()
             && !self.scene.launcher_visible()
             && !self.scene.chooser_visible()
             && !self.scene.open_with_visible()
             && !self.scene.help_visible()
+    }
+
+    fn desktop_session_valid(&self) -> bool {
+        self.desktop.attached
+            && self.desktop.protected == 0
+            && !self.scene.attention_visible()
             && !self.resume_withholds()
             && (!self.scene.locked()
                 || self.presented.presented.lock().is_ok_and(|s| {
@@ -7691,8 +7747,11 @@ impl Runtime {
     }
 
     pub(crate) fn attach_desktop(&mut self) -> bool {
-        if self.desktop.attached || self.scene.screenshot.prompt.is_some() {
+        if self.desktop.attached || self.asking() {
             return false;
+        }
+        if self.scene.screenshot.prompt.take().is_some() {
+            let _ = self.repaint();
         }
         self.desktop.paused = false;
         self.desktop.menu_keys = [0; 4];
@@ -7850,10 +7909,14 @@ impl Runtime {
         }))
     }
 
+    fn viewer_asking(&self) -> bool {
+        self.desktop.prompt.as_ref().is_some_and(|p| !p.paused)
+    }
+
     pub(crate) fn desktop_snapshot(&self) -> Option<u64> {
         if !self.desktop_available()
             || self.desktop.launcher.is_some()
-            || self.desktop.prompt.is_some()
+            || self.viewer_asking()
             || self.keyboard_target().is_none()
         {
             return None;
@@ -7892,7 +7955,9 @@ impl Runtime {
     ) -> Result<(), String> {
         let buttons = self.desktop.buttons | self.desktop.menu_buttons;
         let launcher = crate::launcher::Launcher::remote(admission).map_err(|_| String::new())?;
+        let prompt = self.desktop.prompt.take();
         self.release_desktop_input()?;
+        self.desktop.prompt = prompt;
         self.desktop.menu_buttons = buttons;
         self.bump_vm_revision()?;
         self.desktop.launcher = Some(launcher);
@@ -7912,24 +7977,33 @@ impl Runtime {
             Seat::set(&mut self.desktop.menu_keys, key, down);
             return Ok(Some(Reply::Applied));
         }
-        if self.desktop.prompt.is_some()
+        if self.viewer_asking()
             || (down && code == 65 && self.desktop.launcher.is_none() && self.agent_capture_enabled)
         {
-            if self.desktop.prompt.is_none() {
+            if !self.viewer_asking() {
                 let buttons = self.desktop.buttons | self.desktop.menu_buttons;
                 let held = self.desktop.remote_keys;
+                let prompt = self.desktop.prompt.take();
                 self.release_desktop_input()?;
                 self.desktop.menu_buttons = buttons;
                 self.desktop.menu_keys = held;
                 self.bump_vm_revision()?;
-                self.desktop.prompt = Some(crate::screenshot::Prompt::new());
+                self.desktop.prompt = prompt;
+                self.desktop
+                    .prompt
+                    .get_or_insert_with(crate::screenshot::Prompt::new)
+                    .paused = false;
             } else if down {
                 let held = |k| Seat::held(&self.desktop.menu_keys, k);
                 let shift = held(42) || held(54);
                 let ctrl = held(29) || held(97);
                 let alt = held(56) || held(100);
                 let meta = held(125) || held(126);
-                if code == 65 || code == 1 || (ctrl && code == 34) {
+                if code == 65 {
+                    self.prompt_action(ScreenshotAction::Pause)?;
+                } else if ctrl && code == 46 {
+                    self.prompt_action(ScreenshotAction::CopyAnswer)?;
+                } else if code == 1 || (ctrl && code == 34) {
                     self.desktop.prompt = None;
                 } else if !ctrl && !alt && !meta {
                     if let Some(action) = crate::input::prompt_action(code, shift) {
@@ -8082,6 +8156,15 @@ impl Runtime {
         Ok(free_left_press)
     }
 
+    fn release_viewer_controls(&mut self) -> Result<(), String> {
+        let prompt = self.desktop.prompt.take();
+        self.release_desktop_input()?;
+        if self.desktop_session_valid() {
+            self.desktop.prompt = prompt;
+        }
+        Ok(())
+    }
+
     fn release_desktop_input(&mut self) -> Result<(), String> {
         self.desktop.prompt = None;
         self.desktop.launcher = None;
@@ -8111,7 +8194,7 @@ impl Runtime {
     ) -> Result<crate::desktop_wire::Reply<'static>, String> {
         use crate::desktop_wire::{Reply, Request};
         if req == Request::ReleaseAll {
-            self.release_desktop_input()?;
+            self.release_viewer_controls()?;
             return Ok(Reply::Applied);
         }
         if !self.desktop_available() {
@@ -8148,7 +8231,7 @@ impl Runtime {
                 if self.desktop.physical_buttons != 0 || self.dragging.is_some() {
                     return Ok(Reply::Unavailable);
                 }
-                if self.desktop.prompt.is_some()
+                if self.viewer_asking()
                     || self.desktop.launcher.is_some()
                     || self.desktop.menu_buttons != 0
                 {
@@ -9730,7 +9813,7 @@ impl Runtime {
             let paused = !self.desktop_available();
             if paused && !self.desktop.paused {
                 self.bump_vm_revision()?;
-                self.release_desktop_input()?;
+                self.release_viewer_controls()?;
             }
             self.desktop.paused = paused;
         }
@@ -10542,6 +10625,22 @@ mod tests {
     }
 
     #[test]
+    fn desktop_question_evicts_old_answers_and_distinguishes_failure() {
+        let mut prompt = crate::screenshot::Prompt::new();
+        for byte in b'a'..=b'd' {
+            prompt.question[0] = byte;
+            prompt.complete(&[byte]);
+            assert!(prompt.success);
+        }
+        prompt.finish(b"Timed out");
+        assert!(!prompt.success);
+        assert_eq!(
+            prompt.history.map(|turn| (turn[0], turn[256])),
+            [(b'b', b'b'), (b'c', b'c'), (b'd', b'd')]
+        );
+    }
+
+    #[test]
     fn desktop_question_needs_enter_and_drops_on_escape() {
         use std::io::Read;
         use std::os::unix::net::UnixStream;
@@ -10572,12 +10671,12 @@ mod tests {
             response
         };
         assert_eq!(fetch(1), [1]);
-        let response = fetch(2);
+        let response = fetch(5);
         assert_eq!(response[8], b'a');
-        assert_eq!(&response[264..268], &120u32.to_be_bytes());
-        assert_eq!(&response[268..272], &80u32.to_be_bytes());
+        assert_eq!(&response[2568..2572], &120u32.to_be_bytes());
+        assert_eq!(&response[2572..2576], &80u32.to_be_bytes());
         assert_eq!(
-            &response[272..],
+            &response[2576..],
             public
                 .as_chunks::<4>()
                 .0
@@ -10586,12 +10685,28 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert_eq!(fetch(1), [0]);
-        assert!(fetch(2).is_empty());
+        assert!(fetch(5).is_empty());
         let mut rt = runtime.into_inner().unwrap();
         let id = u64::from_be_bytes(response[..8].try_into().unwrap());
-        rt.answer_agent(id + 1, b"stale").unwrap();
+        rt.answer_agent(id + 1, b"stale", true).unwrap();
         assert!(rt.prompt_mut().unwrap().pending.is_some());
-        rt.answer_agent(id, b"answer").unwrap();
+        assert!(!rt.screenshot(ScreenshotAction::Pause).unwrap());
+        assert!(!rt.scene.modal());
+        rt.dragging = Some(Drag {
+            key: SurfaceKey {
+                client: 1,
+                object: 10,
+            },
+            held_by_alt: false,
+            press: (0, 0),
+            escaped: false,
+        });
+        rt.answer_agent(id, b"answer", true).unwrap();
+        rt.dragging = None;
+        assert!(rt.screenshot(ScreenshotAction::Ask).unwrap());
+        assert_eq!(rt.prompt_mut().unwrap().answer(), b"answer");
+        assert_eq!(rt.prompt_mut().unwrap().history[2][0], b'a');
+        assert_eq!(&rt.prompt_mut().unwrap().history[2][256..262], b"answer");
         assert!(rt.prompt_mut().unwrap().pending.is_none());
         rt.screenshot(ScreenshotAction::Type(b'b')).unwrap();
         rt.screenshot(ScreenshotAction::Submit).unwrap();
@@ -10670,12 +10785,33 @@ mod tests {
             queue.program(),
             Some(crate::authority::Program::Agent)
         ));
-        let (id, question, frame) = rt.take_agent_capture().unwrap();
+        let (id, question, frame, _) = rt.take_agent_capture().unwrap();
         assert_eq!(&question[..2], b"cs");
         assert!(frame.pixels == base.pixels);
         assert!(rt.keyboard_snapshot().keys.is_empty());
+        press(&mut rt, 15);
+        assert!(!rt.viewer_asking());
+        rt.desktop_input(&admission, Request::ReleaseAll).unwrap();
+        assert!(rt.agent_live(id));
+        rt.answer_agent(id, b"next prompt", true).unwrap();
+        press(&mut rt, 65);
+        assert!(rt.viewer_asking());
+        rt.clipboard_writer(Some(crate::vm_bridge::start_clipboard_writer().unwrap()));
+        rt.desktop_input(
+            &admission,
+            Request::Key {
+                code: 29,
+                down: true,
+            },
+        )
+        .unwrap();
+        press(&mut rt, 46);
+        assert_eq!(
+            rt.owned_selection.as_ref().unwrap().bytes.as_slice(),
+            b"next prompt"
+        );
         rt.detach_desktop().unwrap();
-        rt.answer_agent(id, b"late").unwrap();
+        rt.answer_agent(id, b"late", true).unwrap();
         assert!(rt.prompt_mut().is_none());
         assert!(rt.scene.locked());
         let lock = lock_surface(Some(&enrolled));

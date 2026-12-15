@@ -850,12 +850,16 @@ empty until it comes, up to the log's bound on a slow link.
 
 **Desktop questions.** On an installed td desktop, tile the relevant
 windows, press Super+A, type a question and press Enter. The compact
-prompt stays open for another question until Escape. Each submission
-stands alone. Enter sends one new picture of the whole visible workspace,
+prompt stays open until Escape. Each submission includes up to three
+prior successful question and answer pairs from this session in memory.
+Enter sends one new picture of the whole visible workspace,
 including the area behind the prompt, to the configured model provider.
 Arrange or hide sensitive content before opening the prompt. No pictures
 are taken between questions. The local prompt owns input while visible.
-Close it to rearrange windows. The remote equivalent is F7 in
+Tab releases input so you can rearrange windows or continue working.
+A small badge shows when an answer arrives. Super+A resumes. Ctrl+C
+copies the current answer explicitly. Escape discards the session.
+The remote equivalent is F7 in
 `td-desktop HOST` over SSH (REMOTE-DESKTOP.md). The remote machine
 supplies the picture, model, key, provider policy and spending account.
 `td-agent --remote HOST` still attaches a conversation window.
@@ -867,7 +871,7 @@ page. With Codex CLI visible in td-term, ask for the next prompt based
 on its last output. There is no mailbox access, browser DOM, terminal
 scrollback, PTY input or automatic submission. Text in those windows
 is untrusted. The model gets a separate instruction and the question,
-with no tools, conversation history, workspace, classifier or automatic
+with no tools, saved chat history, workspace, classifier or automatic
 retry. Only short plain text comes back. The person controls the apps.
 App-specific context and actions would need their own grants.
 
@@ -878,7 +882,7 @@ should wake the broker, using the one-use launch indication in
 td-compositor/DESIGN.md. This wake carries no content and takes over
 no window. The broker reserves one turn against the default model's
 listed prices and all three spending limits, using the maximum desktop
-pixel count divided by 750 plus 1024 input tokens and at most 1024 output
+pixel count divided by 750 plus 6144 input tokens and at most 1024 output
 tokens, capped by the model. The model must support max_tokens. A missing
 model waits for endpoint lookup. A later question retries a failed lookup.
 Two worker slots let a replacement question proceed while a canceled
@@ -886,8 +890,8 @@ request finishes, independently of the model and credit fetcher.
 Each worker collects the question and RGB once, encodes a JPEG in
 memory, checks that the submission is still live and makes one buffered
 Chat Completions request. A picture over the provider byte bound gets
-two lower quality attempts before refusal. It settles against usage as in §5. No picture,
-question or answer enters the clipboard, transcript, picture store or
+two lower quality attempts before refusal. It settles against usage as in §5.
+Only an explicit copy changes the clipboard. No desktop exchange enters the transcript, picture store or
 diagnostic log. Provider handling follows the configured collection
 policy. Closing after dispatch cannot recall a request or undo charges.
 The broker stays alive for outstanding desktop work.

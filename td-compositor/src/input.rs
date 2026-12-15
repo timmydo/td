@@ -53,7 +53,6 @@ const REL_WHEEL: u16 = 8;
 const ABS_X: u16 = 0;
 const ABS_Y: u16 = 1;
 const KEY_ESC: u16 = 1;
-#[cfg(test)]
 const KEY_TAB: u16 = 15;
 const KEY_BRIGHTNESSDOWN: u16 = 224;
 const KEY_BRIGHTNESSUP: u16 = 225;
@@ -721,10 +720,11 @@ impl KeyBindings {
             let control = self.pressed(KEY_LEFTCTRL) || self.pressed(KEY_RIGHTCTRL);
             if self.asking {
                 let meta = self.pressed(KEY_LEFTMETA) || self.pressed(KEY_RIGHTMETA);
-                decision.screenshot = if event.code == KEY_ESC
-                    || (event.code == KEY_G && control)
-                    || (event.code == KEY_A && meta)
-                {
+                decision.screenshot = if event.code == KEY_A && meta {
+                    Some(ScreenshotAction::Pause)
+                } else if event.code == KEY_C && control {
+                    Some(ScreenshotAction::CopyAnswer)
+                } else if event.code == KEY_ESC || (event.code == KEY_G && control) {
                     Some(ScreenshotAction::Cancel)
                 } else if !control
                     && !meta
@@ -3529,6 +3529,7 @@ fn pin_byte(code: u16, shift: bool) -> Option<u8> {
 
 pub(crate) fn prompt_action(code: u16, shift: bool) -> Option<ScreenshotAction> {
     match code {
+        KEY_TAB => Some(ScreenshotAction::Pause),
         KEY_ESC => Some(ScreenshotAction::Cancel),
         KEY_ENTER | KEY_KPENTER => Some(ScreenshotAction::Submit),
         KEY_BACKSPACE => Some(ScreenshotAction::Backspace),

@@ -37,6 +37,8 @@ const MAX_SUFFIX: u32 = 9;
 pub enum ScreenshotAction {
     Take,
     Ask,
+    Pause,
+    CopyAnswer,
     Type(u8),
     Backspace,
     Submit,
@@ -120,6 +122,10 @@ pub(crate) struct Prompt {
     pub question: [u8; 256],
     pub pending: Option<(u64, Instant, Option<Capture>)>,
     answer: [u8; 512],
+    pub history: [[u8; 768]; 3],
+    pub paused: bool,
+    pub copied: Option<bool>,
+    pub success: bool,
 }
 
 impl Prompt {
@@ -128,6 +134,10 @@ impl Prompt {
             question: [0; 256],
             pending: None,
             answer: [0; 512],
+            history: [[0; 768]; 3],
+            paused: false,
+            copied: None,
+            success: false,
         }
     }
 
@@ -135,6 +145,7 @@ impl Prompt {
         if self.pending.is_some() {
             return false;
         }
+        self.copied = None;
         let n = self.question.iter().take_while(|b| **b != 0).count();
         match action {
             ScreenshotAction::Type(byte) if (32..127).contains(&byte) => {
@@ -153,7 +164,27 @@ impl Prompt {
         false
     }
 
+    pub fn answer(&self) -> &[u8] {
+        self.answer.split(|b| *b == 0).next().unwrap_or_default()
+    }
+
+    pub fn complete(&mut self, answer: &[u8]) {
+        let question = self.question;
+        self.finish(answer);
+        if !self.answer().is_empty() {
+            self.success = true;
+            self.history.rotate_left(1);
+            if let Some(turn) = self.history.last_mut() {
+                let (q, a) = turn.split_at_mut(256);
+                q.copy_from_slice(&question);
+                a.copy_from_slice(&self.answer);
+            }
+        }
+    }
+
     pub fn finish(&mut self, answer: &[u8]) {
+        self.copied = None;
+        self.success = false;
         self.pending = None;
         self.question.fill(0);
         self.answer.fill(0);
@@ -167,6 +198,34 @@ impl Prompt {
     }
 
     pub fn paint(&self, frame: &mut [u8], width: usize, height: usize, stride: usize, text: &Text) {
+        if self.paused {
+            let label = if self.pending.is_some() {
+                "TD-AGENT   Working..."
+            } else if self.success {
+                "TD-AGENT   Answer ready"
+            } else if !self.answer().is_empty() {
+                "TD-AGENT   Request failed"
+            } else {
+                "TD-AGENT   Paused"
+            };
+            let w = (Text::width(label) + 24).min(width);
+            let x = width.saturating_sub(w + 10);
+            let y = height.saturating_sub(40);
+            let card = (x, y, w, 30);
+            ui::fill(frame, width, height, stride, card, CARD);
+            ui::border(frame, width, height, stride, card, [0x70, 0xc0, 0xf0, 0]);
+            text.draw(
+                frame,
+                width,
+                height,
+                stride,
+                (x + 12, y + 7),
+                label,
+                ([0xb0, 0xd8, 0xf0, 0], CARD),
+                card,
+            );
+            return;
+        }
         let w = width.saturating_sub(16).min(800);
         let columns = (w.saturating_sub(24) / crate::text::CELL_WIDTH).max(1);
         let trim = |bytes: &[u8]| bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
@@ -176,7 +235,7 @@ impl Prompt {
             .unwrap_or_default();
         let answer = self.answer.get(..trim(&self.answer)).unwrap_or_default();
         let rows = question.len().div_ceil(columns).max(1) + answer.len().div_ceil(columns);
-        let h = (50 + rows * 19).min(height.saturating_sub(16));
+        let h = (65 + rows * 19).min(height.saturating_sub(16));
         let x = width.saturating_sub(w) / 2;
         let y = height.saturating_sub(h + 12);
         let card = (x, y, w, h);
@@ -198,11 +257,20 @@ impl Prompt {
         line(
             0usize,
             if self.pending.is_some() {
-                "TD-AGENT   Waiting for answer...   Esc closes"
+                "TD-AGENT   Waiting for answer..."
             } else {
-                "TD-AGENT   Enter sends entire desktop to model   Esc ends sharing"
+                "TD-AGENT   Enter sends entire desktop and recent chat to model"
             },
             accent,
+        );
+        line(
+            rows + 1,
+            match self.copied {
+                Some(true) => "Answer copied   Tab pauses   Esc ends session",
+                Some(false) => "Copy unavailable   Tab pauses   Esc ends session",
+                None => "Tab pauses   Ctrl+C copies answer   Esc ends session",
+            },
+            [0x98, 0xa8, 0xb8, 0],
         );
         if question.is_empty() {
             line(1, "Ask about this screen...", [0x98, 0xa8, 0xb8, 0]);
@@ -250,7 +318,7 @@ impl Chooser {
     }
 
     pub fn visible(&self) -> bool {
-        self.capture.is_some() || self.prompt.is_some()
+        self.capture.is_some() || self.prompt.as_ref().is_some_and(|p| !p.paused)
     }
 
     pub fn saves(&self) -> bool {
@@ -258,7 +326,7 @@ impl Chooser {
     }
 
     pub fn paint(&self, frame: &mut [u8], width: usize, height: usize, stride: usize, text: &Text) {
-        if let Some(prompt) = &self.prompt {
+        if let Some(prompt) = self.prompt.as_ref().filter(|_| self.capture.is_none()) {
             return prompt.paint(frame, width, height, stride, text);
         }
         if !self.visible() {
@@ -374,8 +442,8 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
             let launch = runtime.lock().map_err(|_| String::new())?.agent_launch();
             return crate::control::write_answer(&mut stream, &[launch], deadline);
         }
-        [2] => {}
-        [3] | [4] => {
+        [5] => {}
+        [3] | [4] | [6] => {
             let mut id = [0; 8];
             stream.read_exact(&mut id).map_err(|_| String::new())?;
             if request == [4] {
@@ -400,14 +468,15 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
                 }
                 rest = rest.get_mut(count..).ok_or_else(String::new)?;
             }
-            return runtime
-                .lock()
-                .map_err(|_| String::new())?
-                .answer_agent(u64::from_be_bytes(id), &answer);
+            return runtime.lock().map_err(|_| String::new())?.answer_agent(
+                u64::from_be_bytes(id),
+                &answer,
+                request == [3],
+            );
         }
         _ => return Ok(()),
     }
-    let Some((id, question, capture)) = runtime
+    let Some((id, question, capture, history)) = runtime
         .lock()
         .map_err(|_| String::new())?
         .take_agent_capture()
@@ -416,6 +485,7 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
     };
     crate::control::write_answer(&mut stream, &id.to_be_bytes(), deadline)?;
     crate::control::write_answer(&mut stream, &question, deadline)?;
+    crate::control::write_answer(&mut stream, history.as_flattened(), deadline)?;
     let (width, height) = (capture.width, capture.height);
     let pixels = capture.into_rgb()?;
     crate::control::write_answer(&mut stream, &(width as u32).to_be_bytes(), deadline)?;
