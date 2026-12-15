@@ -4,8 +4,8 @@ use std::process::{Command, Stdio};
 
 #[derive(PartialEq)]
 pub(super) struct Report {
-    verdict: &'static str,
-    evidence: [u8; 32],
+    pub(super) verdict: &'static str,
+    pub(super) evidence: [u8; 32],
 }
 
 impl Report {

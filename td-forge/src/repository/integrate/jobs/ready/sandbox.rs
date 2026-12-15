@@ -1,0 +1,264 @@
+//! Only the inner process touches Git or invokes ready on submitted code.
+use super::*;
+use std::fs;
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::net::UnixStream;
+use std::process::{Command, Stdio};
+use std::time::Instant;
+
+const BUILDER: &str = "/tools/td-builder";
+const PATH: &str = "/toolchain/bin:/bin:/usr/bin";
+const REJECTED: u8 = 20;
+const RUNTIME: &[&str] = &[
+    "/bin",
+    "/lib",
+    "/lib64",
+    "/usr",
+    "/td/store",
+    "/etc/os-release",
+];
+
+pub(super) struct Run {
+    pub verdict: &'static str,
+    pub output: [u8; 32],
+    pub length: u64,
+    pub millis: u64,
+    pub log: Vec<u8>,
+}
+
+pub(super) fn check(
+    admission: &impl Reservations,
+    config: &Config,
+    dir: &Path,
+    request: &Request<'_>,
+) -> Result<Run, Failure> {
+    let mut request_path = [0; 4096];
+    let path = child_path(dir, "claim", &mut request_path)?;
+    File::create_new(path)?.write_all(request.line.as_bytes())?;
+    let mut home = [0; 4096];
+    let home = child_path(dir, "home", &mut home)?;
+    // Cargo with an empty environment falls back to getpwuid.
+    let mut account = [0; 4096];
+    let passwd = child_path(dir, "passwd", &mut account)?;
+    let meta = dir.metadata()?;
+    writeln!(
+        File::create_new(passwd)?,
+        "builder:x:{}:{}:builder:{}:/bin/sh",
+        meta.uid(),
+        meta.gid(),
+        home.display()
+    )?;
+    let mut cmd = Command::new(&config.builder);
+    cmd.current_dir(dir)
+        .env_clear()
+        .env("PATH", PATH)
+        .env("HOME", home)
+        .stdin(Stdio::null())
+        .args(["host-sandbox", "--no-daemon", "--expose-cwd"]);
+    for path in RUNTIME {
+        if Path::new(path).try_exists()? {
+            cmd.args(["--store-item-at", path, path]);
+        }
+    }
+    cmd.arg("--store-item-at")
+        .arg(passwd)
+        .arg("/etc/passwd")
+        .arg("--store-item-at")
+        .arg(&config.builder)
+        .arg(BUILDER)
+        .arg("--store-item-at")
+        .arg(std::env::current_exe()?)
+        .arg("/tools/td-forge")
+        .arg("--store-item-at")
+        .arg(&config.objects)
+        .arg("/base")
+        .arg("--store-item-at")
+        .arg(&config.sources)
+        .arg("/sources")
+        .arg("--store-item-at")
+        .arg(&config.tools)
+        .arg("/toolchain")
+        .args(["--", "/tools/td-forge", "ready-child"]);
+
+    let (mut reader, writer) = UnixStream::pair()?;
+    cmd.stdout(Stdio::from(OwnedFd::from(writer.try_clone()?)))
+        .stderr(Stdio::from(OwnedFd::from(writer)));
+    let start = Instant::now();
+    let mut child = cmd.spawn()?;
+    drop(cmd);
+    let mut hash = Sha256::new();
+    let read = capture(admission, &mut reader, &mut hash);
+    if read.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    let (length, log) = read?;
+    let verdict = match status.code() {
+        Some(0) => "pass",
+        Some(code) if code == i32::from(REJECTED) => "fail",
+        _ => return Err(io::Error::other("ready sandbox or candidate setup failed").into()),
+    };
+    Ok(Run {
+        verdict,
+        output: hash.finalize(),
+        length,
+        millis: start
+            .elapsed()
+            .as_millis()
+            .try_into()
+            .map_err(|_| invalid())?,
+        log,
+    })
+}
+
+fn capture(
+    admission: &impl Reservations,
+    input: impl Read,
+    hash: &mut Sha256,
+) -> Result<(u64, Vec<u8>), Failure> {
+    let mut log = Vec::new();
+    let mut offset = 0;
+    let mut refused = false;
+    let length = drain(input, hash, |part| {
+        let count = part.len().min(record::LOG - log.len());
+        let (prefix, mut rest) = part.split_at_checked(count).ok_or_else(invalid)?;
+        td_alloc::extend_from_slice_in(admission, &mut log, prefix).map_err(|_| {
+            refused = true;
+            io::Error::from(io::ErrorKind::OutOfMemory)
+        })?;
+        while !rest.is_empty() {
+            let n = rest.len().min(record::LOG - offset);
+            let (chunk, next) = rest.split_at_checked(n).ok_or_else(invalid)?;
+            log.get_mut(offset..offset + n)
+                .ok_or_else(invalid)?
+                .copy_from_slice(chunk);
+            offset = (offset + n) % record::LOG;
+            rest = next;
+        }
+        Ok(())
+    });
+    if refused {
+        return Err(refs::Error::Allocation.into());
+    }
+    let length = length?;
+    log.rotate_left(offset);
+    Ok((length, log))
+}
+
+fn git(args: &[&str]) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir("repo")
+        .args(["-c", "core.hooksPath=/dev/null"])
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1");
+    cmd
+}
+
+fn run_git(args: &[&str]) -> io::Result<()> {
+    if !git(args).status()?.success() {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn verify(expr: &str, expected: &str) -> io::Result<()> {
+    let mut child = git(&["rev-parse", "--verify", expr])
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut buf = [0; 65];
+    let output = buf.get_mut(..expected.len() + 1).ok_or_else(invalid)?;
+    let result = (|| {
+        let mut input = child.stdout.take().ok_or_else(invalid)?;
+        input.read_exact(output)?;
+        crate::require_eof(input)
+    })();
+    if !child.wait()?.success()
+        || result.is_err()
+        || output.strip_suffix(b"\n") != Some(expected.as_bytes())
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+pub(crate) fn child() -> Result<std::process::ExitCode, Failure> {
+    if std::env::var("TD_HOST_SANDBOX").as_deref() != Ok("1")
+        || std::env::current_exe()? != Path::new("/tools/td-forge")
+    {
+        return Err(Failure::Usage);
+    }
+    let mut claim = File::open("claim")?;
+    let mut buf = [0; pull::HEADER];
+    let data = buf
+        .get_mut(..usize::try_from(claim.metadata()?.len()).map_err(|_| invalid())?)
+        .ok_or_else(invalid)?;
+    claim.read_exact(data)?;
+    let job = Request::parse(std::str::from_utf8(data).map_err(|_| invalid())?)?;
+    drop(claim);
+    fs::remove_file("claim")?;
+    fs::remove_file("passwd")?;
+    fs::create_dir_all("home/.td")?;
+    std::os::unix::fs::symlink("/sources", "home/.td/sources")?;
+    fs::create_dir("repo")?;
+    let mut object = [0; 48];
+    let object = format_into(
+        &mut object,
+        format_args!("--object-format={}", job.format.name()),
+    )
+    .map_err(|_| invalid())?;
+    run_git(&["init", "-q", "--template=", object, "-b", "main"])?;
+    fs::write("repo/.git/objects/info/alternates", b"/base\n")?;
+    run_git(&["update-ref", MAIN, job.against])?;
+    run_git(&["bundle", "verify", "../candidate.bundle"])?;
+    // Fetch may skip the entire pack if a mirror already knows the tip.
+    run_git(&["bundle", "unbundle", "../candidate.bundle"])?;
+    fs::remove_file("candidate.bundle")?;
+    run_git(&["merge-base", "--is-ancestor", job.against, job.result])?;
+    run_git(&["checkout", "--detach", job.result])?;
+    verify("HEAD", job.result)?;
+    verify("HEAD^{tree}", job.tree)?;
+    if job.prior.is_none() && Path::new("repo/.cargo/config.toml").try_exists()? {
+        fs::create_dir("repo/target")?;
+        fs::create_dir("repo/target/release")?;
+        std::os::unix::fs::symlink(BUILDER, "repo/target/release/td-builder")?;
+    }
+    let mut cmd = Command::new(BUILDER);
+    cmd.env("RUSTC", "/toolchain/bin/rustc");
+    cmd.current_dir("repo")
+        .args(["ready", "--base", job.against]);
+    if job.prior.is_some() {
+        cmd.arg("--record-only");
+    }
+    match cmd.status()?.code() {
+        Some(0) => Ok(std::process::ExitCode::SUCCESS),
+        Some(1) => Ok(std::process::ExitCode::from(REJECTED)),
+        _ => Err(io::Error::other("ready execution failed").into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_hashes_every_byte_and_keeps_the_end() {
+        let alloc = td_alloc::Alloc::UNLIMITED;
+        for len in [
+            0,
+            1,
+            record::LOG - 1,
+            record::LOG,
+            record::LOG + 1,
+            record::LOG * 3 + 53,
+        ] {
+            let data: Vec<_> = (0..len).map(|n| (n % 251) as u8).collect();
+            let mut hash = Sha256::new();
+            let result = capture(&alloc, data.as_slice(), &mut hash);
+            assert!(result.is_ok_and(|(size, log)| size == len as u64
+                && Some(log.as_slice()) == data.get(len.saturating_sub(record::LOG)..)));
+            assert_eq!(hash.finalize(), Sha256::digest(&data));
+        }
+    }
+}

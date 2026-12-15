@@ -28,7 +28,8 @@ can approve and land a ticket there and see mirror progress. A queue
 command prepares submissions and hands checks to an operator-supplied
 bridge. Builders can also connect outbound to request a job. A separate
 command can publish a page of landings to a bound destination. The
-operator provides the isolated runner, timer, login and HTTPS listener.
+operator provides the timer, login and HTTPS listener. The optional
+td runner uses a trusted td-builder and local Git on the worker.
 
 Build from this checkout with stable Rust and Cargo on Linux. The
 repository's test runner needs td-builder for tests. A release build and
@@ -933,6 +934,59 @@ it. An actual failed check is a successful delivery. Transport errors
 leave the attempt running. Inspect the logs before explicit recovery,
 including after a missing or uncertain response. Keep the forge and
 its sockets, publish keys and other submissions away from the worker.
+
+### Optional ready runner
+
+`ready-runner SUITE BUILDER OBJECTS SOURCES TOOLCHAIN SCRATCH REPORTS`
+implements the check transport for candidate and split policies.
+The operator supplies fixed absolute paths to a private worker running
+as an unprivileged development account. Use a trusted, stable td-builder
+executable, a dedicated Git objects directory containing only trusted
+main history through AGAINST, a warmed td source cache, a prepared Rust
+sysroot including Cargo, disk-backed private scratch outside /tmp and
+a separate private directory for retained reports. Include all tools,
+runtime, check rules and reuse policy in the suite digest. Keep the
+inputs stable for the entire exchange. Do not use a Flathub runtime.
+
+The runner checks the claim grammar, suite, prior proof and exact v3
+bundle header. It invokes the trusted builder's Linux `host-sandbox`
+per job, with a new job directory, empty environment apart from fixed
+runtime settings, private home, private /tmp and offline networking.
+Expose the machine's trusted system runtime (/bin, /usr, /lib, /lib64
+/td/store and /etc/os-release where present), a synthetic account for tools that
+clear HOME, the two trusted programs, base objects,
+toolchain and sources read-only. Supply only dedicated input trees.
+Keep personal data, other jobs, shared daemons, transport authority
+and reports outside them. The reusable caches are immutable inputs.
+Each job gets fresh writable build and verdict state. Supervise the
+whole process group, limit resources and clean abandoned scratch
+after fencing dead workers. This shares the worker kernel. Use a
+dedicated build VM when that trust boundary is inappropriate.
+
+Only the inner helper uses Git. Initialize a clean checkout with
+the pinned base, verify and unbundle even an already known tip,
+require descent from the base and verify HEAD and its tree. Run the
+trusted builder's `ready --base AGAINST`, adding `--record-only`
+only for a record job with a verified prior full pass. An exit of
+one means ready did not pass. This includes internal check host
+and provisioning errors which ready also maps to one. Inspect
+the log before attributing a failure to the submission. Refuse
+runner setup failures and abnormal ready exits without a verdict. No host
+fallback is allowed. Discard the workspace before reporting.
+
+Retain each report by its SHA-256 as an immutable file. It begins
+with `td-forge ready 1` and LF, the exact claim line and LF, then
+`VERDICT BUILDER_SHA256 BUNDLE_SHA256 OUTPUT_SHA256 BYTES MILLIS`
+and LF followed by the last 256 KiB or less of combined output.
+Hash and count the entire output stream. Elapsed time covers sandbox
+startup through exit. Treat the log as untrusted bytes. Only the
+trusted outer process creates the response. Prior evidence must
+match the full digest, passing stage, attempt, suite, builder binary,
+topic, revision, tip, source base and selection. On the same ticket
+also require the original main, result and tree. Across tickets the
+forge supplies the original pass only for a clean replay under the
+same check context. A standalone deployment shares the trusted
+report directory between workers. Keep it private and back it up.
 
 ### Unattended review preparation
 
@@ -1898,10 +1952,9 @@ forge. The operator retains and verifies two separate reports.
    on any substantive change or uncertain reuse. Start that retry
    under CONTEXT before proceeding, displacing the previous pass.
 
-Only approve with both passing reports in hand. This is an operator
-attestation. The forge can invoke the operator's check transport.
-It does not launch td, interpret trailers or authenticate a worker
-itself. Do not grant a worker the forge database role. The standalone
+Only approve with both passing reports in hand. A trusted worker
+can use the optional ready runner above. The server delegates
+trailer checks to the worker and authentication to the transport. Do not grant a worker the forge database role. The standalone
 server has no dependency on the builder.
 
 - Preserve the existing branch-as-submission workflow and per-commit

@@ -1,0 +1,184 @@
+//! Optional td policy adapter. Git, build tools and caches stay on the worker.
+use super::*;
+mod record;
+mod sandbox;
+use record::{Record, Request};
+pub(crate) use sandbox::child;
+
+struct Config {
+    builder: OsString,
+    objects: OsString,
+    sources: OsString,
+    tools: OsString,
+    scratch: OsString,
+    reports: File,
+    suite: [u8; 32],
+}
+
+impl Config {
+    fn parse(
+        suite: &std::ffi::OsStr,
+        mut args: impl Iterator<Item = OsString>,
+    ) -> Result<Self, Failure> {
+        let (
+            Some(builder),
+            Some(objects),
+            Some(sources),
+            Some(tools),
+            Some(scratch),
+            Some(reports),
+            None,
+        ) = (
+            args.next(),
+            args.next(),
+            args.next(),
+            args.next(),
+            args.next(),
+            args.next(),
+            args.next(),
+        )
+        else {
+            return Err(Failure::Usage);
+        };
+        for path in [&builder, &objects, &sources, &tools, &scratch, &reports] {
+            if !Path::new(path).is_absolute() || arg(path)?.len() > 1024 {
+                return Err(Failure::Usage);
+            }
+        }
+        let suite = checks::digest(arg(suite)?)?;
+        for dir in [&objects, &sources, &tools, &scratch] {
+            directory(Path::new(dir))?;
+        }
+        // host-sandbox exposes the getcwd path even through a symlink.
+        let scratch = std::fs::canonicalize(scratch)?;
+        if scratch.as_os_str().len() > 1024
+            || scratch.starts_with("/tmp")
+            || scratch
+                .to_str()
+                .is_none_or(|s| s.contains([':', '\n', '\r']))
+        {
+            return Err(Failure::Usage);
+        }
+        Ok(Self {
+            builder,
+            objects,
+            sources,
+            tools,
+            scratch: scratch.into_os_string(),
+            reports: directory(Path::new(&reports))?,
+            suite,
+        })
+    }
+}
+
+fn child_path<'a>(dir: &Path, name: &str, buf: &'a mut [u8; 4096]) -> io::Result<&'a Path> {
+    Ok(Path::new(
+        format_into(
+            buf,
+            format_args!("{}/{name}", dir.to_str().ok_or_else(invalid)?),
+        )
+        .map_err(|_| invalid())?,
+    ))
+}
+
+fn drain(
+    mut input: impl Read,
+    hash: &mut Sha256,
+    mut visit: impl FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<u64> {
+    let mut buf = [0; 16384];
+    let mut len = 0u64;
+    loop {
+        let count = match input.read(&mut buf) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            other => other?,
+        };
+        if count == 0 {
+            return Ok(len);
+        }
+        let part = buf.get(..count).ok_or_else(invalid)?;
+        len = len.checked_add(count as u64).ok_or_else(invalid)?;
+        hash.update(part);
+        visit(part)?;
+    }
+}
+
+fn receive(job: &Request<'_>, dir: &Path, mut input: impl Read) -> Result<[u8; 32], Failure> {
+    let mut buf = [0; 512];
+    let id = |s: &str| Id::from_hex(job.format, s).ok_or_else(invalid);
+    let header =
+        td_git::pack::candidate_header(&mut buf, job.format, id(job.against)?, id(job.result)?)?;
+    let mut raw = [0; 512];
+    let received = raw.get_mut(..header.len()).ok_or_else(invalid)?;
+    input.read_exact(received)?;
+    if received != header.as_bytes() {
+        return Err(invalid().into());
+    }
+    let mut hash = Sha256::new();
+    let mut file = File::create_new(child_path(dir, "candidate.bundle", &mut [0; 4096])?)?;
+    file.write_all(received)?;
+    hash.update(received);
+    let length = drain(
+        input.take(td_git::pack::MAX_PACK as u64 + 1),
+        &mut hash,
+        |part| file.write_all(part),
+    )?;
+    if !(1..=td_git::pack::MAX_PACK as u64).contains(&length) {
+        return Err(invalid().into());
+    }
+    file.flush()?;
+    Ok(hash.finalize())
+}
+
+fn execute(
+    admission: &impl Reservations,
+    config: &Config,
+    job: &Request<'_>,
+    input: impl Read,
+) -> Result<bridge::Report, Failure> {
+    if job.suite != config.suite {
+        return Err(refs::Error::Stale.into());
+    }
+    let mut hash = Sha256::new();
+    let (file, _) = td_fs::open_real_file(Path::new(&config.builder), "builder")?;
+    drain(file, &mut hash, |_| Ok(()))?;
+    let builder = hash.finalize();
+    if let Some((attempt, digest)) = job.prior {
+        let data = record::load(admission, &config.reports, &digest)?;
+        if !Record::parse(&data)?.covers(job, &builder, attempt) {
+            return Err(refs::Error::Stale.into());
+        }
+    }
+    let scratch = td_fs::TempDir::new_in(Path::new(&config.scratch), "forge-ready")?;
+    let bundle = receive(job, scratch.path(), input)?;
+    let run = sandbox::check(admission, config, scratch.path(), job)?;
+    scratch.cleanup()?;
+    let report = record::encode(admission, job, builder, bundle, &run)?;
+    let evidence = record::retain(admission, &config.reports, &report)?;
+    Ok(bridge::Report {
+        verdict: run.verdict,
+        evidence,
+    })
+}
+
+pub(crate) fn runner(
+    admission: &impl Reservations,
+    suite: &std::ffi::OsStr,
+    args: impl Iterator<Item = OsString>,
+    out: impl Write,
+) -> Result<(), Failure> {
+    let config = Config::parse(suite, args)?;
+    let mut input = io::stdin().lock();
+    let mut buf = [0; pull::HEADER];
+    for n in 0..buf.len() {
+        let byte = buf.get_mut(n).ok_or_else(invalid)?;
+        input.read_exact(std::slice::from_mut(byte))?;
+        if *byte == b'\n' {
+            let line =
+                std::str::from_utf8(buf.get(..n).ok_or_else(invalid)?).map_err(|_| invalid())?;
+            let job = Request::parse(line)?;
+            return Ok(execute(admission, &config, &job, input)?.send(job.id, out)?);
+        }
+    }
+    Err(invalid().into())
+}

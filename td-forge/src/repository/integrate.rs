@@ -2,7 +2,7 @@
 use super::*;
 mod builders;
 mod jobs;
-pub(crate) use jobs::worker;
+pub(crate) use jobs::{ready, worker};
 mod land;
 mod mirror;
 mod pool;
