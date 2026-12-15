@@ -34,6 +34,7 @@ fn source_inventory_and_parser_boundary_are_closed() {
         "lib.rs",
         "budget.rs",
         "contributors.rs",
+        "device_data.rs",
         "format.rs",
         "hierarchy.rs",
         "history.rs",

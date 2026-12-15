@@ -536,7 +536,8 @@ image integration. The default invocation opens the Wayland window using
 td-ui, in its pinned outline face or its compiled font. Process controls
 use the desktop caller's existing authority.
 
-The `no_std` td-taskmgr-model library owns measurement parsing, memory
+The `no_std` td-taskmgr-model library owns measurement parsing, bounded device
+records and name validation, memory
 accounting, identity versions, snapshots, history, process trees, search,
 ranking and contributor selection. The host supplies an `IdentityLock`
 backed by its mutex. Poisoning refuses ordinary access and still permits

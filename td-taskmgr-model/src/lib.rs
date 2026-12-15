@@ -13,3 +13,5 @@ pub mod projection;
 pub mod ranking;
 pub mod search;
 pub mod snapshot;
+
+pub mod device_data;

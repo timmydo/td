@@ -7,43 +7,13 @@ use std::io;
 use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-const INTERFACES: usize = 256;
-const DISKS: usize = 1024;
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Name {
-    bytes: [u8; 128],
-    length: usize,
-}
-impl Name {
-    fn new(bytes: &[u8]) -> Option<Self> {
-        if bytes.is_empty()
-            || bytes.len() > 128
-            || bytes == b"."
-            || bytes == b".."
-            || bytes.iter().any(|b| matches!(b, b'/' | 0))
-        {
-            return None;
-        }
-        let mut name = Self {
-            bytes: [0; 128],
-            length: bytes.len(),
-        };
-        name.bytes.get_mut(..bytes.len())?.copy_from_slice(bytes);
-        Some(name)
-    }
-    fn bytes(&self) -> &[u8] {
-        self.bytes.get(..self.length).unwrap_or_default()
-    }
-    fn path(self, path: &mut PathBuf, base: &Path) {
-        path.clear();
-        path.push(base);
-        path.push(std::ffi::OsStr::from_bytes(self.bytes()));
-    }
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Object {
-    pub device: u64,
-    pub inode: u64,
+pub use td_taskmgr_model::device_data::Object;
+use td_taskmgr_model::device_data::{DiskRaw, Name, NetRaw, DISKS, INTERFACES};
+
+fn network_path(name: Name, path: &mut PathBuf, base: &Path) {
+    path.clear();
+    path.push(base);
+    path.push(std::ffi::OsStr::from_bytes(name.bytes()));
 }
 fn object(path: &Path) -> Option<Object> {
     let meta = std::fs::metadata(path).ok()?;
@@ -124,12 +94,6 @@ pub fn default_disk(disks: &[Disk]) -> Option<usize> {
         .map(|(index, _)| index)
 }
 #[derive(Clone, Copy, Debug)]
-struct NetRaw {
-    name: Name,
-    received: u64,
-    sent: u64,
-}
-#[derive(Clone, Copy, Debug)]
 struct NetOld {
     ifindex: u32,
     object: Object,
@@ -137,17 +101,6 @@ struct NetOld {
     received: u64,
     sent: u64,
     time: u64,
-}
-#[derive(Clone, Copy, Debug)]
-struct DiskRaw {
-    name: Name,
-    major: u32,
-    minor: u32,
-    reads: u64,
-    read_sectors: u64,
-    writes: u64,
-    written_sectors: u64,
-    busy_ms: u64,
 }
 #[derive(Clone, Copy, Debug)]
 struct DiskOld {
@@ -279,13 +232,7 @@ impl Devices {
                     .skip(2)
                     .filter(|line| !line.trim_ascii().is_empty())
                 {
-                    let value = parsers::network(line).ok().and_then(|net| {
-                        Some(NetRaw {
-                            name: Name::new(net.name)?,
-                            received: net.received,
-                            sent: net.sent,
-                        })
-                    });
+                    let value = NetRaw::parse(line);
                     if value.is_none_or(|raw| self.net_raw.push(raw).is_err()) {
                         sample.omitted_networks += 1;
                     }
@@ -299,7 +246,7 @@ impl Devices {
             .map_err(io::Error::other)?;
         for raw in self.net_raw.iter().copied() {
             check_cancel()?;
-            raw.name.path(&mut self.path, Path::new("/sys/class/net"));
+            network_path(raw.name, &mut self.path, Path::new("/sys/class/net"));
             let path = &self.path;
             let ifindex = read_number(reader, field_path(&mut self.field, path, "ifindex"))
                 .filter(|n| *n > 0);
@@ -357,18 +304,7 @@ impl Devices {
                     .split(|b| *b == b'\n')
                     .filter(|line| !line.trim_ascii().is_empty())
                 {
-                    let value = parsers::disk(line).ok().and_then(|disk| {
-                        Some(DiskRaw {
-                            name: Name::new(disk.name)?,
-                            major: disk.major,
-                            minor: disk.minor,
-                            reads: disk.reads,
-                            read_sectors: disk.read_sectors,
-                            writes: disk.writes,
-                            written_sectors: disk.written_sectors,
-                            busy_ms: disk.busy_ms,
-                        })
-                    });
+                    let value = DiskRaw::parse(line);
                     if value.is_none_or(|raw| self.disk_raw.push(raw).is_err()) {
                         sample.omitted_disks += 1;
                     }
