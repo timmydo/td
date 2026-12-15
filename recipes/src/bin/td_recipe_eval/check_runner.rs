@@ -1288,12 +1288,15 @@ pub fn application_closure_cli(
 fn catalog_seed_universe() -> Result<Vec<SeedInput>, String> {
     let mut seen = HashSet::new();
     let mut seeds = Vec::new();
-    for (_, recipe) in catalog::all() {
+    // Reuse the stem-sorted catalog. A fresh lookup constructs every
+    // recipe again for each input.
+    let recipes = catalog::all();
+    for (_, recipe) in &recipes {
         if let Some(key) = &recipe.source_input {
             push_seed_input(
                 &mut seeds,
                 &mut seen,
-                seed_input_for_recipe_source(key, &recipe)?,
+                seed_input_for_recipe_source(key, recipe)?,
             );
         }
         // `payload_inputs` walks with the other two: a payload declared as an
@@ -1308,7 +1311,10 @@ fn catalog_seed_universe() -> Result<Vec<SeedInput>, String> {
             .chain(recipe.payload_inputs.iter())
             .flatten()
         {
-            if catalog::lookup(input).is_some() {
+            if recipes
+                .binary_search_by(|(stem, _)| stem.cmp(&input.as_str()))
+                .is_ok()
+            {
                 continue;
             }
             if let Some(seed) = seed_input_for_recipe_input(input)? {
