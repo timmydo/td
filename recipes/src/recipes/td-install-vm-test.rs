@@ -41,12 +41,12 @@ pub fn recipe() -> Recipe {
                 include_str!("../../../td-install/src/installation_consent.rs"),
             ),
             (
-                "{src}/td-install/src/installation_plan.rs",
-                include_str!("../../../td-install/src/installation_plan.rs"),
+                "{src}/td-install-plan/src/installation_plan.rs",
+                include_str!("../../../td-install-plan/src/installation_plan.rs"),
             ),
             (
-                "{src}/td-install/src/installation_protocol.rs",
-                include_str!("../../../td-install/src/installation_protocol.rs"),
+                "{src}/td-install-plan/src/installation_protocol.rs",
+                include_str!("../../../td-install-plan/src/installation_protocol.rs"),
             ),
         ],
     )
@@ -128,6 +128,8 @@ pub fn recipe() -> Recipe {
                 argv.extend([
                     "--extern".into(),
                     "td_json={root}/libtd_json.rlib".into(),
+                    "--extern".into(),
+                    "td_std={root}/libtd_std.rlib".into(),
                     "-L".into(),
                     "dependency={root}".into(),
                 ]);

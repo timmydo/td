@@ -17,6 +17,7 @@ pub fn recipe() -> Recipe {
         .local_source("td-setup")
         .local_source_trees(&[
             "td-install",
+            "td-install-plan",
             "td-fs",
             "td-alloc",
             "td-draw",
@@ -61,6 +62,7 @@ mod tests {
             recipe.local_source_trees,
             Some(vec![
                 "td-install".into(),
+                "td-install-plan".into(),
                 "td-fs".into(),
                 "td-alloc".into(),
                 "td-draw".into(),

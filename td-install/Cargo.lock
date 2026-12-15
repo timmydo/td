@@ -44,9 +44,18 @@ dependencies = [
  "td-fat",
  "td-fido",
  "td-fs",
+ "td-install-plan",
  "td-luks",
  "td-protector",
+ "td-std",
  "td-tpm",
+]
+
+[[package]]
+name = "td-install-plan"
+version = "0.1.0"
+dependencies = [
+ "td-std",
 ]
 
 [[package]]

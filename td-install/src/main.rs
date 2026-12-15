@@ -59,11 +59,11 @@ mod scratch;
 #[path = "inventory.rs"]
 mod inventory;
 
-#[path = "installation_plan.rs"]
+#[path = "../../td-install-plan/src/installation_plan.rs"]
 #[allow(dead_code)]
 mod installation_plan;
 
-#[path = "installation_protocol.rs"]
+#[path = "../../td-install-plan/src/installation_protocol.rs"]
 #[allow(dead_code)]
 mod installation_protocol;
 
@@ -8376,12 +8376,12 @@ mod tests {
         ("inventory.rs", include_str!("inventory.rs"), [].as_slice()),
         (
             "installation_plan.rs",
-            include_str!("installation_plan.rs"),
+            include_str!("../../td-install-plan/src/installation_plan.rs"),
             [].as_slice(),
         ),
         (
             "installation_protocol.rs",
-            include_str!("installation_protocol.rs"),
+            include_str!("../../td-install-plan/src/installation_protocol.rs"),
             [].as_slice(),
         ),
         (

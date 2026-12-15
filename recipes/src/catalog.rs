@@ -728,6 +728,7 @@ mod tests {
                 "td-html",
                 "td-inflate",
                 "td-install",
+                "td-install-plan",
                 "td-jpeg",
                 "td-json",
                 "td-keyboard",

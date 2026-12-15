@@ -1,5 +1,7 @@
 //! Immutable review data, not a device claim, validated source or consent.
 
+use td_std::prelude::*;
+
 /// Input admission ceiling, checked before parsing or allocating fields.
 /// The largest current valid encoding is 1194 bytes.
 pub const MAX_BYTES: usize = 2048;
@@ -422,7 +424,7 @@ impl Mode {
 /// cloning copies a proposal and never creates another authorization.
 ///
 /// ```compile_fail,E0616
-/// fn change(plan: &mut td_install::installation_plan::Plan) {
+/// fn change(plan: &mut td_install_plan::installation_plan::Plan) {
 ///     plan.nonce = [0; 32];
 /// }
 /// ```
@@ -721,7 +723,7 @@ impl<'a> Reader<'a> {
         if count > limit {
             return Err(format!("invalid {} string length", self.1));
         }
-        std::str::from_utf8(self.take(count)?)
+        core::str::from_utf8(self.take(count)?)
             .map_err(|_| format!("invalid {} text encoding", self.1))
     }
     fn optional(&mut self) -> Result<Option<&'a str>, String> {

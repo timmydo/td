@@ -3,6 +3,8 @@
 //! source, establishes eligibility and holds its disk claim itself, and
 //! consent reaches it only from the compositor, never through this channel.
 
+use td_std::prelude::*;
+
 use crate::installation_plan::{
     put_destination, put_settings, read_destination, read_settings, Candidates, Destination, Plan,
     Reader, Settings, Zones, MAX_BYTES, MAX_CANDIDATE_BYTES, MAX_ZONE_BYTES,
@@ -175,7 +177,7 @@ impl PartialEq for RecoveryDigits {
             .iter()
             .zip(other.0.iter())
             .fold(0, |difference, (a, b)| difference | (a ^ b));
-        std::hint::black_box(difference) == 0
+        core::hint::black_box(difference) == 0
     }
 }
 
@@ -192,11 +194,11 @@ impl Drop for RecoveryDigits {
 pub fn scrub(bytes: &mut [u8]) {
     bytes.fill(0);
     // Keep the stores observable so they are not elided before the free.
-    std::hint::black_box(bytes);
+    core::hint::black_box(bytes);
 }
 
-impl std::fmt::Debug for RecoveryDigits {
-    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for RecoveryDigits {
+    fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         out.write_str("RecoveryDigits(..)")
     }
 }

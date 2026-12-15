@@ -27,9 +27,10 @@ const FAT_LIB_RS: &str = include_str!("../../../td-fat/src/lib.rs");
 const TIMEZONES_RS: &str = include_str!("../../../td-install/src/timezones.rs");
 const INVENTORY_RS: &str = include_str!("../../../td-install/src/inventory.rs");
 const REINSTALL_RS: &str = include_str!("../../../td-install/src/reinstall.rs");
-const INSTALLATION_PLAN_RS: &str = include_str!("../../../td-install/src/installation_plan.rs");
+const INSTALLATION_PLAN_RS: &str =
+    include_str!("../../../td-install-plan/src/installation_plan.rs");
 const INSTALLATION_PROTOCOL_RS: &str =
-    include_str!("../../../td-install/src/installation_protocol.rs");
+    include_str!("../../../td-install-plan/src/installation_protocol.rs");
 const INSTALLATION_SERVICE_RS: &str =
     include_str!("../../../td-install/src/installation_service.rs");
 const INSTALLATION_CONSENT_RS: &str =
@@ -220,6 +221,9 @@ pub fn recipe() -> Recipe {
         },
         Step::MkDir {
             path: "{out}/bin".into(),
+        },
+        Step::MkDir {
+            path: "{src}/td-install-plan/src".into(),
         },
         Step::MkDir {
             path: "{src}/td-install/src".into(),
@@ -489,12 +493,12 @@ pub fn recipe() -> Recipe {
             exec: false,
         },
         Step::WriteFile {
-            path: "{src}/td-install/src/installation_plan.rs".into(),
+            path: "{src}/td-install-plan/src/installation_plan.rs".into(),
             content: INSTALLATION_PLAN_RS.into(),
             exec: false,
         },
         Step::WriteFile {
-            path: "{src}/td-install/src/installation_protocol.rs".into(),
+            path: "{src}/td-install-plan/src/installation_protocol.rs".into(),
             content: INSTALLATION_PROTOCOL_RS.into(),
             exec: false,
         },
@@ -689,6 +693,8 @@ pub fn recipe() -> Recipe {
                 "relocation-model=static",
                 "-C",
                 "panic=abort",
+                "--extern",
+                "td_std={root}/libtd_std.rlib",
                 "--extern",
                 "td_fat={root}/libtd_fat.rlib",
                 "--extern",

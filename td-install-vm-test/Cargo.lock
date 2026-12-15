@@ -19,6 +19,7 @@ version = "0.1.0"
 dependencies = [
  "td-fs",
  "td-json",
+ "td-std",
 ]
 
 [[package]]

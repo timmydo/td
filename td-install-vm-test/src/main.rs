@@ -15,10 +15,10 @@ mod encrypted_boot;
 #[path = "../../td-install/src/installation_consent.rs"]
 mod installation_consent;
 #[allow(dead_code, reason = "shared codec; this fixture is its installer")]
-#[path = "../../td-install/src/installation_plan.rs"]
+#[path = "../../td-install-plan/src/installation_plan.rs"]
 mod installation_plan;
 #[allow(dead_code, reason = "shared codec; this fixture is its installer")]
-#[path = "../../td-install/src/installation_protocol.rs"]
+#[path = "../../td-install-plan/src/installation_protocol.rs"]
 mod installation_protocol;
 mod protocol;
 use protocol::*;

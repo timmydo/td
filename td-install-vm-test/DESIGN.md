@@ -43,8 +43,9 @@ terminate the VM at the deadline.
 The complete crate tree is a `local_source` input, declaration-pinned by
 seed/local-source-roster.txt and re-derived live from the checkout on every
 run (`BUILD-CACHE.md` "Local-source staging"). It is not a production system input. The
-recipe writes td-install's three protocol codec files beside that tree, as
-td-authd's recipe writes the consent codec, and the fixture compiles them
+recipe writes the plan and public protocol from td-install-plan and
+the consent codec from td-install beside that tree. It supplies td-std
+for the heap types. The fixture compiles the modules
 through `#[path]`, so it speaks the service's protocols with the service's
 own code.
 

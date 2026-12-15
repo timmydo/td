@@ -10,6 +10,7 @@ clippy-all-targets = true
 
 [dependencies]
 td-json = { path = "../td-json" }
+td-std = { path = "../td-std" }
 
 [dev-dependencies]
 td-fs = { path = "../td-fs" }

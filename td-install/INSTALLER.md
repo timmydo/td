@@ -803,13 +803,12 @@ label values carry a `value:` prefix, and wrapped continuation lines carry
 `| ` and the field name, so they cannot impersonate the page's own field
 headings or missing and present-empty markers. A selected row is only a
 navigation index; the service must still authenticate the source, establish
-eligibility and retain the disk claim. The page uses the pure `td-install`
-library's plan module. Its target recipe stages that sibling source tree and
-its confinement test pins the library's two public modules; outside test
-modules only td-setup's `service` module names the protocol module, the
-setup intake, a socket connection or threads, by any std path, grouped
-import or alias, nor re-exports them, and the window connects only through
-it and the toolkit. The live window lists the service's destinations and
+eligibility and retain the disk claim. The page uses the plan described
+under “Immutable review data”. The recipe stages the same sources
+that the confinement test checks. Only td-setup's `service` module
+may name the protocol module, setup intake, socket connection or
+threads in production. It may not re-export them. The window
+connects only through that module and the toolkit. The live window lists the service's destinations and
 proposes only what the settings step below completes. All wizard views fit
 the compositor's 752-pixel tile within an 800-pixel headless output.
 
@@ -1035,18 +1034,19 @@ activate the service or provide the review/consent sequence.
 
 ## Immutable review data
 
-The `td-install` Rust library exports `installation_plan::{Plan,
+The `no_std` library `td-install-plan` exports `installation_plan::{Plan,
 Destination, DestinationObservation, Settings, Storage, Basis, Candidates,
 Zones}`
 and the `installation_protocol` messages described below. Both are pure data
 prerequisites for the service and UI, with no CLI, device access, filesystem
-access, entropy generation, transport or installation execution. The Cargo
-library is also a target path dependency of td-setup; it exports exactly
-those two modules, as pinned by td-setup's confinement test, which lets only
+access, entropy generation, transport or installation execution. The `td-install`
+library re-exports both modules and provides `server_access` for the
+server console. The td-setup confinement test lets only
 td-setup's `service` module name `installation_protocol`. The formatter
-binary stages the plan and protocol modules separately through `#[path]`,
-for `observe-plan` and `serve`, with its recipe and compiled-file guard
-declaring the sources; its recipe also compiles td-tpm, td-json and
+binary mounts both modules through `#[path]` for `observe-plan`
+and `serve`. Its compiled-file guard checks the same sources the recipe
+stages from td-install-plan. The recipe supplies `td-std` for their
+heap types and compiles td-tpm, td-json and
 td-protector as rlibs for `serve`'s TPM probe and device-bound
 formatting. Each further target
 consumer must declare its source and public API reach in its own recipe

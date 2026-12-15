@@ -28,10 +28,12 @@ path = "src/main.rs"
 # security key over td-fido's disk flows, each an rlib in the recipe.
 [dependencies]
 td-encoding = { path = "../td-encoding" }
+td-install-plan = { path = "../td-install-plan" }
 td-luks = { path = "../td-luks" }
 td-fat = { path = "../td-fat" }
 td-fido = { path = "../td-fido" }
 td-protector = { path = "../td-protector" }
+td-std = { path = "../td-std" }
 td-tpm = { path = "../td-tpm" }
 
 [dev-dependencies]

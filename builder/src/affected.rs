@@ -400,6 +400,11 @@ const TARGET_STATIC_RECIPES: &[(&str, &str)] = &[
     ("td-firstboot/src", "recipes/src/recipes/td-firstboot.rs"),
     ("td-init/src", "recipes/src/recipes/td-init.rs"),
     ("td-install/src", "recipes/src/recipes/td-install.rs"),
+    ("td-install-plan/src", "recipes/src/recipes/td-install.rs"),
+    (
+        "td-install-plan/src",
+        "recipes/src/recipes/td-install-vm-test.rs",
+    ),
     ("td-json/src", "recipes/src/recipes/td-install.rs"),
     ("td-json/src", "recipes/src/recipes/td-boot.rs"),
     ("td-luks/src", "recipes/src/recipes/td-install.rs"),
@@ -1330,7 +1335,7 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
     // runs THAT binary over a real destination — a link regression and a
     // signature written to the wrong offset are both invisible to host cargo.
     if pattern_matches(
-        "td-install/*|td-install/src/*|td-install/Cargo.toml|td-install/Cargo.lock",
+        "td-install/*|td-install/src/*|td-install-plan/*|td-install-plan/src/*|td-install/Cargo.toml|td-install/Cargo.lock",
         p,
     ) {
         sel.add_preflight("cargo-test");
@@ -2322,6 +2327,7 @@ const BOOT_CRATES: &[&str] = &[
     "td-firstboot",
     "td-init",
     "td-install",
+    "td-install-plan",
     "td-install-vm-test",
     "td-json",
     "td-kexec",
@@ -3239,6 +3245,10 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     assert_preflight!("td-svc/src/order.rs", "cargo-test");
     // The UI pair mirrors the target-static crates above. The compositor's sys.rs
     // assertion is the routing guard for its user-approved wl_shm unsafe exception.
+    assert_target!(
+        "td-install-plan/src/installation_protocol.rs",
+        "recipe-checks"
+    );
     assert_preflight!("td-install/src/main.rs", "cargo-test");
     assert_target!("td-install/src/main.rs", "check");
     // `td-install.rs` links this source statically for the target and

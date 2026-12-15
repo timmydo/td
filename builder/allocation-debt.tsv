@@ -1976,6 +1976,13 @@ td-init/src/term.rs	allocating-conversion	2
 td-init/src/term.rs	allocation-macro	12
 td-init/src/zramswap.rs	allocating-conversion	2
 td-init/src/zramswap.rs	allocation-macro	17
+td-install-plan/src/installation_plan.rs	allocating-constructor	5
+td-install-plan/src/installation_plan.rs	allocating-conversion	1
+td-install-plan/src/installation_plan.rs	allocation-macro	7
+td-install-plan/src/installation_plan.rs	unchecked-growth-or-clone	21
+td-install-plan/src/installation_protocol.rs	allocating-constructor	1
+td-install-plan/src/installation_protocol.rs	heap-owner	3
+td-install-plan/src/installation_protocol.rs	unchecked-growth-or-clone	42
 td-install-vm-test/src/admin.rs	allocating-conversion	20
 td-install-vm-test/src/admin.rs	allocation-macro	13
 td-install-vm-test/src/admin.rs	heap-owner	3
@@ -1999,13 +2006,6 @@ td-install/src/device_bound.rs	unchecked-growth-or-clone	1
 td-install/src/installation_consent.rs	allocating-constructor	3
 td-install/src/installation_consent.rs	heap-owner	1
 td-install/src/installation_consent.rs	unchecked-growth-or-clone	27
-td-install/src/installation_plan.rs	allocating-constructor	5
-td-install/src/installation_plan.rs	allocating-conversion	1
-td-install/src/installation_plan.rs	allocation-macro	7
-td-install/src/installation_plan.rs	unchecked-growth-or-clone	21
-td-install/src/installation_protocol.rs	allocating-constructor	1
-td-install/src/installation_protocol.rs	heap-owner	3
-td-install/src/installation_protocol.rs	unchecked-growth-or-clone	42
 td-install/src/installation_service.rs	allocation-macro	1
 td-install/src/installation_service.rs	heap-owner	9
 td-install/src/installation_service.rs	unchecked-growth-or-clone	17
