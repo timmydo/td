@@ -1138,3 +1138,26 @@ fn spread_expressions() {
         ("try{print(...{})}catch(e){print(e.name)};try{new Array(...null)}catch(e){print(e.name)}","TypeError\nTypeError\n"),
     ]);
 }
+
+// §13.15.5 and §14.3.3. Assignment and binding patterns share reads,
+// defaults and closing, including nested abrupt completions.
+#[test]
+fn destructuring() {
+    cases(&[
+        ("let {...r}='ab';let {...s}={x:3};print(r[0],r[1],s.x)", "a b 3\n"),
+        ("let a=[];for(const [k,{x=2}] of [[1,{}],[3,{x:4}]])a.push(()=>k+x);print(a[0](),a[1]())","3 7\n"),
+        ("let it={next(){return {value:[undefined]}},[Symbol.iterator](){return this},return(){print('return');return {}}};try{for(let [a=a] of it){break}}catch(e){print(e.name)}","return\nReferenceError\n"),
+        ("let [a,,b=2,...r]=[1,8,,3,4];const {x:{p=q}={},y=5,...other}={x:{p:7},foo:42};print(a,b,r,p,y,other.foo)", "1 2 3,4 7 5 42\n"),
+        ("let x,y,r; let a=[{a:1},[2,3]]; print(([{a:x},[y,...r]]=a)===a,x,y,r); ([x,y]=[y,x]);print(x,y)", "true 1 2 3\n2 1\n"),
+        ("let k=Symbol(); let o={[k]:1,0:2,__proto__:null,['__proto__']:4,x:5};let {[k]:a,0:b,...r}=o;print(a,b,r[k],r[0],r.__proto__,Object.keys(r))","1 2 undefined undefined 4 __proto__,x\n"),
+        ("let a=5; function f({a=2},[b=a,...r],...{length:c}){let g=()=>b;print(a,g(),r,c)} f({},[,9],3,4);print(f.length,a)", "2 2 9 2\n2 5\n"),
+        ("try{throw {m:[3]}}catch({m:[x],y=x}){ print(y) } let f=([a],{b=()=>a})=>b();print(f([4],{}))", "3\n4\n"),
+        ("let o={}; let k={toString(){print(1);return 'x'}};function dst(){print(2);return o} ({[k]:dst().v=5,...o.r}={get x(){print(3)},y:7});print(o.v,o.r.y)", "1\n2\n3\n5 7\n"),
+        ("let i=0; let o={[Symbol.iterator](){return this},next(){return {done:false,get value(){print('value');return 3}}},return(){print('close');return {}}};let [,x]=o;let []=o;print(x)", "value\nclose\nclose\n3\n"),
+        ("let it={[Symbol.iterator](){return this},next(){return {value:undefined}},return(){print('close');throw 9}};function boom(){throw 7} try{let [x=boom()]=it}catch(e){print(e)}try{let [y]=it}catch(e){print(e)}","close\n7\nclose\n9\n"),
+        ("try{let [a=b,b=3]=[]}catch(e){print(e.name)}try{let {}=null}catch(e){print(e.name)}try{let []={}}catch(e){print(e.name)}","ReferenceError\nTypeError\nTypeError\n"),
+        ("let f;try{let [a=(f=()=>b),b=5]=[]}catch{}print(f());let {x=()=>1}={};print(x.name)","5\nx\n"),
+        ("var s='';for (const [x] in {xy:5,ab:8})s+=x; print(s);var [g,h=g]=[6];print(g,h)", "xa\n6 6\n"),
+        ("let out; function f({a=1},b=()=>a){var a=9;out=b}f({});print(out()); function g([a]){var a; return a} print(g([8]))","1\n8\n"),
+    ]);
+}

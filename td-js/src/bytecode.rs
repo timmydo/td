@@ -185,6 +185,8 @@ opcodes! {
     DefineGetter = [Reg, Reg, Reg],
     DefineSetter = [Reg, Reg, Reg],
     CopyProps = [Reg, Reg],
+    RestProps = [Reg, Reg, Reg],
+    CheckCoercible = [Reg],
     /// A literal's `__proto__: value` (§13.2.5.5).
     SetProtoLiteral = [Reg, Reg],
     GetProp = [Reg, Reg, Name],

@@ -15,6 +15,7 @@
 //! work beyond the tokens it takes and the list it finishes, so a parse
 //! is linear in the source.
 
+mod pattern;
 use crate::ast::{
     AssignOp, Ast, Atom, BinaryOp, DeclKind, Function, FunctionKind, Kind, List, Node, NodeId,
     PropertyKind, Text, UnaryOp, UpdateOp,
@@ -23,6 +24,7 @@ use crate::lexer::{Checkpoint, Goal, Lexer, Options};
 use crate::scope::{AtomInfo, FnCtx, Label, LabelKind, LexKind, LexUndo, NameRec, Scope, VarUndo};
 use crate::syntax_error::{Feature, ParseError, ParseErrorKind as K};
 use crate::token::{Cooked, Part, Punct, Span, Token, TokenKind, Word, WordClass};
+use pattern::Site;
 use td_alloc::{Budget, BudgetError, BudgetVec};
 
 /// How deeply constructs may nest (td-js/DESIGN.md, "Bounded work").
@@ -68,6 +70,7 @@ pub struct Scratch {
     pub(crate) labels: BudgetVec<Label>,
     pub(crate) fns: BudgetVec<FnCtx>,
     pub(crate) params: BudgetVec<NameRec>,
+    pub(crate) covers: BudgetVec<(NodeId, ParseError)>,
     pub(crate) work: Work,
 }
 
@@ -96,6 +99,7 @@ impl Scratch {
             labels: BudgetVec::new(budget)?,
             fns: BudgetVec::new(budget)?,
             params: BudgetVec::new(budget)?,
+            covers: BudgetVec::new(budget)?,
             work: Work::default(),
         })
     }
@@ -129,6 +133,7 @@ impl Scratch {
         self.labels.clear();
         self.fns.clear();
         self.params.clear();
+        self.covers.clear();
         self.work = Work::default();
     }
 }
@@ -181,7 +186,6 @@ pub(crate) fn parse_dynamic(
         trailing_comma: false,
         last_legacy: None,
         lex_strict: options.strict,
-        dup_proto: None,
         statement_body: None,
     };
     let result = parser.script(source.len()).and_then(|root| {
@@ -221,9 +225,6 @@ pub(crate) struct Parser<'a, 's> {
     last_legacy: Option<Span>,
     /// What the lexer was last told about strictness.
     lex_strict: bool,
-    /// A duplicate `__proto__` not yet refused: the literal holding it may
-    /// still turn out to be a pattern.
-    pub(crate) dup_proto: Option<Span>,
     /// The start of the expression statement being parsed where only a
     /// Statement may stand (not a StatementListItem), whose lookahead
     /// refuses `async function` (§14.5).
@@ -342,6 +343,7 @@ pub(crate) struct ObjectState {
     start: u32,
     base: u32,
     proto: bool,
+    cover: Option<ParseError>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -487,9 +489,20 @@ pub(crate) enum Frame {
         start: u32,
         label: Atom,
     },
+    DeclPattern(DeclState),
+    CatchPattern {
+        start: u32,
+        block: NodeId,
+        catch_start: u32,
+    },
+    CoverName {
+        o: ObjectState,
+        key: NodeId,
+        target: NodeId,
+    },
     VarInit {
         d: DeclState,
-        name: Atom,
+        name: NodeId,
         name_start: u32,
     },
     IfTest {
@@ -560,7 +573,7 @@ pub(crate) enum Frame {
         start: u32,
         block: NodeId,
         catch_start: u32,
-        param: Option<Atom>,
+        param: Option<NodeId>,
     },
     Finally {
         start: u32,
@@ -596,6 +609,7 @@ impl Frame {
                 | Frame::Array { .. }
                 | Frame::ObjectSpread { .. }
                 | Frame::PropKey { .. }
+                | Frame::CoverName { .. }
                 | Frame::PropValue { .. }
                 | Frame::Template { .. }
                 | Frame::Param { .. }
@@ -961,11 +975,11 @@ impl Parser<'_, '_> {
                 computed,
             } => {
                 if !computed && self.is_proto(key) {
-                    // Refused only once the literal is known not to cover
-                    // a destructuring pattern (§13.2.5.1): at its
-                    // statement's or concise arrow body's end.
-                    if o.proto && self.dup_proto.is_none() {
-                        self.dup_proto = Some(self.span_of(key));
+                    if o.proto && o.cover.is_none() {
+                        o.cover = Some(ParseError {
+                            kind: K::DuplicateProto,
+                            span: self.span_of(key),
+                        })
                     }
                     o.proto = true;
                 }
@@ -1036,6 +1050,61 @@ impl Parser<'_, '_> {
             Frame::Labeled { start, label } => {
                 self.pop_label()?;
                 self.done(Kind::Labeled { label, body: value }, start)
+            }
+            Frame::CoverName { o, key, target } => {
+                let start = self.start_of(key);
+                let init = self.node_from(
+                    Kind::Assign {
+                        target,
+                        value,
+                        op: AssignOp::Assign,
+                    },
+                    start,
+                )?;
+                self.property(start, PropertyKind::Init, key, init, false)?;
+                self.object_after(o, None)
+            }
+            Frame::DeclPattern(d) => {
+                self.pattern(value, Site::Declaration(d.kind))?;
+                let t = self.peek(DIV)?;
+                if is_punct(&t, Punct::Eq) {
+                    self.bump();
+                    self.push_frame(Frame::VarInit {
+                        d,
+                        name: value,
+                        name_start: self.start_of(value),
+                    })?;
+                    Ok(Step::Start(Want::Assign { no_in: d.in_for }))
+                } else if d.in_for && (is_word(&t, Word::In) || is_word(&t, Word::Of)) {
+                    let decl = self.node(
+                        Kind::Declarator {
+                            name: value,
+                            init: None,
+                        },
+                        self.span_of(value),
+                    )?;
+                    self.s.stack.try_push(decl)?;
+                    self.declaration_end(d)
+                } else {
+                    Self::fail(K::MissingInitializer, self.span_of(value))
+                }
+            }
+            Frame::CatchPattern {
+                start,
+                block,
+                catch_start,
+            } => {
+                self.pattern(value, Site::Catch)?;
+                self.expect(Punct::RParen, DIV)?;
+                self.block(
+                    Frame::CatchBody {
+                        start,
+                        block,
+                        catch_start,
+                        param: Some(value),
+                    },
+                    false,
+                )
             }
             Frame::VarInit {
                 d,
@@ -1582,13 +1651,6 @@ impl Parser<'_, '_> {
 
     /// Takes a BindingIdentifier (§13.1).
     fn binding(&mut self, t: &Token) -> R<Atom> {
-        match t.kind {
-            TokenKind::Name { .. } => {}
-            TokenKind::Punct(Punct::LBracket | Punct::LBrace) => {
-                return Err(Self::not_supported(Feature::Destructuring, t.span))
-            }
-            _ => return Err(self.unexpected(t)),
-        }
         self.check_identifier(t, true)?;
         let atom = self.intern(t)?;
         self.bump();
@@ -1739,14 +1801,19 @@ impl Parser<'_, '_> {
     /// is a name, possibly parenthesized, or a property access outside
     /// an optional chain. An object or array literal before `=` is a
     /// destructuring pattern.
-    fn check_target(&self, target: NodeId, plain: bool) -> R<()> {
+    fn check_target(&mut self, target: NodeId, plain: bool) -> R<()> {
+        if plain && matches!(self.kind(target), Some(Kind::Object(_) | Kind::Array(_))) {
+            return self.pattern(target, Site::Assignment);
+        }
+        self.simple_target(target)
+    }
+
+    fn simple_target(&self, target: NodeId) -> R<()> {
         let span = self.span_of(target);
         let mut id = target;
-        let mut parenthesized = false;
         loop {
             match self.kind(id) {
                 Some(Kind::Paren(inner)) => {
-                    parenthesized = true;
                     id = inner;
                 }
                 Some(Kind::Identifier(atom)) => {
@@ -1758,9 +1825,6 @@ impl Parser<'_, '_> {
                     return Ok(());
                 }
                 Some(Kind::Member { .. } | Kind::Index { .. }) => return Ok(()),
-                Some(Kind::Object(_) | Kind::Array(_)) if plain && !parenthesized => {
-                    return Err(Self::not_supported(Feature::Destructuring, span))
-                }
                 _ => return Self::fail(K::InvalidAssignmentTarget, span),
             }
         }
@@ -1849,6 +1913,12 @@ impl Parser<'_, '_> {
                 start: t.span.start,
             })?;
             let token = self.peek(REGEXP)?;
+            if matches!(
+                token.kind,
+                TokenKind::Punct(Punct::LBracket | Punct::LBrace)
+            ) {
+                return Ok(Step::Start(Want::Primary));
+            }
             let atom = self.binding(&token)?;
             return self.done(Kind::Identifier(atom), token.span.start);
         }
@@ -1877,18 +1947,7 @@ impl Parser<'_, '_> {
                 Some(Kind::Spread { argument, .. }) if i + 1 == params.len => argument,
                 _ => item,
             };
-            let span = self.span_of(target);
-            let atom = match self.kind(target) {
-                Some(Kind::Identifier(atom)) => atom,
-                Some(Kind::Array(_) | Kind::Object(_)) => {
-                    return Err(Self::not_supported(Feature::Destructuring, span))
-                }
-                _ => return Self::fail(K::InvalidArrowParameters, span),
-            };
-            if self.strict() {
-                self.check_strict_binding(atom, span)?;
-            }
-            self.declare_param(atom, span)?;
+            self.pattern(target, Site::Parameter)?;
         }
         Ok(())
     }
@@ -2093,6 +2152,7 @@ impl Parser<'_, '_> {
                     start: t.span.start,
                     base,
                     proto: false,
+                    cover: None,
                 });
             }
             TokenKind::PrivateName { .. } => {
@@ -2167,7 +2227,11 @@ impl Parser<'_, '_> {
             if is_punct(&t, Punct::RBrace) {
                 self.bump();
                 let list = self.finish_list(o.base)?;
-                return self.done(Kind::Object(list), o.start);
+                let node = self.node_from(Kind::Object(list), o.start)?;
+                if let Some(error) = o.cover {
+                    self.s.covers.try_push((node, error))?;
+                }
+                return Ok(Step::Return(Ret::Node(node)));
             }
             if let Some(step) = self.object_property(o, &t)? {
                 return Ok(step);
@@ -2325,7 +2389,18 @@ impl Parser<'_, '_> {
                     return Err(self.unexpected(&t));
                 };
                 self.check_identifier(&ident, false)?;
-                Err(Self::not_supported(Feature::Destructuring, t.span))
+                let Some(Kind::Name(atom)) = self.kind(key) else {
+                    return Err(self.internal());
+                };
+                let target = self.node(Kind::Identifier(atom), ident.span)?;
+                let mut o = o;
+                o.cover.get_or_insert(ParseError {
+                    kind: K::Unexpected,
+                    span: t.span,
+                });
+                self.bump();
+                self.push_frame(Frame::CoverName { o, key, target })?;
+                Ok(Some(Step::Start(Want::Assign { no_in: false })))
             }
             _ => Err(self.unexpected(&t)),
         }
@@ -2699,6 +2774,12 @@ impl Parser<'_, '_> {
             };
             self.push_frame(Frame::Formal { rest })?;
             let token = self.peek(REGEXP)?;
+            if matches!(
+                token.kind,
+                TokenKind::Punct(Punct::LBracket | Punct::LBrace)
+            ) {
+                return Ok(Step::Start(Want::Primary));
+            }
             let atom = self.binding(&token)?;
             return self.done(Kind::Identifier(atom), token.span.start);
         }
@@ -2717,7 +2798,20 @@ impl Parser<'_, '_> {
 
     // ---- statements ----
 
+    // Outer literals can still become patterns after a nested function.
+    pub(crate) fn settle_covers(&mut self) -> R<()> {
+        let base = self.fn_ctx().ok_or_else(|| self.internal())?.covers_base;
+        for &(node, error) in self.s.covers.get(base..).ok_or_else(|| self.internal())? {
+            if !matches!(self.kind(node), Some(Kind::Pattern { .. })) {
+                return Err(error);
+            }
+        }
+        self.s.covers.truncate(base);
+        Ok(())
+    }
+
     fn list_next(&mut self, kind: ListKind, base: u32, prologue: bool) -> R<Step> {
+        self.settle_covers()?;
         let t = self.peek(REGEXP)?;
         let end = match kind {
             ListKind::Script => t.kind == TokenKind::Eof,
@@ -2749,9 +2843,6 @@ impl Parser<'_, '_> {
         stmt: NodeId,
     ) -> R<Step> {
         self.s.stack.try_push(stmt)?;
-        if let Some(span) = self.dup_proto.take() {
-            return Self::fail(K::DuplicateProto, span);
-        }
         if prologue {
             // A directive is an ExpressionStatement that is a string
             // literal alone (§11.2.1).
@@ -3015,12 +3106,17 @@ impl Parser<'_, '_> {
             {
                 return Self::fail(K::LetBinding, t.span);
             }
+            if matches!(t.kind, TokenKind::Punct(Punct::LBracket | Punct::LBrace)) {
+                self.push_frame(Frame::DeclPattern(d))?;
+                return Ok(Step::Start(Want::Primary));
+            }
             let name = self.binding(&t)?;
             match d.kind {
                 DeclKind::Var => self.declare_var(name, t.span)?,
                 DeclKind::Let => self.declare_lexical(name, LexKind::Let, t.span)?,
                 DeclKind::Const => self.declare_lexical(name, LexKind::Const, t.span)?,
             }
+            let name = self.node(Kind::Identifier(name), t.span)?;
             let next = self.peek(DIV)?;
             if is_punct(&next, Punct::Eq) {
                 self.bump();
@@ -3223,12 +3319,18 @@ impl Parser<'_, '_> {
                     if declarators.len != 1 {
                         return Self::fail(K::ForInMultiple, self.span_of(init));
                     }
-                    if let Some(Some(Kind::Declarator { init: Some(_), .. })) =
-                        first.map(|d| self.kind(d))
+                    if let Some(Some(Kind::Declarator {
+                        init: Some(_),
+                        name,
+                    })) = first.map(|d| self.kind(d))
                     {
                         let span = self.span_of(init);
                         return Self::fail(
-                            if !of && kind == DeclKind::Var && !self.strict() {
+                            if !of
+                                && kind == DeclKind::Var
+                                && !self.strict()
+                                && matches!(self.kind(name), Some(Kind::Identifier(_)))
+                            {
                                 K::NotSupported(Feature::AnnexB)
                             } else {
                                 K::ForInInitializer
@@ -3322,9 +3424,17 @@ impl Parser<'_, '_> {
             if is_punct(&self.peek(DIV)?, Punct::LParen) {
                 self.bump();
                 let p = self.peek(DIV)?;
+                if matches!(p.kind, TokenKind::Punct(Punct::LBracket | Punct::LBrace)) {
+                    self.push_frame(Frame::CatchPattern {
+                        start,
+                        block,
+                        catch_start: t.span.start,
+                    })?;
+                    return Ok(Step::Start(Want::Primary));
+                }
                 let atom = self.binding(&p)?;
                 self.declare_lexical(atom, LexKind::CatchParam, p.span)?;
-                param = Some(atom);
+                param = Some(self.node(Kind::Identifier(atom), p.span)?);
                 self.expect(Punct::RParen, DIV)?;
             }
             return self.block(

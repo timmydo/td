@@ -113,15 +113,13 @@ pub(crate) struct FnCtx {
     pub scope: u32,
     pub var_undo_base: u32,
     pub params_base: u32,
+    pub covers_base: usize,
     pub name: Option<NameRec>,
     /// The first duplicate parameter, refused once the code is strict.
     pub duplicate: Option<Span>,
     /// The first legacy escape in a directive, refused by a later "use
     /// strict" (§12.9.4.1).
     pub legacy: Option<Span>,
-    /// The parent's duplicate `__proto__` still pending, which the
-    /// function's own code cannot settle.
-    pub outer_proto: Option<Span>,
 }
 
 impl Parser<'_, '_> {
@@ -192,11 +190,11 @@ impl Parser<'_, '_> {
             breakables: 0,
             scope: u32::try_from(self.s.scopes.len()).map_err(|_| self.too_large())?,
             var_undo_base: u32::try_from(self.s.var_undo.len()).map_err(|_| self.too_large())?,
+            covers_base: self.s.covers.len(),
             params_base: u32::try_from(self.s.params.len()).map_err(|_| self.too_large())?,
             name,
             duplicate: None,
             legacy: None,
-            outer_proto: self.dup_proto.take(),
         };
         self.s.fns.try_push(ctx)?;
         self.open_scope()
@@ -205,18 +203,10 @@ impl Parser<'_, '_> {
     /// Leaves the innermost function, returning its context; the lexer
     /// takes the parent's strictness again.
     pub(crate) fn leave_function(&mut self) -> Result<FnCtx, ParseError> {
+        self.settle_covers()?;
         let Some(ctx) = self.s.fns.last().copied() else {
             return Err(self.internal());
         };
-        // A concise body is no pattern: its duplicate `__proto__` is
-        // refused here (a block body's was at its statement's end).
-        if let Some(span) = self.dup_proto {
-            return Err(ParseError {
-                kind: K::DuplicateProto,
-                span,
-            });
-        }
-        self.dup_proto = ctx.outer_proto;
         while self.s.scopes.len() > ctx.scope as usize {
             self.close_scope()?;
         }

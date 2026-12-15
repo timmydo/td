@@ -391,7 +391,7 @@ impl Engine {
             for i in 1..a.argc {
                 e.charge(host, 1)?;
                 let source = e.arg(a, i)?;
-                e.copy_properties(host, to, source, true)?;
+                e.copy_properties(host, to, source, true, None)?;
             }
             Ok(to.into())
         })
@@ -404,6 +404,7 @@ impl Engine {
         to: ObjRef,
         source: Value,
         assign: bool,
+        excluded: Option<ObjRef>,
     ) -> X<()> {
         if source.is_undefined() || source.is_null() {
             return Ok(());
@@ -416,6 +417,11 @@ impl Engine {
             for j in 0..e.elements_len(keys)? {
                 e.charge(host, 1)?;
                 let key = Engine::key_from_list(e.element(keys, j)?)?;
+                if let Some(set) = excluded {
+                    if !matches!(e.own(set, key)?, Own::None) {
+                        continue;
+                    }
+                }
                 let enumerable = match e.own(from, key)? {
                     Own::None => false,
                     Own::Data(_, attrs) | Own::Accessor(_, _, attrs) => {

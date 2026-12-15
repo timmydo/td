@@ -58,8 +58,8 @@ pub(crate) fn dump(p: &Parsed, id: NodeId) -> String {
             format!("({k}{})", items(p, declarators))
         }
         Kind::Declarator { name, init } => match init {
-            Some(init) => format!("({} {})", atom(p, name), dump(p, init)),
-            None => atom(p, name),
+            Some(init) => format!("({} {})", dump(p, name), dump(p, init)),
+            None => dump(p, name),
         },
         Kind::Empty => "(empty)".into(),
         Kind::Block(l) => format!("(block{})", items(p, l)),
@@ -119,7 +119,7 @@ pub(crate) fn dump(p: &Parsed, id: NodeId) -> String {
         ),
         Kind::Catch { param, body } => format!(
             "(catch {} {})",
-            param.map_or("_".into(), |a| atom(p, a)),
+            param.map_or("_".into(), |a| dump(p, a)),
             dump(p, body)
         ),
         Kind::Switch {
@@ -180,6 +180,17 @@ pub(crate) fn dump(p: &Parsed, id: NodeId) -> String {
             cooked.map_or("<invalid>".into(), |c| format!("{:?}", text(p, c)))
         }
         Kind::TaggedTemplate { tag, quasi } => format!("(tag {} {})", dump(p, tag), dump(p, quasi)),
+        Kind::Pattern {
+            items: l, object, ..
+        } => format!(
+            "({}{})",
+            if object {
+                "object-pattern"
+            } else {
+                "array-pattern"
+            },
+            items(p, l)
+        ),
         Kind::Array(l) => format!("(array{})", items(p, l)),
         Kind::Spread { argument, .. } => format!("(... {})", dump(p, argument)),
         Kind::Hole => "hole".into(),
@@ -320,7 +331,7 @@ fn declaration(p: &Parsed, id: NodeId, out: &mut String) {
         let Kind::Declarator { name, init } = kind(p, d) else {
             panic!("not a declarator");
         };
-        out.push_str(&atom(p, name));
+        expr(p, name, out);
         if let Some(init) = init {
             out.push_str(" = ");
             expr(p, init, out);
@@ -449,7 +460,9 @@ fn stmt(p: &Parsed, id: NodeId, out: &mut String) {
                 };
                 out.push_str(" catch ");
                 if let Some(param) = param {
-                    write!(out, "({}) ", atom(p, param)).unwrap();
+                    out.push('(');
+                    expr(p, param, out);
+                    out.push_str(") ");
                 }
                 stmt(p, body, out);
             }
@@ -564,17 +577,32 @@ fn expr(p: &Parsed, id: NodeId, out: &mut String) {
             expr(p, tag, out);
             expr(p, quasi, out);
         }
-        Kind::Array(l) => {
+        Kind::Pattern {
+            items: l,
+            object: false,
+            ..
+        }
+        | Kind::Array(l) => {
             out.push('[');
-            for e in list(p, l) {
+            let elements = list(p, l);
+            for &e in &elements {
                 if !matches!(kind(p, e), Kind::Hole) {
                     expr(p, e, out);
                 }
-                out.push(',');
+                if !matches!(kind(p, e), Kind::Spread { comma: false, .. })
+                    || elements.last() != Some(&e)
+                {
+                    out.push(',');
+                }
             }
             out.push(']');
         }
-        Kind::Object(l) => {
+        Kind::Pattern {
+            items: l,
+            object: true,
+            ..
+        }
+        | Kind::Object(l) => {
             out.push('{');
             for (i, prop) in list(p, l).into_iter().enumerate() {
                 if i > 0 {
@@ -775,7 +803,7 @@ pub(crate) fn same(a: &Parsed, x: NodeId, b: &Parsed, y: NodeId) -> bool {
             },
         ) => k == j && lists(l, m),
         (K::Declarator { name: n, init: i }, K::Declarator { name: m, init: j }) => {
-            atoms(n, m) && opts(i, j)
+            same(a, n, b, m) && opts(i, j)
         }
         (K::Empty, K::Empty)
         | (K::Debugger, K::Debugger)
@@ -783,6 +811,18 @@ pub(crate) fn same(a: &Parsed, x: NodeId, b: &Parsed, y: NodeId) -> bool {
         | (K::Null, K::Null)
         | (K::Hole, K::Hole)
         | (K::NewTarget, K::NewTarget) => true,
+        (
+            K::Pattern {
+                items: l,
+                object: o,
+                ..
+            },
+            K::Pattern {
+                items: m,
+                object: p,
+                ..
+            },
+        ) => o == p && lists(l, m),
         (K::Block(l), K::Block(m))
         | (K::Array(l), K::Array(m))
         | (K::Object(l), K::Object(m))
@@ -856,7 +896,7 @@ pub(crate) fn same(a: &Parsed, x: NodeId, b: &Parsed, y: NodeId) -> bool {
             },
         ) => same(a, x, b, y) && opts(h, i) && opts(f, g),
         (K::Catch { param: p, body: x }, K::Catch { param: q, body: y }) => {
-            opt_atoms(p, q) && same(a, x, b, y)
+            opts(p, q) && same(a, x, b, y)
         }
         (
             K::Switch {

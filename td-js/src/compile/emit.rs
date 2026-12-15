@@ -150,11 +150,6 @@ enum W {
         src: u32,
         init: bool,
     },
-    /// Stores into an assignment target (an identifier or a member).
-    StoreTarget {
-        target: NodeId,
-        src: u32,
-    },
     Handler {
         start: u32,
         end: u32,
@@ -186,9 +181,15 @@ enum W {
         dst: u32,
     },
     Declare(NodeId, DeclKind),
-    CatchParam {
-        handler: NodeId,
+    Pattern {
+        target: NodeId,
         src: u32,
+        init: bool,
+    },
+    PatternItem {
+        node: NodeId,
+        from: step::Input,
+        init: bool,
     },
     DeleteIn(NodeId, u32),
     /// Returns the register's value, through any `finally` around.
@@ -684,8 +685,8 @@ impl Emitter<'_> {
             return Ok(());
         }
         let mode = match kind {
-            BindKind::Let | BindKind::LexFunction | BindKind::Formal => 1,
-            BindKind::Arguments
+            BindKind::Let | BindKind::LexFunction => 1,
+            BindKind::Arguments | BindKind::Formal
                 if self
                     .an
                     .funcs
@@ -832,6 +833,7 @@ impl Emitter<'_> {
             (rec.node, rec.kind, rec.strict, rec.scope, rec.name_scope);
         let uses_arguments = rec.uses_arguments;
         let param_scope = rec.param_scope;
+        let initialize = rec.initialize;
         self.unit = unit;
         self.func = f;
         self.strict = strict;
@@ -893,8 +895,16 @@ impl Emitter<'_> {
             }
         }
 
-        if param_scope != NONE {
-            self.function_scope(param_scope, ck, uses_arguments)?;
+        self.function_scope(
+            if param_scope == NONE {
+                scope
+            } else {
+                param_scope
+            },
+            ck,
+            uses_arguments,
+        )?;
+        if initialize {
             for (i, &p) in self.ast.list(params).iter().enumerate() {
                 let r = REG_PARAMS + i as u32;
                 self.formal(p, r)?;
@@ -903,7 +913,9 @@ impl Emitter<'_> {
                 }
             }
         }
-        self.function_scope(scope, ck, uses_arguments)?;
+        if param_scope != NONE {
+            self.function_scope(scope, ck, uses_arguments)?;
+        }
 
         // Hoisted functions (§10.2.11 step 36), and a script's globals
         // (§16.1.7).

@@ -57,7 +57,7 @@ pub enum Kind {
         declarators: List,
     },
     Declarator {
-        name: Atom,
+        name: NodeId,
         init: Option<NodeId>,
     },
     Empty,
@@ -107,7 +107,7 @@ pub enum Kind {
     },
     /// A Catch clause; its parameter is optional (§14.15).
     Catch {
-        param: Option<Atom>,
+        param: Option<NodeId>,
         body: NodeId,
     },
     Switch {
@@ -172,6 +172,14 @@ pub enum Kind {
     },
     /// `Property` nodes.
     Object(List),
+    /// Reinterpreted literal. A binding pattern's root records its bound
+    /// identifiers and whether it contains expressions (§8.2, §8.3).
+    Pattern {
+        object: bool,
+        items: List,
+        names: List,
+        expressions: bool,
+    },
     /// A PropertyDefinition: its key is a `Name`, `String`, `Number` or
     /// `BigInt`, or any expression when `computed`.
     Property {

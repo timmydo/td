@@ -236,13 +236,10 @@ fn assignment_targets() {
         err("function f() { new.target = 1; }"),
         K::InvalidAssignmentTarget
     );
-    assert_eq!(err("[a] = b;"), K::NotSupported(Feature::Destructuring));
-    assert_eq!(err("({a} = b);"), K::NotSupported(Feature::Destructuring));
-    assert_eq!(
-        err("for ([a] in b);"),
-        K::NotSupported(Feature::Destructuring)
-    );
-    assert_eq!(err("({a = 1});"), K::NotSupported(Feature::Destructuring));
+    ok("[a] = b;");
+    ok("({a} = b);");
+    ok("for ([a] in b);");
+    assert_eq!(err("({a = 1});"), K::Unexpected);
     // A compound assignment does not destructure.
     assert_eq!(err("[a] += b;"), K::InvalidAssignmentTarget);
     ok("a = 1; a.b = 1; a[b] = 1; (a) = 1; ((a)) = 1; (a.b) = 1; a.b.c++; --a[0];");
@@ -265,12 +262,9 @@ fn arrow_parameters() {
     assert_eq!(err("(a)(b) => 1"), K::InvalidArrowParameters);
     assert_eq!(err("new () => 1"), K::InvalidArrowParameters);
     ok("(a = 1) => 1");
-    assert_eq!(err("({a}) => 1"), K::NotSupported(Feature::Destructuring));
-    assert_eq!(err("([a]) => 1"), K::NotSupported(Feature::Destructuring));
-    assert_eq!(
-        err("({a} = b) => 1"),
-        K::NotSupported(Feature::Destructuring)
-    );
+    ok("({a}) => 1");
+    ok("([a]) => 1");
+    ok("({a} = b) => 1");
     assert_eq!(err("async (a) => 1"), K::NotSupported(Feature::Async));
     assert_eq!(err("async a => 1"), K::NotSupported(Feature::Async));
     assert_eq!(err("async () => 1"), K::NotSupported(Feature::Async));
@@ -348,36 +342,22 @@ fn object_literal_errors() {
     assert_eq!(err("({ this = 1 })"), K::Unexpected);
     assert_eq!(err("({ v\\u0061r = 1 })"), K::EscapedKeyword);
     assert_eq!(strict("({ let = 1 })"), K::StrictReservedWord);
-    assert_eq!(
-        err("({ let = 1 })"),
-        K::NotSupported(Feature::Destructuring)
-    );
-    assert_eq!(err("({ a = 1 })"), K::NotSupported(Feature::Destructuring));
+    assert_eq!(err("({ let = 1 })"), K::Unexpected);
+    assert_eq!(err("({ a = 1 })"), K::Unexpected);
     ok("({__proto__: 1, ['__proto__']: 2})");
     ok("({__proto__: 1, __proto__() {}})");
     ok("({__proto__: 1, get __proto__() {}})");
     ok("({__proto__: 1}); ({__proto__: 2})");
     ok("({__proto__: {__proto__: 1}})");
-    // A literal that covers a pattern is exempt; the pattern is refused
-    // as destructuring instead.
-    let destructuring = K::NotSupported(Feature::Destructuring);
-    assert_eq!(err("({__proto__: a, __proto__: b} = c)"), destructuring);
-    assert_eq!(err("({__proto__: a, __proto__: b}) => 0"), destructuring);
-    assert_eq!(err("[{__proto__: a, __proto__: b}] = c"), destructuring);
-    assert_eq!(
-        err("[{__proto__: a, __proto__: b} = function () { x; }] = y"),
-        destructuring
-    );
-    assert_eq!(
-        err("for ({__proto__: a, __proto__: b} in c);"),
-        destructuring
-    );
+    // A literal that covers a pattern is exempt.
+    ok("({__proto__: a, __proto__: b} = c)");
+    ok("({__proto__: a, __proto__: b}) => 0");
+    ok("[{__proto__: a, __proto__: b}] = c");
+    ok("[{__proto__: a, __proto__: b} = function () { x; }] = y");
+    ok("for ({__proto__: a, __proto__: b} in c);");
     // A function body inside the pattern ends statements of its own,
     // which do not settle the outer literal.
-    assert_eq!(
-        err("({__proto__: a, __proto__: b, c: function () { x; }.d} = y)"),
-        destructuring
-    );
+    ok("({__proto__: a, __proto__: b, c: function () { x; }.d} = y)");
     // Where no pattern can follow, the duplicate is refused.
     assert_eq!(
         err("x => ({__proto__: 1, __proto__: 2})"),
@@ -704,7 +684,6 @@ fn refusals_name_their_feature() {
         ("async function f() {}", Feature::Async),
         ("({async m() {}})", Feature::Async),
         ("for await (a of b);", Feature::Async),
-        ("var [a] = b;", Feature::Destructuring),
         ("import('a')", Feature::Modules),
         ("super.a", Feature::Super),
         ("with (a) b;", Feature::With),
@@ -819,7 +798,6 @@ fn every_error_has_a_message() {
         Feature::Classes,
         Feature::Generators,
         Feature::Async,
-        Feature::Destructuring,
         Feature::Modules,
         Feature::Super,
         Feature::With,
@@ -886,6 +864,8 @@ fn formal_parameter_errors() {
         "function f(async ()=>1){}",
         "function f((class {})){}",
         "function f(a+=class {}){}",
+        "function f(...[a]=1){}",
+        "function f({...a},...[b],){}",
         "function f(x=>{let a;let a;}){}",
     ] {
         assert_eq!(err(src), K::Unexpected, "{src}");
@@ -902,5 +882,47 @@ fn formal_parameter_errors() {
     }
     for src in ["(...a,)=>0", "(...a=b)=>0", "(...async ()=>1)=>0"] {
         assert_eq!(err(src), K::InvalidArrowParameters, "{src}");
+    }
+}
+
+// §13.15.5.1, §14.3.3, §14.15.1 and §15.1.1. Check the cover's
+// interpretation at the target, keeping nested expressions separate.
+#[test]
+fn pattern_errors() {
+    for src in ["for(var [a]=[] in o);", "for(var {a}={} in o);"] {
+        assert_eq!(err(src), K::ForInInitializer, "{src}");
+    }
+    assert_eq!(err("({a=1});function* g(){}"), K::Unexpected);
+    assert_eq!(err("a=>({b=2});function* g(){}"), K::Unexpected);
+    assert_eq!(
+        err("({__proto__:1,__proto__:2});function* g(){}"),
+        K::DuplicateProto
+    );
+    assert_eq!(err("function f([a.b]){}"), K::InvalidAssignmentTarget);
+    ok("({a=1,b=function(){return 3}}=o)");
+    ok("({a=1,b=()=>({x:3})}=o)");
+    for src in [
+        "let [x];",
+        "const {a:b};",
+        "var [o.x]=[];",
+        "let {x:y,y}=o",
+        "let {let}=o",
+        "([a,...b,]=a)",
+        "({...x,y}=o)",
+        "({...{x}}=o)",
+        "let {a(){}}=o",
+        "try{}catch([a]){var a}",
+        "a=>({a=1})",
+        "let {a={b=1}}=o",
+        "function f([a],a){}",
+        "([a,b=3],{a})=>0",
+        "function f([a]){'use strict'}",
+        "({[x]: (a+b)}=o)",
+        "let [...x=y]=[]",
+        "let [a+=1]=[]",
+        "([x?.y]=z)",
+        "'use strict'; let {x:arguments}=o",
+    ] {
+        assert!(parse(src).is_err(), "{src}");
     }
 }

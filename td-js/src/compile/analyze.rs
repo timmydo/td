@@ -85,6 +85,7 @@ pub(crate) struct FuncRec {
     pub scope: u32,
     pub name_scope: u32,
     pub param_scope: u32,
+    pub initialize: bool,
     pub this_b: u32,
     pub new_target_b: u32,
     pub arguments_b: u32,
@@ -134,6 +135,40 @@ pub(crate) fn kind(ast: &Ast, node: NodeId) -> R<Kind> {
     Ok(ast.node(node).ok_or(CompileError::Internal)?.kind)
 }
 
+fn formal_target(ast: &Ast, node: NodeId) -> R<NodeId> {
+    Ok(match kind(ast, node)? {
+        Kind::Assign { target, .. } => target,
+        Kind::Spread { argument, .. } => argument,
+        _ => node,
+    })
+}
+
+fn identifier(ast: &Ast, id: NodeId) -> R<u32> {
+    let Kind::Identifier(atom) = kind(ast, id)? else {
+        return Err(CompileError::Internal);
+    };
+    Ok(atom.0)
+}
+
+fn bound<'a>(ast: &'a Ast, node: &'a NodeId) -> R<&'a [NodeId]> {
+    Ok(match kind(ast, *node)? {
+        Kind::Pattern { names, .. } => ast.list(names),
+        _ => core::slice::from_ref(node),
+    })
+}
+
+fn push_declarators(ast: &Ast, list: crate::ast::List, stack: &mut BudgetVec<Item>) -> R<()> {
+    for &d in ast.list(list).iter().rev() {
+        if let Kind::Declarator { name, init } = kind(ast, d)? {
+            push(stack, Item::Visit(name))?;
+            if let Some(i) = init {
+                push(stack, Item::Visit(i))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn code_kind(kind: FunctionKind) -> CodeKind {
     match kind {
         FunctionKind::Declaration | FunctionKind::Expression => CodeKind::Normal,
@@ -172,7 +207,9 @@ fn push_children(ast: &Ast, node: NodeId, stack: &mut BudgetVec<Item>) -> R<()> 
         Kind::Labeled { body, .. } => kids[0] = Some(body),
         Kind::Template { expressions, .. } => list = expressions,
         Kind::TaggedTemplate { tag, quasi } => kids = [Some(tag), Some(quasi), None, None],
-        Kind::Array(l) | Kind::Object(l) | Kind::Sequence(l) => list = l,
+        Kind::Pattern { items: l, .. } | Kind::Array(l) | Kind::Object(l) | Kind::Sequence(l) => {
+            list = l
+        }
         Kind::Property {
             key,
             value,
@@ -508,6 +545,7 @@ impl Declarer<'_> {
                 scope: NONE,
                 name_scope: NONE,
                 param_scope: NONE,
+                initialize: false,
                 this_b: NONE,
                 new_target_b: NONE,
                 arguments_b: NONE,
@@ -574,32 +612,35 @@ impl Declarer<'_> {
                 let s = self.open()?;
                 get_mut(&mut self.a.funcs, f)?.scope = s;
                 self.cur_scope = s;
-                let split = ast
-                    .list(fun.params)
-                    .iter()
-                    .any(|&p| matches!(ast.node(p).map(|n| n.kind), Some(Kind::Assign { .. })));
+                let mut split = false;
+                let mut initialize = false;
+                for &p in ast.list(fun.params) {
+                    let target = formal_target(ast, p)?;
+                    split |= matches!(kind(ast, p)?, Kind::Assign { .. });
+                    if let Kind::Pattern { expressions, .. } = kind(ast, target)? {
+                        split |= expressions;
+                        initialize = true;
+                    }
+                }
+                initialize |= split;
+                get_mut(&mut self.a.funcs, f)?.initialize = initialize;
                 let mut has_arguments_param = false;
                 for (i, &p) in ast.list(fun.params).iter().enumerate() {
-                    let target = match kind(ast, p)? {
-                        Kind::Assign { target, .. } => target,
-                        Kind::Spread { argument, .. } => argument,
-                        _ => p,
-                    };
-                    let Kind::Identifier(atom) = kind(ast, target)? else {
-                        return Err(CompileError::Internal);
-                    };
-                    has_arguments_param |= atom.0 == self.a.arguments_atom;
-                    let b = self.declare_var(
-                        atom.0,
-                        if split {
-                            BindKind::Formal
-                        } else {
-                            BindKind::Param
-                        },
-                    )?;
-                    let binding = get_mut(&mut self.a.bindings, b)?;
-                    binding.pos = u32::try_from(i).map_err(|_| CompileError::TooLarge)?;
-                    *get_mut(&mut self.a.node_ref, target.0)? = b;
+                    let target = formal_target(ast, p)?;
+                    for &id in bound(ast, &target)? {
+                        let atom = identifier(ast, id)?;
+                        has_arguments_param |= atom == self.a.arguments_atom;
+                        let b = self.declare_var(
+                            atom,
+                            if initialize {
+                                BindKind::Formal
+                            } else {
+                                BindKind::Param
+                            },
+                        )?;
+                        get_mut(&mut self.a.bindings, b)?.pos = i as u32;
+                        *get_mut(&mut self.a.node_ref, id.0)? = b;
+                    }
                 }
                 if ck != CodeKind::Arrow {
                     if !has_arguments_param && self.a.arguments_atom != NONE {
@@ -621,6 +662,8 @@ impl Declarer<'_> {
                     rec.param_scope = s;
                     rec.scope = body;
                     push(stack, Item::EnterBody(body))?;
+                }
+                if initialize {
                     for &p in ast.list(fun.params).iter().rev() {
                         push(stack, Item::Visit(p))?;
                     }
@@ -634,18 +677,17 @@ impl Declarer<'_> {
                     let Kind::Declarator { name, init: _ } = kind(ast, d)? else {
                         return Err(CompileError::Internal);
                     };
-                    let b = match dk {
-                        DeclKind::Var => self.declare_var(name.0, BindKind::Var)?,
-                        DeclKind::Let => self.declare_lexical(name.0, BindKind::Let)?,
-                        DeclKind::Const => self.declare_lexical(name.0, BindKind::Const)?,
-                    };
-                    *get_mut(&mut self.a.node_ref, d.0)? = b;
-                }
-                for &d in ast.list(declarators).iter().rev() {
-                    if let Kind::Declarator { init: Some(i), .. } = kind(ast, d)? {
-                        push(stack, Item::Visit(i))?;
+                    for &id in bound(ast, &name)? {
+                        let atom = identifier(ast, id)?;
+                        let b = match dk {
+                            DeclKind::Var => self.declare_var(atom, BindKind::Var)?,
+                            DeclKind::Let => self.declare_lexical(atom, BindKind::Let)?,
+                            DeclKind::Const => self.declare_lexical(atom, BindKind::Const)?,
+                        };
+                        *get_mut(&mut self.a.node_ref, id.0)? = b;
                     }
                 }
+                push_declarators(ast, declarators, stack)?;
             }
             Kind::Block(list) => {
                 self.enter_block(node, stack)?;
@@ -680,11 +722,23 @@ impl Declarer<'_> {
             }
             Kind::Catch { param, body } => {
                 self.enter_block(node, stack)?;
-                if let Some(p) = param {
-                    let b = self.bind(self.cur_scope, p.0, BindKind::Catch)?;
-                    *get_mut(&mut self.a.node_ref, node.0)? = b;
-                }
                 push(stack, Item::Visit(body))?;
+                if let Some(p) = param {
+                    let pattern = matches!(kind(ast, p)?, Kind::Pattern { .. });
+                    for &id in bound(ast, &p)? {
+                        let b = self.bind(
+                            self.cur_scope,
+                            identifier(ast, id)?,
+                            if pattern {
+                                BindKind::Let
+                            } else {
+                                BindKind::Catch
+                            },
+                        )?;
+                        *get_mut(&mut self.a.node_ref, id.0)? = b;
+                    }
+                    push(stack, Item::Visit(p))?;
+                }
             }
             _ => push_children(ast, node, stack)?,
         }
@@ -874,19 +928,17 @@ fn resolve(
                     if rec.param_scope != NONE {
                         enter(a, rec.param_scope, &mut current, &mut undo)?;
                         push(stack, Item::EnterBody(s))?;
-                        for &p in ast.list(fun.params).iter().rev() {
-                            push(stack, Item::Visit(p))?;
-                        }
                     } else {
                         enter(a, s, &mut current, &mut undo)?;
                     }
-                }
-                Kind::Declaration { declarators, .. } => {
-                    for &d in ast.list(declarators).iter().rev() {
-                        if let Kind::Declarator { init: Some(i), .. } = kind(ast, d)? {
-                            push(stack, Item::Visit(i))?;
+                    if rec.initialize {
+                        for &p in ast.list(fun.params).iter().rev() {
+                            push(stack, Item::Visit(p))?;
                         }
                     }
+                }
+                Kind::Declaration { declarators, .. } => {
+                    push_declarators(ast, declarators, stack)?;
                 }
                 Kind::Block(list) => {
                     push(stack, Item::ExitScope(mark(&undo)?))?;
@@ -924,10 +976,13 @@ fn resolve(
                     push(stack, Item::Cases(node))?;
                     push(stack, Item::Visit(discriminant))?;
                 }
-                Kind::Catch { body, .. } => {
+                Kind::Catch { body, param } => {
                     push(stack, Item::ExitScope(mark(&undo)?))?;
                     enter(a, *get(&a.node_scope, node.0)?, &mut current, &mut undo)?;
                     push(stack, Item::Visit(body))?;
+                    if let Some(p) = param {
+                        push(stack, Item::Visit(p))?;
+                    }
                 }
                 _ => push_children(ast, node, stack)?,
             },

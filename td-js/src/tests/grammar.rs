@@ -344,14 +344,8 @@ fn functions() {
     );
     tree("function f(a = 1) {}");
     tree("function f(...a) {}");
-    assert_eq!(
-        err("function f([a]) {}"),
-        K::NotSupported(Feature::Destructuring)
-    );
-    assert_eq!(
-        err("function f({a}) {}"),
-        K::NotSupported(Feature::Destructuring)
-    );
+    tree("function f([a]) {}");
+    tree("function f({a}) {}");
     assert_eq!(err("class A {}"), K::NotSupported(Feature::Classes));
     assert_eq!(err("(class {})"), K::NotSupported(Feature::Classes));
 }
@@ -370,9 +364,9 @@ fn declarations() {
     assert_eq!(tree("let = 1;"), "(script (expr (= let 1)))");
     assert_eq!(tree("let.a;"), "(script (expr (. let a)))");
     assert_eq!(tree("let in a;"), "(script (expr (in let a)))");
-    assert_eq!(err("let [a] = b;"), K::NotSupported(Feature::Destructuring));
-    assert_eq!(err("let {a} = b;"), K::NotSupported(Feature::Destructuring));
-    assert_eq!(err("var [a] = b;"), K::NotSupported(Feature::Destructuring));
+    tree("let [a] = b;");
+    tree("let {a} = b;");
+    tree("var [a] = b;");
     assert_eq!(err("var a = 1 var b"), K::Unexpected);
     assert_eq!(err("var 1;"), K::Unexpected);
 }
@@ -457,10 +451,7 @@ fn control_statements() {
         tree("try { a } catch (e) { b } finally { c }"),
         "(script (try (block (expr a)) (catch e (block (expr b))) (block (expr c))))"
     );
-    assert_eq!(
-        err("try {} catch ([e]) {}"),
-        K::NotSupported(Feature::Destructuring)
-    );
+    tree("try {} catch ([e]) {}");
     assert_eq!(err("try a; catch (e) {}"), K::Unexpected);
     assert_eq!(tree("throw a;"), "(script (throw a))");
     assert_eq!(

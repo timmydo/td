@@ -160,9 +160,9 @@ The parser takes a Script (§16.1) of the core subset and gives a syntax
 tree: every statement of §14 but `for await` and `with`;
 function declarations and expressions, arrow functions with either
 body, and methods, getters and setters in object literals, each with
-identifier parameters, defaults and rest parameters, and a trailing
-comma where allowed; `var`,
-`let` and `const`; template literals, tagged or not; array literals
+parameters including defaults and rest, and a trailing comma where
+allowed; `var`, `let` and `const`; array and object destructuring
+in declarations, assignments, parameters, loops and catch clauses; template literals, tagged or not; array literals
 with holes, spread in arrays and argument lists, object literals with
 spread and identifier, string, numeric, BigInt
 and computed keys and shorthand properties; every operator of §13 at
@@ -241,9 +241,9 @@ update, `for`-`in` and `for`-`of` targets; arrow parameters through
 CoverParenthesizedExpressionAndArrowParameterList; `**` after a unary
 operator and `??` beside `||` or `&&`; an untagged template's escape
 without a value, a template or a `new` on an optional chain; a
-duplicate `__proto__` (decided at its statement's end or its concise
-arrow body's, since a literal covering a pattern is exempt, so a later
-error in the same statement may be the one reported); accessor
+duplicate `__proto__` or an initialized shorthand in an object literal
+(checked between statements and on leaving a function, after resolving
+patterns in that context); accessor
 parameter counts; two `default` clauses; duplicate and unreachable
 labels and `continue` to a label of no loop; `break`, `continue`,
 `return` and `new.target` outside what admits them; a function or
@@ -258,8 +258,7 @@ scopes and `var`s tells whether a `var` came inside a scope.
 To come, each with the stage that parses it, refused until then as
 "not supported yet" with its span (`Feature`): classes, `super` and
 private names; generators; async functions and arrows, and `for
-await`; destructuring patterns and an object literal's `a = b`;
-modules, `import()` and `import.meta`; the `with`
+await`; modules, `import()` and `import.meta`; the `with`
 statement in sloppy code; and Annex B's syntax: function declarations
 labelled or as an `if` statement's branch, duplicate function
 declarations in a sloppy block, a `var` redeclaring a catch parameter,
@@ -553,6 +552,12 @@ declaration, then `var`s as declared);
 the names `var`s bound are the global record's [[VarNames]], a hidden
 object's keys, so a later script's `let` of one is refused even where
 the property stayed configurable.
+
+Patterns use explicit work stacks in both parser and compiler. The
+parser checks assignment targets and records the bound names of each
+binding pattern. The compiler emits an iterator record and a close
+handler per array pattern. Object rest copies enumerable properties, tracking excluded
+own keys, including symbols, only when there are preceding properties.
 
 Parameter expressions run in a separate scope before the body scope
 opens. Parameters initialize left to right from the incoming registers,

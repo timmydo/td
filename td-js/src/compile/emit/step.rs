@@ -2,6 +2,7 @@
 //! the items that emit them, control transfers through the `finally`
 //! blocks they leave (§14.15.3), and the function's end.
 
+mod pattern;
 use super::{
     anonymous_function, bare, get, len32, push, Ctl, CtlKind, Emitter, FinJump, NameSrc, FIN_JUMPS,
     FIN_NORMAL, FIN_RETURN, FIN_THROW, R, W,
@@ -11,6 +12,7 @@ use crate::bytecode::{Handler, Op, NO_REG, REG_NEW_TARGET, REG_THIS};
 use crate::compile::analyze::{kind, BindKind};
 use crate::compile::emit::Const;
 use crate::compile::{CompileError, NONE};
+pub(super) use pattern::Input;
 
 fn binary_op(op: BinaryOp) -> Option<Op> {
     Some(match op {
@@ -171,7 +173,8 @@ impl Emitter<'_> {
                 self.add(W::FreeTo(base))?;
             }
             W::Store { b, atom, src, init } => self.store(b, atom, src, init)?,
-            W::StoreTarget { target, src } => self.store_target(target, src)?,
+            W::Pattern { target, src, init } => self.pattern(target, src, init)?,
+            W::PatternItem { node, from, init } => self.pattern_item(node, from, init)?,
             W::Handler {
                 start,
                 end,
@@ -233,10 +236,6 @@ impl Emitter<'_> {
             }
             W::Prop { prop, dst } => self.property(prop, dst)?,
             W::Declare(d, dk) => self.declarator(d, dk)?,
-            W::CatchParam { handler, src } => {
-                let b = self.node_ref(handler)?;
-                self.store(b, NONE, src, true)?;
-            }
             W::DeleteIn(n, dst) => self.delete(n, dst)?,
             W::Ret(t) => self.emit_return(t, self.ctl.len())?,
             W::End => {
@@ -639,15 +638,14 @@ impl Emitter<'_> {
                 let Kind::Declarator { name, .. } = kind(self.ast, d)? else {
                     return Err(CompileError::Internal);
                 };
-                let b = self.node_ref(d)?;
-                self.add(W::Store {
-                    b,
-                    atom: name.0,
+                self.add(W::Pattern {
+                    target: name,
                     src: key,
                     init: dk != DeclKind::Var,
                 })?;
             }
-            _ => self.add(W::StoreTarget {
+            _ => self.add(W::Pattern {
+                init: false,
                 target: left,
                 src: key,
             })?,
@@ -734,8 +732,12 @@ impl Emitter<'_> {
             self.add(W::Bind(catch))?;
             self.add_op(Op::Catch, &[t])?;
             self.add(W::Enter(s))?;
-            if param.is_some() {
-                self.add(W::CatchParam { handler: h, src: t })?;
+            if let Some(target) = param {
+                self.add(W::Pattern {
+                    target,
+                    src: t,
+                    init: true,
+                })?;
             }
             self.completion_reset()?;
             self.add(W::Stmt(body))?;
@@ -994,10 +996,8 @@ impl Emitter<'_> {
             Kind::Spread { argument, .. } => argument,
             _ => p,
         };
-        let b = self.node_ref(target)?;
-        self.add(W::Store {
-            b,
-            atom: NONE,
+        self.add(W::Pattern {
+            target,
             src: r,
             init: true,
         })?;
@@ -1008,9 +1008,19 @@ impl Emitter<'_> {
         let Kind::Declarator { name, init } = kind(self.ast, d)? else {
             return Err(CompileError::Internal);
         };
-        let b = self.node_ref(d)?;
         let lexical = dk != DeclKind::Var;
         let base = self.next_reg;
+        let b = self.node_ref(name)?;
+        let Kind::Identifier(name) = kind(self.ast, name)? else {
+            let t = self.temp()?;
+            self.add(W::Expr(init.ok_or(CompileError::Internal)?, t))?;
+            self.add(W::Pattern {
+                target: name,
+                src: t,
+                init: lexical,
+            })?;
+            return self.add(W::FreeTo(base));
+        };
         match init {
             Some(i) => {
                 self.hint(i, 0, NameSrc::Atom(name.0))?;
@@ -1487,6 +1497,14 @@ impl Emitter<'_> {
         let arith = assign_op(op);
         let logical = logical_jump(op);
         match kind(ast, t)? {
+            Kind::Pattern { .. } => {
+                self.add(W::Expr(value, dst))?;
+                self.add(W::Pattern {
+                    target: t,
+                    src: dst,
+                    init: false,
+                })?;
+            }
             Kind::Identifier(atom) => {
                 let b = self.node_ref(t)?;
                 // §13.15.2: named only by an IdentifierRef, which a

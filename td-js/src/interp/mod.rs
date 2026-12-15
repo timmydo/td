@@ -1677,6 +1677,7 @@ impl Engine {
             Op::Call
             | Op::Eval
             | Op::New
+            | Op::RestProps
             | Op::CopyProps
             | Op::IterStart
             | Op::IterStep
@@ -1917,9 +1918,20 @@ impl Engine {
                 };
                 self.array_append(arr, v)?;
             }
-            Op::CopyProps => {
+            Op::CheckCoercible => {
+                let v = self.reg(base, a(0)?)?;
+                if v.is_null() || v.is_undefined() {
+                    return Err(self.type_error("Cannot destructure null or undefined"));
+                }
+            }
+            Op::CopyProps | Op::RestProps => {
                 let dst = self.reg(base, a(0)?)?.object().ok_or_else(fault)?;
-                self.copy_properties(host, dst, self.reg(base, a(1)?)?, false)?;
+                let excluded = if op == Op::RestProps {
+                    Some(self.reg(base, a(2)?)?.object().ok_or_else(fault)?)
+                } else {
+                    None
+                };
+                self.copy_properties(host, dst, self.reg(base, a(1)?)?, false, excluded)?;
             }
             Op::DefineField => {
                 let o = self.reg(base, a(0)?)?;
