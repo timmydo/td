@@ -7,6 +7,7 @@ use td_alloc as allocation;
 pub mod arithmetic;
 pub mod ast;
 pub mod completion;
+pub mod fields;
 pub mod lexer;
 pub mod line_edit;
 pub mod parser;

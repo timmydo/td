@@ -174,6 +174,8 @@ impl Opts {
 
 pub struct Shell {
     pub allowance: ShellAllowance,
+    #[cfg(test)]
+    pub refusal_probe: Option<Arc<AtomicBool>>,
     /// This environment reached its terminal allocation failure.
     pub allocation_refused: bool,
     /// The enclosing command substitution, including while a job redirects stdout.
@@ -486,6 +488,8 @@ impl Shell {
         }
         let mut sh = Shell {
             allowance,
+            #[cfg(test)]
+            refusal_probe: None,
             allocation_refused: false,
             capture: None,
             vars,
@@ -617,6 +621,7 @@ impl Shell {
     pub fn new_for_test() -> Self {
         let mut sh = Shell {
             allowance: ShellAllowance::default(),
+            refusal_probe: None,
             allocation_refused: false,
             capture: None,
             vars: HashMap::new(),
@@ -2260,6 +2265,10 @@ fn run_simple(
 ) -> R<()> {
     let cmdsubst_before = sh.cmdsubst_count;
     let (argv, decl) = expand::expand_command_words(sh, words)?;
+    #[cfg(test)]
+    if argv.first().is_some_and(|word| word == "fail_alloc") {
+        sh.refuse_for_test();
+    }
     // No command name — either none was given (`a=1 b=2`) or every word field-split
     // away (`x=new $empty`). POSIX: the assignments affect the CURRENT shell,
     // redirections are performed then dropped (`>file` truncates), and the exit
@@ -2934,6 +2943,16 @@ pub fn note_epipe(sh: &Shell, r: std::io::Result<()>) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    impl super::Shell {
+        pub(crate) fn refuse_for_test(&mut self) {
+            if let Some(reached) = &self.refusal_probe {
+                reached.store(true, std::sync::atomic::Ordering::SeqCst);
+                self.allowance = super::ShellAllowance(Some(std::sync::Arc::new(
+                    crate::allocation::Alloc::new(0),
+                )));
+            }
+        }
+    }
     #[test]
     fn arithmetic_refusal_cannot_become_a_false_comparison() {
         let mut sh = super::Shell::new_for_test();

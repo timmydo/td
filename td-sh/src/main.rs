@@ -42,6 +42,8 @@ mod completion;
 mod exec;
 mod expand;
 mod fd_exec;
+#[path = "../../td-sh-syntax/src/fields.rs"]
+mod fields;
 mod funcs;
 #[path = "../../td-alloc-std/src/hash_map.rs"]
 mod hash_map;
@@ -727,6 +729,10 @@ mod confinement {
         ),
         ("exec.rs", include_str!("exec.rs")),
         ("expand.rs", include_str!("expand.rs")),
+        (
+            "fields.rs",
+            include_str!("../../td-sh-syntax/src/fields.rs"),
+        ),
         ("fd_exec.rs", include_str!("fd_exec.rs")),
         ("funcs.rs", include_str!("funcs.rs")),
         ("jobs.rs", include_str!("jobs.rs")),

@@ -1704,6 +1704,8 @@ pub fn fork_shell(sh: &Shell) -> Subshell {
     let mask = UmaskScope::capture();
     let shell = Shell {
         allowance: sh.allowance.share(),
+        #[cfg(test)]
+        refusal_probe: sh.refusal_probe.as_ref().map(Arc::clone),
         allocation_refused: false,
         capture: sh.capture.as_ref().map(Arc::clone),
         vars: sh.vars.clone(),
@@ -2220,6 +2222,8 @@ pub fn exec_replace(sh: &mut Shell, argv: &[String], arg0: Option<&str>) -> R<()
         arg0.unwrap_or(program),
         argv.iter().skip(1).map(OsStr::new),
     );
+    #[cfg(test)]
+    sh.refuse_for_test();
     // Safe: `CommandExt::exec` returns the error rather than trapping it.
     let e = crate::fd_exec::replace(&sh.allowance, &sh.fds, &mut cmd);
     if e.kind() == std::io::ErrorKind::OutOfMemory {
@@ -2812,11 +2816,25 @@ mod tests {
         ] {
             let mut sh = exec::Shell::new_for_test();
             exec::run_source(&mut sh, "fail_alloc() { a=([2]=word); }").unwrap();
-            sh.allowance =
-                exec::ShellAllowance(Some(std::sync::Arc::new(crate::allocation::Alloc::new(0))));
+            // Exhausting the shell before word expansion would prevent even
+            // the parent from running wait or reading the worker's output.
+            let reached = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            sh.refusal_probe = Some(std::sync::Arc::clone(&reached));
             sh.fds.set(2, super::Fd::Null);
             let status = exec::run_program(&mut sh, script);
             assert_eq!(status, expected, "{script}");
+            assert_eq!(
+                reached.load(std::sync::atomic::Ordering::SeqCst),
+                script.contains("fail_alloc") || script.contains("exec /"),
+                "{script}"
+            );
+            if script.starts_with("trap ") {
+                assert!(sh.allocation_refused, "{script}");
+                // A substitution worker can finish after the EXIT trap.
+                if !script.contains("<(") {
+                    assert!(sh.traps.contains_key(&0), "{script}");
+                }
+            }
             if script.starts_with("read value") {
                 assert_eq!(sh.get_var("value").as_deref(), Some("part"));
             }

@@ -12,91 +12,14 @@ use crate::exec::{command_subst, Shell, Sig, R};
 use crate::pattern;
 use crate::{arith, exec};
 
+use crate::fields::{split_fields, Field};
 use crate::pattern::QChar;
-
-/// A field under construction. `cuts` records, as indices into `chars` and
-/// in the order they happened, two things splitting has to see that are not
-/// characters.
-///
-/// A `Quote` is where a quoted segment began, so an empty result is still a
-/// field: `""` is one empty argument, while an unquoted empty `$x` is none at
-/// all. A position rather than a flag because splitting needs to know which
-/// PIECE the quotes fell in: `""$A""` keeps an empty field at each end, where
-/// `$A` keeps none.
-///
-/// A `Break` is the boundary between two positional parameters of an
-/// unquoted `$@` or `$*` that will be split. Splitting reads one as IFS
-/// WHITESPACE whatever IFS holds: ash joins those parameters on a NUL, which
-/// its splitter matches as whitespace, so a boundary absorbs the IFS
-/// whitespace beside it and one non-whitespace IFS character after it, and an
-/// empty parameter between two is no field.
-///
-/// An `End` is where an UNQUOTED expansion's characters stopped. ash splits
-/// each expansion as a region of its own, and the one rule that does not
-/// reach across a region's end is the non-whitespace separator that IFS
-/// whitespace before it absorbs: `L='a '; R=':b'; IFS=' :'; $L$R` is `a`, an
-/// empty field, `b`, where `x='a :b'; $x` is `a`, `b`. Everything else reads
-/// straight through an `End`.
-///
-/// One list rather than two because a quote and a break can fall at the same
-/// index, and which came first decides the answer: `""$@` over `("", b)` is
-/// an empty field then `b`, `$@""` over `(a, "")` is `a` then an empty field.
-#[derive(Default)]
-struct Field {
-    chars: Vec<QChar>,
-    cuts: Vec<(usize, Cut)>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Cut {
-    Quote,
-    Break,
-    End,
-}
-
-impl Field {
-    /// A fresh field, already marked when what opens it is quoted.
-    fn opened(quoted: bool) -> Field {
-        Field {
-            chars: Vec::new(),
-            cuts: if quoted {
-                vec![(0, Cut::Quote)]
-            } else {
-                Vec::new()
-            },
-        }
-    }
-
-    /// Record that a quoted segment starts here.
-    fn quote(&mut self) {
-        self.cuts.push((self.chars.len(), Cut::Quote));
-    }
-
-    /// Record a parameter boundary here.
-    fn brk(&mut self) {
-        self.cuts.push((self.chars.len(), Cut::Break));
-    }
-
-    /// Record that an unquoted expansion ended here.
-    fn end(&mut self) {
-        self.cuts.push((self.chars.len(), Cut::End));
-    }
-
-    /// Append another field's characters, keeping its cuts at their offsets
-    /// in this one.
-    fn append(&mut self, other: &Field, quoted: bool) {
-        let base = self.chars.len();
-        self.cuts
-            .extend(other.cuts.iter().map(|&(at, cut)| (base + at, cut)));
-        push_chars(&mut self.chars, &other.chars, quoted);
-    }
-}
 
 /// Full expansion of one word in an argument position: splitting and pathname
 /// expansion included.
 pub fn expand_fields(sh: &mut Shell, w: &Word) -> R<Vec<String>> {
     let fields = expand_raw(sh, w, false, true)?;
-    let split = split_fields(sh, fields);
+    let split = split_fields(&sh.allowance, ifs_text(sh), fields).map_err(exec::oom)?;
     let mut out = Vec::new();
     for field in split {
         out.extend(glob_field(sh, &field));
@@ -301,14 +224,20 @@ fn expand_chars(sh: &mut Shell, w: &Word, force_quoted: bool, splitting: bool) -
     for (i, f) in fields.iter().enumerate() {
         if i > 0 {
             if let Some(c) = sep {
-                out.push(QChar {
-                    c,
-                    quoted: true,
-                    expanded: false,
-                });
+                crate::allocation::push_in(
+                    &sh.allowance,
+                    &mut out,
+                    QChar {
+                        c,
+                        quoted: true,
+                        expanded: false,
+                    },
+                )
+                .map_err(exec::oom)?;
             }
         }
-        out.extend(f.chars.iter().copied());
+        crate::allocation::extend_from_slice_in(&sh.allowance, &mut out, f.chars())
+            .map_err(exec::oom)?;
     }
     Ok(out)
 }
@@ -328,30 +257,15 @@ fn expand_raw(sh: &mut Shell, w: &Word, force_quoted: bool, splitting: bool) -> 
                 } else {
                     (String::new(), s.as_str())
                 };
-                for c in home.chars() {
-                    cur.chars.push(QChar {
-                        c,
-                        quoted: true,
-                        expanded: false,
-                    });
-                }
-                for c in rest.chars() {
-                    cur.chars.push(QChar {
-                        c,
-                        quoted: force_quoted,
-                        expanded: false,
-                    });
-                }
+                cur.push_text(&sh.allowance, &home, true, false)
+                    .map_err(exec::oom)?;
+                cur.push_text(&sh.allowance, rest, force_quoted, false)
+                    .map_err(exec::oom)?;
             }
             Seg::Quoted(s) => {
-                cur.quote();
-                for c in s.chars() {
-                    cur.chars.push(QChar {
-                        c,
-                        quoted: true,
-                        expanded: false,
-                    });
-                }
+                cur.quote(&sh.allowance).map_err(exec::oom)?;
+                cur.push_text(&sh.allowance, s, true, false)
+                    .map_err(exec::oom)?;
             }
             Seg::Cmd {
                 code,
@@ -361,12 +275,13 @@ fn expand_raw(sh: &mut Shell, w: &Word, force_quoted: bool, splitting: bool) -> 
             } => {
                 let q = *quoted || force_quoted;
                 if q {
-                    cur.quote();
+                    cur.quote(&sh.allowance).map_err(exec::oom)?;
                 }
                 let out = command_subst(sh, code, *line, *backtick)?;
-                push_expanded(&mut cur.chars, &out, q);
+                cur.push_text(&sh.allowance, &out, q, true)
+                    .map_err(exec::oom)?;
                 if !q {
-                    cur.end();
+                    cur.end(&sh.allowance).map_err(exec::oom)?;
                 }
             }
             // The path is `expanded`, like a command substitution's bytes and
@@ -382,30 +297,32 @@ fn expand_raw(sh: &mut Shell, w: &Word, force_quoted: bool, splitting: bool) -> 
             // found it unreachable.
             Seg::ProcSub { code, write, line } => {
                 if force_quoted {
-                    cur.quote();
+                    cur.quote(&sh.allowance).map_err(exec::oom)?;
                 }
                 let path = crate::process::open_procsub(sh, code, *write, *line)?;
-                push_expanded(&mut cur.chars, &path, force_quoted);
+                cur.push_text(&sh.allowance, &path, force_quoted, true)
+                    .map_err(exec::oom)?;
                 if !force_quoted {
-                    cur.end();
+                    cur.end(&sh.allowance).map_err(exec::oom)?;
                 }
             }
             Seg::Arith { expr, quoted } => {
                 let q = *quoted || force_quoted;
                 if q {
-                    cur.quote();
+                    cur.quote(&sh.allowance).map_err(exec::oom)?;
                 }
                 let text = QChar::text(&expand_chars(sh, expr, false, false)?);
                 let value = arith::eval(sh, &text)?;
-                push_expanded(&mut cur.chars, &value.to_string(), q);
+                cur.push_text(&sh.allowance, &value.to_string(), q, true)
+                    .map_err(exec::oom)?;
                 if !q {
-                    cur.end();
+                    cur.end(&sh.allowance).map_err(exec::oom)?;
                 }
             }
             Seg::Param(p) => {
                 expand_param(sh, p, force_quoted, splitting, &mut done, &mut cur)?;
                 if !(p.quoted || force_quoted) {
-                    cur.end();
+                    cur.end(&sh.allowance).map_err(exec::oom)?;
                 }
             }
             // Raised from HERE rather than from the parser: ash reports it while
@@ -418,18 +335,8 @@ fn expand_raw(sh: &mut Shell, w: &Word, force_quoted: bool, splitting: bool) -> 
             Seg::Array(_) => return Err(sh.fatal("syntax error: unexpected \"(\"", 2)),
         }
     }
-    done.push(cur);
+    crate::allocation::push_in(&sh.allowance, &mut done, cur).map_err(exec::oom)?;
     Ok(done)
-}
-
-fn push_expanded(out: &mut Vec<QChar>, text: &str, quoted: bool) {
-    for c in text.chars() {
-        out.push(QChar {
-            c,
-            quoted,
-            expanded: true,
-        });
-    }
 }
 
 /// A slice operand: expanded, then evaluated as arithmetic. An EMPTY one is 0,
@@ -559,9 +466,10 @@ fn expand_param(
     if p.op.is_none() && unquoted_split {
         for (i, v) in sh.params.clone().iter().enumerate() {
             if i > 0 {
-                cur.brk();
+                cur.brk(&sh.allowance).map_err(exec::oom)?;
             }
-            push_expanded(&mut cur.chars, v, false);
+            cur.push_text(&sh.allowance, v, false, true)
+                .map_err(exec::oom)?;
         }
         return Ok(());
     }
@@ -572,13 +480,22 @@ fn expand_param(
         // quoted `$@` over ZERO params must NOT mark the field as quoted, so a
         // lone `"$@"` expands to no words rather than one empty word (POSIX).
         if quoted && !params.is_empty() {
-            cur.quote();
+            cur.quote(&sh.allowance).map_err(exec::oom)?;
         }
         for (i, v) in params.iter().enumerate() {
             if i > 0 {
-                done.push(std::mem::replace(cur, Field::opened(quoted)));
+                crate::allocation::push_in(
+                    &sh.allowance,
+                    done,
+                    std::mem::replace(
+                        cur,
+                        Field::opened(&sh.allowance, quoted).map_err(exec::oom)?,
+                    ),
+                )
+                .map_err(exec::oom)?;
             }
-            push_expanded(&mut cur.chars, v, quoted);
+            cur.push_text(&sh.allowance, v, quoted, true)
+                .map_err(exec::oom)?;
         }
         return Ok(());
     }
@@ -604,7 +521,7 @@ fn expand_param(
                 // not: `set -- "${*:9}"` passes one empty argument and
                 // `set -- "${@:9}"` passes none.
                 if quoted {
-                    cur.quote();
+                    cur.quote(&sh.allowance).map_err(exec::oom)?;
                 }
                 // Joined on IFS's first character. A plain unquoted `$*` is
                 // broken at its parameters instead (above); a slice is not,
@@ -614,20 +531,30 @@ fn expand_param(
                     .next()
                     .map(String::from)
                     .unwrap_or_default();
-                push_expanded(&mut cur.chars, &picked.join(&sep), quoted);
+                cur.push_text(&sh.allowance, &picked.join(&sep), quoted, true)
+                    .map_err(exec::oom)?;
                 return Ok(());
             }
             // As for a plain `"$@"`: an EMPTY slice must not mark the field
             // quoted, or `set -- "${@:9}"` would pass one empty argument where
             // it should pass none.
             if quoted && !picked.is_empty() {
-                cur.quote();
+                cur.quote(&sh.allowance).map_err(exec::oom)?;
             }
             for (i, v) in picked.iter().enumerate() {
                 if i > 0 {
-                    done.push(std::mem::replace(cur, Field::opened(quoted)));
+                    crate::allocation::push_in(
+                        &sh.allowance,
+                        done,
+                        std::mem::replace(
+                            cur,
+                            Field::opened(&sh.allowance, quoted).map_err(exec::oom)?,
+                        ),
+                    )
+                    .map_err(exec::oom)?;
                 }
-                push_expanded(&mut cur.chars, v, quoted);
+                cur.push_text(&sh.allowance, v, quoted, true)
+                    .map_err(exec::oom)?;
             }
             return Ok(());
         }
@@ -636,18 +563,19 @@ fn expand_param(
         // empty slice yields none. `"${v:2:0}"` is one argument and `"${@:9}"`
         // is zero, both measured.
         if quoted {
-            cur.quote();
+            cur.quote(&sh.allowance).map_err(exec::oom)?;
         }
         check_set(sh, p, element)?;
         let value = read_param(sh, p, element)?.unwrap_or_default();
         let chars: Vec<char> = value.chars().collect();
         let picked = slice_chars(sh, &chars, off, len)?;
-        push_expanded(&mut cur.chars, &picked, quoted);
+        cur.push_text(&sh.allowance, &picked, quoted, true)
+            .map_err(exec::oom)?;
         return Ok(());
     }
 
     if quoted {
-        cur.quote();
+        cur.quote(&sh.allowance).map_err(exec::oom)?;
     }
 
     if matches!(p.op, Some(ParamOp::Length)) {
@@ -664,7 +592,8 @@ fn expand_param(
                     .count()
             }
         };
-        push_expanded(&mut cur.chars, &len.to_string(), quoted);
+        cur.push_text(&sh.allowance, &len.to_string(), quoted, true)
+            .map_err(exec::oom)?;
         return Ok(());
     }
 
@@ -768,7 +697,8 @@ fn expand_param(
         }
     };
 
-    push_expanded(&mut cur.chars, &value.unwrap_or_default(), quoted);
+    cur.push_text(&sh.allowance, &value.unwrap_or_default(), quoted, true)
+        .map_err(exec::oom)?;
     Ok(())
 }
 
@@ -855,14 +785,15 @@ fn expand_elements(
     // Answered from the counts, so `${#a[@]}` in a loop's test visits nothing.
     if matches!(p.op, Some(ParamOp::Length)) {
         if quoted {
-            cur.quote();
+            cur.quote(&sh.allowance).map_err(exec::oom)?;
         }
         let count = crate::allocation::format_in(
             &sh.allowance,
             format_args!("{}", sh.element_count(&p.name)),
         )
         .map_err(|_| Sig::Allocation)?;
-        push_expanded(&mut cur.chars, &count, quoted);
+        cur.push_text(&sh.allowance, &count, quoted, true)
+            .map_err(exec::oom)?;
         return Ok(());
     }
     let mut list: Vec<(usize, String)> =
@@ -1043,36 +974,43 @@ fn push_list(
     if !quoted && splitting {
         for (n, (_, v)) in list.iter().enumerate() {
             if n > 0 {
-                cur.brk();
+                cur.brk(&sh.allowance).map_err(exec::oom)?;
             }
-            push_expanded(&mut cur.chars, v, false);
+            cur.push_text(&sh.allowance, v, false, true)
+                .map_err(exec::oom)?;
         }
         return Ok(());
     }
     if star {
         if quoted {
-            cur.quote();
+            cur.quote(&sh.allowance).map_err(exec::oom)?;
         }
         let sep = ifs_value(sh).chars().next();
         for (n, (_, v)) in list.iter().enumerate() {
             if n > 0 {
                 if let Some(c) = sep {
-                    push_expanded(&mut cur.chars, c.encode_utf8(&mut [0; 4]), quoted);
+                    cur.push_text(&sh.allowance, c.encode_utf8(&mut [0; 4]), quoted, true)
+                        .map_err(exec::oom)?;
                 }
             }
-            push_expanded(&mut cur.chars, v, quoted);
+            cur.push_text(&sh.allowance, v, quoted, true)
+                .map_err(exec::oom)?;
         }
         return Ok(());
     }
     if quoted && !list.is_empty() {
-        cur.quote();
+        cur.quote(&sh.allowance).map_err(exec::oom)?;
     }
     for (n, (_, v)) in list.iter().enumerate() {
         if n > 0 {
-            let next = std::mem::replace(cur, Field::opened(quoted));
+            let next = std::mem::replace(
+                cur,
+                Field::opened(&sh.allowance, quoted).map_err(exec::oom)?,
+            );
             crate::allocation::push_in(&sh.allowance, done, next).map_err(exec::oom)?;
         }
-        push_expanded(&mut cur.chars, v, quoted);
+        cur.push_text(&sh.allowance, v, quoted, true)
+            .map_err(exec::oom)?;
     }
     Ok(())
 }
@@ -1155,31 +1093,23 @@ fn push_word(
 ) -> R<()> {
     if !splitting {
         let chars = expand_chars(sh, word, quoted, splitting)?;
-        push_chars(&mut cur.chars, &chars, quoted);
+        cur.push_chars(&sh.allowance, &chars, quoted)
+            .map_err(exec::oom)?;
         return Ok(());
     }
     let mut fields = expand_raw(sh, word, quoted, splitting)?.into_iter();
     if let Some(first) = fields.next() {
-        cur.append(&first, quoted);
+        cur.append(&sh.allowance, &first, quoted)
+            .map_err(exec::oom)?;
     }
     for field in fields {
-        let mut next = Field::opened(quoted);
-        next.append(&field, quoted);
-        done.push(std::mem::replace(cur, next));
+        let mut next = Field::opened(&sh.allowance, quoted).map_err(exec::oom)?;
+        next.append(&sh.allowance, &field, quoted)
+            .map_err(exec::oom)?;
+        crate::allocation::push_in(&sh.allowance, done, std::mem::replace(cur, next))
+            .map_err(exec::oom)?;
     }
     Ok(())
-}
-
-/// Append already-expanded characters, keeping any quoting they carry but
-/// marking them substitution results (so an unquoted `${x:-a b}` still splits).
-fn push_chars(out: &mut Vec<QChar>, chars: &[QChar], quoted: bool) {
-    for q in chars {
-        out.push(QChar {
-            c: q.c,
-            quoted: q.quoted || quoted,
-            expanded: true,
-        });
-    }
 }
 
 /// `set -u` for the operators that READ the value: a bare `${v}`, `${#v}`, both
@@ -1312,104 +1242,17 @@ fn tilde_expand(sh: &Shell, s: &str) -> String {
     format!("{home}{rest}")
 }
 
-fn is_ifs_ws(c: char) -> bool {
-    c == ' ' || c == '\t' || c == '\n'
-}
-
 /// IFS as every reader of it must see it: UNSET is the default set, while
 /// SET-and-empty is the request that nothing be split or separated.
 pub fn ifs_value(sh: &Shell) -> String {
-    sh.get_var("IFS").unwrap_or_else(|| " \t\n".to_string())
+    ifs_text(sh).to_string()
 }
 
-/// IFS field splitting, applied only to characters that came out of an
-/// expansion unquoted.
-///
-/// A quote mark takes part as a character that is never a separator and
-/// adds nothing to the piece: it stops a run of IFS whitespace from being
-/// skipped and makes the piece it lands in a field even when empty. That is
-/// what keeps `""$A""` at `A='  abc  def  '` four fields wide in ash -- an
-/// empty one, `abc`, `def`, an empty one -- while `$A` alone is two, and it is
-/// the only rule here: a quoted empty word is one empty field because its
-/// mark is a piece of its own. A parameter break is IFS whitespace, under an
-/// empty IFS as under any other.
-fn split_fields(sh: &Shell, fields: Vec<Field>) -> Vec<Vec<QChar>> {
-    let ifs = ifs_value(sh);
-    let mut out: Vec<Vec<QChar>> = Vec::new();
-    for field in fields {
-        let is_sep = |q: &QChar| q.expanded && !q.quoted && ifs.contains(q.c);
-        let is_delim = |t: &Tok| match t {
-            Tok::Char(q) => is_sep(q),
-            Tok::Cut(Cut::Break) => true,
-            Tok::Cut(Cut::Quote | Cut::End) => false,
-        };
-        let is_ws = |t: &Tok| match t {
-            Tok::Char(q) => is_sep(q) && is_ifs_ws(q.c),
-            Tok::Cut(Cut::Break) => true,
-            Tok::Cut(Cut::Quote | Cut::End) => false,
-        };
-        let is_end = |t: &Tok| matches!(t, Tok::Cut(Cut::End));
-        let toks = tokens(field);
-        let mut i = 0usize;
-        // Leading IFS whitespace never makes an empty first field.
-        while toks.get(i).is_some_and(|t| is_ws(t) || is_end(t)) {
-            i += 1;
-        }
-        while i < toks.len() {
-            let mut piece = Vec::new();
-            while let Some(t) = toks.get(i) {
-                if is_delim(t) {
-                    break;
-                }
-                if let Tok::Char(q) = t {
-                    piece.push(*q);
-                }
-                i += 1;
-            }
-            out.push(piece);
-            if i >= toks.len() {
-                break;
-            }
-            // Whitespace, and whether a region ended anywhere in it.
-            let mut crossed = false;
-            while let Some(t) = toks.get(i).filter(|t| is_ws(t) || is_end(t)) {
-                crossed |= is_end(t);
-                i += 1;
-            }
-            // At most one non-whitespace separator delimits a field, and the
-            // whitespace that ended a field absorbs one only within its own
-            // region: in the next, leading whitespace is merely skipped, so
-            // `L='a  '; R='  :b'` is `a`, an empty field, `b`.
-            if !crossed && toks.get(i).is_some_and(|t| is_delim(t) && !is_ws(t)) {
-                i += 1;
-                while toks.get(i).is_some_and(|t| is_ws(t) || is_end(t)) {
-                    i += 1;
-                }
-            }
-        }
-    }
-    out
-}
-
-/// One step of a field as splitting reads it.
-enum Tok {
-    Char(QChar),
-    Cut(Cut),
-}
-
-/// A field's characters with its cuts interleaved, each before the character
-/// it was recorded at and in the order it was recorded.
-fn tokens(field: Field) -> Vec<Tok> {
-    let mut cuts = field.cuts.into_iter().peekable();
-    let mut toks = Vec::with_capacity(field.chars.len() + cuts.len());
-    for (at, q) in field.chars.into_iter().enumerate() {
-        while let Some((_, cut)) = cuts.next_if(|(m, _)| *m <= at) {
-            toks.push(Tok::Cut(cut));
-        }
-        toks.push(Tok::Char(q));
-    }
-    toks.extend(cuts.map(|(_, cut)| Tok::Cut(cut)));
-    toks
+fn ifs_text(sh: &Shell) -> &str {
+    sh.vars
+        .get("IFS")
+        .and_then(|v| v.value.as_deref())
+        .unwrap_or(" \t\n")
 }
 
 /// Pathname expansion. With no match (or `set -f`) the field is used as written,
