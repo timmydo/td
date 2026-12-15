@@ -9,8 +9,9 @@
 //! The product of program size and capture width is bounded at compile time.
 
 use crate::allocation::{self, Error, Reservations};
-use crate::expand::QChar;
 use crate::pattern::ClassItem;
+use crate::pattern::QChar;
+use td_std::prelude::*;
 
 /// The parser's nesting bound, shared in spirit with the shell parser's own:
 /// `((((…))))` must be an error rather than a stack overflow, which is the
@@ -682,7 +683,7 @@ impl<A: Reservations> Search<'_, A> {
                 }
             };
             let seen = list.seen.get_mut(pc).ok_or(Error)?;
-            if std::mem::replace(seen, true) {
+            if core::mem::replace(seen, true) {
                 continue;
             }
             let target = match self.re.prog.get(pc).ok_or(Error)? {
@@ -754,7 +755,7 @@ impl Regex {
         for (pos, ch) in text
             .char_indices()
             .map(|(i, c)| (i, Some(c)))
-            .chain(std::iter::once((text.len(), None)))
+            .chain(core::iter::once((text.len(), None)))
         {
             if best.is_empty() {
                 search.offsets.fill(0);
@@ -792,7 +793,7 @@ impl Regex {
             if !best.is_empty() && next.pcs.is_empty() {
                 break;
             }
-            std::mem::swap(&mut current, &mut next);
+            core::mem::swap(&mut current, &mut next);
         }
         let mut remaining = MAX_CAPTURE_BYTES;
         for &[lo, hi] in best.as_chunks::<2>().0 {
@@ -810,10 +811,8 @@ impl Regex {
 
     #[cfg(test)]
     fn is_match(&self, text: &str) -> bool {
-        !self
-            .captures(&allocation::Alloc::UNLIMITED, text)
-            .unwrap()
-            .is_empty()
+        let unlimited = allocation::Alloc::UNLIMITED;
+        !self.captures(&unlimited, text).unwrap().is_empty()
     }
 }
 
@@ -822,7 +821,8 @@ mod tests {
     use super::*;
 
     fn compile(pat: &[QChar]) -> Result<Regex, CompileError> {
-        compile_in(&allocation::Alloc::UNLIMITED, pat)
+        let unlimited = allocation::Alloc::UNLIMITED;
+        compile_in(&unlimited, pat)
     }
 
     #[test]
@@ -830,7 +830,8 @@ mod tests {
         let pattern = format!("{}.*{}", "(".repeat(16), ")".repeat(16));
         let re = compile(&q(&pattern)).unwrap();
         let text = "x".repeat(1024 * 1024);
-        assert!(re.captures(&allocation::Alloc::UNLIMITED, &text).is_err());
+        let unlimited = allocation::Alloc::UNLIMITED;
+        assert!(re.captures(&unlimited, &text).is_err());
     }
 
     #[test]
@@ -843,7 +844,8 @@ mod tests {
         ));
         let re = compile(&pat).unwrap();
         assert!(re.captures(&allocation::Alloc::new(0), "ac").is_err());
-        let groups = re.captures(&allocation::Alloc::UNLIMITED, "ac").unwrap();
+        let unlimited = allocation::Alloc::UNLIMITED;
+        let groups = re.captures(&unlimited, "ac").unwrap();
         assert_eq!(
             groups.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>(),
             ["ac", "ac", "", "c"]
@@ -1052,7 +1054,7 @@ mod tests {
     /// 864 MB. Both return in milliseconds interned.
     #[test]
     fn a_repeated_class_does_not_multiply_its_members() {
-        let big: String = std::iter::repeat_n('b', 10_000).collect();
+        let big: String = core::iter::repeat_n('b', 10_000).collect();
         let re = compile(&q(&format!("[{big}]{{10000}}"))).unwrap();
         assert!(!re.is_match("x"));
         assert!(

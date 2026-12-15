@@ -45,9 +45,11 @@ mod lexer;
 mod limits;
 mod line;
 mod parser;
+#[path = "../../td-sh-syntax/src/pattern.rs"]
 mod pattern;
 mod process;
 mod random;
+#[path = "../../td-sh-syntax/src/regex.rs"]
 mod regex;
 mod sys;
 mod term;
@@ -714,10 +716,13 @@ mod confinement {
         ("limits.rs", include_str!("limits.rs")),
         ("line.rs", include_str!("line.rs")),
         ("parser.rs", include_str!("parser.rs")),
-        ("pattern.rs", include_str!("pattern.rs")),
+        (
+            "pattern.rs",
+            include_str!("../../td-sh-syntax/src/pattern.rs"),
+        ),
         ("process.rs", include_str!("process.rs")),
         ("random.rs", include_str!("random.rs")),
-        ("regex.rs", include_str!("regex.rs")),
+        ("regex.rs", include_str!("../../td-sh-syntax/src/regex.rs")),
         ("sys.rs", include_str!("sys.rs")),
         ("term.rs", include_str!("term.rs")),
     ];

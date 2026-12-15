@@ -12,32 +12,7 @@ use crate::exec::{command_subst, Shell, Sig, R};
 use crate::pattern;
 use crate::{arith, exec};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct QChar {
-    pub c: char,
-    pub quoted: bool,
-    pub expanded: bool,
-}
-
-impl QChar {
-    /// Unquoted source characters — what a pattern written literally in the
-    /// program text looks like after expansion. A test-only convenience for the
-    /// pattern matcher; real patterns arrive already expanded.
-    #[cfg(test)]
-    pub fn literal_str(s: &str) -> Vec<QChar> {
-        s.chars()
-            .map(|c| QChar {
-                c,
-                quoted: false,
-                expanded: false,
-            })
-            .collect()
-    }
-
-    pub fn text(chars: &[QChar]) -> String {
-        chars.iter().map(|q| q.c).collect()
-    }
-}
+use crate::pattern::QChar;
 
 /// A field under construction. `cuts` records, as indices into `chars` and
 /// in the order they happened, two things splitting has to see that are not

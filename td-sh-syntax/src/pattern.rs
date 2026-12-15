@@ -4,7 +4,34 @@
 //! Patterns arrive as expanded characters, not text, so a quoted `*` stays a
 //! literal asterisk: quoting is the one thing a flattened string cannot carry.
 
-use crate::expand::QChar;
+use td_std::prelude::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QChar {
+    pub c: char,
+    pub quoted: bool,
+    pub expanded: bool,
+}
+
+impl QChar {
+    /// Unquoted source characters — what a pattern written literally in the
+    /// program text looks like after expansion. A test-only convenience for the
+    /// pattern matcher; real patterns arrive already expanded.
+    #[cfg(test)]
+    pub fn literal_str(s: &str) -> Vec<QChar> {
+        s.chars()
+            .map(|c| QChar {
+                c,
+                quoted: false,
+                expanded: false,
+            })
+            .collect()
+    }
+
+    pub fn text(chars: &[QChar]) -> String {
+        chars.iter().map(|q| q.c).collect()
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Unit {

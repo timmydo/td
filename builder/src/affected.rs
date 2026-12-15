@@ -468,6 +468,7 @@ const TARGET_STATIC_RECIPES: &[(&str, &str)] = &[
     ("td-vm-guest/src", "recipes/src/recipes/td-vm-guest.rs"),
     ("td-update/src", "recipes/src/recipes/td-update.rs"),
     ("td-sh/src", "recipes/src/recipes/td-sh.rs"),
+    ("td-sh-syntax/src", "recipes/src/recipes/td-sh.rs"),
     ("td-std/src", "recipes/src/recipes/td-sh.rs"),
     ("td-svc/src", "recipes/src/recipes/td-svc.rs"),
     ("td-txt/src", "recipes/src/recipes/td-txt.rs"),
@@ -1394,7 +1395,7 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
     // above, not here. The spec/ corpus and tests/ carry no standalone shell
     // scripts, so no shell-syntax.
     if pattern_matches(
-        "td-sh/*|td-sh/src/*|td-sh/tests/*|td-sh/spec/*|td-sh/Cargo.toml|td-sh/Cargo.lock",
+        "td-sh/*|td-sh/src/*|td-sh-syntax/*|td-sh-syntax/src/*|td-sh/tests/*|td-sh/spec/*|td-sh/Cargo.toml|td-sh/Cargo.lock",
         p,
     ) {
         sel.add_preflight("cargo-test");
@@ -2345,6 +2346,7 @@ const BOOT_CRATES: &[&str] = &[
     "td-luks",
     "td-protector",
     "td-sh",
+    "td-sh-syntax",
     "td-svc",
     "td-tpm",
     "td-vmm",
@@ -3063,6 +3065,8 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     assert_target!("td-profiler/DESIGN.md", "recipe-checks");
     // td-sh mirrors td-kexec: standalone std-only crate, main.rs include_str!'d into
     // its recipe, so host cargo preflight + the recipe-checks static-link proof.
+    assert_target!("td-sh-syntax/src/pattern.rs", "check");
+    assert_target!("td-sh-syntax/src/pattern.rs", "recipe-checks");
     assert_target!("td-sh/src/main.rs", "check");
     assert_target!("td-sh/src/main.rs", "recipe-checks");
     assert_target!("td-sh/src/lib.rs", "check");
@@ -8181,6 +8185,7 @@ mod tests {
             readers_of("td-vm"),
             ["td-authd", "td-compositor", "td-vm-guest"]
         );
+        assert_eq!(readers_of("td-sh-syntax"), ["td-sh"]);
         assert!(readers_of("td-sh").is_empty(), "{readers:?}");
         for (read, its_readers) in &readers {
             assert!(!its_readers.contains(read), "{read} reads itself");
@@ -11297,6 +11302,10 @@ mod tests {
         let sh = one("td-sh/src/main.rs");
         assert_eq!(sh.len(), 5, "{sh:?}");
         assert_eq!(names(&sh), ["td-sh"]);
+        assert_eq!(
+            names(&one("td-sh-syntax/src/pattern.rs")),
+            ["td-sh", "td-sh-syntax"]
+        );
         // td-setup is now a target recipe with a realized-output check, but
         // no other host crate reads it: its host selection remains its own
         // commands and the workspace suite plus the native compositor case.

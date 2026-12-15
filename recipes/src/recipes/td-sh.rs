@@ -31,9 +31,8 @@ use crate::types::{Recipe, Step};
 // The actual static link needs the full target toolchain (no target rustc in
 // the loop sandbox); the sibling td-sh-test carries that build+assert check.
 //
-// The crate root (`main.rs`) declares each sibling module with `mod NAME;`, so a
-// single `rustc src/main.rs` pulls them all in — but only if every module file is
-// present next to it in {src}. Keep MODULES in sync with `main.rs`'s `mod` lines.
+// Stage ordinary modules beside main.rs and preserve the relative paths
+// of the shared modules that it mounts.
 //
 // Every source below is written out with a WriteFile, which the ladder
 // `no_bootstrap_step_invokes_host_find_or_xargs` guard scans as a command surface.
@@ -44,7 +43,7 @@ use crate::types::{Recipe, Step};
 // `Command`, which is the thing that roster's tripwire test watches for.
 const MAIN_RS: &str = include_str!("../../../td-sh/src/main.rs");
 
-// (module basename, source text). rustc resolves `mod NAME;` to `{src}/NAME.rs`.
+// Module basename and source text.
 const MODULES: &[(&str, &str)] = &[
     (
         "hash_map",
@@ -64,17 +63,45 @@ const MODULES: &[(&str, &str)] = &[
     ("limits", include_str!("../../../td-sh/src/limits.rs")),
     ("line", include_str!("../../../td-sh/src/line.rs")),
     ("parser", include_str!("../../../td-sh/src/parser.rs")),
-    ("pattern", include_str!("../../../td-sh/src/pattern.rs")),
+    (
+        "pattern",
+        include_str!("../../../td-sh-syntax/src/pattern.rs"),
+    ),
     ("process", include_str!("../../../td-sh/src/process.rs")),
     ("random", include_str!("../../../td-sh/src/random.rs")),
-    ("regex", include_str!("../../../td-sh/src/regex.rs")),
+    ("regex", include_str!("../../../td-sh-syntax/src/regex.rs")),
     ("sys", include_str!("../../../td-sh/src/sys.rs")),
     ("term", include_str!("../../../td-sh/src/term.rs")),
 ];
 
+fn module_path(name: &str) -> String {
+    match name {
+        "allocation" => "{src}/td-alloc/src/lib.rs".into(),
+        "hash_map" => "{src}/td-alloc-std/src/hash_map.rs".into(),
+        "pattern" => "{src}/td-sh-syntax/src/pattern.rs".into(),
+        "regex" => "{src}/td-sh-syntax/src/regex.rs".into(),
+        _ => format!("{{src}}/td-sh/src/{name}.rs"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{MAIN_RS, MODULES};
+    use super::{module_path, MAIN_RS, MODULES};
+
+    #[test]
+    fn shared_modules_are_staged_at_their_declared_paths() {
+        for (name, _) in MODULES {
+            let path = module_path(name);
+            let path = path.strip_prefix("{src}/").unwrap();
+            let declaration = format!("mod {name};");
+            let declaration = if path.starts_with("td-sh/src/") {
+                declaration
+            } else {
+                format!("#[path = \"../../{path}\"]\n{declaration}")
+            };
+            assert!(MAIN_RS.contains(&declaration), "{declaration}");
+        }
+    }
 
     /// A module `main.rs` declares but MODULES omits is never written into
     /// {src}, so `rustc src/main.rs` fails with E0583 -- inside the sandbox,
@@ -119,17 +146,9 @@ pub fn recipe() -> Recipe {
             exec: false,
         },
     ]));
-    // Every module `main.rs` declares must sit beside it so `rustc src/main.rs`
-    // can resolve `mod NAME;` from the filesystem.
     for (name, source) in MODULES {
         steps.push(Step::WriteFile {
-            path: if *name == "allocation" {
-                "{src}/td-alloc/src/lib.rs".into()
-            } else if *name == "hash_map" {
-                "{src}/td-alloc-std/src/hash_map.rs".into()
-            } else {
-                format!("{{src}}/td-sh/src/{name}.rs")
-            },
+            path: module_path(name),
             content: (*source).into(),
             exec: false,
         });
