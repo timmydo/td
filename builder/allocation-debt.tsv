@@ -3702,8 +3702,8 @@ td-sh-syntax/src/parser.rs	allocation-macro	15
 td-sh-syntax/src/parser.rs	heap-owner	6
 td-sh-syntax/src/parser.rs	unchecked-growth-or-clone	24
 td-sh-syntax/src/pattern.rs	allocating-constructor	2
-td-sh-syntax/src/pattern.rs	allocating-conversion	10
-td-sh-syntax/src/pattern.rs	unchecked-growth-or-clone	20
+td-sh-syntax/src/pattern.rs	allocating-conversion	2
+td-sh-syntax/src/pattern.rs	unchecked-growth-or-clone	16
 td-sh-syntax/src/regex.rs	allocating-conversion	17
 td-sh-syntax/src/regex.rs	allocation-macro	7
 td-sh-syntax/src/regex.rs	heap-owner	2

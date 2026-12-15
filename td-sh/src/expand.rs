@@ -669,15 +669,17 @@ fn expand_param(
         }
         Some(ParamOp::TrimPrefix { pat, longest }) => {
             check_set(sh, p, element)?;
-            let subject = raw.unwrap_or_default();
+            let mut subject = raw.unwrap_or_default();
             let units = pattern::compile(&expand_pattern(sh, pat)?);
-            Some(pattern::strip_prefix(&units, &subject, *longest).unwrap_or(subject))
+            pattern::trim_prefix(&units, &mut subject, *longest);
+            Some(subject)
         }
         Some(ParamOp::TrimSuffix { pat, longest }) => {
             check_set(sh, p, element)?;
-            let subject = raw.unwrap_or_default();
+            let mut subject = raw.unwrap_or_default();
             let units = pattern::compile(&expand_pattern(sh, pat)?);
-            Some(pattern::strip_suffix(&units, &subject, *longest).unwrap_or(subject))
+            pattern::trim_suffix(&units, &mut subject, *longest);
+            Some(subject)
         }
         Some(ParamOp::Replace { pat, repl, all }) => {
             check_set(sh, p, element)?;
@@ -692,7 +694,10 @@ fn expand_param(
                 // matching the empty string everywhere.
                 Some(subject)
             } else {
-                Some(pattern::replace(&units, &subject, &rep, *all))
+                Some(
+                    pattern::replace(&sh.allowance, &units, &subject, &rep, *all)
+                        .map_err(exec::oom)?,
+                )
             }
         }
     };
@@ -870,17 +875,13 @@ fn expand_elements(
         Some(ParamOp::TrimPrefix { pat, longest }) => {
             let units = pattern::compile(&expand_pattern(sh, pat)?);
             for (_, item) in &mut list {
-                if let Some(cut) = pattern::strip_prefix(&units, item, *longest) {
-                    *item = cut;
-                }
+                pattern::trim_prefix(&units, item, *longest);
             }
         }
         Some(ParamOp::TrimSuffix { pat, longest }) => {
             let units = pattern::compile(&expand_pattern(sh, pat)?);
             for (_, item) in &mut list {
-                if let Some(cut) = pattern::strip_suffix(&units, item, *longest) {
-                    *item = cut;
-                }
+                pattern::trim_suffix(&units, item, *longest);
             }
         }
         Some(ParamOp::Replace { pat, repl, all }) => {
@@ -888,7 +889,8 @@ fn expand_elements(
             let rep = QChar::text(&expand_chars(sh, repl, quoted, false)?);
             if !units.is_empty() {
                 for (_, item) in &mut list {
-                    *item = pattern::replace(&units, item, &rep, *all);
+                    *item = pattern::replace(&sh.allowance, &units, item, &rep, *all)
+                        .map_err(exec::oom)?;
                 }
             }
         }

@@ -4,6 +4,7 @@
 //! Patterns arrive as expanded characters, not text, so a quoted `*` stays a
 //! literal asterisk: quoting is the one thing a flattened string cannot carry.
 
+use crate::allocation::{self, Error, Reservations};
 use td_std::prelude::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -331,58 +332,44 @@ fn unit_matches(unit: &Unit, c: char) -> bool {
 ///
 /// Iterative with a single backtrack point per `*`, so a pattern like `a*b*c`
 /// cannot blow the stack the way naive recursion does on a long subject.
-fn match_all(units: &[Unit], text: &[char]) -> bool {
-    let mut ui = 0usize;
-    let mut ti = 0usize;
-    let mut star: Option<usize> = None;
-    let mut star_ti = 0usize;
-    while ti < text.len() {
-        match units.get(ui) {
-            Some(Unit::Star) => {
-                star = Some(ui);
-                star_ti = ti;
-                ui += 1;
-            }
-            Some(u) if text.get(ti).is_some_and(|&c| unit_matches(u, c)) => {
-                ui += 1;
-                ti += 1;
-            }
-            _ => match star {
-                // Give the last `*` one more character and retry from there.
-                Some(su) => {
-                    ui = su + 1;
-                    star_ti += 1;
-                    ti = star_ti;
-                }
-                None => return false,
-            },
+pub fn matches(units: &[Unit], text: &str) -> bool {
+    let mut ui = 0;
+    let mut chars = text.chars();
+    let mut retry = None;
+    while let Some(c) = chars.next() {
+        while matches!(units.get(ui), Some(Unit::Star)) {
+            // First try zero characters. On failure revisit this star
+            // with the subject advanced by one whole scalar.
+            retry = Some((ui, chars.as_str()));
+            ui += 1;
+        }
+        if units.get(ui).is_some_and(|unit| unit_matches(unit, c)) {
+            ui += 1;
+        } else if let Some((star, rest)) = retry {
+            ui = star;
+            chars = rest.chars();
+        } else {
+            return false;
         }
     }
-    // The subject is exhausted: only trailing `*`s can still match.
     while matches!(units.get(ui), Some(Unit::Star)) {
         ui += 1;
     }
     ui == units.len()
 }
 
-pub fn matches(units: &[Unit], text: &str) -> bool {
-    let chars: Vec<char> = text.chars().collect();
-    match_all(units, &chars)
+fn cuts(text: &str) -> impl DoubleEndedIterator<Item = usize> + '_ {
+    text.char_indices()
+        .map(|(at, _)| at)
+        .chain(core::iter::once(text.len()))
 }
 
-/// The LONGEST match of `units` starting exactly at `from`, as the index just
-/// past it. ash's `scanright` shortens the candidate until one matches, so
-/// `${s/<*>/[]}` swallows all of `<html></html>` rather than the first tag.
-fn match_at(units: &[Unit], chars: &[char], from: usize) -> Option<usize> {
-    let mut k = chars.len();
-    loop {
-        if chars.get(from..k).is_some_and(|seg| match_all(units, seg)) {
-            return Some(k);
-        }
-        if k <= from {
-            return None;
-        }
-        k -= 1;
+fn prefix_end(units: &[Unit], text: &str, longest: bool) -> Option<usize> {
+    let hit = |&end: &usize| text.get(..end).is_some_and(|head| matches(units, head));
+    if longest {
+        cuts(text).rfind(hit)
+    } else {
+        cuts(text).find(hit)
     }
 }
 
@@ -393,16 +380,21 @@ fn match_at(units: &[Unit], chars: &[char], from: usize) -> Option<usize> {
 /// Only a match that CONSUMED something advances the scan, and only positions
 /// that still have a character are tried. ash instead retries the empty match
 /// at the end of the subject forever, which is why `${v//*/X}` hangs it.
-pub fn replace(units: &[Unit], text: &str, repl: &str, all: bool) -> String {
-    let chars: Vec<char> = text.chars().collect();
+pub fn replace(
+    a: &impl Reservations,
+    units: &[Unit],
+    text: &str,
+    repl: &str,
+    all: bool,
+) -> Result<String, Error> {
     let mut out = String::new();
     // An empty subject still gets one attempt, since `*` matches it: bash gives
     // `X` for `${v//*/X}` with `v` empty, and so does ash for the single form.
-    if chars.is_empty() {
-        if match_at(units, &chars, 0).is_some() {
-            out.push_str(repl);
+    if text.is_empty() {
+        if matches(units, text) {
+            allocation::push_str_in(a, &mut out, repl)?;
         }
-        return out;
+        return Ok(out);
     }
     // A pattern that opens with `*` can be abandoned the moment it fails: any
     // prefix of the remainder that would match from i+1 is also a prefix of the
@@ -410,74 +402,125 @@ pub fn replace(units: &[Unit], text: &str, repl: &str, all: bool) -> String {
     // on this (`if (str[0] == '*') goto skip_matching`) and it is not merely a
     // saving -- without it `${x//*z/Q}` is cubic in the value's length.
     let leading_star = matches!(units.first(), Some(Unit::Star));
-    let mut i = 0usize;
-    while i < chars.len() {
-        match match_at(units, &chars, i) {
-            Some(end) if end > i => {
-                out.push_str(repl);
-                i = end;
+    let mut rest = text;
+    while !rest.is_empty() {
+        match prefix_end(units, rest, true) {
+            Some(end) if end > 0 => {
+                allocation::push_str_in(a, &mut out, repl)?;
+                rest = rest.get(end..).ok_or(Error)?;
                 if !all {
                     break;
                 }
             }
-            // No match, or one that consumed nothing: keep the character and
-            // move on, which is what guarantees the scan terminates.
             _ => {
                 if leading_star {
                     break;
                 }
-                match chars.get(i) {
-                    Some(&c) => {
-                        out.push(c);
-                        i += 1;
-                    }
-                    None => break,
-                }
+                // An empty match still consumes one input character.
+                let mut chars = rest.chars();
+                let c = chars.next().ok_or(Error)?;
+                allocation::push_str_in(a, &mut out, c.encode_utf8(&mut [0; 4]))?;
+                rest = chars.as_str();
             }
         }
     }
-    if let Some(rest) = chars.get(i..) {
-        out.extend(rest);
-    }
-    out
+    allocation::push_str_in(a, &mut out, rest)?;
+    Ok(out)
 }
 
-/// `${x#pat}` / `${x##pat}`: drop the shortest (or longest) prefix of `text`
-/// that `units` matches. Returns `None` when nothing matches.
-pub fn strip_prefix(units: &[Unit], text: &str, longest: bool) -> Option<String> {
-    let chars: Vec<char> = text.chars().collect();
-    let mut cuts: Vec<usize> = (0..=chars.len()).collect();
-    if longest {
-        cuts.reverse();
+/// Remove the shortest or longest matching prefix in place.
+pub fn trim_prefix(units: &[Unit], text: &mut String, longest: bool) {
+    if let Some(end) = prefix_end(units, text, longest) {
+        text.drain(..end);
     }
-    for k in cuts {
-        let head = chars.get(..k)?;
-        if match_all(units, head) {
-            return Some(chars.get(k..)?.iter().collect());
-        }
-    }
-    None
 }
 
-/// `${x%pat}` / `${x%%pat}`: drop the shortest (or longest) matching suffix.
-pub fn strip_suffix(units: &[Unit], text: &str, longest: bool) -> Option<String> {
-    let chars: Vec<char> = text.chars().collect();
-    let mut cuts: Vec<usize> = (0..=chars.len()).rev().collect();
-    if longest {
-        cuts.reverse();
+/// Remove the shortest or longest matching suffix in place.
+pub fn trim_suffix(units: &[Unit], text: &mut String, longest: bool) {
+    let hit = |&at: &usize| text.get(at..).is_some_and(|tail| matches(units, tail));
+    let start = if longest {
+        cuts(text).find(hit)
+    } else {
+        cuts(text).rfind(hit)
+    };
+    if let Some(start) = start {
+        text.truncate(start);
     }
-    for k in cuts {
-        let tail = chars.get(k..)?;
-        if match_all(units, tail) {
-            return Some(chars.get(..k)?.iter().collect());
-        }
-    }
-    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn replace(units: &[Unit], text: &str, repl: &str, all: bool) -> String {
+        let unlimited = allocation::Alloc::UNLIMITED;
+        super::replace(&unlimited, units, text, repl, all).unwrap()
+    }
+
+    #[test]
+    fn matching_and_replacement_use_whole_scalars_and_refuse_partial_output() {
+        let wild = pat("*日?é");
+        assert!(matches(&wild, "é日水日☀é"));
+        assert!(!matches(&wild, "é日水日☀x"));
+        assert_eq!(replace(&pat("日?"), "é日水日☀é", "x", true), "éxxé");
+        let units = pat("日");
+        let replacement = "a".repeat(30);
+        for attempts in 0..64 {
+            if let Ok(value) = super::replace(
+                &allocation::Alloc::new(attempts),
+                &units,
+                "é日é日",
+                &replacement,
+                true,
+            ) {
+                assert_eq!(value, format!("é{replacement}é{replacement}"));
+                assert!(attempts > 1);
+                return;
+            }
+        }
+        panic!("replacement never succeeded")
+    }
+
+    #[test]
+    fn stars_and_questions_agree_with_exhaustive_short_matches() {
+        fn strings(alphabet: &[char]) -> Vec<String> {
+            let mut out = vec![String::new()];
+            for _ in 0..4 {
+                out = out
+                    .iter()
+                    .flat_map(|s| alphabet.iter().map(move |c| format!("{s}{c}")))
+                    .collect();
+            }
+            out
+        }
+        fn reference(units: &[Unit], text: &str) -> bool {
+            let Some((unit, tail)) = units.split_first() else {
+                return text.is_empty();
+            };
+            if matches!(unit, Unit::Star) {
+                return cuts(text).any(|at| reference(tail, text.get(at..).unwrap()));
+            }
+            let mut chars = text.chars();
+            chars.next().is_some_and(|c| unit_matches(unit, c)) && reference(tail, chars.as_str())
+        }
+        let examples = strings(&['a', '日']);
+        for p in strings(&['a', '日', '?', '*']) {
+            let units = pat(&p);
+            for subject in &examples {
+                for text in subject
+                    .char_indices()
+                    .map(|(i, _)| subject.get(i..).unwrap())
+                    .chain([""])
+                {
+                    assert_eq!(
+                        matches(&units, text),
+                        reference(&units, text),
+                        "{p:?} {text:?}"
+                    );
+                }
+            }
+        }
+    }
 
     fn pat(s: &str) -> Vec<Unit> {
         compile(&QChar::literal_str(s))
@@ -724,22 +767,29 @@ mod tests {
 
     #[test]
     fn trims_pick_shortest_or_longest() {
-        assert_eq!(
-            strip_suffix(&pat(".*"), "archive.tar.gz", false),
-            Some("archive.tar".into())
-        );
-        assert_eq!(
-            strip_suffix(&pat(".*"), "archive.tar.gz", true),
-            Some("archive".into())
-        );
-        assert_eq!(
-            strip_prefix(&pat("/usr/"), "/usr/local/bin", false),
-            Some("local/bin".into())
-        );
-        assert_eq!(
-            strip_prefix(&pat("*/"), "/usr/local/bin", true),
-            Some("bin".into())
-        );
-        assert_eq!(strip_prefix(&pat("zz"), "abc", false), None);
+        for (spec, subject, longest, expected) in [
+            ("/usr/", "/usr/local/bin", false, "local/bin"),
+            ("*/", "/usr/local/bin", true, "bin"),
+            ("zz", "abc", false, "abc"),
+            ("*日", "水日☀日月", false, "☀日月"),
+            ("*日", "水日☀日月", true, "月"),
+            ("*", "abc", false, "abc"),
+            ("*", "abc", true, ""),
+        ] {
+            let mut value = subject.to_string();
+            trim_prefix(&pat(spec), &mut value, longest);
+            assert_eq!(value, expected);
+        }
+        for (spec, subject, longest, expected) in [
+            (".*", "archive.tar.gz", false, "archive.tar"),
+            (".*", "archive.tar.gz", true, "archive"),
+            ("日*", "水日☀日月", false, "水日☀"),
+            ("日*", "水日☀日月", true, "水"),
+            ("zz", "abc", true, "abc"),
+        ] {
+            let mut value = subject.to_string();
+            trim_suffix(&pat(spec), &mut value, longest);
+            assert_eq!(value, expected);
+        }
     }
 }
