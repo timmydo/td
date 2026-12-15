@@ -1258,11 +1258,11 @@ of `https://HOST` and same-origin Fetch Metadata when Sec-Fetch-Site
 is present. No Referer fallback. The gateway must preserve the browser's
 Origin and Fetch Metadata, reject duplicate headers and ambiguous body
 framing, and provide the exact Content-Length. Accept at most 1024
-bytes of application/x-www-form-urlencoded
-input with no transfer encoding or compression. Use one named submit
-button. Bind it to the ticket, proposed result, state and both check
-states, attempts and evidence digests on that page. These are public
-to the reviewer. They confer no authority by themselves.
+bytes of `application/x-www-form-urlencoded` input without compression
+or transfer encoding. Use one named submit button. Bind it to the
+ticket, proposed result, state and both check states, attempts and
+evidence digests on that page. The reviewer can see all of these.
+They confer no authority by themselves.
 
 Approve only a passing result. Landing takes a second explicit POST
 from an approved ticket. Recheck current inputs on submission, then
@@ -1270,6 +1270,7 @@ use the same guarded approval and landing transactions as the CLI.
 Append the fixed actor in that same transaction. Neither action
 publishes. `review-audit REPO TICKET` lists committed browser actions
 as `REV ACTION ACTOR` in decision order, even after the ticket expires.
+
 Defer, request changes or reject from a current review, including
 one with an existing approval. Check the decision number, preparation,
 approval presence and latest attempt and state for each required check

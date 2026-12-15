@@ -6,8 +6,10 @@ td-db server running, and one agent topic. See
 and [topic pushes](DESIGN.md#local-topic-pushes). For a local trial,
 use an ordinary trusted Git client in place of an agent. The operator
 runs the forge commands. Keep the database socket and pack directory private.
-Keep the agent and worker away from both. The operator can use an
-SSH terminal on the server. There is no web login yet.
+Keep the agent and worker away from both.
+Use SSH for the full workflow. For the decision step you can also
+[review in a browser](#review-in-a-browser) behind a trusted HTTPS
+server that handles login.
 
 Use a trusted private directory for the files below. Run one step at a
 time, stop on errors and discard incomplete output. Lowercase names in
@@ -147,6 +149,71 @@ queue. Approval never carries over to a different ticket.
 After an uncertain reply, inspect status and the log before retrying.
 A landed prefix leaves its remaining work in the queue. The topic ref
 remains available for a later push.
+
+### Review in a browser
+
+Use a dedicated private HTTPS origin. A trusted CGI gateway on Linux
+can run the release binary directly. There is no built-in web server
+or session manager. Keep the public CGI on a separate origin, process
+account and store. The review process needs the operator's private
+repository and td-db socket. Keep publisher credentials and worker
+access separate.
+
+For example, mount this fixed command at
+`https://review.example.org/` with a fixed `TD_FORGE_RUN`. Do not
+derive arguments from requests. Disable static file serving, caching
+and any other applications there.
+
+```text
+/opt/td-forge review-cgi /srv/forge/private review.example.org alex
+```
+
+The gateway must authenticate every request with expiring sessions,
+authorize the configured integrator for this repository and set
+`REMOTE_USER=alex` from that identity. Set `HTTPS=on` only for HTTPS.
+Require the exact host in `HTTP_HOST`. Never accept client-supplied
+assertions of identity or scheme. Keep the CGI command inaccessible
+except via this gateway. See the
+[full contract](DESIGN.md#private-review-cgi) before enabling access.
+
+Pass the request method and raw query, with empty `PATH_INFO` or
+`/`. Forward browser Origin and Sec-Fetch-Site as `HTTP_ORIGIN` and
+`HTTP_SEC_FETCH_SITE` without filling in missing values. Reject
+ambiguous framing or duplicate headers. Pass the exact form type
+and byte count in `CONTENT_TYPE` and `CONTENT_LENGTH` and the POST
+body on stdin. Limit it to 1024 bytes. Forward CGI status, headers
+and body. Set time, concurrency and memory limits. Test the gateway's
+login, expiry and isolation with a disposable repository first.
+
+1. Open the queue. Choose a prepared revision and check whether the
+   selection covers the entire branch or just a prefix. Preparation
+   and check reporting still use the commands above.
+2. Review the proposed commits and combined and individual file
+   changes. Check the main and result IDs. Inspect the retained reports
+   against the evidence digests. Use the CLI or worker checkout for
+   binary content and changes over the display limits.
+3. Choose **Approve this result** to record approval. Follow **Review
+   and land** and choose **Land on main** to advance the protected ref.
+   Publish to mirrors and the public snapshot separately.
+4. To stop a review, open **Other decisions**. Deferring, requesting
+   changes and rejecting apply to the entire submission and withdraw
+   approval. They leave refs unchanged. Send feedback separately.
+   To reopen the same revision, mark it pending with the CLI and
+   prepare a new ticket.
+
+On a conflict, reopen the queue. If a reply is lost, reopen the old
+review link and follow **Decision history** before trying again.
+It shows the approval evidence, browser actor and landing generation
+when available. The same records are available over SSH.
+
+```sh
+"$forge" review-audit "$repo" "$ticket"
+"$forge" candidate-status "$repo" "$ticket"
+"$forge" landing-log "$repo"
+```
+
+Only browser actions appear in `review-audit`. A CLI approval or
+landing can therefore have no browser entry.
 
 ## Publish main to Git remotes
 
