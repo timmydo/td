@@ -1934,6 +1934,9 @@ and the packed RGB body from the original XRGB storage.
   leaves the raster holding no frame, as a scrub does, so the next paint
   is told so. The pointer image is one immutable 1536-byte ARGB8888 pool
   built on the first `show_cursor` after ARGB is advertised.
+  The no_std `CursorAction::apply_in` writes all cursor pixels through
+  the same host output as frames before publishing the pool. Only a
+  storage failure before publication can defer the cursor.
   The no_std `CursorImage` sets the role before attaching, retains the
   ids after a single release and refuses a second release.
   Later calls only re-send `set_cursor` with the new

@@ -11,9 +11,7 @@
 use crate::data::{Board, Offer, SourceAction};
 use crate::keyboard::{Keymap, Stroke};
 use crate::repeat::Input;
-use crate::wayland::{
-    cursor_pixels, try_backing_file, Connection, PoolError, Result, IDLE_WAIT, WRITE_DEADLINE,
-};
+use crate::wayland::{try_backing_file, Connection, PoolError, Result, IDLE_WAIT, WRITE_DEADLINE};
 use crate::window::FrameText;
 use crate::wire::{Builder, Message};
 use std::cell::Cell;
@@ -30,7 +28,7 @@ use td_widgets::client::{
 };
 use td_widgets::frames::{self, FrameBuffer, ReleaseError};
 use td_widgets::present::{
-    cursor_action, BufferState, CursorAction, CursorImage, Layout, Presentation, Retry,
+    cursor_action, BufferState, CursorError, CursorImage, CursorOutput, Layout, Presentation, Retry,
 };
 
 static EVENT_STORAGE: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
@@ -132,14 +130,15 @@ pub struct Client<T: Tag> {
     cursor_retry: PoolRetry,
 }
 
-struct FrameOutput<'a> {
+struct PoolOutput<'a> {
+    operation: &'static str,
     description: Option<(u32, &'a Cell<Option<&'a mut FrameText>>)>,
     connection: &'a mut Connection,
     retry: &'a mut PoolRetry,
     directory: &'a std::path::Path,
 }
 
-impl frames::Output<File> for FrameOutput<'_> {
+impl frames::Output<File> for PoolOutput<'_> {
     type Error = PoolError;
     fn due(&self) -> bool {
         self.retry.timer.due(Instant::now)
@@ -154,7 +153,7 @@ impl frames::Output<File> for FrameOutput<'_> {
         offset: u64,
         rows: &[u8],
     ) -> std::result::Result<(), PoolError> {
-        write_pixels(file, rows, offset, "write Wayland frame")
+        write_pixels(file, rows, offset, self.operation)
     }
     fn written(&mut self) {
         self.retry.timer.clear();
@@ -172,6 +171,12 @@ impl frames::Output<File> for FrameOutput<'_> {
         }
         self.connection
             .words_with(&EVENT_STORAGE, id, opcode, words, file)
+    }
+}
+
+impl CursorOutput<File> for PoolOutput<'_> {
+    fn cleanup(&mut self) {
+        self.retry.cleanup();
     }
 }
 
@@ -789,38 +794,28 @@ impl<T: Tag> Client<T> {
     /// one immutable ARGB pool on the first call. Nothing happens until
     /// the pointer is inside and ARGB was advertised.
     fn show_cursor(&mut self) -> Result<()> {
-        let (device, serial) = match cursor_action(
+        let action = cursor_action(
             self.cursor_image.as_ref(),
             &self.seat,
             self.surface.argb,
             &mut self.cursor_retry.timer,
             Instant::now,
+        );
+        match action.apply_in(
+            &EVENT_STORAGE,
+            &mut self.objects,
+            &mut PoolOutput {
+                operation: "write Wayland cursor",
+                description: None,
+                connection: &mut self.connection,
+                retry: &mut self.cursor_retry,
+                directory: &self.temporary,
+            },
         ) {
-            CursorAction::Cleanup => {
-                self.cursor_retry.cleanup();
-                return Ok(());
-            }
-            CursorAction::Wait => return Ok(()),
-            CursorAction::Show {
-                image,
-                device,
-                serial,
-            } => {
-                return image.show(device, serial, |id, op, body| {
-                    self.connection.words(id, op, body)
-                })
-            }
-            CursorAction::Create { device, serial } => (device, serial),
-        };
-        let file = match self
-            .cursor_retry
-            .backing(&self.temporary, Layout::CURSOR.bytes())
-            .and_then(|file| {
-                write_pixels(&file, &cursor_pixels(), 0, "write Wayland cursor")?;
-                Ok(file)
-            }) {
-            Ok(file) => file,
-            Err(error) => {
+            Ok(Some(image)) => self.cursor_image = Some(image),
+            Ok(None) => {}
+            Err(CursorError::Message(message)) => return Err(message),
+            Err(CursorError::Storage(error)) => {
                 return self.cursor_retry.failed(
                     &self.pool_diagnostics,
                     error,
@@ -828,19 +823,7 @@ impl<T: Tag> Client<T> {
                     &self.frames.presentation,
                 )
             }
-        };
-        self.cursor_retry.timer.clear();
-        self.cursor_image = Some(CursorImage::create_in(
-            &EVENT_STORAGE,
-            &mut self.objects,
-            &file,
-            device,
-            serial,
-            |id, opcode, words, right| {
-                self.connection
-                    .words_with(&EVENT_STORAGE, id, opcode, words, right)
-            },
-        )?);
+        }
         Ok(())
     }
 
@@ -951,7 +934,8 @@ impl<T: Tag> Client<T> {
                 description.set(text);
                 Ok(changed)
             },
-            &mut FrameOutput {
+            &mut PoolOutput {
+                operation: "write Wayland frame",
                 description: object.map(|id| (id, &description)),
                 connection: &mut self.connection,
                 retry: &mut self.frame_retry,

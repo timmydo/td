@@ -257,6 +257,63 @@ pub fn cursor_action<'a, D: Copy + Ord>(
     }
 }
 
+pub trait CursorOutput<F>: crate::frames::Output<F> {
+    fn cleanup(&mut self);
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum CursorError<E> {
+    Storage(E),
+    Message(String),
+}
+
+impl CursorAction<'_> {
+    /// Return a new image only after its complete publication. Storage
+    /// failure precedes any request and can be retried on a live surface.
+    pub fn apply_in<T: Tag, F, O: CursorOutput<F>>(
+        self,
+        admission: &dyn td_alloc::Reservations,
+        objects: &mut Objects<T>,
+        output: &mut O,
+    ) -> Result<Option<CursorImage>, CursorError<O::Error>> {
+        match self {
+            Self::Cleanup => output.cleanup(),
+            Self::Wait => {}
+            Self::Show {
+                image,
+                device,
+                serial,
+            } => {
+                image
+                    .show(device, serial, |id, op, words| {
+                        output.send(id, op, words, None)
+                    })
+                    .map_err(CursorError::Message)?;
+            }
+            Self::Create { device, serial } => {
+                let file = output
+                    .backing(Layout::CURSOR.bytes())
+                    .map_err(CursorError::Storage)?;
+                output
+                    .write(&file, 0, &crate::pointer::cursor_pixels())
+                    .map_err(CursorError::Storage)?;
+                output.written();
+                return CursorImage::create_in(
+                    admission,
+                    objects,
+                    &file,
+                    device,
+                    serial,
+                    |id, op, words, right| output.send(id, op, words, right),
+                )
+                .map(Some)
+                .map_err(CursorError::Message);
+            }
+        }
+        Ok(None)
+    }
+}
+
 /// One immutable pointer image. Re-entering reasserts the role with
 /// the new serial, without attaching the buffer a second time.
 #[derive(Debug, Eq, PartialEq)]
@@ -521,6 +578,92 @@ mod tests {
             CursorAction::Cleanup
         );
         assert!(!retry.pending());
+    }
+
+    #[test]
+    fn cursor_writes_before_publication_and_reentry_only_sets_the_role() {
+        #[derive(Default)]
+        struct Sink {
+            full: bool,
+            opens: usize,
+            written: usize,
+            sent: usize,
+            cleaned: usize,
+        }
+        impl crate::frames::Output<u32> for Sink {
+            type Error = ();
+            fn due(&self) -> bool {
+                true
+            }
+            fn backing(&mut self, size: usize) -> Result<u32, ()> {
+                self.opens += 1;
+                assert_eq!(size, Layout::CURSOR.bytes());
+                Ok(42)
+            }
+            fn write(&mut self, file: &u32, offset: u64, pixels: &[u8]) -> Result<(), ()> {
+                assert_eq!((*file, offset), (42, 0));
+                assert_eq!(pixels, crate::pointer::cursor_pixels());
+                if self.full {
+                    Err(())
+                } else {
+                    Ok(())
+                }
+            }
+            fn written(&mut self) {
+                self.written += 1;
+            }
+            fn send(
+                &mut self,
+                _: u32,
+                _: u16,
+                _: &[u32],
+                right: Option<&u32>,
+            ) -> Result<(), String> {
+                assert_eq!(self.written, 1);
+                self.sent += 1;
+                assert_eq!(right.copied(), (self.sent == 2).then_some(42));
+                Ok(())
+            }
+        }
+        impl CursorOutput<u32> for Sink {
+            fn cleanup(&mut self) {
+                self.cleaned += 1;
+            }
+        }
+        let mut output = Sink {
+            full: true,
+            ..Default::default()
+        };
+        let mut objects = Objects::<bool>::default();
+        let none = td_alloc::Alloc::new(0);
+        let create = || CursorAction::Create {
+            device: 5,
+            serial: 7,
+        };
+        assert_eq!(
+            create().apply_in(&none, &mut objects, &mut output),
+            Err(CursorError::Storage(()))
+        );
+        assert_eq!((output.sent, output.written), (0, 0));
+        output.full = false;
+        let image = create()
+            .apply_in(&none, &mut objects, &mut output)
+            .unwrap()
+            .unwrap();
+        let requests = output.sent;
+        for action in [
+            CursorAction::Show {
+                image: &image,
+                device: 5,
+                serial: 8,
+            },
+            CursorAction::Wait,
+            CursorAction::Cleanup,
+        ] {
+            assert_eq!(action.apply_in(&none, &mut objects, &mut output), Ok(None));
+        }
+        assert_eq!((output.opens, output.written, output.cleaned), (2, 1, 1));
+        assert_eq!(output.sent, requests + 1);
     }
 
     #[test]
