@@ -188,7 +188,7 @@ pub struct Incoming {
 
 /// Keep known failures inline until a caller actually needs an io::Error.
 #[derive(Debug)]
-pub(crate) enum PasteError {
+pub enum PasteError {
     Reason(&'static str),
     Io(io::Error),
 }

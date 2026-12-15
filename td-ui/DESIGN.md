@@ -2983,7 +2983,9 @@ it only on success. It retains capacity across changes and sends the
 initial title even when empty.
 
 The no_std `td-widgets::clipboard` module owns the text payload, its
-size bound, the clipboard trait, refusals and the headless adapter.
+size bound, the clipboard trait, refusals and both the headless and
+window adapters. `WindowClipboard` borrows the transfers and the device
+for one callback. The host device opens endpoints and issues requests.
 The editor and rich text model use that same bound. The toolkit
 reexports these through `clipboard` and `window`. The window implements
 the transfer over its display connection, reached through the
@@ -3081,8 +3083,8 @@ preserving the transfer's reason and using the OS code or error kind
 for I/O failures. Other consumers still receive `io::Error` from
 `Incoming`. The tests pin the copy's requests and its text crossing
 the send's right, the paste's request and its text arriving as an input,
-each refusal but the endpoint's (which needs the process's descriptors
-exhausted), the idle-turn admission, the cancellations, the seat's
+each refusal (including a simulated endpoint failure), the idle-turn
+admission, the cancellations, the seat's
 removal, and the refused request ending the loop. Withdrawal tests cancel
 a send short of its text from a poll and destroy the source, leaving
 the window no copy of the text; destroy it at once from the input that

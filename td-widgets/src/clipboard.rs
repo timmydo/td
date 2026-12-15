@@ -572,6 +572,98 @@ pub trait Clipboard {
     }
 }
 
+/// Selection operations that require a connection or a fresh endpoint.
+pub trait Device {
+    type Incoming;
+    type Outgoing;
+    type Error: core::fmt::Display + From<&'static str>;
+
+    fn access(&self) -> Access;
+    fn has_text(&self) -> bool;
+    fn has_image(&self) -> bool;
+    fn publish(&mut self, serial: u32) -> Result<(), String>;
+    fn request_text(
+        &mut self,
+        storage: &dyn td_alloc::Reservations,
+        now: u64,
+    ) -> Result<Self::Incoming, StartError<Self::Error>>;
+    fn request_image(
+        &mut self,
+        storage: &dyn td_alloc::Reservations,
+        now: u64,
+    ) -> Result<(Self::Incoming, String), StartError<Self::Error>>;
+}
+
+/// The press serial and any deferred failure live for one callback.
+pub struct WindowClipboard<'w, D: Device> {
+    device: &'w mut D,
+    callback: Callback<'w, D::Incoming, D::Outgoing, D::Error>,
+    storage: &'w dyn td_alloc::Reservations,
+    now: u64,
+}
+
+impl<'w, D: Device> WindowClipboard<'w, D> {
+    pub fn new_in(
+        storage: &'w dyn td_alloc::Reservations,
+        device: &'w mut D,
+        board: &'w mut Transfers<D::Incoming, D::Outgoing>,
+        serial: Option<u32>,
+        now: u64,
+    ) -> Self {
+        Self {
+            callback: Callback::new(
+                &mut board.offered,
+                &mut board.paste,
+                device.access(),
+                serial,
+            ),
+            device,
+            storage,
+            now,
+        }
+    }
+
+    fn offer(&mut self, text: Source) -> Result<(), Refusal> {
+        self.callback
+            .offer(text, |serial| self.device.publish(serial))
+    }
+
+    pub fn finish(self, notice: impl FnOnce(&str)) -> Result<(), String> {
+        self.callback.finish(notice)
+    }
+}
+
+impl<D: Device> Clipboard for WindowClipboard<'_, D> {
+    fn available(&self) -> bool {
+        self.device.access().device
+    }
+    fn has_text(&self) -> bool {
+        self.device.has_text()
+    }
+    fn has_image(&self) -> bool {
+        self.device.has_image()
+    }
+    fn pasting(&self) -> bool {
+        self.callback.pasting()
+    }
+    fn copy(&mut self, text: Arc<str>) -> Result<(), Refusal> {
+        self.offer(Source::Legacy(text))
+    }
+    fn copy_owned(&mut self, text: OwnedText) -> Result<(), Refusal> {
+        self.offer(Source::Owned(text))
+    }
+    fn paste(&mut self) -> Result<(), Refusal> {
+        self.callback.text(self.device.has_text(), || {
+            self.device.request_text(self.storage, self.now)
+        })
+    }
+    fn paste_image(&mut self) -> Result<(), Refusal> {
+        self.callback.image(self.device.has_image(), || {
+            self.device.request_image(self.storage, self.now)
+        })
+    }
+}
+
 /// No clipboard: every request is refused as `Refusal::NoDevice`.
 pub struct NoClipboard;
 
@@ -602,6 +694,79 @@ impl Clipboard for NoClipboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct Selection {
+        opened: Vec<u64>,
+        published: Vec<u32>,
+    }
+    impl Device for Selection {
+        type Incoming = u64;
+        type Outgoing = ();
+        type Error = &'static str;
+        fn access(&self) -> Access {
+            Access {
+                device: true,
+                focused: true,
+            }
+        }
+        fn has_text(&self) -> bool {
+            true
+        }
+        fn has_image(&self) -> bool {
+            true
+        }
+        fn publish(&mut self, serial: u32) -> Result<(), String> {
+            self.published.push(serial);
+            Ok(())
+        }
+        fn request_text(
+            &mut self,
+            _: &dyn td_alloc::Reservations,
+            now: u64,
+        ) -> Result<u64, StartError<Self::Error>> {
+            self.opened.push(now);
+            Err(StartError::Endpoint("unavailable"))
+        }
+        fn request_image(
+            &mut self,
+            _: &dyn td_alloc::Reservations,
+            now: u64,
+        ) -> Result<(u64, String), StartError<Self::Error>> {
+            self.opened.push(now);
+            Ok((now, "image/png".into()))
+        }
+    }
+
+    #[test]
+    fn the_window_adapter_limits_serial_and_feedback_to_one_callback() -> Result<(), String> {
+        let mut board = Transfers::default();
+        let mut device = Selection::default();
+        let storage = td_alloc::Alloc::UNLIMITED;
+        let mut clipboard =
+            WindowClipboard::new_in(&storage, &mut device, &mut board, Some(17), 31);
+        assert_eq!(clipboard.paste_image(), Ok(()));
+        assert_eq!(clipboard.paste(), Err(Refusal::Pasting));
+        assert_eq!(clipboard.copy("text".into()), Ok(()));
+        assert!(!clipboard.pasting());
+        let mut notices = Vec::new();
+        clipboard.finish(|why| notices.push(String::from(why)))?;
+        let mut clipboard = WindowClipboard::new_in(&storage, &mut device, &mut board, None, 49);
+        assert_eq!(clipboard.copy("another".into()), Err(Refusal::NoSerial));
+        assert_eq!(clipboard.paste(), Err(Refusal::NoEndpoint));
+        clipboard.finish(|why| notices.push(String::from(why)))?;
+        assert_eq!(device.opened, [31, 49]);
+        assert_eq!(device.published, [17]);
+        assert_eq!(
+            notices,
+            [
+                "paste cancelled: a copy replaced the selection",
+                "paste refused: clipboard endpoint: unavailable"
+            ]
+        );
+        Ok(())
+    }
+
     #[test]
     fn release_and_withdrawal_retire_each_endpoint_once() -> Result<(), Refusal> {
         use crate::window::Turn;

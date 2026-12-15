@@ -17,7 +17,7 @@
 //! input.
 
 use crate::client::{App, Client, ClipboardEvent, Handled, KeyboardEvent, Tag};
-use crate::clipboard::{Incoming, Outgoing, OwnedText, PasteError, Text};
+use crate::clipboard::{Incoming, Outgoing, PasteError};
 use crate::keys::Help;
 use crate::pointer;
 use crate::prose::Faces;
@@ -28,9 +28,8 @@ use crate::typeface::Typeface;
 use crate::wire::Message;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
-use td_widgets::clipboard::{Access, Callback, Cancel, StartError, Transfers};
+use td_widgets::clipboard::{Access, Cancel, Device, StartError, Transfers};
 use td_widgets::window::{Action, PointerContext, Presenter, Submission, Turn, TurnTarget, View};
 
 type Result<T> = std::result::Result<T, String>;
@@ -43,77 +42,46 @@ pub use td_widgets::window::{
 };
 
 /// The window's half of the clipboard, over its client and its transfers.
-pub struct WindowClipboard<'w> {
-    client: &'w mut Client<Object>,
-    callback: Callback<'w, Incoming, Outgoing, PasteError>,
-    clock: u64,
-}
+pub type WindowClipboard<'w> = td_widgets::clipboard::WindowClipboard<'w, Client<Object>>;
 
-impl Clipboard for WindowClipboard<'_> {
-    fn available(&self) -> bool {
-        self.client.clipboard()
-    }
+impl Device for Client<Object> {
+    type Incoming = Incoming;
+    type Outgoing = Outgoing;
+    type Error = PasteError;
 
-    fn has_text(&self) -> bool {
-        self.client.selection_mime().is_some()
-    }
-
-    fn has_image(&self) -> bool {
-        self.client.selection_image_mime().is_some()
-    }
-
-    fn pasting(&self) -> bool {
-        self.callback.pasting()
-    }
-
-    fn copy(&mut self, text: Arc<str>) -> std::result::Result<(), Refusal> {
-        self.offer(Text::Legacy(text))
-    }
-
-    fn copy_owned(&mut self, text: OwnedText) -> std::result::Result<(), Refusal> {
-        self.offer(Text::Owned(text))
-    }
-
-    fn paste(&mut self) -> std::result::Result<(), Refusal> {
-        self.begin_paste(false)
-    }
-
-    fn paste_image(&mut self) -> std::result::Result<(), Refusal> {
-        self.begin_paste(true)
-    }
-}
-
-impl WindowClipboard<'_> {
-    fn offer(&mut self, text: Text) -> std::result::Result<(), Refusal> {
-        self.callback
-            .offer(text, |serial| self.client.offer_selection(serial).map(drop))
-    }
-
-    fn begin_paste(&mut self, image: bool) -> std::result::Result<(), Refusal> {
-        if image {
-            self.callback
-                .image(self.client.selection_image_mime().is_some(), || {
-                    let (incoming, peer) = Incoming::open_image(&WINDOW_STORAGE, self.clock)
-                        .map_err(StartError::Endpoint)?;
-                    let mime = self
-                        .client
-                        .receive_image(&peer)
-                        .map_err(StartError::Transport)?;
-                    Ok((incoming, mime))
-                })
-        } else {
-            self.callback
-                .text(self.client.selection_mime().is_some(), || {
-                    let (incoming, peer) = Incoming::open_text(
-                        &WINDOW_STORAGE,
-                        self.clock,
-                        crate::clipboard::MAX_BYTES,
-                    )
-                    .map_err(StartError::Endpoint)?;
-                    self.client.receive(&peer).map_err(StartError::Transport)?;
-                    Ok(incoming)
-                })
+    fn access(&self) -> Access {
+        Access {
+            device: self.clipboard(),
+            focused: self.input().focused,
         }
+    }
+    fn has_text(&self) -> bool {
+        self.selection_mime().is_some()
+    }
+    fn has_image(&self) -> bool {
+        self.selection_image_mime().is_some()
+    }
+    fn publish(&mut self, serial: u32) -> Result<()> {
+        self.offer_selection(serial).map(drop)
+    }
+    fn request_text(
+        &mut self,
+        storage: &dyn td_alloc::Reservations,
+        now: u64,
+    ) -> std::result::Result<Incoming, StartError<PasteError>> {
+        let (incoming, peer) = Incoming::open_text(storage, now, crate::clipboard::MAX_BYTES)
+            .map_err(StartError::Endpoint)?;
+        self.receive(&peer).map_err(StartError::Transport)?;
+        Ok(incoming)
+    }
+    fn request_image(
+        &mut self,
+        storage: &dyn td_alloc::Reservations,
+        now: u64,
+    ) -> std::result::Result<(Incoming, String), StartError<PasteError>> {
+        let (incoming, peer) = Incoming::open_image(storage, now).map_err(StartError::Endpoint)?;
+        let mime = self.receive_image(&peer).map_err(StartError::Transport)?;
+        Ok((incoming, mime))
     }
 }
 
@@ -273,17 +241,9 @@ impl<'h, H: Handler> Window<'h, H> {
             clock,
             ..
         } = self;
-        let access = Access {
-            device: client.clipboard(),
-            focused: client.input().focused,
-        };
-        let mut clipboard = WindowClipboard {
-            callback: Callback::new(&mut board.offered, &mut board.paste, access, serial),
-            client,
-            clock: *clock,
-        };
+        let mut clipboard = WindowClipboard::new_in(&WINDOW_STORAGE, client, board, serial, *clock);
         let flow = tell(handler, &mut clipboard);
-        let result = clipboard.callback.finish(|message| handler.notice(message));
+        let result = clipboard.finish(|message| handler.notice(message));
         self.after_handler(flow, result)
     }
 
