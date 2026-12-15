@@ -16,9 +16,14 @@
 //! driven by `../tests/conformance.rs`. That corpus, not this file, is the
 //! contract.
 
+#[allow(dead_code, reason = "shared fallible allocation helpers")]
+#[path = "../../td-alloc/src/lib.rs"]
+mod allocation;
 #[path = "../../td-txt-model/src/glob.rs"]
 mod glob;
 mod grep;
+#[path = "../../td-txt-model/src/selection.rs"]
+mod selection;
 // The engine is the td-regex crate's code, shared with td-mail; it names
 // its heap types through the td-std dependency.
 #[path = "../../td-regex/src/regex.rs"]
@@ -186,6 +191,8 @@ mod tests {
         for name in [
             "src/main.rs",
             "../td-txt-model/src/glob.rs",
+            "../td-alloc/src/lib.rs",
+            "../td-txt-model/src/selection.rs",
             "src/grep.rs",
             "../td-regex/src/regex.rs",
             "src/sed.rs",

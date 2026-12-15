@@ -11,6 +11,7 @@ description = "Byte-oriented matching and editing for grep and sed"
 clippy-all-targets = true
 
 [dependencies]
+td-alloc = { path = "../td-alloc" }
 td-std = { path = "../td-std" }
 
 [lints.clippy]

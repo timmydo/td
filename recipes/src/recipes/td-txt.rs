@@ -59,6 +59,14 @@ const MAIN_RS: &str = include_str!("../../../td-txt/src/main.rs");
 // `{src}/td-txt/src/main.rs` — `mod NAME;` beside it, shared files at their `#[path]`.
 const MODULES: &[(&str, &str)] = &[
     (
+        "{src}/td-txt-model/src/selection.rs",
+        include_str!("../../../td-txt-model/src/selection.rs"),
+    ),
+    (
+        "{src}/td-alloc/src/lib.rs",
+        include_str!("../../../td-alloc/src/lib.rs"),
+    ),
+    (
         "{src}/td-txt-model/src/glob.rs",
         include_str!("../../../td-txt-model/src/glob.rs"),
     ),
@@ -87,6 +95,7 @@ pub fn recipe() -> Recipe {
     for directory in [
         "{src}/td-txt/src",
         "{src}/td-txt-model/src",
+        "{src}/td-alloc/src",
         "{src}/td-regex/src",
         "{src}/td-std/src",
     ] {

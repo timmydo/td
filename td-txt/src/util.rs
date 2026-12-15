@@ -7,7 +7,6 @@ use std::io::{IsTerminal, Read, Seek, Write};
 use std::os::fd::AsFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
 /// Program arguments as raw bytes. A pattern or a filename need not be UTF-8, so
 /// nothing here goes through `String`.
@@ -1367,18 +1366,6 @@ pub fn number(n: u64) -> Vec<u8> {
     }
     digits.reverse();
     digits
-}
-
-pub fn glob_match(pat: &[u8], name: &[u8]) -> bool {
-    crate::glob::glob_match_with(pat, name, caret_negates())
-}
-
-/// glibc reads `POSIXLY_CORRECT` once and keeps the answer for the life of the
-/// process, so a program's own later `setenv` cannot change what a glob means
-/// mid-run. Cached here for that reason, not for speed.
-fn caret_negates() -> bool {
-    static CARET: OnceLock<bool> = OnceLock::new();
-    *CARET.get_or_init(|| !posixly_correct())
 }
 
 #[cfg(test)]
