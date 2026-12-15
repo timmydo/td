@@ -3673,18 +3673,20 @@ fn the_shell_stops_listening_to_the_terminal_while_a_child_runs(
     let read_mask = |who: &str, path: &str| {
         format!("while read k v; do case $k in SigIgn:) echo {who}=$v;; esac; done < {path}")
     };
-    // The probe reads a byte from stdin BEFORE looking at either mask, and that
-    // is a happens-before rather than a delay: the shell creates the thread that
-    // writes it only after `InterruptibleChild::hold` has returned, so a probe
-    // that got the byte cannot have read the parent's mask too early. Without it
-    // the child races the guard and the test flakes on a loaded machine.
+    // Small here-documents are filled before spawn. The probe can run before
+    // the parent holds its guard, so wait for both ignore bits in SigIgn's
+    // low hex digit. Bound the wait and always report fresh masks, including
+    // on timeout, for the exact comparisons below.
     let probe = format!(
-        "read _go; {}; {}",
+        "i=0; while [ \"$i\" -lt 512 ]; do
+            while read k v; do
+                case $k in SigIgn:) case $v in *[67ef]) break 2;; esac;; esac
+            done < /proc/$PPID/status
+            i=$((i+1))
+        done; {}; {}",
         read_mask("child", "/proc/self/status"),
         read_mask("shell", "/proc/$PPID/status")
     );
-    // A here-document is what makes the shell buffer stdin for the child at all.
-    let feed = "<<EOF\ngo\nEOF\n";
     // SIGINT is bit 1 and SIGQUIT bit 2. What a td-sh already ignores before its
     // own `main` (Rust's runtime does SIGPIPE) is the BASELINE, measured rather
     // than assumed, and every assertion below is a delta on it.
@@ -3702,17 +3704,18 @@ fn the_shell_stops_listening_to_the_terminal_while_a_child_runs(
     // waits, and the child is not -- which is the whole trick, since a child that
     // inherited the ignore would be a command Ctrl-C could not end.
     assert_eq!(
-        run(&format!(r#""{sh}" -c '{probe}' {feed}"#))?,
-        vec![base, held]
+        run(&format!(
+            r#""{sh}" -c '{probe}'; {idle}"#,
+            idle = read_mask("idle", "/proc/self/status")
+        ))?,
+        vec![base, held, base]
     );
 
     // The same while the shell is draining a CAPTURED stderr rather than sitting
     // in `wait`: for `x=$(cmd 2>&1)` that read is where the command is spent, so
     // a guard taken beside the wait would arrive after it was already over.
     assert_eq!(
-        run(&format!(
-            r#"x=$("{sh}" -c '{probe}' 2>&1 {feed}); echo "$x""#
-        ))?,
+        run(&format!(r#"x=$("{sh}" -c '{probe}' 2>&1); echo "$x""#))?,
         vec![base, held]
     );
 
@@ -3721,14 +3724,12 @@ fn the_shell_stops_listening_to_the_terminal_while_a_child_runs(
     // `SIG_DFL` over it would have destroyed after the first.
     assert_eq!(
         run(&format!(
-            r#"trap '' INT; "{sh}" -c '{probe}' {feed}"{sh}" -c '{probe}' {feed}"#
+            r#"trap '' INT; "{sh}" -c '{probe}'; {idle}; "{sh}" -c '{probe}'"#,
+            idle = read_mask("idle", "/proc/self/status")
         ))?,
-        vec![base | 0b10, held, base | 0b10, held]
+        vec![base | 0b10, held, base | 0b10, base | 0b10, held]
     );
 
-    // ...and with no child running the shell is listening again: the guard is a
-    // loan, not a mode.
-    assert_eq!(run(&read_mask("idle", "/proc/self/status"))?, vec![base]);
     Ok(())
 }
 
