@@ -2336,9 +2336,9 @@ counts toward it, though a file another cgroup holds open outlives its
 kill; a session process counts only the shared memory it maps, so tmpfs
 a session filled and unmapped is counted by no candidate.
 
-The thresholds are fixed in `oom.rs`, not read from the table: they are
-the user's chosen policy for every desktop, and a key the table carried
-would be one more thing a machine could get wrong.
+`td-svc-model/src/pressure.rs` fixes the thresholds for every desktop.
+`oom.rs` supplies elapsed monotonic time and the sampled readings, then
+performs the selected action and waits for the requested interval.
 
 ## Trusted-main administrator
 

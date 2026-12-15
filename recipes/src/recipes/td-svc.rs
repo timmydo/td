@@ -50,6 +50,10 @@ const MAIN_RS: &str = include_str!("../../../td-svc/src/main.rs");
 // Build the same policy crate Cargo checks on the host.
 const MODEL: &[(&str, &str)] = &[
     (
+        "td-svc-model/src/pressure",
+        include_str!("../../../td-svc-model/src/pressure.rs"),
+    ),
+    (
         "td-svc-model/src/backoff",
         include_str!("../../../td-svc-model/src/backoff.rs"),
     ),
