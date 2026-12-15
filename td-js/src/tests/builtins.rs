@@ -667,3 +667,45 @@ fn wrapper_length_thrower_name_and_define_setter() {
         ),
     ]);
 }
+
+/// §16.1.7 and B.3.2.2 step 12 create block globals before functions
+/// and ordinary variables. Each declarator list binds left to right.
+#[test]
+fn global_property_order() {
+    cases(&[(
+        "var a, b, c; function f() {} { function g() {} } print(Object.keys(this))",
+        "g,f,a,b,c\n",
+    )]);
+}
+
+/// §20.1.2.1, §20.2.3.2 and §10.4.4.6 visit every argument, even
+/// undefined values. Gathering and moving apply's list cost a pass each.
+#[test]
+fn argument_passes_check_deadline() {
+    for (src, limit) in [
+        ("Object.assign.apply(null,{0:{},length:4098})", 3),
+        (
+            "Function.prototype.bind.apply(function(){},{length:4098})",
+            3,
+        ),
+        (
+            "(function(){return arguments.length}).apply(null,{length:4098})",
+            3,
+        ),
+        ("Boolean.call.apply(Boolean,{length:8200})", 6),
+        ("Boolean.bind(null,1).apply(null,{length:8200})", 6),
+    ] {
+        let (_b, mut e) = engine(Opts::default());
+        let mut host = TestHost {
+            deadline: Some(limit),
+            ..TestHost::default()
+        };
+        assert_eq!(
+            e.run_script(&mut host, src.as_bytes(), u64::MAX / 4),
+            Err(crate::Termination::Deadline),
+            "{src}"
+        );
+        host.deadline = None;
+        assert_eq!(e.run_script(&mut host, b"1", 100), Ok(Outcome::Normal));
+    }
+}

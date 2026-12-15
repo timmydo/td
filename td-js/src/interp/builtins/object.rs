@@ -389,6 +389,7 @@ impl Engine {
         self.rooted(|e| {
             e.tpush(to.into())?;
             for i in 1..a.argc {
+                e.charge(host, 1)?;
                 let source = e.arg(a, i)?;
                 if source.is_undefined() || source.is_null() {
                     continue;

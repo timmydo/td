@@ -495,13 +495,8 @@ U+FFFD (a documented departure: browsers' DOMs hold UTF-16 and keep
 it). Read back, the tree's text is decoded to a string, so such a
 string does not round-trip through the DOM.
 
-To come, open from this stage's last review:
-
-- `intern_iter` reserves the atom table's growth before copying the
-  units, in one retry step; a growth made before the copy is refused
-  stays, since the table never shrinks, so the collection that follows
-  keeps the budget it took and may leave a spurious out of memory. The
-  grown table is to be installed only once the whole step succeeds.
+An atom's units are copied before committing any table growth. On a
+refusal the retry can then reuse the old table if the sweep made room.
 
 ## Numbers, BigInt and Date
 
@@ -592,12 +587,8 @@ function's bytecode is at most `MAX_BYTECODE` (16 MiB), its registers
 environment `MAX_ENV_SLOTS` (65,536) bindings, and each table 2²⁰
 entries; past one the script is refused with a SyntaxError.
 
-To come, open from this stage's last review:
-
-- Global bindings are not all made in §16.1.7's order: a `var` with
-  several declarators makes them last first (`var a, b` makes `b`,
-  then `a`), and Annex B's block function names are made before the
-  functions and `var`s, where B.3.2.2 adds them after.
+Annex B.3.2.2 adds the extra block function globals at §16.1.7 step
+12, before the ordinary global functions and variables are created.
 
 ## Interpreter
 
@@ -741,13 +732,10 @@ iterators; mapped arguments (§10.4.4.7) with the rest of the language;
 an error's `stack`; `Function.prototype`'s `caller` and `arguments`
 accessors (§10.2.4, AddRestrictedFunctionProperties).
 
-To come, open from this stage's last review:
-
-- Loops over a call's arguments charge no fuel and check neither the
-  deadline nor the cancel flag: `Object.assign`'s sources, the
-  arguments object of a function entered through `apply` or a bound
-  function (up to `MAX_ARGUMENTS`), and the arguments `bind` copies.
-  Each is to be charged as `Function.prototype.call`'s are.
+Each pass over arguments charges per argument, including copying the
+arguments of a bound function, gathering and moving an array-like for
+`apply`, building the arguments object and visiting `Object.assign`'s
+sources.
 
 ## Bounded work
 

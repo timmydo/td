@@ -1445,3 +1445,25 @@ fn corruption_part_way_is_found() {
         assert_eq!(heap.verify().unwrap_err().what, what);
     }
 }
+
+/// "Strings": the ninth atom needs a bigger table only until the sweep.
+/// Its copy fits after collection only if that growth was rolled back.
+#[test]
+fn atom_retry_keeps_table_small() {
+    let budget = Budget::new(64 << 10).unwrap();
+    let mut h = heap_with(&budget, false);
+    for i in 0..8 {
+        h.intern_units(&[i]).unwrap();
+    }
+    let capacity = h.strings.slots.capacity();
+    assert_eq!(h.atoms.len(), 16);
+    let _held = budget
+        .charge(budget.limit() - budget.used() - 1024)
+        .unwrap();
+    let s = h.intern_units(&[42; 1024]).unwrap();
+    assert_eq!(h.string(s).unwrap().len(), 1024);
+    assert_eq!(h.atoms.len(), 16);
+    assert_eq!(h.atom_count, 1);
+    assert_eq!(h.strings.slots.capacity(), capacity);
+    h.verify().unwrap();
+}

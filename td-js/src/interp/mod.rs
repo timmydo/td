@@ -1016,11 +1016,12 @@ impl Engine {
                         };
                         self.set_abs(base, target)?;
                         self.set_abs(off(base, REG_THIS)?, this)?;
+                        self.charge(host, argc.min(1))?;
                         for i in 1..argc {
+                            self.charge(host, 1)?;
                             let v = self.abs(off(off(base, REG_PARAMS)?, i)?)?;
                             self.set_abs(off(off(base, REG_PARAMS)?, i - 1)?, v)?;
                         }
-                        self.charge(host, argc)?;
                         argc = argc.saturating_sub(1);
                         continue;
                     }
@@ -1065,15 +1066,16 @@ impl Engine {
                     let args_at = base.checked_add(REG_PARAMS).ok_or_else(fault)?;
                     if k > 0 {
                         // Each argument moves: charged as a built-in's work.
-                        self.charge(host, total)?;
                         self.grow_registers(base, REG_PARAMS + total)?;
                         for i in (0..argc).rev() {
+                            self.charge(host, 1)?;
                             let v = self.abs(off(args_at, i)?)?;
                             self.set_abs(off(off(args_at, k)?, i)?, v)?;
                         }
                     }
                     let o = callee.object().ok_or_else(fault)?;
                     for i in 0..k {
+                        self.charge(host, 1)?;
                         let v = match self.heap.class(o)? {
                             Class::Bound { args, .. } => {
                                 args.get(i as usize).copied().ok_or_else(fault)?
@@ -1125,7 +1127,7 @@ impl Engine {
         }
         self.grow_registers(base, code.nregs)?;
         let arguments = if code.arguments_reg != NO_REG {
-            Some(self.make_arguments(off(base, REG_PARAMS)?, argc, callee, code.strict)?)
+            Some(self.make_arguments(host, off(base, REG_PARAMS)?, argc, callee, code.strict)?)
         } else {
             None
         };
@@ -1214,6 +1216,7 @@ impl Engine {
             }
             self.grow_registers(args, len)?;
             for i in 0..len {
+                self.charge(host, 1)?;
                 let v = self.abs(from.checked_add(i).ok_or_else(fault)?)?;
                 self.set_abs(args.checked_add(i).ok_or_else(fault)?, v)?;
             }
@@ -1231,12 +1234,20 @@ impl Engine {
     /// An unmapped arguments object (§10.4.4.6) of the `argc` values in
     /// registers from `at`, its `callee` the function in sloppy code and
     /// %ThrowTypeError% in strict.
-    fn make_arguments(&mut self, at: u32, argc: u32, callee: Value, strict: bool) -> X<ObjRef> {
+    fn make_arguments(
+        &mut self,
+        host: &mut dyn Host,
+        at: u32,
+        argc: u32,
+        callee: Value,
+        strict: bool,
+    ) -> X<ObjRef> {
         let proto = self.intr_obj(I::ObjectProto)?;
         let obj = self.heap.alloc_class(Some(proto), Class::Arguments)?;
         let mark = self.tpush(obj.into())?;
         let r = (|| -> X<()> {
             for i in 0..argc {
+                self.charge(host, 1)?;
                 let key = self.index_atom(i, true)?.ok_or_else(fault)?;
                 let v = self.abs(off(at, i)?)?;
                 self.heap

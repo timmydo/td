@@ -49,6 +49,7 @@ impl Engine {
             .heap
             .retry(|h| Ok(BudgetVec::with_capacity(&h.budget, count as usize)?))?;
         for i in 0..count {
+            self.charge(host, 1)?;
             let v = self.arg(a, i + 1)?;
             args.push_within_capacity(v).map_err(|_| fault())?;
         }

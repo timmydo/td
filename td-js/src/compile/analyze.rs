@@ -571,8 +571,8 @@ impl Declarer<'_> {
                 kind: dk,
                 declarators,
             } => {
-                for &d in ast.list(declarators).iter().rev() {
-                    let Kind::Declarator { name, init } = kind(ast, d)? else {
+                for &d in ast.list(declarators) {
+                    let Kind::Declarator { name, init: _ } = kind(ast, d)? else {
                         return Err(CompileError::Internal);
                     };
                     let b = match dk {
@@ -581,7 +581,9 @@ impl Declarer<'_> {
                         DeclKind::Const => self.declare_lexical(name.0, BindKind::Const)?,
                     };
                     *get_mut(&mut self.a.node_ref, d.0)? = b;
-                    if let Some(i) = init {
+                }
+                for &d in ast.list(declarators).iter().rev() {
+                    if let Kind::Declarator { init: Some(i), .. } = kind(ast, d)? {
                         push(stack, Item::Visit(i))?;
                     }
                 }

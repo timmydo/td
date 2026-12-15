@@ -154,8 +154,9 @@ impl Heap {
         self.safepoint()?;
         // One step, so one refusal is met by at most one collection.
         let units = self.retry(|h| {
+            let copied = copy_units(&h.budget, len, units.clone())?;
             h.strings.reserve()?;
-            copy_units(&h.budget, len, units.clone())
+            Ok(copied)
         })?;
         let s = Str {
             units,
@@ -343,11 +344,14 @@ impl Heap {
 
     /// Makes room for one more atom, growing the table to keep it at most
     /// half full; refused, it changes nothing.
-    fn reserve_atom(&mut self) -> Result<(), Termination> {
+    fn reserve_atom(&mut self, new_string: bool) -> Result<(), Termination> {
         let needed = (self.atom_count as usize)
             .saturating_add(1)
             .saturating_mul(2);
         if needed <= self.atoms.len() {
+            if new_string {
+                self.strings.reserve()?;
+            }
             return Ok(());
         }
         let size = needed
@@ -355,6 +359,11 @@ impl Heap {
             .checked_next_power_of_two()
             .ok_or(BudgetError::Overflow)?;
         let table = BudgetVec::filled(&self.budget, size, None)?;
+        // Only the arena grows in place. On refusal drop the prospective
+        // table before the sweep so either growth may become unnecessary.
+        if new_string {
+            self.strings.reserve()?;
+        }
         let old = core::mem::replace(&mut self.atoms, table);
         for atom in old.iter().flatten() {
             let hash = self.strings.get(atom.0).filter(|s| s.atom).map(|s| s.hash);
@@ -404,7 +413,7 @@ impl Heap {
             }
             // Grown only for a new atom; a collection frees atoms and
             // never makes one, so the miss stands.
-            h.retry(|h| h.reserve_atom())?;
+            h.retry(|h| h.reserve_atom(false))?;
             h.add_atom(hash, r)
         })
     }
@@ -463,9 +472,11 @@ impl Heap {
         // leaves no string behind; a collection frees atoms and never
         // makes one, so the miss stands.
         let units = self.retry(|h| {
-            h.strings.reserve()?;
-            h.reserve_atom()?;
-            copy_units(&h.budget, len, units.clone())
+            // The weak table may need no growth after a retry's sweep.
+            // Install its replacement only once the units fit too.
+            let copied = copy_units(&h.budget, len, units.clone())?;
+            h.reserve_atom(true)?;
+            Ok(copied)
         })?;
         let s = Str {
             units,
