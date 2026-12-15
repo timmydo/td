@@ -372,6 +372,15 @@ required gate. The check remains green when the optional host tool is absent.
 
 ## 3. Font, keyboard, and rendering
 
+When the compositor offers td_visible_text_v1, each frame supplies
+bounded text from the snapshot that the renderer draws. Row numbers
+count from the top. Reading bottom first keeps recent output when the
+description fills. It includes selection coordinates and status row
+replacement and omits clipped cells and identical ink and background.
+Only the current viewport contributes. There is no separate PTY,
+directory, shell or Codex integration. A working directory must be
+visible in the prompt or title. See td-ui/DESIGN.md, "Widget window".
+
 The first implementation pins one licensed PSF2 bitmap font with a Unicode
 table: GNU Unifont 16.0.04, single-width, 8x16, 20673 glyphs. It is the one
 bitmap face every td-owned program draws with: it is committed as generated

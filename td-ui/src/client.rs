@@ -14,7 +14,9 @@ use crate::repeat::Input;
 use crate::wayland::{
     cursor_pixels, try_backing_file, Connection, PoolError, Result, IDLE_WAIT, WRITE_DEADLINE,
 };
+use crate::window::FrameText;
 use crate::wire::{Builder, Message};
+use std::cell::Cell;
 use std::fs::File;
 use std::io::Write;
 use std::os::fd::OwnedFd;
@@ -109,11 +111,16 @@ pub type ClipboardEvent = td_widgets::clipboard::ClipboardEvent<OwnedFd>;
 /// A decoded outcome owning any destination descriptor.
 pub type Handled = td_widgets::client::Handled<OwnedFd>;
 
+pub type DescribedPaint<'a> =
+    dyn FnMut(&mut [u8], bool, Option<&mut FrameText>) -> Result<Changed> + 'a;
+
 /// One display connection with its object table, registry, surface,
 /// buffers, seat and pointer image.
 pub struct Client<T: Tag> {
     connection: Connection,
     globals: Globals,
+    visible_text: Option<(u32, u32)>,
+    frame_text: FrameText,
     objects: Objects<T>,
     frames: frames::Frames<Buffer>,
     surface: SurfaceState,
@@ -126,6 +133,7 @@ pub struct Client<T: Tag> {
 }
 
 struct FrameOutput<'a> {
+    description: Option<(u32, &'a Cell<Option<&'a mut FrameText>>)>,
     connection: &'a mut Connection,
     retry: &'a mut PoolRetry,
     directory: &'a std::path::Path,
@@ -152,6 +160,16 @@ impl frames::Output<File> for FrameOutput<'_> {
         self.retry.timer.clear();
     }
     fn send(&mut self, id: u32, opcode: u16, words: &[u32], file: Option<&File>) -> Result<()> {
+        if id == SURFACE && opcode == 6 {
+            if let Some((object, description)) = self.description.take() {
+                if let Some(text) = description.take().filter(|t| !t.as_str().is_empty()) {
+                    let mut body = Builder::new();
+                    body.u32(SURFACE);
+                    body.string(text.as_str())?;
+                    self.connection.send(object, 0, body, None)?;
+                }
+            }
+        }
         self.connection
             .words_with(&EVENT_STORAGE, id, opcode, words, file)
     }
@@ -257,6 +275,8 @@ impl<T: Tag> Client<T> {
         Ok(Self {
             connection: Connection::new(stream)?,
             globals: Globals::default(),
+            visible_text: None,
+            frame_text: FrameText::default(),
             objects: Objects::default(),
             frames: frames::Frames::new_in(&EVENT_STORAGE)?,
             surface: Default::default(),
@@ -882,6 +902,44 @@ impl<T: Tag> Client<T> {
         geometry: (usize, usize),
         paint: &mut dyn FnMut(&mut [u8], bool) -> Result<Changed>,
     ) -> Result<bool> {
+        self.present_frame(width, height, geometry, None, &mut |pixels, held, _| {
+            paint(pixels, held)
+        })
+    }
+
+    /// A description is requested only when the compositor supports it.
+    pub fn present_described(
+        &mut self,
+        width: usize,
+        height: usize,
+        tag: Option<T>,
+        paint: &mut DescribedPaint<'_>,
+    ) -> Result<bool> {
+        const NAME: &str = "td_visible_text_v1";
+        let mut enabled = None;
+        if let (Some(tag), Some((global, _))) = (tag, self.find_global(NAME, 1)) {
+            if self.visible_text.is_none() {
+                let object = self.allocate(tag)?;
+                Self::bind_global(&mut self.connection, global, NAME, 1, object)?;
+                self.visible_text = Some((global, object));
+            }
+            enabled = self
+                .visible_text
+                .filter(|(bound, _)| *bound == global)
+                .map(|(_, object)| object);
+        }
+        self.present_frame(width, height, (width, height), enabled, paint)
+    }
+
+    fn present_frame(
+        &mut self,
+        width: usize,
+        height: usize,
+        geometry: (usize, usize),
+        object: Option<u32>,
+        paint: &mut DescribedPaint<'_>,
+    ) -> Result<bool> {
+        let description = Cell::new(object.map(|_| &mut self.frame_text));
         let result = self.frames.present_in(
             &EVENT_STORAGE,
             &mut self.objects,
@@ -890,8 +948,17 @@ impl<T: Tag> Client<T> {
                 geometry,
                 xrgb: self.surface.xrgb,
             },
-            paint,
+            &mut |pixels: &mut [u8], held: bool| {
+                let mut text = description.take();
+                if let Some(out) = text.as_deref_mut() {
+                    out.clear();
+                }
+                let changed = paint(pixels, held, text.as_deref_mut())?;
+                description.set(text);
+                Ok(changed)
+            },
             &mut FrameOutput {
+                description: object.map(|id| (id, &description)),
                 connection: &mut self.connection,
                 retry: &mut self.frame_retry,
                 directory: &self.temporary,
@@ -1475,6 +1542,100 @@ mod tests {
     }
 
     use std::io::{Read, Seek, SeekFrom};
+
+    #[test]
+    fn desktop_text_precedes_its_own_commit_only_when_advertised() {
+        use crate::window::Object;
+        use std::fmt::Write as _;
+        for (offered, empty) in [(false, false), (true, true), (true, false)] {
+            let (stream, mut peer) = UnixStream::pair().unwrap();
+            let mut client: Client<Object> = Client::new(stream, std::env::temp_dir()).unwrap();
+            client.surface.xrgb = true;
+            client.frames.presentation.configured = true;
+            if offered {
+                let mut body = Builder::new();
+                body.u32(13);
+                body.string("td_visible_text_v1").unwrap();
+                body.u32(1);
+                let mut bytes = body.message(REGISTRY, 0).unwrap();
+                client
+                    .handle(&crate::wire::take(&mut bytes).unwrap().unwrap(), 0)
+                    .unwrap();
+            }
+            assert!(client
+                .present_described(4, 4, Some(Object::VisibleText), &mut |_, _, text| {
+                    if let Some(text) = text {
+                        text.write_str("abandoned").unwrap();
+                    }
+                    Err("paint failed".into())
+                })
+                .is_err());
+            assert!(client
+                .present_described(4, 4, Some(Object::VisibleText), &mut |pixels, _, text| {
+                    pixels.fill(1);
+                    assert_eq!(text.is_some(), offered);
+                    if let Some(text) = text.filter(|_| !empty) {
+                        assert!(text.write_str(&"終".repeat(2000)).is_err());
+                        assert_eq!(text.as_str().len(), 4095);
+                    }
+                    Ok(Changed::All)
+                })
+                .unwrap());
+            let id = client.visible_text.map(|(_, object)| object);
+            if offered {
+                let mut body = Builder::new();
+                body.u32(13);
+                let mut message = body.message(REGISTRY, 1).unwrap();
+                assert!(matches!(
+                    client
+                        .handle(&crate::wire::take(&mut message).unwrap().unwrap(), 0)
+                        .unwrap(),
+                    Handled::GlobalRemoved {
+                        required: false,
+                        ..
+                    }
+                ));
+                client.frames.presentation.callback = None;
+                assert!(client
+                    .present_described(4, 4, Some(Object::VisibleText), &mut |pixels, _, text| {
+                        assert!(text.is_none());
+                        pixels.fill(2);
+                        Ok(Changed::All)
+                    })
+                    .unwrap());
+            }
+            drop(client);
+            let mut bytes = Vec::new();
+            peer.read_to_end(&mut bytes).unwrap();
+            let mut requests = Vec::new();
+            while let Some(m) = crate::wire::take(&mut bytes).unwrap() {
+                requests.push(m);
+            }
+            let commit = requests.last().unwrap();
+            assert_eq!((commit.object, commit.opcode), (SURFACE, 6));
+            assert_eq!(id.is_some(), offered);
+            if let Some(id) = id {
+                assert_eq!(
+                    requests.iter().filter(|m| m.object == id).count(),
+                    usize::from(!empty)
+                );
+                if empty {
+                    continue;
+                }
+                let index = requests.iter().position(|m| m.object == id).unwrap();
+                assert_eq!(
+                    (requests[index + 1].object, requests[index + 1].opcode),
+                    (SURFACE, 6)
+                );
+                let text = &requests[index];
+                assert_eq!((text.object, text.opcode), (id, 0));
+                let mut args = crate::wire::Cursor::new(&text.payload);
+                assert_eq!(args.u32().unwrap(), SURFACE);
+                assert_eq!(args.string().unwrap(), "終".repeat(1365));
+                args.finish().unwrap();
+            }
+        }
+    }
 
     #[test]
     fn globals_reports_every_advertised_global_in_registry_order() {

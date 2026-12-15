@@ -69,9 +69,22 @@ impl Handler for Session<'_> {
         self.app.pending_redraw
     }
 
+    fn describes_frame(&self) -> bool {
+        self.app.view != super::View::Log
+    }
+
     fn paint(&mut self, raster: &mut Raster<'_, '_>, surface: Surface) -> Result<(), String> {
+        self.paint_described(raster, surface, None)
+    }
+
+    fn paint_described(
+        &mut self,
+        raster: &mut Raster<'_, '_>,
+        surface: Surface,
+        text: Option<&mut td_ui::window::FrameText>,
+    ) -> Result<(), String> {
         self.app.surface = surface;
-        self.app.paint(raster)
+        self.app.paint(raster, text)
     }
 
     fn notice(&mut self, message: &str) {
@@ -126,7 +139,15 @@ mod tests {
             assert_eq!(key(&mut session, chord, &mut board), Flow::Continue);
         }
         // The frame between inputs loads the article into the pane.
-        session.app.prepare_frame();
+        let surface = session.app.surface;
+        let font = td_ui::font::pinned().unwrap();
+        let mut pixels = vec![0; surface.width * surface.height * 4];
+        let mut raster = Raster::new(&mut pixels, &font, surface, surface.width * 4).unwrap();
+        let mut text = td_ui::window::FrameText::default();
+        session
+            .paint_described(&mut raster, surface, Some(&mut text))
+            .unwrap();
+        assert!(text.as_str().contains("News Article") && text.as_str().contains("content"));
         assert_eq!(key(&mut session, "C-a", &mut board), Flow::Continue);
         assert!(board.copies.is_empty());
         assert_eq!(key(&mut session, "C-c", &mut board), Flow::Continue);
@@ -135,6 +156,8 @@ mod tests {
         assert!(session.app.copy.is_none(), "served once, within the input");
         assert_eq!(key(&mut session, "Down", &mut board), Flow::Continue);
         assert_eq!(board.copies.len(), 1);
+        session.app.view = View::Log;
+        assert!(!session.describes_frame());
     }
 
     /// `?` asks the window for its key list once and changes nothing of

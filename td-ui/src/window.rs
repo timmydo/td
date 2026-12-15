@@ -37,7 +37,7 @@ type Result<T> = std::result::Result<T, String>;
 static WINDOW_STORAGE: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 
 pub use td_widgets::window::{
-    Clipboard, Flow, Handler, Input, NoClipboard, PointerPhase, Refusal, DEFAULT_HEIGHT,
+    Clipboard, Flow, FrameText, Handler, Input, NoClipboard, PointerPhase, Refusal, DEFAULT_HEIGHT,
     DEFAULT_WIDTH,
 };
 
@@ -87,13 +87,15 @@ impl Device for Client<Object> {
 
 type Board = Transfers<Incoming, Outgoing>;
 
-/// The window owns no Wayland objects of its own.
+/// Optional client requests have no events.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Object {}
+pub enum Object {
+    VisibleText,
+}
 
 impl Tag for Object {
     fn retired(self) -> bool {
-        match self {}
+        false
     }
 }
 
@@ -201,15 +203,23 @@ impl Presenter for Client<Object> {
     fn submit(
         &mut self,
         surface: Surface,
-        paint: &mut dyn FnMut(&mut [u8]) -> Result<()>,
+        describe: bool,
+        paint: &mut td_widgets::window::PaintFrame<'_>,
     ) -> Result<Submission> {
-        Ok(if self.present(surface.width, surface.height, paint)? {
-            Submission::Presented
-        } else if self.frame_deferred() {
-            Submission::Deferred
-        } else {
-            Submission::NoBuffer
-        })
+        Ok(
+            if self.present_described(
+                surface.width,
+                surface.height,
+                describe.then_some(Object::VisibleText),
+                &mut |pixels, _, text| paint(pixels, text).map(|()| crate::client::Changed::All),
+            )? {
+                Submission::Presented
+            } else if self.frame_deferred() {
+                Submission::Deferred
+            } else {
+                Submission::NoBuffer
+            },
+        )
     }
 }
 

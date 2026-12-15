@@ -515,12 +515,13 @@ mod tests {
         fn submit(
             &mut self,
             surface: Surface,
-            paint: &mut dyn FnMut(&mut [u8]) -> Result<()>,
+            _describe: bool,
+            paint: &mut crate::window::PaintFrame<'_>,
         ) -> Result<crate::window::Submission> {
             use crate::window::Submission;
             let result = self.submission.unwrap_or(Submission::NoBuffer);
             if result != Submission::NoBuffer {
-                paint(&mut vec![0; surface.width * surface.height * 4])?;
+                paint(&mut vec![0; surface.width * surface.height * 4], None)?;
             }
             Ok(result)
         }

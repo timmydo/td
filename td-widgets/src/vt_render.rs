@@ -389,6 +389,58 @@ impl<'a> Snapshot<'a> {
         cell
     }
 
+    /// The visible viewport, numbered from the top and written bottom
+    /// first so a bounded description keeps the most recent output.
+    pub fn describe(
+        &self,
+        palette: &Palette,
+        rows: usize,
+        columns: usize,
+        out: &mut dyn core::fmt::Write,
+    ) -> core::fmt::Result {
+        let rows = self.rows().min(rows);
+        let columns = self.columns().min(columns);
+        writeln!(out, "Terminal rows, bottom first")?;
+        if let Some(selection) = self.selection {
+            let visible = |(r, c): (usize, usize)| r < rows && c < columns && !self.status_row(r);
+            if visible(selection.anchor) && visible(selection.extent) {
+                writeln!(
+                    out,
+                    "Selection (row,column from 1) ({},{}) to ({},{})",
+                    selection.anchor.0 + 1,
+                    selection.anchor.1 + 1,
+                    selection.extent.0 + 1,
+                    selection.extent.1 + 1
+                )?;
+            }
+        }
+        for row in (0..rows).rev() {
+            let mut end = 0;
+            for col in 0..columns {
+                let cell = self.cell(row, col);
+                if cell.scalar.is_whitespace() || !crate::reportable::reportable(cell.scalar) {
+                    continue;
+                }
+                let ink = Ink::new(&cell.attributes, palette);
+                if ink.foreground == ink.background {
+                    continue;
+                }
+                if end == 0 {
+                    write!(out, "{} ", row + 1)?;
+                }
+                for _ in end..col {
+                    out.write_char(' ')?;
+                }
+                out.write_char(cell.scalar)?;
+                end = col + 1;
+            }
+            if end != 0 {
+                out.write_char('\n')?;
+            }
+        }
+        Ok(())
+    }
+
     /// Whether this view's `row` goes on at the start of the next: the
     /// terminal wrapped it there rather than the child ending it. Read from
     /// the same place `cell` reads the row, so history above the split and

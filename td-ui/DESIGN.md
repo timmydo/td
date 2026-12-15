@@ -2890,6 +2890,23 @@ pinned face, the pointer's position and whether the left button is held;
 the handler owns everything else, and stays the caller's whichever way
 the loop ends.
 
+A handler may opt into visible text with `describes_frame`. The window
+lends it a `FrameText` during `paint_described` only when the compositor
+offers td_visible_text_v1 and the key list is closed. An application
+using the client directly may call `present_described`. A successful
+paint can provide up to 4096 bytes of UTF-8 for the new surface buffer.
+The client sends the description immediately before wl_surface.commit.
+A failed or deferred paint publishes nothing. The compositor keeps this
+text alongside the buffer even outside a question session. Reuse the
+readback storage and skip invisible glyphs and formatting controls.
+See td-compositor/DESIGN.md for collection.
+
+Mail and News read back their clipped composition, including visible
+headers, message or article text and the position of a selected list
+row. Mail skips draft editors, menus, entry fields and the chooser.
+News skips its log. These exclusions apply to additional text. The picture still
+shows everything on the public desktop.
+
 The vocabulary is `Input`: `Key` with the chord as the keymap spells it
 (`a`, `C-x`, `S-Right`), so a handler translates it itself or hands it
 to td-editor's controller unchanged, and `repeat` for a delivery the

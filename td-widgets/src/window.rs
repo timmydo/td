@@ -153,10 +153,116 @@ pub enum Input<'a> {
     },
 }
 
+/// Optional, bounded description of one buffer in the public desktop.
+pub struct FrameText {
+    bytes: [u8; 4096],
+    len: usize,
+    scratch: td_draw::readback::TextScratch,
+}
+
+impl Default for FrameText {
+    fn default() -> Self {
+        Self {
+            bytes: [0; 4096],
+            len: 0,
+            scratch: Default::default(),
+        }
+    }
+}
+
+struct Visible<'a>(&'a dyn td_draw::Composition);
+
+impl td_draw::Composition for Visible<'_> {
+    fn surface(&self) -> Surface {
+        self.0.surface()
+    }
+    fn emit(&self, damage: td_draw::Rect, sink: &mut dyn FnMut(td_draw::Draw)) {
+        self.0.emit(damage, &mut |draw| {
+            if let td_draw::Primitive::Glyph { style, scalar, .. } = &draw.primitive {
+                if (style.ink & 0xffffff) == (style.background & 0xffffff)
+                    || !crate::reportable::reportable(*scalar)
+                {
+                    return;
+                }
+            }
+            sink(draw);
+        });
+    }
+}
+
+impl FrameText {
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.bytes
+            .get(..self.len)
+            .and_then(|bytes| core::str::from_utf8(bytes).ok())
+            .unwrap_or_default()
+    }
+
+    /// Only name a row actually within the list's viewport.
+    pub fn selection(&mut self, first: usize, selected: usize, total: usize, rows: usize) {
+        use core::fmt::Write;
+        if (first..total.min(first.saturating_add(rows))).contains(&selected) {
+            let _ = writeln!(self, "Selected list row {} from top", selected - first + 1);
+        }
+    }
+
+    /// Read back the same clipped composition as the raster.
+    pub fn composition(
+        &mut self,
+        admission: &dyn td_alloc::Reservations,
+        frame: &dyn td_draw::Composition,
+    ) {
+        use core::fmt::Write;
+        let mut scratch = core::mem::take(&mut self.scratch);
+        if let Ok(text) = scratch.read(admission, &Visible(frame)) {
+            for ch in text.chars() {
+                if self.write_char(ch).is_err() {
+                    break;
+                }
+            }
+        }
+        self.scratch = scratch;
+    }
+}
+
+impl core::fmt::Write for FrameText {
+    fn write_str(&mut self, value: &str) -> core::fmt::Result {
+        let end = value.floor_char_boundary(self.bytes.len() - self.len);
+        let part = value.get(..end).ok_or(core::fmt::Error)?;
+        if part.contains('\0') {
+            return Err(core::fmt::Error);
+        }
+        self.bytes
+            .get_mut(self.len..self.len + end)
+            .ok_or(core::fmt::Error)?
+            .copy_from_slice(part.as_bytes());
+        self.len += end;
+        if end < value.len() {
+            return Err(core::fmt::Error);
+        }
+        Ok(())
+    }
+}
+
 /// The program behind a widget window. It names the toplevel, reads the
 /// window's inputs, is polled each turn, and paints the surface when it
 /// says it must.
 pub trait Handler {
+    fn describes_frame(&self) -> bool {
+        false
+    }
+    fn paint_described(
+        &mut self,
+        raster: &mut Raster<'_, '_>,
+        surface: Surface,
+        _text: Option<&mut FrameText>,
+    ) -> Result<(), String> {
+        self.paint(raster, surface)
+    }
     /// Keep a mapped window alive while frame or cursor storage is full.
     fn retry_live_pool_writes(&self) -> bool {
         false
@@ -363,6 +469,8 @@ impl Title {
     }
 }
 
+pub type PaintFrame<'a> = dyn FnMut(&mut [u8], Option<&mut FrameText>) -> Result<(), String> + 'a;
+
 /// The host lends a frame buffer only when it can attempt submission.
 pub trait Presenter {
     fn ready(&self) -> bool;
@@ -372,7 +480,8 @@ pub trait Presenter {
     fn submit(
         &mut self,
         surface: Surface,
-        paint: &mut dyn FnMut(&mut [u8]) -> Result<(), String>,
+        describe: bool,
+        paint: &mut PaintFrame<'_>,
     ) -> Result<Submission, String>;
 }
 
@@ -652,14 +761,15 @@ impl View {
             return Ok(false);
         }
         self.title_in(admission, presenter, handler.title())?;
-        let result = presenter.submit(self.frame.surface(), &mut |pixels| {
+        let describe = !self.keys.is_open() && handler.describes_frame();
+        let result = presenter.submit(self.frame.surface(), describe, &mut |pixels, text| {
             self.painter.paint_in(
                 admission,
                 pixels,
                 &self.frame,
                 theme,
                 &mut self.keys,
-                |raster, extent| handler.paint(raster, extent),
+                |raster, extent| handler.paint_described(raster, extent, text),
             )
         })?;
         match result {
@@ -969,6 +1079,52 @@ mod tests {
     use super::*;
     use crate::pointer::Event::*;
 
+    #[test]
+    fn descriptions_ignore_invisible_glyphs_and_reuse_readback() -> Result<(), crate::raster::Error>
+    {
+        use td_draw::{Composition, Draw, GlyphStyle, Primitive, Rect};
+        struct Sample(Surface);
+        impl Composition for Sample {
+            fn surface(&self) -> Surface {
+                self.0
+            }
+            fn emit(&self, clip: Rect, sink: &mut dyn FnMut(Draw)) {
+                for (i, scalar) in "aX\0\u{202e}b".chars().enumerate() {
+                    let style =
+                        GlyphStyle::regular(if scalar == 'X' { 0xff000000 } else { 0xffffff }, 0);
+                    sink(Draw {
+                        clip,
+                        primitive: Primitive::Glyph {
+                            x: (i * 2) as i64,
+                            y: 32,
+                            scalar,
+                            style: style.with_family(td_draw::TextFamily::Sans),
+                        },
+                    });
+                    sink(Draw {
+                        clip,
+                        primitive: Primitive::Glyph {
+                            x: (i * 8) as i64,
+                            y: 0,
+                            scalar,
+                            style,
+                        },
+                    });
+                }
+            }
+        }
+        let sample = Sample(Surface::new(160, 64, Default::default())?);
+        let mut text = FrameText::default();
+        for admission in [td_alloc::Alloc::UNLIMITED, td_alloc::Alloc::new(0)] {
+            text.clear();
+            text.composition(&admission, &sample);
+            let mut rows = text.as_str().lines();
+            assert_eq!(rows.next(), Some("a   b"));
+            assert_eq!(rows.last(), Some("ab"));
+        }
+        Ok(())
+    }
+
     #[derive(Default)]
     struct Content {
         painted: usize,
@@ -1117,11 +1273,12 @@ mod tests {
         fn submit(
             &mut self,
             surface: Surface,
-            paint: &mut dyn FnMut(&mut [u8]) -> Result<(), String>,
+            _describe: bool,
+            paint: &mut PaintFrame<'_>,
         ) -> Result<Submission, String> {
             self.requests.push("submit".into());
             if self.result != Submission::NoBuffer {
-                paint(&mut vec![0; surface.width * surface.height * 4])?;
+                paint(&mut vec![0; surface.width * surface.height * 4], None)?;
             }
             Ok(self.result)
         }

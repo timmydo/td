@@ -2760,7 +2760,20 @@ impl Handler for Session {
         self.dirty
     }
 
+    fn describes_frame(&self) -> bool {
+        self.menu.is_none() && self.chooser.is_none()
+    }
+
     fn paint(&mut self, raster: &mut Raster<'_, '_>, surface: Surface) -> Result<(), String> {
+        self.paint_described(raster, surface, None)
+    }
+
+    fn paint_described(
+        &mut self,
+        raster: &mut Raster<'_, '_>,
+        surface: Surface,
+        text: Option<&mut td_ui::window::FrameText>,
+    ) -> Result<(), String> {
         self.surface = surface;
         self.prepare_frame();
         if let Some(slot) = self.stack.top() {
@@ -2780,6 +2793,33 @@ impl Handler for Session {
             raster.paint(&frame, surface.bounds()).map_err(|error| {
                 td_alloc::format_in(&self.admission, format_args!("{error}")).unwrap_or_default()
             })?;
+            if let Some(text) = text.filter(|_| {
+                self.describes_frame()
+                    && scene.entry.is_none()
+                    && !matches!(scene.body, Body::Edit { .. })
+            }) {
+                use std::fmt::Write as _;
+                let layout = Layout::new(surface, &scene, frame.side);
+                if let Some(list) = layout.sidebar.filter(|_| self.sidebar.focused) {
+                    let _ = writeln!(text, "Accounts sidebar");
+                    text.selection(
+                        self.sidebar.first,
+                        self.sidebar.cursor(),
+                        self.sidebar.len(),
+                        list.rows(),
+                    );
+                } else if let Body::List {
+                    selected, total, ..
+                } = &scene.body
+                {
+                    if let Some(list) = layout.list {
+                        text.selection(frame.first, *selected, *total, list.rows());
+                    }
+                } else {
+                    let _ = writeln!(text, "Mail reader");
+                }
+                text.composition(&self.admission, &frame);
+            }
         }
         self.dirty = false;
         Ok(())
@@ -3984,6 +4024,27 @@ mod frame_tests {
             "{shown}"
         );
 
+        let surface = session.surface;
+        let font = td_ui::font::pinned().unwrap();
+        let mut pixels = vec![0; surface.width * surface.height * 4];
+        let mut raster = Raster::new(&mut pixels, &font, surface, surface.width * 4).unwrap();
+        let mut description = td_ui::window::FrameText::default();
+        session
+            .paint_described(&mut raster, surface, Some(&mut description))
+            .unwrap();
+        assert!(
+            description.as_str().contains("About m-test")
+                && description.as_str().contains("Selected list row")
+        );
+        session.sidebar.focused = true;
+        description.clear();
+        session
+            .paint_described(&mut raster, surface, Some(&mut description))
+            .unwrap();
+        assert!(description
+            .as_str()
+            .starts_with("Accounts sidebar\nSelected list row"));
+        session.sidebar.focused = false;
         key(&mut session, "Home");
         key(&mut session, "Return");
         assert_eq!(session.stack.depth(), 2);

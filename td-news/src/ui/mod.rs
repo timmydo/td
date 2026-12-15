@@ -1699,12 +1699,25 @@ impl App {
     }
 
     /// Paints the frame whole into the raster, after `prepare_frame`.
-    fn paint(&mut self, raster: &mut Raster<'_, '_>) -> Result<(), String> {
+    fn paint(
+        &mut self,
+        raster: &mut Raster<'_, '_>,
+        text: Option<&mut td_ui::window::FrameText>,
+    ) -> Result<(), String> {
         self.prepare_frame();
         let surface = self.surface;
         raster
             .paint(&Frame { app: self }, surface.bounds())
             .map_err(|e| e.to_string())?;
+        if let Some(text) = text.filter(|_| self.view != View::Log) {
+            use std::fmt::Write as _;
+            let _ = writeln!(text, "News {:?}", self.view);
+            if let Some(list) = self.layout().list {
+                let (first, selected, total) = self.list_selection();
+                text.selection(first, selected, total, list.rows());
+            }
+            text.composition(&self.admission, &Frame { app: self });
+        }
         self.pending_redraw = false;
         Ok(())
     }

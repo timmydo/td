@@ -299,6 +299,7 @@ fn frame_bytes(size: Size) -> Result<usize> {
 /// tells the clipboard proof the compositor has taken the selection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Object {
+    VisibleText,
     Sync,
     RetiredSync,
 }
@@ -2713,9 +2714,19 @@ impl App for Window {
             let (palette, font, outline) = (&self.palette, &self.font, &mut self.outline);
             let painted = &mut self.painted;
             let (width, height) = (wanted.size.width, wanted.size.height);
-            let presented = self
-                .client
-                .present_changed(width, height, &mut |pixels, held| {
+            let presented = self.client.present_described(
+                width,
+                height,
+                Some(Object::VisibleText),
+                &mut |pixels, held, text| {
+                    if let Some(out) = text {
+                        let _ = snapshot.describe(
+                            palette,
+                            height / self.cell.1.max(1),
+                            width / self.cell.0.max(1),
+                            out,
+                        );
+                    }
                     let outline = outline.as_mut().map(render::Zoom::face_mut);
                     let changed = render::render_changed(
                         &snapshot,
@@ -2728,7 +2739,8 @@ impl App for Window {
                         painted,
                     )?;
                     Ok(changed.map_or(Changed::All, Changed::Rows))
-                })?;
+                },
+            )?;
             if presented {
                 if took {
                     self.flash = Some(clock.saturating_add(BELL_FLASH_MS));
@@ -6231,6 +6243,27 @@ mod tests {
         assert!(last_screen_report(Some("x"), ExitStatus::from_raw(0), Some(&terminal)).is_none());
         assert_eq!(ended(failed), "the terminal's child exited with status 1");
         assert!(ended(ExitStatus::from_raw(9)).starts_with("the terminal's child was killed"));
+    }
+
+    #[test]
+    fn desktop_text_tracks_codex_viewport_selection_and_status() {
+        let mut terminal = Terminal::new(3, 30).unwrap();
+        terminal.feed(b"gone\r\nCodex\r\nTests pass\r\ncovered");
+        let snapshot = render::Snapshot::new(&terminal, false, false)
+            .with_selection(Some(render::Selection {
+                anchor: (1, 0),
+                extent: (1, 4),
+            }))
+            .with_status(Some("Find"), render::Edge::Bottom);
+        let mut text = td_ui::window::FrameText::default();
+        snapshot
+            .describe(&render::Palette::pinned(), 3, 30, &mut text)
+            .unwrap();
+        let text = text.as_str();
+        assert!(
+            text.contains("Selection") && text.contains("1 Codex") && text.contains("2 Tests pass")
+        );
+        assert!(text.contains("3 Find") && !text.contains("gone") && !text.contains("covered"));
     }
 
     #[test]
