@@ -729,6 +729,7 @@ mod tests {
                 "td-json",
                 "td-keyboard",
                 "td-kv",
+                "td-kv-format",
                 "td-layout",
                 "td-login",
                 "td-luks",

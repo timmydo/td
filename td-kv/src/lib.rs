@@ -9,7 +9,7 @@
 //! a concurrent commit cannot disturb. It is one crate td's
 //! applications depend on by path (AGENTS.md principle 2).
 //!
-//! # On-disk format
+//! # On-disk format (td-kv-format)
 //!
 //! ```text
 //! file    := record*
@@ -54,14 +54,12 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
-const RECORD_MAGIC: [u8; 8] = *b"TDKVLOG1";
-const HEADER_LEN: usize = 16;
-const ENTRY_OVERHEAD: usize = 13; // tlen + op + klen + vlen
-const MAX_RECORD_LEN: u32 = 1 << 30;
+#[cfg(test)]
+use td_kv_format::RECORD_MAGIC;
+use td_kv_format::{self as log, crc32, entry_size, Header, HeaderError, HEADER_LEN};
+
 const COMPACT_CHUNK: usize = 4 << 20;
 const MIN_COMPACT_BYTES: u64 = 1 << 20;
-const OP_INSERT: u8 = 0;
-const OP_REMOVE: u8 = 1;
 const TMP_SUFFIX: &str = ".compact";
 const REOPEN_ATTEMPTS: usize = 8;
 // What a filesystem with no directory fsync answers (Linux values).
@@ -153,78 +151,40 @@ impl Key {
     }
 }
 
-// CRC-32/ISO-HDLC. The table is built once, on first use, by `from_fn` rather
-// than by indexed stores; lookups go through `get`. So nothing here can panic.
-fn crc_table() -> [u32; 256] {
-    std::array::from_fn(|i| {
-        let mut crc = i as u32;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                0xEDB8_8320 ^ (crc >> 1)
-            } else {
-                crc >> 1
-            };
-        }
-        crc
-    })
-}
-
-static CRC_TABLE: std::sync::LazyLock<[u32; 256]> = std::sync::LazyLock::new(crc_table);
-
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = u32::MAX;
-    for byte in data {
-        let index = usize::from((crc as u8) ^ *byte);
-        crc = (crc >> 8) ^ CRC_TABLE.get(index).copied().unwrap_or(0);
-    }
-    crc ^ u32::MAX
-}
-
 fn as_u64(n: usize) -> u64 {
     u64::try_from(n).unwrap_or(u64::MAX)
 }
 
-fn entry_size(table: &str, key: &[u8], value: &[u8]) -> u64 {
-    as_u64(ENTRY_OVERHEAD)
-        .saturating_add(as_u64(table.len()))
-        .saturating_add(as_u64(key.len()))
-        .saturating_add(as_u64(value.len()))
+impl From<log::EncodeError> for Error {
+    fn from(error: log::EncodeError) -> Self {
+        match error {
+            log::EncodeError::Framing => framing_err(),
+            log::EncodeError::Oversize => oversize_err(),
+        }
+    }
 }
 
-fn write_at(buf: &mut [u8], at: usize, src: &[u8]) -> Result<(), Error> {
-    let end = at.checked_add(src.len()).ok_or_else(framing_err)?;
-    let slot = buf.get_mut(at..end).ok_or_else(framing_err)?;
-    slot.copy_from_slice(src);
-    Ok(())
-}
-
-fn read_u32(buf: &[u8], at: usize) -> Option<u32> {
-    let end = at.checked_add(4)?;
-    let bytes: [u8; 4] = buf.get(at..end)?.try_into().ok()?;
-    Some(u32::from_le_bytes(bytes))
-}
-
-/// Read a length-prefixed byte string, returning it and the next offset.
-fn read_field(buf: &[u8], at: usize) -> Option<(&[u8], usize)> {
-    let len = usize::try_from(read_u32(buf, at)?).ok()?;
-    let start = at.checked_add(4)?;
-    let end = start.checked_add(len)?;
-    Some((buf.get(start..end)?, end))
+fn allocation_error(_: td_alloc::Error) -> Error {
+    Error::Io(io::ErrorKind::OutOfMemory.into())
 }
 
 /// Accumulates one commit record. The 16-byte header and the entry count are
 /// reserved up front and patched in `finish`.
-struct RecordBuilder {
-    buf: Vec<u8>,
+struct RecordBuilder<'a> {
+    admission: &'a dyn td_alloc::Reservations,
+    buf: &'a mut Vec<u8>,
     count: u32,
 }
 
-impl RecordBuilder {
-    fn new() -> RecordBuilder {
-        RecordBuilder {
-            buf: vec![0u8; HEADER_LEN + 4],
+impl<'a> RecordBuilder<'a> {
+    fn new(admission: &'a dyn td_alloc::Reservations, buf: &'a mut Vec<u8>) -> Result<Self, Error> {
+        // finish overwrites all header bytes, including the count.
+        td_alloc::resize_in(admission, buf, HEADER_LEN + 4, 0).map_err(allocation_error)?;
+        Ok(Self {
+            admission,
+            buf,
             count: 0,
-        }
+        })
     }
 
     fn is_empty(&self) -> bool {
@@ -235,33 +195,21 @@ impl RecordBuilder {
         self.buf.len().saturating_sub(HEADER_LEN)
     }
 
-    fn push(&mut self, table: &str, op: u8, key: &[u8], value: &[u8]) -> Result<(), Error> {
-        let tlen = u32::try_from(table.len()).map_err(|_| oversize_err())?;
-        let klen = u32::try_from(key.len()).map_err(|_| oversize_err())?;
-        let vlen = u32::try_from(value.len()).map_err(|_| oversize_err())?;
-        self.buf.extend_from_slice(&tlen.to_le_bytes());
-        self.buf.extend_from_slice(table.as_bytes());
-        self.buf.push(op);
-        self.buf.extend_from_slice(&klen.to_le_bytes());
-        self.buf.extend_from_slice(key);
-        self.buf.extend_from_slice(&vlen.to_le_bytes());
-        self.buf.extend_from_slice(value);
-        self.count = self.count.saturating_add(1);
+    fn push(&mut self, table: &str, key: &[u8], value: Option<&[u8]>) -> Result<(), Error> {
+        let entry = log::Entry { table, key, value };
+        let size = entry.append_len(self.body_len())?;
+        let at = self.buf.len();
+        let end = at.checked_add(size).ok_or_else(oversize_err)?;
+        // Reserve geometrically across entries, then fill only the new bytes.
+        td_alloc::reserve_vec(self.admission, self.buf, size).map_err(allocation_error)?;
+        td_alloc::resize_in(self.admission, self.buf, end, 0).map_err(allocation_error)?;
+        entry.encode(self.buf.get_mut(at..).ok_or_else(framing_err)?)?;
+        self.count = self.count.checked_add(1).ok_or_else(oversize_err)?;
         Ok(())
     }
 
-    fn finish(mut self) -> Result<Vec<u8>, Error> {
-        let count = self.count.to_le_bytes();
-        write_at(&mut self.buf, HEADER_LEN, &count)?;
-        let body = self.buf.get(HEADER_LEN..).ok_or_else(framing_err)?;
-        let len = u32::try_from(body.len()).map_err(|_| oversize_err())?;
-        if len > MAX_RECORD_LEN {
-            return Err(oversize_err());
-        }
-        let crc = crc32(body);
-        write_at(&mut self.buf, 0, &RECORD_MAGIC)?;
-        write_at(&mut self.buf, 8, &len.to_le_bytes())?;
-        write_at(&mut self.buf, 12, &crc.to_le_bytes())?;
+    fn finish(self) -> Result<&'a [u8], Error> {
+        log::finish(self.buf, self.count)?;
         Ok(self.buf)
     }
 }
@@ -296,29 +244,18 @@ fn table_mut<'a>(tables: &'a mut Tables, name: &str) -> &'a mut TableMap {
     Arc::make_mut(slot)
 }
 
-fn apply_payload(payload: &[u8], tables: &mut Tables, live: &mut u64) -> Result<(), String> {
-    let count = read_u32(payload, 0).ok_or_else(|| "short payload".to_string())?;
-    let mut at = 4usize;
-    for index in 0..count {
-        let bad = |what: &str| format!("entry {} of {}: {}", index, count, what);
-        let (table, next) = read_field(payload, at).ok_or_else(|| bad("table name"))?;
-        let table = std::str::from_utf8(table).map_err(|_| bad("table name is not utf-8"))?;
-        let op = *payload.get(next).ok_or_else(|| bad("op"))?;
-        let after_op = next.checked_add(1).ok_or_else(|| bad("op"))?;
-        let (key, next) = read_field(payload, after_op).ok_or_else(|| bad("key"))?;
-        let (value, next) = read_field(payload, next).ok_or_else(|| bad("value"))?;
+fn apply_payload(
+    payload: &[u8],
+    tables: &mut Tables,
+    live: &mut u64,
+) -> Result<(), log::PayloadError> {
+    log::visit(payload, |log::Entry { table, key, value }| {
         let map = table_mut(tables, table);
-        match op {
-            OP_INSERT => insert_entry(map, table, key.to_vec(), Arc::from(value), live),
-            OP_REMOVE => remove_entry(map, table, key, live),
-            other => return Err(bad(&format!("unknown op {}", other))),
+        match value {
+            Some(bytes) => insert_entry(map, table, key.to_vec(), Arc::from(bytes), live),
+            None => remove_entry(map, table, key, live),
         }
-        at = next;
-    }
-    if at != payload.len() {
-        return Err(format!("{} trailing payload bytes", payload.len() - at));
-    }
-    Ok(())
+    })
 }
 
 fn read_fill(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
@@ -365,20 +302,13 @@ fn replay(file: &File) -> Result<Replayed, Error> {
             repaired = true; // partial header: a crash mid-append
             break;
         }
-        if header.get(..8) != Some(RECORD_MAGIC.as_slice()) {
-            return Err(Error::Corrupt(format!(
-                "bad record magic at offset {}",
-                pos
-            )));
-        }
-        let len = read_u32(&header, 8).ok_or_else(framing_err)?;
-        let crc = read_u32(&header, 12).ok_or_else(framing_err)?;
-        if len > MAX_RECORD_LEN {
-            return Err(Error::Corrupt(format!(
-                "record at offset {} declares {} bytes",
-                pos, len
-            )));
-        }
+        let Header { body_len: len, crc } =
+            Header::parse(&header).map_err(|error| match error {
+                HeaderError::Magic => Error::Corrupt(format!("bad record magic at offset {}", pos)),
+                HeaderError::Oversize(len) => {
+                    Error::Corrupt(format!("record at offset {} declares {} bytes", pos, len))
+                }
+            })?;
         let body_start = pos.saturating_add(as_u64(HEADER_LEN));
         if u64::from(len) > file_len.saturating_sub(body_start) {
             repaired = true; // payload runs past end-of-file
@@ -584,21 +514,24 @@ impl Writer {
 
         let mut end = 0u64;
         let mut live = 0u64;
-        let mut record = RecordBuilder::new();
+        let mut buf = Vec::new();
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let mut record = RecordBuilder::new(&admission, &mut buf)?;
         for (name, map) in tables {
             for (key, value) in map.iter() {
-                record.push(name, OP_INSERT, key, value)?;
+                record.push(name, key, Some(value))?;
                 live = live.saturating_add(entry_size(name, key, value));
                 if record.body_len() >= COMPACT_CHUNK {
-                    let bytes = std::mem::replace(&mut record, RecordBuilder::new()).finish()?;
-                    file.write_all(&bytes)?;
+                    let bytes = record.finish()?;
+                    file.write_all(bytes)?;
                     end = end.saturating_add(as_u64(bytes.len()));
+                    record = RecordBuilder::new(&admission, &mut buf)?;
                 }
             }
         }
         if !record.is_empty() {
             let bytes = record.finish()?;
-            file.write_all(&bytes)?;
+            file.write_all(bytes)?;
             end = end.saturating_add(as_u64(bytes.len()));
         }
         file.sync_all()?;
@@ -882,17 +815,16 @@ impl WriteTxn<'_> {
             return Ok(());
         }
 
-        let mut record = RecordBuilder::new();
+        let mut buf = Vec::new();
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let mut record = RecordBuilder::new(&admission, &mut buf)?;
         for (table, ops) in &pending {
             for (key, value) in ops {
-                match value {
-                    Some(value) => record.push(table, OP_INSERT, key, value)?,
-                    None => record.push(table, OP_REMOVE, key, &[])?,
-                }
+                record.push(table, key, value.as_deref())?;
             }
         }
         let bytes = record.finish()?;
-        guard.append(&bytes, &store.path)?;
+        guard.append(bytes, &store.path)?;
 
         let published = {
             let mut slot = store
@@ -990,6 +922,61 @@ mod tests {
         let txn = store.read();
         let value = txn.table(table)?.get(key)?.to_vec();
         Some(value)
+    }
+
+    #[test]
+    fn record_growth_refusal_leaves_the_previous_entries_intact() {
+        let mut buf = Vec::with_capacity(64);
+        let deny = td_alloc::Alloc::new(0);
+        let mut record = RecordBuilder::new(&deny, &mut buf).unwrap();
+        record.push("table", b"k", Some(b"v")).unwrap();
+        let err = record.push("table", b"other", Some(&[1; 128])).unwrap_err();
+        assert!(matches!(err, Error::Io(e) if e.kind() == io::ErrorKind::OutOfMemory));
+        let bytes = record.finish().unwrap();
+        let mut entries = Vec::new();
+        log::visit(&bytes[HEADER_LEN..], |entry| entries.push(entry)).unwrap();
+        assert_eq!(
+            entries,
+            [log::Entry {
+                table: "table",
+                key: b"k",
+                value: Some(b"v")
+            }]
+        );
+        assert!(RecordBuilder::new(&deny, &mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn record_reservations_fail_cleanly_through_success() {
+        fn build(admission: &td_alloc::Alloc, buf: &mut Vec<u8>) -> Result<(), Error> {
+            let mut record = RecordBuilder::new(admission, buf)?;
+            record.push("table", b"k", Some(b"value"))?;
+            record.push("table", b"large", Some(&[1; 512]))?;
+            record.finish()?;
+            Ok(())
+        }
+
+        let mut passed = None;
+        for attempts in 0..=3 {
+            let mut buf = vec![0xff];
+            match build(&td_alloc::Alloc::new(attempts), &mut buf) {
+                Err(Error::Io(e)) if e.kind() == io::ErrorKind::OutOfMemory => {
+                    if attempts == 0 {
+                        assert_eq!(buf, [0xff]);
+                    }
+                }
+                Ok(()) => {
+                    assert!(attempts > 0);
+                    passed = Some(buf);
+                    break;
+                }
+                Err(e) => panic!("unexpected error at {attempts}: {e}"),
+            }
+        }
+        let mut fresh = Vec::new();
+        let unlimited = td_alloc::Alloc::UNLIMITED;
+        build(&unlimited, &mut fresh).unwrap();
+        assert_eq!(passed, Some(fresh));
     }
 
     #[test]

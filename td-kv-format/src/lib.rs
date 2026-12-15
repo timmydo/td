@@ -1,0 +1,297 @@
+//! TDKVLOG1 commit records. See td-kv/src/lib.rs for the disk format.
+//! The caller supplies storage and decides when a damaged tail is repairable.
+#![no_std]
+#![forbid(unsafe_code)]
+
+use core::fmt;
+
+pub const RECORD_MAGIC: [u8; 8] = *b"TDKVLOG1";
+pub const HEADER_LEN: usize = 16;
+const ENTRY_OVERHEAD: usize = 13;
+pub const MAX_RECORD_LEN: u32 = 1 << 30;
+const OP_INSERT: u8 = 0;
+const OP_REMOVE: u8 = 1;
+
+// CRC-32/ISO-HDLC.
+const fn crc_table() -> [u32; 256] {
+    let mut table = [0; 256];
+    let mut tail = table.as_mut_slice();
+    let mut i = 0u32;
+    while let Some((slot, rest)) = tail.split_first_mut() {
+        let mut crc = i;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if crc & 1 != 0 {
+                0xEDB8_8320 ^ (crc >> 1)
+            } else {
+                crc >> 1
+            };
+            bit += 1;
+        }
+        *slot = crc;
+        tail = rest;
+        i += 1;
+    }
+    table
+}
+static CRC_TABLE: [u32; 256] = crc_table();
+
+pub fn crc32(data: &[u8]) -> u32 {
+    let mut crc = u32::MAX;
+    for byte in data {
+        let index = usize::from((crc as u8) ^ *byte);
+        crc = (crc >> 8) ^ CRC_TABLE.get(index).copied().unwrap_or(0);
+    }
+    crc ^ u32::MAX
+}
+
+fn as_u64(n: usize) -> u64 {
+    u64::try_from(n).unwrap_or(u64::MAX)
+}
+
+pub fn entry_size(table: &str, key: &[u8], value: &[u8]) -> u64 {
+    as_u64(ENTRY_OVERHEAD)
+        .saturating_add(as_u64(table.len()))
+        .saturating_add(as_u64(key.len()))
+        .saturating_add(as_u64(value.len()))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EncodeError {
+    Framing,
+    Oversize,
+}
+
+fn write_at(buf: &mut [u8], at: usize, src: &[u8]) -> Result<(), EncodeError> {
+    let end = at.checked_add(src.len()).ok_or(EncodeError::Framing)?;
+    let slot = buf.get_mut(at..end).ok_or(EncodeError::Framing)?;
+    slot.copy_from_slice(src);
+    Ok(())
+}
+
+fn read_u32(buf: &[u8], at: usize) -> Option<u32> {
+    let end = at.checked_add(4)?;
+    let bytes: [u8; 4] = buf.get(at..end)?.try_into().ok()?;
+    Some(u32::from_le_bytes(bytes))
+}
+
+/// Read a length-prefixed byte string, returning it and the next offset.
+fn read_field(buf: &[u8], at: usize) -> Option<(&[u8], usize)> {
+    let len = usize::try_from(read_u32(buf, at)?).ok()?;
+    let start = at.checked_add(4)?;
+    let end = start.checked_add(len)?;
+    Some((buf.get(start..end)?, end))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Entry<'a> {
+    pub table: &'a str,
+    pub key: &'a [u8],
+    /// None removes the key. An empty insertion is distinct.
+    pub value: Option<&'a [u8]>,
+}
+
+impl Entry<'_> {
+    /// Check the cumulative payload size before the caller grows its buffer.
+    pub fn append_len(&self, body_len: usize) -> Result<usize, EncodeError> {
+        let size = entry_size(self.table, self.key, self.value.unwrap_or_default());
+        if as_u64(body_len).saturating_add(size) > u64::from(MAX_RECORD_LEN) {
+            return Err(EncodeError::Oversize);
+        }
+        usize::try_from(size).map_err(|_| EncodeError::Oversize)
+    }
+
+    pub fn encode(&self, out: &mut [u8]) -> Result<(), EncodeError> {
+        if self.append_len(0)? != out.len() {
+            return Err(EncodeError::Framing);
+        }
+        fn field(out: &mut [u8], at: usize, bytes: &[u8]) -> Result<usize, EncodeError> {
+            let len = u32::try_from(bytes.len()).map_err(|_| EncodeError::Oversize)?;
+            write_at(out, at, &len.to_le_bytes())?;
+            write_at(out, at + 4, bytes)?;
+            Ok(at + 4 + bytes.len())
+        }
+        let op = if self.value.is_some() {
+            OP_INSERT
+        } else {
+            OP_REMOVE
+        };
+        let at = field(out, 0, self.table.as_bytes())?;
+        write_at(out, at, &[op])?;
+        let at = field(out, at + 1, self.key)?;
+        field(out, at, self.value.unwrap_or_default())?;
+        Ok(())
+    }
+}
+
+/// Patch the reserved count and header once all entries are encoded.
+pub fn finish(buf: &mut [u8], count: u32) -> Result<(), EncodeError> {
+    write_at(buf, HEADER_LEN, &count.to_le_bytes())?;
+    let body = buf.get(HEADER_LEN..).ok_or(EncodeError::Framing)?;
+    let len = u32::try_from(body.len()).map_err(|_| EncodeError::Oversize)?;
+    if len > MAX_RECORD_LEN {
+        return Err(EncodeError::Oversize);
+    }
+    let crc = crc32(body);
+    write_at(buf, 0, &RECORD_MAGIC)?;
+    write_at(buf, 8, &len.to_le_bytes())?;
+    write_at(buf, 12, &crc.to_le_bytes())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HeaderError {
+    Magic,
+    Oversize(u32),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Header {
+    pub body_len: u32,
+    pub crc: u32,
+}
+
+impl Header {
+    pub fn parse(header: &[u8; HEADER_LEN]) -> Result<Self, HeaderError> {
+        if header.get(..8) != Some(RECORD_MAGIC.as_slice()) {
+            return Err(HeaderError::Magic);
+        }
+        let body_len = read_u32(header, 8).ok_or(HeaderError::Magic)?;
+        if body_len > MAX_RECORD_LEN {
+            return Err(HeaderError::Oversize(body_len));
+        }
+        Ok(Self {
+            body_len,
+            crc: read_u32(header, 12).ok_or(HeaderError::Magic)?,
+        })
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum PayloadError {
+    Short,
+    Entry {
+        index: u32,
+        count: u32,
+        field: &'static str,
+    },
+    Unknown {
+        index: u32,
+        count: u32,
+        op: u8,
+    },
+    Trailing(usize),
+}
+
+impl fmt::Display for PayloadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Short => f.write_str("short payload"),
+            Self::Entry {
+                index,
+                count,
+                field,
+            } => write!(f, "entry {index} of {count}: {field}"),
+            Self::Unknown { index, count, op } => {
+                write!(f, "entry {index} of {count}: unknown op {op}")
+            }
+            Self::Trailing(n) => write!(f, "{n} trailing payload bytes"),
+        }
+    }
+}
+
+/// Visit borrowed entries in log order. A later error invalidates the
+/// whole replay, so the caller must discard all partial state on error.
+pub fn visit<'a>(payload: &'a [u8], mut apply: impl FnMut(Entry<'a>)) -> Result<(), PayloadError> {
+    let count = read_u32(payload, 0).ok_or(PayloadError::Short)?;
+    let mut at = 4usize;
+    for index in 0..count {
+        let bad = |field| PayloadError::Entry {
+            index,
+            count,
+            field,
+        };
+        let (table, next) = read_field(payload, at).ok_or_else(|| bad("table name"))?;
+        let table = core::str::from_utf8(table).map_err(|_| bad("table name is not utf-8"))?;
+        let op = *payload.get(next).ok_or_else(|| bad("op"))?;
+        let after_op = next.checked_add(1).ok_or_else(|| bad("op"))?;
+        let (key, next) = read_field(payload, after_op).ok_or_else(|| bad("key"))?;
+        let (value, next) = read_field(payload, next).ok_or_else(|| bad("value"))?;
+
+        let value = match op {
+            OP_INSERT => Some(value),
+            OP_REMOVE => None,
+            _ => return Err(PayloadError::Unknown { index, count, op }),
+        };
+        apply(Entry { table, key, value });
+        at = next;
+    }
+    if at != payload.len() {
+        return Err(PayloadError::Trailing(payload.len() - at));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_record_and_every_payload_cut() {
+        let mut bytes = [0; 36];
+        let entry = Entry {
+            table: "t",
+            key: b"k",
+            value: Some(b"v"),
+        };
+        entry.encode(&mut bytes[20..]).unwrap();
+        finish(&mut bytes, 1).unwrap();
+        let (head, body) = bytes.split_first_chunk::<HEADER_LEN>().unwrap();
+        let header = Header::parse(head).unwrap();
+        assert_eq!(header.body_len, 20);
+        assert_eq!(body, b"\x01\0\0\0\x01\0\0\0t\0\x01\0\0\0k\x01\0\0\0v");
+        assert_eq!(header.crc, crc32(body));
+        for n in 0..body.len() {
+            assert!(visit(&body[..n], |_| panic!("incomplete entry")).is_err());
+        }
+        let mut result = None;
+        visit(body, |item| result = Some(item)).unwrap();
+        assert_eq!(result, Some(entry));
+        assert_eq!(entry.append_len(MAX_RECORD_LEN as usize - 16), Ok(16));
+        assert_eq!(
+            entry.append_len(MAX_RECORD_LEN as usize - 15),
+            Err(EncodeError::Oversize)
+        );
+    }
+
+    #[test]
+    fn malformed_fields_are_distinct_from_empty_values_and_removals() {
+        let mut body = [0; 17];
+        body[0] = 1;
+        for value in [None, Some(b"".as_slice())] {
+            let entry = Entry {
+                table: "",
+                key: b"",
+                value,
+            };
+            entry.encode(&mut body[4..]).unwrap();
+            visit(&body, |got| assert_eq!(got, entry)).unwrap();
+        }
+        body[8] = 2;
+        assert!(matches!(
+            visit(&body, |_| {}),
+            Err(PayloadError::Unknown { op: 2, .. })
+        ));
+        body[0] = 0;
+        assert_eq!(visit(&body, |_| {}), Err(PayloadError::Trailing(13)));
+        body[0] = 1;
+        body[4] = 1;
+        body[8] = 0xff;
+        assert!(matches!(
+            visit(&body, |_| {}),
+            Err(PayloadError::Entry {
+                field: "table name is not utf-8",
+                ..
+            })
+        ));
+    }
+}

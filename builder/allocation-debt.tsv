@@ -2088,10 +2088,10 @@ td-keyboard/src/xkb_symbols.rs	allocation-macro	1
 td-keyboard/src/xkb_syntax.rs	allocating-conversion	3
 td-keyboard/src/xkb_syntax.rs	heap-owner	1
 td-keyboard/src/xkb_syntax.rs	unchecked-growth-or-clone	2
-td-kv/src/lib.rs	allocating-conversion	10
-td-kv/src/lib.rs	allocation-macro	9
+td-kv/src/lib.rs	allocating-conversion	9
+td-kv/src/lib.rs	allocation-macro	5
 td-kv/src/lib.rs	heap-owner	6
-td-kv/src/lib.rs	unchecked-growth-or-clone	22
+td-kv/src/lib.rs	unchecked-growth-or-clone	14
 td-link/src/main.rs	allocating-conversion	1
 td-link/src/main.rs	allocation-macro	7
 td-link/src/main.rs	unchecked-growth-or-clone	3

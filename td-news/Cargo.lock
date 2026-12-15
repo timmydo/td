@@ -100,6 +100,14 @@ dependencies = [
 [[package]]
 name = "td-kv"
 version = "0.1.0"
+dependencies = [
+ "td-alloc",
+ "td-kv-format",
+]
+
+[[package]]
+name = "td-kv-format"
+version = "0.1.0"
 
 [[package]]
 name = "td-math"
