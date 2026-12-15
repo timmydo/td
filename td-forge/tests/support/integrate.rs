@@ -9,6 +9,8 @@ mod ready;
 mod review;
 #[path = "integrate/schedule.rs"]
 mod schedule;
+#[path = "integrate/ssh.rs"]
+mod ssh;
 
 #[test]
 #[ignore = "requires host Git"]

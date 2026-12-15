@@ -35,6 +35,52 @@ repository. Use the current version to rotate policy. This example
 uses two checks. A project with one suite can use
 [`topic` or `candidate`](DESIGN.md#protecting-main).
 
+## Give an agent a topic
+
+Use a separate Git-only SSH account. Protect main first. For SHA-256
+repositories reserve one topic per identity as follows.
+
+```sh
+"$forge" set-agent "$repo" alpha 0 refs/heads/work/topic write
+"$forge" agents "$repo"
+```
+
+The second column is the grant. Install it literally in a restricted
+forced command for that key. The example uses OpenSSH syntax. Replace
+GRANT and the absolute paths with the local values. Use a fixed trusted
+environment. Disable other login methods, forwarding and interactive
+sessions for this account. Apply quotas and connection limits.
+
+```text
+restrict,command="/bin/env TD_FORGE_RUN=/srv/forge/run /bin/td-forge ssh /srv/forge/repo td.git alpha GRANT" ssh-ed25519 KEY
+```
+
+For SHA-1, only explicitly trusted writers may use this service.
+The operator must select `trusted-sha1` instead of `write`. The native
+receiver lacks SHA-1 collision detection. Keep untrusted contributors
+off SHA-1 stores. Revoke by repeating set-agent with the current numeric
+version (before the dot), same topic and `off`. Reissue the command
+after any rotation. After restore, audit all installed keys and
+reauthorize each wanted grant marked restored before enabling access.
+
+The agent can use an ordinary Git client with a configured SSH host.
+
+```sh
+git clone host:td.git project
+cd project
+git switch -c work/topic
+# Commit work, then submit and inspect the remote topic.
+git push origin HEAD:refs/heads/work/topic
+git fetch host:td.git/topic refs/heads/work/topic
+```
+
+Use the same push for subsequent advances. For a rolling topic,
+save the last submitted tip as `old` before rebasing onto origin/main.
+Check the tip against your own last push. After rebasing, submit with
+`git push "host:td.git/onto/$old" HEAD:refs/heads/work/topic`.
+A moved topic invalidates that lease. See
+[private Git](DESIGN.md#private-git-over-ssh) for audit and recovery.
+
 ## Prepare and check unattended
 
 Use this path for a queue of private submissions. The manual steps

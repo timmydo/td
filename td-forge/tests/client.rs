@@ -335,6 +335,17 @@ fn git_output(dir: &Path, args: &[&str], db: &Path) -> std::process::Output {
     git_command(dir, db).args(args).output().unwrap()
 }
 
+// Supply the exact command Git sent to SSH as data to the forced command.
+fn channel(dir: &Path, db: &Path, repo: &Path, grant: &str) -> Command {
+    let mut cmd = git_command(dir, db);
+    let shim = r#"sh -c 'SSH_ORIGINAL_COMMAND="$2" exec "$TD_FORGE_TEST" ssh "$TD_TEST_REPO" td.git alpha "$GRANT"' channel"#;
+    cmd.env("GIT_SSH_VARIANT", "simple")
+        .env("TD_TEST_REPO", repo)
+        .env("GRANT", grant)
+        .env("GIT_SSH_COMMAND", shim);
+    cmd
+}
+
 fn git_command(dir: &Path, db: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.current_dir(dir).env_clear();

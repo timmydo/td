@@ -17,6 +17,7 @@ mod db;
 pub(super) mod integrate;
 mod objects;
 mod receive;
+pub(super) mod ssh;
 pub(super) mod triage;
 use db::{connect, Db};
 use objects::{Objects, Pack};
@@ -78,13 +79,17 @@ fn current(db: &mut Db<'_>) -> Result<(Format, u64), Failure> {
 
 fn state(db: &mut Db<'_>, admission: &impl Reservations) -> Result<(Format, u64, Table), Failure> {
     let (format, generation) = current(db)?;
+    Ok((format, generation, heads(db, admission, format)?))
+}
+
+fn heads(db: &mut Db<'_>, admission: &impl Reservations, format: Format) -> Result<Table, Failure> {
     let mut refs = Table::new(format);
     db.query("heads", &[], |r| {
         let id = Id::from_hex(format, text(&r, 1)?).ok_or_else(invalid)?;
         refs.load(admission, text(&r, 0)?, id)?;
         Ok(())
     })?;
-    Ok((format, generation, refs))
+    Ok(refs)
 }
 
 const MAX_INCREMENTS: usize = 64;
@@ -261,22 +266,26 @@ pub(super) fn fork(
 }
 
 #[derive(Clone, Copy)]
-enum Origin {
+enum Origin<'a> {
     Operator,
     Receive,
+    Agent(ssh::Submission<'a>),
 }
 
 fn commit(
     db: &mut Db<'_>,
     previous: u64,
-    origin: Origin,
+    origin: Origin<'_>,
     changes: &[Edit<'_>],
 ) -> Result<bool, Failure> {
-    let generation = previous.checked_add(1).ok_or_else(invalid)?;
+    let seeded = matches!(origin, Origin::Agent(a) if a.seed.is_some());
+    let generation = previous
+        .checked_add(if seeded { 2 } else { 1 })
+        .ok_or_else(invalid)?;
     let received = match origin {
         Origin::Operator => false,
-        Origin::Receive if matches!(changes, [c] if c.new.is_some()) => true,
-        Origin::Receive => return Err(invalid().into()),
+        Origin::Receive | Origin::Agent(_) if matches!(changes, [c] if c.new.is_some()) => true,
+        Origin::Receive | Origin::Agent(_) => return Err(invalid().into()),
     };
     let guard = [Arg::Value(Uint(previous))];
     let first = CallIn {
@@ -296,7 +305,13 @@ fn commit(
         .zip(&mut ids)
         .enumerate()
     {
-        let old = match c.old {
+        let parent = match origin {
+            Origin::Agent(ssh::Submission {
+                seed: Some(seed), ..
+            }) => Some(seed.id),
+            _ => c.old,
+        };
+        let old = match parent {
             Some(id) => format_into(old, format_args!("{id}")).map_err(|_| invalid())?,
             None => "-",
         };
@@ -317,11 +332,16 @@ fn commit(
                     return Err(invalid().into());
                 }
                 *root_or_received = Arg::Value(Bytes(&extension.root));
-                *prior = Arg::Value(Uint(extension.series));
+                let inherited = if seeded && extension.series != 0 {
+                    generation - 1
+                } else {
+                    extension.series
+                };
+                *prior = Arg::Value(Uint(inherited));
                 *series = Arg::Value(Uint(if extension.series == 0 {
                     generation
                 } else {
-                    extension.series
+                    inherited
                 }));
                 CallIn {
                     statement: extend,
@@ -341,7 +361,15 @@ fn commit(
             }
         };
     }
-    db.txn(calls.get(..=changes.len()).ok_or_else(invalid)?)
+    if let Origin::Agent(agent) = origin {
+        let [change] = changes else {
+            return Err(invalid().into());
+        };
+        let [guard, write, ..] = calls;
+        agent.commit(db, generation, change, guard, write)
+    } else {
+        db.txn(calls.get(..=changes.len()).ok_or_else(invalid)?)
+    }
 }
 
 pub(super) fn update(
@@ -416,7 +444,7 @@ fn publish(
     admission: &impl Reservations,
     ready: td_db_client::wire::Ready,
     format: Format,
-    origin: Origin,
+    origin: Origin<'_>,
     edits: &[Edit<'_>],
 ) -> Result<(), Failure> {
     connect(|db| {

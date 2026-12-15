@@ -16,7 +16,7 @@ standard input and output. It implements the stateful Git v0 discovery
 and fetch exchange in Rust. A client can list refs, clone or update an
 existing clone. The server requires neither a Git installation nor a
 working copy. A local operator can also create a repository, update
-branches together, receive topic pushes from a trusted Git client and
+branches together, accept [private pushes over SSH](#private-git-over-ssh) and
 serve a selected branch. The [operator walkthrough](OPERATOR.md) covers
 preparing a private submission, recording checks, approving and landing
 on protected main, publishing to independent Git destinations, and
@@ -740,6 +740,45 @@ Keep this command local. A caller who controls its arguments can choose
 the target. It provides no identity, durable reservation, revocation,
 session deadline or SHA-1 collision detection. Do not install it as
 an SSH forced command or give it to sandboxed contributors.
+
+### Private Git over SSH
+
+`td-forge ssh REPO PROJECT NAME GRANT` serves one stateful v0 Git
+exchange under an operator-installed forced command. See the
+[operator steps](OPERATOR.md#give-an-agent-a-topic). The server supplies
+SSH_ORIGINAL_COMMAND. Accept exactly git-upload-pack or git-receive-pack,
+one space and a single-quoted project path with at most one leading slash.
+PROJECT and NAME use builder name syntax. No shell evaluation, client
+filesystem paths or lookup by ref prefix. The project serves main on
+read and the assigned topic on write. The /topic suffix reads that
+topic alone. Each read is pinned at admission. Revocation prevents
+new sessions and pending writes. Bound the exchange to ten minutes
+and enforce storage, process, memory and connection limits at the host.
+
+`set-agent REPO NAME PREVIOUS TOPIC MODE` requires main protection.
+Zero creates a permanent exact reservation of an unused topic,
+excluding prefix conflicts. Retry a stale enrollment if the branch
+table moved after preflight. Each change checks the prior version
+and advances it. The modes are write for SHA-256, trusted-sha1 for
+explicitly trusted SHA-1 writers and off to suspend. Keep the local
+operator commands private and respect reservations in local edits.
+`agents REPO` prints NAME GRANT TOPIC MODE. GRANT combines version and
+store epoch, so restore requires reauthorization and new bindings.
+The current grant is checked again in the write transaction.
+`agent-pushes REPO [AFTER]` pages up to 128 entries of ref generation,
+actor and version in ascending order, exclusive of AFTER. Join the
+generation with ref-log for the submitted edit.
+
+First push advertises main as a common base, creates the assigned
+topic from it and requires a fast-forward. Later pushes advertise
+the topic. A write to PROJECT/onto/OLD requests a fresh base at
+current main with a lease on the exact previous topic ID. This
+allows rolling replacements after landing. OLD is the full lowercase
+object ID. Only main is advertised in that exchange. The main seed
+and the submission occupy consecutive ref generations in one atomic
+transaction with attribution. Recheck both heads and inherit main's
+verified pack chain. A dry run, disconnect before submission or stale
+lease publishes neither edit. The same inbox and decision rules apply.
 
 ### Local submission inbox
 
@@ -1763,8 +1802,9 @@ Use it after a lost reply. For the actor on a browser decision, also consult
 A complete logical backup consists of the export and the object directory
 selected by that export. The server can stay online during the copy.
 Keep the entire pair together and discard an unfinished backup.
-Builder policy, changes, assignments and report bindings are part
-of the export. The selected objects include both packs and reports.
+Agent grants, push attribution, builder policy, changes, assignments
+and report bindings are part of the export. Reauthorize restored
+agents and replace SSH bindings after auditing keys. The selected objects include both packs and reports.
 Empty builder lock files are local to the running endpoints and can
 be omitted from backup.
 
@@ -1959,8 +1999,8 @@ repository lookup. The SSH server authenticates the key. The forge owns
 ref authorization. An agent may update only its assigned branches,
 including leased rebases. It cannot delete them, update protected refs
 or address another task's reservations. Reject symbolic aliases and
-mixed-authority transactions. Reuse the branch ownership rules in
-[td-vm](../td-vm/DESIGN.md) when adding receive. Provision a dedicated
+mixed-authority transactions. Exact topic reservations follow the ownership rules in
+[td-vm](../td-vm/DESIGN.md). Provision a dedicated
 Git account independently of the server administrator.
 
 ## Review and landing
@@ -2168,6 +2208,13 @@ and run strict fsck outside the measurement. Both implementations
 time direct publication first. Compare each operation with Git.
 Different cache warmth makes subtracting the two timings unreliable.
 Measure local processes without SSH or network latency.
+
+The ignored client test `perf::compare_ssh` takes TD_FORGE_BENCH_REPO
+and compares stock Git clone, first push, advance, no-op push and
+topic fetch on the last two commits. A local shim supplies the forced
+command environment and Git's actual command text. Compare against
+file transport with v0, alternating order and verifying results
+outside the timed calls. These samples omit network and login time.
 
 Use the same final landing for `public-clone`, `public-tree` and,
 with `TD_FORGE_BENCH_PATH`, `public-file`. Compare the standalone

@@ -575,6 +575,7 @@ impl Objects {
         &self,
         admission: &(impl Reservations + Sync),
         base: Option<Head>,
+        base_ref: &str,
         tip: td_git::Tip<'_>,
         incoming: &[u8],
     ) -> Result<Installed, Failure> {
@@ -588,7 +589,7 @@ impl Objects {
         let (mut snapshot, size) = timed("pin-base", || {
             self.pin(admission, &base, update.base_limit())
         })?;
-        let cache = self.cache(admission, &base, tip.reference(), snapshot.binding)?;
+        let cache = self.cache(admission, &base, base_ref, snapshot.binding)?;
         let checkpoint = base.parts.len() == MAX_INCREMENTS;
         let fast = match cache {
             Some(cache) => timed("extend-indexed", || {

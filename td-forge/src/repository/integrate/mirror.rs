@@ -151,7 +151,7 @@ impl Mirror {
     }
 }
 
-pub(super) fn check_name(name: &str) -> Result<(), Failure> {
+pub(in crate::repository) fn check_name(name: &str) -> Result<(), Failure> {
     if name.len() > 64
         || !name
             .as_bytes()

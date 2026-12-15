@@ -56,7 +56,8 @@ pub struct Table {
     branches: Vec<Branch>,
 }
 
-fn conflicts(a: &str, b: &str) -> bool {
+/// True for a directory/file conflict between different names.
+pub fn conflicts(a: &str, b: &str) -> bool {
     let (short, long) = if a.len() < b.len() { (a, b) } else { (b, a) };
     long.strip_prefix(short)
         .is_some_and(|rest| rest.starts_with('/'))

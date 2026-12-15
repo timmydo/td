@@ -934,6 +934,120 @@ fn with_source(run: impl FnOnce(&Path, &str, [&str; 3], usize)) {
     run(&source, format.trim(), tips, rounds);
 }
 
+// Keep key exchange and network latency out of both sides.
+#[test]
+#[ignore = "set TD_FORGE_BENCH_REPO to compare forced Git commands"]
+fn compare_ssh() {
+    with_source(|source, format, [base, first, last], rounds| {
+        let seed = TempDir::new("forge-ssh-input").unwrap();
+        let bundle = seed.join("main.bundle");
+        let main = "refs/heads/main";
+        git(source, &["update-ref", main, base]);
+        git(
+            source,
+            &["bundle", "create", bundle.to_str().unwrap(), main],
+        );
+        let mut stock = Samples::default();
+        let mut forge = Samples::default();
+        for round in 0..rounds {
+            for native in [round % 2 != 0, round % 2 == 0] {
+                let samples = if native { &mut forge } else { &mut stock };
+                let scratch = TempDir::new("forge-ssh").unwrap();
+                let repo = scratch.join("repo");
+                let db = native.then(Database::start);
+                let run = db.as_ref().map_or(Path::new(""), Database::run);
+                let mut grant = String::new();
+                let url = if native {
+                    let operator = |args: &[&str]| {
+                        let result = Command::new(SERVER)
+                            .current_dir(scratch.path())
+                            .env("TD_FORGE_RUN", run)
+                            .args(args)
+                            .output()
+                            .unwrap();
+                        assert!(
+                            result.status.success(),
+                            "{args:?} {}",
+                            String::from_utf8_lossy(&result.stderr)
+                        );
+                        result.stdout
+                    };
+                    operator(&["init", "repo", format]);
+                    operator(&["update-refs", "repo", main, "-", bundle.to_str().unwrap()]);
+                    operator(&[
+                        "protect-main",
+                        "repo",
+                        base,
+                        "0",
+                        "candidate",
+                        &"a".repeat(64),
+                    ]);
+                    operator(&[
+                        "set-agent",
+                        "repo",
+                        "alpha",
+                        "0",
+                        TOPIC,
+                        if format == "sha1" {
+                            "trusted-sha1"
+                        } else {
+                            "write"
+                        },
+                    ]);
+                    let agents = operator(&["agents", "repo"]);
+                    grant = std::str::from_utf8(&agents)
+                        .unwrap()
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap()
+                        .to_owned();
+                    "host:td.git".to_owned()
+                } else {
+                    git(
+                        scratch.path(),
+                        &["clone", "--bare", bundle.to_str().unwrap(), "repo"],
+                    );
+                    git(&repo, &["symbolic-ref", "HEAD", main]);
+                    format!("file://{}", repo.display())
+                };
+                let remote = |args: &[&str]| {
+                    let output = super::channel(source, run, &repo, &grant)
+                        .args(["-c", "protocol.version=0"])
+                        .args(args)
+                        .output()
+                        .unwrap();
+                    assert!(
+                        output.status.success(),
+                        "{args:?} {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    output.stdout
+                };
+                let clone = scratch.join("clone");
+                samples.measure("clone-main", || {
+                    remote(&["clone", "--no-checkout", &url, clone.to_str().unwrap()])
+                });
+                assert_eq!(git(&clone, &["rev-parse", "HEAD"]).trim(), base);
+                for (op, tip) in [("create", first), ("advance", last), ("up-to-date", last)] {
+                    samples.measure(op, || remote(&["push", &url, &format!("{tip}:{TOPIC}")]));
+                }
+                let url = if native { format!("{url}/topic") } else { url };
+                samples.measure("fetch-topic", || {
+                    remote(&["-C", clone.to_str().unwrap(), "fetch", &url, TOPIC])
+                });
+                assert_eq!(git(&clone, &["rev-parse", "FETCH_HEAD"]).trim(), last);
+                git(&clone, &["fsck", "--strict"]);
+            }
+        }
+        println!("operation git_ms forge_ms forge/git (median of {rounds})");
+        for (op, samples) in &mut stock.0 {
+            let git = median(samples, rounds);
+            let td = median(forge.0.get_mut(op).unwrap(), rounds);
+            println!("{op} {git:.3} {td:.3} {:.2}x", td / git);
+        }
+    })
+}
+
 fn median(v: &mut [Duration], rounds: usize) -> f64 {
     assert_eq!(v.len(), rounds);
     v.sort_unstable();

@@ -68,8 +68,8 @@ pub(crate) fn receive(
     admission: &(impl Reservations + Sync),
     path: &Path,
     name: &str,
-    mut input: impl Read,
-    mut out: impl Write,
+    input: impl Read,
+    out: impl Write,
 ) -> Result<(), Failure> {
     if !valid_topic(name) {
         return Err(Failure::BadBranch);
@@ -89,47 +89,89 @@ pub(crate) fn receive(
     })?;
 
     let old = base.as_ref().map(|b| b.id);
-    advertise(format, name, old, &mut out)?;
-    let mut buf = [0; MAX_PAYLOAD];
-    let command = read_packet(&mut input, &mut buf)?;
-    if command.is_empty() {
-        return Ok(());
-    }
-    let tip = Tip::from_push(format, old, command).ok_or_else(invalid)?;
-    if tip.reference() != name {
-        return Err(Failure::BadBranch);
-    }
-    let mut flush = [0; 4];
-    input.read_exact(&mut flush)?;
-    if &flush != b"0000" {
-        return Err(invalid().into());
-    }
-
-    let installed = timed("receive-bytes", || {
-        read_pack(admission, input, pack::MAX_PACK)
-    })
-    .and_then(|bytes| objects.receive_pack(admission, base, tip, &bytes));
-    let new = match installed {
-        Ok(pack) => pack,
-        Err(e) => {
-            let _ = report(&mut out, name, "pack rejected", Some("unpacker error"));
-            return Err(e);
-        }
-    };
-    let edit = Change {
+    Offer {
+        ready,
+        objects,
+        format,
+        base,
         name,
         old,
-        new: Some(new.branch),
-    };
-    let outcome = timed("publish", || {
-        publish(admission, ready, format, Origin::Receive, &[edit])
-    });
-    if outcome.is_ok() {
-        if let Some(bytes) = new.index {
-            timed("cache-branch", || objects.cache_branch(name, &bytes));
-        }
+        origin: Origin::Receive,
     }
-    finish(&mut out, name, outcome)
+    .serve(admission, input, out)
+}
+
+pub(super) struct Offer<'a> {
+    pub ready: td_db_client::wire::Ready,
+    pub objects: Objects,
+    pub format: Format,
+    pub base: Option<Head>,
+    pub name: &'a str,
+    pub old: Option<Id>,
+    pub origin: Origin<'a>,
+}
+
+impl Offer<'_> {
+    pub fn serve(
+        self,
+        admission: &(impl Reservations + Sync),
+        mut input: impl Read,
+        mut out: impl Write,
+    ) -> Result<(), Failure> {
+        let Self {
+            ready,
+            objects,
+            format,
+            base,
+            name,
+            old,
+            origin,
+        } = self;
+        let seed = matches!(origin, Origin::Agent(a) if a.seed.is_some());
+        let expected = if seed { None } else { old };
+        let advertised = if seed { integrate::MAIN } else { name };
+        advertise(format, advertised, base.as_ref().map(|b| b.id), &mut out)?;
+        let mut buf = [0; MAX_PAYLOAD];
+        let command = read_packet(&mut input, &mut buf)?;
+        if command.is_empty() {
+            return Ok(());
+        }
+        let tip = Tip::from_push(format, expected, command).ok_or_else(invalid)?;
+        if tip.reference() != name {
+            return Err(Failure::BadBranch);
+        }
+        let mut flush = [0; 4];
+        input.read_exact(&mut flush)?;
+        if &flush != b"0000" {
+            return Err(invalid().into());
+        }
+
+        let installed = timed("receive-bytes", || {
+            read_pack(admission, input, pack::MAX_PACK)
+        })
+        .and_then(|bytes| objects.receive_pack(admission, base, advertised, tip, &bytes));
+        let new = match installed {
+            Ok(pack) => pack,
+            Err(e) => {
+                let _ = report(&mut out, name, "pack rejected", Some("unpacker error"));
+                return Err(e);
+            }
+        };
+        let edit = Change {
+            name,
+            old,
+            new: Some(new.branch),
+        };
+        let outcome = timed("publish", || {
+            publish(admission, ready, format, origin, &[edit])
+        });
+        if outcome.is_ok() {
+            if let Some(bytes) = new.index {
+                timed("cache-branch", || objects.cache_branch(name, &bytes));
+            }
+        }
+        finish(&mut out, name, outcome)
+    }
 }
 
 fn finish(out: &mut impl Write, name: &str, outcome: Result<(), Failure>) -> Result<(), Failure> {

@@ -75,6 +75,28 @@ table branches {
     foreign key (pack) references external_objects,
 }
 
+table agents {
+    name text(64),
+    version u64,
+    topic text(211),
+    access text(12),
+    epoch bytes(16),
+    primary key (name),
+    unique index by_topic (topic),
+    check (name != '' and version > 0 and topic != ''),
+    check (access in ('off', 'write', 'trusted-sha1')),
+}
+
+table agent_pushes {
+    generation u64,
+    name text(64),
+    version u64,
+    primary key (generation),
+    index by_agent (name),
+    foreign key (name) references agents,
+    check (generation > 0 and version > 0),
+}
+
 table events {
     generation u64,
     position u8,
@@ -303,6 +325,57 @@ command initialize(algorithm text(6)) for forge {
 
 query current() for forge {
     select algorithm, generation from repository where singleton = 1
+}
+
+query agents() for forge {
+    select name, version, topic, access, epoch from agents order by key limit 1025
+}
+
+query agent(name text(64)) for forge {
+    select version, topic, access, epoch from agents where name = $name
+}
+
+query agent_pushes(after u64) for forge {
+    select generation, name, version from agent_pushes
+        where generation > $after order by key limit 128
+}
+
+command configure_agent(name text(64), previous u64, topic text(211), access text(12),
+                        epoch bytes(16), generation u64) for forge {
+    require one repository where singleton = 1 and ($previous != 0 or generation = $generation) else stale;
+    require one protection where singleton = 1 and
+        ($previous = 0 or exists(select version from agents
+            where name = $name and version = $previous and topic = $topic)) else stale;
+    require none agents where name = $name and version != $previous else stale;
+    require none branches where name = $topic and $previous = 0 else stale;
+    insert agents (name, version, topic, access, epoch)
+        values ($name, $previous + 1, $topic, $access, $epoch)
+        on conflict update set version = $previous + 1, access = $access, epoch = $epoch;
+}
+
+command authorize_push(g u64, name text(64), version u64, topic text(211), epoch bytes(16)) for forge {
+    require one agents where name = $name and version = $version and epoch = $epoch
+        and topic = $topic and access != 'off' else stale;
+    insert agent_pushes (generation, name, version) values ($g, $name, $version);
+}
+
+command seed_topic(g u64, name text(211), old text(64), tip text(64), source_series u64,
+                   root bytes(32), inherit u64) for forge {
+    require one branches where name = 'refs/heads/main' and tip = $tip
+        and series = $source_series and pack = $root
+        and ($inherit = 0 or $inherit = $source_series) else stale;
+    let inherited = select generation, pack from increments
+        where series = $inherit order by key limit 64;
+    for part in inherited {
+        insert increments (series, generation, pack) values ($g, part.generation, part.pack);
+    }
+    insert branches (name, tip, pack, series)
+        values ($name, $tip, $root, case when $inherit > 0 then $g else $source_series end)
+        on conflict update set tip = $tip, pack = $root, integrated = '-',
+            series = case when $inherit > 0 then $g else $source_series end,
+            submission = 0, decision = 0, prepared = 0, disposition = 'pending';
+    insert events (generation, position, name, old_tip, new_tip, pack, series)
+        values ($g, 0, $name, $old, $tip, $root, case when $inherit > 0 then $g else $source_series end);
 }
 
 query heads() for forge {

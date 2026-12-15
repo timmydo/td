@@ -5,6 +5,7 @@ mod jobs;
 pub(crate) use jobs::{ready, worker};
 mod land;
 mod mirror;
+pub(super) use mirror::check_name;
 mod pool;
 mod queue;
 mod review;
