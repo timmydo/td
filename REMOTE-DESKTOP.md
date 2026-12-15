@@ -65,16 +65,15 @@ the launcher. The launcher appears only in the viewer. The workspace and
 application focus are shared with an unlocked console.
 
 With the viewer focused, F7 opens a compact td-agent prompt on a
-supporting host. Type a question and press Enter to send the current
-remote workspace, window details and visible text to the remote
-account's configured model. Escape
+supporting host. Enter sends the prompt to the remote desktop model.
+The model may request the visible remote workspace, window
+details and visible text with get_screen. Escape
 ends the session and clears its three exchanges of text context. Tab
 pauses the prompt to work in other apps. F7 resumes and Ctrl+C copies
 the answer to the remote clipboard.
 
-Press Ctrl+Enter in the viewer prompt to act on the remote desktop.
-It shares the same screen and context as Enter. Each intermediate
-step shares a new remote picture and the results so far. The host
+Enter also permits desktop actions. Each intermediate step shares
+progress. Each new picture requires another get_screen call. The host
 runs up to eight model rounds within five minutes, without confirmation.
 Try “Open News and summarize the visible headlines.”
 The physical lock stays in place. Try “Focus Mail”, “Page down in
@@ -102,15 +101,14 @@ draft. This workflow needs no clipboard transfer to the viewer machine.
 F7 uses ordinary viewer key events and the answer
 appears only in viewer frames. The local machine supplies no model
 credentials. A physical lock stays in place. The person can use the
-viewer to act on the answer. Ctrl+Enter uses the host's action limits.
+viewer to act on the answer. The host enforces action limits.
 See td-agent/DESIGN.md, "Desktop questions", for scope and retention.
 On older hosts F7 can reach the focused application. Check for the
 prompt before typing.
 
 For voice, focus the viewer on an installed td machine and press
 Super+Shift+A. Check the card says remote desktop. Speak into the
-viewer machine's microphone for less than 12 seconds. Enter asks a
-question. Ctrl+Enter or the shortcut again runs a task. Escape discards
+viewer machine's microphone for less than 12 seconds. Enter or the shortcut again sends the request. Escape discards
 the clip. The viewer sends the clip over SSH. The host supplies the
 screen and model. A foreign Wayland viewer supports typed prompts.
 
@@ -127,8 +125,9 @@ picture to fit the window. Both modes start the same SSH helper,
 The `td-desktop-protocol` codec uses `core` alone. Its encoders lend the
 validated fields, including the original text or pixel slice, to the
 transport in wire order. The transport owns framing, allocation and I/O.
-Version 4 adds request 10 on the control stream. A mode byte (0 for a
-question or 1 for a task) precedes 3200 to 384000 bytes of 16 kHz
+Version 4 adds request 10 on the control stream. Hosts require mode
+byte 1 and return Unavailable for a legacy question (0). The clip
+contains 3200 to 384000 bytes of 16 kHz
 mono signed 16-bit little-endian PCM, always whole samples. No reply
 requests audio. The viewer registers for locally initiated voice clips
 only with a version 4 host. It also accepts versions 2 and 3.

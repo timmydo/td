@@ -11546,12 +11546,14 @@ mod tests {
         for action in [
             ScreenshotAction::Ask,
             ScreenshotAction::Type(b'x'),
-            ScreenshotAction::Navigate,
+            ScreenshotAction::Submit,
         ] {
             runtime.screenshot(action).unwrap();
         }
         let (id, ..) = runtime.take_agent_capture().unwrap();
-        runtime.answer_agent(id, b"DOWN 1", true).unwrap();
+        runtime.tool_agent(id, b"LOOK").unwrap();
+        let (id, ..) = runtime.take_agent_capture().unwrap();
+        runtime.tool_agent(id, b"DOWN 1").unwrap();
         let events = receive_messages(&mut peer, 4);
         for (event, (object, state)) in events.iter().zip([(9, 1), (10, 1), (9, 0), (10, 0)]) {
             assert_eq!((event.object, event.opcode), (object, 3));

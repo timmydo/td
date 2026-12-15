@@ -852,15 +852,16 @@ empty until it comes, up to the log's bound on a slow link.
 windows, press Super+A, type a question and press Enter. The compact
 prompt stays open until Escape. Each submission includes up to three
 prior successful question and answer pairs from this session in memory.
-Enter sends one new picture of the whole visible workspace,
+Enter sends the request and recent conversation without pixels, window
+titles, application IDs or visible text. The model can call `get_screen`
+to request one picture of the whole visible workspace,
 including the area behind the prompt, to the configured model provider.
 It includes visible window titles, application IDs, focus and geometry
 and any client-supplied visible text, up to 20 KiB combined. These
 hints are untrusted and can include text too small to read in the JPEG.
-Arrange or hide sensitive content before opening the prompt. Only an
-active desktop task can collect follow-up pictures. The local prompt owns input while visible.
-Tab releases input so you can rearrange windows or continue working.
-A small badge shows when an answer arrives. Super+A resumes. Ctrl+C
+Arrange or hide sensitive content before opening the prompt. Every additional picture needs another tool call. The local prompt owns input while visible.
+Tab cancels pending work and releases input. A badge shows the status
+of the paused session. Super+A resumes. Ctrl+C
 copies the current answer explicitly. Escape discards the session.
 The remote equivalent is F7 in
 `td-desktop HOST` over SSH (REMOTE-DESKTOP.md). The remote machine
@@ -868,12 +869,10 @@ supplies the picture, model, key, provider policy and spending account.
 `td-agent --remote HOST` still attaches a conversation window.
 
 Super+Shift+A on td opens a voice prompt. Speak for less than 12 seconds.
-Enter submits a question. Ctrl+Enter or Super+Shift+A again submits a
-desktop task. Escape discards it. Focus td-desktop for a voice prompt
+Enter or Super+Shift+A again submits the request. Escape discards it. Focus td-desktop for a voice prompt
 to the remote machine. The card shows the destination before sending.
 Use a model listing both audio and image input. The user message sends
-the clip directly as base64 WAV in an `input_audio` part alongside
-the screen. There is no transcript step. Each follow-up model call
+the clip directly as base64 WAV in an `input_audio` part. There is no transcript step. Each follow-up model call
 for a task receives the same clip. Audio stays in memory for the task
 and only a generic voice marker takes its place in the text history.
 
@@ -893,14 +892,12 @@ with Ctrl+Shift+V. Review again before submitting in Codex.
 Edits stay out of the three exchanges. Ending the session leaves
 anything explicitly copied on the clipboard.
 
-Use Ctrl+Enter to act on the desktop. Enter alone asks a question.
-Both share the same screen, visible text and recent chat. Ctrl+Enter
-starts a task. Each valid action runs immediately. A multi-step task
-shares a fresh picture, window context and progress after each
-intermediate action. Try “Open News and summarize the visible headlines.”
+Enter allows questions and actions alike. Each valid action runs
+immediately. After an intermediate action the next model request
+includes task progress but no screenshot. Try “Open News and summarize the visible headlines.”
 The prompt reports progress. There is no confirmation step.
 The model can misunderstand your request or be misled by text in a
-window. A click can have lasting effects. Use Enter for advice.
+window. A click can have lasting effects.
 
 Try “Page down in Firefox”, “Focus Mail”, “Point to search in News”
 or “Click the address bar in Firefox”. Focus, paging and pointer
@@ -918,7 +915,7 @@ reply, save and send. Check the visible field and recipient. A requested
 send or form submission runs immediately. The agent can misinterpret
 the request or the screen.
 
-Ctrl+Enter can also request “Open Firefox, Mail and News with Firefox
+You can also request “Open Firefox, Mail and News with Firefox
 on the left and Mail and News split on the right.” The compositor
 starts missing installed apps, reuses visible windows and applies
 the layout as soon as the windows are ready. One app gets focus,
@@ -934,12 +931,17 @@ minutes and eight model requests. Repeating the same command against
 an unchanged target stops the task. Only the final text answer and
 original question enter the session history.
 
-The broker recognizes the navigation header at the start of the
-window context and requests one command or answer per step. The compositor checks
+Each round is a fresh Chat Completions request. Offer `get_screen`,
+`move_mouse`, `click` and `desktop_action` as function tools. Accept
+one complete call per step. A screen call supplies the next round's
+image and numbered windows. Pointer and key tools require that view.
+Opening and arranging apps by name needs no screen. A tool requesting
+more work returns its command in the next round's progress log.
+Ordinary text is always an answer, including text resembling a command. The compositor checks
 the command and the live desktop locally (td-compositor/DESIGN.md,
 “Desktop questions”). There is no mailbox API, browser DOM, terminal
 scrollback, PTY input or automatic Codex submission. The model gets
-a separate instruction and the request, with no tools, saved chat
+a separate instruction and the request, with no general agent tools, saved chat
 history, workspace, classifier or automatic retry.
 
 The compositor queues the existing fixed Agent launch on submission,
@@ -954,13 +956,13 @@ tokens, capped by the model. Models listing audio input reserve another
 4096 prompt tokens for a possible clip. This is an estimate. Separate
 provider audio charges can differ. For a task both the turn and conversation
 limits must also cover the current reservation times the round number.
-The model must support max_tokens. A missing
+The model must support tools and max_tokens. A missing
 model waits for endpoint lookup. A later question retries a failed lookup.
 Two worker slots let a replacement question proceed while a canceled
 request finishes, independently of the model and credit fetcher.
-Each worker collects the question and RGB once, encodes a JPEG in
-memory, checks that the submission is still live and makes one streamed
-Chat Completions request. Only ordinary questions preview visible
+Each worker collects the question and any requested RGB once, encodes
+a requested JPEG in memory, checks that the submission is still live and makes one streamed
+Chat Completions request. Text answers preview visible
 content, at most ten updates per second. A revoked preview stops
 the reader. A JSON reply still works.
 A picture over the provider byte bound gets

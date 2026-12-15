@@ -739,7 +739,7 @@ impl KeyBindings {
                         control,
                     )
                     .filter(|action| {
-                        *action != ScreenshotAction::Navigate || self.pointer_pressed.is_empty()
+                        *action != ScreenshotAction::Submit || self.pointer_pressed.is_empty()
                     })
                 } else {
                     None
@@ -3647,7 +3647,6 @@ pub(crate) fn prompt_action(code: u16, shift: bool, control: bool) -> Option<Scr
     if control {
         return match code {
             KEY_C => Some(ScreenshotAction::CopyAnswer),
-            KEY_ENTER | KEY_KPENTER if !shift => Some(ScreenshotAction::Navigate),
             KEY_P => Some(ScreenshotAction::CodexPrompt),
             KEY_T => Some(ScreenshotAction::Review),
             _ => None,
@@ -9734,29 +9733,25 @@ mod tests {
     }
 
     #[test]
-    fn desktop_navigation_uses_control_enter() {
+    fn desktop_enter_alone_submits_unless_a_pointer_button_is_down() {
         assert_eq!(
             prompt_action(KEY_ENTER, false, false),
             Some(ScreenshotAction::Submit)
         );
-        assert_eq!(
-            prompt_action(KEY_ENTER, false, true),
-            Some(ScreenshotAction::Navigate)
-        );
+        assert_eq!(prompt_action(KEY_ENTER, false, true), None);
         assert_eq!(prompt_action(64, false, false), None);
         let mut bindings = KeyBindings {
             asking: true,
             screenshot_open: true,
             ..KeyBindings::default()
         };
-        press(&mut bindings, KEY_LEFTCTRL);
         bindings.pointer_pressed.insert((1, 275));
         assert_eq!(bindings.feed(key(KEY_ENTER, KEY_PRESS)).screenshot, None);
         bindings.feed(key(KEY_ENTER, KEY_RELEASE));
         bindings.pointer_pressed.clear();
         assert_eq!(
             bindings.feed(key(KEY_ENTER, KEY_PRESS)).screenshot,
-            Some(ScreenshotAction::Navigate)
+            Some(ScreenshotAction::Submit)
         );
     }
 

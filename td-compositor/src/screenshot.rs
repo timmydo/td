@@ -49,7 +49,6 @@ pub enum ScreenshotAction {
     Type(u8),
     Backspace,
     Submit,
-    Navigate,
     PointerPress,
     Copy,
     Save,
@@ -246,6 +245,7 @@ pub(crate) struct Task {
     pub ready: Option<(Instant, u8)>,
     pub log: String,
     pub steps: usize,
+    pub observed: bool,
     seen: [[u8; 32]; 7],
 }
 
@@ -256,6 +256,7 @@ impl Task {
             ready: None,
             log: String::new(),
             steps: 0,
+            observed: false,
             seen: [[0; 32]; 7],
         }
     }
@@ -675,9 +676,7 @@ impl Prompt {
                     *last = 0;
                 }
             }
-            ScreenshotAction::Submit | ScreenshotAction::Navigate => {
-                return self.question.iter().any(|b| b.is_ascii_graphic())
-            }
+            ScreenshotAction::Submit => return self.question.iter().any(|b| b.is_ascii_graphic()),
             _ => {}
         }
         false
@@ -743,8 +742,6 @@ impl Prompt {
         if self.paused {
             let label = if self.handed_off {
                 "TD-AGENT   Draft copied   Check Codex before pasting"
-            } else if self.pending.is_some() {
-                "TD-AGENT   Working..."
             } else if self.success {
                 "TD-AGENT   Answer ready"
             } else if !self.answer().is_empty() {
@@ -843,10 +840,10 @@ impl Prompt {
                 },
                 accent,
             );
-            line(1, "Enter ask   Ctrl+Enter run task   Esc discard", accent);
+            line(1, "Enter send   Esc discard", accent);
             line(
                 2,
-                "Super+Shift+A run task   Shares voice and screen",
+                "Agent can request the screen and control the desktop",
                 accent,
             );
             return;
@@ -894,8 +891,13 @@ impl Prompt {
         let mut progress = [0u8; 64];
         if let Some(task) = &self.task {
             let _ = progress.as_mut_slice().write_fmt(format_args!(
-                "TD-AGENT   Step {} of 8   Sharing desktop",
-                task.steps + 1
+                "TD-AGENT   Step {} of 8   {}",
+                task.steps + 1,
+                if task.observed {
+                    "Sharing requested screen"
+                } else {
+                    "Working..."
+                }
             ));
         }
         line(
@@ -908,10 +910,8 @@ impl Prompt {
                 std::str::from_utf8(&progress)
                     .unwrap_or_default()
                     .trim_end_matches('\0')
-            } else if self.pending.is_some() {
-                "TD-AGENT   Waiting for answer..."
             } else {
-                "Enter or Ctrl+Enter shares desktop, text and recent chat"
+                "TD-AGENT   Can view and control this desktop"
             },
             accent,
         );
@@ -925,17 +925,14 @@ impl Prompt {
                 }
                 None if changed == Some(true) => "Window pixels changed   Tab pause   Esc end",
                 None if changed == Some(false) => "No visual change detected   Tab pause   Esc end",
-                None if self.pending.is_some() => "Tab pause   Esc end",
-                None if !question.is_empty() => "Enter ask   Ctrl+Enter run task   Tab pause   Esc",
-                None if self.success => {
-                    "Ctrl+T review   Ctrl+C copy   Ctrl+P Codex   Tab pause   Esc"
-                }
-                None => "Ctrl+P Codex   Ctrl+Enter run task   Tab pause",
+                None if !question.is_empty() => "Enter send   Tab pause   Esc end",
+                None if self.success => "Ctrl+T review   Ctrl+C copy   Ctrl+P suggest Codex prompt",
+                None => "Ctrl+P suggest next Codex prompt   Tab pause   Esc",
             },
             [0x98, 0xa8, 0xb8, 0],
         );
         if question.is_empty() {
-            line(1, "Ask about this screen...", [0x98, 0xa8, 0xb8, 0]);
+            line(1, "Ask a question or give a task...", [0x98, 0xa8, 0xb8, 0]);
         }
         for (i, part) in question.chunks(columns).enumerate() {
             line(
@@ -1114,7 +1111,7 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
             }
             return Ok(());
         }
-        [3] | [4] | [6] | [7] => {
+        [3] | [4] | [6] | [7] | [11] => {
             let mut id = [0; 8];
             stream.read_exact(&mut id).map_err(|_| String::new())?;
             if request == [4] {
@@ -1145,6 +1142,12 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
                     .map_err(|_| String::new())?
                     .preview_agent(u64::from_be_bytes(id), &answer)?;
                 return crate::control::write_answer(&mut stream, &[u8::from(live)], deadline);
+            }
+            if request == [11] {
+                return runtime
+                    .lock()
+                    .map_err(|_| String::new())?
+                    .tool_agent(u64::from_be_bytes(id), &answer);
             }
             return runtime.lock().map_err(|_| String::new())?.answer_agent(
                 u64::from_be_bytes(id),

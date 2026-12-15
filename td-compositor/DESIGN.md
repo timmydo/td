@@ -731,22 +731,20 @@ on an 800x600 output at a height of 538 pixels.
 
 Super+A opens a keyboard prompt with the screenshot card's modal input,
 lock and secure attention lifetime. It takes up to 256 printable US ASCII
-bytes, Backspace edits and Escape closes. Enter on nonblank input captures
-the public scene described below, at the current desktop geometry up to
+bytes, Backspace edits and Escape closes. Enter submits nonblank input without a screenshot or window details.
+Only the model's get_screen call captures the public scene described below, at the current desktop geometry up to
 4096 × 2160 pixels in area. The prompt and any previous answer are
 excluded. The card shows the scope of sharing. At most one question is
 outstanding. Its pixels expire after 90 seconds or leave on first collection.
 The reply replaces the input, leaving the prompt open for another question.
 Tab or the opening shortcut pauses input capture and shrinks the prompt
-to a status badge. The same shortcut resumes. Submitted work can finish
-while paused. Ctrl+C copies the answer into the host's text selection.
+to a status badge. The same shortcut resumes. Pausing cancels pending work. Ctrl+C copies the answer into the host's text selection.
 Escape ends the session, including its last three successful text
 exchanges. A viewer attaching clears a paused local session.
 
 Super+Shift+A starts one microphone clip from an empty local prompt
 or opens that prompt first. Its card identifies the destination.
-Enter ends recording and asks a question. Ctrl+Enter or the shortcut
-again submits a task. Escape, a pointer press, Backspace or pausing
+Enter or the shortcut again submits the request. Escape, a pointer press, Backspace or pausing
 discards the recording. Closing the prompt cancels the worker that
 connects and reads the clip. Check the result on status ticks.
 The worker uses the separate
@@ -758,7 +756,7 @@ When the focused tile identifies as td-desktop, require a viewer
 connection registered through agent-picture opcode 10. Match its kernel
 peer to the human Wayland client by process ID and pinned proc directory
 inode. Check the same focus, surface generation and app ID at delivery.
-Write one mode byte (0 question or 1 task), a big-endian u32 byte length
+Write one mode byte (1 for a task), a big-endian u32 byte length
 and that many PCM bytes to the viewer. It registers again for the next
 clip. The app ID is a claim. A human process can present its own viewer
 and receive clips explicitly directed there. The remote seat accepts
@@ -788,9 +786,10 @@ paste and submission. Draft text stays out of client key events
 and question history. The viewer uses the same controls and drains
 the handoff chord before sending fresh keys to the terminal.
 
-Ctrl+Enter on a nonblank request starts a desktop task
-with the same sharing scope as Enter. It requires a clear workspace
-and either an eligible window or the supervised launcher.
+Enter starts a desktop task. Before a requested observation the
+compositor keeps window identities locally for named app plans.
+It sends only the round and any previous actions in the header.
+Observation also works on a workspace without any eligible targets.
 The compositor numbers up to eight
 visible, mapped, focusable tiles at least 64 by 48 pixels that identify
 as `td-mail`, `td-news`, `firefox` or `org.mozilla.firefox`. It keeps
@@ -802,8 +801,8 @@ The window context for this mode begins with `Navigation choices`
 on its own line, one line per choice (one-based number, app ID,
 x, y, width and height), a `Round N/8` line and a `Ran COMMAND` line per
 preceding action, then a blank line before the usual window data.
-Ordinary context is empty or begins with a newline. Only a completed
-successful reply to a live Ctrl+Enter request can act. Accept
+Without an observation omit choices and window data. Only a completed
+successful tool call for a live request can act. Accept
 `FOCUS N`, `UP N`, `DOWN N`, `POINT N X Y` or `CLICK N X Y` with N a
 single listed digit, a key gesture below or an application request.
 Discard any other reply. Consume the request before dispatch so
@@ -811,12 +810,11 @@ duplicate or late completions cannot repeat it. Streamed updates,
 errors and ordinary answers never trigger actions. Action replies
 stay out of the clipboard and conversation history.
 
-An action alone ends the task. A `DONE ` prefix introduces a final
-text answer to the original request. A `MORE ` prefix on an action
-requests another observation after successful dispatch, including
+An action alone ends the task. A `MORE ` prefix on an action
+requests another decision after successful dispatch, including
 any wait for windows to map. The first status tick at least 350 ms
-later rechecks the seat and expected workspace and collects a fresh
-public scene with fresh tile numbers. This delay allows a redraw,
+later rechecks the seat and expected workspace and submits progress without pixels.
+Only a fresh LOOK command supplies another public scene and tile numbers. This delay allows a redraw,
 without guaranteeing the application has finished. Each step gets
 a new single-use submission. Stop before repeating a command with
 the same target digest and position on the same workspace. For
@@ -906,7 +904,7 @@ dismisses either prompt, giving up local input capture on the next event.
 Only an installed session publishes `agent-picture` beside `desktop`, with
 the same primary-human peer check. Processes with that account's full
 authority can collect a submitted picture or supply an answer, including
-an action for a live Ctrl+Enter request. Each connection sends one
+an action for a live request. Each connection sends one
 opcode byte.
 All integers are big endian. After a fixed Agent launch, 1 consumes a
 ten-second launch indication and returns one byte (0 ordinary window,
@@ -917,15 +915,18 @@ three prior question and answer pairs of 256 and 512 zero-padded bytes
 each in chronological order, unused pairs first, a u32 byte length
 and up to 20480 bytes of UTF-8 window context, a u32 clip length (zero
 for text), the mono PCM bytes, then u32 width and height and packed
-RGB. Opcode 4 with that number checks
+RGB. Width and height are both zero before a requested capture.
+Opcode 11 takes the number and a 512-byte zero-padded tool command.
+LOOK requests one screen for the next round. Before LOOK only
+named app plans are eligible. LOOK counts against the round limit.
+Opcode 4 with that number checks
 that the collected request is still active before dispatch, returning
 one byte, 1 or 0. Opcode 3 takes the number and 512 zero-padded answer
 bytes. Opcode 6 carries a failure in that format and leaves history
 unchanged. Only a matching live prompt accepts a reply. Processing the model
 request belongs to td-agent (its DESIGN.md, "Desktop questions").
-Opcode 7 takes the same fields as a reply. It previews ordinary answers
-without committing history or enabling copy. For action requests it
-discards the text. It returns the same liveness
+Opcode 7 takes the same fields as a reply. It previews text
+without committing history, acting or enabling copy. It returns the same liveness
 byte as opcode 4. Closing the session rejects later previews.
 
 The viewer uses F7 and a separate prompt on the remote seat. A local

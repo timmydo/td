@@ -4177,6 +4177,7 @@ impl Scene {
     }
 
     /// Use the same placements as the screenshot, with the focused tile first.
+    #[cfg(test)]
     pub(crate) fn agent_context(&self, width: usize, height: usize) -> String {
         self.describe_windows(width, height, String::new())
     }
