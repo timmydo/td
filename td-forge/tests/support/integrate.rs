@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "integrate/review.rs"]
+mod review;
+
 #[test]
 #[ignore = "requires host Git"]
 fn protect_main_and_serialize_policy_replacements() {

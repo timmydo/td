@@ -3,6 +3,7 @@ use super::*;
 mod land;
 mod mirror;
 mod queue;
+mod review;
 
 #[derive(Clone, Copy)]
 enum Scope {
@@ -85,6 +86,12 @@ pub(crate) fn run(
             | "publish-through"
     ) {
         return mirror::run(admission, command, path, args, out);
+    }
+    if command == "review-cgi" {
+        let (Some(host), Some(actor), None) = (args.next(), args.next(), args.next()) else {
+            return Err(Failure::Usage);
+        };
+        return review::run(admission, path, arg(&host)?, arg(&actor)?, out);
     }
     if command == "queue" {
         if args.next().is_some() {
@@ -609,6 +616,16 @@ impl Checks {
 fn read_status(db: &mut Db<'_>, ticket: &[u8; 32]) -> Result<(Checks, &'static str), Failure> {
     let (revision, context, current, split) = eligibility(db, ticket)?;
     let checks = Checks::read(db, revision, &context, ticket, split)?;
+    let state = classify(db, ticket, current, &checks)?;
+    Ok((checks, state))
+}
+
+fn classify(
+    db: &mut Db<'_>,
+    ticket: &[u8; 32],
+    current: bool,
+    checks: &Checks,
+) -> Result<&'static str, Failure> {
     let mut landed = false;
     db.query("landed", &[Arg::Value(Bytes(ticket))], |_| {
         landed = true;
@@ -633,7 +650,7 @@ fn read_status(db: &mut Db<'_>, ticket: &[u8; 32]) -> Result<(Checks, &'static s
     } else {
         checks.full.state
     };
-    Ok((checks, state))
+    Ok(state)
 }
 fn status(path: &Path, ticket: &[u8; 32], mut out: impl Write) -> Result<(), Failure> {
     let (checks, state) = connect(|db| {

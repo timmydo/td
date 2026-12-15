@@ -1,0 +1,289 @@
+//! One private CGI request, under a fixed integrator identity.
+use super::*;
+use crate::html::{Page, Render};
+use std::env;
+use td_git::pack::Error;
+
+fn valid_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        })
+}
+
+fn valid_actor(actor: &str) -> bool {
+    (1..=64).contains(&actor.len())
+        && actor
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && actor
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-' | b'@'))
+}
+
+fn respond(mut out: impl Write, status: &str, body: &[u8]) -> Result<(), Failure> {
+    write!(out, "Status: {status}\r\n")?;
+    if status.starts_with("405 ") {
+        out.write_all(b"Allow: GET\r\n")?;
+    }
+    out.write_all(concat!("Content-Type: text/html; charset=utf-8\r\n",
+        "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'\r\n",
+        "X-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n",
+        "Referrer-Policy: same-origin\r\nCross-Origin-Resource-Policy: same-origin\r\n").as_bytes())?;
+    write!(out, "Content-Length: {}\r\n\r\n", body.len())?;
+    out.write_all(body)?;
+    Ok(out.flush()?)
+}
+
+pub(super) fn run(
+    admission: &impl Reservations,
+    path: &Path,
+    host: &str,
+    actor: &str,
+    out: impl Write,
+) -> Result<(), Failure> {
+    if !valid_host(host) || !valid_actor(actor) {
+        return Err(Failure::Usage);
+    }
+    if env::var("REMOTE_USER").as_deref() != Ok(actor)
+        || env::var("HTTPS").as_deref() != Ok("on")
+        || env::var("HTTP_HOST").as_deref() != Ok(host)
+    {
+        return respond(out, "403 Forbidden", b"Access denied.");
+    }
+    let info = env::var_os("PATH_INFO").unwrap_or_default();
+    if !info.is_empty() && info != "/" {
+        return respond(out, "404 Not Found", b"Unknown route.");
+    }
+    if env::var("REQUEST_METHOD").as_deref() != Ok("GET") {
+        return respond(out, "405 Method Not Allowed", b"Unknown method.");
+    }
+    let query = env::var_os("QUERY_STRING").unwrap_or_default();
+    let mut page = Page {
+        admission,
+        body: Vec::new(),
+        tip: "",
+    };
+    let result = query.to_str().ok_or(Failure::Usage).and_then(|query| {
+        page.text(include_str!("review.html"))?;
+        page.escape(actor.as_bytes(), false)?;
+        page.text("</span></header><main>")?;
+        if query.is_empty() {
+            inbox(&mut page, path)?;
+        } else {
+            let token = checks::digest(query.strip_prefix("ticket=").ok_or(Failure::Usage)?)?;
+            detail(&mut page, path, &token)?;
+        }
+        page.text("</main></body></html>")?;
+        Ok(())
+    });
+    match result {
+        Ok(()) => respond(out, "200 OK", &page.body),
+        Err(Failure::Usage) => respond(out, "400 Bad Request", b"Invalid review request."),
+        Err(Failure::MissingCandidate) => respond(out, "404 Not Found", b"Unknown ticket."),
+        Err(Failure::Refs(refs::Error::Stale) | Failure::StaleTip | Failure::CandidateMismatch) => {
+            respond(
+                out,
+                "409 Conflict",
+                b"Review inputs changed. <a href=\"?\">Return to the queue</a>",
+            )
+        }
+        Err(Failure::Pack(Error::Limit)) => respond(
+            out,
+            "422 Unprocessable Content",
+            b"Review exceeds the display limit. Use the CLI.",
+        ),
+        Err(_) => respond(out, "500 Internal Server Error", b"Review unavailable."),
+    }
+}
+
+fn label(state: &str) -> &'static str {
+    match state {
+        "pass" => "Ready to approve",
+        "approved" => "Approved",
+        "deferred" => "Deferred",
+        "changes" => "Changes requested",
+        "rejected" => "Rejected",
+        "unchecked" => "Unchecked",
+        "running" => "Running",
+        "fail" => "Failed",
+        "await-record" => "Awaiting result check",
+        "landed" => "Prefix landed",
+        "stale" => "Needs preparation",
+        _ => "Unprepared",
+    }
+}
+
+fn actionable(state: &str) -> bool {
+    matches!(state, "pass" | "approved")
+}
+
+fn badge(page: &mut Page<'_, impl Reservations>, state: &str) -> Render {
+    let style = if actionable(state) {
+        "badge good"
+    } else {
+        "badge"
+    };
+    page.markup(format_args!(
+        "<span class=\"{style}\">{}</span>",
+        label(state)
+    ))
+}
+
+fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path) -> Result<(), Failure> {
+    let queue = queue::read(page.admission, path).map_err(|err| match err {
+        Failure::Refs(refs::Error::Stale) => Failure::Io(invalid()),
+        other => other,
+    })?;
+    page.text("<h1>Review queue</h1>")?;
+    page.markup(format_args!(
+        "<p>Main &middot; <code>{}</code></p>",
+        queue.main
+    ))?;
+    policy_info(page, &queue.policy)?;
+    if queue.items.is_empty() {
+        page.text("<p>No submissions.</p>")?;
+    }
+    for (ready, heading) in [(true, "Needs your decision"), (false, "Waiting or blocked")] {
+        let mut shown = false;
+        for item in &queue.items {
+            let prepared = item.prepared.as_ref();
+            let state = if item.disposition != "pending" {
+                item.disposition
+            } else {
+                prepared.map_or("unprepared", |p| p.state)
+            };
+            if actionable(state) != ready {
+                continue;
+            }
+            if !shown {
+                page.markup(format_args!("<h2>{heading}</h2>"))?;
+                shown = true;
+            }
+            page.text("<article><div>")?;
+            let link = prepared
+                .filter(|_| !matches!(state, "stale" | "landed") && item.disposition == "pending");
+            if let Some(p) = link {
+                page.markup(format_args!(
+                    "<a href=\"?ticket={}\">",
+                    Id::Sha256(p.ticket)
+                ))?;
+            }
+            page.escape(item.name.as_bytes(), false)?;
+            if link.is_some() {
+                page.text("</a>")?;
+            }
+            let partial = if link.is_some_and(|p| p.through != item.tip) {
+                " &middot; Prefix"
+            } else {
+                ""
+            };
+            page.markup(format_args!(
+                "<br><small>Revision {}{partial} &middot; <code>{}</code></small></div>",
+                item.revision, item.tip
+            ))?;
+            badge(page, state)?;
+            page.text("</article>")?;
+        }
+    }
+    Ok(())
+}
+
+fn policy_info(page: &mut Page<'_, impl Reservations>, policy: &Policy) -> Render {
+    page.markup(format_args!(
+        "<details><summary>Policy {} &middot; {}</summary>Suite <code>{}</code></details>",
+        policy.version,
+        policy.scope.name(),
+        Id::Sha256(policy.suite)
+    ))
+}
+
+fn check_info(
+    page: &mut Page<'_, impl Reservations>,
+    heading: &str,
+    check: &Check,
+    key: &[u8; 32],
+) -> Render {
+    let state = if check.state == "pass" {
+        "Passed"
+    } else {
+        label(check.state)
+    };
+    page.markup(format_args!("<article><div><strong>{heading}</strong><br><small>{state} &middot; Attempt {}</small></div></article>",check.attempt))?;
+    page.markup(format_args!(
+        "<details><summary>Check key</summary><code>{}</code></details>",
+        Id::Sha256(*key)
+    ))?;
+    if let Some(evidence) = check.evidence {
+        page.markup(format_args!(
+            "<p>Evidence <code>{}</code></p>",
+            Id::Sha256(evidence)
+        ))?;
+    }
+    Ok(())
+}
+
+fn detail(
+    page: &mut Page<'_, impl Reservations>,
+    path: &Path,
+    token: &[u8; 32],
+) -> Result<(), Failure> {
+    let (ticket, _selected, (revision, context, checks, state, policy)) = Ticket::load(
+        page.admission,
+        path,
+        token,
+        |db, revision, context, split| {
+            let checks = Checks::read(db, revision, &context, token, split)?;
+            let state = classify(db, token, true, &checks)?;
+            if matches!(state, "stale" | "landed") {
+                return Err(refs::Error::Stale.into());
+            }
+            let policy = policy(db)?.ok_or_else(invalid)?;
+            Ok((revision, context, checks, state, policy))
+        },
+    )?;
+    page.text("<h1>")?;
+    page.escape(ticket.topic.as_bytes(), false)?;
+    page.text("</h1>")?;
+    badge(page, state)?;
+    let selection = if Some(ticket.through) == Id::from_hex(ticket.format, &ticket.tip) {
+        "Full submission"
+    } else {
+        "Prefix only"
+    };
+    page.markup(format_args!(
+        "<p>Revision {revision} &middot; {selection}</p>
+        <dl><dt>Submitted tip</dt><dd><code>{}</code></dd><dt>Through</dt><dd><code>{}</code></dd>
+        <dt>Main</dt><dd><code>{}</code></dd><dt>Result</dt><dd><code>{}</code></dd>
+        <dt>Ticket</dt><dd><code>{}</code></dd></dl>",
+        ticket.tip,
+        ticket.through,
+        ticket.against,
+        ticket.result,
+        Id::Sha256(*token)
+    ))?;
+    page.text("<h2>Checks</h2>")?;
+    policy_info(page, &policy)?;
+    check_info(
+        page,
+        if matches!(policy.scope, Scope::Candidate) {
+            "Candidate check"
+        } else {
+            "Submission check"
+        },
+        &checks.full,
+        &context,
+    )?;
+    if let Some(record) = &checks.record {
+        check_info(page, "Result check", record, token)?;
+    }
+    Ok(())
+}

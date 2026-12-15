@@ -22,8 +22,9 @@ preparing a private submission, recording checks, approving and landing
 on protected main, publishing to independent Git destinations, and
 switching the public snapshot. The native publisher speaks receive-pack
 over an operator-supplied transport. A read-only CGI adapter serves
-the public browser and Git protocol v2. There is no built-in login,
-listener or background publisher.
+the public browser and Git protocol v2. A separate private CGI
+adapter shows the integration queue and check results. There is
+no built-in login, listener or background publisher.
 
 Build from this checkout with stable Rust and Cargo on Linux. The
 repository's test runner needs td-builder for tests. A release build and
@@ -1220,6 +1221,36 @@ against the new main. A stale row retains the old result for lookup.
 Use the current disposition to decide whether to prepare anything.
 Discard partial output on error. Recheck the ticket and inspect the
 evidence before approval.
+
+### Private review CGI
+
+`review-cgi REPO HOST ACTOR` handles one request for a single protected
+repository. Run it only behind a trusted HTTPS server on a dedicated
+private origin. Use a fixed command, arguments and database socket
+directory. The server must authenticate every request with expiring
+sessions, enforce the repository role, set CGI variables itself and
+prevent direct invocation. Do not map client headers to identity,
+scheme or configuration. No other application, public repository
+content, proxy cache or untrusted script may share this origin.
+The handler has the operator database role. Isolate it from agents,
+workers and the public viewer. Set time, memory, size and concurrency
+limits at the front end.
+
+HOST is a lowercase DNS name on the default HTTPS port. ACTOR is
+one integrator's stable ASCII name, 1 to 64 bytes, starting with a
+letter or digit and continuing with letters, digits or `_.-@`.
+Require `HTTPS=on`, exact `HTTP_HOST` and exact `REMOTE_USER` before
+repository access. Ignore forwarded identity headers. The CGI
+handler trusts these server assertions. It issues no cookies and
+does not implement login or session expiry itself.
+
+Pass empty PATH_INFO or `/`. GET with no query lists the queue,
+grouping passing and approved tickets separately. GET with
+`ticket=TICKET` reads the current preparation, policy and checks
+from one database snapshot. A displaced preparation returns 409.
+Display evidence digests only. Inspect the retained reports separately.
+Buffer the whole escaped page up to 2 MiB. Responses forbid caching,
+framing and scripts. Errors contain no database or path diagnostics.
 
 ### Private review triage
 

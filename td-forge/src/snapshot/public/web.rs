@@ -8,7 +8,7 @@ use td_git::{
 };
 
 const PATH_LIMIT: usize = 4096;
-const MAX_PAGE: usize = 2 << 20;
+use crate::html::{Page, Render};
 const MAX_PREVIEW: usize = 128 << 10;
 
 fn literal(c: u8) -> bool {
@@ -34,53 +34,7 @@ fn decode<'a>(text: &str, buf: &'a mut [u8; PATH_LIMIT]) -> Option<&'a [u8]> {
     buf.get(..used)
 }
 
-struct Page<'a, A> {
-    admission: &'a A,
-    body: Vec<u8>,
-    tip: &'a str,
-}
-
-type Render = Result<(), Error>;
-
 impl<A: Reservations> Page<'_, A> {
-    fn add(&mut self, bytes: &[u8]) -> Render {
-        if self.body.len().saturating_add(bytes.len()) > MAX_PAGE {
-            return Err(Error::Limit);
-        }
-        td_alloc::extend_from_slice_in(self.admission, &mut self.body, bytes)?;
-        Ok(())
-    }
-
-    fn text(&mut self, text: &str) -> Render {
-        self.add(text.as_bytes())
-    }
-
-    fn escape(&mut self, bytes: &[u8], source: bool) -> Render {
-        let utf8 = std::str::from_utf8(bytes).is_ok();
-        let mut start = 0;
-        for (i, &c) in bytes.iter().enumerate() {
-            let mut buf = [0; 4];
-            let entity = match c {
-                b'<' => "&lt;",
-                b'>' => "&gt;",
-                b'&' => "&amp;",
-                b'"' => "&quot;",
-                b'\'' => "&#39;",
-                b'\r' if source && bytes.get(i + 1) == Some(&b'\n') => "",
-                b'\n' | b'\t' if source => continue,
-                b'\\' if !source => "\\\\",
-                _ if c.is_ascii_control() || (!utf8 && !c.is_ascii()) => {
-                    format_into(&mut buf, format_args!("\\x{c:02x}")).map_err(|_| Error::Limit)?
-                }
-                _ => continue,
-            };
-            self.add(bytes.get(start..i).ok_or(Error::Limit)?)?;
-            self.text(entity)?;
-            start = i + 1;
-        }
-        self.add(bytes.get(start..).ok_or(Error::Limit)?)
-    }
-
     fn url(&mut self, bytes: &[u8]) -> Render {
         for &b in bytes {
             if literal(b) {
@@ -297,6 +251,7 @@ pub(crate) fn run(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::html::MAX_PAGE;
     use td_alloc::Alloc;
 
     #[test]

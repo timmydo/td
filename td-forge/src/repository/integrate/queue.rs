@@ -1,22 +1,22 @@
 //! Snapshot of the latest preparation for each active submission.
 use super::*;
 
-struct Prepared {
-    ticket: [u8; 32],
-    state: &'static str,
-    through: Id,
-    result: Id,
-    context: [u8; 32],
+pub(super) struct Prepared {
+    pub(super) ticket: [u8; 32],
+    pub(super) state: &'static str,
+    pub(super) through: Id,
+    pub(super) result: Id,
+    pub(super) context: [u8; 32],
 }
 
-struct Item {
-    prepared: Option<Prepared>,
-    name: String,
-    revision: u64,
-    tip: Id,
-    decision: u64,
-    disposition: &'static str,
-    sequence: u64,
+pub(super) struct Item {
+    pub(super) prepared: Option<Prepared>,
+    pub(super) name: String,
+    pub(super) revision: u64,
+    pub(super) tip: Id,
+    pub(super) decision: u64,
+    pub(super) disposition: &'static str,
+    pub(super) sequence: u64,
 }
 
 impl Item {
@@ -97,12 +97,14 @@ impl Item {
     }
 }
 
-pub(super) fn list(
-    admission: &impl Reservations,
-    path: &Path,
-    mut out: impl Write,
-) -> Result<(), Failure> {
-    let (main, policy, items) = connect(|db| {
+pub(super) struct Queue {
+    pub(super) main: Id,
+    pub(super) policy: Policy,
+    pub(super) items: Vec<Item>,
+}
+
+pub(super) fn read(admission: &impl Reservations, path: &Path) -> Result<Queue, Failure> {
+    connect(|db| {
         Objects::open(path, &db.ready.store_id, false)?;
         db.snapshot(|db| {
             let (format, _) = current(db)?;
@@ -125,9 +127,24 @@ pub(super) fn list(
             for item in &mut items {
                 item.resolve(db, format)?;
             }
-            Ok((main, policy, items))
+            Ok(Queue {
+                main,
+                policy,
+                items,
+            })
         })
-    })?;
+    })
+}
+pub(super) fn list(
+    admission: &impl Reservations,
+    path: &Path,
+    mut out: impl Write,
+) -> Result<(), Failure> {
+    let Queue {
+        main,
+        policy,
+        items,
+    } = read(admission, path)?;
     writeln!(
         out,
         "{main} {} {} {}",
