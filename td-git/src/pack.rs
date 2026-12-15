@@ -106,6 +106,7 @@ pub enum Error {
     Malformed(Kind),
     WrongKind,
     NotFile,
+    NotDirectory,
     Unreachable,
     Cycle,
     Worker,

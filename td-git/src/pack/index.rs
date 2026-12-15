@@ -39,6 +39,7 @@ impl<'a> RepoPath<'a> {
 
 enum Source<'a> {
     Memory(&'a [u8], Index),
+    Indexed(&'a ReadAt<'a>, Index),
     Pinned(&'a ReadAt<'a>, snapshot::View<'a>),
 }
 
@@ -82,20 +83,8 @@ impl Tip<'_> {
         ) else {
             return Ok(None);
         };
-        let mut reader = Reader {
-            admission,
-            source: Source::Pinned(read, view),
-            hash,
-            format: self.format,
-            work: Work::new(),
-            tip,
-            root: tip,
-            replay_floor: None,
-            trees: [const { None }; CACHED_LEVELS],
-            prefixes: Vec::new(),
-        };
-        reader.root = reader.commit_tree(tip)?;
-        Ok(Some(reader))
+        self.open_reader(admission, tip, Source::Pinned(read, view), hash)
+            .map(Some)
     }
 
     /// Bind all lookups to this tip. A cache has the same trust and
@@ -124,10 +113,42 @@ impl Tip<'_> {
                 },
             )?;
         }
-        let index = Index::ordered(admission, self.format, 12 + section.data.len(), records)?;
+        let index = Index::ordered(
+            admission,
+            tip,
+            self.format,
+            12 + section.data.len(),
+            records,
+        )?;
+        self.open_reader(admission, tip, Source::Memory(pack, index), hash)
+    }
+
+    /// The caller must pair a trusted v2 index with its pinned, verified
+    /// exact closure. Index::open alone does not establish reachability.
+    pub fn v2_reader<'a, A: Reservations, H: Fn(Format, &[u8]) -> Id>(
+        self,
+        admission: &'a A,
+        index: Index,
+        read: &'a ReadAt<'a>,
+        hash: H,
+    ) -> Result<Reader<'a, A, H>, Error> {
+        let tip = Id::from_hex(self.format, self.id).ok_or(Error::Tip)?;
+        if index.tip != tip {
+            return Err(Error::Index);
+        }
+        self.open_reader(admission, tip, Source::Indexed(read, index), hash)
+    }
+
+    fn open_reader<'a, A: Reservations, H: Fn(Format, &[u8]) -> Id>(
+        self,
+        admission: &'a A,
+        tip: Id,
+        source: Source<'a>,
+        hash: H,
+    ) -> Result<Reader<'a, A, H>, Error> {
         let mut reader = Reader {
             admission,
-            source: Source::Memory(pack, index),
+            source,
             hash,
             format: self.format,
             work: Work::new(),
@@ -159,6 +180,9 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
                 &self.hash,
                 &mut self.work,
             )?,
+            Source::Indexed(read, index) => {
+                index.lookup_in(self.admission, id, *read, &self.hash, &mut self.work)?
+            }
             Source::Pinned(read, view) => {
                 view.lookup_in(self.admission, id, *read, &self.hash, &mut self.work)?
             }
@@ -176,6 +200,22 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
             .tree)
     }
 
+    fn take_tree(&mut self, level: usize, id: Id) -> Result<Vec<u8>, Error> {
+        let cached = self
+            .trees
+            .get_mut(level)
+            .and_then(Option::take)
+            .filter(|(cached, _)| *cached == id);
+        Ok(match cached {
+            Some((_, body)) => {
+                // Rewalking a tree still costs work even without inflation.
+                self.work.charge(body.len())?;
+                body
+            }
+            None => self.lookup(id, Kind::Tree)?,
+        })
+    }
+
     fn retain_tree(&mut self, level: usize, id: Id, body: Vec<u8>) {
         if let Some(slot) = self.trees.get_mut(level) {
             *slot = (body.capacity() <= MAX_CACHED_TREE).then_some((id, body));
@@ -184,6 +224,14 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
 
     /// Return the blob ID and contents. Never follow a symlink or gitlink.
     pub fn read_path(&mut self, path: RepoPath<'_>) -> Result<(Id, Vec<u8>), Error> {
+        let link = self.resolve(path)?;
+        if link.kind != Kind::Blob {
+            return Err(Error::NotFile);
+        }
+        Ok((link.id, self.read_blob(link.id)?))
+    }
+
+    fn resolve(&mut self, path: RepoPath<'_>) -> Result<crate::object::Link, Error> {
         use crate::object::{tree, Link};
         let mut link = Link {
             id: self.root,
@@ -193,19 +241,7 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
             if link.kind != Kind::Tree {
                 return Err(Error::NotFile);
             }
-            let cached = self
-                .trees
-                .get_mut(level)
-                .and_then(Option::take)
-                .filter(|(id, _)| *id == link.id);
-            let body = match cached {
-                Some((_, body)) => {
-                    // Rewalking a tree still costs work even without inflation.
-                    self.work.charge(body.len())?;
-                    body
-                }
-                None => self.lookup(link.id, Kind::Tree)?,
-            };
+            let body = self.take_tree(level, link.id)?;
             let mut found = None;
             tree(
                 self.admission,
@@ -222,10 +258,39 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
             self.retain_tree(level, link.id, body);
             link = found.ok_or(Error::NotFile)?;
         }
-        if link.kind != Kind::Blob {
-            return Err(Error::NotFile);
-        }
-        Ok((link.id, self.read_blob(link.id)?))
+        Ok(link)
+    }
+
+    /// Visit one directory in Git order. None selects the root.
+    /// A callback must discard partial results on error.
+    pub fn visit_tree(
+        &mut self,
+        path: Option<RepoPath<'_>>,
+        visit: impl FnMut(crate::object::TreeEntry<'_>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let (id, level) = if let Some(path) = path {
+            let depth = path.0.split(|&b| b == b'/').count();
+            let link = self.resolve(path).map_err(|e| match e {
+                Error::NotFile => Error::NotDirectory,
+                other => other,
+            })?;
+            if link.kind != Kind::Tree {
+                return Err(Error::NotDirectory);
+            }
+            (link.id, depth)
+        } else {
+            (self.root, 0)
+        };
+        let body = self.take_tree(level, id)?;
+        crate::object::tree(
+            self.admission,
+            &mut self.prefixes,
+            self.format,
+            &body,
+            visit,
+        )?;
+        self.retain_tree(level, id, body);
+        Ok(())
     }
 
     /// Read a blob anywhere in this tip's verified history.
@@ -339,6 +404,7 @@ impl Work {
 /// An index bound to one immutable pack. Resolve IDs in name order and
 /// OFS bases and compressed extents in physical order.
 pub struct Index {
+    tip: Id,
     format: Format,
     end: usize,
     records: Vec<Record>,
@@ -403,15 +469,15 @@ impl Index {
         if table != fanout(records.iter().map(|r| r.id))? {
             return Err(Error::Index);
         }
-        let index = Self::ordered(admission, format, end, records)?;
-        index
-            .named(Id::from_hex(format, tip.id).ok_or(Error::Tip)?)
-            .map_err(|_| Error::Tip)?;
+        let tip = Id::from_hex(format, tip.id).ok_or(Error::Tip)?;
+        let index = Self::ordered(admission, tip, format, end, records)?;
+        index.named(tip).map_err(|_| Error::Tip)?;
         Ok(index)
     }
 
     fn ordered(
         admission: &impl Reservations,
+        tip: Id,
         format: Format,
         end: usize,
         records: Vec<Record>,
@@ -429,6 +495,7 @@ impl Index {
             return Err(Error::Index);
         }
         Ok(Self {
+            tip,
             format,
             end,
             records,
@@ -638,6 +705,112 @@ mod tests {
             };
             Id::Sha1([id; 20])
         };
+        let index_bytes = TIP.index_pack(&a, &full, digest).unwrap();
+        let open = || {
+            Index::open(
+                &a,
+                TIP,
+                &index_bytes,
+                full.first_chunk().unwrap(),
+                full.len(),
+                full.last_chunk::<20>().unwrap(),
+                digest,
+            )
+            .unwrap()
+        };
+        let read = |offset: usize, dst: &mut [u8]| {
+            dst.copy_from_slice(full.get(offset..offset + dst.len()).unwrap());
+            Ok(())
+        };
+        for id in ["02".repeat(20), "01".repeat(32)] {
+            let f = if id.len() == 40 {
+                Format::Sha1
+            } else {
+                Format::Sha256
+            };
+            let other = Tip::from_ref(f, &id, TIP.reference()).unwrap();
+            assert!(matches!(
+                other.v2_reader(&a, open(), &read, digest),
+                Err(Error::Index)
+            ));
+        }
+        let mut bad = open();
+        bad.records.first_mut().unwrap().crc = Some(0);
+        assert!(matches!(
+            TIP.v2_reader(&a, bad, &read, digest),
+            Err(Error::Checksum)
+        ));
+        let mut pinned = TIP.v2_reader(&a, open(), &read, digest).unwrap();
+        let mut out = Vec::new();
+        pinned.list_tree(None, &mut out).unwrap();
+        assert_eq!(
+            out,
+            format!(
+                "040000 tree {}\ta\x00040000 tree {}\tb\0",
+                Id::Sha1([3; 20]),
+                Id::Sha1([4; 20])
+            )
+            .as_bytes()
+        );
+        let len = out.len();
+        let saved = out.clone();
+        assert_eq!(
+            pinned.list_with_limit(None, &mut out, len - 1),
+            Err(Error::Limit)
+        );
+        assert_eq!(out, saved);
+        out.clear();
+        pinned.list_with_limit(None, &mut out, len).unwrap();
+        assert_eq!(out, saved);
+        out.clear();
+        pinned
+            .list_tree(Some(RepoPath::new(b"a").unwrap()), &mut out)
+            .unwrap();
+        assert_eq!(
+            out,
+            format!("100644 blob {}\tf\0", Id::Sha1([5; 20])).as_bytes()
+        );
+        let saved = out.clone();
+        assert!(pinned.contains(Id::Sha1([5; 20])).unwrap());
+        assert!(!pinned.contains(Id::Sha1([9; 20])).unwrap());
+        assert_eq!(
+            pinned.list_tree(Some(RepoPath::new(b"a/f").unwrap()), &mut out),
+            Err(Error::NotDirectory)
+        );
+        assert_eq!(out, saved);
+        assert_eq!(
+            pinned.read_path(RepoPath::new(b"a/f").unwrap()).unwrap().1,
+            [5]
+        );
+        assert!(matches!(
+            TIP.v2_reader(&a, open(), &|_, _| Err(Error::Read), digest),
+            Err(Error::Read)
+        ));
+        let count = trees.get();
+        pinned.visit_tree(None, |_| Ok(())).unwrap();
+        assert_eq!(trees.get(), count);
+        assert_eq!(
+            pinned.visit_tree(None, |_| Err(Error::Limit)),
+            Err(Error::Limit)
+        );
+        assert!(pinned.trees.first().unwrap().is_none());
+        let mut bad_tree = root.clone();
+        bad_tree.push(0);
+        pinned.retain_tree(0, pinned.root, bad_tree);
+        assert_eq!(
+            pinned.list_tree(None, &mut out),
+            Err(Error::Malformed(Kind::Tree))
+        );
+        assert_eq!(out, saved);
+        pinned.retain_tree(0, pinned.root, Vec::new());
+        pinned.list_tree(None, &mut out).unwrap();
+        assert_eq!(out, saved);
+        let deny = Alloc::new(0);
+        pinned.retain_tree(0, pinned.root, root.clone());
+        pinned.admission = &deny;
+        let mut short = Vec::with_capacity(60);
+        assert_eq!(pinned.list_tree(None, &mut short), Err(Error::Allocation));
+        assert!(short.is_empty());
         let mut reader = TIP.reader(&a, &full, None, digest).unwrap();
         trees.set(0);
         blobs.set(0);

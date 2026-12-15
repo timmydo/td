@@ -15,7 +15,7 @@ pub struct Revision {
 impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
     pub(super) fn contains(&self, id: Id) -> Result<bool, Error> {
         let found = match &self.source {
-            Source::Memory(_, index) => index.named(id),
+            Source::Memory(_, index) | Source::Indexed(_, index) => index.named(id),
             Source::Pinned(_, view) => view.named(id),
         };
         match found {

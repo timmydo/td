@@ -5,8 +5,61 @@ use core::cmp::Ordering;
 
 const MAX_OUTPUT: usize = 16 << 20;
 const MAX_TREES: usize = 128 << 20;
+fn mode_bits(mode: Mode) -> u32 {
+    match mode {
+        Mode::File => 0o100644,
+        Mode::Executable => 0o100755,
+        Mode::Symlink => 0o120000,
+        Mode::Gitlink => 0o160000,
+        Mode::Directory => 0o040000,
+    }
+}
 
 impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
+    /// Append one git ls-tree -z listing. The caller retains its
+    /// original bytes on error.
+    pub fn list_tree(
+        &mut self,
+        path: Option<RepoPath<'_>>,
+        output: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        self.list_with_limit(path, output, MAX_OUTPUT)
+    }
+
+    pub(super) fn list_with_limit(
+        &mut self,
+        path: Option<RepoPath<'_>>,
+        output: &mut Vec<u8>,
+        limit: usize,
+    ) -> Result<(), Error> {
+        let start = output.len();
+        let admission = self.admission;
+        let result = self.visit_tree(path, |entry| {
+            let kind = match entry.mode {
+                Mode::Directory => "tree",
+                Mode::Gitlink => "commit",
+                _ => "blob",
+            };
+            let mut buf = [0; 96];
+            let line = format_into(
+                &mut buf,
+                format_args!("{:06o} {kind} {}\t", mode_bits(entry.mode), entry.id),
+            )
+            .map_err(|_| Error::Limit)?;
+            if output.len() - start + line.len() + entry.name.len() + 1 > limit {
+                return Err(Error::Limit);
+            }
+            extend_from_slice_in(admission, output, line.as_bytes())?;
+            extend_from_slice_in(admission, output, entry.name)?;
+            push_in(admission, output, 0)?;
+            Ok(())
+        });
+        if result.is_err() {
+            output.truncate(start);
+        }
+        result
+    }
+
     /// Append raw NUL-delimited changes from a reachable base to the tip.
     /// Leave the caller's original bytes intact on failure.
     pub fn diff_paths(&mut self, base: Id, output: &mut Vec<u8>) -> Result<(), Error> {
@@ -297,14 +350,7 @@ impl<'a, A: Reservations> Diff<'a, A> {
                 };
                 return (0, null);
             };
-            let mode = match entry.mode {
-                Mode::File => 0o100644,
-                Mode::Executable => 0o100755,
-                Mode::Symlink => 0o120000,
-                Mode::Gitlink => 0o160000,
-                Mode::Directory => 0o040000,
-            };
-            (mode, entry.id)
+            (mode_bits(entry.mode), entry.id)
         };
         let (from, a) = fields(old);
         let (to, b) = fields(new);
