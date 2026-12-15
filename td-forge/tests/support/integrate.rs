@@ -518,6 +518,9 @@ fn integration_syntax_precedes_database_access() {
         &["candidate-diff", "repo", SUITE, "extra"],
         &["approve", "repo", SUITE, &id, "0", EVIDENCE],
         &["land", "repo", SUITE, "bad"],
+        &["landing-log", "repo", "01"],
+        &["landing-log", "repo", "18446744073709551616"],
+        &["landing-log", "repo", "0", "extra"],
     ] {
         let r = Command::new(SERVER)
             .env_remove("TD_FORGE_RUN")
@@ -631,6 +634,12 @@ fn rewritten_prefix_survives_restart_and_later_push() {
         f.reject(&["prepare", "repo", TOPIC, &pin, &p.tip, &first, WHO, "1"]);
         let q = prepare(&f, &pin, &p.tip, &tip, "1");
         assert_eq!(q.source, first);
+        let row = f.run(&["landing-log", "repo", "7"]);
+        let fields: Vec<_> = row.split_whitespace().collect();
+        assert_eq!(
+            fields.get(..8).unwrap(),
+            ["8", &p.ticket, TOPIC, &pin, &base, &first, &onto, &p.tip]
+        );
         q.pass(&f, &pin, 0);
         q.approve(&f, "1");
         f.run(&q.land());
@@ -750,4 +759,79 @@ fn inherit_full_snapshot_but_keep_independent_series() {
         assert_eq!(files(), before);
         f.run(&["fsck", "repo", MAIN, &next]);
     }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn landing_pages_survive_main_checkpoint() {
+    let (f, mut onto) = start("sha1", "topic");
+    let mut steps = Vec::new();
+    for n in 0..65 {
+        f.git(&["commit", "--allow-empty", "-m", &format!("step {n}")]);
+        steps.push(f.git(&["rev-parse", "HEAD"]));
+    }
+    let tip = f.push();
+    let pin = format!("3:{tip}");
+    let mut expected = String::new();
+    for (n, last) in steps.iter().enumerate() {
+        let p = prepare(&f, &pin, &onto, last, &n.to_string());
+        p.pass(&f, &pin, 0);
+        p.approve(&f, "1");
+        f.run(&p.land());
+        let tree = f.git(&["rev-parse", &format!("{last}^{{tree}}")]);
+        expected.push_str(&format!(
+            "{} {} {TOPIC} {pin} {onto} {last} {onto} {last} {tree} {} 1 {EVIDENCE}\n",
+            4 + n,
+            p.ticket,
+            p.context
+        ));
+        onto = last.clone();
+    }
+    assert_eq!(f.run(&["landing-log", "repo", "0"]), expected);
+    assert_eq!(
+        f.run(&["landing-log", "repo", "35"]),
+        expected
+            .lines()
+            .skip(32)
+            .map(|l| format!("{l}\n"))
+            .collect::<String>()
+    );
+    assert_eq!(f.run(&["landing-log", "repo", "18446744073709551615"]), "");
+    f.run(&["fsck", "repo", MAIN, &tip]);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn recover_landing_log_from_generation_without_a_live_topic() {
+    let (mut f, base) = start("sha1", "candidate");
+    assert_eq!(f.run(&["landing-log", "repo"]), "");
+    let first = f.submit("one");
+    let tip = f.submit("two");
+    let pin = format!("4:{tip}");
+    let p = prepare(&f, &pin, &base, &first, "0");
+    p.pass(&f, &pin, 0);
+    p.approve(&f, "1");
+    f.run(&p.land());
+    f.run(&["fork-ref", "repo", MAIN, &first, "refs/heads/gap"]);
+    p.pass(&f, &pin, 1);
+    let q = prepare(&f, &pin, &first, &tip, "1");
+    q.pass(&f, &pin, 0);
+    q.approve(&f, "1");
+    f.run(&q.land());
+    f.run(&["update-refs", "repo", TOPIC, &tip, "-"]);
+    f.db.restart();
+    let row = |n: u64, plan: &Plan| {
+        let tree = f.git(&["rev-parse", &format!("{}^{{tree}}", plan.tip)]);
+        format!(
+            "{n} {} {TOPIC} {pin} {} {} {} {} {tree} {} 1 {EVIDENCE}\n",
+            plan.ticket, plan.source, plan.tip, plan.source, plan.tip, plan.context
+        )
+    };
+    assert_eq!(f.run(&["landing-log", "repo"]), row(5, &p) + &row(7, &q));
+    assert_eq!(f.run(&["landing-log", "repo", "5"]), row(7, &q));
+    assert_eq!(f.run(&["landing-log", "repo", "6"]), row(7, &q));
+    assert_eq!(f.run(&["landing-log", "repo", "7"]), "");
+    f.reject(&["landing-log", "/dev/null"]);
+    f.reject(&["landing-log", "repo", "x"]);
+    check_full(&f.db, f.scratch.path(), &["landing-log", "repo"]);
 }

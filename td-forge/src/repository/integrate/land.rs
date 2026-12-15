@@ -162,3 +162,40 @@ pub(super) fn run(
     }
     Ok(())
 }
+
+pub(super) fn history(path: &Path, mut after: u64, mut out: impl Write) -> Result<(), Failure> {
+    connect(|db| {
+        Objects::open(path, &db.ready.store_id, false)?;
+        db.snapshot(|db| {
+            current(db)?;
+            loop {
+                let mut count = 0;
+                db.query("landed_after", &[Arg::Value(Uint(after))], |r| {
+                    after = number(&r, 0)?;
+                    writeln!(
+                        out,
+                        "{after} {} {} {}:{} {} {} {} {} {} {} {} {}",
+                        Id::Sha256(bytes(&r, 1)?),
+                        text(&r, 2)?,
+                        number(&r, 3)?,
+                        text(&r, 4)?,
+                        text(&r, 5)?,
+                        text(&r, 6)?,
+                        text(&r, 7)?,
+                        text(&r, 8)?,
+                        text(&r, 9)?,
+                        Id::Sha256(bytes(&r, 10)?),
+                        number(&r, 11)?,
+                        Id::Sha256(bytes(&r, 12)?)
+                    )?;
+                    count += 1;
+                    Ok(())
+                })?;
+                if count < 32 {
+                    return Ok(());
+                }
+            }
+        })
+    })?;
+    Ok(out.flush()?)
+}

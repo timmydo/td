@@ -883,6 +883,21 @@ intact. The remainder needs another preparation and approval. Check
 `candidate-status` for `landed` after a lost reply. A duplicate request
 cannot advance main twice. This operation contacts no remotes.
 
+Use `landing-log REPO [AFTER]` to recover the committed outcomes in
+generation order from one snapshot. AFTER is an exclusive database
+generation, default zero. Generations can have gaps. Discard partial
+output on error. Each line is
+
+```text
+GENERATION TICKET TOPIC REV:TIP SOURCE_BASE THROUGH AGAINST RESULT TREE CONTEXT ATTEMPT EVIDENCE
+```
+
+The record survives deletion of the topic and subsequent checks. Look
+up the candidate log for the pinned suite, scope and policy version.
+This is private operator history, including original source identities.
+An entry establishes local integration only. A publisher needs its
+own durable acknowledgement for each destination.
+
 ### Private review triage
 
 `triage REPO CONTEXT` lists the inbox in name order with a single

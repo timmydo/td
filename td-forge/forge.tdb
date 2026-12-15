@@ -434,3 +434,12 @@ command land(ticket bytes(32), epoch bytes(16), result text(64), attempt u64, ev
     update branches set submission = 0, prepared = 0, decision = 0, disposition = 'pending'
         where name = c.topic and tip = c.through;
 }
+
+query landed_after(after u64) for forge {
+    select l.generation, l.ticket, c.topic, c.revision, c.tip, c.source_base,
+        c.through, c.against, c.result, c.tree, c.context, a.attempt, a.evidence
+    from landings as l using by_generation
+        join candidates as c using by_ticket on c.ticket = l.ticket
+        join approvals as a on a.ticket = l.ticket
+    where l.generation > $after order by key limit 32
+}

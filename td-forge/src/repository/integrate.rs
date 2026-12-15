@@ -69,6 +69,14 @@ pub(crate) fn run(
     mut args: impl Iterator<Item = OsString>,
     mut out: impl Write,
 ) -> Result<(), Failure> {
+    if command == "landing-log" {
+        let after = match (args.next(), args.next()) {
+            (None, None) => 0,
+            (Some(n), None) => previous_number(arg(&n)?)?,
+            _ => return Err(Failure::Usage),
+        };
+        return land::history(path, after, out);
+    }
     if command == "land" {
         let (Some(token), Some(id), None) = (args.next(), args.next(), args.next()) else {
             return Err(Failure::Usage);
