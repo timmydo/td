@@ -48,6 +48,8 @@ mod jobs;
 mod lexer;
 mod limits;
 mod line;
+#[path = "../../td-sh-syntax/src/line_edit.rs"]
+mod line_edit;
 #[path = "../../td-sh-syntax/src/parser.rs"]
 mod parser;
 #[path = "../../td-sh-syntax/src/pattern.rs"]
@@ -724,6 +726,10 @@ mod confinement {
         ("lexer.rs", include_str!("../../td-sh-syntax/src/lexer.rs")),
         ("limits.rs", include_str!("limits.rs")),
         ("line.rs", include_str!("line.rs")),
+        (
+            "line_edit.rs",
+            include_str!("../../td-sh-syntax/src/line_edit.rs"),
+        ),
         (
             "parser.rs",
             include_str!("../../td-sh-syntax/src/parser.rs"),
