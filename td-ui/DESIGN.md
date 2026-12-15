@@ -1959,7 +1959,10 @@ and the packed RGB body from the original XRGB storage.
   configure. Only a complete surface configure applies its activation
   and consumes its size. A serial with no proposal keeps activation
   unchanged and supplies no size.
-- The no_std `Router` checks the server offer namespace first, then
+- The no_std `Protocol` owns the registry, objects, seat, surface,
+  cursor image and frames for one connection. Descriptor preflight
+  and dispatch use the same object and offer tables. Its internal
+  `Router` checks the server offer namespace first, then
   routes fixed ids and client slots. It applies seat capabilities,
   pointer events, selection changes and retirement barriers. It takes
   keymap and source send rights from one host `EventStream`, clears
@@ -1969,8 +1972,9 @@ and the packed RGB body from the original XRGB storage.
   before delivering a live pointer enter. Display may wait for ARGB or
   a storage retry. Retired pointers still require a
   complete event and cannot request a cursor. The router validates
-  frame callbacks and cursor releases before consuming them. The host
-  handles backing file releases that may need a scrub.
+  frame callbacks and cursor releases before consuming them. A backing
+  buffer release completes any pending scrub through the host before
+  `Protocol::handle_in` returns the event.
 - The no_std `SurfaceState` tracks formats, preferred scale and toplevel
   state. A complete first ARGB format event prompts the host to show
   any waiting cursor. The host sends ping responses and applies the

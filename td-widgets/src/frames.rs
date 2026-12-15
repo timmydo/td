@@ -464,6 +464,67 @@ mod tests {
     }
 
     #[test]
+    fn protocol_releases_validate_the_slot_and_finish_its_scrub_before_delivery() {
+        use crate::client::{EventStream, Handled, Kind, Protocol, Request};
+        struct Quiet;
+        impl EventStream for Quiet {
+            type Right = ();
+            fn request(&mut self, _: Request<'_>) -> Result<(), String> {
+                Err(String::new())
+            }
+            fn pop_right(&mut self) -> Option<()> {
+                None
+            }
+            fn keymap(_: (), _: u32, _: u32) -> Result<td_keyboard::keyboard::Keymap, String> {
+                Err(String::new())
+            }
+        }
+        let storage = td_alloc::Alloc::UNLIMITED;
+        let none = td_alloc::Alloc::new(0);
+        assert!(Protocol::<bool, Memory>::new_in(&none).is_err());
+        let mut protocol = Protocol::<bool, Memory>::new_in(&storage).unwrap();
+        let id = protocol.objects.allocate(Kind::Buffer).unwrap();
+        let mut release = crate::wire::Message {
+            object: id,
+            opcode: 0,
+            payload: Vec::new(),
+        };
+        assert!(!protocol.needs_descriptor_in(&none, &release).unwrap());
+        let mut cleared = Vec::new();
+        let mut zero = |file: &u32, size| {
+            cleared.push((*file, size));
+            Ok(())
+        };
+        assert_eq!(
+            protocol
+                .handle_in(&storage, &release, 0, &mut Quiet, &mut zero)
+                .unwrap_err(),
+            "missing buffer"
+        );
+        let mut buffer = Memory::new(id, 2);
+        buffer.state.submit(1, || Ok::<_, ()>(())).unwrap();
+        protocol.frames.buffers.push(buffer);
+        protocol.frames.scrub(|_, _| Err(())).unwrap();
+        release.payload.push(1);
+        assert!(protocol
+            .handle_in(&storage, &release, 0, &mut Quiet, &mut zero)
+            .is_err());
+        release.payload.clear();
+        let delivery = protocol
+            .handle_in(&none, &release, 0, &mut Quiet, &mut zero)
+            .unwrap();
+        assert!(matches!(delivery.event, Handled::Done));
+        assert!(!delivery.show_cursor);
+        assert_eq!(
+            protocol
+                .handle_in(&storage, &release, 0, &mut Quiet, &mut zero)
+                .unwrap_err(),
+            "duplicate buffer release"
+        );
+        assert_eq!(cleared, [(id, 16)]);
+    }
+
+    #[test]
     fn close_retries_only_remaining_scrubs_even_without_releases() {
         let storage = td_alloc::Alloc::UNLIMITED;
         let mut frames = Frames::<Memory>::new_in(&storage).unwrap();

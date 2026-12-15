@@ -1152,9 +1152,87 @@ pub trait EventStream {
     fn keymap(right: Self::Right, format: u32, size: u32) -> Result<Keymap, String>;
 }
 
+/// One display's protocol state and backing buffers. Descriptor and
+/// file types come from the host that owns the connection.
+pub struct Protocol<T: Tag, B> {
+    pub globals: Globals,
+    pub objects: Objects<T>,
+    pub frames: crate::frames::Frames<B>,
+    pub surface: SurfaceState,
+    pub cursor_image: Option<CursorImage>,
+    pub seat: Seat,
+}
+
+#[derive(Debug)]
+pub struct Delivery<R> {
+    pub event: Handled<R>,
+    pub show_cursor: bool,
+}
+
+impl<T: Tag, B: crate::frames::FrameBuffer> Protocol<T, B> {
+    pub fn new_in(admission: &dyn td_alloc::Reservations) -> Result<Self, String> {
+        Ok(Self {
+            globals: Globals::default(),
+            objects: Objects::default(),
+            frames: crate::frames::Frames::new_in(admission)?,
+            surface: SurfaceState::default(),
+            cursor_image: None,
+            seat: Seat::default(),
+        })
+    }
+
+    pub fn needs_descriptor_in(
+        &self,
+        admission: &(dyn td_alloc::Reservations + Sync),
+        message: &Message,
+    ) -> Result<bool, String> {
+        self.objects.needs_descriptor_in(
+            admission,
+            message,
+            self.seat.selections.offer_board(message.object),
+        )
+    }
+
+    /// A release completes its pending scrub before the next event.
+    pub fn handle_in<S: EventStream>(
+        &mut self,
+        admission: &(dyn td_alloc::Reservations + Sync),
+        message: &Message,
+        now: u64,
+        stream: &mut S,
+        zero: impl FnOnce(&B::File, usize) -> Result<(), String>,
+    ) -> Result<Delivery<S::Right>, String> {
+        use crate::frames::ReleaseError;
+        let mut router = Router {
+            globals: &mut self.globals,
+            objects: &mut self.objects,
+            seat: &mut self.seat,
+            surface: &mut self.surface,
+            presentation: &mut self.frames.presentation,
+            cursor: self.cursor_image.as_mut(),
+        };
+        let (event, show_cursor) = match router.route_in(admission, message, now, stream)? {
+            Route::Deliver(event) => (event, false),
+            Route::ShowCursor(event) => (event, true),
+            Route::BufferRelease => {
+                let error = |why| td_alloc::string_in(admission, why).unwrap_or_default();
+                self.frames
+                    .release(message.object, zero)
+                    .map_err(|failure| match failure {
+                        ReleaseError::Missing => error("missing buffer"),
+                        ReleaseError::Duplicate => error("duplicate buffer release"),
+                        ReleaseError::Zero(message) => message,
+                    })?;
+                (Handled::Done, false)
+            }
+        };
+        Ok(Delivery { event, show_cursor })
+    }
+}
+
 /// The protocol state borrowed for one message. Server offers have
 /// their own namespace and must be tried before the client object table.
-pub struct Router<'a, T: Tag> {
+struct Router<'a, T: Tag> {
     pub globals: &'a mut Globals,
     pub objects: &'a mut Objects<T>,
     pub surface: &'a mut SurfaceState,
@@ -1164,7 +1242,7 @@ pub struct Router<'a, T: Tag> {
 }
 
 #[derive(Debug)]
-pub enum Route<R> {
+enum Route<R> {
     Deliver(Handled<R>),
     ShowCursor(Handled<R>),
     BufferRelease,
@@ -1289,7 +1367,7 @@ impl<T: Tag> Router<'_, T> {
         Ok(Route::Deliver(outcome))
     }
 
-    pub fn route_in<S: EventStream>(
+    fn route_in<S: EventStream>(
         &mut self,
         admission: &(dyn td_alloc::Reservations + Sync),
         message: &Message,

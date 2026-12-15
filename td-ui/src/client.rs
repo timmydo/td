@@ -22,11 +22,8 @@ use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
-use td_widgets::client::{
-    EventStream, Events, Globals, Objects, Request, Route, Router, Seat, SurfaceState, TurnWait,
-    Turns,
-};
-use td_widgets::frames::{self, FrameBuffer, ReleaseError};
+use td_widgets::client::{EventStream, Events, Protocol, Request, TurnWait, Turns};
+use td_widgets::frames::{self, FrameBuffer};
 use td_widgets::present::{
     cursor_action, BufferState, CursorError, CursorImage, CursorOutput, Layout, Presentation, Retry,
 };
@@ -116,14 +113,9 @@ pub type DescribedPaint<'a> =
 /// buffers, seat and pointer image.
 pub struct Client<T: Tag> {
     connection: Connection,
-    globals: Globals,
+    protocol: Protocol<T, Buffer>,
     visible_text: Option<(u32, u32)>,
     frame_text: FrameText,
-    objects: Objects<T>,
-    frames: frames::Frames<Buffer>,
-    surface: SurfaceState,
-    cursor_image: Option<CursorImage>,
-    seat: Seat,
     temporary: PathBuf,
     pool_diagnostics: td_alloc::Alloc,
     frame_retry: PoolRetry,
@@ -289,17 +281,12 @@ impl<T: Tag> Client<T> {
     ) -> Result<Self> {
         Ok(Self {
             connection: Connection::new(stream)?,
-            globals: Globals::default(),
+            protocol: Protocol::new_in(&EVENT_STORAGE)?,
             visible_text: None,
             frame_text: FrameText::default(),
-            objects: Objects::default(),
-            frames: frames::Frames::new_in(&EVENT_STORAGE)?,
-            surface: Default::default(),
             pool_diagnostics,
             frame_retry: PoolRetry::default(),
             cursor_retry: PoolRetry::default(),
-            cursor_image: None,
-            seat: Seat::default(),
             temporary,
         })
     }
@@ -341,44 +328,40 @@ impl<T: Tag> Client<T> {
     /// before any wait, a server offer's included; another object the
     /// table does not know is not the client's.
     pub fn needs_descriptor(&self, message: &Message) -> Result<bool> {
-        self.objects.needs_descriptor_in(
-            &EVENT_STORAGE,
-            message,
-            self.seat.selections.offer_board(message.object),
-        )
+        self.protocol.needs_descriptor_in(&EVENT_STORAGE, message)
     }
 
     /// The seat bound on the initial roundtrip: the lowest global offering
     /// `wl_seat` v5 or newer, capped to v7. None when the registry had no
     /// such seat, and after its removal.
     pub fn seat(&self) -> Option<u32> {
-        self.seat.id
+        self.protocol.seat.id
     }
 
     /// The live keyboard and pointer the seat's capabilities gave.
     pub fn keyboard(&self) -> Option<u32> {
-        self.seat.keyboard
+        self.protocol.seat.keyboard
     }
 
     pub fn pointer(&self) -> Option<u32> {
-        self.seat.pointer
+        self.protocol.seat.pointer
     }
 
     /// The serial of the keyboard's enter while the surface has focus, so
     /// one focus can be told from the next.
     pub fn focus_serial(&self) -> Option<u32> {
-        self.seat.keys.focus_serial()
+        self.protocol.seat.keys.focus_serial()
     }
 
     /// The serial of the pointer's enter while it is inside the surface.
     pub fn entered(&self) -> Option<u32> {
-        self.seat.enter
+        self.protocol.seat.enter
     }
 
     /// The keyboard's state: its map, focus, modifier snapshot, held keys
     /// and armed repeat.
     pub fn input(&self) -> &Input {
-        &self.seat.keys.input
+        &self.protocol.seat.keys.input
     }
 
     /// Test support, public because a consumer's tests are another crate:
@@ -387,21 +370,21 @@ impl<T: Tag> Client<T> {
     /// `handle`.
     #[doc(hidden)]
     pub fn input_mut(&mut self) -> &mut Input {
-        &mut self.seat.keys.input
+        &mut self.protocol.seat.keys.input
     }
 
     pub fn cancel_repeat(&mut self) {
-        self.seat.keys.input.cancel_repeat();
+        self.protocol.seat.keys.input.cancel_repeat();
     }
 
     /// Arms repeat at `now` for `key`, whose stroke the consumer accepted.
     pub fn arm(&mut self, key: u32, now: u64) {
-        self.seat.keys.input.arm(key, now);
+        self.protocol.seat.keys.input.arm(key, now);
     }
 
     /// The repeated stroke due at `now`, at most one per call.
     pub fn repeat(&mut self, now: u64) -> Result<Option<Stroke>> {
-        self.seat.keys.input.repeat(now)
+        self.protocol.seat.keys.input.repeat(now)
     }
 
     pub(crate) fn repeat_chord_into<'a>(
@@ -410,6 +393,7 @@ impl<T: Tag> Client<T> {
         storage: &'a mut [u8; crate::keyboard::KEY_BYTES],
     ) -> Result<Option<&'a str>> {
         Ok(self
+            .protocol
             .seat
             .keys
             .input
@@ -419,7 +403,7 @@ impl<T: Tag> Client<T> {
 
     /// Milliseconds until the armed repeat is due, between 1 and 100.
     pub fn wait_ms(&self, now: u64) -> u64 {
-        self.seat.keys.input.wait_ms(now)
+        self.protocol.seat.keys.input.wait_ms(now)
     }
 
     /// The first free dynamic id, given to one of the consumer's own
@@ -429,12 +413,13 @@ impl<T: Tag> Client<T> {
     }
 
     fn allocate_kind(&mut self, kind: Kind<T>) -> Result<u32> {
-        self.objects.allocate(kind).map_err(event_error)
+        self.protocol.objects.allocate(kind).map_err(event_error)
     }
 
     /// What the slot `id` holds.
     pub fn kind(&self, id: u32) -> Result<Kind<T>> {
-        self.objects
+        self.protocol
+            .objects
             .get(id)
             .ok_or_else(|| event_error("unknown Wayland object"))
     }
@@ -443,17 +428,17 @@ impl<T: Tag> Client<T> {
     /// once its destroy request went out; a slot the client owns, or a
     /// free one, is refused, so a consumer cannot free or fix a slot.
     pub fn set_tag(&mut self, id: u32, tag: T) -> Result<()> {
-        self.objects.set_tag(id, tag).map_err(event_error)
+        self.protocol.objects.set_tag(id, tag).map_err(event_error)
     }
 
     /// The id and version of the lowest-numbered global called `name`
     /// offering at least `minimum`; `bind` selects the same one.
     pub fn find_global(&self, name: &str, minimum: u32) -> Option<(u32, u32)> {
-        self.globals.find(name, minimum)
+        self.protocol.globals.find(name, minimum)
     }
 
     pub fn global_name(&self, id: u32) -> Option<&str> {
-        self.globals.name(id)
+        self.protocol.globals.name(id)
     }
 
     /// Every advertised global as `(interface, version)`, in registry-name
@@ -464,13 +449,13 @@ impl<T: Tag> Client<T> {
     /// global nor an unexpected version. td-portal's private registry check
     /// is the one caller.
     pub fn globals(&self) -> impl Iterator<Item = (&str, u32)> + '_ {
-        self.globals.advertised()
+        self.protocol.globals.advertised()
     }
 
     /// The bound globals whose removal is fatal unless the consumer
     /// recovers.
     pub fn required(&self) -> &[u32] {
-        self.globals.required()
+        self.protocol.globals.required()
     }
 
     pub fn is_required(&self, id: u32) -> bool {
@@ -480,13 +465,14 @@ impl<T: Tag> Client<T> {
     /// Drops a removed required global after the consumer released what it
     /// bound through it.
     pub fn forget_global(&mut self, id: u32) {
-        self.globals.remove(id);
+        self.protocol.globals.remove(id);
     }
 
     /// Binds the lowest-numbered global called `name` offering at least
     /// `version` as `id`, and marks it required.
     pub fn bind(&mut self, name: &str, version: u32, id: u32) -> Result<()> {
-        self.globals
+        self.protocol
+            .globals
             .bind_in(&EVENT_STORAGE, name, version, |global| {
                 Stream(&mut self.connection).request(Request::Bind {
                     global,
@@ -500,10 +486,10 @@ impl<T: Tag> Client<T> {
     /// Opt into wl_surface's preferred integer buffer scale when available.
     /// Call before the initial registry roundtrip.
     pub fn request_buffer_scale(&mut self) {
-        self.surface.prefer_buffer_scale = true;
+        self.protocol.surface.prefer_buffer_scale = true;
     }
     pub fn preferred_buffer_scale(&self) -> u32 {
-        self.surface.buffer_scale()
+        self.protocol.surface.buffer_scale()
     }
 
     /// Asks for the primary selection beside the clipboard. Called before
@@ -511,7 +497,7 @@ impl<T: Tag> Client<T> {
     /// under the clipboard's rules; its outcomes are `Handled::Primary`.
     /// Called after, it does nothing: a manager is bound only then.
     pub fn want_primary(&mut self) {
-        self.globals.want_primary();
+        self.protocol.globals.want_primary();
     }
 
     /// Whether a clipboard is available: a live data device on the seat.
@@ -526,13 +512,21 @@ impl<T: Tag> Client<T> {
     }
 
     fn live(&self, board: Board) -> bool {
-        self.seat.selections.active_manager(board).is_some()
+        self.protocol
+            .seat
+            .selections
+            .active_manager(board)
+            .is_some()
     }
 
     /// The seat's selection: the server offer to receive from, kept while
     /// focus lasts, or nothing.
     pub fn selection(&self) -> Option<u32> {
-        self.seat.selections.offers(Board::Clipboard)?.selection()
+        self.protocol
+            .seat
+            .selections
+            .offers(Board::Clipboard)?
+            .selection()
     }
 
     /// The selection's supported text MIME in the spelling it was
@@ -550,7 +544,8 @@ impl<T: Tag> Client<T> {
     /// The selection's supported picture MIME in the spelling it was
     /// announced with, PNG preferred; none when it announced neither.
     pub fn selection_image_mime(&self) -> Option<&str> {
-        self.seat
+        self.protocol
+            .seat
             .selections
             .offers(Board::Clipboard)?
             .selected()
@@ -558,7 +553,8 @@ impl<T: Tag> Client<T> {
     }
 
     fn mime(&self, board: Board) -> Option<&str> {
-        self.seat
+        self.protocol
+            .seat
             .selections
             .offers(board)?
             .selected()
@@ -568,13 +564,13 @@ impl<T: Tag> Client<T> {
     /// The live source, whose text the consumer keeps, until `Cancelled`
     /// or the next `offer_selection`.
     pub fn source(&self) -> Option<u32> {
-        self.seat.selections.source(Board::Clipboard)
+        self.protocol.seat.selections.source(Board::Clipboard)
     }
 
     /// The primary selection's live source, until `Cancelled` or the next
     /// `offer_primary`.
     pub fn primary_source(&self) -> Option<u32> {
-        self.seat.selections.source(Board::Primary)
+        self.protocol.seat.selections.source(Board::Primary)
     }
 
     /// Asks the selection's offer for its text over `endpoint`, the
@@ -594,7 +590,7 @@ impl<T: Tag> Client<T> {
     pub fn receive_image(&mut self, endpoint: &File) -> Result<String> {
         let board = Board::Clipboard;
         let (offer, body, mime) =
-            board.image_request_in(&EVENT_STORAGE, self.seat.selections.offers(board))?;
+            board.image_request_in(&EVENT_STORAGE, self.protocol.seat.selections.offers(board))?;
         self.connection
             .send(offer, board.receive(), body, Some(endpoint))?;
         Ok(mime)
@@ -602,7 +598,7 @@ impl<T: Tag> Client<T> {
 
     fn receive_text(&mut self, board: Board, endpoint: &File) -> Result<()> {
         let (offer, body) =
-            board.text_request_in(&EVENT_STORAGE, self.seat.selections.offers(board))?;
+            board.text_request_in(&EVENT_STORAGE, self.protocol.seat.selections.offers(board))?;
         self.connection
             .send(offer, board.receive(), body, Some(endpoint))
     }
@@ -621,9 +617,9 @@ impl<T: Tag> Client<T> {
     }
 
     fn offer(&mut self, board: Board, serial: u32) -> Result<u32> {
-        self.seat.selections.publish_in(
+        self.protocol.seat.selections.publish_in(
             &EVENT_STORAGE,
-            &mut self.objects,
+            &mut self.protocol.objects,
             board,
             serial,
             |request| self.connection.send_encoded(request, None),
@@ -636,9 +632,9 @@ impl<T: Tag> Client<T> {
     /// source. The primary selection has none: the widget window never
     /// offers it.
     pub fn withdraw_selection(&mut self) -> Result<bool> {
-        self.seat.selections.withdraw_in(
+        self.protocol.seat.selections.withdraw_in(
             &EVENT_STORAGE,
-            &mut self.objects,
+            &mut self.protocol.objects,
             Board::Clipboard,
             |id, opcode, words| self.connection.words(id, opcode, words),
         )
@@ -660,29 +656,29 @@ impl<T: Tag> Client<T> {
     /// Acknowledges a configure after its size was applied.
     pub fn acknowledge(&mut self, serial: u32) -> Result<()> {
         self.connection.words(XDG_SURFACE, 4, &[serial])?;
-        self.frames.presentation.configured = true;
+        self.protocol.frames.presentation.configured = true;
         Ok(())
     }
 
     /// Past the initial roundtrip.
     pub fn bound(&self) -> bool {
-        self.globals.bound()
+        self.protocol.globals.bound()
     }
 
     /// Whether the last applied toplevel configure carried the `activated`
     /// state: the window is the one the compositor directs input to.
     pub fn activated(&self) -> bool {
-        self.surface.activated()
+        self.protocol.surface.activated()
     }
 
     /// The buffer the last `present` attached, until another replaces it.
     pub fn presented(&self) -> Option<u32> {
-        self.frames.presentation.presented
+        self.protocol.frames.presentation.presented
     }
 
     /// At least one configure was acknowledged.
     pub fn configured(&self) -> bool {
-        self.frames.presentation.configured
+        self.protocol.frames.presentation.configured
     }
 
     /// Test support, public because a consumer's tests are another crate:
@@ -690,42 +686,42 @@ impl<T: Tag> Client<T> {
     /// consumer's tests can check what it refuses until then.
     #[doc(hidden)]
     pub fn unconfigure(&mut self) {
-        self.frames.presentation.configured = false;
+        self.protocol.frames.presentation.configured = false;
     }
 
     /// `run` returns once this is set.
     pub fn closed(&self) -> bool {
-        self.frames.presentation.closed
+        self.protocol.frames.presentation.closed
     }
 
     /// Ends the window. A buffer a scrub left for its release is zeroed
     /// now: no release will come, and the window no longer shows it.
     pub fn close(&mut self) {
-        let _ = self.frames.close(zero);
+        let _ = self.protocol.frames.close(zero);
     }
 
     /// The outstanding frame callback, if a presented frame awaits it.
     pub fn frame_callback(&self) -> Option<u32> {
-        self.frames.presentation.callback
+        self.protocol.frames.presentation.callback
     }
 
     pub fn buffers(&self) -> &[Buffer] {
-        self.frames.buffers()
+        self.protocol.frames.buffers()
     }
 
     /// The bytes of the last painted frame.
     pub fn pixels(&self) -> &[u8] {
-        self.frames.pixels()
+        self.protocol.frames.pixels()
     }
 
     /// The cursor surface and buffer ids once the pointer image exists.
     pub fn cursor(&self) -> Option<(u32, u32)> {
-        self.cursor_image.as_ref().map(CursorImage::ids)
+        self.protocol.cursor_image.as_ref().map(CursorImage::ids)
     }
 
     /// Keep an already mapped session alive when local frame storage fills.
     pub fn retry_live_pool_writes(&mut self) {
-        self.frames.presentation.retry_live_pools = true;
+        self.protocol.frames.presentation.retry_live_pools = true;
     }
 
     pub(crate) fn frame_deferred(&self) -> bool {
@@ -737,15 +733,15 @@ impl<T: Tag> Client<T> {
     /// the pointer is inside and ARGB was advertised.
     fn show_cursor(&mut self) -> Result<()> {
         let action = cursor_action(
-            self.cursor_image.as_ref(),
-            &self.seat,
-            self.surface.argb,
+            self.protocol.cursor_image.as_ref(),
+            &self.protocol.seat,
+            self.protocol.surface.argb,
             &mut self.cursor_retry.timer,
             Instant::now,
         );
         match action.apply_in(
             &EVENT_STORAGE,
-            &mut self.objects,
+            &mut self.protocol.objects,
             &mut PoolOutput {
                 operation: "write Wayland cursor",
                 description: None,
@@ -754,7 +750,7 @@ impl<T: Tag> Client<T> {
                 directory: &self.temporary,
             },
         ) {
-            Ok(Some(image)) => self.cursor_image = Some(image),
+            Ok(Some(image)) => self.protocol.cursor_image = Some(image),
             Ok(None) => {}
             Err(CursorError::Message(message)) => return Err(message),
             Err(CursorError::Storage(error)) => {
@@ -762,7 +758,7 @@ impl<T: Tag> Client<T> {
                     &self.pool_diagnostics,
                     error,
                     &self.temporary,
-                    &self.frames.presentation,
+                    &self.protocol.frames.presentation,
                 )
             }
         }
@@ -772,9 +768,12 @@ impl<T: Tag> Client<T> {
     /// Whether `present` can submit now: configured, XRGB advertised, no
     /// frame callback outstanding, not closed.
     pub fn can_present(&self) -> bool {
-        self.frames.presentation.ready(self.surface.xrgb, || {
-            self.frame_retry.timer.due(Instant::now)
-        })
+        self.protocol
+            .frames
+            .presentation
+            .ready(self.protocol.surface.xrgb, || {
+                self.frame_retry.timer.due(Instant::now)
+            })
     }
 
     /// Paints and submits one `width` by `height` XRGB frame when a buffer
@@ -864,13 +863,13 @@ impl<T: Tag> Client<T> {
         paint: &mut DescribedPaint<'_>,
     ) -> Result<bool> {
         let description = Cell::new(object.map(|_| &mut self.frame_text));
-        let result = self.frames.present_in(
+        let result = self.protocol.frames.present_in(
             &EVENT_STORAGE,
-            &mut self.objects,
+            &mut self.protocol.objects,
             frames::FrameRequest {
                 extent: (width, height),
                 geometry,
-                xrgb: self.surface.xrgb,
+                xrgb: self.protocol.surface.xrgb,
             },
             &mut |pixels: &mut [u8], held: bool| {
                 let mut text = description.take();
@@ -909,7 +908,7 @@ impl<T: Tag> Client<T> {
             &self.pool_diagnostics,
             error,
             &self.temporary,
-            &self.frames.presentation,
+            &self.protocol.frames.presentation,
         )?;
         Ok(false)
     }
@@ -919,7 +918,8 @@ impl<T: Tag> Client<T> {
     /// now; a buffer still attached is zeroed when it is released. Copies
     /// the compositor made of a frame are its own.
     pub fn scrub_frames(&mut self) -> Result<()> {
-        self.frames
+        self.protocol
+            .frames
             .scrub(zero)
             .map_err(|e| e.into_message(&self.pool_diagnostics, &self.temporary))
     }
@@ -930,37 +930,20 @@ impl<T: Tag> Client<T> {
     /// the consumer's clock, the millisecond its `tick` last saw, which
     /// retimes an armed repeat when the keyboard's timing changes.
     pub fn handle(&mut self, message: &Message, now: u64) -> Result<Handled> {
-        let id = message.object;
-        let mut router = Router {
-            globals: &mut self.globals,
-            objects: &mut self.objects,
-            seat: &mut self.seat,
-            surface: &mut self.surface,
-            presentation: &mut self.frames.presentation,
-            cursor: self.cursor_image.as_mut(),
-        };
-        match router.route_in(
+        let delivery = self.protocol.handle_in(
             &EVENT_STORAGE,
             message,
             now,
             &mut Stream(&mut self.connection),
-        )? {
-            Route::Deliver(event) => Ok(event),
-            Route::ShowCursor(event) => {
-                self.show_cursor()?;
-                Ok(event)
-            }
-            Route::BufferRelease => {
-                self.frames.release(id, zero).map_err(|error| match error {
-                    ReleaseError::Missing => event_error("missing buffer"),
-                    ReleaseError::Duplicate => event_error("duplicate buffer release"),
-                    ReleaseError::Zero(e) => {
-                        e.into_message(&self.pool_diagnostics, &self.temporary)
-                    }
-                })?;
-                Ok(Handled::Done)
-            }
+            |file, size| {
+                zero(file, size)
+                    .map_err(|e| e.into_message(&self.pool_diagnostics, &self.temporary))
+            },
+        )?;
+        if delivery.show_cursor {
+            self.show_cursor()?;
         }
+        Ok(delivery.event)
     }
 }
 
@@ -1157,8 +1140,8 @@ mod tests {
         let expected = backing_file(directory, 16).unwrap_err();
         let (stream, _peer) = UnixStream::pair().unwrap();
         let mut ordinary = Client::<Never>::new(stream, directory.to_owned()).unwrap();
-        ordinary.surface.xrgb = true;
-        ordinary.frames.presentation.configured = true;
+        ordinary.protocol.surface.xrgb = true;
+        ordinary.protocol.frames.presentation.configured = true;
         assert_eq!(
             ordinary.present(2, 2, &mut |_| Ok(())).unwrap_err(),
             expected
@@ -1173,15 +1156,15 @@ mod tests {
                 td_alloc::Alloc::new(attempts),
             )
             .unwrap();
-            client.surface.xrgb = true;
-            client.frames.presentation.configured = true;
+            client.protocol.surface.xrgb = true;
+            client.protocol.frames.presentation.configured = true;
             let message = client.present(2, 2, &mut |_| Ok(())).unwrap_err();
             let direct =
                 crate::wayland::backing_file_in(&td_alloc::Alloc::new(attempts), directory, 16)
                     .unwrap_err();
             assert_eq!(direct, message);
             assert!(client.buffers().is_empty());
-            assert!(client.frames.presentation.presented.is_none());
+            assert!(client.protocol.frames.presentation.presented.is_none());
             if !message.is_empty() {
                 assert_eq!(message, expected);
                 assert!(attempts > 0);
@@ -1198,8 +1181,8 @@ mod tests {
         for explicit_close in [false, true] {
             let (stream, _peer) = UnixStream::pair().unwrap();
             let mut client = Client::<Never>::new(stream, std::env::temp_dir()).unwrap();
-            client.surface.xrgb = true;
-            client.frames.presentation.configured = true;
+            client.protocol.surface.xrgb = true;
+            client.protocol.frames.presentation.configured = true;
             for _ in 0..3 {
                 assert!(client
                     .present(2, 2, &mut |pixels| {
@@ -1226,9 +1209,10 @@ mod tests {
                 .write(true)
                 .open("/dev/full")
                 .unwrap();
-            let original = std::mem::replace(&mut client.frames.buffers_mut()[0].file, full);
+            let original =
+                std::mem::replace(&mut client.protocol.frames.buffers_mut()[0].file, full);
             assert!(client.scrub_frames().is_err());
-            client.frames.buffers_mut()[0].file = original;
+            client.protocol.frames.buffers_mut()[0].file = original;
             let pixels = |b: &Buffer| {
                 let mut pixels = [9; 16];
                 b.file.read_exact_at(&mut pixels, 0).unwrap();
@@ -1261,17 +1245,17 @@ mod tests {
                 td_alloc::Alloc::new(attempts),
             )
             .unwrap();
-            client.surface.xrgb = true;
-            client.frames.presentation.configured = true;
+            client.protocol.surface.xrgb = true;
+            client.protocol.frames.presentation.configured = true;
             assert!(client.present(2, 2, &mut |_| Ok(())).unwrap());
             client.temporary = directory.to_owned();
-            client.seat.pointer = Some(client.allocate_kind(Kind::Pointer).unwrap());
-            client.seat.enter = Some(1);
-            client.surface.argb = true;
+            client.protocol.seat.pointer = Some(client.allocate_kind(Kind::Pointer).unwrap());
+            client.protocol.seat.enter = Some(1);
+            client.protocol.surface.argb = true;
             {
                 let cursor = client.show_cursor().unwrap_err();
                 assert_eq!(cursor.contains("create Wayland pool"), attempts > 0);
-                let buffer = &mut client.frames.buffers_mut()[0];
+                let buffer = &mut client.protocol.frames.buffers_mut()[0];
                 buffer.file = std::fs::OpenOptions::new()
                     .write(true)
                     .open("/dev/full")
@@ -1291,7 +1275,7 @@ mod tests {
                 );
                 client.pool_diagnostics = td_alloc::Alloc::new(1);
                 client.close();
-                assert!(!client.frames.buffers_mut()[0].state.available());
+                assert!(!client.protocol.frames.buffers_mut()[0].state.available());
                 assert!(td_alloc::Reservations::admit_allocation(&client.pool_diagnostics).is_ok());
             }
         }
@@ -1330,8 +1314,8 @@ mod tests {
             Client::with_pool_diagnostics(stream, std::env::temp_dir(), td_alloc::Alloc::new(0))
                 .unwrap();
         client.retry_live_pool_writes();
-        client.surface.xrgb = true;
-        client.frames.presentation.configured = true;
+        client.protocol.surface.xrgb = true;
+        client.protocol.frames.presentation.configured = true;
         assert!(client
             .present(2, 2, &mut |p| {
                 p.fill(1);
@@ -1339,8 +1323,8 @@ mod tests {
             })
             .unwrap());
         let original = client.presented();
-        client.frames.presentation.callback = None;
-        assert!(client.frames.buffers_mut()[0]
+        client.protocol.frames.presentation.callback = None;
+        assert!(client.protocol.frames.buffers_mut()[0]
             .state
             .release(|| Ok::<_, ()>(()))
             .unwrap());
@@ -1348,7 +1332,7 @@ mod tests {
             .write(true)
             .open("/dev/full")
             .unwrap();
-        let file = std::mem::replace(&mut client.frames.buffers_mut()[0].file, full);
+        let file = std::mem::replace(&mut client.protocol.frames.buffers_mut()[0].file, full);
         client.pool_diagnostics = td_alloc::Alloc::new(1);
         assert!(!{
             client.present(2, 2, &mut |p| {
@@ -1359,10 +1343,13 @@ mod tests {
         .unwrap());
         assert!(td_alloc::Reservations::admit_allocation(&client.pool_diagnostics).is_ok());
         assert_eq!(client.presented(), original);
-        assert!(client.frames.presentation.callback.is_none());
+        assert!(client.protocol.frames.presentation.callback.is_none());
         assert!(!client.can_present());
-        assert!(client.frames.buffers_mut()[0].state.held().is_none());
-        client.frames.buffers_mut()[0].file = file;
+        assert!(client.protocol.frames.buffers_mut()[0]
+            .state
+            .held()
+            .is_none());
+        client.protocol.frames.buffers_mut()[0].file = file;
         client.frame_retry.timer.defer(|_| Instant::now());
         assert!(client
             .present_changed(2, 2, &mut |p, held| {
@@ -1372,7 +1359,7 @@ mod tests {
             })
             .unwrap());
         let mut contents = [0; 16];
-        client.frames.buffers_mut()[0]
+        client.protocol.frames.buffers_mut()[0]
             .file
             .read_exact_at(&mut contents, 0)
             .unwrap();
@@ -1433,10 +1420,10 @@ mod tests {
         let mut handler = Presses::default();
         let (socket, _peer) = UnixStream::pair().unwrap();
         let mut w = Window::new(&mut handler, socket, std::env::temp_dir()).unwrap();
-        w.client().frames.presentation.configured = true;
-        w.client().surface.xrgb = true;
+        w.client().protocol.frames.presentation.configured = true;
+        w.client().protocol.surface.xrgb = true;
         let pointer = w.client().allocate_kind(Kind::Pointer).unwrap();
-        w.client().seat.pointer = Some(pointer);
+        w.client().protocol.seat.pointer = Some(pointer);
         w.event(message(pointer, 0, &[1, SURFACE, 0, 0])).unwrap();
         let press = || message(pointer, 3, &[2, 0, 0x110, 1]);
         w.draw().unwrap();
@@ -1445,12 +1432,13 @@ mod tests {
         let id = w.client().buffers()[0].id;
         w.event(message(id, 0, &[])).unwrap();
         let full = File::options().write(true).open("/dev/full").unwrap();
-        let original = std::mem::replace(&mut w.client().frames.buffers_mut()[0].file, full);
+        let original =
+            std::mem::replace(&mut w.client().protocol.frames.buffers_mut()[0].file, full);
         w.draw().unwrap();
         assert!(w.client().frame_deferred());
         w.event(press()).unwrap();
         assert_eq!(w.handler().0, 0);
-        w.client().frames.buffers_mut()[0].file = original;
+        w.client().protocol.frames.buffers_mut()[0].file = original;
         w.client().frame_retry.timer.defer(|_| Instant::now());
         w.draw().unwrap();
         w.event(press()).unwrap();
@@ -1470,8 +1458,8 @@ mod tests {
         for (offered, empty) in [(false, false), (true, true), (true, false)] {
             let (stream, mut peer) = UnixStream::pair().unwrap();
             let mut client: Client<Object> = Client::new(stream, std::env::temp_dir()).unwrap();
-            client.surface.xrgb = true;
-            client.frames.presentation.configured = true;
+            client.protocol.surface.xrgb = true;
+            client.protocol.frames.presentation.configured = true;
             if offered {
                 let mut body = Builder::new();
                 body.u32(13);
@@ -1515,7 +1503,7 @@ mod tests {
                         ..
                     }
                 ));
-                client.frames.presentation.callback = None;
+                client.protocol.frames.presentation.callback = None;
                 assert!(client
                     .present_described(4, 4, Some(Object::VisibleText), &mut |pixels, _, text| {
                         assert!(text.is_none());
