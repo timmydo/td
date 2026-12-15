@@ -1618,6 +1618,15 @@ to check that it verifies a suffix. Verify the sole resulting ref and run strict
 outside the measurement. Measure local processes without SSH or
 network latency.
 
+Use the same final landing for `public-clone`, `public-tree` and,
+with `TD_FORGE_BENCH_PATH`, `public-file`. Compare the standalone
+public store with the bare Git destination updated by the Git push.
+Time a single-branch v0 bare clone over local pipes, a root directory
+listing and a blob read. Verify each clone with strict fsck and compare
+the exact listing and blob bytes against the clone. Report initial
+snapshot installation separately and scrub it before the comparisons.
+These timings exclude CGI and HTTP.
+
 Check the expected refs, the cloned and fetched
 tips and run `git fsck --strict` outside the timings.
 

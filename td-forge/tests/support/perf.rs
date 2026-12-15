@@ -105,6 +105,12 @@ fn trial(
     let forge = |args: &[&str]| {
         let mut cmd = Command::new(SERVER);
         cmd.env_clear();
+        if !matches!(
+            args.first().copied(),
+            Some("init-public" | "verify-public" | "public-tree" | "public-file")
+        ) {
+            cmd.env("TD_FORGE_RUN", run);
+        }
         let publishing = args.first() == Some(&"publish");
         if publishing || std::env::var_os("TD_FORGE_TIMINGS").is_some() {
             cmd.env("TD_FORGE_TIMINGS", "1");
@@ -114,7 +120,6 @@ fn trial(
             .env("PATH", std::env::var_os("PATH").unwrap())
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("TD_FORGE_RUN", run)
             .args(args)
             .output()
             .unwrap();
@@ -671,6 +676,7 @@ fn integration_trial(
             );
         });
         verify();
+        public_trial(root, &remote, last, None, forge, times);
         return;
     };
     let bundle = root.join("main.bundle");
@@ -730,6 +736,74 @@ fn integration_trial(
         .unwrap()
         .contains(&format!(" {last} 0 - - ")));
     verify();
+    public_trial(root, &remote, last, Some(ticket), forge, times);
+}
+
+fn public_trial(
+    root: &Path,
+    remote: &Path,
+    last: &str,
+    ticket: Option<&str>,
+    forge: &impl Fn(&[&str]) -> Vec<u8>,
+    times: &mut Samples,
+) {
+    let site = root.join("site");
+    let (dest, upload) = if let Some(ticket) = ticket {
+        forge(&["init-public", "site"]);
+        times.measure("public-install", || {
+            forge(&["publish-public", "repo", ticket, last, "-", "site"])
+        });
+        forge(&["verify-public", "site", last]);
+        (
+            site.as_path(),
+            r#"--upload-pack="$TD_FORGE_TEST" upload-public"#,
+        )
+    } else {
+        (remote, "--upload-pack=git-upload-pack")
+    };
+    let url = format!("file://{}", dest.display());
+    times.measure("public-clone", || {
+        git(
+            root,
+            &[
+                "-c",
+                "protocol.version=0",
+                "clone",
+                "--bare",
+                "--no-local",
+                "--single-branch",
+                upload,
+                &url,
+                "reader.git",
+            ],
+        )
+    });
+    let reader = root.join("reader.git");
+    assert_eq!(git(&reader, &["show-ref"]), format!("{last} {MAIN}\n"));
+    assert_eq!(git(&reader, &["symbolic-ref", "HEAD"]), format!("{MAIN}\n"));
+    git(&reader, &["fsck", "--strict"]);
+    let tree = times.measure("public-tree", || {
+        if ticket.is_some() {
+            forge(&["public-tree", "site", last])
+        } else {
+            super::git_bytes(remote, &["ls-tree", "-z", last])
+        }
+    });
+    assert_eq!(tree, super::git_bytes(&reader, &["ls-tree", "-z", last]));
+    if let Ok(path) = std::env::var("TD_FORGE_BENCH_PATH") {
+        let spec = format!("{last}:{path}");
+        let file = times.measure("public-file", || {
+            if ticket.is_some() {
+                forge(&["public-file", "site", last, &path])
+            } else {
+                super::git_bytes(remote, &["cat-file", "blob", &spec])
+            }
+        });
+        assert_eq!(
+            file,
+            super::git_bytes(&reader, &["cat-file", "blob", &spec])
+        );
+    }
 }
 
 const SENTINEL: &str = ".td-forge-landing-benchmark";
@@ -894,6 +968,10 @@ fn compare_git() {
             let git = median(samples, rounds);
             let td = median(forge.0.get_mut(op).unwrap(), rounds);
             println!("{op} {git:.3} {td:.3} {:.2}x", td / git);
+        }
+        if let Some(samples) = forge.0.get_mut("public-install") {
+            let install = median(samples, rounds);
+            println!("public installation median {install:.3} ms");
         }
     });
 }
