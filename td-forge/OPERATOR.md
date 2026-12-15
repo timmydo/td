@@ -148,6 +148,87 @@ After an uncertain reply, inspect status and the log before retrying.
 A landed prefix leaves its remaining work in the queue. The topic ref
 remains available for a later push.
 
+## Publish main to Git remotes
+
+Each landing queues an update for every registered destination.
+The operator decides when to send it. Check that the destination may
+receive all history reachable from the result. Use one name per destination,
+such as `primary` and `backup`. Names and their command bindings
+are permanent. Keep a private record of each exact command.
+
+The following example assumes a trusted SSH host alias `forge-primary`
+with a preconfigured identity and host key, a fixed repository path,
+and a noninteractive Git receive-pack service. Choose the actual
+absolute path to SSH. Keep credentials out of arguments. Run each
+publication under a supervisor with a deadline for the whole process
+group and allow only one job per destination. The forge provides
+neither scheduling nor a timeout.
+
+Pick the first completed landing to publish from `landing-log`. Use
+its ticket, result and AGAINST as `ticket`, `result` and `old`. Check
+that the remote main is at that old tip. For a new destination with
+no main, use `-` for `old`. Registration makes no connection.
+
+```sh
+"$forge" add-mirror "$repo" primary "$ticket" "$result" "$old" -- \
+    /usr/bin/ssh -T -oBatchMode=yes forge-primary "git-receive-pack 'owner/repo.git'"
+"$forge" mirrors "$repo"
+```
+
+Repeat registration separately for each backup. To try a local bare
+peer instead, use the absolute path to `git-receive-pack` followed by
+the absolute repository path in place of SSH and its arguments.
+Supply the same arguments after `--` every time.
+
+Read the [status fields](DESIGN.md#mirror-destinations). For a
+pending row, check the next ticket and result against the landing
+log. Set `previous` to ATTEMPT, initially zero.
+
+```sh
+"$forge" publish "$repo" primary "$ticket" "$result" "$previous" -- \
+    /usr/bin/ssh -T -oBatchMode=yes forge-primary "git-receive-pack 'owner/repo.git'"
+"$forge" mirror-status "$repo" primary
+"$forge" mirror-log "$repo" primary
+```
+
+Success confirms the exact tip on that peer. Check the other peers
+individually. A `current` row records the last confirmation. It
+doesn't detect later changes made outside the forge.
+
+### Catch up or recover
+
+To send several already landed changes, review the pending range
+first. Select the last ticket and result to publish within the
+next 32 landings. Read the latest ATTEMPT into `previous`.
+
+```sh
+"$forge" publish-through "$repo" primary "$last_ticket" "$last_result" "$previous" -- \
+    /usr/bin/ssh -T -oBatchMode=yes forge-primary "git-receive-pack 'owner/repo.git'"
+```
+
+On failure, earlier confirmations stand. Inspect status, the attempt
+log and the remote. Stop any old publisher before retrying.
+
+- For `retry` or an interrupted `sending`, use `publish` with the
+  next ticket, result and latest ATTEMPT. It checks for an already
+  applied update before sending any objects.
+- For `diverged`, investigate the unexpected remote history. Resolve
+  the discrepancy before using single-ticket publication. Never
+  force the remote back to the local tip.
+- For `restore`, stop all old publishers. Check each destination
+  against the recovered log. Use its own last status field as
+  `token` to probe and re-enable just that destination.
+
+```sh
+"$forge" resume-mirror "$repo" primary "$token" -- \
+    /usr/bin/ssh -T -oBatchMode=yes forge-primary "git-receive-pack 'owner/repo.git'"
+"$forge" mirror-status "$repo" primary
+```
+
+A successful probe leaves the remote untouched. If the remote is
+several landings ahead, recover a consistent backup before resuming.
+See [restore reconciliation](DESIGN.md#resuming-publication-after-restore).
+
 ## Stage a public snapshot
 
 Check that the entire reachable history may be public. For a public
@@ -172,4 +253,4 @@ git -C "$consumer" fsck --strict
 ```
 
 Keep the private repository, ticket log and check reports off the public host.
-No step above pushes to GitHub or another mirror.
+Staging this snapshot leaves all mirror positions unchanged.

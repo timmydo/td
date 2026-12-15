@@ -19,8 +19,10 @@ working copy. A local operator can also create a repository, update
 branches together, receive topic pushes from a trusted Git client and
 serve a selected branch. The [operator walkthrough](OPERATOR.md) covers
 preparing a private submission, recording checks, approving and landing
-on protected main, and staging a public snapshot. There is no listener,
-login or web endpoint yet.
+on protected main, publishing to independent Git destinations, and
+staging a public snapshot. The native publisher speaks receive-pack
+over an operator-supplied transport. There is no listener, login,
+background publisher or web endpoint yet.
 
 Build from this checkout with stable Rust and Cargo on Linux. The
 repository's test runner needs td-builder for tests. A release build and
@@ -993,6 +995,9 @@ PREVIOUS to equal ATTEMPT from `mirror-status`. This is explicit
 operator authorization for that destination and all Git history at
 RESULT. The transport must provide a stateful receive-pack session on
 standard input and output and exit successfully on completion. The
+peer must provide a v0 advertisement with at most 65,536 records,
+`report-status`, `ofs-delta` and a matching object format (implicit
+SHA-1 is accepted). A `no-thin` peer receives a full pack. The
 operator supplies the entire command line again. The forge never
 constructs a command from database or peer input. It runs the program
 directly with the operator environment except TD_FORGE_RUN, with
