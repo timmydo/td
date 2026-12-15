@@ -721,6 +721,78 @@ impl Layout {
         self.active
     }
 
+    /// A left tile and a right column. Prepare the entire replacement
+    /// before detaching any leaf. Never overwrite an unrelated window.
+    pub(crate) fn arrange_columns(
+        &mut self,
+        admission: &impl crate::allocation::Reservations,
+        keys: &[SurfaceKey],
+        destination: u8,
+    ) -> bool {
+        use crate::allocation::{copy_vec, push_in};
+        let [left, top, rest @ ..] = keys else {
+            return false;
+        };
+        let Some(source) = self.workspaces.get(&self.active) else {
+            return false;
+        };
+        if rest.len() > 1
+            || !valid_workspace(destination)
+            || source.fullscreen.is_some()
+            || keys.iter().any(|k| {
+                !source.recent.contains(k)
+                    || self.workspace_of(*k) != Some(self.active)
+                    || keys.iter().filter(|other| *other == k).count() != 1
+            })
+            || (destination == self.active && source.recent.len() != keys.len())
+            || (destination != self.active
+                && self
+                    .workspaces
+                    .get(&destination)
+                    .is_some_and(|w| w.root.is_some()))
+        {
+            return false;
+        }
+        let split = |axis, a, b| {
+            let mut children = Vec::new();
+            push_in(admission, &mut children, a).ok()?;
+            push_in(admission, &mut children, b).ok()?;
+            Some(Node::Split {
+                axis,
+                children,
+                presentation: Presentation::Split,
+            })
+        };
+        let mut right = Node::Leaf(*top);
+        if let [bottom] = rest {
+            let Some(column) = split(Axis::Vertical, right, Node::Leaf(*bottom)) else {
+                return false;
+            };
+            right = column;
+        }
+        let Some(root) = split(Axis::Horizontal, Node::Leaf(*left), right) else {
+            return false;
+        };
+        let Ok(recent) = copy_vec(admission, keys) else {
+            return false;
+        };
+        if destination != self.active {
+            for key in keys {
+                self.workspace_mut(self.active).unmap(*key);
+                if let Some(home) = self.homes.get_mut(key) {
+                    *home = destination;
+                }
+            }
+        }
+        self.active = destination;
+        let workspace = self.workspace_mut(destination);
+        workspace.root = Some(root);
+        workspace.focused = Some(*left);
+        workspace.presentation = Presentation::Split;
+        workspace.recent = recent;
+        true
+    }
+
     /// The workspaces holding a window, in number order. A workspace exists
     /// in the map as soon as anything ASKS for it — switching to an empty one
     /// creates the entry — so holding a root is what separates a workspace
@@ -2240,6 +2312,29 @@ mod tests {
 
     fn key(object: u32) -> SurfaceKey {
         SurfaceKey { client: 1, object }
+    }
+
+    #[test]
+    fn arranging_columns_rejects_occupied_destinations_and_refusals_atomically() {
+        use crate::allocation::Alloc;
+        let mut layout = Layout::new();
+        for object in 1..=4 {
+            layout.map(key(object));
+        }
+        layout.apply(Command::MoveToWorkspace(2));
+        let before = layout.clone();
+        let keys = [key(3), key(1), key(2)];
+        let admission = Alloc::UNLIMITED;
+        assert!(!layout.arrange_columns(&admission, &keys, 2));
+        assert!(!layout.arrange_columns(&admission, &keys[..2], 1));
+        assert!(!layout.arrange_columns(&admission, &[key(2), key(2)], 3));
+        for attempts in 0..3 {
+            assert!(!layout.arrange_columns(&Alloc::new(attempts), &keys, 3));
+            assert_eq!(layout, before);
+        }
+        assert!(layout.arrange_columns(&admission, &keys, 1));
+        assert_eq!(layout.focused(), Some(key(3)));
+        layout.check_invariants().unwrap();
     }
 
     #[test]

@@ -23,7 +23,7 @@ use crate::scene::{
     BandPress, CursorIdentity, CursorRequest, Fraction, PlaneCursor, PopupConstraint,
     PopupPlacement, Scene, SharedInputRegion, SurfaceKey, WindowGeometry, MAX_SCENE_DEVICE_BYTES,
 };
-use crate::screenshot::{Capture, Destination, Job, ScreenshotAction};
+use crate::screenshot::{AppPlan, Capture, Destination, Job, ScreenshotAction};
 use std::io::Write;
 // Production code asks the buffer whether a pixel is opaque rather than
 // comparing format numbers, so the enumerants are now a fixture vocabulary.
@@ -2682,8 +2682,7 @@ impl Runtime {
     /// `Some(None)` on a live boot, which runs no application.
     pub(crate) fn application_installed(&self, name: &str) -> Option<Option<bool>> {
         let (installed, _) = self.installed.as_ref()?;
-        let (_, set) = installed.snapshot();
-        let answer = set.and_then(|set| set.launchable(name));
+        let answer = installed.launchable(name);
         // A refusal asks root again, so a set made stale by an install the
         // card did not start is not held against the next launch.
         if !matches!(answer, Some(Some(true) | None)) {
@@ -4706,10 +4705,9 @@ impl Runtime {
         // a caller uses it. The oracle's own comparison is untouched — it
         // reads the argument, not what is stored.
         if self.scene.set_app_id(key, app_id)
-            && self
-                .prompt_mut()
-                .and_then(|p| p.selected_tile())
-                .is_some_and(|t| t.surface.key == key)
+            && self.prompt_mut().is_some_and(|p| {
+                p.apps.is_some() || p.selected_tile().is_some_and(|t| t.surface.key == key)
+            })
         {
             self.revalidate_review();
             if self.asking() {
@@ -5990,11 +5988,14 @@ impl Runtime {
         self.scene.launcher_application(index).map(str::to_string)
     }
 
-    /// Whether a mapped window has the pending launch's app id.
+    /// Firefox also maps under its short ID on some desktops.
     fn launch_mapped(&self) -> bool {
-        self.launch
-            .as_ref()
-            .is_some_and(|(row, _)| self.scene.mapped_with_app_id(&row.app_id).is_some())
+        self.launch.as_ref().is_some_and(|(row, _)| {
+            self.scene.mapped_with_app_id(&row.app_id).is_some()
+                || (row.name == "firefox"
+                    && row.app_id == "org.mozilla.firefox"
+                    && self.scene.mapped_with_app_id("firefox").is_some())
+        })
     }
 
     /// Brings the pending launch's bar text up to date, ending it once its
@@ -6367,8 +6368,13 @@ impl Runtime {
         let cleared = expired && self.scene.set_notice(None);
         // The sampler's tick is also what moves a pending launch's state
         // and time on, and brings root's installed set to the card.
-        let launch =
-            self.refresh_launch() | self.refresh_installed() | self.scene.refresh_sandboxes();
+        let launch = self.refresh_launch()
+            | self.refresh_installed()
+            | self.scene.refresh_sandboxes()
+            | self.advance_app_starts().unwrap_or_else(|error| {
+                eprintln!("td-compositor: app start: {error}");
+                true
+            });
         // The tick also moves an open-with request on: its card's life, a
         // card another overlay took down, and a picked handler's start.
         if let Err(error) = self.advance_choice(Instant::now()) {
@@ -6514,6 +6520,17 @@ impl Runtime {
             && (!self.desktop.attached || self.desktop_available())
     }
 
+    fn review_label(&self, key: SurfaceKey) -> Option<&'static str> {
+        match self.scene.app_id(key)? {
+            "td-term" => Some("td-term"),
+            "td-mail" => Some("td-mail"),
+            "td-news" => Some("td-news"),
+            "firefox" => Some("firefox"),
+            "org.mozilla.firefox" => Some("org.mozilla.firefox"),
+            _ => None,
+        }
+    }
+
     // Client labels narrow the choices. The person checks the outlined tile.
     fn review_tiles(&self) -> impl Iterator<Item = crate::screenshot::ReviewTile> + '_ {
         let size = self.desktop_dimensions();
@@ -6521,14 +6538,7 @@ impl Runtime {
         let clear = self.agent_scene_available() && self.scene.clear_of_popups(&tiles);
         tiles.into_iter().filter_map(move |tile| {
             let key = tile.key;
-            let app = match self.scene.app_id(key)? {
-                "td-term" => "td-term",
-                "td-mail" => "td-mail",
-                "td-news" => "td-news",
-                "firefox" => "firefox",
-                "org.mozilla.firefox" => "org.mozilla.firefox",
-                _ => return None,
-            };
+            let app = self.review_label(key)?;
             (clear
                 && tile.visible
                 && tile.rect.width > 0
@@ -6547,6 +6557,16 @@ impl Runtime {
     }
 
     fn revalidate_review(&mut self) {
+        if let Some(mut plan) = self.prompt_mut().and_then(|p| p.apps.take()) {
+            let result = self.check_app_plan(&mut plan);
+            if let Some(p) = self.prompt_mut() {
+                match result {
+                    Ok(()) => p.apps = Some(plan),
+                    Err(reason) => p.finish(reason),
+                }
+            }
+            return;
+        }
         let Some(target) = self.prompt_mut().and_then(|p| p.selected_tile()) else {
             return;
         };
@@ -6577,13 +6597,235 @@ impl Runtime {
             )
             .ok()?;
         }
-        choices.first().copied().flatten()?;
-        Some((choices, text))
+        if choices.first().copied().flatten().is_none() {
+            let size = self.desktop_dimensions();
+            if self.starter.is_none()
+                || !self
+                    .scene
+                    .clear_of_popups(&self.scene.tiled_placements(size.width, size.height))
+            {
+                return None;
+            }
+        }
+        Some((
+            crate::screenshot::Choices {
+                tiles: choices,
+                workspace: self.scene.layout().active_workspace(),
+            },
+            text,
+        ))
+    }
+
+    fn check_app_plan(&self, plan: &mut AppPlan) -> Result<(), &'static [u8]> {
+        let size = self.desktop_dimensions();
+        let tiles = self.scene.tiled_placements(size.width, size.height);
+        let layout = self.scene.layout();
+        if Instant::now() >= plan.until {
+            return Err(b"App request expired. Check the windows and ask again.");
+        }
+        if !self.agent_scene_available()
+            || !self.scene.clear_of_popups(&tiles)
+            || layout.active_workspace() != plan.workspace
+            || tiles.iter().any(|t| layout.is_fullscreen(t.key))
+        {
+            return Err(b"Desktop changed or busy. Close menus and exit fullscreen.");
+        }
+        let mut reused = 0;
+        for slot in plan.slots.iter_mut().flatten() {
+            let app = slot.app;
+            let mut matches = self
+                .scene
+                .mapped_app_ids()
+                .filter(|(_, id)| app.matches(id));
+            let Some((key, id)) = matches.next() else {
+                if slot.tile.is_some() {
+                    return Err(b"Window closed or changed. Ask again.");
+                }
+                // launch_application borrows the starter across its repaint.
+                if (plan.starting.is_none() && self.starter.is_none())
+                    || self.launcher_row(app.name()).is_none()
+                    || self.application_installed(app.name()) != Some(Some(true))
+                {
+                    return Err(b"Cannot start every app. Check installed apps in td-software.");
+                }
+                continue;
+            };
+            let Some(tile) = tiles
+                .iter()
+                .find(|t| t.key == key && t.visible && t.rect.width >= 64 && t.rect.height >= 48)
+            else {
+                return Err(b"Show each requested window on this workspace and ask again.");
+            };
+            if matches.next().is_some()
+                || self.toplevel_parent(key).is_some()
+                || self
+                    .toplevel_parents
+                    .iter()
+                    .any(|(k, r)| r.parent == key && self.scene.is_mapped(*k))
+            {
+                return Err(b"Use one window per app and close dialogs. Ask again.");
+            }
+            let surface = crate::commit::Target {
+                key,
+                generation: self.surface_generation(key),
+            };
+            // New windows resize their siblings. Only the launch phase
+            // may bind new identities or accept the resulting reflow.
+            if let Some(previous) = slot.tile {
+                if previous.surface != surface
+                    || previous.app != id
+                    || (plan.starting.is_none() && previous.rect != tile.rect)
+                {
+                    return Err(b"Window changed. Ask again.");
+                }
+            } else if plan.starting.is_none() {
+                return Err(b"Window appeared since the request. Ask again.");
+            }
+            slot.tile = Some(crate::screenshot::ReviewTile {
+                surface,
+                rect: tile.rect,
+                app: self.review_label(key).ok_or(b"Unknown app.".as_slice())?,
+            });
+            reused += 1;
+        }
+        // A first buffer can precede its app ID. Wait for the requested
+        // windows before counting unrelated tiles again.
+        let missing = plan.missing().is_some();
+        if plan.starting.is_some() && missing {
+            return Ok(());
+        }
+        let destination = if plan.slots.iter().flatten().count() > 1 && tiles.len() > reused {
+            self.scene
+                .spare_for_columns()
+                .ok_or(b"No empty workspace for these windows.".as_slice())?
+        } else {
+            plan.workspace
+        };
+        if !missing && plan.shown.get() && plan.destination != destination {
+            return Err(b"Destination workspace changed. Ask again.");
+        }
+        plan.destination = destination;
+        if plan.starting.take().is_some() {
+            plan.until = Instant::now() + Duration::from_secs(60);
+        }
+        Ok(())
+    }
+
+    fn start_plan_app(&mut self, app: crate::screenshot::App) -> Result<(), String> {
+        let Some(starter) = self.starter.take() else {
+            return Ok(());
+        };
+        let name = app.name();
+        let mut failed = false;
+        let owned = crate::allocation::string_in(&self.admission, name);
+        let result = self.launch_application(name, || {
+            let result = owned
+                .map_err(|_| String::new())
+                .and_then(|s| starter.supervise(crate::authority::Supervised::Start(s)));
+            failed = result.is_err();
+            result
+        });
+        self.starter = Some(starter);
+        if failed {
+            if let Some(p) = self.prompt_mut() {
+                p.finish(b"Could not start app. Check the launcher and try again.");
+            }
+        }
+        result
+    }
+
+    /// The launcher watches one unit. The status tick advances the
+    /// approved list only once the previous window is on screen.
+    fn advance_app_starts(&mut self) -> Result<bool, String> {
+        let Some(current) = self.prompt_mut().and_then(|p| p.apps.as_ref()?.starting) else {
+            return Ok(false);
+        };
+        self.revalidate_review();
+        let Some(next) = self.prompt_mut().and_then(|p| p.apps.as_ref()?.missing()) else {
+            return Ok(true);
+        };
+        if current == next {
+            if self
+                .launch
+                .as_ref()
+                .is_some_and(|(row, pending)| row.name == current.name() && pending.blocks_start())
+            {
+                return Ok(false);
+            }
+            if let Some(p) = self.prompt_mut() {
+                p.finish(b"App did not open. Check the launcher and try again.");
+            }
+        } else if let Some(plan) = self.prompt_mut().and_then(|p| p.apps.as_mut()) {
+            plan.starting = Some(next);
+            self.start_plan_app(next)?;
+        }
+        Ok(true)
+    }
+
+    fn approval_idle(&self) -> bool {
+        self.keyboard.idle()
+            && self.pointer.idle()
+            && self.desktop.buttons == 0
+            && self.desktop.physical_buttons == 0
+            && self.desktop.menu_keys == [0; 4]
+            && self.desktop.menu_buttons == 0
+    }
+
+    fn approve_apps(&mut self) -> Result<(), String> {
+        let size = self.desktop_dimensions();
+        let idle = self.approval_idle();
+        let Some(p) = self.prompt_mut().filter(|p| !p.paused) else {
+            return Ok(());
+        };
+        let Some(plan) = p
+            .apps
+            .as_mut()
+            .filter(|plan| plan.shown.get() && plan.fits(size.width, size.height))
+        else {
+            return Ok(());
+        };
+        if !idle {
+            p.finish(b"Input busy. Ask again.");
+            return Ok(());
+        }
+        if let Some(first) = plan.missing() {
+            plan.shown.set(false);
+            plan.starting = Some(first);
+            plan.until = Instant::now() + Duration::from_secs(90);
+            return self.start_plan_app(first);
+        }
+        let destination = plan.destination;
+        let keys = plan.slots.map(|s| s?.tile.map(|t| t.surface.key));
+        p.finish(b"Windows arranged.");
+        let arranged = match keys {
+            [Some(key), None, None] => {
+                p.finish(b"Window focused.");
+                return self.focus_surface(key);
+            }
+            [Some(a), Some(b), None] => {
+                self.scene
+                    .arrange_columns(&self.admission, &[a, b], destination)
+            }
+            [Some(a), Some(b), Some(c)] => {
+                self.scene
+                    .arrange_columns(&self.admission, &[a, b, c], destination)
+            }
+            _ => false,
+        };
+        if arranged {
+            self.settle(true)?;
+        } else if let Some(p) = self.prompt_mut() {
+            p.finish(b"Could not arrange windows.");
+        }
+        Ok(())
     }
 
     fn approve_navigation(&mut self) -> Result<(), String> {
         use crate::screenshot::Step;
         self.revalidate_review();
+        if self.prompt_mut().is_some_and(|p| p.apps.is_some()) {
+            return self.approve_apps();
+        }
         let size = self.desktop_dimensions();
         let Some(proposal) = self
             .prompt_mut()
@@ -6598,14 +6840,7 @@ impl Runtime {
         let key = proposal.target.surface.key;
         let step = proposal.step;
         let expired = Instant::now() >= proposal.until;
-        if expired
-            || !self.keyboard.idle()
-            || !self.pointer.idle()
-            || self.desktop.buttons != 0
-            || self.desktop.physical_buttons != 0
-            || self.desktop.menu_keys != [0; 4]
-            || self.desktop.menu_buttons != 0
-        {
+        if expired || !self.approval_idle() {
             if let Some(p) = self.prompt_mut() {
                 p.finish(b"Approval expired or input busy. Ask again.");
             }
@@ -6726,10 +6961,14 @@ impl Runtime {
         }
         if let Some(p) = self
             .prompt_mut()
-            .filter(|p| p.proposal.is_some() || p.choices.is_some())
+            .filter(|p| p.proposal.is_some() || p.choices.is_some() || p.apps.is_some())
         {
             match action {
                 ScreenshotAction::Pause | ScreenshotAction::Tab => p.finish(&[]),
+                ScreenshotAction::Backspace if p.apps.is_some() => {
+                    p.apps = None;
+                    return Ok(());
+                }
                 ScreenshotAction::Backspace if p.proposal.is_some() => {
                     if p.proposal.take().is_some_and(|proposal| proposal.applied) {
                         p.question.fill(0);
@@ -11111,6 +11350,320 @@ mod tests {
         assert_eq!(rt.selection.as_ref().unwrap().identity, source);
     }
 
+    fn app_launcher(rt: &mut Runtime) -> crate::authority::Queued {
+        let (launcher, queue) = crate::authority::Queued::launcher();
+        let installed = crate::authority::Installed::default();
+        rt.set_launcher_table(crate::launcher_table::tests::image());
+        rt.set_installed(installed.clone());
+        installed.answer(b"\x88\x01\x01\x07firefox").unwrap();
+        rt.set_desktop_launcher(Some(launcher.desktop_programs()));
+        rt.set_application_outcome(launcher.application());
+        rt.set_application_starter(launcher);
+        rt.enable_agent_capture();
+        queue
+    }
+
+    fn app_window(rt: &mut Runtime, client: u64, name: &str) -> SurfaceKey {
+        let key = SurfaceKey { client, object: 10 };
+        rt.commit(key, surface([1, 2, 3, 0])).unwrap();
+        rt.set_application_id(key, name).unwrap();
+        key
+    }
+
+    #[test]
+    fn desktop_apps_start_in_order_then_review_the_three_window_split() {
+        use crate::authority::Supervised;
+        use ScreenshotAction::*;
+        for with_terminal in [false, true] {
+            let (mut rt, _frames) = recorded(false);
+            let queue = app_launcher(&mut rt);
+            let terminal = with_terminal.then(|| app_window(&mut rt, 4, "td-term"));
+            rt.screenshot(Ask).unwrap();
+            let question = b"open firefox, mail and news with firefox on the left and mail and news split on the right";
+            rt.prompt_mut().unwrap().question[..question.len()].copy_from_slice(question);
+            rt.screenshot(Navigate).unwrap();
+            assert!(queue.program().is_some());
+            let (id, _, _, _, context) = rt.take_agent_capture().unwrap();
+            assert!(context.starts_with("Navigation choices\n"));
+            let reply = b"SPLIT firefox mail news";
+            rt.preview_agent(id, reply).unwrap();
+            rt.screenshot(Approve).unwrap();
+            assert_eq!(queue.supervised(), None);
+            rt.answer_agent(id, reply, true).unwrap();
+            assert_eq!(queue.supervised(), None);
+            rt.screenshot(Approve).unwrap();
+            for (client, name, label) in [
+                (1, "firefox", "org.mozilla.firefox"),
+                (2, "mail", "td-mail"),
+                (3, "news", "td-news"),
+            ] {
+                assert_eq!(queue.supervised(), Some(Supervised::Start(name.into())));
+                rt.screenshot(Approve).unwrap();
+                rt.set_status("loading".into()).unwrap();
+                assert_eq!(queue.supervised(), None);
+                app_window(&mut rt, client, label);
+                rt.set_status("loaded".into()).unwrap();
+            }
+            assert_eq!(queue.supervised(), None);
+            assert_eq!(rt.scene.layout().active_workspace(), 1);
+            let plan = rt.prompt_mut().unwrap().apps.as_ref().unwrap();
+            assert!(plan.shown.get() && plan.missing().is_none());
+            assert_eq!(plan.destination, if with_terminal { 2 } else { 1 });
+            rt.screenshot(Approve).unwrap();
+            rt.screenshot(Approve).unwrap();
+            let layout = rt.scene.layout();
+            layout.check_invariants().unwrap();
+            if let Some(term) = terminal {
+                assert_eq!(layout.workspace_of(term), Some(1));
+                assert_eq!(layout.active_workspace(), 2);
+            }
+            let placements = rt.scene.tiled_placements(800, 600);
+            let [left, top, bottom] = placements.as_slice() else {
+                panic!("expected three tiles")
+            };
+            assert_eq!(
+                [left.key.client, top.key.client, bottom.key.client],
+                [1, 2, 3]
+            );
+            assert!(left.visible && top.visible && bottom.visible && left.focused);
+            assert!(left.rect.x < top.rect.x && top.rect.x == bottom.rect.x);
+            assert!(left.rect.y == top.rect.y && top.rect.y < bottom.rect.y);
+            assert!(left.rect.width.abs_diff(top.rect.width) <= 1);
+            assert!(top.rect.height.abs_diff(bottom.rect.height) <= 1);
+            assert_eq!(
+                left.rect.y + left.rect.height,
+                bottom.rect.y + bottom.rect.height
+            );
+            assert!(rt.prompt_mut().unwrap().apps.is_none());
+            assert_eq!(queue.supervised(), None);
+        }
+    }
+
+    #[test]
+    fn desktop_apps_require_exact_names_and_stop_when_the_prompt_or_targets_change() {
+        use ScreenshotAction::*;
+        let (mut rt, _frames) = recorded(false);
+        let queue = app_launcher(&mut rt);
+        let mail = app_window(&mut rt, 1, "td-mail");
+        rt.screenshot(Ask).unwrap();
+        let choices = rt.navigation_choices().unwrap().0;
+        for bad in [
+            b"OPEN td-term".as_slice(),
+            b"OPEN firefox url",
+            b"SPLIT news",
+            b"SPLIT mail mail",
+            b"SPLIT news  mail",
+            b"SPLIT firefox news mail\0OPEN mail",
+            b"OPEN /bin/sh",
+        ] {
+            let p = rt.prompt_mut().unwrap();
+            p.choices = Some(choices);
+            p.complete(bad);
+            assert!(p.apps.is_none() && p.proposal.is_none());
+        }
+        for case in 0..5 {
+            let p = rt.prompt_mut().unwrap();
+            p.choices = Some(choices);
+            p.complete(b"SPLIT mail news firefox");
+            rt.repaint().unwrap();
+            match case {
+                0 => {
+                    rt.screenshot(Backspace).unwrap();
+                }
+                1 => rt.prompt_mut().unwrap().apps.as_mut().unwrap().until = Instant::now(),
+                2 => {
+                    rt.screenshot(Approve).unwrap();
+                    assert_eq!(
+                        queue.supervised(),
+                        Some(crate::authority::Supervised::Start("news".into()))
+                    );
+                    rt.screenshot(Tab).unwrap();
+                    rt.screenshot(Ask).unwrap();
+                    rt.set_status("tick".into()).unwrap();
+                }
+                3 => rt.retire_surface(mail),
+                _ => {
+                    app_window(&mut rt, 2, "td-mail");
+                }
+            }
+            rt.screenshot(Approve).unwrap();
+            assert!(rt.prompt_mut().unwrap().apps.is_none());
+            assert_eq!(queue.supervised(), None);
+        }
+    }
+
+    #[test]
+    fn desktop_apps_expiry_removes_the_preview_on_a_bar_tick() {
+        use ScreenshotAction::*;
+        let (mut rt, frames) = recorded(false);
+        let queue = app_launcher(&mut rt);
+        app_window(&mut rt, 1, "td-mail");
+        rt.screenshot(Ask).unwrap();
+        let choices = rt.navigation_choices().unwrap().0;
+        let p = rt.prompt_mut().unwrap();
+        p.choices = Some(choices);
+        p.complete(b"OPEN mail");
+        rt.repaint().unwrap();
+        let outlined = || {
+            frames
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .as_chunks::<4>()
+                .0
+                .contains(&[0x50, 0xe0, 0xff, 0])
+        };
+        assert!(outlined());
+        rt.prompt_mut().unwrap().apps.as_mut().unwrap().until = Instant::now();
+        rt.set_status("tick".into()).unwrap();
+        assert!(rt.prompt_mut().unwrap().apps.is_none());
+        assert!(!outlined());
+        assert_eq!(queue.supervised(), None);
+    }
+
+    #[test]
+    fn desktop_apps_open_and_reuse_firefox_by_either_id() {
+        use ScreenshotAction::*;
+        for id in ["firefox", "org.mozilla.firefox"] {
+            let (mut rt, _frames) = recorded(false);
+            let queue = app_launcher(&mut rt);
+            let term = app_window(&mut rt, 1, "td-term");
+            rt.screenshot(Ask).unwrap();
+            let request = |rt: &mut Runtime| {
+                let choices = rt.navigation_choices().unwrap().0;
+                let p = rt.prompt_mut().unwrap();
+                p.choices = Some(choices);
+                p.complete(b"OPEN firefox");
+                rt.repaint().unwrap();
+            };
+            request(&mut rt);
+            rt.screenshot(Approve).unwrap();
+            assert_eq!(
+                queue.supervised(),
+                Some(crate::authority::Supervised::Start("firefox".into()))
+            );
+            let firefox = app_window(&mut rt, 2, id);
+            assert!(rt.launch.is_none());
+            for reuse in [false, true] {
+                rt.control_focus(term).unwrap();
+                if reuse {
+                    request(&mut rt);
+                }
+                rt.screenshot(Approve).unwrap();
+                assert_eq!(rt.scene.focused(), Some(firefox));
+                assert_eq!(queue.supervised(), None);
+            }
+            rt.screenshot(Cancel).unwrap();
+            assert!(rt.client_fullscreen(firefox, true).unwrap());
+            rt.screenshot(Ask).unwrap();
+            request(&mut rt);
+            assert!(rt.prompt_mut().unwrap().apps.is_none());
+            rt.screenshot(Cancel).unwrap();
+            assert!(rt.client_fullscreen(firefox, false).unwrap());
+            rt.screenshot(Ask).unwrap();
+            let dialog = SurfaceKey {
+                client: firefox.client,
+                object: 11,
+            };
+            rt.commit(dialog, surface([1, 2, 3, 0])).unwrap();
+            rt.set_local_parent(dialog, Some(firefox)).unwrap();
+            request(&mut rt);
+            assert!(rt.prompt_mut().unwrap().apps.is_none());
+        }
+    }
+
+    #[test]
+    fn desktop_apps_need_a_spare_only_for_unrelated_windows() {
+        use ScreenshotAction::*;
+        for unrelated in [false, true] {
+            let (mut rt, _frames) = recorded(false);
+            let queue = app_launcher(&mut rt);
+            for number in 2..=crate::layout::FINAL_WORKSPACE {
+                rt.switch_workspace(number).unwrap();
+                app_window(&mut rt, u64::from(number), "td-term");
+            }
+            rt.switch_workspace(1).unwrap();
+            if unrelated {
+                app_window(&mut rt, 10, "td-term");
+            }
+            let news = app_window(&mut rt, 11, "td-news");
+            rt.screenshot(Ask).unwrap();
+            let choices = rt.navigation_choices().unwrap().0;
+            let p = rt.prompt_mut().unwrap();
+            p.choices = Some(choices);
+            p.complete(b"SPLIT mail news");
+            rt.repaint().unwrap();
+            rt.screenshot(Approve).unwrap();
+            if unrelated {
+                assert_eq!(queue.supervised(), None);
+                assert!(rt
+                    .prompt_mut()
+                    .unwrap()
+                    .answer()
+                    .starts_with(b"No empty workspace"));
+                continue;
+            }
+            assert_eq!(
+                queue.supervised(),
+                Some(crate::authority::Supervised::Start("mail".into()))
+            );
+            // First commit precedes set_app_id.
+            let mail = app_window(&mut rt, 12, "td-mail");
+            rt.screenshot(Approve).unwrap();
+            let tiles = rt.scene.tiled_placements(800, 600);
+            assert_eq!((tiles[0].key, tiles[1].key), (mail, news));
+            rt.scene.layout().check_invariants().unwrap();
+        }
+    }
+
+    #[test]
+    fn desktop_apps_refuse_hidden_and_uninstalled_apps_and_stop_after_a_failed_start() {
+        use ScreenshotAction::*;
+        let (mut rt, _frames) = recorded(false);
+        let queue = app_launcher(&mut rt);
+        let mail = app_window(&mut rt, 1, "td-mail");
+        rt.switch_workspace(2).unwrap();
+        rt.screenshot(Ask).unwrap();
+        let choices = rt.navigation_choices().unwrap().0;
+        for reply in [b"OPEN mail".as_slice(), b"SPLIT news firefox"] {
+            let p = rt.prompt_mut().unwrap();
+            p.choices = Some(choices);
+            p.complete(reply);
+            rt.repaint().unwrap();
+            if reply.starts_with(b"SPLIT") {
+                rt.installed
+                    .as_ref()
+                    .unwrap()
+                    .0
+                    .answer(b"\x88\x01\x00\x07firefox")
+                    .unwrap();
+            }
+            rt.screenshot(Approve).unwrap();
+            assert!(rt.prompt_mut().unwrap().apps.is_none());
+            assert_eq!(queue.supervised(), None);
+            assert_eq!(rt.scene.workspace_of(mail), Some(1));
+        }
+        let p = rt.prompt_mut().unwrap();
+        p.choices = Some(choices);
+        p.complete(b"OPEN news");
+        rt.repaint().unwrap();
+        rt.screenshot(Approve).unwrap();
+        assert_eq!(
+            queue.supervised(),
+            Some(crate::authority::Supervised::Start("news".into()))
+        );
+        rt.application_outcome
+            .as_ref()
+            .unwrap()
+            .answer_for("news", true);
+        rt.set_status("refused".into()).unwrap();
+        let p = rt.prompt_mut().unwrap();
+        assert!(p.apps.is_none());
+        assert!(p.answer().starts_with(b"App did not open"));
+        assert_eq!(queue.supervised(), None);
+    }
+
     #[test]
     fn desktop_navigation_requires_one_rendered_and_approved_step() {
         use ScreenshotAction::*;
@@ -11330,9 +11883,77 @@ mod tests {
             .any(|d| matches!(d, KeyboardDelivery::Page(_))));
     }
 
+    fn viewer_press(rt: &mut Runtime, codes: &[u16]) {
+        use crate::desktop_wire::{Reply, Request};
+        for (code, down) in codes
+            .iter()
+            .map(|c| (*c, true))
+            .chain(codes.iter().rev().map(|c| (*c, false)))
+        {
+            assert_eq!(
+                rt.desktop_input(&DESKTOP_ALLOWANCE, Request::Key { code, down })
+                    .unwrap(),
+                Reply::Applied
+            );
+        }
+    }
+
+    #[test]
+    fn desktop_apps_remote_reuses_windows_and_requires_both_viewer_previews() {
+        let (mut rt, frames) = recorded(true);
+        let enrolled = login(&[1, 1, 7, 7, 7, 7]).current().unwrap();
+        rt.first_paint(Some(&enrolled), None).unwrap();
+        let queue = app_launcher(&mut rt);
+        let firefox = app_window(&mut rt, 1, "firefox");
+        assert!(rt.attach_desktop());
+        viewer_press(&mut rt, &[65]);
+        viewer_press(&mut rt, &[30]);
+        viewer_press(&mut rt, &[29, 28]);
+        assert!(queue.program().is_some());
+        let (id, _, _, _, _) = rt.take_agent_capture().unwrap();
+        rt.answer_agent(id, b"SPLIT mail firefox news", true)
+            .unwrap();
+        viewer_press(&mut rt, &[64]);
+        assert_eq!(queue.supervised(), None);
+        rt.desktop_image().unwrap().unwrap();
+        viewer_press(&mut rt, &[64]);
+        assert_eq!(
+            queue.supervised(),
+            Some(crate::authority::Supervised::Start("mail".into()))
+        );
+        let mail = SurfaceKey {
+            client: 2,
+            object: 10,
+        };
+        rt.set_application_id(mail, "td-mail").unwrap();
+        rt.commit(mail, surface([1, 2, 3, 0])).unwrap();
+        rt.set_status("next".into()).unwrap();
+        assert_eq!(
+            queue.supervised(),
+            Some(crate::authority::Supervised::Start("news".into()))
+        );
+        let news = SurfaceKey {
+            client: 3,
+            object: 10,
+        };
+        rt.set_application_id(news, "td-news").unwrap();
+        rt.commit(news, surface([1, 2, 3, 0])).unwrap();
+        viewer_press(&mut rt, &[64]);
+        assert_eq!(rt.scene.tiled_placements(800, 600)[0].key, firefox);
+        rt.desktop_image().unwrap().unwrap();
+        viewer_press(&mut rt, &[64]);
+        assert_eq!(rt.scene.tiled_placements(800, 600)[0].key, mail);
+        assert_eq!(queue.supervised(), None);
+        assert_eq!(
+            frames.lock().unwrap().last(),
+            Some(&lock_surface(Some(&enrolled)))
+        );
+        rt.detach_desktop().unwrap();
+        assert!(rt.prompt_mut().is_none());
+    }
+
     #[test]
     fn desktop_navigation_remote_needs_viewer_preview_and_preserves_lock() {
-        use crate::desktop_wire::{Reply, Request};
         let (mut rt, frames) = recorded(true);
         let enrolled = login(&[1, 1, 7, 7, 7, 7]).current().unwrap();
         rt.first_paint(Some(&enrolled), None).unwrap();
@@ -11347,25 +11968,12 @@ mod tests {
         rt.set_application_id(key, "firefox").unwrap();
         assert!(rt.attach_desktop());
         let (events, _stop) = rt.subscribe_keyboard(1).unwrap().split();
-        let press = |rt: &mut Runtime, codes: &[u16]| {
-            for (code, down) in codes
-                .iter()
-                .map(|c| (*c, true))
-                .chain(codes.iter().rev().map(|c| (*c, false)))
-            {
-                assert_eq!(
-                    rt.desktop_input(&DESKTOP_ALLOWANCE, Request::Key { code, down })
-                        .unwrap(),
-                    Reply::Applied
-                );
-            }
-        };
-        press(&mut rt, &[65]);
-        press(&mut rt, &[30]);
-        press(&mut rt, &[29, 28]);
+        viewer_press(&mut rt, &[65]);
+        viewer_press(&mut rt, &[30]);
+        viewer_press(&mut rt, &[29, 28]);
         let (id, _, _, _, _) = rt.take_agent_capture().unwrap();
         rt.answer_agent(id, b"DOWN 1", true).unwrap();
-        press(&mut rt, &[64]);
+        viewer_press(&mut rt, &[64]);
         assert!(!rt.prompt_mut().unwrap().proposal.as_ref().unwrap().applied);
         let image = rt.desktop_image().unwrap().unwrap();
         assert!(image
@@ -11373,7 +11981,7 @@ mod tests {
             .as_chunks::<4>()
             .0
             .contains(&[0x50, 0xe0, 0xff, 0]));
-        press(&mut rt, &[64]);
+        viewer_press(&mut rt, &[64]);
         assert!(rt.prompt_mut().unwrap().proposal.as_ref().unwrap().applied);
         assert_eq!(
             events

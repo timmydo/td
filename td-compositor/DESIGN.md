@@ -330,9 +330,9 @@ of another application starts that one's launch, which takes the cell, even
 while the queue still holds the first's start: the second then shows `NOT
 STARTED` and the first, which root may still start, is no longer watched. The
 cell ends on a mapped toplevel whose own app id is the launched application's
-launcher table row's, so a client claiming that id can end it early, as it can
-already be what the card activates; no client can make the cell claim a phase,
-which only root's answer sets. Screenshots omit the cell with the other
+launcher table row's. For the Firefox row with ID `org.mozilla.firefox`
+it also accepts `firefox`. A client claiming either ID can end the cell
+early. Only root's answer sets the phase. Screenshots omit the cell with the other
 moment's furniture.
 
 The workspaces are painted from the LAYOUT on every frame rather than folded
@@ -765,9 +765,10 @@ paste and submission. Draft text stays out of client key events
 and question history. The viewer uses the same controls and drains
 the handoff chord before sending fresh keys to the terminal.
 
-Ctrl+Enter on a nonblank request asks for one navigation suggestion
+Ctrl+Enter on a nonblank request asks for one desktop suggestion
 with the same sharing scope as Enter. It requires a clear workspace
-and at least one eligible window. The compositor numbers up to eight
+and either an eligible window or the supervised launcher.
+The compositor numbers up to eight
 visible, mapped, focusable tiles at least 64 by 48 pixels that identify
 as `td-mail`, `td-news`, `firefox` or `org.mozilla.firefox`. It keeps
 each surface generation, rectangle and app ID with the request.
@@ -778,8 +779,9 @@ The window context for this mode begins with `Navigation choices`
 on its own line, one line per choice (one-based number, app ID,
 x and y), then a blank line before the usual window data.
 Ordinary context is empty or begins with a newline. Only a completed
-navigation answer can propose an action. The trimmed answer must be
-`FOCUS N`, `UP N` or `DOWN N` with N a single listed digit.
+navigation answer can propose an action. The trimmed answer can be
+`FOCUS N`, `UP N` or `DOWN N` with N a single listed digit. It can
+also be an application request as defined below.
 Discard any other suggestion. Neither streamed text nor a proposal
 enters the clipboard or conversation history.
 
@@ -796,6 +798,33 @@ After paging the overlay compares samples of the rendered client area against
 the last preview, retaining only a digest in memory. The result
 describes pixel changes, which can include unrelated redraws and
 can miss changes between samples. It triggers no model request.
+
+Application requests are exactly `OPEN A`, `SPLIT A B` or
+`SPLIT A B C`, with distinct names from `firefox`, `mail` and
+`news`. A single window gets focus. A split puts A on the left,
+B on the right and optional C below B in the right column.
+The compositor requires a single visible, unparented tile for
+each running app. It refuses ambiguous IDs, windows on another
+workspace, fullscreen and mapped child dialogs. The Firefox IDs
+above count as the same app. No title becomes a launch argument.
+
+For missing windows, check every missing name against the launcher
+table and installed set before offering F6. Approval starts only
+those apps through the launcher's supervised start path. The status
+tick advances the list after each window maps. The whole wait lasts
+up to 90 seconds. Failure or cancellation stops further starts.
+Already requested units can still open. During this wait, new
+windows can resize earlier tiles but cannot replace their identities.
+
+Once all windows are present the operator must see the color-coded
+outlines and approve focus or placement with F6. This is a separate
+approval after a start, with a fresh 60 seconds and no new capture.
+Recheck the exact tiles and destination before changing the tree.
+When unrelated tiles share the workspace, move the requested windows
+to the lowest empty workspace and switch to it. Refuse the split
+if no such workspace is available. Otherwise replace the requested
+tiles in place. Both columns and the right column's rows divide
+their space equally. The left window takes focus.
 
 If a question is canceled and replaced before its fixed launch checks
 in, the same launch handles the replacement. Opening a protected client

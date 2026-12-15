@@ -2433,10 +2433,16 @@ impl Scene {
     /// what the launcher activates for a table application. Any client
     /// may claim an app id, so this is a window to raise, not a proof.
     pub fn mapped_with_app_id(&self, app_id: &str) -> Option<SurfaceKey> {
+        self.mapped_app_ids()
+            .find(|(_, id)| *id == app_id)
+            .map(|(key, _)| key)
+    }
+
+    pub(crate) fn mapped_app_ids(&self) -> impl Iterator<Item = (SurfaceKey, &str)> {
         self.app_ids
             .iter()
-            .find(|(key, id)| id.as_str() == app_id && self.is_mapped(**key))
-            .map(|(key, _)| *key)
+            .filter(|(key, _)| self.is_mapped(**key))
+            .map(|(key, id)| (*key, id.as_str()))
     }
 
     /// Test-only, for `title`'s reason: what a geometry DOES is read inside
@@ -3069,9 +3075,21 @@ impl Scene {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn layout(&self) -> &Layout {
         &self.layout
+    }
+
+    pub(crate) fn spare_for_columns(&self) -> Option<u8> {
+        self.workspace_records().1
+    }
+
+    pub(crate) fn arrange_columns(
+        &mut self,
+        admission: &impl crate::allocation::Reservations,
+        keys: &[SurfaceKey],
+        destination: u8,
+    ) -> bool {
+        self.layout.arrange_columns(admission, keys, destination)
     }
 
     /// Open a window BELOW another, which is the drop an operator makes on a

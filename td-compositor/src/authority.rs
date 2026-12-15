@@ -757,6 +757,12 @@ impl Installed {
         (shared.changes, shared.set.clone())
     }
 
+    /// Reading one row during preview should not copy the registry.
+    pub(crate) fn launchable(&self, name: &str) -> Option<Option<bool>> {
+        let shared = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        shared.set.as_ref()?.launchable(name)
+    }
+
     /// The table to check an answer against, when one is due at `now`. An
     /// ask is taken here, so one made while the question is out asks again.
     fn wanted(&self, now: Instant) -> Option<Vec<String>> {

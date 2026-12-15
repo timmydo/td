@@ -81,6 +81,14 @@ whether sampled pixels changed. Use Backspace after the action to ask about
 the result. The physical lock stays in place. Only the viewer can
 approve the remote proposal.
 
+Ctrl+Enter also accepts “Open Firefox on the left with Mail above
+News on the right.” The host reuses visible windows and lists any
+installed apps it needs to start. Press F6 in the viewer to start
+them, then check the outlined windows and destination workspace
+and press F6 to arrange them. When other windows are open, the
+three move to an empty workspace. Backspace cancels remaining
+steps. See td-agent/DESIGN.md for the supported layouts.
+
 For Codex CLI in a visible remote td-term, Ctrl+P fills an empty
 question with a request for the next prompt. Enter sends the question.
 Ctrl+T opens the completed answer for editing. Tab cycles the outlined

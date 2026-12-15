@@ -897,6 +897,21 @@ after the action opens an empty question for a follow-up. A new
 submission sends the updated screen. Navigation does not add a
 conversation turn. Tab cancels a pending navigation request.
 
+Ctrl+Enter can also request a desktop layout, even on an empty
+workspace. Try “Open Firefox, Mail and News with Firefox on the
+left and Mail and News split on the right.” Use one app to open or
+focus it, two for side-by-side windows, or three for a full-height
+left pane and a split right pane. Only Firefox, Mail and News are
+supported. Install missing apps in td-software first. Bring existing
+windows onto the visible workspace and close duplicate windows.
+
+F6 starts the listed missing apps. Once the windows appear, check
+the colored outlines, positions and workspace number. F6 approves
+that arrangement. With all windows visible already, only this last
+approval is needed. Other windows stay behind on the original
+workspace. Backspace stops remaining steps and leaves any apps
+already started running. No additional screenshot goes to the model.
+
 There is no mailbox access, browser DOM, terminal
 scrollback, PTY input or automatic submission. Text in those windows
 is untrusted. The model gets a separate instruction and the question,

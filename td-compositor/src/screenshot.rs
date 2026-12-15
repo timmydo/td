@@ -135,7 +135,112 @@ pub(crate) struct ReviewTile {
     pub app: &'static str,
 }
 
-pub(crate) type Choices = [Option<ReviewTile>; 8];
+#[derive(Clone, Copy)]
+pub(crate) struct Choices {
+    pub tiles: [Option<ReviewTile>; 8],
+    pub workspace: u8,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum App {
+    Firefox,
+    Mail,
+    News,
+}
+
+impl App {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Firefox => "firefox",
+            Self::Mail => "mail",
+            Self::News => "news",
+        }
+    }
+
+    pub fn matches(self, id: &str) -> bool {
+        matches!(
+            (self, id),
+            (Self::Firefox, "firefox" | "org.mozilla.firefox")
+                | (Self::Mail, "td-mail")
+                | (Self::News, "td-news")
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct AppSlot {
+    pub app: App,
+    pub tile: Option<ReviewTile>,
+}
+
+pub(crate) struct AppPlan {
+    pub slots: [Option<AppSlot>; 3],
+    pub workspace: u8,
+    pub destination: u8,
+    pub until: Instant,
+    pub shown: std::cell::Cell<bool>,
+    /// One supervised start at a time, until its window appears.
+    pub starting: Option<App>,
+}
+
+impl AppPlan {
+    fn parse(choices: Choices, answer: &[u8]) -> Option<Self> {
+        let mut words = answer.split(|b| *b == b' ');
+        let verb = words.next()?;
+        let mut slots: [Option<AppSlot>; 3] = [None; 3];
+        for (i, word) in words.enumerate() {
+            let app = match word {
+                b"firefox" => App::Firefox,
+                b"mail" => App::Mail,
+                b"news" => App::News,
+                _ => return None,
+            };
+            if slots.iter().flatten().any(|s| s.app == app) {
+                return None;
+            }
+            let tile = choices
+                .tiles
+                .into_iter()
+                .flatten()
+                .find(|t| app.matches(t.app));
+            *slots.get_mut(i)? = Some(AppSlot { app, tile });
+        }
+        if !matches!(
+            (verb, slots.iter().flatten().count()),
+            (b"OPEN", 1) | (b"SPLIT", 2 | 3)
+        ) {
+            return None;
+        }
+        Some(Self {
+            slots,
+            workspace: choices.workspace,
+            destination: choices.workspace,
+            until: Instant::now() + Duration::from_secs(60),
+            shown: std::cell::Cell::new(false),
+            starting: None,
+        })
+    }
+
+    pub fn missing(&self) -> Option<App> {
+        self.slots
+            .iter()
+            .flatten()
+            .find(|s| s.tile.is_none())
+            .map(|s| s.app)
+    }
+
+    pub fn fits(&self, width: usize, height: usize) -> bool {
+        columns(width) >= 60 && height >= 400
+    }
+}
+
+fn action_text(answer: &[u8]) -> Option<&[u8]> {
+    let end = answer.iter().position(|b| *b == 0).unwrap_or(answer.len());
+    if answer.get(end..)?.iter().any(|b| *b != 0) {
+        return None;
+    }
+    Some(answer.get(..end)?.trim_ascii())
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Step {
@@ -154,18 +259,14 @@ pub(crate) struct Proposal {
 
 impl Proposal {
     fn parse(choices: Choices, answer: &[u8]) -> Option<Self> {
-        let end = answer.iter().position(|b| *b == 0).unwrap_or(answer.len());
-        if answer.get(end..)?.iter().any(|b| *b != 0) {
-            return None;
-        }
-        let (index, action) = answer.get(..end)?.trim_ascii().split_last()?;
+        let (index, action) = answer.split_last()?;
         let step = match action {
             b"FOCUS " => Step::Focus,
             b"UP " => Step::PageUp,
             b"DOWN " => Step::PageDown,
             _ => return None,
         };
-        let target = (*choices.get(usize::from(index.checked_sub(b'1')?))?)?;
+        let target = (*choices.tiles.get(usize::from(index.checked_sub(b'1')?))?)?;
         Some(Self {
             target,
             step,
@@ -268,6 +369,7 @@ pub(crate) struct Prompt {
     pub draft: Option<Draft>,
     pub choices: Option<Choices>,
     pub proposal: Option<Proposal>,
+    pub apps: Option<AppPlan>,
     pub handed_off: bool,
 }
 
@@ -285,6 +387,7 @@ impl Prompt {
             draft: None,
             choices: None,
             proposal: None,
+            apps: None,
             handed_off: false,
         }
     }
@@ -354,11 +457,18 @@ impl Prompt {
     pub fn complete(&mut self, answer: &[u8]) {
         let question = self.question;
         if let Some(choices) = self.choices.take() {
-            self.finish(b"No navigation proposed. Try a specific window and direction.");
+            self.finish(b"No action proposed. Try a window, app or layout.");
+            let Some(answer) = action_text(answer) else {
+                return;
+            };
             if let Some(proposal) = Proposal::parse(choices, answer) {
                 self.preview(&[]);
                 self.question = question;
                 self.proposal = Some(proposal);
+            } else if let Some(apps) = AppPlan::parse(choices, answer) {
+                self.preview(&[]);
+                self.question = question;
+                self.apps = Some(apps);
             }
             return;
         }
@@ -378,6 +488,7 @@ impl Prompt {
         self.draft = None;
         self.choices = None;
         self.proposal = None;
+        self.apps = None;
         self.handed_off = false;
         self.copied = None;
         self.success = false;
@@ -438,6 +549,10 @@ impl Prompt {
             .unwrap_or_default();
         let answer = self.answer.get(..trim(&self.answer)).unwrap_or_default();
         let rows = usize::from(self.proposal.is_some())
+            + self
+                .apps
+                .as_ref()
+                .map_or(0, |p| p.slots.iter().flatten().count())
             + self.draft.as_ref().map_or_else(
                 || question.len().div_ceil(columns).max(1) + answer.len().div_ceil(columns),
                 |draft| draft.rows(columns),
@@ -453,11 +568,12 @@ impl Prompt {
             .and_then(|d| d.target)
             .or_else(|| proposal.map(|p| p.target));
         let mut y = height.saturating_sub(h + 12);
-        if let Some(target) = target {
-            let r = target.rect;
-            if r.y + r.height / 2 > height / 2 {
-                y = 8;
-            }
+        let colors = [
+            [0x50, 0xe0, 0xff, 0],
+            [0xff, 0xd0, 0x70, 0],
+            [0x80, 0xff, 0xa0, 0],
+        ];
+        let mut outline = |r: crate::layout::Rect, color| {
             for i in 0..3 {
                 ui::border(
                     frame,
@@ -470,9 +586,29 @@ impl Prompt {
                         r.width.saturating_sub(2 * i),
                         r.height.saturating_sub(2 * i),
                     ),
-                    [0x50, 0xe0, 0xff, 0],
+                    color,
                 );
             }
+        };
+        if let Some(plan) = self.apps.as_ref().filter(|p| p.fits(width, height)) {
+            let mut min_center_y = None;
+            for (slot, color) in plan.slots.iter().flatten().zip(colors) {
+                if let Some(tile) = slot.tile {
+                    let center = tile.rect.y + tile.rect.height / 2;
+                    min_center_y = Some(min_center_y.unwrap_or(height).min(center));
+                    outline(tile.rect, color);
+                }
+            }
+            if min_center_y.is_some_and(|y| y > height / 2) {
+                y = 8;
+            }
+        }
+        if let Some(target) = target {
+            let r = target.rect;
+            if r.y + r.height / 2 > height / 2 {
+                y = 8;
+            }
+            outline(r, [0x50, 0xe0, 0xff, 0]);
         }
         let card = (x, y, w, h);
         ui::fill(frame, width, height, stride, card, CARD);
@@ -490,6 +626,89 @@ impl Prompt {
                 card,
             )
         };
+        if let Some(plan) = &self.apps {
+            if !plan.fits(width, height) {
+                plan.shown.set(false);
+                line(0, "Enlarge window to review", accent);
+                return;
+            }
+            let count = plan.slots.iter().flatten().count();
+            let heading = if plan.starting.is_some() {
+                "Waiting for windows on workspace"
+            } else if plan.missing().is_some() {
+                "Start missing apps, then review on workspace"
+            } else if count == 1 {
+                "Focus outlined window on workspace"
+            } else if plan.destination != plan.workspace {
+                "Move and tile on empty workspace"
+            } else {
+                "Tile windows on workspace"
+            };
+            let mut formatted = |row, args: std::fmt::Arguments<'_>, color| {
+                let mut label = [0u8; 60];
+                let mut out = label.as_mut_slice();
+                let _ = out.write_fmt(args);
+                line(
+                    row,
+                    std::str::from_utf8(&label)
+                        .unwrap_or_default()
+                        .trim_end_matches('\0'),
+                    color,
+                );
+            };
+            formatted(
+                0,
+                format_args!(
+                    "{heading} {}",
+                    if plan.missing().is_some() {
+                        plan.workspace
+                    } else {
+                        plan.destination
+                    }
+                ),
+                accent,
+            );
+            for (i, (slot, color)) in plan.slots.iter().flatten().zip(colors).enumerate() {
+                let position = match (count, i) {
+                    (1, _) => "Window",
+                    (_, 0) => "Left",
+                    (2, _) => "Right",
+                    (_, 1) => "Upper right",
+                    _ => "Lower right",
+                };
+                let action = if slot.tile.is_some() {
+                    "Reuse"
+                } else if plan.starting == Some(slot.app) {
+                    "Starting"
+                } else {
+                    "Start"
+                };
+                formatted(
+                    i + 1,
+                    format_args!("{position:<14}{action:<11}{}", slot.app.name()),
+                    color,
+                );
+            }
+            for (i, part) in question.chunks(columns).enumerate() {
+                line(
+                    count + i + 1,
+                    std::str::from_utf8(part).unwrap_or_default(),
+                    [255, 255, 255, 0],
+                );
+            }
+            let status = if plan.starting.is_some() {
+                "Backspace stop waiting   Tab pause   Esc end"
+            } else {
+                plan.shown.set(true);
+                if plan.missing().is_some() {
+                    "F6 start apps   Backspace cancel   Esc end"
+                } else {
+                    "F6 approve   Backspace cancel   Esc end"
+                }
+            };
+            line(rows + 1, status, accent);
+            return;
+        }
         if let Some(p) = &self.proposal {
             if proposal.is_none() || sample.is_none() {
                 line(0, "Enlarge window to review", accent);
@@ -568,7 +787,7 @@ impl Prompt {
         line(
             0usize,
             if self.choices.is_some() {
-                "TD-AGENT   Waiting for navigation suggestion..."
+                "TD-AGENT   Waiting for desktop suggestion..."
             } else if self.pending.is_some() {
                 "TD-AGENT   Waiting for answer..."
             } else {
@@ -584,12 +803,12 @@ impl Prompt {
                 None if self.choices.is_some() => "Tab cancel and pause   Esc end",
                 None if self.pending.is_some() => "Tab pause   Esc end",
                 None if !question.is_empty() => {
-                    "Enter ask   Ctrl+Enter propose navigation   Tab pause   Esc"
+                    "Enter ask   Ctrl+Enter apps or navigation   Tab pause   Esc"
                 }
                 None if self.success => {
                     "Ctrl+T review   Ctrl+C copy   Ctrl+P Codex   Tab pause   Esc"
                 }
-                None => "Ctrl+P Codex   Ctrl+Enter navigation   Tab pause   Esc end",
+                None => "Ctrl+P Codex   Ctrl+Enter apps or navigation   Tab pause",
             },
             [0x98, 0xa8, 0xb8, 0],
         );
@@ -931,6 +1150,43 @@ fn save(home: &Path, stamp: &str, png: &[u8]) -> Result<String, String> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+
+    #[test]
+    fn desktop_apps_keep_a_lower_window_visible_and_withhold_small_previews() {
+        let mut p = Prompt::new();
+        let mut tiles = [None; 8];
+        tiles[0] = Some(ReviewTile {
+            surface: crate::commit::Target {
+                key: crate::scene::SurfaceKey {
+                    client: 1,
+                    object: 10,
+                },
+                generation: 2,
+            },
+            rect: crate::layout::Rect {
+                x: 100,
+                y: 320,
+                width: 160,
+                height: 60,
+            },
+            app: "td-news",
+        });
+        p.choices = Some(Choices {
+            tiles,
+            workspace: 1,
+        });
+        p.complete(b"OPEN news");
+        for (width, shown) in [(520, true), (500, false)] {
+            let mut frame = vec![0; width * 400 * 4];
+            p.paint(&mut frame, width, 400, width * 4, &Text::default());
+            let pixels = frame.as_chunks::<4>().0;
+            assert_eq!(p.apps.as_ref().unwrap().shown.get(), shown);
+            assert_eq!(pixels.contains(&[0x50, 0xe0, 0xff, 0]), shown);
+            if shown {
+                assert_eq!(pixels[320 * width + 100], [0x50, 0xe0, 0xff, 0]);
+            }
+        }
+    }
 
     #[test]
     fn desktop_question_draft_edits_at_capacity_and_needs_room_for_review() {
