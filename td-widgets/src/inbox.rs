@@ -91,6 +91,13 @@ impl Error {
     }
 }
 
+/// Outcome of one live receive. A timeout or interruption ends the wait.
+pub enum Read<R> {
+    Received(usize, Vec<R>),
+    Quiet,
+    WouldBlock,
+}
+
 pub struct Inbox<R> {
     pending: Vec<u8>,
     rights: [Option<R>; DESCRIPTORS],
@@ -121,6 +128,34 @@ impl<R> Inbox<R> {
 
     pub fn has_bytes(&self) -> bool {
         !self.pending.is_empty()
+    }
+
+    /// Apply one live read and return any remaining delay to the host.
+    /// Unlike a scripted batch, the live connection cannot end at EOF.
+    pub fn live_in(
+        &mut self,
+        admission: &dyn Reservations,
+        buffer: &[u8],
+        read: Read<R>,
+        wait: ReadWait,
+        elapsed: impl FnOnce() -> Duration,
+    ) -> Result<Option<Duration>, String> {
+        match read {
+            Read::WouldBlock => return Ok(wait.backoff(elapsed)),
+            Read::Quiet => {}
+            Read::Received(count, rights) => {
+                if !self
+                    .accept_in(admission, buffer, (count, rights))
+                    .map_err(|e| e.message_in(admission, "Wayland"))?
+                {
+                    return Err(
+                        td_alloc::string_in(admission, "Wayland compositor disconnected")
+                            .unwrap_or_default(),
+                    );
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Validate the count before publishing any bytes or rights. EOF
@@ -234,6 +269,55 @@ impl<R> Inbox<R> {
 mod tests {
     use super::*;
     use td_alloc::Alloc;
+
+    #[test]
+    fn live_read_only_delays_a_blocked_direct_receive() {
+        let all = Alloc::UNLIMITED;
+        let mut inbox = Inbox::default();
+        let wait = Duration::from_millis(8);
+        let direct = ReadWait::Direct(wait);
+        let clocks = core::cell::Cell::new(0);
+        let unused = || {
+            clocks.set(clocks.get() + 1);
+            Duration::ZERO
+        };
+        assert_eq!(
+            inbox.live_in(&all, &[], Read::Quiet, direct, unused),
+            Ok(None)
+        );
+        assert_eq!(
+            inbox.live_in(&all, &[], Read::WouldBlock, ReadWait::Polled(wait), unused),
+            Ok(None)
+        );
+        assert_eq!(
+            inbox.live_in(&all, &[], Read::WouldBlock, direct, || wait / 4),
+            Ok(Some(wait * 3 / 4))
+        );
+        assert_eq!(
+            inbox.live_in(&all, &[1], Read::Received(1, vec![7]), direct, unused),
+            Ok(None)
+        );
+        assert_eq!(
+            inbox
+                .live_in(&all, &[], Read::Received(0, vec![8]), direct, unused)
+                .unwrap_err(),
+            "Wayland compositor disconnected"
+        );
+        assert_eq!(
+            inbox.live_in(
+                &Alloc::new(0),
+                &[],
+                Read::Received(2, vec![9]),
+                direct,
+                unused
+            ),
+            Err(String::new())
+        );
+        assert_eq!(inbox.pop(), Some(7));
+        assert_eq!(inbox.pop(), None);
+        assert_eq!(clocks.get(), 0);
+        assert_eq!(inbox.pending, [1]);
+    }
 
     #[test]
     fn expiry_precedes_even_a_zero_wait() {

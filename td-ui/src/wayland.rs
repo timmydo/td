@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use td_widgets::inbox::{Inbox, ReadWait};
+use td_widgets::inbox::{Inbox, Read, ReadWait};
 pub use td_widgets::inbox::{DESCRIPTORS, PENDING_BYTES, READ_BYTES};
 
 use td_widgets::outbox::{self, Error as WriteError};
@@ -284,38 +284,26 @@ impl Connection {
             .set_read_timeout(Some(read_wait.timeout()))
             .map_err(|e| io_error_in(&STORAGE, "Wayland", e))?;
         let start = Instant::now();
-        match sys::receive(&self.stream, &mut self.read) {
-            Ok(read) => {
-                if self
-                    .inbox
-                    .accept_in(&STORAGE, &self.read, read)
-                    .map_err(|e| e.message_in(&STORAGE, "Wayland"))?
-                {
-                    Ok(())
-                } else {
-                    Err(
-                        td_alloc::string_in(&STORAGE, "Wayland compositor disconnected")
-                            .unwrap_or_default(),
-                    )
-                }
-            }
+        let read = match sys::receive(&self.stream, &mut self.read) {
+            Ok((count, rights)) => Read::Received(count, rights),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Read::WouldBlock,
             Err(e)
                 if matches!(
                     e.kind(),
-                    io::ErrorKind::WouldBlock
-                        | io::ErrorKind::TimedOut
-                        | io::ErrorKind::Interrupted
+                    io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
                 ) =>
             {
-                if e.kind() == io::ErrorKind::WouldBlock {
-                    if let Some(left) = read_wait.backoff(|| start.elapsed()) {
-                        std::thread::sleep(left);
-                    }
-                }
-                Ok(())
+                Read::Quiet
             }
-            Err(e) => Err(io_error_in(&STORAGE, "Wayland receive", e)),
+            Err(e) => return Err(io_error_in(&STORAGE, "Wayland receive", e)),
+        };
+        if let Some(left) = self
+            .inbox
+            .live_in(&STORAGE, &self.read, read, read_wait, || start.elapsed())?
+        {
+            std::thread::sleep(left);
         }
+        Ok(())
     }
 
     /// `limit`, or what is left of the startup deadline if that is less;

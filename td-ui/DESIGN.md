@@ -1816,8 +1816,10 @@ and the packed RGB body from the original XRGB storage.
   peer share the no_std `td-widgets::inbox` queue. It admits the bytes and
   rights of a read together after checking the count against the receive
   buffer. EOF queues nothing and drops any rights that came with it.
-  The client reserves the full byte limit at
-  startup. The peer grows its queue on demand and returns the complete
+  `Inbox::live_in` treats EOF as a disconnect and returns a delay
+  only for a blocked direct read. A timeout or interruption ends the
+  wait. The client reserves the full byte limit at startup.
+  The peer grows its queue on demand and returns the complete
   batch of requests and rights only if every request parsed and all
   output storage was admitted. `Inbox::drain_in` owns the receive buffer
   and stops on a quiet stream or EOF. The host retries interrupted reads

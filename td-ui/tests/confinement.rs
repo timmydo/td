@@ -683,7 +683,19 @@ fn complete_raw_layer_and_its_sole_caller_are_pinned() {
     let tight = compact(production);
     assert_eq!(
         tight
-            .matches(".accept_in(&STORAGE,&self.read,read)")
+            .matches("Ok((count,rights))=>Read::Received(count,rights)")
+            .count(),
+        1
+    );
+    assert_eq!(
+        compact(inbox)
+            .matches(".accept_in(admission,buffer,(count,rights))")
+            .count(),
+        1
+    );
+    assert_eq!(
+        tight
+            .matches(".live_in(&STORAGE,&self.read,read,read_wait,||")
             .count(),
         1
     );
