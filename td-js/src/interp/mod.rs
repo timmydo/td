@@ -14,6 +14,8 @@
 
 mod builtins;
 mod classes;
+mod generators;
+pub(crate) use generators::Continuation;
 mod natives;
 mod numconv;
 mod ops;
@@ -104,6 +106,7 @@ pub enum Outcome {
 
 /// A frame of the interpreter's stack.
 pub(crate) struct Frame {
+    pub(crate) continuation: Option<ObjRef>,
     pub(crate) eval: Option<EnvRef>,
     pub(crate) code_obj: ObjRef,
     pub(crate) code: BudgetShared<Code>,
@@ -179,6 +182,8 @@ pub(crate) enum I {
     Reason,
     Status,
     IteratorProto,
+    GeneratorProto,
+    GeneratorFunctionProto,
     ArrayIteratorProto,
     StringIteratorProto,
     ErrorProto,
@@ -252,6 +257,7 @@ pub(crate) enum I {
     Next,
     Done,
     Return,
+    Throw,
     Count,
 }
 
@@ -304,6 +310,7 @@ const ATOMS: &[(I, &str)] = &[
     (I::Next, "next"),
     (I::Done, "done"),
     (I::Return, "return"),
+    (I::Throw, "throw"),
 ];
 
 /// The well-known symbols (§6.1.5.1) and their descriptions.
@@ -663,6 +670,7 @@ impl Engine {
                     self.heap.frames.clear();
                     self.dead = Some(t);
                 } else if let Err(fault) = self.abort_task() {
+                    self.heap.frames.clear();
                     self.dead = Some(fault);
                     return Err(fault);
                 }
@@ -677,7 +685,11 @@ impl Engine {
 
     /// Discard work from a cancelled or expired task before reusing the engine.
     fn abort_task(&mut self) -> Result<(), Termination> {
-        self.heap.frames.clear();
+        while let Some(frame) = self.heap.frames.pop() {
+            if let Some(owner) = frame.continuation {
+                self.complete_frame(owner)?;
+            }
+        }
         self.clear_jobs()
             .map_err(|_| Termination::Fault(Fault::Corrupt))
     }
@@ -879,6 +891,7 @@ impl Engine {
         self.grow_registers(base, code.nregs)?;
         self.set_abs(off(base, REG_THIS)?, global)?;
         self.push_frame(Frame {
+            continuation: None,
             eval: None,
             code_obj,
             code,
@@ -1106,6 +1119,9 @@ impl Engine {
                 }
                 return Ok(());
             }
+            if let Some(owner) = self.frame()?.continuation {
+                self.complete_frame(owner)?;
+            }
             self.heap.frames.pop();
             if self.heap.frames.len() > stop {
                 let (base, nregs) = {
@@ -1242,6 +1258,12 @@ impl Engine {
                         new_target,
                         callee,
                     };
+                    if matches!(
+                        n,
+                        Native::GeneratorNext | Native::GeneratorReturn | Native::GeneratorThrow
+                    ) {
+                        return self.resume_generator(host, n, &a, base, ret);
+                    }
                     let v = self.call_native(host, id, a)?;
                     return Ok(Entered::Value(v));
                 }
@@ -1373,6 +1395,7 @@ impl Engine {
             self.heap.truncate_registers(end);
         }
         self.push_frame(Frame {
+            continuation: None,
             eval: None,
             code_obj,
             code,
@@ -1780,6 +1803,10 @@ impl Engine {
             | Op::New
             | Op::RestProps
             | Op::CopyProps
+            | Op::GeneratorStart
+            | Op::Yield
+            | Op::YieldResult
+            | Op::Delegate
             | Op::IterStart
             | Op::IterStep
             | Op::IterSkip
@@ -2217,6 +2244,27 @@ impl Engine {
                     .ok_or_else(fault)?;
                 self.make_closure(base, a(0)?, child)?;
             }
+            Op::GeneratorStart => return self.new_generator(host, base, stop),
+            Op::Yield | Op::YieldResult => {
+                let owner = self.frame()?.continuation.ok_or_else(fault)?;
+                let value = self.reg(base, a(0)?)?;
+                let result = if op == Op::Yield {
+                    self.iterator_result(host, value, false)?
+                } else {
+                    value
+                };
+                self.save_frame(host, owner, a(0)?, a(1)?)?;
+                return self.return_to_caller(result, stop);
+            }
+            Op::Delegate => {
+                let it = self.reg(base, a(0)?)?;
+                let next = self.reg(base, a(1)?)?;
+                let value = self.reg(base, a(2)?)?;
+                let mode = self.reg(base, a(3)?)?.as_int().ok_or_else(fault)?;
+                let (out, mode) = self.delegate(host, it, next, value, mode)?;
+                self.set_reg(base, a(2)?, out)?;
+                self.set_reg(base, a(3)?, Value::int(mode))?;
+            }
             Op::Return => {
                 let v = self.reg(base, a(0)?)?;
                 return self.leave(host, v, stop);
@@ -2281,6 +2329,11 @@ impl Engine {
     }
 
     fn leave(&mut self, host: &mut dyn Host, v: Value, stop: usize) -> X<Flow> {
+        if let Some(owner) = self.frame()?.continuation {
+            self.complete_frame(owner)?;
+            let result = self.iterator_result(host, v, true)?;
+            return self.return_to_caller(result, stop);
+        }
         let v = if self.frame()?.code.kind.derived() && v.object().is_none() {
             if !v.is_undefined() {
                 Err(self.type_error("Derived constructor returned a primitive"))
@@ -2290,9 +2343,19 @@ impl Engine {
         } else {
             Ok(v)
         };
-        let frame = self.heap.frames.pop().ok_or_else(fault)?;
         // Constructor result checks happen outside the body's handlers.
-        let v = v?;
+        let v = match v {
+            Ok(v) => v,
+            Err(e) => {
+                self.heap.frames.pop();
+                return Err(e);
+            }
+        };
+        self.return_to_caller(v, stop)
+    }
+
+    fn return_to_caller(&mut self, v: Value, stop: usize) -> X<Flow> {
+        let frame = self.heap.frames.pop().ok_or_else(fault)?;
         let v = if frame.construct && v.object().is_none() {
             self.abs(off(frame.base, REG_THIS)?)?
         } else {
@@ -2322,7 +2385,11 @@ impl Engine {
             _ => return Err(fault()),
         };
         let env = self.frame()?.env;
-        let proto = self.intr_obj(I::FunctionProto)?;
+        let proto = self.intr_obj(if kind.generator() {
+            I::GeneratorFunctionProto
+        } else {
+            I::FunctionProto
+        })?;
         let f = self.heap.alloc_class(
             Some(proto),
             Class::Closure {
@@ -2341,12 +2408,19 @@ impl Engine {
             .define_own(f, key, Value::number(f64::from(nparams)), fixed)?;
         let key = PropertyKey::String(self.intr_atom(I::Name)?);
         self.heap.define_own(f, key, name, fixed)?;
-        if kind == CodeKind::Normal {
-            let object_proto = self.intr_obj(I::ObjectProto)?;
+        if kind == CodeKind::Normal || kind.generator() {
+            let object_proto = self.intr_obj(if kind.generator() {
+                I::GeneratorProto
+            } else {
+                I::ObjectProto
+            })?;
             let p = self.heap.alloc_object(Some(object_proto))?;
             let key = PropertyKey::String(self.intr_atom(I::Prototype)?);
             self.heap
                 .define_own(f, key, p.into(), Attrs::new(Attrs::WRITABLE))?;
+            if kind.generator() {
+                return Ok(());
+            }
             let key = PropertyKey::String(self.intr_atom(I::Constructor)?);
             let attrs = Attrs::new(Attrs::WRITABLE | Attrs::CONFIGURABLE);
             self.heap.define_own(p, key, f.into(), attrs)?;

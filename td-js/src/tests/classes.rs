@@ -5,7 +5,7 @@ use super::run::{engine, Opts, TestHost};
 use crate::Outcome;
 
 #[track_caller]
-fn cases(list: &[(&str, &str)]) {
+pub(super) fn cases(list: &[(&str, &str)]) {
     for &(src, want) in list {
         for stress in [false, true] {
             let (_, mut e) = engine(Opts {
@@ -129,12 +129,10 @@ fn invalid_class_elements() {
         let src = format!("class C{{{s}}}");
         assert_eq!(super::err(&src), crate::ParseErrorKind::Unexpected, "{src}");
     }
-    for s in [
-        "*m(){}",
-        "static *constructor(){}",
-        "get\n*m(){}",
-        "async m(){}",
-    ] {
+    for s in ["*m(){}", "static *constructor(){}", "get\n*m(){}"] {
+        super::ok(&format!("class C{{{s}}}"));
+    }
+    for s in ["async m(){}", "static async m(){}"] {
         let src = format!("class C{{{s}}}");
         assert!(
             matches!(super::err(&src), crate::ParseErrorKind::NotSupported(_)),

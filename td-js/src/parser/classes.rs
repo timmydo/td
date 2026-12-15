@@ -21,6 +21,7 @@ pub(crate) struct Element {
     computed: bool,
     kind: FunctionKind,
     unsupported: Option<Feature>,
+    generator: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -150,6 +151,7 @@ impl Parser<'_, '_> {
                 params: List::default(),
                 body,
                 strict: true,
+                generator: false,
             }),
             start,
         )
@@ -231,6 +233,7 @@ impl Parser<'_, '_> {
                 computed: false,
                 kind: FunctionKind::Method,
                 unsupported: None,
+                generator: false,
             };
             let mut taken = false;
             if is_word(&t, Word::Static) {
@@ -283,7 +286,7 @@ impl Parser<'_, '_> {
             }
             if is_punct(&t, Punct::Star) {
                 self.bump();
-                e.unsupported = Some(Feature::Generators);
+                e.generator = true;
                 t = self.peek(DIV)?;
             }
             let key = match t.kind {
@@ -338,7 +341,7 @@ impl Parser<'_, '_> {
         }
         if is_punct(&next, Punct::LParen) {
             if constructor && !e.static_ {
-                if e.kind != FunctionKind::Method || s.constructor.is_some() {
+                if e.generator || e.kind != FunctionKind::Method || s.constructor.is_some() {
                     return Self::fail(K::Unexpected, self.span_of(key));
                 }
                 e.kind = if s.parent.is_some() {
@@ -348,9 +351,11 @@ impl Parser<'_, '_> {
                 };
             }
             self.push_frame(Frame::Class(Continuation::Value(s, e, key)))?;
-            return self.function_rest(e.kind, e.start, None).map(Some);
+            return self
+                .function_rest(e.kind, e.start, None, e.generator)
+                .map(Some);
         }
-        if constructor || e.kind != FunctionKind::Method {
+        if e.generator || constructor || e.kind != FunctionKind::Method {
             return Self::fail(K::Unexpected, self.span_of(key));
         }
         e.kind = FunctionKind::Field;

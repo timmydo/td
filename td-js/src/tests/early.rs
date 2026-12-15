@@ -677,8 +677,6 @@ fn try_needs_a_handler() {
 #[test]
 fn refusals_name_their_feature() {
     for (src, feature) in [
-        ("function* g() {}", Feature::Generators),
-        ("({*g() {}})", Feature::Generators),
         ("async function f() {}", Feature::Async),
         ("({async m() {}})", Feature::Async),
         ("for await (a of b);", Feature::Async),
@@ -700,7 +698,7 @@ fn every_error_has_a_message() {
         Lex(ErrorKind::InvalidCharacter),
         Unexpected,
         UnexpectedEnd,
-        NotSupported(Feature::Generators),
+        NotSupported(Feature::Async),
         TooDeep,
         OutOfMemory,
         TooLarge,
@@ -792,7 +790,6 @@ fn every_error_has_a_message() {
         }
     }
     let features = [
-        Feature::Generators,
         Feature::Async,
         Feature::Modules,
         Feature::With,

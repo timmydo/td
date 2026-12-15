@@ -525,6 +525,7 @@ impl Engine {
         }
         self.make_symbol_statics()?;
         self.make_iterators()?;
+        self.make_generators()?;
         let ap = self.intr_obj(I::ArrayProto)?;
         let ctor = self
             .heap
@@ -621,6 +622,56 @@ impl Engine {
         }
         let key = self.key(K::Sym(I::SymHasInstance))?;
         self.put_native(function_proto, key, Native::FunctionHasInstance, 0)?;
+        Ok(())
+    }
+
+    fn make_function_proto(&mut self, slot: I, native: Native, name: &str) -> X<ObjRef> {
+        let parent = self.intr_obj(I::FunctionProto)?;
+        let p = self.heap.alloc_object(Some(parent))?;
+        self.set_intr(slot, p.into())?;
+        let key = PropertyKey::String(self.intr_atom(I::Constructor)?);
+        let ctor = self.put_native(p, key, native, Attrs::CONFIGURABLE)?;
+        let function = self
+            .heap
+            .get_own(parent, key)?
+            .and_then(|p| p.0.object())
+            .ok_or_else(super::fault)?;
+        self.heap.set_proto(ctor, Some(function))?;
+        let key = PropertyKey::String(self.intr_atom(I::Prototype)?);
+        self.heap.define_own(ctor, key, p.into(), Attrs::new(0))?;
+        let key = self.key(K::Sym(I::SymToStringTag))?;
+        let tag = self.heap.intern_str(name)?;
+        self.heap
+            .define_own(p, key, tag.into(), Attrs::new(Attrs::CONFIGURABLE))?;
+        Ok(p)
+    }
+
+    fn make_generators(&mut self) -> X<()> {
+        let proto = self.make_function_proto(
+            I::GeneratorFunctionProto,
+            Native::GeneratorFunctionCtor,
+            "GeneratorFunction",
+        )?;
+        let iter = self
+            .heap
+            .alloc_object(Some(self.intr_obj(I::IteratorProto)?))?;
+        self.set_intr(I::GeneratorProto, iter.into())?;
+        let attrs = Attrs::new(Attrs::CONFIGURABLE);
+        let key = PropertyKey::String(self.intr_atom(I::Prototype)?);
+        self.heap.define_own(proto, key, iter.into(), attrs)?;
+        let key = PropertyKey::String(self.intr_atom(I::Constructor)?);
+        self.heap.define_own(iter, key, proto.into(), attrs)?;
+        for (name, n) in [
+            (I::Next, Native::GeneratorNext),
+            (I::Return, Native::GeneratorReturn),
+            (I::Throw, Native::GeneratorThrow),
+        ] {
+            let key = PropertyKey::String(self.intr_atom(name)?);
+            self.put_native(iter, key, n, METHOD)?;
+        }
+        let key = self.key(K::Sym(I::SymToStringTag))?;
+        let tag = self.heap.intern_str("Generator")?;
+        self.heap.define_own(iter, key, tag.into(), attrs)?;
         Ok(())
     }
 

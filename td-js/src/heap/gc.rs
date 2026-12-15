@@ -57,6 +57,9 @@ impl Heap {
         for i in 0..self.frames.len() {
             let frame = self.frames.get(i).ok_or(Fault::Corrupt)?;
             let (code, env, eval) = (frame.code_obj, frame.env, frame.eval);
+            if let Some(owner) = frame.continuation {
+                self.mark_value(owner.into())?;
+            }
             if let Some(e) = eval {
                 self.mark_env(e)?;
             }
@@ -233,6 +236,14 @@ impl Heap {
                 }
                 return Ok(());
             }
+            Class::Continuation(crate::interp::Continuation::Suspended(f)) => {
+                let (code, env, eval, len) = (f.code_obj, f.env, f.eval, f.registers.len());
+                for e in [env, eval].into_iter().flatten() {
+                    self.mark_env(e)?;
+                }
+                ([code.into(), Value::UNDEFINED], len)
+            }
+            Class::Continuation(_) => return Ok(()),
             Class::Arguments { env, .. } => {
                 if let Some(e) = *env {
                     self.mark_env(e)?;
@@ -272,6 +283,9 @@ impl Heap {
         }
         for i in 0..len {
             let value = match &self.objects.live_at(index).ok_or(Fault::Corrupt)?.class {
+                Class::Continuation(crate::interp::Continuation::Suspended(f)) => {
+                    f.registers.get(i).copied()
+                }
                 Class::ForIn { keys, .. } => keys.get(i).copied(),
                 Class::Array { elements, .. } => elements.get(i).copied(),
                 Class::Code(code) => code.consts.get(i).copied(),

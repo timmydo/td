@@ -2,7 +2,8 @@
 //! element's reference before getting the property or advancing the
 //! iterator. A nested pattern instead evaluates after that read.
 use super::{
-    bare, kind, CompileError, Const, Emitter, Kind, NameSrc, NodeId, Op, R, UNSUPPORTED_BIGINT, W,
+    bare, kind, len32, push, CompileError, Const, Ctl, CtlKind, Emitter, Kind, NameSrc, NodeId, Op,
+    FIN_NORMAL, R, UNSUPPORTED_BIGINT, W,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -42,14 +43,43 @@ impl Emitter<'_> {
             let (it, next, done) = (self.temp()?, self.temp()?, self.temp()?);
             self.op(Op::IterStart, &[it, next, src])?;
             self.op(Op::LoadFalse, &[done])?;
+            let mut close = None;
             if !nodes.is_empty() {
                 let (start, end, target, normal) =
                     (self.label()?, self.label()?, self.label()?, self.label()?);
                 let ex = self.temp()?;
+                // A yield in a default, key or reference can resume with
+                // return. Close from outside this pattern's throw handler.
+                if self
+                    .an
+                    .funcs
+                    .get(self.func as usize)
+                    .ok_or(CompileError::Internal)?
+                    .kind
+                    .generator()
+                {
+                    let fin = len32(&self.fin_return)?;
+                    push(&mut self.fin_return, false)?;
+                    let kind = self.temp()?;
+                    let entry = self.label()?;
+                    self.add(W::PushCtl(Ctl {
+                        kind: CtlKind::Finally {
+                            kind,
+                            val: ex,
+                            entry,
+                            fin,
+                        },
+                        labels: (0, 0),
+                    }))?;
+                    close = Some((kind, ex, entry, fin));
+                }
                 self.add(W::Bind(start))?;
                 let from = Input::Iterator { it, next, done };
                 for &node in nodes {
                     self.add(W::PatternItem { node, from, init })?;
+                }
+                if close.is_some() {
+                    self.add(W::PopCtl)?;
                 }
                 self.add(W::Bind(end))?;
                 self.add_op(Op::Jump, &[normal])?;
@@ -65,7 +95,14 @@ impl Emitter<'_> {
                 self.add_op(Op::Throw, &[ex])?;
                 self.add(W::Bind(normal))?;
             }
+            if let Some((kind, _, entry, _)) = close {
+                self.add_op(Op::LoadInt, &[kind, FIN_NORMAL])?;
+                self.add(W::Bind(entry))?;
+            }
             self.add_op(Op::IterClose, &[it, done])?;
+            if let Some((kind, val, _, fin)) = close {
+                self.add(W::FinallyDispatch { kind, val, fin })?;
+            }
         }
         self.add(W::FreeTo(base))
     }

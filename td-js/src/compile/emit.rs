@@ -118,10 +118,10 @@ struct Ctl {
 
 /// The completion kinds a `finally` block dispatches on; a jump out is
 /// `FIN_JUMPS` and up.
-const FIN_NORMAL: u32 = 0;
-const FIN_THROW: u32 = 1;
-const FIN_RETURN: u32 = 2;
-const FIN_JUMPS: u32 = 3;
+const FIN_NORMAL: u32 = crate::bytecode::FIN_NORMAL as u32;
+const FIN_THROW: u32 = crate::bytecode::FIN_THROW as u32;
+const FIN_RETURN: u32 = crate::bytecode::FIN_RETURN as u32;
+const FIN_JUMPS: u32 = crate::bytecode::FIN_YIELD as u32 + 1;
 
 #[derive(Clone, Copy, Debug)]
 struct FinJump {
@@ -982,6 +982,9 @@ impl Emitter<'_> {
             }
         }
 
+        if ck.generator() {
+            self.op(Op::GeneratorStart, &[])?;
+        }
         let body_nodes = self.ast.list(body);
         let concise = matches!(
             kind(self.ast, fnode)?,
@@ -1287,10 +1290,12 @@ impl Emitter<'_> {
         }
         let (name_prefix, name) = get(&self.func_name, f)?;
         let name = match (name, kind) {
-            (NameSrc::None, CodeKind::Normal) => match kind_name(self.ast, self.an, f)? {
-                Some(a) => NameSrc::Atom(a),
-                None => NameSrc::None,
-            },
+            (NameSrc::None, CodeKind::Normal | CodeKind::Generator) => {
+                match kind_name(self.ast, self.an, f)? {
+                    Some(a) => NameSrc::Atom(a),
+                    None => NameSrc::None,
+                }
+            }
             _ => name,
         };
         let function = self

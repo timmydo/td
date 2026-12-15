@@ -233,6 +233,10 @@ natives! {
     // Function (§20.2).
     Eval = "eval", 1, false;
     FunctionCtor = "Function", 1, true;
+    GeneratorFunctionCtor = "GeneratorFunction", 1, true;
+    GeneratorNext = "next", 1, false;
+    GeneratorReturn = "return", 1, false;
+    GeneratorThrow = "throw", 1, false;
     FunctionApply = "apply", 2, false;
     FunctionBind = "bind", 1, false;
     FunctionCall = "call", 1, false;
@@ -512,7 +516,9 @@ impl Engine {
             | N::ObjectDefineSetter
             | N::ObjectLookupGetter
             | N::ObjectLookupSetter => self.object_builtin(host, n, &a),
-            N::FunctionCtor
+            // Entered directly on the interpreter's frame stack.
+            N::GeneratorNext | N::GeneratorThrow | N::GeneratorReturn => Err(fault()),
+            N::GeneratorFunctionCtor | N::FunctionCtor
             | N::FunctionApply
             | N::FunctionBind
             | N::FunctionCall

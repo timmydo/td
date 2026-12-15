@@ -165,6 +165,9 @@ impl Heap {
             if !self.is_code(frame.code_obj) {
                 return fail("frame code", index);
             }
+            if let Some(owner) = frame.continuation {
+                self.live_value(owner.into(), "continuation", index)?;
+            }
             if let Some(e) = frame.eval {
                 self.live_edge(Edge::Env(e), "eval environment", index)?;
             }
@@ -319,6 +322,18 @@ impl Heap {
                 }
                 self.verify_promise(*r, index)?;
             }
+            Class::Continuation(crate::interp::Continuation::Suspended(f)) => {
+                if !self.is_code(f.code_obj) {
+                    return fail("suspended code", index);
+                }
+                for e in [f.env, f.eval].into_iter().flatten() {
+                    self.live_edge(Edge::Env(e), "suspended environment", index)?;
+                }
+                for &v in f.registers.iter() {
+                    self.live_value(v, "suspended register", index)?;
+                }
+            }
+            Class::Continuation(_) => {}
             Class::Arguments { env, slots, links } => {
                 if slots.iter().flatten().count() != *links as usize
                     || env.is_some() != (*links != 0)

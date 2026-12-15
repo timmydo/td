@@ -7,6 +7,7 @@ mod classes;
 mod early;
 mod exec;
 mod generate;
+mod generators;
 mod grammar;
 mod heap;
 mod interp;

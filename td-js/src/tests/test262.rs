@@ -445,7 +445,7 @@ fn host_and_modes() {
     );
     assert_eq!(
         case("/*---\nnegative:\n  phase: parse\n  type: SyntaxError\n---*/\nfunction* f(){}"),
-        "UU"
+        "FF"
     );
     assert_eq!(case("/*---\nflags: [module]\n---*/"), "M");
     assert_eq!(case("/*---\nfeatures: [Temporal]\n---*/"), "");

@@ -212,6 +212,13 @@ fn validate(program: &Program, index: usize, budget: &Budget) -> V<()> {
             .get(pc)
             .and_then(|&b| Op::from_byte(b))
             .ok_or(Invalid::Opcode(pc32))?;
+        if matches!(
+            op,
+            Op::GeneratorStart | Op::Yield | Op::YieldResult | Op::Delegate
+        ) && !unit.kind.generator()
+        {
+            return Err(Invalid::Opcode(pc32));
+        }
         let next = pc.checked_add(op.len()).ok_or(Invalid::Truncated(pc32))?;
         if next > len {
             return Err(Invalid::Truncated(pc32));

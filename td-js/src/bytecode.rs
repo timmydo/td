@@ -26,6 +26,12 @@ pub const NO_REG: u32 = u32::MAX;
 /// A default derived constructor forwards the original arguments.
 pub const FORWARD_ARGS: u32 = u32::MAX - 1;
 
+/// Completion tags for finally dispatch, suspension and delegation.
+pub(crate) const FIN_NORMAL: i32 = 0;
+pub(crate) const FIN_THROW: i32 = 1;
+pub(crate) const FIN_RETURN: i32 = 2;
+pub(crate) const FIN_YIELD: i32 = 3;
+
 /// The fixed registers of every frame.
 pub const REG_CALLEE: u32 = 0;
 pub const REG_THIS: u32 = 1;
@@ -234,6 +240,14 @@ opcodes! {
     SuperCtor = [Reg],
     SuperCall = [Reg, Reg, Count],
     BindThis = [Reg],
+    /// Suspend after FunctionDeclarationInstantiation.
+    GeneratorStart = [],
+    /// Value to yield and receive, kind of the incoming completion.
+    Yield = [Reg, Reg],
+    /// Like Yield, preserving the delegated result object.
+    YieldResult = [Reg, Reg],
+    /// Iterator, cached next, value and completion kind.
+    Delegate = [Reg, Reg, Reg, Reg],
     Return = [Reg],
     Throw = [Reg],
     /// The exception a handler caught.
@@ -292,6 +306,8 @@ pub enum CodeKind {
     Script,
     /// A function declaration or expression: callable and a constructor.
     Normal,
+    Generator,
+    GeneratorMethod,
     Arrow,
     Method,
     Getter,
@@ -313,8 +329,14 @@ impl CodeKind {
     pub fn derived(self) -> bool {
         matches!(self, Self::Derived | Self::DefaultDerived)
     }
+    pub fn generator(self) -> bool {
+        matches!(self, Self::Generator | Self::GeneratorMethod)
+    }
     pub fn method(self) -> bool {
-        !matches!(self, Self::Script | Self::Arrow | Self::Normal)
+        !matches!(
+            self,
+            Self::Script | Self::Arrow | Self::Normal | Self::Generator
+        )
     }
 }
 

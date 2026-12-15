@@ -5,8 +5,8 @@ for the core subset ("Parser"), the values, heap and collector
 ("Values and the heap", "Collection", "Strings"), and the compiler,
 validator and interpreter for the core subset ("Compiler",
 "Interpreter", "Bounded work", "The host") and the core built-ins
-("Built-ins"), classes, promises and test262 runner ("Testing") are built,
-each passage saying what is still to come.**
+("Built-ins"), classes, generators, promises and test262 runner
+("Testing") are built, each passage saying what is still to come.**
 Every other passage states the target contract of td's own JavaScript
 engine and the web bindings td-web runs it through; "Stages" gives the
 order the parts land in and how large each is. A document that cites a
@@ -157,9 +157,9 @@ U+FEFF and the seventeen Zs space separators.
 
 The parser takes a Script (§16.1) of the core subset and gives a syntax
 tree: every statement of §14 but `for await` and `with`;
-function declarations and expressions, arrow functions with either
-body, and methods, getters and setters in object literals, each with
-parameters including defaults and rest, and a trailing comma where
+function and generator declarations and expressions, arrow functions
+with either body, and ordinary and generator methods, getters and
+setters in object literals, each with parameters including defaults and rest, and a trailing comma where
 allowed; class declarations and expressions (§15.7) with methods,
 fields and static blocks, private names and `super`; `var`, `let` and
 `const`; array and object destructuring in declarations, assignments,
@@ -223,8 +223,8 @@ Automatic semicolon insertion follows §12.10: a semicolon is inserted
 before a token no production takes when a line terminator precedes it,
 before `}`, at the end of the input, and after a do-while's `)`; never
 where it would make an empty statement or a `for` head's semicolon. A
-line terminator ends `return`, `break` and `continue` before their
-operand, is a SyntaxError after `throw` and before an arrow's `=>`,
+line terminator ends `yield`, `return`, `break` and `continue` before
+their operand, is a SyntaxError after `throw` and before an arrow's `=>`,
 keeps `++` and `--` from being postfix, and keeps `async` from
 beginning an async function.
 
@@ -266,9 +266,15 @@ or both are instance members. An arrow inherits its enclosing method's
 permission to use `super` and a field or static block's restriction on
 `arguments`.
 
+A generator admits `yield` and `yield*` at assignment precedence
+(§15.5). A generator parameter or an arrow head containing a yield
+expression is an early error. A nested function has its own grammar
+for yield. Only ordinary function declarations participate in Annex
+B's extra binding for sloppy blocks.
+
 To come, each with the stage that parses it, refused until then as
-"not supported yet" with its span (`Feature`): generators; async functions and arrows, and `for
-await`; modules, `import()` and `import.meta`; the `with`
+"not supported yet" with its span (`Feature`): async functions and
+arrows, and `for await`; modules, `import()` and `import.meta`; the `with`
 statement in sloppy code; and Annex B's syntax: function declarations
 labelled or as an `if` statement's branch, duplicate function
 declarations in a sloppy block, a `var` redeclaring a catch parameter,
@@ -353,7 +359,9 @@ from another live one:
   interpreter also roots, for the length of one instruction, the values
   a conversion made and still holds (a primitive `valueOf` gave, a
   string being joined).
-- **The frame stack**: each frame's code and environment.
+- **The frame stack**: each frame's code, environment and active
+  generator. A suspended generator holds its own registers, code and
+  environments, traced through the generator object.
 - **The exception in flight**, from its throw to the handler's `Catch`.
 - **Pins**: each heap operation pins the references it was given for
   its length, so its own collections keep them. A caller roots only
@@ -649,6 +657,22 @@ apply or a bound function spread are not held while it runs. A
 throw unwinds to the innermost handler covering the instruction,
 popping environments to the handler's scope, frames as it leaves them.
 
+A generator call initializes its parameters, bindings and hoisted
+functions, then suspends before the first statement. Suspension saves
+the frame's register window, environment chain, strict class state and
+next instruction on the heap. A resume enters that frame on the
+interpreter stack with a fresh caller and return register. Copying
+registers costs one fuel each. Completion, an escaping exception or
+host cancellation releases the active generator's frame.
+
+`yield` resumes with a completion kind and value in registers. A
+throw goes through the surrounding handlers, a return through the
+compiler's existing return paths, including iterator close in
+destructuring and `for`-`of`, and any pending `finally`. A `yield*`
+loop caches the delegate's `next`, looks up `throw` or `return` as
+needed and forwards each unfinished result object unchanged. Calls
+to delegate methods share the native callback limit.
+
 The operators follow ECMA-262 §7.1, §7.2 and §13 over the heap's
 values: ToPrimitive through OrdinaryToPrimitive, ToNumber with
 StringToNumber's grammar, ToString with Number::toString, abstract and
@@ -761,6 +785,12 @@ As built:
   `undefined`), restricted `caller` and `arguments` accessors, `apply`,
   `bind` (bound functions, §10.4.1, their `length` and `bound` name),
   `call`, `toString`, `@@hasInstance`.
+- **GeneratorFunction** (§27.3) and generators (§27.5). The constructor
+  uses the same string compilation policy and parameter checks as
+  `Function`. A generator function is callable only, with its own
+  prototype inheriting the shared generator methods `next`, `return`
+  and `throw`. These check the receiver and refuse re-entry while
+  executing.
 - **Boolean** (§20.3), **Symbol** (§20.4: the constructor, `for`,
   `keyFor` over the GlobalSymbolRegistry, `toString`, `valueOf`,
   `description`, `@@toPrimitive`, `@@toStringTag`, and the thirteen
@@ -910,8 +940,9 @@ to the task that forced it, counting toward its slices and
   call's whole run of registers included), every jump and handler to an
   instruction boundary in its function, every constant, name, inner
   function and scope in its tables, every inner function after its
-  parent (installation goes last first), and the `arguments` register
-  past the fixed registers and incoming parameters. A parameter map
+  parent (installation goes last first), generator operations confined
+  to generator code, and the `arguments` register past the fixed
+  registers and incoming parameters. A parameter map
   index must be in range in sloppy code with simple parameters and
   an `arguments` register. It gives each reachable
   instruction one static scope state, the same however it is reached:

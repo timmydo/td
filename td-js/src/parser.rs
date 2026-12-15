@@ -407,6 +407,10 @@ pub(crate) enum Frame {
         test: NodeId,
         consequent: NodeId,
     },
+    Yield {
+        start: u32,
+        delegate: bool,
+    },
     AssignRhs {
         start: u32,
         op: AssignOp,
@@ -616,6 +620,7 @@ impl Frame {
             Frame::Class(_)
                 | Frame::CondThen { .. }
                 | Frame::CondElse { .. }
+                | Frame::Yield { .. }
                 | Frame::AssignRhs { .. }
                 | Frame::Prefix { .. }
                 | Frame::Args { .. }
@@ -819,7 +824,44 @@ impl Parser<'_, '_> {
                 }
             }
             Want::Assign { no_in } => {
-                let start = self.peek(REGEXP)?.span.start;
+                let t = self.peek(REGEXP)?;
+                let start = t.span.start;
+                if is_word(&t, Word::Yield) && self.fn_ctx().is_some_and(|c| c.generator) {
+                    self.bump();
+                    let Some(ctx) = self.s.fns.last_mut() else {
+                        return Err(self.internal());
+                    };
+                    ctx.last_yield = Some(t.span);
+                    let next = self.peek(REGEXP)?;
+                    if next.newline_before
+                        || matches!(
+                            next.kind,
+                            TokenKind::Eof
+                                | TokenKind::Punct(
+                                    Punct::Comma
+                                        | Punct::Semicolon
+                                        | Punct::RBrace
+                                        | Punct::RBracket
+                                        | Punct::RParen
+                                        | Punct::Colon
+                                )
+                        )
+                    {
+                        return self.done(
+                            Kind::Yield {
+                                value: None,
+                                delegate: false,
+                            },
+                            start,
+                        );
+                    }
+                    let delegate = is_punct(&next, Punct::Star);
+                    if delegate {
+                        self.bump();
+                    }
+                    self.push_frame(Frame::Yield { start, delegate })?;
+                    return Ok(Step::Start(Want::Assign { no_in }));
+                }
                 let ops_base = u32::try_from(self.s.ops.len()).map_err(|_| self.too_large())?;
                 self.push_frame(Frame::Binary {
                     start,
@@ -845,6 +887,13 @@ impl Parser<'_, '_> {
             Ret::List(list) => return self.resume_list(frame, list),
         };
         match frame {
+            Frame::Yield { start, delegate } => self.done(
+                Kind::Yield {
+                    value: Some(value),
+                    delegate,
+                },
+                start,
+            ),
             Frame::Class(c) => self.resume_class(c, value),
             Frame::Seq {
                 start,
@@ -1052,6 +1101,7 @@ impl Parser<'_, '_> {
                         params,
                         body,
                         strict: ctx.strict,
+                        generator: ctx.generator,
                     }),
                     start,
                 )
@@ -1350,6 +1400,7 @@ impl Parser<'_, '_> {
                         params,
                         body: list,
                         strict: ctx.strict,
+                        generator: ctx.generator,
                     }),
                     start,
                 )
@@ -1646,7 +1697,9 @@ impl Parser<'_, '_> {
         };
         let strict = self.strict();
         if self.fn_ctx().is_some_and(|c| {
-            c.no_arguments && word == Word::Arguments || c.await_reserved && word == Word::Await
+            c.generator && word == Word::Yield
+                || c.no_arguments && word == Word::Arguments
+                || c.await_reserved && word == Word::Await
         }) {
             return Self::fail(K::Unexpected, t.span);
         }
@@ -1857,6 +1910,13 @@ impl Parser<'_, '_> {
     /// CoverParenthesizedExpressionAndArrowParameterList).
     fn arrow(&mut self, start: u32, no_in: bool, value: NodeId, arrow: &Token) -> R<Step> {
         let span = self.span_of(value);
+        if self
+            .fn_ctx()
+            .and_then(|c| c.last_yield)
+            .is_some_and(|s| s.start >= start)
+        {
+            return Self::fail(K::InvalidArrowParameters, span);
+        }
         let base = self.stack_len()?;
         let kind = self.kind(value);
         if let Some(Kind::Call { callee, .. }) = kind {
@@ -2294,7 +2354,10 @@ impl Parser<'_, '_> {
                 self.push_frame(Frame::ObjectSpread { o })?;
                 self.spread_or_assignment(false).map(Some)
             }
-            TokenKind::Punct(Punct::Star) => Err(Self::not_supported(Feature::Generators, t.span)),
+            TokenKind::Punct(Punct::Star) => {
+                self.bump();
+                self.key(o, start, PropertyKind::Method)
+            }
             TokenKind::Name {
                 word: Some(w @ (Word::Get | Word::Set | Word::Async)),
                 escaped: false,
@@ -2359,6 +2422,9 @@ impl Parser<'_, '_> {
         ident: Option<Token>,
     ) -> R<Option<Step>> {
         let t = self.peek(DIV)?;
+        if kind == PropertyKind::Method && !is_punct(&t, Punct::LParen) {
+            return Err(self.unexpected(&t));
+        }
         if matches!(kind, PropertyKind::Get | PropertyKind::Set) {
             if !is_punct(&t, Punct::LParen) {
                 return Err(self.unexpected(&t));
@@ -2375,7 +2441,7 @@ impl Parser<'_, '_> {
             } else {
                 FunctionKind::Setter
             };
-            return self.function_rest(fkind, start, None).map(Some);
+            return self.function_rest(fkind, start, None, false).map(Some);
         }
         match t.kind {
             TokenKind::Punct(Punct::Colon) => {
@@ -2396,8 +2462,13 @@ impl Parser<'_, '_> {
                     computed,
                     kind: PropertyKind::Method,
                 })?;
-                self.function_rest(FunctionKind::Method, start, None)
-                    .map(Some)
+                self.function_rest(
+                    FunctionKind::Method,
+                    start,
+                    None,
+                    kind == PropertyKind::Method,
+                )
+                .map(Some)
             }
             TokenKind::Punct(Punct::Comma | Punct::RBrace) => {
                 let Some(ident) = ident else {
@@ -2754,20 +2825,40 @@ impl Parser<'_, '_> {
     // ---- functions ----
 
     fn function_expression(&mut self, start: u32) -> R<Step> {
-        let t = self.peek(DIV)?;
-        if is_punct(&t, Punct::Star) {
-            return Err(Self::not_supported(Feature::Generators, t.span));
+        let mut t = self.peek(DIV)?;
+        let generator = is_punct(&t, Punct::Star);
+        if generator {
+            self.bump();
+            t = self.peek(DIV)?;
+        }
+        if generator
+            && matches!(
+                t.kind,
+                TokenKind::Name {
+                    word: Some(Word::Yield),
+                    ..
+                }
+            )
+        {
+            return Self::fail(K::Unexpected, t.span);
         }
         let name = if matches!(t.kind, TokenKind::Name { .. }) {
             // A FunctionExpression's own name has the inner grammar's
-            // [~Await] even in a static block (§15.2).
+            // [~Await] and [~Yield] even inside a static block or generator.
             let atom = if matches!(
                 t.kind,
                 TokenKind::Name {
                     word: Some(Word::Await),
                     ..
                 }
-            ) {
+            ) || !self.strict()
+                && matches!(
+                    t.kind,
+                    TokenKind::Name {
+                        word: Some(Word::Yield),
+                        ..
+                    }
+                ) {
                 let a = self.intern(&t)?;
                 self.bump();
                 a
@@ -2778,14 +2869,24 @@ impl Parser<'_, '_> {
         } else {
             None
         };
-        self.function_rest(FunctionKind::Expression, start, name)
+        self.function_rest(FunctionKind::Expression, start, name, generator)
     }
 
     /// A function's parameters and body, at its `(` (§15.1, §15.2,
     /// §15.4).
-    fn function_rest(&mut self, kind: FunctionKind, start: u32, name: Option<NameRec>) -> R<Step> {
+    fn function_rest(
+        &mut self,
+        kind: FunctionKind,
+        start: u32,
+        name: Option<NameRec>,
+        generator: bool,
+    ) -> R<Step> {
         self.expect(Punct::LParen, DIV)?;
         self.enter_function(Some(kind), name)?;
+        let Some(ctx) = self.s.fns.last_mut() else {
+            return Err(self.internal());
+        };
+        ctx.generator = generator;
         let base = self.stack_len()?;
         self.parameters(start, base, kind, name.map(|n| n.atom), false)
     }
@@ -2842,6 +2943,9 @@ impl Parser<'_, '_> {
         }
         self.bump();
         let params = self.finish_list(base)?;
+        if let Some(span) = self.fn_ctx().and_then(|c| c.last_yield) {
+            return Self::fail(K::Unexpected, span);
+        }
         self.declare_parameters(params)?;
         self.expect(Punct::LBrace, DIV)?;
         self.push_frame(Frame::FnBody {
@@ -3256,20 +3360,30 @@ impl Parser<'_, '_> {
             }
             return Self::fail(kind, t.span);
         }
-        let n = self.peek(DIV)?;
-        if is_punct(&n, Punct::Star) {
-            return Err(Self::not_supported(Feature::Generators, n.span));
+        let mut n = self.peek(DIV)?;
+        let generator = is_punct(&n, Punct::Star);
+        if generator {
+            self.bump();
+            n = self.peek(DIV)?;
         }
         let atom = self.binding(&n)?;
         if self.at_function_top() {
             self.declare_var(atom, n.span)?;
         } else {
-            self.declare_lexical(atom, LexKind::Function, n.span)?;
+            // Annex B admits duplicate block declarations only for
+            // ordinary functions. A generator has let's lexical rules.
+            let kind = if generator {
+                LexKind::Let
+            } else {
+                LexKind::Function
+            };
+            self.declare_lexical(atom, kind, n.span)?;
         }
         self.function_rest(
             FunctionKind::Declaration,
             t.span.start,
             Some(NameRec { atom, span: n.span }),
+            generator,
         )
     }
 

@@ -20,7 +20,12 @@ impl Engine {
         a: &Args,
     ) -> X<Value> {
         match n {
-            Native::FunctionCtor => self.dynamic_function(host, a),
+            Native::FunctionCtor => {
+                self.dynamic_function(host, a, "(function anonymous(", I::FunctionProto)
+            }
+            Native::GeneratorFunctionCtor => {
+                self.dynamic_function(host, a, "(function* anonymous(", I::GeneratorFunctionProto)
+            }
             Native::FunctionBind => self.bind(host, a),
             Native::FunctionToString => self.function_to_string(host, a.this),
             Native::FunctionHasInstance => {

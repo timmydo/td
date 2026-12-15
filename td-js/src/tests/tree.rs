@@ -105,6 +105,11 @@ pub(crate) fn dump(p: &Parsed, id: NodeId) -> String {
             format!("(continue {})", atom(p, l))
         }),
         Kind::Break(l) => l.map_or("(break)".into(), |l| format!("(break {})", atom(p, l))),
+        Kind::Yield { value, delegate } => format!(
+            "(yield{} {})",
+            if delegate { "*" } else { "" },
+            opt(p, value)
+        ),
         Kind::Return(e) => e.map_or("(return)".into(), |e| format!("(return {})", dump(p, e))),
         Kind::Throw(e) => format!("(throw {})", dump(p, e)),
         Kind::Try {
@@ -153,7 +158,8 @@ pub(crate) fn dump(p: &Parsed, id: NodeId) -> String {
                 .map(|id| dump(p, id))
                 .collect();
             format!(
-                "({k}{name}{} ({}){})",
+                "({k}{}{name}{} ({}){})",
+                if f.generator { "*" } else { "" },
                 if f.strict { " strict" } else { "" },
                 params.join(" "),
                 items(p, f.body)
@@ -644,10 +650,13 @@ fn expr(p: &Parsed, id: NodeId, out: &mut String) {
                             PropertyKind::Set => "set ",
                             _ => "",
                         });
-                        key(p, k, computed, out);
                         let Kind::Function(f) = kind(p, value) else {
                             panic!("not a method");
                         };
+                        if f.generator {
+                            out.push('*');
+                        }
+                        key(p, k, computed, out);
                         params(p, f.params, out);
                         out.push(' ');
                         body(p, f.body, out);
@@ -655,6 +664,12 @@ fn expr(p: &Parsed, id: NodeId, out: &mut String) {
                 }
             }
             out.push('}');
+        }
+        Kind::Yield { value, delegate } => {
+            out.push_str(if delegate { "yield* " } else { "yield " });
+            if let Some(e) = value {
+                expr(p, e, out);
+            }
         }
         Kind::Function(f) => match f.kind {
             crate::FunctionKind::Arrow | crate::FunctionKind::ArrowExpression => {
@@ -667,7 +682,7 @@ fn expr(p: &Parsed, id: NodeId, out: &mut String) {
                 }
             }
             _ => {
-                out.push_str("function");
+                out.push_str(if f.generator { "function*" } else { "function" });
                 if let Some(n) = f.name {
                     write!(out, " {}", atom(p, n)).unwrap();
                 }
@@ -892,6 +907,16 @@ pub(crate) fn same(a: &Parsed, x: NodeId, b: &Parsed, y: NodeId) -> bool {
             same(a, t, b, u) && same(a, s, b, r)
         }
         (K::Continue(l), K::Continue(m)) | (K::Break(l), K::Break(m)) => opt_atoms(l, m),
+        (
+            K::Yield {
+                value: x,
+                delegate: d,
+            },
+            K::Yield {
+                value: y,
+                delegate: e,
+            },
+        ) => d == e && opts(x, y),
         (K::Return(x), K::Return(y)) => opts(x, y),
         (
             K::Try {
@@ -925,6 +950,7 @@ pub(crate) fn same(a: &Parsed, x: NodeId, b: &Parsed, y: NodeId) -> bool {
         (K::Function(f), K::Function(g)) => {
             f.kind == g.kind
                 && f.strict == g.strict
+                && f.generator == g.generator
                 && opt_atoms(f.name, g.name)
                 && lists(f.params, g.params)
                 && lists(f.body, g.body)

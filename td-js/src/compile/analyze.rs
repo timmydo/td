@@ -196,7 +196,7 @@ fn push_children(ast: &Ast, node: NodeId, stack: &mut BudgetVec<Item>) -> R<()> 
         | Kind::Throw(e)
         | Kind::Paren(e)
         | Kind::Chain(e) => kids[0] = Some(e),
-        Kind::Return(e) => kids[0] = e,
+        Kind::Return(e) | Kind::Yield { value: e, .. } => kids[0] = e,
         Kind::If {
             test,
             consequent,
@@ -388,7 +388,7 @@ impl Declarer<'_> {
         self.bind(self.cur_scope, atom, kind)
     }
 
-    fn declare_function(&mut self, atom: u32, node: NodeId) -> R<u32> {
+    fn declare_function(&mut self, atom: u32, node: NodeId, annex: bool) -> R<u32> {
         let func = self.func()?;
         let b = if self.cur_scope == func.scope {
             let b = self.declare_var(atom, BindKind::Function)?;
@@ -400,7 +400,7 @@ impl Declarer<'_> {
         } else {
             let strict = func.strict;
             let b = self.bind(self.cur_scope, atom, BindKind::LexFunction)?;
-            if !strict {
+            if !strict && annex {
                 push(&mut self.annexb, b)?;
             }
             b
@@ -641,10 +641,18 @@ impl Declarer<'_> {
                 let name = fun.name.map(|a| a.0);
                 if fun.kind == FunctionKind::Declaration {
                     let atom = name.ok_or(CompileError::Internal)?;
-                    let b = self.declare_function(atom, node)?;
+                    let b = self.declare_function(atom, node, !fun.generator)?;
                     *get_mut(&mut self.a.node_ref, node.0)? = b;
                 }
-                let ck = code_kind(fun.kind);
+                let ck = if fun.generator {
+                    if fun.kind == FunctionKind::Method {
+                        CodeKind::GeneratorMethod
+                    } else {
+                        CodeKind::Generator
+                    }
+                } else {
+                    code_kind(fun.kind)
+                };
                 let f = self.new_func(node, self.cur_func, ck, fun.strict)?;
                 *get_mut(&mut self.a.node_scope, node.0)? = f;
                 let outer_scope = self.cur_scope;

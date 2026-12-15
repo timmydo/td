@@ -67,6 +67,7 @@ pub(crate) enum Iteration {
 
 pub enum Class {
     Ordinary,
+    Continuation(crate::interp::Continuation),
     /// A function's object: the environment it closes over and its code,
     /// a `Class::Code` object. One without code is no function.
     Closure {

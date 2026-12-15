@@ -131,11 +131,17 @@ impl Engine {
         result
     }
 
-    pub(crate) fn dynamic_function(&mut self, h: &mut dyn Host, a: &Args) -> X<Value> {
+    pub(crate) fn dynamic_function(
+        &mut self,
+        h: &mut dyn Host,
+        a: &Args,
+        prefix: &str,
+        default: I,
+    ) -> X<Value> {
         self.rooted(|e| {
             let mut text = e.text_buffer()?;
-            e.text_room(&mut text, 32)?;
-            for u in "(function anonymous(".encode_utf16() {
+            e.text_room(&mut text, prefix.len())?;
+            for u in prefix.encode_utf16() {
                 text.push_within_capacity(u).map_err(|_| fault())?
             }
             let args = a.argc.saturating_sub(1);
@@ -173,7 +179,7 @@ impl Engine {
             e.install(program)?;
             let f = e.run_nested(h, stop)?;
             e.tpush(f)?;
-            let proto = e.proto_from_ctor(h, a.new_target, I::FunctionProto)?;
+            let proto = e.proto_from_ctor(h, a.new_target, default)?;
             e.heap
                 .set_proto(f.object().ok_or_else(fault)?, Some(proto))?;
             Ok(f)

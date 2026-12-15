@@ -262,6 +262,10 @@ pub enum Kind {
     /// short-circuits to its end.
     Chain(NodeId),
     NewTarget,
+    Yield {
+        value: Option<NodeId>,
+        delegate: bool,
+    },
     /// `()`, which stands only before `=>`; never in a finished tree.
     EmptyParens,
 }
@@ -269,6 +273,7 @@ pub enum Kind {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Function {
     pub kind: FunctionKind,
+    pub generator: bool,
     pub name: Option<Atom>,
     /// Formal parameters, including initializers and a final rest binding.
     pub params: List,

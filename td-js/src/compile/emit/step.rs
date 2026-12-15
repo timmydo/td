@@ -1202,6 +1202,45 @@ impl Emitter<'_> {
                     self.add(W::Prop { prop: p, dst })?;
                 }
             }
+            Kind::Yield { value, delegate } => {
+                let mode = self.temp()?;
+                let done = self.label()?;
+                if let Some(e) = value {
+                    self.add(W::Expr(e, dst))?;
+                } else {
+                    self.add_op(Op::LoadUndef, &[dst])?;
+                }
+                if delegate {
+                    // Delegate returns normal or return on completion,
+                    // and an iterator result object otherwise (§15.5.5).
+                    let (it, next) = (self.temp()?, self.temp()?);
+                    let (top, finished) = (self.label()?, self.label()?);
+                    self.add_op(Op::IterStart, &[it, next, dst])?;
+                    self.add_op(Op::LoadUndef, &[dst])?;
+                    self.add_op(Op::LoadInt, &[mode, FIN_NORMAL])?;
+                    self.add(W::Bind(top))?;
+                    self.add_op(Op::Delegate, &[it, next, dst, mode])?;
+                    self.add_op(Op::JumpIfInt, &[mode, FIN_NORMAL, done])?;
+                    self.add_op(Op::JumpIfInt, &[mode, FIN_RETURN, finished])?;
+                    self.add_op(Op::YieldResult, &[dst, mode])?;
+                    self.add_op(Op::Jump, &[top])?;
+                    self.add(W::Bind(finished))?;
+                } else {
+                    let returning = self.label()?;
+                    self.add_op(Op::Yield, &[dst, mode])?;
+                    self.add_op(Op::JumpIfInt, &[mode, FIN_NORMAL, done])?;
+                    self.add_op(Op::JumpIfInt, &[mode, FIN_RETURN, returning])?;
+                    self.add_op(Op::Throw, &[dst])?;
+                    self.add(W::Bind(returning))?;
+                }
+                // A return exits any enclosing class expression.
+                if self.strict {
+                    self.add_op(Op::EndStrictClass, &[])?;
+                }
+                self.add(W::Ret(dst))?;
+                self.add(W::Bind(done))?;
+                self.add(W::FreeTo(base))?;
+            }
             Kind::Function(_) => self.closure_expr(node, dst)?,
             Kind::Unary { op, argument } => match op {
                 UnaryOp::Typeof => {

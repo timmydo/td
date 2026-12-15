@@ -101,7 +101,6 @@ fn object_literals() {
         err("({__proto__:null,...a,__proto__:null})"),
         K::DuplicateProto
     );
-    assert_eq!(err("({*g() {}})"), K::NotSupported(Feature::Generators));
     assert_eq!(err("({async m() {}})"), K::NotSupported(Feature::Async));
     assert_eq!(err("({#a: 1})"), K::Unexpected);
 }
@@ -330,14 +329,8 @@ fn functions() {
     assert_eq!(err("function f(,) {}"), K::Unexpected);
     assert_eq!(err("function f(a,,) {}"), K::Unexpected);
     assert_eq!(err("function f() {"), K::UnexpectedEnd);
-    assert_eq!(
-        err("function* g() {}"),
-        K::NotSupported(Feature::Generators)
-    );
-    assert_eq!(
-        err("(function* () {})"),
-        K::NotSupported(Feature::Generators)
-    );
+    tree("function* g() {}");
+    tree("(function* () {})");
     assert_eq!(
         err("async function f() {}"),
         K::NotSupported(Feature::Async)

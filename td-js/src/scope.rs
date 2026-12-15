@@ -112,6 +112,8 @@ pub(crate) struct FnCtx {
     pub method: bool,
     pub derived: bool,
     pub no_arguments: bool,
+    pub generator: bool,
+    pub last_yield: Option<Span>,
     pub await_reserved: bool,
     /// Parameters must be unique whatever the strictness: arrows and
     /// methods (UniqueFormalParameters).
@@ -209,6 +211,8 @@ impl Parser<'_, '_> {
             no_arguments: matches!(kind, Some(FunctionKind::Field | FunctionKind::StaticBlock))
                 || kind.is_none() && self.eval.no_arguments
                 || arrow && parent.is_some_and(|p| p.no_arguments),
+            generator: false,
+            last_yield: None,
             await_reserved: kind == Some(FunctionKind::StaticBlock)
                 || kind == Some(FunctionKind::Field) && parent.is_some_and(|p| p.await_reserved),
             new_target,

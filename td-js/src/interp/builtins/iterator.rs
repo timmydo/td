@@ -184,6 +184,15 @@ impl Engine {
                 (Value::UNDEFINED, true)
             }
         };
+        self.iterator_result(h, value, done)
+    }
+
+    pub(crate) fn iterator_result(
+        &mut self,
+        h: &mut dyn Host,
+        value: Value,
+        done: bool,
+    ) -> X<Value> {
         self.tpush(value)?;
         let result = self
             .heap
