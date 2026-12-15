@@ -46,6 +46,7 @@ const CORE: &[&str] = &[
     "nef.rs",
     "settings.rs",
     "tiff.rs",
+    "zoom.rs",
     "actions.rs",
 ];
 

@@ -20,3 +20,5 @@ pub mod settings;
 pub mod tiff;
 
 pub mod actions;
+
+pub mod zoom;

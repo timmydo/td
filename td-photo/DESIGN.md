@@ -99,7 +99,8 @@ dependencies and which files name which of td-ui's modules.
 
 The `no_std` td-photo-core owns the decoders, sidecar and look formats,
 colour, development, thumbnail selection, histogram, metering, shrinker,
-Exif, AVIF container and the window’s action vocabulary. Its dependencies are td-alloc, td-av1, td-civil
+Exif, AVIF container, the window’s action vocabulary and zoom geometry.
+Its dependencies are td-alloc, td-av1, td-civil
 (for calendar validation), td-jpeg, td-math and td-std. The host supplies
 the scoped queue and single-precision lighting and exposure operations
 through `develop::Runner`. The PPM writer, encoder worker adapters and

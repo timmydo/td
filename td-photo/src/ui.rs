@@ -21,7 +21,7 @@ use td_ui::raster::{
 use td_ui::CELL_HEIGHT;
 use td_ui::CELL_WIDTH;
 
-use crate::develop::{self, CENTRE_UNIT, ZOOM_STEPS};
+use crate::develop::{self, CENTRE_UNIT};
 use crate::histogram::Histogram;
 use crate::image::Rgb8;
 use crate::library::{self, Crop, Filter, Flag, Key, Sidecar, Step, StepKey};
@@ -887,70 +887,7 @@ const TOOL_ACTIONS: [&str; 8] = [
 pub const TOOL_COUNT: usize = 8;
 const _: () = assert!(TOOL_BUTTONS.len() == TOOL_COUNT && TOOL_ACTIONS.len() == TOOL_COUNT);
 
-/// The zoom of the develop box: `None` fits the whole image in it (the
-/// develop as it was), `Some(percent)` shows the image at that percent of
-/// full resolution around a centre. The `state` word: `fit`, or the
-/// percent and the centre as `Z@X,Y`.
-pub fn zoom_word(zoom: Option<(u32, (u32, u32))>) -> impl fmt::Display {
-    fmt::from_fn(move |f| match zoom {
-        None => f.write_str("fit"),
-        Some((percent, (x, y))) => write!(f, "{percent}@{x},{y}"),
-    })
-}
-
-/// The centre held where a `box_w` by `box_h` window at `zoom` percent
-/// over `extent` lies inside the image: at least half the window from
-/// either edge on each axis, so a pan has no dead travel at an edge, and
-/// the middle where the window covers the axis. The rule the develop's
-/// viewport clamps by too, so a centre outside it names the same window
-/// as its clamped one.
-pub fn clamped_centre(
-    centre: (u32, u32),
-    zoom: u32,
-    extent: (usize, usize),
-    box_w: u32,
-    box_h: u32,
-) -> (u32, u32) {
-    let unit = u64::from(CENTRE_UNIT);
-    // Half the window, in units of the axis: the box at `100 / zoom`
-    // photosites a pixel, halved, over the extent.
-    let margin = |px: u32, extent: usize| {
-        let half = u64::from(px) * 50 * unit / (u64::from(zoom).max(1) * (extent as u64).max(1));
-        u32::try_from(half.min(unit / 2)).unwrap_or(CENTRE_UNIT / 2)
-    };
-    let (mx, my) = (margin(box_w, extent.0), margin(box_h, extent.1));
-    (
-        centre.0.clamp(mx, CENTRE_UNIT - mx),
-        centre.1.clamp(my, CENTRE_UNIT - my),
-    )
-}
-
-/// Which way the zoom ladder is walked.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ZoomStep {
-    In,
-    Out,
-}
-
-/// The zoom a `step` in or out from `zoom` lands on, with the fit at
-/// `fit` percent: in, the first of `ZOOM_STEPS` past the zoom in force
-/// (the fit's percent when fitting); out, the last of them short of it
-/// and past the fit, else the fit. The zoom itself when there is no step
-/// that way.
-pub fn zoom_step(zoom: Option<u32>, fit: u32, step: ZoomStep) -> Option<u32> {
-    let now = zoom.unwrap_or(fit);
-    match step {
-        ZoomStep::In => match ZOOM_STEPS.iter().find(|&&step| step > now) {
-            Some(step) => Some(*step),
-            None => zoom,
-        },
-        ZoomStep::Out => ZOOM_STEPS
-            .iter()
-            .rev()
-            .find(|&&step| step < now && step > fit)
-            .copied(),
-    }
-}
+pub use td_photo_core::zoom::{clamped_centre, zoom_step, zoom_word, ZoomStep};
 
 /// The look band's first button: no look, the camera's rendering.
 pub const NO_LOOK: &str = "None";
@@ -4775,7 +4712,10 @@ impl Controller {
                 let Some(pan) = self.pan.take() else {
                     return ignored;
                 };
-                let (dx, dy) = (x - pan.anchor.0, y - pan.anchor.1);
+                let (dx, dy) = (
+                    x.saturating_sub(pan.anchor.0),
+                    y.saturating_sub(pan.anchor.1),
+                );
                 if (dx, dy) == (0, 0) && pan.current == pan.anchor {
                     return ignored;
                 }
@@ -4784,21 +4724,7 @@ impl Controller {
                     // photo switch is inside the image first, so the
                     // travel is not spent reaching it.
                     self.clamp_centre();
-                    let moved = |at: u32, travel: i64, extent: usize| {
-                        // Surface pixels to units of the axis, the image
-                        // moving with the pointer means the centre against it.
-                        let units = travel
-                            .saturating_mul(100)
-                            .saturating_mul(i64::from(CENTRE_UNIT))
-                            / i64::from(zoom)
-                                .saturating_mul(i64::try_from(extent.max(1)).unwrap_or(i64::MAX));
-                        u32::try_from((i64::from(at) - units).clamp(0, i64::from(CENTRE_UNIT)))
-                            .unwrap_or(at)
-                    };
-                    self.centre = (
-                        moved(self.centre.0, dx, extent.0),
-                        moved(self.centre.1, dy, extent.1),
-                    );
+                    self.centre = td_photo_core::zoom::pan(self.centre, (dx, dy), zoom, extent);
                     self.clamp_centre();
                 }
                 Ok((self.finish(Outcome::Changed), Vec::new()))
