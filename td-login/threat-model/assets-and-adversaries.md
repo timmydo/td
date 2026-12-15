@@ -104,7 +104,7 @@ login. Root has no SSH login, and no other interactive one: its password
 field is `!` (`td-login/THREAT-MODEL.md#authentication-policy`) and
 td-login is no administrative path
 (`td-login/threat-model/privilege-drop.md`). The
-disposable, unenrolled QEMU volume is preseeded with a loopback-restricted
+disposable, unenrolled td-vmm volume is preseeded with a loopback-restricted
 root public key in the persistent authorization file and a root-only
 matching private fixture; under the autotest token boot health reads
 both, never rewriting live authorization state, and requires the daemon

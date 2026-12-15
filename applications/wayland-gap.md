@@ -204,7 +204,7 @@ taking the compositor down.
 
 The deterministic offline-document lifecycle records Firefox's object, pool,
 declared-shm, callback, synchronized-commit, queued-event, queued-byte,
-copied-byte and copied-buffer high-water marks on every QEMU boot and rejects
+copied-byte and copied-buffer high-water marks on every td-vmm boot and rejects
 the record if any compiled ceiling is crossed. Startup requests a fifth
 simultaneous pool resource, and the staged physical-input trace, with a
 native Firefox cursor and context menu, reaches nine retained pools, so

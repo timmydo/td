@@ -171,7 +171,7 @@ recheck the content, so do not edit a worktree under a running `ready`.
 `CHECKS.md` gives each mechanism, and a check that runs says why in its
 log.
 
-The journals and the memo do not see the host — its qemu, kernel, or
+The journals and the memo do not see the host — its KVM support, kernel, or
 toolchain — so after such a change, or when a recorded pass is in doubt,
 run everything:
 

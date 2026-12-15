@@ -117,6 +117,7 @@ CONFIG_SECCOMP=y                   # NOT SECCOMP_FILTER — see below
 CONFIG_INOTIFY_USER=y
 # audio (`applications/audio.md`), landing with td-audio rather than with the jail:
 CONFIG_SOUND=y  CONFIG_SND=y  CONFIG_SND_PCM=y
+CONFIG_SND_VIRTIO=y
 CONFIG_SND_PCI=y  CONFIG_SND_HDA_INTEL=y  CONFIG_SND_HDA_GENERIC=y
 #   SND_HDA_INTEL depends on PCI itself since 7.2, not on the SND_PCI
 #   menu; SND_PCI stays pinned as that menu, not as the codec path's gate
@@ -141,13 +142,13 @@ multiply the cap rather than share it.
 The functional namespace probe has two deliberately different homes.
 `td-jail`'s own recipe test runs the target-static binary against the
 build host as a policy smoke test. The authoritative image assertion is
-the QEMU boot oracle: as uid 1000 on the target kernel it creates the
+the td-vmm boot oracle: as uid 1000 on the target kernel it creates the
 complete user, mount, pid, UTS and isolated-network set, reads the
 identity maps back, proves stage 2 is PID 1, uses exactly the one-capability
 mount bridge, enters the fresh immutable root, clears and reads back every
 capability set, installs and reads back no-new-privileges and the compiled
 filter, reaps a filtered reparented descendant, and gates boot success on
-`TD-JAIL-TRANSITION-OK`. A non-shipped target probe staged only into the QEMU
+`TD-JAIL-TRANSITION-OK`. A non-shipped target probe staged only into the td-vmm
 fixture exercises the exact filter's errno and kill actions. A third leg then
 proves `applications/testing.md` stage-1 teardown check on the same
 kernel: it builds an instance through that same transition, SIGKILLs

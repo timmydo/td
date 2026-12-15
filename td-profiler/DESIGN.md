@@ -821,7 +821,7 @@ design:
    credential drop. Tests distinguish whole-baseline startup loss from a
    per-task snapshot failure and pin the three-attempt nonzero failure path.
    The system test proves the daemon produces a complete manifest and
-   AI-readable summaries for a known CPU workload. On the exact QEMU autotest
+   AI-readable summaries for a known CPU workload. On the exact VM autotest
    kernel token, the trusted evidence process may spend each bounded wait
    iteration in a no-inline named function, alternating equal work and rest
    slices until the report is published or the token-only 900-second ceiling
@@ -837,7 +837,7 @@ design:
    diagnostics, and no analysis diagnostics. Fully recorded, bounded
    symbolization diagnostics, each object's unavailable-line diagnostic
    among them, remain report data rather than invalidating an otherwise
-   complete capture; the QEMU path independently requires the exact named
+   complete capture; the td-vmm path independently requires the exact named
    function attribution it exists to prove. The host recognizes that result
    as the exact
    `profiler-evidence: TD-PROFILER-ATTRIBUTION-OK` console line emitted through

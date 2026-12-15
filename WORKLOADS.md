@@ -479,7 +479,7 @@ own account.
    intake's connection before the relay's first frame as a failed start
    and names `/var/log/svc/workspace-intake.log`; td-jail refuses td's
    account the sandbox's offline profile; and the `sandbox-evidence`
-   oracle runs a sandbox through the intake on a QEMU image,
+   oracle runs a sandbox through the intake on a td-vmm image,
    td-sandbox/DESIGN.md).
 8. td-agent workspaces on ledger accounts. The repository user decided:
    only confined workspaces move, to `workspace` rows; the unconfined

@@ -517,8 +517,7 @@ mod tests {
 01-02: ALC1220 Alt Analog : ALC1220 Alt Analog : capture 1
 ";
 
-    /// QEMU's `intel-hda` with `hda-duplex`, the applications/audio.md#the-daemon-and-its-account
-    /// first target.
+    /// Recorded PCI HDA fixture from QEMU's `intel-hda` with `hda-duplex`.
     const QEMU_HDA: &str = "00-00: ALC262 Analog : ALC262 Analog : playback 1 : capture 1\n";
 
     /// `CONFIG_SND_ALOOP`, the in-guest test oracle: two devices, each with

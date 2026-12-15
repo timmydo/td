@@ -8,6 +8,14 @@ the oracles, or to run the tier by hand.
 
 # The integration tier
 
+For a standalone system boot use
+`td-recipe-eval native-boot-system /absolute/path/to/td-vmm`.
+Set `TD_VM_BOOT_TIMEOUT_SECS` to a positive integer to override the
+system boot deadline. Zero, absent and malformed values keep the
+default. The installer fixtures also read this variable for their own
+boot deadlines. A larger timeout still has to fit the WAV capture
+budget on boots that record audio.
+
 The PostgreSQL and system-level KVM oracles share the post-landing tier, `td-builder check
 integration`, which `check` alone does not include. It runs on the host,
 never in the gate sandbox. Each run checks the native PostgreSQL suite,

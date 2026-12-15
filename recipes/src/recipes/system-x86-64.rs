@@ -90,7 +90,7 @@ const BOOT_SUCCESS_RETRY_MAX_SECS: u8 = 10;
 /// five for a wait the old figure had no equivalent of. The ninth block is Git's
 /// local init/clone/commit/push/reclone/fsck and shell-porcelain workflow. Its local
 /// transport forks both service programs and performs pack/object work, so reserve
-/// 18 seconds on TCG rather than only the two-second spawn share. A budget that
+/// 18 seconds on a slow guest rather than only the two-second spawn share. A budget that
 /// covered only the healthy path would not be a backstop.
 #[cfg(test)]
 const BOOT_SUCCESS_ITERATION_BUDGET_SECS: u32 = 70;
@@ -401,8 +401,8 @@ const FIREFOX_SOAK_BRACKET_MARGIN_SECS: u16 = 30;
 // exponential restart backoff. Autotest allows two cold starts plus margin.
 const FIREFOX_EVIDENCE_WAIT_ITERATIONS: u16 =
     FIREFOX_READY_TIMEOUT_SECS * FIREFOX_READY_ATTEMPTS + FIREFOX_RETRY_MARGIN_SECS;
-/// The wizard's window maps while a first boot's probes still run under
-/// TCG; Firefox, a far larger client, is given 180 seconds.
+/// The wizard's window maps while first-boot probes are still running.
+/// Firefox, a far larger client, is given 180 seconds.
 const SETUP_READY_TIMEOUT_SECS: u16 = 120;
 // `after=` releases this daemon when firefox-evidence starts, not when its
 // atomic completion appears. Cover the evidence poll loop plus every support
@@ -9983,7 +9983,7 @@ mod tests {
     #[test]
     fn each_timeout_stays_above_the_worst_case_its_comment_claims() {
         // A backstop must clear its worst case with room, not by a hair: these run on a
-        // TCG-emulated VM with a cold page cache, and the numbers below are computed from
+        // VM with a cold page cache, and the numbers below are computed from
         // read timeouts and spawn counts, not measured. So the rule is 2x the worst case.
         // Verified red at NETUP=31 — which cleared the old raw 26s and still failed here.
         const HEADROOM: u32 = 2;

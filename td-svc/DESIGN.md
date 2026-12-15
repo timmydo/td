@@ -1315,9 +1315,8 @@ something is.
 `/etc/tty-session` ends `getty … && exec /bin/td-svc reboot`. That `&&` is a
 safety property, not sequencing: if getty/login fails to start a session *at
 all*, the non-zero exit short-circuits the reboot so the wrapper is
-respawned visibly, rather than firing `reboot` and letting QEMU's
-`-no-reboot` mask a broken
-greeter as a clean exit-0 shutdown. **"The greeter never started" and "the
+respawned visibly. An unconditional reboot could make td-vmm report
+success despite a broken greeter. **"The greeter never started" and "the
 user logged out" must remain distinguishable** — losing that yields a green
 boot oracle on a machine with no greeter, the worst shape a regression can
 take, since the oracle is what would otherwise catch it. td-svc never reads
@@ -1328,7 +1327,7 @@ which it did not before. If the control socket is gone the client exits
 non-zero, the wrapper exits non-zero, and the greeter is respawned — a retry
 loop at the console with td-svc's own error printed to `/dev/console` beside
 it. That is the right direction to fail: a supervisor that cannot be reached
-is broken, and under QEMU's `-no-reboot` this shows up as a boot that never
+is broken, and under td-vmm this shows up as a boot that never
 ends rather than as a clean exit 0. A hung test is a worse experience than a
 failing one but a far better signal, and it is the same trade the `&&` above
 already makes. What the cutover must never do is fall back to `/bin/reboot`
@@ -1591,7 +1590,7 @@ rather than from the table: under the inittab the greeter waited for every
 `::sysinit:` job unconditionally, because `respawn` lines simply did not
 start until `sysinit` finished. Under td-svc a console waits at most
 `CONSOLE_PATIENCE` and then starts with its ordering ignored. On a first
-boot under TCG, td-firstboot's keygen plus rootcheck's process farm plus
+boot on a loaded host, td-firstboot's keygen plus rootcheck's process farm plus
 netup's DHCP can exceed that together, so the forced start is a normal-path
 outcome rather than an edge case, and getty's output interleaves with
 rootcheck's and netup's markers. That is the trade I5 asks for — an
@@ -1720,7 +1719,7 @@ Landing 8 realizes I7 for application resource caps. PID 1 mounts cgroup2
 beside `/proc` and `/sys`; PID 1 and system services stay at the hierarchy root
 under cgroup v2's root exception. td-svc enables `cpu`, `memory`, and `pids`
 there and delegates the empty `td-user-1000` subtree with exact ownership and
-controller readback. The application fixture's QEMU evidence now depends on
+controller readback. The application fixture's guest evidence now depends on
 td-jail observing a live per-instance leaf with its exact configured limits.
 
 The shipped greeter's containment reaching only its wrapper process is
@@ -2024,7 +2023,7 @@ NoCloud comes before its cloud sources, and reports
 `TD-CLOUD-METADATA-SKIPPED nocloud`. Otherwise the firmware's DMI
 names the cloud: `/sys/class/dmi/id`, which linux-x86-64 builds with
 DMIID. A machine no cloud's DMI names asks nothing and reports
-`TD-CLOUD-METADATA-NONE`, so a laptop or a QEMU guest never waits on a
+`TD-CLOUD-METADATA-NONE`, so a laptop or a td-vmm guest never waits on a
 service that is not there.
 
 EC2 is a system vendor of `Amazon EC2`, which its Nitro instances

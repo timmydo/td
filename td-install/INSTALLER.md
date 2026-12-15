@@ -64,14 +64,14 @@ an automatically opened native Rust installer. Installation uses the
 deployment carried on that media, with no downloads, package selection,
 network setup, or source compilation on the destination machine.
 
-The first supported test platform is QEMU with UEFI firmware. ThinkPad
+The first supported test platform is td-vmm with UEFI firmware. ThinkPad
 T430s hardware validation is the next milestone, not a v1 hardware claim.
 Its drivers are built into the kernel ahead of it, each checked after
 config resolution by the linux-x86-64 recipe: i915 display, the 82579LM's
 e1000e, the Synaptics touchpad and TrackPoint, thinkpad_acpi with battery,
 AC, buttons, thermal, fan and backlight, CPU frequency and idle drivers,
 suspend, EHCI for its USB 2.0 port, the Ricoh SD card reader and the
-Conexant and Intel HDMI audio codecs. QEMU exercises their shared ACPI,
+Conexant and Intel HDMI audio codecs. td-vmm exercises their shared ACPI,
 input and power-management code but none of the laptop's devices; only the
 T430s itself can show those work. A card in the built-in reader is readable
 but never an installation target. The compositor recognizes the touchpad
@@ -314,7 +314,7 @@ reviewed plan, and full staged payload verification follows, so changing
 removable media cannot substitute another manifest or payload bundle
 between initial validation and copying.
 
-The live QEMU oracle installs, writes a personal file through the installed
+The live td-vmm oracle installs, writes a personal file through the installed
 account, boots the same disk from USB into reinstall, and boots it again.
 Its post-reinstall checks require the same filesystem UUID, host identity,
 home inode, personal-file contents and saved account settings. Host tests
@@ -1024,7 +1024,7 @@ boot artifacts, and settings publication. A queued request is not success.
 The raw `td-install format` command coordinates preparation and both
 filesystem writes through one held destination. Its exact interface and
 limits are in DESIGN.md's coordinated raw formatting contract. The small
-QEMU oracle uses it after read-only source validation; the full-system
+td-vmm oracle uses it after read-only source validation; the full-system
 oracle installs through the service. Scratch preparation must succeed before
 the first GPT write. The optical/USB scratch-exhaustion oracle constrains
 the live formatter's private staging tmpfs to 64 KiB, verifies that mount
@@ -1330,7 +1330,7 @@ ASCII digits: the codec admits nothing else and leaves the check digits
 to td-protector's recovery-key codec, which td-setup applies before it
 shows the key. Its value is zeroed on drop and never printed, and
 equality reads all 48 bytes without an early exit. The encoded message
-holding it is its sender's to zero; each receiver (td-setup and the QEMU
+holding it is its sender's to zero; each receiver (td-setup and the td-vmm
 oracle) zeroes every received payload with the codec's `scrub` after
 decoding it, successfully or not, and the service zeroes every request
 it reads the same way.
@@ -1934,13 +1934,13 @@ and then `TD-PRIMARY-PROFILE-READY NAME` on stderr after account readback
 and home preparation; stdout contains only the home path. Installed-boot
 oracles require the home line once, `created` on a new machine and
 `present` on a kept one.
-The full-system QEMU installer selects `alice` from the verified ISO payload
+The full-system td-vmm installer selects `alice` from the verified ISO payload
 before formatting and requires exactly one matching marker on every installed
 boot, with the home line; its application boot, which runs to a clean
 shutdown, must also have every compositor session's clock name
 Europe/London, the zone it chose. This covers persistence across media
 removal and repeated boots.
-The stock QEMU boot instead requires exactly one `tester` profile marker,
+The stock td-vmm boot instead requires exactly one `tester` profile marker,
 covering the branch with no saved username. This does not add a live account
 rename, migrate another home, enroll a PIN or provide the wizard's
 destructive authorization.
@@ -2023,7 +2023,7 @@ newline-terminated name at `@var/lib/td/timezone`; its parent
 directories are mode 0755. Omitting the option leaves that file absent.
 The deployment-owned optional persistent `/etc/timezone` link points to
 `/var/lib/td/timezone`, so deployment updates preserve the choice and
-first boot does not overwrite it. The QEMU installation oracle selects
+first boot does not overwrite it. The td-vmm installation oracle selects
 `Europe/London` and verifies the file after formatting and on both cold
 boots with the installation media removed. The full-system oracle also
 requires mail, news and Firefox startup evidence and clean guest
@@ -2090,7 +2090,7 @@ activates. It replaces only a valid saved name, so repair keeps this
 recovery and has no in-system UI. The saved account and hostname
 activate at boot. The installer sets them up; a user-facing recovery
 flow remains to be implemented, and no root path exists for it: root has
-no login (`applications/privilege-separation.md#elevation`). The QEMU
+no login (`applications/privilege-separation.md#elevation`). The td-vmm
 installer selects `td-vm-installed`, checks its saved bytes alongside
 timezone state, and requires activation on both full-system cold boots
 and the additional application-evidence boot. Unit tests retain the same
@@ -2142,7 +2142,7 @@ not discover `/etc/zoneinfo` automatically.
    existing direct-kernel oracle as a separate test.
 3. Implement deterministic hybrid media composition and the read-only live
    boot profile. Boot the same artifact as optical media and USB mass
-   storage, without QEMU `-kernel` or a supplied initrd.
+   storage, without a host-supplied kernel or initramfs.
 4. Add validated persistent machine configuration and its installed-profile
    consumers, including volume discovery across selector and deployment
    boots. Test settings retention across a deployment update.
@@ -2151,7 +2151,7 @@ not discover `/etc/zoneinfo` automatically.
    installation media, in-use targets, stale identities, unsupported
    destinations and invalid plans without modifying their bytes. The
    service opens its consent channel within this increment, proven by the
-   full-system QEMU oracle driving it as both peers; td-authd's intake and
+   full-system td-vmm oracle driving it as both peers; td-authd's intake and
    the compositor's presentation are proven end to end in increment 6.
 6. Add the native wizard, target recipe and live startup integration. Use
    native compositor tests for navigation, rendering, input, errors and
@@ -2303,7 +2303,7 @@ selected device and retain its claim through destructive execution;
 This advisory CLI does not activate the service or provide that admission,
 consent, source verification, scratch or payload-fit checks.
 
-The QEMU host requires exactly its available target in the initial report,
+The host harness requires exactly its available target in the initial report,
 with the same complete identity as inventory, and no candidates while a
 whole-disk claim or mounted system partition holds the target busy.
 For writable fixture targets at least 6 GiB in size, the guest also runs
@@ -2344,7 +2344,7 @@ write authority, does not authenticate the deployment or settings, and is
 not a replacement for the service's retained claim and installer confirmation.
 An unmounted installation medium can pass the candidate filter; the
 service retains and excludes source backing storage itself.
-The disposable optical/USB QEMU installer constructs a canonical plan from
+The disposable optical/USB td-vmm installer constructs a canonical plan from
 guest sysfs for its available target and runs the shipped command before
 formatting. It requires an exact success report, refusal of a changed disk
 sequence without a success report, refusal of a mounted target, and
@@ -2372,7 +2372,7 @@ opened descriptor's device number is reasserted but cannot change for that
 inode. Physical hotplug is not prevented, and a change restored before
 recheck is undetectable.
 The command does not replace the service's source mount and claim lifetime.
-The QEMU fixture requires the exact report, a changed digest
+The td-vmm fixture requires the exact report, a changed digest
 refusal, and a mounted disk refusal with unchanged target canaries. A
 test-only validator also attempts an exclusive open during source
 validation and must receive EBUSY; this pins the overlap, rather than only
@@ -2432,7 +2432,7 @@ of the step add update, rollback and recovery. Use
 
 ## Installer-oracle failure diagnostics
 
-The small and full-system QEMU oracles keep their exact requirement that
+The small and full-system td-vmm oracles keep their exact requirement that
 selector volume binding precede deployment selection. On a binding failure,
 they report the retained line/byte counts, the first binding and
 selection line offsets, and up to eight lines containing binding or

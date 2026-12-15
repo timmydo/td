@@ -1020,7 +1020,7 @@ prints `TD-TERM-CLIPBOARD-SENT bytes=7` only after it has written the exact
 transfer delimiter. Normal boots retain ordinary repeat behavior and execute
 none of the proof scan.
 
-The image's fixed QEMU flow focuses td-term, waits for its focus marker,
+The image's fixed td-vmm flow focuses td-term, waits for its focus marker,
 clears the screen, physically types `Welcome`, and waits for the target
 marker naming the live viewport's settled grid and cell coordinates. It
 selects those cells, waits for their highlighted frame to become visible,
@@ -1028,7 +1028,7 @@ then injects the copy chord and waits for the exact seven-byte source marker.
 Firefox browser chrome must first report that its URL bar is focused after
 the physical focus and `Control+L` sequence. One continuous bounded chrome
 session stays live after that acknowledgement, admits the physical paste
-chord, and permits one through four events to tolerate bounded TCG key-repeat
+chord, and permits one through four events to tolerate bounded key-repeat
 timing. If the first command boundary exposes only empty paste data while the
 selected URL remains unchanged, one exact guest marker admits one retry
 command. Across the at most eight events, every nonempty value must be the
@@ -1041,11 +1041,11 @@ command; there is no timing sleep or success before an unobserved chord. The
 image proof requires both td-term records, so neither source admission alone
 nor a synthetic chrome assignment can pass it.
 
-The same token-gated QMP session continues from the clipboard acknowledgement
+The same token-gated input sequence continues from the clipboard acknowledgement
 to the authenticated page's fixed download link. Firefox content validates and
 focuses that link before td-jail emits the arm marker; only then does the host
 send one Enter chord through the ordinary keyboard path. The page records one
-through four trusted key events under TCG, suppresses every default action
+through four trusted key events, suppresses every default action
 after the first, and requires exactly one trusted link activation. A later
 physical Shift keyup terminates that command, so success cannot precede a
 delayed repeat. This compositor input evidence is necessary but not
@@ -1070,7 +1070,7 @@ rather than selectable UI; selecting richer filter semantics remains a typed
 refusal. The portal reports its presented frame only after the private
 manager acknowledgement, keyboard enter, the compositor's sizing configure
 drawn, and that frame's shm release and frame callback. At that
-boundary the host captures the virtio display through QMP, requires the
+boundary the host captures the framebuffer through td-vmm's screen socket, requires the
 centred portal client geometry and chooser background, panel and
 selected-row palette, and reconstructs the client XRGB bytes from that
 rectangle to match the portal's announced checksum. Only that pixel proof

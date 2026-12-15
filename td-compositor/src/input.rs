@@ -6222,9 +6222,7 @@ mod tests {
         assert_eq!(runtime.lock().unwrap().keyboard_snapshot(), before);
     }
 
-    /// One axis of QEMU's `virtio-tablet-pci`, which reports 0..=32767 and is
-    /// the device the image attaches. `value` is where the kernel says it is
-    /// now.
+    /// One absolute axis. The td-vmm tablet spans 0..=32767.
     fn axis(value: i32, minimum: i32, maximum: i32) -> sys::AbsInfo {
         sys::AbsInfo {
             value,

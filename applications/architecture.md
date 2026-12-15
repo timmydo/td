@@ -198,12 +198,12 @@ console=yes
 ```
 
 The image's concrete table additionally orders `portal-evidence` after the
-QEMU-only TLS setup one-shot (without requiring it), as it orders every
+test-only TLS setup one-shot (without requiring it), as it orders every
 exact-line evidence unit. On its failure path that one-shot still writes to
 the shared console without line framing (`set -eu`'s shell diagnostics,
 td-netd or td-test-https errors); waiting for it to settle lets td-svc's
 single-write `portal-evidence:` prefix remain an exact attributable line.
-The edges stay until QEMU evidence shows they can go. This edge does not
+The edges stay until guest evidence shows they can go. This edge does not
 couple portal health to TLS.
 
 `busd` needs its broker-owned `/run/td-bus/1000` runtime, published by
@@ -235,7 +235,7 @@ whose caller-derived handle receives a directed denial
 unsupported-portals check checks that each unsupported portal is
 unpublished and refuses; td-svc discards readiness output, so
 `portal-evidence` repeats the same bounded exchanges through its
-captured service log and `console=yes` for QEMU. Readiness therefore
+captured service log and `console=yes` for td-vmm. Readiness therefore
 depends on those five portals staying unimplemented: whoever implements
 one must drop it from the probe's roster in the same change, or the
 daemon never comes ready. Firefox is ordered after `portal` but does not

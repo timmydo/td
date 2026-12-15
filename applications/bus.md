@@ -1790,7 +1790,7 @@ a broken image rather than a running machine someone else can push over.
 The marker is evidence and not a verdict.
 
 The residual is named rather than left implied: a broker that passes in
-QEMU and fails only on a particular machine leaves that deployment
+td-vmm and fails only on a particular machine leaves that deployment
 marked SUCCESSFUL. Nothing recovers it either, because the failure mode
 is a readiness probe that never succeeds, which sets the phase and leaves
 the process running where `restart=` cannot see it. Applications on such

@@ -27,7 +27,7 @@ packaged selftest, boot oracle — with **network never in the gate**.
    the ordinary recipe gate.
 3. **Jail**: the three seccomp layers of `applications/jail.md`, source
    invariants pinning the parent-death/containment ordering and a
-   behavioral parent-death regression, plus in-QEMU assertions from
+   behavioral parent-death regression, plus in-guest assertions from
    *inside* a jail — `getuid()==1000`, `/proc/1/exe` is td-jail, host
    processes absent, `/app`, `/usr`, and `/etc` reject writes,
    `/td/store` and the target-root `/etc` sentinels absent, `/dev/fb0`
@@ -58,7 +58,7 @@ packaged selftest, boot oracle — with **network never in the gate**.
    body, and the pure dialog model's grant confinement. A live socket-pair
    compositor supplies the exact registry and keymap descriptor, consumes the
    real shared-memory frame, injects a physical key, and observes the selected
-   guest URI after the dismissal handshake. The full-system QEMU oracle then
+   guest URI after the dismissal handshake. The full-system td-vmm oracle then
    drives Firefox's native Open File command, matches the portal's
    presented-frame dimensions and checksum to the captured modal pixels,
    accepts the selected file physically, and validates the exact resulting
@@ -68,7 +68,7 @@ packaged selftest, boot oracle — with **network never in the gate**.
    unconfined identity, pid-reuse and start-time rejection,
    nested-mount-namespace attribution, screenshot pixel and PNG hashes, and
    inhibitor acquire/readback/release/crash-cleanup.
-6. **The offline QEMU oracle — the centrepiece.** Its synthetic
+6. **The offline system boot on td-vmm.** Its synthetic
    static/empty-runtime jail and first-pixel fixture is lower-level host
    regression coverage with no `/bin` name, service, application-registry
    row or launcher role in the system image. Its executable personality
@@ -77,7 +77,7 @@ packaged selftest, boot oracle — with **network never in the gate**.
    runtime (`applications/updates.md#flathub-applications`), exposes it
    through td-authd's argv[0] launch of td-jail, and under the oracle's
    token starts it under supervision on a fixed document served by the
-   guest-local HTTPS fixture. An exact QEMU kernel token selects a fresh
+   guest-local HTTPS fixture. An exact autotest kernel token selects a fresh
    `/run`-backed automation profile and the document; ordinary boots
    retain Firefox's own profile and first-run flow. `td-compositor`
    publishes its private observation endpoint only after a surface
@@ -113,8 +113,8 @@ packaged selftest, boot oracle — with **network never in the gate**.
    error-document URI, empty document, malformed reply or failed session
    cleanup drops the marker. This test remains operator-run because
    upstream reachability is not a reproducible build input. The ordinary
-   headless system oracle's NIC carries its applications' fetch from the
-   host's feed; its evidence does not depend on public reachability. The
+   headless system oracle fetches its applications from a private feed
+   guest. Its evidence does not depend on public reachability. The
    evidence unit is not a dependency of `bootsuccess`, so user-owned
    state cannot decrement the deployment attempt counter. The
    application has no terminal or console descriptor with which to forge
@@ -290,7 +290,7 @@ and image commits — showing:
    This complements rather than replaces the local origin: the local
    page is deterministic framebuffer and private-NSS evidence, while the
    public page proves the shared-network jail, resolver and public NSS
-   trust path. The interactive `td-recipe-eval run` path uses td-vmm’s
+   trust path. The interactive `td-recipe-eval run` path uses td-vmm's
    user network, so a normal Firefox session can
    browse. Its guest-initiated reach includes the operator host and LAN;
    it adds no host-to-guest forwarding surface;
@@ -314,7 +314,7 @@ and image commits — showing:
    input. Only that ordered click admits the key, wheel, and right-click
    frames. Each post-injection Marionette script waits at most twenty
    seconds for its event state within the probe's enclosing sixty-second
-   deadline. Under TCG the guest can observe bounded repeats even though
+   deadline. The guest can observe bounded repeats even though
    the host sends one acknowledged key-down/key-up command, so Firefox
    accepts one through four `x` characters and refuses zero, another
    character, or a fifth. It then requires pointer motion, input event,
@@ -328,7 +328,7 @@ and image commits — showing:
    Exact line parsers require every staged marker, a kernel record on a
    line's end aside, and the guest greeter cannot finish the
    input-enabled boot before the final atomic completion record. Other
-   boots expose no QMP socket or Marionette input probe. td-term
+   boots omit the Marionette input probe. td-term
    supplies a bounded core data-device source: pointer drag selects and
    visibly inverts cells, `Control+Shift+C` offers three text MIME
    types, and a socket-backed SCM_RIGHTS regression receives the exact
@@ -375,7 +375,7 @@ and image commits — showing:
    authenticated guest-local HTTPS document exposes one fixed download link.
    A bounded content-context probe verifies its exact URL and filename, focuses
    it, and admits one real emulated Enter key only after publishing an arm
-   marker. It accepts one through four trusted key events under TCG, suppresses
+   marker. It accepts one through four trusted key events, suppresses
    every default action after the first, and requires exactly one trusted link
    activation. A following physical Shift keyup is the ordered command boundary,
    so delayed repeats are observed before success. The volatile Firefox
@@ -406,8 +406,8 @@ and image commits — showing:
    command without a DOM picker call or synthetic file assignment. The oracle
    accepts only the exact broker-derived Request path and a presentation
    record sized to the compositor's centred dialog client, 960x562 at
-   (160,141) on the 1280x800 output. It captures that virtio display through
-   QMP, requires that client rectangle, the chooser's
+   (160,141) on the 1280x800 output. It captures the framebuffer through
+   td-vmm's screen socket, requires that client rectangle, the chooser's
    background, panel and selected-row palette with bounded pixel counts, and
    recomputes the portal's FNV checksum from that exact client rectangle.
    Only then does it inject Enter. The root-owned input oracle waits for the
@@ -450,7 +450,7 @@ and image commits — showing:
     checks does the unit print
     `TD-FIREFOX-SOAK-OK minimum-seconds=300 navigations=31` and atomically
     replace the staging record with the completion the greeter accepts. The
-    host QEMU oracle requires that exact line, a kernel record on its end
+    host td-vmm oracle requires that exact line, a kernel record on its end
     aside. A fake-clock wire transcript
     permanently checks all 31 alternating commands, their IDs, content
     validations, ten-second schedule, five-minute floor, and cleanup without
@@ -487,7 +487,7 @@ and image commits — showing:
     `--probe-kill-reaps`, on the unprivileged health leg beside
     the transition probe, and like that one it runs on every boot rather
     than only an autotest one. (The seccomp leg beside them does not: it is
-    gated on a fixture staged only into the QEMU image.) It builds a real
+    gated on a fixture staged only into the td-vmm image.) It builds a real
     instance through the same `start_probe_instance` `--probe-transition`
     uses, so this is not a second, easier transition; stage 2 comes up as
     PID 1 with both `applications/jail.md` liveness mechanisms armed and
@@ -530,16 +530,15 @@ and image commits — showing:
     seconds at quarter gain followed by 500 ms at 0.001 gain on its exact 48 kHz
     audio clock, and records completion and closure before the input probe
     succeeds. The sub-oracle-floor tail keeps cubeb producing past td-audio's
-    negotiated working target and 170 ms HDA ring before stream destruction
+    negotiated working target and playback ring before stream destruction
     can discard an accepted tone tail. The working target is never negotiated
     below that selected ring. The guest schedule is not playback evidence.
-    That boot alone replaces the host-silent QEMU backend with an exact 48 kHz
-    stereo S16 WAV sink. That proof-only codec disables QEMU's emulated
-    gain/mute mixer, so the measured level is the playback daemon's alone
-    (`applications/audio.md#reaching-the-hardware`, "The card's mixer");
-    the guest still crosses the emulated HDA PCM transport. After clean
-    VM exit finalises the header, the host refuses a missing,
-    nonregular, malformed or over-512-MiB capture, derives the live
+    That boot alone uses td-vmm's `--sound PATH` to capture 48 kHz
+    stereo S16 PCM. The guest drives the virtio-snd playback device.
+    It has no hardware mixer, so the measured level is the playback
+    daemon's alone. td-vmm updates both WAV sizes
+    after each completed period. After clean exit the host refuses a missing,
+    nonregular, malformed or over-768-MiB capture, derives the live
     ceiling from the selected timeout plus margin, and refuses a timeout
     needing more than that absolute bound before launch. It streams
     across the bounded boot-time silence, retains only the bounded
@@ -551,17 +550,17 @@ and image commits — showing:
     shared-frequency sine over those windows. Each channel must retain
     mean correlation of at least 0.85, with no more than seven sub-0.9
     windows in no more than two contiguous runs. Window-local phase
-    therefore tolerates the measured bounded HDA startup and recovery
+    therefore tolerates the measured bounded playback startup and recovery
     regions without mistaking them for silence or requiring one phase
     across a device restart. Half-window overlap makes repeated
     boundary-aligned phase resets cross too many measured windows or
     runs; the shared frequency, energy, quiet-run and correlation checks
     still reject an unrelated or intermittent signal. The bounded fit
-    admits the emulated HDA/WAV clock's measured rate difference. The
+    admits small differences in playback clock rates. The
     guest evidence alone could pass with a dead audio transport and
     non-silence alone could pass on noise; requiring both ties Firefox's
     trusted Web Audio action through cubeb, the jailed Pulse socket,
-    `td-audio`, ALSA, HDA and QEMU to the recorded waveform. Ordinary
+    `td-audio`, ALSA and virtio-snd to the recorded waveform. Ordinary
     boots and the interactive runner retain the host-silent backend;
 14. **unsupported portals unavailable.** The same unprivileged live
     portal client uses `Properties.Get(interface, "version")` and `GetAll`
@@ -576,7 +575,7 @@ and image commits — showing:
     byte-checks live portal introspection and requires all five interfaces to
     be absent. A method return, extra error argument, other sender, other
     error, missing reply, or transport failure prevents the marker and fails
-    every validated QEMU boot. This proves the service reports those
+    every validated td-vmm boot. This proves the service reports those
     capability-bearing interfaces unavailable instead of handing an
     application a fake PipeWire, input-control, camera, secret, or print
     result.

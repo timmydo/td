@@ -1925,7 +1925,7 @@ The compositor's existing `status`, `install`, `update` and `remove`
 requests name a runtime by its compiled td name and reach this operation
 through request `24`. `delete-data` refuses for a runtime. Runtime names
 are reserved: an application registry containing one is rejected. Root's
-own units may also run it, including the QEMU status oracles.
+own units may also run it, including the VM status oracles.
 
 ## Application requests
 

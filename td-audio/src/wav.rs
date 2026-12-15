@@ -1,11 +1,11 @@
 //! RIFF/WAVE, written and read, and the oracle applications/audio.md's fourth test level needs.
 //!
-//! applications/audio.md's headless testing ladder ends at QEMU's `-audiodev wav` backend: play a
-//! deterministic tone, terminate so the WAV header finalises, then assert rate,
+//! applications/audio.md's headless testing ladder ends at td-vmm's `--sound PATH` capture. Play a
+//! deterministic tone, wait for the guest to exit, then assert rate,
 //! duration, non-silence and correlation with the expected waveform. That last
 //! step is the interesting one — a check for "the file is not all zeroes" passes
 //! on noise, and a check for an exact byte match fails on any resampling or
-//! mixing QEMU does on the way out. Correlation is the assertion that survives
+//! mixing in the playback path. Correlation is the assertion that survives
 //! both.
 //!
 //! The writer exists so the tone fixture can be exercised on a machine with no
@@ -124,7 +124,7 @@ fn le_u16(bytes: &[u8], at: usize) -> io::Result<u16> {
 
 /// Parse a 16-bit PCM WAVE file.
 ///
-/// Chunks are walked rather than assumed at fixed offsets: QEMU's `wav` backend
+/// Chunks are walked rather than assumed at fixed offsets: td-vmm
 /// writes the canonical layout, but a `LIST` chunk between `fmt ` and `data` is
 /// legal and common enough that a parser which assumes byte 44 is data will one
 /// day read a chunk header as audio and report a loud click.

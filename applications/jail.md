@@ -114,7 +114,7 @@ sessions and the first Firefox ready timeout that can elapse before the
 evidence unit starts. Deployment success does not depend on Firefox or its
 mutable state. Once deployment health has finished, missing evidence or
 completion releases the greeter when that complete bounded allowance expires,
-so QEMU reports the missing marker instead of waiting for the full boot
+so td-vmm reports the missing marker instead of waiting for the full boot
 ceiling. Firefox receives null stdout and stderr from td-jail, so it cannot
 forge the console marker. Confinement failures instead use phase-specific
 exits 70--74
@@ -834,7 +834,7 @@ the two ioctls the truncation *is* the point.
    This is where `ptrace` and `TIOCSTI` get proved, since safe td code
    cannot issue them; it is why the probe is a C-side test binary rather
    than a `cfg`-gated widening of `sys.rs`.
-3. The **QEMU boot oracle** builds that helper-only recipe, rather than the
+3. The **td-vmm boot oracle** builds that helper-only recipe, rather than the
    host-policy smoke-test recipe, and runs the probe on the booted image,
    because layer 1 proves the program and layer 2 proves *a* kernel
    loaded it — only the target kernel proves the pinned config supports
@@ -861,16 +861,15 @@ the two ioctls the truncation *is* the point.
    and carries the entry path after `--launch`, cannot substitute for
    any of them. The x32 record must carry a distinct child pid. Only
    that complete variant enables kernel audit and raises its backlog;
-   every other QEMU proof boot passes `audit=0`, because the compiled
+   every other td-vmm proof boot passes `audit=0`, because the compiled
    but nominally disabled audit subsystem can still print unconditional
-   seccomp-kill records if it is initialized. The HDA-authoritative
+   seccomp-kill records if it is initialized. The audio capture
    physical-input boot and ordinary application filters retain flags
    zero. The audit variant reserves an 8 MiB kernel log, disables printk
    rate limiting, and keeps notice-level audit records in that ring
    while suppressing them on the emulated serial console. Warnings
-   remain visible. Kernel audit work measurably perturbs QEMU's HDA
-   timing under TCG even with that serial suppression, so the audit
-   variant repeats the complete real input workload and five-minute soak
+   remain visible. To keep audit overhead out of the audio check,
+   the audit variant repeats the complete real input workload and five-minute soak
    with the host-silent audio backend; the preceding audit-off
    physical-input boot remains the waveform authority. A root-only
    helper queues distinct begin and end seccomp records through the same
@@ -907,7 +906,7 @@ and a corrupted-jump or wrong-length program must be refused before
 `seccomp(2)`. A build host that inherited no-new-privileges but no filter may
 skip only that impossible negative leg. If it already has a seccomp filter,
 the probe validates the bounded artifact but skips host behavior: filters
-stack and the outer policy could change any result. The QEMU invocation passes
+stack and the outer policy could change any result. The td-vmm invocation passes
 no allowance, requires both states to begin at zero, and always runs the exact
 behavior checks on the target kernel.
 
@@ -1014,7 +1013,7 @@ probe installs each exported program through witnesses: `getppid` and
 `FIONREAD` on a socket succeed on any kernel without the filter, so
 their refusal can only be the filter's, `memfd_create` tells mail's
 program from the others, and `fdatasync` on no descriptor answers
-`EBADF` under each, as any kernel does. It starts a thread under each. The QEMU leg runs that on the
+`EBADF` under each, as any kernel does. It starts a thread under each. The td-vmm leg runs that on the
 target kernel with no allowance for inherited confinement, as part of
 `TD-JAIL-SECCOMP-PROBE-OK`; `td-jail-test` also runs it, and skips it as
 it does the standard program's when its build is already confined. A

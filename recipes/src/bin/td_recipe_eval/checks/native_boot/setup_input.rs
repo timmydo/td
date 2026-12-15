@@ -15,10 +15,10 @@ use std::time::{Duration, Instant};
 use std::{fs::File, os::unix::net::UnixDatagram, time::SystemTime};
 use td_engine::allocation::Alloc;
 
-/// How long a state may take to follow its key, or the ready marker, under
-/// TCG: a review reads the medium's deployment, the rest is one frame.
+/// How long a state may take to follow its key or the ready marker.
+/// Review reads the medium's deployment. Other steps need one frame.
 pub(crate) const STEP_TIMEOUT: Duration = Duration::from_secs(300);
-/// How long a consented installation may take under TCG, until the
+/// How long a consented installation may take until the
 /// compositor says it finished.
 pub(crate) const INSTALL_TIMEOUT: Duration = Duration::from_secs(1800);
 

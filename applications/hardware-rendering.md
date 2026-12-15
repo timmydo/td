@@ -19,7 +19,7 @@ The compositor reaches the GPU only through code td writes:
    compute kernels submitted through amdgpu.
 
 The CPU path is permanent. It serves every GPU td has no backend for,
-QEMU, a GPU reset, and a desktop with no network or no Flathub.
+td-vmm, a GPU reset, and a desktop with no network or no Flathub.
 
 **The compositor never waits on a client.** A GPU buffer becomes
 eligible for display only when its fence has signalled. A fence-waiter
@@ -104,7 +104,7 @@ in its commit message:
   - a fence that never signals;
   - a client that renders into a buffer again after committing it.
 
-  QEMU claims this through `native-boot-dmabuf` ("Testing"), and each
+  The VM checks this through `native-boot-dmabuf` ("Testing"), and each
   later increment that adds a placement claims it again.
 
 ## The software-phase seams
@@ -236,7 +236,7 @@ The DRM/KMS output backend's MAPPING half: the swap chain's two buffers
 are dumb buffers at the chosen mode's size, mapped through `mmap`, which
 is a rostered, confined surface with a region type owning its unmap —
 `unsafe/td-compositor.md` records it against the shape budgeted there.
-The QEMU boot check asserts that the stride frames are rendered at
+The td-vmm boot check asserts that the stride frames are rendered at
 covers the output's width.
 
 The DRM/KMS output backend's MODESET half: the backend takes DRM
@@ -484,7 +484,7 @@ The grant takes effect only when all of these hold at launch:
 - the application's GL extension is admitted.
 
 The roster is amdgpu alone, because the argument below has been made
-only for amdgpu. Adding a driver (i915 on the T430s, virtio-gpu in QEMU)
+only for amdgpu. Adding a driver (i915 on the T430s, virtio-gpu on a machine that exposes it)
 means making that argument for it.
 
 `engine/src/render_node.rs` checks the hardware part of the grant.
@@ -595,7 +595,7 @@ from the legacy `wl_drm`, which td never advertises.
   is not advertised and clients use shm.
 - **The test mode.** A boot whose kernel command line carries both
   `td.autotest=1` and `td.vgem-dmabuf=1` names vgem's render node
-  instead, found by name and never opened, so a QEMU check can run
+  instead, found by name and never opened, so a td-vmm check can run
   without a GPU ("Kernel", "Testing"). The compositor reads the command
   line once at start; either word alone is a normal boot. Only
   `native-boot-dmabuf` appends the word, beside the autotest token.
@@ -737,7 +737,7 @@ keeps one reference-counted handle per dmabuf.
 **The backend is atomic.** Every change it makes to the screen is an
 `ATOMIC` commit; the legacy `SETCRTC` and `PAGE_FLIP` are not on the
 roster. The atomic backend lands only once it is proven on every machine
-the compositor drives, not only in QEMU: amdgpu on both targets and on
+the compositor drives, not only in td-vmm: amdgpu on both targets and on
 the Cezanne desktop, i915 on the T430s, virtio-gpu, and simpledrm; the
 landing's commit message records which. The KMS marker says `atomic=1`
 and names the primary and cursor planes the commits drive, so a machine
@@ -1120,11 +1120,11 @@ firmware is pinned.
 - **New, if admitted.** `CGROUP_DMEM` would be a new enable, if its
   evaluation admits it ("Device memory").
 
-QEMU runs without VirGL, so no GPU-rendering claim rests on QEMU.
+td-vmm exposes a framebuffer. Its tests cannot establish GPU acceleration.
 
 ## Testing
 
-- **QEMU.** `native-boot-dmabuf`, a step of the integration tier
+- **td-vmm.** `native-boot-dmabuf`, a step of the integration tier
   (`INTEGRATION.md`), boots the persistent system under td-vmm with
   `td.autotest=1 td.vgem-dmabuf=1`, so the compositor names vgem's render
   node. The test client, `td-dmabuf-probe` (`td-dmabuf-probe/DESIGN.md`),
@@ -1185,8 +1185,8 @@ Each increment is independently landable and green:
    the leases and the `device_bytes` ceilings, with nothing advertised.
 3. Add the copy helper, `wl_surface.set_opaque_region` and
    `zwp_linux_dmabuf_v1` version 4 with linear formats.
-   - QEMU tests this through vgem.
-   - It meets the hostile-client item in QEMU.
+   - td-vmm tests this through vgem.
+   - It meets the hostile-client item in td-vmm.
 4. Admit the GL extension (amending `TRUST.md`), its jail mounts and
    library path, and the GPU environment profile. The extension is
    mounted only for a launch whose grant is in effect.

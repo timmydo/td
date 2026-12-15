@@ -7,7 +7,7 @@ contract.
 The probe is test-only. Its recipe builds a static binary that only the
 dmabuf boot check's disposable volume carries, at
 `/var/lib/td-test/td-dmabuf-probe`; no image ships it and nothing links
-it. It runs as root in a QEMU guest booted for the check.
+it. It runs as root in a td-vmm guest booted for the check.
 
 The crate `deny`s `unsafe_code`; `src/sys.rs` alone carries the
 module-level allowance, and its `unsafe` is this, every call through the

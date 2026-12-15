@@ -9,7 +9,7 @@ section of their own:
 | question | answer |
 |---|---|
 | curated set or open Flathub | **curated, built by recipes** — a Flathub application is a reviewed declaration (`applications/updates.md#flathub-applications`); there is no open repository |
-| performance gates | no metric targets yet; **QEMU is the only target until daily-usable** |
+| performance gates | no metric targets yet; use td-vmm for functional checks and real hardware for performance measurements |
 | filesystem-grant strictness | **per-package permission config**, Flatseal-shaped |
 | microphone | **stub the interface now**, implement later |
 | `.desktop` `Exec=` | **worth doing** — the bounded safe subset (`applications/architecture.md`) |

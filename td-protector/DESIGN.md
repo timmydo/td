@@ -1751,7 +1751,7 @@ with at least 1 KiB spare and both copies equal. It checks keyslot and
 reencryption growth bounds and drives the upgrade planner through both
 resilience modes and both protector shapes. Reencryption transitions use
 the library to change metadata only: this test proves header and planner
-compatibility, not data rewriting. The td-luks QEMU oracle owns actual
+compatibility, not data rewriting. The td-luks td-vmm oracle owns actual
 online rewriting, interruption, recovery and stock interoperability.
 Every final protector opens its slot and a wrong key is refused.
 

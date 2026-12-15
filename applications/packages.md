@@ -30,7 +30,7 @@ so packages ride it.
 - rolling an application back rolls the system back with it, which can
   undo an unrelated security fix;
 - the boot-attempt counter does **not** cover application execution: the
-  confined Firefox launch is independent QEMU evidence, so broken
+  confined Firefox launch is independent guest evidence, so broken
   application code or mutable application state cannot roll back the
   whole deployment;
 - every account on the machine gets the same set of applications, and
@@ -43,7 +43,7 @@ reviewed capacity landing**:
 | constant | today | capacity consequence |
 |---|---|---|
 | `td-boot/src/protocol.rs`'s `MIN_VOLUME_BYTES` | 5 GiB | three deployment-sized copies are transiently live during publish. The profiling policy permits 128 MiB of debug companions in each copy. The floor retains its existing capacity; actual non-debug payloads and Btrfs metadata plus `@var` must also fit. `td-install` enforces this as an admission floor, not a promise that every deployment fits; a larger update can still fail with `ENOSPC` while staging, before selectors change |
-| the QEMU oracle's `PERSISTENT_VOLUME_BYTES` / headroom | 14.375 GiB / 1 GiB, `copies = 3` | reserves 384 MiB for three ceiling-sized debug trees, nine GiB for three non-debug deployment copies, four GiB for application caches, and one GiB of Btrfs/headroom. The oracle separately asserts that this remains at or above target admission's 5 GiB floor |
+| the td-vmm oracle's `PERSISTENT_VOLUME_BYTES` / headroom | 14.375 GiB / 1 GiB, `copies = 3` | reserves 384 MiB for three ceiling-sized debug trees, nine GiB for three non-debug deployment copies, four GiB for application caches, and one GiB of Btrfs/headroom. The oracle separately asserts that this remains at or above target admission's 5 GiB floor |
 | `ESP_BYTES` | 512 MiB | **not** a problem — the ESP carries kernel and initramfs only. Named here because a reader would otherwise assume it is the partition that grows |
 
 The disk cost is therefore **2× the browser permanently and 3× across an
@@ -644,7 +644,7 @@ replacement; td-jail correctly treats the direct process exit as the end
 of the instance and reaps that survivor, so the replacement cannot
 become the supervised application. Disabling only that automatic restart
 keeps the direct process as lifecycle authority; an explicit safe-mode
-launch remains available. The repeated-volume QEMU sequence below is the
+launch remains available. The repeated-volume td-vmm sequence below is the
 regression. Firefox's resource section keeps the baseline's 1,024 tasks,
 scales its memory with the machine (`memory-high=1073741824 25%`,
 `memory-max=1879048192 35%`: a quarter and 35% of physical memory,
@@ -772,12 +772,12 @@ before it shows the Pulse policy's fixed ancestors refuse one, and writes a
 marker through the private volatile runtime bind. It does not execute imported
 Firefox bytes as a recipe tool.
 
-The independent target acceptance test is a headless QEMU boot of the built
+The independent target acceptance test is a headless td-vmm boot of the built
 system image. The image selects Firefox's declaration; the guest fetches
-the app and runtime from the host's feed
+the app and runtime from a private feed guest
 (`applications/updates.md#flathub-applications`), launches Firefox
 through td-authd's supervised start and the immutable application
-registry, and, only under the QEMU oracle's exact `td.autotest=1` kernel
+registry, and, only under the td-vmm oracle's exact `td.autotest=1` kernel
 token, passes it a fixed HTTPS document whose full-viewport background
 has equal solid panels of exact RGB `#ff00ff` on the left and `#00ff00`
 on the right. A trusted root one-shot mints an ephemeral CA and
@@ -814,7 +814,7 @@ schedule. This unauthenticated privileged channel is test
 machinery, not a product interface: neither `--marionette` nor the opt-in
 reaches an ordinary boot,
 the profile is volatile, and `td.autotest=1` remains supported only in the
-NIC-less or inbound-unreachable QEMU plans described below.
+isolated or inbound-unreachable td-vmm boots described below.
 The compositor considers only toplevels that asserted the exact
 `org.mozilla.firefox` XDG app id and surfaces in their bounded active
 subsurface trees only while every surface from the content leaf through the
@@ -910,7 +910,7 @@ unsettled wait fails the stage, and the guest input unit announces any stage it
 gives up on so the host ends the boot at once. Connection, protocol, parser,
 or later-stage failures therefore cannot be mistaken for successful URL-bar
 focus. The final privileged observation accepts
-one through four events from the paste command to tolerate bounded TCG repeat.
+one through four events from the paste command to tolerate bounded key repeat.
 If the first paste-command boundary exposes only empty paste data while leaving
 the selected URL unchanged, the guest emits one exact paste-retry gate and the
 host may inject `Control+V` once more.

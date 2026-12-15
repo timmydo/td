@@ -81,7 +81,7 @@ the work that is deferred:**
 | applied by | `td-boot publish` + reboot | `td-boot publish` + **reboot** | a pointer flip, no reboot |
 | verified by | manifest payload hashes | the same manifest | a content hash against the recipe graph |
 | rollback | `previous` selector, attempt counter | `previous` — so an application rollback is a **system** rollback, and can undo an unrelated security fix | repoint; state in `$HOME` untouched |
-| covered by the attempt counter | yes | **not application execution** — `bootsuccess` requires the terminal but not Firefox. Firefox has a separate readiness-gated evidence unit for QEMU, so broken application code or mutable per-app state cannot drive the counter down. Firefox's name resolves through the immutable application registry; the compositor receives the exact selected name as a service argument. The builder-authenticated launcher table is emitted but remains future table-driven discovery work | n/a |
+| covered by the attempt counter | yes | **not application execution** — `bootsuccess` requires the terminal but not Firefox. Firefox has a separate readiness-gated evidence unit for td-vmm, so broken application code or mutable per-app state cannot drive the counter down. Firefox's name resolves through the immutable application registry; the compositor receives the exact selected name as a service argument. The builder-authenticated launcher table is emitted but remains future table-driven discovery work | n/a |
 | frequency | td's cadence | td's cadence | upstream's, which for a browser is far higher |
 
 **What the deferred column needs** is a writable package root and a
@@ -170,7 +170,7 @@ its receipt, and writes the credential to td-mail's captured stdout pipe.
 Legacy `secret = "portal"` still selects the token-store credential by account
 name. Neither client needs a cryptography dependency. The portal logs receipt
 only after the same broker-authenticated connection acknowledges its one-use
-token. The unenrolled QEMU boot requires the exact supervised
+token. The unenrolled td-vmm boot requires the exact supervised
 `portal: TD-NOTEBOOK-WITHHELD app=mail name=main` refusal. This marker proves
 that an authenticated request released nothing, not why the notebook was
 unavailable. A receipt is liveness evidence, not authorization or cryptographic
@@ -244,7 +244,7 @@ prompt, including the remaining overall time when shown, before device I/O.
 The operation has one 120-second deadline, not a renewed per-step allowance.
 The exact PCR profile is SHA-256 PCR 7; measurements must be nonzero. This
 checks recorded platform state, not coverage of a particular boot chain.
-The stock direct-kernel QEMU path has no measured-deployment policy and
+The stock direct-kernel td-vmm path has no measured-deployment policy and
 remains unenrolled. Real-device timing is not established by VM fixtures.
 
 Enrollment rotates and atomically publishes the master and all credentials
@@ -1688,7 +1688,7 @@ the spec compiler and td-jail both apply: a `/td/store` runtime carries no
 declaration names. A runtime ref without an app ref is refused: no
 spec runs a `/td/store` application tree on a fetched runtime.
 
-**The QEMU oracles keep Firefox.** Most proofs of the jail, portals,
+**The td-vmm oracles keep Firefox.** Most proofs of the jail, portals,
 audio, input, seccomp and network run through the autostarted Firefox
 (`applications/testing.md`). Under the autotest token Firefox still
 starts at boot, and the install before it uses a host feed as transport,

@@ -3435,9 +3435,9 @@ pub(crate) fn run_audio(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), St
         println!("   [native-boot-audio] guest: {}", line.trim());
     }
     let ceiling = firefox_audio_capture_ceiling(boot_timeout())?;
-    let primary = verify_tone_capture(&primary_wav, ceiling, SWITCH_PRIMARY_MS, false)
+    let primary = verify_tone_capture(&primary_wav, ceiling, SWITCH_PRIMARY_MS)
         .map_err(|error| format!("the primary output, before the switch: {error}"))?;
-    let secondary = verify_tone_capture(&secondary_wav, ceiling, SWITCH_SECONDARY_MS, false)
+    let secondary = verify_tone_capture(&secondary_wav, ceiling, SWITCH_SECONDARY_MS)
         .map_err(|error| format!("the secondary output, after the switch: {error}"))?;
     let total = primary
         .evidence
@@ -3889,9 +3889,9 @@ pub(crate) fn run_audio_hotplug(runner: &RecipeCheckRunner, vmm: &Path) -> Resul
         println!("   [native-boot-audio-hotplug] guest: {}", line.trim());
     }
     let ceiling = firefox_audio_capture_ceiling(boot_timeout())?;
-    let primary = verify_tone_capture(&primary_wav, ceiling, HOTPLUG_FALLBACK_MS, false)
+    let primary = verify_tone_capture(&primary_wav, ceiling, HOTPLUG_FALLBACK_MS)
         .map_err(|error| format!("the fixed output, after the unplug: {error}"))?;
-    let secondary = verify_tone_capture(&secondary_wav, ceiling, HOTPLUG_RETURN_MS, false)
+    let secondary = verify_tone_capture(&secondary_wav, ceiling, HOTPLUG_RETURN_MS)
         .map_err(|error| format!("the returning output, after its return: {error}"))?;
     for (name, tone) in [("primary", &primary), ("secondary", &secondary)] {
         let evidence = &tone.evidence;
@@ -6115,7 +6115,7 @@ fn firefox_audio_capture_ceiling(timeout: Duration) -> Result<u64, String> {
 }
 
 fn verify_firefox_audio(path: &Path, ceiling: u64) -> Result<FirefoxAudioEvidence, String> {
-    verify_tone_capture(path, ceiling, FIREFOX_AUDIO_ACTIVE_MS, false).map(|tone| tone.evidence)
+    verify_tone_capture(path, ceiling, FIREFOX_AUDIO_ACTIVE_MS).map(|tone| tone.evidence)
 }
 
 /// A verified tone and where in its capture it was: the frames of its
@@ -6129,13 +6129,11 @@ struct ToneCapture {
 
 /// A WAV td-vmm captured holds one span of the 440 Hz tone, `active_ms` long
 /// within the inclusive bounds, and silence around it. The tone checks are
-/// Firefox's; only the span's length is the caller's, and whether td-vmm was
-/// `killed` before it could finish the header (`validate_wav_header`).
+/// shared with Firefox. The caller supplies the span's bounds.
 fn verify_tone_capture(
     path: &Path,
     ceiling: u64,
     active_ms: (u64, u64),
-    killed: bool,
 ) -> Result<ToneCapture, String> {
     let metadata = fs::symlink_metadata(path)
         .map_err(|error| format!("inspect {}: {error}", path.display()))?;
@@ -6154,7 +6152,7 @@ fn verify_tone_capture(
     let mut header = [0_u8; 44];
     file.read_exact(&mut header)
         .map_err(|error| format!("read {} header: {error}", path.display()))?;
-    let data_len = validate_wav_header(&header, metadata.len(), killed)?;
+    let data_len = validate_wav_header(&header, metadata.len())?;
 
     // A timeout-sized capture is hundreds of MiB because td-vmm writes silence
     // for the whole boot. Scan it in one fixed buffer, then seek back and retain
@@ -6231,7 +6229,7 @@ fn verify_tone_capture(
 
 #[cfg(test)]
 fn verify_firefox_audio_bytes(bytes: &[u8]) -> Result<FirefoxAudioEvidence, String> {
-    let data_len = validate_wav_header(bytes, bytes.len() as u64, false)?;
+    let data_len = validate_wav_header(bytes, bytes.len() as u64)?;
     let data = bytes
         .get(44..)
         .ok_or_else(|| "td-vmm WAV capture has no sample data".to_string())?;
@@ -6260,11 +6258,8 @@ fn verify_firefox_audio_bytes(bytes: &[u8]) -> Result<FirefoxAudioEvidence, Stri
     .map_err(|error| format!("{error}; {}", span.detail()))
 }
 
-/// The capture's data length, from a header that must be td-vmm's exact
-/// 48 kHz stereo S16 one. td-vmm writes the two sizes when it closes the file;
-/// a monitor this run `killed` first leaves the zeros it opened with, and then
-/// the file's own length, cut to whole frames, is what it wrote.
-fn validate_wav_header(bytes: &[u8], actual_file: u64, killed: bool) -> Result<usize, String> {
+/// td-vmm updates both sizes after each completed playback period.
+fn validate_wav_header(bytes: &[u8], actual_file: u64) -> Result<usize, String> {
     if bytes.get(..4) != Some(b"RIFF")
         || bytes.get(8..12) != Some(b"WAVE")
         || bytes.get(12..16) != Some(b"fmt ")
@@ -6272,12 +6267,7 @@ fn validate_wav_header(bytes: &[u8], actual_file: u64, killed: bool) -> Result<u
     {
         return Err("td-vmm WAV capture does not have the canonical RIFF/PCM layout".to_string());
     }
-    let unfinished = killed && wav_u32(bytes, 4)? == 0 && wav_u32(bytes, 40)? == 0;
-    let declared_file = if unfinished {
-        actual_file
-    } else {
-        u64::from(wav_u32(bytes, 4)?).saturating_add(8)
-    };
+    let declared_file = u64::from(wav_u32(bytes, 4)?).saturating_add(8);
     if declared_file != actual_file
         || wav_u32(bytes, 16)? != 16
         || wav_u16(bytes, 20)? != 1
@@ -6288,18 +6278,6 @@ fn validate_wav_header(bytes: &[u8], actual_file: u64, killed: bool) -> Result<u
         || wav_u16(bytes, 34)? != 16
     {
         return Err("td-vmm WAV capture is not exact 48 kHz stereo signed 16-bit PCM".to_string());
-    }
-    if killed && !unfinished {
-        return Err(
-            "td-vmm was killed before closing its WAV, which then keeps zero sizes, and this one \
-             has others"
-                .to_string(),
-        );
-    }
-    if unfinished {
-        let written = actual_file.saturating_sub(44);
-        return usize::try_from(written - written % 4)
-            .map_err(|_| "td-vmm WAV data length does not fit memory".to_string());
     }
     let data_len = usize::try_from(wav_u32(bytes, 40)?)
         .map_err(|_| "td-vmm WAV data length does not fit memory".to_string())?;
@@ -9290,84 +9268,31 @@ mod tests {
         let path = dir.path().join("primary.wav");
         fs::write(&path, synthetic_firefox_wave(440.0, 1_000)).unwrap();
         let primary =
-            verify_tone_capture(&path, MAX_AUDIO_CAPTURE_BYTES, SWITCH_PRIMARY_MS, false).unwrap();
+            verify_tone_capture(&path, MAX_AUDIO_CAPTURE_BYTES, SWITCH_PRIMARY_MS).unwrap();
         assert!((990..=1_000).contains(&primary.evidence.active_ms));
         assert_eq!(
             primary.first, 4_800,
             "the synthetic tone starts after 100 ms of silence"
         );
         let secondary =
-            verify_tone_capture(&path, MAX_AUDIO_CAPTURE_BYTES, SWITCH_SECONDARY_MS, false)
-                .unwrap_err();
+            verify_tone_capture(&path, MAX_AUDIO_CAPTURE_BYTES, SWITCH_SECONDARY_MS).unwrap_err();
         assert!(secondary.contains("outside 2300..=3800 ms"), "{secondary}");
         assert!(verify_firefox_audio(&path, MAX_AUDIO_CAPTURE_BYTES).is_ok());
         fs::write(&path, synthetic_firefox_wave(440.0, 3_000)).unwrap();
-        assert!(
-            verify_tone_capture(&path, MAX_AUDIO_CAPTURE_BYTES, SWITCH_SECONDARY_MS, false).is_ok()
-        );
+        assert!(verify_tone_capture(&path, MAX_AUDIO_CAPTURE_BYTES, SWITCH_SECONDARY_MS).is_ok());
         assert!(verify_firefox_audio(&path, MAX_AUDIO_CAPTURE_BYTES).is_err());
     }
 
-    /// td-vmm killed at the marker never writes its WAV's sizes: the header
-    /// keeps the zeros it opened with, and a write may stop mid-frame. That
-    /// capture reads as the file's whole frames, but only for a run that
-    /// killed td-vmm, and only with td-vmm's zeros; any other size, and every
-    /// format field, is still held exact.
     #[test]
-    fn a_capture_whose_monitor_was_killed_reads_as_written() {
-        let dir = crate::test_temp::TempDir::new("td-audio-killed").unwrap();
-        let path = dir.path().join("secondary.wav");
+    fn capture_sizes_must_match_the_completed_frames() {
         let mut wave = synthetic_firefox_wave(440.0, 3_000);
-        let finished = verify_tone_capture_bytes(&wave, false);
-        wave[4..8].fill(0);
+        let size = wave.len() as u64;
+        assert_eq!(validate_wav_header(&wave, size).unwrap() as u64, size - 44);
+        assert!(validate_wav_header(&wave, size + 2).is_err());
         wave[40..44].fill(0);
-        wave.extend_from_slice(&[1, 2]);
-        fs::write(&path, &wave).unwrap();
-        let killed =
-            verify_tone_capture(&path, MAX_AUDIO_CAPTURE_BYTES, SWITCH_SECONDARY_MS, true).unwrap();
-        assert_eq!(killed.evidence.active_ms, finished);
-        // A finished header is no killed td-vmm's.
-        let mut finished_wave = synthetic_firefox_wave(440.0, 3_000);
-        fs::write(&path, &finished_wave).unwrap();
-        let sized = verify_tone_capture(&path, MAX_AUDIO_CAPTURE_BYTES, SWITCH_SECONDARY_MS, true)
-            .unwrap_err();
-        assert!(sized.contains("zero sizes"), "{sized}");
-        // A killed monitor whose second output never played left a header alone.
-        finished_wave.truncate(44);
-        finished_wave[4..8].fill(0);
-        finished_wave[40..44].fill(0);
-        fs::write(&path, &finished_wave).unwrap();
-        assert!(
-            verify_tone_capture(&path, MAX_AUDIO_CAPTURE_BYTES, SWITCH_SECONDARY_MS, true).is_err()
-        );
-        let strict =
-            verify_tone_capture(&path, MAX_AUDIO_CAPTURE_BYTES, SWITCH_SECONDARY_MS, false)
-                .unwrap_err();
-        assert!(strict.contains("not exact 48 kHz"), "{strict}");
-        // One size left as td-vmm's zero and the other not is no killed
-        // capture, and a killed one must still be 48 kHz.
-        let mut half = wave.clone();
-        half[40..44].copy_from_slice(&4_u32.to_le_bytes());
-        fs::write(&path, &half).unwrap();
-        assert!(
-            verify_tone_capture(&path, MAX_AUDIO_CAPTURE_BYTES, SWITCH_SECONDARY_MS, true).is_err()
-        );
-        let mut slow = wave.clone();
-        slow[24..28].copy_from_slice(&44_100_u32.to_le_bytes());
-        fs::write(&path, &slow).unwrap();
-        let rate = verify_tone_capture(&path, MAX_AUDIO_CAPTURE_BYTES, SWITCH_SECONDARY_MS, true)
-            .unwrap_err();
-        assert!(rate.contains("not exact 48 kHz"), "{rate}");
-    }
-
-    fn verify_tone_capture_bytes(wave: &[u8], killed: bool) -> u64 {
-        let dir = crate::test_temp::TempDir::new("td-audio-finished").unwrap();
-        let path = dir.path().join("primary.wav");
-        fs::write(&path, wave).unwrap();
-        verify_tone_capture(&path, MAX_AUDIO_CAPTURE_BYTES, SWITCH_SECONDARY_MS, killed)
-            .unwrap()
-            .evidence
-            .active_ms
+        assert!(validate_wav_header(&wave, size).is_err());
+        wave[4..8].fill(0);
+        assert!(validate_wav_header(&wave, size).is_err());
     }
 
     fn synthetic_firefox_wave_signal(

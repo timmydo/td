@@ -108,7 +108,7 @@ trust boundary and lists every part; read it first.
   rendered by curl", and the extraction step Mozilla's own file would
   need does not exist here. PEM blocks are hand-parsed strictly; no host
   OpenSSL. Firefox brings its own NSS store regardless, and runtime NSS
-  databases stay runtime-owned. The QEMU Firefox HTTPS proof is the sole
+  databases stay runtime-owned. The Firefox boot HTTPS proof is the sole
   test-only extension to the closed synthetic `/etc` roster: under the
   exact autotest kernel token, a trusted service creates one ephemeral
   CA and one exact `Certificates.Install` policy under `/run`. `td-jail`

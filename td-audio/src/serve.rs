@@ -554,9 +554,8 @@ impl<S: AudioSink> Server<S> {
         // default prebuffer threshold is `target + 1 - minreq`, so a target
         // equal to the ring can start with no software frames left for the
         // next refill. The extra period leaves the captured Firefox stream's
-        // bounded `period + 1 - minreq` reserve. That protects HDA from one
-        // scheduling delay immediately after START under the one-vCPU TCG
-        // proof.
+        // bounded `period + 1 - minreq` reserve. The reserve covers a
+        // scheduling delay just after START in the audio boot test.
         let target_floor_frames = sink.buffer_frames().saturating_add(sink.period_frames());
         Ok(Self {
             admission,

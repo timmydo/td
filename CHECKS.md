@@ -372,7 +372,7 @@ borrows nothing.
 
 ## Forcing a full run
 
-The memo does not see the host — its qemu, kernel, or toolchain — so after
+The memo does not see the host — its KVM support, kernel, or toolchain — so after
 such a change, or when a recorded pass is in doubt, run everything:
 
 ```text
@@ -562,5 +562,5 @@ death td-builder did not signal: the kernel's OOM killer, a
 under `run-capped` (the process fails to allocate rather than being
 signalled), a signal from a terminal or another program, or a line lost
 because `~/.td` was absent or unwritable. The one td control-plane program
-not yet covered is `td-recipe-eval`, whose QEMU and check-runner teardown
+not yet covered is `td-recipe-eval`, whose VM and check-runner teardown
 still kill without a record.

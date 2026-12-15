@@ -59,7 +59,7 @@ sections; read it first.
   before a refused `chown`, and a wrong read-back refused) are watched
   on files the test owns. Its full-system evidence is
   `TOKEN-LOGIN.md`'s `native-login-system`.
-- The jailed fixture is the cgroup-placement evidence. Its QEMU marker is
+- The jailed fixture is the cgroup-placement evidence. Its td-vmm marker is
   withheld unless td-jail observes the active per-instance sibling leaf with
   the exact configured caps; that migration can succeed only when the
   td-login-started session entered the delegated subtree first.

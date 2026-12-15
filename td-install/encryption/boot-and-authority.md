@@ -36,7 +36,7 @@ stage, so deployment updates never change its release values.
 
 The [selector measurement prerequisite](../DESIGN.md#selector-deployment-measurement-prerequisite)
 records the verified deployment and exact handoff arguments in PCR 11
-when configured in the selector itself. The full-system QEMU oracle verifies
+when configured in the selector itself. The full-system td-vmm oracle verifies
 that PCR after kexec. Its direct-kernel entry remains host-trusted; it does
 not establish authenticated firmware entry, authorize updates, or enable any
 disk/application protector. PCR 11 alone cannot satisfy this boot contract.

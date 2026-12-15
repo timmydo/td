@@ -4605,7 +4605,7 @@ also stages both a CLI source repository and the GUI's bare `/review`
 repository under conversation state, exercises concurrent review accounts,
 read-only source and metadata, private scratch and home, trace exclusions,
 empty slot reuse, and refusal of a direct human td-jail launch. It prints
-the shared workspace marker only after success; the system QEMU
+the shared workspace marker only after success; the system td-vmm
 oracle requires that marker on each desktop oracle boot.
 
 The socket transport is shared with td-sandbox in

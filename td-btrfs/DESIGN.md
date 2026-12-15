@@ -192,5 +192,5 @@ same with the target-built binary. The format was cross-checked once,
 by hand, against btrfs-progs v7.0's `check --check-data-csum` and
 `restore` and against the 7.1 kernel mounting, writing and remounting
 td-btrfs images, formatting a block device in a guest, and an unclean
-stop; that record is in the landing commit, and the qemu integration
+stop; that record is in the landing commit, and the KVM integration
 oracles mount these volumes on every main run.

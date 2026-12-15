@@ -200,7 +200,7 @@ policy, never caller data. Its test interpreter executes the exact array
 over every rostered syscall and the argument-sensitive rules. A separate
 non-shipped C probe recipe, compiled in the Debian build root against td
 glibc, consumes a bounded serialized copy and checks the real kernel's
-errno and kill behavior on an unconstrained build host and in the QEMU
+errno and kill behavior on an unconstrained build host and in the td-vmm
 target fixture. Its standalone mode additionally forks an unconfined
 i386 exit(0) through int 0x80, requiring normal exit, then repeats that
 pointer-free call after installing the filter and requires SIGSYS. The
@@ -210,16 +210,18 @@ ordinary i386 code, and so this probe can prove the kill
 architecture before decoding syscall numbers. Only that exact standalone
 helper's i386-exit kill, beside its x32 kill, is excluded concurrent
 activity in the Firefox audit parser. It never counts toward Firefox's
-19-probe evidence set. QEMU builds that helper directly, so host-policy
+19-probe evidence set. The host harness builds that helper directly, so host-policy
 smoke tests cannot prevent the target oracle from booting. A host with
 no filter but inherited no-new-privileges may skip the impossible
 pre-install negative leg. One with an inherited filter validates the
 artifact but skips behavior because filters cannot be removed and the
 outer policy could alter results. The target invocation allows neither
-case and requires both initial states to be zero. QEMU copies both
-inputs into a root-owned, non-writable `/run` tree before dropping
-identity, gates guest health on the exact result, and recognizes only an
-exact marker line, a kernel record on its end aside. Reaper descendants
+case and requires both initial states to be zero. The host stages the probe on the
+disposable volume. The guest's `bootsuccess` unit copies the probe
+and exported filters into a root-owned, non-writable `/run` tree
+before dropping identity and gates guest health on the exact result.
+The host harness requires an exact console marker line, allowing a
+kernel record at its end. Reaper descendants
 require the installed restriction and filter readbacks too. The Firefox
 physical-input boot separately reuses the static helper after td-jail
 has installed the outer filter with its exact LOG flag. The helper
@@ -229,7 +231,7 @@ complete helper audit set between root-only begin/end records that
 traverse the same audit queue. It refuses audit loss anywhere in the
 bounded snapshot, plus kernel-log overrun or byte-ceiling truncation,
 malformed identities, wrong action classes, or any denial the compiled
-filter does not make before QEMU accepts the distinct Firefox audit
+filter does not make before the harness accepts the distinct Firefox audit
 marker. Exact returned errno remains the C helper's behavioral check
 because Linux masks action data out of the audit record.
 
@@ -282,7 +284,7 @@ unsandboxed same-uid process, which can replace its own state path
 during launch; that process already has direct authority over all
 application state. The volatile runtime bind carries the fixture's
 readiness socket across the otherwise-private `/run`; safe Rust on the
-host probes the per-application end before trusted QEMU evidence. Stage
+host probes the per-application end before trusted guest evidence. Stage
 2 performs the same mount/capability/filter readbacks before spawning
 the entry. Before stage 2 is released, stage 1 creates one direct child
 of the delegated `/sys/fs/cgroup/td-user-1000` root, writes and exactly
@@ -332,7 +334,7 @@ diagnostic writer through the application's final status. Spawn and
 post-spawn failures therefore still reach stage 1, while procfs denies
 the same-UID application access to PID 1's descriptors. A separate
 trusted unit probes the post-frame readiness socket before emitting the
-QEMU marker; it is not deployment-success authority. The application
+td-vmm marker; it is not deployment-success authority. The application
 inherits no descriptor through which it can emit the marker, flood the
 console, or alter terminal state. The readiness socket is same-UID
 evidence rather than an authenticated peer: another uid-1000 process can

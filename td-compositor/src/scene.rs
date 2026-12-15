@@ -4815,13 +4815,9 @@ pub struct Fraction {
 /// pixel, which is what makes both edges reachable — and it is the rounding
 /// that does the work rather than the clamp.
 ///
-/// The device is not the only thing quantising. Under QEMU the host pointer is
-/// scaled onto `0..=0x7fff` by an integer division that FLOORS, so the
-/// rightmost column of an 800-wide surface arrives as 32726 rather than 32767,
-/// and every other column arrives a shade low too. Flooring again here would
-/// turn "a shade low" into a whole pixel low almost everywhere and put the far
-/// edge permanently out of reach; rounding recovers the column the operator is
-/// actually on, the last one included.
+/// Even a producer that floors the scaled position must reach the last
+/// column. Column 799 of 800 can arrive as 32726 on a 0..=32767 axis.
+/// Flooring again loses a pixel, so round to the nearest column.
 ///
 /// A zero denominator answers 0 rather than dividing: it means the device
 /// declared no span, and the near edge is the only defensible reading of a
@@ -4834,7 +4830,7 @@ pub struct Fraction {
 /// resolutions any test samples would still pass.
 const _: () = assert!(
     MAX_UI_DIMENSION <= 16384,
-    "a wider output loses columns to QEMU's flooring; see `across`"
+    "a wider output loses columns to host coordinate flooring; see `across`"
 );
 
 pub(crate) fn across(fraction: Fraction, extent: usize) -> i32 {
@@ -8720,35 +8716,37 @@ mod tests {
         assert_eq!(across(tablet(999_999), 800), 799);
     }
 
-    /// The composed claim, and the one that decides whether the operator can
-    /// reach the right-hand column at all. QEMU scales the host pointer onto
-    /// `0..=0x7fff` with an integer division that FLOORS, so it never emits
-    /// 0x7fff and every column arrives a shade low. Flooring a second time here
-    /// would cost a pixel almost everywhere and the last column entirely, which
-    /// is the bug this whole increment is about — so every host column must
-    /// come back as itself.
+    /// Exercise the worst-case flooring producer, the viewer's nearest
+    /// coordinate and the boot test's upward rounding at its fixed width.
     #[test]
-    fn every_host_column_survives_qemus_own_scaling() {
-        // These five are SAMPLES of a property that is total over the
+    fn every_host_column_survives_pointer_scaling() {
+        // These are samples of a property that is total over the
         // supported range: the round trip returns every column exactly while
         // the width is at most 16384, which is `MAX_UI_DIMENSION`. That bound
         // is asserted beside `across` at compile time rather than here,
         // because raising it would cost a column at widths no sample names.
-        for extent in [640usize, 800, 1024, 1920, 3840] {
+        for extent in [640usize, 800, 1024, 1280, 1920, 3840] {
             for column in 0..extent {
-                let value = u32::try_from(column as u64 * 32767 / extent as u64).unwrap();
-                let landed = across(
-                    Fraction {
-                        numerator: value,
-                        denominator: 32767,
-                    },
-                    extent,
-                );
-                assert_eq!(
-                    landed,
-                    i32::try_from(column).unwrap(),
-                    "column {column} of {extent} left as {value} and came back as {landed}"
-                );
+                let check = |value: usize| {
+                    let value = u32::try_from(value).unwrap();
+                    let landed = across(
+                        Fraction {
+                            numerator: value,
+                            denominator: 32767,
+                        },
+                        extent,
+                    );
+                    assert_eq!(
+                        landed,
+                        i32::try_from(column).unwrap(),
+                        "column {column} of {extent} left as {value} and came back as {landed}"
+                    );
+                };
+                check(column * 32767 / extent);
+                check((column * 32767 + extent / 2) / extent);
+                if extent == 1280 {
+                    check((column * 32768).div_ceil(extent));
+                }
             }
         }
     }

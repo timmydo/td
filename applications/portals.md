@@ -102,7 +102,7 @@ failure stops the probe. Only after these checks and the Background Request
 exchange all succeed does it emit the three readiness lines, including
 `TD-PORTAL-UNAVAILABLE-READY interfaces=5 error=UnknownInterface`.
 
-QEMU requires all three markers as exact td-svc-prefixed
+The host requires all three markers as exact td-svc-prefixed
 `portal-evidence:` lines on every validated boot. The evidence unit is not a
 dependency of `bootsuccess`, so absence makes application evidence red
 without granting mutable user service state authority over deployment
@@ -359,7 +359,7 @@ The target recipe stages all of those production modules and still runs
 The system-image oracle focuses Firefox with physical pointer input, sends
 its native `Control+O` Open File command, requires the broker-authenticated
 request's first modal frame, captures and validates its centred pixels through
-QMP, selects the already authenticated download, and makes Firefox validate
+the td-vmm screen socket, selects the already authenticated download, and makes Firefox validate
 the resulting exact `file:` document. No person inspects the screen.
 
 ## Caller authentication

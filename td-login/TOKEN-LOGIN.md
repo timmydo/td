@@ -818,7 +818,7 @@ and `-t` as well.
 The persistent root-owned `/etc/ssh/authorized_keys`, empty on a fresh
 install, admits no account on a td image: root is refused, every
 account but the primary is locked, and the primary's `Match` block names
-its own file. It remains as the carrier of the QEMU root-refusal
+its own file. It remains as the carrier of the td-vmm root-refusal
 fixture's key, and the enforced form's `AllowUsers` is defence in depth
 over it. A deployment that does not lock root reads it as root's
 (`applications/privilege-separation.md#administration-today-and-retiring-the-escape-hatch`,
@@ -1291,7 +1291,7 @@ only a HID device sends.
 The twelfth, `login-desktop` (`td-secret/DESIGN.md`, "Login desktop
 guest"), pairs the production compositor and td-authd over a record
 that guest's worker enrolled, through a UHID key and a UHID keyboard,
-and the host checks the display through QMP `screendump` at each step
+and the host checks the display through td-vmm's screen socket at each step
 the guest names, the guest acting only on the host's answer. After a
 screen of a colour no compositor paints, every capture shows only that
 colour, black or the lock surface's own pixels until the exact lock
@@ -1787,7 +1787,7 @@ and the oracle that shows it.
      `check` nor `check integration`, and `native-login-system` as a step
      of `check integration` (`INTEGRATION.md`) and by hand.
    - Compositor input tests replay recorded `SW_LID` events and clock gaps
-     through the adapter; QEMU has no lid.
+     through the adapter; td-vmm has no lid.
 
    Shared code lives in one source file each, compiled by its other
    consumers through a reviewed `#[path]` as td-authd already compiles

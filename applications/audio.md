@@ -196,12 +196,12 @@ block a peer's `DRAIN`, while neither stream gains invented zero frames. The
 same predicate applies after recovery and during shutdown. These are
 continuity rules, not latency polish: starting on the first fragment, draining
 a continuous
-remainder, or padding its last fragment makes HDA consume faster than cubeb
+remainder, or padding its last fragment makes the device consume faster than cubeb
 refills and turns valid samples into a phase-reset or silence-separated
 waveform. The host oracle refuses a long quiet interval and evaluates the
 overlapping fixed-window waveform independently of a bounded device-recovery
 phase edge;
-it does not claim that a software stack can prevent every emulated HDA XRUN.
+it does not claim that a software stack can prevent every playback XRUN.
 
 **Latency is not polish.** The latency a client derives must be the stream
 frames still queued before the mixer, plus any conversion or resampler
@@ -1000,12 +1000,11 @@ itself: map `SO_PEERCRED` to the registered jail lineage and app id, ask
 record a session or persistent decision, show a compositor-owned
 recording indicator, and support revocation by corking the stream.
 
-Kernel and QEMU: `intel-hda` with playback-only `hda-output` as the first target
-(mature, and it resembles real x86 hardware, where `virtio-sound` tests
-only a virtual transport), with the `CONFIG_SND*` pins in
-`applications/kernel-prerequisite.md`. Real machines need an explicit
-device matrix — USB audio, and SOF/SoundWire with firmware on newer
-laptops — never inferred from QEMU success.
+The td-vmm tests use virtio-snd playback cards and the kernel's
+`CONFIG_SND_VIRTIO` driver. Hardware validation separately needs
+desktop and laptop HDA codecs, USB audio and, on newer laptops,
+SOF/SoundWire with firmware. The guest tests exercise the virtual
+transport and cannot establish hardware support.
 
 Testing, headlessly, at four levels: golden tagstruct and pstream
 vectors plus a malformed-packet corpus; an in-memory `AudioSink`
@@ -1014,10 +1013,8 @@ mixing; `CONFIG_SND_ALOOP` in the guest, playing to the loopback
 playback side and reading the capture side, which exercises the real
 ALSA UAPI without speakers (the daemon requires an explicit card/device
 selection for this exact test PCM rather than making it the ordinary default);
-and QEMU's `-audiodev wav` backend on the
-host, playing a deterministic tone through HDA with only QEMU's emulated
-gain/mute mixer disabled, terminating so the WAV header
-finalises, then asserting rate, duration, non-silence, bounded internal quiet,
+and td-vmm's `--sound PATH` capture. The guest plays a deterministic
+tone through virtio-snd. The host checks the WAV for rate, duration, non-silence, bounded internal quiet,
 the median overlapping-window zero-crossing frequency, and high fixed-window
 correlation with a sine in the narrow expected physical-output band. The
 fourth level is the Firefox Web Audio proof, judged at the 80% output

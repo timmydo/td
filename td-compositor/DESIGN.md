@@ -1,7 +1,7 @@
 # td UI stack
 
 This is the normative design for td's graphical stack. The first increment is
-a deliberately narrow, software-rendered Wayland environment for the QEMU
+a deliberately narrow, software-rendered Wayland environment for the td-vmm
 system profile. It proves the kernel, seat, compositor, protocol, image, and
 boot-service seams without importing a second native build ecosystem.
 
@@ -112,7 +112,7 @@ separate unsafe exception for the client half of wl_shm.
 
 ## 2. Hardware profile
 
-The image drives the card td-seatd selects, on QEMU its virtio-gpu card, through the KMS
+The image drives the card td-seatd selects, simpledrm under td-vmm, through the KMS
 backend of section 4, and falls back to the fbdev backend only on a machine
 with no card. The kernel builds in the firmware framebuffer
 (td-install/ENCRYPTION.md "Keyboard console"): a UEFI GOP display td has
@@ -120,7 +120,7 @@ no driver for becomes simpledrm's `card0`, which the KMS backend drives as any c
 one connector at the firmware's mode, its flips completed by the atomic
 helpers' substitute vblank events since it has none. virtio-gpu, i915 and amdgpu
 disable the firmware framebuffer before it registers, so where they drive
-the display it stays their `card0`, and the QEMU profile is unchanged. A
+the display it stays their `card0`. A
 native driver whose probe is deferred until after simpledrm bound
 replaces it, but its card may then not be `card0` (DRM takes the lowest
 free minor, and simpledrm's is freed only once nothing holds it open),
@@ -138,7 +138,7 @@ attributes must be regular files. Discovery is bounded to 64 entries and
 128-byte attributes. Native (`raw`) control wins over platform and firmware
 interfaces, with lexical names breaking ties, so an Intel panel uses
 `intel_backlight` ahead of an overlapping ACPI interface. No backlight is
-normal on external displays and QEMU; malformed or inaccessible controls
+normal on external displays and td-vmm; malformed or inaccessible controls
 produce diagnostics without failing graphical boot.
 
 Seat assignment delegates only that panel's `brightness` attribute to the
@@ -616,8 +616,7 @@ deduplication on its own and is a line a second again.
 Wireless and a live timezone setter remain outside the bar. Ethernet is
 already represented by the network field.
 
-The stock QEMU input fixture has a PS/2 keyboard and pointer plus a virtio
-tablet. The USB-enabled kernel also exposes USB HID input through evdev.
+The td-vmm desktop fixture has an AT keyboard and a virtio tablet. The USB-enabled kernel also exposes USB HID input through evdev.
 The compositor enumerates all available evdev nodes at startup; this is
 not a PS/2/virtio device allowlist. The compositor
 supports EV_KEY, EV_REL, EV_ABS, and EV_SYN. It has a fixed US key map. Every
@@ -880,8 +879,8 @@ are later increments.
 A pointer device reports one of two different things, and the compositor
 accepts both. A RELATIVE device (EV_REL) reports a distance to add to
 wherever the cursor already is; an ABSOLUTE one (EV_ABS) reports a PLACE in
-its own units, which is what a tablet, a touchscreen and QEMU's
-`-device virtio-tablet-pci` are. Only the second can be trusted to arrive at an
+its own units, which is what a tablet, a touchscreen and td-vmm's
+virtio pointer report. Only the second can be trusted to arrive at an
 edge. A relative pointer inside a VM is integrating deltas the host stops
 sending the moment the host's own cursor leaves the guest window, so the
 guest cursor and the host cursor drift apart and the last column of the
@@ -889,14 +888,9 @@ output becomes somewhere the operator cannot point — the compositor has no
 way to tell that from a mouse simply not being pushed further. Nothing in
 the guest fixes that, because the missing motion never happened; an absolute
 device does not have the problem to fix, since each report says where rather
-than how far. QEMU's default PS/2 mouse is relative, so an image wanting the
-edges needs an absolute device attached, and this one attaches
-`-device virtio-tablet-pci`. Virtio rather than the more familiar
-`-device usb-tablet`: the virtio tablet rides the VIRTIO_PCI transport
-already carrying the disk and GPU. The kernel also carries USB/HID for
-tokens, but the stock pointer fixture remains virtio. The PS/2 mouse stays
-attached beside it, since a relative device is still what an ordinary
-machine has and the compositor must keep serving one.
+than how far. The td-vmm desktop attaches an absolute pointer over the
+same virtio PCI transport as the disk. The compositor also accepts
+relative input on machines with a mouse.
 
 That a device is ATTACHED is not the same as a device ANSWERING, and only
 the second is worth a check. So the compositor prints `TD-POINTER-ABSOLUTE`
@@ -913,7 +907,7 @@ every report to one of two positions. Nothing parses the numbers — the
 oracle latches the substring — so they are there to be read by a person
 looking at a console, which is the only thing that can tell a plausible
 range from the device's real one. A touchpad (below) prints
-`TD-POINTER-TOUCHPAD` instead, adding its resolution. No QEMU device is one,
+`TD-POINTER-TOUCHPAD` instead, adding its resolution. No td-vmm device is one,
 so the oracle neither expects nor sees it.
 
 WHERE it is printed is the load-bearing part, and it is not beside the
@@ -951,16 +945,13 @@ The fraction is an exact rational — the device's own offset over the device's
 own span, neither reduced nor rescaled — because the device is not the only
 thing quantising, and each quantisation costs a pixel.
 
-The second one is QEMU's. It scales the host pointer onto `0..=0x7fff` with an
-integer division that FLOORS, so the rightmost column of an 800-wide surface
-arrives as 32726 rather than 32767 and every other column arrives a shade low
-too. Under a mapping that floors a second time, that shade becomes a whole
-pixel almost everywhere and the far edge becomes unreachable — which is the
-original complaint, arrived at from the other direction. So the scene ROUNDS
-and then clamps, and `every_host_column_survives_qemus_own_scaling` holds
-every column of five resolutions to coming back as itself. A fixed-point
-intermediate between the two steps would have put a third flooring in the
-middle, which is why the fraction carries the raw pair.
+A producer that floors `column * 32767 / width` reports column 799
+of an 800-wide screen as 32726. Flooring again in the compositor can
+lose a pixel. The scene keeps the raw fraction, rounds once and clamps
+to the screen. The interactive viewer rounds to the nearest tablet
+coordinate. The boot harness rounds `column * 32768 / width` up for
+the 1280-pixel output. `every_host_column_survives_pointer_scaling`
+checks all three conventions, including the rightmost column.
 
 A value OUTSIDE the declared range is the edge it went past rather than an
 error: drivers do report past their own bounds, and the operator pointing off
@@ -1057,18 +1048,14 @@ when its properties include `INPUT_PROP_POINTER` and exclude
 `INPUT_PROP_DIRECT`, and its keys include `BTN_TOOL_FINGER` and exclude
 `BTN_TOOL_PEN`, udev's `finger_but_no_pen`.
 
-That is what Linux 7.3.1's touchpad drivers set and what neither QEMU tablet
-does. Synaptics, elantech, byd and synaptics_usb set POINTER and the finger
+That is what Linux 7.3.1's touchpad drivers set and what td-vmm's tablet omits. Synaptics, elantech, byd and synaptics_usb set POINTER and the finger
 tool outright. `input_mt_init_slots` with `INPUT_MT_POINTER` sets both, and
 alps (its multitouch protocols), focaltech, bcm5974, the Magic Trackpad
 (hid-magicmouse) and hid-multitouch on a `HID_DG_TOUCHPAD` application ask
 for it. cypress_ps2, appletouch and sentelic advertise the finger tool
 without POINTER, so they stay tablets. `virtio_input` copies a device's
-property bits from its config space; QEMU's virtio tablet config has no
-`VIRTIO_INPUT_CFG_PROP_BITS` entry and advertises `BTN_TOUCH` but no finger
-tool. `usb-tablet`'s HID descriptor is a Generic Desktop mouse with no
-Digitizer page, the only page hid-input derives a property from. A
-touchscreen is DIRECT and a pen tablet has a pen, so both stay tablets.
+property bits from its config space; td-vmm's tablet advertises left and right
+buttons without a finger tool or pointer property. A touchscreen is DIRECT and a pen tablet has a pen, so both stay tablets.
 Every failure — a missing or unreadable file, text that is not a bitmap, an
 attribute longer than a page — keeps the tablet reading, which is the
 behaviour before this existed, and none refuses the device.
@@ -1119,19 +1106,17 @@ marker.
 Deferred: tap-to-click, two-finger and edge scrolling, palm rejection,
 pointer acceleration, and per-slot multitouch tracking — a finger swapped
 for another inside one report, with no contact key changing, is read as
-travel. QEMU can prove none of this. No device the stock fixture attaches,
-and no QEMU input device at all, is a touchpad, so the unit tests in
+travel. The td-vmm fixture has no touchpad, so the unit tests in
 `input.rs` and the ThinkPad T430s's Synaptics pad are its only coverage.
 
 The rest of the class is still a stated limitation. Any other node whose
 ABS_X and ABS_Y both declare a span is admitted as a tablet. A gamepad's
 left stick is ABS_X/ABS_Y, so moving it would take the cursor over, and it
-sets no property, so the classification above cannot tell it from QEMU's
+sets no property, so the classification above cannot tell it from td-vmm's
 virtio tablet, which sets none either. An accelerometer node declares
 those axes too and would fly the cursor around with the tilt of the
 machine; most set `INPUT_PROP_ACCELEROMETER`, which nothing reads yet. The
-stock QEMU fixture has none of them: it is a PS/2 keyboard, a PS/2 mouse,
-and a virtio tablet. The USB-enabled kernel can expose additional HID
+stock td-vmm fixture has only a keyboard and a virtio tablet. The USB-enabled kernel can expose additional HID
 devices; startup enumeration does not distinguish their intended use.
 
 Compositor commands act only on key presses. Evdev autorepeat records are
@@ -1445,7 +1430,7 @@ the application card's start request is the one nonblocking queue send made
 under it.
 An input parse, runtime-delivery, or framebuffer-repaint error closes that
 device's reader after releasing its seat contribution. The first fixed-device
-QEMU profile deliberately fails stopped instead of retrying a potentially
+VM profile deliberately fails stopped instead of retrying a potentially
 persistent error in a hot loop; the serial recovery console remains available.
 Launch and reap failures are contained inside the process adapter and leave
 the reader active so the launcher can be closed or retried.
@@ -1645,7 +1630,7 @@ and accepts only uid 991, the portal's. The path remains the primary jail
 boundary; this credential check is defence in depth against a peer outside
 the portal's identity. Guessing the manager's global name on the public
 connection is refused. Uid 991 is the portal's fixed service identity and is
-cross-checked by the target QEMU channel proof.
+cross-checked by the target td-vmm channel proof.
 
 The manager carries dialog parent association and dismissal, and the
 open-with request: `choose_handler(new_id choice, names, caller, file)`
@@ -3842,7 +3827,7 @@ evidence record on the console. The published answer is also latched to that
 exact Wayland client connection, and carries a random generation for this
 compositor process. Client teardown clears the latch, so a later probe receives
 no stale first-frame answer even if a new client asserts the same app id. The
-five-minute Firefox QEMU soak compares the complete record before and after its
+five-minute Firefox td-vmm soak compares the complete record before and after its
 navigation loop: generation equality closes compositor restart, while the live
 latch closes original-client departure. The held Marionette session and stable
 process and bus identities independently cover those connections.
@@ -5044,7 +5029,7 @@ The offline-document boot oracle snapshots the matching connection's
 monotonic high-water counters at the first successfully painted frame with
 the bounded exact content-pixel region and validates every field against
 its absolute ceiling. This makes the production accounting paths and their
-admission constants part of the QEMU
+admission constants part of the td-vmm
 answer, while the saturation regressions separately pin every instrumentation
 site at its exact limit. The snapshot is intentionally an early fixed-page
 trace, not authority to tune limits below a later mixed browsing workload.
@@ -5377,7 +5362,7 @@ pitch, since one frame is rendered at it and copied into either.
   until the completion arrives.
 - **The watchdog.** A second thread looks at the frame in flight once a
   second. A flip unanswered after `FLIP_DEADLINE` (five seconds, since a
-  completion's timer needs the guest scheduled and a loaded TCG host can
+  completion's timer needs the guest scheduled and a loaded KVM host can
   leave it unscheduled that long) is recovered by modesetting onto its buffer
   and reading the CRTC back. It is then treated as completed, so a late
   completion costs one modeset rather than a frozen screen. That modeset is a
@@ -5781,7 +5766,7 @@ open (`drm_master_check_perm`'s `was_master`).
 Discovery gates graphical readiness. A card that exists but offers no
 connector with a mode fails `open_kms`, and with it the compositor's start,
 like any other card error; only a missing card falls back to fbdev. The native deployment check requires both markers, the `simpledrm` driver
-and a non-zero scanout size. The operator QEMU session checks `virtio_gpu`.
+and a non-zero scanout size.
 
 No framebuffer, socket, allocation, process, or filesystem operation passes
 through that surface, and no input REPORT: every evdev record td acts on is
@@ -5891,14 +5876,14 @@ that remains the recovery console.
 The serial greeter remains independent of graphical readiness and can recover
 when the graphical daemon fails. The automated deployment-success transaction
 strictly requires td-svc to declare the graphical service ready, however, so a
-broken UI cannot mark an update healthy or let QEMU power off before testing
+broken UI cannot mark an update healthy or let td-vmm power off before testing
 the new boot seam. The
 graphical service prints `TD-WAYLAND-READY` only after its first frame has
 been submitted and both Wayland sockets are listening. Under fbdev that frame
 is written; under KMS it is queued as a flip and may not have landed yet, which
 `TD-COMPOSITOR-FLIP-OK` records separately. A separate evidence unit
 then validates the private socket's exact registry and completes the first
-privileged manager's dialog association and dismissal lifecycle. The QEMU
+privileged manager's dialog association and dismissal lifecycle. The td-vmm
 system oracle requires both markers and the first client's later
 `TD-TERM-READY` marker.
 
@@ -6163,8 +6148,8 @@ The landing must prove:
   proved separately,
   where the two
   ends of a range land exactly on the first and last pixel of the output, and
-  the composed claim is proved over every column of five resolutions passed
-  through QEMU's own floor-scaling and required to come back as itself —
+  the composed claim is proved over every column of six resolutions passed
+  through a flooring coordinate conversion and required to come back as itself —
   which is the reachable-edge claim itself, and the one that would have gone
   unnoticed had either half been proved alone; the axis position and range
   are proved to be read from the first three of `input_absinfo`'s six words
@@ -6250,7 +6235,7 @@ and fullscreen references, and no degenerate split containers. Input parsing,
 chord state, pointer coalescing, scene composition, and runtime repaint each
 have a separate adapter test, so failures identify the seam they cross.
 Protocol tests then prove that a Wayland commit maps pixels and that teardown
-removes them. Target selftests cover the packaged binary and QEMU covers only
+removes them. Target selftests cover the packaged binary and td-vmm covers only
 the final device, service, and boot seams. This keeps policy failures
 reproducible as fast host tests while retaining an end-to-end proof of the
 shipped image.
@@ -7689,8 +7674,7 @@ attention or use the trusted timestamp cutoff.
 
 ### Input hotplug (target)
 
-Increments 1 to 3 below have landed; the qemu oracle is not implemented
-yet. This subsection specifies how keyboards and pointers attached after
+Increments 1 to 3 below have landed; the hotplug boot test is pending. This subsection specifies how keyboards and pointers attached after
 boot become usable and how their removal is handled. The repository
 owner decided the two questions it raised ("Decisions" at its end): a
 late keyboard has parity with a boot-time one, and root assigns late
@@ -7990,9 +7974,9 @@ remembered; the 64-reader bound; an OTP interface probed before its
 FIDO interface still excluded, at startup and late; the in-lifetime rule
 through `read_device`, the late device's Escape cancelling included; a
 cutoff taken between open and record leaving the device to discard; and
-the announcement's escaping. A qemu oracle hot-adds a `usb-kbd` through
-the QEMU monitor after boot, types into the terminal, removes and
-re-adds it, and opens attention from it; UHID devices have no USB
+the announcement's escaping. The planned guest test needs a hotpluggable
+keyboard. It must add one after boot, type into the terminal, remove
+and re-add it, and open attention from it; UHID devices have no USB
 parent, so the exclusion itself stays a host test. The implementing
 landing adds to TOKEN-LOGIN.md's "Evidence" the hardware record of a
 suspend and resume that re-enumerates a composite key, whose OTP
@@ -8029,7 +8013,7 @@ every assigned node at startup.
    restart to add a replacement"; and item 6's "Since the roster is
    fixed". Landed, with those rewritten ("keeps its fixed roster" went
    with the poll).
-4. The qemu oracle.
+4. The keyboard hotplug boot test.
 
 **Decisions.** Two questions here were the repository owner's, not an
 implementer's, and the owner has answered both.
@@ -9415,8 +9399,8 @@ interoperability checks.
 ## td-owned development VM bridge
 
 [td-vm's host/guest bridge](../td-vm/DESIGN.md#the-hostguest-bridge) owns the
-wire vocabulary, framing and bounds. QEMU supplies only a standard virtio-serial
-byte carrier. Seat startup retries discovery for at most two seconds because
+wire vocabulary, framing and bounds. td-vmm supplies the virtio console
+byte stream through `--vm-port`. Seat startup retries discovery for at most two seconds because
 the kernel publishes the port name asynchronously. td-seatd delegates the exact `org.td.vm.1` device, discovered in
 kernel-owned sysfs, to the compositor account and records its `/dev/vportNpM`
 path in a private compositor runtime file. The human and confined applications
@@ -9459,7 +9443,7 @@ compositor-owned volatile `vm-feed` file for `td-feed consume sources`.
 Configuration does not alter login environments or grant host-command access.
 The `git-key` operation below provisions only a guest Git public identity. A guest
 cannot write the host clipboard without an explicit manager Copy action.
-Host QEMU-window focus is outside this protocol; the initial UI uses explicit
+Host viewer focus is outside this protocol; the initial UI uses explicit
 host-terminal actions rather than automatic desktop clipboard synchronization.
 
 
@@ -9525,7 +9509,7 @@ that request and asks td-svc for orderly poweroff. No public Wayland or control
 operation reaches it; focus and clipboard sharing do not gate host lifecycle
 authority. The compositor receives no root socket, executable selection or
 arbitrary service operation. Repeating Stop replaces the inode for explicit
-retry. QEMU exit and successful filesystem teardown are separate observations.
+retry. Monitor exit and successful filesystem teardown are separate observations.
 
 ### Initial remote administrator key
 

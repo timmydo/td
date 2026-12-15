@@ -214,7 +214,7 @@ boundaries are:
 - new or changed test fixtures own their temporary trees with the shared
   `td-fs::TempDir` guard
   (the control-plane workspace includes its source under `cfg(test)` or in
-  host-only QEMU oracle code),
+  host-only VM oracle code),
   so normal return and assertion unwinding both reclaim them;
 - never use `git stash` in this repository;
 - never signal a process by matching its command line: every worktree runs the

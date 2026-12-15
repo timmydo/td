@@ -78,21 +78,12 @@ flush, atomically rename to the deployment id, then update `previous` and
 attached to a loop device; `@var` carries mutable state; `/run` and `/tmp`
 are tmpfs.
 
-What was **missing** when this workstream began; each has since landed, the
-installer image in INSTALLER.md and the rest in the sections below:
+`INSTALLER.md` covers the live installer. The sections below describe
+the installed boot path, EFI partition and update mechanism.
 
-- No installer on any IMAGE. `td-install` writes the layout and a recipe now
-  links it statically for the target, but nothing packs it anywhere a person
-  could run it, so a machine is still only ever reached by QEMU `-kernel` —
-  a development harness, not a way to boot hardware.
-- No bootloader, and nothing that writes an ESP.
-- No update channel.
-
-`engine/src/gpt.rs` + `engine/src/fat.rs` (with `engine/src/crc32.rs`)
-landed toward it and were consumed by nothing until §10 item 7a, which is
-the installer that writes what they produce — and by a TARGET binary since
-7b's recipe, which is what makes them shipped code rather than host code
-that happens to compile.
+The target installer uses `engine/src/gpt.rs`, `engine/src/fat.rs`
+and `engine/src/crc32.rs` to build the partition table and EFI system
+partition (§10).
 
 Manifest hashes prove integrity and transaction completeness, not who
 produced a bundle; §6 is why td adds nothing to them.
@@ -234,7 +225,7 @@ absent. INSTALLER.md owns the catalog grammar and consumer boundaries.
 An optional hostname is parsed into the shared canonical name type before
 any destination access and seeds `@var/lib/td/hostname` with the same
 readable file and directory modes. The persistent `/etc/hostname` link,
-boot-time default initialization, kernel activation and QEMU evidence are
+boot-time default initialization, kernel activation and guest evidence are
 specified in INSTALLER.md. No user-selected value enters generated shell.
 
 An optional `--username NAME VERIFIED-ROOT TD-FIRSTBOOT` binds a selected name
@@ -698,7 +689,7 @@ object in the process performing writes. `td-install serve` takes the same
 read-write exclusive claim at propose and holds that File until the review
 ends; its execution will wrap that File, in that process. Deployment
 publication under that claim goes through a loop over the held File
-("Publishing through a loop over the claim" below), which the QEMU fixture
+("Publishing through a loop over the claim" below), which the td-vmm fixture
 exercises. The separate pathname-based partition refresh and mount commands
 cannot run while this exclusive claim is held and remain only for the
 mounted route, after the claim is released.
@@ -712,7 +703,7 @@ cluster padding from the retained inode. This proves pathname independence,
 not block
 exclusivity against raw I/O or hostile hotplug.
 
-The QEMU fixture attempts all three raw commands while the just-formatted
+The td-vmm fixture attempts all three raw commands while the just-formatted
 partition is mounted and requires the destination-open EBUSY diagnostic
 and unchanged first 64 KiB after each attempt before continuing with
 partition refresh and normal publication. This bounds the preservation
@@ -837,7 +828,7 @@ compile too, so the commit rebuilds exactly the bytes the worker staged
 EFI copier pins the input and rejects size changes; exclusive output
 creation cannot overwrite an existing destination. This preparation
 belongs before raw formatting and supplies no destructive authority.
-The live QEMU installer uses `new-volume-uuid` to draw one version-4 identity
+The live td-vmm installer uses `new-volume-uuid` to draw one version-4 identity
 through the formatter's existing random-device reader before preparing the
 copy. Its live configuration carries no destination UUID, and its ISO
 selector template carries none, as the stock selector does not. The host
@@ -884,7 +875,7 @@ so the caller owns the operation's outer deadline.
 
 All three formatter commands sync their destination before returning success;
 the diagnostic relies on those explicit barriers before requesting a reread.
-The QEMU diagnostic invokes it after layout and volume formatting, resolves
+The td-vmm diagnostic invokes it after layout and volume formatting, resolves
 the preselected UUID on the expected new partition, mounts that Btrfs volume,
 and requires EBUSY from a reread while it is mounted. It unmounts and requires
 a final successful reread before reporting installation success. Both optical
@@ -1287,7 +1278,7 @@ before td-boot passes their bytes to `write_all`. This prevents formatting
 from splitting a record into separate writes, while preserving diagnostic
 text, ordering and I/O error propagation. Short writes can still require
 multiple calls, and this is not an atomic serial-console guarantee. The
-QEMU oracle continues to reject incomplete or interleaved binding evidence;
+td-vmm oracle continues to reject incomplete or interleaved binding evidence;
 a later deployment marker cannot substitute for the selector's binding.
 
 For `boot`, the expected UUID comes from the selector's own
@@ -1498,7 +1489,7 @@ an 8.3 name on the same FAT filesystem as `BOOTX64.EFI`. Linux's EFI
 loader converts these forward slashes to FAT separators; forward slashes
 also satisfy td-boot's unquoted printable command-line grammar.
 
-These are v1 QEMU product defaults, including serial diagnostics and immediate
+These are v1 td-vmm product defaults, including serial diagnostics and immediate
 panic reboot. They apply to direct boots and kexec too; live installation
 media override the panic policy from their early initramfs entry and live
 kexec handoff, as specified in MEDIA.md "Live boot diagnostics". Audit policy remains
@@ -1613,7 +1604,7 @@ The ordinary verified selection and fallback happen before measurement.
 This follows TPM2 PCR_Read/PCR_Extend's wire operations in the
 [TCG TPM command specification](https://trustedcomputinggroup.org/wp-content/uploads/Trusted-Platform-Module-2.0-Library-Part-3_Commands-V185-RC4_12Dec2025.pdf).
 It is a td selector event, not a firmware TCG event log or an attestation.
-The QEMU host still supplies the first kernel and selector. Authentication
+In direct boot the host supplies the first kernel and selector. Authentication
 and measurement of that entry and its policy remain prerequisites
 for using PCR 11 in a shipped release policy. Root and the running kernel
 remain trusted. This adds no key release, enrollment or authorization for a
@@ -2158,8 +2149,8 @@ cluster; the installer does not carry a separately maintained parser.
 
 ## 8. Oracles
 
-The existing QEMU system oracle boots with `-kernel` and stays. It is the
-fast path and it tests the deployment machinery, not the firmware.
+`native-boot-system` exercises deployment selection with direct Linux
+boot on td-vmm. The firmware entry has its own test below.
 
 `td-recipe-eval native-boot-uefi /absolute/path/to/td-vmm` exercises the
 firmware entry and initrd handoff. The source-built `td-install layout`

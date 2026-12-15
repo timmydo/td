@@ -160,7 +160,7 @@ const MAX_APPLICATION_SCAN_DIAGNOSTICS: usize = 8;
 ///
 /// A bound on a HANG, not a schedule, and five seconds because a completion
 /// is delivered from a timer that needs the guest scheduled, and a loaded
-/// TCG host can leave it unscheduled far longer than any frame interval.
+/// host can leave it unscheduled far longer than any frame interval.
 /// Recovering a flip that was merely slow costs one modeset; waiting forever
 /// on one that was lost costs the screen.
 ///
