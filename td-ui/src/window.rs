@@ -146,6 +146,9 @@ impl Destination for Outgoing {
 }
 
 impl Themes for Kept {
+    fn current(&self) -> &'static Theme {
+        self.theme()
+    }
     fn advance(&mut self) -> Result<()> {
         Kept::advance(self)
     }
@@ -390,23 +393,7 @@ impl<H: Handler> App for Window<'_, H> {
     }
 
     fn draw(&mut self) -> Result<()> {
-        if self.client.closed() {
-            return Ok(());
-        }
-        if self.view.draw_in(
-            &WINDOW_STORAGE,
-            &mut self.client,
-            self.handler,
-            self.theme.theme(),
-        )? {
-            // A paint can advance a handler's hit targets before the file
-            // write fails. Discard gestures aimed at the old frame.
-            self.client.cancel_repeat();
-            self.session().reset_pointer()?;
-            self.session().cancel_paste(Cancel::Deferred);
-            self.session().update_pointer()?;
-        }
-        Ok(())
+        self.session().draw()
     }
 }
 

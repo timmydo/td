@@ -2923,7 +2923,8 @@ both axes together and uses the accepted surface for every omitted axis.
 The window handles the compositor callback that ends the pause.
 `View::draw_in` checks readiness and sends the title before painting
 through the host `Presenter`. A missing buffer keeps the frame dirty.
-Only the first deferral cancels gestures, and only an unobscured
+On the first deferral the no_std session cancels repeat, ends a drag,
+drops a pending paste and updates motion and hover. Only an unobscured
 submission reaches `Handler::frame_submitted`. The
 no_std `Painter` holds the pinned font, optional typeface and prose
 faces. It validates the pixel buffer before invoking the handler and

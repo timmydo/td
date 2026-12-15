@@ -12,6 +12,7 @@ type Result<T> = core::result::Result<T, String>;
 
 /// Theme persistence is supplied by the host.
 pub trait Themes {
+    fn current(&self) -> &'static crate::theme::Theme;
     fn advance(&mut self) -> Result<()>;
 }
 
@@ -64,6 +65,26 @@ pub struct Session<'a, H, C: Host> {
 }
 
 impl<H: Handler, C: Host> Session<'_, H, C> {
+    pub fn draw(&mut self) -> Result<()> {
+        if self.client.closed() {
+            return Ok(());
+        }
+        if self.view.draw_in(
+            self.storage,
+            self.client,
+            self.handler,
+            self.theme.current(),
+        )? {
+            // A paint can advance a handler's hit targets before the file
+            // write fails. Discard gestures aimed at the old frame.
+            self.client.cancel_repeat();
+            self.reset_pointer()?;
+            self.cancel_paste(Cancel::Deferred);
+            self.update_pointer()?;
+        }
+        Ok(())
+    }
+
     pub fn bind(&mut self) -> Result<()> {
         let resize = self.view.bind_in(self.storage, self.client, self.handler)?;
         self.deliver(resize)
@@ -304,6 +325,9 @@ mod tests {
         armed: Option<(u32, u64)>,
         waits: Vec<u64>,
         repeats: usize,
+        held: Held,
+        cancellations: usize,
+        submission: Option<crate::window::Submission>,
         requests: Vec<&'static str>,
         acknowledged: Vec<u32>,
     }
@@ -417,10 +441,15 @@ mod tests {
         }
         fn submit(
             &mut self,
-            _: Surface,
-            _: &mut dyn FnMut(&mut [u8]) -> Result<()>,
+            surface: Surface,
+            paint: &mut dyn FnMut(&mut [u8]) -> Result<()>,
         ) -> Result<crate::window::Submission> {
-            Ok(crate::window::Submission::NoBuffer)
+            use crate::window::Submission;
+            let result = self.submission.unwrap_or(Submission::NoBuffer);
+            if result != Submission::NoBuffer {
+                paint(&mut vec![0; surface.width * surface.height * 4])?;
+            }
+            Ok(result)
         }
     }
     impl Host for Display {
@@ -446,13 +475,17 @@ mod tests {
             self.armed = Some((key, now));
         }
         fn cancel_repeat(&mut self) {
+            self.cancellations += 1;
             self.armed = None;
         }
         fn pointer_state(&self) -> (bool, Held) {
-            (true, Held::default())
+            (true, self.held)
         }
     }
     impl Themes for () {
+        fn current(&self) -> &'static crate::theme::Theme {
+            &crate::theme::SAND
+        }
         fn advance(&mut self) -> Result<()> {
             Err("theme failed".into())
         }
@@ -480,8 +513,19 @@ mod tests {
         fn needs_redraw(&self) -> bool {
             true
         }
+        fn frame_submitted(&mut self, _: Surface) {
+            self.calls.push("submitted");
+        }
         fn paint(&mut self, _: &mut Raster<'_, '_>, _: Surface) -> Result<()> {
+            self.calls.push("paint");
             Ok(())
+        }
+        fn motion(&mut self, at: Option<(i64, i64)>) {
+            self.calls.push(if at.is_some() {
+                "motion"
+            } else {
+                "motion ended"
+            });
         }
         fn notice(&mut self, _: &str) {
             self.calls.push("notice");
@@ -512,6 +556,10 @@ mod tests {
                     self.calls.push("paste");
                 }
                 Input::Resize(_) => self.calls.push("resize"),
+                Input::Hover(at) => {
+                    self.calls
+                        .push(if at.is_some() { "hover" } else { "hover ended" })
+                }
                 Input::CancelPointer => self.calls.push("cancel"),
                 _ => self.calls.push("input"),
             }
@@ -541,6 +589,72 @@ mod tests {
             serial: 3,
             button: 0x110,
             pressed: true,
+        })
+    }
+
+    #[test]
+    fn a_deferred_frame_ends_motion_before_control_hover() -> Result<()> {
+        run(|window| {
+            window.client.held.control = true;
+            window.update_pointer()?;
+            window.client.submission = Some(crate::window::Submission::Deferred);
+            window.draw()?;
+            window.draw()?;
+            assert_eq!(
+                window.handler.calls,
+                [
+                    "motion",
+                    "hover",
+                    "paint",
+                    "motion ended",
+                    "hover ended",
+                    "paint"
+                ]
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_deferred_frame_cancels_old_input_once_and_waits_for_the_callback() -> Result<()> {
+        use crate::window::Submission;
+        run(|window| {
+            window.configure(Some((40, 30)), 1)?;
+            drag(window)?;
+            window.deliver_with(None, |_, clipboard| {
+                assert_eq!(clipboard.paste(), Ok(()));
+                Flow::Continue
+            })?;
+            window.act(Action::Arm(3))?;
+            window.draw()?;
+            assert!(window.board.pending());
+            assert_eq!(window.client.armed, Some((3, 27)));
+            window.client.submission = Some(Submission::Deferred);
+            window.draw()?;
+            assert!(window.view.frame.paused());
+            assert!(!window.board.pending());
+            assert_eq!(window.client.armed, None);
+            window.draw()?;
+            window.client.submission = Some(Submission::Presented);
+            window.draw()?;
+            assert!(window.view.frame.paused());
+            assert_eq!(window.client.cancellations, 1);
+            assert_eq!(
+                window.handler.calls,
+                [
+                    "resize",
+                    "input",
+                    "paint",
+                    "cancel",
+                    "notice",
+                    "paint",
+                    "paint",
+                    "submitted"
+                ]
+            );
+            window.view.frame.frame_done();
+            assert!(!window.view.frame.paused());
+            Ok(())
         })
     }
 
