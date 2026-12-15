@@ -339,6 +339,21 @@ and takes an exclusive file lock. Use a disposable copy for installation
 and recovery tests. Read-only sessions use a shared lock and open the
 image read-only. Images have a nonzero size in whole 512-byte sectors.
 
+For offline write-prefix tests, `--write-log NEW` creates a private,
+exclusive log for the primary writable virtio disk (`--disk-rw`).
+The log starts with the eight ASCII bytes `TDVMLOG1` and the disk
+size. Each record gives the byte offset and byte count followed by
+that many bytes, or two zeroes for an explicit flush. All integers
+are little-endian u64. A nonempty write is one record regardless of
+descriptor or host chunk boundaries. The worker records each chunk
+from the same buffer it wrote, once across any retries. Reads and
+invalid requests have no record. A failed log operation, write or
+sync on a logged disk stops the monitor. Use the log only after a
+successful guest run and monitor exit. The guest must quiesce disk
+I/O before shutdown. On a multicore guest even a successful reset or
+soft-off can interrupt the worker and leave a partial record. The log contains disk data and grows with writes.
+Use a disposable disk and a fresh log path.
+
 With `--control SOCKET --pause-on-full`, a virtio `--disk-rw` write
 that hits host ENOSPC or EDQUOT stays pending. The storage worker
 retains the current chunk (at most 8192 bytes) and its offset. An

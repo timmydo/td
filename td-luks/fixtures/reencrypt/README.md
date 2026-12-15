@@ -13,9 +13,8 @@ formats, writes the plaintext through stock dm-crypt, then initializes
 reencryption with a 1 MiB hotzone. Both checksum and journal modes use
 4096-byte encryption sectors; checksum mode uses SHA-256.
 
-The helper records a successful stock resumption with QEMU's
-[blklogwrites driver](https://gitlab.com/qemu-project/qemu/-/blob/v10.2.1/block/blklogwrites.c),
-then retains every write and flush before the first old-keyslot erasure.
+The helper records a successful stock resumption with td-vmm's
+`--write-log` option, then retains every write and flush before the first old-keyslot erasure.
 It reconstructs the initial image and each successive prefix on a fresh
 copy of the guest disk. For every prefix it runs stock `repair`, conditionally
 `reencrypt --resume-only`, then `open`, reads all plaintext, and checks the
@@ -76,9 +75,10 @@ little-endian u64 byte offset, a little-endian u64 byte count, and exactly
 that many bytes. An empty record preserves a flush boundary. Offsets and
 counts are multiples of 512; the bounded parser refuses writes outside the
 18 MiB device or into normal keyslot storage. EOF ends the records. The
-converter accepts QEMU's version-1, 512-byte-sector log and refuses other
-flags or geometry. It stops before old-slot erasure, without modifying any
-retained write payload.
+converter checks the `TDVMLOG1` header and disk size, rejects unaligned
+or out-of-bounds records and requires a complete first keyslot write
+before returning the trace. That write is excluded. The retained
+payloads are unchanged.
 
 These are simulated completed-write prefixes, in the recorded order.
 They do not cover torn individual sectors, every possible write completion
@@ -90,32 +90,26 @@ separate requirements.
 
 ## Regeneration
 
-Run from the repository root with KVM and QEMU's `blklogwrites` driver.
-The helper is host test preparation, never a target recipe input. It needs
-the host's ordinary static C runtime development libraries (on Guix, the
-matching glibc static output in the host's `LIBRARY_PATH`), and compiles
-the repository's std-only td-json locally. No external Rust crate is used.
+Run from the repository root with KVM. Use the same host-only stock
+cryptsetup 2.8.8 oracle, AF_ALG kernel, td-init and static runner recipe
+described in [the fixture instructions](../README.md). Use absolute
+paths for all arguments and a new output directory.
 
 ```text
 mkdir -p .td-build-cache/agent-scratch
-rustc --edition 2021 --crate-type rlib --crate-name td_json -C opt-level=2 \
-  td-json/src/lib.rs -o .td-build-cache/agent-scratch/libtd_json.rlib
-rustc --edition 2021 -D unused -C opt-level=2 -C relocation-model=static \
-  -C target-feature=+crt-static -C linker=gcc \
-  --extern td_json=.td-build-cache/agent-scratch/libtd_json.rlib \
-  td-luks/fixtures/generate_reencrypt.rs \
-  -o .td-build-cache/agent-scratch/generate-reencrypt
+cargo build --release --frozen --manifest-path td-vmm/Cargo.toml
+target/release/td-recipe-eval build-run vm-fixture-runners
 TMPDIR="$PWD/.td-build-cache/agent-scratch" \
-  .td-build-cache/agent-scratch/generate-reencrypt \
+  RUNNERS/bin/luks-generate-reencrypt "$PWD/td-vmm/target/release/td-vmm" \
   KERNEL/bzImage TD_INIT/bin/td-init CRYPTSETUP/bin/cryptsetup \
-  .td-build-cache/agent-scratch/reencryption-captured
+  "$PWD/.td-build-cache/agent-scratch/reencryption-captured"
 ```
 
 The output directory must not exist. The helper runs preparation, complete
 resumption with write logging, and prefix verification for each mode. Every
 guest has two virtual CPUs, 512 MiB RAM, no network and a disposable disk;
 no host disk is attached. The maximum guest duration is three minutes for
-preparation/resumption and fifteen minutes for each verification sweep.
+preparation/resumption and one hour for each verification sweep.
 Only after all six guests pass does it publish the `.base`, `.trace` and
 full guest logs. Random salts and request segmentation can change bytes
 and prefix counts on regeneration.

@@ -60,6 +60,12 @@ const RUNNERS: &[(&str, &str, bool, &[&str])] = &[
     ),
     ("luks-generate", "td-luks/fixtures/generate.rs", false, &[]),
     (
+        "luks-generate-reencrypt",
+        "td-luks/fixtures/generate_reencrypt.rs",
+        true,
+        &["td_json"],
+    ),
+    (
         "luks-metadata",
         "td-luks/fixtures/metadata.rs",
         true,

@@ -5,7 +5,7 @@ use crate::{
 };
 use std::{
     fs::{File, OpenOptions},
-    io,
+    io::{self, Write},
     os::unix::fs::{FileExt, OpenOptionsExt},
     path::Path,
 };
@@ -16,6 +16,7 @@ const READ_ONLY: u32 = 1 << 5;
 
 pub(super) struct Block {
     disk: File,
+    log: Option<File>,
     size: u64,
     writable: bool,
     sector_size: u32,
@@ -47,6 +48,7 @@ impl Block {
         let (disk, size) = open_image(path, writable, 512)?;
         Ok(Self {
             disk,
+            log: None,
             size,
             writable,
             sector_size: 512,
@@ -97,6 +99,38 @@ impl Block {
     pub(super) fn image(&self) -> &File {
         &self.disk
     }
+    pub(super) fn log_writes(&mut self, path: &Path) -> io::Result<()> {
+        if !self.writable || self.log.is_some() {
+            return Err(invalid("write logging needs a writable disk without a log"));
+        }
+        let mut log = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)?;
+        log.write_all(b"TDVMLOG1")?;
+        log.write_all(&self.size.to_le_bytes())?;
+        self.log = Some(log);
+        Ok(())
+    }
+
+    // The worker is the only writer. Its duplicates share the file offset.
+    fn record(&self, offset: u64, len: u64) -> io::Result<()> {
+        if let Some(mut log) = self.log.as_ref() {
+            log.write_all(&offset.to_le_bytes())?;
+            log.write_all(&len.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
+    fn sync(&self) -> io::Result<bool> {
+        match self.disk.sync_data() {
+            Ok(()) => Ok(true),
+            Err(e) if self.log.is_some() => Err(e),
+            Err(_) => Ok(false),
+        }
+    }
+
     pub(super) fn pause_on_full(&mut self, power: &'static crate::firmware::Power) {
         self.recovery = Some(power);
     }
@@ -108,6 +142,7 @@ impl Block {
     pub(super) fn duplicate(&self) -> io::Result<Self> {
         Ok(Self {
             disk: self.disk.try_clone()?,
+            log: self.log.as_ref().map(File::try_clone).transpose()?,
             size: self.size,
             writable: self.writable,
             sector_size: self.sector_size,
@@ -146,13 +181,11 @@ impl Block {
         negotiated: u32,
     ) -> io::Result<(u8, u32)> {
         if kind == 4 {
-            return Ok(
-                if buffers.is_empty() && (!self.writable || self.disk.sync_data().is_ok()) {
-                    (0, 1)
-                } else {
-                    (1, 1)
-                },
-            );
+            if !buffers.is_empty() || (self.writable && !self.sync()?) {
+                return Ok((1, 1));
+            }
+            self.record(0, 0)?;
+            return Ok((0, 1));
         }
         if kind == 8 {
             let capacity: u64 = buffers.iter().map(|d| u64::from(d.len)).sum();
@@ -187,6 +220,9 @@ impl Block {
         {
             return Ok((1, 1));
         }
+        if !read && size != 0 {
+            self.record(offset, size)?;
+        }
         let mut chunk = [0; 8192];
         let mut produced = 0u32;
         for buffer in buffers {
@@ -212,7 +248,11 @@ impl Block {
                         Some(power) => power.disk_write(write)?,
                         None => write(),
                     };
-                    if result.is_err() {
+                    if let Some(mut log) = self.log.as_ref() {
+                        // Copy exactly what reached the disk, never reread guest RAM.
+                        result?;
+                        log.write_all(chunk)?;
+                    } else if result.is_err() {
                         return Ok((1, 1));
                     }
                 }
@@ -220,7 +260,7 @@ impl Block {
                 done += n;
             }
         }
-        if !read && negotiated & FLUSH == 0 && self.disk.sync_data().is_err() {
+        if !read && negotiated & FLUSH == 0 && !self.sync()? {
             return Ok((1, 1));
         }
         Ok((0, produced + 1))
@@ -235,6 +275,54 @@ mod tests {
     fn descriptor(addr: u64, len: u32, flags: u16) -> Descriptor {
         Descriptor { addr, len, flags }
     }
+    #[test]
+    fn write_log_preserves_request_boundaries_across_worker_passes() -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = td_fs::TempDir::new("td-vmm-write-log")?;
+        let image = dir.join("disk");
+        let trace = dir.join("trace");
+        File::create_new(&image)?.set_len(16384)?;
+        let mut disk = Block::open(&image, true)?;
+        assert!(disk.log_writes(&image).is_err());
+        disk.log_writes(&trace)?;
+        assert!(disk.log_writes(&dir.join("second")).is_err());
+        assert_eq!(fs::metadata(&trace)?.permissions().mode() & 0o077, 0);
+        let mem = File::create_new(dir.join("ram"))?;
+        let pattern: [u8; 10241] = std::array::from_fn(|i| (i % 251) as u8);
+        mem.write_all_at(&pattern, 0)?;
+        assert_eq!(disk.transfer(&mem, 1, 0, &[], FLUSH)?, (0, 1));
+        let chain = [descriptor(0, 511, 0), descriptor(512, 9729, 0)];
+        let worker = disk.duplicate()?;
+        assert_eq!(worker.transfer(&mem, 1, 1, &chain, FLUSH)?, (0, 1));
+        assert_eq!(worker.transfer(&mem, 1, 30, &chain, FLUSH)?, (1, 1));
+        assert_eq!(
+            worker.transfer(&mem, 0, 1, &[descriptor(0, 512, 2)], FLUSH)?,
+            (0, 513)
+        );
+        assert_eq!(disk.duplicate()?.transfer(&mem, 4, 0, &[], FLUSH)?, (0, 1));
+        let mut want = b"TDVMLOG1".to_vec();
+        for field in [16384u64, 512, 10240] {
+            want.extend_from_slice(&field.to_le_bytes());
+        }
+        want.extend_from_slice(&pattern[..511]);
+        want.extend_from_slice(&pattern[512..]);
+        want.extend_from_slice(&[0; 16]);
+        assert_eq!(fs::read(&trace)?, want);
+        let mut failed = disk.duplicate()?;
+        failed.disk = File::open(&image)?;
+        assert!(failed.transfer(&mem, 1, 0, &chain, FLUSH).is_err());
+        failed.disk = File::open("/dev/null")?;
+        assert!(failed.transfer(&mem, 4, 0, &[], FLUSH).is_err());
+        disk.log = Some(File::options().write(true).open("/dev/full")?);
+        assert!(disk.transfer(&mem, 4, 0, &[], FLUSH).is_err());
+        drop(worker);
+        drop(disk);
+        assert!(Block::open(&image, false)?
+            .log_writes(&dir.join("readonly"))
+            .is_err());
+        Ok(())
+    }
+
     #[test]
     fn installer_target_reports_its_serial_and_enforces_the_requested_access() -> io::Result<()> {
         let dir = td_fs::TempDir::new("td-vmm-install-id")?;

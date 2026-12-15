@@ -2157,8 +2157,8 @@ td-luks/fixtures/generate.rs	allocating-conversion	9
 td-luks/fixtures/generate.rs	allocation-macro	10
 td-luks/fixtures/generate.rs	unchecked-growth-or-clone	5
 td-luks/fixtures/generate_reencrypt.rs	allocating-conversion	15
-td-luks/fixtures/generate_reencrypt.rs	allocation-macro	18
-td-luks/fixtures/generate_reencrypt.rs	unchecked-growth-or-clone	7
+td-luks/fixtures/generate_reencrypt.rs	allocation-macro	16
+td-luks/fixtures/generate_reencrypt.rs	unchecked-growth-or-clone	6
 td-luks/fixtures/metadata.rs	allocating-conversion	9
 td-luks/fixtures/metadata.rs	allocation-macro	11
 td-luks/fixtures/metadata.rs	unchecked-growth-or-clone	2
@@ -2166,9 +2166,9 @@ td-luks/fixtures/reencryption.rs	allocating-conversion	11
 td-luks/fixtures/reencryption.rs	allocation-macro	29
 td-luks/fixtures/reencryption.rs	heap-owner	1
 td-luks/fixtures/reencryption.rs	unchecked-growth-or-clone	1
-td-luks/fixtures/replay.rs	allocating-conversion	4
+td-luks/fixtures/replay.rs	allocating-conversion	3
 td-luks/fixtures/replay.rs	allocation-macro	1
-td-luks/fixtures/replay.rs	unchecked-growth-or-clone	4
+td-luks/fixtures/replay.rs	unchecked-growth-or-clone	3
 td-luks/src/header.rs	allocating-constructor	1
 td-luks/src/header.rs	allocating-conversion	14
 td-luks/src/header.rs	allocation-macro	18

@@ -708,8 +708,8 @@ detached form, and it writes nothing.
   recoverable states must restore the known plaintext; the all-new layout
   still carrying the requirement is retained as negative evidence and
   must never be emitted by td-luks. A recorded procedure regenerates them
-  in a td-vmm guest, except the reencryption prefixes, whose capture
-  needs QEMU's block write log (`fixtures/reencrypt/README.md`). They keep
+  in a td-vmm guest using the monitor's write log for reencryption
+  prefixes (`fixtures/reencrypt/README.md`). They keep
   the interoperability evidence after cryptsetup leaves the tree.
 - **Interop oracle:** a td-vmm guest with both programs runs each verb
   with td-luks and checks the result with cryptsetup, and the other way
@@ -750,7 +750,7 @@ Each increment is one landable commit, or a short series:
     `tests/fixtures.rs` consumes the committed answers without AF_ALG.
   - **B4b.** Reencryption fixtures under both resilience modes:
     `fixtures/generate_reencrypt.rs` captures stock block writes and
-    validates every retained prefix in QEMU; `tests/reencryption_fixtures.rs`
+    validates every retained prefix under td-vmm. `tests/reencryption_fixtures.rs`
     checks their headers, keyslots, ciphertext and resilience bytes
     offline. `fixtures/reencrypt/README.md` records the replay boundary
     and the stock end-state failure retained as negative evidence.

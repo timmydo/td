@@ -1,4 +1,4 @@
-//! Stock reencryption prefixes: format/crypto evidence without AF_ALG or QEMU.
+//! Stock reencryption prefixes: format/crypto evidence without AF_ALG or a VM.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -12,8 +12,40 @@ use td_luks::{header, keyslot};
 #[allow(dead_code, reason = "fixture keyslot decoding uses base64 alone")]
 mod encoding;
 #[path = "../fixtures/replay.rs"]
-#[allow(dead_code, reason = "log capture is used by the standalone generator")]
 mod replay;
+#[test]
+fn capture_requires_a_complete_keyslot_write_after_the_prefix() {
+    let mut log = b"TDVMLOG1".to_vec();
+    log.extend_from_slice(&(replay::DISK_LEN as u64).to_le_bytes());
+    log.extend_from_slice(&[0; 16]);
+    log.extend_from_slice(&0u64.to_le_bytes());
+    log.extend_from_slice(&512u64.to_le_bytes());
+    log.extend_from_slice(&[7; 512]);
+    let boundary = log.len();
+    log.extend_from_slice(&32768u64.to_le_bytes());
+    log.extend_from_slice(&512u64.to_le_bytes());
+    log.extend_from_slice(&[5; 512]);
+    let trace = replay::capture(&mut log.as_slice()).unwrap();
+    assert_eq!(&trace[8..], &log[16..boundary]);
+    let empty = [&log[..16], &log[boundary..]].concat();
+    assert!(replay::capture(&mut empty.as_slice()).is_err());
+    for offset in [32768 - 512, replay::PREFIX_LEN - 512] {
+        let mut crossing = log.clone();
+        crossing[boundary..boundary + 8].copy_from_slice(&(offset as u64).to_le_bytes());
+        crossing[boundary + 8..boundary + 16].copy_from_slice(&1024u64.to_le_bytes());
+        crossing.extend_from_slice(&[5; 512]);
+        assert!(replay::capture(&mut crossing.as_slice()).is_err());
+    }
+    for end in [0, 15, 16, boundary, log.len() - 1] {
+        assert!(replay::capture(&mut &log[..end]).is_err());
+    }
+    for (at, byte) in [(0, 0), (8, 1), (16, 1), (40, 1), (boundary, 1)] {
+        let mut invalid = log.clone();
+        invalid[at] = byte;
+        assert!(replay::capture(&mut invalid.as_slice()).is_err());
+    }
+}
+
 const KEY: &[u8] = b"000000000000000000000000000000000000000000000000";
 const CASES: &[(&str, &[u8], &[u8])] = &[
     (

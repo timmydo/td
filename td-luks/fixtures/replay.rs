@@ -82,44 +82,32 @@ pub fn apply(image: &mut [u8], write: &Write) -> Result<(), String> {
     Ok(())
 }
 
-/// Convert QEMU blklogwrites v1 records, stopping before the first old-slot
-/// erasure. The logged guest completes normally; this retains every prefix
-/// while both volume keys still exist. Flush records are empty writes.
+/// Retain complete requests before the first old-slot erasure. The host
+/// calls this only after the logged guest completed successfully.
 pub fn capture<R: Read>(log: &mut R) -> Result<Vec<u8>, String> {
-    fn sector<R: Read>(log: &mut R) -> Result<[u8; 512], String> {
-        let mut bytes = [0; 512];
-        log.read_exact(&mut bytes).map_err(|e| e.to_string())?;
-        Ok(bytes)
-    }
-    let header = sector(log)?;
-    if integer(&header, 0)? != 0x6a736677736872
-        || integer(&header, 8)? != 1
-        || header.get(24..28) != Some(512u32.to_le_bytes().as_slice())
-    {
-        return Err("unsupported QEMU write log".into());
-    }
-    let count = usize::try_from(integer(&header, 16)?).map_err(|_| "count overflow")?;
-    if count == 0 || count > MAX_RECORDS {
-        return Err("write log count out of bounds".into());
+    let read_error = |e: std::io::Error| e.to_string();
+    let mut header = [0; 16];
+    log.read_exact(&mut header).map_err(read_error)?;
+    if header.get(..8) != Some(b"TDVMLOG1") || integer(&header, 8)? != DISK_LEN as u64 {
+        return Err("unsupported monitor log or wrong disk size".into());
     }
     let mut trace = MAGIC.to_vec();
-    for _ in 0..count {
-        let entry = sector(log)?;
-        let offset = integer(&entry, 0)?
-            .checked_mul(512)
-            .ok_or("offset overflow")?;
-        let len = integer(&entry, 8)?
-            .checked_mul(512)
-            .ok_or("length overflow")?;
-        let flags = integer(&entry, 16)?;
-        if flags > 1 || integer(&entry, 24)? != 0 || (flags == 1 && len != 0) {
-            return Err("unsupported QEMU record flags/data".into());
-        }
+    for _ in 0..=MAX_RECORDS {
+        log.read_exact(&mut header).map_err(read_error)?;
+        let offset = integer(&header, 0)?;
+        let len = integer(&header, 8)?;
         let end = offset.checked_add(len).ok_or("write overflow")?;
-        if end > DISK_LEN as u64 {
-            return Err("QEMU write past disk".into());
+        if end > DISK_LEN as u64 || offset % 512 != 0 || len % 512 != 0 || (len == 0 && offset != 0)
+        {
+            return Err("invalid disk request in monitor log".into());
         }
         if len != 0 && offset < PREFIX_LEN as u64 && end > 32768 {
+            if offset < 32768 || end > PREFIX_LEN as u64 {
+                return Err("write crosses keyslot boundary".into());
+            }
+            if std::io::copy(&mut log.take(len), &mut std::io::sink()).map_err(read_error)? != len {
+                return Err("truncated keyslot write".into());
+            }
             decode(&trace)?;
             return Ok(trace);
         }
@@ -127,12 +115,11 @@ pub fn capture<R: Read>(log: &mut R) -> Result<Vec<u8>, String> {
         if trace.len() + 16 + len > MAX_TRACE {
             return Err("trace too large".into());
         }
-        trace.extend_from_slice(&offset.to_le_bytes());
-        trace.extend_from_slice(&(len as u64).to_le_bytes());
+        trace.extend_from_slice(&header);
         let at = trace.len();
         trace.resize(at + len, 0);
         log.read_exact(trace.get_mut(at..).ok_or("trace bounds")?)
-            .map_err(|e| e.to_string())?;
+            .map_err(read_error)?;
     }
     Err("log did not reach old-keyslot erasure".into())
 }

@@ -285,6 +285,7 @@ impl Drop for GuestProcess {
     }
 }
 struct Vm {
+    monitor: PathBuf,
     kernel: PathBuf,
     init: Vec<u8>,
     cryptsetup: Vec<u8>,
@@ -300,12 +301,6 @@ impl Vm {
         trace: &[u8],
         writes: Option<&Path>,
     ) -> Result<()> {
-        for path in std::iter::once(disk).chain(writes) {
-            let text = path.to_str().ok_or("QEMU disk path is not UTF-8")?;
-            if text.contains(',') {
-                return Err("QEMU disk paths must not contain commas".into());
-            }
-        }
         fs::create_dir(directory)?;
         let archive = cpio::build(&[
             cpio::Entry {
@@ -347,40 +342,33 @@ impl Vm {
         let initramfs = directory.join("initramfs");
         fs::write(&initramfs, archive)?;
         let log = directory.join("guest.log");
-        let mut command = Command::new("qemu-system-x86_64");
+        let output = File::create_new(&log)?;
+        let mut command = Command::new(&self.monitor);
         command
-            .args([
-                "-enable-kvm",
-                "-m",
-                "512",
-                "-smp",
-                "2",
-                "-nographic",
-                "-no-reboot",
-                "-nic",
-                "none",
-                "-kernel",
-            ])
             .arg(&self.kernel)
-            .arg("-initrd")
             .arg(initramfs)
-            .args(["-append", "console=ttyS0 panic=-1"]);
+            .args([
+                "console=ttyS0 panic=-1",
+                "--acpi",
+                "--cpus",
+                "2",
+                "--memory-mib",
+                "512",
+                "--disk-rw",
+            ])
+            .arg(disk);
         if let Some(writes) = writes {
-            File::create(writes)?;
-            command.arg("-blockdev").arg(format!("driver=blklogwrites,node-name=volume,file.driver=file,file.filename={},log.driver=file,log.filename={}", disk.display(), writes.display())).args(["-device", "virtio-blk-pci,drive=volume"]);
-        } else {
-            command.arg("-drive").arg(format!(
-                "file={},format=raw,if=virtio,cache=none",
-                disk.display()
-            ));
+            command.arg("--write-log").arg(writes);
         }
         command
             .stdin(Stdio::null())
-            .stdout(File::create(&log)?)
-            .stderr(File::options().append(true).open(&log)?);
+            .stdout(output.try_clone()?)
+            .stderr(output);
         let mut child = GuestProcess(command.spawn()?);
+        // Journal writes can span hundreds of requests. Each boundary
+        // runs a full repair, resume and plaintext check.
         let deadline =
-            Instant::now() + Duration::from_secs(if action == "verify" { 900 } else { 180 });
+            Instant::now() + Duration::from_secs(if action == "verify" { 3600 } else { 180 });
         loop {
             if let Some(status) = child.0.try_wait()? {
                 let bytes = fs::read_to_string(&log)?;
@@ -404,9 +392,14 @@ impl Vm {
     }
 }
 fn host(args: &[String]) -> Result<()> {
-    let [kernel, init, cryptsetup, destination] = args else {
-        return Err("usage: generate-reencrypt KERNEL TD-INIT CRYPTSETUP NEW-OUTPUT-DIR".into());
+    let [monitor, kernel, init, cryptsetup, destination] = args else {
+        return Err(
+            "usage: luks-generate-reencrypt TD-VMM KERNEL TD-INIT CRYPTSETUP NEW-OUTPUT-DIR".into(),
+        );
     };
+    if args.iter().any(|path| !Path::new(path).is_absolute()) {
+        return Err("all capture arguments must be absolute paths".into());
+    }
     if Path::new(destination).exists() {
         return Err("output exists".into());
     }
@@ -417,6 +410,7 @@ fn host(args: &[String]) -> Result<()> {
         return Err("need pinned cryptsetup 2.8.8 KERNEL_CAPI".into());
     }
     let vm = Vm {
+        monitor: monitor.into(),
         kernel: kernel.into(),
         init: fs::read(init)?,
         cryptsetup: fs::read(cryptsetup)?,

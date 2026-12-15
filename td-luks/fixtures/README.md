@@ -47,11 +47,12 @@ target/release/td-recipe-eval build-run vm-fixture-runners
 TMPDIR="$PWD/.td-build-cache/agent-scratch" \
   RUNNERS/bin/luks-generate /absolute/path/to/td-vmm \
   KERNEL/bzImage TD_INIT/bin/td-init CRYPTSETUP/bin/cryptsetup \
-  .td-build-cache/agent-scratch/captured
+  "$PWD/.td-build-cache/agent-scratch/captured"
 ```
 
-`RUNNERS` is the `vm-fixture-runners` output, which builds td-luks's four
-td-vmm helpers (this generator, `activation.rs`, `metadata.rs` and
+`RUNNERS` is the `vm-fixture-runners` output, which builds td-luks's five
+td-vmm helpers (this generator, `generate_reencrypt.rs`, `activation.rs`,
+`metadata.rs` and
 `reencryption.rs`) static with td's target toolchain
 (`recipes/src/recipes/vm-fixture-runners.rs`). The helpers are host test
 preparation: no image or other recipe consumes that output. Every input
