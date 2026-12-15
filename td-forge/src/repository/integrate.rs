@@ -127,7 +127,7 @@ pub(crate) fn run(
         let (Some(who), None) = (args.next(), args.next()) else {
             return Err(Failure::Usage);
         };
-        return schedule::prepare(admission, path, arg(&who)?, None, out);
+        return schedule::prepare(admission, path, arg(&who)?, schedule::Mode::Manual, out);
     }
     if matches!(
         command,
@@ -373,9 +373,9 @@ fn history(path: &Path, pin: Pin<'_>, mut out: impl Write) -> Result<(), Failure
     })
 }
 
-fn same_store(db: &Db<'_>, pair: &Pair<'_>) -> Result<(), Failure> {
-    if db.ready.store_id != pair.ready.store_id || db.ready.store_epoch != pair.ready.store_epoch {
-        return Err(refs::Error::Stale.into());
+fn same_store(ready: &td_db_client::wire::Ready, pair: &Pair<'_>) -> Result<(), Failure> {
+    if ready.store_id != pair.ready.store_id || ready.store_epoch != pair.ready.store_epoch {
+        return Err(io::Error::other("preparation store changed").into());
     }
     Ok(())
 }
@@ -424,13 +424,11 @@ impl Request<'_> {
                 Ok((p, decision.ok_or(refs::Error::Stale)?))
             },
         )?;
-        if expected.is_some_and(|(queue, n)| {
-            n != decision
-                || queue.policy.version != policy.version
-                || queue.ready.store_id != pair.ready.store_id
-                || queue.ready.store_epoch != pair.ready.store_epoch
-        }) {
-            return Err(refs::Error::Stale.into());
+        if let Some((queue, n)) = expected {
+            same_store(&queue.ready, &pair)?;
+            if n != decision || queue.policy.version != policy.version {
+                return Err(refs::Error::Stale.into());
+            }
         }
         let (base, id, tree) = pair.inspect(admission, |topic, target| {
             let mut commits = Vec::new();
@@ -463,7 +461,7 @@ impl Request<'_> {
         let source = format_into(&mut c, format_args!("{base}")).map_err(|_| invalid())?;
         let [topic, revision, tip] = lease;
         connect(|db| {
-            same_store(db, &pair)?;
+            same_store(&db.ready, &pair)?;
             apply(
                 db,
                 "prepare",

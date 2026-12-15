@@ -128,7 +128,11 @@ fn claim(
     dispatch: Dispatch<'_>,
     mut out: impl Write,
 ) -> Result<(), Failure> {
-    let queue = queue::select(admission, path, retry.map(|r| &r.ticket))?;
+    let queue = queue::select(
+        admission,
+        path,
+        retry.map_or(queue::View::Plain, |r| queue::View::Ticket(&r.ticket)),
+    )?;
     if &queue.policy.suite != suite {
         return Err(refs::Error::Stale.into());
     }
@@ -323,7 +327,13 @@ fn watch(
     };
     let argv = program(admission, args)?;
     loop {
-        schedule::prepare(admission, path, identity, Some(&suite), &mut out)?;
+        schedule::prepare(
+            admission,
+            path,
+            identity,
+            schedule::Mode::Automatic(&suite),
+            &mut out,
+        )?;
         for dispatch in [Dispatch::AllFull(&argv), Dispatch::AllRecords(&argv)] {
             claim(admission, path, &suite, None, dispatch, &mut out)?;
         }

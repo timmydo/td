@@ -144,6 +144,10 @@ fn label(state: &str) -> &'static str {
         "fail" => "Failed",
         "await-record" => "Awaiting result check",
         "landed" => "Prefix landed",
+        "conflict" => "Merge conflict",
+        "nonlinear" => "Nonlinear history",
+        "headers" => "Unsupported commit headers",
+        "empty" => "No commits to replay",
         "stale" => "Needs preparation",
         _ => "Unprepared",
     }
@@ -166,10 +170,11 @@ fn badge(page: &mut Page<'_, impl Reservations>, state: &str) -> Render {
 }
 
 fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path) -> Result<(), Failure> {
-    let queue = queue::read(page.admission, path).map_err(|err| match err {
-        Failure::Refs(refs::Error::Stale) => Failure::Io(invalid()),
-        other => other,
-    })?;
+    let queue =
+        queue::select(page.admission, path, queue::View::Blockers).map_err(|err| match err {
+            Failure::Refs(refs::Error::Stale) => Failure::Io(invalid()),
+            other => other,
+        })?;
     page.text("<h1>Review queue</h1>")?;
     page.markup(format_args!(
         "<p>Main &middot; <code>{}</code></p>",
@@ -186,7 +191,8 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path) -> Result<(), Fail
             let state = if item.disposition != "pending" {
                 item.disposition
             } else {
-                prepared.map_or("unprepared", |p| p.state)
+                item.blocked
+                    .unwrap_or_else(|| prepared.map_or("unprepared", |p| p.state))
             };
             if actionable(state) != ready {
                 continue;
@@ -196,8 +202,11 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path) -> Result<(), Fail
                 shown = true;
             }
             page.text("<article><div>")?;
-            let link = prepared
-                .filter(|_| !matches!(state, "stale" | "landed") && item.disposition == "pending");
+            let link = prepared.filter(|_| {
+                item.blocked.is_none()
+                    && !matches!(state, "stale" | "landed")
+                    && item.disposition == "pending"
+            });
             if let Some(p) = link {
                 page.markup(format_args!(
                     "<a href=\"?ticket={}\">",

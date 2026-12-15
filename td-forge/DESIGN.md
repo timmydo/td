@@ -1333,9 +1333,9 @@ Prepare the full tip of each new pending submission or remaining suffix
 after a prefix lands. Refresh displaced preparations through the same
 selected commit. Leave a current approval or an unapproved ticket
 alone, even on check failure or retry. Retrying an approved check
-displaces the approval and requires fresh preparation. Skip non-pending rows. Recheck the store, epoch, policy,
-decision and preparation numbers and both input pins before committing
-each preparation independently.
+displaces the approval and requires fresh preparation. Skip non-pending
+rows. Recheck the store, epoch, policy, decision and preparation numbers
+and both input pins before committing each preparation independently.
 
 Emit `STATE TOPIC REV:TIP` for each attempted preparation. Inspect
 `queue` or `candidate-log` for the resulting ticket. A pass can report
@@ -1344,6 +1344,16 @@ Emit `STATE TOPIC REV:TIP` for each attempted preparation. Inspect
 unsupported history and replay limits individually with the CLI.
 No failure grants approval or changes refs. A store or output error
 can leave earlier preparations committed. It is safe to repeat a pass.
+
+Keep the latest deterministic preparation blocker per revision in
+td-db. Only show it in the private queue and skip automatic replay
+while the store epoch, policy version, main tip, selected prefix,
+preparation and decision numbers all match the pending submission.
+This applies to conflicts, unsupported headers, nonlinear history
+and empty selections. Never cache limits, storage errors or races.
+Explicit `prepare-queue` always tries blocked inputs again. A manual
+`prepare` can select a shorter prefix. These diagnostics do not
+replace tickets or change the `queue` output format.
 
 ### Private review CGI
 

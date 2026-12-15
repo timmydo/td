@@ -581,3 +581,7 @@ fn history_recovers_a_lost_landing_response() {
     }
     get(&mut request(&f, &format!("history={EVIDENCE}")), 404);
 }
+
+pub(super) fn view(f: &Fixture, query: &str) -> String {
+    get(&mut request(f, query), 200)
+}

@@ -74,6 +74,20 @@ table increments {
     foreign key (pack) references external_objects,
 }
 
+table preparation_blocks {
+    revision u64,
+    previous u64,
+    decision u64,
+    policy u64,
+    epoch bytes(16),
+    against text(64),
+    through text(64),
+    reason text(9),
+    primary key (revision),
+    check (revision > 0 and policy > 0),
+    check (reason in ('conflict', 'nonlinear', 'headers', 'empty')),
+}
+
 table candidates {
     revision u64,
     sequence u64,
@@ -443,6 +457,26 @@ query preparation(name text(211), revision u64, tip text(64)) for forge {
 query plans(revision u64, after u64) for forge {
     select sequence, ticket, through, against, result, tree, decision, policy, scope, suite, context, source_base
     from candidates where revision = $revision and sequence > $after order by key limit 32
+}
+
+command block_preparation(name text(211), revision u64, tip text(64), previous u64,
+                          decision u64, policy u64, epoch bytes(16), against text(64),
+                          through text(64), reason text(9)) for forge {
+    require one branches where name = $name and submission = $revision and tip = $tip
+        and $revision > 0 and prepared = $previous and decision = $decision and disposition = 'pending' else stale;
+    require one branches where name = 'refs/heads/main' and tip = $against else stale;
+    require one protection where singleton = 1 and version = $policy else stale;
+    insert preparation_blocks (revision, previous, decision, policy, epoch, against, through, reason)
+        values ($revision, $previous, $decision, $policy, $epoch, $against, $through, $reason)
+        on conflict update set previous = $previous, decision = $decision, policy = $policy,
+            epoch = $epoch, against = $against, through = $through, reason = $reason;
+}
+
+query preparation_block(revision u64, previous u64, decision u64, policy u64,
+                        epoch bytes(16), against text(64), through text(64)) for forge {
+    select reason from preparation_blocks where revision = $revision and previous = $previous
+        and decision = $decision and policy = $policy and epoch = $epoch
+        and against = $against and through = $through
 }
 
 command prepare(name text(211), revision u64, tip text(64), previous u64,

@@ -13,6 +13,7 @@ pub(super) struct Prepared {
 }
 
 pub(super) struct Item {
+    pub(super) blocked: Option<&'static str>,
     pub(super) prepared: Option<Prepared>,
     pub(super) name: String,
     pub(super) revision: u64,
@@ -26,6 +27,7 @@ impl Item {
     fn read(admission: &impl Reservations, format: Format, r: Row<'_>) -> Result<Self, Failure> {
         Ok(Self {
             prepared: None,
+            blocked: None,
             name: td_alloc::string_in(admission, text(&r, 0)?)
                 .map_err(|_| refs::Error::Allocation)?,
             revision: number(&r, 1)?,
@@ -80,6 +82,49 @@ impl Item {
         Ok(())
     }
 
+    pub(super) fn selection(&self) -> Option<Id> {
+        if self.disposition != "pending" {
+            return None;
+        }
+        match &self.prepared {
+            None => Some(self.tip),
+            Some(p) if p.state == "landed" => Some(self.tip),
+            Some(p) if p.state == "stale" => Some(p.through),
+            Some(_) => None,
+        }
+    }
+
+    fn block(&mut self, db: &mut Db<'_>, main: Id, version: u64) -> Result<(), Failure> {
+        let Some(through) = self.selection() else {
+            return Ok(());
+        };
+        let epoch = db.ready.store_epoch;
+        let mut a = [0; 64];
+        let mut b = [0; 64];
+        db.query(
+            "preparation_block",
+            &[
+                Arg::Value(Uint(self.revision)),
+                Arg::Value(Uint(self.sequence)),
+                Arg::Value(Uint(self.decision)),
+                Arg::Value(Uint(version)),
+                Arg::Value(Bytes(&epoch)),
+                Arg::Value(Text(schedule::hex(&mut a, main)?)),
+                Arg::Value(Text(schedule::hex(&mut b, through)?)),
+            ],
+            |r| {
+                self.blocked = Some(match text(&r, 0)? {
+                    "conflict" => "conflict",
+                    "headers" => "headers",
+                    "nonlinear" => "nonlinear",
+                    "empty" => "empty",
+                    _ => return Err(invalid().into()),
+                });
+                Ok(())
+            },
+        )
+    }
+
     fn show(self, out: &mut impl Write) -> io::Result<()> {
         write!(
             out,
@@ -113,13 +158,15 @@ pub(super) struct Queue {
     pub(super) items: Vec<Item>,
 }
 
-pub(super) fn read(admission: &impl Reservations, path: &Path) -> Result<Queue, Failure> {
-    select(admission, path, None)
+pub(super) enum View<'a> {
+    Plain,
+    Blockers,
+    Ticket(&'a [u8; 32]),
 }
 pub(super) fn select(
     admission: &impl Reservations,
     path: &Path,
-    ticket: Option<&[u8; 32]>,
+    view: View<'_>,
 ) -> Result<Queue, Failure> {
     connect(|db| {
         Objects::open(path, &db.ready.store_id, false)?;
@@ -134,7 +181,7 @@ pub(super) fn select(
             let main = main.ok_or(Failure::MissingBranch)?;
             let mut items = Vec::new();
             let key;
-            let (query, args): (&str, &[Arg<'_>]) = if let Some(id) = ticket {
+            let (query, args): (&str, &[Arg<'_>]) = if let View::Ticket(id) = view {
                 key = [Arg::Value(Bytes(id))];
                 ("queued_ticket", &key)
             } else {
@@ -150,6 +197,9 @@ pub(super) fn select(
             })?;
             for item in &mut items {
                 item.resolve(db, format)?;
+                if matches!(view, View::Blockers) {
+                    item.block(db, main, policy.version)?;
+                }
             }
             Ok(Queue {
                 ready: db.ready,
@@ -170,7 +220,7 @@ pub(super) fn list(
         policy,
         items,
         ..
-    } = read(admission, path)?;
+    } = select(admission, path, View::Plain)?;
     writeln!(
         out,
         "{main} {} {} {}",

@@ -167,6 +167,7 @@ fn extra_headers_block_rewritten_history() {
     let tip = f.push();
     advance_main(&f, &base, 5);
     assert_eq!(f.run(PREPARE), format!("headers {TOPIC} 3:{tip}\n"));
+    assert!(review::view(&f, "").contains("Unsupported commit headers"));
 }
 
 #[test]
@@ -185,6 +186,7 @@ fn already_landed_and_unsupported_submissions() {
     p.approve(&f, "1");
     f.run(&p.land());
     assert_eq!(f.run(PREPARE), format!("empty {LATER} 5:{tip}\n"));
+    assert!(review::view(&f, "").contains("No commits to replay"));
 }
 
 #[test]
@@ -208,10 +210,30 @@ fn conflict_does_not_displace_a_ticket() {
         f.run(PREPARE),
         format!("conflict {TOPIC} {pin}\nprepared {LATER} 8:{later}\n")
     );
+    let later_pin = format!("8:{later}");
+    let q = plan_on(&f, LATER, &later_pin, &onto, &later, "1");
+    q.pass_on(&f, LATER, &later_pin, 0);
+    q.approve(&f, "1");
+    f.run(&q.land());
+    assert!(!review::view(&f, "").contains("Merge conflict"));
+    assert_eq!(
+        f.run(&[
+            "check-queue",
+            "repo",
+            IDENTITY,
+            SUITE,
+            "once",
+            "--",
+            "/unused"
+        ]),
+        format!("conflict {TOPIC} {pin}\n")
+    );
     f.git(&["checkout", "work"]);
     f.git(&["merge", "-s", "ours", "--no-ff", "other", "-m", "merge"]);
     let merge = f.push();
-    assert_eq!(f.run(PREPARE), format!("nonlinear {TOPIC} 9:{merge}\n"));
+    assert!(!review::view(&f, "").contains("Merge conflict"));
+    assert_eq!(f.run(PREPARE), format!("nonlinear {TOPIC} 10:{merge}\n"));
+    assert!(review::view(&f, "").contains("Nonlinear history"));
 }
 
 const CLAIM: &[&str] = &["claim-check", "repo", SUITE];
@@ -926,4 +948,52 @@ fn verdict_does_not_stop_other_topics() {
     assert_eq!(lines.matches(" pass ").count(), 2);
     assert_eq!(lines.matches(" fail ").count(), 1);
     assert_eq!(f.run(&run), "");
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn polling_retains_only_current_blockers() {
+    let (mut f, base) = start("sha256", "candidate");
+    f.git(&["commit", "--allow-empty", "-m", "prefix"]);
+    let prefix = f.git(&["rev-parse", "HEAD"]);
+    fs::write(f.scratch.join("upstream"), "conflict").unwrap();
+    f.git(&["add", "upstream"]);
+    let tip = f.submit("one");
+    let pin = format!("3:{tip}");
+    let p = prepare(&f, &pin, &base, &tip, "0");
+    advance_main(&f, &base, 5);
+    let run = [
+        "check-queue",
+        "repo",
+        IDENTITY,
+        SUITE,
+        "once",
+        "--",
+        "/unused",
+    ];
+    let conflict = format!("conflict {TOPIC} {pin}\n");
+    assert_eq!(f.run(&run), conflict);
+    let page = review::view(&f, "");
+    assert!(f.run(&["queue", "repo"]).contains(" stale "));
+    assert!(page.contains("Merge conflict") && !page.contains(&p.ticket));
+    f.db.restart();
+    assert_eq!(f.run(&run), "");
+    assert_eq!(f.run(PREPARE), conflict);
+    f.db.restore(f.scratch.path());
+    assert!(!review::view(&f, "").contains("Merge conflict"));
+    assert_eq!(f.run(&run), conflict);
+    let onto = f.git(&["rev-parse", "other"]);
+    f.run(&["protect-main", "repo", &onto, "1", "candidate", SUITE]);
+    assert!(!review::view(&f, "").contains("Merge conflict"));
+    assert_eq!(f.run(&run), conflict);
+    f.run(&["mark-review", "repo", TOPIC, &pin, "0", "deferred"]);
+    assert!(review::view(&f, "").contains("Deferred"));
+    f.run(&["mark-review", "repo", TOPIC, &pin, "1", "pending"]);
+    assert!(!review::view(&f, "").contains("Merge conflict"));
+    assert_eq!(f.run(&run), conflict);
+    let shorter = prepare(&f, &pin, &onto, &prefix, "1");
+    let page = review::view(&f, "");
+    assert!(!page.contains("Merge conflict") && page.contains(&shorter.ticket));
+    f.submit("new");
+    assert!(!review::view(&f, "").contains("Merge conflict"));
 }
