@@ -24,8 +24,11 @@ switching the public snapshot. The native publisher speaks receive-pack
 over an operator-supplied transport. A read-only CGI adapter serves
 the public browser and Git protocol v2. A separate private CGI
 adapter shows the queue, checks and proposed changes. The integrator
-can approve and land a ticket there. There is no built-in login, listener
-or background publisher.
+can approve and land a ticket there and see mirror progress. A queue
+command prepares submissions and hands checks to an operator-supplied
+bridge. Builders can also connect outbound to request a job. A separate
+command can publish a page of landings to a bound destination. The
+operator provides the isolated runner, timer, login and HTTPS listener.
 
 Build from this checkout with stable Rust and Cargo on Linux. The
 repository's test runner needs td-builder for tests. A release build and
@@ -979,8 +982,7 @@ the probe without arguments, environment or inherited streams in
 `/`. It can enforce local power and activity policy. A skipped poll
 succeeds without output. Pausing leaves an active check alone.
 
-Each program follows the
-check transport argument bounds. The reserved word `--connect`
+Each program follows the check transport argument bounds. The reserved word `--connect`
 ends the runner arguments. The transport inherits the local service
 environment and directory. Use it to connect to the fixed endpoint,
 for example over SSH. The runner gets the same empty environment,
@@ -1776,6 +1778,33 @@ objects, task and review state, policy and publication records together.
 Exercise restore on an isolated host. A public mirror alone cannot
 restore pending work.
 
+### Builder deployment
+
+Prefer available local capacity. Run one outbound worker per
+configured slot on enrolled desktops and laptops. Keep each
+machine's power and activity policy local. A pause applies before
+the next connection. A builder needs no incoming listener. The forge
+stays available when personal machines are offline. With no worker,
+the submission waits. A trusted operator may still run preparation.
+
+For capacity independent of personal machines use a dedicated
+persistent build VM separate from the forge, with the same outbound
+contract. Reuse the trusted builder's cache across disposable job
+environments on each host. Never share a writable cache or verdict
+store with the checkout. The runner owns isolation, exact base
+history, verified reports and delivery to a shared evidence store
+so another host can validate a full pass. Keep the runner outside
+the submitted tree. Stop and request a new full check if evidence
+cannot be verified. Do not give a job the host's transport,
+personal account files or publication keys.
+
+No capacity broker or automatic cloud provisioning is part of
+the portable forge. Only start cloud polling when cloud capacity
+is authorized. All active workers compete on the same conditional
+claim. Handle disconnections through the existing job log and
+explicit replacement. Elapsed time alone never authorizes reuse
+or destruction of an attempt.
+
 ### Optional td policy
 
 To use the local split policy for td, keep the runner outside the
@@ -1793,9 +1822,10 @@ forge. The operator retains and verifies two separate reports.
    under CONTEXT before proceeding, displacing the previous pass.
 
 Only approve with both passing reports in hand. This is an operator
-attestation. The forge can invoke the operator's check transport. It does not
-launch td, interpret trailers or authenticate a worker itself. Do not grant a worker the forge database role.
-The standalone server has no dependency on the builder.
+attestation. The forge can invoke the operator's check transport.
+It does not launch td, interpret trailers or authenticate a worker
+itself. Do not grant a worker the forge database role. The standalone
+server has no dependency on the builder.
 
 - Preserve the existing branch-as-submission workflow and per-commit
   records in [DEVELOPMENT.md](../DEVELOPMENT.md). Keep rolling branches
@@ -1922,8 +1952,8 @@ acknowledgement. Always enable stage timing for each native push
 to check that it verifies a suffix. Verify the sole resulting ref
 and run strict fsck outside the measurement. Both implementations
 time direct publication first. Compare each operation with Git.
-Different cache warmth makes subtracting the two timings unreliable. Measure local processes without SSH or
-network latency.
+Different cache warmth makes subtracting the two timings unreliable.
+Measure local processes without SSH or network latency.
 
 Use the same final landing for `public-clone`, `public-tree` and,
 with `TD_FORGE_BENCH_PATH`, `public-file`. Compare the standalone

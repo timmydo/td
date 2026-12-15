@@ -35,6 +35,116 @@ repository. Use the current version to rotate policy. This example
 uses two checks. A project with one suite can use
 [`topic` or `candidate`](DESIGN.md#protecting-main).
 
+## Prepare and check unattended
+
+Use this path for a queue of private submissions. The manual steps
+below remain available for selecting a prefix or working without a
+check service. Start by preparing tickets without dispatching jobs.
+
+```sh
+identity='I. Example <i@example.org>'
+"$forge" prepare-queue "$repo" "$identity"
+"$forge" queue "$repo"
+```
+
+The forge supplies a UTC timestamp. It keeps a live preparation,
+including a selected prefix, until its inputs change. Look for
+conflicts or unsupported histories in the private review queue.
+The scheduler skips unchanged blockers. Use `prepare-queue` again
+to retry them immediately.
+
+For automatic checks, first provision a trusted program implementing
+the [check transport](DESIGN.md#check-transport). Set `bridge` to its
+absolute path. This checkout includes the forge side of that protocol.
+It does not provision a worker or include a production td-ready bridge.
+Keep the program and its configuration under operator control. It
+runs in `/` with an empty environment and must handle all submitted
+content in an isolated worker. Keep worker reports outside the checkout.
+
+```sh
+"$forge" check-queue "$repo" "$identity" "$suite" once -- "$bridge"
+```
+
+This prepares pending submissions, dispatches full checks, then
+requests any required result checks. A clean replay under split
+policy can reuse the original full report. Verify its applicability
+before accepting the new result check. The review page links reused
+checks to the original job inputs. Inspect the actual reports before
+[approving and landing](#approve-and-land) each ticket.
+
+Use a timer for one pass or replace `once` with an interval in seconds
+from 1 to 3600. Supervise the process and bound worker time and memory.
+A failed verdict leaves other tickets moving. A transport failure
+stops the pass. Restarting skips running and failed attempts.
+
+### Offer capacity from your own machines
+
+For a laptop or desktop, run the worker on that machine. Only the
+worker initiates connections. Use an authenticated, noninteractive
+transport that reaches this fixed command on the forge, with the
+repository, identity and suite supplied by the operator.
+
+```sh
+"$forge" serve-check "$repo" "$identity" "$suite"
+```
+
+The example below assumes an SSH alias `forge-checks` configured
+for that endpoint. Set `runner` to the absolute path of the trusted
+local runner, `pause` to a path in a private local directory and
+`available` to a local executable that tests power and activity
+policy. Adjust the SSH path for the builder. Use `once` for a first
+trial and an interval in seconds under a supervisor.
+
+```sh
+"$forge" work-checks "$suite" 30 --pause-file "$pause" --when "$available" \
+    -- "$runner" --connect /usr/bin/ssh -T -oBatchMode=yes forge-checks
+```
+
+Create the pause file to stop offering capacity and remove it to
+resume. The optional probe runs without arguments in an empty
+environment before connecting. Exit zero to accept work, one to
+skip a poll. Omit `--when` on an always-available host. There is no
+built-in power or desktop activity detector. Pausing does not
+cancel work in progress. Stop on errors and reconcile the logs
+for interrupted jobs. Use the supervisor to restart after outages.
+
+Each process offers one slot. The endpoint prepares pending
+submissions and assigns at most one job per poll. Use these polls
+instead of running a competing `check-queue` on the forge if you
+want only local capacity. The same worker can run on a dedicated
+build VM when needed. A running cloud worker competes for claims
+with all other workers. This command never provisions a VM.
+
+### Recover a check
+
+Set `topic` and `pin` from the queue or submission log. Use the
+full context as `key` for a full check or the ticket for a result
+check. Read both logs, including after losing command output.
+
+```sh
+"$forge" job-log "$repo" "$topic" "$pin" "$key"
+"$forge" check-log "$repo" "$topic" "$pin" "$key"
+```
+
+If you recovered and verified a report for a running job, use
+`complete-check` with its job ID, verdict and evidence digest. If
+you need to replace the attempt, stop the old worker and use the
+current ticket with the observed job ID and state (`running` or
+`fail`). Choose one recovery action.
+
+```sh
+"$forge" complete-check "$repo" "$job" "$verdict" "$digest"
+```
+
+```sh
+"$forge" run-check "$repo" "$suite" "$ticket" "$job" "$state" -- "$bridge"
+```
+
+For an operator managing dispatch separately, `claim-check` or
+`retry-check` returns a [job description](DESIGN.md#check-scheduling).
+Transfer the matching candidate bundle privately. Only the operator
+records verified outcomes. Never pass the forge socket to a worker.
+
 ## Pick one item
 
 ```sh
@@ -228,8 +338,8 @@ with a preconfigured identity and host key, a fixed repository path,
 and a noninteractive Git receive-pack service. Choose the actual
 absolute path to SSH. Keep credentials out of arguments. Run each
 publication under a supervisor with a deadline for the whole process
-group and allow only one job per destination. The forge provides
-neither scheduling nor a timeout.
+group and allow only one job per destination. Set the deadline and
+any publication timer outside the forge.
 
 Pick the first completed landing to publish from `landing-log`. Use
 its ticket, result and AGAINST as `ticket`, `result` and `old`. Check
@@ -261,6 +371,25 @@ log. Set `previous` to ATTEMPT, initially zero.
 Success confirms the exact tip on that peer. Check the other peers
 individually. A `current` row records the last confirmation. It
 doesn't detect later changes made outside the forge.
+
+### Schedule publication for one destination
+
+If every future landing may go to this peer, put this command on
+its own timer under the same supervisor. Keep the registration
+arguments unchanged. Each invocation authorizes up to 32 pending
+landings for this destination. It is safe to invoke when current.
+
+```sh
+"$forge" publish-queue "$repo" primary -- \
+    /usr/bin/ssh -T -oBatchMode=yes forge-primary "git-receive-pack 'owner/repo.git'"
+```
+
+On a transient failure the next invocation resumes at the first
+unconfirmed landing. Stop the timer and investigate an interrupted
+send, divergence or restore. The private review queue links to
+**Publication status** for each mirror's last confirmation and
+next landing. That page reads local records only. Public snapshot
+publication remains separate.
 
 ### Catch up or recover
 
