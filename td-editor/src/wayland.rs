@@ -156,27 +156,18 @@ struct DeletePrompt {
 }
 
 impl DeletePrompt {
-    fn lines(&self, columns: usize, page: usize) -> (usize, Vec<String>) {
-        let mut lines = Vec::new();
-        let start = page.saturating_mul(2);
-        let mut total = 0usize;
-        for (index, path) in self.plan.paths().enumerate() {
-            let mut line = format!("{}: ", index + 1);
-            for byte in path.as_os_str().as_encoded_bytes() {
-                line.extend(std::ascii::escape_default(*byte).map(char::from));
-            }
-            for chunk in line.as_bytes().chunks(columns.clamp(1, 64)) {
-                if (start..start.saturating_add(2)).contains(&total) {
-                    lines.push(String::from_utf8_lossy(chunk).into_owned());
-                }
-                total += 1;
-            }
-        }
-        (total, lines)
+    fn lines(&self, columns: usize, page: usize) -> td_editor_model::review::Page {
+        td_editor_model::review::Page::scan(
+            self.plan
+                .paths()
+                .map(|path| path.as_os_str().as_encoded_bytes()),
+            columns,
+            page,
+        )
     }
 
     fn page(&mut self, backward: bool, columns: usize) {
-        let last = self.lines(columns, 0).0.saturating_sub(1) / 2;
+        let last = self.lines(columns, 0).last();
         let page = self.page.min(last);
         self.page = if backward {
             page.saturating_sub(1)
@@ -186,9 +177,9 @@ impl DeletePrompt {
     }
 
     fn notice(&self, text: &str, columns: usize) -> String {
-        let (total, _) = self.lines(columns, 0);
+        let total = self.lines(columns, 0).total;
         let page = self.page.min(total.saturating_sub(1) / 2);
-        let preview = self.lines(columns, page).1.join("\n");
+        let preview = self.lines(columns, page);
         format!(
             "Delete {} permanently; NO UNDO\nPage {}/{}; PgUp/PgDn\n{preview}\nType DELETE+Return; Esc cancels\n{}|",
             self.plan.len(),
@@ -9774,8 +9765,8 @@ mod tests {
             notice.lines().all(|line| line.chars().count() <= 32),
             "{notice}"
         );
-        let narrow_last = review.lines(32, 0).0.saturating_sub(1) / 2;
-        let wide_last = review.lines(64, 0).0.saturating_sub(1) / 2;
+        let narrow_last = review.lines(32, 0).last();
+        let wide_last = review.lines(64, 0).last();
         review.page = narrow_last;
         review.page(true, 64);
         assert_eq!(review.page, wide_last - 1);
@@ -9846,14 +9837,14 @@ mod tests {
             })
             .collect();
         for columns in [1, 16, 32, 64] {
-            let (total, _) = review.lines(columns, 0);
+            let total = review.lines(columns, 0).total;
             let mut actual = String::new();
             for page in 0..total.div_ceil(2) {
-                let (_, lines) = review.lines(columns, page);
-                assert!(lines.len() <= 2);
-                for line in lines {
+                let lines = review.lines(columns, page);
+                assert!(lines.lines().count() <= 2);
+                for line in lines.lines() {
                     assert!(line.len() <= columns);
-                    actual.push_str(&line);
+                    actual.push_str(line);
                 }
             }
             assert_eq!(actual, expected);

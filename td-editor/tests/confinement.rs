@@ -69,6 +69,7 @@ fn source_inventory_and_allowances_are_closed() {
             "menu.rs",
             "number.rs",
             "replace.rs",
+            "review.rs",
             "search.rs",
             "spelling.rs",
         ]

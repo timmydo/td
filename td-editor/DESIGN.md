@@ -1842,9 +1842,9 @@ display parsing. All names must be unique children of one observed
 parent, within 4096 bytes per resolved path. The revision/owner-bound
 `path-delete` prompt pages full escaped paths with PageUp/PageDown (also
 Tab/Shift-Tab and Down/Up). Each page shows at most two path lines at
-the current window's column width. Only two lines and one at-most-16-KiB
-escaped pathname plus its four-byte ordinal prefix are needed while
-paging; the batch retains at most 64 paths and fixed-size stamps.
+the current window's column width. The model streams escaped bytes and retains
+only two 64-byte lines while paging. The batch retains at most 64 paths
+and fixed-size stamps.
 `DELETE` followed by Return explicitly confirms permanent removal, with
 no trash or Undo. Empty or other answers do not submit. Escape/C-g
 cancels without I/O. Physical confirmation additionally requires 32 path

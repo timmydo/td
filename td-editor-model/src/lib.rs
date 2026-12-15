@@ -51,3 +51,5 @@ fn backspace<const N: usize>(text: &mut td_alloc::SmallText<N>) {
         *text = shorter;
     }
 }
+
+pub mod review;
