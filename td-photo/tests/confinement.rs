@@ -46,6 +46,7 @@ const CORE: &[&str] = &[
     "nef.rs",
     "settings.rs",
     "tiff.rs",
+    "actions.rs",
 ];
 
 fn modules_under_test() -> impl Iterator<Item = String> {

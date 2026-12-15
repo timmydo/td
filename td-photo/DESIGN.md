@@ -99,7 +99,7 @@ dependencies and which files name which of td-ui's modules.
 
 The `no_std` td-photo-core owns the decoders, sidecar and look formats,
 colour, development, thumbnail selection, histogram, metering, shrinker,
-Exif and AVIF container. Its dependencies are td-alloc, td-av1, td-civil
+Exif, AVIF container and the window’s action vocabulary. Its dependencies are td-alloc, td-av1, td-civil
 (for calendar validation), td-jpeg, td-math and td-std. The host supplies
 the scoped queue and single-precision lighting and exposure operations
 through `develop::Runner`. The PPM writer, encoder worker adapters and
@@ -208,7 +208,7 @@ dispatcher, a headless replay of it, and a control socket on the live
 window, all speaking the toolkit's one vocabulary.
 
 - **One dispatcher.** Everything the window can do is an `Action`, a closed enum
-  in `ui` (open a roll, choose one, the cursor moves, select, pick, reject,
+  in `td_photo_core::actions` exposed through `ui` (open a roll, choose one, the cursor moves, select, pick, reject,
   unflag, the four filters, the single view and back, scroll, quit, enter
   develop and its exposure nudges and absolute `exposure`, its contrast
   nudges and absolute `contrast`, the shadows' nudges (`shadows-in`,
