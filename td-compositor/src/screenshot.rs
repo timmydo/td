@@ -49,7 +49,7 @@ pub enum ScreenshotAction {
     Backspace,
     Submit,
     Navigate,
-    Approve,
+    PointerPress,
     Copy,
     Save,
     Cancel,
@@ -129,7 +129,7 @@ const CODEX: &[u8] = b"Use our discussion and visible windows, including Codex o
     Write only the next prompt for Codex CLI as one plain line for review. ";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct ReviewTile {
+pub(crate) struct PromptTile {
     pub surface: crate::commit::Target,
     pub rect: crate::layout::Rect,
     pub app: &'static str,
@@ -137,27 +137,10 @@ pub(crate) struct ReviewTile {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Choices {
-    pub tiles: [Option<ReviewTile>; 8],
+    pub tiles: [Option<PromptTile>; 8],
     pub digests: [Option<[u8; 32]>; 8],
+    pub samples: [Option<u64>; 8],
     pub workspace: u8,
-}
-
-impl ReviewTile {
-    // Compare every pixel, including ones between the paging samples.
-    pub fn digest(self, pixels: &[u8], stride: usize) -> Option<[u8; 32]> {
-        let r = self.rect;
-        let mut hash = crate::sha256::Sha256::new();
-        let left = r.x.checked_mul(4)?;
-        let right = r.x.checked_add(r.width)?.checked_mul(4)?;
-        if right > stride {
-            return None;
-        }
-        for y in r.y..r.y.checked_add(r.height)? {
-            let row = stride.checked_mul(y)?;
-            hash.update(pixels.get(row.checked_add(left)?..row.checked_add(right)?)?);
-        }
-        Some(hash.finalize())
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -189,7 +172,7 @@ impl App {
 #[derive(Clone, Copy)]
 pub(crate) struct AppSlot {
     pub app: App,
-    pub tile: Option<ReviewTile>,
+    pub tile: Option<PromptTile>,
 }
 
 pub(crate) struct AppPlan {
@@ -197,7 +180,6 @@ pub(crate) struct AppPlan {
     pub workspace: u8,
     pub destination: u8,
     pub until: Instant,
-    pub shown: std::cell::Cell<bool>,
     /// One supervised start at a time, until its window appears.
     pub starting: Option<App>,
 }
@@ -234,8 +216,7 @@ impl AppPlan {
             slots,
             workspace: choices.workspace,
             destination: choices.workspace,
-            until: Instant::now() + Duration::from_secs(60),
-            shown: std::cell::Cell::new(false),
+            until: Instant::now() + Duration::from_secs(90),
             starting: None,
         })
     }
@@ -247,10 +228,6 @@ impl AppPlan {
             .find(|s| s.tile.is_none())
             .map(|s| s.app)
     }
-
-    pub fn fits(&self, width: usize, height: usize) -> bool {
-        columns(width) >= 60 && height >= 400
-    }
 }
 
 fn action_text(answer: &[u8]) -> Option<&[u8]> {
@@ -261,11 +238,14 @@ fn action_text(answer: &[u8]) -> Option<&[u8]> {
     Some(answer.get(..end)?.trim_ascii())
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DesktopAction {
+    Apps(AppPlan),
+    Window(PromptTile, Step),
+}
+
 pub(crate) enum Step {
     Focus,
-    PageUp,
-    PageDown,
+    Page { down: bool, baseline: u64 },
     Pointer(Aim),
 }
 
@@ -277,19 +257,12 @@ pub(crate) struct Aim {
     pub digest: [u8; 32],
 }
 
-pub(crate) struct Proposal {
-    pub target: ReviewTile,
-    pub step: Step,
-    pub until: Instant,
-    pub baseline: std::cell::Cell<Option<u64>>,
-    pub hit: Option<(crate::commit::Target, crate::scene::SurfacePoint)>,
-    pub local_preview: Option<u64>,
-    stale: std::cell::Cell<bool>,
-    pub applied: bool,
-}
-
-impl Proposal {
-    fn parse(choices: Choices, answer: &[u8]) -> Option<Self> {
+impl DesktopAction {
+    pub fn parse(choices: Choices, answer: &[u8]) -> Option<Self> {
+        let answer = action_text(answer)?;
+        if let Some(plan) = AppPlan::parse(choices, answer) {
+            return Some(Self::Apps(plan));
+        }
         let mut words = answer.split(|b| *b == b' ');
         let action = words.next()?;
         let [index] = words.next()? else { return None };
@@ -297,8 +270,10 @@ impl Proposal {
         let target = (*choices.tiles.get(slot)?)?;
         let step = match action {
             b"FOCUS" => Step::Focus,
-            b"UP" => Step::PageUp,
-            b"DOWN" => Step::PageDown,
+            b"UP" | b"DOWN" => Step::Page {
+                down: action == b"DOWN",
+                baseline: (*choices.samples.get(slot)?)?,
+            },
             b"POINT" | b"CLICK" => {
                 let coordinate = |s: &[u8]| {
                     if s.len() > 5 || !s.iter().all(u8::is_ascii_digit) {
@@ -324,27 +299,16 @@ impl Proposal {
         if words.next().is_some() {
             return None;
         }
-        Some(Self {
-            target,
-            step,
-            until: Instant::now() + Duration::from_secs(60),
-            baseline: std::cell::Cell::new(None),
-            hit: None,
-            local_preview: None,
-            stale: std::cell::Cell::new(false),
-            applied: false,
-        })
+        Some(Self::Window(target, step))
     }
+}
 
-    pub fn fits(&self, width: usize, height: usize) -> bool {
-        columns(width) >= 60 && height >= 400
-    }
-
+impl PromptTile {
     // Sample the client area before the overlay and pointer are painted.
     // This is change feedback only. No pixel data leaves the frame.
-    fn sample(&self, frame: &[u8], stride: usize) -> Option<u64> {
+    pub fn sample(&self, frame: &[u8], stride: usize) -> Option<u64> {
         use std::hash::{DefaultHasher, Hasher};
-        let r = self.target.rect;
+        let r = self.rect;
         let mut hash = DefaultHasher::new();
         let rows = r.y.checked_add(4)?..r.y.checked_add(r.height.checked_sub(4)?)?;
         let left = r.x.checked_add(4)?;
@@ -362,7 +326,7 @@ impl Proposal {
 
 /// Edits stay out of the answer and the model's conversation.
 pub(crate) struct Draft {
-    pub target: Option<ReviewTile>,
+    pub target: Option<PromptTile>,
     bytes: [u8; 512],
     cursor: usize,
 }
@@ -428,7 +392,7 @@ pub(crate) struct Prompt {
     pub success: bool,
     pub draft: Option<Draft>,
     pub choices: Option<Choices>,
-    pub proposal: Option<Proposal>,
+    pub page: Option<(PromptTile, u64)>,
     pub apps: Option<AppPlan>,
     pub handed_off: bool,
 }
@@ -446,7 +410,7 @@ impl Prompt {
             success: false,
             draft: None,
             choices: None,
-            proposal: None,
+            page: None,
             apps: None,
             handed_off: false,
         }
@@ -458,7 +422,7 @@ impl Prompt {
         self.copied = None;
     }
 
-    pub fn review(&mut self, target: Option<ReviewTile>) {
+    pub fn review(&mut self, target: Option<PromptTile>) {
         if self.pending.is_none() && self.success {
             self.copied = None;
             self.draft = Some(Draft {
@@ -469,16 +433,18 @@ impl Prompt {
         }
     }
 
-    pub fn selected_tile(&self) -> Option<ReviewTile> {
-        self.proposal
-            .as_ref()
-            .map(|p| p.target)
+    pub fn selected_tile(&self) -> Option<PromptTile> {
+        self.page
+            .map(|(tile, _)| tile)
             .or_else(|| self.draft.as_ref()?.target)
     }
 
     pub fn edit(&mut self, action: ScreenshotAction) -> bool {
         if self.pending.is_some() {
             return false;
+        }
+        if self.page.take().is_some() {
+            self.preview(&[]);
         }
         self.copied = None;
         if let Some(draft) = &mut self.draft {
@@ -516,22 +482,6 @@ impl Prompt {
 
     pub fn complete(&mut self, answer: &[u8]) {
         let question = self.question;
-        if let Some(choices) = self.choices.take() {
-            self.finish(b"No action proposed. Try a window, app or layout.");
-            let Some(answer) = action_text(answer) else {
-                return;
-            };
-            if let Some(proposal) = Proposal::parse(choices, answer) {
-                self.preview(&[]);
-                self.question = question;
-                self.proposal = Some(proposal);
-            } else if let Some(apps) = AppPlan::parse(choices, answer) {
-                self.preview(&[]);
-                self.question = question;
-                self.apps = Some(apps);
-            }
-            return;
-        }
         self.finish(answer);
         if !self.answer().is_empty() {
             self.success = true;
@@ -547,7 +497,7 @@ impl Prompt {
     pub fn finish(&mut self, answer: &[u8]) {
         self.draft = None;
         self.choices = None;
-        self.proposal = None;
+        self.page = None;
         self.apps = None;
         self.handed_off = false;
         self.copied = None;
@@ -578,7 +528,7 @@ impl Prompt {
             } else if self.success {
                 "TD-AGENT   Answer ready"
             } else if !self.answer().is_empty() {
-                "TD-AGENT   Request failed"
+                "TD-AGENT   Status available"
             } else {
                 "TD-AGENT   Paused"
             };
@@ -608,43 +558,24 @@ impl Prompt {
             .get(..trim(&self.question))
             .unwrap_or_default();
         let answer = self.answer.get(..trim(&self.answer)).unwrap_or_default();
-        let rows = usize::from(self.proposal.is_some())
-            + self
-                .apps
-                .as_ref()
-                .map_or(0, |p| p.slots.iter().flatten().count())
-            + self.draft.as_ref().map_or_else(
-                || question.len().div_ceil(columns).max(1) + answer.len().div_ceil(columns),
-                |draft| draft.rows(columns),
-            );
+        let rows = self.draft.as_ref().map_or_else(
+            || question.len().div_ceil(columns).max(1) + answer.len().div_ceil(columns),
+            |draft| draft.rows(columns),
+        );
         let h = (65 + rows * 19).min(height.saturating_sub(16));
         let x = width.saturating_sub(w) / 2;
-        let proposal = self.proposal.as_ref().filter(|p| p.fits(width, height));
-        let sample = proposal.and_then(|p| {
-            if let Step::Pointer(aim) = p.step {
-                if p.stale.get() || p.target.digest(frame, stride) != Some(aim.digest) {
-                    p.stale.set(true);
-                    p.baseline.set(None);
-                    return None;
-                }
-                // Only paging uses the sample for change feedback.
-                return Some(0);
-            }
-            p.sample(frame, stride)
-        });
+        let changed = self
+            .page
+            .and_then(|(tile, baseline)| Some(tile.sample(frame, stride)? != baseline));
         let target = self
             .draft
             .as_ref()
             .filter(|d| d.fits(width, height))
             .and_then(|d| d.target)
-            .or_else(|| proposal.map(|p| p.target));
+            .or_else(|| self.page.map(|(tile, _)| tile));
         let mut y = height.saturating_sub(h + 12);
-        let colors = [
-            [0x50, 0xe0, 0xff, 0],
-            [0xff, 0xd0, 0x70, 0],
-            [0x80, 0xff, 0xa0, 0],
-        ];
-        let mut outline = |r: crate::layout::Rect, color| {
+        if let Some(target) = target {
+            let r = target.rect;
             for i in 0..3 {
                 ui::border(
                     frame,
@@ -657,67 +588,10 @@ impl Prompt {
                         r.width.saturating_sub(2 * i),
                         r.height.saturating_sub(2 * i),
                     ),
-                    color,
+                    [0x50, 0xe0, 0xff, 0],
                 );
             }
-        };
-        if let Some(plan) = self.apps.as_ref().filter(|p| p.fits(width, height)) {
-            let mut min_center_y = None;
-            for (slot, color) in plan.slots.iter().flatten().zip(colors) {
-                if let Some(tile) = slot.tile {
-                    let center = tile.rect.y + tile.rect.height / 2;
-                    min_center_y = Some(min_center_y.unwrap_or(height).min(center));
-                    outline(tile.rect, color);
-                }
-            }
-            if min_center_y.is_some_and(|y| y > height / 2) {
-                y = 8;
-            }
-        }
-        if let Some(target) = target {
-            let r = target.rect;
-            let mut center = r.y + r.height / 2;
-            outline(r, [0x50, 0xe0, 0xff, 0]);
-            if let Some(Step::Pointer(aim)) = proposal.map(|p| p.step).filter(|_| sample.is_some())
-            {
-                center = aim.y;
-                // Leave the exact target visible inside a two-tone crosshair.
-                let ink = if aim.click {
-                    [0x40, 0x70, 0xff, 0]
-                } else {
-                    [0x50, 0xe0, 0xff, 0]
-                };
-                let arms = |at: usize| {
-                    let start = at.saturating_sub(12);
-                    [
-                        (start, at.saturating_sub(3).saturating_sub(start)),
-                        (at + 4, 9),
-                    ]
-                };
-                for (span, color) in [(3, [0, 0, 0, 0]), (1, ink)] {
-                    for (d, len) in arms(aim.x) {
-                        ui::fill(
-                            frame,
-                            width,
-                            height,
-                            stride,
-                            (d, aim.y.saturating_sub(span / 2), len, span),
-                            color,
-                        );
-                    }
-                    for (d, len) in arms(aim.y) {
-                        ui::fill(
-                            frame,
-                            width,
-                            height,
-                            stride,
-                            (aim.x.saturating_sub(span / 2), d, span, len),
-                            color,
-                        );
-                    }
-                }
-            }
-            if center > height / 2 {
+            if r.y + r.height / 2 > height / 2 {
                 y = 8;
             }
         }
@@ -737,133 +611,6 @@ impl Prompt {
                 card,
             )
         };
-        if let Some(plan) = &self.apps {
-            if !plan.fits(width, height) {
-                plan.shown.set(false);
-                line(0, "Enlarge window to review", accent);
-                return;
-            }
-            let count = plan.slots.iter().flatten().count();
-            let heading = if plan.starting.is_some() {
-                "Waiting for windows on workspace"
-            } else if plan.missing().is_some() {
-                "Start missing apps, then review on workspace"
-            } else if count == 1 {
-                "Focus outlined window on workspace"
-            } else if plan.destination != plan.workspace {
-                "Move and tile on empty workspace"
-            } else {
-                "Tile windows on workspace"
-            };
-            let mut formatted = |row, args: std::fmt::Arguments<'_>, color| {
-                let mut label = [0u8; 60];
-                let mut out = label.as_mut_slice();
-                let _ = out.write_fmt(args);
-                line(
-                    row,
-                    std::str::from_utf8(&label)
-                        .unwrap_or_default()
-                        .trim_end_matches('\0'),
-                    color,
-                );
-            };
-            formatted(
-                0,
-                format_args!(
-                    "{heading} {}",
-                    if plan.missing().is_some() {
-                        plan.workspace
-                    } else {
-                        plan.destination
-                    }
-                ),
-                accent,
-            );
-            for (i, (slot, color)) in plan.slots.iter().flatten().zip(colors).enumerate() {
-                let position = match (count, i) {
-                    (1, _) => "Window",
-                    (_, 0) => "Left",
-                    (2, _) => "Right",
-                    (_, 1) => "Upper right",
-                    _ => "Lower right",
-                };
-                let action = if slot.tile.is_some() {
-                    "Reuse"
-                } else if plan.starting == Some(slot.app) {
-                    "Starting"
-                } else {
-                    "Start"
-                };
-                formatted(
-                    i + 1,
-                    format_args!("{position:<14}{action:<11}{}", slot.app.name()),
-                    color,
-                );
-            }
-            for (i, part) in question.chunks(columns).enumerate() {
-                line(
-                    count + i + 1,
-                    std::str::from_utf8(part).unwrap_or_default(),
-                    [255, 255, 255, 0],
-                );
-            }
-            let status = if plan.starting.is_some() {
-                "Backspace stop waiting   Tab pause   Esc end"
-            } else {
-                plan.shown.set(true);
-                if plan.missing().is_some() {
-                    "F6 start apps   Backspace cancel   Esc end"
-                } else {
-                    "F6 approve   Backspace cancel   Esc end"
-                }
-            };
-            line(rows + 1, status, accent);
-            return;
-        }
-        if let Some(p) = &self.proposal {
-            if p.stale.get() {
-                line(0, "Window pixels changed. Backspace to revise.", accent);
-                return;
-            }
-            if proposal.is_none() || sample.is_none() {
-                p.baseline.set(None);
-                line(0, "Enlarge window to review", accent);
-                return;
-            }
-            let heading = match (p.applied, p.step) {
-                (_, Step::Pointer(aim)) if aim.click => {
-                    "Focus window and LEFT CLICK once at crosshair"
-                }
-                (_, Step::Pointer(_)) => "Move pointer to crosshair without clicking",
-                (false, Step::Focus) => "Focus outlined window",
-                (false, Step::PageUp) => "Focus outlined window and press Page Up once",
-                (false, Step::PageDown) => "Focus outlined window and press Page Down once",
-                (true, Step::Focus) => "Window focused",
-                (true, Step::PageUp) => "Page Up sent",
-                (true, Step::PageDown) => "Page Down sent",
-            };
-            line(0, heading, accent);
-            line(1, p.target.app, [0x50, 0xe0, 0xff, 0]);
-            for (i, part) in question.chunks(columns).enumerate() {
-                line(
-                    i + 2,
-                    std::str::from_utf8(part).unwrap_or_default(),
-                    [255, 255, 255, 0],
-                );
-            }
-            let status = if !p.applied {
-                p.baseline.set(sample);
-                "F6 approve   Backspace cancel   Esc end"
-            } else if p.step == Step::Focus {
-                "Backspace ask again   Tab pause   Esc end"
-            } else if sample == p.baseline.get() {
-                "No visual change detected   Backspace ask again   Tab pause"
-            } else {
-                "Window pixels changed   Backspace ask again   Tab pause"
-            };
-            line(rows + 1, status, accent);
-            return;
-        }
         if let Some(draft) = &self.draft {
             let heading = if !draft.fits(width, height) {
                 "Enlarge window to review"
@@ -906,8 +653,10 @@ impl Prompt {
         }
         line(
             0usize,
-            if self.choices.is_some() {
-                "TD-AGENT   Waiting for desktop suggestion..."
+            if self.apps.is_some() {
+                "TD-AGENT   Opening windows..."
+            } else if self.choices.is_some() {
+                "TD-AGENT   Working on desktop action..."
             } else if self.pending.is_some() {
                 "TD-AGENT   Waiting for answer..."
             } else {
@@ -920,15 +669,17 @@ impl Prompt {
             match self.copied {
                 Some(true) => "Answer copied   Ctrl+T review   Tab pause   Esc end",
                 Some(false) => "Copy unavailable   Tab pause   Esc end",
-                None if self.choices.is_some() => "Tab cancel and pause   Esc end",
-                None if self.pending.is_some() => "Tab pause   Esc end",
-                None if !question.is_empty() => {
-                    "Enter ask   Ctrl+Enter apps or navigation   Tab pause   Esc"
+                None if self.choices.is_some() || self.apps.is_some() => {
+                    "Backspace cancel   Tab cancel and pause   Esc end"
                 }
+                None if changed == Some(true) => "Window pixels changed   Tab pause   Esc end",
+                None if changed == Some(false) => "No visual change detected   Tab pause   Esc end",
+                None if self.pending.is_some() => "Tab pause   Esc end",
+                None if !question.is_empty() => "Enter ask   Ctrl+Enter act now   Tab pause   Esc",
                 None if self.success => {
                     "Ctrl+T review   Ctrl+C copy   Ctrl+P Codex   Tab pause   Esc"
                 }
-                None => "Ctrl+P Codex   Ctrl+Enter apps or navigation   Tab pause",
+                None => "Ctrl+P Codex   Ctrl+Enter act now   Tab pause",
             },
             [0x98, 0xa8, 0xb8, 0],
         );
@@ -1270,44 +1021,6 @@ fn save(home: &Path, stamp: &str, png: &[u8]) -> Result<String, String> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
-
-    #[test]
-    fn desktop_apps_keep_a_lower_window_visible_and_withhold_small_previews() {
-        let mut p = Prompt::new();
-        let mut tiles = [None; 8];
-        tiles[0] = Some(ReviewTile {
-            surface: crate::commit::Target {
-                key: crate::scene::SurfaceKey {
-                    client: 1,
-                    object: 10,
-                },
-                generation: 2,
-            },
-            rect: crate::layout::Rect {
-                x: 100,
-                y: 320,
-                width: 160,
-                height: 60,
-            },
-            app: "td-news",
-        });
-        p.choices = Some(Choices {
-            tiles,
-            digests: [None; 8],
-            workspace: 1,
-        });
-        p.complete(b"OPEN news");
-        for (width, shown) in [(520, true), (500, false)] {
-            let mut frame = vec![0; width * 400 * 4];
-            p.paint(&mut frame, width, 400, width * 4, &Text::default());
-            let pixels = frame.as_chunks::<4>().0;
-            assert_eq!(p.apps.as_ref().unwrap().shown.get(), shown);
-            assert_eq!(pixels.contains(&[0x50, 0xe0, 0xff, 0]), shown);
-            if shown {
-                assert_eq!(pixels[320 * width + 100], [0x50, 0xe0, 0xff, 0]);
-            }
-        }
-    }
 
     #[test]
     fn desktop_question_draft_edits_at_capacity_and_needs_room_for_review() {

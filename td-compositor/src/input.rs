@@ -107,7 +107,6 @@ const KEY_RIGHTSHIFT: u16 = 54;
 const KEY_LEFTALT: u16 = 56;
 const KEY_SPACE: u16 = 57;
 const KEY_CAPSLOCK: u16 = 58;
-const KEY_F6: u16 = 64;
 const KEY_NUMLOCK: u16 = 69;
 const KEY_KPENTER: u16 = 96;
 const KEY_RIGHTCTRL: u16 = 97;
@@ -732,8 +731,7 @@ impl KeyBindings {
                         control,
                     )
                     .filter(|action| {
-                        *action != ScreenshotAction::Approve
-                            || (self.pressed.len() == 1 && self.pointer_pressed.is_empty())
+                        *action != ScreenshotAction::Navigate || self.pointer_pressed.is_empty()
                     })
                 } else {
                     None
@@ -3539,7 +3537,6 @@ pub(crate) fn prompt_action(code: u16, shift: bool, control: bool) -> Option<Scr
     }
     match code {
         KEY_TAB => Some(ScreenshotAction::Tab),
-        KEY_F6 if !shift => Some(ScreenshotAction::Approve),
         KEY_LEFT => Some(ScreenshotAction::Left),
         KEY_RIGHT => Some(ScreenshotAction::Right),
         KEY_DELETE => Some(ScreenshotAction::Delete),
@@ -4695,6 +4692,10 @@ fn deliver_pointer_frame<T: InputTarget>(
         }
     };
     bindings.commit_pointer_device(device, pressed, &buttons);
+    // The modal filter above keeps new button presses out of seat state.
+    if bindings.asking && pressed_here {
+        deliver_screenshot(runtime, bindings, ScreenshotAction::PointerPress)?;
+    }
     delivery?;
     // The launcher's own door, the one a key takes, so its capture follows
     // the overlay whichever device opened or closed it.
@@ -4712,6 +4713,20 @@ fn deliver_pointer_frame<T: InputTarget>(
         }
     }
     Ok(())
+}
+
+// Settle capture even on failure. A dismissed card must not keep keys.
+fn deliver_screenshot<T: InputTarget>(
+    runtime: &mut T,
+    bindings: &mut KeyBindings,
+    action: ScreenshotAction,
+) -> Result<(), String> {
+    if action == ScreenshotAction::Ask {
+        bindings.asking = true;
+    }
+    let answer = runtime.screenshot(action);
+    bindings.settle_screenshot(Some(answer.as_ref().is_ok_and(|visible| *visible)));
+    answer.map(|_| ())
 }
 
 fn deliver_key_decision<T: InputTarget>(
@@ -4824,16 +4839,8 @@ fn deliver_key_decision<T: InputTarget>(
         let visible = runtime.help(action)?;
         bindings.settle_help(Some(visible));
     }
-    // Every failure leaves the card down, the capture gone with it, so the
-    // capture is settled before the error is: a key the card does not name
-    // would otherwise be swallowed with no card to say why.
     if let Some(action) = decision.screenshot {
-        if action == ScreenshotAction::Ask {
-            bindings.asking = true;
-        }
-        let answer = runtime.screenshot(action);
-        bindings.settle_screenshot(Some(answer.as_ref().is_ok_and(|visible| *visible)));
-        answer?;
+        deliver_screenshot(runtime, bindings, action)?;
     }
     if let Some(request) = decision.launch {
         runtime.launch(request)?;
@@ -9546,7 +9553,7 @@ mod tests {
     }
 
     #[test]
-    fn desktop_navigation_needs_a_distinct_approval_key() {
+    fn desktop_navigation_uses_control_enter() {
         assert_eq!(
             prompt_action(KEY_ENTER, false, false),
             Some(ScreenshotAction::Submit)
@@ -9555,29 +9562,53 @@ mod tests {
             prompt_action(KEY_ENTER, false, true),
             Some(ScreenshotAction::Navigate)
         );
-        assert_eq!(
-            prompt_action(KEY_F6, false, false),
-            Some(ScreenshotAction::Approve)
-        );
-        assert_eq!(prompt_action(KEY_F6, true, false), None);
-        assert_eq!(prompt_action(KEY_F6, false, true), None);
+        assert_eq!(prompt_action(64, false, false), None);
         let mut bindings = KeyBindings {
             asking: true,
             screenshot_open: true,
-            ..Default::default()
+            ..KeyBindings::default()
         };
-        let approve = |b: &mut KeyBindings| {
-            let action = b.feed(key(KEY_F6, KEY_PRESS)).screenshot;
-            b.feed(key(KEY_F6, KEY_RELEASE));
-            action
-        };
-        press(&mut bindings, KEY_A);
-        assert_eq!(approve(&mut bindings), None);
-        bindings.feed(key(KEY_A, KEY_RELEASE));
+        press(&mut bindings, KEY_LEFTCTRL);
         bindings.pointer_pressed.insert((1, 275));
-        assert_eq!(approve(&mut bindings), None);
+        assert_eq!(bindings.feed(key(KEY_ENTER, KEY_PRESS)).screenshot, None);
+        bindings.feed(key(KEY_ENTER, KEY_RELEASE));
         bindings.pointer_pressed.clear();
-        assert_eq!(approve(&mut bindings), Some(ScreenshotAction::Approve));
+        assert_eq!(
+            bindings.feed(key(KEY_ENTER, KEY_PRESS)).screenshot,
+            Some(ScreenshotAction::Navigate)
+        );
+    }
+
+    #[test]
+    fn desktop_pointer_press_failure_settles_the_card() {
+        let mut bindings = KeyBindings {
+            asking: true,
+            screenshot_open: true,
+            ..KeyBindings::default()
+        };
+        let mut target = RecordingTarget {
+            screenshot_error: Some("repaint failed".into()),
+            ..RecordingTarget::default()
+        };
+        let frame = PointerFrame {
+            time: 1,
+            place: PointerPlace::By { dx: 0, dy: 0 },
+            buttons: vec![PointerButtonTransition {
+                code: 275,
+                pressed: true,
+            }],
+            scroll: PointerScroll::default(),
+        };
+        assert!(deliver_pointer_frame(
+            &mut target,
+            &mut bindings,
+            1,
+            &frame,
+            &BTreeSet::from([275])
+        )
+        .is_err());
+        assert_eq!(target.screenshots, [ScreenshotAction::PointerPress]);
+        assert!(!bindings.asking && !bindings.screenshot_open);
     }
 
     #[test]

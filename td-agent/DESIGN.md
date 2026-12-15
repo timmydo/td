@@ -883,51 +883,42 @@ with Ctrl+Shift+V. Review again before submitting in Codex.
 Edits stay out of the three exchanges. Ending the session leaves
 anything explicitly copied on the clipboard.
 
-For a navigation suggestion, type a request such as “Page down in
-Firefox” and press Ctrl+Enter. This shares the same screen, text and
-recent chat as Enter. The broker recognizes the compositor's
-navigation header at the start of the window context and asks for
-one choice from the visible Mail, News and Firefox tiles. It can
-suggest focus alone or focus with a single Page Up or Page Down.
-Check the outlined tile and proposed key. Press F6 to approve once
-or Backspace to revise the request. Page keys can move a selection
-or scroll, depending on what has focus. After paging the overlay checks
-locally whether sampled pixels changed. Check the result yourself. Backspace
-after the action opens an empty question for a follow-up. A new
-submission sends the updated screen. Navigation does not add a
-conversation turn. Tab cancels a pending navigation request.
+Use Ctrl+Enter to act on the desktop. Enter alone asks a question.
+Both share the same screen, visible text and recent chat. Ctrl+Enter
+asks the model for one desktop action and the compositor carries it
+out immediately on a valid reply. There is no confirmation step.
+The model can misunderstand your request or be misled by text in a
+window. A click can have lasting effects. Use Enter for advice.
 
-Try “Point to the search box in News” or “Click the address bar in
-Firefox” with Ctrl+Enter. Check the action and the crosshair center.
-F6 moves the pointer for a point request, or focuses the window and
-clicks once for a click proposal. The prompt then pauses. Backspace
-instead cancels the proposal. The same three apps are eligible as for
-paging. Once the window pixels change, even for an animation, ask again.
-Check the consequences yourself before approving a click. The model
-can misidentify a control and a click can have lasting effects.
+Try “Page down in Firefox”, “Focus Mail”, “Point to search in News”
+or “Click the address bar in Firefox”. Focus, paging and pointer
+actions work on visible Mail, News and Firefox tiles. Page keys can
+move a selection or scroll. The overlay compares sampled pixels with
+the submitted screen after paging. A pointer request moves the pointer
+or clicks once and then pauses the prompt. Changes in the window,
+including animations, can require a fresh request.
 
-Ctrl+Enter can also request a desktop layout, even on an empty
-workspace. Try “Open Firefox, Mail and News with Firefox on the
-left and Mail and News split on the right.” Use one app to open or
-focus it, two for side-by-side windows, or three for a full-height
-left pane and a split right pane. Only Firefox, Mail and News are
-supported. Install missing apps in td-software first. Bring existing
-windows onto the visible workspace and close duplicate windows.
+Ctrl+Enter can also request “Open Firefox, Mail and News with Firefox
+on the left and Mail and News split on the right.” The compositor
+starts missing installed apps, reuses visible windows and applies
+the layout as soon as the windows are ready. One app gets focus,
+two share the screen side by side, and three split the right column.
+Other windows stay behind on the original workspace. Install missing
+apps in td-software first. Bring existing windows onto the visible
+workspace and close duplicates.
 
-F6 starts the listed missing apps. Once the windows appear, check
-the colored outlines, positions and workspace number. F6 approves
-that arrangement. With all windows visible already, only this last
-approval is needed. Other windows stay behind on the original
-workspace. Backspace stops remaining steps and leaves any apps
-already started running. No additional screenshot goes to the model.
+While waiting, Backspace or a mouse press cancels the action and
+keeps the request for editing. Tab cancels and pauses. Escape ends the session. Apps
+already started can still open. The action adds no conversation turn
+and sends no follow-up picture.
 
-There is no mailbox access, browser DOM, terminal
-scrollback, PTY input or automatic submission. Text in those windows
-is untrusted. The model gets a separate instruction and the question,
-with no tools, saved chat history, workspace, classifier or automatic
-retry. Only short plain text comes back. The person controls the apps.
-The compositor checks proposals and handles approval locally
-(td-compositor/DESIGN.md, “Desktop questions”).
+The broker recognizes the navigation header at the start of the
+window context and requests a single command. The compositor checks
+the command and the live desktop locally (td-compositor/DESIGN.md,
+“Desktop questions”). There is no mailbox API, browser DOM, terminal
+scrollback, PTY input or automatic Codex submission. The model gets
+a separate instruction and the request, with no tools, saved chat
+history, workspace, classifier or automatic retry.
 
 The compositor queues the existing fixed Agent launch on submission,
 reusing any outstanding launch that has yet to check in.
@@ -943,9 +934,10 @@ Two worker slots let a replacement question proceed while a canceled
 request finishes, independently of the model and credit fetcher.
 Each worker collects the question and RGB once, encodes a JPEG in
 memory, checks that the submission is still live and makes one streamed
-Chat Completions request. Only visible content is previewed, at most
-ten updates per second. A revoked preview stops the reader. A JSON
-reply still works. Only a completed answer enters the session history.
+Chat Completions request. Only ordinary questions preview visible
+content, at most ten updates per second. A revoked preview stops
+the reader. A JSON reply still works. Only a completed answer to
+an ordinary question enters the session history.
 A picture over the provider byte bound gets
 two lower quality attempts before refusal. It settles against usage as in §5.
 Only an explicit copy changes the clipboard. No desktop exchange enters the transcript, picture store or

@@ -3692,6 +3692,59 @@ impl Scene {
         self.tile_point(placements, self.pointer_x, self.pointer_y)
     }
 
+    // A transparent layer or changed input region can redirect a click
+    // even when every pixel in the submitted picture stays the same.
+    pub(crate) fn pointer_digest(
+        &self,
+        root: SurfaceKey,
+        tile: Rect,
+        pixels: &[u8],
+        stride: usize,
+        generation: impl Fn(SurfaceKey) -> u64,
+    ) -> Option<[u8; 32]> {
+        let mut hash = crate::sha256::Sha256::new();
+        let left = tile.x.checked_mul(4)?;
+        let right = tile.x.checked_add(tile.width)?.checked_mul(4)?;
+        if right > stride {
+            return None;
+        }
+        for y in tile.y..tile.y.checked_add(tile.height)? {
+            let row = stride.checked_mul(y)?;
+            hash.update(pixels.get(row.checked_add(left)?..row.checked_add(right)?)?);
+        }
+        self.visit_surface_layers(root, ImageRect::tile(tile), &mut |layer| {
+            let SurfaceLayer { key, rect, crop } = layer;
+            hash.update(&key.client.to_be_bytes());
+            hash.update(&key.object.to_be_bytes());
+            hash.update(&generation(key).to_be_bytes());
+            hash.update(&rect.x.to_be_bytes());
+            hash.update(&rect.y.to_be_bytes());
+            for n in [
+                rect.width,
+                rect.height,
+                crop.x,
+                crop.y,
+                crop.width,
+                crop.height,
+            ] {
+                hash.update(&n.to_be_bytes());
+            }
+            let Some(region) = self.input_regions.get(&key) else {
+                hash.update(&[0]);
+                return;
+            };
+            hash.update(&[1]);
+            hash.update(&region.operations.len().to_be_bytes());
+            for op in &region.operations {
+                hash.update(&[u8::from(op.add)]);
+                for n in [op.x, op.y, op.width, op.height] {
+                    hash.update(&n.to_be_bytes());
+                }
+            }
+        });
+        Some(hash.finalize())
+    }
+
     /// Hit test without moving the seat. The caller handles popups first.
     pub(crate) fn tile_point(
         &self,

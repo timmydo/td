@@ -765,37 +765,38 @@ paste and submission. Draft text stays out of client key events
 and question history. The viewer uses the same controls and drains
 the handoff chord before sending fresh keys to the terminal.
 
-Ctrl+Enter on a nonblank request asks for one desktop suggestion
+Ctrl+Enter on a nonblank request asks for one immediate desktop action
 with the same sharing scope as Enter. It requires a clear workspace
 and either an eligible window or the supervised launcher.
 The compositor numbers up to eight
 visible, mapped, focusable tiles at least 64 by 48 pixels that identify
 as `td-mail`, `td-news`, `firefox` or `org.mozilla.firefox`. It keeps
 each surface generation, rectangle and app ID with the request.
-These IDs describe what the client claims. The operator must check
-the outlined tile. A pending launch or preview grants no control.
+These IDs are client claims. They cannot authenticate a window.
+The model can choose a wrong target even on an unchanged desktop.
 
 The window context for this mode begins with `Navigation choices`
 on its own line, one line per choice (one-based number, app ID,
 x, y, width and height), then a blank line before the usual window data.
 Ordinary context is empty or begins with a newline. Only a completed
-navigation answer can propose an action. The trimmed answer can be
+successful reply to a live Ctrl+Enter request can act. Accept
 `FOCUS N`, `UP N`, `DOWN N`, `POINT N X Y` or `CLICK N X Y` with N a
-single listed digit. It can also be an application request as defined below.
-Discard any other suggestion. Neither streamed text nor a proposal
-enters the clipboard or conversation history.
+single listed digit, or an application request as defined below.
+Discard any other reply. Consume the request before dispatch so
+duplicate or late completions cannot repeat it. Streamed updates,
+errors and ordinary answers never trigger actions. Action replies
+stay out of the clipboard and conversation history.
 
-The local card or viewer frame must draw the proposal at a minimum
-520 by 400 desktop size. F6 within 60 seconds approves it once.
-The compositor rechecks the tile, workspace and seat at approval.
-A stale target, popup, held key or busy pointer blocks the action.
-Backspace cancels review and keeps the request for editing. Pausing
-discards a navigation request or proposal. Escape ends the session.
+Dispatch directly on both seats. Recheck the workspace, tile and
+input state. A stale target, popup or busy seat blocks dispatch.
+Backspace or a mouse button press in the prompt cancels pending
+action work and keeps the request for editing.
+Pausing cancels action requests. Escape ends the session.
 Focus uses normal compositor focus. Paging also queues one Page Up
 or Page Down press and release together to the focused client,
 without changing held input or going through physical shortcuts.
 After paging the overlay compares samples of the rendered client area against
-the last preview, retaining only a digest in memory. The result
+the submission, retaining only a digest in memory. The result
 describes pixel changes, which can include unrelated redraws and
 can miss changes between samples. It triggers no model request.
 
@@ -803,25 +804,21 @@ For pointing and clicking, X and Y are unsigned decimal pixel positions
 of at most five digits each, measured right and down from the screenshot's
 top left. Both must be inside the numbered client rectangle. The usual
 input-region and layer hit test must resolve to the tile or one of its
-mapped subsurfaces on the same client. Bind the preview to that surface
-generation and its local coordinates. Reject changes at approval.
+mapped subsurfaces on the same client. Resolve local coordinates
+under the same runtime lock as validation and input delivery.
+At submission keep an in-memory SHA-256 digest per tile covering
+its pixels and its ordered layers, including surface generations,
+geometry, cropping and input regions. Recompute it for the target
+from a fresh public render before dispatch, even between viewer
+frames. Reject a mismatch. This cannot detect changes that revert
+between samples or a change in what an identical control does.
 
-The compositor marks the target with a crosshair, leaving the center
-visible. A local preview must reach the display before approval. Remote
-approval requires the viewer frame to have been drawn. The compositor
-keeps an in-memory SHA-256 digest of every pixel in each listed client rectangle
-at submission. Check the target against that digest before drawing the
-marker and in a fresh public render at approval, under the runtime lock.
-A mismatch during review invalidates that proposal even if a later
-frame looks the same. This compares visible pixels only. It cannot
-tell whether the underlying application has changed what a click does.
-
-F6 moves the seat pointer to the crosshair. For `CLICK` it also focuses
-the window and queues one left press and release together in a single
+Both pointer actions move the seat pointer. For `CLICK` also focus
+the window and queue one left press and release together in a single
 pointer frame. Commit pointer and focus changes only after the target
 queue accepts delivery. This path handles no shell gesture, held button, drag or
-repeat. The prompt pauses after dispatch. The same viewer-only approval
-path applies behind the physical lock. No confirmation image is sent.
+repeat. The prompt pauses after dispatch. No further picture goes
+to the model.
 
 Application requests are exactly `OPEN A`, `SPLIT A B` or
 `SPLIT A B C`, with distinct names from `firefox`, `mail` and
@@ -833,17 +830,17 @@ workspace, fullscreen and mapped child dialogs. The Firefox IDs
 above count as the same app. No title becomes a launch argument.
 
 For missing windows, check every missing name against the launcher
-table and installed set before offering F6. Approval starts only
-those apps through the launcher's supervised start path. The status
-tick advances the list after each window maps. The whole wait lasts
+table and installed set. Start only those apps through the
+launcher's supervised start path. The status tick advances the list
+after each window maps. The whole wait lasts
 up to 90 seconds. Failure or cancellation stops further starts.
 Already requested units can still open. During this wait, new
 windows can resize earlier tiles but cannot replace their identities.
 
-Once all windows are present the operator must see the color-coded
-outlines and approve focus or placement with F6. This is a separate
-approval after a start, with a fresh 60 seconds and no new capture.
-Recheck the exact tiles and destination before changing the tree.
+When all windows are present, recheck the tiles, input state and
+destination and apply focus or placement immediately. The status
+tick completes a pending layout even if the viewer has yet to draw
+the new windows.
 When unrelated tiles share the workspace, move the requested windows
 to the lowest empty workspace and switch to it. Refuse the split
 if no such workspace is available. Otherwise replace the requested
@@ -855,8 +852,9 @@ in, the same launch handles the replacement. Opening a protected client
 dismisses either prompt, giving up local input capture on the next event.
 Only an installed session publishes `agent-picture` beside `desktop`, with
 the same primary-human peer check. Processes with that account's full
-authority can collect a submitted picture or supply an answer. This socket
-has no capture or input operation. Each connection sends one opcode byte.
+authority can collect a submitted picture or supply an answer, including
+an action for a live Ctrl+Enter request. Each connection sends one
+opcode byte.
 All integers are big endian. After a fixed Agent launch, 1 consumes a
 ten-second launch indication and returns one byte (0 ordinary window,
 1 wake broker, 2 canceled). A simultaneous ordinary launch can consume
@@ -870,8 +868,9 @@ one byte, 1 or 0. Opcode 3 takes the number and 512 zero-padded answer
 bytes. Opcode 6 carries a failure in that format and leaves history
 unchanged. Only a matching live prompt accepts a reply. Processing the model
 request belongs to td-agent (its DESIGN.md, "Desktop questions").
-Opcode 7 takes the same fields as a reply and replaces the visible preview
-without committing history or enabling copy. It returns the same liveness
+Opcode 7 takes the same fields as a reply. It previews ordinary answers
+without committing history or enabling copy. For action requests it
+discards the text. It returns the same liveness
 byte as opcode 4. Closing the session rejects later previews.
 
 The viewer uses F7 and a separate prompt on the remote seat. A local

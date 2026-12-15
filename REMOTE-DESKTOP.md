@@ -72,28 +72,20 @@ ends the session and clears its three exchanges of text context. Tab
 pauses the prompt to work in other apps. F7 resumes and Ctrl+C copies
 the answer to the remote clipboard.
 
-With the prompt open, type “Page down in Firefox” or “Focus Mail”
-and press Ctrl+Enter to share the same remote desktop and request
-a navigation suggestion. Check the highlighted tile and action in
-the viewer. F6 approves one focus change or one Page Up or Page Down
-in that window. Backspace cancels. After paging the viewer reports
-whether sampled pixels changed. Use Backspace after the action to ask about
-the result. The physical lock stays in place. Only the viewer can
-approve the remote proposal.
+Press Ctrl+Enter in the viewer prompt to act on the remote desktop.
+It shares the same screen and context as Enter. The host runs one
+valid action on the completed reply, without a confirmation step.
+The physical lock stays in place. Try “Focus Mail”, “Page down in
+Firefox” or “Point to search in News”. A pointer move or left click
+pauses the prompt. If the target changes, ask again. The model may
+choose the wrong control and a click can have lasting effects.
 
-For “Point to search in Mail” or “Click the address bar in Firefox”
-use Ctrl+Enter and check the crosshair and action in the viewer.
-F6 moves the remote pointer or sends one left click and pauses the
-prompt. Backspace cancels. A change in the target window's pixels
-can require a fresh request, including between viewer frames.
-
-Ctrl+Enter also accepts “Open Firefox on the left with Mail above
-News on the right.” The host reuses visible windows and lists any
-installed apps it needs to start. Press F6 in the viewer to start
-them, then check the outlined windows and destination workspace
-and press F6 to arrange them. When other windows are open, the
-three move to an empty workspace. Backspace cancels remaining
-steps. See td-agent/DESIGN.md for the supported layouts.
+“Open Firefox on the left with Mail above News on the right” starts
+missing installed apps and arranges the windows automatically. The
+host reuses visible windows and moves the three to an empty workspace
+if they share the current one with other windows. Backspace or a mouse
+press cancels pending work. Tab cancels and pauses. Apps already started can still
+open. See td-agent/DESIGN.md for the supported layouts.
 
 For Codex CLI in a visible remote td-term, Ctrl+P fills an empty
 question with a request for the next prompt. Enter sends the question.
@@ -106,7 +98,7 @@ draft. This workflow needs no clipboard transfer to the viewer machine.
 F7 uses ordinary viewer key events and the answer
 appears only in viewer frames. The local machine supplies no model
 credentials. A physical lock stays in place. The person can use the
-viewer to act on the answer. The model receives no input controls.
+viewer to act on the answer. Ctrl+Enter uses the host's action limits.
 See td-agent/DESIGN.md, "Desktop questions", for scope and retention.
 On older hosts F7 can reach the focused application. Check for the
 prompt before typing.

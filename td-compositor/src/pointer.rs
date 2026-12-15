@@ -284,7 +284,7 @@ impl PointerState {
         self.grab.is_none() && self.pressed.is_empty()
     }
 
-    /// Stage an approved gesture until the target queue accepts it.
+    /// Stage a gesture until the target queue accepts it.
     pub(crate) fn stage_idle(&self) -> Option<Self> {
         self.idle().then(|| Self {
             focus: self.focus,

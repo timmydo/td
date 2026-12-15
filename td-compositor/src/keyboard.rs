@@ -342,7 +342,7 @@ impl KeyboardState {
         self.pressed.is_empty() && self.modifiers.depressed == 0 && self.modifiers.latched == 0
     }
 
-    /// One reviewed page key with no intermediate held state or partial revision.
+    /// One page key with no intermediate held state or partial revision.
     pub(crate) fn page(
         &mut self,
         surface: SurfaceKey,
