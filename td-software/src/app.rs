@@ -23,14 +23,7 @@ use crate::snapshot::{
 use crate::worker::{Job, Reply};
 use td_software_model::transfer::{Rate, Transfer};
 
-/// How often a Flathub application's status is asked: while something
-/// changes the cache, while nothing does, when root's record says the
-/// image ships it after all, and after a failure. One the registry does
-/// not declare from Flathub is never asked: the image ships it.
-pub const POLL_ACTIVE_MS: u64 = 1000;
-pub const POLL_IDLE_MS: u64 = 15_000;
-pub const POLL_IMAGE_MS: u64 = 60_000;
-pub const POLL_RETRY_MS: u64 = 5_000;
+pub use crate::snapshot::{POLL_ACTIVE_MS, POLL_IDLE_MS, POLL_IMAGE_MS, POLL_RETRY_MS};
 
 /// The most rows the list shows at once.
 const LIST_ROWS: usize = 6;
@@ -763,24 +756,7 @@ impl App {
                 ended = snapshot.last.clone().filter(|(verb, _)| *verb == running);
             }
         }
-        let image =
-            matches!(snapshot.record, Record::Current(ref status) if status.cache.is_none());
-        let active = again
-            || snapshot.busy()
-            || entry.pending.is_some()
-            || matches!(
-                snapshot.record,
-                Record::Unread | Record::Older(_) | Record::Failed
-            );
-        entry.next_poll = now.saturating_add(if again {
-            0
-        } else if active {
-            POLL_ACTIVE_MS
-        } else if image {
-            POLL_IMAGE_MS
-        } else {
-            POLL_IDLE_MS
-        });
+        entry.next_poll = snapshot.next_poll(now, again, entry.pending.is_some());
         if let Some(status) = snapshot.status() {
             entry.known = Some(status.clone());
         }

@@ -165,7 +165,36 @@ pub struct Snapshot {
     pub record: Record,
 }
 
+/// How often a Flathub application's status is asked: while something
+/// changes the cache, while nothing does, when root's record says the
+/// image ships it after all, and after a failure. One the registry does
+/// not declare from Flathub is never asked: the image ships it.
+pub const POLL_ACTIVE_MS: u64 = 1000;
+pub const POLL_IDLE_MS: u64 = 15_000;
+pub const POLL_IMAGE_MS: u64 = 60_000;
+pub const POLL_RETRY_MS: u64 = 5_000;
+
 impl Snapshot {
+    /// Next successful status deadline in the caller's millisecond clock.
+    pub fn next_poll(&self, now: u64, again: bool, pending: bool) -> u64 {
+        let delay = if again {
+            0
+        } else if self.busy()
+            || pending
+            || matches!(
+                self.record,
+                Record::Unread | Record::Older(_) | Record::Failed
+            )
+        {
+            POLL_ACTIVE_MS
+        } else if matches!(&self.record, Record::Current(status) if status.cache.is_none()) {
+            POLL_IMAGE_MS
+        } else {
+            POLL_IDLE_MS
+        };
+        now.saturating_add(delay)
+    }
+
     /// The record, current or older.
     pub fn status(&self) -> Option<&ViewStatus> {
         match &self.record {
@@ -276,4 +305,25 @@ pub fn parse(name: &str, body: &str) -> Result<Snapshot, String> {
         last,
         record,
     })
+}
+
+#[cfg(test)]
+mod poll_tests {
+    use super::*;
+
+    #[test]
+    fn an_explicit_refresh_takes_priority_and_deadlines_saturate() {
+        let snapshot = Snapshot {
+            operation: None,
+            last: None,
+            record: Record::Current(ViewStatus {
+                name: String::new(),
+                cache: None,
+            }),
+        };
+        assert_eq!(snapshot.next_poll(42, false, false), 42 + POLL_IMAGE_MS);
+        assert_eq!(snapshot.next_poll(42, false, true), 42 + POLL_ACTIVE_MS);
+        assert_eq!(snapshot.next_poll(42, true, true), 42);
+        assert_eq!(snapshot.next_poll(u64::MAX - 1, false, false), u64::MAX);
+    }
 }
