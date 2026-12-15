@@ -59,6 +59,10 @@ const MAIN_RS: &str = include_str!("../../../td-txt/src/main.rs");
 // `{src}/td-txt/src/main.rs` — `mod NAME;` beside it, shared files at their `#[path]`.
 const MODULES: &[(&str, &str)] = &[
     (
+        "{src}/td-txt-model/src/escapes.rs",
+        include_str!("../../../td-txt-model/src/escapes.rs"),
+    ),
+    (
         "{src}/td-txt-model/src/listing.rs",
         include_str!("../../../td-txt-model/src/listing.rs"),
     ),

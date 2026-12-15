@@ -19,6 +19,8 @@
 #[allow(dead_code, reason = "shared fallible allocation helpers")]
 #[path = "../../td-alloc/src/lib.rs"]
 mod allocation;
+#[path = "../../td-txt-model/src/escapes.rs"]
+mod escapes;
 #[path = "../../td-txt-model/src/glob.rs"]
 mod glob;
 mod grep;
@@ -196,6 +198,7 @@ mod tests {
             "../td-alloc/src/lib.rs",
             "../td-txt-model/src/selection.rs",
             "../td-txt-model/src/listing.rs",
+            "../td-txt-model/src/escapes.rs",
             "src/grep.rs",
             "../td-regex/src/regex.rs",
             "src/sed.rs",

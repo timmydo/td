@@ -33,6 +33,7 @@ use std::io::{Read, Seek, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+use crate::escapes::{escape_byte, normalize_buffer, normalize_regex, BracketScan, Esc};
 use crate::listing::{cols_line_wrap, line_length_arg, list, list_width};
 use crate::regex::{Captures, Options, Regex};
 use crate::util::{errmsg, number, posixly_correct, print_line, Input, Out, Records, VERSION};
@@ -431,7 +432,7 @@ impl ScriptParser<'_> {
     /// compile and the lint, which is where GNU raises it too.
     fn add_regex(
         &mut self,
-        raw: &[u8],
+        raw: Vec<u8>,
         icase: bool,
         multiline: bool,
     ) -> Result<Option<usize>, String> {
@@ -448,7 +449,7 @@ impl ScriptParser<'_> {
     /// because it is the only one with a replacement to read a `\N` from.
     fn add_regex_pending(
         &mut self,
-        raw: &[u8],
+        raw: Vec<u8>,
         icase: bool,
         multiline: bool,
         sub: NoSub,
@@ -529,7 +530,7 @@ impl ScriptParser<'_> {
             }
             self.pos += 1;
         }
-        Ok(AddrKind::Rx(self.add_regex(&raw, icase, multiline)?))
+        Ok(AddrKind::Rx(self.add_regex(raw, icase, multiline)?))
     }
 
     /// Text up to the next unescaped `delim`, every escape but `\delim` preserved
@@ -897,7 +898,7 @@ impl ScriptParser<'_> {
         if undecoded {
             return Ok(Some(out));
         }
-        Ok(Some(normalize_buffer(&out)?))
+        Ok(Some(normalize_buffer(out)?))
     }
 
     /// A label ends at a BLANK as much as at `;`, `}`, `#` or a newline, so `sed -n
@@ -1134,7 +1135,7 @@ impl ScriptParser<'_> {
             }
         }
         let (re, pending) =
-            self.add_regex_pending(&pattern, icase, multiline, NoSub::Substitution)?;
+            self.add_regex_pending(pattern, icase, multiline, NoSub::Substitution)?;
         // A `\N` naming a group the pattern does not have is a script error, not
         // an empty expansion -- except under EITHER posix level, where it is
         // accepted and expands to nothing (regexp.c:122 asks
@@ -1217,8 +1218,8 @@ impl ScriptParser<'_> {
             return Err(UNTERM_Y.to_string());
         }
         let delim = self.bump().ok_or_else(|| UNTERM_Y.to_string())?;
-        let from = normalize_buffer(&self.read_replacement(delim, UNTERM_Y)?)?;
-        let to = normalize_buffer(&self.read_replacement(delim, UNTERM_Y)?)?;
+        let from = normalize_buffer(self.read_replacement(delim, UNTERM_Y)?)?;
+        let to = normalize_buffer(self.read_replacement(delim, UNTERM_Y)?)?;
         if from.len() != to.len() {
             return Err("strings for `y' command are different lengths".to_string());
         }
@@ -1235,223 +1236,6 @@ impl ScriptParser<'_> {
     }
 }
 
-/// What GNU's escape decoder makes of one backslash pair.
-enum Esc {
-    /// A byte from GNU's vocabulary, whose operand is consumed.
-    Byte(u8),
-    /// Not GNU's (`\\`, `\w`, `\1`, `\U`, `\<newline>`): the escape stands, and
-    /// what it means is the next parser's business.
-    Other,
-    /// Nothing left to escape -- the text ends in a backslash, or in a `\c` with
-    /// no character to control. GNU leaves a bare backslash, which each caller
-    /// resolves its own way: the regex compiler rejects it, a replacement keeps
-    /// it, a text buffer drops it.
-    Bare,
-}
-
-/// One backslash escape from GNU's vocabulary: `\n`, `\t`, `\r`, `\f`, `\v`, `\a`,
-/// `\cX`, `\dNNN`, `\oNNN`, `\xHH` -- and NOT `\e`, which GNU has never taken.
-/// `i` indexes the byte AFTER the backslash, and ends past the whole escape for
-/// every answer but `Esc::Other`: there the caller decides what the escape means,
-/// so it is left ON the character and the caller steps over it.
-fn escape_byte(raw: &[u8], i: &mut usize) -> Result<Esc, String> {
-    let Some(b) = raw.get(*i).copied() else {
-        return Ok(Esc::Bare);
-    };
-    let byte = match b {
-        b'n' => b'\n',
-        b't' => b'\t',
-        b'r' => b'\r',
-        b'f' => 0x0c,
-        b'v' => 0x0b,
-        b'a' => 0x07,
-        b'c' => {
-            return match raw.get(*i + 1).copied() {
-                None => {
-                    *i += 1;
-                    Ok(Esc::Bare)
-                }
-                // A backslash is the one character `\c` cannot take plainly:
-                // `\c\\` is 0x1c and any other escape after it is refused.
-                Some(b'\\') => match raw.get(*i + 2) {
-                    Some(b'\\') => {
-                        *i += 3;
-                        Ok(Esc::Byte(0x1c))
-                    }
-                    _ => Err("recursive escaping after \\c not allowed".to_string()),
-                },
-                Some(c) => {
-                    *i += 2;
-                    Ok(Esc::Byte(c.to_ascii_uppercase() ^ 0x40))
-                }
-            };
-        }
-        b'd' | b'o' | b'x' => {
-            let (radix, digits) = match b {
-                b'd' => (10, 3),
-                b'o' => (8, 3),
-                _ => (16, 2),
-            };
-            let mut j = *i + 1;
-            return match radix_escape(raw, &mut j, radix, digits) {
-                Some(byte) => {
-                    *i = j;
-                    Ok(Esc::Byte(byte))
-                }
-                // With no digit the escape is still GNU's, and it sheds the
-                // backslash rather than keeping it: `[\x]` is the set `x`, where
-                // the unknown `[\w]` is a backslash AND a `w`.
-                None => {
-                    *i += 1;
-                    Ok(Esc::Byte(b))
-                }
-            };
-        }
-        _ => return Ok(Esc::Other),
-    };
-    *i += 1;
-    Ok(Esc::Byte(byte))
-}
-
-/// GNU decodes its escape vocabulary BEFORE compiling a pattern, and inserts the
-/// decoded byte RAW -- so it arrives as regex SYNTAX, not as a literal. `\x2e` is
-/// the metacharacter dot, `[a\x2dz]` is a range, `\x5b` is an unmatched bracket
-/// and `\x5cw` is the word class. That is also why an escape works inside a
-/// bracket expression, where the regex parser itself would take `\` literally.
-fn normalize_regex(raw: &[u8], at_posix_level: bool) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(raw.len());
-    let mut i = 0usize;
-    let mut bracket = Bracket::Out;
-    while let Some(b) = raw.get(i).copied() {
-        let at = i;
-        i += 1;
-        // EITHER posix level drops the decoding INSIDE a bracket expression, so
-        // `[\x41]` holds four ordinary members there rather than an `A`
-        // (compile.c:1473 asks `posixicity != POSIXLY_EXTENDED`, which is why
-        // this takes the level and not `--posix`). GNU judges "inside" on the
-        // pattern TEXT, not on what decoding produces: a `[` that is itself an
-        // escape opens nothing, and `\x5b\x41]` decodes under either level
-        // exactly as it does without one -- which follows from the walk below
-        // never seeing a byte an escape consumed.
-        if b == b'\\' && bracket == Bracket::Out {
-            match escape_byte(raw, &mut i)? {
-                Esc::Byte(c) => out.push(c),
-                Esc::Other => {
-                    out.push(b'\\');
-                    if let Some(c) = raw.get(i).copied() {
-                        out.push(c);
-                        i += 1;
-                    }
-                }
-                Esc::Bare => out.push(b'\\'),
-            }
-            continue;
-        }
-        if at_posix_level {
-            bracket = bracket.step(raw, &out, at, b);
-        }
-        out.push(b);
-    }
-    Ok(out)
-}
-
-/// Where `snarf_char_class` stands inside a bracket expression.
-#[derive(Clone, Copy)]
-enum BracketScan {
-    /// Among ordinary members.
-    Plain,
-    /// Just past a `[`, which a `.`, `:` or `=` would make a sub-expression.
-    Open,
-    /// Inside a sub-expression, which this byte followed by `]` closes.
-    Sub(u8),
-    /// Just past the sub-expression's own character, so a `]` closes it.
-    Closing(u8),
-}
-
-impl BracketScan {
-    /// The state after `ch`, or None when `ch` is the `]` ending the bracket.
-    fn after(self, ch: u8) -> Option<BracketScan> {
-        Some(match (self, ch) {
-            (BracketScan::Plain | BracketScan::Open, b']') => return None,
-            (BracketScan::Open, b'.' | b':' | b'=') => BracketScan::Sub(ch),
-            (BracketScan::Plain | BracketScan::Open, b'[') => BracketScan::Open,
-            (BracketScan::Plain | BracketScan::Open, _) => BracketScan::Plain,
-            (BracketScan::Sub(end), _) if ch == end => BracketScan::Closing(end),
-            (BracketScan::Sub(end), _) => BracketScan::Sub(end),
-            (BracketScan::Closing(_), b']') => BracketScan::Plain,
-            (BracketScan::Closing(end), b'[') => BracketScan::Closing(end),
-            (BracketScan::Closing(end), _) => BracketScan::Sub(end),
-        })
-    }
-}
-
-/// Where the escape decoder stands relative to a bracket expression, which
-/// it tracks separately from `snarf_char_class`. Escapes are decoded only
-/// `Out` of one.
-#[derive(Clone, Copy, PartialEq)]
-enum Bracket {
-    Out,
-    /// Inside a bracket, but not in a `[:`/`[.`/`[=` sub-expression.
-    In,
-    /// Inside a sub-expression opened with this byte.
-    Sub(u8),
-}
-
-impl Bracket {
-    /// The state after byte `b` of the pattern text, at index `at`. A `[`
-    /// opens a bracket; inside one, `.`, `:` or `=` right after a `[` opens a
-    /// sub-expression, and a `]` closes the bracket. A sub-expression closes
-    /// at a `]` whose previous byte is its own character and whose byte
-    /// before that is not -- so `[:a:]` closes at its `]`, but `[::]` does
-    /// not, and stays open until a later `x:]` closes it, as in GNU sed.
-    ///
-    /// "Previous" is as GNU sees it, which is not always the text: GNU looks
-    /// back in the buffer it is decoding into, where an index already written
-    /// holds decoded output (`out`) and a later one still holds the text
-    /// (`raw`). That only shows once an escape has shortened the output, and
-    /// it is observable -- with one byte of difference both looks land on
-    /// the same byte, and no sub-expression can close.
-    fn step(self, raw: &[u8], out: &[u8], at: usize, b: u8) -> Self {
-        let seen = |back: usize| {
-            let j = at.checked_sub(back)?;
-            out.get(j).or_else(|| raw.get(j)).copied()
-        };
-        match self {
-            Self::Out if b == b'[' => Self::In,
-            Self::In if b == b']' => Self::Out,
-            Self::In if matches!(b, b':' | b'.' | b'=') && seen(1) == Some(b'[') => Self::Sub(b),
-            Self::Sub(own) if b == b']' && seen(1) == Some(own) && seen(2) != Some(own) => Self::In,
-            state => state,
-        }
-    }
-}
-
-/// The same vocabulary for text that no other parser reads: `a`/`i`/`c` text and
-/// the two halves of `y///`. Here an escape GNU does not know just loses its
-/// backslash, as POSIX asks, and `y`'s operands are measured AFTER this runs.
-fn normalize_buffer(raw: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(raw.len());
-    let mut i = 0usize;
-    while let Some(b) = raw.get(i).copied() {
-        i += 1;
-        if b != b'\\' {
-            out.push(b);
-            continue;
-        }
-        match escape_byte(raw, &mut i)? {
-            Esc::Byte(c) => out.push(c),
-            Esc::Other => {
-                if let Some(c) = raw.get(i).copied() {
-                    out.push(c);
-                    i += 1;
-                }
-            }
-            Esc::Bare => {}
-        }
-    }
-    Ok(out)
-}
-
 /// An `a`/`i`/`c` text WITHOUT the terminating newline the parser gave it. `i`
 /// and `c` write `text_length - 1` bytes and end with the record separator
 /// instead (execute.c:1444), which is what hides the `J` a trailing `\c` leaves
@@ -1459,24 +1243,6 @@ fn normalize_buffer(raw: &[u8]) -> Result<Vec<u8>, String> {
 /// newline.
 fn text_body(text: &[u8]) -> &[u8] {
     text.split_last().map_or(&[], |(_, body)| body)
-}
-
-/// Read up to `max_digits` of a `\d`/`\o`/`\x` escape's operand, advancing `i`.
-fn radix_escape(raw: &[u8], i: &mut usize, radix: u32, max_digits: usize) -> Option<u8> {
-    let mut value: u32 = 0;
-    let mut digits = 0usize;
-    while digits < max_digits {
-        let Some(d) = raw.get(*i).and_then(|c| char::from(*c).to_digit(radix)) else {
-            break;
-        };
-        value = value * radix + d;
-        *i += 1;
-        digits += 1;
-    }
-    if digits == 0 {
-        return None;
-    }
-    u8::try_from(value & 0xff).ok()
 }
 
 /// Split a replacement into literals, group references and case operators.
@@ -5694,34 +5460,5 @@ mod tests {
             Some(&b"file h\xffi.sed line 1"[..])
         );
         assert_eq!(locus_at(&[], src, Spot::Read(0)), None);
-    }
-
-    /// The vocabulary is decoded before any parser reads the text, and the byte it
-    /// leaves means different things to different readers — syntax to the regex
-    /// compiler, a plain byte to a text buffer. One rule the two REALLY share is
-    /// the bare backslash `\c` leaves behind, whose three outcomes (a rejected
-    /// pattern, a kept backslash, a dropped one) no single value can show.
-    #[test]
-    fn the_escape_vocabulary_is_decoded_before_anything_else_reads_the_text() {
-        let rx = |p: &[u8]| normalize_regex(p, false).unwrap();
-        assert_eq!(rx(b"\\x41\\d066\\o103\\t"), b"ABC\t");
-        assert_eq!(rx(b"[a\\x2dz]"), b"[a-z]"); // a decoded dash RANGES
-        assert_eq!(rx(b"\\x5cw"), b"\\w"); // ... and a decoded backslash escapes
-        assert_eq!(rx(b"\\\\n"), b"\\\\n"); // while an ESCAPED one just stands
-        assert_eq!(rx(b"\\w\\1\\e"), b"\\w\\1\\e"); // none of these are GNU's
-        assert_eq!(rx(b"[\\x]"), b"[x]"); // ... but a digitless `\x` IS, and sheds it
-        assert_eq!(rx(b"\\c\\\\"), b"\x1c");
-        assert_eq!(rx(b"\\c"), b"\\"); // bare: `Trailing backslash` from the compiler
-        assert!(normalize_regex(b"\\c\\q", false).is_err());
-
-        let buf = |p: &[u8]| normalize_buffer(p).unwrap();
-        assert_eq!(buf(b"\\c"), b""); // ... which a text drops instead
-        assert_eq!(buf(b"A\\"), b"A");
-        assert_eq!(buf(b"\\x5cx41"), b"\\x41"); // a decoded byte is not read again
-        assert_eq!(buf(b"\\\\x41"), b"\\x41");
-        assert_eq!(buf(b"A\\qB\\e"), b"AqBe"); // an unknown escape sheds its backslash
-                                               // A text ending in an unpaired backslash never reaches the decoder at all
-                                               // (`parse_text` returns it raw), which is why this shape is an error here.
-        assert!(normalize_buffer(b"X\\c\\").is_err());
     }
 }
