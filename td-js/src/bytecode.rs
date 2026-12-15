@@ -99,6 +99,8 @@ opcodes! {
     PushEnv = [Scope],
     VariableEnv = [],
     BindName = [Name, LocalSlot, Count],
+    /// Link one arguments index to its parameter in the current scope.
+    MapArgument = [Count, LocalSlot],
     BindContext = [LocalSlot, Count],
     PopEnv = [],
     /// Replaces the current environment with a copy of it, a loop's

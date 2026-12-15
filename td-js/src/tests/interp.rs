@@ -807,7 +807,7 @@ fn calls_and_this() {
     );
     prints(
         "function f(a) { arguments[0] = 9; return a } print(f(1))",
-        "1\n",
+        "9\n",
     );
     prints(
         "print((function(a, b, c) {}).length, (function named() {}).name, (() => 1).name)",

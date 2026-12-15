@@ -119,8 +119,13 @@ pub enum Class {
     Primitive(Value),
     /// An object with [[ErrorData]], as an error constructor makes.
     Error,
-    /// An unmapped arguments object (§10.4.4.6).
-    Arguments,
+    /// §10.4.4. The indexed properties carry attributes. Mapped values
+    /// live in parameter slots until the last link is removed.
+    Arguments {
+        env: Option<EnvRef>,
+        slots: BudgetVec<Option<u32>>,
+        links: u32,
+    },
 }
 
 pub(crate) struct Entry {
@@ -435,6 +440,7 @@ impl Heap {
                     pins[2] = Edge::Value((*c).into());
                 }
             }
+            Class::Arguments { env: Some(e), .. } => pins[1] = Edge::Env(*e),
             Class::Accessor { get, set } => {
                 pins[1] = Edge::Value(*get);
                 pins[2] = Edge::Value(*set);

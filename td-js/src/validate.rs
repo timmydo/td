@@ -166,10 +166,11 @@ fn validate(program: &Program, index: usize, budget: &Budget) -> V<()> {
     {
         return Err(Invalid::Bounds("formal parameters"));
     }
-    // Past the callee, `this` and new.target, which the call writes and
-    // whose callee keeps the frame's code alive while it is pushed.
+    // Keep the arguments object separate from the fixed registers and
+    // the incoming parameter values. The prologue uses both together.
     if unit.arguments_reg != NO_REG
-        && (unit.arguments_reg >= nregs || unit.arguments_reg < REG_PARAMS)
+        && (unit.arguments_reg >= nregs
+            || unit.arguments_reg < REG_PARAMS.saturating_add(unit.nparams))
     {
         return Err(Invalid::Bounds("arguments register"));
     }
@@ -239,6 +240,12 @@ fn validate(program: &Program, index: usize, budget: &Budget) -> V<()> {
                     }
                     Op::DeclLex | Op::BindContext => v <= 1,
                     Op::BindName => v <= 3,
+                    Op::MapArgument => {
+                        unit.simple
+                            && !unit.strict
+                            && unit.arguments_reg != NO_REG
+                            && v < unit.nparams
+                    }
                     _ => false,
                 },
                 Operand::Jump
@@ -334,8 +341,10 @@ fn validate(program: &Program, index: usize, budget: &Budget) -> V<()> {
                 }
                 c.scope_parent(s, pc32)?
             }
-            Op::BindName | Op::BindContext => {
-                if s == ROOT || arg(usize::from(op == Op::BindName))? >= c.env_size(s, 0, pc32)? {
+            Op::BindName | Op::BindContext | Op::MapArgument => {
+                if s == ROOT
+                    || arg(usize::from(op != Op::BindContext))? >= c.env_size(s, 0, pc32)?
+                {
                     return Err(Invalid::Environment(pc32));
                 }
                 s

@@ -262,7 +262,22 @@ impl Heap {
 
     fn verify_class(&self, class: &Class, index: u32) -> Result<(), Corrupt> {
         match class {
-            Class::Ordinary | Class::Native(_) | Class::Error | Class::Arguments => {}
+            Class::Ordinary | Class::Native(_) | Class::Error => {}
+            Class::Arguments { env, slots, links } => {
+                if slots.iter().flatten().count() != *links as usize
+                    || env.is_some() != (*links != 0)
+                {
+                    return fail("arguments parameter map", index);
+                }
+                if let Some(e) = env {
+                    self.live_edge(Edge::Env(*e), "arguments environment", index)?;
+                    for &slot in slots.iter().flatten() {
+                        if self.env_get(*e, slot).is_err() {
+                            return fail("arguments parameter slot", index);
+                        }
+                    }
+                }
+            }
             Class::Primitive(v) => {
                 if v.object().is_some() {
                     return fail("wrapper of an object", index);

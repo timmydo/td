@@ -797,7 +797,10 @@ pub(crate) fn analyze(ast: &Ast, root: NodeId, budget: &Budget) -> R<Analysis> {
             }
         }
         for f in a.funcs.iter_mut() {
-            f.uses_arguments = f.arguments_b != NONE;
+            // A body function or lexical declaration can replace the
+            // implicit arguments binding even when eval appears.
+            f.uses_arguments = f.arguments_b != NONE
+                && get(&a.bindings, f.arguments_b)?.kind == BindKind::Arguments;
         }
     }
     Ok(a)

@@ -222,7 +222,13 @@ impl Heap {
     fn trace_class(&mut self, index: u32) -> Result<(), Termination> {
         let class = &self.objects.live_at(index).ok_or(Fault::Corrupt)?.class;
         let (pair, len) = match class {
-            Class::Ordinary | Class::Native(_) | Class::Error | Class::Arguments => return Ok(()),
+            Class::Ordinary | Class::Native(_) | Class::Error => return Ok(()),
+            Class::Arguments { env, .. } => {
+                if let Some(e) = *env {
+                    self.mark_env(e)?;
+                }
+                return Ok(());
+            }
             Class::Primitive(v) | Class::Iterator { target: v, .. } => ([*v, Value::UNDEFINED], 0),
             Class::Bound { target, this, args } => ([*target, *this], args.len()),
             Class::Closure { env, code } => {

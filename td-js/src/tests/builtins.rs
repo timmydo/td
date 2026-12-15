@@ -1177,3 +1177,36 @@ fn uri_globals() {
         ("for(let s of ['\\ud800','\\udc00','\\ud800a'])try{encodeURIComponent(s)}catch(e){print(e.name)}", "URIError\nURIError\nURIError\n"),
     ]);
 }
+
+// §10.4.4. Mappings survive escaping arguments, closures and eval.
+// Only successful property changes can sever a link.
+#[test]
+fn mapped_arguments() {
+    cases(&[
+        ("function f(a){eval('arguments[0]=8');return a}print(f(1))", "8\n"),
+        ("function f(a){var x=1;return ()=>[x,arguments[0]]}print(f(2)())", "1,2\n"),
+        ("function f(a){var x=1;eval('a=2');return arguments[0]}print(f(1))", "2\n"),
+        ("function f(a){function x(){return arguments.length}return ()=>[x(),arguments[0]]}print(f(2)())", "0,2\n"),
+        ("function f(a,b){a={v:7};b={v:8};return arguments}let r=f(0,0);delete r[1];let x={};print(r[0].v);Object.freeze(r);print(r[0].v)", "7\n7\n"),
+        ("function f(a){function arguments(){return 9}print(eval('arguments()'))}f(1)", "9\n"),
+        ("function f(a){let arguments=9;print(eval('arguments'))}f(1)", "9\n"),
+        ("function f(a){function a(){return 9}print(arguments[0]())} f(1)", "9\n"),
+        ("function f(a){var arguments;arguments[0]=9;print(a)}f(1)", "9\n"),
+        ("function f(a){a=5;return ()=>arguments[0]}print(f(1)())", "5\n"),
+        ("function f(a){for(var a of [7])print(arguments[0])} f(1)", "7\n"),
+        ("function f(a){eval('var a=9');print(arguments[0])}f(1)", "9\n"),
+        ("function f(a,b){a=4;arguments[1]=5;print(Array.from(arguments),a,b)} f(1,2,3)", "4,5,3 4 5\n"),
+        ("function f(a,a){a=9;print(arguments[0],arguments[1]);arguments[0]=5;print(a)} f(1);f(1,2)", "1 undefined\n9\n1 9\n9\n"),
+        ("function f(a,b){arguments[1]=7;b=8;print(arguments[1],arguments.length)}f(1)", "7 1\n"),
+        ("function f(a){var r=arguments;arguments=0;a=4;return [r,()=>a,x=>a=x]} var t=f(1);print(t[0][0]);t[0][0]=3;print(t[1]());t[2]({v:7});print(t[0][0].v)", "4\n3\n7\n"),
+        ("function f(a){eval('a=7');print(arguments[0]);eval('arguments[0]=8');print(a);return ()=>arguments[0]} print(f(1)())", "7\n8\n8\n"),
+        ("function f(a){a=8;var d=Object.getOwnPropertyDescriptor(arguments,0);print(d.value,d.writable,d.configurable,d.enumerable); Object.defineProperty(arguments,0,{value:7,enumerable:false});print(a);a=2;print(Object.getOwnPropertyDescriptors(arguments)[0].value)} f(1)", "8 true true true\n7\n2\n"),
+        ("function f(a){a=5;Object.defineProperty(arguments,'0',{writable:false});a=6;print(arguments[0]);Object.defineProperty(arguments,0,{writable:true,value:7});print(a)} f(1)", "5\n6\n"),
+        ("function f(a){Object.defineProperty(arguments,0,{writable:false,value:9});print(a);a=8;print(arguments[0])}f(1)", "9\n9\n"),
+        ("function f(a){Object.defineProperty(arguments,0,{get(){return 3},set(v){print(v)}});arguments[0]=7;print(a);a=4;print(arguments[0])} f(1)", "7\n1\n3\n"),
+        ("function f(a){delete arguments[0];a=7;print(arguments[0]);arguments[0]=8;print(a)} f(1)", "undefined\n7\n"),
+        ("function f(a){Object.seal(arguments);print(delete arguments[0]);try{Object.defineProperty(arguments,0,{get(){}})}catch(e){print(e.name)}a=4;print(arguments[0]);Object.freeze(arguments);a=6;print(arguments[0])}f(1)", "false\nTypeError\n4\n4\n"),
+        ("function f(a){'use strict';a=4;print(arguments[0])} function g(a,...r){a=5;print(arguments[0])} f(1);g(2)", "1\n2\n"),
+        ("function f(a){var x=Object.create(arguments);x[0]=7;print(a,arguments[0],x[0]);delete x[0];a=9;print(x[0])}f(1)", "1 1 7\n9\n"),
+    ]);
+}

@@ -12,7 +12,7 @@ use super::ops::Hint;
 use super::{fault, Engine, ErrorKind, Host, Piece, I, X};
 use crate::heap::object::Class;
 use crate::heap::{Attrs, PropertyKey, StrView};
-use crate::value::{ObjRef, StrRef, Value, ValueKind};
+use crate::value::{EnvRef, ObjRef, StrRef, Value, ValueKind};
 use td_alloc::BudgetVec;
 
 /// The most holes an array write fills to keep its elements dense; past
@@ -203,7 +203,13 @@ impl Engine {
                     _ => return Err(fault()),
                 }
             }
-            Some((v, attrs)) => Own::Data(v, attrs),
+            Some((v, attrs)) => {
+                let value = match self.mapped_slot(o, key)? {
+                    Some((env, slot)) => self.heap.env_get(env, slot)?,
+                    None => v,
+                };
+                Own::Data(value, attrs)
+            }
         })
     }
 
@@ -428,6 +434,10 @@ impl Engine {
             }
         }
         let k = self.ordinary_key(key, true)?.ok_or_else(fault)?;
+        if let Some((env, slot)) = self.mapped_slot(o, key)? {
+            self.heap.env_set(env, slot, v)?;
+            return Ok(true);
+        }
         if self.heap.set_own(o, k, v)? {
             return Ok(true);
         }
@@ -566,6 +576,7 @@ impl Engine {
                     Some((_, attrs)) if !attrs.has(Attrs::CONFIGURABLE) => true,
                     Some(_) => {
                         self.heap.delete_own(o, k)?;
+                        self.unmap_argument(o, key)?;
                         false
                     }
                 },
@@ -1244,6 +1255,19 @@ impl Engine {
             if attrs.has(Attrs::ACCESSOR) {
                 let pair = self.heap.alloc_class(None, Class::Accessor { get, set })?;
                 self.heap.define_own(o, k, pair.into(), attrs)?;
+                self.unmap_argument(o, key)?;
+            } else if let Some((env, slot)) = self.mapped_slot(o, key)? {
+                // §10.4.4.2. A non-writable redefinition snapshots the
+                // live parameter when the descriptor supplies no value.
+                let keep = attrs.has(Attrs::WRITABLE);
+                let stored = if keep { Value::UNDEFINED } else { value };
+                self.heap.define_own(o, k, stored, attrs)?;
+                if let Some(v) = d.value {
+                    self.heap.env_set(env, slot, v)?;
+                }
+                if !keep {
+                    self.unmap_argument(o, key)?;
+                }
             } else {
                 self.heap.define_own(o, k, value, attrs)?;
             }
@@ -1478,5 +1502,63 @@ impl KeySet {
             at = (at + 1) & mask;
         }
         Err(fault())
+    }
+}
+
+// Arguments exotic objects (§10.4.4). Missing arguments and earlier
+// occurrences of a repeated parameter name never acquire a mapping.
+impl Engine {
+    pub(super) fn map_argument(&mut self, o: ObjRef, index: u32, slot: u32) -> X<()> {
+        let current = self.frame()?.env.ok_or_else(fault)?;
+        let Class::Arguments { env, slots, links } = self.heap.class_mut(o)? else {
+            return Err(fault());
+        };
+        let Some(link) = slots.get_mut(index as usize) else {
+            return Ok(());
+        };
+        if link.is_some() || env.is_some_and(|e| e != current) {
+            return Err(fault());
+        }
+        *link = Some(slot);
+        *env = Some(current);
+        *links = links.checked_add(1).ok_or_else(fault)?;
+        // The live value now resides in the environment. Keeping a copy
+        // in the ordinary data slot would pin obsolete argument values.
+        let key = self.index_atom(index, false)?.ok_or_else(fault)?;
+        if !self
+            .heap
+            .set_own(o, PropertyKey::String(key), Value::UNDEFINED)?
+        {
+            return Err(fault());
+        }
+        Ok(())
+    }
+
+    fn mapped_slot(&self, o: ObjRef, key: Key) -> X<Option<(EnvRef, u32)>> {
+        if let Key::Index(i) = key {
+            if let Class::Arguments {
+                env: Some(env),
+                slots,
+                ..
+            } = self.heap.class(o)?
+            {
+                return Ok(slots.get(i as usize).copied().flatten().map(|s| (*env, s)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn unmap_argument(&mut self, o: ObjRef, key: Key) -> X<()> {
+        if let Key::Index(i) = key {
+            if let Class::Arguments { env, slots, links } = self.heap.class_mut(o)? {
+                if slots.get_mut(i as usize).and_then(Option::take).is_some() {
+                    *links = links.checked_sub(1).ok_or_else(fault)?;
+                    if *links == 0 {
+                        *env = None;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }

@@ -541,7 +541,8 @@ own name in a scope of its own, §15.2.5; the implicit `arguments`
 binding), the second resolves each reference through a table from name
 to its innermost binding, saved and restored as scopes open and close,
 and marks a binding captured when a function other than its own refers
-to it. A captured binding lives in an environment; the rest live in
+to it. A captured binding lives in an environment, as does each
+parameter shared with a mapped arguments object. The rest live in
 registers. `this` and `new.target` are bindings of their non-arrow
 function, captured when an arrow refers to them. A script's top-level
 `var`s and functions are the global object's properties and its `let`s
@@ -646,10 +647,16 @@ TypeError in strict code) and §10.4.2 for arrays. Functions get
 `length`, `name` (inferred where §8.4.5 names an anonymous one) and, as
 constructors, `prototype`; `new` makes the object from the callee's
 `prototype`. A sloppy function's `this` is the global object for
-`undefined` and `null`, a primitive's wrapper for a primitive. An
-`arguments` object is unmapped (§10.4.4.6),
-in sloppy code too until the rest of the language maps it to the
-parameters there (§10.4.4.7).
+`undefined` and `null`, a primitive's wrapper for a primitive. A sloppy
+function with simple parameters maps each supplied argument for a
+name's last occurrence to the corresponding parameter (§10.4.4.7).
+`MapArgument` links the indexed property to the same environment
+slot that closures and direct eval see. The ordinary property keeps
+the attributes. A successful deletion, conversion to an accessor or
+loss of writability severs the link. A non-writable data property
+keeps the value at that point. After the last link goes, the map
+releases its environment. Strict functions and non-simple parameter
+lists use unmapped arguments (§10.4.4.6).
 
 The errors the interpreter throws are objects of the error prototypes,
 with [[ErrorData]], and their `message`. A callback a built-in runs (an
@@ -797,8 +804,7 @@ The Function constructor parses the parameters separately and checks
 the combined source is a single function covering the entire wrapper.
 All of these calls share the engine's budget, fuel and recursion bound.
 
-Mapped arguments (§10.4.4.7) and an error's `stack` come with the
-rest of the language.
+An error's `stack` comes with the rest of the language.
 
 Each pass over arguments charges per argument, including copying the
 arguments of a bound function, gathering and moving an array-like for
@@ -858,7 +864,9 @@ to the task that forced it, counting toward its slices and
   instruction boundary in its function, every constant, name, inner
   function and scope in its tables, every inner function after its
   parent (installation goes last first), and the `arguments` register
-  past the callee, `this` and `new.target`. It gives each reachable
+  past the fixed registers and incoming parameters. A parameter map
+  index must be in range in sloppy code with simple parameters and
+  an `arguments` register. It gives each reachable
   instruction one static scope state, the same however it is reached:
   a push must name a scope whose parent is the state, a pop must have
   one to pop, each environment depth and slot must name a binding the
@@ -1676,8 +1684,7 @@ fails; `localStorage` lasts the run alone at first; `alert`, `confirm`
 and `prompt` show nothing at first; no CSP report is sent, and a
 report-only policy is not read; identifiers outside ASCII are refused
 until td-unicode lands, and the syntax "Parser" lists as to come until
-the rest of the language does; and until the rest of the language a sloppy
-function's `arguments` is not mapped to its parameters. The bounds
+the rest of the language does. The bounds
 above (`MAX_SOURCE`,
 `MAX_STRING`, `MAX_FRAMES` and the rest) are the implementation limits
 the specifications leave to an engine.

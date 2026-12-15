@@ -860,6 +860,11 @@ impl Emitter<'_> {
             _ => return Err(CompileError::Internal),
         };
         let nparams = params.len;
+        let simple = self
+            .ast
+            .list(params)
+            .iter()
+            .all(|&p| matches!(self.ast.node(p).map(|n| n.kind), Some(Kind::Identifier(_))));
         self.next_reg = REG_PARAMS
             .checked_add(nparams)
             .ok_or(CompileError::TooLarge)?;
@@ -903,6 +908,7 @@ impl Emitter<'_> {
             },
             ck,
             uses_arguments,
+            simple && !strict && uses_arguments,
         )?;
         if initialize {
             for (i, &p) in self.ast.list(params).iter().enumerate() {
@@ -914,7 +920,7 @@ impl Emitter<'_> {
             }
         }
         if param_scope != NONE {
-            self.function_scope(scope, ck, uses_arguments)?;
+            self.function_scope(scope, ck, uses_arguments, false)?;
         }
 
         // Hoisted functions (§10.2.11 step 36), and a script's globals
@@ -964,10 +970,21 @@ impl Emitter<'_> {
         while let Some(item) = self.work.pop() {
             self.step(item)?;
         }
-        self.finish(unit, nparams, ck, strict, f)
+        self.finish(unit, nparams, ck, strict, f, simple)
     }
 
-    fn function_scope(&mut self, scope: u32, ck: CodeKind, uses_arguments: bool) -> R<()> {
+    fn function_scope(
+        &mut self,
+        scope: u32,
+        ck: CodeKind,
+        uses_arguments: bool,
+        mapped: bool,
+    ) -> R<()> {
+        // Even captured arguments arrive in a register. Reserve it before
+        // initializing hoisted variables can borrow a temporary.
+        if uses_arguments && self.arguments_reg == NO_REG {
+            self.arguments_reg = self.temp()?;
+        }
         let mut captured = 0u32;
         let mut at = self.scope_bindings(scope)?;
         while at != NONE {
@@ -979,18 +996,14 @@ impl Emitter<'_> {
             let (next, bkind, cap, pos) = (b.next, b.kind, b.captured, b.pos);
             let loc = match bkind {
                 BindKind::Global | BindKind::GlobalLex => Loc::Global,
-                _ if cap => {
+                _ if cap || (mapped && bkind == BindKind::Param) => {
                     captured += 1;
                     Loc::None
                 }
                 BindKind::Param => Loc::Reg(REG_PARAMS + pos),
                 BindKind::This => Loc::Reg(REG_THIS),
                 BindKind::NewTarget => Loc::Reg(REG_NEW_TARGET),
-                BindKind::Arguments if uses_arguments => {
-                    let r = self.temp()?;
-                    self.arguments_reg = r;
-                    Loc::Reg(r)
-                }
+                BindKind::Arguments if uses_arguments => Loc::Reg(self.arguments_reg),
                 _ => {
                     let r = self.temp()?;
                     if bkind.lexical() {
@@ -1019,7 +1032,9 @@ impl Emitter<'_> {
                     .get(at as usize)
                     .ok_or(CompileError::Internal)?;
                 let (next, bkind, cap, pos) = (b.next, b.kind, b.captured, b.pos);
-                if cap && !matches!(bkind, BindKind::Global | BindKind::GlobalLex) {
+                // For duplicate names the binding holds the last position.
+                let link = mapped && bkind == BindKind::Param;
+                if (cap || link) && !matches!(bkind, BindKind::Global | BindKind::GlobalLex) {
                     *self
                         .locs
                         .get_mut(at as usize)
@@ -1029,11 +1044,7 @@ impl Emitter<'_> {
                         BindKind::Param => Some(REG_PARAMS + pos),
                         BindKind::This => Some(REG_THIS),
                         BindKind::NewTarget => Some(REG_NEW_TARGET),
-                        BindKind::Arguments if uses_arguments => {
-                            let r = self.temp()?;
-                            self.arguments_reg = r;
-                            Some(r)
-                        }
+                        BindKind::Arguments if uses_arguments => Some(self.arguments_reg),
                         k if k.lexical() => None,
                         _ => {
                             let t = self.temp()?;
@@ -1047,6 +1058,9 @@ impl Emitter<'_> {
                     };
                     if let Some(src) = src {
                         self.op(Op::SetEnv, &[0, slot, src])?;
+                    }
+                    if link {
+                        self.op(Op::MapArgument, &[pos, slot])?;
                     }
                     slot += 1;
                 }
@@ -1190,7 +1204,15 @@ impl Emitter<'_> {
             .konst)
     }
 
-    fn finish(&mut self, unit: u32, nparams: u32, kind: CodeKind, strict: bool, f: u32) -> R<()> {
+    fn finish(
+        &mut self,
+        unit: u32,
+        nparams: u32,
+        kind: CodeKind,
+        strict: bool,
+        f: u32,
+        simple: bool,
+    ) -> R<()> {
         for h in self.handlers.iter_mut() {
             for at in [&mut h.start, &mut h.end, &mut h.target] {
                 let offset = self.labels.get(*at as usize).copied().unwrap_or(NONE);
@@ -1247,11 +1269,9 @@ impl Emitter<'_> {
             .node;
         let mut length = nparams;
         let mut rest = false;
-        let mut simple = true;
         if let Kind::Function(fun) = super::analyze::kind(self.ast, function)? {
             for (i, &p) in self.ast.list(fun.params).iter().enumerate() {
                 let item = super::analyze::kind(self.ast, p)?;
-                simple &= matches!(item, Kind::Identifier(_));
                 rest |= matches!(item, Kind::Spread { .. });
                 if matches!(item, Kind::Assign { .. } | Kind::Spread { .. }) {
                     length = length.min(i as u32);

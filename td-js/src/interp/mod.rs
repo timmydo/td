@@ -1245,7 +1245,8 @@ impl Engine {
         self.grow_registers(base, code.nregs)?;
         let at = off(base, REG_PARAMS)?;
         let arguments = if code.arguments_reg != NO_REG {
-            Some(self.make_arguments(host, at, argc, callee, code.strict || !code.simple)?)
+            let mapped = (!code.strict && code.simple).then_some(code.nparams);
+            Some(self.make_arguments(host, at, argc, callee, mapped)?)
         } else {
             None
         };
@@ -1399,19 +1400,29 @@ impl Engine {
         r
     }
 
-    /// An unmapped arguments object (§10.4.4.6) of the `argc` values in
-    /// registers from `at`, its `callee` the function in sloppy code and
-    /// %ThrowTypeError% in strict.
+    /// §10.4.4.6–7. Sloppy simple functions supply their formal count
+    /// for mapping and expose `callee`. Others use %ThrowTypeError%.
     fn make_arguments(
         &mut self,
         host: &mut dyn Host,
         at: u32,
         argc: u32,
         callee: Value,
-        strict: bool,
+        mapped: Option<u32>,
     ) -> X<ObjRef> {
         let proto = self.intr_obj(I::ObjectProto)?;
-        let obj = self.heap.alloc_class(Some(proto), Class::Arguments)?;
+        let count = argc.min(mapped.unwrap_or(0)) as usize;
+        let slots = self
+            .heap
+            .retry(|h| Ok(BudgetVec::filled(&h.budget, count, None)?))?;
+        let obj = self.heap.alloc_class(
+            Some(proto),
+            Class::Arguments {
+                env: None,
+                slots,
+                links: 0,
+            },
+        )?;
         let mark = self.tpush(obj.into())?;
         let r = (|| -> X<()> {
             for i in 0..argc {
@@ -1426,7 +1437,7 @@ impl Engine {
             self.heap
                 .define_own(obj, key, Value::number(f64::from(argc)), attrs)?;
             let key = PropertyKey::String(self.intr_atom(I::Callee)?);
-            if strict {
+            if mapped.is_none() {
                 let thrower = self.intr(I::ThrowTypeError)?;
                 let pair = self.heap.alloc_class(
                     None,
@@ -1752,6 +1763,13 @@ impl Engine {
                 let env = self.env_at(a(0)?)?;
                 let v = self.reg(base, a(2)?)?;
                 self.heap.env_set(env, a(1)?, v)?;
+            }
+            Op::MapArgument => {
+                let obj = self
+                    .reg(base, code.arguments_reg)?
+                    .object()
+                    .ok_or_else(fault)?;
+                self.map_argument(obj, a(0)?, a(1)?)?;
             }
             Op::VariableEnv | Op::BindName | Op::BindContext => {
                 let env = self.frame()?.env.ok_or_else(fault)?;

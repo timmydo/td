@@ -850,6 +850,66 @@ fn validator_refuses_each_breach() {
     }
 }
 
+#[test]
+fn validator_checks_mapped_arguments() {
+    let (_b, _e, mut p) = fresh("function f(a) { return arguments[0] }");
+    assert_eq!(validate(&p), Ok(()));
+    let pc = starts(&p.units[1].ops)
+        .into_iter()
+        .find(|&(_, op)| op == Op::MapArgument)
+        .unwrap()
+        .0;
+    p.units[1].simple = false;
+    assert!(matches!(validate(&p), Err(Invalid::Register(_))));
+    p.units[1].simple = true;
+    let register = p.units[1].arguments_reg;
+    p.units[1].arguments_reg = crate::bytecode::NO_REG;
+    assert!(matches!(validate(&p), Err(Invalid::Register(_))));
+    p.units[1].arguments_reg = register;
+    p.units[1].strict = true;
+    assert!(matches!(validate(&p), Err(Invalid::Register(_))));
+    p.units[1].strict = false;
+    set_operand(&mut p.units[1].ops, pc, 0, 1);
+    assert!(matches!(validate(&p), Err(Invalid::Register(_))));
+    set_operand(&mut p.units[1].ops, pc, 0, 0);
+    set_operand(&mut p.units[1].ops, pc, 1, 1);
+    assert!(matches!(validate(&p), Err(Invalid::Environment(_))));
+    p.units[1].arguments_reg = crate::bytecode::REG_PARAMS;
+    assert_eq!(validate(&p), Err(Invalid::Bounds("arguments register")));
+    p.units[1].arguments_reg = register;
+    set_operand(&mut p.units[1].ops, pc, 1, 0);
+    p.units[1].ops[..pc].fill(Op::Nop as u8);
+    assert!(matches!(validate(&p), Err(Invalid::Environment(_))));
+}
+
+#[test]
+fn arguments_release_environment_on_last_unlink() {
+    let (_b, mut e) = engine(Opts {
+        stress: true,
+        verify: true,
+        ..Opts::default()
+    });
+    let mut host = TestHost::default();
+    for (script, expected_links) in [
+        ("function f(a,b){return arguments}let r=f(1,2);r", 2),
+        ("delete r[0];r", 1),
+        ("Object.freeze(r);r", 0),
+    ] {
+        assert_eq!(
+            e.run_script(&mut host, script.as_bytes(), ALL_FUEL)
+                .unwrap(),
+            Outcome::Normal
+        );
+        let o = e.result().unwrap().object().unwrap();
+        let crate::heap::object::Class::Arguments { links, env, .. } = e.heap().class(o).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(*links, expected_links);
+        assert_eq!(env.is_some(), expected_links != 0);
+    }
+}
+
 /// The environment rules at their edges: a push whose scope's parent is
 /// not the state, the first slot past an environment, a handler whose
 /// scope is not around what it covers.
