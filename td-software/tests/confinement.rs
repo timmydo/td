@@ -26,7 +26,7 @@ fn production(name: &str) -> String {
     text.split("#[cfg(test)]").next().unwrap().to_owned()
 }
 
-const MODEL: &[&str] = &["grants.rs", "registry.rs", "snapshot.rs"];
+const MODEL: &[&str] = &["grants.rs", "registry.rs", "snapshot.rs", "transfer.rs"];
 
 const FILES: &[&str] = &[
     "app.rs",
@@ -35,13 +35,20 @@ const FILES: &[&str] = &[
     "main.rs",
     "registry.rs",
     "snapshot.rs",
+    "transfer.rs",
     "window.rs",
     "worker.rs",
 ];
 
 /// The window's state, the tables' grammar and the answers' parser:
 /// memory alone.
-const PURE: &[&str] = &["app.rs", "grants.rs", "registry.rs", "snapshot.rs"];
+const PURE: &[&str] = &[
+    "app.rs",
+    "grants.rs",
+    "registry.rs",
+    "snapshot.rs",
+    "transfer.rs",
+];
 
 #[test]
 fn the_source_inventory_is_closed() {

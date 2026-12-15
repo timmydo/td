@@ -454,7 +454,8 @@ can be installed at every commit.
    *As built (the program):* `td-software/` is a td-ui window, std plus
    td-alloc, td-civil, td-fs, td-ui and td-software-model. The `no_std`
    model parses the registry, launcher, grants and status replies using
-   td-app's shared record from `engine/src/flathub_app.rs`. The window
+   td-app's shared record from `engine/src/flathub_app.rs`. The model
+   measures transfer rates from samples timed by the window. The window
    reads the image's registry and
    launcher table (bounded to the builder's 1 MiB each) and lists every
    application: the Flathub declarations first, then those the image

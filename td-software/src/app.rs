@@ -21,6 +21,7 @@ use crate::snapshot::{
     ViewGeneration as GenerationStatus, ViewStatus as Status,
 };
 use crate::worker::{Job, Reply};
+use td_software_model::transfer::{Rate, Transfer};
 
 /// How often a Flathub application's status is asked: while something
 /// changes the cache, while nothing does, when root's record says the
@@ -219,52 +220,6 @@ pub enum Standing {
 /// Presentation growth refuses to an empty line, without allocating an error.
 fn display_text(admission: &td_alloc::Alloc, args: std::fmt::Arguments<'_>) -> String {
     td_alloc::format_in(admission, args).unwrap_or_default()
-}
-
-/// Observations from bounded status polls, not a guessed download total.
-#[derive(Clone, Copy)]
-struct Transfer {
-    progress: Progress,
-    began: u64,
-    changed: u64,
-    rate: Option<u64>,
-}
-
-impl Transfer {
-    fn observe(previous: Option<Self>, progress: Progress, now: u64) -> Self {
-        let Some(old) = previous.filter(|old| {
-            old.progress.stage == progress.stage
-                && old.progress.part == progress.part
-                && old.progress.bytes <= progress.bytes
-                && old.progress.objects <= progress.objects
-        }) else {
-            return Self {
-                progress,
-                began: now,
-                changed: now,
-                rate: None,
-            };
-        };
-        let elapsed = now.saturating_sub(old.changed);
-        let changed =
-            old.progress.bytes != progress.bytes || old.progress.objects != progress.objects;
-        Self {
-            progress,
-            began: old.began,
-            changed: if changed { now } else { old.changed },
-            rate: if changed && elapsed > 0 {
-                Some(
-                    progress
-                        .bytes
-                        .saturating_sub(old.progress.bytes)
-                        .saturating_mul(1000)
-                        / elapsed,
-                )
-            } else {
-                old.rate
-            },
-        }
-    }
 }
 
 struct Entry {
@@ -1637,17 +1592,13 @@ impl App {
                         INK,
                     )?;
                 }
-                progressing(admission, &mut line, &transfer.progress)?;
-                let elapsed = self.now_ms.saturating_sub(transfer.began) / 1000;
-                if transfer.progress.stage == Stage::Fetch {
-                    let rate = std::fmt::from_fn(|f| {
-                        if self.now_ms.saturating_sub(transfer.changed) > 5000 {
-                            f.write_str("waiting for download progress")
-                        } else if let Some(rate) = transfer.rate {
-                            write!(f, "{}/s observed", size(rate))
-                        } else {
-                            f.write_str("measuring download speed")
-                        }
+                progressing(admission, &mut line, transfer.progress())?;
+                let elapsed = transfer.elapsed_seconds(self.now_ms);
+                if transfer.progress().stage == Stage::Fetch {
+                    let rate = std::fmt::from_fn(|f| match transfer.rate(self.now_ms) {
+                        Rate::Waiting => f.write_str("waiting for download progress"),
+                        Rate::Observed(rate) => write!(f, "{}/s observed", size(rate)),
+                        Rate::Measuring => f.write_str("measuring download speed"),
                     });
                     line(
                         display_text(admission, format_args!("{rate}; {elapsed}s in this stage.")),

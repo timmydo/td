@@ -13,3 +13,5 @@ mod flathub_app {
 }
 
 pub use flathub_app::{flathub_source, FLATHUB_RUNTIMES};
+
+pub mod transfer;
