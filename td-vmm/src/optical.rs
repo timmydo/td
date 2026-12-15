@@ -22,6 +22,13 @@ pub(super) enum Reply {
 }
 
 impl Drive {
+    pub(super) fn duplicate(&self) -> io::Result<Self> {
+        Ok(Self {
+            image: self.image.try_clone()?,
+            blocks: self.blocks,
+        })
+    }
+
     pub(super) fn blocks(&self) -> u32 {
         self.blocks
     }

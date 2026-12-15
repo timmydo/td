@@ -46,7 +46,12 @@ pub(super) struct DiskWork {
     slot: usize,
     queue: Queue,
     negotiated: u32,
-    disk: Block,
+    medium: QueueMedium,
+}
+
+enum QueueMedium {
+    Disk(Block),
+    Optical(crate::optical::Drive),
 }
 
 /// The storage worker: serves notified disk queues until `stopped`,
@@ -104,9 +109,10 @@ impl DiskWork {
     /// Serves every request posted so far; whether the driver wants the
     /// interrupt.
     pub(super) fn run(&mut self, mem: &File) -> io::Result<bool> {
-        let (disk, negotiated) = (&self.disk, self.negotiated);
-        self.queue
-            .drain(mem, QUEUE, |chain| disk.request(mem, chain, negotiated))
+        self.queue.drain(mem, QUEUE, |chain| match &self.medium {
+            QueueMedium::Disk(disk) => disk.request(mem, chain, self.negotiated),
+            QueueMedium::Optical(drive) => drive.request(mem, chain),
+        })
     }
 }
 #[derive(Clone, Copy, Default)]
@@ -134,8 +140,7 @@ pub(super) struct Bus {
     pub(super) vm_port: Option<crate::vm_port::Device>,
     pub(super) port_slot: Option<crate::pcie::Port>,
     pub(super) sound: [Option<crate::sound::Device>; 2],
-    storage: [Option<Storage>; 2],
-    usb: Option<crate::xhci::Controller>,
+    storage: [ControllerSlot; 3],
 }
 
 /// The controller presenting the installer target and a raw disk ahead
@@ -146,11 +151,12 @@ pub(super) enum Interface {
     Ahci,
 }
 
-// At most two controllers live in place for the whole run.
+// Slots zero and one present installer disks. Slot two is the USB host.
 #[allow(clippy::large_enum_variant)]
 enum Storage {
     Nvme(crate::nvme::Controller),
     Ahci(crate::ahci::Controller),
+    Usb(crate::xhci::Controller),
 }
 
 impl Storage {
@@ -172,19 +178,137 @@ impl Storage {
         match self {
             Self::Nvme(c) => c.config(offset, data, read),
             Self::Ahci(c) => c.config(offset, data, read),
+            Self::Usb(c) => c.config(offset, data, read),
         }
     }
     fn access(&mut self, addr: u64, data: &mut [u8], write: bool, mem: &File) -> io::Result<()> {
         match self {
             Self::Nvme(c) => c.access(addr, data, write, mem),
             Self::Ahci(c) => c.access(addr, data, write, mem),
+            Self::Usb(c) => c.access(addr, data, write, mem),
+        }
+    }
+    fn defer_write(&mut self, offset: usize, data: &[u8]) -> io::Result<bool> {
+        match self {
+            Self::Nvme(c) => c.defer_write(offset, data),
+            Self::Ahci(c) => Ok(c.defer_write(offset)),
+            Self::Usb(_) => Ok(crate::xhci::Controller::defer_write(offset, data.len())),
+        }
+    }
+    fn window(&self) -> Option<std::ops::Range<u64>> {
+        match self {
+            Self::Nvme(c) => c.window(),
+            Self::Ahci(c) => c.window(),
+            Self::Usb(c) => c.window(),
         }
     }
     fn interrupt(&self) -> bool {
         match self {
             Self::Nvme(c) => c.interrupt(),
             Self::Ahci(c) => c.interrupt(),
+            Self::Usb(c) => c.interrupt(),
         }
+    }
+}
+
+pub(super) fn storage_window(
+    command: u16,
+    low_end: usize,
+    bar: u32,
+    bytes: u32,
+) -> Option<std::ops::Range<u64>> {
+    if command & 2 == 0 || (bar as usize) < low_end || bar >= 0xfec0_0000 {
+        return None;
+    }
+    let start = u64::from(bar);
+    Some(start..start + u64::from(bytes))
+}
+
+struct ControllerSlot {
+    device: Option<Storage>,
+    posted: Option<Posted>,
+}
+
+// A vCPU may reuse the exit page as soon as it posts the write. The
+// decoded BAR and INTx level stay visible until the worker hands back
+// the controller, including when another device samples the shared line.
+struct Posted {
+    window: std::ops::Range<u64>,
+    interrupt: bool,
+    addr: u64,
+    bytes: [u8; 8],
+    len: usize,
+}
+
+impl ControllerSlot {
+    fn interrupt(&self) -> bool {
+        match &self.posted {
+            Some(write) => write.interrupt,
+            None => self.device.as_ref().is_some_and(Storage::interrupt),
+        }
+    }
+}
+
+pub(super) fn serve_controllers(
+    bus: &std::sync::Mutex<Bus>,
+    changed: &std::sync::Condvar,
+    stopped: &std::sync::atomic::AtomicBool,
+    mem: &File,
+    mut irq: impl FnMut([u32; 2]) -> io::Result<()>,
+) -> io::Result<()> {
+    let poisoned = || invalid("storage bus lock poisoned");
+    let mut guard = bus.lock().map_err(|_| poisoned())?;
+    let mut next = 0;
+    loop {
+        let count = guard.storage.len();
+        let pending = guard
+            .storage
+            .iter_mut()
+            .enumerate()
+            .skip(next)
+            .find(|(_, slot)| slot.posted.is_some());
+        let Some((index, slot)) = pending else {
+            if next != 0 {
+                next = 0;
+                continue;
+            }
+            if stopped.load(std::sync::atomic::Ordering::Acquire) {
+                return Ok(());
+            }
+            guard = changed.wait(guard).map_err(|_| poisoned())?;
+            continue;
+        };
+        next = (index + 1) % count;
+        let write = slot
+            .posted
+            .as_ref()
+            .ok_or_else(|| invalid("missing controller write"))?;
+        let (addr, mut payload, len) = (write.addr, write.bytes, write.len);
+        let mut controller = slot
+            .device
+            .take()
+            .ok_or_else(|| invalid("missing controller"))?;
+        drop(guard);
+        let bytes = payload
+            .get_mut(..len)
+            .ok_or_else(|| invalid("MMIO width"))?;
+        controller.access(addr, bytes, true, mem)?;
+        guard = bus.lock().map_err(|_| poisoned())?;
+        let before = guard.sources();
+        let slot = guard
+            .storage
+            .get_mut(index)
+            .ok_or_else(|| invalid("missing controller slot"))?;
+        slot.device = Some(controller);
+        slot.posted = None;
+        let after = guard.sources();
+        if (before == 0) != (after == 0) {
+            irq(guard.irq())?;
+        } else if reedge(before, after) {
+            irq([u32::from(IRQ), 0])?;
+            irq(guard.irq())?;
+        }
+        changed.notify_all();
     }
 }
 
@@ -298,9 +422,12 @@ impl Bus {
                 }
             }
         }
+        let [first, second] = controllers;
         Ok(Self {
-            storage: controllers,
-            usb,
+            storage: [first, second, usb.map(Storage::Usb)].map(|device| ControllerSlot {
+                device,
+                posted: None,
+            }),
             sound: [None, None],
             pointer: None,
             vm_port: None,
@@ -378,12 +505,12 @@ impl Bus {
         self.slots.iter().flatten().any(|d| d.kicked && !d.busy)
     }
 
-    /// Whether any virtio slot holds a disk, so the storage worker runs.
+    /// The block and virtio-scsi request queues share a worker.
     pub(super) fn has_virtio_disk(&self) -> bool {
         self.slots
             .iter()
             .flatten()
-            .any(|d| matches!(d.backend, Backend::Disk(_)))
+            .any(|d| matches!(d.backend, Backend::Disk(_) | Backend::Optical(_)))
     }
 
     /// The next notified disk queue, taken for the storage worker, searched
@@ -415,6 +542,14 @@ impl Bus {
     /// write that could clear its bus mastering or I/O decode, after which
     /// the guest expects no more DMA from it.
     pub(super) fn waits_for_storage(&self, port: u16, read: bool) -> bool {
+        if (0xcfc..=0xcff).contains(&port)
+            && self
+                .controller_index()
+                .and_then(|i| self.storage.get(i))
+                .is_some_and(|slot| slot.posted.is_some())
+        {
+            return true;
+        }
         if read {
             return false;
         }
@@ -505,20 +640,65 @@ impl Bus {
         Ok(())
     }
 
+    pub(super) fn has_controllers(&self) -> bool {
+        self.storage
+            .iter()
+            .any(|s| s.device.is_some() || s.posted.is_some())
+    }
+
+    fn controller_index(&self) -> Option<usize> {
+        let first = if self.firmware { 2 } else { 1 };
+        match self.address & 0x80ffff00 {
+            0x80004800 => Some(2),
+            slot @ (0x80000800 | 0x80001000 | 0x80001800) => (((slot >> 11) & 0x1f) as usize)
+                .checked_sub(first)
+                .filter(|i| *i < 2),
+            _ => None,
+        }
+    }
+
+    pub(super) fn waits_for_mmio(&self, addr: u64) -> bool {
+        self.storage.iter().any(|slot| {
+            slot.posted
+                .as_ref()
+                .is_some_and(|w| w.window.contains(&addr))
+        })
+    }
+
     pub(super) fn storage_access(
         &mut self,
         addr: u64,
         data: &mut [u8],
         write: bool,
         mem: &File,
-    ) -> io::Result<()> {
-        for controller in self.storage.iter_mut().flatten() {
-            controller.access(addr, data, write, mem)?;
+    ) -> io::Result<bool> {
+        if self.waits_for_mmio(addr) {
+            return Err(invalid("pending storage controller access"));
         }
-        if let Some(usb) = &mut self.usb {
-            usb.access(addr, data, write, mem)?;
+        let mut posted = false;
+        for slot in &mut self.storage {
+            let Some(controller) = &mut slot.device else {
+                continue;
+            };
+            let Some(window) = controller.window().filter(|w| w.contains(&addr)) else {
+                continue;
+            };
+            if write && controller.defer_write((addr - window.start) as usize, data)? {
+                let mut bytes = [0; 8];
+                store(&mut bytes, 0, data)?;
+                slot.posted = Some(Posted {
+                    window,
+                    interrupt: controller.interrupt(),
+                    addr,
+                    bytes,
+                    len: data.len(),
+                });
+                posted = true;
+            } else {
+                controller.access(addr, data, write, mem)?;
+            }
         }
-        Ok(())
+        Ok(posted)
     }
 
     pub(super) fn slot_irq(&self) -> [u32; 2] {
@@ -556,9 +736,8 @@ impl Bus {
             source(s.as_ref().is_some_and(|s| s.interrupt()));
         }
         for c in &self.storage {
-            source(c.as_ref().is_some_and(|c| c.interrupt()));
+            source(c.interrupt());
         }
-        source(self.usb.as_ref().is_some_and(|c| c.interrupt()));
         source(self.vm_port.as_ref().is_some_and(|p| p.interrupt()));
         bits
     }
@@ -575,8 +754,7 @@ impl Bus {
             && self.sound.iter().all(Option::is_none)
             && self.pointer.is_none()
             && self.vm_port.is_none()
-            && self.storage.iter().all(Option::is_none)
-            && self.usb.is_none()
+            && !self.has_controllers()
         {
             return Ok(());
         }
@@ -588,6 +766,17 @@ impl Bus {
             }
         } else if (0xcfc..=0xcff).contains(&port) {
             let offset = ((self.address & 0xfc) + u32::from(port - 0xcfc)) as usize;
+            if let Some(slot) = self
+                .controller_index()
+                .and_then(|i| self.storage.get_mut(i))
+            {
+                if slot.posted.is_some() {
+                    return Err(invalid("pending storage controller config access"));
+                }
+                if let Some(controller) = slot.device.as_mut() {
+                    return controller.config(offset, word, read);
+                }
+            }
             match self.address & 0x80ffff00 {
                 0x80000000 if read => {
                     let mut config = [0; 256];
@@ -604,20 +793,13 @@ impl Bus {
                     let Some(index) = (((slot >> 11) & 0x1f) as usize).checked_sub(first) else {
                         return Ok(());
                     };
-                    if let Some(Some(controller)) = self.storage.get_mut(index) {
-                        controller.config(offset, word, read)?;
-                    } else if let Some(Some(device)) = self.slots.get_mut(index) {
+                    if let Some(Some(device)) = self.slots.get_mut(index) {
                         device.config(offset, word, read)?;
                     }
                 }
                 0x80005000 => {
                     if let Some(port) = &mut self.vm_port {
                         port.config(offset, word, read, mem)?;
-                    }
-                }
-                0x80004800 => {
-                    if let Some(usb) = &mut self.usb {
-                        usb.config(offset, word, read)?;
                     }
                 }
                 0x80004000 => {
@@ -700,9 +882,6 @@ impl Device {
     /// The disk queue for the storage worker, once notified and not
     /// already being served.
     fn take_disk(&mut self, slot: usize) -> io::Result<Option<DiskWork>> {
-        let Backend::Disk(disk) = &self.backend else {
-            return Ok(None);
-        };
         if !self.kicked || self.busy {
             return Ok(None);
         }
@@ -713,23 +892,41 @@ impl Device {
         if self.status & 0xc4 != 4 || self.command & 4 == 0 {
             return Ok(None);
         }
-        let Some(queue) = self.queues.first().copied().filter(|q| q.pfn != 0) else {
+        let Some(queue) = self
+            .queues
+            .get(self.request_index())
+            .copied()
+            .filter(|q| q.pfn != 0)
+        else {
             return Ok(None);
         };
         let work = DiskWork {
             slot,
             queue,
             negotiated: self.negotiated,
-            disk: disk.duplicate()?,
+            medium: match &self.backend {
+                Backend::Disk(disk) => QueueMedium::Disk(disk.duplicate()?),
+                Backend::Optical(drive) => QueueMedium::Optical(drive.duplicate()?),
+                Backend::Network(_) => return Ok(None),
+            },
         };
         self.busy = true;
         Ok(Some(work))
     }
 
+    fn request_index(&self) -> usize {
+        if matches!(self.backend, Backend::Optical(_)) {
+            2
+        } else {
+            0
+        }
+    }
+
     /// The worker's cursor back in the queue, and its interrupt raised.
     fn finish_disk(&mut self, work: &DiskWork, interrupt: bool) {
         self.busy = false;
-        if let Some(queue) = self.queues.first_mut() {
+        let index = self.request_index();
+        if let Some(queue) = self.queues.get_mut(index) {
             queue.cursor = work.queue.cursor;
         }
         self.irq |= interrupt;
@@ -844,20 +1041,14 @@ impl Device {
     }
 
     fn notify(&mut self, index: u32, mem: &File) -> io::Result<()> {
-        let [rx, tx, request] = &mut self.queues;
+        let [rx, tx, _] = &mut self.queues;
         match (&self.backend, index) {
             (Backend::Optical(_), 0) => {
                 self.irq |= rx.drain(mem, QUEUE, |chain| {
                     crate::optical::Drive::control(mem, chain)
                 })?;
             }
-            (Backend::Optical(drive), 2) => {
-                self.irq |= request.drain(mem, QUEUE, |chain| drive.request(mem, chain))?;
-            }
-            // The storage worker serves the disk: a request, a flush above
-            // all, can take seconds on a busy host, and the vCPU would stop
-            // the guest for all of it.
-            (Backend::Disk(_), 0) => self.kicked = true,
+            (Backend::Optical(_), 2) | (Backend::Disk(_), 0) => self.kicked = true,
             (Backend::Network(nic), 1) => {
                 let mut frame = [0; network::MAX_PACKET];
                 let mut reply = [0; network::MAX_PACKET];
@@ -1094,6 +1285,213 @@ mod tests {
         }
         mem.write_all_at(&[255], 0x4010)?;
         mem.write_all_at(&1u16.to_le_bytes(), table + u64::from(QUEUE) * 16 + 2)
+    }
+
+    #[test]
+    fn optical_reads_return_the_request_cursor_and_leave_control_alone() -> io::Result<()> {
+        let dir = td_fs::TempDir::new("td-vmm-optical-worker")?;
+        let image = dir.path().join("iso");
+        fs::write(&image, [0x53; 2048])?;
+        let mem = File::create_new(dir.path().join("ram"))?;
+        mem.set_len(65536)?;
+        let drive = crate::optical::Drive::open(&image)?;
+        let mut bus = Bus::new(Some(Medium::Optical(drive)), None, None)?;
+        assert!(bus.has_virtio_disk());
+        let device = bus.slots[0]
+            .as_mut()
+            .ok_or_else(|| invalid("no optical drive"))?;
+        device.command = 5;
+        device.status = 4;
+        device.queues[2].pfn = 1;
+        for (index, (addr, len, flags, next)) in [
+            (0x4000u64, 51u32, 1u16, 1u16),
+            (0x4100, 108, 3, 2),
+            (0x5000, 2048, 2, 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let entry = 4096 + index as u64 * 16;
+            mem.write_all_at(&addr.to_le_bytes(), entry)?;
+            mem.write_all_at(&len.to_le_bytes(), entry + 8)?;
+            mem.write_all_at(&flags.to_le_bytes(), entry + 12)?;
+            mem.write_all_at(&next.to_le_bytes(), entry + 14)?;
+        }
+        mem.write_all_at(&[1, 0, 0x40, 0, 0, 0, 0, 0], 0x4000)?;
+        mem.write_all_at(&[0x28, 0, 0, 0, 0, 0, 0, 0, 1, 0], 0x4000 + 19)?;
+        mem.write_all_at(&1u16.to_le_bytes(), 4096 + u64::from(QUEUE) * 16 + 2)?;
+        device.notify(2, &mem)?;
+        let mut work = bus.take_disk_work()?.ok_or_else(|| invalid("no work"))?;
+        assert_eq!(read_at::<4>(&mem, 0x5000)?, [0; 4]);
+        bus.address = 0x80000804;
+        assert!(bus.waits_for_storage(0xcfc, false));
+        let interrupt = work.run(&mem)?;
+        bus.finish_disk_work(&work, interrupt);
+        assert!(!bus.waits_for_storage(0xcfc, false));
+        let device = bus.slots[0]
+            .as_ref()
+            .ok_or_else(|| invalid("no optical drive"))?;
+        assert!(device.irq);
+        assert_eq!(device.queues[0].cursor.avail, 0);
+        assert_eq!(device.queues[2].cursor.avail, 1);
+        assert_eq!(read_at::<2048>(&mem, 0x5000)?, [0x53; 2048]);
+        Ok(())
+    }
+
+    #[test]
+    fn posted_controller_writes_own_the_bytes_and_fence_only_their_device() -> io::Result<()> {
+        use std::sync::{atomic::AtomicBool, Condvar, Mutex};
+        let dir = td_fs::TempDir::new("td-vmm-controller-worker")?;
+        let image = dir.path().join("image");
+        fs::write(&image, [0; 512])?;
+        let mem = File::create_new(dir.path().join("ram"))?;
+        for (interface, config, addr, value, submit) in [
+            (
+                Some(Interface::Nvme),
+                0x80000804,
+                0xe0004024,
+                0x30003u32,
+                0xe0004014,
+            ),
+            (
+                Some(Interface::Ahci),
+                0x80000804,
+                0xe000c100,
+                0x4000,
+                0xe000c138,
+            ),
+            (None, 0x80004804, 0xe0010054, 0xbeef, 0xe0012004),
+        ] {
+            let disk = Block::open(&image, true)?;
+            let (primary, companion) = match interface {
+                Some(_) => (None, Some(Companion::InstallTarget(disk))),
+                None => (Some(Medium::Usb(disk)), None),
+            };
+            let mut bus = Bus::with_storage(primary, companion, None, interface, 256 << 20)?;
+            bus.address = config;
+            bus.port(0xcfc, &mut 6u16.to_le_bytes(), false, &mem)?;
+            let mut data = value.to_le_bytes();
+            assert!(!bus.storage_access(addr, &mut data, true, &mem)?);
+            if matches!(interface, Some(Interface::Ahci)) {
+                assert!(!bus.storage_access(0xe000c118, &mut 1u32.to_le_bytes(), true, &mem)?);
+            }
+            data = 0u32.to_le_bytes();
+            assert!(bus.storage_access(submit, &mut data, true, &mem)?);
+            data.fill(0xff);
+            assert!(bus.port(0xcfc, &mut [0; 2], false, &mem).is_err());
+            assert!(bus.waits_for_mmio(addr & !0xfff));
+            assert!(!bus.waits_for_mmio(0xe0020000));
+            assert!(bus.storage_access(addr, &mut data, true, &mem).is_err());
+            assert!(bus.waits_for_storage(0xcfc, true));
+            assert!(bus.waits_for_storage(0xcfc, false));
+            assert!(!bus.waits_for_storage(0x3f8, false));
+            bus.address = 0x80001004;
+            assert!(!bus.waits_for_storage(0xcfc, true));
+            // A stop must still drain writes whose posting the guest observed.
+            let shared = Mutex::new(bus);
+            serve_controllers(
+                &shared,
+                &Condvar::new(),
+                &AtomicBool::new(true),
+                &mem,
+                |_| Ok(()),
+            )?;
+            let mut bus = shared
+                .into_inner()
+                .map_err(|_| invalid("bus lock poisoned"))?;
+            bus.address = config;
+            assert!(!bus.waits_for_storage(0xcfc, false));
+            assert!(!bus.waits_for_mmio(addr));
+            assert!(!bus.storage_access(addr, &mut data, false, &mem)?);
+            assert_eq!(u32::from_le_bytes(data), value);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nvme_worker_publishes_both_completions_and_acknowledges_before_eoi() -> io::Result<()> {
+        use std::sync::{atomic::AtomicBool, Condvar, Mutex};
+        let dir = td_fs::TempDir::new("td-vmm-worker-irq")?;
+        let mem = File::create_new(dir.join("ram"))?;
+        mem.set_len(65536)?;
+        let disk = |name: &str| -> io::Result<Block> {
+            let image = dir.join(name);
+            fs::write(&image, [0; 512])?;
+            Block::open(&image, true)
+        };
+        let mut bus = Bus::with_storage(
+            Some(Medium::Disk(disk("first")?)),
+            Some(Companion::InstallTarget(disk("second")?)),
+            None,
+            Some(Interface::Nvme),
+            256 << 20,
+        )?;
+        bus.enable_firmware_chipset();
+        let controllers = [
+            (0x80001004, 0xe0004000u64, 0x1000u32),
+            (0x80001804, 0xe0008000, 0x3000),
+        ];
+        let drain = |bus: Bus| -> io::Result<(Bus, Vec<[u32; 2]>)> {
+            let shared = Mutex::new(bus);
+            let changed = Condvar::new();
+            let mut levels = Vec::new();
+            std::thread::scope(|scope| -> io::Result<()> {
+                let guard = shared.lock().map_err(|_| invalid("bus poisoned"))?;
+                let worker = scope.spawn(|| {
+                    serve_controllers(&shared, &changed, &AtomicBool::new(true), &mem, |irq| {
+                        levels.push(irq);
+                        Ok(())
+                    })
+                });
+                let guard = wait_for_storage(guard, &changed, 0xcfc, true)?;
+                assert!(!guard.waits_for_mmio(0xe0008000));
+                drop(guard);
+                worker
+                    .join()
+                    .map_err(|_| invalid("controller worker panicked"))?
+            })?;
+            Ok((
+                shared.into_inner().map_err(|_| invalid("bus poisoned"))?,
+                levels,
+            ))
+        };
+        for (config, bar, sq) in controllers {
+            bus.address = config;
+            bus.port(0xcfc, &mut 6u16.to_le_bytes(), false, &mem)?;
+            for (offset, value) in [
+                (0x24, 0x10001),
+                (0x28, sq),
+                (0x30, sq + 4096),
+                (0x14, 1 | 6 << 16 | 4 << 20),
+            ] {
+                assert_eq!(
+                    bus.storage_access(bar + offset, &mut value.to_le_bytes(), true, &mem)?,
+                    offset == 0x14
+                );
+            }
+            assert!(bus.waits_for_storage(0xcfc, true));
+        }
+        let (mut bus, levels) = drain(bus)?;
+        assert!(levels.is_empty());
+        for (_, bar, sq) in controllers {
+            mem.write_all_at(&(8 | sq << 16).to_le_bytes(), u64::from(sq))?;
+            let mut bytes = 1u32.to_le_bytes();
+            assert!(bus.storage_access(bar + 0x1000, &mut bytes, true, &mem)?);
+            bytes.fill(0);
+        }
+        let (mut bus, levels) = drain(bus)?;
+        assert_eq!(levels, [[11, 1]]);
+        for (i, (_, bar, sq)) in controllers.into_iter().enumerate() {
+            assert_eq!(
+                read_at::<2>(&mem, u64::from(sq) + 4096 + 12)?,
+                (sq as u16).to_le_bytes()
+            );
+            let before = bus.sources();
+            assert!(!bus.storage_access(bar + 0x1004, &mut 1u32.to_le_bytes(), true, &mem)?);
+            assert_eq!(reedge(before, bus.sources()), i == 0);
+        }
+        assert_eq!(bus.irq(), [11, 0]);
+        Ok(())
     }
 
     /// A disk notify on the vCPU thread does no I/O: it only marks the

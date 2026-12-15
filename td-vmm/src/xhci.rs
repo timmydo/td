@@ -294,6 +294,15 @@ impl Controller {
         Ok(())
     }
 
+    pub(super) fn defer_write(offset: usize, len: usize) -> bool {
+        // One eight-byte MMIO access can write two adjacent registers.
+        offset + len > DOORBELL
+    }
+
+    pub(super) fn window(&self) -> Option<std::ops::Range<u64>> {
+        crate::virtio::storage_window(self.command, self.low_end, self.bar, BAR_BYTES)
+    }
+
     pub(super) fn access(
         &mut self,
         addr: u64,
@@ -301,15 +310,17 @@ impl Controller {
         write: bool,
         mem: &File,
     ) -> io::Result<()> {
-        if self.command & 2 == 0 || (self.bar as usize) < self.low_end || self.bar >= 0xfec0_0000 {
-            return Ok(());
-        }
-        let Some(offset) = addr
-            .checked_sub(u64::from(self.bar))
-            .filter(|n| n + data.len() as u64 <= u64::from(BAR_BYTES))
-        else {
+        let Some(window) = self.window() else {
             return Ok(());
         };
+        if addr < window.start
+            || addr
+                .checked_add(data.len() as u64)
+                .is_none_or(|end| end > window.end)
+        {
+            return Ok(());
+        }
+        let offset = addr - window.start;
         let offset = offset as usize;
         // Firmware reads CAPLENGTH and HCIVERSION as bytes and words.
         if !write && matches!(data.len(), 1 | 2) && offset % 4 + data.len() <= 4 {
@@ -528,7 +539,11 @@ impl Controller {
         store(&mut bytes, 8, &event.status.to_le_bytes())?;
         let control = event.control & !1 | u32::from(self.producer);
         store(&mut bytes, 12, &control.to_le_bytes())?;
-        mem.write_all_at(&bytes, base + u64::from(self.enqueue) * 16)?;
+        // A polling guest may consume the event as soon as cycle flips.
+        let at = base + u64::from(self.enqueue) * 16;
+        let (payload, control) = bytes.split_at(12);
+        mem.write_all_at(payload, at)?;
+        mem.write_all_at(control, at + 12)?;
         self.enqueue += 1;
         if self.enqueue == size {
             self.enqueue = 0;

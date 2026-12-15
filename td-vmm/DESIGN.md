@@ -325,8 +325,9 @@ selector and command line.
 With `--cdrom-ro server.iso` in place of the disk, firmware reads the
 El Torito catalog. The primary slot holds a legacy virtio-scsi controller
 with one immutable CD-ROM at target 0, LUN 0. OVMF and Linux use the
-32-byte CDB and 96-byte sense layout. Requests execute synchronously on
-the split request queue. The drive serves 2048-byte logical blocks from
+32-byte CDB and 96-byte sense layout. The storage worker serves the split
+request queue (queue 2). Control requests on queue 0 do no disk I/O
+and complete on the vCPU. The drive serves 2048-byte logical blocks from
 a shared-locked regular file opened read-only. Out-of-range reads and
 writes return SCSI sense data. There is no media exchange. This mode
 takes no seed disk. Linux exposes the medium as `/dev/sr0`.
@@ -397,7 +398,7 @@ Virtio capacity and request offsets still count 512-byte sectors. Reads
 and writes must start and end on a logical sector boundary.
 The optical drive retains its own geometry.
 
-A virtio disk's requests run on a storage worker thread, not the vCPU.
+One worker serves virtio block and optical requests in turn.
 The queue notify only marks the queue. The worker takes the ring and
 cursor under the bus lock, then serves every posted request, including
 FLUSH's `fdatasync`, with the lock released, so the guest keeps running
@@ -410,10 +411,30 @@ starts each search after the disk it last took, so one busy disk cannot
 starve the other. The vCPU waits for the worker before a driver write
 that resets the disk or moves its queue, and before a PCI command write
 that could clear its bus mastering or I/O decode, so no request touches
-guest memory after the driver withdrew either. One worker serves both
-disks in turn, each pass over a duplicated descriptor, and runs only
-when a virtio disk is attached. NVMe, AHCI, USB storage and the virtio
-optical drive still serve requests on the vCPU thread.
+guest memory after the driver withdrew either. Each pass uses a duplicate of the
+locked file descriptor. The worker runs only with a virtio disk or
+optical drive attached.
+
+NVMe, AHCI (including ATAPI) and USB storage share a separate worker.
+The vCPU handles register writes that cannot cause disk I/O directly,
+including interrupt acknowledgements. It posts NVMe configuration
+and submission doorbells, AHCI command issue and xHCI doorbells under
+the bus lock, copying the address and bytes out of the KVM exit page.
+An NVMe completion head advance takes effect before returning to the
+guest even when the freed space requires posting work to resume a
+stalled submission. This lets IRQ 11 fall before the guest sends EOI.
+The worker takes one controller at a time in slot rotation and releases
+the lock for DMA and host I/O. It publishes NVMe and xHCI completion
+payloads before the phase or cycle word that polling guests watch.
+The decoded BAR and interrupt contribution remain visible until the
+worker returns the controller, updates the shared IRQ and wakes waiters.
+A later access to the same BAR or its PCI configuration waits with the
+lock released. This orders reads, resets, BAR moves and disabling DMA
+after the command. Other bus workers continue, but a slow command
+can delay the next controller's disk work. A vCPU waiting on a busy
+controller still holds the platform lock, which serializes other
+vCPUs' port and MMIO exits. A single-vCPU shutdown drains posted
+controller writes.
 
 `--install-bus nvme` presents the installer target, and a `--disk-ro` or
 `--disk-rw` disk ahead of it, as NVMe controllers in the same PCI slots.
@@ -432,8 +453,8 @@ space-padded, a subsystem NQN and namespace UUID derived from it, and
 the selected logical block size. A read-only target sets the
 write-protected namespace attribute and refuses writes. The admin queue
 and up to eight I/O queue pairs hold 2 to 256 entries in contiguous
-guest RAM, checked when created. Doorbell writes run commands
-synchronously while the vCPU is stopped. A full completion queue holds
+guest RAM, checked when created. The controller worker runs
+commands on doorbell writes. A full completion queue holds
 further submissions until the host advances its head, which may pass
 only posted entries. Read, write and flush use PRP data pointers and
 PRP lists, at most 512 KiB per command. There are no SGLs, fused
@@ -460,8 +481,8 @@ device sends its signature register FIS once the host enables FIS
 reception, and again after COMRESET or a released soft reset. PxSCTL.DET
 4 takes the PHY offline until DET returns to 0. A host bus adapter reset
 clears both enables. FISes are posted only while reception is enabled.
-Commands in issued slots run synchronously on the vCPU exit that sets
-them. IDENTIFY, 28- and 48-bit READ and WRITE in DMA and PIO form, FLUSH
+The controller worker executes issued slots when it processes the
+command issue write. IDENTIFY, 28- and 48-bit READ and WRITE in DMA and PIO form, FLUSH
 CACHE, SET FEATURES, the power-mode commands and READ LOG, which returns
 empty logs, are implemented. Identify reports the space-padded serial,
 LBA48 capacity and a non-rotating device without NCQ. PIO reads also post
@@ -528,7 +549,7 @@ segment and one USB 2.0 root port described by a supported protocol
 capability. Byte and word reads of a register return its part. The device
 is attached from power-on. Starting the controller reports the
 connection; a port reset enables the port in U0 and resets the device.
-Doorbells run the command or transfer ring synchronously on the vCPU exit,
+The worker runs the command or transfer ring on each doorbell,
 up to 256 commands or 64 transfer descriptors of at most 512 TRBs a ring;
 the rest wait for the next doorbell. Enable Slot, Disable Slot, Address
 Device with or without the block-set-address flag, Configure Endpoint,
@@ -933,7 +954,7 @@ port and MMIO exits across vCPUs. Guest execution proceeds on other
 cores while an exit is handled. On a multicore machine the first
 vCPU to finish terminates the monitor process, including peers that
 may remain halted inside KVM. Reset and soft-off flush the console.
-A disk operation still in flight at reset may be incomplete. The audio clock, the storage worker and the link, PCIe slot, keyboard, pointer, VM port and serial receivers can set their respective VM IRQ levels. The registered RAM mapping outlives
+A disk operation still in flight at reset may be incomplete. The audio clock, the storage workers and the link, PCIe slot, keyboard, pointer, VM port and serial receivers can set their respective VM IRQ levels. The registered RAM mapping outlives
 the VM and all vCPU descriptors. Userspace borrows RAM before registration and the
 vCPU run page between synchronous runs. All exit-data ranges are checked
 against the mapping. The optional disk is an explicitly named regular file.
@@ -949,7 +970,8 @@ storage use positioned reads and writes on the memory file. The
 playback timer serves
 the sound transmit queue, the pointer receiver serves the event queue
 and the VM port relay serves its data queues concurrently with guest
-execution. Other queues run on vCPU exits. The
+execution. Storage workers also transfer disk and optical data concurrently.
+Other queues run on vCPU exits. The
 display worker reads only the direct-boot framebuffer aperture or the
 dedicated firmware video buffer through a cloned descriptor. A client supplies no address or length. No
 Rust slice aliases memory registered with KVM. The syscall inventory is recorded in

@@ -54,7 +54,7 @@ also borrows only the VM and RAM descriptors. It exchanges bytes with
 its nonblocking host socket outside the bus lock. Under the lock it
 transfers bounded data through the RAM file and drives IRQ 11 while
 the driver is ready and bus mastering enabled. The storage worker serves a
-notified virtio disk queue: under the bus lock it copies the queue's
+notified virtio block or optical request queue. Under the bus lock it copies the queue's
 ring and cursor and duplicates the disk's descriptor, then reads
 descriptors, transfers sectors and writes used entries through the RAM
 file's positioned I/O with the lock released, and under the lock again
@@ -63,7 +63,13 @@ It never receives the vCPU or the registered mapping, and takes a queue
 only while the driver is ready and bus mastering is on. A vCPU
 waits, releasing the bus lock, before a reset or queue move of a disk the
 worker is serving and before a write to that disk's PCI command
-register. The optional PCIe slot receiver
+register. A separate worker borrows the VM and RAM files on the same
+terms for NVMe, AHCI and xHCI. Only the MMIO address and up to eight
+bytes are copied from the exit. The worker takes the entire controller
+under the lock, accesses guest memory through positioned file I/O with
+the lock released and returns the controller and updates IRQ 11 under
+the lock. Access to that BAR or PCI configuration waits for its return.
+The optional PCIe slot receiver
 updates slot presence and drives IRQ 10 under the bus lock. It has no
 access to guest memory or the vCPU. The optional i8042 keyboard uses IRQ 1.
 Its receive thread can change that line under the same controller lock

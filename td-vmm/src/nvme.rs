@@ -256,6 +256,10 @@ impl Controller {
         Ok(())
     }
 
+    pub(super) fn window(&self) -> Option<std::ops::Range<u64>> {
+        crate::virtio::storage_window(self.command, self.low_end, self.bar, BAR_BYTES)
+    }
+
     pub(super) fn access(
         &mut self,
         addr: u64,
@@ -263,15 +267,17 @@ impl Controller {
         write: bool,
         mem: &File,
     ) -> io::Result<()> {
-        if self.command & 2 == 0 || (self.bar as usize) < self.low_end || self.bar >= 0xfec0_0000 {
-            return Ok(());
-        }
-        let Some(offset) = addr
-            .checked_sub(u64::from(self.bar))
-            .filter(|n| n + data.len() as u64 <= u64::from(BAR_BYTES))
-        else {
+        let Some(window) = self.window() else {
             return Ok(());
         };
+        if addr < window.start
+            || addr
+                .checked_add(data.len() as u64)
+                .is_none_or(|end| end > window.end)
+        {
+            return Ok(());
+        }
+        let offset = addr - window.start;
         if write {
             self.write(offset as usize, data, mem)
         } else {
@@ -297,6 +303,32 @@ impl Controller {
             data.copy_from_slice(src);
         }
         Ok(())
+    }
+
+    // Complete a CQ acknowledgement before the guest can EOI. If the
+    // queue was full, the worker will see the same (now current) head
+    // and resume pending submissions without acknowledging anything else.
+    pub(super) fn defer_write(&mut self, offset: usize, data: &[u8]) -> io::Result<bool> {
+        if offset < 0x1000 {
+            return Ok(offset == 0x14);
+        }
+        if !offset.is_multiple_of(4)
+            || data.len() != 4
+            || self.csts & 3 != 1
+            || self.command & 4 == 0
+        {
+            return Ok(false);
+        }
+        let index = (offset - 0x1000) / 4;
+        if index.is_multiple_of(2) {
+            return Ok(true);
+        }
+        let qid = index / 2;
+        let stalled = self
+            .sq
+            .iter()
+            .any(|q| q.live && usize::from(q.cq) == qid && q.head != q.tail);
+        Ok(stalled && self.advance_head(qid, value(data)?))
     }
 
     fn write(&mut self, offset: usize, data: &[u8], mem: &File) -> io::Result<()> {
@@ -410,22 +442,29 @@ impl Controller {
         self.process(qid, mem)
     }
 
-    fn consume(&mut self, qid: usize, head: u32, mem: &File) -> io::Result<()> {
+    fn advance_head(&mut self, qid: usize, head: u32) -> bool {
         let Some(cq) = self.cq.get_mut(qid).filter(|q| q.live) else {
-            return Ok(());
+            return false;
         };
         // The host may consume only entries the controller has posted.
         let outstanding = (cq.tail + cq.size - cq.head) % cq.size;
         if head >= u32::from(cq.size) || (head as u16 + cq.size - cq.head) % cq.size > outstanding {
-            return Ok(());
+            return false;
         }
         cq.head = head as u16;
+        true
+    }
+
+    fn consume(&mut self, qid: usize, head: u32, mem: &File) -> io::Result<()> {
+        if !self.advance_head(qid, head) {
+            return Ok(());
+        }
         // Submissions stalled on a full completion queue resume.
         for sqid in 0..QUEUES {
             if self
                 .sq
                 .get(sqid)
-                .is_some_and(|q| q.live && usize::from(q.cq) == qid)
+                .is_some_and(|q| q.live && usize::from(q.cq) == qid && q.head != q.tail)
             {
                 self.process(sqid, mem)?;
             }
@@ -491,7 +530,11 @@ impl Controller {
             14,
             &(entry.status << 1 | u16::from(cq.phase)).to_le_bytes(),
         )?;
-        mem.write_all_at(&bytes, cq.base + u64::from(cq.tail) * 16)?;
+        // Polling guests treat the phase bit as publication.
+        let at = cq.base + u64::from(cq.tail) * 16;
+        let (payload, status) = bytes.split_at(14);
+        mem.write_all_at(payload, at)?;
+        mem.write_all_at(status, at + 14)?;
         cq.tail = (cq.tail + 1) % cq.size;
         if cq.tail == 0 {
             cq.phase = !cq.phase;
@@ -1020,7 +1063,12 @@ mod tests {
         assert_eq!(rig.completion(0, 0)?, (1, true, SUCCESS, 1));
         rig.submit(0, 2, &abort(2))?;
         assert_eq!(rig.completion(0, 1)?.0, 0);
+        assert!(rig.nvme.interrupt());
+        assert!(rig.nvme.defer_write(0x1004, &1u32.to_le_bytes())?);
+        assert!(!rig.nvme.interrupt());
         rig.write(0x1004, 1)?;
+        assert!(rig.nvme.interrupt());
+        assert!(!rig.nvme.defer_write(0x1004, &0u32.to_le_bytes())?);
         assert_eq!(rig.completion(0, 1)?, (2, true, SUCCESS, 1));
         rig.write(0x1004, 0)?;
         rig.submit(0, 2, &abort(3))?;

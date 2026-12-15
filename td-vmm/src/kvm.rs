@@ -632,6 +632,20 @@ pub(super) fn execute(
                 }
             })?;
         }
+        if shared.lock()?.has_controllers() {
+            std::thread::Builder::new().spawn_scoped(scope, || {
+                if let Err(e) = crate::virtio::serve_controllers(
+                    &shared.bus,
+                    &shared.storage_changed,
+                    &shared.stopped,
+                    mem,
+                    |level| set_irq(&vm, level),
+                ) {
+                    eprintln!("td-vmm: storage controller worker: {e}");
+                    std::process::exit(1);
+                }
+            })?;
+        }
         if shared.lock()?.has_virtio_disk() {
             std::thread::Builder::new().spawn_scoped(scope, || {
                 let served = crate::virtio::serve_storage(
@@ -725,7 +739,7 @@ struct SharedBus {
     consumed: std::sync::Condvar,
     pointer_changed: std::sync::Condvar,
     sound_changed: std::sync::Condvar,
-    /// A disk queue notified, or the storage worker done with one.
+    /// New queue or controller work, completion or shutdown.
     storage_changed: std::sync::Condvar,
     stopped: std::sync::atomic::AtomicBool,
     /// Whether the guest is suspended, shared with the control socket.
@@ -1130,12 +1144,17 @@ fn handle_exit(
                 data.fill(0xff);
             }
             {
-                let mut bus = shared.lock()?;
+                let mut bus = shared
+                    .storage_changed
+                    .wait_while(shared.lock()?, |bus| bus.waits_for_mmio(addr))
+                    .map_err(|_| invalid("storage bus lock poisoned"))?;
                 let before = bus.irq();
                 let sources = bus.sources();
                 let deadline = bus.sound_deadline();
                 bus.sound_access(addr, data, write != 0, mem)?;
-                bus.storage_access(addr, data, write != 0, mem)?;
+                if bus.storage_access(addr, data, write != 0, mem)? {
+                    shared.storage_changed.notify_all();
+                }
                 if let Some(port) = &mut bus.vm_port {
                     port.access(addr, data, write != 0, mem)?;
                 }
