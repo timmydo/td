@@ -1497,10 +1497,8 @@ td-compositor/src/scene.rs	allocating-constructor	1
 td-compositor/src/scene.rs	allocating-conversion	14
 td-compositor/src/scene.rs	allocation-macro	1
 td-compositor/src/scene.rs	unchecked-growth-or-clone	27
-td-compositor/src/screenshot.rs	allocating-constructor	1
 td-compositor/src/screenshot.rs	allocating-conversion	3
 td-compositor/src/screenshot.rs	allocation-macro	8
-td-compositor/src/screenshot.rs	unchecked-growth-or-clone	1
 td-compositor/src/secret_client.rs	allocating-conversion	11
 td-compositor/src/secret_client.rs	allocation-macro	25
 td-compositor/src/secret_client.rs	heap-owner	1

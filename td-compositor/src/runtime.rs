@@ -994,6 +994,9 @@ pub struct Runtime {
     clipboard_writer: Option<SyncSender<crate::vm_bridge::ClipboardWrite>>,
     /// Print's worker, and whether it can save in the home folder.
     screenshots: Option<(SyncSender<crate::screenshot::Job>, bool)>,
+    agent_capture_enabled: bool,
+    agent_serial: u64,
+    agent_launch: Option<Instant>,
     /// The volume keys' queue to the audio control thread, while it runs.
     audio: Option<SyncSender<crate::audio::Key>>,
     /// The output as the audio threads last read it, for the bar's field;
@@ -1361,6 +1364,9 @@ impl Runtime {
             owned_selection: None,
             clipboard_writer: None,
             screenshots: None,
+            agent_capture_enabled: false,
+            agent_serial: 0,
+            agent_launch: None,
             audio: None,
             audio_shown: None,
             notice_until: None,
@@ -3557,6 +3563,18 @@ impl Runtime {
     /// `D` then is dropped. A backend that refuses is logged and asked
     /// again only after another idle period.
     pub(crate) fn display_idle_tick(&mut self, now: Instant) {
+        if let Some(prompt) = self.prompt_mut() {
+            if prompt
+                .pending
+                .as_ref()
+                .is_some_and(|(_, until, _)| now >= *until)
+            {
+                prompt.finish(b"No answer from td-agent. Check the model, key and fetch service.");
+                if self.desktop.prompt.is_none() {
+                    let _ = self.repaint();
+                }
+            }
+        }
         if self.desktop.attached {
             self.display.requested = false;
             return;
@@ -6406,12 +6424,181 @@ impl Runtime {
         self.audio_shown
     }
 
+    pub(crate) fn enable_agent_capture(&mut self) {
+        self.agent_serial = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64);
+        self.agent_capture_enabled = true;
+    }
+
+    fn agent_capture_allowed(&self) -> bool {
+        self.agent_capture_enabled
+            && !self.resume_withholds()
+            && self.scene.portal_modal().is_none()
+            && self.desktop.protected == 0
+            && self.dragging.is_none()
+            && if self.desktop.prompt.is_some() {
+                self.desktop_available()
+            } else {
+                !self.scene.private_screen() && !self.desktop.attached
+            }
+    }
+
+    fn prompt_mut(&mut self) -> Option<&mut crate::screenshot::Prompt> {
+        self.desktop
+            .prompt
+            .as_mut()
+            .or(self.scene.screenshot.prompt.as_mut())
+    }
+
+    fn prompt_action(&mut self, action: ScreenshotAction) -> Result<(), String> {
+        if !self.prompt_mut().is_some_and(|p| p.edit(action)) {
+            return Ok(());
+        }
+        let size = self.desktop_dimensions();
+        let (width, height) = (size.width, size.height);
+        let pixels = self
+            .agent_capture_allowed()
+            .then(|| crate::desktop::geometry(width, height, 0))
+            .flatten()
+            .and_then(|_| {
+                crate::allocation::filled_vec(&self.admission, width * height * 4, 0u8).ok()
+            });
+        let Some(mut pixels) = pixels else {
+            if let Some(p) = self.prompt_mut() {
+                p.finish(b"Desktop sharing unavailable");
+            }
+            return Ok(());
+        };
+        self.scene
+            .render_screenshot(&mut pixels, width, height, width * 4);
+        let id = self.agent_serial.checked_add(1).ok_or_else(String::new)?;
+        self.agent_serial = id;
+        // A new submission can reuse an unclaimed wake after Escape.
+        let waking = self
+            .agent_launch
+            .is_some_and(|start| start.elapsed() < Duration::from_secs(10));
+        let launched = waking
+            || self
+                .desktop
+                .authority
+                .as_ref()
+                .is_some_and(|queue| queue.start(crate::authority::Program::Agent));
+        if launched && !waking {
+            self.agent_launch = Some(Instant::now());
+        }
+        let Some(prompt) = self.prompt_mut() else {
+            return Ok(());
+        };
+        if launched {
+            prompt.pending = Some((
+                id,
+                Instant::now() + Duration::from_secs(90),
+                Some(Capture {
+                    width,
+                    height,
+                    pixels,
+                }),
+            ));
+        } else {
+            prompt.finish(b"Could not start td-agent");
+        }
+        Ok(())
+    }
+
+    // A canceled submission can still have a fixed launch in flight.
+    pub(crate) fn agent_launch(&mut self) -> u8 {
+        if self
+            .agent_launch
+            .take()
+            .is_none_or(|start| start.elapsed() >= Duration::from_secs(10))
+        {
+            0
+        } else if self.agent_waiting() {
+            1
+        } else {
+            2
+        }
+    }
+
+    fn agent_waiting(&mut self) -> bool {
+        self.agent_capture_allowed()
+            && self
+                .prompt_mut()
+                .and_then(|p| p.pending.as_ref())
+                .is_some_and(|(_, until, pixels)| Instant::now() < *until && pixels.is_some())
+    }
+
+    pub(crate) fn take_agent_capture(&mut self) -> Option<(u64, [u8; 256], Capture)> {
+        if !self.agent_waiting() {
+            return None;
+        }
+        let p = self.prompt_mut()?;
+        let (id, _, pixels) = p.pending.as_mut()?;
+        Some((*id, p.question, pixels.take()?))
+    }
+
+    pub(crate) fn agent_live(&mut self, id: u64) -> bool {
+        self.agent_capture_allowed()
+            && self
+                .prompt_mut()
+                .and_then(|p| p.pending.as_ref())
+                .is_some_and(|(request, until, pixels)| {
+                    *request == id && Instant::now() < *until && pixels.is_none()
+                })
+    }
+
+    pub(crate) fn answer_agent(&mut self, id: u64, answer: &[u8]) -> Result<(), String> {
+        if self.agent_live(id) {
+            if let Some(p) = self.prompt_mut() {
+                p.finish(answer);
+                if self.desktop.prompt.is_none() {
+                    self.repaint()?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn asking(&self) -> bool {
+        self.scene.screenshot.prompt.is_some()
+    }
+
+    fn ask_local(&mut self, action: ScreenshotAction) -> Result<bool, String> {
+        if action == ScreenshotAction::Ask {
+            if self.scene.modal() || !self.agent_capture_allowed() || self.desktop.attached {
+                self.input_notice("DESKTOP SHARING UNAVAILABLE")?;
+                return Ok(false);
+            }
+            self.scene.screenshot.prompt = Some(crate::screenshot::Prompt::new());
+            self.cancel_drag_under_overlay();
+        } else if action == ScreenshotAction::Cancel {
+            self.scene.screenshot.close();
+            self.chooser_closed()?;
+            return Ok(false);
+        } else if self.scene.screenshot.prompt.is_some() {
+            self.prompt_action(action)?;
+        }
+        if let Err(e) = self.repaint().and_then(|()| self.refresh_focus()) {
+            self.scene.screenshot.close();
+            return Err(e);
+        }
+        Ok(self.scene.chooser_visible())
+    }
+
     /// Print's chooser (DESIGN.md, "Screenshots"). Answers whether the card
     /// is up afterwards, as `help` does, so the adapter routes the next key
     /// to it.
     pub fn screenshot(&mut self, action: ScreenshotAction) -> Result<bool, String> {
+        if self.scene.screenshot.prompt.is_some() {
+            return self.ask_local(action);
+        }
         let destination = match action {
             ScreenshotAction::Take => return self.take_screenshot(),
+            ScreenshotAction::Ask => return self.ask_local(action),
+            ScreenshotAction::Type(_) | ScreenshotAction::Backspace | ScreenshotAction::Submit => {
+                return Ok(false)
+            }
             ScreenshotAction::Cancel => {
                 if self.scene.take_chooser().is_some() {
                     self.chooser_closed()?;
@@ -7468,6 +7655,9 @@ impl Runtime {
     }
 
     pub(crate) fn protect_desktop(&mut self) -> Result<(), String> {
+        if self.scene.screenshot.prompt.take().is_some() {
+            self.repaint()?;
+        }
         self.desktop.protected = self
             .desktop
             .protected
@@ -7490,7 +7680,7 @@ impl Runtime {
     }
 
     pub(crate) fn attach_desktop(&mut self) -> bool {
-        if self.desktop.attached {
+        if self.desktop.attached || self.scene.screenshot.prompt.is_some() {
             return false;
         }
         self.desktop.paused = false;
@@ -7638,6 +7828,9 @@ impl Runtime {
             self.scene
                 .paint_desktop_launcher(launcher, pixels, width, height);
         }
+        if let Some(prompt) = &self.desktop.prompt {
+            prompt.paint(pixels, width, height, width * 4, &self.scene.text);
+        }
         Ok(Some(crate::desktop::Image {
             width: w,
             height: h,
@@ -7649,6 +7842,7 @@ impl Runtime {
     pub(crate) fn desktop_snapshot(&self) -> Option<u64> {
         if !self.desktop_available()
             || self.desktop.launcher.is_some()
+            || self.desktop.prompt.is_some()
             || self.keyboard_target().is_none()
         {
             return None;
@@ -7704,6 +7898,34 @@ impl Runtime {
         use crate::desktop_wire::Reply;
         let key = u32::from(code);
         if Seat::held(&self.desktop.menu_keys, key) {
+            Seat::set(&mut self.desktop.menu_keys, key, down);
+            return Ok(Some(Reply::Applied));
+        }
+        if self.desktop.prompt.is_some()
+            || (down && code == 65 && self.desktop.launcher.is_none() && self.agent_capture_enabled)
+        {
+            if self.desktop.prompt.is_none() {
+                let buttons = self.desktop.buttons | self.desktop.menu_buttons;
+                let held = self.desktop.remote_keys;
+                self.release_desktop_input()?;
+                self.desktop.menu_buttons = buttons;
+                self.desktop.menu_keys = held;
+                self.bump_vm_revision()?;
+                self.desktop.prompt = Some(crate::screenshot::Prompt::new());
+            } else if down {
+                let held = |k| Seat::held(&self.desktop.menu_keys, k);
+                let shift = held(42) || held(54);
+                let ctrl = held(29) || held(97);
+                let alt = held(56) || held(100);
+                let meta = held(125) || held(126);
+                if code == 65 || code == 1 || (ctrl && code == 34) {
+                    self.desktop.prompt = None;
+                } else if !ctrl && !alt && !meta {
+                    if let Some(action) = crate::input::prompt_action(code, shift) {
+                        self.prompt_action(action)?;
+                    }
+                }
+            }
             Seat::set(&mut self.desktop.menu_keys, key, down);
             return Ok(Some(Reply::Applied));
         }
@@ -7850,6 +8072,7 @@ impl Runtime {
     }
 
     fn release_desktop_input(&mut self) -> Result<(), String> {
+        self.desktop.prompt = None;
         self.desktop.launcher = None;
         self.desktop.menu_keys = [0; 4];
         self.desktop.menu_buttons = 0;
@@ -7914,7 +8137,10 @@ impl Runtime {
                 if self.desktop.physical_buttons != 0 || self.dragging.is_some() {
                     return Ok(Reply::Unavailable);
                 }
-                if self.desktop.launcher.is_some() || self.desktop.menu_buttons != 0 {
+                if self.desktop.prompt.is_some()
+                    || self.desktop.launcher.is_some()
+                    || self.desktop.menu_buttons != 0
+                {
                     if let Request::Pointer { buttons, .. } = req {
                         let pressed = buttons & !self.desktop.menu_buttons & 1 != 0;
                         self.desktop.menu_buttons = buttons;
@@ -10302,6 +10528,147 @@ mod tests {
             reader,
             TransferEndpoint::from_file(std::fs::File::from(std::os::fd::OwnedFd::from(writer))),
         )
+    }
+
+    #[test]
+    fn desktop_question_needs_enter_and_drops_on_escape() {
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+        let (_cleanup, mut rt, _events, source, _) = clipboard_fixture();
+        let (launcher, queue) = crate::authority::Queued::launcher();
+        rt.set_desktop_launcher(Some(launcher.desktop_programs()));
+        rt.enable_agent_capture();
+        let mut public = vec![0; 120 * 80 * 4];
+        rt.scene.render_screenshot(&mut public, 120, 80, 480);
+        assert!(rt.screenshot(ScreenshotAction::Ask).unwrap());
+        assert!(rt.screenshot(ScreenshotAction::Submit).unwrap());
+        assert!(queue.program().is_none());
+        assert!(rt.screenshot(ScreenshotAction::Type(b'a')).unwrap());
+        assert!(!rt.agent_waiting());
+        assert!(!rt.attach_desktop());
+        assert!(rt.screenshot(ScreenshotAction::Submit).unwrap());
+        assert!(matches!(
+            queue.program(),
+            Some(crate::authority::Program::Agent)
+        ));
+        let runtime = Mutex::new(rt);
+        let fetch = |version| {
+            let (server, mut client) = UnixStream::pair().unwrap();
+            client.write_all(&[version]).unwrap();
+            crate::screenshot::deliver(server, &runtime).unwrap();
+            let mut response = Vec::new();
+            client.read_to_end(&mut response).unwrap();
+            response
+        };
+        assert_eq!(fetch(1), [1]);
+        let response = fetch(2);
+        assert_eq!(response[8], b'a');
+        assert_eq!(&response[264..268], &120u32.to_be_bytes());
+        assert_eq!(&response[268..272], &80u32.to_be_bytes());
+        assert_eq!(
+            &response[272..],
+            public
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|p| [p[2], p[1], p[0]])
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(fetch(1), [0]);
+        assert!(fetch(2).is_empty());
+        let mut rt = runtime.into_inner().unwrap();
+        let id = u64::from_be_bytes(response[..8].try_into().unwrap());
+        rt.answer_agent(id + 1, b"stale").unwrap();
+        assert!(rt.prompt_mut().unwrap().pending.is_some());
+        rt.answer_agent(id, b"answer").unwrap();
+        assert!(rt.prompt_mut().unwrap().pending.is_none());
+        rt.screenshot(ScreenshotAction::Type(b'b')).unwrap();
+        rt.screenshot(ScreenshotAction::Submit).unwrap();
+        assert!(rt.agent_waiting());
+        assert!(!rt.screenshot(ScreenshotAction::Cancel).unwrap());
+        assert!(rt.take_agent_capture().is_none());
+        assert_eq!(rt.agent_launch(), 2);
+        assert_eq!(rt.agent_launch(), 0);
+        assert!(rt.prompt_mut().is_none());
+        assert_eq!(rt.selection.as_ref().unwrap().identity, source);
+    }
+
+    #[test]
+    fn desktop_question_reuses_pending_launch_and_yields_to_protected_client() {
+        let (_cleanup, mut rt, _events, _, _) = clipboard_fixture();
+        let (launcher, queue) = crate::authority::Queued::launcher();
+        rt.set_desktop_launcher(Some(launcher.desktop_programs()));
+        rt.enable_agent_capture();
+        for byte in *b"ab" {
+            rt.screenshot(ScreenshotAction::Ask).unwrap();
+            rt.screenshot(ScreenshotAction::Type(byte)).unwrap();
+            rt.screenshot(ScreenshotAction::Submit).unwrap();
+            if byte == b'a' {
+                assert!(queue.program().is_some());
+                rt.screenshot(ScreenshotAction::Cancel).unwrap();
+            }
+        }
+        assert!(queue.program().is_none());
+        assert_eq!(rt.agent_launch(), 1);
+        assert_eq!(rt.take_agent_capture().unwrap().1[0], b'b');
+        rt.protect_desktop().unwrap();
+        assert!(!rt.scene.modal());
+        assert!(rt.prompt_mut().is_none());
+    }
+
+    #[test]
+    fn desktop_question_in_viewer_excludes_lock_and_prompt_and_ends_with_seat() {
+        use crate::desktop_wire::{Reply, Request};
+        let (mut rt, frames) = recorded(true);
+        let enrolled = login(&[1, 1, 7, 7, 7, 7]).current().unwrap();
+        rt.first_paint(Some(&enrolled), None).unwrap();
+        let (launcher, queue) = crate::authority::Queued::launcher();
+        rt.set_desktop_launcher(Some(launcher.desktop_programs()));
+        rt.enable_agent_capture();
+        assert!(rt.attach_desktop());
+        let base = rt.desktop_image().unwrap().unwrap();
+        let admission = crate::allocation::Alloc::UNLIMITED;
+        let press = |rt: &mut Runtime, code| {
+            for down in [true, false] {
+                assert_eq!(
+                    rt.desktop_input(&admission, Request::Key { code, down })
+                        .unwrap(),
+                    Reply::Applied
+                );
+            }
+        };
+        rt.desktop_key(29, true).unwrap();
+        rt.desktop_pointer_buttons(1, PointerScroll::default())
+            .unwrap();
+        press(&mut rt, 65);
+        assert_eq!(rt.desktop.menu_buttons, 1);
+        press(&mut rt, 30);
+        rt.desktop_input(
+            &admission,
+            Request::Key {
+                code: 29,
+                down: false,
+            },
+        )
+        .unwrap();
+        assert!(rt.desktop_image().unwrap().unwrap().pixels != base.pixels);
+        press(&mut rt, 46);
+        press(&mut rt, 31);
+        press(&mut rt, 28);
+        assert!(matches!(
+            queue.program(),
+            Some(crate::authority::Program::Agent)
+        ));
+        let (id, question, frame) = rt.take_agent_capture().unwrap();
+        assert_eq!(&question[..2], b"cs");
+        assert!(frame.pixels == base.pixels);
+        assert!(rt.keyboard_snapshot().keys.is_empty());
+        rt.detach_desktop().unwrap();
+        rt.answer_agent(id, b"late").unwrap();
+        assert!(rt.prompt_mut().is_none());
+        assert!(rt.scene.locked());
+        let lock = lock_surface(Some(&enrolled));
+        assert!(frames.lock().unwrap().iter().all(|frame| frame == &lock));
     }
 
     fn screenshot_worker(runtime: &mut Runtime, saves: bool) -> Receiver<Job> {

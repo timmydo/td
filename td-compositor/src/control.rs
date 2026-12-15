@@ -2019,7 +2019,11 @@ fn read_request(stream: &mut UnixStream, deadline: Instant) -> Result<String, St
 /// Write the answer under the same deadline. Not `write_all`, which loops over
 /// partial writes with no bound of its own: a caller reading one byte at a
 /// time would keep every single write fast and the whole answer endless.
-fn write_answer(stream: &mut UnixStream, answer: &[u8], deadline: Instant) -> Result<(), String> {
+pub(crate) fn write_answer(
+    stream: &mut UnixStream,
+    answer: &[u8],
+    deadline: Instant,
+) -> Result<(), String> {
     let mut written = 0;
     while written < answer.len() {
         let remaining = deadline

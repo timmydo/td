@@ -117,6 +117,7 @@ pub mod review_workspace;
 pub mod rules;
 pub mod scan;
 pub mod schedule;
+mod screen;
 pub mod servers;
 #[allow(dead_code, reason = "shared dependency-free SHA-256 implementation")]
 #[path = "../../engine/src/sha256.rs"]

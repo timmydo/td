@@ -64,6 +64,17 @@ a workspace and Left or Right focuses a neighboring window. Escape closes
 the launcher. The launcher appears only in the viewer. The workspace and
 application focus are shared with an unlocked console.
 
+With the viewer focused, F7 opens a compact td-agent prompt on a
+supporting host. Type a question and press Enter to send the current
+remote workspace to the remote account's configured model. Escape
+closes the prompt. F7 uses ordinary viewer key events and the answer
+appears only in viewer frames. The local machine supplies no model
+credentials. A physical lock stays in place. The person can use the
+viewer to act on the answer. The model receives no input controls.
+See td-agent/DESIGN.md, "Desktop questions", for scope and retention.
+On older hosts F7 can reach the focused application. Check for the
+prompt before typing.
+
 By default `td-desktop HOST` matches the ordinary desktop to the viewer's
 content area. After a resize settles for 150 ms the next frame requests its
 pixel dimensions. Applications receive new layout configures. An unlocked

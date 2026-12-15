@@ -1012,7 +1012,7 @@ pub struct Scene {
     launcher: Launcher,
     help: Help,
     /// Print's chooser card, which holds its capture while it is up.
-    screenshot: crate::screenshot::Chooser,
+    pub(crate) screenshot: crate::screenshot::Chooser,
     /// The open-with card the portal asked for, while it is up
     /// (open_with.rs).
     open_with: Option<crate::open_with::Card>,
@@ -1052,7 +1052,7 @@ pub struct Scene {
     /// The configured application's pending launch, which the bar shows
     /// beside the workspaces until its window maps.
     launch: Option<String>,
-    text: crate::text::Text,
+    pub(crate) text: crate::text::Text,
 }
 
 impl Scene {

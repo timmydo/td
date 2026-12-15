@@ -12,11 +12,12 @@ use crate::ui;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CARD_WIDTH: usize = 460;
 const CARD_PADDING: usize = 24;
@@ -35,6 +36,10 @@ const MAX_SUFFIX: u32 = 9;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ScreenshotAction {
     Take,
+    Ask,
+    Type(u8),
+    Backspace,
+    Submit,
     Copy,
     Save,
     Cancel,
@@ -71,12 +76,28 @@ pub(crate) struct Capture {
 
 impl Capture {
     /// Packed RGB, dropping each pixel's unused byte.
-    fn rgb(&self) -> Vec<u8> {
-        let mut rgb = Vec::with_capacity(self.width.saturating_mul(self.height).saturating_mul(3));
-        for &[b, g, r, _] in self.pixels.as_chunks::<4>().0 {
-            rgb.extend_from_slice(&[r, g, b]);
+    fn into_rgb(mut self) -> Result<Vec<u8>, String> {
+        let count = self.pixels.len() / 4;
+        if self.width.checked_mul(self.height) != Some(count) {
+            return Err(String::new());
         }
-        rgb
+        // Each packed triple ends before the next source pixel.
+        for index in 0..count {
+            let &[b, g, r, _] = self
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .get(index)
+                .ok_or_else(String::new)?;
+            *self
+                .pixels
+                .as_chunks_mut::<3>()
+                .0
+                .get_mut(index)
+                .ok_or_else(String::new)? = [r, g, b];
+        }
+        self.pixels.truncate(count * 3);
+        Ok(self.pixels)
     }
 }
 
@@ -94,10 +115,120 @@ pub(crate) struct Job {
     pub replaces: Option<crate::runtime::DataSourceIdentity>,
 }
 
+/// The prompt owns one submission. The pixels leave it at most once.
+pub(crate) struct Prompt {
+    pub question: [u8; 256],
+    pub pending: Option<(u64, Instant, Option<Capture>)>,
+    answer: [u8; 512],
+}
+
+impl Prompt {
+    pub fn new() -> Self {
+        Self {
+            question: [0; 256],
+            pending: None,
+            answer: [0; 512],
+        }
+    }
+
+    pub fn edit(&mut self, action: ScreenshotAction) -> bool {
+        if self.pending.is_some() {
+            return false;
+        }
+        let n = self.question.iter().take_while(|b| **b != 0).count();
+        match action {
+            ScreenshotAction::Type(byte) if (32..127).contains(&byte) => {
+                if let Some(next) = self.question.get_mut(n) {
+                    *next = byte;
+                }
+            }
+            ScreenshotAction::Backspace => {
+                if let Some(last) = n.checked_sub(1).and_then(|i| self.question.get_mut(i)) {
+                    *last = 0;
+                }
+            }
+            ScreenshotAction::Submit => return self.question.iter().any(|b| b.is_ascii_graphic()),
+            _ => {}
+        }
+        false
+    }
+
+    pub fn finish(&mut self, answer: &[u8]) {
+        self.pending = None;
+        self.question.fill(0);
+        self.answer.fill(0);
+        for (out, b) in self
+            .answer
+            .iter_mut()
+            .zip(answer.iter().take_while(|b| **b != 0))
+        {
+            *out = if b.is_ascii_graphic() { *b } else { b' ' };
+        }
+    }
+
+    pub fn paint(&self, frame: &mut [u8], width: usize, height: usize, stride: usize, text: &Text) {
+        let w = width.saturating_sub(16).min(800);
+        let columns = (w.saturating_sub(24) / crate::text::CELL_WIDTH).max(1);
+        let trim = |bytes: &[u8]| bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+        let question = self
+            .question
+            .get(..trim(&self.question))
+            .unwrap_or_default();
+        let answer = self.answer.get(..trim(&self.answer)).unwrap_or_default();
+        let rows = question.len().div_ceil(columns).max(1) + answer.len().div_ceil(columns);
+        let h = (50 + rows * 19).min(height.saturating_sub(16));
+        let x = width.saturating_sub(w) / 2;
+        let y = height.saturating_sub(h + 12);
+        let card = (x, y, w, h);
+        ui::fill(frame, width, height, stride, card, CARD);
+        let accent = [0xb0, 0xd8, 0xf0, 0];
+        ui::border(frame, width, height, stride, card, accent);
+        let mut line = |row, label: &str, ink| {
+            text.draw(
+                frame,
+                width,
+                height,
+                stride,
+                (x + 12, y + 10 + row * 19),
+                label,
+                (ink, CARD),
+                card,
+            )
+        };
+        line(
+            0usize,
+            if self.pending.is_some() {
+                "TD-AGENT   Waiting for answer...   Esc closes"
+            } else {
+                "TD-AGENT   Enter sends entire desktop to model   Esc ends sharing"
+            },
+            accent,
+        );
+        if question.is_empty() {
+            line(1, "Ask about this screen...", [0x98, 0xa8, 0xb8, 0]);
+        }
+        for (i, part) in question.chunks(columns).enumerate() {
+            line(
+                i + 1,
+                std::str::from_utf8(part).unwrap_or_default(),
+                [255, 255, 255, 0],
+            );
+        }
+        for (i, part) in answer.chunks(columns).enumerate() {
+            line(
+                i + 1 + question.len().div_ceil(columns).max(1),
+                std::str::from_utf8(part).unwrap_or_default(),
+                accent,
+            );
+        }
+    }
+}
+
 /// The card, and the capture it holds while it is up: closing it for any
 /// reason, a lock or secure attention among them, drops the pixels.
 #[derive(Default)]
 pub(crate) struct Chooser {
+    pub prompt: Option<Prompt>,
     capture: Option<Capture>,
     saves: bool,
 }
@@ -115,10 +246,11 @@ impl Chooser {
 
     pub fn close(&mut self) {
         self.capture = None;
+        self.prompt = None;
     }
 
     pub fn visible(&self) -> bool {
-        self.capture.is_some()
+        self.capture.is_some() || self.prompt.is_some()
     }
 
     pub fn saves(&self) -> bool {
@@ -126,6 +258,9 @@ impl Chooser {
     }
 
     pub fn paint(&self, frame: &mut [u8], width: usize, height: usize, stride: usize, text: &Text) {
+        if let Some(prompt) = &self.prompt {
+            return prompt.paint(frame, width, height, stride, text);
+        }
         if !self.visible() {
             return;
         }
@@ -191,6 +326,103 @@ pub(crate) fn home_folder(home: Option<std::ffi::OsString>) -> Option<PathBuf> {
     (path.is_absolute() && path.is_dir()).then_some(path)
 }
 
+/// A connection can only collect a picture the person already took.
+/// Keep this separate from the viewer seat and the shared clipboard.
+pub(crate) fn start_sharing(path: &Path, runtime: Arc<Mutex<Runtime>>) -> Result<(), String> {
+    let policy = crate::session::SocketPolicy::HumanSession;
+    let listener = crate::server::bind_listener(path, "agent picture", policy)?;
+    let active = Arc::clone(&runtime);
+    let admission = crate::allocation::Alloc::UNLIMITED;
+    std::thread::Builder::new()
+        .spawn(move || {
+            for accepted in listener.incoming() {
+                let stream = match accepted {
+                    Ok(stream) => stream,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::ConnectionAborted
+                        ) =>
+                    {
+                        continue
+                    }
+                    Err(_) => break,
+                };
+                if policy.admit(&stream).is_ok() {
+                    let _ = deliver(stream, &active);
+                }
+            }
+        })
+        .map_err(|e| crate::desktop::error_in(&admission, e))?;
+    runtime
+        .lock()
+        .map_err(|_| String::new())?
+        .enable_agent_capture();
+    Ok(())
+}
+
+pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Result<(), String> {
+    use std::io::Read;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    stream
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .map_err(|_| String::new())?;
+    let mut request = [0];
+    stream.read_exact(&mut request).map_err(|_| String::new())?;
+    match request {
+        [1] => {
+            let launch = runtime.lock().map_err(|_| String::new())?.agent_launch();
+            return crate::control::write_answer(&mut stream, &[launch], deadline);
+        }
+        [2] => {}
+        [3] | [4] => {
+            let mut id = [0; 8];
+            stream.read_exact(&mut id).map_err(|_| String::new())?;
+            if request == [4] {
+                let live = runtime
+                    .lock()
+                    .map_err(|_| String::new())?
+                    .agent_live(u64::from_be_bytes(id));
+                return crate::control::write_answer(&mut stream, &[u8::from(live)], deadline);
+            }
+            let mut answer = [0; 512];
+            let mut rest = answer.as_mut_slice();
+            while !rest.is_empty() {
+                if Instant::now() >= deadline {
+                    return Ok(());
+                }
+                let count = match stream.read(rest) {
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    other => other.map_err(|_| String::new())?,
+                };
+                if count == 0 {
+                    return Ok(());
+                }
+                rest = rest.get_mut(count..).ok_or_else(String::new)?;
+            }
+            return runtime
+                .lock()
+                .map_err(|_| String::new())?
+                .answer_agent(u64::from_be_bytes(id), &answer);
+        }
+        _ => return Ok(()),
+    }
+    let Some((id, question, capture)) = runtime
+        .lock()
+        .map_err(|_| String::new())?
+        .take_agent_capture()
+    else {
+        return Ok(());
+    };
+    crate::control::write_answer(&mut stream, &id.to_be_bytes(), deadline)?;
+    crate::control::write_answer(&mut stream, &question, deadline)?;
+    let (width, height) = (capture.width, capture.height);
+    let pixels = capture.into_rgb()?;
+    crate::control::write_answer(&mut stream, &(width as u32).to_be_bytes(), deadline)?;
+    crate::control::write_answer(&mut stream, &(height as u32).to_be_bytes(), deadline)?;
+    crate::control::write_answer(&mut stream, &pixels, deadline)
+}
+
 /// Start the worker. `home` is the folder `Save` writes, given only where
 /// the compositor runs as the person whose folder it is.
 pub(crate) fn start(
@@ -238,9 +470,8 @@ fn run(
         destination,
         replaces,
     } = job;
-    let png = crate::png_encode::encode_rgb8(capture.width, capture.height, &capture.rgb())
+    let png = crate::png_encode::encode_rgb8(capture.width, capture.height, &capture.into_rgb()?)
         .map_err(|e| e.to_string())?;
-    drop(capture);
     match destination {
         Destination::Clipboard => {
             runtime
@@ -308,7 +539,7 @@ mod tests {
             height: 1,
             pixels: vec![1, 2, 3, 0xff, 4, 5, 6, 0xee],
         };
-        assert_eq!(capture.rgb(), vec![3, 2, 1, 6, 5, 4]);
+        assert_eq!(capture.into_rgb().unwrap(), vec![3, 2, 1, 6, 5, 4]);
     }
 
     #[test]

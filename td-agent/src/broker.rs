@@ -167,6 +167,7 @@ enum Job {
 }
 
 enum Fetched {
+    ModelsDone,
     Models(Result<Models, String>),
     Credit(Result<Credit, String>),
 }
@@ -193,7 +194,9 @@ impl Fetcher {
                     let fetched = match job {
                         Job::Models(wanted) => {
                             let send = |fetched| answer.send(fetched).is_ok();
-                            if models(&base_url, &wanted, &state, &send) {
+                            if models(&base_url, &wanted, &state, &send)
+                                && send(Fetched::ModelsDone)
+                            {
                                 continue;
                             }
                             break;
@@ -298,6 +301,8 @@ pub struct Session {
     supervisor: Supervisor,
     state: StateDir,
     ledger: Ledger,
+    screen_models: Models,
+    models_loading: bool,
     fetcher: Option<Fetcher>,
     client: Client,
     /// The configuration's `model` key as the window started with it,
@@ -2595,7 +2600,8 @@ impl Session {
         let results: Vec<Fetched> = fetcher.results.try_iter().collect();
         for fetched in results {
             match fetched {
-                Fetched::Models(Ok(models)) => self.show_models(&models),
+                Fetched::ModelsDone => self.models_loading = false,
+                Fetched::Models(Ok(models)) => self.show_models(models),
                 Fetched::Models(Err(e)) => {
                     logged!("td-agent: the models list: {e}");
                     self.view.note(format!("the models list: {e}"));
@@ -2609,7 +2615,7 @@ impl Session {
         }
     }
 
-    fn show_models(&mut self, models: &Models) {
+    fn show_models(&mut self, models: Models) {
         // Every model's, since a conversation may be given any.
         let contexts = models
             .models
@@ -2619,6 +2625,7 @@ impl Session {
         self.view.set_models(&self.client.model, contexts);
         let offers = models.models.iter().map(Offer::of).collect();
         self.view.set_offers(offers, &self.client.reasoning_effort);
+        self.screen_models = models;
     }
 }
 
@@ -2779,7 +2786,7 @@ fn of_the_shown(request: &Request) -> bool {
 impl Session {
     /// Serves until no window is attached and nothing is under way, or something
     /// dials `stop`.
-    fn run(&mut self, doors: &[Door], stop: &Door) {
+    fn run(&mut self, doors: &[Door], stop: &Door, screen: &Door) {
         let (hellos, said) = mpsc::channel();
         let mut window: Option<Attached> = None;
         // Connections still saying hello.
@@ -2788,7 +2795,44 @@ impl Session {
         let mut claiming: Vec<(Peer, Instant)> = Vec::new();
         let mut last_needed = Instant::now();
         let mut next_look_at_log = Instant::now();
+        let mut screen_requested = false;
+        // Allow a replacement question while a canceled POST finishes.
+        let mut workers = [None, None];
         loop {
+            for slot in &mut workers {
+                if let Err(e) = crate::screen::Worker::settle(slot, &mut self.ledger) {
+                    logged!("td-agent: screen spending: {e}");
+                }
+            }
+            let mut wake = false;
+            for _ in 0..16 {
+                if screen.listener.accept().is_err() {
+                    break;
+                }
+                wake = true;
+            }
+            if wake {
+                screen_requested = true;
+                if !self.models_loading && self.screen_models.find(&self.client.model).is_none() {
+                    self.models_loading = self
+                        .fetcher
+                        .as_ref()
+                        .is_some_and(|f| f.jobs.send(Job::Models(self.client.wanted())).is_ok());
+                }
+            }
+            if screen_requested
+                && (!self.models_loading || self.screen_models.find(&self.client.model).is_some())
+            {
+                if let Some(slot) = workers.iter_mut().find(|slot| slot.is_none()) {
+                    screen_requested = false;
+                    *slot = crate::screen::Worker::start(
+                        &self.client,
+                        self.supervisor.screen_key(),
+                        &self.screen_models,
+                        &mut self.ledger,
+                    );
+                }
+            }
             if stop.listener.accept().is_ok() {
                 logged!("td-agent: asked to stop");
                 if let Some(window) = window.take() {
@@ -2872,7 +2916,13 @@ impl Session {
                     window = None;
                 }
             }
-            if window.is_some() || greeting > 0 || !claiming.is_empty() || !self.idle() {
+            if workers.iter().any(Option::is_some)
+                || screen_requested
+                || window.is_some()
+                || greeting > 0
+                || !claiming.is_empty()
+                || !self.idle()
+            {
                 last_needed = Instant::now();
             } else if last_needed.elapsed() >= LINGER {
                 // One that dials just now is closed unanswered, and tries again.
@@ -3052,6 +3102,7 @@ pub fn run(
         Door::bind(&state, crate::window::ATTACH_SOCKET, true)?,
     ];
     let stop = Door::bind(&state, crate::window::STOP_SOCKET, false)?;
+    let screen = Door::bind(&state, crate::screen::DOOR, false)?;
     let mut view = Port::new(state.clone());
     view.set_share(state.load_share());
     view.set_mode(config.mode);
@@ -3268,6 +3319,8 @@ pub fn run(
         supervisor,
         state,
         ledger,
+        models_loading: false,
+        screen_models: Models::default(),
         fetcher,
         client,
         model_key,
@@ -3328,12 +3381,15 @@ pub fn run(
     }
     // A cached list serves until the provider's comes.
     match Models::load(session.state.root()) {
-        Ok(Some(models)) => session.show_models(&models),
+        Ok(Some(models)) => session.show_models(models),
         Ok(None) => {}
         Err(e) => session.view.note(format!("the models cache: {e}")),
     }
     if let Some(fetcher) = session.fetcher.as_mut() {
-        let _ = fetcher.jobs.send(Job::Models(session.client.wanted()));
+        session.models_loading = fetcher
+            .jobs
+            .send(Job::Models(session.client.wanted()))
+            .is_ok();
         fetcher.credit(Instant::now());
     }
     // Nothing is made here: with none yet, the human starts one.
@@ -3341,7 +3397,8 @@ pub fn run(
         session.view.set_active(id.clone());
         session.open(id, None);
     }
-    session.run(&doors, &stop);
+    session.run(&doors, &stop, &screen);
+    screen.close();
     for door in doors {
         door.close();
     }

@@ -364,6 +364,7 @@ struct KeyBindings {
     help_open: bool,
     /// Print's chooser card is up and owns every non-modifier key.
     screenshot_open: bool,
+    asking: bool,
     consumed: BTreeSet<(usize, u16)>,
     pointer_pending: BTreeSet<usize>,
     pointer_pressed: BTreeSet<(usize, u16)>,
@@ -619,6 +620,7 @@ impl KeyBindings {
             self.launcher_open = false;
             self.help_open = false;
             self.screenshot_open = false;
+            self.asking = false;
             decision.attention = Some(true);
             return decision;
         }
@@ -717,6 +719,27 @@ impl KeyBindings {
         if self.screenshot_open {
             self.consumed.insert(physical);
             let control = self.pressed(KEY_LEFTCTRL) || self.pressed(KEY_RIGHTCTRL);
+            if self.asking {
+                let meta = self.pressed(KEY_LEFTMETA) || self.pressed(KEY_RIGHTMETA);
+                decision.screenshot = if event.code == KEY_ESC
+                    || (event.code == KEY_G && control)
+                    || (event.code == KEY_A && meta)
+                {
+                    Some(ScreenshotAction::Cancel)
+                } else if !control
+                    && !meta
+                    && !self.pressed(KEY_LEFTALT)
+                    && !self.pressed(KEY_RIGHTALT)
+                {
+                    prompt_action(
+                        event.code,
+                        self.pressed(KEY_LEFTSHIFT) || self.pressed(KEY_RIGHTSHIFT),
+                    )
+                } else {
+                    None
+                };
+                return decision;
+            }
             decision.screenshot = match event.code {
                 KEY_C | KEY_ENTER | KEY_KPENTER => Some(ScreenshotAction::Copy),
                 KEY_S => Some(ScreenshotAction::Save),
@@ -726,19 +749,29 @@ impl KeyBindings {
             };
             return decision;
         }
-        // Print with or without modifiers, and never a client's: the one
-        // binding Super is not part of, as on every desktop.
-        if event.code == KEY_SYSRQ || event.code == KEY_PRINT {
+        let meta = self.pressed(KEY_LEFTMETA) || self.pressed(KEY_RIGHTMETA);
+        let shift = self.pressed(KEY_LEFTSHIFT) || self.pressed(KEY_RIGHTSHIFT);
+        // Require the exact sharing chord. Print still takes any modifiers.
+        let share = event.code == KEY_A
+            && meta
+            && !shift
+            && !self.pressed(KEY_LEFTCTRL)
+            && !self.pressed(KEY_RIGHTCTRL)
+            && !self.pressed(KEY_LEFTALT)
+            && !self.pressed(KEY_RIGHTALT);
+        if share || event.code == KEY_SYSRQ || event.code == KEY_PRINT {
             self.consumed.insert(physical);
-            decision.screenshot = Some(ScreenshotAction::Take);
+            decision.screenshot = Some(if share {
+                ScreenshotAction::Ask
+            } else {
+                ScreenshotAction::Take
+            });
             return decision;
         }
-        let meta = self.pressed(KEY_LEFTMETA) || self.pressed(KEY_RIGHTMETA);
         if !meta {
             decision.forward = self.forward(physical, event);
             return decision;
         }
-        let shift = self.pressed(KEY_LEFTSHIFT) || self.pressed(KEY_RIGHTSHIFT);
         // One chord per operation: no prefix, so a chord is read entirely
         // from what is held at this press.
         let chord = match event.code {
@@ -1237,6 +1270,7 @@ impl KeyBindings {
     fn settle_screenshot(&mut self, visible: Option<bool>) {
         if let Some(visible) = visible {
             self.screenshot_open = visible;
+            self.asking &= visible;
         }
     }
 
@@ -2002,6 +2036,9 @@ trait InputTarget {
     /// afterwards. A target with no screenshots never opens it.
     fn screenshot(&mut self, _action: ScreenshotAction) -> Result<bool, String> {
         Ok(false)
+    }
+    fn asking(&self) -> bool {
+        true
     }
     /// Spawn a registry entry WITHOUT opening the overlay — `Super+t`'s whole
     /// point. Separate from `launcher` because that one is about the overlay's
@@ -3181,6 +3218,10 @@ impl InputTarget for LiveInputTarget {
             .screenshot(action)
     }
 
+    fn asking(&self) -> bool {
+        self.runtime.lock().is_ok_and(|rt| rt.asking())
+    }
+
     fn launcher(&mut self, action: LauncherAction) -> Result<bool, String> {
         let (request, visible) = {
             let mut runtime = self
@@ -3484,6 +3525,15 @@ fn pin_byte(code: u16, shift: bool) -> Option<u8> {
         .iter()
         .find(|(key, ..)| *key == code)
         .map(|(_, plain, shifted)| if shift { *shifted } else { *plain })
+}
+
+pub(crate) fn prompt_action(code: u16, shift: bool) -> Option<ScreenshotAction> {
+    match code {
+        KEY_ESC => Some(ScreenshotAction::Cancel),
+        KEY_ENTER | KEY_KPENTER => Some(ScreenshotAction::Submit),
+        KEY_BACKSPACE => Some(ScreenshotAction::Backspace),
+        _ => pin_byte(code, shift).map(ScreenshotAction::Type),
+    }
 }
 
 pub(crate) fn launcher_character(code: u16) -> Option<char> {
@@ -4532,6 +4582,9 @@ fn apply_locked<T: InputTarget>(
         {
             return Ok(());
         }
+        if bindings.asking && !locked.asking() {
+            bindings.settle_screenshot(Some(false));
+        }
         target = Some(locked);
     }
     let mut decision = bindings.feed_device(device, event);
@@ -4761,6 +4814,9 @@ fn deliver_key_decision<T: InputTarget>(
     // capture is settled before the error is: a key the card does not name
     // would otherwise be swallowed with no card to say why.
     if let Some(action) = decision.screenshot {
+        if action == ScreenshotAction::Ask {
+            bindings.asking = true;
+        }
         let answer = runtime.screenshot(action);
         bindings.settle_screenshot(Some(answer.as_ref().is_ok_and(|visible| *visible)));
         answer?;
@@ -8963,6 +9019,7 @@ mod tests {
                 Bound::Launch(LaunchRequest::Install(_)) => "INSTALL",
                 Bound::Launcher(_) | Bound::Pointer(_, Pointing::Launcher) => "OPEN LAUNCHER",
                 Bound::Help(_) => "THIS HELP",
+                Bound::Screenshot(ScreenshotAction::Ask) => "ASK TD-AGENT ABOUT SCREEN",
                 Bound::Screenshot(_) => "SCREENSHOT",
                 Bound::Close => "CLOSE WINDOW",
                 Bound::ForceQuit => "FORCE QUIT APP",
@@ -8984,6 +9041,7 @@ mod tests {
             KEY_F => "F",
             KEY_S => "S",
             KEY_T => "T",
+            KEY_A => "A",
             KEY_Q => "Q",
             KEY_ENTER => "ENTER",
             KEY_L => "L",
@@ -9064,6 +9122,11 @@ mod tests {
                 Bound::Help(HelpAction::Toggle),
             ),
             (&[], KEY_SYSRQ, Bound::Screenshot(ScreenshotAction::Take)),
+            (
+                &[KEY_LEFTMETA],
+                KEY_A,
+                Bound::Screenshot(ScreenshotAction::Ask),
+            ),
             (&[KEY_LEFTMETA], KEY_L, Bound::Lock),
             (&[KEY_LEFTMETA, KEY_LEFTSHIFT], KEY_Q, Bound::ForceQuit),
             (&[], 0, Bound::Pointer("HOVER", Pointing::Focus)),

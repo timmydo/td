@@ -1044,6 +1044,18 @@ impl Handler for Window {
 /// any refusal go to whoever ran this, and a window that could show nothing does
 /// not open.
 pub fn run(broker: Broker, control: Option<PathBuf>) -> Result<(), String> {
+    if let Broker::Here { state, program } = &broker {
+        if control.is_none()
+            && std::fs::canonicalize(SYSTEM_PROGRAM).is_ok_and(|path| path == *program)
+        {
+            if let Some(pending) = crate::screen::launch() {
+                if pending {
+                    dial(state.root(), crate::screen::DOOR, program)?;
+                }
+                return Ok(());
+            }
+        }
+    }
     // Its descriptor is not closed on exec, so the broker would hold the
     // display's connection open past this window, as td-term's child would.
     if std::env::var_os("WAYLAND_SOCKET").is_some() {

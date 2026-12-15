@@ -666,6 +666,8 @@ binding in this list but Print is ONE chord on `Super`:
   login-key entry", item 5). It is always consumed there, so no client
   sees it, and the sheet lists it only there; the direct profile leaves
   it the client's;
+- Super+A with no other modifiers opens the desktop question prompt
+  on installed sessions ("Desktop questions" below).
 - Print (evdev's `KEY_SYSRQ`, or `KEY_PRINT` where a keyboard sends it
   apart), with or without modifiers and never a client's, takes a
   screenshot and puts up its card ("Screenshots" below): `C` or either
@@ -722,8 +724,44 @@ keymap, so the glyph names (`?`, `V`, `T`) are literals — remapping a key in
 `keys.rs` would make the sheet lie with the suite green. The card is
 sized FROM the table too, so adding a row cannot push the last one past the
 bottom edge, and every pixel is clipped to it on an output too small to
-hold it. Its rows are 22 pixels apart. The paired card fits all twenty-two rows
-on an 800x600 output at a height of 542 pixels.
+hold it. Its rows are 21 pixels apart. The paired card fits all twenty-three rows
+on an 800x600 output at a height of 541 pixels.
+
+### Desktop questions
+
+Super+A opens a keyboard prompt with the screenshot card's modal input,
+lock and secure attention lifetime. It takes up to 256 printable US ASCII
+bytes, Backspace edits and Escape closes. Enter on nonblank input captures
+the public scene described below, at the current desktop geometry up to
+4096 × 2160 pixels in area. The prompt and any previous answer are
+excluded. The card shows the scope of sharing. At most one question is
+outstanding. Its pixels expire after 90 seconds or leave on first collection.
+The reply replaces the input, leaving the prompt open for another question.
+
+If a question is canceled and replaced before its fixed launch checks
+in, the same launch handles the replacement. Opening a protected client
+dismisses either prompt, giving up local input capture on the next event.
+Only an installed session publishes `agent-picture` beside `desktop`, with
+the same primary-human peer check. Processes with that account's full
+authority can collect a submitted picture or supply an answer. This socket
+has no capture or input operation. Each connection sends one opcode byte.
+All integers are big endian. After a fixed Agent launch, 1 consumes a
+ten-second launch indication and returns one byte (0 ordinary window,
+1 wake broker, 2 canceled). A simultaneous ordinary launch can consume
+the indication. Opcode 2 collects a live submission once or gets EOF.
+The response holds a u64 request number, 256 zero-padded question bytes,
+u32 width and height and packed RGB. Opcode 4 with that number checks
+that the collected request is still active before dispatch, returning
+one byte, 1 or 0. Opcode 3 takes the number and 512 zero-padded answer
+bytes. Only a matching live prompt accepts a reply. Processing the model
+request belongs to td-agent (its DESIGN.md, "Desktop questions").
+
+The viewer uses F7 and a separate prompt on the remote seat. A local
+prompt and viewer attachment exclude each other. The viewer prompt
+uses the ordinary remote desktop admission rules, including while a
+physical lock has been presented. Its text and keys stay on that seat
+and releasing the seat drops it. Both paths withhold pictures during
+secure attention, protected-client use and resume holds.
 
 ### Screenshots
 

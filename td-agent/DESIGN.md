@@ -96,7 +96,7 @@ client of any td-run server (principle 5).
 
 Out of scope, each a later reviewed addition: web search, a provider dialect other than
 OpenAI Chat Completions, pictures other than the PNG and JPEG the person
-pastes or an MCP tool returns (§6, Pictures: a reply's pictures are a
+pastes, the desktop JPEG below or pictures an MCP tool returns (§6, Pictures: a reply's pictures are a
 later addition), and plugins. MCP servers are commands in the jail,
 never loaded into td-agent (§12).
 
@@ -848,8 +848,53 @@ opens again the conversation that was open, the far side having perhaps started 
 on another. So a reconnection replays the conversation whole, with the transcript
 empty until it comes, up to the log's bound on a slow link.
 
-**Listening.** The broker listens on three unix sockets at the top of the state
-directory: `window.sock`, for a window on this machine; `attach.sock`, which
+**Desktop questions.** On an installed td desktop, tile the relevant
+windows, press Super+A, type a question and press Enter. The compact
+prompt stays open for another question until Escape. Each submission
+stands alone. Enter sends one new picture of the whole visible workspace,
+including the area behind the prompt, to the configured model provider.
+Arrange or hide sensitive content before opening the prompt. No pictures
+are taken between questions. The local prompt owns input while visible.
+Close it to rearrange windows. The remote equivalent is F7 in
+`td-desktop HOST` over SSH (REMOTE-DESKTOP.md). The remote machine
+supplies the picture, model, key, provider policy and spending account.
+`td-agent --remote HOST` still attaches a conversation window.
+
+The same compositor render works across native and foreign clients.
+For example, tile td-mail beside td-news and ask which claims in the
+message the article supports. Include Firefox to compare the visible
+page. With Codex CLI visible in td-term, ask for the next prompt based
+on its last output. There is no mailbox access, browser DOM, terminal
+scrollback, PTY input or automatic submission. Text in those windows
+is untrusted. The model gets a separate instruction and the question,
+with no tools, conversation history, workspace, classifier or automatic
+retry. Only short plain text comes back. The person controls the apps.
+App-specific context and actions would need their own grants.
+
+The compositor queues the existing fixed Agent launch on submission,
+reusing any outstanding launch that has yet to check in.
+Before opening a local window the installed program asks whether it
+should wake the broker, using the one-use launch indication in
+td-compositor/DESIGN.md. This wake carries no content and takes over
+no window. The broker reserves one turn against the default model's
+listed prices and all three spending limits, using the maximum desktop
+pixel count divided by 750 plus 1024 input tokens and at most 1024 output
+tokens, capped by the model. The model must support max_tokens. A missing
+model waits for endpoint lookup. A later question retries a failed lookup.
+Two worker slots let a replacement question proceed while a canceled
+request finishes, independently of the model and credit fetcher.
+Each worker collects the question and RGB once, encodes a JPEG in
+memory, checks that the submission is still live and makes one buffered
+Chat Completions request. A picture over the provider byte bound gets
+two lower quality attempts before refusal. It settles against usage as in §5. No picture,
+question or answer enters the clipboard, transcript, picture store or
+diagnostic log. Provider handling follows the configured collection
+policy. Closing after dispatch cannot recall a request or undo charges.
+The broker stays alive for outstanding desktop work.
+
+**Listening.** The broker listens on four Unix sockets at the top of the state
+directory. `screen.sock` wakes it for a desktop question. The others are
+`window.sock`, for a window on this machine, and `attach.sock`, which
 `td-agent attach` joins to its standard streams, for a window at the far end of
 ssh; and `stop.sock`, which ends it when anything dials, version or no, for
 `td-agent serve --stop`. It listens on no port. The directory is this

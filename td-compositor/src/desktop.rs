@@ -19,6 +19,7 @@ pub(crate) fn error_in(
 #[derive(Default)]
 pub(crate) struct Seat {
     clock: std::sync::OnceLock<Instant>,
+    pub prompt: Option<crate::screenshot::Prompt>,
     pub launcher: Option<crate::launcher::Launcher>,
     pub authority: Option<crate::authority::DesktopPrograms>,
     pub menu_keys: [u64; 4],

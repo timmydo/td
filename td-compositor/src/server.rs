@@ -9167,6 +9167,10 @@ pub fn serve(
             .map_err(|_| "could not start protected display listener")?;
         if std::fs::File::open("/proc/cmdline").is_ok_and(crate::desktop::installed_boot) {
             crate::desktop::start(&path.with_file_name("desktop"), Arc::clone(&runtime))?;
+            crate::screenshot::start_sharing(
+                &path.with_file_name("agent-picture"),
+                Arc::clone(&runtime),
+            )?;
         }
     }
     let portal_runtime = Arc::clone(&runtime);

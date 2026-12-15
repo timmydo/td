@@ -4187,7 +4187,16 @@ pub struct MappedRegion {
         // fullscreen request changes nothing, and the cursor plane shows
         // nothing, and a staged cursor change, at once or at the frame
         // clock's deadline, does not wait on a withheld paint.
-        assert_eq!(occurrences(runtime, "self.resume_withholds()"), 15);
+        // The agent handoff checks the same gate on capture and collection.
+        assert_eq!(occurrences(runtime, "self.resume_withholds()"), 16);
+        assert!(runtime
+            .split_once("fn agent_capture_allowed(")
+            .unwrap()
+            .1
+            .split_once("\n    }")
+            .unwrap()
+            .0
+            .contains("!self.resume_withholds()"));
         assert!(runtime.contains(
             "        !self.scene.private_screen() && self.resume.as_ref().is_some_and(|resume| resume.holds())\n"
         ));

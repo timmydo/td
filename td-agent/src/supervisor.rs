@@ -328,6 +328,13 @@ impl Supervisor {
         self.resend_setup();
     }
 
+    pub(crate) fn screen_key(&self) -> Option<&Secret> {
+        match &self.setup {
+            Down::Setup { key, .. } => key.as_ref().ok(),
+            _ => None,
+        }
+    }
+
     /// The human's rules as every conversation was last sent them.
     pub fn sent_rules(&self) -> Option<&Result<String, String>> {
         match &self.policy {
