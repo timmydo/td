@@ -714,6 +714,7 @@ mod tests {
                 "td-dua",
                 "td-dua-model",
                 "td-editor",
+                "td-editor-model",
                 "td-encoding",
                 "td-fat",
                 "td-fat-format",

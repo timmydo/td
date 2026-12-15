@@ -38,7 +38,6 @@ fn identifier_count(text: &str, identifier: &str) -> usize {
 #[test]
 fn source_inventory_and_allowances_are_closed() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    assert!(!root.join("build.rs").exists());
     let expected: BTreeSet<_> = [
         "command.rs",
         "control.rs",
@@ -49,15 +48,11 @@ fn source_inventory_and_allowances_are_closed() {
         "lib.rs",
         "main.rs",
         "menu.rs",
-        "number.rs",
         "path_completion.rs",
         "preview.rs",
         "remote.rs",
-        "replace.rs",
         "replay.rs",
-        "search.rs",
         "session.rs",
-        "spelling.rs",
         "sys.rs",
         "test_file_barrier.rs",
         "test_wait.rs",
@@ -67,6 +62,26 @@ fn source_inventory_and_allowances_are_closed() {
     .into_iter()
     .map(str::to_string)
     .collect();
+    check_inventory(root, expected, false);
+    check_inventory(
+        &root.join("../td-editor-model"),
+        [
+            "lib.rs",
+            "number.rs",
+            "replace.rs",
+            "search.rs",
+            "spelling.rs",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect(),
+        true,
+    );
+}
+
+#[cfg(test)]
+fn check_inventory(root: &Path, expected: BTreeSet<String>, model: bool) {
+    assert!(!root.join("build.rs").exists());
     let mut actual = BTreeSet::new();
     for entry in std::fs::read_dir(root.join("src")).unwrap() {
         let entry = entry.unwrap();
@@ -127,7 +142,14 @@ fn source_inventory_and_allowances_are_closed() {
         // through `td_ui::raster`; and `transfer`, which re-exports the
         // toolkit's clipboard writer beside its own receiver. A grouped
         // `td_ui::{` counts as the rest of the toolkit, as does an alias.
-        let toolkit = identifier_count(&text, "td_ui") - text.matches("td_ui::editor").count();
+        let toolkit = identifier_count(&text, "td_ui") - text.matches("td_ui::editor").count()
+            + identifier_count(&text, "td_widgets")
+            - text.matches("td_widgets::editor").count();
+        if model {
+            assert_eq!(identifier_count(&text, "td_ui"), 0);
+        } else {
+            assert_eq!(identifier_count(&text, "td_widgets"), 0);
+        }
         assert!(
             toolkit == 0
                 || matches!(
@@ -167,9 +189,12 @@ fn source_inventory_and_allowances_are_closed() {
         // names `td_ui::` paths directly.
         let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
         assert_eq!(
-            compact.matches("pubusetd_ui").count() + compact.matches(")usetd_ui").count(),
+            compact.matches("pubusetd_ui").count()
+                + compact.matches(")usetd_ui").count()
+                + compact.matches("pubusetd_widgets").count()
+                + compact.matches(")usetd_widgets").count(),
             match name.as_str() {
-                "lib.rs" => 3,
+                "lib.rs" if !model => 3,
                 "control.rs" => 2,
                 "transfer.rs" => 1,
                 _ => 0,
@@ -185,8 +210,13 @@ fn source_inventory_and_allowances_are_closed() {
             budget,
             "keyword count in {name}"
         );
+        let model_root = model && name == "lib.rs";
+        if model_root {
+            assert!(compact.contains("#![cfg_attr(not(test),no_std)]"));
+            assert!(compact.contains("#![forbid(unsafe_code)]"));
+        }
         assert!(
-            !text.contains("cfg_attr"),
+            text.matches("cfg_attr").count() == usize::from(model_root),
             "conditional allowance in {name}"
         );
         assert!(!compact.contains("include!("), "generated source in {name}");
@@ -198,7 +228,7 @@ fn source_inventory_and_allowances_are_closed() {
             0,
             "source paths in {name}"
         );
-        if name == "lib.rs" {
+        if !model && name == "lib.rs" {
             assert!(compact.starts_with("#![deny(unsafe_code)]"));
             assert!(compact.contains("pubusetd_ui::font;"), "font through td-ui");
             assert!(
@@ -213,7 +243,7 @@ fn source_inventory_and_allowances_are_closed() {
         assert_eq!(
             raw_module_tokens(&text),
             match name.as_str() {
-                "lib.rs" => 1,
+                "lib.rs" if !model => 1,
                 "files.rs" => 2,
                 _ => 0,
             },

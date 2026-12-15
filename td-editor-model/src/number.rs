@@ -1,12 +1,13 @@
 //! Bounded numeric entry for logical lines and per-document fill columns.
 
 use crate::{Error, Result};
-use td_ui::editor_model::{Command, Editor, RevisionPoint, Selection, TabId};
+use td_std::prelude::*;
+use td_widgets::editor_model::{Command, Editor, RevisionPoint, Selection, TabId};
 
-pub(crate) const DIGITS: usize = 20;
+pub const DIGITS: usize = 20;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Kind {
+pub enum Kind {
     Line,
     FillColumn,
 }
@@ -32,7 +33,7 @@ impl Kind {
     }
 }
 
-pub(crate) struct Prompt {
+pub struct Prompt {
     point: RevisionPoint,
     selection: Selection,
     text: String,
@@ -142,8 +143,8 @@ impl Prompt {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use td_ui::editor::{Controller, Event};
-    use td_ui::editor_model::Command;
+    use td_widgets::editor::{Controller, Event};
+    use td_widgets::editor_model::Command;
 
     #[test]
     fn numeric_fill_validation_matches_model_admission_at_the_bounds() {
@@ -347,35 +348,5 @@ mod tests {
         })
         .unwrap();
         assert!(prompt.target(ui.editor()).is_err());
-    }
-
-    #[test]
-    fn replay_uses_the_same_logical_line_command_and_refuses_bad_arguments() {
-        let mut session = crate::replay::Session::default();
-        session
-            .ui
-            .dispatch(Event::Load("é\nnext".as_bytes()))
-            .unwrap();
-        assert!(session
-            .request(b"1\t1\tgo-to-line\t1\t0\t2")
-            .contains("\tok\t"));
-        assert_eq!(
-            session.ui.editor().document(1).unwrap().selection().caret,
-            3
-        );
-        for command in [
-            "1\t2\tgo-to-line\t1\t0\t0",
-            "1\t3\tgo-to-line\t1\t0\t3",
-            "1\t4\tgo-to-line\t1\t1\t1",
-            "1\t5\tgo-to-line\t1\t0\t-1",
-            "1\t6\tgo-to-line\t1\t0\t18446744073709551616",
-            "1\t7\tgo-to-line\t1\t0\t1\textra",
-        ] {
-            assert!(session.request(command.as_bytes()).contains("\terror\t"));
-            assert_eq!(
-                session.ui.editor().document(1).unwrap().selection().caret,
-                3
-            );
-        }
     }
 }

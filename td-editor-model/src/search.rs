@@ -1,12 +1,13 @@
 //! The find prompt: the query typed in the minibuffer and the intent it
 //! was opened against. The history and end-before-wrap admission are
-//! td-ui's (`td_ui::editor_search`).
+//! td-ui's (`td_widgets::editor_search`).
 
 use crate::{Error, Result};
-use td_ui::editor_model::{Editor, TabId};
-use td_ui::editor_search::{Intent, QUERY_BYTES};
+use td_std::prelude::*;
+use td_widgets::editor_model::{Editor, TabId};
+use td_widgets::editor_search::{Intent, QUERY_BYTES};
 
-pub(crate) struct Prompt {
+pub struct Prompt {
     intent: Intent,
     pub text: String,
     pub backward: bool,
@@ -77,9 +78,9 @@ impl Prompt {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use td_ui::editor::{Controller, Event};
-    use td_ui::editor_model::{Command, Selection};
-    use td_ui::editor_search::History;
+    use td_widgets::editor::{Controller, Event};
+    use td_widgets::editor_model::{Command, Selection};
+    use td_widgets::editor_search::History;
 
     fn controller(text: &str) -> Controller {
         let mut ui = Controller::default();

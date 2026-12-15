@@ -17,15 +17,13 @@ pub mod files;
 // which mounts them by repository path; nothing here mounts a source.
 pub use td_ui::font;
 mod menu;
-mod number;
+use td_editor_model::{number, replace, search};
 mod path_completion;
 pub mod preview;
 pub mod remote;
-mod replace;
 pub mod replay;
-mod search;
 mod session;
-pub mod spelling;
+pub use td_editor_model::spelling;
 mod sys;
 #[cfg(feature = "test-file-barrier")]
 mod test_file_barrier;

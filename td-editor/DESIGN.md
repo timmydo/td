@@ -9,6 +9,12 @@ the starting point for successive agents; the root `AGENTS.md` and
 
 ## Status and scope
 
+The `no_std` library td-editor-model owns numeric entry, literal search
+and replacement prompts, dictionary parsing, incremental scans and
+report validity. It uses the same td-widgets document types that
+td-ui re-exports. The editor keeps file reads, replay requests and
+window events. Its confinement tests check both source trees.
+
 The safe document core and `td-editor --replay` are implemented. They cover
 UTF-8/file-format conversion, scalar edits and selection, bounded tabs and
 undo/redo, save-snapshot state tracking, literal search/replace, paragraph
@@ -1225,7 +1231,7 @@ td-compositor/assets/unifont-OFL-1.1.txt
 
 The target recipe `td-editor` (`recipes/src/recipes/td-editor.rs`) builds
 the crate with cargo on td's Rust toolchain, staging the
-`td-calendar`, `td-civil`, `td-ui` and `td-compositor` trees beside it so the calendar
+`td-editor-model`, `td-calendar`, `td-civil`, `td-ui` and `td-compositor` trees beside it so the calendar
 resolves and those five files arrive as the sources above name them,
 links the binary fully static and splits its debug companion. The system
 image (`recipes/src/recipes/system-x86-64.rs`)
@@ -1401,8 +1407,8 @@ Version 1 shared `font.rs`, `font_data.rs` and `wire.rs` through explicit
 source-module paths. All three mounts live in `td-widgets`, which keeps
 `font_data` private. The shared UI toolkit (`td-ui/DESIGN.md`) reexports
 `font` and `wire`. The editor names the toolkit as
-the sibling path dependency `td-ui = { path = "../td-ui" }` (its other
-one, td-civil, dates the directory listing); the crate root
+the sibling path dependency `td-ui = { path = "../td-ui" }`.
+The editor uses td-civil to date directory listings. The crate root
 re-exports `td_ui::font` and `td_ui::wire`, so the editor neither copies
 those modules nor depends on the compositor binary, and mounts no source of
 its own. The keymap compiler, the held-key repeat policy and the pointer
@@ -1427,13 +1433,14 @@ are `td_ui::editor_text`, `editor_model`, `editor_keys`, `editor_layout`,
 `editor_render`, and their refusals `td_ui::editor_error::Error`, which
 the crate root re-exports as its own `Error`; find's history and its
 end-before-wrap admission followed as `td_ui::editor_search`. Their behavior
-is unchanged by the move; this crate keeps the window, the file session,
-the control socket, replay, spelling, the prompts and `preview`, the fixed
+is unchanged. This crate keeps the window, the file session, the control
+socket, replay, event handling for td-editor-model's spelling and
+prompt state, and `preview`, the fixed
 reference-renderer frame over the shared scene. The source bundle is the td
 git checkout; `cargo build --manifest-path td-editor/Cargo.toml` builds the
 standalone binary without an installed td system, resolving td-ui offline
-from the checkout. The target recipe must stage the td-ui, td-calendar and td-civil
-trees beside this one (the cargo `local_source_trees` shape td-net uses;
+from the checkout. The target recipe must stage the td-editor-model, td-ui,
+td-calendar and td-civil trees beside this one (the cargo `local_source_trees` shape td-net uses;
 a flat direct-rustc staging cannot link a second crate) with the shared
 sources and licenses
 td-ui and td-widgets mount, and shared-source changes must select editor tests in
@@ -2928,7 +2935,7 @@ before the ordinary close flow. File/discard dialogs keep priority.
 
 ### Implemented numeric prompts: Go To Line and Fill Column
 
-Go To Line and Fill Column share the private `number` prompt implementation,
+Go To Line and Fill Column share the `number` prompt implementation,
 with separate range checks and commands. No old numeric-entry path remains.
 
 Format > Fill Column opens the same numeric modal in either profile. It

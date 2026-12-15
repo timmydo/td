@@ -1,10 +1,11 @@
 //! Explicit, bounded English word-list checking. No I/O, clocks or triggers.
 
 use crate::{Error, Result};
-use std::collections::BTreeSet;
-use std::ops::Range;
-use std::sync::Arc;
-use td_ui::editor_model::{Editor, RevisionPoint, TabId};
+use core::ops::Range;
+use td_std::collections::BTreeSet;
+use td_std::prelude::*;
+use td_std::sync::Arc;
+use td_widgets::editor_model::{Editor, RevisionPoint, TabId};
 
 pub const DICTIONARY_BYTES: usize = 16 * 1024 * 1024;
 pub const DICTIONARY_ENTRIES: usize = 250_000;
@@ -23,7 +24,7 @@ impl Dictionary {
         if bytes.len() > DICTIONARY_BYTES {
             return Err(Error::Limit);
         }
-        let text = std::str::from_utf8(bytes).map_err(|_| Error::InvalidText)?;
+        let text = core::str::from_utf8(bytes).map_err(|_| Error::InvalidText)?;
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut words = BTreeSet::new();
         for record in text.split_inclusive('\n') {
@@ -293,21 +294,21 @@ impl Scan {
 
 /// Window ownership: one dictionary, one scan, one shared mark budget.
 #[derive(Default)]
-pub(crate) struct WindowState {
+pub struct WindowState {
     dictionary: Option<Dictionary>,
-    reports: std::collections::BTreeMap<TabId, Tagged<Report>>,
+    reports: td_std::collections::BTreeMap<TabId, Tagged<Report>>,
     scan: Option<Tagged<Scan>>,
     last_scan: u64,
 }
 
 // Standalone scans have no window ID; native ownership always requires one.
 struct Tagged<T> {
-    id: std::num::NonZeroU64,
+    id: core::num::NonZeroU64,
     value: T,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ScanStatus {
+pub enum ScanStatus {
     NoDictionary,
     NotChecked,
     Checking,
@@ -315,7 +316,7 @@ pub(crate) enum ScanStatus {
 }
 
 impl ScanStatus {
-    pub(crate) fn code(self) -> &'static str {
+    pub fn code(self) -> &'static str {
         match self {
             Self::NoDictionary => "no-dictionary",
             Self::NotChecked => "not-checked",
@@ -325,7 +326,7 @@ impl ScanStatus {
     }
 }
 
-pub(crate) struct Snapshot<'a> {
+pub struct Snapshot<'a> {
     pub scan: u64,
     pub status: ScanStatus,
     pub counts: Option<Counts>,
@@ -334,12 +335,7 @@ pub(crate) struct Snapshot<'a> {
 
 impl WindowState {
     /// Borrow only validated completed marks; never expose partial scan work.
-    pub(crate) fn snapshot(
-        &self,
-        editor: &Editor,
-        tab: TabId,
-        revision: u64,
-    ) -> Result<Snapshot<'_>> {
+    pub fn snapshot(&self, editor: &Editor, tab: TabId, revision: u64) -> Result<Snapshot<'_>> {
         editor.revision_point(tab, revision)?;
         let mut snapshot = Snapshot {
             scan: 0,
@@ -369,25 +365,25 @@ impl WindowState {
         Ok(snapshot)
     }
 
-    pub(crate) fn install(&mut self, dictionary: Dictionary) {
+    pub fn install(&mut self, dictionary: Dictionary) {
         self.scan = None;
         self.reports.clear();
         self.dictionary = Some(dictionary);
     }
 
-    pub(crate) fn cancel(&mut self) -> bool {
+    pub fn cancel(&mut self) -> bool {
         self.scan.take().is_some()
     }
 
-    pub(crate) fn running(&self) -> bool {
+    pub fn running(&self) -> bool {
         self.scan.is_some()
     }
 
-    pub(crate) fn dictionary_entries(&self) -> Option<usize> {
+    pub fn dictionary_entries(&self) -> Option<usize> {
         self.dictionary.as_ref().map(Dictionary::entry_count)
     }
 
-    pub(crate) fn checking_active(&self, editor: &Editor) -> bool {
+    pub fn checking_active(&self, editor: &Editor) -> bool {
         self.scan.as_ref().is_some_and(|scan| {
             editor.active() == Some(scan.value.report.tab())
                 && self.dictionary.as_ref().is_some_and(|dictionary| {
@@ -407,7 +403,7 @@ impl WindowState {
             .ok()
     }
 
-    pub(crate) fn observe(&mut self, editor: &Editor) -> bool {
+    pub fn observe(&mut self, editor: &Editor) -> bool {
         let Some(dictionary) = &self.dictionary else {
             return false;
         };
@@ -424,12 +420,7 @@ impl WindowState {
         stale || self.reports.len() != before
     }
 
-    pub(crate) fn start(
-        &mut self,
-        editor: &Editor,
-        tab: TabId,
-        revision: u64,
-    ) -> Result<Option<u64>> {
+    pub fn start(&mut self, editor: &Editor, tab: TabId, revision: u64) -> Result<Option<u64>> {
         self.observe(editor);
         editor.revision_point(tab, revision)?;
         let Some(dictionary) = &self.dictionary else {
@@ -437,7 +428,7 @@ impl WindowState {
         };
         // Never reuse an ID, even after cancellation or dictionary replacement.
         let next_scan = self.last_scan.checked_add(1).ok_or(Error::Exhausted)?;
-        let id = std::num::NonZeroU64::new(next_scan).ok_or(Error::Exhausted)?;
+        let id = core::num::NonZeroU64::new(next_scan).ok_or(Error::Exhausted)?;
         let used: usize = self
             .reports
             .iter()
@@ -453,7 +444,7 @@ impl WindowState {
     }
 
     /// Exactly one chunk, even if a timer or input batch contains many events.
-    pub(crate) fn step(&mut self, editor: &Editor) -> Result<bool> {
+    pub fn step(&mut self, editor: &Editor) -> Result<bool> {
         let changed = self.observe(editor);
         let Some(scan) = self.scan.as_mut() else {
             return Ok(changed);
@@ -482,7 +473,7 @@ impl WindowState {
         Ok(true)
     }
 
-    pub(crate) fn view<'a>(&'a self, editor: &Editor) -> (String, &'a [Range<usize>]) {
+    pub fn view<'a>(&'a self, editor: &Editor) -> (String, &'a [Range<usize>]) {
         if self.dictionary.is_none() {
             return ("Spelling: no dictionary".into(), &[]);
         }
@@ -511,7 +502,7 @@ impl WindowState {
         }
     }
 
-    pub(crate) fn select(&self, editor: &Editor, previous: bool) -> Result<Option<Range<usize>>> {
+    pub fn select(&self, editor: &Editor, previous: bool) -> Result<Option<Range<usize>>> {
         let tab = editor.active().ok_or(Error::MissingTab)?;
         let selection = editor.document(tab)?.selection().range();
         let marks = self.current(editor).map_or(&[][..], |(_, marks)| marks);
@@ -531,8 +522,8 @@ impl WindowState {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use td_ui::editor::{Controller, Event};
-    use td_ui::editor_model::{Command, Selection};
+    use td_widgets::editor::{Controller, Event};
+    use td_widgets::editor_model::{Command, Selection};
 
     fn document(text: &str) -> Controller {
         let mut ui = Controller::default();
@@ -574,7 +565,7 @@ mod tests {
         finish_window(&mut state, &ui);
         assert_eq!(
             state.view(ui.editor()).1,
-            std::slice::from_ref(&(STEP_SCALARS + 6..STEP_SCALARS + 11))
+            core::slice::from_ref(&(STEP_SCALARS + 6..STEP_SCALARS + 11))
         );
         assert!(state.view(ui.editor()).0.contains("1 unknown / 2 checked"));
         assert_eq!(state.start(ui.editor(), 1, 99), Err(Error::StaleRevision));

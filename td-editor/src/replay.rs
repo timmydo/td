@@ -211,3 +211,39 @@ pub fn run(input: &mut impl Read, output: &mut impl Write) -> io::Result<()> {
         |bytes, out| session.request_into(bytes, out),
     )
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_uses_the_same_logical_line_command_and_refuses_bad_arguments() {
+        let mut session = Session::default();
+        session
+            .ui
+            .dispatch(Event::Load("é\nnext".as_bytes()))
+            .unwrap();
+        assert!(session
+            .request(b"1\t1\tgo-to-line\t1\t0\t2")
+            .contains("\tok\t"));
+        assert_eq!(
+            session.ui.editor().document(1).unwrap().selection().caret,
+            3
+        );
+        for command in [
+            "1\t2\tgo-to-line\t1\t0\t0",
+            "1\t3\tgo-to-line\t1\t0\t3",
+            "1\t4\tgo-to-line\t1\t1\t1",
+            "1\t5\tgo-to-line\t1\t0\t-1",
+            "1\t6\tgo-to-line\t1\t0\t18446744073709551616",
+            "1\t7\tgo-to-line\t1\t0\t1\textra",
+        ] {
+            assert!(session.request(command.as_bytes()).contains("\terror\t"));
+            assert_eq!(
+                session.ui.editor().document(1).unwrap().selection().caret,
+                3
+            );
+        }
+    }
+}

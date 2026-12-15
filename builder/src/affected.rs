@@ -1621,7 +1621,7 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
     // preflight holds its lock/test/clippy obligations, and
     // recipe-checks holds the static link and the headless modes. Its staged
     // identity is re-derived live, so no local-source preflight is selected.
-    if p.starts_with("td-editor/") && !p.contains("..") {
+    if (p.starts_with("td-editor/") || p.starts_with("td-editor-model/")) && !p.contains("..") {
         sel.add_preflight("cargo-test");
         sel.add_target("check");
         sel.add_target("recipe-checks");
@@ -3033,6 +3033,7 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     assert_no_preflight!("td-editor/Cargo.lock", "local-source-roster");
     assert_no_preflight!("td-editor/tests/replay.rs", "local-source-roster");
     assert_no_preflight!("td-editor/DESIGN.md", "local-source-roster");
+    assert_target!("td-editor-model/src/number.rs", "recipe-checks");
     assert_preflight!("td-editor/src/main.rs", "cargo-test");
     assert_target!("td-editor/src/main.rs", "check");
     assert_target!("td-editor/src/main.rs", "recipe-checks");
@@ -8172,6 +8173,7 @@ mod tests {
         // td-mail and td-news take their document pane from td-ui's editor
         // core; td-agent uses the editor file publisher.
         assert_eq!(readers_of("td-editor"), ["td-agent"]);
+        assert_eq!(readers_of("td-editor-model"), ["td-editor"]);
         // Public VM retention-ref and guest workspace paths also spell td-vm/.
         // Authd's fixed task-terminal directory joins the compositor and guest
         // helper as a conservative textual reader of the VM crate.
@@ -11325,6 +11327,7 @@ mod tests {
                 "td-desktop-peer",
                 "td-dua",
                 "td-editor",
+                "td-editor-model",
                 "td-firstboot",
                 "td-install",
                 "td-jail",
@@ -11390,7 +11393,7 @@ mod tests {
         for name in binary_suites {
             assert!(crate_tests(&comp, name).any(|cmd| cmd.ends_with(" --bins")));
         }
-        assert_eq!(comp.len(), 95 + binary_suites.len() + declared, "{comp:?}");
+        assert_eq!(comp.len(), 97 + binary_suites.len() + declared, "{comp:?}");
         // Runtime td-vm/ spellings conservatively connect the same reader set.
         assert_eq!(vm, comp);
         assert_eq!(
@@ -11405,6 +11408,7 @@ mod tests {
                 "td-desktop-peer",
                 "td-dua",
                 "td-editor",
+                "td-editor-model",
                 "td-firstboot",
                 "td-install",
                 "td-jail",
