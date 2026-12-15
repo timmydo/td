@@ -765,6 +765,38 @@ paste and submission. Draft text stays out of client key events
 and question history. The viewer uses the same controls and drains
 the handoff chord before sending fresh keys to the terminal.
 
+Ctrl+Enter on a nonblank request asks for one navigation suggestion
+with the same sharing scope as Enter. It requires a clear workspace
+and at least one eligible window. The compositor numbers up to eight
+visible, mapped, focusable tiles at least 64 by 48 pixels that identify
+as `td-mail`, `td-news`, `firefox` or `org.mozilla.firefox`. It keeps
+each surface generation, rectangle and app ID with the request.
+These IDs describe what the client claims. The operator must check
+the outlined tile. A pending launch or preview grants no control.
+
+The window context for this mode begins with `Navigation choices`
+on its own line, one line per choice (one-based number, app ID,
+x and y), then a blank line before the usual window data.
+Ordinary context is empty or begins with a newline. Only a completed
+navigation answer can propose an action. The trimmed answer must be
+`FOCUS N`, `UP N` or `DOWN N` with N a single listed digit.
+Discard any other suggestion. Neither streamed text nor a proposal
+enters the clipboard or conversation history.
+
+The local card or viewer frame must draw the proposal at a minimum
+520 by 400 desktop size. F6 within 60 seconds approves it once.
+The compositor rechecks the tile, workspace and seat at approval.
+A stale target, popup, held key or busy pointer blocks the action.
+Backspace cancels review and keeps the request for editing. Pausing
+discards a navigation request or proposal. Escape ends the session.
+Focus uses normal compositor focus. Paging also queues one Page Up
+or Page Down press and release together to the focused client,
+without changing held input or going through physical shortcuts.
+After paging the overlay compares samples of the rendered client area against
+the last preview, retaining only a digest in memory. The result
+describes pixel changes, which can include unrelated redraws and
+can miss changes between samples. It triggers no model request.
+
 If a question is canceled and replaced before its fixed launch checks
 in, the same launch handles the replacement. Opening a protected client
 dismisses either prompt, giving up local input capture on the next event.

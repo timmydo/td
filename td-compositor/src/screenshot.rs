@@ -48,6 +48,8 @@ pub enum ScreenshotAction {
     Type(u8),
     Backspace,
     Submit,
+    Navigate,
+    Approve,
     Copy,
     Save,
     Cancel,
@@ -127,14 +129,79 @@ const CODEX: &[u8] = b"Use our discussion and visible windows, including Codex o
     Write only the next prompt for Codex CLI as one plain line for review. ";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Terminal {
+pub(crate) struct ReviewTile {
     pub surface: crate::commit::Target,
     pub rect: crate::layout::Rect,
+    pub app: &'static str,
+}
+
+pub(crate) type Choices = [Option<ReviewTile>; 8];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Step {
+    Focus,
+    PageUp,
+    PageDown,
+}
+
+pub(crate) struct Proposal {
+    pub target: ReviewTile,
+    pub step: Step,
+    pub until: Instant,
+    pub baseline: std::cell::Cell<Option<u64>>,
+    pub applied: bool,
+}
+
+impl Proposal {
+    fn parse(choices: Choices, answer: &[u8]) -> Option<Self> {
+        let end = answer.iter().position(|b| *b == 0).unwrap_or(answer.len());
+        if answer.get(end..)?.iter().any(|b| *b != 0) {
+            return None;
+        }
+        let (index, action) = answer.get(..end)?.trim_ascii().split_last()?;
+        let step = match action {
+            b"FOCUS " => Step::Focus,
+            b"UP " => Step::PageUp,
+            b"DOWN " => Step::PageDown,
+            _ => return None,
+        };
+        let target = (*choices.get(usize::from(index.checked_sub(b'1')?))?)?;
+        Some(Self {
+            target,
+            step,
+            until: Instant::now() + Duration::from_secs(60),
+            baseline: std::cell::Cell::new(None),
+            applied: false,
+        })
+    }
+
+    pub fn fits(&self, width: usize, height: usize) -> bool {
+        columns(width) >= 60 && height >= 400
+    }
+
+    // Sample the client area before the overlay and pointer are painted.
+    // This is change feedback only. No pixel data leaves the frame.
+    fn sample(&self, frame: &[u8], stride: usize) -> Option<u64> {
+        use std::hash::{DefaultHasher, Hasher};
+        let r = self.target.rect;
+        let mut hash = DefaultHasher::new();
+        let rows = r.y.checked_add(4)?..r.y.checked_add(r.height.checked_sub(4)?)?;
+        let left = r.x.checked_add(4)?;
+        let right = r.x.checked_add(r.width.checked_sub(4)?)?;
+        for y in rows.step_by(1 + r.height / 64) {
+            let row = y.checked_mul(stride)?;
+            for x in (left..right).step_by(1 + r.width / 96) {
+                let start = row.checked_add(x.checked_mul(4)?)?;
+                hash.write(frame.get(start..start.checked_add(3)?)?);
+            }
+        }
+        Some(hash.finish())
+    }
 }
 
 /// Edits stay out of the answer and the model's conversation.
 pub(crate) struct Draft {
-    pub target: Option<Terminal>,
+    pub target: Option<ReviewTile>,
     bytes: [u8; 512],
     cursor: usize,
 }
@@ -199,6 +266,8 @@ pub(crate) struct Prompt {
     pub copied: Option<bool>,
     pub success: bool,
     pub draft: Option<Draft>,
+    pub choices: Option<Choices>,
+    pub proposal: Option<Proposal>,
     pub handed_off: bool,
 }
 
@@ -214,6 +283,8 @@ impl Prompt {
             copied: None,
             success: false,
             draft: None,
+            choices: None,
+            proposal: None,
             handed_off: false,
         }
     }
@@ -224,7 +295,7 @@ impl Prompt {
         self.copied = None;
     }
 
-    pub fn review(&mut self, target: Option<Terminal>) {
+    pub fn review(&mut self, target: Option<ReviewTile>) {
         if self.pending.is_none() && self.success {
             self.copied = None;
             self.draft = Some(Draft {
@@ -233,6 +304,13 @@ impl Prompt {
                 cursor: self.answer().len(),
             });
         }
+    }
+
+    pub fn selected_tile(&self) -> Option<ReviewTile> {
+        self.proposal
+            .as_ref()
+            .map(|p| p.target)
+            .or_else(|| self.draft.as_ref()?.target)
     }
 
     pub fn edit(&mut self, action: ScreenshotAction) -> bool {
@@ -261,7 +339,9 @@ impl Prompt {
                     *last = 0;
                 }
             }
-            ScreenshotAction::Submit => return self.question.iter().any(|b| b.is_ascii_graphic()),
+            ScreenshotAction::Submit | ScreenshotAction::Navigate => {
+                return self.question.iter().any(|b| b.is_ascii_graphic())
+            }
             _ => {}
         }
         false
@@ -273,6 +353,15 @@ impl Prompt {
 
     pub fn complete(&mut self, answer: &[u8]) {
         let question = self.question;
+        if let Some(choices) = self.choices.take() {
+            self.finish(b"No navigation proposed. Try a specific window and direction.");
+            if let Some(proposal) = Proposal::parse(choices, answer) {
+                self.preview(&[]);
+                self.question = question;
+                self.proposal = Some(proposal);
+            }
+            return;
+        }
         self.finish(answer);
         if !self.answer().is_empty() {
             self.success = true;
@@ -287,6 +376,8 @@ impl Prompt {
 
     pub fn finish(&mut self, answer: &[u8]) {
         self.draft = None;
+        self.choices = None;
+        self.proposal = None;
         self.handed_off = false;
         self.copied = None;
         self.success = false;
@@ -346,17 +437,21 @@ impl Prompt {
             .get(..trim(&self.question))
             .unwrap_or_default();
         let answer = self.answer.get(..trim(&self.answer)).unwrap_or_default();
-        let rows = self.draft.as_ref().map_or_else(
-            || question.len().div_ceil(columns).max(1) + answer.len().div_ceil(columns),
-            |draft| draft.rows(columns),
-        );
+        let rows = usize::from(self.proposal.is_some())
+            + self.draft.as_ref().map_or_else(
+                || question.len().div_ceil(columns).max(1) + answer.len().div_ceil(columns),
+                |draft| draft.rows(columns),
+            );
         let h = (65 + rows * 19).min(height.saturating_sub(16));
         let x = width.saturating_sub(w) / 2;
+        let proposal = self.proposal.as_ref().filter(|p| p.fits(width, height));
+        let sample = proposal.and_then(|p| p.sample(frame, stride));
         let target = self
             .draft
             .as_ref()
             .filter(|d| d.fits(width, height))
-            .and_then(|d| d.target);
+            .and_then(|d| d.target)
+            .or_else(|| proposal.map(|p| p.target));
         let mut y = height.saturating_sub(h + 12);
         if let Some(target) = target {
             let r = target.rect;
@@ -395,6 +490,41 @@ impl Prompt {
                 card,
             )
         };
+        if let Some(p) = &self.proposal {
+            if proposal.is_none() || sample.is_none() {
+                line(0, "Enlarge window to review", accent);
+                return;
+            }
+            let heading = match (p.applied, p.step) {
+                (false, Step::Focus) => "Focus outlined window",
+                (false, Step::PageUp) => "Focus outlined window and press Page Up once",
+                (false, Step::PageDown) => "Focus outlined window and press Page Down once",
+                (true, Step::Focus) => "Window focused",
+                (true, Step::PageUp) => "Page Up sent",
+                (true, Step::PageDown) => "Page Down sent",
+            };
+            line(0, heading, accent);
+            line(1, p.target.app, [0x50, 0xe0, 0xff, 0]);
+            for (i, part) in question.chunks(columns).enumerate() {
+                line(
+                    i + 2,
+                    std::str::from_utf8(part).unwrap_or_default(),
+                    [255, 255, 255, 0],
+                );
+            }
+            let status = if !p.applied {
+                p.baseline.set(sample);
+                "F6 approve   Backspace cancel   Esc end"
+            } else if p.step == Step::Focus {
+                "Backspace ask again   Tab pause   Esc end"
+            } else if sample == p.baseline.get() {
+                "No visual change detected   Backspace ask again   Tab pause"
+            } else {
+                "Window pixels changed   Backspace ask again   Tab pause"
+            };
+            line(rows + 1, status, accent);
+            return;
+        }
         if let Some(draft) = &self.draft {
             let heading = if !draft.fits(width, height) {
                 "Enlarge window to review"
@@ -437,10 +567,12 @@ impl Prompt {
         }
         line(
             0usize,
-            if self.pending.is_some() {
+            if self.choices.is_some() {
+                "TD-AGENT   Waiting for navigation suggestion..."
+            } else if self.pending.is_some() {
                 "TD-AGENT   Waiting for answer..."
             } else {
-                "Enter shares desktop, window text and recent chat with model"
+                "Enter or Ctrl+Enter shares desktop, text and recent chat"
             },
             accent,
         );
@@ -449,11 +581,15 @@ impl Prompt {
             match self.copied {
                 Some(true) => "Answer copied   Ctrl+T review   Tab pause   Esc end",
                 Some(false) => "Copy unavailable   Tab pause   Esc end",
+                None if self.choices.is_some() => "Tab cancel and pause   Esc end",
                 None if self.pending.is_some() => "Tab pause   Esc end",
+                None if !question.is_empty() => {
+                    "Enter ask   Ctrl+Enter propose navigation   Tab pause   Esc"
+                }
                 None if self.success => {
                     "Ctrl+T review   Ctrl+C copy   Ctrl+P Codex   Tab pause   Esc"
                 }
-                None => "Ctrl+P fill Codex question   Tab pause   Esc end",
+                None => "Ctrl+P Codex   Ctrl+Enter navigation   Tab pause   Esc end",
             },
             [0x98, 0xa8, 0xb8, 0],
         );

@@ -4090,8 +4090,11 @@ impl Scene {
 
     /// Use the same placements as the screenshot, with the focused tile first.
     pub(crate) fn agent_context(&self, width: usize, height: usize) -> String {
+        self.describe_windows(width, height, String::new())
+    }
+
+    pub(crate) fn describe_windows(&self, width: usize, height: usize, mut text: String) -> String {
         let placements = self.tiled_placements(width, height);
-        let mut text = String::new();
         let admission = crate::allocation::Alloc::UNLIMITED;
         let clear = self.clear_of_popups(&placements);
         for tile in placements

@@ -338,6 +338,39 @@ impl KeyboardState {
         self.modifiers
     }
 
+    pub(crate) fn idle(&self) -> bool {
+        self.pressed.is_empty() && self.modifiers.depressed == 0 && self.modifiers.latched == 0
+    }
+
+    /// One reviewed page key with no intermediate held state or partial revision.
+    pub(crate) fn page(
+        &mut self,
+        surface: SurfaceKey,
+        down: bool,
+        time: u32,
+    ) -> Option<[RoutedKeyboardEvent; 2]> {
+        if self.focus != Some(surface) || !self.idle() {
+            return None;
+        }
+        let last = self.revision.checked_add(2)?;
+        self.revision = last;
+        let event = |revision, state| RoutedKeyboardEvent {
+            revision,
+            event: KeyboardEvent::Key {
+                surface,
+                input: KeyInput {
+                    time,
+                    key: if down { 109 } else { 104 },
+                    state,
+                },
+            },
+        };
+        Some([
+            event(last - 1, KeyState::Pressed),
+            event(last, KeyState::Released),
+        ])
+    }
+
     pub fn modifiers(
         &mut self,
         modifiers: ModifierState,

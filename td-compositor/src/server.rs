@@ -2190,8 +2190,9 @@ fn seat_worker(
             }
             return Ok(());
         }
-        let event = match delivery {
-            KeyboardDelivery::Event(event) => Some(event),
+        let (event, release) = match delivery {
+            KeyboardDelivery::Event(event) => (event, None),
+            KeyboardDelivery::Page([press, release]) => (press, Some(release)),
             KeyboardDelivery::Pointer(frame) => {
                 let pointers = pointers
                     .lock()
@@ -2207,7 +2208,7 @@ fn seat_worker(
                 {
                     return Ok(());
                 }
-                None
+                continue;
             }
             KeyboardDelivery::DeleteId(id) => {
                 send_reserved_delete_id(&outbound, &pending_deletes, id)?;
@@ -2318,16 +2319,15 @@ fn seat_worker(
                 continue;
             }
         };
-        let Some(event) = event else {
-            continue;
-        };
         let keyboards = keyboards
             .lock()
             .map_err(|_| "keyboard registration lock poisoned".to_string())?;
-        let serial = next_serial();
-        for (object, registration) in keyboards.iter() {
-            if event.revision > registration.after_revision {
-                send_keyboard_event(&outbound, *object, serial, &event.event)?;
+        for event in std::iter::once(event).chain(release) {
+            let serial = next_serial();
+            for (object, registration) in keyboards.iter() {
+                if event.revision > registration.after_revision {
+                    send_keyboard_event(&outbound, *object, serial, &event.event)?;
+                }
             }
         }
         if outbound
@@ -11474,13 +11474,9 @@ mod tests {
 
     #[test]
     fn seat_worker_filters_keyboard_history_and_preserves_order() {
-        let stem = format!(
-            "td-keyboard-worker-test-{}-{}",
-            std::process::id(),
-            TEST_SEQ.fetch_add(1, Ordering::Relaxed)
-        );
-        let framebuffer_path = std::env::temp_dir().join(format!("{stem}.fb"));
-        let framebuffer = Framebuffer::test_file(&framebuffer_path, 32, 32, 32 * 4).unwrap();
+        use crate::screenshot::ScreenshotAction;
+        let dir = crate::temp_dir::TempDir::new("td-keyboard-worker").unwrap();
+        let framebuffer = Framebuffer::test_file(&dir.path().join("fb"), 800, 600, 3200).unwrap();
         let mut runtime = Runtime::new(framebuffer);
         let subscription = runtime.subscribe_keyboard(88).unwrap();
         let (receiver, stop) = subscription.split();
@@ -11531,6 +11527,31 @@ mod tests {
             )
         });
 
+        let (launcher, _queue) = crate::authority::Queued::launcher();
+        runtime.set_desktop_launcher(Some(launcher.desktop_programs()));
+        runtime.enable_agent_capture();
+        runtime.set_application_id(first, "td-news").unwrap();
+        for action in [
+            ScreenshotAction::Ask,
+            ScreenshotAction::Type(b'x'),
+            ScreenshotAction::Navigate,
+        ] {
+            runtime.screenshot(action).unwrap();
+        }
+        let (id, ..) = runtime.take_agent_capture().unwrap();
+        runtime.answer_agent(id, b"DOWN 1", true).unwrap();
+        runtime.screenshot(ScreenshotAction::Approve).unwrap();
+        let events = receive_messages(&mut peer, 4);
+        for (event, (object, state)) in events.iter().zip([(9, 1), (10, 1), (9, 0), (10, 0)]) {
+            assert_eq!((event.object, event.opcode), (object, 3));
+            let mut key = wire::Cursor::new(&event.payload);
+            assert_ne!(key.u32().unwrap(), 0);
+            let _time = key.u32().unwrap();
+            assert_eq!(key.u32().unwrap(), 109);
+            assert_eq!(key.u32().unwrap(), state);
+            key.finish().unwrap();
+        }
+        runtime.screenshot(ScreenshotAction::Cancel).unwrap();
         runtime
             .key(KeyInput {
                 time: 54,
@@ -11599,7 +11620,6 @@ mod tests {
         stop.stop();
         runtime.unsubscribe_keyboard(88);
         assert!(worker.join().unwrap().is_ok());
-        fs::remove_file(framebuffer_path).unwrap();
     }
 
     #[test]

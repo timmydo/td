@@ -280,6 +280,10 @@ impl PointerState {
         self.grab
     }
 
+    pub(crate) fn idle(&self) -> bool {
+        self.grab.is_none() && self.pressed.is_empty()
+    }
+
     /// `claim` names presses the COMPOSITOR takes for itself — a gesture of
     /// its own rather than a click for a client. It is asked here, walking the
     /// transitions in order, rather than by the caller over the whole report:

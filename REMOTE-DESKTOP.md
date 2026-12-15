@@ -72,6 +72,15 @@ ends the session and clears its three exchanges of text context. Tab
 pauses the prompt to work in other apps. F7 resumes and Ctrl+C copies
 the answer to the remote clipboard.
 
+With the prompt open, type “Page down in Firefox” or “Focus Mail”
+and press Ctrl+Enter to share the same remote desktop and request
+a navigation suggestion. Check the highlighted tile and action in
+the viewer. F6 approves one focus change or one Page Up or Page Down
+in that window. Backspace cancels. After paging the viewer reports
+whether sampled pixels changed. Use Backspace after the action to ask about
+the result. The physical lock stays in place. Only the viewer can
+approve the remote proposal.
+
 For Codex CLI in a visible remote td-term, Ctrl+P fills an empty
 question with a request for the next prompt. Enter sends the question.
 Ctrl+T opens the completed answer for editing. Tab cycles the outlined

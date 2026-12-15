@@ -107,6 +107,7 @@ const KEY_RIGHTSHIFT: u16 = 54;
 const KEY_LEFTALT: u16 = 56;
 const KEY_SPACE: u16 = 57;
 const KEY_CAPSLOCK: u16 = 58;
+const KEY_F6: u16 = 64;
 const KEY_NUMLOCK: u16 = 69;
 const KEY_KPENTER: u16 = 96;
 const KEY_RIGHTCTRL: u16 = 97;
@@ -730,6 +731,10 @@ impl KeyBindings {
                         self.pressed(KEY_LEFTSHIFT) || self.pressed(KEY_RIGHTSHIFT),
                         control,
                     )
+                    .filter(|action| {
+                        *action != ScreenshotAction::Approve
+                            || (self.pressed.len() == 1 && self.pointer_pressed.is_empty())
+                    })
                 } else {
                     None
                 };
@@ -3526,6 +3531,7 @@ pub(crate) fn prompt_action(code: u16, shift: bool, control: bool) -> Option<Scr
     if control {
         return match code {
             KEY_C => Some(ScreenshotAction::CopyAnswer),
+            KEY_ENTER | KEY_KPENTER if !shift => Some(ScreenshotAction::Navigate),
             KEY_P => Some(ScreenshotAction::CodexPrompt),
             KEY_T => Some(ScreenshotAction::Review),
             _ => None,
@@ -3533,6 +3539,7 @@ pub(crate) fn prompt_action(code: u16, shift: bool, control: bool) -> Option<Scr
     }
     match code {
         KEY_TAB => Some(ScreenshotAction::Tab),
+        KEY_F6 if !shift => Some(ScreenshotAction::Approve),
         KEY_LEFT => Some(ScreenshotAction::Left),
         KEY_RIGHT => Some(ScreenshotAction::Right),
         KEY_DELETE => Some(ScreenshotAction::Delete),
@@ -9536,6 +9543,41 @@ mod tests {
             assert!(print.forward.is_none() && print.command.is_none());
             assert!(bindings.feed(key(KEY_SYSRQ, KEY_RELEASE)).forward.is_none());
         }
+    }
+
+    #[test]
+    fn desktop_navigation_needs_a_distinct_approval_key() {
+        assert_eq!(
+            prompt_action(KEY_ENTER, false, false),
+            Some(ScreenshotAction::Submit)
+        );
+        assert_eq!(
+            prompt_action(KEY_ENTER, false, true),
+            Some(ScreenshotAction::Navigate)
+        );
+        assert_eq!(
+            prompt_action(KEY_F6, false, false),
+            Some(ScreenshotAction::Approve)
+        );
+        assert_eq!(prompt_action(KEY_F6, true, false), None);
+        assert_eq!(prompt_action(KEY_F6, false, true), None);
+        let mut bindings = KeyBindings {
+            asking: true,
+            screenshot_open: true,
+            ..Default::default()
+        };
+        let approve = |b: &mut KeyBindings| {
+            let action = b.feed(key(KEY_F6, KEY_PRESS)).screenshot;
+            b.feed(key(KEY_F6, KEY_RELEASE));
+            action
+        };
+        press(&mut bindings, KEY_A);
+        assert_eq!(approve(&mut bindings), None);
+        bindings.feed(key(KEY_A, KEY_RELEASE));
+        bindings.pointer_pressed.insert((1, 275));
+        assert_eq!(approve(&mut bindings), None);
+        bindings.pointer_pressed.clear();
+        assert_eq!(approve(&mut bindings), Some(ScreenshotAction::Approve));
     }
 
     #[test]

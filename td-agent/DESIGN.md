@@ -883,12 +883,27 @@ with Ctrl+Shift+V. Review again before submitting in Codex.
 Edits stay out of the three exchanges. Ending the session leaves
 anything explicitly copied on the clipboard.
 
+For a navigation suggestion, type a request such as “Page down in
+Firefox” and press Ctrl+Enter. This shares the same screen, text and
+recent chat as Enter. The broker recognizes the compositor's
+navigation header at the start of the window context and asks for
+one choice from the visible Mail, News and Firefox tiles. It can
+suggest focus alone or focus with a single Page Up or Page Down.
+Check the outlined tile and proposed key. Press F6 to approve once
+or Backspace to revise the request. Page keys can move a selection
+or scroll, depending on what has focus. After paging the overlay checks
+locally whether sampled pixels changed. Check the result yourself. Backspace
+after the action opens an empty question for a follow-up. A new
+submission sends the updated screen. Navigation does not add a
+conversation turn. Tab cancels a pending navigation request.
+
 There is no mailbox access, browser DOM, terminal
 scrollback, PTY input or automatic submission. Text in those windows
 is untrusted. The model gets a separate instruction and the question,
 with no tools, saved chat history, workspace, classifier or automatic
 retry. Only short plain text comes back. The person controls the apps.
-Access beyond visible content and actions would need their own grants.
+The compositor checks proposals and handles approval locally
+(td-compositor/DESIGN.md, “Desktop questions”).
 
 The compositor queues the existing fixed Agent launch on submission,
 reusing any outstanding launch that has yet to check in.
