@@ -71,3 +71,40 @@ impl Snapshot {
             .chain(self.apps.iter().map(Row::App))
     }
 }
+
+/// A level as a row's right column says it.
+#[derive(Clone, Copy, Default)]
+pub struct LevelText {
+    // "MUTED ", ten decimal digits of a u32, and "%".
+    bytes: [u8; 17],
+    len: u8,
+}
+
+impl LevelText {
+    pub fn new(level: Level) -> Self {
+        let mut bytes = [0; 17];
+        let prefix = if level.muted { "MUTED " } else { "" };
+        let len = td_alloc::format_into(&mut bytes, format_args!("{prefix}{}%", level.percent))
+            .map_or(0, |text| text.len() as u8);
+        Self { bytes, len }
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.bytes
+            .get(..usize::from(self.len))
+            .and_then(|b| core::str::from_utf8(b).ok())
+            .unwrap_or("")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn level_column_fits_every_percentage() {
+        for (muted, percent, text) in [(false, 0, "0%"), (true, u32::MAX, "MUTED 4294967295%")] {
+            assert_eq!(LevelText::new(Level { muted, percent }).as_str(), text);
+        }
+    }
+}

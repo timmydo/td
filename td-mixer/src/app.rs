@@ -9,7 +9,7 @@
 use crate::model::gesture;
 use crate::model::pending::{FlushError, Pending};
 pub use crate::model::rows::Key;
-use crate::model::rows::Row;
+use crate::model::rows::{LevelText, Row};
 use crate::model::{self, Job, Level, Snapshot, Target};
 use crate::worker::Reply;
 use std::borrow::Cow;
@@ -537,36 +537,6 @@ impl<A: Reservations> App<A> {
             .map_err(|error| {
                 td_alloc::format_in(&self.admission, format_args!("{error}")).unwrap_or_default()
             })
-    }
-}
-
-/// A level as a row's right column says it.
-#[derive(Clone, Copy, Default)]
-struct LevelText {
-    // "MUTED ", ten decimal digits of a u32, and "%".
-    bytes: [u8; 17],
-    len: u8,
-}
-
-impl LevelText {
-    fn new(level: Level) -> Self {
-        use std::io::Write;
-        let mut bytes = [0; 17];
-        let mut sink = bytes.as_mut_slice();
-        let prefix = if level.muted { "MUTED " } else { "" };
-        let len = if write!(sink, "{prefix}{}%", level.percent).is_ok() {
-            (17 - sink.len()) as u8
-        } else {
-            0
-        };
-        Self { bytes, len }
-    }
-
-    fn as_str(&self) -> &str {
-        self.bytes
-            .get(..usize::from(self.len))
-            .and_then(|b| std::str::from_utf8(b).ok())
-            .unwrap_or("")
     }
 }
 
