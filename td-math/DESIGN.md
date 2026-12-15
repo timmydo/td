@@ -60,3 +60,12 @@ with both operands scaled by one power of two. Atan2 follows C99 Annex
 F: a zero y keeps its sign and is pi in magnitude beside a negative x
 or negative zero, an infinite pair gives an odd multiple of pi/4, and a
 quotient that overflows or underflows gives pi/2, zero or pi.
+
+Binary64 asin, cbrt, expm1, log1p, log2 and the six direct and inverse
+hyperbolic functions use the same arithmetic and no platform library.
+They preserve signed zero for odd functions, expm1 and log1p. Log2
+returns the exact exponent of powers of two, including subnormals.
+Asin and atanh return NaN outside [-1, 1], atanh gives signed infinity
+at the endpoints, acosh returns NaN below one and log1p gives negative
+infinity at -1 and NaN below it. The finite approximations carry no
+correct-rounding guarantee.

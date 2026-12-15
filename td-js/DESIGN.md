@@ -59,10 +59,8 @@ input:
   depends on td-ecma-regex, td-unicode, td-math (the `Math` functions,
   so their results never depend on a platform library), td-civil
   (`Date`'s calendar and a zone's TZif rules) and td-nfc (the engine
-  `normalize` runs, "Unicode tables"). td-math has `acos`, `atan` and
-  `atan2` but no `asin`, hyperbolic, `cbrt`, `expm1`, `log1p` or `log2`
-  yet; the library stage adds them to td-math under its own design
-  (td-math/DESIGN.md), not to td-js.
+  `normalize` runs, "Unicode tables"). td-math provides the arithmetic, trigonometric, hyperbolic,
+  exponential and logarithmic functions (td-math/DESIGN.md).
 - **`td-ecma-regex`**: ECMAScript regular expressions ("Regular
   expressions"). td-js builds `RegExp` on it, and td-page checks a form
   control's `pattern` through it (td-web/DESIGN.md §10, "Form

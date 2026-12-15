@@ -9,7 +9,8 @@ use core::f64::consts::{LOG10_E, LOG2_E, SQRT_2};
 // ln 2 split so that k * LN2_HI is exact for |k| < 2^20.
 const LN2_HI: f64 = f64::from_bits(0x3fe6_2e42_fee0_0000);
 const LN2_LO: f64 = f64::from_bits(0x3dea_39ef_3579_3c76);
-// log10(e) less its binary64 rounding LOG10_E.
+// Corrections to the rounded logarithms of e.
+const LOG2_E_LO: f64 = 2.035_527_374_093_103e-17;
 const LOG10_E_LO: f64 = 1.098_319_650_216_765e-17;
 
 // Past these, exp is infinite or zero whatever the low part adds.
@@ -274,3 +275,50 @@ const EXP: &[f64] = &[
     1.0 / 20_922_789_888_000.0,
     1.0 / 355_687_428_096_000.0,
 ];
+
+/// Base-two logarithm with an exact integer at every power of two.
+pub fn log2(x: f64) -> f64 {
+    if let Some(v) = special_log(x) {
+        return v;
+    }
+    let (hi, lo) = ln_parts(x);
+    let (p, e) = two_product(hi, LOG2_E);
+    p + (e + (lo * LOG2_E + hi * LOG2_E_LO))
+}
+
+/// Correct for rounding in 1 + x before taking the logarithm.
+pub fn log1p(x: f64) -> f64 {
+    if x == 0.0 || x == f64::INFINITY {
+        return x;
+    }
+    let (a, b) = two_sum(1.0, x);
+    if let Some(v) = special_log(a) {
+        return v;
+    }
+    let (hi, lo) = ln_parts(a);
+    hi + (lo + b / a)
+}
+
+/// Avoid subtracting nearly equal numbers in the central interval.
+pub fn expm1(x: f64) -> f64 {
+    if x == 0.0 {
+        return x;
+    }
+    if x.abs() <= 0.5 {
+        x + x * x * polynomial(x, EXP)
+    } else {
+        exp(x) - 1.0
+    }
+}
+
+/// Split the logarithm before division by three, including its residual.
+pub fn cbrt(x: f64) -> f64 {
+    if !x.is_finite() || x == 0.0 {
+        return x;
+    }
+    let (hi, lo) = ln_parts(x.abs());
+    let q = hi / 3.0;
+    let (p, e) = two_product(q, 3.0);
+    let (q, err) = two_sum(q, ((hi - p) + (lo - e)) / 3.0);
+    exp_parts(q, err).copysign(x)
+}

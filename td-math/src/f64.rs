@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-pub use crate::exp::{exp, ln, log10, pow};
+pub use crate::exp::{cbrt, exp, expm1, ln, log10, log1p, log2, pow};
 pub use crate::trig::{acos, atan, atan2, sin_cos, tan};
 
 /// Correctly rounded binary64 square root.
@@ -89,4 +89,81 @@ pub fn hypot(x: f64, y: f64) -> f64 {
     } else {
         length.min(f64::MAX)
     }
+}
+
+/// Inverse sine with the small factor near either endpoint exact.
+pub fn asin(x: f64) -> f64 {
+    let a = x.abs();
+    atan2(x, sqrt((1.0 - a) * (1.0 + a)))
+}
+
+fn half_exp(a: f64) -> f64 {
+    // exp(a) can overflow while exp(a)/2 is finite.
+    if a < 709.0 {
+        return 0.5 * exp(a);
+    }
+    let x = exp(a * 0.5);
+    (0.5 * x) * x
+}
+
+/// Hyperbolic sine.
+pub fn sinh(x: f64) -> f64 {
+    let a = x.abs();
+    if a > 22.0 {
+        return half_exp(a).copysign(x);
+    }
+    let t = expm1(a);
+    ((t + t / (1.0 + t)) * 0.5).copysign(x)
+}
+
+/// Hyperbolic cosine.
+pub fn cosh(x: f64) -> f64 {
+    let a = x.abs();
+    if a > 22.0 {
+        return half_exp(a);
+    }
+    let t = expm1(a);
+    1.0 + 0.5 * t * t / (1.0 + t)
+}
+
+/// Hyperbolic tangent.
+pub fn tanh(x: f64) -> f64 {
+    let a = x.abs();
+    if a < 1e-16 {
+        return x;
+    }
+    let t = expm1(-2.0 * a);
+    (t / (2.0 + t)).copysign(x)
+}
+
+/// Inverse hyperbolic sine.
+pub fn asinh(x: f64) -> f64 {
+    let a = x.abs();
+    let v = if a > 1e16 {
+        ln(a) + core::f64::consts::LN_2
+    } else {
+        log1p(a + a * a / (1.0 + sqrt(1.0 + a * a)))
+    };
+    v.copysign(x)
+}
+
+/// Inverse hyperbolic cosine on [1, infinity).
+pub fn acosh(x: f64) -> f64 {
+    if x < 1.0 {
+        return f64::NAN;
+    }
+    if x > 1e16 {
+        return ln(x) + core::f64::consts::LN_2;
+    }
+    let t = x - 1.0;
+    log1p(t + sqrt(t * (x + 1.0)))
+}
+
+/// Inverse hyperbolic tangent on [-1, 1].
+pub fn atanh(x: f64) -> f64 {
+    let a = x.abs();
+    if a > 1.0 {
+        return f64::NAN;
+    }
+    (0.5 * log1p(2.0 * a / (1.0 - a))).copysign(x)
 }
