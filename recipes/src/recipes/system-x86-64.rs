@@ -15532,7 +15532,7 @@ mod tests {
     /// `${NAME…}` and `${#NAME}`. Positional and special parameters are never
     /// inherited, so they are not names here. Err names what the scan does not
     /// model, which includes any name or `$` inside `$((…))`: td-sh evaluates a
-    /// name's value there as an expression in turn (td-sh/src/arith.rs), so
+    /// name's value there as an expression in turn (td-sh-syntax/src/arithmetic.rs), so
     /// `n=TERM; echo $((n))` reads `TERM`.
     fn probe_expansions(body: &str) -> Result<Vec<(usize, String)>, String> {
         let chars: Vec<(usize, char)> = body.char_indices().collect();

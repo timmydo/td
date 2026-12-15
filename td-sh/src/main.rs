@@ -31,6 +31,8 @@
 #[path = "../../td-alloc/src/lib.rs"]
 mod allocation;
 mod arith;
+#[path = "../../td-sh-syntax/src/arithmetic.rs"]
+mod arithmetic;
 #[path = "../../td-sh-syntax/src/ast.rs"]
 mod ast;
 mod builtin;
@@ -707,6 +709,10 @@ mod confinement {
             include_str!("../../td-alloc-std/src/hash_map.rs"),
         ),
         ("arith.rs", include_str!("arith.rs")),
+        (
+            "arithmetic.rs",
+            include_str!("../../td-sh-syntax/src/arithmetic.rs"),
+        ),
         ("ast.rs", include_str!("../../td-sh-syntax/src/ast.rs")),
         ("builtin.rs", include_str!("builtin.rs")),
         ("complete.rs", include_str!("complete.rs")),

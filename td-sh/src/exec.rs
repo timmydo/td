@@ -1781,9 +1781,12 @@ impl CondError {
 /// other `Sig` leaves the construct instead of becoming a false result -- the
 /// outer channel's whole purpose -- and none is reachable from `set_var`
 /// today, which is why this is written as a rule rather than a match on one.
-fn operand_error(stop: arith::Stop) -> R<CondError> {
+fn operand_error(allowance: &ShellAllowance, stop: arith::Stop) -> R<CondError> {
     let msg = match stop {
-        arith::Stop::Msg(msg) => Some(msg),
+        arith::Stop::Msg(msg) => {
+            Some(crate::allocation::string_in(allowance, msg).map_err(|_| Sig::Allocation)?)
+        }
+        arith::Stop::Allocation => return Err(Sig::Allocation),
         arith::Stop::Reported(Sig::Abort(_)) => None,
         arith::Stop::Reported(sig) => return Err(sig),
     };
@@ -1885,11 +1888,11 @@ fn eval_cond(sh: &mut Shell, expr: &CondExpr) -> R<Result<bool, CondError>> {
                     // it anyway leaves a name set that bash never sets.
                     let a = match cond_arith(sh, &left) {
                         Ok(a) => a,
-                        Err(stop) => return Ok(Err(operand_error(stop)?)),
+                        Err(stop) => return Ok(Err(operand_error(&sh.allowance, stop)?)),
                     };
                     let b = match cond_arith(sh, &right) {
                         Ok(b) => b,
-                        Err(stop) => return Ok(Err(operand_error(stop)?)),
+                        Err(stop) => return Ok(Err(operand_error(&sh.allowance, stop)?)),
                     };
                     Ok(match cmp {
                         ArithCmp::Eq => a == b,
@@ -2931,6 +2934,29 @@ pub fn note_epipe(sh: &Shell, r: std::io::Result<()>) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn arithmetic_refusal_cannot_become_a_false_comparison() {
+        let mut sh = super::Shell::new_for_test();
+        sh.allowance =
+            super::ShellAllowance(Some(std::sync::Arc::new(crate::allocation::Alloc::new(0))));
+        assert!(matches!(
+            crate::arith::eval(&mut sh, "x=9"),
+            Err(super::Sig::Allocation)
+        ));
+        assert_eq!(sh.get_var("x"), None);
+        let Err(stop) = super::cond_arith(&mut sh, "1+1") else {
+            panic!("operand bypassed the shell allowance")
+        };
+        assert!(matches!(
+            super::operand_error(&sh.allowance, stop),
+            Err(super::Sig::Allocation)
+        ));
+        assert!(matches!(
+            super::operand_error(&sh.allowance, crate::arith::Stop::Msg("bad")),
+            Err(super::Sig::Allocation)
+        ));
+    }
+
     fn run(src: &str) -> (i32, String, String) {
         crate::process::run_capturing(src)
     }

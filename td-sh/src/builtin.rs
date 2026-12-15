@@ -1954,7 +1954,7 @@ fn export(sh: &mut Shell, argv: &[String], readonly: bool) -> R<()> {
         if options && arg.len() > 1 && arg.starts_with('-') {
             // A plain loop, not a search combinator: this source is embedded
             // verbatim in the td-sh recipe, whose ladder guard rejects that tool's
-            // bare name as a token (see the note in arith.rs).
+            // bare name as a token (see recipes/src/recipes/td-sh.rs).
             let mut bad = None;
             for c in arg.chars().skip(1) {
                 match c {
@@ -4071,7 +4071,7 @@ fn command(sh: &mut Shell, argv: &[String]) -> R<()> {
             }
             // A plain loop, not a search combinator: this source is embedded
             // verbatim in the td-sh recipe, whose ladder guard rejects that tool's
-            // bare name as a token (see the note in arith.rs).
+            // bare name as a token (see recipes/src/recipes/td-sh.rs).
             let mut bad = None;
             for c in opts.chars() {
                 match c {

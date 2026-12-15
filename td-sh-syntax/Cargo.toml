@@ -3,7 +3,7 @@ name = "td-sh-syntax"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Shell syntax trees, parsing, glob and regular expression matching"
+description = "Shell syntax trees, parsing, arithmetic and pattern matching"
 
 [workspace]
 
