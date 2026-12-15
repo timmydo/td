@@ -2,7 +2,9 @@
 use super::*;
 
 mod diff;
+mod replay;
 mod series;
+pub use replay::ReplayError;
 pub use series::Revision;
 
 const MAX_PATH: usize = 4096;

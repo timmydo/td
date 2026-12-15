@@ -67,6 +67,15 @@ fn commands_reject_device_paths() {
         ],
         &["ref-log", "/dev/null"],
         &["inbox", "/dev/null"],
+        &[
+            "landing-trees",
+            "/dev/null",
+            "refs/heads/a",
+            &pin,
+            "refs/heads/main",
+            &digest,
+            &digest,
+        ],
         &["triage", "/dev/null", &digest],
         &[
             "mark-review",

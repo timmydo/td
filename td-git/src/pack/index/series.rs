@@ -13,10 +13,30 @@ pub struct Revision {
 }
 
 impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
+    pub(super) fn contains(&self, id: Id) -> Result<bool, Error> {
+        let found = match &self.source {
+            Source::Memory(_, index) => index.named(id),
+            Source::Pinned(_, view) => view.named(id),
+        };
+        match found {
+            Ok(_) => Ok(true),
+            Err(Error::Missing) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Find the first commit on this linear submission reachable from
     /// the target. Each verified snapshot contains exactly its tip's
     /// closure. Only membership misses may extend the walk.
     pub fn review_base(&mut self, target: &mut Reader<'_, A, H>) -> Result<Id, Error> {
+        Ok(self.review_walk(target, |_, _, _| Ok(()))?.0)
+    }
+
+    pub(super) fn review_walk(
+        &mut self,
+        target: &mut Reader<'_, A, H>,
+        visit: impl FnMut(Id, Id, Vec<u8>) -> Result<(), Error>,
+    ) -> Result<(Id, Id), Error> {
         if self.format.ne(&target.format) {
             return Err(Error::Tip);
         }
@@ -24,25 +44,17 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
             self.format,
             self.tip,
             |id| self.lookup(id, Kind::Commit),
-            |id| {
-                let found = match &target.source {
-                    Source::Memory(_, index) => index.named(id),
-                    Source::Pinned(_, view) => view.named(id),
-                };
-                match found {
-                    Ok(_) => Ok(true),
-                    Err(Error::Missing) => Ok(false),
-                    Err(e) => Err(e),
-                }
-            },
-            |_, _, _| Ok(()),
+            |id| target.contains(id),
+            visit,
             (MAX_COMMITS, MAX_BODIES),
         )?;
         // An index hit alone cannot vouch for either stored copy.
-        if self.lookup(base, Kind::Commit)? != target.lookup(base, Kind::Commit)? {
+        let body = self.lookup(base, Kind::Commit)?;
+        if body != target.lookup(base, Kind::Commit)? {
             return Err(Error::Checksum);
         }
-        Ok(base)
+        let commit = Commit::parse(self.format, &body).ok_or(Error::Malformed(Kind::Commit))?;
+        Ok((base, commit.tree))
     }
 
     /// Append (base, tip] in replay order, refusing to omit merge parents.

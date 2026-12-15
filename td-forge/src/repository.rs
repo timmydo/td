@@ -553,6 +553,35 @@ impl<'a> Pin<'a> {
         })
     }
 
+    fn parse_id(&self, s: &str) -> Result<Id, Failure> {
+        let format = if self.tip.len() == 40 {
+            Format::Sha1
+        } else {
+            Format::Sha256
+        };
+        Id::from_hex(format, s).ok_or(Failure::Usage)
+    }
+
+    fn require_active(&self, db: &mut Db<'_>) -> Result<(), Failure> {
+        let mut found = false;
+        db.query(
+            "active_submission",
+            &[
+                Arg::Value(Text(self.name)),
+                Arg::Value(Uint(self.revision)),
+                Arg::Value(Text(self.tip)),
+            ],
+            |_| {
+                found = true;
+                Ok(())
+            },
+        )?;
+        if !found {
+            return Err(Failure::MissingSubmission);
+        }
+        Ok(())
+    }
+
     fn require_event(&self, db: &mut Db<'_>) -> Result<(), Failure> {
         let mut found = false;
         db.query(
@@ -619,14 +648,16 @@ pub(super) enum Review {
     Overlap,
 }
 
-pub(super) fn review(
-    admission: &impl Reservations,
+type Reader<'a, A> = td_git::pack::Reader<'a, A, fn(Format, &[u8]) -> Id>;
+
+fn with_pair<A: Reservations, T>(
+    admission: &A,
     path: &Path,
     (topic, expected): (&str, &str),
     (target, against): (&str, &str),
-    mode: Review,
-    mut out: impl Write,
-) -> Result<(), Failure> {
+    active: Option<&Pin<'_>>,
+    run: impl FnOnce(&mut Reader<'_, A>, &mut Reader<'_, A>, Format) -> Result<T, Failure>,
+) -> Result<T, Failure> {
     if !refs::valid_branch(topic) || !refs::valid_branch(target) {
         return Err(Failure::BadBranch);
     }
@@ -635,6 +666,9 @@ pub(super) fn review(
             let objects = Objects::open(path, &db.ready.store_id, false)?;
             db.snapshot(|db| {
                 let (format, _) = current(db)?;
+                if let Some(pin) = active {
+                    pin.require_active(db)?;
+                }
                 let submission =
                     branch(admission, db, format, topic)?.ok_or(Failure::MissingBranch)?;
                 let upstream =
@@ -645,9 +679,29 @@ pub(super) fn review(
     })?;
     let tip = checked_tip(format, topic, expected, &submission)?;
     let onto = checked_tip(format, target, against, &upstream)?;
+    objects.inspect(admission, &submission, tip, |reader| {
+        objects.inspect(admission, &upstream, onto, |other| {
+            run(reader, other, format)
+        })
+    })
+}
+
+pub(super) fn review(
+    admission: &impl Reservations,
+    path: &Path,
+    topic: (&str, &str),
+    target: (&str, &str),
+    mode: Review,
+    mut out: impl Write,
+) -> Result<(), Failure> {
     let mut paths = Vec::new();
-    let base = objects.inspect(admission, &submission, tip, |reader| {
-        objects.inspect(admission, &upstream, onto, |other| match mode {
+    let base = with_pair(
+        admission,
+        path,
+        topic,
+        target,
+        None,
+        |reader, other, _| match mode {
             Review::Base => Ok(Some(timed("review-base", || reader.review_base(other))?)),
             Review::Overlap => {
                 timed("review-overlap", || {
@@ -655,12 +709,51 @@ pub(super) fn review(
                 })?;
                 Ok(None)
             }
-        })
-    })?;
+        },
+    )?;
     if let Some(base) = base {
         writeln!(out, "{base}")?;
     } else {
         out.write_all(&paths)?;
+    }
+    Ok(out.flush()?)
+}
+
+impl From<td_git::pack::ReplayError> for Failure {
+    fn from(e: td_git::pack::ReplayError) -> Self {
+        use td_git::pack::ReplayError;
+        match e {
+            ReplayError::Invalid(e) => Self::Pack(e),
+            ReplayError::NoSelection => Self::NoSelection,
+            ReplayError::Conflict { commit, path } => Self::Conflict(commit, path),
+        }
+    }
+}
+
+pub(super) fn landing(
+    admission: &impl Reservations,
+    path: &Path,
+    pin: Pin<'_>,
+    target: (&str, &str),
+    through: &str,
+    mut out: impl Write,
+) -> Result<(), Failure> {
+    let last = pin.parse_id(through)?;
+    let mut steps = Vec::new();
+    with_pair(
+        admission,
+        path,
+        (pin.name, pin.tip),
+        target,
+        Some(&pin),
+        |topic, onto, _| {
+            Ok(timed("replay", || {
+                topic.landing_trees(onto, last, &mut steps)
+            })?)
+        },
+    )?;
+    for (id, tree) in steps {
+        writeln!(out, "{id} {tree}")?;
     }
     Ok(out.flush()?)
 }

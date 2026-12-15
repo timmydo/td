@@ -186,6 +186,8 @@ enum Failure {
     MissingSubmission,
     StaleTip,
     MergeCommit,
+    NoSelection,
+    Conflict(Id, Vec<u8>),
     PathLimit,
     Config,
     Database(td_db_client::client::Error),
@@ -315,6 +317,30 @@ fn run() -> Result<(), Failure> {
             expected.to_str().ok_or(Failure::Usage)?,
             args,
             mode,
+            out,
+        );
+    }
+    if command == "landing-trees" {
+        let (Some(topic), Some(expected), Some(target), Some(against), Some(through), None) = (
+            args.next(),
+            args.next(),
+            args.next(),
+            args.next(),
+            args.next(),
+            args.next(),
+        ) else {
+            return Err(Failure::Usage);
+        };
+        let pin = repository::Pin::parse(&topic, &expected)?;
+        return repository::landing(
+            &admission,
+            Path::new(&path),
+            pin,
+            (
+                target.to_str().ok_or(Failure::Usage)?,
+                against.to_str().ok_or(Failure::Usage)?,
+            ),
+            through.to_str().ok_or(Failure::Usage)?,
             out,
         );
     }
@@ -489,6 +515,8 @@ fn main() -> ExitCode {
                 Failure::MissingSubmission => writeln!(err, "td-forge: submission not found for this topic, revision and tip"),
                 Failure::MissingBranch => writeln!(err, "td-forge: branch not found"),
                 Failure::StaleTip => writeln!(err, "td-forge: branch tip does not match the expected commit"),
+                Failure::NoSelection => writeln!(err, "td-forge: select a commit in the unlanded series"),
+                Failure::Conflict(id, path) => writeln!(err, "td-forge: replay conflict at commit {id} on {}", path.escape_ascii()),
                 Failure::MergeCommit => writeln!(err, "td-forge: diff-commit cannot choose a parent for a merge commit"),
                 Failure::PathLimit => writeln!(err, "td-forge: repository path exceeds 4096 bytes or 64 components"),
                 Failure::Config => writeln!(err, "td-forge: set TD_FORGE_RUN to the absolute td-db run directory"),
@@ -496,7 +524,7 @@ fn main() -> ExitCode {
                 Failure::Uncertain(e) => writeln!(err, "td-forge: unknown transaction outcome ({e}), inspect ref-log and show-ref for refs or check-log for checks or review-log for review decisions before retrying"),
                 Failure::CheckStarted(e) => writeln!(err, "td-forge: check started but attempt delivery failed ({e}), inspect check-log before retrying"),
                 Failure::Committed(e) => writeln!(err, "td-forge: branch committed but status delivery failed ({e}), check ref-log and show-ref"),
-                Failure::Usage => writeln!(err, "usage: td-forge upload-pack FILE|DIR | verify-bundle FILE | import-bundle FILE DIR | cat-object DIR ID | cat-path REPO REF EXPECTED PATH | cat-paths REPO REF EXPECTED PATH... | cat-blobs REPO REF EXPECTED ID... | diff-paths REPO REF EXPECTED BASE | diff-commit REPO REF EXPECTED COMMIT | diff-series REPO REF EXPECTED BASE | review-base REPO TOPIC EXPECTED TARGET AGAINST | review-overlap REPO TOPIC EXPECTED TARGET AGAINST | series REPO REF EXPECTED BASE | init REPO sha1|sha256 | update-refs REPO REF OLD BUNDLE [REF OLD BUNDLE ...] | fork-ref REPO SOURCE EXPECTED TOPIC | fsck REPO REF EXPECTED | show-ref REPO | ref-log REPO | inbox REPO | submission-log REPO TOPIC | start-check REPO TOPIC REV:TIP CONTEXT PREVIOUS | finish-check REPO TOPIC REV:TIP CONTEXT ATTEMPT pass|fail EVIDENCE | check-status REPO TOPIC REV:TIP CONTEXT | check-log REPO TOPIC REV:TIP CONTEXT | triage REPO CONTEXT | mark-review REPO TOPIC REV:TIP PREVIOUS pending|deferred|changes|rejected | review-log REPO TOPIC REV:TIP | upload-ref REF REPO | receive-pack REF REPO"),
+                Failure::Usage => writeln!(err, "usage: td-forge upload-pack FILE|DIR | verify-bundle FILE | import-bundle FILE DIR | cat-object DIR ID | cat-path REPO REF EXPECTED PATH | cat-paths REPO REF EXPECTED PATH... | cat-blobs REPO REF EXPECTED ID... | diff-paths REPO REF EXPECTED BASE | diff-commit REPO REF EXPECTED COMMIT | diff-series REPO REF EXPECTED BASE | landing-trees REPO TOPIC REV:TIP TARGET AGAINST THROUGH | review-base REPO TOPIC EXPECTED TARGET AGAINST | review-overlap REPO TOPIC EXPECTED TARGET AGAINST | series REPO REF EXPECTED BASE | init REPO sha1|sha256 | update-refs REPO REF OLD BUNDLE [REF OLD BUNDLE ...] | fork-ref REPO SOURCE EXPECTED TOPIC | fsck REPO REF EXPECTED | show-ref REPO | ref-log REPO | inbox REPO | submission-log REPO TOPIC | start-check REPO TOPIC REV:TIP CONTEXT PREVIOUS | finish-check REPO TOPIC REV:TIP CONTEXT ATTEMPT pass|fail EVIDENCE | check-status REPO TOPIC REV:TIP CONTEXT | check-log REPO TOPIC REV:TIP CONTEXT | triage REPO CONTEXT | mark-review REPO TOPIC REV:TIP PREVIOUS pending|deferred|changes|rejected | review-log REPO TOPIC REV:TIP | upload-ref REF REPO | receive-pack REF REPO"),
             };
             ExitCode::FAILURE
         }

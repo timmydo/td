@@ -148,7 +148,7 @@ pub enum Mode {
     Gitlink,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct TreeEntry<'a> {
     pub name: &'a [u8],
     pub mode: Mode,

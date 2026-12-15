@@ -27,22 +27,10 @@ struct Check<'a> {
 impl Check<'_> {
     fn read(&self, db: &mut Db<'_>, history: bool, out: &mut impl Write) -> Result<(), Failure> {
         db.snapshot(|db| {
-            let name = Arg::Value(Text(self.pin.name));
             let revision = Arg::Value(Uint(self.pin.revision));
             let context = Arg::Value(Bytes(&self.context));
             if !history {
-                let mut found = false;
-                db.query(
-                    "active_submission",
-                    &[name, revision, Arg::Value(Text(self.pin.tip))],
-                    |_| {
-                        found = true;
-                        Ok(())
-                    },
-                )?;
-                if !found {
-                    return Err(Failure::MissingSubmission);
-                }
+                self.pin.require_active(db)?;
                 let mut empty = true;
                 db.query("latest", &[revision, context], |row| {
                     write_attempt(out, &row)?;

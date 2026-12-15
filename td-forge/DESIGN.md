@@ -420,6 +420,40 @@ headers, messages and review trailers. Treat them as untrusted bytes.
 Escape them before display and discard the whole result on failure.
 Reading a trailer establishes no check result or approval.
 
+### Local landing preview
+
+`landing-trees REPO TOPIC REV:TIP TARGET AGAINST THROUGH` previews
+a nonempty prefix of an active submission. Pin the inbox entry and
+target ID in one database snapshot. Use full IDs throughout. THROUGH
+is the last submitted commit to include, often TIP. Find the review
+base and require a linear series through TIP, even if selecting a
+prefix. Reject a stale pin, an already integrated topic or a selection
+outside that range. Each line gives the source commit ID and resulting
+tree ID in replay order, including empty steps. No ref or review state
+changes. The preview is local, private and advisory. Refresh it before
+making a decision.
+
+For each step, compare its original parent tree, submitted tree and
+the previous result (initially the target tree). Keep untouched target
+entries. Take the submitted entry when the target kept the parent
+entry or both made identical changes. Match names as literal bytes
+and compare both mode and ID. Recurse when both sides have directories
+and the parent had a directory or no entry. Drop a merged subdirectory
+when no entries remain. Encode trees in Git order, including the slash
+sort key for directories. Treat renames as deletion and addition.
+Stop on other concurrent changes, including delete/modify, competing
+file edits and file/directory conflicts. There is no text merge or
+rename detection. Report the first conflicting commit and escaped
+path on stderr. A later revert cannot hide a conflict.
+
+Reuse equal tree IDs without traversal. Limit recursive merges to
+64 levels and 4,096-byte paths. Across steps charge 128 MiB for
+input and generated tree bodies, including repeated reads, and
+1,048,576 parsed entries. Hold at most 8,192 distinct generated
+trees in memory and enforce the object size limit on each. The
+series and reader limits also apply. Complete the replay before
+writing results and discard partial output if a write fails.
+
 ### Changed paths
 
 For `review-overlap`, compare the net changes from the common base

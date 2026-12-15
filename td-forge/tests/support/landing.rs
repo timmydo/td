@@ -1,0 +1,193 @@
+use super::*;
+
+impl Fixture {
+    fn file(&self, path: &str, body: &str) {
+        let file = self.scratch.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, body).unwrap();
+        self.git(&["add", "--", path]);
+    }
+
+    fn commit(&self, message: &str) -> String {
+        self.git(&["commit", "--allow-empty", "-m", message]);
+        self.git(&["rev-parse", "HEAD"])
+    }
+
+    fn advance_main(&self, base: &str) -> String {
+        let target = self.commit("upstream");
+        self.git(&["bundle", "create", "up.bundle", MAIN]);
+        self.run(&["update-refs", "repo", MAIN, base, "up.bundle"]);
+        target
+    }
+}
+
+#[test]
+fn validate_selection_before_database_access() {
+    let tip = "a".repeat(40);
+    for last in ["bad", &"b".repeat(64)] {
+        let r = Command::new(SERVER)
+            .env_remove("TD_FORGE_RUN")
+            .args([
+                "landing-trees",
+                "repo",
+                TOPIC,
+                &format!("2:{tip}"),
+                MAIN,
+                &tip,
+                last,
+            ])
+            .output()
+            .unwrap();
+        assert!(!r.status.success() && r.stderr.starts_with(b"usage:"));
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn prune_empty_directories_and_require_a_linear_unlanded_series() {
+    let f = Fixture::new("sha1");
+    let start = f.git(&["rev-parse", "HEAD"]);
+    f.file("dir/one", "1");
+    f.file("dir/two", "2");
+    let base = f.advance_main(&start);
+    f.git(&["checkout", "-b", "topic"]);
+    f.git(&["rm", "dir/one"]);
+    let tip = f.submit("one");
+    f.git(&["checkout", "main"]);
+    f.git(&["rm", "dir/two"]);
+    let target = f.advance_main(&base);
+    let pin = format!("3:{tip}");
+    let preview = f.run(&["landing-trees", "repo", TOPIC, &pin, MAIN, &target, &tip]);
+    assert_eq!(
+        preview,
+        format!(
+            "{tip} {}\n",
+            f.git(&["rev-parse", &format!("{start}^{{tree}}")])
+        )
+    );
+    f.git(&["checkout", "topic"]);
+    f.git(&["merge", "--no-commit", "--no-ff", "main"]);
+    f.file("merge", "resolution");
+    f.commit("merge");
+    let merged = f.push();
+    f.reject(&[
+        "landing-trees",
+        "repo",
+        TOPIC,
+        &format!("5:{merged}"),
+        MAIN,
+        &target,
+        &tip,
+    ]);
+    f.git(&["branch", "-f", "main", &merged]);
+    f.git(&["bundle", "create", "integrated.bundle", MAIN]);
+    f.run(&["update-refs", "repo", MAIN, &target, "integrated.bundle"]);
+    f.reject(&[
+        "landing-trees",
+        "repo",
+        TOPIC,
+        &format!("5:{merged}"),
+        MAIN,
+        &merged,
+        &merged,
+    ]);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn landing_trees_match_git_through_a_prefix() {
+    for format in ["sha1", "sha256"] {
+        let f = Fixture::new(format);
+        let base = f.git(&["rev-parse", "HEAD"]);
+        f.git(&["checkout", "-b", "work"]);
+        f.file("a/one", "1");
+        f.file("a.c", "sibling");
+        f.file("same", "same");
+        let first = f.commit("first");
+        f.file("a/two", "2");
+        f.git(&["rm", "a/one"]);
+        let second = f.commit("second");
+        let tip = f.submit("empty");
+        let pin = format!("2:{tip}");
+        let args = |against: &str, through: &str| {
+            f.run(&["landing-trees", "repo", TOPIC, &pin, MAIN, against, through])
+        };
+        assert_eq!(
+            args(&base, &first),
+            format!(
+                "{first} {}\n",
+                f.git(&["rev-parse", &format!("{first}^{{tree}}")])
+            )
+        );
+        f.git(&["checkout", "main"]);
+        f.file("a/other", "target");
+        f.file("a.1", "another sibling");
+        f.file("same", "same");
+        let target = f.advance_main(&base);
+        let before = f.run(&["ref-log", "repo"]);
+        let mut expected = String::new();
+        for commit in [&first, &second, &tip] {
+            f.git(&["cherry-pick", "--empty=keep", commit]);
+            expected.push_str(&format!(
+                "{commit} {}\n",
+                f.git(&["rev-parse", "HEAD^{tree}"])
+            ));
+            assert_eq!(args(&target, commit), expected);
+        }
+        assert_eq!(f.run(&["ref-log", "repo"]), before);
+        for bad in [&base, &target] {
+            f.reject(&["landing-trees", "repo", TOPIC, &pin, MAIN, &target, bad]);
+        }
+        f.reject(&["landing-trees", "repo", TOPIC, &pin, MAIN, &base, &tip]);
+        f.reject(&["landing-trees", "repo", TOPIC, &tip, MAIN, &target, &tip]);
+        f.reject(&[
+            "landing-trees",
+            "repo",
+            TOPIC,
+            &format!("1:{tip}"),
+            MAIN,
+            &target,
+            &tip,
+        ]);
+        check_full(
+            &f.db,
+            f.scratch.path(),
+            &["landing-trees", "repo", TOPIC, &pin, MAIN, &target, &tip],
+        );
+        f.git(&["checkout", "work"]);
+        f.submit("later");
+        f.reject(&["landing-trees", "repo", TOPIC, &pin, MAIN, &target, &tip]);
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn stop_at_the_first_conflict_even_if_later_undone() {
+    let f = Fixture::new("sha1");
+    let base = f.git(&["rev-parse", "HEAD"]);
+    f.git(&["checkout", "-b", "work"]);
+    let clean = f.commit("empty");
+    f.file("d/x\nbad", "one");
+    let conflict = f.commit("conflict");
+    f.git(&["rm", "d/x\nbad"]);
+    let tip = f.submit("undo");
+    f.git(&["checkout", "main"]);
+    f.file("d/x\nbad", "another");
+    let target = f.advance_main(&base);
+    let pin = format!("2:{tip}");
+    let preview = |through: &str| {
+        f.command(&["landing-trees", "repo", TOPIC, &pin, MAIN, &target, through])
+            .output()
+            .unwrap()
+    };
+    assert!(preview(&clean).status.success());
+    for through in [&conflict, &tip] {
+        let r = preview(through);
+        assert!(!r.status.success() && r.stdout.is_empty());
+        let err = String::from_utf8(r.stderr).unwrap();
+        assert!(
+            err.contains(&conflict) && err.contains("d/x\\nbad"),
+            "{err}"
+        );
+    }
+}
