@@ -873,7 +873,8 @@ fn landing_pages_survive_main_checkpoint() {
     let tip = f.push();
     let pin = format!("3:{tip}");
     let mut expected = String::new();
-    let mut early = None;
+    let mut early: Option<(Vec<u8>, Plan)> = None;
+    let mut boundary = None;
     for (n, last) in steps.iter().enumerate() {
         let p = prepare(&f, &pin, &onto, last, &n.to_string());
         p.pass(&f, &pin, 0);
@@ -890,8 +891,18 @@ fn landing_pages_survive_main_checkpoint() {
             p.export(&f);
             mirror::after_checkpoint(&f, &onto, &p);
         }
+        if n == 32 {
+            mirror::batch_limit(
+                &f,
+                &early.as_ref().unwrap().1,
+                boundary.as_ref().unwrap(),
+                &p,
+            );
+        }
         if n == 0 {
             early = Some((p.export(&f), p));
+        } else if n == 31 {
+            boundary = Some(p);
         }
         onto = last.clone();
     }

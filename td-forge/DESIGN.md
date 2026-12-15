@@ -1016,6 +1016,23 @@ without sending any pack. An unexpected tip or absence stops the
 update. Resolve divergence separately. No command forces a remote,
 rolls back main or publishes a topic. Serialize jobs per mirror.
 
+### Catch up through a selected landing
+
+`publish-through REPO NAME TICKET RESULT PREVIOUS -- PROGRAM [ARG ...]`
+authorizes all pending landings through this exact ticket and result
+for that destination. The endpoint must be among the first 32 pending
+landings. Pin the range before contacting the peer. Reject an older,
+unknown, mismatched or more distant endpoint without sending anything.
+Start only in `pending` or `retry`. For a divergent or interrupted
+attempt, investigate and use single-ticket `publish` to reconcile.
+
+Process one landing at a time with the same per-ticket checks and
+readback as `publish`. Preserve the store and epoch across the batch
+and require the next attempt number at each step. Stop on the first
+failure and retain earlier acknowledgements. Read `mirror-status`
+and `mirror-log` before resuming with the new attempt number.
+Later landings beyond the selected endpoint remain pending.
+
 ### Publication attempts
 
 Before starting a transport, record a numbered `sending` attempt in

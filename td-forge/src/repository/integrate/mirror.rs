@@ -222,19 +222,20 @@ pub(super) fn run(
         .into_iter()
         .find(|f| Id::from_hex(*f, result).is_some())
         .ok_or(Failure::Usage)?;
-    if command == "publish" {
+    if matches!(command, "publish" | "publish-through") {
         let raw = args.next().ok_or(Failure::Usage)?;
         let prior = previous_number(arg(&raw)?)?;
         let (argv, binding) = bound(args)?;
-        return send::publish(
-            admission,
+        let peer = send::Peer {
             path,
             name,
-            &ticket,
-            result,
-            prior,
-            (&argv, &binding),
-        );
+            argv: &argv,
+            binding: &binding,
+        };
+        if command == "publish-through" {
+            return peer.through(admission, &ticket, result, prior);
+        }
+        return peer.publish(admission, &ticket, result, prior, None);
     }
     let old = args.next().ok_or(Failure::Usage)?;
     let expected = arg(&old)?;

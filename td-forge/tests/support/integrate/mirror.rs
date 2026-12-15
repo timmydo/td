@@ -517,6 +517,17 @@ fn stale_completion_cannot_advance_or_replace_a_retry() {
         format!("peer sending 0 - 4 {} {} 1 {binding}\n", p.ticket, p.tip)
     );
     assert_eq!(f.run(&log), format!("1 4 {} sending -\n", p.ticket));
+    f.reject(&[
+        "publish-through",
+        "repo",
+        "peer",
+        &p.ticket,
+        &p.tip,
+        "1",
+        "--",
+        &recv,
+        "peer",
+    ]);
     let stale = publish("0").output().unwrap();
     assert!(!stale.status.success() && String::from_utf8_lossy(&stale.stderr).contains("Stale"));
     assert!(!publish("1").status().unwrap().success());
@@ -577,6 +588,17 @@ fn paged_attempts_and_full_width_divergence() {
         ]);
         expected.push_str(&format!("{} 4 {} diverged {base}\n", i + 1, p.ticket));
     }
+    f.reject(&[
+        "publish-through",
+        "repo",
+        "peer",
+        &p.ticket,
+        &p.tip,
+        "33",
+        "--",
+        &recv,
+        "peer",
+    ]);
     assert_eq!(f.run(&["mirror-log", "repo", "peer"]), expected);
     assert_eq!(
         f.run(&["mirror-log", "repo", "peer", "32"]),
@@ -606,6 +628,18 @@ fn restored_publishers_need_per_destination_reconciliation() {
         row.split_whitespace().last().unwrap().to_string()
     };
     f.db.restore(f.scratch.path());
+    f.reject(&[
+        "publish-through",
+        "repo",
+        "sent",
+        &p.ticket,
+        &p.tip,
+        "0",
+        "--",
+        &recv,
+        "sent",
+    ]);
+    assert!(f.run(&["mirror-log", "repo", "sent"]).is_empty());
     let prior = token(&f, "empty");
     f.db.restore(f.scratch.path());
     let fresh = token(&f, "empty");
@@ -720,4 +754,134 @@ fn resume_retires_pre_restore_sending_and_blocks_late_completion() {
     f.reject(&resume);
     assert_eq!(f.git(&["-C", "peer", "rev-parse", MAIN]), later);
     assert!(f.run(&status).starts_with("peer restore 4 "));
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn publish_through_stops_at_selection_and_resumes_after_partial_failure() {
+    let (mut f, base) = start("sha256", "topic");
+    let a = landed(&f, &base, 3, "one");
+    let before = packs(f.scratch.path());
+    let b = landed(&f, &a.tip, 5, "two");
+    let damaged = packs(f.scratch.path())
+        .into_iter()
+        .find(|p| !before.contains(p))
+        .unwrap();
+    let c = landed(&f, &b.tip, 7, "three");
+    let d = landed(&f, &c.tip, 9, "four");
+    bare(&f, "peer", "sha256");
+    register(&f, "peer", &a, "-");
+    let recv = receiver();
+    let log = ["mirror-log", "repo", "peer"];
+    let run = |f: &Fixture, p: &Plan, attempt: &str| {
+        f.command(&[
+            "publish-through",
+            "repo",
+            "peer",
+            &p.ticket,
+            &p.tip,
+            attempt,
+            "--",
+            &recv,
+            "peer",
+        ])
+        .output()
+        .unwrap()
+    };
+    f.reject(&[
+        "publish-through",
+        "repo",
+        "peer",
+        &c.ticket,
+        &b.tip,
+        "0",
+        "--",
+        &recv,
+        "peer",
+    ]);
+    let rejected = |output: std::process::Output, why: &str| {
+        assert!(!output.status.success() && output.stdout.is_empty());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(why), "{error}");
+    };
+    rejected(
+        f.command(&[
+            "publish-through",
+            "repo",
+            "peer",
+            &c.ticket,
+            &"a".repeat(40),
+            "0",
+            "--",
+            &recv,
+            "peer",
+        ])
+        .output()
+        .unwrap(),
+        "usage",
+    );
+    rejected(run(&f, &c, "1"), "Stale");
+    assert!(f.run(&log).is_empty());
+    // Keep A valid, fail locally on B.
+    let original = fs::read(&damaged).unwrap();
+    let mut bad = original.clone();
+    *bad.last_mut().unwrap() ^= 1;
+    fs::write(&damaged, bad).unwrap();
+    rejected(run(&f, &c, "0"), "Checksum");
+    assert_eq!(f.git(&["-C", "peer", "rev-parse", MAIN]), a.tip);
+    fs::write(damaged, original).unwrap();
+    f.db.restart();
+    rejected(run(&f, &c, "0"), "Stale");
+    assert!(run(&f, &c, "2").status.success());
+    assert_eq!(f.git(&["-C", "peer", "rev-parse", MAIN]), c.tip);
+    assert!(!git_output(
+        &f.scratch.join("peer"),
+        &["cat-file", "-e", &d.tip],
+        Path::new("")
+    )
+    .status
+    .success());
+    let rows = f.run(&log);
+    assert_eq!(
+        rows,
+        format!(
+            "1 4 {} sent {}\n2 6 {} retry -\n3 6 {} sent {}\n4 8 {} sent {}\n",
+            a.ticket, a.tip, b.ticket, b.ticket, b.tip, c.ticket, c.tip
+        )
+    );
+    rejected(run(&f, &c, "4"), "Stale");
+    send(&f, "peer", &d);
+}
+
+pub(super) fn batch_limit(f: &Fixture, first: &Plan, end: &Plan, last: &Plan) {
+    bare(f, "offline", "sha1");
+    register(f, "offline", first, "-");
+    f.reject(&[
+        "publish-through",
+        "repo",
+        "offline",
+        &last.ticket,
+        &last.tip,
+        "0",
+        "--",
+        &receiver(),
+        "offline",
+    ]);
+    assert!(f.run(&["mirror-log", "repo", "offline"]).is_empty());
+    f.run(&[
+        "publish-through",
+        "repo",
+        "offline",
+        &end.ticket,
+        &end.tip,
+        "0",
+        "--",
+        &receiver(),
+        "offline",
+    ]);
+    assert_eq!(f.git(&["-C", "offline", "rev-parse", MAIN]), end.tip);
+    assert_eq!(
+        f.run(&["mirror-log", "repo", "offline"]).lines().count(),
+        32
+    );
 }

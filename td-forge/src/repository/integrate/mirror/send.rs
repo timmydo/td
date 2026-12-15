@@ -181,95 +181,167 @@ pub(super) fn resume(
     })
 }
 
-pub(super) fn publish(
-    admission: &(impl Reservations + Sync),
-    path: &Path,
-    name: &str,
-    ticket: &[u8; 32],
-    result: &str,
-    prior: u64,
-    (argv, binding): (&[OsString], &[u8; 32]),
-) -> Result<(), Failure> {
-    let (ready, source, tip, old, attempt) = connect(|db| {
-        let objects = Objects::open(path, &db.ready.store_id, false)?;
-        let (source, tip, previous, old, generation, last) = db.snapshot(|db| {
-            let (format, _) = current(db)?;
-            let mirror = Mirror::read(db, format, name)?;
-            if mirror.binding != *binding {
-                return Err(Failure::MirrorBinding);
-            }
-            let next = mirror.next.ok_or(refs::Error::Stale)?;
-            if mirror.attempt != prior
-                || mirror.restore.is_some()
-                || &next.ticket != ticket
-                || next.result != Id::from_hex(format, result).ok_or(Failure::Usage)?
-            {
+pub(super) struct Peer<'a> {
+    pub path: &'a Path,
+    pub name: &'a str,
+    pub argv: &'a [OsString],
+    pub binding: &'a [u8; 32],
+}
+
+impl Peer<'_> {
+    pub(super) fn through(
+        &self,
+        admission: &(impl Reservations + Sync),
+        ticket: &[u8; 32],
+        result: &str,
+        mut prior: u64,
+    ) -> Result<(), Failure> {
+        let (ready, items) = connect(|db| {
+            Objects::open(self.path, &db.ready.store_id, false)?;
+            db.snapshot(|db| {
+                let (format, _) = current(db)?;
+                let target = Id::from_hex(format, result).ok_or(Failure::Usage)?;
+                let mirror = Mirror::read(db, format, self.name)?;
+                if mirror.binding != *self.binding {
+                    return Err(Failure::MirrorBinding);
+                }
+                if mirror.attempt != prior
+                    || mirror.restore.is_some()
+                    || !matches!(mirror.pending, "pending" | "retry")
+                {
+                    return Err(refs::Error::Stale.into());
+                }
+                let first = mirror.next.ok_or(refs::Error::Stale)?;
+                let after = first.generation.checked_sub(1).ok_or_else(invalid)?;
+                let mut items = Vec::new();
+                let mut found = false;
+                db.query("landed_after", &[Arg::Value(Uint(after))], |r| {
+                    if found {
+                        return Ok(());
+                    }
+                    let key = bytes::<32>(&r, 1)?;
+                    let tip = text(&r, 8)?;
+                    let id = Id::from_hex(format, tip).ok_or_else(invalid)?;
+                    td_alloc::push_in(admission, &mut items, (key, id))
+                        .map_err(|_| refs::Error::Allocation)?;
+                    found = &key == ticket && id == target;
+                    Ok(())
+                })?;
+                if !found {
+                    return Err(refs::Error::Stale.into());
+                }
+                Ok((db.ready, items))
+            })
+        })?;
+        for (key, id) in items {
+            let mut buf = [0; 64];
+            let tip = format_into(&mut buf, format_args!("{id}")).map_err(|_| invalid())?;
+            self.publish(admission, &key, tip, prior, Some(&ready))?;
+            prior = prior.checked_add(1).ok_or_else(invalid)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn publish(
+        &self,
+        admission: &(impl Reservations + Sync),
+        ticket: &[u8; 32],
+        result: &str,
+        prior: u64,
+        batch: Option<&td_db_client::wire::Ready>,
+    ) -> Result<(), Failure> {
+        let Self {
+            path,
+            name,
+            argv,
+            binding,
+        } = *self;
+        let (ready, source, tip, old, attempt) = connect(|db| {
+            if batch.is_some_and(|pin| {
+                pin.store_id != db.ready.store_id || pin.store_epoch != db.ready.store_epoch
+            }) {
                 return Err(refs::Error::Stale.into());
             }
-            let head = read_head(
-                admission,
+            let objects = Objects::open(path, &db.ready.store_id, false)?;
+            let (source, tip, previous, old, generation, last) = db.snapshot(|db| {
+                let (format, _) = current(db)?;
+                let mirror = Mirror::read(db, format, name)?;
+                if mirror.binding != *binding {
+                    return Err(Failure::MirrorBinding);
+                }
+                let next = mirror.next.ok_or(refs::Error::Stale)?;
+                if mirror.attempt != prior
+                    || mirror.restore.is_some()
+                    || &next.ticket != ticket
+                    || next.result != Id::from_hex(format, result).ok_or(Failure::Usage)?
+                {
+                    return Err(refs::Error::Stale.into());
+                }
+                let head = read_head(
+                    admission,
+                    db,
+                    format,
+                    MAIN,
+                    Some(Historical::Landing(next.generation)),
+                )?
+                .ok_or_else(invalid)?;
+                let tip = checked_tip(format, MAIN, result, &head)?;
+                Ok((
+                    Source { objects, head },
+                    tip,
+                    mirror.confirmed,
+                    mirror.expected,
+                    next.generation,
+                    mirror.attempt,
+                ))
+            })?;
+            let attempt = last.checked_add(1).ok_or_else(invalid)?;
+            let epoch = db.ready.store_epoch;
+            apply(
                 db,
-                format,
-                MAIN,
-                Some(Historical::Landing(next.generation)),
-            )?
-            .ok_or_else(invalid)?;
-            let tip = checked_tip(format, MAIN, result, &head)?;
-            Ok((
-                Source { objects, head },
-                tip,
-                mirror.confirmed,
-                mirror.expected,
-                next.generation,
-                mirror.attempt,
-            ))
+                "start_delivery",
+                &[
+                    Arg::Value(Text(name)),
+                    Arg::Value(Bytes(binding)),
+                    Arg::Value(Bytes(&epoch)),
+                    Arg::Value(Uint(previous)),
+                    Arg::Value(Uint(generation)),
+                    Arg::Value(Bytes(ticket)),
+                    Arg::Value(Uint(last)),
+                ],
+            )?;
+            Ok((db.ready, source, tip, old, attempt))
         })?;
-        let attempt = last.checked_add(1).ok_or_else(invalid)?;
-        let epoch = db.ready.store_epoch;
-        apply(
-            db,
-            "start_delivery",
-            &[
-                Arg::Value(Text(name)),
-                Arg::Value(Bytes(binding)),
-                Arg::Value(Bytes(&epoch)),
-                Arg::Value(Uint(previous)),
-                Arg::Value(Uint(generation)),
-                Arg::Value(Bytes(ticket)),
-                Arg::Value(Uint(last)),
-            ],
-        )?;
-        Ok((db.ready, source, tip, old, attempt))
-    })?;
-    let reply = deliver(admission, argv, tip, old, &source);
-    let mut buf = [0; 64];
-    let (outcome, observed) = match &reply {
-        Ok(sent) => (if *sent { "sent" } else { "observed" }, result),
-        Err(Failure::MirrorDiverged(Some(id))) => (
-            "diverged",
-            format_into(&mut buf, format_args!("{id}")).map_err(|_| invalid())?,
-        ),
-        Err(Failure::MirrorDiverged(None)) => ("diverged", "-"),
-        Err(_) => ("retry", "-"),
-    };
-    connect(|db| {
-        if db.ready.store_id != ready.store_id || db.ready.store_epoch != ready.store_epoch {
-            return Err(refs::Error::Stale.into());
-        }
-        apply(
-            db,
-            "finish_delivery",
-            &[
-                Arg::Value(Text(name)),
-                Arg::Value(Bytes(&ready.store_epoch)),
-                Arg::Value(Uint(attempt)),
-                Arg::Value(Bytes(ticket)),
-                Arg::Value(Text(outcome)),
-                Arg::Value(Text(observed)),
-            ],
-        )
-    })?;
-    reply.map(|_| ())
+        let reply = deliver(admission, argv, tip, old, &source);
+        let mut buf = [0; 64];
+        let (outcome, observed) = match &reply {
+            Ok(sent) => (if *sent { "sent" } else { "observed" }, result),
+            Err(Failure::MirrorDiverged(Some(id))) => (
+                "diverged",
+                format_into(&mut buf, format_args!("{id}")).map_err(|_| invalid())?,
+            ),
+            Err(Failure::MirrorDiverged(None)) => ("diverged", "-"),
+            Err(_) => ("retry", "-"),
+        };
+        connect(|db| {
+            if db.ready.store_id != ready.store_id || db.ready.store_epoch != ready.store_epoch {
+                return Err(refs::Error::Stale.into());
+            }
+            apply(
+                db,
+                "finish_delivery",
+                &[
+                    Arg::Value(Text(name)),
+                    Arg::Value(Bytes(&ready.store_epoch)),
+                    Arg::Value(Uint(attempt)),
+                    Arg::Value(Bytes(ticket)),
+                    Arg::Value(Text(outcome)),
+                    Arg::Value(Text(observed)),
+                ],
+            )
+        })?;
+        reply.map(|_| ())
+    }
 }
 
 fn deliver(
