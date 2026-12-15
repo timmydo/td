@@ -15,18 +15,19 @@ use td_alloc::Budget;
 const ALL_FUEL: u64 = u64::MAX / 4;
 
 /// Runs `src` in slices of `slice` fuel, resuming until it ends.
+/// The last tuple field counts suspensions, excluding the final slice.
 fn sliced(src: &str, slice: u64, o: Opts) -> (String, Outcome, String, usize) {
     let (_b, mut e) = engine(o);
     let mut host = TestHost::default();
     let mut outcome = e.run_script(&mut host, src.as_bytes(), slice).unwrap();
-    let mut slices = 0;
+    let mut suspensions = 0;
     while outcome == Outcome::Suspended {
-        slices += 1;
-        assert!(slices < 10_000_000, "never ends");
+        suspensions += 1;
+        assert!(suspensions < 10_000_000, "never ends");
         outcome = e.resume(&mut host, slice).unwrap();
     }
     let result = display(&e, e.result().unwrap());
-    (host.out, outcome, result, slices)
+    (host.out, outcome, result, suspensions)
 }
 
 const PROGRAM: &str = "
@@ -50,14 +51,14 @@ fn fuel_slices_resume_to_the_same_result() {
     let whole = run(PROGRAM);
     assert_eq!(whole.outcome, Outcome::Normal, "{}", whole.result);
     for slice in [1, 2, 3, 7, 16, 100, 1000, 12345] {
-        let (out, outcome, result, slices) = sliced(PROGRAM, slice, Opts::default());
+        let (out, outcome, result, suspensions) = sliced(PROGRAM, slice, Opts::default());
         assert_eq!(
             (out.as_str(), outcome, result.as_str()),
             (whole.out.as_str(), whole.outcome, whole.result.as_str()),
             "slice {slice}"
         );
         if slice < 1000 {
-            assert!(slices > 10, "slice {slice}: {slices}");
+            assert!(suspensions > 10, "slice {slice}: {suspensions}");
         }
     }
 }
@@ -1061,16 +1062,23 @@ fn validator_byte_flips() {
     assert!(refused > 650 && ran > 50, "refused {refused}, ran {ran}");
 }
 
-/// `SLICE_FUEL`'s measurement, by hand in release: how long a slice of
-/// plain loops, property work and calls takes on this host.
+/// `SLICE_FUEL`'s measurement, in release with `--ignored --nocapture`:
+/// time a slice of plain loops, property work and calls on this host.
 #[test]
 #[ignore]
 fn measure_slice() {
-    let src = "var o = {n: 0}; function f(x) { return x + 1 } for (var i = 0; i < 3e6; i++) { o.n = f(o.n) + (i & 7); }";
+    let src = "var o = {n: 0}; function f(x) { return x + 1 }
+        for (var i = 0; i < 3e6; i++) { o.n = f(o.n) + (i & 7); }
+        print(o.n)";
     let start = std::time::Instant::now();
-    let (_, _, _, slices) = sliced(src, crate::SLICE_FUEL, Opts::default());
+    let (out, outcome, _, suspensions) = sliced(src, crate::SLICE_FUEL, Opts::default());
     let ms = start.elapsed().as_secs_f64() * 1000.0;
-    panic!("{slices} slices, {:.2} ms each", ms / slices as f64);
+    assert_eq!(outcome, Outcome::Normal);
+    // Every eight iterations add 1 through 8.
+    assert_eq!(out, "13500000\n");
+    assert!(suspensions > 0);
+    let slices = suspensions + 1;
+    eprintln!("{slices} slices, {:.2} ms each", ms / slices as f64);
 }
 
 /// A unit's operand kinds cover every opcode (the table is total).
@@ -1180,12 +1188,12 @@ fn for_of_closes_on_abrupt_exit() {
             "closed\nouter\n",
         ),
     ] {
-        let (out, outcome, _, slices) = sliced(src, 1, Opts {
+        let (out, outcome, _, suspensions) = sliced(src, 1, Opts {
             stress: true,
             verify: true,
             ..Opts::default()
         });
-        assert!(slices > 0);
+        assert!(suspensions > 0);
         assert_eq!((out.as_str(), outcome), (expected, Outcome::Normal), "{src}");
     }
 }
