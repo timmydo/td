@@ -695,6 +695,7 @@ mod tests {
                 "td-avif",
                 "td-awk",
                 "td-btrfs",
+                "td-btrfs-format",
                 "td-busd",
                 "td-calendar",
                 "td-charset",

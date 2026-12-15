@@ -5,11 +5,25 @@ td-install's installed and device-bound volumes, the live profile's
 `/dev/ram0`, and the host oracles' fixture volumes. It replaced
 btrfs-progs, whose only use in td was `mkfs.btrfs --rootdir --subvol`
 and, in tests, `btrfs check`, `restore` and `inspect-internal
-dump-tree`. It is pure `std`, depends on no crate (td-fs only for its
-tests), forbids `unsafe` and adds no syscall surface to `UNSAFE.md`:
-its I/O is std's directory walk, `lstat`, positioned reads and writes,
+dump-tree`.
+
+The `no_std` library `td-btrfs-format` owns disk fields and items,
+superblock parsing, CRC32C, chunk layout, inode grouping and tree
+encoding. It takes heap types from `td-std` and returns typed errors.
+`td-btrfs` maps these failures to `InvalidData` at the I/O boundary
+and keeps the volume walks, device access and command line. Both
+crates forbid `unsafe` and add no syscall surface to `UNSAFE.md`.
+The I/O uses std's directory walk, `lstat`, positioned reads and writes,
 `set_len` and `fsync`, and its one open flag is `O_EXCL` on a block
 device. It never mounts, never issues an ioctl and never discards.
+
+The allocation inventory carries the existing Btrfs storage debt
+across the change from I/O errors to format errors. This admission
+covers the owned stripe and chunk lists, superblock label, directory
+entries, inode groups, layout and tree construction buffers used by
+the reader and writer. Those operations still allocate internally
+and can abort on allocation failure. The portable error values need
+no heap storage. The admission covers no new growth sites.
 
 One binary serves two names. Invoked as `mkfs.btrfs` (by its argv[0]
 basename, as `/bin/mkfs.btrfs` links it), it is the formatter; invoked

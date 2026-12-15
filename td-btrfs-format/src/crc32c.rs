@@ -1,34 +1,37 @@
 //! CRC-32C (Castagnoli), which Btrfs uses for blocks, data and name hashes.
 
-use std::sync::OnceLock;
-
 const POLY: u32 = 0x82f6_3b78;
 
 type Tables = [[u32; 256]; 8];
 
-fn tables() -> &'static Tables {
-    static TABLES: OnceLock<Tables> = OnceLock::new();
-    TABLES.get_or_init(|| {
-        let mut tables = [[0u32; 256]; 8];
-        for (byte, slot) in tables[0].iter_mut().enumerate() {
-            let mut crc = byte as u32;
-            for _ in 0..8 {
-                crc = (crc >> 1) ^ (POLY & 0u32.wrapping_sub(crc & 1));
-            }
-            *slot = crc;
+// Each successive slice advances the register by another zero byte.
+const fn row(bytes: u32) -> [u32; 256] {
+    let mut table = [0; 256];
+    let mut tail = table.as_mut_slice();
+    let mut byte = 0u32;
+    while let Some((slot, rest)) = tail.split_first_mut() {
+        let mut crc = byte;
+        let mut bit = 0;
+        while bit < bytes * 8 {
+            crc = (crc >> 1) ^ (POLY & 0u32.wrapping_sub(crc & 1));
+            bit += 1;
         }
-        let first = tables[0];
-        for level in 1..8 {
-            let previous = tables.get(level - 1).copied().unwrap_or([0; 256]);
-            if let Some(table) = tables.get_mut(level) {
-                for (slot, prior) in table.iter_mut().zip(previous) {
-                    *slot = (prior >> 8) ^ lookup(&first, prior);
-                }
-            }
-        }
-        tables
-    })
+        *slot = crc;
+        tail = rest;
+        byte += 1;
+    }
+    table
 }
+static TABLES: Tables = [
+    row(1),
+    row(2),
+    row(3),
+    row(4),
+    row(5),
+    row(6),
+    row(7),
+    row(8),
+];
 
 fn lookup(table: &[u32; 256], value: u32) -> u32 {
     table.get((value & 0xff) as usize).copied().unwrap_or(0)
@@ -37,7 +40,7 @@ fn lookup(table: &[u32; 256], value: u32) -> u32 {
 /// The raw register update, with no pre- or post-inversion: the kernel's
 /// `crc32c(seed, data, len)`.
 pub fn update(mut crc: u32, data: &[u8]) -> u32 {
-    let t = tables();
+    let t = &TABLES;
     let (words, tail) = data.as_chunks::<8>();
     for &[b0, b1, b2, b3, b4, b5, b6, b7] in words {
         let low = crc ^ u32::from_le_bytes([b0, b1, b2, b3]);

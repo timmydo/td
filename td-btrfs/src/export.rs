@@ -54,7 +54,7 @@ impl Contents {
                     Some(root.generation),
                     &mut visited,
                 )?;
-                trees.insert(id, FsTree::parse(&items)?);
+                trees.insert(id, FsTree::parse(&items).map_err(format_error)?);
                 records.insert(id, root);
             }
         }

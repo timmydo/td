@@ -1,11 +1,18 @@
 //! One subvolume's items, grouped by inode, as check, restore and list
 //! read them.
 
-use std::collections::BTreeMap;
-use std::io;
+use crate::{Error, Result};
+use td_std::collections::BTreeMap;
+use td_std::prelude::*;
 
 use crate::format::*;
-use crate::read::ReadItem;
+/// An item as read, with the leaf holding it.
+#[derive(Clone, Debug)]
+pub struct ReadItem {
+    pub key: Key,
+    pub data: Vec<u8>,
+    pub leaf: u64,
+}
 
 pub const ORPHAN: u64 = -5i64 as u64;
 pub const ORPHAN_ITEM: u8 = 48;
@@ -38,7 +45,7 @@ pub struct FileExtent {
 }
 
 impl FileExtent {
-    fn decode(file_offset: u64, data: &[u8], leaf: u64) -> io::Result<Self> {
+    fn decode(file_offset: u64, data: &[u8], leaf: u64) -> Result<Self> {
         let kind = get8(data, 20)?;
         let mut extent = Self {
             file_offset,
@@ -65,7 +72,7 @@ impl FileExtent {
                 extent.offset = get64(data, 37)?;
                 extent.num_bytes = get64(data, 45)?;
             }
-            other => return Err(invalid(format!("unknown file extent type {other}"))),
+            other => return Err(Error::ExtentType(other)),
         }
         Ok(extent)
     }
@@ -93,7 +100,7 @@ pub struct FsTree {
 }
 
 /// Decode the `btrfs_dir_item` entries packed in one item.
-pub fn dir_entries(data: &[u8]) -> io::Result<Vec<DirEntry>> {
+pub fn dir_entries(data: &[u8]) -> Result<Vec<DirEntry>> {
     let mut out = Vec::new();
     let mut at = 0;
     while at < data.len() {
@@ -119,7 +126,7 @@ pub fn dir_entries(data: &[u8]) -> io::Result<Vec<DirEntry>> {
 }
 
 /// A directory entry's name is one path component.
-fn component(entry: DirEntry) -> io::Result<DirEntry> {
+fn component(entry: DirEntry) -> Result<DirEntry> {
     if entry.name.contains(&b'/')
         || entry.name.contains(&0)
         || entry.name == b"."
@@ -133,7 +140,7 @@ fn component(entry: DirEntry) -> io::Result<DirEntry> {
 }
 
 impl FsTree {
-    pub fn parse(items: &[ReadItem]) -> io::Result<Self> {
+    pub fn parse(items: &[ReadItem]) -> Result<Self> {
         let mut tree = Self::default();
         for item in items {
             let key = item.key;
@@ -143,7 +150,6 @@ impl FsTree {
             }
             let entry = tree.inodes.entry(key.objectid).or_default();
             let data = &item.data;
-            let what = |message: &str| invalid(format!("item {key:?}: {message}"));
             match key.kind {
                 INODE_ITEM => entry.inode = Some(Inode::decode(data)?),
                 INODE_REF => {
@@ -172,7 +178,7 @@ impl FsTree {
                 DIR_INDEX => {
                     let mut entries = dir_entries(data)?;
                     if entries.len() != 1 {
-                        return Err(what("a DIR_INDEX holds one entry"));
+                        return Err(Error::DirectoryIndex(key));
                     }
                     if let Some(one) = entries.pop() {
                         entry.index.insert(key.offset, component(one)?);

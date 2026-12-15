@@ -178,7 +178,7 @@ initramfs whose `/bin/reboot` does not link td-init and a deployment
 initramfs that carries it.
 
 **D7. `mkfs.btrfs` is bound at build time.** `td-install` execs the
-shipped `mkfs.btrfs`, td's std-only Rust formatter from the `td-btrfs`
+shipped `mkfs.btrfs`, td's Rust formatter from the `td-btrfs`
 recipe ([td-btrfs/DESIGN.md](../td-btrfs/DESIGN.md)), to create the volume.
 The cost is real and is the `losetup` lesson: an install would depend on
 another program existing at a path, with nothing tying the two together,
@@ -604,7 +604,7 @@ contain a primary superblock and are skipped.
 
 One 4096-byte primary superblock at byte 65536 is read through the held
 descriptor. The layout is the kernel's `btrfs_super_block`, as
-[`td-btrfs/src/format.rs`](../td-btrfs/src/format.rs) writes it.
+[`td-btrfs/src/mkfs.rs`](../td-btrfs/src/mkfs.rs) writes it.
 Non-Btrfs and differently labelled volumes are ignored. Matching labels
 require CRC32C, the primary offset, a nonzero UUID, one device, and ordinary
 superblock flags. Unsupported checksums, seed/metadump/changing/error flags,

@@ -109,10 +109,10 @@ struct Refs {
 
 fn parse_inline_refs(data: &[u8], mut at: usize, refs: &mut Refs) -> io::Result<()> {
     while at < data.len() {
-        let kind = get8(data, at)?;
+        let kind = get8(data, at).map_err(format_error)?;
         match kind {
             TREE_BLOCK_REF => {
-                refs.tree.push(get64(data, at + 1)?);
+                refs.tree.push(get64(data, at + 1).map_err(format_error)?);
                 at += 9;
             }
             SHARED_BLOCK_REF => {
@@ -121,12 +121,13 @@ fn parse_inline_refs(data: &[u8], mut at: usize, refs: &mut Refs) -> io::Result<
             }
             EXTENT_DATA_REF => {
                 let key = (
-                    get64(data, at + 1)?,
-                    get64(data, at + 9)?,
-                    get64(data, at + 17)?,
+                    get64(data, at + 1).map_err(format_error)?,
+                    get64(data, at + 9).map_err(format_error)?,
+                    get64(data, at + 17).map_err(format_error)?,
                 );
                 let count = refs.data.entry(key).or_default();
-                *count = count.saturating_add(u64::from(get32(data, at + 25)?));
+                *count =
+                    count.saturating_add(u64::from(get32(data, at + 25).map_err(format_error)?));
                 at += 29;
             }
             SHARED_DATA_REF => {
@@ -224,7 +225,7 @@ pub fn check(path: &Path) -> io::Result<Report> {
         )?;
         for item in &log_items {
             if item.key.kind == ROOT_ITEM {
-                let root = Root::decode(&item.data)?;
+                let root = Root::decode(&item.data).map_err(format_error)?;
                 volume.walk(root.bytenr, root.level, TREE_LOG, None, &mut log_visited)?;
             }
         }
@@ -245,9 +246,9 @@ pub fn check(path: &Path) -> io::Result<Report> {
         match key.kind {
             METADATA_ITEM | EXTENT_ITEM => {
                 let mut refs = Refs {
-                    refs: get64(&item.data, 0)?,
-                    generation: get64(&item.data, 8)?,
-                    flags: get64(&item.data, 16)?,
+                    refs: get64(&item.data, 0).map_err(format_error)?,
+                    generation: get64(&item.data, 8).map_err(format_error)?,
+                    flags: get64(&item.data, 16).map_err(format_error)?,
                     ..Refs::default()
                 };
                 if refs.flags & EXTENT_FLAG_TREE_BLOCK != 0 {
@@ -267,7 +268,7 @@ pub fn check(path: &Path) -> io::Result<Report> {
                                 key.objectid, key.offset
                             ));
                         }
-                        refs.level = Some(get8(&item.data, 24 + 17)?);
+                        refs.level = Some(get8(&item.data, 24 + 17).map_err(format_error)?);
                         24 + 18
                     };
                     parse_inline_refs(&item.data, at, &mut refs)?;
@@ -300,15 +301,16 @@ pub fn check(path: &Path) -> io::Result<Report> {
             EXTENT_DATA_REF => match data_extents.get_mut(&key.objectid) {
                 Some((_, refs)) => {
                     let triple = (
-                        get64(&item.data, 0)?,
-                        get64(&item.data, 8)?,
-                        get64(&item.data, 16)?,
+                        get64(&item.data, 0).map_err(format_error)?,
+                        get64(&item.data, 8).map_err(format_error)?,
+                        get64(&item.data, 16).map_err(format_error)?,
                     );
                     if crc32c::extent_data_ref_hash(triple.0, triple.1, triple.2) != key.offset {
                         report.error(format!("data back reference {key:?} has the wrong hash"));
                     }
                     let count = refs.data.entry(triple).or_default();
-                    *count = count.saturating_add(u64::from(get32(&item.data, 24)?));
+                    *count = count
+                        .saturating_add(u64::from(get32(&item.data, 24).map_err(format_error)?));
                 }
                 None => report.error(format!("back reference {key:?} has no extent")),
             },
@@ -386,7 +388,7 @@ pub fn check(path: &Path) -> io::Result<Report> {
     let mut fs_trees: BTreeMap<u64, FsTree> = BTreeMap::new();
     for (id, items) in &trees {
         if *id == FS_TREE || (*id >= FIRST_FREE && *id <= LAST_FREE) || *id == DATA_RELOC_TREE {
-            fs_trees.insert(*id, FsTree::parse(items)?);
+            fs_trees.insert(*id, FsTree::parse(items).map_err(format_error)?);
         }
     }
     for (id, tree) in &fs_trees {
@@ -486,8 +488,8 @@ pub fn check(path: &Path) -> io::Result<Report> {
     let mut used_total = 0u64;
     let mut groups = Vec::new();
     for item in &bg_items {
-        let used = get64(&item.data, 0)?;
-        let flags = get64(&item.data, 16)?;
+        let used = get64(&item.data, 0).map_err(format_error)?;
+        let flags = get64(&item.data, 16).map_err(format_error)?;
         let (start, len) = (item.key.objectid, item.key.offset);
         groups.push((start, len, flags));
         used_total = used_total.saturating_add(used);
@@ -744,7 +746,11 @@ fn check_free_space(
             FREE_SPACE_INFO => {
                 infos.insert(
                     key.objectid,
-                    (key.offset, get32(&item.data, 0)?, get32(&item.data, 4)?),
+                    (
+                        key.offset,
+                        get32(&item.data, 0).map_err(format_error)?,
+                        get32(&item.data, 4).map_err(format_error)?,
+                    ),
                 );
                 current = Some((key.objectid, end));
             }
@@ -881,11 +887,11 @@ fn check_subvolumes(
     for item in root_items {
         let key = item.key;
         if key.kind == ROOT_REF || key.kind == ROOT_BACKREF {
-            let len = usize::from(get16(&item.data, 16)?);
+            let len = usize::from(get16(&item.data, 16).map_err(format_error)?);
             let value = (
-                get64(&item.data, 0)?,
-                get64(&item.data, 8)?,
-                slice(&item.data, 18, len)?.to_vec(),
+                get64(&item.data, 0).map_err(format_error)?,
+                get64(&item.data, 8).map_err(format_error)?,
+                slice(&item.data, 18, len).map_err(format_error)?.to_vec(),
             );
             if key.kind == ROOT_REF {
                 refs.insert((key.objectid, key.offset), value);

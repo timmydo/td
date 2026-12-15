@@ -393,6 +393,8 @@ const TARGET_STATIC_RECIPES: &[(&str, &str)] = &[
     ("td-std/src", "recipes/src/recipes/td-authd.rs"),
     ("td-boot/src", "recipes/src/recipes/td-boot.rs"),
     ("td-btrfs/src", "recipes/src/recipes/td-btrfs.rs"),
+    ("td-btrfs-format/src", "recipes/src/recipes/td-btrfs.rs"),
+    ("td-std/src", "recipes/src/recipes/td-btrfs.rs"),
     ("td-busd/src", "recipes/src/recipes/td-busd.rs"),
     ("td-compositor/src", "recipes/src/recipes/td-compositor.rs"),
     ("td-firstboot/src", "recipes/src/recipes/td-firstboot.rs"),
@@ -1225,7 +1227,7 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
     // round-trip tests, and td-btrfs-test formats, checks and restores a
     // volume with the shipped binary.
     if pattern_matches(
-        "td-btrfs/*|td-btrfs/src/*|td-btrfs/Cargo.toml|td-btrfs/Cargo.lock",
+        "td-btrfs/*|td-btrfs/src/*|td-btrfs-format/*|td-btrfs-format/src/*|td-btrfs/Cargo.toml|td-btrfs/Cargo.lock",
         p,
     ) {
         sel.add_preflight("cargo-test");
@@ -2290,7 +2292,8 @@ fn compute_selection(root: &Path, changed: &[String]) -> Selection {
 /// The crates the system image boots through or the oracles drive: init,
 /// the shell its scripts run in, the boot protocol and kexec, login, the
 /// service supervisor, first boot, the installer with its test driver and
-/// the formatter it and a live boot run (td-btrfs), and the libraries
+/// the formatter it and a live boot run (td-btrfs and td-btrfs-format),
+/// and the libraries
 /// td-boot links for volume discovery, its PCR 11 measurement and the live
 /// selector's PCR 12 cap: td-protector with its td-luks header reader,
 /// td-tpm and td-json; and td-vmm with td-vtpm, the TPM it presents.
@@ -2305,6 +2308,7 @@ fn compute_selection(root: &Path, changed: &[String]) -> Selection {
 const BOOT_CRATES: &[&str] = &[
     "td-boot",
     "td-btrfs",
+    "td-btrfs-format",
     "td-desktop-peer",
     "td-firstboot",
     "td-init",
@@ -2943,6 +2947,7 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     // which statically links it via td-kexec-test.
     assert_target!("td-kexec/src/main.rs", "check");
     assert_target!("td-kexec/src/main.rs", "recipe-checks");
+    assert_target!("td-btrfs-format/src/tree.rs", "recipe-checks");
     assert_preflight!("td-btrfs/src/mkfs.rs", "cargo-test");
     assert_target!("td-btrfs/src/mkfs.rs", "check");
     assert_target!("td-btrfs/src/mkfs.rs", "recipe-checks");

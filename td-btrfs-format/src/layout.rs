@@ -6,10 +6,11 @@
 //! because device ranges are. No device extent covers a superblock copy, so
 //! no block group carries the stripe the kernel excludes around one.
 
-use std::io;
+use crate::{Error, Result};
+use td_std::prelude::*;
 
 use crate::format::{
-    invalid, round_up, Chunk, Stripe, BG_DATA, BG_DUP, BG_METADATA, BG_SYSTEM, MIB, SUPER_EXCLUDE,
+    round_up, Chunk, Stripe, BG_DATA, BG_DUP, BG_METADATA, BG_SYSTEM, MIB, SUPER_EXCLUDE,
     SUPER_MIRRORS,
 };
 
@@ -39,9 +40,9 @@ pub struct Layout {
 impl Layout {
     /// Place a system chunk, a metadata chunk of `metadata` bytes and data
     /// chunks for `data` bytes on a device of `total` bytes.
-    pub fn plan(total: u64, metadata: u64, data: u64) -> io::Result<Self> {
+    pub fn plan(total: u64, metadata: u64, data: u64) -> Result<Self> {
         let mut next = RESERVED;
-        let mut take = |len: u64| -> io::Result<u64> {
+        let mut take = |len: u64| -> Result<u64> {
             let mut start = next;
             for &mirror in SUPER_MIRRORS {
                 let end = start.saturating_add(len);
@@ -52,18 +53,14 @@ impl Layout {
             let end = start
                 .checked_add(len)
                 .filter(|end| *end <= total)
-                .ok_or_else(|| {
-                    invalid(format!(
-                        "a {total}-byte device is too small for this filesystem's contents"
-                    ))
-                })?;
+                .ok_or(Error::DeviceSize(total))?;
             next = end;
             Ok(start)
         };
-        let dup = |take: &mut dyn FnMut(u64) -> io::Result<u64>, len: u64, flags: u64| {
+        let dup = |take: &mut dyn FnMut(u64) -> Result<u64>, len: u64, flags: u64| {
             let first = take(len)?;
             let second = take(len)?;
-            Ok::<_, io::Error>(Chunk {
+            Ok::<_, Error>(Chunk {
                 logical: first,
                 length: len,
                 flags: flags | BG_DUP,

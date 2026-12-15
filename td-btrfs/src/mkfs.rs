@@ -322,7 +322,7 @@ impl Image {
         let data = fs.data_bytes();
         let mut metadata = default_metadata(total);
         for _ in 0..SIZING_ROUNDS {
-            let layout = Layout::plan(total, metadata, data)?;
+            let layout = Layout::plan(total, metadata, data).map_err(format_error)?;
             let chunks: Vec<(u64, u64)> = layout
                 .data
                 .iter()
@@ -345,7 +345,7 @@ impl Image {
                 trees: BTreeMap::new(),
                 chunk_tree: Built {
                     items: Vec::new(),
-                    shape: Shape::of(&[])?,
+                    shape: Shape::of(&[]).map_err(format_error)?,
                     addresses: Vec::new(),
                 },
                 bytes_used: 0,
@@ -374,7 +374,7 @@ impl Image {
         fixed.insert(UUID_TREE, self.uuid_items());
         fixed.insert(DATA_RELOC_TREE, self.data_reloc_items());
         let chunk_items = self.chunk_items();
-        let chunk_shape = Shape::of(&chunk_items)?;
+        let chunk_shape = Shape::of(&chunk_items).map_err(format_error)?;
         let chunk_blocks = chunk_shape.blocks() as u64;
         if chunk_blocks * nodesize > self.layout.system.length {
             return Err(invalid("the chunk tree outgrew the system chunk"));
@@ -390,10 +390,10 @@ impl Image {
         let order = metadata_order(self.fs_items.keys().copied());
         let mut shapes: HashMap<u64, Shape> = HashMap::new();
         for (id, items) in self.fs_items.iter().chain(&fixed) {
-            shapes.insert(*id, Shape::of(items)?);
+            shapes.insert(*id, Shape::of(items).map_err(format_error)?);
         }
         for id in [ROOT_TREE, EXTENT_TREE, FREE_SPACE_TREE, BLOCK_GROUP_TREE] {
-            shapes.insert(id, Shape::of(&[])?);
+            shapes.insert(id, Shape::of(&[]).map_err(format_error)?);
         }
         for _ in 0..64 {
             let mut next = self.layout.metadata.logical;
@@ -415,7 +415,10 @@ impl Image {
                     *id,
                     Built {
                         items: Vec::new(),
-                        shape: shapes.get(id).cloned().unwrap_or(Shape::of(&[])?),
+                        shape: shapes
+                            .get(id)
+                            .cloned()
+                            .unwrap_or(Shape::of(&[]).map_err(format_error)?),
                         addresses: addresses.get(id).cloned().unwrap_or_default(),
                     },
                 );
@@ -431,7 +434,10 @@ impl Image {
                     id,
                     Built {
                         items,
-                        shape: shapes.get(&id).cloned().unwrap_or(Shape::of(&[])?),
+                        shape: shapes
+                            .get(&id)
+                            .cloned()
+                            .unwrap_or(Shape::of(&[]).map_err(format_error)?),
                         addresses: addresses.get(&id).cloned().unwrap_or_default(),
                     },
                 );
@@ -441,14 +447,17 @@ impl Image {
                 ROOT_TREE,
                 Built {
                     items: root_items,
-                    shape: shapes.get(&ROOT_TREE).cloned().unwrap_or(Shape::of(&[])?),
+                    shape: shapes
+                        .get(&ROOT_TREE)
+                        .cloned()
+                        .unwrap_or(Shape::of(&[]).map_err(format_error)?),
                     addresses: addresses.get(&ROOT_TREE).cloned().unwrap_or_default(),
                 },
             );
             let mut settled = true;
             for id in [ROOT_TREE, EXTENT_TREE, FREE_SPACE_TREE, BLOCK_GROUP_TREE] {
                 if let Some(built) = trees.get(&id) {
-                    let shape = Shape::of(&built.items)?;
+                    let shape = Shape::of(&built.items).map_err(format_error)?;
                     if Some(&shape) != shapes.get(&id) {
                         settled = false;
                         shapes.insert(id, shape);
@@ -864,7 +873,8 @@ impl Image {
         let chunk = &self.chunk_tree;
         let blocks = chunk
             .shape
-            .serialize(&chunk.items, &chunk.addresses, &header(CHUNK_TREE))?;
+            .serialize(&chunk.items, &chunk.addresses, &header(CHUNK_TREE))
+            .map_err(format_error)?;
         out.extend(chunk.addresses.iter().copied().zip(blocks));
         for (id, built) in &self.trees {
             if planned.get(id) != Some(&built.addresses) {
@@ -873,7 +883,8 @@ impl Image {
             let items = self.fs_items.get(id).unwrap_or(&built.items);
             let blocks = built
                 .shape
-                .serialize(items, &built.addresses, &header(*id))?;
+                .serialize(items, &built.addresses, &header(*id))
+                .map_err(format_error)?;
             out.extend(built.addresses.iter().copied().zip(blocks));
         }
         Ok(out)
@@ -967,13 +978,12 @@ impl Image {
             put8(&mut out, level);
         }
         out.resize(SUPER_SIZE, 0);
-        seal(&mut out)?;
+        seal(&mut out).map_err(format_error)?;
         Ok(out)
     }
 }
 
-/// Where the superblock's system chunk array begins.
-pub const SYS_CHUNK_ARRAY: usize = 811;
+pub use td_btrfs_format::superblock::SYS_CHUNK_ARRAY;
 
 /// Parse a size: bytes, or a number with a binary K, M, G, T, P or E
 /// suffix, as btrfs-progs reads `--byte-count`.

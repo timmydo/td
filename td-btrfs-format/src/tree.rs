@@ -5,8 +5,9 @@
 //! blocks, assign them addresses, and only then serialize, filling each
 //! node's child pointers.
 
-use std::io;
-use std::ops::Range;
+use crate::{Error, Result};
+use core::ops::Range;
+use td_std::prelude::*;
 
 use crate::crc32c;
 use crate::format::{
@@ -25,18 +26,14 @@ pub struct Shape {
 
 impl Shape {
     /// Pack `items` (sorted, unique keys) greedily into leaves, then nodes.
-    pub fn of(items: &[Item]) -> io::Result<Self> {
+    pub fn of(items: &[Item]) -> Result<Self> {
         let mut leaves = Vec::new();
         let mut start = 0;
         let mut used = 0;
         for (index, item) in items.iter().enumerate() {
             let cost = ITEM_SIZE + item.data.len();
             if cost > LEAF_DATA {
-                return Err(invalid(format!(
-                    "item {:?} is {} bytes, more than a leaf holds",
-                    item.key,
-                    item.data.len()
-                )));
+                return Err(Error::OversizedItem(item.key, item.data.len()));
             }
             if used + cost > LEAF_DATA {
                 leaves.push(start..index);
@@ -76,7 +73,7 @@ impl Shape {
     pub fn block_levels(&self) -> Vec<u8> {
         let mut out = vec![0; self.leaves.len()];
         for (index, nodes) in self.levels.iter().enumerate() {
-            out.extend(std::iter::repeat_n(index as u8 + 1, nodes.len()));
+            out.extend(core::iter::repeat_n(index as u8 + 1, nodes.len()));
         }
         out
     }
@@ -88,7 +85,7 @@ impl Shape {
         items: &[Item],
         addresses: &[u64],
         header: &Header,
-    ) -> io::Result<Vec<Vec<u8>>> {
+    ) -> Result<Vec<Vec<u8>>> {
         if addresses.len() != self.blocks() {
             return Err(invalid("tree addresses do not match its shape"));
         }
@@ -116,7 +113,7 @@ impl Shape {
                     key.zip(pointer)
                         .ok_or_else(|| invalid("node child outside the level below"))
                 });
-                let children = children.collect::<io::Result<Vec<_>>>()?;
+                let children = children.collect::<Result<Vec<_>>>()?;
                 keys.push(children.first().map(|(key, _)| *key).unwrap_or_default());
                 blocks.push(node_block(&children, level as u8 + 1, address, header)?);
                 next += 1;
@@ -142,7 +139,7 @@ fn header_bytes(header: &Header, address: u64, nritems: usize, level: u8) -> Vec
     out
 }
 
-fn leaf_block(items: &[Item], address: u64, header: &Header) -> io::Result<Vec<u8>> {
+fn leaf_block(items: &[Item], address: u64, header: &Header) -> Result<Vec<u8>> {
     let mut block = header_bytes(header, address, items.len(), 0);
     let mut end = LEAF_DATA;
     let mut data = Vec::with_capacity(items.len());
@@ -171,7 +168,7 @@ fn node_block(
     level: u8,
     address: u64,
     header: &Header,
-) -> io::Result<Vec<u8>> {
+) -> Result<Vec<u8>> {
     let mut block = header_bytes(header, address, children.len(), level);
     for (key, pointer) in children {
         key.encode(&mut block);
@@ -187,7 +184,7 @@ fn node_block(
 }
 
 /// Store a block's CRC-32C over everything after the checksum field.
-pub fn seal(block: &mut [u8]) -> io::Result<()> {
+pub fn seal(block: &mut [u8]) -> Result<()> {
     let sum = crc32c::checksum(block.get(32..).ok_or_else(|| invalid("short block"))?);
     place(block, 0, &[0; 32])?;
     place(block, 0, &sum.to_le_bytes())

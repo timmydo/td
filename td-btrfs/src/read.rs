@@ -10,137 +10,8 @@ use std::path::Path;
 use crate::crc32c;
 use crate::format::*;
 
-/// Incompatible features the reader understands.
-const KNOWN_INCOMPAT: u64 = INCOMPAT | (1 << 1); // DEFAULT_SUBVOL
-const KNOWN_COMPAT_RO: u64 = COMPAT_RO;
-pub const TREE_LOG: u64 = -6i64 as u64;
-pub const TREE_LOG_FIXUP: u64 = -7i64 as u64;
-
-#[derive(Clone, Debug)]
-pub struct Super {
-    pub fsid: [u8; 16],
-    pub bytenr: u64,
-    pub flags: u64,
-    pub generation: u64,
-    pub root: u64,
-    pub chunk_root: u64,
-    pub log_root: u64,
-    pub total_bytes: u64,
-    pub bytes_used: u64,
-    pub root_dir: u64,
-    pub num_devices: u64,
-    pub sectorsize: u32,
-    pub nodesize: u32,
-    pub chunk_root_generation: u64,
-    pub compat_ro: u64,
-    pub incompat: u64,
-    pub csum_type: u16,
-    pub root_level: u8,
-    pub chunk_root_level: u8,
-    pub log_root_level: u8,
-    pub dev_total_bytes: u64,
-    pub dev_bytes_used: u64,
-    pub devid: u64,
-    pub dev_uuid: [u8; 16],
-    pub dev_fsid: [u8; 16],
-    pub label: Vec<u8>,
-    pub uuid_tree_generation: u64,
-    pub sys_chunks: Vec<Chunk>,
-}
-
-impl Super {
-    /// Parse and verify one superblock copy read from `offset`.
-    pub fn parse(raw: &[u8], offset: u64) -> io::Result<Self> {
-        if raw.len() != SUPER_SIZE {
-            return Err(invalid("short superblock"));
-        }
-        if bytes::<8>(raw, 64)? != *SUPER_MAGIC {
-            return Err(invalid(format!("no Btrfs superblock at byte {offset}")));
-        }
-        let csum_type = get16(raw, 196)?;
-        if csum_type != 0 {
-            return Err(invalid(format!("checksum type {csum_type} is not crc32c")));
-        }
-        if get32(raw, 0)? != crc32c::checksum(slice(raw, 32, SUPER_SIZE - 32)?) {
-            return Err(invalid(format!(
-                "superblock at byte {offset} fails its checksum"
-            )));
-        }
-        let label = slice(raw, 299, 256)?;
-        let label = label.split(|byte| *byte == 0).next().unwrap_or_default();
-        let sys_size = get32(raw, 160)? as usize;
-        if sys_size > 2048 {
-            return Err(invalid("system chunk array overflows the superblock"));
-        }
-        let sys = slice(raw, crate::mkfs::SYS_CHUNK_ARRAY, sys_size)?;
-        let mut sys_chunks = Vec::new();
-        let mut at = 0;
-        while at < sys.len() {
-            let key = Key::decode(sys, at)?;
-            if key.kind != CHUNK_ITEM {
-                return Err(invalid("system chunk array holds a non-chunk key"));
-            }
-            let (chunk, len) = Chunk::decode(key.offset, sys, at + 17)?;
-            sys_chunks.push(chunk);
-            at += 17 + len;
-        }
-        let sb = Self {
-            fsid: bytes(raw, 32)?,
-            bytenr: get64(raw, 48)?,
-            flags: get64(raw, 56)?,
-            generation: get64(raw, 72)?,
-            root: get64(raw, 80)?,
-            chunk_root: get64(raw, 88)?,
-            log_root: get64(raw, 96)?,
-            total_bytes: get64(raw, 112)?,
-            bytes_used: get64(raw, 120)?,
-            root_dir: get64(raw, 128)?,
-            num_devices: get64(raw, 136)?,
-            sectorsize: get32(raw, 144)?,
-            nodesize: get32(raw, 148)?,
-            chunk_root_generation: get64(raw, 164)?,
-            compat_ro: get64(raw, 180)?,
-            incompat: get64(raw, 188)?,
-            csum_type,
-            root_level: get8(raw, 198)?,
-            chunk_root_level: get8(raw, 199)?,
-            log_root_level: get8(raw, 200)?,
-            devid: get64(raw, 201)?,
-            dev_total_bytes: get64(raw, 209)?,
-            dev_bytes_used: get64(raw, 217)?,
-            dev_uuid: bytes(raw, 201 + 66)?,
-            dev_fsid: bytes(raw, 201 + 82)?,
-            label: label.to_vec(),
-            uuid_tree_generation: get64(raw, 563)?,
-            sys_chunks,
-        };
-        if sb.bytenr != offset {
-            return Err(invalid(format!(
-                "superblock at byte {offset} records byte {}",
-                sb.bytenr
-            )));
-        }
-        if sb.nodesize != NODESIZE || sb.sectorsize != SECTORSIZE {
-            return Err(invalid(format!(
-                "nodesize {} / sectorsize {} are not td's {NODESIZE} / {SECTORSIZE}",
-                sb.nodesize, sb.sectorsize
-            )));
-        }
-        if sb.num_devices != 1 || sb.devid != 1 {
-            return Err(invalid("only single-device filesystems are supported"));
-        }
-        if sb.incompat & !KNOWN_INCOMPAT != 0 || sb.compat_ro & !KNOWN_COMPAT_RO != 0 {
-            return Err(invalid(format!(
-                "unsupported features: incompat {:#x}, compat_ro {:#x}",
-                sb.incompat, sb.compat_ro
-            )));
-        }
-        if sb.dev_fsid != sb.fsid {
-            return Err(invalid("the device item names another filesystem"));
-        }
-        Ok(sb)
-    }
-}
+pub use crate::fstree::ReadItem;
+pub use td_btrfs_format::superblock::{Super, TREE_LOG, TREE_LOG_FIXUP};
 
 /// One verified tree block.
 #[derive(Clone, Debug)]
@@ -151,14 +22,6 @@ pub struct Block {
     pub level: u8,
     pub nritems: usize,
     pub chunk_tree_uuid: [u8; 16],
-}
-
-/// An item as read, with the leaf holding it.
-#[derive(Clone, Debug)]
-pub struct ReadItem {
-    pub key: Key,
-    pub data: Vec<u8>,
-    pub leaf: u64,
 }
 
 /// A tree block visited by a walk.
@@ -194,7 +57,7 @@ impl Volume {
         let size = device_size(&file)?;
         let mut raw = vec![0u8; SUPER_SIZE];
         file.read_exact_at(&mut raw, SUPER_OFFSET)?;
-        let sb = Super::parse(&raw, SUPER_OFFSET)?;
+        let sb = Super::parse(&raw, SUPER_OFFSET).map_err(format_error)?;
         if sb.total_bytes > size || sb.dev_total_bytes > size {
             return Err(invalid(format!(
                 "the filesystem records {} bytes but the device has {size}",
@@ -229,7 +92,8 @@ impl Volume {
         let mut chunks = Vec::new();
         for item in &items {
             if item.key.kind == CHUNK_ITEM {
-                let (chunk, len) = Chunk::decode(item.key.offset, &item.data, 0)?;
+                let (chunk, len) =
+                    Chunk::decode(item.key.offset, &item.data, 0).map_err(format_error)?;
                 if len != item.data.len() {
                     return Err(invalid(format!(
                         "chunk item {} has trailing bytes",
@@ -348,8 +212,10 @@ impl Volume {
         let copies = self.read_copies(logical, NODESIZE as usize)?;
         let mut first: Option<Vec<u8>> = None;
         for (index, copy) in copies.into_iter().enumerate() {
-            let sum = get32(&copy, 0)?;
-            if sum != crc32c::checksum(slice(&copy, 32, NODESIZE as usize - 32)?) {
+            let sum = get32(&copy, 0).map_err(format_error)?;
+            if sum
+                != crc32c::checksum(slice(&copy, 32, NODESIZE as usize - 32).map_err(format_error)?)
+            {
                 return Err(invalid(format!(
                     "tree block {logical} copy {index} fails its checksum"
                 )));
@@ -363,27 +229,27 @@ impl Volume {
             }
         }
         let raw = first.ok_or_else(|| invalid("no copy read"))?;
-        if get64(&raw, 48)? != logical {
+        if get64(&raw, 48).map_err(format_error)? != logical {
             return Err(invalid(format!(
                 "tree block {logical} records another address"
             )));
         }
-        if bytes::<16>(&raw, 32)? != self.sb.fsid {
+        if bytes::<16>(&raw, 32).map_err(format_error)? != self.sb.fsid {
             return Err(invalid(format!(
                 "tree block {logical} belongs to another filesystem"
             )));
         }
-        let chunk_tree_uuid = bytes::<16>(&raw, 64)?;
+        let chunk_tree_uuid = bytes::<16>(&raw, 64).map_err(format_error)?;
         if self.chunk_tree_uuid != [0; 16] && chunk_tree_uuid != self.chunk_tree_uuid {
             return Err(invalid(format!(
                 "tree block {logical} names another chunk tree"
             )));
         }
-        let level = get8(&raw, 100)?;
-        let nritems = get32(&raw, 96)? as usize;
+        let level = get8(&raw, 100).map_err(format_error)?;
+        let nritems = get32(&raw, 96).map_err(format_error)? as usize;
         Ok(Block {
-            generation: get64(&raw, 80)?,
-            owner: get64(&raw, 88)?,
+            generation: get64(&raw, 80).map_err(format_error)?,
+            owner: get64(&raw, 88).map_err(format_error)?,
             level,
             nritems,
             chunk_tree_uuid,
@@ -465,9 +331,9 @@ impl Volume {
             let mut previous: Option<Key> = None;
             for index in 0..block.nritems {
                 let at = HEADER_SIZE + index * ITEM_SIZE;
-                let key = Key::decode(&block.bytes, at)?;
-                let offset = get32(&block.bytes, at + 17)? as usize;
-                let size = get32(&block.bytes, at + 21)? as usize;
+                let key = Key::decode(&block.bytes, at).map_err(format_error)?;
+                let offset = get32(&block.bytes, at + 17).map_err(format_error)? as usize;
+                let size = get32(&block.bytes, at + 21).map_err(format_error)? as usize;
                 if previous.is_some_and(|previous| previous >= key) || !in_bounds(key) {
                     return Err(invalid(format!(
                         "{what} keys are out of order at item {index}"
@@ -480,7 +346,9 @@ impl Volume {
                 previous = Some(key);
                 items.push(ReadItem {
                     key,
-                    data: slice(&block.bytes, HEADER_SIZE + offset, size)?.to_vec(),
+                    data: slice(&block.bytes, HEADER_SIZE + offset, size)
+                        .map_err(format_error)?
+                        .to_vec(),
                     leaf: address,
                 });
             }
@@ -500,11 +368,11 @@ impl Volume {
         let mut children = Vec::with_capacity(block.nritems);
         for index in 0..block.nritems {
             let at = HEADER_SIZE + index * KEY_PTR_SIZE;
-            let key = Key::decode(&block.bytes, at)?;
+            let key = Key::decode(&block.bytes, at).map_err(format_error)?;
             children.push((
                 key,
-                get64(&block.bytes, at + 17)?,
-                get64(&block.bytes, at + 25)?,
+                get64(&block.bytes, at + 17).map_err(format_error)?,
+                get64(&block.bytes, at + 25).map_err(format_error)?,
             ));
         }
         for (index, (key, pointer, child_generation)) in children.iter().enumerate() {
@@ -572,7 +440,12 @@ pub fn roots(items: &[ReadItem]) -> io::Result<Vec<(u64, Root)>> {
     items
         .iter()
         .filter(|item| item.key.kind == ROOT_ITEM)
-        .map(|item| Ok((item.key.objectid, Root::decode(&item.data)?)))
+        .map(|item| {
+            Ok((
+                item.key.objectid,
+                Root::decode(&item.data).map_err(format_error)?,
+            ))
+        })
         .collect()
 }
 

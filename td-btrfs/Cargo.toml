@@ -3,12 +3,15 @@ name = "td-btrfs"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "td's std-only Btrfs image writer and reader: mkfs.btrfs --rootdir/--subvol, and the offline check and restore its tests use"
+description = "td's Btrfs image writer and reader: mkfs.btrfs --rootdir/--subvol, and the offline check and restore its tests use"
 
 [package.metadata.td-gate]
 clippy-all-targets = true
 
 [workspace]
+
+[dependencies]
+td-btrfs-format = { path = "../td-btrfs-format" }
 
 [dev-dependencies]
 td-fs = { path = "../td-fs" }
