@@ -317,3 +317,175 @@ fn blend_reciprocal_matches_integer_division() {
         }
     }
 }
+
+mod scene_plan {
+    use super::*;
+    use crate::scene::{Layer, PlanError, Rect, Scene, Step};
+
+    const DAMAGE: Rect = Rect {
+        x: 1,
+        y: 1,
+        width: 64,
+        height: 2,
+    };
+    const SOURCE: Target = Target {
+        base: 0x2_0000_0000,
+        pitch: 288,
+        ..SURFACE
+    };
+    const LOWER: Layer = Layer {
+        source: SOURCE,
+        x: -2,
+        y: -1,
+        mode: Blit::Copy,
+    };
+    const TOP: Layer = Layer {
+        x: 63,
+        y: 2,
+        mode: Blit::Over,
+        ..LOWER
+    };
+    const SCENE: Scene = Scene {
+        chip: Chip::Gfx1103,
+        programs: PROGRAM,
+        output: SURFACE,
+        background: [1, 2, 3],
+    };
+
+    #[test]
+    fn both_origins_follow_clipping_without_changing_the_stride() {
+        for &chip in CHIPS {
+            let scene = Scene { chip, ..SCENE };
+            let mut storage = [const { Step::Unused }; 3];
+            let steps = scene.plan(DAMAGE, &[LOWER, TOP], &mut storage).unwrap();
+            assert_eq!(steps.len(), 3);
+            assert!(matches!(&steps[0],Step::Fill(job)
+                if job.commands[18]==SURFACE.base as u32+324
+                && job.commands[20..23]==[0x010203,320,64] && job.commands[25]==2));
+            assert!(matches!(&steps[1],Step::Copy(job)
+                if job.commands[2]==(PROGRAM>>8)as u32+1
+                && job.commands[18..25]==[SURFACE.base as u32+324,0x4567,588,2,320,288,62]
+                && job.commands[26..28]==[2,1]));
+            assert!(matches!(&steps[2],Step::Over(job)
+                if job.commands[2]==(PROGRAM>>8)as u32+2
+                && job.commands[18..25]==[SURFACE.base as u32+892,0x4567,0,2,320,288,2]
+                && job.commands[26..28]==[1,1]));
+        }
+    }
+
+    #[test]
+    fn opaque_coverage_elides_the_clear_and_hidden_layers_only() {
+        let cover = Layer {
+            x: 0,
+            y: 0,
+            ..LOWER
+        };
+        let lower_cover = Layer {
+            x: 1,
+            y: 1,
+            ..cover
+        };
+        let mut storage = [const { Step::Unused }; 3];
+        SCENE.plan(DAMAGE, &[LOWER, TOP], &mut storage).unwrap();
+        let steps = SCENE
+            .plan(DAMAGE, &[LOWER, lower_cover, cover, TOP], &mut storage)
+            .unwrap();
+        assert!(matches!(steps, [Step::Copy(job), Step::Over(_)]
+            if job.commands[20..25] == [292, 2, 320, 288, 64]
+            && job.commands[26..28] == [2, 2]));
+        let translucent = Layer {
+            mode: Blit::Over,
+            ..cover
+        };
+        assert_eq!(
+            SCENE
+                .plan(DAMAGE, &[LOWER, translucent], &mut storage[..2])
+                .unwrap_err(),
+            PlanError::Capacity
+        );
+        assert!(matches!(
+            SCENE.plan(DAMAGE, &[translucent], &mut storage).unwrap(),
+            [Step::Fill(_), Step::Over(_)]
+        ));
+    }
+
+    #[test]
+    fn empty_and_offscreen_regions_do_not_displace_visible_work() {
+        assert_eq!(
+            SCENE.plan(DAMAGE, &[], &mut []).unwrap_err(),
+            PlanError::Capacity
+        );
+        for damage in [
+            Rect { width: 0, ..DAMAGE },
+            Rect {
+                x: i32::MAX,
+                ..DAMAGE
+            },
+            Rect {
+                y: i32::MIN,
+                ..DAMAGE
+            },
+            Rect { x: 65, ..DAMAGE },
+        ] {
+            assert!(SCENE.plan(damage, &[LOWER], &mut []).unwrap().is_empty());
+        }
+        let mut storage = [Step::Unused];
+        let edge = Rect {
+            x: 64,
+            y: 2,
+            ..DAMAGE
+        };
+        let cover = Layer {
+            x: 0,
+            y: 0,
+            ..LOWER
+        };
+        assert!(
+            matches!(SCENE.plan(edge,&[cover],&mut storage).unwrap(),[Step::Copy(job)]
+            if job.commands[20..25]==[832,2,320,288,1] && job.commands[26..28]==[1,1])
+        );
+        let layers = [Layer { x: i32::MAX, ..TOP }, Layer { y: i32::MIN, ..TOP }];
+        let damage = Rect {
+            x: -5,
+            y: -4,
+            width: 6,
+            height: 5,
+        };
+        assert!(
+            matches!(SCENE.plan(damage,&layers,&mut storage).unwrap(),[Step::Fill(job)]
+            if job.commands[18]==SURFACE.base as u32 && job.commands[22]==1 && job.commands[25]==1)
+        );
+    }
+
+    #[test]
+    fn planning_rejects_aliases_even_outside_the_clipped_views() {
+        for base in [SURFACE.base - 896, PROGRAM + 256, PROGRAM + 764] {
+            let bad = Layer {
+                source: Target { base, ..SOURCE },
+                ..LOWER
+            };
+            let mut storage = [const { Step::Unused }; 3];
+            assert_eq!(
+                SCENE.plan(DAMAGE, &[LOWER, bad], &mut storage).unwrap_err(),
+                PlanError::Invalid(Error::Overlap)
+            );
+            assert!(storage.iter().all(|slot| matches!(slot, Step::Unused)));
+        }
+        let scene = Scene {
+            programs: SURFACE.base - 512,
+            ..SCENE
+        };
+        assert_eq!(
+            scene.plan(DAMAGE, &[], &mut [Step::Unused]).unwrap_err(),
+            PlanError::Invalid(Error::Overlap)
+        );
+        let scene = Scene {
+            programs: (1 << 47) - 512,
+            ..SCENE
+        };
+        assert_eq!(
+            scene.plan(DAMAGE, &[], &mut [Step::Unused]).unwrap_err(),
+            PlanError::Invalid(Error::Address)
+        );
+    }
+}

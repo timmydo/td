@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod frames;
+pub mod scene;
 mod wave32;
 
 /// GC IP version from the device, distinct from the compiler's gfx number.

@@ -98,6 +98,30 @@ Before enabling live composition, compare against recorded hardware
 packets and run the fixed-scene selftest on both targets. A word
 comparison or a CPU model of the lane addresses cannot certify execution.
 
+## Linear scene planning
+
+`scene::Scene::plan` encodes one damaged rectangle into caller-owned
+scratch. The caller supplies the union of all damage owed by that
+particular output slot, including changes made during CPU fallback.
+Use the whole output for a new or invalidated slot. Layers run from
+bottom to top, already cropped, unscaled and with pixel alpha applied.
+Resolve busy client fences to the previous stable content before
+planning. Keep all referenced storage alive through retirement.
+
+Clip damage to output bounds, then each layer to damage, retaining
+both original pitches. A copy covering the entire clipped damage
+replaces the background clear and all earlier layers. A blend never
+does. Validate the full spans of visible inputs and output against
+each other and the three consecutive program slots before encoding.
+Read-only inputs may alias one another. Only the returned prefix
+describes work. Empty damage needs no dispatch. Insufficient space
+or invalid geometry requires CPU fallback.
+
+Each step is a separate dispatch fragment. The submitter must order
+them and make previous stores visible to subsequent loads before
+reporting a final fence to the ownership tracker. The planner does
+not authorize client memory, construct barriers or present a frame.
+
 ## Output ownership
 
 `frames::Frames` models two private scanout slots and at most one GPU

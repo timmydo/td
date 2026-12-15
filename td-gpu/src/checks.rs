@@ -176,6 +176,7 @@ mod confinement {
             "main.rs",
             "sys.rs",
             "wave32.rs",
+            "scene.rs",
             "frames.rs",
             "tests.rs",
             "checks.rs",
@@ -198,6 +199,7 @@ mod confinement {
             (include_str!("main.rs"), "#![deny(unsafe_code)]"),
             (include_str!("lib.rs"), "#![forbid(unsafe_code)]"),
             (include_str!("wave32.rs"), ""),
+            (include_str!("scene.rs"), ""),
             (include_str!("frames.rs"), ""),
             (include_str!("sys.rs"), ""),
         ] {
