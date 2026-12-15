@@ -126,10 +126,18 @@ Read-only inputs may alias one another. Only the returned prefix
 describes work. Empty damage needs no dispatch. Insufficient space
 or invalid geometry requires CPU fallback.
 
-Each step is a separate dispatch fragment. The submitter must order
-them and make previous stores visible to subsequent loads before
-reporting a final fence to the ownership tracker. The planner does
-not authorize client memory, construct barriers or present a frame.
+Each step is a separate dispatch fragment. `batch::encode` packs the
+plan into caller storage with one preamble and a trailing type-3 NOP
+to pad the IB to a 256-byte multiple within the 20-bit dword limit.
+Only submit the returned nonempty prefix, with
+resident code and data independent of command storage. Use one
+kernel acquire before the IB and one release and fence after it.
+Between dispatches on either supported MEC, EVENT_WRITE requests
+CS_PARTIAL_FLUSH (index 4 with offload) before ACQUIRE_MEM invalidates
+vector L0 and L1 across the full range. The global loads and stores
+share L2. See AMD PAL's `gfx9CmdUtil.cpp` (BuildNonSampleEventWrite)
+and the Linux amdgpu `nvd.h` GCR fields. The planner and encoder do
+not authorize client memory or present a frame.
 
 ## Output ownership
 

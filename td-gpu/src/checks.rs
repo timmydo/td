@@ -178,6 +178,7 @@ mod confinement {
             "wave32.rs",
             "scene.rs",
             "frames.rs",
+            "batch.rs",
             "tests.rs",
             "checks.rs",
             "model.rs",
@@ -202,6 +203,7 @@ mod confinement {
             (include_str!("wave32.rs"), ""),
             (include_str!("scene.rs"), ""),
             (include_str!("frames.rs"), ""),
+            (include_str!("batch.rs"), ""),
             (include_str!("sys.rs"), ""),
         ] {
             let code = compact(file);
