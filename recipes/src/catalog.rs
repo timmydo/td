@@ -766,6 +766,7 @@ mod tests {
                 "td-sandbox",
                 "td-secret",
                 "td-setup",
+                "td-setup-model",
                 "td-software",
                 "td-software-model",
                 "td-source-scan",

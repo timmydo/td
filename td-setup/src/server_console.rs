@@ -1,6 +1,7 @@
 //! Fresh server installation on the local console. The broker hands the
 //! unprivileged wizard its service socket and an already-open console.
-use crate::service::{Answer, Ending, Service, Stage, Standing};
+use crate::outcome::Ending;
+use crate::service::{Answer, Service, Stage, Standing};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::fd::AsFd;

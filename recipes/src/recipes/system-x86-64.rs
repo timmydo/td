@@ -1626,7 +1626,7 @@ const APPLICATIONS_ON_DEMAND: &str = "/run/td-applications-on-demand";
 /// (applications/updates.md#flathub-applications): td-net reads it, root-owned,
 /// when no VM bridge gave one.
 const BOOT_FEED: &str = td_engine::flathub_app::BOOT_FEED;
-/// td-setup's smallest supported page (td-setup/src/lib.rs).
+/// td-setup's smallest supported page (td-setup-model/src/lib.rs).
 const SETUP_MIN_WIDTH: u16 = 752;
 const SETUP_MIN_HEIGHT: u16 = 480;
 
@@ -10506,12 +10506,12 @@ mod tests {
         let parked = profile.find(&park).unwrap();
         assert!(parked > profile.find(GREETER_MARKER).unwrap());
         assert!(parked < profile.find(AUTOTEST_CMDLINE_TOKEN).unwrap());
-        let pages = include_str!("../../../td-setup/src/lib.rs");
+        let pages = include_str!("../../../td-setup-model/src/lib.rs");
         assert!(pages.contains(&format!(
-            "pub(crate) const MIN_PAGE_WIDTH: usize = {SETUP_MIN_WIDTH};"
+            "pub const MIN_PAGE_WIDTH: usize = {SETUP_MIN_WIDTH};"
         )));
         assert!(pages.contains(&format!(
-            "pub(crate) const MIN_PAGE_HEIGHT: usize = {SETUP_MIN_HEIGHT};"
+            "pub const MIN_PAGE_HEIGHT: usize = {SETUP_MIN_HEIGHT};"
         )));
     }
 

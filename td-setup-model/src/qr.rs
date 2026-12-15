@@ -5,10 +5,12 @@
 //! its 22 data codewords. The scanned text is the digits alone, the keyslot
 //! passphrase stock cryptsetup takes.
 //!
-//! Std-only and fixed to that one symbol, so there is no version, mode or
+//! Fixed to that one symbol, so there is no version, mode or
 //! block-interleaving choice to get wrong. The mask is chosen by the
 //! standard's penalty score. Every buffer that holds the digits' bits is
 //! sized once and zeroed when done, as the key's own buffers are.
+
+use td_std::{vec, vec::Vec};
 
 /// Modules per side.
 pub const SIZE: usize = 25;
@@ -37,7 +39,7 @@ impl Drop for Code {
 
 fn wipe<T: Copy + Default>(values: &mut [T]) {
     values.fill(T::default());
-    std::hint::black_box(values);
+    core::hint::black_box(values);
 }
 
 impl Code {
@@ -68,7 +70,7 @@ fn with_mask(digits: &[u8], mask: u8) -> Option<Code> {
 fn finish(mut grid: Grid, mask: u8) -> Code {
     grid.mask(mask);
     Code {
-        dark: std::mem::take(&mut grid.dark),
+        dark: core::mem::take(&mut grid.dark),
     }
 }
 
@@ -115,7 +117,7 @@ fn data_codewords(digits: &[u8]) -> Option<Vec<u8>> {
         bits.push(*pad, 8);
     }
     let complete = bits.len == capacity;
-    complete.then(|| std::mem::take(&mut bits.bytes))
+    complete.then(|| core::mem::take(&mut bits.bytes))
 }
 
 /// Allocated for exactly the data codewords, so pushing never leaves a

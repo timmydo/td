@@ -19,9 +19,28 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-#[test]
-fn source_inventory_and_toolkit_access_are_closed() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+const HOST: &[&str] = &[
+    "evidence.rs",
+    "lib.rs",
+    "main.rs",
+    "recovery.rs",
+    "server_console.rs",
+    "service.rs",
+    "window.rs",
+];
+const MODEL: &[&str] = &[
+    "destination.rs",
+    "lib.rs",
+    "listbox.rs",
+    "nav.rs",
+    "outcome.rs",
+    "qr.rs",
+    "review.rs",
+    "settings.rs",
+    "welcome.rs",
+];
+
+fn check_sources(root: &Path, files: &[&str], model: bool) {
     assert!(!root.join("build.rs").exists(), "no build script");
     // The crate root forbids unsafe for the whole crate.
     assert!(
@@ -30,27 +49,8 @@ fn source_inventory_and_toolkit_access_are_closed() {
             .contains("#![forbid(unsafe_code)]"),
         "crate root forbids unsafe"
     );
-    let expected: BTreeSet<String> = [
-        "destination.rs",
-        "evidence.rs",
-        "lib.rs",
-        "listbox.rs",
-        "main.rs",
-        "nav.rs",
-        "outcome.rs",
-        "qr.rs",
-        "recovery.rs",
-        "review.rs",
-        "server_console.rs",
-        "service.rs",
-        "settings.rs",
-        "welcome.rs",
-        "window.rs",
-    ]
-    .iter()
-    .map(|name| name.to_string())
-    .collect();
-    let mut actual = BTreeSet::new();
+    let expected: BTreeSet<String> = files.iter().map(|name| name.to_string()).collect();
+    let mut actual: BTreeSet<String> = BTreeSet::new();
     for entry in std::fs::read_dir(root.join("src")).unwrap() {
         let entry = entry.unwrap();
         assert!(entry.file_type().unwrap().is_file(), "no nested source");
@@ -75,43 +75,11 @@ fn source_inventory_and_toolkit_access_are_closed() {
         actual.insert(name);
     }
     assert_eq!(actual, expected, "unexpected or missing source file");
-    let installer = std::fs::read_to_string(root.join("../td-install/src/lib.rs")).unwrap();
-    let active: Vec<_> = installer
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with("//"))
-        .collect();
-    assert_eq!(
-        active,
-        [
-            "#![forbid(unsafe_code)]",
-            "pub use td_install_plan::{installation_plan, installation_protocol};",
-            "pub mod server_access;",
-            "#[path = \"../../td-fs/src/real_file.rs\"]",
-            "#[allow(dead_code)]",
-            "mod td_fs;"
-        ],
-        "installer library source or API grew"
-    );
-    for name in [
-        "destination.rs",
-        "evidence.rs",
-        "lib.rs",
-        "listbox.rs",
-        "main.rs",
-        "nav.rs",
-        "outcome.rs",
-        "qr.rs",
-        "recovery.rs",
-        "review.rs",
-        "server_console.rs",
-        "service.rs",
-        "settings.rs",
-        "welcome.rs",
-        "window.rs",
-    ] {
+    for &name in files {
         let text = std::fs::read_to_string(root.join("src").join(name)).unwrap();
-        let allowed = if matches!(name, "destination.rs" | "review.rs" | "window.rs") {
+        let allowed = if model && matches!(name, "destination.rs" | "review.rs") {
+            text.replace("td_install_plan::installation_plan::", "")
+        } else if name == "window.rs" {
             text.replace("td_install::installation_plan::", "")
         } else if name == "server_console.rs" {
             text.replace("td_install::installation_plan::", "")
@@ -119,7 +87,7 @@ fn source_inventory_and_toolkit_access_are_closed() {
         } else if name == "service.rs" {
             text.replace("td_install::installation_plan::", "")
                 .replace("td_install::installation_protocol::", "")
-        } else if name == "lib.rs" {
+        } else if !model && name == "lib.rs" {
             text.replacen(
                 "use td_install::installation_plan::{Basis, Destination, DestinationObservation, Plan, Settings};",
                 "",
@@ -152,13 +120,39 @@ fn source_inventory_and_toolkit_access_are_closed() {
             "{name} mounts outside source"
         );
     }
+}
+
+#[test]
+fn source_inventory_and_toolkit_access_are_closed() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let model = root.join("../td-setup-model");
+    check_sources(root, HOST, false);
+    check_sources(&model, MODEL, true);
+    let installer = std::fs::read_to_string(root.join("../td-install/src/lib.rs")).unwrap();
+    let active: Vec<_> = installer
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("//"))
+        .collect();
+    assert_eq!(
+        active,
+        [
+            "#![forbid(unsafe_code)]",
+            "pub use td_install_plan::{installation_plan, installation_protocol};",
+            "pub mod server_access;",
+            "#[path = \"../../td-fs/src/real_file.rs\"]",
+            "#[allow(dead_code)]",
+            "mod td_fs;"
+        ],
+        "installer library source or API grew"
+    );
     let recovery = std::fs::read_to_string(root.join("src/recovery.rs")).unwrap();
     assert!(recovery.contains("use td_protector::recovery::{"));
     assert!(!recovery.contains("generate"), "td-setup draws no key");
-    // The QR encoder is pure std arithmetic over the digits it is lent:
-    // it imports nothing, so it reaches no file, socket or log.
-    let qr = std::fs::read_to_string(root.join("src/qr.rs")).unwrap();
+    // Only the vector type and macro enter the QR encoder.
+    let qr = std::fs::read_to_string(model.join("src/qr.rs")).unwrap();
     let qr = production(&qr).unwrap();
+    let qr = qr.replacen("use td_std::{vec, vec::Vec};", "", 1);
     assert!(!qr.contains("use ") && !qr.contains("std::fs") && !qr.contains("td_"));
     assert!(!qr.contains("print") && !qr.contains("std::io"));
     // The client boundary is real: `window` names both the transport and the
@@ -340,7 +334,10 @@ fn the_client_guard_refuses_grouped_imports_aliases_and_reexports() {
 #[test]
 fn only_the_evidence_reads_the_command_line() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    for entry in std::fs::read_dir(root.join("src")).unwrap() {
+    for entry in std::fs::read_dir(root.join("src"))
+        .unwrap()
+        .chain(std::fs::read_dir(root.join("../td-setup-model/src")).unwrap())
+    {
         let entry = entry.unwrap();
         let name = entry.file_name().into_string().unwrap();
         let text = std::fs::read_to_string(entry.path()).unwrap();

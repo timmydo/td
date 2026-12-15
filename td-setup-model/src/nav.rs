@@ -9,9 +9,11 @@
 //! next page puts the other kind, so a double click cannot take a step
 //! and then its opposite.
 
-use td_ui::chrome::{Button, Status, BUTTON_MARGIN};
-use td_ui::raster::{Draw, Rect, Surface};
-use td_ui::CELL_WIDTH;
+use td_std::prelude::*;
+
+use td_font::prose::CELL_WIDTH;
+use td_widgets::chrome::{Button, Status, BUTTON_MARGIN};
+use td_widgets::raster::{Draw, Rect, Surface};
 
 /// A step slot; the page maps it to its action (R or Return on welcome).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -137,8 +139,8 @@ fn centred(label: &str) -> String {
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
-    use td_ui::chrome::DISABLED as DISABLED_INK;
-    use td_ui::raster::{Primitive, Scale, INK, PAPER, SELECTED};
+    use td_widgets::chrome::DISABLED as DISABLED_INK;
+    use td_widgets::raster::{Primitive, Scale, INK, PAPER, SELECTED};
 
     fn surface(scale: u8) -> Surface {
         let s = usize::from(scale);

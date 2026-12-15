@@ -1,12 +1,14 @@
 //! Pure review of one immutable installation proposal. The service must
 //! authenticate the source, hold the disk claim and obtain trusted consent.
 
-use td_install::installation_plan::{Basis, Plan, Storage};
-use td_ui::chrome::{Block, Status, BLOCK_SCALARS, ROW};
-use td_ui::raster::{
+use td_std::prelude::*;
+
+use td_font::prose::{CELL_HEIGHT, CELL_WIDTH};
+use td_install_plan::installation_plan::{Basis, Plan, Storage};
+use td_widgets::chrome::{Block, Status, BLOCK_SCALARS, ROW};
+use td_widgets::raster::{
     text_run, Composition, Draw, GlyphStyle, Primitive, Rect, Surface, CHROME, INK,
 };
-use td_ui::{CELL_HEIGHT, CELL_WIDTH};
 
 use crate::destination::{push_identity_lines, push_lines_with, safe_label};
 
@@ -123,7 +125,7 @@ const fn notice_top(rows: usize) -> usize {
 /// Pushes `paragraph` after a blank line, word-wrapped to `columns`.
 fn push_paragraph(lines: &mut Vec<String>, paragraph: &str, columns: usize) {
     lines.push(String::new());
-    lines.extend(td_ui::text::wrap(paragraph, columns));
+    lines.extend(td_widgets::text::wrap(paragraph, columns));
 }
 
 /// Which fixed disclosure set a review shows: the plan's storage, and
@@ -234,7 +236,7 @@ impl ReviewPage {
         let columns = body
             .columns()
             .min((BLOCK_SCALARS - (BODY_ROWS - 1)) / BODY_ROWS);
-        let preserve = plan.mode() == td_install::installation_plan::Mode::Preserve;
+        let preserve = plan.mode() == td_install_plan::installation_plan::Mode::Preserve;
         let disclosure = Disclosure::of(plan.storage(), plan.basis());
         let mut lines = Vec::new();
         push_identity_lines(plan.destination(), columns, &mut lines);
@@ -258,7 +260,7 @@ impl ReviewPage {
             ),
             (storage_line(disclosure), "| Storage: "),
             (
-                if plan.mode() == td_install::installation_plan::Mode::Preserve {
+                if plan.mode() == td_install_plan::installation_plan::Mode::Preserve {
                     "Mode: reinstall system, keep personal files".into()
                 } else {
                     basis_line(plan.basis())
@@ -268,7 +270,7 @@ impl ReviewPage {
         ] {
             push_lines_with(&mut lines, &line, columns, continuation);
         }
-        let paragraphs = if plan.mode() == td_install::installation_plan::Mode::Preserve {
+        let paragraphs = if plan.mode() == td_install_plan::installation_plan::Mode::Preserve {
             if plan.storage() == Storage::DeviceBound {
                 &[
                     "Your personal files, account, login keys and Wi-Fi networks stay. Storage remains encrypted and your saved recovery key remains valid.",
@@ -288,7 +290,7 @@ impl ReviewPage {
             }
         };
         let wifi = match (plan.mode(), plan.storage()) {
-            (td_install::installation_plan::Mode::Preserve, _) => None,
+            (td_install_plan::installation_plan::Mode::Preserve, _) => None,
             (_, Storage::DeviceBound) => Some(WIFI_DEVICE_BOUND),
             (_, Storage::Unencrypted) => Some(WIFI_UNENCRYPTED),
         };
@@ -423,15 +425,15 @@ impl Composition for ReviewPage {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use td_install::installation_plan::{Destination, DestinationObservation, Settings};
-    use td_ui::raster::Scale;
+    use td_install_plan::installation_plan::{Destination, DestinationObservation, Settings};
+    use td_widgets::raster::Scale;
 
     #[test]
     fn a_notice_is_drawn_under_the_warnings_within_the_width() {
-        let surface = td_ui::raster::Surface::new(
+        let surface = td_widgets::raster::Surface::new(
             crate::MIN_PAGE_WIDTH,
             crate::MIN_PAGE_HEIGHT,
-            td_ui::raster::Scale::new(1).unwrap(),
+            td_widgets::raster::Scale::new(1).unwrap(),
         )
         .unwrap();
         let long: &'static str =

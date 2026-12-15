@@ -2,13 +2,15 @@
 //! installer service. A `Destination` admits wire fields only: rendering it
 //! here neither establishes eligibility nor authorizes a write.
 
+use td_std::prelude::*;
+
 use crate::listbox::{Choice, ListBox};
-use td_install::installation_plan::Destination;
-use td_ui::chrome::{Block, Status, BLOCK_SCALARS, ROW};
-use td_ui::raster::{
+use td_font::prose::{CELL_HEIGHT, CELL_WIDTH};
+use td_install_plan::installation_plan::Destination;
+use td_widgets::chrome::{Block, Status, BLOCK_SCALARS, ROW};
+use td_widgets::raster::{
     text_run, Composition, Draw, GlyphStyle, Primitive, Rect, Surface, CHROME, INK,
 };
-use td_ui::{CELL_HEIGHT, CELL_WIDTH};
 
 const INSET: usize = CELL_WIDTH;
 const LIST_TOP: usize = 4 * ROW;
@@ -393,7 +395,7 @@ pub(crate) fn push_lines_with(
     let mut used = 0;
     for ch in text.chars() {
         if used >= columns {
-            lines.push(std::mem::take(&mut line));
+            lines.push(core::mem::take(&mut line));
             line.push_str(continuation);
             used = continuation.chars().count();
         }
@@ -468,8 +470,8 @@ impl Composition for DestinationPage {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use td_install::installation_plan::DestinationObservation;
-    use td_ui::raster::Scale;
+    use td_install_plan::installation_plan::DestinationObservation;
+    use td_widgets::raster::Scale;
 
     fn surface() -> Surface {
         Surface::new(800, 600, Scale::new(1).unwrap()).unwrap()
@@ -585,11 +587,11 @@ mod tests {
             .unwrap()
             .detail_position()
             .1;
-        let font = td_ui::font::pinned().unwrap();
+        let font = td_widgets::font::pinned().unwrap();
         let mut pixels = vec![0; tile.width * tile.height * 4];
         for index in 0..count {
             let page = DestinationPage::new(tile, &disks, Some(0), index).unwrap();
-            td_ui::raster::Raster::new(&mut pixels, &font, tile, tile.width * 4)
+            td_widgets::raster::Raster::new(&mut pixels, &font, tile, tile.width * 4)
                 .unwrap()
                 .paint(&page, tile.bounds())
                 .unwrap();

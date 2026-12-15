@@ -16,6 +16,7 @@ pub fn recipe() -> Recipe {
     Recipe::rust("td-setup", "0.1.0")
         .local_source("td-setup")
         .local_source_trees(&[
+            "td-setup-model",
             "td-install",
             "td-install-plan",
             "td-fs",
@@ -61,6 +62,7 @@ mod tests {
         assert_eq!(
             recipe.local_source_trees,
             Some(vec![
+                "td-setup-model".into(),
                 "td-install".into(),
                 "td-install-plan".into(),
                 "td-fs".into(),
@@ -104,6 +106,7 @@ mod tests {
                 "td-alloc = { path = \"../td-alloc\" }",
                 "td-install = { path = \"../td-install\" }",
                 "td-protector = { path = \"../td-protector\" }",
+                "td-setup-model = { path = \"../td-setup-model\" }",
                 "td-ui = { path = \"../td-ui\" }",
                 "td-test-compositor = { path = \"../td-test-compositor\" }",
             ]

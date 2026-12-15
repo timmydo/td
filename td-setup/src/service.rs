@@ -27,28 +27,19 @@ use td_install::installation_protocol::{
 use crate::outcome;
 use crate::recovery::Key;
 
-/// How a complete installation's live session ends.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Ending {
-    Restart,
-    PowerOff,
+use crate::outcome::Ending;
+
+fn ending_wire(ending: Ending) -> protocol::Ending {
+    match ending {
+        Ending::Restart => protocol::Ending::Restart,
+        Ending::PowerOff => protocol::Ending::PowerOff,
+    }
 }
 
-impl Ending {
-    pub const ALL: &[Self] = &[Self::Restart, Self::PowerOff];
-
-    fn wire(self) -> protocol::Ending {
-        match self {
-            Self::Restart => protocol::Ending::Restart,
-            Self::PowerOff => protocol::Ending::PowerOff,
-        }
-    }
-
-    fn from_wire(ending: protocol::Ending) -> Self {
-        match ending {
-            protocol::Ending::Restart => Self::Restart,
-            protocol::Ending::PowerOff => Self::PowerOff,
-        }
+fn ending_from_wire(ending: protocol::Ending) -> Ending {
+    match ending {
+        protocol::Ending::Restart => Ending::Restart,
+        protocol::Ending::PowerOff => Ending::PowerOff,
     }
 }
 
@@ -231,7 +222,7 @@ impl Service {
     /// Asks the service to restart or power off the computer; it admits
     /// this only while the installation `nonce` names is complete.
     pub fn end(&mut self, nonce: [u8; 32], ending: Ending) -> Result<(), String> {
-        self.send(Request::End(ending.wire(), ReviewNonce::new(nonce)?))
+        self.send(Request::End(ending_wire(ending), ReviewNonce::new(nonce)?))
     }
 
     /// Asks for the recovery key of the installation `nonce` names; the
@@ -468,7 +459,7 @@ fn exchange(
         (Request::End(ending, nonce), Reply::Status(State::Complete(complete)))
             if complete == *nonce =>
         {
-            Ok(Answer::Ending(Ending::from_wire(*ending)))
+            Ok(Answer::Ending(ending_from_wire(*ending)))
         }
         (Request::End(..), Reply::Status(_)) => {
             Err("the installer service did not end the installation's session".into())

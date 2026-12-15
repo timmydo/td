@@ -2,12 +2,14 @@
 //! and the page that renders them. Drafts are bounded tokens; wire
 //! admission, policy checks, and catalog membership remain the service's.
 
+use td_std::prelude::*;
+
 use crate::listbox::{Choice, ListBox};
-use td_ui::chrome::{Field, Status, TextEntry, ROW};
-use td_ui::raster::{
+use td_font::prose::{CELL_HEIGHT, CELL_WIDTH};
+use td_widgets::chrome::{Field, Status, TextEntry, ROW};
+use td_widgets::raster::{
     text_run, Composition, Draw, GlyphStyle, Primitive, Rect, Surface, CHROME, INK,
 };
-use td_ui::{CELL_HEIGHT, CELL_WIDTH};
 
 const INSET: usize = CELL_WIDTH;
 const LABEL_ROWS: [usize; 4] = [4, 8, 12, 16];
@@ -820,7 +822,7 @@ impl Composition for SettingsPage<'_> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use td_ui::raster::Scale;
+    use td_widgets::raster::Scale;
 
     fn surface(width: usize, height: usize) -> Surface {
         Surface::new(width, height, Scale::new(1).unwrap()).unwrap()

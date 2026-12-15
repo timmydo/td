@@ -1,0 +1,26 @@
+[package]
+name = "td-setup-model"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Display-independent pages and navigation for the offline installer"
+
+[workspace]
+
+[package.metadata.td-gate]
+clippy-all-targets = true
+
+[dependencies]
+td-font = { path = "../td-font" }
+td-install-plan = { path = "../td-install-plan" }
+td-std = { path = "../td-std" }
+td-widgets = { path = "../td-widgets" }
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"

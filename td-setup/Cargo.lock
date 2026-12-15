@@ -135,8 +135,19 @@ dependencies = [
  "td-alloc",
  "td-install",
  "td-protector",
+ "td-setup-model",
  "td-test-compositor",
  "td-ui",
+]
+
+[[package]]
+name = "td-setup-model"
+version = "0.1.0"
+dependencies = [
+ "td-font",
+ "td-install-plan",
+ "td-std",
+ "td-widgets",
 ]
 
 [[package]]

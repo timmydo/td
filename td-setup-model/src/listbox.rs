@@ -5,12 +5,12 @@
 //! caller owns the rows, the selection and the first shown row; the box
 //! holds no state.
 
-use td_ui::chrome::List;
-use td_ui::raster::{
+use td_font::prose::CELL_WIDTH;
+use td_widgets::chrome::List;
+use td_widgets::raster::{
     text_run, Draw, GlyphStyle, Primitive, Rect, Scale, Surface, BORDER, INK, LINE_NUMBER, PAPER,
     SELECTED,
 };
-use td_ui::CELL_WIDTH;
 
 /// The text inset inside a row, in font pixels: a cell in, four down.
 const INSET: (i64, i64) = (8, 4);
@@ -312,7 +312,7 @@ mod tests {
             ));
             let mut shared = Vec::new();
             listbox.list.emit(
-                labels.map(|label| td_ui::chrome::Item {
+                labels.map(|label| td_widgets::chrome::Item {
                     label,
                     meta: "9GB",
                     enabled: true,

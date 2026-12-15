@@ -518,9 +518,16 @@ part of the installer authority. The live compositor omits the remote desktop
 listener so SSH access cannot operate the wizard. Installed-system
 elevation is unchanged.
 
+The `no_std` td-setup-model owns navigation, welcome, destination,
+settings, review, progress and completion views, and QR encoding.
+It takes plans from td-install-plan and renders through td-widgets.
+The host supplies the window, installation client, recovery-key
+handling, server console and evidence. The service adapter converts
+completion choices to and from protocol messages.
+
 The `td-setup` front end has a source-built static target recipe and
 `td-setup-test` realized-output check. The recipe stages its own tree with
-`td-install`, `td-ui` and the compositor sources that the toolkit mounts,
+`td-setup-model`, `td-install`, `td-install-plan`, `td-ui` and the compositor sources that the toolkit mounts,
 `td-protector`, whose recovery-key codec alone td-setup names, and its
 dependencies (td-tpm, td-json and the engine SHA-256 td-tpm includes),
 then builds with the target Rust toolchain. The check runs `--help`,

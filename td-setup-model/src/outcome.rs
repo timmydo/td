@@ -1,12 +1,23 @@
 //! Pure progress and completion views. The caller must map authenticated
 //! service state to these views; a queued job never establishes success.
 
-use crate::service::Ending;
-use td_ui::chrome::{Buttons, Status, ROW};
-use td_ui::raster::{
+use td_font::prose::{CELL_HEIGHT, CELL_WIDTH};
+use td_widgets::chrome::{Buttons, Status, ROW};
+use td_widgets::raster::{
     text_run, Composition, Draw, GlyphStyle, Primitive, Rect, Surface, CHROME, INK,
 };
-use td_ui::{CELL_HEIGHT, CELL_WIDTH};
+
+/// How a complete installation's live session ends.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Ending {
+    Restart,
+    PowerOff,
+}
+
+impl Ending {
+    const ORDER: [Self; 2] = [Self::Restart, Self::PowerOff];
+    pub const ALL: &[Self] = &Self::ORDER;
+}
 
 const INSET: usize = CELL_WIDTH;
 const CONSENT_FOOTER: &str = "Starting \u{b7} step 5 of 6 \u{b7} Escape withdraws the review";
@@ -35,7 +46,7 @@ pub enum Phase {
 }
 
 impl Phase {
-    pub(crate) fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::PreparingDisk => "Preparing the destination disk",
             Self::WritingFilesystems => "Writing the filesystems",
@@ -70,7 +81,7 @@ impl Failure {
         }
     }
 
-    pub(crate) fn explanation(self) -> &'static str {
+    pub fn explanation(self) -> &'static str {
         match self {
             Self::DestinationChanged => "The selected disk changed or became unavailable.",
             Self::InsufficientSpace => "The disk or installation scratch space was too small.",
@@ -365,8 +376,8 @@ impl CompletionPage {
     }
 }
 
-fn labels() -> Vec<&'static str> {
-    Ending::ALL.iter().map(|ending| label(*ending)).collect()
+fn labels() -> [&'static str; 2] {
+    Ending::ORDER.map(label)
 }
 
 impl Composition for CompletionPage {
@@ -452,7 +463,7 @@ fn row(surface: Surface, index: usize, text: &str, damage: Rect, sink: &mut dyn 
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use td_ui::raster::Scale;
+    use td_widgets::raster::Scale;
 
     fn surface(width: usize, height: usize) -> Surface {
         Surface::new(width, height, Scale::new(1).unwrap()).unwrap()

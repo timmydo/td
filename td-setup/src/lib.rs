@@ -16,36 +16,20 @@
 //! privileged disk writer stays in td-install; this front end holds no
 //! disk-writing authority (INSTALLER.md).
 
-pub mod destination;
+use td_setup_model::supported_page;
+pub use td_setup_model::{destination, nav, outcome, qr, review, settings, welcome};
+#[cfg(test)]
+use td_setup_model::{MIN_PAGE_HEIGHT, MIN_PAGE_WIDTH};
+
 pub mod evidence;
-mod listbox;
-pub mod nav;
-pub mod outcome;
-pub mod qr;
 pub mod recovery;
-pub mod review;
 pub mod server_console;
 pub mod service;
-pub mod settings;
-pub mod welcome;
 pub mod window;
 
 use td_install::installation_plan::{Basis, Destination, DestinationObservation, Plan, Settings};
 use td_ui::raster::{Composition, Primitive, Raster, Scale, Surface};
 use welcome::Welcome;
-
-/// Smallest common installer view within the compositor's 800x600 output.
-pub(crate) const MIN_PAGE_WIDTH: usize = 752;
-/// Minimum height shared by installer pages.
-pub(crate) const MIN_PAGE_HEIGHT: usize = 480;
-
-pub(crate) fn supported_page(surface: Surface) -> Option<()> {
-    surface.check().ok()?;
-    let scale = surface.scale.value();
-    let width = MIN_PAGE_WIDTH.checked_mul(scale)?;
-    let height = MIN_PAGE_HEIGHT.checked_mul(scale)?;
-    (surface.width >= width && surface.height >= height).then_some(())
-}
 
 /// Paint every installer view at reference and live-tile sizes using bounded,
 /// synthetic data. This checks the realized target renderer; it supplies no

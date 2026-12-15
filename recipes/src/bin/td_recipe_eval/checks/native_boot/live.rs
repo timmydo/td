@@ -753,7 +753,7 @@ mod tests {
         assert!(require_partitioned(&image, capacity).is_err());
         fs::remove_dir_all(&dir).unwrap();
         // The defaults the script starts from are td-setup's.
-        let settings = include_str!("../../../../../../td-setup/src/settings.rs");
+        let settings = include_str!("../../../../../../td-setup-model/src/settings.rs");
         assert!(settings.contains(&format!("const DEFAULT_ZONE: &str = \"{DEFAULT_ZONE}\";")));
         // Each step waits on a state its predecessor's keys change.
         for pair in script.windows(2) {

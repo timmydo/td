@@ -1790,7 +1790,7 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
     // td-setup is a static target recipe with a realized-output check; a
     // source edit changes the eventual live installer binary as well as the
     // host-tested window.
-    if p.starts_with("td-setup/") && !p.contains("..") {
+    if (p.starts_with("td-setup/") || p.starts_with("td-setup-model/")) && !p.contains("..") {
         sel.add_preflight("cargo-test");
         sel.add_target("check");
         sel.add_target("recipe-checks");
@@ -3039,6 +3039,7 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     assert_target!("td-editor/Cargo.lock", "recipe-checks");
     // The installer window now has the same source-built static coverage.
     assert_no_preflight!("td-setup/src/window.rs", "local-source-roster");
+    assert_target!("td-setup-model/src/review.rs", "recipe-checks");
     assert_preflight!("td-setup/src/window.rs", "cargo-test");
     assert_target!("td-setup/src/window.rs", "check");
     assert_target!("td-setup/src/window.rs", "recipe-checks");
@@ -8164,7 +8165,7 @@ mod tests {
         );
         assert_eq!(
             readers_of("td-install-plan"),
-            ["td-install", "td-install-vm-test"]
+            ["td-install", "td-install-vm-test", "td-setup-model"]
         );
         assert_eq!(readers_of("td-install"), ["td-setup"]);
         assert!(readers_of("td-review").is_empty(), "{readers:?}");
@@ -11297,9 +11298,13 @@ mod tests {
         // td-setup is now a target recipe with a realized-output check, but
         // no other host crate reads it: its host selection remains its own
         // commands and the workspace suite plus the native compositor case.
-        let setup = one("td-setup/src/welcome.rs");
+        let setup = one("td-setup/src/window.rs");
         assert_eq!(setup.len(), 6, "{setup:?}");
         assert_eq!(names(&setup), ["td-setup"]);
+        assert_eq!(
+            names(&one("td-setup-model/src/welcome.rs")),
+            ["td-setup", "td-setup-model"]
+        );
         // td-web reads td-page, which reads nothing of td-web's: its suite
         // and the workspace's, not td-page's or td-page's other reader.
         let web = one("td-web/src/app.rs");
@@ -11340,6 +11345,7 @@ mod tests {
                 "td-seatd",
                 "td-secret",
                 "td-setup",
+                "td-setup-model",
                 "td-software",
                 "td-ssh",
                 "td-ssh-interop",
@@ -11384,7 +11390,7 @@ mod tests {
         for name in binary_suites {
             assert!(crate_tests(&comp, name).any(|cmd| cmd.ends_with(" --bins")));
         }
-        assert_eq!(comp.len(), 93 + binary_suites.len() + declared, "{comp:?}");
+        assert_eq!(comp.len(), 95 + binary_suites.len() + declared, "{comp:?}");
         // Runtime td-vm/ spellings conservatively connect the same reader set.
         assert_eq!(vm, comp);
         assert_eq!(
@@ -11419,6 +11425,7 @@ mod tests {
                 "td-seatd",
                 "td-secret",
                 "td-setup",
+                "td-setup-model",
                 "td-software",
                 "td-ssh",
                 "td-ssh-interop",

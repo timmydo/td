@@ -1,5 +1,5 @@
 //! The installer's first page. It is a `Composition` over a `Surface`,
-//! built from `td_ui::chrome` and the shared raster: a chrome ground, a
+//! built from `td_widgets::chrome` and the shared raster: a chrome ground, a
 //! heading over a hairline rule, the wrapped disclosure prose in a `Block`,
 //! and a `Status` footer naming the step. It holds no state and reads
 //! nothing but its surface; the wizard drives it.
@@ -11,11 +11,13 @@
 //! facts and the page draws no text entry, so a reader is told before any
 //! disk is touched.
 
-use td_ui::chrome::{Block, Status, ROW};
-use td_ui::raster::{
+use td_std::prelude::*;
+
+use td_font::prose::{CELL_HEIGHT, CELL_WIDTH};
+use td_widgets::chrome::{Block, Status, ROW};
+use td_widgets::raster::{
     text_run, Composition, Draw, GlyphStyle, Primitive, Rect, Surface, BORDER, CHROME, INK,
 };
-use td_ui::{CELL_HEIGHT, CELL_WIDTH};
 
 /// The heading at the top of the page.
 pub const HEADING: &str = "Install td";
@@ -58,7 +60,7 @@ const BODY_Y: usize = 3 * ROW;
 
 /// Word-wraps `paragraphs` to `columns` cells, one blank line between
 /// paragraphs, so the result drops straight into a `Block` without the
-/// block re-wrapping. Each paragraph is `td_ui::text::wrap`'s: a word
+/// block re-wrapping. Each paragraph is `td_widgets::text::wrap`'s: a word
 /// longer than `columns` is hard-broken rather than overrun, and every
 /// line is at most `columns` characters.
 pub fn wrap(paragraphs: &[&str], columns: usize) -> Vec<String> {
@@ -68,7 +70,7 @@ pub fn wrap(paragraphs: &[&str], columns: usize) -> Vec<String> {
         if index > 0 {
             lines.push(String::new());
         }
-        lines.extend(td_ui::text::wrap(paragraph, columns));
+        lines.extend(td_widgets::text::wrap(paragraph, columns));
     }
     lines
 }
