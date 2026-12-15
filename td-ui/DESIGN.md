@@ -1888,8 +1888,9 @@ and the packed RGB body from the original XRGB storage.
   possible. `present` refuses a zero axis, an axis past the raster's 8192
   ceiling or a frame over 32 MiB before any request. The client reserves
   three buffer slots at startup in the no_std `Frames` pool. The pool
-  owns the repaint history and sequences replacement, painting and
-  submission through host storage and transport operations. The no_std `td-widgets::client::frame_slot`
+  validates window geometry, then checks readiness before touching the
+  raster or backing files. It owns the repaint history and sequences
+  replacement, painting and submission through host operations. The no_std `td-widgets::client::frame_slot`
   checks the raster extent and selects among these slots using only the
   sizes of released buffers. The no_std `frames::prepare_in` retires a
   replaced buffer before the host creates a file and preserves the order

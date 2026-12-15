@@ -84,13 +84,8 @@ pub struct Presentation {
 }
 
 impl Presentation {
-    pub fn ready<D: Copy + Ord>(
-        &self,
-        xrgb: bool,
-        retry: &Retry<D>,
-        now: impl FnOnce() -> D,
-    ) -> bool {
-        self.configured && xrgb && self.callback.is_none() && !self.closed && retry.due(now)
+    pub fn ready(&self, xrgb: bool, due: impl FnOnce() -> bool) -> bool {
+        self.configured && xrgb && self.callback.is_none() && !self.closed && due()
     }
 
     /// Startup failures are terminal even when live retries are enabled.
@@ -458,11 +453,12 @@ mod tests {
             ..Default::default()
         };
         let mut retry = Retry::default();
-        let ready = |state: &Presentation, retry: &Retry<u64>| state.ready(true, retry, || 7);
+        let ready =
+            |state: &Presentation, retry: &Retry<u64>| state.ready(true, || retry.due(|| 7));
         assert!(!state.may_retry());
         assert!(!ready(&state, &retry));
         state.configured = true;
-        assert!(!state.ready(false, &retry, || 7));
+        assert!(!state.ready(false, || retry.due(|| 7)));
         assert!(ready(&state, &retry));
         let mut objects = crate::client::Objects::<bool>::default();
         let id = objects.allocate(crate::client::Kind::Frame).unwrap();

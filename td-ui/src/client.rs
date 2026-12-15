@@ -29,7 +29,7 @@ use td_widgets::client::{
 };
 use td_widgets::frames::{self, FrameBuffer, ReleaseError};
 use td_widgets::present::{
-    cursor_action, BufferState, CursorAction, CursorImage, Geometry, Layout, Presentation, Retry,
+    cursor_action, BufferState, CursorAction, CursorImage, Layout, Presentation, Retry,
 };
 
 static EVENT_STORAGE: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
@@ -195,6 +195,9 @@ struct FrameOutput<'a> {
 
 impl frames::Output<File> for FrameOutput<'_> {
     type Error = PoolError;
+    fn due(&self) -> bool {
+        self.retry.timer.due(Instant::now)
+    }
 
     fn backing(&mut self, size: usize) -> std::result::Result<File, PoolError> {
         self.retry.backing(self.directory, size)
@@ -993,9 +996,9 @@ impl<T: Tag> Client<T> {
     /// Whether `present` can submit now: configured, XRGB advertised, no
     /// frame callback outstanding, not closed.
     pub fn can_present(&self) -> bool {
-        self.frames
-            .presentation
-            .ready(self.surface.xrgb, &self.frame_retry.timer, Instant::now)
+        self.frames.presentation.ready(self.surface.xrgb, || {
+            self.frame_retry.timer.due(Instant::now)
+        })
     }
 
     /// Paints and submits one `width` by `height` XRGB frame when a buffer
@@ -1042,15 +1045,14 @@ impl<T: Tag> Client<T> {
         geometry: (usize, usize),
         paint: &mut dyn FnMut(&mut [u8], bool) -> Result<Changed>,
     ) -> Result<bool> {
-        let geometry = Geometry::new(geometry.0, geometry.1).map_err(event_error)?;
-        if !self.can_present() {
-            return Ok(false);
-        }
         let result = self.frames.present_in(
             &EVENT_STORAGE,
             &mut self.objects,
-            (width, height),
-            geometry,
+            frames::FrameRequest {
+                extent: (width, height),
+                geometry,
+                xrgb: self.surface.xrgb,
+            },
             paint,
             &mut FrameOutput {
                 connection: &mut self.connection,

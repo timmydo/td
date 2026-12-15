@@ -26,11 +26,20 @@ pub trait FrameBuffer {
 /// Host operations used between buffer selection and surface commit.
 pub trait Output<F> {
     type Error;
+    fn due(&self) -> bool;
     fn backing(&mut self, size: usize) -> Result<F, Self::Error>;
     fn write(&mut self, file: &F, offset: u64, rows: &[u8]) -> Result<(), Self::Error>;
     fn written(&mut self);
     fn send(&mut self, id: u32, opcode: u16, words: &[u32], file: Option<&F>)
         -> Result<(), String>;
+}
+
+/// The raster extent is in pixels. Window geometry uses surface units.
+#[derive(Clone, Copy)]
+pub struct FrameRequest {
+    pub extent: (usize, usize),
+    pub geometry: (usize, usize),
+    pub xrgb: bool,
 }
 
 pub struct Frames<B> {
@@ -93,17 +102,22 @@ impl<B: FrameBuffer> Frames<B> {
         &mut self,
         admission: &dyn td_alloc::Reservations,
         objects: &mut Objects<T>,
-        extent: (usize, usize),
-        geometry: Geometry,
+        request: FrameRequest,
         paint: impl FnOnce(&mut [u8], bool) -> Result<td_draw::Changed, String>,
         output: &mut O,
     ) -> Result<bool, FrameError<O::Error>> {
+        let geometry = Geometry::new(request.geometry.0, request.geometry.1).map_err(|why| {
+            FrameError::Message(td_alloc::string_in(admission, why).unwrap_or_default())
+        })?;
+        if !self.presentation.ready(request.xrgb, || output.due()) {
+            return Ok(false);
+        }
         let Some(plan) = prepare_in(
             admission,
             objects,
             &mut self.buffers,
-            extent.0,
-            extent.1,
+            request.extent.0,
+            request.extent.1,
             |id, op, words| output.send(id, op, words, None),
         )
         .map_err(FrameError::Message)?
@@ -443,12 +457,16 @@ mod tests {
     fn a_full_pool_does_no_work_until_release_and_then_reuses_storage() {
         #[derive(Default)]
         struct Sink {
+            deferred: bool,
             opened: u32,
             written: u32,
             sent: u32,
         }
         impl Output<u32> for Sink {
             type Error = ();
+            fn due(&self) -> bool {
+                !self.deferred
+            }
             fn backing(&mut self, size: usize) -> Result<u32, ()> {
                 assert_eq!(size, 16);
                 self.opened += 1;
@@ -471,6 +489,47 @@ mod tests {
         let mut objects = Objects::<bool>::default();
         let mut sink = Sink::default();
         let mut painted = 0;
+        let request = FrameRequest {
+            extent: (2, 2),
+            geometry: (2, 2),
+            xrgb: true,
+        };
+        let mut try_blocked =
+            |frames: &mut Frames<Memory>, sink: &mut Sink, request: FrameRequest| {
+                frames.present_in(
+                    &storage,
+                    &mut objects,
+                    request,
+                    |_, _| Err("unexpected paint".into()),
+                    sink,
+                )
+            };
+        assert!(matches!(
+            try_blocked(
+                &mut frames,
+                &mut sink,
+                FrameRequest {
+                    geometry: (0, 2),
+                    ..request
+                }
+            ),
+            Err(FrameError::Message(_))
+        ));
+        assert!(!try_blocked(&mut frames, &mut sink, request).unwrap());
+        frames.presentation.configured = true;
+        assert!(!try_blocked(
+            &mut frames,
+            &mut sink,
+            FrameRequest {
+                xrgb: false,
+                ..request
+            }
+        )
+        .unwrap());
+        sink.deferred = true;
+        assert!(!try_blocked(&mut frames, &mut sink, request).unwrap());
+        sink.deferred = false;
+        assert_eq!((sink.opened, sink.sent), (0, 0));
         for turn in 0..5 {
             if turn == 4 {
                 frames.release(11, |_, _| Ok::<_, ()>(())).unwrap();
@@ -479,8 +538,7 @@ mod tests {
                 .present_in(
                     &storage,
                     &mut objects,
-                    (2, 2),
-                    Geometry::new(2, 2).unwrap(),
+                    request,
                     |_, _| {
                         painted += 1;
                         Ok(td_draw::Changed::All)
