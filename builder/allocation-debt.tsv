@@ -1668,6 +1668,9 @@ td-dmabuf-probe/src/main.rs	allocating-conversion	3
 td-dmabuf-probe/src/sysfs.rs	allocating-conversion	2
 td-dom/src/tests.rs	allocating-conversion	7
 td-dom/src/tests.rs	allocation-macro	1
+td-dua-model/src/tree.rs	allocating-conversion	2
+td-dua-model/src/tree.rs	allocation-macro	3
+td-dua-model/src/tree.rs	unchecked-growth-or-clone	11
 td-dua/src/app.rs	allocating-conversion	17
 td-dua/src/app.rs	allocation-macro	33
 td-dua/src/app.rs	unchecked-growth-or-clone	36
@@ -1686,12 +1689,10 @@ td-dua/src/scan.rs	allocating-constructor	1
 td-dua/src/scan.rs	allocating-conversion	3
 td-dua/src/scan.rs	allocation-macro	2
 td-dua/src/scan.rs	unchecked-growth-or-clone	3
-td-dua/src/tree.rs	allocating-conversion	3
-td-dua/src/tree.rs	allocation-macro	3
-td-dua/src/tree.rs	unchecked-growth-or-clone	14
+td-dua/src/tree.rs	allocating-conversion	1
+td-dua/src/tree.rs	unchecked-growth-or-clone	3
 td-dua/src/treemap.rs	allocating-conversion	2
-td-dua/src/treemap.rs	allocation-macro	1
-td-dua/src/treemap.rs	unchecked-growth-or-clone	11
+td-dua/src/treemap.rs	unchecked-growth-or-clone	2
 td-dua/src/view.rs	allocating-conversion	5
 td-dua/src/view.rs	allocation-macro	7
 td-dua/src/view.rs	unchecked-growth-or-clone	11

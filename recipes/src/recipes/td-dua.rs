@@ -1,18 +1,10 @@
 use crate::types::Recipe;
 
 /// td-dua, the disk usage analyzer (td-dua/DESIGN.md), built as a TARGET
-/// recipe from the checkout's own trees. Its closure is td-photo's with
-/// td-json and td-std added: the crate depends on td-alloc, td-civil, td-json (the
-/// report's writer, over td-std's heap types) and the shared UI toolkit
-/// `td-ui` by path, and td-widgets mounts the compositor's font reader, its
-/// pinned Unifont face and its Wayland wire codec by relative `#[path]`. The toolkit
-/// embeds the licence notices under `td-compositor/assets`, so those trees
-/// are staged beside td-dua, with td-font, td-pixels, td-draw, td-keyboard, td-widgets, td-encoding, td-coverage and td-math, td-ui's reader, rasterizer and
-/// arithmetic. Its lock lists
-/// only itself, td-alloc, td-draw, td-keyboard, td-widgets, td-encoding, td-coverage, td-pixels, td-font, td-math,
-/// td-civil, td-json, td-std and td-ui, so the closure
-/// is std and the vendor set is empty; the binary is linked fully
-/// static. The image copies the complete output, debug companion included,
+/// recipe from the checkout's own trees. The model uses td-alloc, td-pixels, td-math
+/// and td-std. Stage it with the application's sibling crates and the
+/// compositor sources and assets mounted by the toolkit. The binary is
+/// linked fully static. The image copies the complete output, debug companion included,
 /// and links `/bin/td-dua` to it; `td-dua-test` is its realized-output
 /// check.
 pub fn recipe() -> Recipe {
@@ -24,6 +16,7 @@ pub fn recipe() -> Recipe {
             "td-json",
             "td-std",
             "td-alloc",
+            "td-dua-model",
             "td-draw",
             "td-widgets",
             "td-keyboard",
@@ -60,6 +53,7 @@ mod tests {
                 "td-json".into(),
                 "td-std".into(),
                 "td-alloc".into(),
+                "td-dua-model".into(),
                 "td-draw".into(),
                 "td-widgets".into(),
                 "td-keyboard".into(),

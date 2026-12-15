@@ -1648,7 +1648,9 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
 
     // The disk usage analyzer the same way: td-dua-test runs the static
     // binary's headless modes, a scanned preview frame among them.
-    if (p.starts_with("td-dua/") || p.starts_with("td-desktop/")) && !p.contains("..") {
+    if (p.starts_with("td-dua/") || p.starts_with("td-dua-model/") || p.starts_with("td-desktop/"))
+        && !p.contains("..")
+    {
         sel.add_preflight("cargo-test");
         sel.add_target("check");
         sel.add_target("recipe-checks");
@@ -3324,6 +3326,7 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     // The disk usage analyzer as well: td-dua-test runs its headless modes.
     assert_target!("td-dua/src/window.rs", "check");
     assert_target!("td-dua/src/treemap.rs", "recipe-checks");
+    assert_target!("td-dua-model/src/lib.rs", "recipe-checks");
     assert_preflight!("td-dua/src/scan.rs", "cargo-test");
     assert_target!("td-dua/Cargo.lock", "recipe-checks");
     assert_target!("td-compositor/Cargo.lock", "recipe-checks");

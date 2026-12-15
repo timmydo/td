@@ -10,6 +10,8 @@ fn root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
 }
 
+const MODEL: &[&str] = &["lib.rs", "tree.rs", "treemap.rs"];
+
 fn source(name: &str) -> String {
     std::fs::read_to_string(root().join("src").join(name)).unwrap()
 }
@@ -40,15 +42,23 @@ const PURE: &[&str] = &["app.rs", "report.rs", "tree.rs", "treemap.rs", "view.rs
 
 #[test]
 fn the_source_inventory_is_closed() {
-    let found: BTreeSet<String> = std::fs::read_dir(root().join("src"))
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .collect();
-    assert_eq!(
-        found.iter().map(String::as_str).collect::<BTreeSet<_>>(),
-        FILES.iter().copied().collect()
-    );
-    assert!(!root().join("build.rs").exists());
+    for (dir, expected) in [
+        (root().to_owned(), FILES),
+        (root().join("../td-dua-model"), MODEL),
+    ] {
+        let found: BTreeSet<String> = std::fs::read_dir(dir.join("src"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(
+            found.iter().map(String::as_str).collect::<BTreeSet<_>>(),
+            expected.iter().copied().collect()
+        );
+        assert!(!dir.join("build.rs").exists());
+        assert!(std::fs::read_to_string(dir.join("src/lib.rs"))
+            .unwrap()
+            .contains("#![forbid(unsafe_code)]"));
+    }
     for name in ["lib.rs", "main.rs"] {
         assert!(source(name).contains("#![forbid(unsafe_code)]"), "{name}");
     }
@@ -56,33 +66,39 @@ fn the_source_inventory_is_closed() {
 
 #[test]
 fn pure_files_reach_no_system() {
-    for &name in PURE {
-        let text = production(name);
-        for denied in [
-            // A grouped import would hide the paths below from this scan.
-            "std::{",
-            "std::fs",
-            "std::process",
-            "std::os::unix::fs",
-            "std::net",
-            "std::env",
-            "std::thread",
-            "std::sync::mpsc",
-            "#[path",
-            "include!(",
-            "td_ui::wayland",
-            "td_ui::client",
-            "td_ui::pinned_face",
-            "eprintln!",
-            "println!",
-            ".exists(",
-            ".is_dir(",
-            ".is_file(",
-            ".metadata(",
-            ".read_dir(",
-            ".canonicalize(",
-        ] {
-            assert!(!text.contains(denied), "{name} names {denied}");
+    for (dir, names) in [
+        (root().to_owned(), PURE),
+        (root().join("../td-dua-model"), MODEL),
+    ] {
+        for &name in names {
+            let source = std::fs::read_to_string(dir.join("src").join(name)).unwrap();
+            let text = source.split("#[cfg(test)]").next().unwrap();
+            for denied in [
+                // A grouped import would hide the paths below from this scan.
+                "std::{",
+                "std::fs",
+                "std::process",
+                "std::os::unix::fs",
+                "std::net",
+                "std::env",
+                "std::thread",
+                "std::sync::mpsc",
+                "#[path",
+                "include!(",
+                "td_ui::wayland",
+                "td_ui::client",
+                "td_ui::pinned_face",
+                "eprintln!",
+                "println!",
+                ".exists(",
+                ".is_dir(",
+                ".is_file(",
+                ".metadata(",
+                ".read_dir(",
+                ".canonicalize(",
+            ] {
+                assert!(!text.contains(denied), "{name} names {denied}");
+            }
         }
     }
 }
@@ -157,7 +173,7 @@ fn pure_files_take_only_the_calendar_from_td_civil() {
 }
 
 #[test]
-fn the_manifest_names_allocation_calendar_json_and_the_toolkit() {
+fn the_manifest_and_lock_name_the_model_and_its_siblings() {
     let manifest = std::fs::read_to_string(root().join("Cargo.toml")).unwrap();
     let deps: Vec<&str> = manifest
         .split("[dependencies]")
@@ -171,6 +187,7 @@ fn the_manifest_names_allocation_calendar_json_and_the_toolkit() {
         deps,
         [
             "td-alloc = { path = \"../td-alloc\" }",
+            "td-dua-model = { path = \"../td-dua-model\" }",
             "td-civil = { path = \"../td-civil\" }",
             "td-json = { path = \"../td-json\" }",
             "td-ui = { path = \"../td-ui\" }"
@@ -191,6 +208,7 @@ fn the_manifest_names_allocation_calendar_json_and_the_toolkit() {
             "td-coverage",
             "td-draw",
             "td-dua",
+            "td-dua-model",
             "td-encoding",
             "td-font",
             "td-json",

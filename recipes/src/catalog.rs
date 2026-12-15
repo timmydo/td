@@ -710,6 +710,7 @@ mod tests {
                 "td-dom",
                 "td-draw",
                 "td-dua",
+                "td-dua-model",
                 "td-editor",
                 "td-encoding",
                 "td-fat",

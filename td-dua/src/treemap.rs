@@ -10,99 +10,21 @@ use std::os::unix::ffi::OsStrExt;
 
 use td_ui::raster::{fill, Draw, Rect};
 
-use crate::tree::{Kind, Measure, NodeId, Tree, ROOT};
+use crate::tree::{Kind, Measure, NodeId, Tree};
 
-/// The tile budget: a directory is divided only while the tiles made, the
-/// rectangles still to lay and its own entries stay under it, so a layout
-/// makes at most this many tiles.
-pub const MAX_TILES: usize = 250_000;
-
-/// The extensions' colours, in rank order.
-pub const PALETTE: [u32; 12] = [
-    0x3d6fb6, 0xc8463d, 0x4e9a4b, 0xe0962e, 0x8a56ac, 0x2a9d8f, 0xd2691e, 0xb8a21b, 0xd0508a,
-    0x7b5e4f, 0x1f93b8, 0x6a8a3a,
-];
-/// A file whose extension ranks past the palette, or that has none.
-pub const OTHER: u32 = 0x9a948a;
-/// A directory too small to divide, or a directory's own blocks.
-pub const DIRECTORY: u32 = 0x6e675c;
-/// Links, devices and mounts.
-pub const SPECIAL: u32 = 0xbdb6a8;
-/// What the delete list holds.
-pub const DOOMED: u32 = 0x3b3833;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Tile {
-    pub rect: Rect,
-    pub node: NodeId,
-    pub color: u32,
-}
+pub use td_dua_model::treemap::{Ext, Tile, DIRECTORY, DOOMED, MAX_TILES, OTHER, PALETTE, SPECIAL};
 
 #[derive(Debug, Default)]
 pub struct Treemap {
     pub area: Option<Rect>,
+    pub unavailable: bool,
     pub tiles: Vec<Tile>,
     /// Each laid-out node's rectangle, directories that were divided too.
     pub frames: HashMap<NodeId, Rect>,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct F {
-    x: f64,
-    y: f64,
-    w: f64,
-    h: f64,
-}
-
-impl F {
-    /// Edges rounded on their own, so neighbours share a pixel edge and
-    /// nothing gaps or overlaps.
-    fn pixels(self) -> Option<Rect> {
-        let (x0, y0) = (self.x.round() as i64, self.y.round() as i64);
-        let (x1, y1) = (
-            (self.x + self.w).round() as i64,
-            (self.y + self.h).round() as i64,
-        );
-        (x1 > x0 && y1 > y0).then(|| Rect {
-            x: x0,
-            y: y0,
-            width: u32::try_from(x1 - x0).unwrap_or(0),
-            height: u32::try_from(y1 - y0).unwrap_or(0),
-        })
-    }
-}
-
-/// A lowercased extension, held inline so ranking a tree's files makes no
-/// allocation per file.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
-pub struct Ext {
-    len: u8,
-    bytes: [u8; 16],
-}
-
-impl Ext {
-    pub fn as_bytes(&self) -> &[u8] {
-        self.bytes.get(..usize::from(self.len)).unwrap_or(&[])
-    }
-}
-
-/// A lowercased extension of at most 16 bytes after the last dot; a name
-/// that only starts with a dot has none.
 pub fn extension(name: &OsStr) -> Option<Ext> {
-    let bytes = name.as_bytes();
-    let dot = bytes.iter().rposition(|b| *b == b'.')?;
-    let ext = bytes.get(dot + 1..)?;
-    if dot == 0 || ext.is_empty() || ext.len() > 16 {
-        return None;
-    }
-    let mut out = Ext {
-        len: u8::try_from(ext.len()).ok()?,
-        bytes: [0; 16],
-    };
-    for (slot, byte) in out.bytes.iter_mut().zip(ext) {
-        *slot = byte.to_ascii_lowercase();
-    }
-    Some(out)
+    td_dua_model::treemap::extension(name.as_bytes())
 }
 
 /// The palette's colour for each of the extensions holding the most space.
@@ -129,107 +51,6 @@ pub fn palette(tree: &Tree, measure: Measure) -> HashMap<Ext, u32> {
         .collect()
 }
 
-#[derive(Clone, Copy, Debug)]
-enum Item {
-    /// An entry, laid out by its subtree.
-    Child(NodeId),
-    /// A directory's own blocks.
-    Own(NodeId),
-}
-
-fn worst(max: f64, min: f64, sum: f64, side: f64) -> f64 {
-    let (side2, sum2) = (side * side, sum * sum);
-    if min <= 0.0 || sum2 <= 0.0 {
-        return f64::INFINITY;
-    }
-    (side2 * max / sum2).max(sum2 / (side2 * min))
-}
-
-/// Lays `items`, sorted by weight descending, all positive, into `area`.
-fn squarify(items: &[(f64, Item)], area: F, out: &mut Vec<(F, Item)>) {
-    let sum: f64 = items.iter().map(|(w, _)| *w).sum();
-    if sum <= 0.0 || area.w <= 0.0 || area.h <= 0.0 {
-        return;
-    }
-    let scale = area.w * area.h / sum;
-    let mut rect = area;
-    let mut start = 0;
-    while start < items.len() {
-        let side = rect.w.min(rect.h);
-        let mut end = start;
-        let mut row = 0.0;
-        let mut best = f64::INFINITY;
-        let first = items.get(start).map_or(0.0, |(w, _)| w * scale);
-        while let Some((weight, _)) = items.get(end) {
-            let area = weight * scale;
-            let next = worst(first, area, row + area, side);
-            if end > start && next > best {
-                break;
-            }
-            best = next;
-            row += area;
-            end += 1;
-        }
-        let row_items = items.get(start..end).unwrap_or(&[]);
-        let last = end == items.len();
-        if rect.w >= rect.h {
-            // A column at the left, as wide as the row's share.
-            let thick = if last || rect.h <= 0.0 {
-                rect.w
-            } else {
-                row / rect.h
-            };
-            let mut y = rect.y;
-            for (index, (weight, item)) in row_items.iter().enumerate() {
-                let h = if index + 1 == row_items.len() {
-                    rect.y + rect.h - y
-                } else {
-                    weight * scale / thick
-                };
-                out.push((
-                    F {
-                        x: rect.x,
-                        y,
-                        w: thick,
-                        h,
-                    },
-                    *item,
-                ));
-                y += h;
-            }
-            rect.x += thick;
-            rect.w -= thick;
-        } else {
-            let thick = if last || rect.w <= 0.0 {
-                rect.h
-            } else {
-                row / rect.w
-            };
-            let mut x = rect.x;
-            for (index, (weight, item)) in row_items.iter().enumerate() {
-                let w = if index + 1 == row_items.len() {
-                    rect.x + rect.w - x
-                } else {
-                    weight * scale / thick
-                };
-                out.push((
-                    F {
-                        x,
-                        y: rect.y,
-                        w,
-                        h: thick,
-                    },
-                    *item,
-                ));
-                x += w;
-            }
-            rect.y += thick;
-            rect.h -= thick;
-        }
-        start = end;
-    }
-}
-
 fn file_color(tree: &Tree, id: NodeId, colors: &HashMap<Ext, u32>) -> u32 {
     let Some(node) = tree.get(id) else {
         return OTHER;
@@ -243,81 +64,45 @@ fn file_color(tree: &Tree, id: NodeId, colors: &HashMap<Ext, u32>) -> u32 {
     }
 }
 
-/// Lays the whole tree into `area`. A directory narrower or shorter than
-/// `min_side` pixels is one tile.
+/// Keep the attempted area on refusal so painting does not retry until
+/// the tree, measure or geometry changes.
 pub fn layout(tree: &Tree, measure: Measure, area: Rect, min_side: f64) -> Treemap {
+    let admission = td_alloc::Alloc::UNLIMITED;
+    layout_in(&admission, tree, measure, area, min_side)
+}
+
+fn layout_in(
+    admission: &impl td_alloc::Reservations,
+    tree: &Tree,
+    measure: Measure,
+    area: Rect,
+    min_side: f64,
+) -> Treemap {
     let colors = palette(tree, measure);
-    let mut map = Treemap {
-        area: Some(area),
-        ..Treemap::default()
-    };
-    let mut stack = vec![(
-        ROOT,
-        F {
-            x: area.x as f64,
-            y: area.y as f64,
-            w: f64::from(area.width),
-            h: f64::from(area.height),
+    let mut frames = HashMap::new();
+    let Ok(tiles) = td_dua_model::treemap::layout(
+        admission,
+        tree,
+        measure,
+        area,
+        min_side,
+        |id| file_color(tree, id, &colors),
+        |id, rect| {
+            frames.insert(id, rect);
         },
-    )];
-    let mut items: Vec<(f64, Item)> = Vec::new();
-    let mut placed: Vec<(F, Item)> = Vec::new();
-    while let Some((id, rect)) = stack.pop() {
-        let Some(node) = tree.get(id) else {
-            continue;
+    ) else {
+        return Treemap {
+            area: Some(area),
+            unavailable: true,
+            ..Treemap::default()
         };
-        let Some(pixels) = rect.pixels() else {
-            continue;
-        };
-        map.frames.insert(id, pixels);
-        let divisible = node.kind == Kind::Dir
-            && rect.w >= min_side
-            && rect.h >= min_side
-            && map.tiles.len() + stack.len() + node.children.len() < MAX_TILES;
-        if !divisible {
-            map.tiles.push(Tile {
-                rect: pixels,
-                node: id,
-                color: file_color(tree, id, &colors),
-            });
-            continue;
-        }
-        items.clear();
-        items.extend(node.children.iter().filter_map(|child| {
-            let size = tree.get(*child)?.total.get(measure);
-            (size > 0).then_some((size as f64, Item::Child(*child)))
-        }));
-        let own = node.own.get(measure);
-        if own > 0 {
-            items.push((own as f64, Item::Own(id)));
-        }
-        if items.is_empty() {
-            map.tiles.push(Tile {
-                rect: pixels,
-                node: id,
-                color: DIRECTORY,
-            });
-            continue;
-        }
-        items.sort_by(|a, b| b.0.total_cmp(&a.0));
-        placed.clear();
-        squarify(&items, rect, &mut placed);
-        for (rect, item) in placed.drain(..) {
-            match item {
-                Item::Child(child) => stack.push((child, rect)),
-                Item::Own(dir) => {
-                    if let Some(pixels) = rect.pixels() {
-                        map.tiles.push(Tile {
-                            rect: pixels,
-                            node: dir,
-                            color: DIRECTORY,
-                        });
-                    }
-                }
-            }
-        }
+    };
+    Treemap {
+        area: Some(area),
+        unavailable: false,
+        tiles,
+        frames,
     }
-    map
 }
 
 impl Treemap {
@@ -403,7 +188,7 @@ pub fn emit_outline(rect: Rect, thick: u32, color: u32, damage: Rect, sink: &mut
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tree::{Identity, Node, Size};
+    use crate::tree::{Identity, Node, Size, ROOT};
 
     fn file(name: &str, bytes: u64) -> Node {
         Node::new(
@@ -426,6 +211,41 @@ mod tests {
             0,
             Identity::default(),
         )
+    }
+
+    #[test]
+    fn reservation_refusals_discard_partial_frames_and_tiles() {
+        let mut tree = Tree::new("/r".into(), dir("r"));
+        let first = tree.push(ROOT, file("a.txt", 1)).unwrap();
+        let second = tree.push(ROOT, file("b.txt", 1)).unwrap();
+        tree.sum();
+        let area = Rect {
+            x: -10,
+            y: 0,
+            width: 21,
+            height: 8,
+        };
+        let expected = layout(&tree, Measure::Allocated, area, 1.0);
+        assert_eq!(expected.hit(-10, 0), Some(first));
+        assert_eq!(expected.hit(1, 0), Some(second));
+        for limit in 0..32 {
+            let map = layout_in(
+                &td_alloc::Alloc::new(limit),
+                &tree,
+                Measure::Allocated,
+                area,
+                1.0,
+            );
+            assert_eq!(map.area, Some(area));
+            if !map.unavailable {
+                assert!(limit > 0);
+                assert_eq!(map.frames, expected.frames);
+                assert_eq!(map.tiles, expected.tiles);
+                return;
+            }
+            assert!(map.frames.is_empty() && map.tiles.is_empty());
+        }
+        panic!("layout never admitted");
     }
 
     #[test]

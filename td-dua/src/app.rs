@@ -1421,6 +1421,11 @@ impl App {
             ));
         }
         line.push_str(&self.message);
+        if self.map.unavailable {
+            // The operation result takes precedence if the note cannot fit.
+            let admission = td_alloc::Alloc::UNLIMITED;
+            let _ = td_alloc::push_str_in(&admission, &mut line, "  [treemap unavailable]");
+        }
         if self.hinted {
             line.push_str(&keys_hint());
         }

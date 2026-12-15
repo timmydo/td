@@ -17,7 +17,7 @@ td-desktop-peer-source td-desktop-peer td-alloc,td-std,td-fs
 td-desktop-source td-desktop td-alloc,td-desktop-protocol,td-fs,td-remote,td-draw,td-widgets,td-keyboard,td-encoding,td-ui,td-font,td-coverage,td-pixels,td-math,td-std,td-compositor
 td-disks-source td-disks td-btrfs,td-fs
 td-dmabuf-probe-source td-dmabuf-probe
-td-dua-source td-dua td-calendar,td-civil,td-json,td-std,td-alloc,td-draw,td-widgets,td-keyboard,td-encoding,td-ui,td-font,td-coverage,td-pixels,td-math,td-compositor
+td-dua-source td-dua td-calendar,td-civil,td-json,td-std,td-alloc,td-dua-model,td-draw,td-widgets,td-keyboard,td-encoding,td-ui,td-font,td-coverage,td-pixels,td-math,td-compositor
 td-editor-source td-editor td-calendar,td-civil,td-remote,td-alloc,td-draw,td-widgets,td-keyboard,td-encoding,td-ui,td-font,td-coverage,td-pixels,td-math,td-std,td-compositor,td-fs,td-test-compositor
 td-install-vm-test-source td-install-vm-test
 td-mail-source td-mail td-charset,td-calendar,td-civil,td-civil-std,td-css,td-dom,td-encoding,td-fetch-client,td-fs,td-html,td-json,td-kv,td-kv-format,td-layout,td-math,td-page,td-picture,td-svg,td-svg-paint,td-av1,td-avif,td-gif,td-jpeg,td-png,td-webp,engine,td-inflate,td-util,td-regex,td-toml,td-std,td-alloc,td-draw,td-widgets,td-keyboard,td-ui,td-font,td-coverage,td-pixels,td-url,td-compositor,td-test-compositor

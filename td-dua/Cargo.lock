@@ -47,8 +47,19 @@ version = "0.1.0"
 dependencies = [
  "td-alloc",
  "td-civil",
+ "td-dua-model",
  "td-json",
  "td-ui",
+]
+
+[[package]]
+name = "td-dua-model"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
+ "td-math",
+ "td-pixels",
+ "td-std",
 ]
 
 [[package]]

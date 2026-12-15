@@ -19,7 +19,7 @@ Clippy).
 
 Implemented artifact: `recipes/src/recipes/td-dua.rs` builds it with
 td's Rust toolchain from the checkout's own trees, td-dua
-staged with td-calendar, td-civil, td-json, td-std (the heap facade of td-json and of
+staged with td-dua-model, td-alloc, td-calendar, td-civil, td-json, td-std (the heap facade of td-json and of
 td-font), td-ui, td-draw (its drawing commands), td-keyboard, td-widgets, td-encoding, td-pixels, td-font (td-ui's reader), td-coverage and td-math
 (td-ui's rasterizer and its arithmetic) and td-compositor (td-ui's
 mounts and notices), as td-photo is, with td-json added; the binary is
@@ -249,6 +249,13 @@ lies outside the refreshed directory is counted again there.
 
 ## Tree
 
+The `no_std` td-dua-model keeps the arena generic over entry names.
+td-dua supplies Unix names and root paths, reconstructs paths for the
+worker and keeps the extension and frame hash maps. The model divides
+the rectangles and rounds their edges with td-math. If a layout
+reservation fails, the window discards partial tiles and frames and
+reports an unavailable treemap until the next layout change.
+
 The tree is an arena whose ids are never reused: a refresh below the root
 retires the replaced subtree and appends the new one, keeping the
 refreshed node's id, and a deletion retires the deleted subtree. A
@@ -308,14 +315,14 @@ exit.
 ## Confinement
 
 `tests/confinement.rs` pins the source inventory and
-`forbid(unsafe_code)` in both crate roots. `app.rs`, `report.rs`,
+`forbid(unsafe_code)` in the application and model roots. `app.rs`, `report.rs`,
 `tree.rs`, `treemap.rs` and `view.rs` reach no system interface, nor
 use a grouped `std::{` import that would hide one from the scan; the
 report's tag reader is `scan::cachedir_tagged`. Only `delete.rs`
 removes, and nothing writes, renames or changes permissions; `scan.rs`
 opens one file with `OpenOptions`, only to read it. Deletion reads the
 mount table and never calls `remove_dir_all`. The manifest's
-dependencies are td-alloc (preview storage), td-civil (the modified date), td-json (the report) and
+dependencies are td-dua-model, td-alloc (preview and layout storage), td-civil (the modified date), td-json (the report) and
 td-ui.
 
 ## Tests
