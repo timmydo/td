@@ -3355,6 +3355,7 @@ pub struct MappedRegion {
             (&["sys::available_kib"], &["bar.rs"]),
             (&["sys::poll(", "sys::PollFd"], &["fence.rs"]),
             (&["sys::dma_buf_export_sync_file("], &["server.rs"]),
+            (&["server::read_fence("], &["gpu.rs"]),
         ];
         for (name, source) in
             std::iter::once(("main.rs", production_main)).chain(OTHER.iter().copied())

@@ -728,6 +728,11 @@ impl PollFd {
     pub fn answered(&self) -> bool {
         self.revents != 0
     }
+
+    #[cfg(test)]
+    pub fn read_ready(&self) -> bool {
+        self.revents == POLLIN
+    }
 }
 
 /// `poll(2)` over `fds` for at most `timeout_ms` milliseconds (negative

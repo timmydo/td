@@ -32,6 +32,14 @@ pub(crate) fn signalled(fence: &File) -> bool {
         && polled.first().is_some_and(crate::sys::PollFd::answered)
 }
 
+/// A timeout, hangup or error must never authorize a GPU read.
+#[cfg(test)]
+pub(crate) fn ready_for_read(fence: &File) -> bool {
+    let mut polled = [crate::sys::PollFd::readable(fence)];
+    crate::sys::poll(&mut polled, 0).is_ok()
+        && polled.first().is_some_and(crate::sys::PollFd::read_ready)
+}
+
 /// The waiter's wake: a pipe whose both ends never block, the writer for
 /// the runtime (`Runtime::set_fence_wake`) and the reader for the waiter.
 pub(crate) fn wake_pipe() -> Result<(PipeReader, std::io::PipeWriter), String> {

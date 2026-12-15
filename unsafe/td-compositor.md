@@ -555,9 +555,11 @@ millisecond timeout. The kernel writes only the `revents` fields inside
 that slice. Every descriptor in it is one the waiter keeps alive for the
 call: its wake pipe, and an `Arc` clone of each held commit's sync file.
 An interrupted poll answers zero. `fence::signalled` asks one sync file
-with a zero timeout.
+with a zero timeout. The compute tests also poll a fresh sync file
+with zero timeout and require POLLIN alone for a read.
 
-A commit exports a client dmabuf's fences with the twenty-sixth request,
+Commit and the pre-submission check export a client dmabuf's fences
+with the twenty-sixth request,
 `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` (0xc008_6202), through `ioctl_checked`
 on the dmabuf's own plane descriptor, with an 8-byte
 `dma_buf_export_sync_file` (`u32` flags fixed to `DMA_BUF_SYNC_READ`, `i32`

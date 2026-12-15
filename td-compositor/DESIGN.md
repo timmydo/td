@@ -5373,11 +5373,11 @@ The `syscall5` body carries:
 - ioctl(2), for the two pinned `EVIOCGABS` requests that read an absolute
   pointer's declared axis range and resolution, EVIOCSCLOCKID fixed to
   CLOCK_MONOTONIC, the twenty-three DRM requests below, and
-  `DMA_BUF_IOCTL_EXPORT_SYNC_FILE`, which a commit issues on a client's
-  dmabuf for the sync file the fence waiter polls;
+  `DMA_BUF_IOCTL_EXPORT_SYNC_FILE`, which the server issues on a client's
+  dmabuf for the commit fence waiter and pre-submission recheck;
 - poll(2), from `fence.rs` alone — the waiter's wait over held sync
   files and its wake pipe, and a zero-timeout check of a sync file when a
-  commit is submitted or delivered;
+  commit is submitted or delivered or before compute reads a buffer;
 - clock_gettime(2), fixed to CLOCK_MONOTONIC for the attention cutoff; and
 - munmap(2), for an owned dumb-buffer mapping. The six-argument body carries
   only mmap(2), pinned to that buffer's shared read/write mapping.
@@ -6686,6 +6686,20 @@ abandoning the result invalidates that slot. A reset invalidates both.
 Trusted drawing must be repaired before the slot is used again.
 This contract is exercised on the host. Live presentation stays on
 the CPU.
+
+The test-only compute submission path uses a fresh read fence from the server
+for each leased linear input. A zero-timeout poll must report only
+readability. A busy input keeps its last stable, privately staged
+pixels or placeholder and leaves a repair pending. Each staged image
+has its own blend mode. Placeholders are opaque. Refuse the frame
+if even that image is unavailable. Hold both the descriptor owner
+and the runtime lease through compute completion, including missed
+deadlines. Once compute signals, an uncertain KMS outcome can retain
+only the output. Ambiguous compute work stays pinned through the session or until
+confirmed reset retirement. The owner must retain the corresponding
+device mappings and private staging storage for the same duration.
+Polling cannot prevent a subsequent client write or implicit wait.
+Live imports still require a bounded submission path.
 
 ### Offscreen GPU diagnostic
 

@@ -274,6 +274,13 @@ const DND_ACTION_MASK: u32 = 1 | 2 | 4;
 
 static NEXT_CLIENT: AtomicU64 = AtomicU64::new(1);
 
+pub(crate) fn read_fence(buffer: &DmabufBuffer) -> Result<File, String> {
+    let source = buffer
+        .fence_source()
+        .ok_or_else(|| "dmabuf has no plane to export fences from".to_string())?;
+    sys::dma_buf_export_sync_file(source)
+}
+
 fn allocate_client_id(next: &AtomicU64) -> Result<u64, String> {
     let mut value = next.load(Ordering::Relaxed);
     loop {
@@ -5645,10 +5652,7 @@ impl Client {
         if self.test_fences.is_empty() {
             return Ok(None);
         }
-        let source = buffer
-            .fence_source()
-            .ok_or_else(|| "dmabuf has no plane to export fences from".to_string())?;
-        sys::dma_buf_export_sync_file(source).map(|fence| Some(Arc::new(fence)))
+        read_fence(buffer).map(|fence| Some(Arc::new(fence)))
     }
 
     fn release_cached_commit(&mut self, cached: &mut CachedSurfaceCommit) -> Result<(), String> {
