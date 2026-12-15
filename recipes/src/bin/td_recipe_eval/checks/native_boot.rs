@@ -6811,6 +6811,9 @@ fn line_start(buf: &[u8], from: usize, bound: usize) -> usize {
 /// seam split is seen with its prefix.
 fn without_screen_records(window: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     let prefix = TD_TERM_LAST_SCREEN_PREFIX.as_bytes();
+    if !contains(window, prefix) {
+        return std::borrow::Cow::Borrowed(window);
+    }
     let mut blanked: Option<Vec<u8>> = None;
     let mut at = 0;
     while at < window.len() {
@@ -6820,8 +6823,7 @@ fn without_screen_records(window: &[u8]) -> std::borrow::Cow<'_, [u8]> {
             .position(|&byte| byte == b'\n')
             .map_or(window.len(), |length| at.saturating_add(length));
         let line = rest.get(..line_end.saturating_sub(at)).unwrap_or_default();
-        // `windows` wants a width above zero; the prefix is a non-empty constant.
-        if let Some(begins) = line.windows(prefix.len()).position(|word| word == prefix) {
+        if let Some((begins, _)) = marker_matches(line, prefix).next() {
             let copy = blanked.get_or_insert_with(|| window.to_vec());
             if let Some(record) = copy.get_mut(at.saturating_add(begins)..line_end) {
                 record.fill(b' ');
@@ -7454,6 +7456,46 @@ fn latch_console_evidence_from(
 
 const KERNEL_PANIC: &[u8] = b"Kernel panic";
 
+// Skip stretches of console output with no candidate byte using
+// slice::contains. Offsets always refer to the whole scan window.
+fn byte_offsets(bytes: &[u8], byte: u8) -> impl Iterator<Item = usize> + '_ {
+    const BLOCK: usize = 1024;
+    bytes
+        .chunks(BLOCK)
+        .enumerate()
+        .filter(move |(_, block)| block.contains(&byte))
+        .flat_map(move |(index, block)| {
+            block
+                .iter()
+                .enumerate()
+                .filter_map(move |(at, &b)| (b == byte).then_some(index * BLOCK + at))
+        })
+}
+
+fn line_starts(bytes: &[u8], at_stream_start: bool) -> impl Iterator<Item = usize> + '_ {
+    (at_stream_start && !bytes.is_empty())
+        .then_some(0)
+        .into_iter()
+        .chain(
+            byte_offsets(bytes, b'\n')
+                .map(|at| at + 1)
+                .take_while(move |&at| at < bytes.len()),
+        )
+}
+
+// Match against the remaining window so a marker may cross blocks.
+// Return the tail too for markers carrying a value.
+fn marker_matches<'a>(
+    bytes: &'a [u8],
+    marker: &'a [u8],
+) -> impl Iterator<Item = (usize, &'a [u8])> + 'a {
+    marker
+        .first()
+        .into_iter()
+        .flat_map(move |&first| byte_offsets(bytes, first))
+        .filter_map(move |at| Some((at, bytes.get(at..)?.strip_prefix(marker)?)))
+}
+
 fn latch_marker(found: &mut bool, haystack: &[u8], marker: &[u8]) {
     if !*found {
         *found = contains(haystack, marker);
@@ -7483,12 +7525,7 @@ fn latch_prefixed_line_marker(
     if *found {
         return;
     }
-    for start in 0..haystack.len() {
-        if (start != 0 || !starts_at_stream_boundary)
-            && haystack.get(start.wrapping_sub(1)) != Some(&b'\n')
-        {
-            continue;
-        }
+    for start in line_starts(haystack, starts_at_stream_boundary) {
         let Some(marker_at) = start.checked_add(prefix.len()) else {
             return;
         };
@@ -7531,12 +7568,7 @@ fn latch_unexpected_volume(
     }
     let prefix = WAYLAND_CONSOLE_PREFIX.as_bytes();
     let level = TD_VOLUME_LEVEL_PREFIX.as_bytes();
-    for start in 0..haystack.len() {
-        if (start != 0 || !starts_at_stream_boundary)
-            && haystack.get(start.wrapping_sub(1)) != Some(&b'\n')
-        {
-            continue;
-        }
+    for start in line_starts(haystack, starts_at_stream_boundary) {
         let Some(rest) = haystack.get(start..) else {
             return;
         };
@@ -7594,12 +7626,7 @@ fn latch_reported_line(
     if found.is_some() {
         return;
     }
-    for start in 0..haystack.len() {
-        if (start != 0 || !starts_at_stream_boundary)
-            && haystack.get(start.wrapping_sub(1)) != Some(&b'\n')
-        {
-            continue;
-        }
+    for start in line_starts(haystack, starts_at_stream_boundary) {
         let (Some(marker_at), Some(after)) = (
             start.checked_add(prefix.len()),
             start.checked_add(prefix.len() + marker.len()),
@@ -7639,12 +7666,7 @@ fn latch_application_cursor(found: &mut bool, haystack: &[u8], starts_at_stream_
     }
     let unit = WAYLAND_CONSOLE_PREFIX.as_bytes();
     let prefix = TD_APPLICATION_CURSOR_PREFIX.as_bytes();
-    for start in 0..haystack.len() {
-        if (start != 0 || !starts_at_stream_boundary)
-            && haystack.get(start.wrapping_sub(1)) != Some(&b'\n')
-        {
-            continue;
-        }
+    for start in line_starts(haystack, starts_at_stream_boundary) {
         let (Some(prefix_at), Some(body_start)) = (
             start.checked_add(unit.len()),
             start.checked_add(unit.len() + prefix.len()),
@@ -7697,12 +7719,7 @@ fn latch_portal_file_chooser_presentation(
         return;
     }
     let prefix = TD_PORTAL_FILE_CHOOSER_PRESENTED_PREFIX.as_bytes();
-    for start in 0..haystack.len() {
-        if (start != 0 || !starts_at_stream_boundary)
-            && haystack.get(start.wrapping_sub(1)) != Some(&b'\n')
-        {
-            continue;
-        }
+    for start in line_starts(haystack, starts_at_stream_boundary) {
         let Some(body_start) = start.checked_add(prefix.len()) else {
             return;
         };
@@ -7798,12 +7815,7 @@ fn latch_terminal_clipboard_focus(
     starts_at_stream_boundary: bool,
 ) {
     let prefix = TD_TERM_CLIPBOARD_FOCUS_PREFIX.as_bytes();
-    for start in 0..haystack.len() {
-        if (start != 0 || !starts_at_stream_boundary)
-            && haystack.get(start.wrapping_sub(1)) != Some(&b'\n')
-        {
-            continue;
-        }
+    for start in line_starts(haystack, starts_at_stream_boundary) {
         let Some(body_start) = start.checked_add(prefix.len()) else {
             return;
         };
@@ -7841,12 +7853,7 @@ fn latch_setup_shown(
     starts_at_stream_boundary: bool,
 ) {
     let prefix = TD_SETUP_SHOWN_PREFIX.as_bytes();
-    for start in 0..haystack.len() {
-        if (start != 0 || !starts_at_stream_boundary)
-            && haystack.get(start.wrapping_sub(1)) != Some(&b'\n')
-        {
-            continue;
-        }
+    for start in line_starts(haystack, starts_at_stream_boundary) {
         let Some(body_start) = start.checked_add(prefix.len()) else {
             return;
         };
@@ -7907,12 +7914,7 @@ fn latch_terminal_clipboard_target(
         return;
     }
     let prefix = TD_TERM_CLIPBOARD_TARGET_PREFIX.as_bytes();
-    for start in 0..haystack.len() {
-        if (start != 0 || !starts_at_stream_boundary)
-            && haystack.get(start.wrapping_sub(1)) != Some(&b'\n')
-        {
-            continue;
-        }
+    for start in line_starts(haystack, starts_at_stream_boundary) {
         let Some(body_start) = start.checked_add(prefix.len()) else {
             return;
         };
@@ -8064,10 +8066,7 @@ fn latch_first_read(
     if found.is_some() {
         return;
     }
-    for start in 0..haystack.len() {
-        let Some(rest) = haystack.get(start..).and_then(|at| at.strip_prefix(prefix)) else {
-            continue;
-        };
+    for (_, rest) in marker_matches(haystack, prefix) {
         if let Some(token) = read(rest) {
             *found = Some(token.to_string());
             return;
@@ -8079,23 +8078,8 @@ fn latch_selection_id(found: &mut Option<String>, haystack: &[u8], marker: &[u8]
     if found.is_some() {
         return;
     }
-    for start in 0..haystack.len() {
-        let Some(after_marker) = start.checked_add(marker.len()) else {
-            return;
-        };
-        if haystack.get(start..after_marker) != Some(marker) {
-            continue;
-        }
-        let Some(id_start) = after_marker.checked_add(1) else {
-            return;
-        };
-        if haystack.get(after_marker) != Some(&b' ') {
-            continue;
-        }
-        let Some(id_end) = id_start.checked_add(64) else {
-            return;
-        };
-        let Some(id) = haystack.get(id_start..id_end) else {
+    for (_, rest) in marker_matches(haystack, marker) {
+        let Some(id) = rest.strip_prefix(b" ").and_then(|s| s.get(..64)) else {
             continue;
         };
         if !id
@@ -8114,9 +8098,7 @@ fn latch_selection_id(found: &mut Option<String>, haystack: &[u8], marker: &[u8]
 /// Byte-substring search — marker detection without a UTF-8 decode, so a non-UTF-8
 /// serial byte can neither hide the marker nor empty the capture.
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty()
-        && needle.len() <= haystack.len()
-        && haystack.windows(needle.len()).any(|w| w == needle)
+    marker_matches(haystack, needle).next().is_some()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -9823,6 +9805,43 @@ mod tests {
         assert!(!contains(b"abc", b"d")); // absent
         assert!(!contains(b"ab", b"abc")); // needle longer than haystack
         assert!(!contains(b"anything", b"")); // empty needle never matches
+    }
+
+    #[test]
+    fn console_search_matches_the_bytewise_scan_across_blocks() {
+        let mut bytes = vec![0xff; 4097];
+        bytes[1022..1028].copy_from_slice(b"ababa\n");
+        bytes[2047..2052].copy_from_slice(b"\naba\n");
+        bytes[3071..3075].copy_from_slice(b"\n\n\r\n");
+        bytes[4094..].copy_from_slice(b"aba");
+        for data in [&bytes[..], &bytes[..3075], &bytes[..0], b"\n", b"aaaa"] {
+            assert!(marker_matches(data, b"").next().is_none());
+            for marker in [
+                b"aba".as_slice(),
+                b"aa",
+                b"\n",
+                b"\xff",
+                b"absent",
+                &bytes[1022..3075],
+            ] {
+                let expected = data
+                    .windows(marker.len())
+                    .enumerate()
+                    .filter(|(_, word)| *word == marker)
+                    .map(|(at, _)| (at, &data[at + marker.len()..]));
+                assert!(marker_matches(data, marker).eq(expected));
+            }
+            for boundary in [true, false] {
+                let expected = (0..data.len()).filter(|&at| {
+                    if at == 0 {
+                        boundary
+                    } else {
+                        data[at - 1] == b'\n'
+                    }
+                });
+                assert!(line_starts(data, boundary).eq(expected));
+            }
+        }
     }
 
     #[test]
