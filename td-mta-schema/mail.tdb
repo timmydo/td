@@ -257,6 +257,8 @@ table recipients {
     -- scan's exists and the expiry's recipients read by.
     index recipients_pending (account, submission_id)
         where state in (1, 2, 3) or (state = 7 and next_attempt_at is not null),
+    -- Count exactly the rows a batch expired across account sequences.
+    index recipients_expired (account, changed) where reason = 6,
     check (ordinal <= 999),
     check (len(address) >= 1),
     check (state >= 1 and state <= 7),
@@ -649,7 +651,7 @@ table submission_expiry_receipts {
     operation bytes(16),
     request_digest bytes(32),
     submission_id bytes(16),
-    recipient_count u8,
+    recipient_count u32,
     cutoff_at time,
     published_at time,
     old_sequence u64,

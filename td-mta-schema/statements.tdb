@@ -4304,7 +4304,7 @@ query expiry_candidates_tie(account bytes(16), route text(64),
 }
 
 -- publish()'s `SELECT published_at FROM td_mta.queue_expiry_progress
--- WHERE singleton FOR UPDATE`, read in the snapshot; expiry_receipt_add
+-- WHERE singleton FOR UPDATE`, read in the snapshot; expiry_batch_publish
 -- holds its rate limit at commit.
 query expiry_progress() for relay, migadu, owner {
     select published_at from queue_expiry_progress where singleton = true
@@ -4468,24 +4468,12 @@ query expiry_receipt(account bytes(16), operation bytes(16))
     where account = $account and operation = $operation
 }
 
--- Sweep the oldest expiry receipts past the one-hour replay window.
--- A backlog drains across publications and final reservations, with
--- no receipt count on either write path. Keep the receipt and rate
--- guard atomic: `INSERT INTO td_mta.submission_expiry_receipts
--- VALUES($1,..,$9)` (cutoff_at `at`, published_at the commit's clock),
--- and the progress row: the rate limit of its `SELECT published_at ..
--- FOR UPDATE` (a previous publication less than 1,000 ms before the
--- cutoff: RateLimited, here rate_limited) and `UPDATE
--- td_mta.queue_expiry_progress SET published_at=$1 WHERE singleton`.
--- validate_expiry's token, which expires 10 s after the cutoff's sample
--- on the process's monotonic clock and refuses a publication before the
--- cutoff, is held on the store's clock: `at` at or before the commit's
--- clock and that clock before `at` plus 10,000 (Clock). The progress
--- row must exist (its SELECT's `.first().ok_or(Integrity)`). Returns
--- published_at, the commit's clock, for the Outcome.
-command expiry_receipt_add(account bytes(16), next u64, operation bytes(16),
+-- Each submission keeps its own digest, receipt and adjacent
+-- sequences. The store clock holds validate_expiry's token to the
+-- cutoff and its ten-second lifetime.
+command expiry_receipt_stage(account bytes(16), next u64, operation bytes(16),
                            digest bytes(32), submission bytes(16),
-                           recipients u8, at time, old u64)
+                           recipients u32, at time, old u64)
         for relay, migadu, owner {
     require one accounts where id = $account and sequence = $next else stale;
     require one accounts where id = $account and $old + 1 = $next
@@ -4493,19 +4481,87 @@ command expiry_receipt_add(account bytes(16), next u64, operation bytes(16),
     require one accounts
         where id = $account and $at <= now() and now() < $at + 10000
         else clock;
-    require one queue_expiry_progress where singleton = true
+    require one submissions
+        where account = $account and id = $submission and expires_at <= $at
         else integrity;
-    require none queue_expiry_progress
-        where singleton = true and published_at + 1000 > $at
-        else rate_limited;
-    delete from submission_expiry_receipts using submission_expiry_receipts_age
-        where account = $account and published_at < now() - 3600000
-        limit 64;
+    require one changes
+        where account = $account and sequence = $next and operation = 0
+            and kind = 5 and action = 2 and object = $submission
+        else integrity;
+    let expired = select count(*) from recipients using recipients_expired
+        where account = $account and changed = $next and reason = 6
+        limit 101;
+    require one accounts where id = $account and expired = $recipients
+        and expired > 0 else integrity;
     insert submission_expiry_receipts (account, operation, request_digest,
             submission_id, recipient_count, cutoff_at, published_at,
             old_sequence, new_sequence)
         values ($account, $operation, $digest, $submission, $recipients, $at,
             now(), $old, $next);
+}
+
+-- The facade sends one Txn for one account and one clock admission.
+-- Repeat relay_begin, any attempt_consume, submission_expire and
+-- expiry_receipt_stage for each submission, then close the batch once.
+-- As for publish_begin, the caller owns this ordering. A persisted
+-- marker cannot prove two calls ran in the same Txn. Keep the guard's
+-- 100-recipient ceiling across all sequences. Eight submissions bound
+-- the walks of up to 1,000 recipients each, including terminal rows.
+command expiry_batch_publish(account bytes(16), old u64, at time)
+        for relay, migadu, owner {
+    require one queue_expiry_progress where singleton = true
+        else integrity;
+    require none queue_expiry_progress
+        where singleton = true and published_at + 1000 > $at
+        else rate_limited;
+    require one accounts where id = $account and sequence > $old
+        and sequence - $old <= 8 else integrity;
+    -- The one-second fence excludes an earlier batch at this clock.
+    -- Recovery clears the fence. A retained receipt at the same
+    -- millisecond then fails the pairing checks closed.
+    let staged = select count(*) from submission_expiry_receipts
+        using submission_expiry_receipts_age
+        where account = $account and published_at = now() limit 9;
+    -- Match the counts and find a receipt for each change. Only
+    -- scan after ruling out a previous batch at this clock.
+    let published = select count(*) from changes
+        where account = $account and sequence > $old limit 9;
+    require one accounts where id = $account and staged > 0
+        and staged <= 8 and staged = published else integrity;
+    let batch = select sequence, object from changes
+        where account = $account and sequence > $old order by key limit 8;
+    -- The count is u32, sequences u64. Check the final sequence
+    -- and every predecessor instead of subtracting into a count.
+    let last = select sequence from accounts where id = $account;
+    require one changes where account = $account and sequence = last
+        and operation = 0 else integrity;
+    for x in batch {
+        require one accounts where id = $account
+            and (x.sequence = $old + 1 or exists(select sequence from changes as c
+                where c.account = $account and c.sequence = x.sequence - 1
+                    and c.operation = 0))
+            else integrity;
+        require one submission_expiry_receipts using submission_expiry_receipts_age
+            where account = $account and published_at = now()
+                and new_sequence = x.sequence and submission_id = x.object
+            scan 17 else integrity;
+    }
+    require one submission_expiry_receipts using submission_expiry_receipts_age
+        where account = $account and published_at = now() and old_sequence = $old
+        scan 17 else integrity;
+    require none submission_expiry_receipts using submission_expiry_receipts_age
+        where account = $account and published_at = now()
+            and (cutoff_at != $at or old_sequence < $old) scan 17
+        else integrity;
+    let total = select count(*) from recipients using recipients_expired
+        where account = $account and changed > $old and reason = 6
+        limit 101;
+    require one accounts where id = $account and total <= 100
+        and total >= staged else integrity;
+    -- Sweep once per batch, regardless of the number of submissions.
+    delete from submission_expiry_receipts using submission_expiry_receipts_age
+        where account = $account and published_at < now() - 3600000
+        limit 64;
     update queue_expiry_progress set published_at = now()
         where singleton = true;
     return now();

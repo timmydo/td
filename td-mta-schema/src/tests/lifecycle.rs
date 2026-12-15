@@ -1113,7 +1113,7 @@ fn expire_call(next: u64, sub: V, at: i64, attempt: Option<u8>, os: &[u32]) -> C
 
 fn expiry_receipt_call(next: u64, op: u8, sub: V, n: u64, at: i64, old: u64) -> Call {
     (
-        "expiry_receipt_add",
+        "expiry_receipt_stage",
         vec![
             acct(),
             u(next),
@@ -1127,13 +1127,23 @@ fn expiry_receipt_call(next: u64, op: u8, sub: V, n: u64, at: i64, old: u64) -> 
     )
 }
 
-/// publish()'s Txn without a reserved subset.
-fn expiry_txn(old: u64, op: u8, sub: V, at: i64, os: &[u32]) -> Vec<Call> {
-    vec![
+fn expiry_publish(old: u64, at: i64) -> Call {
+    ("expiry_batch_publish", vec![acct(), u(old), t(at)])
+}
+
+/// One submission without a reserved subset.
+fn expiry_item(old: u64, op: u8, sub: V, at: i64, os: &[u32]) -> [Call; 3] {
+    [
         relay_begin(old, at),
         expire_call(old + 1, sub.clone(), at, None, os),
         expiry_receipt_call(old + 1, op, sub, os.len() as u64, at, old),
     ]
+}
+
+fn expiry_txn(old: u64, op: u8, sub: V, at: i64, os: &[u32]) -> Vec<Call> {
+    let mut calls = Vec::from(expiry_item(old, op, sub, at, os));
+    calls.push(expiry_publish(old, at));
+    calls
 }
 
 /// The recipient UPDATE of publish(), on a d5_recipients row: `state=CASE
@@ -1363,6 +1373,7 @@ fn an_expiry_publishes_what_postgres_publishes() {
                 ),
                 expire_call(13, held.clone(), at, Some(0xAC), &[0, 1]),
                 expiry_receipt_call(13, 0x63, held.clone(), 2, at, 12),
+                expiry_publish(12, at),
             ],
         ));
         let model = vec![
@@ -1518,7 +1529,7 @@ fn an_expiry_s_guards_refuse_and_apply_nothing() {
             vec![(
                 "published 999 ms before",
                 base(),
-                End::Refused(2, m.code("rate_limited")),
+                End::Refused(3, m.code("rate_limited")),
             )],
         );
         ok(m.txn(e, OWNER, &[("s6_progress", vec![t(at - 1_000)])]));
@@ -1528,7 +1539,7 @@ fn an_expiry_s_guards_refuse_and_apply_nothing() {
             OWNER,
             &[(
                 "s5_expiry_receipts",
-                vec![acct(), t(NOW), nids(0..1024, 0x33)],
+                vec![acct(), t(at - 1_000), nids(0..1024, 0x33)],
             )],
         ));
         let before = recipients_of(m, e, sub.clone());
@@ -1543,6 +1554,7 @@ fn an_expiry_s_guards_refuse_and_apply_nothing() {
                 ),
                 expire_call(11, sub.clone(), at, Some(ATT), &[2]),
                 expiry_receipt_call(11, 0x62, sub.clone(), 1, at, 10),
+                expiry_publish(10, at),
             ],
         ));
         let mut model = before.clone();
@@ -1596,6 +1608,7 @@ fn a_reserved_expiry_passes_the_headroom() {
                 ),
                 expire_call(past + 1, sub.clone(), at, Some(ATT), &[0]),
                 expiry_receipt_call(past + 1, 0x61, sub.clone(), 1, at, past),
+                expiry_publish(past, at),
             ]
         };
         let capacity = End::Refused(0, m.code("capacity"));
@@ -1651,7 +1664,7 @@ fn an_expiry_without_its_progress_row_is_refused() {
             vec![(
                 "no progress row",
                 expiry_txn(10, 0x61, id(SUB), NOW - 5, &[0]),
-                End::Refused(2, m.code("integrity")),
+                End::Refused(3, m.code("integrity")),
             )],
         );
     });
@@ -1670,6 +1683,318 @@ fn an_expiry_of_no_recipients_cannot_be_sent() {
             Err("Range(\"array length\")".to_string())
         );
         assert_eq!(m.encodes("submission_expire", &call(&[0])), Ok(()));
+    });
+}
+
+#[test]
+fn sustained_expiry_batches_sweep_while_publishing() {
+    with_world(128, |m, _, e, clock| {
+        seed_owner(m, e, NOW - 10);
+        ok(m.txn(e, OWNER, &[("s6_progress", vec![null()])]));
+        ok(m.txn(
+            e,
+            OWNER,
+            &[
+                submission(id(0xF1), 1, LATE, None, 0),
+                in_state(id(0xF1), 0, 1, Some(NOW)),
+                attempt(0xF2, id(0xF1), 1, true),
+                ("s5_reservation", vec![acct(), a(id(0xF2)), a(enc(&[0]))]),
+            ],
+        ));
+        let mut now = NOW;
+        // Publish 1,040 distinct submissions one full batch a second.
+        // Age that backlog out and keep publishing until it is gone.
+        for batch in 0..147u16 {
+            let next = now + if batch == 130 { 3_600_001 } else { 1000 };
+            move_to(m, e, clock, now, next);
+            now = next;
+            let first = batch * 8;
+            let mut seed = vec![];
+            let mut calls = vec![];
+            for i in first..first + 8 {
+                let sub = nid(i, 0x91);
+                seed.push(submission(sub.clone(), 1, now - 1, None, 0));
+                seed.push(in_state(sub.clone(), 0, 1, Some(now)));
+                let mut item = expiry_item(10 + u64::from(i), 0x61, sub, now, &[0]);
+                item[2].1[2] = a(nid(i, 0x61));
+                calls.extend(item);
+            }
+            calls.push(expiry_publish(10 + u64::from(first), now));
+            ok(m.txn(e, OWNER, &seed));
+            ok(m.txn(e, RELAY, &calls));
+            if batch >= 129 {
+                let rows = m.all(e, OWNER, "d6_expiry_receipts", &[acct()]);
+                let removed = ((batch - 129) * 64).min(1040);
+                let ids: Vec<_> = rows.into_iter().map(|row| row[0].clone()).collect();
+                let want: Vec<_> = (removed..first + 8).map(|i| nid(i, 0x61)).collect();
+                assert_eq!(ids, want);
+                assert_eq!(dump(m, e, "d5_reservations"), [vec![id(0xF2), enc(&[0])]]);
+            }
+        }
+    });
+}
+
+#[test]
+fn expiry_refuses_a_recovered_clock_collision() {
+    for retained in [1, 8, 9] {
+        with_world(48, |m, db, e, clock| {
+            seed_owner(m, e, NOW - 10);
+            // recovery_release clears the progress row but keeps receipts.
+            ok(m.txn(
+                e,
+                OWNER,
+                &[
+                    ("s6_progress", vec![null()]),
+                    (
+                        "s5_expiry_receipts",
+                        vec![acct(), t(NOW), nids(0..retained, 0x35)],
+                    ),
+                    submission(id(0x91), 1, NOW, None, 0),
+                    in_state(id(0x91), 0, 1, Some(NOW)),
+                ],
+            ));
+            let calls = expiry_txn(10, 0x61, id(0x91), NOW, &[0]);
+            let refusal = End::Refused(3, m.code("integrity"));
+            refusals(
+                m,
+                e,
+                db,
+                RELAY,
+                vec![("same millisecond", calls.clone(), refusal)],
+            );
+            move_to(m, e, clock, NOW, NOW + 1);
+            ok(m.txn(e, RELAY, &calls));
+        });
+    }
+}
+
+#[test]
+fn expiry_matches_one_receipt_to_each_change() {
+    with_world(48, |m, db, e, _| {
+        seed_owner(m, e, NOW - 10);
+        let at = NOW - 5;
+        let plain = id(0x91);
+        let held = id(0x92);
+        ok(m.txn(
+            e,
+            OWNER,
+            &[
+                ("s6_progress", vec![null()]),
+                submission(plain.clone(), 2, at, None, 0),
+                in_state(plain.clone(), 0, 1, Some(NOW)),
+                in_state(plain.clone(), 1, 1, Some(NOW)),
+                submission(held.clone(), 1, at, None, 0),
+                recipient(
+                    held.clone(),
+                    0,
+                    2,
+                    false,
+                    Some(ATT),
+                    3,
+                    None,
+                    Some("250 ok"),
+                    0,
+                ),
+                attempt(ATT, held.clone(), 1, true),
+                ("s5_reservation", vec![acct(), a(id(ATT)), a(enc(&[0]))]),
+            ],
+        ));
+        let single = expiry_txn(10, 0x61, plain.clone(), at, &[0, 1]);
+        let mut calls = single[..3].to_vec();
+        calls.extend([
+            begin_reserved(11, at, Some(ATT)),
+            (
+                "attempt_consume",
+                vec![acct(), u(12), a(id(ATT)), a(enc(&[0]))],
+            ),
+            expire_call(12, held.clone(), at, Some(ATT), &[0]),
+            expiry_receipt_call(12, 0x62, held.clone(), 1, at, 11),
+            expiry_publish(10, at),
+        ]);
+        let mut duplicate = single.clone();
+        duplicate.insert(3, expiry_receipt_call(11, 0x63, plain, 2, at, 10));
+        let mut missing = calls.clone();
+        missing.remove(6);
+        let mut substituted = missing.clone();
+        substituted.insert(3, expiry_receipt_call(11, 0x63, id(0x91), 2, at, 10));
+        let mut empty = single.clone();
+        empty.remove(2);
+        let mut trailing = single.clone();
+        trailing.insert(3, relay_begin(11, at));
+        let mut gap = single[..3].to_vec();
+        gap.extend([
+            relay_begin(11, at),
+            begin_reserved(12, at, Some(ATT)),
+            (
+                "attempt_consume",
+                vec![acct(), u(13), a(id(ATT)), a(enc(&[0]))],
+            ),
+            expire_call(13, held.clone(), at, Some(ATT), &[0]),
+            expiry_receipt_call(13, 0x62, held.clone(), 1, at, 12),
+            expiry_publish(10, at),
+        ]);
+        let bad = |i| End::Refused(i, m.code("integrity"));
+        let cases = vec![
+            (
+                "cutoff before due time",
+                with(
+                    with(
+                        single.clone(),
+                        2,
+                        expiry_receipt_call(11, 0x61, id(0x91), 2, at - 1, 10),
+                    ),
+                    3,
+                    expiry_publish(10, at - 1),
+                ),
+                bad(2),
+            ),
+            ("trailing advance", trailing, bad(4)),
+            ("gap between submissions", gap, bad(8)),
+            (
+                "wrong recipient count",
+                with(
+                    single.clone(),
+                    2,
+                    expiry_receipt_call(11, 0x61, id(0x91), 1, at, 10),
+                ),
+                bad(2),
+            ),
+            (
+                "starting too early",
+                with(single.clone(), 3, expiry_publish(9, at)),
+                bad(3),
+            ),
+            ("missing the last receipt", missing, bad(6)),
+            ("duplicate sequence", duplicate, bad(4)),
+            ("duplicate instead of last receipt", substituted, bad(7)),
+            ("no receipt", empty, bad(2)),
+            (
+                "wrong submission",
+                with(single, 2, expiry_receipt_call(11, 0x61, held, 2, at, 10)),
+                bad(2),
+            ),
+        ];
+        refusals(m, e, db, RELAY, cases);
+        ok(m.txn(e, RELAY, &calls));
+        assert!(dump(m, e, "d5_reservations").is_empty());
+        assert_eq!(dump(m, e, "d6_expiry_receipts").len(), 2);
+        assert_eq!(recipients_of(m, e, id(0x92))[0][1], V::U(7));
+    });
+}
+
+#[test]
+fn expiry_shares_one_clock_admission_across_submissions() {
+    with_world(64, |m, db, e, clock| {
+        seed_owner(m, e, NOW - 10);
+        ok(m.txn(e, OWNER, &[("s6_progress", vec![null()])]));
+        let at = NOW - 5;
+        let mut calls = Vec::new();
+        for i in 0..9u8 {
+            let sub = id(0x91 + i);
+            let n = if i == 7 { 94 } else { 1 };
+            let mut seed = vec![submission(sub.clone(), 1000, at - 1, None, 0)];
+            if i == 7 {
+                seed.push(attempt(0xA9, sub.clone(), 1, true));
+            }
+            for ordinal in 0..1000 {
+                seed.push(if i == 7 && ordinal == 0 {
+                    in_state(sub.clone(), ordinal, 2, None)
+                } else if ordinal < n {
+                    in_state(sub.clone(), ordinal, 1, Some(NOW))
+                } else {
+                    in_state(sub.clone(), ordinal, 4, None)
+                });
+            }
+            for chunk in seed.chunks(100) {
+                ok(m.txn(e, OWNER, chunk));
+            }
+            calls.extend(expiry_item(10 + u64::from(i), 0x61 + i, sub, at, &[0]));
+        }
+        calls.push(expiry_publish(10, at));
+        refusals(
+            m,
+            e,
+            db,
+            RELAY,
+            vec![(
+                "nine submissions",
+                calls.clone(),
+                End::Refused(27, m.code("integrity")),
+            )],
+        );
+        calls.truncate(21);
+        calls.extend(expiry_item(
+            17,
+            0x68,
+            id(0x98),
+            at,
+            &(0..93).collect::<Vec<_>>(),
+        ));
+        calls.push(expiry_publish(10, at));
+        let mut excess = calls.clone();
+        excess[22] = expire_call(18, id(0x98), at, None, &(0..94).collect::<Vec<_>>());
+        excess[23] = expiry_receipt_call(18, 0x68, id(0x98), 94, at, 17);
+        let mut mixed = calls.clone();
+        mixed[2] = expiry_receipt_call(11, 0x61, id(0x91), 1, at - 1, 10);
+        let mut extra = calls.clone();
+        extra.insert(24, expiry_receipt_call(18, 0x69, id(0x98), 93, at, 17));
+        let mut wrong = calls.clone();
+        wrong[24] = expiry_publish(11, at);
+        let end = End::Refused(24, m.code("integrity"));
+        refusals(
+            m,
+            e,
+            db,
+            RELAY,
+            vec![
+                (
+                    "nine receipts",
+                    extra,
+                    End::Refused(25, m.code("integrity")),
+                ),
+                ("101 recipients", excess, end.clone()),
+                ("different cutoffs", mixed, end.clone()),
+                ("missing the first sequence", wrong, end),
+            ],
+        );
+        ok(m.txn(e, RELAY, &calls));
+        let receipts = dump(m, e, "d6_expiry_receipts");
+        let submissions = dump(m, e, "d6_submissions");
+        assert_eq!(receipts.len(), 8);
+        for (i, row) in receipts.iter().enumerate() {
+            let old = 10 + i as u64;
+            assert_eq!(row[2], id(0x91 + i as u8));
+            assert_eq!(row[3], V::U(if i == 7 { 93 } else { 1 }));
+            assert_eq!(row[6..], [V::U(old), V::U(old + 1)]);
+            assert_eq!(submissions[i][4], V::U(old + 1));
+            if i < 7 {
+                assert_eq!(submissions[i][1..3], [V::T(NOW), V::U(1)]);
+            }
+        }
+        assert_eq!(submissions[7][1..3], [V::N, V::U(0)]);
+        assert_eq!(recipients_of(m, e, id(0x98))[93][1], V::U(1));
+        assert_eq!(dump(m, e, "d5_attempts"), [vec![id(0xA9), V::B(false)]]);
+        assert_eq!(m.query(e, RELAY, "expiry_progress", &[]), [vec![V::T(NOW)]]);
+        let mut again = expiry_item(18, 0x71, id(0x98), at, &[93]).to_vec();
+        again.extend(expiry_item(19, 0x72, id(0x99), at, &[0]));
+        again.push(expiry_publish(18, at));
+        refusals(
+            m,
+            e,
+            db,
+            RELAY,
+            vec![(
+                "a second batch at the same cutoff",
+                again,
+                End::Refused(6, m.code("rate_limited")),
+            )],
+        );
+        move_to(m, e, clock, NOW, NOW + 1000);
+        ok(m.txn(e, RELAY, &expiry_txn(18, 0x71, id(0x98), NOW + 1000, &[93])));
+        assert_eq!(
+            dump(m, e, "d6_submissions")[7][1..3],
+            [V::T(NOW + 1000), V::U(1)]
+        );
     });
 }
 

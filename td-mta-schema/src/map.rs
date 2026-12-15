@@ -734,7 +734,7 @@ pub const TABLES: &[TableMap] = &[
             c!("operation", Same),
             c!("request_digest", Same),
             c!("submission_id", Same),
-            c!("recipient_count", U8),
+            c!("recipient_count", U32),
             c!("cutoff_at", Time),
             c!("published_at", Time),
             c!("old_sequence", Seq),
@@ -1079,9 +1079,10 @@ pub const TABLES: &[TableMap] = &[
 /// serve lease reclamation's, queue expiry's and retention's orders,
 /// which PostgreSQL sorted; and `recipients_pending`, partial on
 /// PostgreSQL's pending predicate, reads a submission's pending
-/// recipients without walking its final ones. The receipt age
-/// indexes bound expiry by the number deleted, even with a large live
-/// set. The submission receipt indexes also order by age within a
+/// recipients without walking its final ones. `recipients_expired`
+/// counts just the recipients expired at a sequence or in a batch.
+/// Receipt age indexes bound expiry by the number deleted even
+/// with a large live set. The submission receipt indexes also order by age within a
 /// submission for retention's preliminary sweep. Partial device indexes
 /// separate the active quota and recovery check from revocation expiry.
 /// Only leased routes enter expiry and recovery scans.
@@ -1105,6 +1106,7 @@ pub const ADDED_INDEXES: &[&str] = &[
     "submissions_expiry",
     "submissions_completed",
     "recipients_pending",
+    "recipients_expired",
     "flag_receipts_age",
     "draft_receipts_age",
     "mailbox_create_receipts_age",
@@ -1163,6 +1165,12 @@ pub const WIDENED: &[(&str, &str, Width)] = &[
     ("td_mta.email_dkim_signatures", "ordinal", Width::U32),
     // submission_publish stores its recipients' `count(*)`, a u32.
     ("td_mta.submissions", "recipient_count", Width::U32),
+    // expiry_receipt_stage compares against count(*), a u32.
+    (
+        "td_mta.submission_expiry_receipts",
+        "recipient_count",
+        Width::U32,
+    ),
     // receive_deliver stores its recipients' len(), a u32.
     ("td_mta.emails", "receipt_count", Width::U32),
     // blobs_retire subtracts a blob's length from account_usage's u64
