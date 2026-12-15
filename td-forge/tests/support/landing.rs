@@ -65,6 +65,12 @@ fn prune_empty_directories_and_require_a_linear_unlanded_series() {
             f.git(&["rev-parse", &format!("{start}^{{tree}}")])
         )
     );
+    let diff = f
+        .command(&["landing-diff", "repo", TOPIC, &pin, MAIN, &target, &tip])
+        .output()
+        .unwrap();
+    assert!(diff.status.success());
+    assert_eq!(diff.stdout, raw_diff(f.scratch.path(), &target, &start));
     f.git(&["checkout", "topic"]);
     f.git(&["merge", "--no-commit", "--no-ff", "main"]);
     f.file("merge", "resolution");
@@ -126,6 +132,16 @@ fn landing_trees_match_git_through_a_prefix() {
         let target = f.advance_main(&base);
         let before = f.run(&["ref-log", "repo"]);
         let mut expected = String::new();
+        let mut series = Vec::new();
+        let root = f.scratch.path();
+        let read = |command: &str, end: &str| {
+            let r = f
+                .command(&[command, "repo", TOPIC, &pin, MAIN, &target, end])
+                .output()
+                .unwrap();
+            assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+            r.stdout
+        };
         for commit in [&first, &second, &tip] {
             f.git(&["cherry-pick", "--empty=keep", commit]);
             expected.push_str(&format!(
@@ -133,6 +149,14 @@ fn landing_trees_match_git_through_a_prefix() {
                 f.git(&["rev-parse", "HEAD^{tree}"])
             ));
             assert_eq!(args(&target, commit), expected);
+            series.extend_from_slice(commit.as_bytes());
+            series.push(0);
+            series.extend(raw_commit(root, "HEAD"));
+            assert_eq!(read("landing-diff-series", commit), series);
+            assert_eq!(
+                read("landing-diff", commit),
+                raw_diff(root, &target, "HEAD")
+            );
         }
         assert_eq!(f.run(&["ref-log", "repo"]), before);
         for bad in [&base, &target] {
@@ -154,6 +178,26 @@ fn landing_trees_match_git_through_a_prefix() {
             f.scratch.path(),
             &["landing-trees", "repo", TOPIC, &pin, MAIN, &target, &tip],
         );
+        for mode in ["landing-diff", "landing-diff-series"] {
+            check_full(
+                &f.db,
+                root,
+                &[mode, "repo", TOPIC, &pin, MAIN, &target, &tip],
+            );
+            f.reject(&[mode, "repo", TOPIC, &pin, MAIN, &base, &tip]);
+        }
+        for file in fs::read_dir(root.join("repo")).unwrap() {
+            let file = file.unwrap();
+            if file
+                .file_name()
+                .as_encoded_bytes()
+                .starts_with(b"verified-")
+            {
+                fs::remove_file(file.path()).unwrap();
+            }
+        }
+        assert_eq!(read("landing-diff-series", &tip), series);
+        assert_eq!(read("landing-diff", &tip), raw_diff(root, &target, "HEAD"));
         f.git(&["checkout", "work"]);
         f.submit("later");
         f.reject(&["landing-trees", "repo", TOPIC, &pin, MAIN, &target, &tip]);
@@ -181,6 +225,25 @@ fn stop_at_the_first_conflict_even_if_later_undone() {
             .unwrap()
     };
     assert!(preview(&clean).status.success());
+    assert_eq!(
+        f.run(&["landing-diff", "repo", TOPIC, &pin, MAIN, &target, &clean]),
+        ""
+    );
+    assert_eq!(
+        f.run(&[
+            "landing-diff-series",
+            "repo",
+            TOPIC,
+            &pin,
+            MAIN,
+            &target,
+            &clean
+        ]),
+        format!("{clean}\0")
+    );
+    for mode in ["landing-diff", "landing-diff-series"] {
+        f.reject(&[mode, "repo", TOPIC, &pin, MAIN, &target, &tip]);
+    }
     for through in [&conflict, &tip] {
         let r = preview(through);
         assert!(!r.status.success() && r.stdout.is_empty());

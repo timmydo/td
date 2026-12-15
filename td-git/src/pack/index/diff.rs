@@ -33,6 +33,41 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
         overlap(self.admission, &submitted, &upstream, output)
     }
 
+    /// Diff the replay result against the pinned target. Per-step
+    /// headers identify the original commits, even for empty changes.
+    pub fn landing_diff(
+        &mut self,
+        target: &mut Reader<'_, A, H>,
+        through: Id,
+        per_step: bool,
+        output: &mut Vec<u8>,
+    ) -> Result<(), ReplayError>
+    where
+        H: Copy,
+    {
+        let replay = self.replay(target, through)?;
+        let old = target.root;
+        let admission = self.admission;
+        let diff = Diff::new(admission, self.format, output);
+        let read = |id| {
+            if let Ok(i) = replay.trees.binary_search_by_key(&id, |v| v.0) {
+                let (_, body) = replay.trees.get(i).ok_or(Error::Index)?;
+                Ok(td_alloc::copy_vec(admission, body)?)
+            } else {
+                self.pair_tree(target, id)
+            }
+        };
+        if per_step {
+            diff.series(old, replay.steps, read)?;
+        } else {
+            let new = replay.steps.last().ok_or(Error::Index)?.1;
+            if old != new {
+                diff.compare(Some(old), Some(new), read)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Compare a reachable commit with its sole parent or an empty tree
     /// for a root commit. There is no implicit choice of merge parent.
     pub fn diff_commit(&mut self, id: Id, output: &mut Vec<u8>) -> Result<(), Error> {
@@ -47,7 +82,7 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
         let mut commits = Vec::new();
         let old = self.range(base, &mut commits, |id, tree, _| (id, tree))?;
         Diff::new(self.admission, self.format, output)
-            .series(old, &commits, |id| self.lookup(id, Kind::Tree))
+            .series(old, commits, |id| self.lookup(id, Kind::Tree))
     }
 
     fn changes(&mut self, old: Option<Id>, new: Id, output: &mut Vec<u8>) -> Result<(), Error> {
@@ -153,11 +188,11 @@ impl<'a, A: Reservations> Diff<'a, A> {
     fn series(
         mut self,
         mut old: Id,
-        commits: &[(Id, Id)],
+        commits: impl IntoIterator<Item = (Id, Id)>,
         mut read: impl FnMut(Id) -> Result<Vec<u8>, Error>,
     ) -> Result<(), Error> {
         let result = (|| {
-            for &(id, new) in commits {
+            for (id, new) in commits {
                 let mut buf = [0; 65];
                 let header =
                     format_into(&mut buf, format_args!("{id}\0")).map_err(|_| Error::Limit)?;
@@ -366,6 +401,87 @@ mod tests {
     }
 
     #[test]
+    fn generated_tree_diff_shares_reader_work_and_rolls_back() {
+        use crate::pack::tests::{pack, whole, TIP};
+        fn digest(format: Format, data: &[u8]) -> Id {
+            if format == Format::Sha256 {
+                return Id::Sha256([7; 32]);
+            }
+            if data.starts_with(b"PACK") {
+                return id(9);
+            }
+            if data.starts_with(b"tree ") {
+                return id(match (data.contains(&8), data.contains(&9)) {
+                    (false, false) => 4,
+                    (true, false) => 5,
+                    (false, true) => 6,
+                    (true, true) => 7,
+                });
+            }
+            id(*data.last().unwrap())
+        }
+        fn fixture(n: u8, file: &str, blob: u8) -> Vec<u8> {
+            let mut data = Vec::new();
+            for (tree, marker, parent) in [
+                (4, 3, String::new()),
+                (n + 4, n, format!("parent {}\n", id(3))),
+            ] {
+                let mut commit = format!(
+                    "tree {}\n{parent}author A <a> 1 +0000\ncommitter A <a> 1 +0000\n\n",
+                    id(tree)
+                )
+                .into_bytes();
+                commit.push(marker);
+                whole(&mut data, 1, &commit);
+            }
+            whole(&mut data, 2, &[]);
+            whole(&mut data, 2, &entry(file.as_bytes(), blob));
+            whole(&mut data, 3, &[blob]);
+            pack(5, &data)
+        }
+        let a = Alloc::UNLIMITED;
+        let left = fixture(1, "100644 a", 8);
+        let right = fixture(2, "100644 b", 9);
+        let name = id(2).to_string();
+        let onto = Tip { id: &name, ..TIP };
+        for per_step in [true, false] {
+            let run = |limit: &Alloc, topic_blocks, target_blocks| {
+                let mut topic = TIP.reader(&a, &left, None, digest).unwrap();
+                let mut target = onto.reader(&a, &right, None, digest).unwrap();
+                topic.admission = limit;
+                target.admission = limit;
+                topic.work.inflation.blocks = topic_blocks;
+                target.work.inflation.blocks = target_blocks;
+                let mut out = vec![42];
+                let result = topic.landing_diff(&mut target, id(1), per_step, &mut out);
+                if result.is_err() {
+                    assert_eq!(out, [42]);
+                } else {
+                    assert!(out.ends_with(b"\0a\0"));
+                }
+                result
+            };
+            assert!(matches!(
+                run(&a, 3, 3),
+                Err(ReplayError::Invalid(Error::Limit))
+            ));
+            assert!(matches!(
+                run(&a, 4, 2),
+                Err(ReplayError::Invalid(Error::Limit))
+            ));
+            run(&a, 4, 3).unwrap();
+            let first = (0..256).find(|&n| match run(&Alloc::new(n), 4, 3) {
+                Err(ReplayError::Invalid(Error::Allocation)) => false,
+                result => {
+                    result.unwrap();
+                    true
+                }
+            });
+            assert!(first.is_some_and(|n| n > 4));
+        }
+    }
+
+    #[test]
     fn sha256_series_headers_share_the_output_limit() {
         let a = Alloc::UNLIMITED;
         let tree = Id::Sha256([1; 32]);
@@ -378,7 +494,7 @@ mod tests {
             out.push(42);
             let d = Diff::new(&a, Format::Sha256, &mut out);
             d.output.resize(1 + MAX_OUTPUT - header.len() + extra, 0);
-            let result = d.series(tree, &[(commit, tree)], |_| Err(Error::Read));
+            let result = d.series(tree, [(commit, tree)], |_| Err(Error::Read));
             if extra == 0 {
                 assert_eq!(result, Ok(()));
                 assert_eq!(out.len(), MAX_OUTPUT + 1);
@@ -398,7 +514,7 @@ mod tests {
             let mut out = vec![42];
             let mut d = Diff::new(a, Format::Sha1, &mut out);
             d.remaining = bytes;
-            let result = d.series(id(1), &commits, |tree| {
+            let result = d.series(id(1), commits, |tree| {
                 if tree == id(3) && fail {
                     return Err(Error::Checksum);
                 }

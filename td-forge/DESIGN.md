@@ -454,6 +454,16 @@ trees in memory and enforce the object size limit on each. The
 series and reader limits also apply. Complete the replay before
 writing results and discard partial output if a write fails.
 
+With the same arguments, `landing-diff` compares the target tree to
+the final replayed tree. `landing-diff-series` compares each step
+with the preceding result, starting at the target. It prefixes each
+step with its original submitted commit ID and NUL, even if that
+step leaves the replayed tree unchanged. The raw records and limits
+match `diff-paths` and `diff-series`. Read generated directories from
+memory and other directories from the pinned closures. The diff
+has its own tree budget and shares both reader budgets with replay.
+Neither preview writes Git objects.
+
 ### Changed paths
 
 For `review-overlap`, compare the net changes from the common base
@@ -1015,9 +1025,17 @@ list passed to `git diff-tree --stdin`. Use ranges within the series
 and diff limits.
 For `review-overlap`, after the fetch and storage measurements,
 advance the target from `HEAD~2` to a new parallel commit with the
-tree of `HEAD~1`. Create it in the disposable clone only. Compare
+tree of `HEAD~1` plus a target-only file. Create it in the disposable clone only. Compare
 with `git merge-base` and two recursive `git diff-tree --name-only -z`
 calls followed by a component-wise comparison of the two lists.
+On the same fixture compare `landing-trees` against two
+`git merge-tree --write-tree` calls with explicit merge bases.
+The first step leaves the parallel target tree unchanged, so use
+that same target for the second call. Check both IDs against the
+source trees with the extra file added by `git mktree`.
+Compare `landing-diff` with the raw Git diff from the
+parallel target to the expected final tree. This times a full forge preview
+against Git with the resulting tree already known for the diff.
 Check the expected refs, the cloned and fetched
 tips and run `git fsck --strict` outside the timings.
 

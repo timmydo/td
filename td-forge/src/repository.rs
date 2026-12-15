@@ -730,16 +730,24 @@ impl From<td_git::pack::ReplayError> for Failure {
     }
 }
 
+#[derive(PartialEq)]
+pub(super) enum Landing {
+    Trees,
+    Diff,
+    Series,
+}
 pub(super) fn landing(
     admission: &impl Reservations,
     path: &Path,
     pin: Pin<'_>,
     target: (&str, &str),
     through: &str,
+    mode: Landing,
     mut out: impl Write,
 ) -> Result<(), Failure> {
     let last = pin.parse_id(through)?;
     let mut steps = Vec::new();
+    let mut diff = Vec::new();
     with_pair(
         admission,
         path,
@@ -747,14 +755,26 @@ pub(super) fn landing(
         target,
         Some(&pin),
         |topic, onto, _| {
-            Ok(timed("replay", || {
-                topic.landing_trees(onto, last, &mut steps)
+            if mode == Landing::Trees {
+                return Ok(timed("replay", || {
+                    topic.landing_trees(onto, last, &mut steps)
+                })?);
+            }
+            let per_step = mode == Landing::Series;
+            let stage = if per_step {
+                "landing-diff-series"
+            } else {
+                "landing-diff"
+            };
+            Ok(timed(stage, || {
+                topic.landing_diff(onto, last, per_step, &mut diff)
             })?)
         },
     )?;
     for (id, tree) in steps {
         writeln!(out, "{id} {tree}")?;
     }
+    out.write_all(&diff)?;
     Ok(out.flush()?)
 }
 

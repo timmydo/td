@@ -380,7 +380,10 @@ fn trial(
     // Advance the target independently after the storage and fetch checks.
     // The temporary source borrows objects but owns the new commit.
     if linear {
-        let tree = git(source, &["rev-parse", &format!("{first}^{{tree}}")]);
+        assert!(git(source, &["ls-tree", base, "--", SENTINEL]).is_empty());
+        let blob = git_input(source, &["hash-object", "-w", "--stdin"], last.as_bytes());
+        let tree = with_sentinel(source, first, blob.trim());
+        let final_tree = with_sentinel(source, last, blob.trim());
         let target = git(
             source,
             &[
@@ -402,7 +405,75 @@ fn trial(
             }
         });
         assert_eq!(common, git_overlap(source, last, target));
+        // The first step is already present. The second step must
+        // carry the target-only sentinel into the resulting tree.
+        let pin = if native {
+            let inbox = String::from_utf8(forge(&["inbox", "repo"])).unwrap();
+            let row = inbox
+                .lines()
+                .find(|line| line.split_whitespace().nth(1) == Some(TOPIC))
+                .unwrap();
+            format!("{}:{last}", row.split_whitespace().next().unwrap())
+        } else {
+            String::new()
+        };
+        let expected = format!("{first} {tree}{last} {final_tree}");
+        let trees = times.measure("landing-trees", || {
+            if native {
+                forge(&["landing-trees", "repo", TOPIC, &pin, BASE, target, last])
+            } else {
+                let merge = |old: &str, new: &str| {
+                    git(
+                        &repo,
+                        &[
+                            "merge-tree",
+                            "--write-tree",
+                            &format!("--merge-base={old}"),
+                            target,
+                            new,
+                        ],
+                    )
+                };
+                format!(
+                    "{first} {a}{last} {b}",
+                    a = merge(base, first),
+                    b = merge(first, last)
+                )
+                .into_bytes()
+            }
+        });
+        assert_eq!(trees, expected.as_bytes());
+        let diff = times.measure("landing-diff", || {
+            if native {
+                forge(&["landing-diff", "repo", TOPIC, &pin, BASE, target, last])
+            } else {
+                super::raw_diff(&repo, target, final_tree.trim())
+            }
+        });
+        assert_eq!(diff, super::raw_diff(source, target, final_tree.trim()));
     }
+}
+
+const SENTINEL: &str = ".td-forge-landing-benchmark";
+
+fn with_sentinel(source: &Path, rev: &str, blob: &str) -> String {
+    assert!(git(source, &["ls-tree", rev, "--", SENTINEL]).is_empty());
+    let mut entries = super::git_bytes(source, &["ls-tree", "-z", rev]);
+    entries.extend_from_slice(format!("100644 blob {blob}\t{SENTINEL}\0").as_bytes());
+    git_input(source, &["mktree", "-z"], &entries)
+}
+
+fn git_input(source: &Path, args: &[&str], input: &[u8]) -> String {
+    let mut child = super::git_command(source, Path::new(""))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    String::from_utf8(out.stdout).unwrap()
 }
 
 fn git_overlap(repo: &Path, topic: &str, target: &str) -> Vec<u8> {

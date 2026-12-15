@@ -24,6 +24,11 @@ impl From<td_alloc::Error> for ReplayError {
     }
 }
 
+pub(super) struct Replay {
+    pub steps: Vec<(Id, Id)>,
+    pub trees: Vec<(Id, Vec<u8>)>,
+}
+
 impl<A: Reservations, H: Fn(Format, &[u8]) -> Id + Copy> Reader<'_, A, H> {
     /// Replay the nonempty prefix ending at through. The rest of the
     /// submission must also be linear. Never expose a partial preview.
@@ -33,6 +38,27 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id + Copy> Reader<'_, A, H> {
         through: Id,
         output: &mut Vec<(Id, Id)>,
     ) -> Result<(), ReplayError> {
+        let replay = self.replay(target, through)?;
+        Ok(extend_from_slice_in(self.admission, output, &replay.steps)?)
+    }
+
+    pub(super) fn pair_tree(
+        &mut self,
+        target: &mut Reader<'_, A, H>,
+        id: Id,
+    ) -> Result<Vec<u8>, Error> {
+        if self.contains(id)? {
+            self.lookup(id, Kind::Tree)
+        } else {
+            target.lookup(id, Kind::Tree)
+        }
+    }
+
+    pub(super) fn replay(
+        &mut self,
+        target: &mut Reader<'_, A, H>,
+        through: Id,
+    ) -> Result<Replay, ReplayError> {
         let admission = self.admission;
         let mut steps = Vec::new();
         let mut selected = false;
@@ -56,18 +82,17 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id + Copy> Reader<'_, A, H> {
             } else if old != new {
                 onto = merge
                     .directory([Some(old), Some(new), Some(onto)], *id, 0, &mut |id| {
-                        if self.contains(id)? {
-                            self.lookup(id, Kind::Tree)
-                        } else {
-                            target.lookup(id, Kind::Tree)
-                        }
+                        self.pair_tree(target, id)
                     })?
                     .ok_or(Error::Index)?;
             }
             old = new;
             *tree = onto;
         }
-        Ok(extend_from_slice_in(admission, output, &steps)?)
+        Ok(Replay {
+            steps,
+            trees: merge.generated,
+        })
     }
 }
 
