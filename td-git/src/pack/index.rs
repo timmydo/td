@@ -1,6 +1,7 @@
 //! Git v2 indexes and bounded object reads from verified snapshots.
 use super::*;
 
+mod bundle;
 mod diff;
 mod replay;
 mod series;

@@ -188,6 +188,7 @@ enum Failure {
     MergeCommit,
     NoSelection,
     ExtraHeaders(Id),
+    CandidateMismatch,
     Conflict(Id, Vec<u8>),
     PathLimit,
     Config,
@@ -322,7 +323,11 @@ fn run() -> Result<(), Failure> {
         );
     }
     if let Some(
-        op @ ("landing-trees" | "landing-diff" | "landing-diff-series" | "landing-series"),
+        op @ ("landing-trees"
+        | "landing-diff"
+        | "landing-diff-series"
+        | "landing-series"
+        | "landing-bundle"),
     ) = command.to_str()
     {
         let (Some(topic), Some(expected), Some(target), Some(against), Some(through)) = (
@@ -335,19 +340,33 @@ fn run() -> Result<(), Failure> {
             return Err(Failure::Usage);
         };
         let extra = args.next();
+        let expected_candidate = if op == "landing-bundle" {
+            Some(args.next().ok_or(Failure::Usage)?)
+        } else {
+            None
+        };
         if args.next().is_some() {
             return Err(Failure::Usage);
         }
+        let pin = repository::Pin::parse(&topic, &expected)?;
         let mode = match (op, extra.as_deref()) {
             ("landing-trees", None) => repository::Landing::Trees,
             ("landing-diff", None) => repository::Landing::Diff,
             ("landing-diff-series", None) => repository::Landing::Series,
-            ("landing-series", Some(who)) => repository::Landing::Commits(
-                td_git::object::Committer::parse(who.as_encoded_bytes()).ok_or(Failure::Usage)?,
-            ),
+            ("landing-series" | "landing-bundle", Some(who)) => {
+                let who = td_git::object::Committer::parse(who.as_encoded_bytes())
+                    .ok_or(Failure::Usage)?;
+                if let Some(id) = &expected_candidate {
+                    repository::Landing::Bundle(
+                        who,
+                        pin.parse_id(id.to_str().ok_or(Failure::Usage)?)?,
+                    )
+                } else {
+                    repository::Landing::Commits(who)
+                }
+            }
             _ => return Err(Failure::Usage),
         };
-        let pin = repository::Pin::parse(&topic, &expected)?;
         return repository::landing(
             &admission,
             Path::new(&path),
@@ -532,6 +551,7 @@ fn main() -> ExitCode {
                 Failure::MissingSubmission => writeln!(err, "td-forge: submission not found for this topic, revision and tip"),
                 Failure::MissingBranch => writeln!(err, "td-forge: branch not found"),
                 Failure::StaleTip => writeln!(err, "td-forge: branch tip does not match the expected commit"),
+                Failure::CandidateMismatch => writeln!(err, "td-forge: replay does not match the expected candidate"),
                 Failure::ExtraHeaders(id) => writeln!(err, "td-forge: cannot rewrite extra headers on commit {id}"),
                 Failure::NoSelection => writeln!(err, "td-forge: select a commit in the unlanded series"),
                 Failure::Conflict(id, path) => writeln!(err, "td-forge: replay conflict at commit {id} on {}", path.escape_ascii()),
@@ -542,7 +562,7 @@ fn main() -> ExitCode {
                 Failure::Uncertain(e) => writeln!(err, "td-forge: unknown transaction outcome ({e}), inspect ref-log and show-ref for refs or check-log for checks or review-log for review decisions before retrying"),
                 Failure::CheckStarted(e) => writeln!(err, "td-forge: check started but attempt delivery failed ({e}), inspect check-log before retrying"),
                 Failure::Committed(e) => writeln!(err, "td-forge: branch committed but status delivery failed ({e}), check ref-log and show-ref"),
-                Failure::Usage => writeln!(err, "usage: td-forge upload-pack FILE|DIR | verify-bundle FILE | import-bundle FILE DIR | cat-object DIR ID | cat-path REPO REF EXPECTED PATH | cat-paths REPO REF EXPECTED PATH... | cat-blobs REPO REF EXPECTED ID... | diff-paths REPO REF EXPECTED BASE | diff-commit REPO REF EXPECTED COMMIT | diff-series REPO REF EXPECTED BASE | landing-trees|landing-diff|landing-diff-series REPO TOPIC REV:TIP TARGET AGAINST THROUGH | landing-series REPO TOPIC REV:TIP TARGET AGAINST THROUGH COMMITTER | review-base REPO TOPIC EXPECTED TARGET AGAINST | review-overlap REPO TOPIC EXPECTED TARGET AGAINST | series REPO REF EXPECTED BASE | init REPO sha1|sha256 | update-refs REPO REF OLD BUNDLE [REF OLD BUNDLE ...] | fork-ref REPO SOURCE EXPECTED TOPIC | fsck REPO REF EXPECTED | show-ref REPO | ref-log REPO | inbox REPO | submission-log REPO TOPIC | start-check REPO TOPIC REV:TIP CONTEXT PREVIOUS | finish-check REPO TOPIC REV:TIP CONTEXT ATTEMPT pass|fail EVIDENCE | check-status REPO TOPIC REV:TIP CONTEXT | check-log REPO TOPIC REV:TIP CONTEXT | triage REPO CONTEXT | mark-review REPO TOPIC REV:TIP PREVIOUS pending|deferred|changes|rejected | review-log REPO TOPIC REV:TIP | upload-ref REF REPO | receive-pack REF REPO"),
+                Failure::Usage => writeln!(err, "usage: td-forge upload-pack FILE|DIR | verify-bundle FILE | import-bundle FILE DIR | cat-object DIR ID | cat-path REPO REF EXPECTED PATH | cat-paths REPO REF EXPECTED PATH... | cat-blobs REPO REF EXPECTED ID... | diff-paths REPO REF EXPECTED BASE | diff-commit REPO REF EXPECTED COMMIT | diff-series REPO REF EXPECTED BASE | landing-trees|landing-diff|landing-diff-series REPO TOPIC REV:TIP TARGET AGAINST THROUGH | landing-series REPO TOPIC REV:TIP TARGET AGAINST THROUGH COMMITTER | landing-bundle REPO TOPIC REV:TIP TARGET AGAINST THROUGH COMMITTER CANDIDATE | review-base REPO TOPIC EXPECTED TARGET AGAINST | review-overlap REPO TOPIC EXPECTED TARGET AGAINST | series REPO REF EXPECTED BASE | init REPO sha1|sha256 | update-refs REPO REF OLD BUNDLE [REF OLD BUNDLE ...] | fork-ref REPO SOURCE EXPECTED TOPIC | fsck REPO REF EXPECTED | show-ref REPO | ref-log REPO | inbox REPO | submission-log REPO TOPIC | start-check REPO TOPIC REV:TIP CONTEXT PREVIOUS | finish-check REPO TOPIC REV:TIP CONTEXT ATTEMPT pass|fail EVIDENCE | check-status REPO TOPIC REV:TIP CONTEXT | check-log REPO TOPIC REV:TIP CONTEXT | triage REPO CONTEXT | mark-review REPO TOPIC REV:TIP PREVIOUS pending|deferred|changes|rejected | review-log REPO TOPIC REV:TIP | upload-ref REF REPO | receive-pack REF REPO"),
             };
             ExitCode::FAILURE
         }

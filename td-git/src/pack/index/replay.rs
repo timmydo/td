@@ -10,6 +10,7 @@ const MAX_ITEMS: usize = 1 << 20;
 pub enum ReplayError {
     Invalid(Error),
     NoSelection,
+    CandidateMismatch,
     ExtraHeaders(Id),
     Conflict { commit: Id, path: Vec<u8> },
 }

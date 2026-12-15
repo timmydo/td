@@ -1,0 +1,396 @@
+//! An incremental bundle for a worker that already has the target.
+use super::*;
+use crate::object::{Committer, TreeEntry};
+
+const MAX_LINKS: usize = 1 << 20;
+
+impl<A: Reservations, H: Fn(Format, &[u8]) -> Id + Copy> Reader<'_, A, H> {
+    /// Materialize exactly the reviewed prefix. No later commits or
+    /// unreachable objects from either input may travel with it.
+    pub fn landing_bundle(
+        &mut self,
+        target: &mut Reader<'_, A, H>,
+        through: Id,
+        who: Committer<'_>,
+        expected: Id,
+        output: &mut Vec<u8>,
+    ) -> Result<(), ReplayError> {
+        let start = output.len();
+        let result = self.export(target, through, who, expected, output);
+        if result.is_err() {
+            output.truncate(start);
+        }
+        result
+    }
+
+    fn export(
+        &mut self,
+        target: &mut Reader<'_, A, H>,
+        through: Id,
+        who: Committer<'_>,
+        expected: Id,
+        output: &mut Vec<u8>,
+    ) -> Result<(), ReplayError> {
+        let mut replay = self.replay(target, through, true)?;
+        let mut pending = with_capacity_in(self.admission, replay.steps.len())?;
+        for &(_, tree) in &replay.steps {
+            push_in(self.admission, &mut pending, (tree, Kind::Tree))?;
+        }
+        let mut trees = core::mem::take(&mut replay.trees);
+        let mut commits = Vec::new();
+        self.rewrite(replay, target.tip, who, &mut commits)?;
+        if commits.last().map(|v| v.id) != Some(expected) {
+            return Err(ReplayError::CandidateMismatch);
+        }
+        let mut bundle = Bundle::new(self.admission, self.format, target.tip, expected, output)?;
+        for revision in commits {
+            bundle.object(Kind::Commit, &revision.body)?;
+        }
+        let mut seen = Vec::new();
+        let mut next = Vec::new();
+        let mut links = MAX_LINKS;
+        // Traverse only new trees. Sort each frontier before reading
+        // objects so repeated subtrees do not multiply the work.
+        for _ in 0..=MAX_COMPONENTS {
+            pending.sort_unstable();
+            pending.dedup();
+            let previous = seen.len();
+            for (id, kind) in pending.drain(..) {
+                if seen
+                    .get(..previous)
+                    .ok_or(Error::Index)?
+                    .binary_search(&(id, kind))
+                    .is_ok()
+                    || target.contains(id)?
+                {
+                    continue;
+                }
+                let body = match kind {
+                    Kind::Tree => {
+                        let body = match trees.binary_search_by_key(&id, |v| v.0) {
+                            Ok(i) => core::mem::take(&mut trees.get_mut(i).ok_or(Error::Index)?.1),
+                            Err(_) => self.lookup(id, Kind::Tree)?,
+                        };
+                        children(self.admission, self.format, &body, &mut links, &mut next)?;
+                        body
+                    }
+                    Kind::Blob => self.read_blob(id)?,
+                    _ => return Err(Error::WrongKind.into()),
+                };
+                bundle.object(kind, &body)?;
+                push_in(self.admission, &mut seen, (id, kind))?;
+            }
+            if next.is_empty() {
+                return Ok(bundle.finish(self.format, &self.hash)?);
+            }
+            seen.sort_unstable();
+            core::mem::swap(&mut pending, &mut next);
+        }
+        Err(Error::Limit.into())
+    }
+}
+
+fn children(
+    admission: &impl Reservations,
+    format: Format,
+    mut input: &[u8],
+    remaining: &mut usize,
+    next: &mut Vec<(Id, Kind)>,
+) -> Result<(), Error> {
+    while !input.is_empty() {
+        *remaining = remaining.checked_sub(1).ok_or(Error::Limit)?;
+        let entry = TreeEntry::read(format, &mut input).ok_or(Error::Malformed(Kind::Tree))?;
+        if let Some(link) = entry.link() {
+            push_in(admission, next, (link.id, link.kind))?;
+        }
+    }
+    Ok(())
+}
+
+struct Bundle<'a, A> {
+    admission: &'a A,
+    bytes: &'a mut Vec<u8>,
+    start: usize,
+    limit: usize,
+    count: u32,
+}
+
+impl<'a, A: Reservations> Bundle<'a, A> {
+    fn new(
+        admission: &'a A,
+        format: Format,
+        target: Id,
+        tip: Id,
+        bytes: &'a mut Vec<u8>,
+    ) -> Result<Self, Error> {
+        let mut buf = [0; 256];
+        let header = format_into(
+            &mut buf,
+            format_args!(
+                "# v3 git bundle\n@object-format={}\n-{target} target\n{tip} refs/heads/candidate\n\n",
+                format.name()
+            ),
+        )
+        .map_err(|_| Error::Limit)?;
+        extend_from_slice_in(admission, bytes, header.as_bytes())?;
+        let start = bytes.len();
+        extend_from_slice_in(admission, bytes, b"PACK\0\0\0\x02\0\0\0\0")?;
+        Ok(Self {
+            admission,
+            bytes,
+            start,
+            limit: start.checked_add(MAX_PACK).ok_or(Error::Limit)?,
+            count: 0,
+        })
+    }
+
+    fn emit(&mut self, part: &[u8]) -> Result<(), Error> {
+        let limit = self.limit;
+        let size = self
+            .bytes
+            .len()
+            .checked_add(part.len())
+            .ok_or(Error::Limit)?;
+        if size > limit {
+            return Err(Error::Limit);
+        }
+        if size > self.bytes.capacity() {
+            let capacity = (self.bytes.capacity() * 2).max(size).min(limit);
+            let additional = capacity - self.bytes.len();
+            td_alloc::reserve_vec_exact(self.admission, self.bytes, additional)?;
+        }
+        Ok(extend_from_slice_in(self.admission, self.bytes, part)?)
+    }
+
+    fn header(&mut self, kind: Kind, len: usize) -> Result<(), Error> {
+        if len > MAX_OBJECT || self.count as usize >= MAX_ENTRIES {
+            return Err(Error::Limit);
+        }
+        let tag = match kind {
+            Kind::Commit => 1,
+            Kind::Tree => 2,
+            Kind::Blob => 3,
+            Kind::Tag => return Err(Error::WrongKind),
+        };
+        let mut value = (tag << 4) | (len as u8 & 15);
+        let mut rest = len >> 4;
+        while rest != 0 {
+            self.emit(&[value | 128])?;
+            value = (rest as u8) & 127;
+            rest >>= 7;
+        }
+        self.emit(&[value, 0x78, 0x01])
+    }
+
+    fn object(&mut self, kind: Kind, body: &[u8]) -> Result<(), Error> {
+        self.header(kind, body.len())?;
+        // Stored DEFLATE blocks, including a final block for empty blobs.
+        let mut input = body;
+        loop {
+            let n = input.len().min(u16::MAX as usize) as u16;
+            let (block, remaining) = input.split_at_checked(n as usize).ok_or(Error::Index)?;
+            self.emit(&[u8::from(remaining.is_empty())])?;
+            self.emit(&n.to_le_bytes())?;
+            self.emit(&(!n).to_le_bytes())?;
+            self.emit(block)?;
+            if remaining.is_empty() {
+                break;
+            }
+            input = remaining;
+        }
+        self.emit(&crc32::adler32(body).to_be_bytes())?;
+        self.count += 1;
+        Ok(())
+    }
+
+    fn finish(mut self, format: Format, hash: &impl Fn(Format, &[u8]) -> Id) -> Result<(), Error> {
+        self.bytes
+            .get_mut(self.start + 8..self.start + 12)
+            .ok_or(Error::Index)?
+            .copy_from_slice(&self.count.to_be_bytes());
+        let trailer = hash(format, self.bytes.get(self.start..).ok_or(Error::Index)?);
+        self.emit(trailer.as_bytes())?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use td_alloc::Alloc;
+
+    fn id(n: u8) -> Id {
+        Id::Sha1([n; 20])
+    }
+
+    fn digest(format: Format, data: &[u8]) -> Id {
+        if format == Format::Sha256 {
+            return Id::Sha256([7; 32]);
+        }
+        if data.starts_with(b"PACK") {
+            return id(9);
+        }
+        let n = *data.last().unwrap();
+        if data.starts_with(b"tree ") {
+            id(n - 1)
+        } else {
+            id(n)
+        }
+    }
+
+    fn export(depth: u8, expected: Id, limit: &Alloc) -> Result<(), ReplayError> {
+        use crate::pack::tests::{pack, whole, TIP};
+        let a = Alloc::UNLIMITED;
+        let who = Committer::parse(b"U <u> 1 +0000").unwrap();
+        let mut data = Vec::new();
+        let commit = |tree: u8, parent: &str, n: u8| {
+            let mut body = format!(
+                "tree {}\n{parent}author U <u> 1 +0000\ncommitter U <u> 1 +0000\n\n",
+                id(tree)
+            )
+            .into_bytes();
+            body.push(n);
+            body
+        };
+        whole(&mut data, 1, &commit(4, "", 2));
+        let mut shared = b"100644 old\0".to_vec();
+        shared.extend([5; 20]);
+        whole(&mut data, 2, &shared);
+        whole(&mut data, 3, &[5]);
+        let right = pack(3, &data);
+        whole(
+            &mut data,
+            1,
+            &commit(100 - depth, &format!("parent {}\n", id(2)), 1),
+        );
+        whole(&mut data, 3, &[100]);
+        for i in 0..depth {
+            let mut tree = Vec::new();
+            if i == 0 {
+                tree.extend_from_slice(b"160000 gitlink\0");
+                tree.extend([111; 20]);
+                tree.extend_from_slice(&shared);
+                tree.extend_from_slice(b"100644 z\0");
+            } else {
+                tree.extend_from_slice(b"40000 z\0");
+            }
+            tree.extend([100 - i; 20]);
+            whole(&mut data, 2, &tree);
+        }
+        let left = pack(5 + u32::from(depth), &data);
+        let name = id(2).to_string();
+        let mut topic = TIP.reader(&a, &left, None, digest).unwrap();
+        let mut target = Tip { id: &name, ..TIP }
+            .reader(&a, &right, None, digest)
+            .unwrap();
+        topic.admission = limit;
+        target.admission = limit;
+        let mut bytes = vec![42];
+        let result = topic.landing_bundle(&mut target, id(1), who, expected, &mut bytes);
+        if result.is_err() {
+            assert_eq!(bytes, [42]);
+        } else {
+            assert_eq!(bytes.first(), Some(&42));
+            let pos = bytes.windows(4).position(|s| s == b"PACK").unwrap();
+            let count =
+                u32::from_be_bytes(bytes.get(pos + 8..pos + 12).unwrap().try_into().unwrap());
+            assert_eq!(count, u32::from(depth) + 2);
+        }
+        result
+    }
+
+    #[test]
+    fn bundle_omits_shared_blobs_and_gitlinks_and_rolls_back() {
+        let a = Alloc::UNLIMITED;
+        export(64, id(1), &a).unwrap();
+        assert!(matches!(
+            export(65, id(1), &a),
+            Err(ReplayError::Invalid(Error::Limit))
+        ));
+        assert!(matches!(
+            export(2, id(2), &a),
+            Err(ReplayError::CandidateMismatch)
+        ));
+        let first = (0..256).find(|&n| match export(2, id(1), &Alloc::new(n)) {
+            Err(ReplayError::Invalid(Error::Allocation)) => false,
+            result => {
+                result.unwrap();
+                true
+            }
+        });
+        assert!(first.is_some_and(|n| n > 8));
+    }
+
+    #[test]
+    fn stored_objects_round_trip_header_and_block_boundaries() {
+        let a = Alloc::UNLIMITED;
+        let tip = Id::Sha1([1; 20]);
+        for n in [0, 1, 15, 16, 2047, 2048, 65534, 65535, 65536, 131070] {
+            let mut bytes = Vec::new();
+            let mut b = Bundle::new(&a, Format::Sha1, tip, tip, &mut bytes).unwrap();
+            let body = vec![7; n];
+            let offset = b.bytes.len();
+            b.object(Kind::Blob, &body).unwrap();
+            let mut input = b.bytes.get(offset..).unwrap();
+            let header = byte(&mut input).unwrap();
+            assert_eq!((header >> 4) & 7, 3);
+            let len = size(&mut input, header, 4).unwrap();
+            assert_eq!(len, n);
+            assert_eq!(
+                inflate(&a, &mut input, len, &mut Inflation::new()).unwrap(),
+                body
+            );
+            assert!(input.is_empty());
+        }
+    }
+
+    #[test]
+    fn count_all_entries_and_include_the_pack_trailer_in_the_limit() {
+        let a = Alloc::UNLIMITED;
+        let mut entry = b"160000 gitlink\0".to_vec();
+        entry.extend([1; 20]);
+        let mut remaining = MAX_LINKS;
+        let mut next = Vec::new();
+        for _ in 0..MAX_LINKS {
+            children(&a, Format::Sha1, &entry, &mut remaining, &mut next).unwrap();
+        }
+        assert!(next.is_empty());
+        assert_eq!(
+            children(&a, Format::Sha1, &entry, &mut remaining, &mut next),
+            Err(Error::Limit)
+        );
+        for room in [19, 20] {
+            let mut bytes = vec![42];
+            let mut b = Bundle::new(&a, Format::Sha1, id(2), id(1), &mut bytes).unwrap();
+            assert_eq!(b.limit, b.start + MAX_PACK);
+            b.limit = b.bytes.len() + room;
+            assert_eq!(
+                b.finish(Format::Sha1, &digest),
+                if room == 20 {
+                    Ok(())
+                } else {
+                    Err(Error::Limit)
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn refuse_excess_objects_and_growth() {
+        let a = Alloc::UNLIMITED;
+        let tip = Id::Sha1([1; 20]);
+        let mut bytes = Vec::new();
+        let mut b = Bundle::new(&a, Format::Sha1, tip, tip, &mut bytes).unwrap();
+        assert_eq!(b.header(Kind::Blob, MAX_OBJECT + 1), Err(Error::Limit));
+        b.header(Kind::Blob, MAX_OBJECT).unwrap();
+        b.count = MAX_ENTRIES as u32;
+        assert_eq!(b.object(Kind::Tree, &[]), Err(Error::Limit));
+        let none = Alloc::new(0);
+        let mut empty = Vec::new();
+        assert!(matches!(
+            Bundle::new(&none, Format::Sha1, tip, tip, &mut empty),
+            Err(Error::Allocation)
+        ));
+    }
+}

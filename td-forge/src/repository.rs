@@ -553,7 +553,7 @@ impl<'a> Pin<'a> {
         })
     }
 
-    fn parse_id(&self, s: &str) -> Result<Id, Failure> {
+    pub(super) fn parse_id(&self, s: &str) -> Result<Id, Failure> {
         let format = if self.tip.len() == 40 {
             Format::Sha1
         } else {
@@ -724,6 +724,7 @@ impl From<td_git::pack::ReplayError> for Failure {
         use td_git::pack::ReplayError;
         match e {
             ReplayError::Invalid(e) => Self::Pack(e),
+            ReplayError::CandidateMismatch => Self::CandidateMismatch,
             ReplayError::ExtraHeaders(id) => Self::ExtraHeaders(id),
             ReplayError::NoSelection => Self::NoSelection,
             ReplayError::Conflict { commit, path } => Self::Conflict(commit, path),
@@ -731,9 +732,9 @@ impl From<td_git::pack::ReplayError> for Failure {
     }
 }
 
-#[derive(PartialEq)]
 pub(super) enum Landing<'a> {
     Commits(td_git::object::Committer<'a>),
+    Bundle(td_git::object::Committer<'a>, Id),
     Trees,
     Diff,
     Series,
@@ -750,7 +751,7 @@ pub(super) fn landing(
     let last = pin.parse_id(through)?;
     let mut commits = Vec::new();
     let mut steps = Vec::new();
-    let mut diff = Vec::new();
+    let mut bytes = Vec::new();
     with_pair(
         admission,
         path,
@@ -758,32 +759,29 @@ pub(super) fn landing(
         target,
         Some(&pin),
         |topic, onto, _| {
-            if let Landing::Commits(who) = mode {
-                return Ok(timed("landing-series", || {
+            match mode {
+                Landing::Commits(who) => timed("landing-series", || {
                     topic.landing_series(onto, last, who, &mut commits)
-                })?);
-            }
-            if mode == Landing::Trees {
-                return Ok(timed("replay", || {
-                    topic.landing_trees(onto, last, &mut steps)
-                })?);
-            }
-            let per_step = mode == Landing::Series;
-            let stage = if per_step {
-                "landing-diff-series"
-            } else {
-                "landing-diff"
-            };
-            Ok(timed(stage, || {
-                topic.landing_diff(onto, last, per_step, &mut diff)
-            })?)
+                }),
+                Landing::Bundle(who, expected) => timed("landing-bundle", || {
+                    topic.landing_bundle(onto, last, who, expected, &mut bytes)
+                }),
+                Landing::Trees => timed("replay", || topic.landing_trees(onto, last, &mut steps)),
+                Landing::Series => timed("landing-diff-series", || {
+                    topic.landing_diff(onto, last, true, &mut bytes)
+                }),
+                Landing::Diff => timed("landing-diff", || {
+                    topic.landing_diff(onto, last, false, &mut bytes)
+                }),
+            }?;
+            Ok(())
         },
     )?;
     for (id, tree) in steps {
         writeln!(out, "{id} {tree}")?;
     }
     write_commits(&mut out, commits)?;
-    out.write_all(&diff)?;
+    out.write_all(&bytes)?;
     Ok(out.flush()?)
 }
 

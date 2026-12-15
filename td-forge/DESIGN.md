@@ -483,6 +483,38 @@ rewrite, including signatures that would no longer verify. Limit the
 resulting commit bodies to 16 MiB in aggregate. The final ID identifies
 the proposed tip. The command writes no refs or objects.
 
+### Exporting a candidate for checks
+
+`landing-bundle REPO TOPIC REV:TIP TARGET AGAINST THROUGH COMMITTER CANDIDATE`
+takes the same inputs as `landing-series` plus its final commit ID.
+Recompute and compare the candidate before export. Write a private
+Git v3 bundle to stdout with AGAINST as its only prerequisite and
+`refs/heads/candidate` as its only advertised ref. Discard output on
+failure. This artifact includes unapproved source. Keep it out of
+public storage. It grants no approval and makes no check claim.
+
+A disposable worker repository with the target history in the same
+object format can verify and fetch a successfully exported file.
+
+```sh
+git bundle verify "$bundle"
+git fetch --no-tags "$bundle" refs/heads/candidate
+git rev-parse FETCH_HEAD
+```
+
+Match FETCH_HEAD to CANDIDATE before using the checkout. Treat all
+source and build instructions as untrusted. Do not run them as the
+forge operator. The forge never starts a worker in these commands.
+
+Include every selected step, its new trees and blobs, skipping
+objects already reachable from the target. Do not follow gitlinks.
+Walk at most 65 frontiers from the candidate root trees, counting
+up to 1,048,576 entries across newly included directories. Deduplicate
+objects before reading them. Write whole objects with stored DEFLATE
+blocks, so the 256 MiB pack bound applies before any compression
+savings. Limit the pack to 500,000 objects. This incremental artifact
+requires the target and cannot serve as a self-contained import.
+
 ### Changed paths
 
 For `review-overlap`, compare the net changes from the common base

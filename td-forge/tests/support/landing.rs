@@ -260,6 +260,24 @@ const WHO: &str = "Integrator <i@example.test> 1760000000 +0230";
 #[test]
 fn validate_committer_before_database_access() {
     let tip = "a".repeat(40);
+    for last in ["bad", &"b".repeat(64)] {
+        let r = Command::new(SERVER)
+            .env_remove("TD_FORGE_RUN")
+            .args([
+                "landing-bundle",
+                "repo",
+                TOPIC,
+                &format!("2:{tip}"),
+                MAIN,
+                &tip,
+                &tip,
+                WHO,
+                last,
+            ])
+            .output()
+            .unwrap();
+        assert!(!r.status.success() && r.stderr.starts_with(b"usage:"));
+    }
     for tail in [&[][..], &["bad"], &[WHO, "extra"]] {
         let r = Command::new(SERVER)
             .env_remove("TD_FORGE_RUN")
@@ -407,6 +425,134 @@ fn candidate_objects_match_git_including_empty_steps() {
                 &target,
                 &tip,
                 WHO,
+            ],
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn fetch_only_the_selected_candidate_onto_a_clean_target() {
+    for format in ["sha1", "sha256"] {
+        let f = Fixture::new(format);
+        let root = f.scratch.path();
+        let base = f.git(&["rev-parse", "HEAD"]);
+        f.git(&["checkout", "-b", "work"]);
+        f.file("dir/long", &"x".repeat(65536));
+        f.file("duplicate", &"x".repeat(65536));
+        f.file("empty", "");
+        let first = f.commit("one");
+        f.git(&["rm", "dir/long"]);
+        f.file("dir/new", "hello");
+        let second = f.commit("two");
+        f.file("private", "unselected");
+        let tip = f.submit("three");
+        let pin = format!("2:{tip}");
+        let private = f.git(&["rev-parse", "HEAD:private"]);
+        let bundle = |against: &str, expected: &str| {
+            f.command(&[
+                "landing-bundle",
+                "repo",
+                TOPIC,
+                &pin,
+                MAIN,
+                against,
+                &second,
+                WHO,
+                expected,
+            ])
+            .output()
+            .unwrap()
+        };
+        let ff = bundle(&base, &second);
+        assert!(
+            ff.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ff.stderr)
+        );
+        f.git(&["checkout", "main"]);
+        f.file("dir/target", "upstream");
+        let target = f.advance_main(&base);
+        pick(root, &first);
+        pick(root, &second);
+        let candidate = f.git(&["rev-parse", "HEAD"]);
+        let result = bundle(&target, &candidate);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(bundle(&target, &candidate).stdout, result.stdout);
+        for invalid in [bundle(&target, &tip), bundle(&base, &second)] {
+            assert!(!invalid.status.success() && invalid.stdout.is_empty());
+        }
+        for (name, prerequisite, expected, bytes) in [
+            ("ff", "base.bundle", &second, ff.stdout),
+            ("replayed", "up.bundle", &candidate, result.stdout),
+        ] {
+            let dst = root.join(name);
+            f.git(&["init", "--bare", &format!("--object-format={format}"), name]);
+            let path = root.join(format!("{name}.bundle"));
+            fs::write(&path, bytes).unwrap();
+            let path = path.to_str().unwrap();
+            f.reject(&["verify-bundle", path]);
+            f.reject(&["import-bundle", path, "incomplete"]);
+            let verify = ["bundle", "verify", path];
+            assert!(!git_output(&dst, &verify, Path::new("")).status.success());
+            git(
+                &dst,
+                &[
+                    "fetch",
+                    "--no-auto-maintenance",
+                    root.join(prerequisite).to_str().unwrap(),
+                    "refs/heads/main:refs/heads/main",
+                ],
+            );
+            git(&dst, &verify);
+            git(
+                &dst,
+                &[
+                    "fetch",
+                    "--no-auto-maintenance",
+                    path,
+                    "refs/heads/candidate:refs/heads/candidate",
+                ],
+            );
+            assert_eq!(
+                git(&dst, &["rev-parse", "refs/heads/candidate"]).trim(),
+                expected
+            );
+            assert!(git(&dst, &["fsck", "--full", "--strict", "--unreachable"]).is_empty());
+            for unwanted in [&private, &tip] {
+                assert!(
+                    !git_output(&dst, &["cat-file", "-e", unwanted], Path::new(""))
+                        .status
+                        .success()
+                );
+            }
+            if name == "replayed" {
+                for unwanted in [&first, &second] {
+                    assert!(
+                        !git_output(&dst, &["cat-file", "-e", unwanted], Path::new(""))
+                            .status
+                            .success()
+                    );
+                }
+            }
+        }
+        check_full(
+            &f.db,
+            root,
+            &[
+                "landing-bundle",
+                "repo",
+                TOPIC,
+                &pin,
+                MAIN,
+                &target,
+                &second,
+                WHO,
+                &candidate,
             ],
         );
     }

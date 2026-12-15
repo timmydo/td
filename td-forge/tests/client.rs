@@ -104,6 +104,17 @@ fn commands_reject_device_paths() {
             pin.get(2..).unwrap(),
             "A <a> 1 +0000",
         ],
+        &[
+            "landing-bundle",
+            "/dev/null",
+            "refs/heads/a",
+            &pin,
+            "refs/heads/main",
+            pin.get(2..).unwrap(),
+            pin.get(2..).unwrap(),
+            "A <a> 1 +0000",
+            pin.get(2..).unwrap(),
+        ],
         &["triage", "/dev/null", &digest],
         &[
             "mark-review",
