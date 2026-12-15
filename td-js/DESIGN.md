@@ -705,8 +705,13 @@ As built:
   by repeated division and its fraction to the double's precision,
   rounded half to even, as the major engines lay it out (the
   specification leaves the form to the implementation).
-  `Array.prototype.toString` calls `join`, and until `join` is built
-  joins an array by commas itself.
+- **Array** (§23.1): the constructor, `isArray`, `of`, the array-like
+  path of `from`, the species accessor, unscopables and all non-iterator
+  prototype methods. Generic operations take lengths up to 2⁵³ − 1.
+  Sorting collects into rooted registers before a stable bottom-up
+  merge. Flattening uses an explicit stack bounded by `MAX_FRAMES`.
+  A recursive join of an active receiver contributes an empty string.
+  Iterable inputs to `from` and the iterator methods come with iterators.
 - Primitive wrapper objects and ToObject (§7.1.18): a primitive's
   properties are looked up on its wrapper's prototype, with the
   primitive as the receiver (a setter there runs with it as `this`); a
@@ -721,7 +726,7 @@ To come, each with its stage: the `Function` constructor and `eval`
 (with `eval` in the core subset; until then `Function(...)` throws a
 SyntaxError saying so); a closure's source text from
 `Function.prototype.toString`, which until then gives the built-in form
-with the closure's name; Array's and String's prototype methods,
+with the closure's name; String's prototype methods,
 `String.fromCharCode` and `fromCodePoint`; Number's statics and
 `toFixed`, `toPrecision` and `toExponential`; the global `parseInt`,
 `parseFloat`, `isNaN` and `isFinite`; Math, with td-math's gaps filled

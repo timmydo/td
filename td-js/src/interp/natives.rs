@@ -29,6 +29,45 @@ macro_rules! natives {
 }
 
 natives! {
+    ArrayAt = "at", 1, false;
+    ArrayConcat = "concat", 1, false;
+    ArrayCopyWithin = "copyWithin", 2, false;
+    ArrayEvery = "every", 1, false;
+    ArrayFill = "fill", 1, false;
+    ArrayFilter = "filter", 1, false;
+    ArrayFind = "find", 1, false;
+    ArrayFindIndex = "findIndex", 1, false;
+    ArrayFindLast = "findLast", 1, false;
+    ArrayFindLastIndex = "findLastIndex", 1, false;
+    ArrayFlat = "flat", 0, false;
+    ArrayFlatMap = "flatMap", 1, false;
+    ArrayForEach = "forEach", 1, false;
+    ArrayIncludes = "includes", 1, false;
+    ArrayIndexOf = "indexOf", 1, false;
+    ArrayJoin = "join", 1, false;
+    ArrayLastIndexOf = "lastIndexOf", 1, false;
+    ArrayMap = "map", 1, false;
+    ArrayPop = "pop", 0, false;
+    ArrayPush = "push", 1, false;
+    ArrayReduce = "reduce", 1, false;
+    ArrayReduceRight = "reduceRight", 1, false;
+    ArrayReverse = "reverse", 0, false;
+    ArrayShift = "shift", 0, false;
+    ArraySlice = "slice", 2, false;
+    ArraySome = "some", 1, false;
+    ArraySort = "sort", 1, false;
+    ArraySplice = "splice", 2, false;
+    ArrayToLocaleString = "toLocaleString", 0, false;
+    ArrayToReversed = "toReversed", 0, false;
+    ArrayToSorted = "toSorted", 1, false;
+    ArrayToSpliced = "toSpliced", 2, false;
+    ArrayUnshift = "unshift", 1, false;
+    ArrayWith = "with", 2, false;
+    ArrayFrom = "from", 1, false;
+    ArrayIsArray = "isArray", 1, false;
+    ArrayOf = "of", 0, false;
+    ArrayCtor = "Array", 1, true;
+    ArraySpecies = "get [Symbol.species]", 0, false;
     Noop = "", 0, false;
     Print = "print", 0, false;
     ThrowTypeError = "", 0, false;
@@ -142,6 +181,7 @@ impl Engine {
         use Native as N;
         let n = native(id)?;
         match n {
+N::ArrayAt | N::ArrayConcat | N::ArrayCopyWithin | N::ArrayEvery | N::ArrayFill | N::ArrayFilter | N::ArrayFind | N::ArrayFindIndex | N::ArrayFindLast | N::ArrayFindLastIndex | N::ArrayFlat | N::ArrayFlatMap | N::ArrayForEach | N::ArrayIncludes | N::ArrayIndexOf | N::ArrayJoin | N::ArrayLastIndexOf | N::ArrayMap | N::ArrayPop | N::ArrayPush | N::ArrayReduce | N::ArrayReduceRight | N::ArrayReverse | N::ArrayShift | N::ArraySlice | N::ArraySome | N::ArraySort | N::ArraySplice | N::ArrayToLocaleString | N::ArrayToReversed | N::ArrayToSorted | N::ArrayToSpliced | N::ArrayUnshift | N::ArrayWith | N::ArrayFrom | N::ArrayIsArray | N::ArrayOf | N::ArrayCtor | N::ArraySpecies => self.array_builtin(host, n, &a),
             N::Noop => Ok(Value::UNDEFINED),
             N::Print => self.print(host, &a),
             N::ThrowTypeError => Err(self.type_error(

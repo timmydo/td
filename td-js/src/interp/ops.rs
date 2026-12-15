@@ -175,7 +175,7 @@ impl Engine {
 
     /// Code-unit order of two strings (§7.2.13 step 3). Each must be
     /// rooted.
-    fn str_less(&mut self, a: StrRef, b: StrRef) -> X<bool> {
+    pub(crate) fn str_less(&mut self, a: StrRef, b: StrRef) -> X<bool> {
         self.heap.flatten(a)?;
         self.heap.flatten(b)?;
         Ok(self

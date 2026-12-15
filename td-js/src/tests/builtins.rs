@@ -54,7 +54,7 @@ fn object_constructor_and_statics() {
         ("print(typeof Object(), Object(null) instanceof Object, typeof Object(1), Object('s') instanceof String)", "object true object true\n"),
         ("var o = {}; print(Object(o) === o, new Object(o) === o)", "true true\n"),
         ("print(Object.keys({b: 1, a: 2, 2: 3, 1: 4}), Object.values({x: 1, y: 'z'}))", "1,2,b,a 1,z\n"),
-        ("print(JSON_like(Object.entries({a: 1, b: [2]}))); function JSON_like(e) { return e.map ? 'map' : e.length + ':' + e[0][0] + e[0][1] + e[1][0] + e[1][1]; }", "2:a1b2\n"),
+        ("print(JSON_like(Object.entries({a: 1, b: [2]}))); function JSON_like(e) { return e.length + ':' + e[0][0] + e[0][1] + e[1][0] + e[1][1]; }", "2:a1b2\n"),
         ("print(Object.keys('ab'), Object.getOwnPropertyNames('ab'))", "0,1 0,1,length\n"),
         ("var t = Object.assign({a: 1}, null, {b: 2}, 'xy', undefined); print(t.a, t.b, t[0], t[1])", "1 2 x y\n"),
         ("var log = ''; var src = {get a() { log += 'a'; return 1 }, get b() { log += 'b'; return 2 }}; Object.assign({}, src); print(log)", "ab\n"),
@@ -708,4 +708,48 @@ fn argument_passes_check_deadline() {
         host.deadline = None;
         assert_eq!(e.run_script(&mut host, b"1", 100), Ok(Outcome::Normal));
     }
+}
+
+/// §23.1.3. Getters may return otherwise unrooted ropes or observe
+/// movement direction even when the ranges are disjoint.
+#[test]
+fn array_getters() {
+    cases(&[
+        ("var half='aaaaaaaaaaaaaaaa';var a={length:1,get 0(){return half+half}}; var p=Array.prototype;print(p.indexOf.call(a,half+half),p.lastIndexOf.call(a,half+half),p.includes.call(a,half+half))","0 0 true\n"),
+        ("var log='';function obj(){return {length:2,get 0(){log+='a'},get 1(){log+='b'},set 0(v){},set 1(v){}}}Array.prototype.unshift.call(obj(),1,2,3);Array.prototype.splice.call(obj(),0,0,1,2,3);print(log)","baba\n"),
+    ]);
+}
+
+/// §23.1.1–3. Length, holes and observable creation and mutation order.
+#[test]
+fn array_creation_and_edits() {
+    cases(&[
+ ("var a=Array(3);print(Array.isArray(a),a.length,0 in a,Array.of(3).length,new Array('s'),a instanceof Array)","true 3 false 1 s true\n"),
+ ("var a=[1,,3];print(a.push(4,5),a.pop(),a.shift(),a.unshift('x','y'),a,2 in a);print(a.reverse(),1 in a)","5 5 1 5 x,y,,3,4 false\n4,3,,y,x true\n"),
+ ("var a=[1,,3,4];print(a.splice(1,2,6,7,8),a);print(a.splice(0,3),a,a.toSpliced(1,0,9))",",3 1,6,7,8,4\n1,6,7 8,4 8,9,4\n"),
+ ("var a=[1,,3,4];print(a.slice(-3,-1),a.with(-2,8),a.toReversed(),1 in a.with(0,0));print(a.copyWithin(1,0,3),a.fill(9,-2))",",3 1,,8,4 4,3,,1 true\n1,1,9,9 1,1,9,9\n"),
+ ("var a={length:4294967296,4294967295:7};print(Array.prototype.pop.call(a),a.length);print(Array.from({0:2,length:2},(x,i)=>i?3:x))","7 4294967295\n2,3\n"),
+ ("var a=[1,,3];a[1]=a;print(a.join('|'));a.join=undefined;print(a.toString())","1||3\n[object Array]\n"),
+ ("var a=[1,2]; a.constructor={[Symbol.species]:function(n){this.n=n}};var b=a.map(x=>x*2); print(b.n,b[1],Array.isArray(b))","2 4 false\n"),
+ ("var a={0:3,length:2,[Symbol.isConcatSpreadable]:true};print([1].concat(a,[4]),[1,[2,[3]],,4].flat(Infinity),[1,,2].flatMap(x=>[x,x]))","1,3,,4 1,2,3,4 1,1,2,2\n"),
+ ]);
+    throws(&[
+        ("Array(-1)", "RangeError: Invalid array length"),
+        (
+            "[].reduce((a,b)=>a+b)",
+            "TypeError: Reduce of empty array with no initial value",
+        ),
+    ]);
+}
+/// §23.1.3. Callback order, skipped holes and stable collection before sort.
+#[test]
+fn array_callback_order() {
+    cases(&[
+ ("var a=[1,,3];var r=a.map((x,i)=>{a.push(4);return x*2});print(r,1 in r,a,r.filter(x=>x>2),r.at(-1))","2,,6 false 1,,3,4,4 6 6\n"),
+ ("var a=[1,,3];print(a.reduce((x,y)=>x-y),a.reduceRight((x,y)=>x-y),a.every(x=>x>0),a.some(x=>x===3));a.forEach(printIndex);function printIndex(x,i){print(i)}","-2 2 true true\n0\n2\n"),
+ ("var a=[,NaN,2,2];print(a.includes(NaN),a.includes(undefined),a.indexOf(undefined),a.lastIndexOf(2,-2),a.findIndex(x=>x===undefined),a.findLastIndex(x=>x===2))","true true -1 2 0 3\n"),
+ ("var a=[10,,2,1,undefined];print(a.toSorted(),a.sort((x,y)=>x-y),4 in a);print(['b2','a1','b1'].sort((x,y)=>x[0]<y[0]?-1:x[0]>y[0]?1:0))","1,10,2,, 1,2,10,, false\na1,b2,b1\n"),
+ ("var a=[{valueOf(){return 2}},,{valueOf(){return 1}}];var b=a.toSorted((x,y)=>({valueOf(){return x-y}})); print(+b[0],+b[1],2 in b)","1 2 true\n"),
+ ("var a=[1,2];var seen='';Object.defineProperty(a,0,{get(){seen+='g';return 1},set(v){seen+=v}});a.reverse();print(seen,a[1])","g2 1\n"),
+ ]);
 }

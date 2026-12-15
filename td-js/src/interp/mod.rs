@@ -312,6 +312,7 @@ pub struct Engine {
     fuel: i64,
     countdown: u32,
     pub(crate) native_depth: u32,
+    joining: [Value; MAX_NATIVE_DEPTH as usize + 1],
     running: bool,
     dead: Option<Termination>,
 }
@@ -355,6 +356,7 @@ impl Engine {
             fuel: 0,
             countdown: CHECK_EVERY,
             native_depth: 0,
+            joining: [Value::UNDEFINED; MAX_NATIVE_DEPTH as usize + 1],
             running: false,
             dead: None,
         };
@@ -1289,6 +1291,16 @@ impl Engine {
         this: Value,
         args: &[Value],
     ) -> X<Value> {
+        self.invoke(host, callee, this, args, false)
+    }
+    fn invoke(
+        &mut self,
+        host: &mut dyn Host,
+        callee: Value,
+        this: Value,
+        args: &[Value],
+        construct: bool,
+    ) -> X<Value> {
         if self.native_depth >= MAX_NATIVE_DEPTH {
             return Err(self.throw(ErrorKind::Range, &[Piece::S("too much recursion")]));
         }
@@ -1322,7 +1334,7 @@ impl Engine {
         }
         self.native_depth += 1;
         let r = (|| -> X<Value> {
-            match self.enter(host, base, argc, NO_REG, false)? {
+            match self.enter(host, base, argc, NO_REG, construct)? {
                 Entered::Value(v) => Ok(v),
                 Entered::Frame => {
                     let stop = self.heap.frames.len().checked_sub(1).ok_or_else(fault)?;

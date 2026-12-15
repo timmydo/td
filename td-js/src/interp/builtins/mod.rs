@@ -4,10 +4,12 @@
 //! descriptors as objects, and the work a built-in charges as it visits
 //! elements.
 
+mod array;
 mod error;
 mod function;
 mod object;
 mod primitive;
+mod text;
 
 use super::props::{Desc, Key, Own};
 use super::{fault, Abrupt, Engine, ErrorKind, Host, Piece, CHECK_EVERY, I, X};

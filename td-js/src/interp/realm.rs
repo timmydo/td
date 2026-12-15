@@ -26,6 +26,7 @@ enum K {
 /// Each constructor: its built-in, its prototype in the table (made
 /// before), and its global name.
 const CONSTRUCTORS: &[(Native, I, &str)] = &[
+    (Native::ArrayCtor, I::ArrayProto, "Array"),
     (Native::ObjectCtor, I::ObjectProto, "Object"),
     (Native::FunctionCtor, I::FunctionProto, "Function"),
     (Native::BooleanCtor, I::BooleanProto, "Boolean"),
@@ -48,6 +49,56 @@ const CONSTRUCTORS: &[(Native, I, &str)] = &[
 /// Methods on prototypes (by the table) or on constructors (by global
 /// name): where, the key, and the built-in.
 const PROTO_METHODS: &[(I, K, Native)] = &[
+    (I::ArrayProto, K::Str("at"), Native::ArrayAt),
+    (I::ArrayProto, K::Str("concat"), Native::ArrayConcat),
+    (I::ArrayProto, K::Str("copyWithin"), Native::ArrayCopyWithin),
+    (I::ArrayProto, K::Str("every"), Native::ArrayEvery),
+    (I::ArrayProto, K::Str("fill"), Native::ArrayFill),
+    (I::ArrayProto, K::Str("filter"), Native::ArrayFilter),
+    (I::ArrayProto, K::Str("find"), Native::ArrayFind),
+    (I::ArrayProto, K::Str("findIndex"), Native::ArrayFindIndex),
+    (I::ArrayProto, K::Str("findLast"), Native::ArrayFindLast),
+    (
+        I::ArrayProto,
+        K::Str("findLastIndex"),
+        Native::ArrayFindLastIndex,
+    ),
+    (I::ArrayProto, K::Str("flat"), Native::ArrayFlat),
+    (I::ArrayProto, K::Str("flatMap"), Native::ArrayFlatMap),
+    (I::ArrayProto, K::Str("forEach"), Native::ArrayForEach),
+    (I::ArrayProto, K::Str("includes"), Native::ArrayIncludes),
+    (I::ArrayProto, K::Str("indexOf"), Native::ArrayIndexOf),
+    (I::ArrayProto, K::Str("join"), Native::ArrayJoin),
+    (
+        I::ArrayProto,
+        K::Str("lastIndexOf"),
+        Native::ArrayLastIndexOf,
+    ),
+    (I::ArrayProto, K::Str("map"), Native::ArrayMap),
+    (I::ArrayProto, K::Str("pop"), Native::ArrayPop),
+    (I::ArrayProto, K::Str("push"), Native::ArrayPush),
+    (I::ArrayProto, K::Str("reduce"), Native::ArrayReduce),
+    (
+        I::ArrayProto,
+        K::Str("reduceRight"),
+        Native::ArrayReduceRight,
+    ),
+    (I::ArrayProto, K::Str("reverse"), Native::ArrayReverse),
+    (I::ArrayProto, K::Str("shift"), Native::ArrayShift),
+    (I::ArrayProto, K::Str("slice"), Native::ArraySlice),
+    (I::ArrayProto, K::Str("some"), Native::ArraySome),
+    (I::ArrayProto, K::Str("sort"), Native::ArraySort),
+    (I::ArrayProto, K::Str("splice"), Native::ArraySplice),
+    (
+        I::ArrayProto,
+        K::Str("toLocaleString"),
+        Native::ArrayToLocaleString,
+    ),
+    (I::ArrayProto, K::Str("toReversed"), Native::ArrayToReversed),
+    (I::ArrayProto, K::Str("toSorted"), Native::ArrayToSorted),
+    (I::ArrayProto, K::Str("toSpliced"), Native::ArrayToSpliced),
+    (I::ArrayProto, K::Str("unshift"), Native::ArrayUnshift),
+    (I::ArrayProto, K::Str("with"), Native::ArrayWith),
     (
         I::ObjectProto,
         K::Str("hasOwnProperty"),
@@ -111,6 +162,9 @@ const PROTO_METHODS: &[(I, K, Native)] = &[
 ];
 
 const STATIC_METHODS: &[(&str, &str, Native)] = &[
+    ("Array", "from", Native::ArrayFrom),
+    ("Array", "isArray", Native::ArrayIsArray),
+    ("Array", "of", Native::ArrayOf),
     ("Object", "assign", Native::ObjectAssign),
     ("Object", "create", Native::ObjectCreate),
     ("Object", "defineProperty", Native::ObjectDefineProperty),
@@ -323,6 +377,38 @@ impl Engine {
             self.put_native(global, key, Native::Print, METHOD)?;
         }
         self.make_symbol_statics()?;
+        let ap = self.intr_obj(I::ArrayProto)?;
+        let ctor = self
+            .heap
+            .get_own(ap, PropertyKey::String(self.intr_atom(I::Constructor)?))?
+            .and_then(|p| p.0.object())
+            .ok_or_else(super::fault)?;
+        let species = self.key(K::Sym(I::SymSpecies))?;
+        self.put_accessor(ctor, species, Some(Native::ArraySpecies), None)?;
+        let exclusions = self.heap.alloc_object(None)?;
+        let key = self.key(K::Sym(I::SymUnscopables))?;
+        self.heap
+            .define_own(ap, key, exclusions.into(), Attrs::new(Attrs::CONFIGURABLE))?;
+        for name in [
+            "at",
+            "copyWithin",
+            "fill",
+            "find",
+            "findIndex",
+            "findLast",
+            "findLastIndex",
+            "flat",
+            "flatMap",
+            "includes",
+            "toReversed",
+            "toSorted",
+            "toSpliced",
+            "with",
+        ] {
+            let key = self.key(K::Str(name))?;
+            self.heap
+                .define_own(exclusions, key, Value::TRUE, Attrs::DEFAULT)?;
+        }
         let object_proto = self.intr_obj(I::ObjectProto)?;
         let key = self.key(K::Str("__proto__"))?;
         self.put_accessor(

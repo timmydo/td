@@ -1,8 +1,6 @@
-//! Error and the NativeErrors (§20.5), and `Array.prototype.toString`
-//! as far as this stage reaches it.
+//! Error, NativeErrors and Array.prototype.toString.
 
 use super::super::natives::{Args, Native};
-use super::super::props::Key;
 use super::super::{fault, Engine, Host, I, X};
 use crate::heap::object::Class;
 use crate::heap::{Attrs, PropertyKey};
@@ -86,9 +84,7 @@ impl Engine {
         })
     }
 
-    /// `Array.prototype.toString` (§23.1.3.36): an array's elements joined
-    /// by commas, holes, `undefined` and `null` as empty strings; anything
-    /// else as `Object.prototype.toString` gives it.
+    /// §23.1.3.36 calls join or falls back to Object.prototype.toString.
     pub(crate) fn array_to_string(&mut self, host: &mut dyn Host, a: &Args) -> X<Value> {
         let o = self.object_of(a.this)?;
         let this: Value = o.into();
@@ -102,35 +98,7 @@ impl Engine {
             if e.callable(join)? {
                 return e.call(host, join, this, &[]);
             }
-            // Until `Array.prototype.join` lands an array joins here, by
-            // commas, as join would.
-            if !join.is_undefined() || !e.is_array(this)? {
-                return e.object_to_string(host, this);
-            }
-            let length = e.length_of(host, this)?;
-            let length = u32::try_from(length as u64).unwrap_or(u32::MAX);
-            let mut out = e.intr_atom(I::Empty)?;
-            let at = e.tpush(out.into())?;
-            let comma = e.heap.intern_str(",")?;
-            e.tpush(comma.into())?;
-            for i in 0..length {
-                e.charge(host, 1)?;
-                if i > 0 {
-                    out = e.concat(out, comma)?;
-                    e.set_abs(at, out.into())?;
-                }
-                let v = e.get(host, this, Key::Index(i))?;
-                if v.is_undefined() || v.is_null() {
-                    continue;
-                }
-                let piece = e.tpush(v)?;
-                let s = e.string_of(host, v)?;
-                e.set_abs(piece, s.into())?;
-                out = e.concat(out, s)?;
-                e.set_abs(at, out.into())?;
-                e.trunc(piece);
-            }
-            Ok(out.into())
+            e.object_to_string(host, this)
         })
     }
 }
