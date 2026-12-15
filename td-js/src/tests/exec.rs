@@ -1023,3 +1023,27 @@ fn captured_vars_share_one_register() {
     let five = nregs("function f() { var a, b, c, d, e; return () => a + b + c + d + e; }");
     assert_eq!(one, five);
 }
+
+#[test]
+fn validator_checks_source_and_spans() {
+    let (budget, mut e) = engine(Opts::default());
+    let mut p = e.compile_for_test("function f(){}");
+    let attach = |s: &[u8]| {
+        let mut bytes = td_alloc::BudgetVec::new(&budget).unwrap();
+        bytes.try_extend_from_slice(s).unwrap();
+        Some(td_alloc::BudgetShared::new(&budget, bytes).unwrap())
+    };
+    p.source = attach(b"function f(){}");
+    validate(&p).unwrap();
+    p.units[1].span.end += 1;
+    assert_eq!(validate(&p), Err(Invalid::Bounds("source span")));
+    p.units[1].span.end -= 1;
+    p.source = attach(b"//\xed\xa0\x80         ");
+    validate(&p).unwrap();
+    p.units[1].span.start = 3;
+    assert_eq!(validate(&p), Err(Invalid::Bounds("source span")));
+    p.source = attach(&vec![0; crate::MAX_SOURCE + 1]);
+    assert_eq!(validate(&p), Err(Invalid::Bounds("source length")));
+    p.source = attach(&[0xed, 0x80, 0xff]);
+    assert_eq!(validate(&p), Err(Invalid::Bounds("source encoding")));
+}

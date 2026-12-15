@@ -827,7 +827,11 @@ to the task that forced it, counting toward its slices and
   one to pop, each environment depth and slot must name a binding the
   chain at that state holds, each closure must be made where the chain
   matches the one its code was compiled against, and each handler must
-  restore a scope around every instruction it covers. Its work is the
+  restore a scope around every potentially throwing instruction it
+  covers. A jump out of the region can pop that scope before its final
+  nonthrowing moves and branch. Retained script source is checked once
+  for generalized UTF-8 and each span for bounds and code point
+  boundaries. Its work is the
   code's length times the nesting of environments. A script any of
   whose functions fails it never runs: its run ends with an engine
   fault. The interpreter still reads through checked accesses, turning

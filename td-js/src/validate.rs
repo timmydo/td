@@ -50,6 +50,21 @@ pub(crate) fn validate_program(program: &Program, budget: &Budget) -> V<()> {
     if program.units.is_empty() {
         return Err(Invalid::Bounds("no script"));
     }
+    if let Some(bytes) = &program.source {
+        if bytes.len() > crate::MAX_SOURCE {
+            return Err(Invalid::Bounds("source length"));
+        }
+        // Validate generalized UTF-8 once, independently of the spans
+        // that can overlap down the whole tree of nested functions.
+        let mut rest: &[u8] = bytes;
+        while let Err(error) = core::str::from_utf8(rest) {
+            let Some([0xed, 0xa0..=0xbf, 0x80..=0xbf, tail @ ..]) = rest.get(error.valid_up_to()..)
+            else {
+                return Err(Invalid::Bounds("source encoding"));
+            };
+            rest = tail;
+        }
+    }
     for i in 0..program.units.len() {
         validate(program, i, budget)?;
     }
@@ -120,7 +135,7 @@ fn is_string(c: Option<&Const>) -> bool {
 }
 
 #[allow(clippy::too_many_lines)]
-pub(crate) fn validate(program: &Program, index: usize, budget: &Budget) -> V<()> {
+fn validate(program: &Program, index: usize, budget: &Budget) -> V<()> {
     let unit = program
         .units
         .get(index)
@@ -348,8 +363,8 @@ pub(crate) fn validate(program: &Program, index: usize, budget: &Budget) -> V<()
         }
     }
 
-    // A handler restores an environment every instruction it covers has
-    // around it.
+    // An exit can already have popped the enclosing scope on its way
+    // to a jump. These four operations cannot throw into the handler.
     for (i, h) in unit.handlers.iter().enumerate() {
         let mut pc = h.start as usize;
         while pc < h.end as usize {
@@ -358,7 +373,7 @@ pub(crate) fn validate(program: &Program, index: usize, budget: &Budget) -> V<()
                 .get(pc)
                 .and_then(|&b| Op::from_byte(b))
                 .ok_or(Invalid::Opcode(pc as u32))?;
-            if s != UNSET {
+            if s != UNSET && !matches!(op, Op::PopEnv | Op::Move | Op::LoadInt | Op::Jump) {
                 let mut x = s;
                 loop {
                     if x == h.scope {

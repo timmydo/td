@@ -1002,3 +1002,8 @@ fn host_dynamic_policy() {
     assert_eq!(e.run_script(&mut h,b"print(eval(3));try{eval('1')}catch(e){print(e.name)}try{Function()}catch(e){print(e.name)}",STRESS.fuel),Ok(Outcome::Normal));
     assert_eq!(h.out, "3\nEvalError\nEvalError\n");
 }
+
+#[test]
+fn eval_nested_catch() {
+    cases(&[("function f(){try{try{throw 3}catch(e){try{return eval('e')}catch(x){}}}finally{print('finally')}} print(f())","finally\n3\n"),("for(let i=0;i<1;i++){try{eval('throw 1')}catch(e){try{eval('var u');continue}catch(ignore){}throw e}} print('ok')","ok\n")]);
+}
