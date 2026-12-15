@@ -4768,9 +4768,14 @@ impl Window {
             return Ok(());
         }
         if chord == "Return" {
-            let (tab, revision) = match prompt.target(self.ui.editor()) {
-                Ok(target) => target,
-                Err(e) => {
+            use crate::number::Submission;
+            match prompt.submit(&mut self.ui) {
+                Submission::Applied => {
+                    self.notify(prompt.kind().success());
+                    return Ok(());
+                }
+                Submission::Retry => {}
+                Submission::ChangedTarget(e) => {
                     self.notify(format!(
                         "{} cancelled: {} ({e}).",
                         prompt.kind().label(),
@@ -4778,23 +4783,7 @@ impl Window {
                     ));
                     return Ok(());
                 }
-            };
-            let result = prompt.command().and_then(|command| {
-                self.ui.dispatch(Event::Edit {
-                    tab,
-                    revision,
-                    command,
-                })
-            });
-            match result {
-                Ok(_) => {
-                    self.notify(prompt.kind().success());
-                    return Ok(());
-                }
-                Err(crate::Error::InvalidArgument | crate::Error::InvalidPosition) => {
-                    prompt.refused()
-                }
-                Err(e) => {
+                Submission::Refused(e) => {
                     self.notify(format!("{} refused: {e}", prompt.kind().label()));
                     return Ok(());
                 }

@@ -33,6 +33,13 @@ impl Kind {
     }
 }
 
+pub enum Submission {
+    ChangedTarget(Error),
+    Refused(Error),
+    Retry,
+    Applied,
+}
+
 pub struct Prompt {
     target: crate::PromptTarget,
     text: td_alloc::SmallText<DIGITS>,
@@ -91,8 +98,28 @@ impl Prompt {
         Ok(line)
     }
 
-    pub fn refused(&mut self) {
-        self.invalid = true;
+    /// Validate the target before interpreting the number. Only a bad
+    /// value or missing line leaves the same prompt open for correction.
+    pub fn submit(&mut self, ui: &mut td_widgets::editor::Controller) -> Submission {
+        let (tab, revision) = match self.target(ui.editor()) {
+            Ok(target) => target,
+            Err(e) => return Submission::ChangedTarget(e),
+        };
+        let result = self.command().and_then(|command| {
+            ui.dispatch(td_widgets::editor::Event::Edit {
+                tab,
+                revision,
+                command,
+            })
+        });
+        match result {
+            Ok(_) => Submission::Applied,
+            Err(Error::InvalidArgument | Error::InvalidPosition) => {
+                self.invalid = true;
+                Submission::Retry
+            }
+            Err(e) => Submission::Refused(e),
+        }
     }
 
     pub fn type_chord(&mut self, chord: &str) {
@@ -195,7 +222,7 @@ mod tests {
                 prompt.type_chord(&c.to_string());
             }
             assert!(matches!(prompt.command(), Err(Error::InvalidArgument)));
-            prompt.refused();
+            assert!(matches!(prompt.submit(&mut ui), Submission::Retry));
             assert!(prompt.notice().starts_with("Invalid fill column"));
         }
         let prompt = Prompt::new(ui.editor(), 1, 0, Kind::FillColumn).unwrap();
