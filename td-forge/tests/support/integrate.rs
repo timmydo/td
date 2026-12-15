@@ -63,6 +63,7 @@ fn start(format: &str, scope: &str) -> (Fixture, String) {
 #[derive(Debug)]
 struct Plan {
     ticket: String,
+    source: String,
     tip: String,
     context: String,
 }
@@ -72,7 +73,7 @@ fn prepare(f: &Fixture, pin: &str, base: &str, last: &str, prev: &str) -> Plan {
 fn plan_on(f: &Fixture, topic: &str, pin: &str, base: &str, last: &str, prev: &str) -> Plan {
     let row = f.run(&["prepare", "repo", topic, pin, base, last, WHO, prev]);
     let fields: Vec<_> = row.split_whitespace().collect();
-    let [n, token, through, against, candidate, tree, _, _, _, _, ctx]: &[&str; 11] =
+    let [n, token, source, through, against, candidate, tree, _, _, _, _, ctx]: &[&str; 12] =
         fields.as_slice().try_into().unwrap();
     assert_eq!(*through, last);
     assert_eq!(*against, base);
@@ -85,6 +86,7 @@ fn plan_on(f: &Fixture, topic: &str, pin: &str, base: &str, last: &str, prev: &s
         .ends_with(&row));
     Plan {
         ticket: token.to_string(),
+        source: source.to_string(),
         tip: candidate.to_string(),
         context: ctx.to_string(),
     }
@@ -398,16 +400,19 @@ fn land_prefix_racing_and_require_fresh_approval() {
     let first = f.submit("one");
     let tip = f.submit("two");
     let pin = format!("4:{tip}");
-    let p = prepare(&f, &pin, &base, &first, "0");
+    let original = prepare(&f, &pin, &base, &tip, "0");
+    original.pass(&f, &pin, 0);
+    let p = prepare(&f, &pin, &base, &first, "1");
     p.pass(&f, &pin, 0);
     p.approve(&f, "1");
     p.pass(&f, &pin, 1);
     f.reject(&p.land());
-    let q = prepare(&f, &pin, &base, &first, "1");
+    let q = prepare(&f, &pin, &base, &first, "2");
     q.approve(&f, "2");
     f.race(&q.land());
     assert!(f.run(&["inbox", "repo"]).contains(&tip));
-    let r = prepare(&f, &pin, &first, &tip, "2");
+    let r = prepare(&f, &pin, &first, &tip, "3");
+    assert_ne!(r.context, original.context);
     assert_eq!(r.status(&f), "unchecked 0 - 0 -\n");
     r.pass(&f, &pin, 0);
     r.approve(&f, "1");
@@ -537,4 +542,128 @@ fn require_protection_before_preparing() {
     f.reject(&["prepare", "repo", TOPIC, &pin, &base, &tip, WHO, "0"]);
     f.reject(&["candidate-log", "/dev/null", TOPIC, &pin]);
     assert!(f.run(&["candidate-log", "repo", TOPIC, &pin]).is_empty());
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn rewritten_prefix_follows_its_source_history() {
+    let (f, base) = start("sha1", "topic");
+    let first = f.submit("one");
+    let pin = format!("3:{first}");
+    let onto = advance_main(&f, &base, 5);
+    let p = prepare(&f, &pin, &onto, &first, "0");
+    p.pass(&f, &pin, 0);
+    p.approve(&f, "1");
+    f.run(&p.land());
+    let fork = "refs/heads/work/copy";
+    f.run(&["fork-ref", "repo", TOPIC, &first, fork]);
+    let mut tip = f.submit("two");
+    let root = f.scratch.path();
+    let receive = format!(r#"--receive-pack="$TD_FORGE_TEST" receive-pack {fork}"#);
+    let url = format!("file://{}/repo", root.display());
+    git_run(
+        root,
+        &["push", &receive, &url, &format!("HEAD:{fork}")],
+        f.db.run(),
+    );
+    let pin = format!("10:{tip}");
+    let q = plan_on(&f, fork, &pin, &p.tip, &tip, "0");
+    assert_eq!(q.source, first);
+    // Cross the 64-increment checkpoint on the original branch.
+    for i in 3..=65 {
+        tip = f.submit(&format!("work {i}"));
+    }
+    let pin = format!("73:{tip}");
+    let checkpoint = prepare(&f, &pin, &p.tip, &tip, "0");
+    assert_eq!(checkpoint.source, first);
+    f.git(&["branch", "-m", "local"]);
+    f.git(&["branch", "work/topic", &base]);
+    f.git(&["bundle", "create", "replacement.bundle", TOPIC]);
+    f.run(&["update-refs", "repo", TOPIC, &tip, "replacement.bundle"]);
+    let replaced = f.push();
+    assert_eq!(replaced, tip);
+    let pin = format!("75:{tip}");
+    assert_eq!(prepare(&f, &pin, &p.tip, &tip, "0").source, base);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn rewritten_prefix_survives_restart_and_later_push() {
+    for format in ["sha1", "sha256"] {
+        let (mut f, base) = start(format, "topic");
+        fs::write(f.scratch.join("a"), "one").unwrap();
+        f.git(&["add", "a"]);
+        let first = f.submit("one");
+        fs::write(f.scratch.join("a"), "two").unwrap();
+        f.git(&["add", "a"]);
+        let tip = f.submit("two");
+        let pin = format!("4:{tip}");
+        let onto = advance_main(&f, &base, 6);
+        let p = prepare(&f, &pin, &onto, &first, "0");
+        assert_ne!(first, p.tip);
+        p.pass(&f, &pin, 0);
+        p.approve(&f, "1");
+        f.run(&p.land());
+        f.db.restart();
+        assert_eq!(f.run(&["cat-path", "repo", MAIN, &p.tip, "a"]), "one");
+        assert_eq!(
+            f.run(&["review-base", "repo", TOPIC, &tip, MAIN, &p.tip])
+                .trim(),
+            base
+        );
+        assert!(!f
+            .run(&["review-overlap", "repo", TOPIC, &tip, MAIN, &p.tip])
+            .is_empty());
+        assert_eq!(
+            f.run(&[
+                "landing-trees",
+                "repo",
+                TOPIC,
+                &pin,
+                "refs/heads/work/other",
+                &onto,
+                &tip
+            ])
+            .lines()
+            .count(),
+            2
+        );
+        f.reject(&["prepare", "repo", TOPIC, &pin, &p.tip, &first, WHO, "1"]);
+        let q = prepare(&f, &pin, &p.tip, &tip, "1");
+        assert_eq!(q.source, first);
+        q.pass(&f, &pin, 0);
+        q.approve(&f, "1");
+        f.run(&q.land());
+        assert_eq!(f.run(&["cat-path", "repo", MAIN, &q.tip, "a"]), "two");
+        let third = f.submit("three");
+        let pin = format!("10:{third}");
+        let r = prepare(&f, &pin, &q.tip, &third, "0");
+        assert_eq!(r.source, tip);
+        r.pass(&f, &pin, 0);
+        r.approve(&f, "1");
+        f.run(&r.land());
+        assert_eq!(
+            f.run(&["cat-path", "repo", MAIN, &r.tip, "upstream"]),
+            "independent"
+        );
+        let root = f.scratch.path();
+        let url = format!("file://{}/repo", root.display());
+        git_run(
+            root,
+            &[
+                "clone",
+                r#"--upload-pack="$TD_FORGE_TEST" upload-ref refs/heads/main"#,
+                &url,
+                "public",
+            ],
+            f.db.run(),
+        );
+        assert_eq!(f.git(&["-C", "public", "rev-parse", "HEAD"]), r.tip);
+        assert_eq!(
+            f.git(&["-C", "public", "log", "--format=%s"]),
+            "three\ntwo\none\nupstream\nbase"
+        );
+        f.git(&["-C", "public", "fsck", "--full", "--strict"]);
+        assert_eq!(f.run(&["inbox", "repo"]), "");
+    }
 }

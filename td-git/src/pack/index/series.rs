@@ -29,12 +29,24 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
     /// the target. Each verified snapshot contains exactly its tip's
     /// closure. Only membership misses may extend the walk.
     pub fn review_base(&mut self, target: &mut Reader<'_, A, H>) -> Result<Id, Error> {
-        Ok(self.review_walk(target, |_, _, _| Ok(()))?.0)
+        Ok(self.review_walk(target, None, |_, _, _| Ok(()))?.0)
+    }
+
+    /// For subsequent landing operations on this reader, also stop
+    /// at a trusted source prefix already replayed onto the target.
+    /// Ordinary Git reachability and review_base remain unchanged.
+    pub fn replay_after(&mut self, through: Id) -> Result<(), Error> {
+        if through.as_bytes().len() != self.format.width() {
+            return Err(Error::Tip);
+        }
+        self.replay_floor = Some(through);
+        Ok(())
     }
 
     pub(super) fn review_walk(
         &mut self,
         target: &mut Reader<'_, A, H>,
+        floor: Option<Id>,
         visit: impl FnMut(Id, Id, Vec<u8>) -> Result<(), Error>,
     ) -> Result<(Id, Id), Error> {
         if self.format.ne(&target.format) {
@@ -44,13 +56,15 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
             self.format,
             self.tip,
             |id| self.lookup(id, Kind::Commit),
-            |id| target.contains(id),
+            |id| Ok(Some(id) == floor || target.contains(id)?),
             visit,
             (MAX_COMMITS, MAX_BODIES),
         )?;
         // An index hit alone cannot vouch for either stored copy.
         let body = self.lookup(base, Kind::Commit)?;
-        if body != target.lookup(base, Kind::Commit)? {
+        if (Some(base) != floor || target.contains(base)?)
+            && body != target.lookup(base, Kind::Commit)?
+        {
             return Err(Error::Checksum);
         }
         let commit = Commit::parse(self.format, &body).ok_or(Error::Malformed(Kind::Commit))?;
@@ -90,16 +104,18 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
 }
 
 impl<A: Reservations, H: Fn(Format, &[u8]) -> Id + Copy> Reader<'_, A, H> {
-    /// Build candidate commits without changing either input snapshot.
+    /// Build candidate commits and return the exclusive source base.
     pub fn landing_series(
         &mut self,
         target: &mut Reader<'_, A, H>,
         through: Id,
         who: Committer<'_>,
         output: &mut Vec<Revision>,
-    ) -> Result<(), ReplayError> {
+    ) -> Result<Id, ReplayError> {
         let replay = self.replay(target, through, true)?;
-        self.rewrite(replay, target.tip, who, output)
+        let base = replay.base;
+        self.rewrite(replay, target.tip, who, output)?;
+        Ok(base)
     }
 
     pub(super) fn rewrite(
@@ -432,6 +448,43 @@ mod tests {
         assert_eq!(other.review_base(&mut target), Err(Error::Checksum));
         target.format = Format::Sha256;
         assert_eq!(other.review_base(&mut target), Err(Error::Tip));
+    }
+
+    #[test]
+    fn replay_floor_keeps_git_reachability_separate() {
+        let a = Alloc::UNLIMITED;
+        let full = fixture(false);
+        let mut topic = TIP.reader(&a, &full, None, digest).unwrap();
+        let mut base = Vec::new();
+        whole(&mut base, 1, &body(3, false));
+        whole(&mut base, 2, &[]);
+        let raw = pack(2, &base);
+        let name = id(3).to_string();
+        let mut target = Tip { id: &name, ..TIP }
+            .reader(&a, &raw, None, digest)
+            .unwrap();
+        assert_eq!(topic.replay_after(Id::Sha256([7; 32])), Err(Error::Tip));
+        topic.replay_after(id(2)).unwrap();
+        assert_eq!(topic.replay(&mut target, id(1), false).unwrap().base, id(2));
+        assert_eq!(topic.review_base(&mut target).unwrap(), id(3));
+        let mut overlap = Vec::new();
+        topic.review_overlap(&mut target, &mut overlap).unwrap();
+        assert!(overlap.is_empty());
+
+        let mut same = TIP.reader(&a, &full, None, digest).unwrap();
+        assert_eq!(
+            topic
+                .review_walk(&mut same, Some(id(2)), |_, _, _| Ok(()))
+                .unwrap()
+                .0,
+            id(1)
+        );
+        let merge = fixture(true);
+        let mut collision = TIP.reader(&a, &merge, None, digest).unwrap();
+        assert_eq!(
+            topic.review_walk(&mut collision, Some(id(1)), |_, _, _| Ok(())),
+            Err(Error::Checksum)
+        );
     }
 
     #[test]

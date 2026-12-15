@@ -39,6 +39,7 @@ table branches {
     submission u64 default 0,
     decision u64 default 0,
     prepared u64 default 0,
+    integrated text(64) default '-',
     disposition text(8) default 'pending',
     primary key (name),
     check (disposition in ('pending', 'changes', 'deferred', 'rejected')),
@@ -80,6 +81,7 @@ table candidates {
     epoch bytes(16),
     topic text(211),
     tip text(64),
+    source_base text(64),
     through text(64),
     against text(64),
     result text(64),
@@ -175,7 +177,7 @@ query submissions(name text(211), after u64) for forge {
 }
 
 query branch(name text(211)) for forge {
-    select tip, pack, series from branches where name = $name
+    select tip, pack, series, integrated from branches where name = $name
 }
 
 query submission(g u64, name text(211)) for forge {
@@ -206,6 +208,7 @@ command publish(g u64, pos u8, name text(211), old text(64), tip text(64),
     require one external_objects where digest = $pack and size = $size else wrong_size;
     insert branches (name, tip, pack, submission) values ($name, $tip, $pack, case when $received then $g else 0 end)
         on conflict update set tip = $tip, pack = $pack, series = 0,
+            integrated = case when $received then integrated else '-' end,
             submission = case when $received then $g else 0 end,
             decision = 0, prepared = 0, disposition = 'pending';
     insert events (generation, position, name, old_tip, new_tip, pack, submitted)
@@ -231,14 +234,14 @@ command fork(g u64, source text(211), tip text(64), name text(211), series u64) 
         and ((series = 0 and $series = 0) or (series > 0 and $series = $g and $g > series))
         else stale;
     require none branches where name = $name else stale;
-    let base = select pack, series from branches where name = $source;
+    let base = select pack, series, integrated from branches where name = $source;
     let inherited = select generation, pack from increments
         where series = base.series order by key limit 64;
     for part in inherited {
         insert increments (series, generation, pack) values ($series, part.generation, part.pack);
     }
-    insert branches (name, tip, pack, series)
-        values ($name, $tip, base.pack, $series);
+    insert branches (name, tip, pack, series, integrated)
+        values ($name, $tip, base.pack, $series, base.integrated);
     insert events (generation, position, name, old_tip, new_tip, pack, series)
         values ($g, 0, $name, '-', $tip, base.pack, $series);
 }
@@ -325,23 +328,23 @@ query preparation(name text(211), revision u64, tip text(64)) for forge {
 }
 
 query plans(revision u64, after u64) for forge {
-    select sequence, ticket, through, against, result, tree, decision, policy, scope, suite, context
+    select sequence, ticket, through, against, result, tree, decision, policy, scope, suite, context, source_base
     from candidates where revision = $revision and sequence > $after order by key limit 32
 }
 
 command prepare(name text(211), revision u64, tip text(64), previous u64,
                 ticket bytes(32), epoch bytes(16), through text(64), against text(64),
                 result text(64), tree text(64), who bytes(..1024), decision u64,
-                policy u64, context bytes(32)) for forge {
+                policy u64, context bytes(32), source_base text(64)) for forge {
     require one branches where name = $name and submission = $revision and tip = $tip
         and $revision > 0 and prepared = $previous and decision = $decision and disposition = 'pending' else stale;
     require one branches where name = 'refs/heads/main' and tip = $against else stale;
     require one protection where singleton = 1 and version = $policy else stale;
     let p = select scope, suite from protection where singleton = 1;
     insert candidates (revision, sequence, ticket, epoch, topic, tip, through, against,
-        result, tree, who, decision, policy, scope, suite, context)
+        result, tree, who, decision, policy, scope, suite, context, source_base)
         values ($revision, $previous + 1, $ticket, $epoch, $name, $tip, $through, $against,
-            $result, $tree, $who, $decision, $policy, p.scope, p.suite, $context);
+            $result, $tree, $who, $decision, $policy, p.scope, p.suite, $context, $source_base);
     update branches set prepared = $previous + 1 where name = $name;
 }
 
@@ -401,7 +404,7 @@ command land(ticket bytes(32), epoch bytes(16), result text(64), attempt u64, ev
     require one attempts where revision = c.revision and context = c.context and attempt = $attempt
         and state = 'pass' and latest = true and evidence = $evidence else stale;
     require one branches where name = 'refs/heads/main' and tip = c.against
-        and pack = $root and series = $prior and c.result = c.through
+        and pack = $root and series = $prior
         and ($series = 0 or ($prior = 0 and $series = $g)
              or ($prior > 0 and $series = $prior and $g > $prior)) else stale;
     insert external_objects (digest, size) values ($digest, $size) on conflict ignore;
@@ -416,6 +419,7 @@ command land(ticket bytes(32), epoch bytes(16), result text(64), attempt u64, ev
         values ($g, 0, 'refs/heads/main', c.against, c.result,
             case when $series > 0 then $root else $digest end, $series);
     insert landings (ticket, generation) values ($ticket, $g);
+    update branches set integrated = c.through where name = c.topic;
     update branches set submission = 0, prepared = 0, decision = 0, disposition = 'pending'
         where name = c.topic and tip = c.through;
 }

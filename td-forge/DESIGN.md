@@ -434,6 +434,17 @@ tree ID in replay order, including empty steps. No ref or review state
 changes. The preview is local, private and advisory. Refresh it before
 making a decision.
 
+A replay onto protected main can change every commit ID. Store the
+last integrated source ID on the topic when advancing main. On the
+next preview against main, stop at the first Git common commit or
+this integrated prefix, whichever comes first walking back from TIP.
+Use that source tree as the old tree even when its commit is absent
+from main. Raw Git review-base and overlap keep their Git meaning.
+Forward pushes (including checkpoints) retain the marker. A fork
+copies it with the source history. Operator replacement clears it.
+Protected main only advances by landing, so its history always
+contains the results that justify these markers.
+
 For each step, compare its original parent tree, submitted tree and
 the previous result (initially the target tree). Keep untouched target
 entries. Take the submitted entry when the target kept the parent
@@ -765,14 +776,15 @@ lines oldest first, also for historical submissions. Inspect it after
 a lost reply. A log entry is historical evidence only.
 
 ```text
-NUMBER TICKET THROUGH AGAINST RESULT TREE DECISION VERSION SCOPE SUITE CONTEXT
+NUMBER TICKET SOURCE_BASE THROUGH AGAINST RESULT TREE DECISION VERSION SCOPE SUITE CONTEXT
 ```
 
 TICKET is a fresh random 32-byte identifier in lowercase hex. CONTEXT
-is the check key to use with the check commands below. It binds the
-suite, version, store identity and epoch, submission revision and
-selection. Candidate checks additionally bind the main and result
-IDs. Topic checks may carry over to another preparation of the same
+is the check key to use with the check commands below. SOURCE_BASE
+is the exclusive source commit preceding the selection. CONTEXT binds
+the suite, version, store identity and epoch, submission revision and
+both endpoints of the selection. Candidate checks additionally bind
+the main and result IDs. Topic checks may carry over to another preparation of the same
 selection after a clean replay. Rotating policy, restoring a backup,
 selecting a different prefix or pushing a new revision requires fresh
 evidence. Reuse of a check never carries over approval.
@@ -848,7 +860,7 @@ worker interface. Restrict the operator role to the human integrator.
 ### Local landing
 
 `land REPO TICKET RESULT` accepts the exact approved fast-forward
-result. Reconstruct the pinned candidate privately and verify its pack
+or rewritten result. Reconstruct the pinned candidate privately and verify its pack
 against the current main snapshot with the native receiver. Install the
 immutable bytes before the transaction. A race can leave unreferenced
 bytes under the same collection rules as a push.

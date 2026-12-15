@@ -200,7 +200,7 @@ pub(crate) fn run(
     })
 }
 
-const MAIN: &str = "refs/heads/main";
+pub(super) const MAIN: &str = "refs/heads/main";
 
 fn history(path: &Path, pin: Pin<'_>, mut out: impl Write) -> Result<(), Failure> {
     connect(|db| {
@@ -217,8 +217,9 @@ fn history(path: &Path, pin: Pin<'_>, mut out: impl Write) -> Result<(), Failure
                         after = number(&r, 0)?;
                         writeln!(
                             out,
-                            "{after} {} {} {} {} {} {} {} {} {} {}",
+                            "{after} {} {} {} {} {} {} {} {} {} {} {}",
                             Id::Sha256(bytes(&r, 1)?),
+                            text(&r, 11)?,
                             text(&r, 2)?,
                             text(&r, 3)?,
                             text(&r, 4)?,
@@ -292,12 +293,12 @@ impl Request<'_> {
                 Ok((p, decision.ok_or(refs::Error::Stale)?))
             },
         )?;
-        let (id, tree) = pair.inspect(admission, |topic, target| {
+        let (base, id, tree) = pair.inspect(admission, |topic, target| {
             let mut commits = Vec::new();
-            topic.landing_series(target, last, who, &mut commits)?;
+            let base = topic.landing_series(target, last, who, &mut commits)?;
             let rev = commits.last().ok_or_else(invalid)?;
             let commit = Commit::parse(pair.tip.format(), &rev.body).ok_or_else(invalid)?;
-            Ok((rev.id, commit.tree))
+            Ok((base, rev.id, commit.tree))
         })?;
         let mut hash = Sha256::new();
         hash.update(b"td-forge suite v1\0");
@@ -306,6 +307,7 @@ impl Request<'_> {
         hash.update(&policy.version.to_be_bytes());
         hash.update(&policy.suite);
         hash.update(&self.pin.revision.to_be_bytes());
+        hash.update(base.as_bytes());
         hash.update(last.as_bytes());
         if matches!(policy.scope, Scope::Candidate) {
             hash.update(pair.target.id.as_bytes());
@@ -318,6 +320,8 @@ impl Request<'_> {
         let mut b = [0; 64];
         let result = format_into(&mut a, format_args!("{id}")).map_err(|_| invalid())?;
         let tree = format_into(&mut b, format_args!("{tree}")).map_err(|_| invalid())?;
+        let mut c = [0; 64];
+        let source = format_into(&mut c, format_args!("{base}")).map_err(|_| invalid())?;
         let [topic, revision, tip] = lease;
         connect(|db| {
             same_store(db, &pair)?;
@@ -339,12 +343,13 @@ impl Request<'_> {
                     Arg::Value(Uint(decision)),
                     Arg::Value(Uint(policy.version)),
                     Arg::Value(Bytes(&context)),
+                    Arg::Value(Text(source)),
                 ],
             )
         })?;
         writeln!(
             out,
-            "{sequence} {} {} {} {result} {tree} {decision} {} {} {} {}",
+            "{sequence} {} {source} {} {} {result} {tree} {decision} {} {} {} {}",
             Id::Sha256(token),
             self.through,
             self.against,

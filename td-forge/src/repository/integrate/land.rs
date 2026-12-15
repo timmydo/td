@@ -94,9 +94,6 @@ pub(super) fn run(
     let pair = ticket.pair(selected)?;
     let format = pair.tip.format();
     let id = ticket.result;
-    if id != ticket.through {
-        return Err(io::Error::other("landing requires a fast-forward").into());
-    }
     if Some(id) != Id::from_hex(format, result) {
         return Err(Failure::CandidateMismatch);
     }

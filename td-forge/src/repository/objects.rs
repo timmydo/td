@@ -814,6 +814,7 @@ mod tests {
         expected.extend_from_slice(hash(Format::Sha1, &expected).as_bytes());
         let size = expected.len();
         let mut head = Head {
+            integrated: None,
             id: Id::Sha1([1; 20]),
             digest: save(b"base"),
             series: 1,
@@ -853,6 +854,7 @@ mod tests {
             Err(Failure::Pack(pack::Error::Limit))
         ));
         let standalone = Head {
+            integrated: None,
             id: head.id,
             digest: head.digest,
             series: 0,

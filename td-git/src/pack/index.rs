@@ -51,6 +51,7 @@ pub struct Reader<'a, A, H> {
     work: Work,
     tip: Id,
     root: Id,
+    replay_floor: Option<Id>,
     trees: [Option<(Id, Vec<u8>)>; CACHED_LEVELS],
     prefixes: Vec<usize>,
 }
@@ -89,6 +90,7 @@ impl Tip<'_> {
             work: Work::new(),
             tip,
             root: tip,
+            replay_floor: None,
             trees: [const { None }; CACHED_LEVELS],
             prefixes: Vec::new(),
         };
@@ -131,6 +133,7 @@ impl Tip<'_> {
             work: Work::new(),
             tip,
             root: tip,
+            replay_floor: None,
             trees: [const { None }; CACHED_LEVELS],
             prefixes: Vec::new(),
         };

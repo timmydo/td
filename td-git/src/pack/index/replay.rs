@@ -68,7 +68,7 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id + Copy> Reader<'_, A, H> {
         let mut steps = Vec::new();
         let mut selected = false;
         let mut bodies = Vec::new();
-        let (base, mut old) = self.review_walk(target, |id, tree, body| {
+        let (base, mut old) = self.review_walk(target, self.replay_floor, |id, tree, body| {
             selected |= id == through;
             if selected {
                 push_in(admission, &mut steps, (id, tree))?;

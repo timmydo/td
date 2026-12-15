@@ -90,6 +90,7 @@ fn state(db: &mut Db<'_>, admission: &impl Reservations) -> Result<(Format, u64,
 const MAX_INCREMENTS: usize = 64;
 
 struct Head {
+    integrated: Option<Id>,
     id: Id,
     digest: [u8; 32],
     series: u64,
@@ -123,7 +124,16 @@ fn read_head(
     let mut tip = None;
     let load = |row: Row<'_>| {
         let series = number(&row, 2)?;
+        let integrated = if at.is_none() {
+            match text(&row, 3)? {
+                "-" => None,
+                value => Some(Id::from_hex(format, value).ok_or_else(invalid)?),
+            }
+        } else {
+            None
+        };
         tip = Some(Head {
+            integrated,
             id: Id::from_hex(format, text(&row, 0)?).ok_or_else(invalid)?,
             digest: bytes(&row, 1)?,
             series,
@@ -674,6 +684,11 @@ impl Pair<'_> {
             .inspect(admission, &self.submission, self.tip, |reader| {
                 self.objects
                     .inspect(admission, &self.target, self.onto, |other| {
+                        if self.onto.reference() == integrate::MAIN {
+                            if let Some(id) = self.submission.integrated {
+                                reader.replay_after(id)?;
+                            }
+                        }
                         run(reader, other)
                     })
             })
@@ -832,7 +847,9 @@ fn render(
     pair.inspect(admission, |topic, onto| {
         match mode {
             Landing::Commits(who, _) => timed("landing-series", || {
-                topic.landing_series(onto, last, who, &mut commits)
+                topic
+                    .landing_series(onto, last, who, &mut commits)
+                    .map(|_| ())
             }),
             Landing::Bundle(who, expected) => timed("landing-bundle", || {
                 topic.landing_bundle(onto, last, who, expected, &mut bytes)
