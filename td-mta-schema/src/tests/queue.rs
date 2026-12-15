@@ -1805,6 +1805,132 @@ fn reclaim_page(m: &mut Mta<'_>, e: &mut Eng<'_>, at: Option<i64>) -> Vec<Vec<V>
 }
 
 #[test]
+fn sustained_attempt_receipts_drain_as_history_turns_over() {
+    // Fill each class of final outcome separately. A completed attempt
+    // also carries two phase receipts, an RCPT and a command receipt.
+    for outcome in [4, 5, 6] {
+        with_world(96, |m, _, e, _| {
+            // s5_attempts uses generation 9, not this owner's 1.
+            // Accepted attempts therefore need no current route reset.
+            seed_owner(m, e);
+            let held = nid(1023, 0x33);
+            let reservation = || vec![acct(), u(10), a(held.clone()), a(enc(&[0]))];
+            let add = |x: V, command_phase| {
+                let mut calls = vec![];
+                for (name, phase) in [
+                    ("attempt_phase_receipt_add", 2),
+                    ("attempt_phase_receipt_add", 3),
+                    ("attempt_rcpt_receipt_add", 6),
+                    ("attempt_command_receipt_add", command_phase),
+                ] {
+                    let mut call = receipt(name, 10, phase, 1);
+                    call.1[2] = a(x.clone());
+                    calls.push(call);
+                }
+                calls.push(if outcome == 6 {
+                    (
+                        "attempt_recovery_receipt_add",
+                        vec![acct(), u(10), a(x.clone()), a(digest(1)), a(x), u(1), u(9)],
+                    )
+                } else {
+                    let name = if outcome == 4 {
+                        "attempt_acceptance_receipt_add"
+                    } else {
+                        "attempt_refusal_receipt_add"
+                    };
+                    let mut call = receipt(name, 10, outcome, 1);
+                    call.1[2] = a(x);
+                    call
+                });
+                calls
+            };
+            // Alternate one oldest-first reclaim with 64 more arrivals.
+            // Use the ordinary admission commands for each last arrival.
+            for batch in 0..32u16 {
+                let start = batch * 64;
+                let command_phase = 7 + u64::from(batch % 2);
+                let group = || nids(start..start + 63, 0x33);
+                let last = nid(start + 63, 0x33);
+                ok(m.txn(
+                    e,
+                    OWNER,
+                    &[(
+                        "s5_attempts",
+                        vec![
+                            acct(),
+                            s(ROUTE),
+                            t(NOW - 1000 + i64::from(batch)),
+                            nids(start..start + 64, 0x33),
+                        ],
+                    )],
+                ));
+                if batch >= 16 {
+                    // No free slot in any ledger yet.
+                    for call in add(last.clone(), command_phase) {
+                        assert_eq!(
+                            m.txn(e, RELAY, &[call]),
+                            End::Refused(0, m.code("capacity"))
+                        );
+                    }
+                    assert_eq!(reclaim_page(m, e, Some(NOW)).len(), 64);
+                }
+                let mut seeds = vec![
+                    ("s5_phase_receipts", vec![acct(), u(2), group()]),
+                    ("s5_phase_receipts", vec![acct(), u(3), group()]),
+                    ("s5_rcpt_receipts", vec![acct(), group()]),
+                    (
+                        "s5_command_receipts",
+                        vec![acct(), u(command_phase), group()],
+                    ),
+                ];
+                match outcome {
+                    4 => seeds.push(("s5_acceptance_receipts", vec![acct(), group()])),
+                    5 => seeds.push(("s5_refusal_receipts", vec![acct(), group()])),
+                    _ => {
+                        for i in start..start + 63 {
+                            seeds.push((
+                                "s5_recovery_receipts",
+                                vec![acct(), a(nid(i, 0x33)), nids(i..i + 1, 0x44)],
+                            ));
+                        }
+                    }
+                }
+                ok(m.txn(e, OWNER, &seeds));
+                let mut calls = add(last.clone(), command_phase);
+                if last == held {
+                    // Fill the last final slot with a claim. Hold it
+                    // until reclamation has walked past this attempt.
+                    calls.pop();
+                    calls.push(("attempt_reserve", reservation()));
+                }
+                ok(m.txn(e, RELAY, &calls));
+            }
+            assert_eq!(
+                dump(m, e, "d5_reservations"),
+                [vec![held.clone(), enc(&[0])]]
+            );
+            let final_call = add(held.clone(), 8).pop().unwrap();
+            ok(m.txn(e, RELAY, &[("attempt_consume", reservation()), final_call]));
+            assert!(dump(m, e, "d5_reservations").is_empty());
+            for _ in 0..16 {
+                assert_eq!(reclaim_page(m, e, Some(NOW)).len(), 64);
+            }
+            assert!(reclaim_page(m, e, Some(NOW)).is_empty());
+            for table in [
+                "d5_phase_receipts",
+                "d5_rcpt_receipts",
+                "d5_command_receipts",
+                "d5_acceptance_receipts",
+                "d5_refusal_receipts",
+                "d5_recovery_receipts",
+            ] {
+                assert!(dump(m, e, table).is_empty(), "{table}");
+            }
+        });
+    }
+}
+
+#[test]
 fn reclamation_deletes_what_postgres_deletes() {
     with_world(64, |m, _, e, clock| {
         seed_owner(m, e);

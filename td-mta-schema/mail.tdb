@@ -544,7 +544,7 @@ table submission_attempts {
     primary key (account, attempt_id),
     foreign key (account) references accounts,
     unique index active_route_attempt (account, route_name) where active,
-    -- attempts_reclaim's oldest first (ORDER BY prepared_at,attempt_id,
+    -- reclaim_candidates' oldest first (ORDER BY prepared_at,attempt_id,
     -- the primary key suffix).
     index submission_attempts_prepared (account, prepared_at),
     -- A submission's attempts: retention's blocking test and deletes.
