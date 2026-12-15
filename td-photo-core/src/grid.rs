@@ -49,6 +49,43 @@ impl Grid {
     }
 }
 
+/// Whole thumbnail boxes in display order with the cursor as close to
+/// the middle as the two ends of the filmstrip allow.
+pub fn film_boxes(
+    band: Option<td_pixels::Rect>,
+    shown: usize,
+    position: usize,
+    size: (u32, u32),
+    gap: u32,
+    top: u32,
+) -> impl ExactSizeIterator<Item = (usize, td_pixels::Rect)> {
+    let (width, height) = size;
+    let band = band.unwrap_or(td_pixels::Rect {
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+    });
+    let stride = u64::from(width) + u64::from(gap);
+    let count = u64::from(band.width.saturating_sub(gap))
+        .checked_div(stride)
+        .unwrap_or(0) as usize;
+    let count = count.min(shown);
+    let first = position.saturating_sub(count / 2).min(shown - count);
+    (0..count).map(move |offset| {
+        let inset = u64::from(gap) + offset as u64 * stride;
+        (
+            first + offset,
+            td_pixels::Rect {
+                x: band.x.saturating_add(inset as i64),
+                y: band.y.saturating_add(i64::from(top)),
+                width,
+                height,
+            },
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

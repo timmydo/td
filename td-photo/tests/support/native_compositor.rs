@@ -621,8 +621,8 @@ fn the_window_develops_the_cursor_photo_over_the_native_compositor() {
     assert_eq!(tile, developed, "the developed frame");
     // The strip's one box carries the thumbnail in the live frame: the
     // window's own blit loop, not only `--preview`'s.
-    let film = layout.film_boxes(1, 0);
-    let (_, strip) = film.first().expect("a filmstrip box on the tile");
+    let mut film = layout.film_boxes(1, 0);
+    let (_, strip) = film.next().expect("a filmstrip box on the tile");
     let middle = (strip.y as usize + strip.height as usize / 2) * place.width
         + strip.x as usize
         + strip.width as usize / 2;

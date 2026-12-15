@@ -1348,31 +1348,20 @@ impl Layout {
     /// in, a cell between, as many as the band holds whole, the cursor's
     /// kept centred as the ends allow; each with the shown position it
     /// holds, ascending.
-    pub fn film_boxes(&self, shown: usize, position: usize) -> Vec<(usize, Rect)> {
-        let Some(band) = self.film_band() else {
-            return Vec::new();
-        };
+    pub fn film_boxes(
+        &self,
+        shown: usize,
+        position: usize,
+    ) -> impl ExactSizeIterator<Item = (usize, Rect)> {
         let s = self.surface.scale.value();
-        let cell = CELL_WIDTH * s;
-        let (width, height) = (THUMB_WIDTH * s, THUMB_HEIGHT * s);
-        let count = ((band.width as usize).saturating_sub(cell) / (width + cell)).min(shown);
-        if count == 0 {
-            return Vec::new();
-        }
-        let first = position.saturating_sub(count / 2).min(shown - count);
-        (0..count)
-            .map(|offset| {
-                (
-                    first + offset,
-                    Rect {
-                        x: band.x + (cell + offset * (width + cell)) as i64,
-                        y: band.y + ((CELL_PAD / 2) * s) as i64,
-                        width: width as u32,
-                        height: height as u32,
-                    },
-                )
-            })
-            .collect()
+        grid::film_boxes(
+            self.film_band(),
+            shown,
+            position,
+            ((THUMB_WIDTH * s) as u32, (THUMB_HEIGHT * s) as u32),
+            (CELL_WIDTH * s) as u32,
+            ((CELL_PAD / 2) * s) as u32,
+        )
     }
 
     /// The develop region under its two bands and above the filmstrip:
@@ -2989,7 +2978,6 @@ impl Controller {
         };
         self.layout()
             .film_boxes(self.shown.len(), position)
-            .into_iter()
             .filter_map(|(position, rect)| Some((*self.shown.get(position)?, rect)))
             .collect()
     }
@@ -3055,11 +3043,12 @@ impl Controller {
             let Some(position) = self.position() else {
                 return Vec::new();
             };
-            let boxes = layout.film_boxes(self.shown.len(), position);
-            let Some((first, _)) = boxes.first() else {
+            let mut boxes = layout.film_boxes(self.shown.len(), position);
+            let count = boxes.len();
+            let Some((first, _)) = boxes.next() else {
                 return Vec::new();
             };
-            (boxes.len(), *first)
+            (count, first)
         } else {
             (
                 layout.rows * layout.columns,
@@ -3798,7 +3787,6 @@ impl Controller {
         };
         let hit = layout
             .film_boxes(self.shown.len(), position)
-            .into_iter()
             .find(|(_, r#box)| r#box.contains(x, y));
         Some(match hit {
             Some((position, _)) => self

@@ -3258,7 +3258,7 @@ td-photo-core/src/settings.rs	allocation-macro	1
 td-photo-core/src/tiff.rs	allocating-constructor	1
 td-photo-core/src/tiff.rs	unchecked-growth-or-clone	3
 td-photo/src/ui.rs	allocating-constructor	2
-td-photo/src/ui.rs	allocating-conversion	21
+td-photo/src/ui.rs	allocating-conversion	20
 td-photo/src/ui.rs	allocation-macro	17
 td-photo/src/ui.rs	unchecked-growth-or-clone	39
 td-photo/src/window.rs	allocating-constructor	1
