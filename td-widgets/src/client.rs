@@ -733,6 +733,8 @@ pub enum InitialRequest<'a> {
 pub struct Globals {
     entries: Vec<(u32, String, u32)>,
     required: Vec<u32>,
+    wants_primary: bool,
+    bound: bool,
 }
 
 /// Maximum live globals and interface name bytes per entry.
@@ -790,9 +792,42 @@ impl Globals {
         }
     }
 
+    pub fn want_primary(&mut self) {
+        self.wants_primary = true;
+    }
+
+    pub fn bound(&self) -> bool {
+        self.bound
+    }
+
+    /// Retire the initial callback only after validating the event. A
+    /// failed bind ends the connection without reporting a bound client.
+    pub fn complete_in<T: Tag>(
+        &mut self,
+        admission: &(dyn td_alloc::Reservations + Sync),
+        message: &Message,
+        objects: &mut Objects<T>,
+        seat: &mut Seat,
+        prefer_buffer_scale: bool,
+        mut send: impl FnMut(InitialRequest<'_>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if self.bound || message.object != SYNC || message.opcode != 0 {
+            return Err(unexpected_event_in(admission, message));
+        }
+        event_word(admission, message)?;
+        objects
+            .retire(SYNC)
+            .map_err(|why| td_alloc::string_in(admission, why).unwrap_or_default())?;
+        seat.id = self.initialize_in(admission, objects, prefer_buffer_scale, &mut send)?;
+        seat.selections
+            .bind_in(admission, self, objects, seat.id, self.wants_primary, send)?;
+        self.bound = true;
+        Ok(())
+    }
+
     /// Publish the fixed ids in order, then allocate the optional seat.
     /// Record a required global only after its request succeeds.
-    pub fn initialize_in<T: Tag>(
+    fn initialize_in<T: Tag>(
         &mut self,
         admission: &dyn td_alloc::Reservations,
         objects: &mut Objects<T>,
@@ -1572,6 +1607,67 @@ mod tests {
                 seat: Some(5)
             }
         );
+    }
+
+    fn advertised() -> Globals {
+        let storage = td_alloc::Alloc::UNLIMITED;
+        let mut globals = Globals::default();
+        for (id, name, version) in [
+            (1, "wl_compositor", 4),
+            (2, "wl_shm", 1),
+            (3, "xdg_wm_base", 1),
+            (4, "wl_seat", 5),
+            (5, "wl_data_device_manager", 3),
+            (6, "zwp_primary_selection_device_manager_v1", 1),
+        ] {
+            globals
+                .announce_in(&storage, &global(id, name, version))
+                .unwrap();
+        }
+        globals
+    }
+
+    #[test]
+    fn binding_waits_for_the_last_requested_selection_and_rejects_duplicate_sync() {
+        let storage = td_alloc::Alloc::UNLIMITED;
+        for (primary, fail) in [(false, false), (true, false), (true, true)] {
+            let mut globals = advertised();
+            if primary {
+                globals.want_primary();
+            }
+            let mut slots = Objects::<bool>::default();
+            let mut seat = Seat::default();
+            let mut message = event(0, &[]);
+            message.object = SYNC;
+            assert!(globals
+                .complete_in(&storage, &message, &mut slots, &mut seat, false, |_| Ok(()))
+                .is_err());
+            assert_eq!(slots.get(SYNC), Some(Kind::Fixed));
+            message.payload = 0u32.to_ne_bytes().to_vec();
+            let mut count = 0;
+            let result =
+                globals.complete_in(&storage, &message, &mut slots, &mut seat, false, |_| {
+                    count += 1;
+                    if fail && count == 11 {
+                        Err("send".into())
+                    } else {
+                        Ok(())
+                    }
+                });
+            assert_eq!(count, if primary { 11 } else { 9 });
+            assert_eq!(result.is_err(), fail);
+            assert_eq!(globals.bound(), !fail);
+            assert_eq!(slots.get(SYNC), Some(Kind::Retired));
+            assert_eq!(seat.selections.active_manager(Board::Clipboard), Some(5));
+            assert_eq!(
+                seat.selections.active_manager(Board::Primary),
+                (primary && !fail).then_some(6)
+            );
+            globals.want_primary();
+            assert!(globals
+                .complete_in(&storage, &message, &mut slots, &mut seat, false, |_| Ok(()))
+                .is_err());
+        }
     }
 
     #[test]

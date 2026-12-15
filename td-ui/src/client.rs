@@ -24,8 +24,8 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use td_widgets::client::{
-    bind_request_in, event_word, Events, Globals, InitialRequest, ObjectEvent, Objects, Removal,
-    Seat, SurfaceEvent, SurfaceState, TurnWait, Turns,
+    bind_request_in, Events, Globals, InitialRequest, ObjectEvent, Objects, Removal, Seat,
+    SurfaceEvent, SurfaceState, TurnWait, Turns,
 };
 use td_widgets::frames::{self, FrameBuffer, ReleaseError};
 use td_widgets::present::{
@@ -120,8 +120,6 @@ pub struct Client<T: Tag> {
     surface: SurfaceState,
     cursor_image: Option<CursorImage>,
     seat: Seat,
-    wants_primary: bool,
-    bound: bool,
     temporary: PathBuf,
     pool_diagnostics: td_alloc::Alloc,
     frame_retry: PoolRetry,
@@ -276,8 +274,6 @@ impl<T: Tag> Client<T> {
             cursor_retry: PoolRetry::default(),
             cursor_image: None,
             seat: Seat::default(),
-            wants_primary: false,
-            bound: false,
             temporary,
         })
     }
@@ -424,10 +420,6 @@ impl<T: Tag> Client<T> {
         self.objects.set_tag(id, tag).map_err(event_error)
     }
 
-    fn retire(&mut self, id: u32) -> Result<()> {
-        self.objects.retire(id).map_err(event_error)
-    }
-
     /// The id and version of the lowest-numbered global called `name`
     /// offering at least `minimum`; `bind` selects the same one.
     pub fn find_global(&self, name: &str, minimum: u32) -> Option<(u32, u32)> {
@@ -507,31 +499,12 @@ impl<T: Tag> Client<T> {
         }
     }
 
-    fn initialize(&mut self) -> Result<()> {
-        self.seat.id = self.globals.initialize_in(
-            &EVENT_STORAGE,
-            &mut self.objects,
-            self.surface.prefer_buffer_scale,
-            |request| Self::send_initial(&mut self.connection, request),
-        )?;
-        self.seat.selections.bind_in(
-            &EVENT_STORAGE,
-            &self.globals,
-            &mut self.objects,
-            self.seat.id,
-            self.wants_primary,
-            |request| Self::send_initial(&mut self.connection, request),
-        )?;
-        self.bound = true;
-        Ok(())
-    }
-
     /// Asks for the primary selection beside the clipboard. Called before
     /// the initial roundtrip ends, it binds the primary-selection manager
     /// under the clipboard's rules; its outcomes are `Handled::Primary`.
     /// Called after, it does nothing: a manager is bound only then.
     pub fn want_primary(&mut self) {
-        self.wants_primary = true;
+        self.globals.want_primary();
     }
 
     fn capabilities(&mut self, bits: u32) -> Result<Handled> {
@@ -809,7 +782,7 @@ impl<T: Tag> Client<T> {
 
     /// Past the initial roundtrip.
     pub fn bound(&self) -> bool {
-        self.bound
+        self.globals.bound()
     }
 
     /// Whether the last applied toplevel configure carried the `activated`
@@ -1077,16 +1050,21 @@ impl<T: Tag> Client<T> {
                     Removal::Global { id, required } => Ok(Handled::GlobalRemoved { id, required }),
                 }
             }
-            (SYNC, 0) if !self.bound => {
-                event_word(&EVENT_STORAGE, message)?;
-                self.retire(SYNC)?;
-                self.initialize()?;
+            (SYNC, 0) if !self.globals.bound() => {
+                self.globals.complete_in(
+                    &EVENT_STORAGE,
+                    message,
+                    &mut self.objects,
+                    &mut self.seat,
+                    self.surface.prefer_buffer_scale,
+                    |request| Self::send_initial(&mut self.connection, request),
+                )?;
                 Ok(Handled::Bound)
             }
             (WM | SHM | TOPLEVEL | XDG_SURFACE | SURFACE, _) => {
                 match self
                     .surface
-                    .handle_in(&EVENT_STORAGE, message, self.bound)?
+                    .handle_in(&EVENT_STORAGE, message, self.globals.bound())?
                 {
                     SurfaceEvent::Done => {}
                     SurfaceEvent::ShowCursor => self.show_cursor()?,

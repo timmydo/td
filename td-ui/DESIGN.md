@@ -1961,8 +1961,10 @@ and the packed RGB body from the original XRGB storage.
   retains them on removal until the consumer explicitly forgets them.
   It selects compositor v6 only for requested scale events when available,
   otherwise v4. Required and optional binds use the same no_std request
-  builder. `Globals::initialize_in` publishes the fixed ids before
-  allocating a seat and stops on the first failed request.
+  builder. `Globals::complete_in` validates and retires the initial
+  callback, publishes the fixed ids before allocating a seat and stops
+  on the first failed request. It marks the client bound only after the
+  requested selection devices available on that seat are set up.
 - The seat is bound on the initial roundtrip, after the toplevel: the lowest
   global offering `wl_seat` v5 or newer, at the lesser of its version and 7,
   and marked required; without one the client is still bound and the
