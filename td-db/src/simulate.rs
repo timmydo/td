@@ -2319,11 +2319,14 @@ impl<'b> Sim<'b> {
         Ok(true)
     }
 
-    /// An upload refused for space, or told to wait for a checkpoint,
-    /// records its need for the engine (DESIGN.md §16, "Growth").
-    fn upload_noted(&mut self, db: &SimDb<'_>, err: &Error) -> Result<(), End> {
+    /// Only a block shortage calls for growth. In this single-threaded
+    /// run a refused upload has just given back all its reservations.
+    fn upload_noted(&mut self, db: &SimDb<'_>, len: u64, err: &Error) -> Result<(), End> {
         let space = matches!(err, Error::Space | Error::Busy(BUSY_SPACE_WAIT));
         if space && !db.need_recorded() {
+            if *err == Error::Space && fragmented(db, len).map_err(|e| self.harness(e))? {
+                return Ok(());
+            }
             return Err(self.fail_with(Oracle::Engine, "an upload's refusal noted no need", *err));
         }
         Ok(())
@@ -2359,11 +2362,11 @@ impl<'b> Sim<'b> {
                     *slot = Some(t);
                 }
                 Err(err @ (Error::Busy(_) | Error::Space)) if !e.failed() && len > BLOCK64 => {
-                    self.upload_noted(db, &err)?;
+                    self.upload_noted(db, spec.len, &err)?;
                     len /= 2;
                 }
                 Err(err @ (Error::Busy(_) | Error::Space)) if !e.failed() => {
-                    self.upload_noted(db, &err)?;
+                    self.upload_noted(db, spec.len, &err)?;
                     break;
                 }
                 Err(err) if e.failed() && self.excused(storage, &err)? => return Ok(false),
@@ -2765,7 +2768,7 @@ impl<'b> Sim<'b> {
                 }
                 Err(err @ (Error::Busy(_) | Error::Space)) if !e.failed() => {
                     self.unscathed(storage, "an upload refused over a failed write or sync")?;
-                    self.upload_noted(db, &err)?;
+                    self.upload_noted(db, spec.len, &err)?;
                     self.batch.skip(at)
                 }
                 Err(err) => return Err(self.engine(Oracle::Engine, "an upload failed", err)),
@@ -3713,6 +3716,42 @@ impl<'b> Sim<'b> {
 enum QueryEnd {
     Engine(Error),
     Wrong(&'static str),
+}
+
+/// Check fragmentation independently against the free bitmap. An
+/// upload can take the highest 63 runs and any one run lower down.
+fn fragmented(db: &SimDb<'_>, len: u64) -> Result<bool, Error> {
+    let blocks = blob::blocks_for(len);
+    if blocks <= blob::MAX_RUNS as u64 {
+        return Ok(false);
+    }
+    let link = (blob::parts(len, blob::MAX_RUNS) as u64)
+        .saturating_add(6)
+        .saturating_mul(crate::btree::OP_BLOCKS)
+        .saturating_add(crate::page::OVERFLOW_PAGES as u64);
+    let floor = db.uploads_floor()?.saturating_add(link);
+    let free = db.free_set()?;
+    if free.available() < blocks.saturating_add(floor.max(free.claim())) {
+        return Ok(false);
+    }
+    let mut left = blocks;
+    let mut slots = blob::MAX_RUNS;
+    let mut run = 0;
+    for block in (free.grid_first()..free.blocks()).rev() {
+        if !free.is_busy(block) {
+            run += 1;
+            if run >= left {
+                return Ok(false);
+            }
+        } else if run > 0 {
+            if slots > 1 {
+                slots -= 1;
+                left -= run;
+            }
+            run = 0;
+        }
+    }
+    Ok(true)
 }
 
 /// Upload `spec` whole through `db`, `frame` its scratch.

@@ -9,8 +9,8 @@
 //! and published as an import's is, under its temporary name until
 //! whole.
 //!
-//! An entry the store has no room for, `Space` or the fragmented `Busy`
-//! even after a checkpoint, ends the pass: the next grows the store by
+//! An entry refused `Space` even after a checkpoint, including a blob
+//! too fragmented to fit, ends the pass. The next grows the store by
 //! an eighth, the least growth, or the entry's blobs with the least
 //! growth, the most, its engine opened for twice the store's size or
 //! that target when larger, within `--max-size`, and applies the entry
@@ -42,7 +42,7 @@ use td_db::blob::{blocks_for, BLOB_MAX_CEILING, CHUNK};
 use td_db::cache::{Cache, DEFAULT_FRAMES};
 use td_db::db::{Db, DbConfig, SLICE_BLOCKS};
 use td_db::engine::{min_grow, Engine, REPLAY_FRAMES_MAX};
-use td_db::error::{Error, BUSY_FRAGMENTED};
+use td_db::error::Error;
 use td_db::freeset::Layout;
 use td_db::io::{FileStorage, Storage, SystemClock};
 use td_db::layout::BLOCK64;
@@ -240,7 +240,7 @@ fn replay_entry(
                 engine.checkpoint()?;
                 tries += 1;
             }
-            Err(Error::Space | Error::Busy(BUSY_FRAGMENTED)) => {
+            Err(Error::Space) => {
                 // The group went whole: every blob it links is uploaded
                 // again.
                 let mut need = 0u64;

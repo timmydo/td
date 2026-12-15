@@ -695,8 +695,8 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
 
     /// Publish the growth for `Stats` and say what the pass changed
     /// (DESIGN.md §16, "Growth"): a growth published or raised, the
-    /// store at its maximum, and space low or a refusal for space while
-    /// it cannot grow. `grows` is counted before the state is
+    /// store at its maximum, low space while it cannot grow, or a
+    /// refusal for space. `grows` is counted before the state is
     /// published, so a reading that sees a store idle at its new size
     /// counts its growth.
     fn watch(&self) {
@@ -734,8 +734,8 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
                     b(usable),
                     b(size)
                 )),
-                Say::Full { refusals } => hub.log.line(format_args!(
-                    "the store is full: a request was refused for space ({refusals} since start)"
+                Say::Space { refusals } => hub.log.line(format_args!(
+                    "a request was refused for space ({refusals} since start)"
                 )),
             }
         }

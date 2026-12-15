@@ -836,9 +836,9 @@ fn request<'d>(hub: &Hub<'d>, gen: &Gen<'_>, i: usize, frame: &[u8], st: &mut St
                     count.fetch_sub(1, Ordering::SeqCst);
                     st.held -= 1;
                     match e {
-                        // Nothing held would free room: a retry finds
-                        // none until the store is grown. Room held is
-                        // the engine's `Busy` (DESIGN.md §6, §11, §16).
+                        // Too few blocks or too many extents for one
+                        // manifest. Both require a change in available
+                        // space (DESIGN.md §6, §11, §16).
                         Error::Space => {
                             hub.engine.space_refusals.fetch_add(1, Ordering::Relaxed);
                             send(

@@ -993,7 +993,7 @@ sending the fenced op: Aborted { reason: Abandoned, call: 0 } class NotApplied
 An `Aborted { reason, call }` names the call that stopped. Its
 `AbortReason` is `Constraint(code)` (a `require ... else` code, or 0
 for a key, check, foreign key or overflow), `Budget` (a run-time bound),
-`Deadline`, `Space` (the store is full), `Invalid`, `Expired`,
+`Deadline`, `Space` (full store or fragmented upload), `Invalid`, `Expired`,
 `Abandoned`, `Mismatch` (another operation holds that id),
 `EpochChanged` or `Footprint` (the program read more distinct pages
 than `Ready`'s `limits.txn_pages`, half the server's cache; sent again
@@ -1055,12 +1055,12 @@ Any request may be refused. `Error::Refused(r)` carries a `Refusal`;
 
 `Error::Aborted(reason)` from a query is `Budget`, `Invalid` (a
 continuation not this call's), `Handles` or `Constraint`. From
-`blob_begin` it is
-`Space`, the store has no room for the upload and nothing would free
-it. On a store that can grow, the refusal has started a growth of what
-it lacked, and the same call sent again once the store has grown
-succeeds; at its maximum, or with growth off, sending it again does
-not help ("Disk full and growing"). Room a commit in progress holds, room
+`blob_begin` it is `Space` if the store lacks room or if the free
+blocks are too fragmented for the upload's 64 extents. With enough
+free blocks the refusal requests no growth. A checkpoint or the end
+of another upload may free a larger run. Otherwise grow the store
+or try a smaller upload. A shortage of blocks can trigger
+automatic growth ("Disk full and growing"). Room a commit holds, room
 uploads hold (your own unlinked uploads and tickets among them), or
 room deletes free at the next checkpoint is `Busy` ("a commit holds the
 room", "the uploads hold the room", "space awaits a checkpoint")
@@ -1373,8 +1373,8 @@ changed.
 `pending_bytes` high while `holds` or `snapshots` is not 0 says a
 reader is keeping space from being reused.
 
-`space_refusals` rising says the store is full, or was until a growth
-it started. It counts only the
+`space_refusals` counts full-store and fragmented-upload
+refusals. It includes only the
 refusals that `Space` answers. A refusal for room that a checkpoint
 or a reader's end would give back is answered `Busy` and not counted:
 for that, watch `usable_bytes` at 0 while `pending_bytes` is high.
@@ -1668,10 +1668,10 @@ by 16 MiB whenever under 4 MiB is left. Room that a checkpoint or a
 reader's end will give back counts as room here: deleting and writing
 as much again does not grow the store.
 
-A request refused for space starts a growth too. A transaction aborted
-`Space`, or a `blob_begin` aborted `Space`, starts one of what it
-lacked, and at least a step; the refused request stays refused, and
-the same request sent again once the store has grown succeeds. A
+A transaction or `blob_begin` refused `Space` for lack of blocks
+requests growth of at least the shortfall and at least a step. Retry
+after growth. A fragmented upload that needs more than 64 extents
+also fails with `Space` but requests no growth on that account. A
 refusal for room a checkpoint will free (`Busy`, "space awaits a
 checkpoint") makes the server checkpoint at once; if a snapshot,
 backup or export keeps that room from coming back, the store grows by
@@ -1686,7 +1686,7 @@ td-db-server: growing from 16777216 to 33554432 bytes: under grow-below
 td-db-server: grew to 33554432 bytes in 86 ms
 td-db-server: at max-size 33554432: the store will not grow again
 td-db-server: space is low: 8380416 bytes usable of 33554432; the store cannot grow
-td-db-server: the store is full: a request was refused for space (1 since start)
+td-db-server: a request was refused for space (1 since start)
 ```
 
 The server appends 8 MiB at a time between commit groups, each slice
@@ -1891,7 +1891,7 @@ td-db-server: growth ended at 16777216 bytes by the admin's request
 td-db-server: at max-size 33554432: the store will not grow again
 td-db-server: within the least growth of max-size 33554432, at 29360128: the store will not grow again
 td-db-server: space is low: 8380416 bytes usable of 33554432; the store cannot grow
-td-db-server: the store is full: a request was refused for space (1 since start)
+td-db-server: a request was refused for space (1 since start)
 td-db-server: stopping: growth to 33554432 left at 16777216
 td-db-server: stopping: 8388608 bytes filled past the store's size left unpublished
 td-db-server: 4194304 bytes past the store's size, 16777216: a growth did not finish; growth waits 60 s
@@ -1900,8 +1900,10 @@ td-db-server: max-size 4194304 is under the store's 8388608: the store will not 
 
 "Growth stopped" is said at the first refusal of a growth and then at
 most once a minute; "space is low" once, and again only after usable
-space has been over twice the threshold; "the store is full" at most
-once a minute.
+space has been over twice the threshold. All space refusals share one
+log line at most once a minute. A refusal that starts growth can
+suppress the line for a subsequent fragmented upload. Check the
+client result and `space_refusals` for refusals between lines.
 
 A failed start says what failed and exits 1 (2 for configuration
 errors); see "Troubleshooting".
@@ -2019,7 +2021,7 @@ Messages are as the programs print them.
 | `Refused(Denied)`, `a role the schema does not declare` | The configuration names a role the schema lacks. |
 | `Refused(Denied)`, `not granted` | The role is not in the statement's `for` list. |
 | `Refused(Barrier)` | At `Hello`: the store was restored, recovered or imported, or the operator ran `barrier --set`; clear it with `barrier --clear`. |
-| `Aborted(Space)` from `blob_begin`, or a transaction aborted `Space` | The store is full. If it can grow, the refusal started a growth and the same request sent again once `size_bytes` has risen succeeds; if `grow_state` is `off` or `at-max`, raise `max-size` and restart, or grow it offline ("Disk full and growing"). For `blob_begin`, nothing held or awaiting a checkpoint would free room either; a transaction's `Space` does not count room uploads hold, so dropping your own unlinked uploads, or letting them expire, may let it fit (linking does not free room). |
+| `Aborted(Space)` from `blob_begin`, or a transaction aborted `Space` | If enough blocks are free, a fragmented upload may exceed 64 extents. Free larger runs, grow explicitly or reduce the upload. For a shortage of blocks, retry after growth. If `grow_state` is `off` or `at-max`, raise `max-size` and restart, or grow it offline ("Disk full and growing"). For a block shortage at `blob_begin`, nothing held or awaiting a checkpoint would free room either; a transaction's `Space` does not count room uploads hold, so dropping your own unlinked uploads, or letting them expire, may let it fit (linking does not free room). |
 | `refused: growth is off: max-size 0` / `refused: past the maximum, N bytes` / `refused: less than the least growth: at least N bytes` / `refused: a size in whole 8 KiB blocks` (from `grow --run`) | The `--to` the server cannot grow to: raise `max-size` and restart for the first two, or give a size at least the one named, in whole 8 KiB blocks. |
 | `the growth waits: no space on the filesystem, ...` (from `grow --run --wait`), `growth stopped at ... no space on the filesystem` (log) | The filesystem refused the fill. Free space or grow the filesystem: the growth tries again by itself, within a minute. |
 | `N bytes past the store's size, ...: a growth did not finish; growth waits 60 s` (log) | A growth was stopped, killed or refused part way. Nothing is lost; the store grows again after a minute, or at once with `grow --run`. If it recurs at every start, look for a file-size limit or a filesystem that fails writes ("Running it as a service user"). |

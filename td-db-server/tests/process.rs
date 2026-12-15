@@ -5604,7 +5604,7 @@ fn state(v: &Space) -> &'static str {
 /// A server with only `max-size` set, small, grows its small store by
 /// the defaults cut to its size: by its size each time, when under a
 /// quarter of it is left, up to the maximum, and then says it is at its
-/// maximum, that space is low and that the store is full. Each publish
+/// maximum, that space is low and that a request was refused for space. Each publish
 /// that raised the size is a `grows` and a "grew" line; a checkpoint
 /// during a fill publishes what is filled, so there may be more than
 /// the two growths.
@@ -5684,7 +5684,7 @@ fn a_default_server_grows_its_store_to_its_maximum() {
         "at max-size 33554432: the store will not grow again",
         "space is low: ",
         " bytes usable of 33554432; the store cannot grow",
-        "the store is full: a request was refused for space (",
+        "a request was refused for space (",
     ] {
         assert!(log.contains(line), "{line}: {log}");
     }
@@ -5693,7 +5693,11 @@ fn a_default_server_grows_its_store_to_its_maximum() {
         last["grows"],
         "{log}"
     );
-    assert_eq!(log.matches("the store is full").count(), 1, "{log}");
+    assert_eq!(
+        log.matches("a request was refused for space").count(),
+        1,
+        "{log}"
+    );
     assert!(!log.contains("stopping:"), "{log}");
     assert_eq!(std::fs::metadata(&f.store).unwrap().len(), 32 * MIB);
 }
@@ -6488,7 +6492,7 @@ fn a_backup_from_before_a_growth_recovers_by_growing() {
 }
 
 /// A store whose free blocks are scattered in many runs refuses a blob
-/// that no 64 of them hold `Busy("free space too fragmented")`, which no
+/// that no 64 of them hold with `Space`, which no
 /// checkpoint mends. Recovery from a backup of such a store, of a blob
 /// its primary stored after growing, grows the new store for it.
 #[test]
@@ -6507,7 +6511,7 @@ fn a_recovery_grows_a_store_too_fragmented_for_a_blob() {
     let e = c.hello(&digest(GROWS.as_bytes()), "c").unwrap().store_epoch;
     // One-block blobs fill the top of the store from the top down; the
     // odd ones deleted leave as many one-block holes among the even.
-    const HOLES: u32 = 200;
+    const HOLES: u32 = 400;
     for row in 0..2 * HOLES {
         put_growing(&f, &mut c, e, row, &blob_of(8192, row));
     }
@@ -6536,6 +6540,18 @@ fn a_recovery_grows_a_store_too_fragmented_for_a_blob() {
     // need: the backup's store has the blocks, in too many runs.
     let low = v["free_bytes"] / 8192 - u64::from(HOLES);
     let big = blob_of((low + 96) * 8192, 9999);
+    // The blocks exist but cannot fit in one manifest. Repeated
+    // refusals must return every extent and release the upload slot.
+    let sha = digest(&big);
+    for refused in 1..=2 {
+        assert_eq!(
+            c.blob_begin(big.len() as u64, &sha, 60_000).err(),
+            Some(Error::Aborted(wire::AbortReason::Space))
+        );
+        let after = space(&f);
+        assert_eq!(after["free_bytes"], v["free_bytes"]);
+        assert_eq!(after["space_refusals"], v["space_refusals"] + refused);
+    }
     let (st, out, err) = grow_run(&f, &["--to", "32M", "--wait"]);
     assert!(st.success(), "{out}{err}");
     put_growing(&f, &mut c, e, 9999, &big);

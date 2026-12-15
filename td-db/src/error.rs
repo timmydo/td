@@ -38,7 +38,8 @@ pub enum Error {
     Invalid(&'static str),
     /// A fixed arena or the allocator refused.
     Alloc,
-    /// The grid has no room for the operation.
+    /// The grid has no room for the operation, including an upload
+    /// that cannot fit in the allowed number of extents.
     Space,
     /// A fixed queue or table is full; the operation may succeed later.
     Busy(&'static str),
@@ -73,9 +74,6 @@ pub const BUSY_TXN_CACHE: &str = "transaction exceeds the cache";
 pub const BUSY_RELEASES: &str = "release queue full";
 pub const BUSY_GROUP_ALLOCS: &str = "group allocations";
 pub const BUSY_SPACE_WAIT: &str = "space awaits a checkpoint";
-/// An upload's blocks are free but not in the runs one blob may take:
-/// a larger store has them (`recover` grows for it, DESIGN.md §17).
-pub const BUSY_FRAGMENTED: &str = "free space too fragmented";
 /// A hold past [`MAX_HOLDS`](crate::db::MAX_HOLDS) at once.
 pub const BUSY_HOLDS: &str = "holds";
 /// An upload's room is held by other uploads' reservations.

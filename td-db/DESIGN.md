@@ -472,7 +472,7 @@ bitmaps, section 10), allocating lowest
 address first for pages and highest first for blob extents. An upload
 takes the top of the highest free run that holds it whole, else that
 whole run and the next below, at most 64 runs, each search starting
-below the run taken last; one that needs more is refused `Busy`. The
+below the run taken last; one that needs more is refused `Space`. The
 free set is one mutex in `Db`, shared by the writer and uploading
 threads; nothing is locked under it. Three in-memory states refine it:
 
@@ -1479,7 +1479,8 @@ Write path, entirely on the connection thread, through the shared `Db`
    slots allocated at open, 2 GiB reserved in total (`Busy`; short of
    room, `Busy` while the open group's claim, reservations, the
    caller's own included, or releases hold it and `Space` when nothing
-   would free it, section 6), each
+   would free it, or `Space` if the blocks are available but the
+   manifest cannot hold the extents, section 6), each
    with a deadline of at most 1 h. A dropped or expired upload or ticket
    gives its extents back. Expired slots are swept before each group
    and by each `BlobBegin`, never one writing or held by the open
@@ -3503,8 +3504,8 @@ refused, at once and then at most once a minute; the store at its
 maximum, or within `MIN_GROW` of it, once; space low (usable under the
 threshold) while the store cannot grow (off, at its maximum, waiting,
 or with `grow-step 0` and no growth filling), once until usable has
-been over twice the threshold; a refusal for space while it cannot
-grow, at most once a minute; and, at the orderly stop, a growth it
+been over twice the threshold; a refusal for space even with growth
+enabled, at most once a minute; and, at the orderly stop, a growth it
 leaves short of its target, or filled bytes it leaves unpublished.
 The orderly stop ends a growth under way at what it filled
 (`grow_to`) before its last checkpoint, so that checkpoint publishes
@@ -3531,7 +3532,8 @@ been:
   the growth adds `grow_step`, at most the store's size and at least
   `MIN_GROW`, in whole slices;
 - when a request's need of free blocks is unmet. A transaction or an
-  upload refused `Space` records its need, the free blocks it had to
+  upload refused `Space` for too few blocks records its
+  need, the free blocks it had to
   find, with what its group held back counted, since a request sent
   again finds them. A transaction refused at its first op asks for that
   op alone, so it grows the store by at most what the op lacked; sent
@@ -3567,9 +3569,10 @@ been:
   a new engine starts with none. A refused request stays refused, and
   succeeds when sent again.
 
-Never past the maximum. A refusal `Busy("free space too fragmented")`
-records nothing: the store has the blocks. (`recover` grows for it,
-section 17: nothing in a replay frees a run.)
+Never past the maximum. An upload refused `Space` for fragmentation
+records no growth need. The store already has the blocks. The caller
+must grow the store or free larger runs before retrying. Offline
+`recover` grows for it (section 17).
 
 A slice runs once the last slice's own duration has passed since it
 ended, the last growth's slice included: growth has at most half the
@@ -3825,9 +3828,8 @@ bounds, and answers that. A `Query` aborts `Constraint`, `Budget`,
 `Invalid` (a continuation that is not this call's) or `Handles`
 (section 11), call 0. Discard any rows already sent for this page.
 `BlobBegin` aborts `Space`,
-call 0, when the store has not the room and nothing held would free it
-(sections 6, 11): unlike `Busy`, sending it again finds none until the
-store grows. `BlobEnd` aborts
+call 0, when the store lacks room and nothing held would free it or
+the upload needs more than 64 extents (sections 6, 11). `BlobEnd` aborts
 `Invalid` on a
 length or digest other than declared; `BlobRead` on a handle or range
 the snapshot does not hold. `Resolve` aborts `Abandoned` or `Mismatch`.
@@ -4416,8 +4418,7 @@ extents, the chunk hashes the entry's. No sync and nothing is written
 to the new store's log until a checkpoint, which the replay takes when
 the writer would, and on `Space` or `Busy`, once. The recovery's engine
 is opened for the store's own size. An entry then still refused
-`Space`, or `Busy("free space too fragmented")` (its blocks free but in
-more runs than a blob takes, which nothing in a replay mends), ends the
+`Space`, including a blob requiring too many runs, ends the
 pass. The store then grows by the largest of an eighth of its size,
 `MIN_GROW`, and the blocks the entry's blobs take with `MIN_GROW`
 (which pays for the free set at the new size), so one growth holds
@@ -4433,7 +4434,7 @@ often as it takes. `--max-size` is whole blocks, by default and at
 most the ceiling; as with the server's `max-size`, one at or under the
 backup's size, 0 among them, means the store never grows, and a
 `--size` past it is refused. When even `MIN_GROW` would pass it the
-recovery refuses, naming it, and leaves nothing. Any other `Busy`
+recovery refuses, naming it, and leaves nothing. A remaining `Busy`
 refuses, naming its reason. Each pass states the count the last one
 published (section 3). So a backup from before a growth replays
 through the archive past its old size: the log names no block the new
@@ -5254,9 +5255,11 @@ answer.
   doubling to 60 s, reset by a slice; a wait resumes its own target;
   nothing passes the maximum, and a growth starts at least `MIN_GROW`
   past the size; a start finds the 60 s wait exactly when it found a
-  tail and can grow; a refusal for space, or to wait for a checkpoint,
-  notes a need, a transaction's in the engine and an upload's in the
-  `Db`; a need never
+  tail and can grow; a refusal for too few blocks or a checkpoint
+  wait notes a need, a transaction's in the engine and an upload's
+  in the `Db`. For an upload refused `Space` without a need, the
+  simulator checks the free bitmap for enough blocks but too many
+  extents. A need never
   told to wait, or one a checkpoint has followed, that the free blocks
   do not meet starts a growth at the next step whenever the store can
   grow (review 3, M-A: nothing asks what the checkpoint reclaimed); and
@@ -5265,7 +5268,7 @@ answer.
   the release queue, unless the queue is three quarters full or refused
   a write. Whether a request passes after its growth is left to the
   directed tests: in the soak other writers take the room. Directed:
-  an upload or a transaction refused `Space` starts a growth that lets
+  an upload or a transaction short of blocks starts a growth that lets
   it pass, none with no step or at the maximum; a refusal `Busy("space
   awaits a checkpoint")` starts none, and none after a checkpoint that
   meets it, while with a second writer's deletes under a plain

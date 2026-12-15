@@ -1112,7 +1112,7 @@ pub enum AbortReason {
     Budget,
     /// The transaction's deadline, in the queue (call 0) or as it ran.
     Deadline,
-    /// The store has no room.
+    /// The store lacks room or an upload would need more than 64 extents.
     Space,
     /// Refused by a rule the frame cannot show: an expiry over 24 hours
     /// ahead, a spent ticket, a continuation not this call's, an upload

@@ -744,9 +744,9 @@ impl<'s, T: Transport> Client<'s, T> {
 
     /// Begin an upload of `length` bytes whose SHA-256 is `sha256`
     /// (DESIGN.md §11); send them with [`Client::blob_data`] and end
-    /// with [`Client::blob_end`]. A store without room for it that
-    /// nothing held would free is [`AbortReason::Space`]: grow the store
-    /// before trying again. Room a commit in progress, uploads (this
+    /// with [`Client::blob_end`]. [`AbortReason::Space`] means
+    /// insufficient room or too many extents. Grow the store or free
+    /// contiguous space before retrying. Room a commit in progress, uploads (this
     /// client's own unlinked ones among them) or a checkpoint's releases
     /// hold is `Busy`.
     pub fn blob_begin(

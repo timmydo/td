@@ -390,7 +390,7 @@ statements above cap ("Category 3").
 | `td_db_plan::WORK_MAX` | 256 KiB | a statement's working memory | 1 | the schema does not plan | n/a | none |
 | `td_db_plan::QUERY_READS` | 4,096 | storage reads a query page | 1 | the page ends partial with a continuation | the next page | none |
 | `td_db::blob::DEFAULT_BLOB_MAX`, `td_db_server::config::Config.blob_max`, `td_db::blob::BLOB_MAX_CEILING`, `td_db_client::wire::BLOB_MAX` | 64 MiB; 64 MiB; 1 GiB; 1 GiB | a blob's size, by default and at most | 1 | the upload is refused | a configured larger `blob_max` | none |
-| `td_db::blob::MAX_RUNS` | 64 | extents a blob's upload may take | 3 | Busy `free space too fragmented`, which records no growth (DESIGN.md §16): it clears only when frees leave a larger run | checkpoints freeing adjacent blocks; nothing bounds when | none; the case that never clears: none |
+| `td_db::blob::MAX_RUNS` | 64 | extents a blob's upload may take | 2 | Space when this upload would need too many runs | shrink the upload, free larger runs or grow the store | td-db `a_fragmented_upload_fits_exactly_64_runs`; sustained: none |
 | `td_db::freeset::RELEASE_RUNS` | 65,536 | runs the release queue holds | 3 | Busy for a Txn whose lost blobs' extents need more, each time it runs ("Category 3") | nothing for that Txn | none |
 | `td_db::freeset::GROUP_ALLOCS` | 65,536 | blocks one writer group may allocate | 3 | the affected Txn alone receives Busy `group allocations`. If it exceeds the bound alone, retrying never helps ("Category 3") | a smaller Txn | none |
 | `td_db::engine::RESERVE_MAX` | 335,544 | the largest space reserve in blocks, 2% of the grid (2.56 GiB), held back from ordinary writes | 2 | Space for writes while free space is under the reserve | deletes, checkpoints, growth | td-db `space_reserve_breakpoints`; sustained: none |
@@ -457,9 +457,8 @@ not change, so their Test cells cite nothing:
   unsealed pages written need more than half the cache frames
   (`BUSY_TXN_CACHE`), is refused Busy each time it runs (DESIGN.md §12),
   as is one whose group needs more than 65,536 new blocks
-  (`GROUP_ALLOCS`, `Busy("group allocations")`) when it runs alone; an
-  upload needing more than 64 extents of a fragmented store is refused
-  Busy and records no growth. Busy is the client's retry.
+  (`GROUP_ALLOCS`, `Busy("group allocations")`) when it runs alone.
+  Busy is the client's retry.
 - **Trigram merges that cannot finish.** Search-row inserts answer Busy
   while 1,024 rows pend and only merge steps drain them; a merge step
   that cannot commit leaves search preparation Busy for good.

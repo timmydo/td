@@ -6,7 +6,7 @@
 use std::time::{Duration, Instant};
 use td_db::layout::BLOCK64;
 
-/// "Growth stopped" and "the store is full" are said at most this often.
+/// "Growth stopped" and "a request was refused for space" are said at most this often.
 pub(crate) const SAY_EVERY: Duration = Duration::from_secs(60);
 
 /// `Stats`' `grow_state` values.
@@ -45,8 +45,8 @@ pub(crate) struct GrowLog {
     /// "Space is low" has been said, and usable has not since been over
     /// twice the threshold.
     low_said: bool,
-    /// When "the store is full" was last said.
-    full_said: Option<Instant>,
+    /// When "a request was refused for space" was last said.
+    space_said: Option<Instant>,
     /// `space_refusals` when last looked at.
     refusals: u64,
 }
@@ -87,8 +87,8 @@ pub(crate) enum Say {
     AtMax { max: u64, size: u64 },
     /// Little room is left, and the store cannot grow.
     Low { usable: u64, size: u64 },
-    /// A request was refused for space, and the store cannot grow.
-    Full { refusals: u64 },
+    /// A request was refused for space, including fragmentation.
+    Space { refusals: u64 },
 }
 
 /// What an orderly stop leaves of a growth, to say. Sizes are blocks.
@@ -134,7 +134,7 @@ impl GrowLog {
             stopped_said: None,
             at_max_said,
             low_said: false,
-            full_said: None,
+            space_said: None,
             refusals: 0,
         }
     }
@@ -208,11 +208,11 @@ impl GrowLog {
         if s.refusals > self.refusals {
             self.refusals = s.refusals;
             let due = self
-                .full_said
+                .space_said
                 .is_none_or(|t| now.saturating_duration_since(t) >= SAY_EVERY);
-            if cannot && due {
-                self.full_said = Some(now);
-                out[4] = Some(Say::Full {
+            if due {
+                self.space_said = Some(now);
+                out[4] = Some(Say::Space {
                     refusals: s.refusals,
                 });
             }
@@ -449,10 +449,9 @@ mod tests {
         assert_eq!(said(&mut l, manual, t0).len(), 1);
     }
 
-    /// "The store is full" for a refusal while the store cannot grow, at
-    /// most once a minute; a refusal while it can grow starts one.
+    /// Even with growth enabled, a fragmented upload starts no growth.
     #[test]
-    fn the_store_is_full_at_most_once_a_minute() {
+    fn space_refusals_are_logged_at_most_once_a_minute() {
         let t0 = Instant::now();
         let mut l = GrowLog::new(1024, true);
         let refused = |n: u64, state| Seen {
@@ -460,11 +459,11 @@ mod tests {
             state,
             ..IDLE
         };
-        assert!(said(&mut l, refused(1, GROW_IDLE), t0).is_empty());
         assert_eq!(
-            said(&mut l, refused(2, GROW_OFF), t0),
-            [Say::Full { refusals: 2 }]
+            said(&mut l, refused(1, GROW_IDLE), t0),
+            [Say::Space { refusals: 1 }]
         );
+        assert!(said(&mut l, refused(2, GROW_OFF), t0).is_empty());
         let s59 = t0 + Duration::from_secs(59);
         assert!(said(&mut l, refused(3, GROW_OFF), s59).is_empty());
         // No new refusal: nothing, however long.
@@ -472,7 +471,7 @@ mod tests {
         assert!(said(&mut l, refused(3, GROW_OFF), s120).is_empty());
         assert_eq!(
             said(&mut l, refused(4, GROW_OFF), s120),
-            [Say::Full { refusals: 4 }]
+            [Say::Space { refusals: 4 }]
         );
     }
 

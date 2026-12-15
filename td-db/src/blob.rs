@@ -20,9 +20,7 @@ use crate::btree::{self, Root, OP_BLOCKS};
 use crate::bytes::{array, put, put_u64, u64_at};
 use crate::cache::Cache;
 use crate::db::{need_tag, Db, Leave, Need, Snapshot};
-use crate::error::{
-    BlobDamage, Error, BUSY_FRAGMENTED, BUSY_GROUP_ROOM, BUSY_SPACE_WAIT, BUSY_UPLOAD_ROOM,
-};
+use crate::error::{BlobDamage, Error, BUSY_GROUP_ROOM, BUSY_SPACE_WAIT, BUSY_UPLOAD_ROOM};
 use crate::freeset::FreeSet;
 use crate::io::{Clock, Storage};
 use crate::layout::BLOCK64;
@@ -486,7 +484,8 @@ impl<S: Storage, C: Clock> Db<S, C> {
     /// linking them and the open writer group need but that group's
     /// claim, uploads' reservations (the caller's own among them) or
     /// releases awaiting a checkpoint hold the room; `Space` when
-    /// nothing held would cover it (DESIGN.md §6).
+    /// nothing held would cover it or the upload would need more than
+    /// 64 extents (DESIGN.md §6).
     pub fn begin_upload(
         &self,
         length: u64,
@@ -617,7 +616,9 @@ impl<S: Storage, C: Clock> Db<S, C> {
         }
         if left > 0 {
             give_back(&mut free, runs.get(..n).unwrap_or_default());
-            return Err(Error::Busy(BUSY_FRAGMENTED));
+            // Nothing guarantees the runs will coalesce. A free-block
+            // growth request would already be satisfied.
+            return Err(Error::Space);
         }
         drop(free);
         s.state = State::Writing;

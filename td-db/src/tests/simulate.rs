@@ -10,6 +10,54 @@ fn budget() -> Budget {
     Budget::with_reservation_limit(RUN_BUDGET, usize::MAX).unwrap()
 }
 
+#[test]
+fn a_fragmented_upload_fits_exactly_64_runs() {
+    let s = SimStorage::new(0, 64 << 20, 1).unwrap();
+    let clock = SimClock::new(1_000);
+    let b = budget();
+    let mut sim = Sim::new(&Config { seed: 1, steps: 1 }, &b).unwrap();
+    let config = DbConfig {
+        max_blocks: (64 << 20) / BLOCK64,
+        grow_step: crate::growth_tests::SLICE,
+        grow_below: 0,
+        ..DbConfig::default()
+    };
+    let d = Db::new(Cache::small(&s, 256).unwrap(), &clock, &config).unwrap();
+    let mut options = crate::growth_tests::opts();
+    options.size = 16 << 20;
+    let mut engine = Engine::create(&d, &options).unwrap();
+    assert!(sim.upload_noted(&d, 65 * BLOCK64, &Error::Space).is_err());
+    // Leave only isolated blocks and plenty of room for linking.
+    let held = {
+        let mut free = d.free_set().unwrap();
+        let (first, count) = free.reserve_high(u32::MAX, u64::MAX).unwrap();
+        assert_eq!(free.available(), 0);
+        for block in (first..first + u64::from(count)).step_by(2) {
+            free.unreserve(block, 1).unwrap();
+        }
+        free.reserved()
+    };
+    assert!(sim.upload_noted(&d, 64 * BLOCK64, &Error::Space).is_err());
+    assert!(sim.upload_noted(&d, options.size, &Error::Space).is_err());
+    assert!(sim
+        .upload_noted(&d, 65 * BLOCK64, &Error::Busy(BUSY_SPACE_WAIT))
+        .is_err());
+    for _ in 0..3 {
+        assert_eq!(
+            d.begin_upload(65 * BLOCK64, &[1; 32], 1000).err(),
+            Some(Error::Space)
+        );
+        assert!(!d.need_recorded());
+        assert_eq!(engine.grow_step(), Ok(Grow::Idle));
+        assert!(sim.upload_noted(&d, 65 * BLOCK64, &Error::Space).is_ok());
+        assert_eq!(d.free_set().unwrap().reserved(), held);
+        let upload = d.begin_upload(64 * BLOCK64, &[2; 32], 1000).unwrap();
+        assert_eq!(d.free_set().unwrap().reserved(), held + 64);
+        drop(upload);
+        assert_eq!(d.free_set().unwrap().reserved(), held);
+    }
+}
+
 /// Steps a gate run takes: the binary's default, so that a failing
 /// seed replays with `td-db-sim --seed N` alone.
 const GATE_STEPS: u64 = DEFAULT_STEPS;
