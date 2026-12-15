@@ -1856,15 +1856,20 @@ The forge also verifies the additional packs, reuses the index,
 checks policy and records the landing and inbox transition.
 Check that no new pack is stored in this shared-root case.
 
-For `publish-ff` start each destination as a fresh local bare copy
-of a repository containing only the base history. Require the final
-commit to be absent. Compare Git's thin push and v0 ls-remote readback
+For `publish-ff` and `publish-queue-ff` start each destination as a
+fresh local bare copy of a repository containing only the base
+history. Require the final commit to be absent. Compare Git's thin
+push and v0 ls-remote readback
 with native publication and a second receive-pack discovery. Both
 update main at the same stock Git peer implementation. Registration
-is outside the timing. The forge includes recording its attempt and
-acknowledgement. Always enable stage timing for the native push
-to check that it verifies a suffix. Verify the sole resulting ref and run strict fsck
-outside the measurement. Measure local processes without SSH or
+is outside the timing. Measure a single explicit publication and a
+one-landing queue pass on separate peers. Each has its own Git
+comparison. The forge includes recording its attempt and
+acknowledgement. Always enable stage timing for each native push
+to check that it verifies a suffix. Verify the sole resulting ref
+and run strict fsck outside the measurement. Both implementations
+time direct publication first. Compare each operation with Git.
+Different cache warmth makes subtracting the two timings unreliable. Measure local processes without SSH or
 network latency.
 
 Use the same final landing for `public-clone`, `public-tree` and,

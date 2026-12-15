@@ -111,7 +111,7 @@ fn trial(
         ) {
             cmd.env("TD_FORGE_RUN", run);
         }
-        let publishing = args.first() == Some(&"publish");
+        let publishing = matches!(args.first().copied(), Some("publish" | "publish-queue"));
         if publishing || std::env::var_os("TD_FORGE_TIMINGS").is_some() {
             cmd.env("TD_FORGE_TIMINGS", "1");
         }
@@ -630,52 +630,65 @@ fn integration_trial(
     forge: &impl Fn(&[&str]) -> Vec<u8>,
     times: &mut Samples,
 ) {
-    let remote = root.join("publication.git");
-    let dest = remote.to_str().unwrap();
-    git(
-        root,
-        &[
-            "clone",
-            "--bare",
-            "--local",
-            baseline.to_str().unwrap(),
-            dest,
-        ],
-    );
-    git(&remote, &["update-ref", MAIN, base]);
-    git(&remote, &["symbolic-ref", "HEAD", MAIN]);
-    git(&remote, &["update-ref", "-d", BASE, base]);
-    assert!(
-        !super::git_output(&remote, &["cat-file", "-e", last], Path::new(""))
-            .status
-            .success()
-    );
-    let verify = || {
-        assert_eq!(git(&remote, &["show-ref"]), format!("{last} {MAIN}\n"));
-        git(&remote, &["fsck", "--strict"]);
+    let destination = |name: &str| {
+        let remote = root.join(name);
+        let dest = remote.to_str().unwrap();
+        git(
+            root,
+            &[
+                "clone",
+                "--bare",
+                "--local",
+                baseline.to_str().unwrap(),
+                dest,
+            ],
+        );
+        git(&remote, &["update-ref", MAIN, base]);
+        git(&remote, &["symbolic-ref", "HEAD", MAIN]);
+        git(&remote, &["update-ref", "-d", BASE, base]);
+        assert!(
+            !super::git_output(&remote, &["cat-file", "-e", last], Path::new(""))
+                .status
+                .success()
+        );
+        remote
     };
+    let verify = |remote: &Path| {
+        assert_eq!(git(remote, &["show-ref"]), format!("{last} {MAIN}\n"));
+        git(remote, &["fsck", "--strict"]);
+    };
+    const DIRECT: &str = "peer";
+    const TRIALS: &[(&str, &str, bool)] = &[
+        ("publish-ff", DIRECT, false),
+        ("publish-queue-ff", "queue", true),
+    ];
     let Some(pin) = pin else {
         git(repo, &["update-ref", MAIN, base]);
         times.measure("land-ff", || git(repo, &["update-ref", MAIN, last, base]));
         assert_eq!(git(repo, &["rev-parse", MAIN]).trim(), last);
-        times.measure("publish-ff", || {
-            git(
-                repo,
-                &[
-                    "-c",
-                    "protocol.version=0",
-                    "push",
-                    "--thin",
-                    dest,
-                    &format!("{MAIN}:{MAIN}"),
-                ],
-            );
-            assert_eq!(
-                git(repo, &["-c", "protocol.version=0", "ls-remote", dest, MAIN]),
-                format!("{last}\t{MAIN}\n")
-            );
-        });
-        verify();
+        for &(op, name, _) in TRIALS {
+            let remote = destination(name);
+            let dest = remote.to_str().unwrap();
+            times.measure(op, || {
+                git(
+                    repo,
+                    &[
+                        "-c",
+                        "protocol.version=0",
+                        "push",
+                        "--thin",
+                        dest,
+                        &format!("{MAIN}:{MAIN}"),
+                    ],
+                );
+                assert_eq!(
+                    git(repo, &["-c", "protocol.version=0", "ls-remote", dest, MAIN]),
+                    format!("{last}\t{MAIN}\n")
+                );
+            });
+            verify(&remote);
+        }
+        let remote = root.join(DIRECT);
         public_trial(root, &remote, last, None, forge, times);
         return;
     };
@@ -716,26 +729,34 @@ fn integration_trial(
     assert_eq!(count, packs(root).len());
     forge(&["fsck", "repo", MAIN, last]);
     let recv = super::receiver();
-    forge(&[
-        "add-mirror",
-        "repo",
-        "peer",
-        ticket,
-        last,
-        base,
-        "--",
-        &recv,
-        dest,
-    ]);
-    times.measure("publish-ff", || {
+    for &(op, name, queued) in TRIALS {
+        let remote = destination(name);
+        let dest = remote.to_str().unwrap();
         forge(&[
-            "publish", "repo", "peer", ticket, last, "0", "--", &recv, dest,
-        ])
-    });
-    assert!(String::from_utf8(forge(&["mirror-status", "repo", "peer"]))
-        .unwrap()
-        .contains(&format!(" {last} 0 - - ")));
-    verify();
+            "add-mirror",
+            "repo",
+            name,
+            ticket,
+            last,
+            base,
+            "--",
+            &recv,
+            dest,
+        ]);
+        times.measure(op, || {
+            if queued {
+                return forge(&["publish-queue", "repo", name, "--", &recv, dest]);
+            }
+            forge(&[
+                "publish", "repo", name, ticket, last, "0", "--", &recv, dest,
+            ])
+        });
+        let status = String::from_utf8(forge(&["mirror-status", "repo", name])).unwrap();
+        assert!(status.starts_with(&format!("{name} current ")));
+        assert!(status.contains(&format!(" {last} 0 - - 1 ")));
+        verify(&remote);
+    }
+    let remote = root.join(DIRECT);
     public_trial(root, &remote, last, Some(ticket), forge, times);
 }
 
