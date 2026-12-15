@@ -1246,3 +1246,158 @@ fn worker_rejects_invalid_configuration_before_dispatch() {
         .unwrap();
     assert!(String::from_utf8_lossy(&bad.stderr).contains("usage:"));
 }
+
+#[test]
+#[ignore = "requires host Git"]
+fn local_pause_and_availability_control_the_live_daemon() {
+    use std::time::{Duration, Instant};
+    let (f, base) = start("sha1", "candidate");
+    let bin = bridge(f.scratch.path());
+    let dir = f.scratch.path().to_str().unwrap();
+    let flag = f.scratch.join("paused");
+    let pause = flag.to_str().unwrap();
+    let busy = f.scratch.join("busy");
+    let seen = f.scratch.join("availability");
+    let tip = f.submit("work");
+    let pin = format!("3:{tip}");
+    let command = |mode: &str| {
+        f.command(&[
+            "work-checks",
+            SUITE,
+            mode,
+            "--pause-file",
+            pause,
+            "--when",
+            &bin,
+            "--",
+            &bin,
+            dir,
+            "pass",
+            EVIDENCE,
+            "--connect",
+            SERVER,
+            "serve-check",
+            "repo",
+            IDENTITY,
+            SUITE,
+        ])
+    };
+    for args in [
+        &[
+            "work-checks",
+            SUITE,
+            "once",
+            "--when",
+            "relative",
+            "--",
+            &bin,
+            "--connect",
+            SERVER,
+        ][..],
+        &[
+            "work-checks",
+            SUITE,
+            "once",
+            "--pause-file",
+            "relative",
+            "--",
+            &bin,
+            "--connect",
+            SERVER,
+        ],
+        &[
+            "work-checks",
+            SUITE,
+            "once",
+            "--pause-file",
+            pause,
+            "--pause-file",
+            pause,
+            "--",
+            &bin,
+            "--connect",
+            SERVER,
+        ],
+    ] {
+        f.reject(args);
+    }
+    fs::write(&flag, "").unwrap();
+    let skip = || {
+        let r = command("once").output().unwrap();
+        assert!(r.status.success() && r.stdout.is_empty() && r.stderr.is_empty());
+    };
+    for (runner, transport) in [("relative", SERVER), (SERVER, "relative")] {
+        f.reject(&[
+            "work-checks",
+            SUITE,
+            "once",
+            "--pause-file",
+            pause,
+            "--",
+            runner,
+            "--connect",
+            transport,
+        ]);
+    }
+    let broken = flag.join("invalid");
+    f.reject(&[
+        "work-checks",
+        SUITE,
+        "once",
+        "--pause-file",
+        broken.to_str().unwrap(),
+        "--",
+        &bin,
+        "--connect",
+        SERVER,
+    ]);
+    skip();
+    assert!(!seen.exists());
+    fs::remove_file(&flag).unwrap();
+    f.reject(&[
+        "work-checks",
+        SUITE,
+        "once",
+        "--when",
+        pause,
+        "--",
+        &bin,
+        "--connect",
+        SERVER,
+    ]);
+    let error = f.scratch.join("error");
+    fs::write(&error, "").unwrap();
+    assert!(!command("once").output().unwrap().status.success());
+    fs::remove_file(error).unwrap();
+    fs::write(&busy, "").unwrap();
+    skip();
+    assert!(seen.exists());
+    assert_eq!(f.run(&["candidate-log", "repo", TOPIC, &pin]), "");
+    fs::remove_file(&seen).unwrap();
+    let mut daemon = Service(
+        command("1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !seen.exists() {
+        assert!(daemon.0.try_wait().unwrap().is_none() && Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    fs::remove_file(&busy).unwrap();
+    while !f.run(&["queue", "repo"]).contains(" pass ") {
+        assert!(daemon.0.try_wait().unwrap().is_none() && Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    f.run(&["protect-main", "repo", &base, "1", "candidate", EVIDENCE]);
+    loop {
+        if let Some(s) = daemon.0.try_wait().unwrap() {
+            assert!(!s.success());
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}

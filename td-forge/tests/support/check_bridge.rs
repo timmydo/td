@@ -10,7 +10,20 @@ fn main() {
     assert!(env::vars_os().next().is_none());
     assert_eq!(env::current_dir().unwrap(), std::path::Path::new("/"));
     let mut args = env::args().skip(1);
-    let dir = std::path::PathBuf::from(args.next().unwrap());
+    let Some(directory) = args.next() else {
+        let exe = env::current_exe().unwrap();
+        let root = exe.parent().unwrap();
+        assert_eq!(io::stdin().read(&mut [0; 1]).unwrap(), 0);
+        println!("probe output");
+        eprintln!("probe diagnostics");
+        let busy = root.join("busy").exists();
+        if root.join("error").exists() {
+            std::process::exit(2);
+        }
+        fs::write(root.join("availability"), "").unwrap();
+        std::process::exit(i32::from(busy));
+    };
+    let dir = std::path::PathBuf::from(directory);
     let mode = args.next().unwrap();
     let proof = args.next().unwrap();
     assert!(args.next().is_none());

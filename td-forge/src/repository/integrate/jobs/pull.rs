@@ -193,6 +193,58 @@ fn poll(
     Ok(())
 }
 
+#[derive(Default)]
+struct Availability {
+    pause: Option<OsString>,
+    probe: Option<OsString>,
+}
+
+impl Availability {
+    fn parse<I: Iterator<Item = OsString>>(
+        args: &mut std::iter::Peekable<I>,
+    ) -> Result<Self, Failure> {
+        let mut gate = Self::default();
+        loop {
+            let field = match args.peek().and_then(|s| s.to_str()) {
+                Some("--pause-file") => &mut gate.pause,
+                Some("--when") => &mut gate.probe,
+                _ => return Ok(gate),
+            };
+            let _ = args.next();
+            let path = args.next().ok_or(Failure::Usage)?;
+            if field.is_some() || path.len() > 1024 || !Path::new(&path).is_absolute() {
+                return Err(Failure::Usage);
+            }
+            *field = Some(path);
+        }
+    }
+
+    fn available(&self) -> io::Result<bool> {
+        if let Some(path) = &self.pause {
+            match std::fs::symlink_metadata(path) {
+                Ok(_) => return Ok(false),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e),
+            }
+        }
+        let Some(probe) = &self.probe else {
+            return Ok(true);
+        };
+        let status = Command::new(probe)
+            .env_clear()
+            .current_dir("/")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?;
+        match status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(io::Error::other("availability check failed")),
+        }
+    }
+}
+
 pub(crate) fn worker(
     admission: &impl Reservations,
     suite: &std::ffi::OsStr,
@@ -201,13 +253,17 @@ pub(crate) fn worker(
 ) -> Result<(), Failure> {
     let suite = checks::digest(arg(suite)?)?;
     let delay = interval(arg(&args.next().ok_or(Failure::Usage)?)?)?;
+    let mut args = args.peekable();
+    let gate = Availability::parse(&mut args)?;
     let runner = program(admission, args.by_ref().take_while(|a| a != "--connect"))?;
     let mut transport = Vec::new();
     program_words(args, |a| {
         td_alloc::push_in(admission, &mut transport, a).map_err(|_| refs::Error::Allocation.into())
     })?;
     loop {
-        poll(admission, &suite, &runner, &transport, &mut out)?;
+        if gate.available()? {
+            poll(admission, &suite, &runner, &transport, &mut out)?;
+        }
         let Some(delay) = delay else { return Ok(()) };
         std::thread::sleep(delay);
     }
@@ -216,6 +272,21 @@ pub(crate) fn worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn availability_arguments() {
+        let valid = |args: &[&str]| {
+            Availability::parse(&mut args.iter().map(OsString::from).peekable()).is_ok()
+        };
+        assert!(valid(&["--pause-file", "/pause"]));
+        assert!(valid(&["--when", "/a", "--pause-file", "/b"]));
+        for flag in ["--pause-file", "--when"] {
+            assert!(!valid(&[flag]));
+            assert!(!valid(&[flag, "/a", flag, "/b"]));
+            assert!(valid(&[flag, &format!("/{}", "a".repeat(1023))]));
+            assert!(!valid(&[flag, &format!("/{}", "a".repeat(1024))]));
+        }
+    }
+
     #[test]
     fn bounded_frames_and_suite() {
         let suite = [0xab; 32];

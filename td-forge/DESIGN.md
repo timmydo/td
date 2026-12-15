@@ -965,8 +965,21 @@ private submissions and attest checks for the configured suite. The
 session authorizes one claim and a verdict for that job only. A
 contributor or an untrusted checkout cannot hold this authority.
 
-Run `work-checks SUITE once|SECONDS -- RUNNER [ARG ...] --connect
-TRANSPORT [ARG ...]` on the builder. Each program follows the
+Run the following on the builder.
+
+```text
+work-checks SUITE once|SECONDS [--pause-file PATH] [--when PROBE] -- RUNNER [ARG ...] --connect TRANSPORT [ARG ...]
+```
+
+Check availability before each connection. An existing pause path
+skips the poll, including the probe. Otherwise a configured local
+probe exits zero for available or one to skip. Other errors stop
+the service. Both paths must be absolute, at most 1024 bytes. Run
+the probe without arguments, environment or inherited streams in
+`/`. It can enforce local power and activity policy. A skipped poll
+succeeds without output. Pausing leaves an active check alone.
+
+Each program follows the
 check transport argument bounds. The reserved word `--connect`
 ends the runner arguments. The transport inherits the local service
 environment and directory. Use it to connect to the fixed endpoint,
