@@ -11,6 +11,7 @@ description = "Editor prompts and dictionary scans over the shared document mode
 clippy-all-targets = true
 
 [dependencies]
+td-alloc = { path = "../td-alloc" }
 td-std = { path = "../td-std" }
 td-widgets = { path = "../td-widgets" }
 

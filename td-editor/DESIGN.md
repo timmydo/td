@@ -2891,7 +2891,8 @@ the Emacs profile requires enlarging the window for menu access.
 
 Emacs M-x and Help > Command open a bounded modal command-name prompt.
 The Help entry works in either key profile; no Windows key binding is added.
-The prompt starts empty and accepts at most 64 lowercase ASCII letters or
+The prompt keeps its entry inline in td-alloc’s fixed text storage.
+It starts empty and accepts at most 64 lowercase ASCII letters or
 hyphens, ignoring other chords rather than inserting text into the document.
 Backspace removes a character and Ctrl+U clears entry. Tab completes the
 longest common prefix of the registered names; a unique match completes its

@@ -19,7 +19,7 @@ const NAMES: &[(&str, Item)] = &[
 
 pub struct Prompt {
     target: crate::PromptTarget,
-    text: String,
+    text: td_alloc::SmallText<BYTES>,
     refused: bool,
 }
 
@@ -28,7 +28,7 @@ impl Prompt {
         let target = crate::PromptTarget::capture(editor, tab, revision)?;
         Ok(Self {
             target,
-            text: String::new(),
+            text: td_alloc::SmallText::new(),
             refused: false,
         })
     }
@@ -38,13 +38,13 @@ impl Prompt {
     }
 
     pub fn entry(&self) -> (&str, bool) {
-        (&self.text, self.refused)
+        (self.text.as_str(), self.refused)
     }
 
     pub fn action(&self) -> Result<Item> {
         NAMES
             .iter()
-            .find(|(name, _)| *name == self.text)
+            .find(|(name, _)| *name == self.text.as_str())
             .map(|(_, item)| *item)
             .ok_or(Error::InvalidArgument)
     }
@@ -56,7 +56,7 @@ impl Prompt {
     fn complete(&mut self) {
         let mut matches = NAMES
             .iter()
-            .filter(|(name, _)| name.starts_with(&self.text));
+            .filter(|(name, _)| name.starts_with(self.text.as_str()));
         let Some((first, _)) = matches.next() else {
             self.refused = true;
             return;
@@ -75,8 +75,11 @@ impl Prompt {
             }
         }
         if let Some(prefix) = first.get(..end) {
-            self.text.clear();
-            self.text.push_str(prefix);
+            let Some(completed) = td_alloc::SmallText::copy(prefix) else {
+                self.refused = true;
+                return;
+            };
+            self.text = completed;
         }
         self.refused = false;
     }
@@ -85,17 +88,16 @@ impl Prompt {
         match chord {
             "Tab" => self.complete(),
             "Backspace" => {
-                self.text.pop();
+                crate::backspace(&mut self.text);
                 self.refused = false;
             }
             "C-u" => {
-                self.text.clear();
+                self.text = td_alloc::SmallText::new();
                 self.refused = false;
             }
             _ if matches!(chord.as_bytes(), [b] if b.is_ascii_lowercase() || *b == b'-')
-                && self.text.len() < BYTES =>
+                && self.text.try_push_str(chord).is_ok() =>
             {
-                self.text.push_str(chord);
                 self.refused = false;
             }
             _ => {}
@@ -105,7 +107,7 @@ impl Prompt {
     pub fn notice(&self) -> String {
         let count = NAMES
             .iter()
-            .filter(|(name, _)| name.starts_with(&self.text))
+            .filter(|(name, _)| name.starts_with(self.text.as_str()))
             .count();
         let matches = if count == 1 { "match" } else { "matches" };
         let mut notice = format!(
@@ -115,11 +117,11 @@ impl Prompt {
             } else {
                 ""
             },
-            self.text
+            self.text.as_str()
         );
         for (name, _) in NAMES
             .iter()
-            .filter(|(name, _)| name.starts_with(&self.text))
+            .filter(|(name, _)| name.starts_with(self.text.as_str()))
             .take(3)
         {
             notice.push('\n');
@@ -191,7 +193,7 @@ mod tests {
             prompt.type_chord(name.get(..1).unwrap());
             assert!(prompt.action().is_err());
             prompt.type_chord("Tab");
-            assert_eq!(prompt.text, name);
+            assert_eq!(prompt.entry().0, name);
             assert!(prompt.notice().contains("1 match):"));
             assert_eq!(prompt.action(), Ok(action));
             assert_eq!(prompt.target(ui.editor()), Ok((1, 0)));
@@ -200,12 +202,12 @@ mod tests {
         assert_eq!(ui.editor().document(1).unwrap().revision(), 0);
         let mut prompt = Prompt::new(ui.editor(), 1, 0).unwrap();
         prompt.type_chord("Tab");
-        assert!(prompt.text.is_empty());
+        assert!(prompt.entry().0.is_empty());
         assert!(prompt.notice().contains("8 matches"));
         assert!(prompt.action().is_err());
         prompt.type_chord("z");
         prompt.type_chord("Tab");
-        assert_eq!(prompt.text, "z");
+        assert_eq!(prompt.entry().0, "z");
         assert!(prompt.notice().contains("Unknown/incomplete"));
         assert!(prompt.action().is_err());
     }
@@ -217,20 +219,20 @@ mod tests {
         for _ in 0..1000 {
             prompt.type_chord("x");
         }
-        assert_eq!(prompt.text.len(), BYTES);
+        assert_eq!(prompt.entry().0.len(), BYTES);
         for chord in ["é", "Space", "C-x", ";", "1", "A"] {
             prompt.type_chord(chord);
         }
-        assert_eq!(prompt.text.len(), BYTES);
+        assert_eq!(prompt.entry().0.len(), BYTES);
         assert!(prompt.action().is_err());
         prompt.type_chord("Backspace");
-        assert_eq!(prompt.text.len(), BYTES - 1);
+        assert_eq!(prompt.entry().0.len(), BYTES - 1);
         prompt.type_chord("C-u");
-        assert!(prompt.text.is_empty());
+        assert!(prompt.entry().0.is_empty());
         for chord in ["a", "-"] {
             prompt.type_chord(chord);
         }
-        assert_eq!(prompt.text, "a-");
+        assert_eq!(prompt.entry().0, "a-");
         assert!(prompt.target(controller().editor()).is_err());
         ui.dispatch(Event::Edit {
             tab: 1,

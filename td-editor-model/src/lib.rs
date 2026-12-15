@@ -40,3 +40,14 @@ impl PromptTarget {
         Ok((tab, self.point.revision()))
     }
 }
+
+/// Both prompt grammars admit only single ASCII bytes.
+fn backspace<const N: usize>(text: &mut td_alloc::SmallText<N>) {
+    let value = text.as_str();
+    if let Some(shorter) = value
+        .get(..value.len().saturating_sub(1))
+        .and_then(td_alloc::SmallText::copy)
+    {
+        *text = shorter;
+    }
+}
