@@ -14,3 +14,4 @@ pub mod parser;
 pub mod pathname;
 pub mod pattern;
 pub mod regex;
+pub mod slices;

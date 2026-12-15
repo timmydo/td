@@ -64,6 +64,8 @@ mod process;
 mod random;
 #[path = "../../td-sh-syntax/src/regex.rs"]
 mod regex;
+#[path = "../../td-sh-syntax/src/slices.rs"]
+mod slices;
 mod sys;
 mod term;
 
@@ -731,6 +733,10 @@ mod confinement {
         ),
         ("exec.rs", include_str!("exec.rs")),
         ("expand.rs", include_str!("expand.rs")),
+        (
+            "slices.rs",
+            include_str!("../../td-sh-syntax/src/slices.rs"),
+        ),
         (
             "pathname.rs",
             include_str!("../../td-sh-syntax/src/pathname.rs"),

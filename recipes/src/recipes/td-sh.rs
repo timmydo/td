@@ -66,6 +66,10 @@ const MODULES: &[(&str, &str)] = &[
     ("exec", include_str!("../../../td-sh/src/exec.rs")),
     ("expand", include_str!("../../../td-sh/src/expand.rs")),
     (
+        "slices",
+        include_str!("../../../td-sh-syntax/src/slices.rs"),
+    ),
+    (
         "pathname",
         include_str!("../../../td-sh-syntax/src/pathname.rs"),
     ),
@@ -106,6 +110,7 @@ fn module_path(name: &str) -> String {
         "completion" => "{src}/td-sh-syntax/src/completion.rs".into(),
         "fields" => "{src}/td-sh-syntax/src/fields.rs".into(),
         "pathname" => "{src}/td-sh-syntax/src/pathname.rs".into(),
+        "slices" => "{src}/td-sh-syntax/src/slices.rs".into(),
         "ast" => "{src}/td-sh-syntax/src/ast.rs".into(),
         "lexer" => "{src}/td-sh-syntax/src/lexer.rs".into(),
         "parser" => "{src}/td-sh-syntax/src/parser.rs".into(),

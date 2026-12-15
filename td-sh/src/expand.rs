@@ -365,73 +365,8 @@ fn slice_arith(sh: &mut Shell, w: &Word) -> R<i64> {
     arith::eval(sh, &text)
 }
 
-/// Resolve `offset`/`length` against a sequence of `total` elements, returning
-/// the half-open range to take. A NEGATIVE offset counts back from the end; a
-/// negative LENGTH is not a count but an end index measured from the end, so
-/// `${v:1:-1}` drops the last character. A length that puts the end before the
-/// start is fatal, as it is in bash -- the alternative is silently returning
-/// nothing for what is almost always an arithmetic mistake.
-fn slice_range(
-    sh: &mut Shell,
-    total: usize,
-    offset: i64,
-    length: Option<i64>,
-    end_relative: bool,
-) -> R<(usize, usize)> {
-    let total_i = i64::try_from(total).unwrap_or(i64::MAX);
-    let start = if offset < 0 {
-        let s = total_i.saturating_add(offset);
-        // Further back than the whole string reaches: bash yields NOTHING
-        // rather than clamping to the front, and raises no error doing it --
-        // not even with a length, which the in-range case below would refuse.
-        if s < 0 {
-            return Ok((0, 0));
-        }
-        s
-    } else if offset > total_i {
-        // Past the end is empty, and short-circuits BEFORE the length is
-        // looked at: `${v:7:-9}` on six characters is empty where `${v:6:-9}`
-        // is the error below. Clamping instead of returning would turn the
-        // first into the second.
-        return Ok((0, 0));
-    } else {
-        offset
-    };
-    let end = match length {
-        None => total_i,
-        // For a STRING a negative length is an end index measured from the
-        // end. For the POSITIONALS bash has no such form and refuses it
-        // outright -- but only once the offset is in range, since both
-        // out-of-range offsets above answer empty without looking at all.
-        Some(l) if l < 0 && end_relative => total_i.saturating_add(l),
-        Some(l) if l < 0 => return Err(sh.fatal(&format!("{l}: substring expression < 0"), 1)),
-        Some(l) => start.saturating_add(l).min(total_i),
-    };
-    if end < start {
-        let n = length.unwrap_or(0);
-        return Err(sh.fatal(&format!("{n}: substring expression < 0"), 1));
-    }
-    let clamp = |v: i64| usize::try_from(v.clamp(0, total_i)).unwrap_or(0);
-    Ok((clamp(start), clamp(end)))
-}
-
-fn slice_chars(sh: &mut Shell, chars: &[char], offset: i64, length: Option<i64>) -> R<String> {
-    let (a, b) = slice_range(sh, chars.len(), offset, length, true)?;
-    Ok(chars.get(a..b).unwrap_or_default().iter().collect())
-}
-
-/// `$@`/`$*` slice. The list carries `$0` at its head, so `${@:0}` reaches it --
-/// and a NEGATIVE offset counts back over that same list rather than over the
-/// positionals alone, which is why `${@: -4}` with three of them yields `$0`
-/// and all three. One step further back is empty, as it is for a string.
-fn slice_items(
-    sh: &mut Shell,
-    items: &[String],
-    offset: i64,
-    length: Option<i64>,
-) -> R<Vec<String>> {
-    let (a, b) = slice_range(sh, items.len(), offset, length, false)?;
-    Ok(items.get(a..b).unwrap_or_default().to_vec())
+fn invalid_length(sh: &Shell, n: i64) -> Sig {
+    exec::fatal_args(sh, format_args!("{n}: substring expression < 0"), 1)
 }
 
 fn expand_param(
@@ -525,9 +460,8 @@ fn expand_param(
         if p.name == "@" || p.name == "*" {
             // `${@:0}` is `$0` followed by the positionals, which is the one
             // place `$0` is reachable by index.
-            let mut items = vec![sh.arg0.clone()];
-            items.extend(sh.params.iter().cloned());
-            let picked = slice_items(sh, &items, off, len)?;
+            let picked = crate::slices::positionals(&sh.arg0, &sh.params, off, len)
+                .map_err(|n| invalid_length(sh, n))?;
             if p.name == "*" {
                 // A quoted `$*` is ONE field however few elements it joins, so
                 // this marks the field unconditionally where `$@` below does
@@ -539,22 +473,29 @@ fn expand_param(
                 // Joined on IFS's first character. A plain unquoted `$*` is
                 // broken at its parameters instead (above); a slice is not,
                 // and is split from this join as bash splits it.
-                let sep = ifs_value(sh)
+                let mut buf = [0; 4];
+                let sep = ifs_text(sh)
                     .chars()
                     .next()
-                    .map(String::from)
+                    .map(|c| &*c.encode_utf8(&mut buf))
                     .unwrap_or_default();
-                cur.push_text(&sh.allowance, &picked.join(&sep), quoted, true)
-                    .map_err(exec::oom)?;
+                for (i, v) in picked.enumerate() {
+                    if i > 0 {
+                        cur.push_text(&sh.allowance, sep, quoted, true)
+                            .map_err(exec::oom)?;
+                    }
+                    cur.push_text(&sh.allowance, v, quoted, true)
+                        .map_err(exec::oom)?;
+                }
                 return Ok(());
             }
             // As for a plain `"$@"`: an EMPTY slice must not mark the field
             // quoted, or `set -- "${@:9}"` would pass one empty argument where
             // it should pass none.
-            if quoted && !picked.is_empty() {
+            if quoted && picked.clone().next().is_some() {
                 cur.quote(&sh.allowance).map_err(exec::oom)?;
             }
-            for (i, v) in picked.iter().enumerate() {
+            for (i, v) in picked.enumerate() {
                 if i > 0 {
                     crate::allocation::push_in(
                         &sh.allowance,
@@ -580,9 +521,8 @@ fn expand_param(
         }
         check_set(sh, p, element)?;
         let value = read_param(sh, p, element)?.unwrap_or_default();
-        let chars: Vec<char> = value.chars().collect();
-        let picked = slice_chars(sh, &chars, off, len)?;
-        cur.push_text(&sh.allowance, &picked, quoted, true)
+        let picked = crate::slices::scalar(&value, off, len).map_err(|n| invalid_length(sh, n))?;
+        cur.push_text(&sh.allowance, picked, quoted, true)
             .map_err(exec::oom)?;
         return Ok(());
     }
@@ -843,7 +783,7 @@ fn expand_elements(
                 Some(l) => Some(slice_arith(sh, l)?),
                 None => None,
             };
-            slice_elements(sh, &mut list, off, len)?;
+            crate::slices::elements(&mut list, off, len).map_err(|n| invalid_length(sh, n))?;
         }
         Some(ParamOp::Default { word, colon }) => {
             if list_absent(sh, &list, *colon, star, quoted, splitting) {
@@ -935,42 +875,6 @@ fn list_absent(
         return one && all_empty;
     }
     all_empty && (one || ifs_value(sh).is_empty())
-}
-
-/// A slice of a list operand, by INDEX as bash takes it: from the first
-/// element whose index is at least `off` -- a negative `off` counting back
-/// from one past the highest -- taking at most `len` of them.
-fn slice_elements(
-    sh: &mut Shell,
-    list: &mut Vec<(usize, String)>,
-    off: i64,
-    len: Option<i64>,
-) -> R<()> {
-    let end = list.last().map_or(0, |(i, _)| {
-        i64::try_from(*i).unwrap_or(i64::MAX).saturating_add(1)
-    });
-    let from = if off < 0 {
-        end.saturating_add(off)
-    } else {
-        off
-    };
-    if from < 0 {
-        list.clear();
-        return Ok(());
-    }
-    list.retain(|(i, _)| i64::try_from(*i).unwrap_or(i64::MAX) >= from);
-    match len {
-        None => {}
-        Some(l) if l < 0 => {
-            return Err(exec::fatal_args(
-                sh,
-                format_args!("{l}: substring expression < 0"),
-                1,
-            ))
-        }
-        Some(l) => list.truncate(usize::try_from(l).unwrap_or(usize::MAX)),
-    }
-    Ok(())
 }
 
 /// A list's fields, by this shell's rules for `$@` and `$*` (see
