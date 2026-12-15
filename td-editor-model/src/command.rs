@@ -2,7 +2,7 @@
 
 use crate::menu::Item;
 use crate::{Error, Result};
-use td_std::prelude::*;
+use core::fmt;
 use td_widgets::editor_model::{Editor, TabId};
 
 pub const BYTES: usize = 64;
@@ -112,13 +112,26 @@ impl Prompt {
         }
     }
 
-    pub fn notice(&self) -> String {
+    /// Include caller-supplied focus feedback in the same bounded write.
+    pub fn notice<'a>(
+        &self,
+        paused: &str,
+        storage: &'a mut [u8],
+    ) -> core::result::Result<&'a str, fmt::Error> {
+        td_alloc::format_into(
+            storage,
+            format_args!("{paused}{}", fmt::from_fn(|out| self.write_notice(out))),
+        )
+    }
+
+    fn write_notice(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let count = NAMES
             .iter()
             .filter(|(name, _)| name.starts_with(self.text.as_str()))
             .count();
         let matches = if count == 1 { "match" } else { "matches" };
-        let mut notice = format!(
+        write!(
+            out,
             "{}Command ({count} {matches}): {}|",
             if self.refused {
                 "Unknown/incomplete command; use Tab.\n"
@@ -126,19 +139,17 @@ impl Prompt {
                 ""
             },
             self.text.as_str()
-        );
+        )?;
         for (name, _) in NAMES
             .iter()
             .filter(|(name, _)| name.starts_with(self.text.as_str()))
             .take(3)
         {
-            notice.push('\n');
-            notice.push_str(name);
+            write!(out, "\n{name}")?;
         }
-        notice.push_str(
+        out.write_str(
             "\nReturn: run exact name; Tab: complete; Escape/Ctrl+G: cancel; Ctrl+U: clear",
-        );
-        notice
+        )
     }
 }
 
@@ -221,7 +232,10 @@ mod tests {
             assert!(prompt.action().is_err());
             prompt.type_chord("Tab");
             assert_eq!(prompt.entry().0, name);
-            assert!(prompt.notice().contains("1 match):"));
+            assert!(prompt
+                .notice("", &mut [0; 512])
+                .unwrap()
+                .contains("1 match):"));
             assert_eq!(prompt.action(), Ok(action));
             assert_eq!(prompt.target(ui.editor()), Ok((1, 0)));
         }
@@ -230,12 +244,19 @@ mod tests {
         let mut prompt = Prompt::new(ui.editor(), 1, 0).unwrap();
         prompt.type_chord("Tab");
         assert!(prompt.entry().0.is_empty());
-        assert!(prompt.notice().contains("8 matches"));
+        assert!(prompt.notice("", &mut [0; 8]).is_err());
+        assert!(prompt
+            .notice("", &mut [0; 512])
+            .unwrap()
+            .contains("8 matches"));
         assert!(prompt.action().is_err());
         prompt.type_chord("z");
         prompt.type_chord("Tab");
         assert_eq!(prompt.entry().0, "z");
-        assert!(prompt.notice().contains("Unknown/incomplete"));
+        assert!(prompt
+            .notice("", &mut [0; 512])
+            .unwrap()
+            .contains("Unknown/incomplete"));
         assert!(prompt.action().is_err());
     }
 

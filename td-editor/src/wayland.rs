@@ -2934,7 +2934,8 @@ impl Window {
         let path_notice = self.path_notice();
         let search_notice = self.search_notice();
         let number_notice = self.number_notice();
-        let command_notice = self.command_notice();
+        let mut command_storage = [0; 512];
+        let command_notice = self.command_notice(&mut command_storage);
         let replace_notice = self.replace_notice();
         let closing_notice = self.closing_notice();
         let conflict_notice = self.conflict_notice();
@@ -2949,7 +2950,7 @@ impl Window {
         } else if number_notice.is_some() {
             number_notice.as_deref()
         } else if command_notice.is_some() {
-            command_notice.as_deref()
+            command_notice
         } else if search_notice.is_some() {
             search_notice.as_deref()
         } else if replace_notice.is_some() {
@@ -4553,7 +4554,7 @@ impl Window {
 }
 
 impl Window {
-    fn command_notice(&self) -> Option<String> {
+    fn command_notice<'a>(&self, storage: &'a mut [u8]) -> Option<&'a str> {
         self.command.as_ref().map(|prompt| {
             let paused = if self.client.keyboard().is_none() || self.client.input().map.is_none() {
                 "Command paused: keyboard unavailable; restore the seat/keymap.\n"
@@ -4562,7 +4563,9 @@ impl Window {
             } else {
                 ""
             };
-            format!("{paused}{}", prompt.notice())
+            prompt
+                .notice(paused, storage)
+                .unwrap_or("Command unavailable")
         })
     }
 
@@ -14085,10 +14088,16 @@ mod tests {
         assert!(w.pointer_modal());
         w.chord("a", false).unwrap();
         w.chord("Return", false).unwrap();
-        assert!(w.command_notice().unwrap().contains("Unknown/incomplete"));
+        assert!(w
+            .command_notice(&mut [0; 512])
+            .unwrap()
+            .contains("Unknown/incomplete"));
         assert!(!w.ui.editor().document(tab).unwrap().auto_fill());
         w.chord("Tab", false).unwrap();
-        assert!(w.command_notice().unwrap().contains("auto-fill-mode|"));
+        assert!(w
+            .command_notice(&mut [0; 512])
+            .unwrap()
+            .contains("auto-fill-mode|"));
         w.chord("Return", true).unwrap();
         assert!(!w.ui.editor().document(tab).unwrap().auto_fill());
         w.chord("Return", false).unwrap();
@@ -14222,8 +14231,14 @@ mod tests {
             }
             let device = w.client.keyboard().unwrap();
             w.event(message(device, 2, &[2, SURFACE])).unwrap();
-            assert!(w.command_notice().unwrap().contains("Command paused"));
-            assert!(w.command_notice().unwrap().contains("auto-fill-mode|"));
+            assert!(w
+                .command_notice(&mut [0; 512])
+                .unwrap()
+                .contains("Command paused"));
+            assert!(w
+                .command_notice(&mut [0; 512])
+                .unwrap()
+                .contains("auto-fill-mode|"));
             focus(&mut w, device);
             w.chord("Escape", false).unwrap();
             assert!(w.command.is_none());
