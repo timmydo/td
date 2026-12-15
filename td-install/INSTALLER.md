@@ -1600,12 +1600,15 @@ remains required before execution.
 
 ## Installation consent channel
 
-`installation_consent.rs` defines the private channel by which td-authd,
-which starts the service, admits a wizard-confirmed execution and tracks
-its lifecycle. The channel name is internal; it supplies no second human prompt. td-authd compiles the same file. It is data and codec
-only. Both ends are root and td-authd creates the channel, so decoding
-authenticates nothing; it refuses only bytes outside the grammar. The
-service core speaks it, and td-authd opens it for the service it starts on a
+The `no_std` crate `td-install-consent` owns the private channel's
+codec. The supervisor, installation service and VM fixture mount
+`installation_consent.rs` with `td-std` for heap types. The public
+installer library exposes the wizard protocol, plan and server access.
+
+td-authd starts the service, admits a wizard-confirmed execution and
+tracks its lifecycle. This internal channel supplies no second human
+prompt. Both ends run as root. Decoding checks the message grammar
+and conveys no authority. td-authd opens the channel for the service it starts on a
 live boot (td-authd/DESIGN.md "Whole-disk installation intake") as one end
 of a socketpair on the service's standard output, where the service opens
 it.

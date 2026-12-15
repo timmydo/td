@@ -306,7 +306,7 @@ pub fn recipe() -> Recipe {
     for directory in [
         "{src}/td-firstboot/src",
         "{src}/engine/src",
-        "{src}/td-install/src",
+        "{src}/td-install-consent/src",
         "{src}/td-secret/src",
         "{src}/td-calendar/src",
         "{src}/td-busd/src",
@@ -446,8 +446,8 @@ pub fn recipe() -> Recipe {
         ),
         // The consent channel's codec, shared with the service it supervises.
         (
-            "{src}/td-install/src/installation_consent.rs",
-            include_str!("../../../td-install/src/installation_consent.rs"),
+            "{src}/td-install-consent/src/installation_consent.rs",
+            include_str!("../../../td-install-consent/src/installation_consent.rs"),
         ),
     ] {
         steps.push(Step::WriteFile {

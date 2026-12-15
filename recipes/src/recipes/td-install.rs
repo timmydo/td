@@ -34,7 +34,7 @@ const INSTALLATION_PROTOCOL_RS: &str =
 const INSTALLATION_SERVICE_RS: &str =
     include_str!("../../../td-install/src/installation_service.rs");
 const INSTALLATION_CONSENT_RS: &str =
-    include_str!("../../../td-install/src/installation_consent.rs");
+    include_str!("../../../td-install-consent/src/installation_consent.rs");
 const LOOP_SYS_RS: &str = include_str!("../../../td-install/src/loop_sys.rs");
 const LOOP_DEVICE_RS: &str = include_str!("../../../td-install/src/loop_device.rs");
 const DEVICE_BOUND_RS: &str = include_str!("../../../td-install/src/device_bound.rs");
@@ -221,6 +221,9 @@ pub fn recipe() -> Recipe {
         },
         Step::MkDir {
             path: "{out}/bin".into(),
+        },
+        Step::MkDir {
+            path: "{src}/td-install-consent/src".into(),
         },
         Step::MkDir {
             path: "{src}/td-install-plan/src".into(),
@@ -508,7 +511,7 @@ pub fn recipe() -> Recipe {
             exec: false,
         },
         Step::WriteFile {
-            path: "{src}/td-install/src/installation_consent.rs".into(),
+            path: "{src}/td-install-consent/src/installation_consent.rs".into(),
             content: INSTALLATION_CONSENT_RS.into(),
             exec: false,
         },

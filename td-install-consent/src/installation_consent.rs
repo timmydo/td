@@ -1,10 +1,9 @@
-//! The private channel between td-authd and the installation service it
-//! supervises (INSTALLER.md "Installation consent channel"). The service
-//! reports one review's display facts and its fate; td-authd answers with
-//! the physical consent decision. Both ends are root and td-authd created
-//! the channel, so decoding authenticates nothing: it only refuses bytes
-//! outside the grammar. This file is self-contained because td-authd
-//! compiles it too.
+//! Private channel between td-authd and the installation service.
+//! See td-install/INSTALLER.md "Installation consent channel".
+//! Both ends rely on the channel td-authd created. This codec only
+//! validates the message grammar.
+
+use td_std::prelude::*;
 
 /// Sent and required by both ends before the first frame. A change to any
 /// message or its bytes changes the greeting; there is no negotiation.
@@ -522,7 +521,7 @@ impl<'a> Reader<'a> {
         Ok(nonce)
     }
     fn utf8(&mut self, count: usize) -> Result<&'a str, String> {
-        std::str::from_utf8(self.take(count)?)
+        core::str::from_utf8(self.take(count)?)
             .map_err(|_| "installation consent text is not UTF-8".into())
     }
     fn text(&mut self) -> Result<&'a str, String> {
@@ -928,7 +927,7 @@ mod tests {
         assert_eq!(bytes[at], 2);
         let mut long = bytes[..at].to_vec();
         long.push(HOSTNAME_BYTES as u8 + 1);
-        long.extend(std::iter::repeat_n(b'h', HOSTNAME_BYTES + 1));
+        long.extend(core::iter::repeat_n(b'h', HOSTNAME_BYTES + 1));
         long.extend_from_slice(&bytes[at + 3..]);
         assert!(Report::decode(&long).is_err());
         let mut presence = bytes.clone();

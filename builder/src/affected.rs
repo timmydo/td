@@ -400,6 +400,15 @@ const TARGET_STATIC_RECIPES: &[(&str, &str)] = &[
     ("td-firstboot/src", "recipes/src/recipes/td-firstboot.rs"),
     ("td-init/src", "recipes/src/recipes/td-init.rs"),
     ("td-install/src", "recipes/src/recipes/td-install.rs"),
+    (
+        "td-install-consent/src",
+        "recipes/src/recipes/td-install.rs",
+    ),
+    ("td-install-consent/src", "recipes/src/recipes/td-authd.rs"),
+    (
+        "td-install-consent/src",
+        "recipes/src/recipes/td-install-vm-test.rs",
+    ),
     ("td-install-plan/src", "recipes/src/recipes/td-install.rs"),
     (
         "td-install-plan/src",
@@ -1335,7 +1344,7 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
     // runs THAT binary over a real destination — a link regression and a
     // signature written to the wrong offset are both invisible to host cargo.
     if pattern_matches(
-        "td-install/*|td-install/src/*|td-install-plan/*|td-install-plan/src/*|td-install/Cargo.toml|td-install/Cargo.lock",
+        "td-install/*|td-install/src/*|td-install-consent/*|td-install-consent/src/*|td-install-plan/*|td-install-plan/src/*|td-install/Cargo.toml|td-install/Cargo.lock",
         p,
     ) {
         sel.add_preflight("cargo-test");
@@ -2327,6 +2336,7 @@ const BOOT_CRATES: &[&str] = &[
     "td-firstboot",
     "td-init",
     "td-install",
+    "td-install-consent",
     "td-install-plan",
     "td-install-vm-test",
     "td-json",
@@ -3247,6 +3257,10 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     // assertion is the routing guard for its user-approved wl_shm unsafe exception.
     assert_target!(
         "td-install-plan/src/installation_protocol.rs",
+        "recipe-checks"
+    );
+    assert_target!(
+        "td-install-consent/src/installation_consent.rs",
         "recipe-checks"
     );
     assert_preflight!("td-install/src/main.rs", "cargo-test");
@@ -8142,12 +8156,17 @@ mod tests {
                 "td-util"
             ]
         );
-        // td-authd compiles td-install's consent codec by `#[path]`, and the
-        // installation fixture its three protocol codecs.
+        // The three private channel endpoints compile one codec. The
+        // wizard obtains the public protocol through td-install.
         assert_eq!(
-            readers_of("td-install"),
-            ["td-authd", "td-install-vm-test", "td-setup"]
+            readers_of("td-install-consent"),
+            ["td-authd", "td-install", "td-install-vm-test"]
         );
+        assert_eq!(
+            readers_of("td-install-plan"),
+            ["td-install", "td-install-vm-test"]
+        );
+        assert_eq!(readers_of("td-install"), ["td-setup"]);
         assert!(readers_of("td-review").is_empty(), "{readers:?}");
         // td-mail and td-news take their document pane from td-ui's editor
         // core; td-agent uses the editor file publisher.
@@ -11303,7 +11322,6 @@ mod tests {
                 "td-editor",
                 "td-firstboot",
                 "td-install",
-                "td-install-vm-test",
                 "td-jail",
                 "td-login",
                 "td-mail",
@@ -11345,8 +11363,7 @@ mod tests {
         // compositor source, so td-crypto is not a reader here. The native mail read
         // fixture makes td-mta a reader through td-mail.
         // td-open, which mounts td-secret's descriptor module, adds two;
-        // the installation fixture,
-        // reading td-install's codecs, adds two; td-update adds two, as do
+        // td-update adds two, as do
         // td-ssh, which mounts td-login's sources, and td-ssh-interop, its
         // driver. td-sandbox, td-init and td-sh take their PTY from td-pty,
         // not the toolkit, so neither they nor td-boot and td-kexec, which
@@ -11367,7 +11384,7 @@ mod tests {
         for name in binary_suites {
             assert!(crate_tests(&comp, name).any(|cmd| cmd.ends_with(" --bins")));
         }
-        assert_eq!(comp.len(), 95 + binary_suites.len() + declared, "{comp:?}");
+        assert_eq!(comp.len(), 93 + binary_suites.len() + declared, "{comp:?}");
         // Runtime td-vm/ spellings conservatively connect the same reader set.
         assert_eq!(vm, comp);
         assert_eq!(
@@ -11384,7 +11401,6 @@ mod tests {
                 "td-editor",
                 "td-firstboot",
                 "td-install",
-                "td-install-vm-test",
                 "td-jail",
                 "td-login",
                 "td-mail",
@@ -11417,55 +11433,12 @@ mod tests {
                 "td-widgets"
             ]
         );
-        // td-install's readers include td-authd, so td-boot's protocol
-        // reaches everything that reads td-authd too: td-compositor among
-        // them, and so td-ui and its readers.
+        // td-authd reads the private consent codec independently of the
+        // installer. Changes to the boot protocol reach the installer
+        // and its wizard without bringing in the supervisor's readers.
         assert_eq!(
             names(&one("td-boot/src/protocol.rs")),
-            [
-                "td-agent",
-                "td-authd",
-                "td-boot",
-                "td-compositor",
-                "td-desktop",
-                "td-desktop-peer",
-                "td-dua",
-                "td-editor",
-                "td-firstboot",
-                "td-install",
-                "td-install-vm-test",
-                "td-jail",
-                "td-kexec",
-                "td-login",
-                "td-mail",
-                "td-mixer",
-                "td-mta",
-                "td-mta-pg2db",
-                "td-mta-schema",
-                "td-news",
-                "td-open",
-                "td-pass",
-                "td-pdf-view",
-                "td-photo",
-                "td-pinentry",
-                "td-portal",
-                "td-review",
-                "td-seatd",
-                "td-secret",
-                "td-setup",
-                "td-software",
-                "td-ssh",
-                "td-ssh-interop",
-                "td-taskmgr",
-                "td-term",
-                "td-ui",
-                "td-update",
-                "td-vm",
-                "td-vm-guest",
-                "td-vmm-viewer",
-                "td-web",
-                "td-widgets"
-            ]
+            ["td-boot", "td-install", "td-kexec", "td-setup", "td-update"]
         );
         // The order holds within a narrowed list: the format check, then every
         // test before any clippy, the workspace first.

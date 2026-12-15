@@ -12,7 +12,7 @@ mod admin;
 mod encrypted;
 mod encrypted_boot;
 #[allow(dead_code, reason = "shared codec; this fixture is its consent end")]
-#[path = "../../td-install/src/installation_consent.rs"]
+#[path = "../../td-install-consent/src/installation_consent.rs"]
 mod installation_consent;
 #[allow(dead_code, reason = "shared codec; this fixture is its installer")]
 #[path = "../../td-install-plan/src/installation_plan.rs"]

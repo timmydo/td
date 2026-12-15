@@ -1072,7 +1072,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
         assert!(!disk.contains(forbidden), "disk installation: {forbidden}");
     }
     // The shared codec is data only, pinned as reviewed.
-    let codec = include_str!("../../td-install/src/installation_consent.rs");
+    let codec = include_str!("../../td-install-consent/src/installation_consent.rs");
     assert_eq!(fingerprint(codec), CONSENT_CODEC_FINGERPRINT);
     for forbidden in [
         "unsafe",
@@ -1992,7 +1992,7 @@ const SHARED_HOSTNAME_FINGERPRINT: u64 = 0x49026f28c1db76ec;
 const CACHE_FINGERPRINT: u64 = 0x9088d4cbbbc3ec2d;
 const SOFTWARE_FINGERPRINT: u64 = 0xd11a11dc2d125b1b;
 const LAUNCH_FINGERPRINT: u64 = 0x07d37fc369aaaa6c;
-const MAIN_FINGERPRINT: u64 = 0xb36882b6d1f0d170;
+const MAIN_FINGERPRINT: u64 = 0xb93f88cbd76383db;
 const STDERR_TAIL_FINGERPRINT: u64 = 0xbdb65e9deb0791c8;
 const SESSION_FINGERPRINT: u64 = 0x7e248d866bef1ad4;
 
@@ -2011,4 +2011,4 @@ const SHARED_SAVED_FINGERPRINT: u64 = 0x181983faf45559fa;
 const REVOCATION_FINGERPRINT: u64 = 0x65addeaec2b8d9eb;
 const SHARED_CUTOVER_FINGERPRINT: u64 = 0xe6f67d09736859f4;
 const DISK_INSTALL_FINGERPRINT: u64 = 0x6ee8b576c9138d4d;
-const CONSENT_CODEC_FINGERPRINT: u64 = 0x855c6ad96aa12772;
+const CONSENT_CODEC_FINGERPRINT: u64 = 0x098470e6b8dc5e6c;

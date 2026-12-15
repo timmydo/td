@@ -74,7 +74,7 @@ mod installation_service;
 mod reinstall;
 
 // The service speaks one direction; td-authd's half is unused here.
-#[path = "installation_consent.rs"]
+#[path = "../../td-install-consent/src/installation_consent.rs"]
 #[allow(dead_code)]
 mod installation_consent;
 
@@ -8391,7 +8391,7 @@ mod tests {
         ),
         (
             "installation_consent.rs",
-            include_str!("installation_consent.rs"),
+            include_str!("../../td-install-consent/src/installation_consent.rs"),
             [].as_slice(),
         ),
         ("timezones.rs", include_str!("timezones.rs"), [].as_slice()),

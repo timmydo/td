@@ -53,7 +53,7 @@ mod handoff;
 mod hostname;
 mod inspection;
 #[allow(dead_code, reason = "shared codec; the service sends the other half")]
-#[path = "../../td-install/src/installation_consent.rs"]
+#[path = "../../td-install-consent/src/installation_consent.rs"]
 mod installation_consent;
 mod launch;
 mod login;

@@ -37,8 +37,8 @@ pub fn recipe() -> Recipe {
                 include_str!("../../../td-json/src/string_array.rs"),
             ),
             (
-                "{src}/td-install/src/installation_consent.rs",
-                include_str!("../../../td-install/src/installation_consent.rs"),
+                "{src}/td-install-consent/src/installation_consent.rs",
+                include_str!("../../../td-install-consent/src/installation_consent.rs"),
             ),
             (
                 "{src}/td-install-plan/src/installation_plan.rs",
