@@ -2940,6 +2940,9 @@ an extent the raster refuses keeps the last surface, is reported through
 `notice` and delivers nothing; the extent the surface has delivers
 nothing), cancels a held button, hands the handler the new `Resize` and
 acknowledges. Unchanged and refused sizes also get acknowledged.
+The no_std session cancels a pending paste before delivering a close
+request or focus loss. Seat removal ends the drag and releases the
+clipboard before reporting focus loss.
 The compositor's close request is `Close` to the handler,
 which closes the window by answering `Flow::Quit` or keeps it by
 answering `Flow::Continue`, to ask about what a close would lose, and

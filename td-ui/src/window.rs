@@ -16,7 +16,7 @@
 //! and copies and pastes through the [`Clipboard`] handed it with each
 //! input.
 
-use crate::client::{App, Client, ClipboardEvent, Handled, KeyboardEvent, Tag};
+use crate::client::{App, Client, Handled, KeyboardEvent, Tag};
 use crate::clipboard::{Incoming, Outgoing, PasteError, Text};
 use crate::keys::Help;
 use crate::prose::Faces;
@@ -28,7 +28,7 @@ use crate::wire::Message;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
-use td_widgets::clipboard::{Access, Cancel, Device, StartError, Transfers};
+use td_widgets::clipboard::{Access, Device, StartError, Transfers};
 use td_widgets::session::{Destination, Host, Reader, Session, Themes};
 use td_widgets::window::{Action, Presenter, Submission, Turn, View};
 
@@ -298,11 +298,6 @@ impl<'h, H: Handler> Window<'h, H> {
         }
     }
 
-    fn lose_focus(&mut self) -> Result<()> {
-        let action = self.view.focus(false);
-        self.act(action)
-    }
-
     fn act(&mut self, action: Action<'_>) -> Result<()> {
         self.session().act(action)
     }
@@ -337,32 +332,16 @@ impl<H: Handler> App for Window<'_, H> {
         match self.client.handle(&message, self.clock)? {
             Handled::Bound => self.session().bind()?,
             Handled::Configure { size, serial } => self.session().configure(size, serial)?,
-            // A paste in flight is dropped with the request, as the
-            // editor drops its own: a handler that keeps the window
-            // asks again.
-            Handled::CloseRequested => {
-                self.session().cancel_paste(Cancel::Close);
-                self.session().deliver(Input::Close)?;
-            }
+            Handled::CloseRequested => self.session().close_requested()?,
             Handled::Keyboard(event) => self.keyboard(event)?,
             Handled::Pointer(event) => self.session().pointer(event)?,
             Handled::Clipboard(event) => self.session().clipboard(event),
             // The widget window never asks for the primary selection.
             Handled::Primary(_) => {}
             Handled::Capabilities { keyboard, pointer } => {
-                if !pointer {
-                    self.session().reset_pointer()?;
-                }
-                if !keyboard {
-                    self.lose_focus()?;
-                }
+                self.session().capabilities(keyboard, pointer)?
             }
-            // The client released the data device with the seat.
-            Handled::SeatRemoved => {
-                self.session().reset_pointer()?;
-                self.session().clipboard(ClipboardEvent::Released);
-                self.lose_focus()?;
-            }
+            Handled::SeatRemoved => self.session().seat_removed()?,
             Handled::GlobalRemoved { required: true, .. } => {
                 return Err(td_alloc::string_in(
                     &WINDOW_STORAGE,

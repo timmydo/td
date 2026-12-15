@@ -106,7 +106,7 @@ impl<H: Handler, C: Host> Session<'_, H, C> {
     /// that quit hears nothing more, not even the resize or focus loss
     /// that followed the input it quit on. A clipboard request the
     /// connection refused is the loop's error once the input is handled.
-    pub fn deliver(&mut self, input: Input<'_>) -> Result<()> {
+    fn deliver(&mut self, input: Input<'_>) -> Result<()> {
         self.deliver_with(None, |handler, clipboard| handler.input(input, clipboard))
     }
 
@@ -151,7 +151,35 @@ impl<H: Handler, C: Host> Session<'_, H, C> {
         );
     }
 
-    pub fn cancel_paste(&mut self, reason: Cancel) {
+    /// Keeping the window after a close request requires a fresh paste.
+    pub fn close_requested(&mut self) -> Result<()> {
+        self.cancel_paste(Cancel::Close);
+        self.deliver(Input::Close)
+    }
+
+    pub fn capabilities(&mut self, keyboard: bool, pointer: bool) -> Result<()> {
+        if !pointer {
+            self.reset_pointer()?;
+        }
+        if !keyboard {
+            self.lose_focus()?;
+        }
+        Ok(())
+    }
+
+    /// The client released the data device with the seat.
+    pub fn seat_removed(&mut self) -> Result<()> {
+        self.reset_pointer()?;
+        self.clipboard(ClipboardEvent::Released);
+        self.lose_focus()
+    }
+
+    fn lose_focus(&mut self) -> Result<()> {
+        let action = self.view.focus(false);
+        self.act(action)
+    }
+
+    fn cancel_paste(&mut self, reason: Cancel) {
         self.board
             .cancel_paste(reason, |why| self.handler.notice(why));
     }
@@ -164,7 +192,7 @@ impl<H: Handler, C: Host> Session<'_, H, C> {
         Ok(())
     }
 
-    pub fn reset_pointer(&mut self) -> Result<()> {
+    fn reset_pointer(&mut self) -> Result<()> {
         if self.view.pointer.reset() {
             self.deliver(Input::CancelPointer)?;
         }
@@ -561,6 +589,14 @@ mod tests {
                         .push(if at.is_some() { "hover" } else { "hover ended" })
                 }
                 Input::CancelPointer => self.calls.push("cancel"),
+                Input::Close | Input::Focus(false) => {
+                    assert!(!clipboard.pasting());
+                    self.calls.push(if input == Input::Close {
+                        "close"
+                    } else {
+                        "blur"
+                    });
+                }
                 _ => self.calls.push("input"),
             }
             if self.quit {
@@ -589,6 +625,44 @@ mod tests {
             serial: 3,
             button: 0x110,
             pressed: true,
+        })
+    }
+
+    #[test]
+    fn a_request_to_close_or_a_lost_device_retires_the_paste_before_delivery() -> Result<()> {
+        for seat in [true, false] {
+            run(|window| {
+                let focus = window.view.focus(true);
+                window.act(focus)?;
+                drag(window)?;
+                window.deliver_with(None, |_, clipboard| {
+                    assert_eq!(clipboard.paste(), Ok(()));
+                    Flow::Continue
+                })?;
+                if seat {
+                    window.seat_removed()?;
+                } else {
+                    window.capabilities(false, false)?;
+                }
+                window.seat_removed()?;
+                assert_eq!(
+                    window.handler.calls,
+                    ["input", "input", "cancel", "notice", "blur"]
+                );
+                assert!(!window.view.focused());
+                Ok(())
+            })?;
+        }
+        run(|window| {
+            window.deliver_with(None, |_, clipboard| {
+                assert_eq!(clipboard.paste(), Ok(()));
+                Flow::Continue
+            })?;
+            window.close_requested()?;
+            window.close_requested()?;
+            assert_eq!(window.handler.calls, ["notice", "close", "close"]);
+            assert!(!window.client.closed);
+            Ok(())
         })
     }
 
