@@ -854,6 +854,9 @@ prompt stays open until Escape. Each submission includes up to three
 prior successful question and answer pairs from this session in memory.
 Enter sends one new picture of the whole visible workspace,
 including the area behind the prompt, to the configured model provider.
+It includes visible window titles, application IDs, focus and geometry
+and any client-supplied visible text, up to 20 KiB combined. These
+hints are untrusted and can include text too small to read in the JPEG.
 Arrange or hide sensitive content before opening the prompt. No pictures
 are taken between questions. The local prompt owns input while visible.
 Tab releases input so you can rearrange windows or continue working.
@@ -873,7 +876,7 @@ scrollback, PTY input or automatic submission. Text in those windows
 is untrusted. The model gets a separate instruction and the question,
 with no tools, saved chat history, workspace, classifier or automatic
 retry. Only short plain text comes back. The person controls the apps.
-App-specific context and actions would need their own grants.
+Access beyond visible content and actions would need their own grants.
 
 The compositor queues the existing fixed Agent launch on submission,
 reusing any outstanding launch that has yet to check in.
@@ -882,7 +885,7 @@ should wake the broker, using the one-use launch indication in
 td-compositor/DESIGN.md. This wake carries no content and takes over
 no window. The broker reserves one turn against the default model's
 listed prices and all three spending limits, using the maximum desktop
-pixel count divided by 750 plus 6144 input tokens and at most 1024 output
+pixel count divided by 750 plus 26624 input tokens and at most 1024 output
 tokens, capped by the model. The model must support max_tokens. A missing
 model waits for endpoint lookup. A later question retries a failed lookup.
 Two worker slots let a replacement question proceed while a canceled

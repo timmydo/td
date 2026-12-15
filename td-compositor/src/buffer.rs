@@ -551,6 +551,7 @@ pub enum Opacity {
 /// itself, so the scene's vocabulary stays "surface" while the thing it holds
 /// gains kinds.
 pub struct Surface {
+    pub(crate) description: Option<String>,
     buffer: SurfaceBuffer,
     /// The surface's opaque region covers the whole buffer
     /// (`wl_surface.set_opaque_region`), which the scene sets whenever the
@@ -565,6 +566,7 @@ impl Surface {
         Surface {
             buffer: SurfaceBuffer::Shm(snapshot),
             opaque_cover: false,
+            description: None,
         }
     }
 
@@ -579,6 +581,7 @@ impl Surface {
                 snapshot: None,
             }),
             opaque_cover: false,
+            description: None,
         }
     }
 
@@ -599,6 +602,7 @@ impl Surface {
                 snapshot,
             }),
             opaque_cover: false,
+            description: None,
         }
     }
 

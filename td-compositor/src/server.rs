@@ -57,6 +57,7 @@ const GLOBAL_XDG_EXPORTER: u32 = 9;
 const GLOBAL_XDG_IMPORTER: u32 = 10;
 const GLOBAL_PORTAL_MANAGER: u32 = 11;
 const GLOBAL_LINUX_DMABUF: u32 = 12;
+const VISIBLE_TEXT: (u32, &str, u32) = (13, "td_visible_text_v1", 1);
 const WL_DISPLAY_ERROR_IMPLEMENTATION: u32 = 3;
 /// `zwp_linux_dmabuf_v1.modifier`, the set a version-3 client is told at
 /// bind; version 4 replaces it with feedback.
@@ -648,6 +649,7 @@ struct PendingCommit {
 
 #[derive(Clone)]
 enum Object {
+    VisibleText,
     Display,
     Registry,
     Compositor {
@@ -1051,6 +1053,8 @@ impl Outbound {
 }
 
 struct Client {
+    descriptions: bool,
+    description: Option<(u32, String)>,
     id: u64,
     access: ClientAccess,
     stream: UnixStream,
@@ -2720,7 +2724,15 @@ impl Client {
         keymap: KeymapFile,
     ) -> Result<Client, String> {
         let deadline = WriteDeadline::for_access(ClientAccess::Public);
-        Self::new_with_access(id, stream, runtime, keymap, ClientAccess::Public, deadline)
+        Self::new_with_access(
+            id,
+            stream,
+            runtime,
+            keymap,
+            ClientAccess::Public,
+            false,
+            deadline,
+        )
     }
 
     #[cfg(test)]
@@ -2731,7 +2743,15 @@ impl Client {
         keymap: KeymapFile,
     ) -> Result<Client, String> {
         let deadline = WriteDeadline::for_access(ClientAccess::Portal);
-        Self::new_with_access(id, stream, runtime, keymap, ClientAccess::Portal, deadline)
+        Self::new_with_access(
+            id,
+            stream,
+            runtime,
+            keymap,
+            ClientAccess::Portal,
+            false,
+            deadline,
+        )
     }
 
     fn new_with_access(
@@ -2740,6 +2760,7 @@ impl Client {
         runtime: Arc<Mutex<Runtime>>,
         keymap: KeymapFile,
         access: ClientAccess,
+        protected: bool,
         deadline: WriteDeadline,
     ) -> Result<Client, String> {
         let mut objects = BTreeMap::new();
@@ -2752,7 +2773,7 @@ impl Client {
         let outbound = Outbound::new(writer, deadline)?;
         let resources = Arc::new(ClientResourceHighWater::default());
         resources.observe_objects(objects.len());
-        let dmabuf = {
+        let (dmabuf, descriptions) = {
             let target = (access == ClientAccess::Public)
                 .then(|| crate::quit_target::Target::capture(&stream))
                 .flatten();
@@ -2763,9 +2784,14 @@ impl Client {
             if let Some(target) = target {
                 runtime.set_quit_target(id, target);
             }
-            runtime.dmabuf_feedback()
+            (
+                runtime.dmabuf_feedback(),
+                !protected && access == ClientAccess::Public && runtime.agent_enabled(),
+            )
         };
         Ok(Client {
+            descriptions,
+            description: None,
             id,
             access,
             stream,
@@ -4687,6 +4713,10 @@ impl Client {
             let (name, interface, version) = LINUX_DMABUF_GLOBAL;
             self.global(registry, name, interface, version)?;
         }
+        if self.descriptions {
+            let (name, interface, version) = VISIBLE_TEXT;
+            self.global(registry, name, interface, version)?;
+        }
         if self.access == ClientAccess::Portal {
             let (name, interface, version) = PORTAL_MANAGER_GLOBAL;
             self.global(registry, name, interface, version)?;
@@ -4701,12 +4731,17 @@ impl Client {
         version: u32,
         id: u32,
     ) -> Result<(), String> {
+        let simple = match (name, interface, version) {
+            VISIBLE_TEXT if self.descriptions => Some(Object::VisibleText),
+            (GLOBAL_SUBCOMPOSITOR, "wl_subcompositor", 1) => Some(Object::Subcompositor),
+            _ => None,
+        };
+        if let Some(object) = simple {
+            return self.insert(id, object);
+        }
         match (name, interface) {
             (GLOBAL_COMPOSITOR, "wl_compositor") if (1..=4).contains(&version) => {
                 self.insert(id, Object::Compositor { version })
-            }
-            (GLOBAL_SUBCOMPOSITOR, "wl_subcompositor") if version == 1 => {
-                self.insert(id, Object::Subcompositor)
             }
             (GLOBAL_SHM, "wl_shm") if version == 1 => {
                 self.insert(id, Object::Shm)?;
@@ -6039,6 +6074,7 @@ impl Client {
     }
 
     fn destroy_surface(&mut self, surface: u32, mut state: SurfaceState) -> Result<(), String> {
+        self.description.take_if(|(id, _)| *id == surface);
         self.begin_deferred_outbound()?;
         let shared = Arc::clone(&self.runtime);
         let mut runtime = match shared.lock() {
@@ -6096,6 +6132,7 @@ impl Client {
         runtime: &mut Runtime,
         steps: &mut Vec<CommitStep>,
     ) -> Result<(), String> {
+        let description = self.description.take_if(|(surface, _)| *surface == id);
         let PendingCommit {
             buffer: pending_buffer,
             input_region: pending_input_region,
@@ -6439,7 +6476,11 @@ impl Client {
                         return Err(format!("wl_surface {id} attached nothing"))
                     }
                 };
-                let mut attached = Attached { object, buffer };
+                let mut attached = Attached {
+                    object,
+                    buffer,
+                    description: description.map(|(_, text)| text),
+                };
                 if cursor {
                     SurfaceAction::CursorBuffer { attached, offset }
                 } else if is_popup && popup.is_none() {
@@ -6739,6 +6780,31 @@ impl Client {
                     message.opcode
                 )),
             },
+            Object::VisibleText => {
+                let admission = crate::allocation::Alloc::UNLIMITED;
+                let error = |why| crate::allocation::string_in(&admission, why).unwrap_or_default();
+                if message.opcode != 0 {
+                    return Err(error("unsupported td_visible_text_v1 request"));
+                }
+                let id = args.u32()?;
+                let text = args.string_ref()?;
+                args.finish()?;
+                if text.len() > 4096
+                    || !matches!(
+                        self.objects.get(&id),
+                        Some(Object::Surface(SurfaceState {
+                            role: Some(SurfaceRole::Xdg(_)),
+                            ..
+                        }))
+                    )
+                {
+                    return Err(error("invalid visible text or xdg surface"));
+                }
+                let owned =
+                    crate::allocation::string_in(&admission, text).map_err(|_| String::new())?;
+                self.description = Some((id, owned));
+                Ok(())
+            }
             Object::Compositor { version } => match message.opcode {
                 0 => {
                     let surface = args.u32()?;
@@ -8356,10 +8422,18 @@ fn serve_client_with_access(
     runtime: Arc<Mutex<Runtime>>,
     keymap: KeymapFile,
     access: ClientAccess,
+    protected: bool,
     deadline: WriteDeadline,
 ) -> Result<(), String> {
-    let mut client =
-        Client::new_with_access(id, stream, Arc::clone(&runtime), keymap, access, deadline)?;
+    let mut client = Client::new_with_access(
+        id,
+        stream,
+        Arc::clone(&runtime),
+        keymap,
+        access,
+        protected,
+        deadline,
+    )?;
     let subscription = match runtime.lock() {
         Ok(mut runtime) => match runtime.subscribe(id) {
             Ok(subscription) => subscription,
@@ -8587,7 +8661,15 @@ fn serve_client(
     keymap: KeymapFile,
 ) -> Result<(), String> {
     let deadline = WriteDeadline::for_access(ClientAccess::Public);
-    serve_client_with_access(stream, id, runtime, keymap, ClientAccess::Public, deadline)
+    serve_client_with_access(
+        stream,
+        id,
+        runtime,
+        keymap,
+        ClientAccess::Public,
+        false,
+        deadline,
+    )
 }
 
 fn keymap_directory(path: &Path) -> Result<&Path, String> {
@@ -9113,6 +9195,7 @@ fn accept_clients(
                     Arc::clone(&runtime),
                     keymap,
                     access,
+                    protected,
                     deadline,
                 );
                 if protected {
@@ -11028,6 +11111,7 @@ mod tests {
                 thread_runtime,
                 test_keymap(),
                 ClientAccess::Public,
+                false,
                 deadline,
             )
         });
@@ -15422,6 +15506,50 @@ mod tests {
     }
 
     #[test]
+    fn visible_text_is_optional_and_public_only() {
+        let root = crate::temp_dir::TempDir::new("td-visible-text").unwrap();
+        for (i, (access, protected, enabled)) in [
+            (ClientAccess::Public, false, false),
+            (ClientAccess::Public, false, true),
+            (ClientAccess::Public, true, true),
+            (ClientAccess::Portal, false, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let framebuffer =
+                Framebuffer::test_file(&root.path().join(i.to_string()), 120, 80, 480).unwrap();
+            let runtime = Arc::new(Mutex::new(Runtime::new(framebuffer)));
+            if enabled {
+                runtime.lock().unwrap().enable_agent_capture();
+            }
+            let (server, mut peer) = UnixStream::pair().unwrap();
+            let mut client = Client::new_with_access(
+                89,
+                server,
+                runtime,
+                test_keymap(),
+                access,
+                protected,
+                WriteDeadline::for_access(access),
+            )
+            .unwrap();
+            let expected = i == 1;
+            assert_eq!(
+                advertised_globals(&mut client, &mut peer)
+                    .iter()
+                    .any(|g| g.1 == "td_visible_text_v1"),
+                expected
+            );
+            assert_eq!(
+                client.bind_global(13, "td_visible_text_v1", 1, 77).is_ok(),
+                expected
+            );
+        }
+        root.cleanup().unwrap();
+    }
+
+    #[test]
     fn a_toplevel_reads_only_its_damage() {
         let root = crate::temp_dir::TempDir::new("td-damage-toplevel").unwrap();
         let framebuffer =
@@ -15429,8 +15557,19 @@ mod tests {
         let runtime = Arc::new(Mutex::new(Runtime::new(framebuffer)));
         let (server, mut peer) = UnixStream::pair().unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        runtime.lock().unwrap().enable_agent_capture();
         let mut client = Client::new(88, server, Arc::clone(&runtime), test_keymap()).unwrap();
         install_foreign_toplevel(&mut client, 5, 9, 10, 50);
+        client.bind_global(13, "td_visible_text_v1", 1, 77).unwrap();
+        for (id, opcode, size) in [(5, 0, 4097), (9, 0, 1), (5, 1, 1)] {
+            let mut text = wire::Builder::new();
+            text.u32(id);
+            text.string(&"a".repeat(size)).unwrap();
+            let error = client
+                .dispatch(request(77, opcode, text).unwrap(), &mut VecDeque::new())
+                .unwrap_err();
+            assert!(!error.is_empty() && client.description.is_none());
+        }
         // Two 4x3 XRGB buffers, A at 0 and B at 48.
         let pool: Vec<u8> = (0..96u8).map(|byte| byte.wrapping_mul(11)).collect();
         fs::write(root.path().join("pool"), &pool).unwrap();
@@ -15455,8 +15594,16 @@ mod tests {
             client: 88,
             object: 5,
         };
+        let mut text = wire::Builder::new();
+        text.u32(5);
+        text.string("Codex").unwrap();
+        client
+            .dispatch(request(77, 0, text).unwrap(), &mut VecDeque::new())
+            .unwrap();
         attach_surface(&mut client, 5, 40).unwrap();
+        assert!(!runtime.lock().unwrap().test_context().contains("Codex"));
         commit_surface_request(&mut client, 5);
+        assert!(runtime.lock().unwrap().test_context().contains("Codex"));
         attach_surface(&mut client, 5, 41).unwrap();
         let mut body = wire::Builder::new();
         for value in [2, 0, 2, 2] {
@@ -15473,6 +15620,7 @@ mod tests {
             .unwrap()
             .to_vec();
         assert_eq!(shown, patched(&pool[..48], &pool[48..], 4, &[[2, 0, 4, 2]]));
+        assert!(!runtime.lock().unwrap().test_context().contains("Codex"));
         drop(client);
         root.cleanup().unwrap();
     }
@@ -26239,6 +26387,7 @@ mod tests {
                     worker_runtime,
                     test_keymap(),
                     ClientAccess::Portal,
+                    false,
                     WriteDeadline::for_access(ClientAccess::Portal),
                 )
             }));

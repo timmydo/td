@@ -6442,6 +6442,21 @@ impl Runtime {
         self.agent_capture_enabled = true;
     }
 
+    pub(crate) fn agent_enabled(&self) -> bool {
+        self.agent_capture_enabled
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_context(&self) -> String {
+        self.scene.agent_context(120, 100)
+    }
+
+    pub(crate) fn set_description(&mut self, key: SurfaceKey, text: Option<String>) {
+        if let Some(surface) = self.scene.surface_mut(key) {
+            surface.description = text;
+        }
+    }
+
     fn agent_capture_allowed(&self) -> bool {
         self.agent_capture_enabled
             && !self.resume_withholds()
@@ -6510,6 +6525,7 @@ impl Runtime {
         };
         self.scene
             .render_screenshot(&mut pixels, width, height, width * 4);
+        let context = self.scene.agent_context(width, height);
         let id = self.agent_serial.checked_add(1).ok_or_else(String::new)?;
         self.agent_serial = id;
         // A new submission can reuse an unclaimed wake after Escape.
@@ -6529,6 +6545,7 @@ impl Runtime {
             return Ok(());
         };
         if launched {
+            prompt.context = context;
             prompt.preview(&[]);
             prompt.pending = Some((
                 id,
@@ -6570,13 +6587,19 @@ impl Runtime {
 
     pub(crate) fn take_agent_capture(
         &mut self,
-    ) -> Option<(u64, [u8; 256], Capture, [[u8; 768]; 3])> {
+    ) -> Option<(u64, [u8; 256], Capture, [[u8; 768]; 3], String)> {
         if !self.agent_waiting() {
             return None;
         }
         let p = self.prompt_mut()?;
         let (id, _, pixels) = p.pending.as_mut()?;
-        Some((*id, p.question, pixels.take()?, p.history))
+        Some((
+            *id,
+            p.question,
+            pixels.take()?,
+            p.history,
+            std::mem::take(&mut p.context),
+        ))
     }
 
     pub(crate) fn agent_live(&mut self, id: u64) -> bool {
@@ -10662,6 +10685,11 @@ mod tests {
         let (launcher, queue) = crate::authority::Queued::launcher();
         rt.set_desktop_launcher(Some(launcher.desktop_programs()));
         rt.enable_agent_capture();
+        let key = SurfaceKey {
+            client: 1,
+            object: 10,
+        };
+        rt.set_title(key, "Firefox".into()).unwrap();
         let mut public = vec![0; 120 * 80 * 4];
         rt.scene.render_screenshot(&mut public, 120, 80, 480);
         assert!(rt.screenshot(ScreenshotAction::Ask).unwrap());
@@ -10685,12 +10713,16 @@ mod tests {
             response
         };
         assert_eq!(fetch(1), [1]);
-        let response = fetch(5);
+        let response = fetch(8);
         assert_eq!(response[8], b'a');
-        assert_eq!(&response[2568..2572], &120u32.to_be_bytes());
-        assert_eq!(&response[2572..2576], &80u32.to_be_bytes());
+        let end = 2572 + u32::from_be_bytes(response[2568..2572].try_into().unwrap()) as usize;
+        assert!(std::str::from_utf8(&response[2572..end])
+            .unwrap()
+            .contains("Firefox"));
+        assert_eq!(&response[end..end + 4], &120u32.to_be_bytes());
+        assert_eq!(&response[end + 4..end + 8], &80u32.to_be_bytes());
         assert_eq!(
-            &response[2576..],
+            &response[end + 8..],
             public
                 .as_chunks::<4>()
                 .0
@@ -10699,7 +10731,7 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert_eq!(fetch(1), [0]);
-        assert!(fetch(5).is_empty());
+        assert!(fetch(8).is_empty());
         let id = u64::from_be_bytes(response[..8].try_into().unwrap());
         let (server, mut client) = UnixStream::pair().unwrap();
         client.write_all(&[7]).unwrap();
@@ -10817,7 +10849,7 @@ mod tests {
             queue.program(),
             Some(crate::authority::Program::Agent)
         ));
-        let (id, question, frame, _) = rt.take_agent_capture().unwrap();
+        let (id, question, frame, _, _) = rt.take_agent_capture().unwrap();
         assert_eq!(&question[..2], b"cs");
         assert!(frame.pixels == base.pixels);
         assert!(rt.keyboard_snapshot().keys.is_empty());

@@ -753,11 +753,11 @@ has no capture or input operation. Each connection sends one opcode byte.
 All integers are big endian. After a fixed Agent launch, 1 consumes a
 ten-second launch indication and returns one byte (0 ordinary window,
 1 wake broker, 2 canceled). A simultaneous ordinary launch can consume
-the indication. Opcode 5 collects a live submission once or gets EOF.
+the indication. Opcode 8 collects a live submission once or gets EOF.
 The response holds a u64 request number, 256 zero-padded question bytes,
 three prior question and answer pairs of 256 and 512 zero-padded bytes
-each in chronological order, unused pairs first, then
-u32 width and height and packed RGB. Opcode 4 with that number checks
+each in chronological order, unused pairs first, a u32 byte length
+and up to 20480 bytes of UTF-8 window context, then u32 width and height and packed RGB. Opcode 4 with that number checks
 that the collected request is still active before dispatch, returning
 one byte, 1 or 0. Opcode 3 takes the number and 512 zero-padded answer
 bytes. Opcode 6 carries a failure in that format and leaves history
@@ -1596,8 +1596,25 @@ simpledrm, fbdev with no card, the headless compositor — it is neither
 advertised nor bindable and clients use `wl_shm`.
 `dmabuf_is_advertised_only_with_a_render_node` pins both halves.
 
-The private listener serves the same globals, the conditional one
-included, followed by the private-only
+Installed public connections with desktop questions enabled also
+advertise td_visible_text_v1 v1. Protected connections never advertise
+or bind it. Request 0 takes the client's xdg
+wl_surface and a UTF-8 string of up to 4096 bytes. Only the latest
+description on the connection waits for that surface's next commit.
+It travels with the attached buffer through coalescing. A new tile
+buffer without a description clears the old one. The compositor holds
+the text alongside the surface while it lives, including outside a
+question session. Only Enter takes window context for td-agent, in
+the same scene as the screenshot. It lists visible tiles, focused
+first, including geometry, application ID and title. Only uncropped,
+unclipped single-layer SHM tiles contribute extra text. A dmabuf can
+still show an earlier frame while its copy is pending. A visible popup
+suppresses all detailed text. All client-supplied fields are untrusted.
+No client can query another
+client's description.
+
+The private listener serves the ten globals and conditional dmabuf,
+followed by the private-only
 `td_portal_manager_v1` v2, which binds at that version only: the portal ships
 with the compositor. Before a private connection consumes either of its
 reserved slots, the accept loop reads one exact 12-byte `SO_PEERCRED` result

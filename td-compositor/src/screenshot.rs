@@ -123,6 +123,7 @@ pub(crate) struct Prompt {
     pub pending: Option<(u64, Instant, Option<Capture>)>,
     answer: [u8; 512],
     pub history: [[u8; 768]; 3],
+    pub context: String,
     pub paused: bool,
     pub copied: Option<bool>,
     pub success: bool,
@@ -135,6 +136,7 @@ impl Prompt {
             pending: None,
             answer: [0; 512],
             history: [[0; 768]; 3],
+            context: String::new(),
             paused: false,
             copied: None,
             success: false,
@@ -186,6 +188,7 @@ impl Prompt {
         self.copied = None;
         self.success = false;
         self.pending = None;
+        self.context = String::new();
         self.question.fill(0);
         self.preview(answer);
     }
@@ -263,7 +266,7 @@ impl Prompt {
             if self.pending.is_some() {
                 "TD-AGENT   Waiting for answer..."
             } else {
-                "TD-AGENT   Enter sends entire desktop and recent chat to model"
+                "TD-AGENT   Enter sends desktop, window text and recent chat to model"
             },
             accent,
         );
@@ -446,7 +449,7 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
             let launch = runtime.lock().map_err(|_| String::new())?.agent_launch();
             return crate::control::write_answer(&mut stream, &[launch], deadline);
         }
-        [5] => {}
+        [8] => {}
         [3] | [4] | [6] | [7] => {
             let mut id = [0; 8];
             stream.read_exact(&mut id).map_err(|_| String::new())?;
@@ -487,7 +490,7 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
         }
         _ => return Ok(()),
     }
-    let Some((id, question, capture, history)) = runtime
+    let Some((id, question, capture, history, context)) = runtime
         .lock()
         .map_err(|_| String::new())?
         .take_agent_capture()
@@ -497,6 +500,8 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
     crate::control::write_answer(&mut stream, &id.to_be_bytes(), deadline)?;
     crate::control::write_answer(&mut stream, &question, deadline)?;
     crate::control::write_answer(&mut stream, history.as_flattened(), deadline)?;
+    crate::control::write_answer(&mut stream, &(context.len() as u32).to_be_bytes(), deadline)?;
+    crate::control::write_answer(&mut stream, context.as_bytes(), deadline)?;
     let (width, height) = (capture.width, capture.height);
     let pixels = capture.into_rgb()?;
     crate::control::write_answer(&mut stream, &(width as u32).to_be_bytes(), deadline)?;

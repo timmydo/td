@@ -34,8 +34,8 @@ pub(crate) struct Target {
 
 /// A client buffer a step places, addressed by the object id the client
 /// attached it as.
-#[derive(Clone)]
 pub(crate) struct Attached {
+    pub(crate) description: Option<String>,
     pub(crate) object: u32,
     pub(crate) buffer: AttachedBuffer,
 }
@@ -427,13 +427,14 @@ fn apply_surface(
             }
         }
         SurfaceAction::TileBuffer {
-            attached,
+            mut attached,
             damage,
             input_region,
             geometry,
         } => {
             let contents = attached.contents(&damage, runtime, key)?;
             runtime.apply_contents(key, Some(contents), Some(input_region), geometry)?;
+            runtime.set_description(key, attached.description.take());
             give_back(&attached, sink)?;
         }
         SurfaceAction::TileState {
@@ -1015,6 +1016,7 @@ mod tests {
 
     fn dmabuf(object: u32) -> Attached {
         Attached {
+            description: None,
             object,
             buffer: AttachedBuffer::Dmabuf {
                 serial: u64::from(object),

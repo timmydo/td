@@ -4081,6 +4081,79 @@ impl Scene {
         launcher.paint(frame, width, height, width * 4, &self.text);
     }
 
+    /// Use the same placements as the screenshot, with the focused tile first.
+    pub(crate) fn agent_context(&self, width: usize, height: usize) -> String {
+        let placements = self.tiled_placements(width, height);
+        let mut text = String::new();
+        let admission = crate::allocation::Alloc::UNLIMITED;
+        let clear = !self
+            .popups
+            .keys()
+            .any(|key| self.popup_rect(*key, &placements).is_some());
+        for tile in placements
+            .iter()
+            .filter(|p| p.focused)
+            .chain(placements.iter().filter(|p| !p.focused))
+        {
+            let r = tile.rect;
+            if !tile.visible || r.width == 0 || r.height == 0 {
+                continue;
+            }
+            let key = tile.key;
+            let Some(surface) = self.surfaces.get(&key) else {
+                continue;
+            };
+            let before = text.len();
+            let app = self.app_id(key).unwrap_or_default();
+            let title = self.title(key).unwrap_or_default();
+            if crate::allocation::write_fmt_in(
+                &admission,
+                &mut text,
+                format_args!(
+                    "\nWindow x={} y={} width={} height={} focused={} app={:?} title={:?}\n",
+                    r.x,
+                    r.y,
+                    r.width,
+                    r.height,
+                    tile.focused,
+                    app.get(..app.floor_char_boundary(128)).unwrap_or_default(),
+                    title
+                        .get(..title.floor_char_boundary(256))
+                        .unwrap_or_default()
+                ),
+            )
+            .is_err()
+            {
+                break;
+            }
+            if text.len() > 20480 {
+                text.truncate(before);
+                break;
+            }
+            if let Some(content) = surface.description.as_ref().filter(|content| {
+                clear
+                    && text.len() + content.len() <= 20480
+                    && surface.width() <= r.width
+                    && surface.height() <= r.height
+                    // A dmabuf may still show the previous buffer's snapshot.
+                    && !surface.is_dmabuf()
+                    && self.crop_of(key, surface) == Crop::whole(surface)
+                    && {
+                        let mut single = true;
+                        self.visit_surface_layers(key, ImageRect::tile(r), &mut |layer| {
+                            single &= layer.key == key
+                        });
+                        single
+                    }
+            }) {
+                if crate::allocation::push_str_in(&admission, &mut text, content).is_err() {
+                    break;
+                }
+            }
+        }
+        text
+    }
+
     /// What a screenshot shows: the ordinary render without the cursor or
     /// any compositor overlay, which are the moment's furniture rather
     /// than the screen's content. Never the private screens, whose pixels
@@ -8450,6 +8523,83 @@ mod tests {
         assert_eq!(scene.layout.placements(100, 100, 0, 0).len(), 1);
         assert_eq!(scene.surface_charge.host_bytes(), 16);
         assert!(scene.layout.check_invariants().is_ok());
+    }
+
+    #[test]
+    fn agent_context_withholds_overlaid_and_asynchronous_text() {
+        let mut scene = Scene::new();
+        let key = popup_key(9);
+        let mut tile = surface(WINDOW, 100, 100);
+        tile.description = Some("Visible".into());
+        scene.commit(key, tile).unwrap();
+        assert!(scene.agent_context(800, 600).contains("Visible"));
+        let menu = popup_key(20);
+        scene
+            .commit_popup(menu, surface(MENU, 10, 10), placed(key, 5, 7, 10))
+            .unwrap();
+        assert!(!scene.agent_context(800, 600).contains("Visible"));
+        scene.unmap_popup(menu);
+        assert!(scene.agent_context(800, 600).contains("Visible"));
+        let child = popup_key(21);
+        scene
+            .commit_subsurface(child, surface(MENU, 10, 10))
+            .unwrap();
+        scene.associate_subsurface(child, key, 2, 3);
+        scene.stack_subsurfaces(key, vec![None, Some(child)]);
+        assert!(!scene.agent_context(800, 600).contains("Visible"));
+        scene.remove_subsurface(child);
+        assert!(scene.agent_context(800, 600).contains("Visible"));
+
+        let mut buffer = Surface::dmabuf_for_test(100, 100, 40000);
+        buffer.description = Some("New text".into());
+        scene.commit(key, buffer).unwrap();
+        assert!(!scene.agent_context(800, 600).contains("New text"));
+        let (slot, bytes) = scene
+            .surface_mut(key)
+            .unwrap()
+            .snapshot_target(100, 100)
+            .unwrap();
+        *slot = Some(vec![1; bytes]);
+        assert!(!scene.agent_context(800, 600).contains("New text"));
+    }
+
+    #[test]
+    fn agent_context_follows_visible_workspace_and_geometry() {
+        let mut scene = Scene::new();
+        let first = SurfaceKey {
+            client: 1,
+            object: 1,
+        };
+        let second = SurfaceKey {
+            client: 1,
+            object: 2,
+        };
+        for (key, name) in [(first, "Mail"), (second, "News")] {
+            let mut pixels = surface([1, 2, 3, 0], 100, 100);
+            pixels.description = Some(format!("{name} body"));
+            scene.commit(key, pixels).unwrap();
+            scene.set_title(key, name.into());
+        }
+        let context = scene.agent_context(800, 600);
+        assert!(context.starts_with("\nWindow x="));
+        assert!(context.contains("focused=true"));
+        assert!(context.contains("News body") && context.contains("Mail body"));
+        let small = scene.agent_context(110, 125);
+        assert!(!small.contains("Mail body") && !small.contains("News body"));
+        scene.command(Command::MoveToWorkspace(2));
+        scene.command(Command::SwitchWorkspace(1));
+        let context = scene.agent_context(800, 600);
+        assert!(context.contains("Mail body") && !context.contains("News"));
+        scene.set_window_geometry(
+            first,
+            Some(WindowGeometry {
+                x: 0,
+                y: 0,
+                width: 50,
+                height: 50,
+            }),
+        );
+        assert!(!scene.agent_context(800, 600).contains("Mail body"));
     }
 
     #[test]

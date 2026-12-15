@@ -66,7 +66,8 @@ application focus are shared with an unlocked console.
 
 With the viewer focused, F7 opens a compact td-agent prompt on a
 supporting host. Type a question and press Enter to send the current
-remote workspace to the remote account's configured model. Escape
+remote workspace, window details and visible text to the remote
+account's configured model. Escape
 ends the session and clears its three exchanges of text context. Tab
 pauses the prompt to work in other apps. F7 resumes and Ctrl+C copies
 the answer to the remote clipboard. F7 uses ordinary viewer key events and the answer
