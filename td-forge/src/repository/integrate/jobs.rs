@@ -188,7 +188,7 @@ fn claim(
             prerequisite,
         };
         let input = if let Some(program) = program {
-            match Ticket::load(admission, path, &prepared.ticket, |_, _, _, _| Ok(())) {
+            match Ticket::load(admission, path, &prepared.ticket, |_, _, _, _, _| Ok(())) {
                 Ok((ticket, selected, ())) => {
                     Some((program, bridge::prepare(admission, ticket, selected)?))
                 }

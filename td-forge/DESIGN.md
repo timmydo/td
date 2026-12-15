@@ -1416,6 +1416,13 @@ approval evidence, landing generation if any and browser decisions.
 Link this read-only view from the review, receipt and stale responses.
 Keep it usable after a check retry, new push or completed landing.
 
+For each attempt in the live review or the approval record, look up
+the scheduled job by revision, check key and exact attempt number in
+the same snapshot. Show its ID, original main, result and tree. Link
+to the original ticket when it differs and label a reused pass. A
+manual attempt has no recorded job. A claim records its inputs even
+if the operator later records the result manually.
+
 Local CLI actions do not create web history. After a lost response
 inspect status and history before retrying.
 

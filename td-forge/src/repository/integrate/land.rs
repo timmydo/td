@@ -91,7 +91,7 @@ pub(super) fn run(
     actor: Option<&str>,
 ) -> Result<(), Failure> {
     let (ticket, selected, pass) =
-        Ticket::load(admission, path, token, |db, revision, context, split| {
+        Ticket::load(admission, path, token, |db, _, revision, context, split| {
             Checks::read(db, revision, &context, token, split)?
                 .accepted()
                 .ok_or_else(|| refs::Error::Stale.into())

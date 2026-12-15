@@ -415,6 +415,12 @@ command complete_check(job bytes(32), epoch bytes(16), verdict text(4), proof by
         where revision = j.revision and context = j.context and attempt = j.attempt;
 }
 
+query job_origin(revision u64, context bytes(32), attempt u64) for forge {
+    select j.job, j.ticket, c.against, c.result, c.tree from check_jobs as j
+        join candidates as c using by_ticket on c.ticket = j.ticket
+    where j.revision = $revision and j.context = $context and j.attempt = $attempt
+}
+
 query job_log(revision u64, context bytes(32), after u64) for forge {
     select j.attempt, j.job, j.ticket, j.stage, a.state, a.evidence from check_jobs as j
         join attempts as a on a.revision = j.revision and a.context = j.context and a.attempt = j.attempt

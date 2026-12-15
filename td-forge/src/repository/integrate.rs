@@ -204,7 +204,8 @@ pub(crate) fn run(
             return Err(Failure::Usage);
         };
         let ticket = checks::digest(arg(&raw)?)?;
-        let (ticket, selected, ()) = Ticket::load(admission, path, &ticket, |_, _, _, _| Ok(()))?;
+        let (ticket, selected, ()) =
+            Ticket::load(admission, path, &ticket, |_, _, _, _, _| Ok(()))?;
         return ticket.inspect(admission, selected, command, out);
     }
     if matches!(command, "approve" | "candidate-status") {
@@ -766,7 +767,7 @@ impl Ticket {
         admission: &impl Reservations,
         path: &Path,
         ticket: &[u8; 32],
-        check: impl FnOnce(&mut Db<'_>, u64, [u8; 32], bool) -> Result<T, Failure>,
+        check: impl FnOnce(&mut Db<'_>, Format, u64, [u8; 32], bool) -> Result<T, Failure>,
     ) -> Result<(Self, Selected, T), Failure> {
         connect(|db| {
             let objects = Objects::open(path, &db.ready.store_id, false)?;
@@ -810,7 +811,7 @@ impl Ticket {
                         submission,
                         target,
                     },
-                    check(db, revision, context, split)?,
+                    check(db, format, revision, context, split)?,
                 ))
             })
         })

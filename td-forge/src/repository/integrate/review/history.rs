@@ -95,9 +95,22 @@ fn render(
     page.text("<h2>Approval record</h2>")?;
     if let Some(a) = checks.approval {
         page.text("<p>Approved using these check results.</p>")?;
+        let (format, _) = super::current(db)?;
         evidence(page, "Full check", a.full)?;
+        origin::show(
+            page,
+            token,
+            origin::read(db, format, revision, &context, a.full.attempt)?,
+            true,
+        )?;
         if let Some(r) = a.record {
             evidence(page, "Result check", r)?;
+            origin::show(
+                page,
+                token,
+                origin::read(db, format, revision, token, r.attempt)?,
+                true,
+            )?;
         }
     } else {
         page.text("<p>No approval recorded.</p>")?;

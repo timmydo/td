@@ -5,6 +5,7 @@ pub(super) use actions::{audit, commit};
 mod diff;
 mod history;
 mod lines;
+mod origin;
 use crate::html::{Page, Render};
 use std::env;
 use td_git::pack::Error;
@@ -247,6 +248,8 @@ fn check_info(
     heading: &str,
     check: &Check,
     key: &[u8; 32],
+    token: &[u8; 32],
+    source: Option<origin::Origin>,
 ) -> Render {
     let state = if check.state == "pass" {
         "Passed"
@@ -258,6 +261,9 @@ fn check_info(
         "<details><summary>Check key</summary><code>{}</code></details>",
         Id::Sha256(*key)
     ))?;
+    if check.attempt > 0 {
+        origin::show(page, token, source, check.state == "pass")?;
+    }
     if let Some(evidence) = check.evidence {
         page.markup(format_args!(
             "<p>Evidence <code>{}</code></p>",
@@ -273,20 +279,32 @@ fn detail(
     token: &[u8; 32],
     choice: Option<diff::FileChoice>,
 ) -> Result<(), Failure> {
-    let (ticket, selected, (revision, context, checks, state, policy)) = Ticket::load(
-        page.admission,
-        path,
-        token,
-        |db, revision, context, split| {
-            let checks = Checks::read(db, revision, &context, token, split)?;
-            let state = classify(db, token, true, &checks)?;
-            if matches!(state, "stale" | "landed") {
-                return Err(refs::Error::Stale.into());
-            }
-            let policy = policy(db)?.ok_or_else(invalid)?;
-            Ok((revision, context, checks, state, policy))
-        },
-    )?;
+    let (ticket, selected, (revision, context, checks, state, policy, full_origin, record_origin)) =
+        Ticket::load(
+            page.admission,
+            path,
+            token,
+            |db, format, revision, context, split| {
+                let checks = Checks::read(db, revision, &context, token, split)?;
+                let state = classify(db, token, true, &checks)?;
+                if matches!(state, "stale" | "landed") {
+                    return Err(refs::Error::Stale.into());
+                }
+                let policy = policy(db)?.ok_or_else(invalid)?;
+                if choice.is_some() {
+                    return Ok((revision, context, checks, state, policy, None, None));
+                }
+                let full = origin::read(db, format, revision, &context, checks.full.attempt)?;
+                let record = origin::read(
+                    db,
+                    format,
+                    revision,
+                    token,
+                    checks.record.as_ref().map_or(0, |c| c.attempt),
+                )?;
+                Ok((revision, context, checks, state, policy, full, record))
+            },
+        )?;
     page.text("<h1>")?;
     page.review_text(ticket.topic.as_bytes(), false)?;
     page.text("</h1>")?;
@@ -322,9 +340,11 @@ fn detail(
         },
         &checks.full,
         &context,
+        token,
+        full_origin,
     )?;
     if let Some(record) = &checks.record {
-        check_info(page, "Result check", record, token)?;
+        check_info(page, "Result check", record, token, token, record_origin)?;
     }
     diff::render(page, &ticket, selected, Id::Sha256(*token), None)?;
     actions::buttons(page, token, ticket.result, state, &checks)?;

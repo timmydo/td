@@ -997,3 +997,72 @@ fn polling_retains_only_current_blockers() {
     f.submit("new");
     assert!(!review::view(&f, "").contains("Merge conflict"));
 }
+
+#[test]
+#[ignore = "requires host Git"]
+fn browser_distinguishes_reused_check_inputs_from_the_current_result() {
+    for format in ["sha1", "sha256"] {
+        let (f, base) = start(format, "split");
+        let tip = f.submit("one");
+        let pin = format!("3:{tip}");
+        let p = prepare(&f, &pin, &base, &tip, "0");
+        let full = claim(&f, &p, "full");
+        let running = review::view(&f, &format!("ticket={}", p.ticket));
+        assert!(running.contains(&full) && !running.contains("Reused"));
+        let onto = advance_main(&f, &base, 5);
+        f.run(PREPARE);
+        let q = latest(&f, &pin);
+        assert_ne!(p.tip, q.tip);
+        let page = review::view(&f, &format!("ticket={}", q.ticket));
+        assert!(page.contains("Check started for another ticket") && !page.contains("Reused"));
+        f.run(&[
+            "finish-check",
+            "repo",
+            TOPIC,
+            &pin,
+            &p.context,
+            "1",
+            "pass",
+            EVIDENCE,
+        ]);
+        let log = f.run(&["candidate-log", "repo", TOPIC, &pin]);
+        let trees: Vec<_> = log
+            .lines()
+            .map(|l| l.split_ascii_whitespace().nth(6).unwrap())
+            .collect();
+        let [first, second]: [&str; 2] = trees.try_into().unwrap();
+        assert_ne!(first, second);
+        let record = claim(&f, &q, "record");
+        f.run(&["complete-check", "repo", &record, "pass", EVIDENCE]);
+        let check = |page: &str| {
+            assert!(page.contains(&full) && page.contains(&record));
+            assert!(page.contains(&format!("?history={}", p.ticket)));
+            assert_eq!(page.matches("Reused").count(), 1);
+            let mut blocks = page.split("<summary>Job inputs</summary>").skip(1);
+            for values in [
+                [&full, &base, &p.tip, first],
+                [&record, &onto, &q.tip, second],
+            ] {
+                let (inputs, _) = blocks.next().unwrap().split_once("</details>").unwrap();
+                for value in values {
+                    assert!(inputs.contains(value));
+                }
+            }
+            assert!(blocks.next().is_none());
+        };
+        check(&review::view(&f, &format!("ticket={}", q.ticket)));
+        f.run(&[
+            "approve", "repo", &q.ticket, &q.tip, "1", EVIDENCE, "1", EVIDENCE,
+        ]);
+        p.pass(&f, &pin, 1);
+        check(&review::view(&f, &format!("history={}", q.ticket)));
+        f.run(PREPARE);
+        let r = latest(&f, &pin);
+        let now = review::view(&f, &format!("ticket={}", r.ticket));
+        assert!(
+            now.matches("Manual attempt").count() == 1
+                && !now.contains(&full)
+                && !now.contains(&record)
+        );
+    }
+}
