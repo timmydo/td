@@ -17,7 +17,7 @@ use td_ui::{CELL_HEIGHT, CELL_WIDTH};
 use crate::grants::{self, Access, Grant};
 use crate::registry::Application;
 use crate::snapshot::{
-    Failure, Operation, Part, Progress, Record, Snapshot, Stage, ViewCache as CacheStatus,
+    Failure, Operation, Part, Progress, Record, Snapshot, Stage,
     ViewGeneration as GenerationStatus, ViewStatus as Status,
 };
 use crate::worker::{Job, Reply};
@@ -30,37 +30,8 @@ const LIST_ROWS: usize = 6;
 /// A detail line's step below the last, in font pixels.
 const LINE_STEP: usize = CELL_HEIGHT + 4;
 
-/// What the selected application offers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Action {
-    Launch,
-    Install,
-    Update,
-    Remove,
-    DeleteData,
-}
-
-impl Action {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Launch => "Launch",
-            Self::Install => "Install",
-            Self::Update => "Check now",
-            Self::Remove => "Remove",
-            Self::DeleteData => "Delete data",
-        }
-    }
-
-    fn operation(self) -> Option<Operation> {
-        match self {
-            Self::Launch => None,
-            Self::Install => Some(Operation::Install),
-            Self::Update => Some(Operation::Update),
-            Self::Remove => Some(Operation::Remove),
-            Self::DeleteData => Some(Operation::DeleteData),
-        }
-    }
-}
+use td_software_model::policy::Policy;
+pub use td_software_model::policy::{Action, Standing};
 
 /// What the folders panel offers (DESIGN.md §4.3).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -195,21 +166,6 @@ pub const KEYS: &[(&str, &str)] = &[
 ];
 const KEYS_TITLE: &str = "Software";
 
-/// How the selected application stands, as its status says.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Standing {
-    /// No status has been read yet.
-    Unknown,
-    /// The image ships it; it updates with the system.
-    BuiltIn,
-    NotInstalled,
-    /// Installed; `stale` when the deployment changed what it is admitted
-    /// under, so a launch revalidates it.
-    Installed {
-        stale: bool,
-    },
-}
-
 /// Presentation growth refuses to an empty line, without allocating an error.
 fn display_text(admission: &td_alloc::Alloc, args: std::fmt::Arguments<'_>) -> String {
     td_alloc::format_in(admission, args).unwrap_or_default()
@@ -243,117 +199,14 @@ struct Entry {
 }
 
 impl Entry {
-    fn standing(&self) -> Standing {
-        if self.application.flathub.is_none() {
-            return Standing::BuiltIn;
+    fn policy(&self) -> Policy<'_> {
+        Policy {
+            application: &self.application,
+            known: self.known.as_ref(),
+            snapshot: self.snapshot.as_ref(),
+            pending: self.pending,
+            unreachable: self.error.is_some(),
         }
-        let Some(status) = &self.known else {
-            return Standing::Unknown;
-        };
-        match &status.cache {
-            None => Standing::BuiltIn,
-            Some(cache) => match &cache.current {
-                None => Standing::NotInstalled,
-                Some(current) => Standing::Installed {
-                    stale: !current.serves,
-                },
-            },
-        }
-    }
-
-    /// The cache as root last read it.
-    fn cache(&self) -> Option<&CacheStatus> {
-        self.known.as_ref()?.cache.as_ref()
-    }
-
-    /// Whether root's every read so far failed: a damaged cache, which
-    /// `remove` clears.
-    fn unreadable(&self) -> bool {
-        self.known.is_none()
-            && self
-                .snapshot
-                .as_ref()
-                .is_some_and(|snapshot| matches!(snapshot.record, Record::Failed))
-    }
-
-    /// What runs on it: an operation asked for, root's, or another
-    /// path's writer.
-    fn running(&self) -> Option<Option<Operation>> {
-        if let Some(pending) = self.pending {
-            return Some(Some(pending));
-        }
-        let snapshot = self.snapshot.as_ref()?;
-        if let Some(operation) = snapshot.operation {
-            return Some(Some(operation));
-        }
-        snapshot.busy().then_some(None)
-    }
-
-    /// Whether its actions wait: something writes the cache, or root's
-    /// record predates the operation that just ended.
-    fn busy(&self) -> bool {
-        self.running().is_some()
-            || self
-                .snapshot
-                .as_ref()
-                .is_some_and(|snapshot| matches!(snapshot.record, Record::Older(_)))
-    }
-
-    fn actions(&self) -> impl Iterator<Item = (Action, bool)> {
-        let busy = self.busy();
-        let runtime = self.application.is_runtime();
-        let choices = match self.standing() {
-            Standing::Unknown if self.unreadable() => [Some((Action::Remove, !busy)), None, None],
-            Standing::Unknown | Standing::BuiltIn => [None; 3],
-            Standing::NotInstalled => {
-                let removed = self.cache().is_some_and(|cache| {
-                    cache.previous.is_none() && (cache.checked.is_some() || cache.refused.is_some())
-                });
-                [
-                    Some((Action::Install, !busy)),
-                    (removed && !runtime).then_some((Action::DeleteData, !busy)),
-                    None,
-                ]
-            }
-            Standing::Installed { .. } => {
-                let removing = matches!(self.running(), Some(Some(Operation::Remove)));
-                [
-                    (!runtime).then_some((Action::Launch, !removing)),
-                    Some((Action::Update, !busy)),
-                    Some((Action::Remove, !busy)),
-                ]
-            }
-        };
-        choices.into_iter().flatten()
-    }
-
-    /// The list's right column.
-    fn meta(&self) -> &'static str {
-        if self.error.is_some() {
-            return "unreachable";
-        }
-        match self.running() {
-            Some(Some(Operation::Install)) => return "installing",
-            Some(Some(Operation::Update)) => return "checking",
-            Some(Some(Operation::Remove)) => return "removing",
-            Some(Some(Operation::DeleteData)) => return "deleting data",
-            Some(None) => return "busy",
-            None => {}
-        }
-        match self.standing() {
-            Standing::Unknown if self.unreadable() => "unreadable",
-            Standing::Unknown => "...",
-            Standing::BuiltIn => "built in",
-            Standing::NotInstalled => "not installed",
-            Standing::Installed { stale: true } => "needs checking",
-            Standing::Installed { stale: false } => "installed",
-        }
-    }
-
-    /// What changes the dialog's question: its standing and whether it
-    /// is busy.
-    fn key(&self) -> (Standing, bool) {
-        (self.standing(), self.busy())
     }
 }
 
@@ -496,17 +349,20 @@ impl App {
     }
     /// The selected application's standing.
     pub fn standing(&self) -> Option<Standing> {
-        Some(self.entries.get(self.selected)?.standing())
+        Some(self.entries.get(self.selected)?.policy().standing())
     }
     /// The list's right column for each application.
     pub fn metas(&self) -> Vec<&'static str> {
-        self.entries.iter().map(Entry::meta).collect()
+        self.entries
+            .iter()
+            .map(|entry| entry.policy().meta())
+            .collect()
     }
     /// The selected application's actions and whether each is enabled.
     pub fn actions(&self) -> Vec<(Action, bool)> {
         let mut choices = Vec::new();
         if let Some(entry) = self.entries.get(self.selected) {
-            for choice in entry.actions() {
+            for choice in entry.policy().actions() {
                 if td_alloc::push_in(&self.admission, &mut choices, choice).is_err() {
                     return Vec::new();
                 }
@@ -552,7 +408,7 @@ impl App {
         if self
             .entries
             .iter()
-            .any(|entry| entry.busy() || entry.asking)
+            .any(|entry| entry.policy().busy() || entry.asking)
             || self.folders.as_ref().is_some_and(Folders::busy)
         {
             100
@@ -593,7 +449,7 @@ impl App {
         let mut runtimes = [false; td_software_model::FLATHUB_RUNTIMES.len()];
         for entry in &self.entries {
             if matches!(
-                entry.running(),
+                entry.policy().running(),
                 Some(Some(Operation::Install | Operation::Update))
             ) {
                 if let Some(source) = td_software_model::flathub_source(&entry.application.name) {
@@ -636,7 +492,10 @@ impl App {
 
     pub fn reply(&mut self, reply: Reply) {
         self.redraw = true;
-        let before = self.entries.get(self.selected).map(Entry::key);
+        let before = self
+            .entries
+            .get(self.selected)
+            .map(|entry| entry.policy().key());
         match reply {
             Reply::Status(name, result) => self.status(&name, *result),
             Reply::Operation(operation, name, result) => {
@@ -682,7 +541,12 @@ impl App {
             Reply::Grants(name, result) => self.listed(&name, result),
             Reply::Changed(name, result) => self.changed(&name, result),
         }
-        if self.entries.get(self.selected).map(Entry::key) != before {
+        if self
+            .entries
+            .get(self.selected)
+            .map(|entry| entry.policy().key())
+            != before
+        {
             self.revision += 1;
             self.armed = None;
             // A question asked about the older state closes now, unanswered.
@@ -1051,7 +915,11 @@ impl App {
         let Some(entry) = self.entries.get(self.selected) else {
             return;
         };
-        if !entry.actions().any(|choice| choice == (action, true)) {
+        if !entry
+            .policy()
+            .actions()
+            .any(|choice| choice == (action, true))
+        {
             return;
         }
         match action {
@@ -1080,7 +948,11 @@ impl App {
         let Some(entry) = self.entries.get_mut(index) else {
             return;
         };
-        if !entry.actions().any(|choice| choice == (action, true)) {
+        if !entry
+            .policy()
+            .actions()
+            .any(|choice| choice == (action, true))
+        {
             return self.say("The application changed; ask again");
         }
         entry.last_before = entry.snapshot.as_ref().and_then(|s| s.last.clone());
@@ -1209,7 +1081,11 @@ impl App {
             return;
         };
         for wanted in [Action::Launch, Action::Install] {
-            if entry.actions().any(|choice| choice == (wanted, true)) {
+            if entry
+                .policy()
+                .actions()
+                .any(|choice| choice == (wanted, true))
+            {
                 return self.act(wanted);
             }
         }
@@ -1496,10 +1372,10 @@ impl App {
                 LINE_NUMBER,
             )?;
         }
-        match entry.standing() {
+        match entry.policy().standing() {
             Standing::Unknown => match &entry.error {
                 Some(error) => line(display_text(admission, format_args!("Its status cannot be read: {error}")), WARNING)?,
-                None if entry.unreadable() => line(
+                None if entry.policy().unreadable() => line(
                     td_alloc::string_in(admission, "Root cannot read its status, which a damaged download can cause: \
                      Remove deletes the download and keeps its data.")?,
                     WARNING,
@@ -1514,7 +1390,7 @@ impl App {
                 )?;
                 line(td_alloc::string_in(admission, "It cannot be removed here.")?, LINE_NUMBER)?;
             }
-            Standing::NotInstalled if entry.running().is_some() => line(display_text(admission, format_args!("Not installed yet.")), INK)?,
+            Standing::NotInstalled if entry.policy().running().is_some() => line(display_text(admission, format_args!("Not installed yet.")), INK)?,
             Standing::NotInstalled => line(
                 td_alloc::string_in(admission, "Not installed. Install downloads it from Flathub; nothing is fetched until you ask.")?,
                 INK,
@@ -1547,7 +1423,7 @@ impl App {
                     .find(|other| other.application.name == source.runtime.name)
             });
         let installing = matches!(
-            entry.running(),
+            entry.policy().running(),
             Some(Some(Operation::Install | Operation::Update))
         );
         let progress_entry = if entry.transfer.is_some() {
@@ -1596,7 +1472,7 @@ impl App {
                 INK,
             )?;
         }
-        let cache = entry.cache();
+        let cache = entry.policy().cache();
         if let Some(snapshot) = &entry.snapshot {
             match (snapshot.operation, &snapshot.last) {
                 (Some(operation), _) => line(
@@ -1931,7 +1807,11 @@ impl Composition for Frame<'_> {
         }
         let layout = app.layout();
         if let Some(list) = layout.list {
-            let metas: Vec<&str> = app.entries.iter().map(Entry::meta).collect();
+            let metas: Vec<&str> = app
+                .entries
+                .iter()
+                .map(|entry| entry.policy().meta())
+                .collect();
             let items = app
                 .entries
                 .iter()

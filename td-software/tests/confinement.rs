@@ -26,7 +26,13 @@ fn production(name: &str) -> String {
     text.split("#[cfg(test)]").next().unwrap().to_owned()
 }
 
-const MODEL: &[&str] = &["grants.rs", "registry.rs", "snapshot.rs", "transfer.rs"];
+const MODEL: &[&str] = &[
+    "grants.rs",
+    "registry.rs",
+    "snapshot.rs",
+    "policy.rs",
+    "transfer.rs",
+];
 
 const FILES: &[&str] = &[
     "app.rs",
@@ -35,6 +41,7 @@ const FILES: &[&str] = &[
     "main.rs",
     "registry.rs",
     "snapshot.rs",
+    "policy.rs",
     "transfer.rs",
     "window.rs",
     "worker.rs",
@@ -47,6 +54,7 @@ const PURE: &[&str] = &[
     "grants.rs",
     "registry.rs",
     "snapshot.rs",
+    "policy.rs",
     "transfer.rs",
 ];
 
