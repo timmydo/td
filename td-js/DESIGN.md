@@ -578,8 +578,10 @@ it) and dispatches on them when it ends; a `break`, `continue` or
 `return` leaving through several is routed through each in turn.
 
 To come, refused until then as a SyntaxError "not supported yet":
-regular expression and BigInt literals with the library stage, tagged
-templates with the built-ins (their strings arrays are frozen). One
+regular expression and BigInt literals with the library stage.
+Each tagged template site has one constant holding its frozen
+cooked array with a frozen `raw` array. Closures share a budgeted
+copy of the source, with each function's span for `toString`. One
 function's bytecode is at most `MAX_BYTECODE` (16 MiB), its registers
 `MAX_REGISTERS` (65,536), its constants `MAX_CONSTANTS` (2²⁰), an
 environment `MAX_ENV_SLOTS` (65,536) bindings, and each table 2²⁰
@@ -690,8 +692,9 @@ As built:
   added; the keys are gathered into a new array before any script can
   run, so a getter deleting a property cannot free a key still to come.
 - **Function** (§20.2): `Function.prototype` itself (a function giving
-  `undefined`), `apply`, `bind` (bound functions, §10.4.1, their
-  `length` and `bound` name), `call`, `toString`, `@@hasInstance`.
+  `undefined`), restricted `caller` and `arguments` accessors, `apply`,
+  `bind` (bound functions, §10.4.1, their `length` and `bound` name),
+  `call`, `toString`, `@@hasInstance`.
 - **Boolean** (§20.3), **Symbol** (§20.4: the constructor, `for`,
   `keyFor` over the GlobalSymbolRegistry, `toString`, `valueOf`,
   `description`, `@@toPrimitive`, `@@toStringTag`, and the thirteen
@@ -743,14 +746,11 @@ As built:
 
 To come, each with its stage: the `Function` constructor and `eval`
 (with `eval` in the core subset; until then `Function(...)` throws a
-SyntaxError saying so); a closure's source text from
-`Function.prototype.toString`, which until then gives the built-in form
-with the closure's name; `Object.fromEntries` and `groupBy`, and
+SyntaxError saying so); `Object.fromEntries` and `groupBy`, and
 the iterators (`keys`, `values`, `entries` and `@@iterator` on arrays,
 strings and arguments), which come with the rest of the language's
 iterators; mapped arguments (§10.4.4.7) with the rest of the language;
-an error's `stack`; `Function.prototype`'s `caller` and `arguments`
-accessors (§10.2.4, AddRestrictedFunctionProperties).
+an error's `stack`.
 
 Each pass over arguments charges per argument, including copying the
 arguments of a bound function, gathering and moving an array-like for
@@ -1626,8 +1626,7 @@ and `prompt` show nothing at first; no CSP report is sent, and a
 report-only policy is not read; identifiers outside ASCII are refused
 until td-unicode lands, and the syntax "Parser" lists as to come until
 the rest of the language does; until `eval` lands, the `Function`
-constructor throws, and a closure's `Function.prototype.toString` is
-the built-in form with its name; and until the rest of the language a sloppy
+constructor throws; and until the rest of the language a sloppy
 function's `arguments` is not mapped to its parameters. The bounds
 above (`MAX_SOURCE`,
 `MAX_STRING`, `MAX_FRAMES` and the rest) are the implementation limits

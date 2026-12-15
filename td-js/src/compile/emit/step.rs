@@ -70,7 +70,6 @@ fn logical_jump(op: AssignOp) -> Option<Op> {
 
 const UNSUPPORTED_REGEXP: &str = "regular expressions are not supported yet";
 const UNSUPPORTED_BIGINT: &str = "BigInt is not supported yet";
-const UNSUPPORTED_TAGGED: &str = "tagged templates are not supported yet";
 
 impl Emitter<'_> {
     fn add(&mut self, item: W) -> R<()> {
@@ -1093,13 +1092,36 @@ impl Emitter<'_> {
                     self.add(W::Expr(e, dst))?;
                 }
             }
-            Kind::Call {
-                callee,
-                arguments,
-                optional,
-            } => {
+            k @ (Kind::Call { .. } | Kind::TaggedTemplate { .. }) => {
+                let (callee, arguments, optional, site) = match k {
+                    Kind::Call {
+                        callee,
+                        arguments,
+                        optional,
+                    } => (callee, arguments, optional, None),
+                    Kind::TaggedTemplate { tag, quasi } => {
+                        let Kind::Template {
+                            quasis,
+                            expressions,
+                        } = kind(ast, quasi)?
+                        else {
+                            return Err(CompileError::Internal);
+                        };
+                        (
+                            tag,
+                            expressions,
+                            false,
+                            Some(self.constant(Const::Template(quasis))?),
+                        )
+                    }
+                    _ => return Err(CompileError::Internal),
+                };
                 let args = ast.list(arguments);
-                let argc = u32::try_from(args.len()).map_err(|_| CompileError::TooLarge)?;
+                let first = u32::from(site.is_some());
+                let argc = arguments
+                    .len
+                    .checked_add(first)
+                    .ok_or(CompileError::TooLarge)?;
                 let call = self.temps(argc.checked_add(3).ok_or(CompileError::TooLarge)?)?;
                 let c = bare(ast, callee)?;
                 match kind(ast, c)? {
@@ -1139,8 +1161,12 @@ impl Emitter<'_> {
                     let short = self.short()?;
                     self.add_op(Op::JumpIfNullish, &[call, short])?;
                 }
+                if let Some(c) = site {
+                    self.add_op(Op::LoadConst, &[call + 3, c])?;
+                }
                 for (i, &a) in args.iter().enumerate() {
-                    let r = call + 3 + u32::try_from(i).map_err(|_| CompileError::TooLarge)?;
+                    let r =
+                        call + 3 + first + u32::try_from(i).map_err(|_| CompileError::TooLarge)?;
                     self.add(W::Expr(a, r))?;
                 }
                 self.add_op(Op::Call, &[dst, call, argc])?;
@@ -1198,9 +1224,6 @@ impl Emitter<'_> {
             }
             Kind::RegExp { .. } => return Err(CompileError::Unsupported(UNSUPPORTED_REGEXP)),
             Kind::BigInt { .. } => return Err(CompileError::Unsupported(UNSUPPORTED_BIGINT)),
-            Kind::TaggedTemplate { .. } => {
-                return Err(CompileError::Unsupported(UNSUPPORTED_TAGGED))
-            }
             _ => return Err(CompileError::Internal),
         }
         Ok(())

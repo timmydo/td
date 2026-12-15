@@ -25,7 +25,7 @@ impl Engine {
                 &[Piece::S("the Function constructor is not supported yet")],
             )),
             Native::FunctionBind => self.bind(host, a),
-            Native::FunctionToString => self.function_to_string(a.this),
+            Native::FunctionToString => self.function_to_string(host, a.this),
             Native::FunctionHasInstance => {
                 let v = self.arg(a, 0)?;
                 Ok(Value::bool(self.ordinary_has_instance(host, a.this, v)?))
@@ -97,10 +97,8 @@ impl Engine {
         })
     }
 
-    /// `Function.prototype.toString` (§20.2.3.5): a built-in's
-    /// NativeFunction form. A closure's source text is to come; until
-    /// then it takes the same form, with its name.
-    fn function_to_string(&mut self, this: Value) -> X<Value> {
+    /// Function.prototype.toString (§20.2.3.5).
+    fn function_to_string(&mut self, host: &mut dyn Host, this: Value) -> X<Value> {
         let Some(o) = this.object() else {
             return Err(
                 self.type_error("Function.prototype.toString requires that 'this' be a Function")
@@ -111,7 +109,23 @@ impl Engine {
                 .get(*id as usize)
                 .map(|&(_, name, ..)| name)
                 .unwrap_or(""),
-            Class::Closure { code: Some(_), .. } | Class::Bound { .. } => "",
+            Class::Closure { code: Some(c), .. } => {
+                let Class::Code(code) = self.heap.class(*c)? else {
+                    return Err(fault());
+                };
+                if let Some(bytes) = &code.source {
+                    let source = bytes.try_clone().map_err(super::super::oom)?;
+                    let range = code.span.start as usize..code.span.end as usize;
+                    for _ in range.clone() {
+                        self.charge(host, 1)?
+                    }
+                    let text = core::str::from_utf8(source.get(range).ok_or_else(fault)?)
+                        .map_err(|_| fault())?;
+                    return Ok(self.heap.alloc_str(text)?.into());
+                }
+                ""
+            }
+            Class::Bound { .. } => "",
             _ => {
                 return Err(self
                     .type_error("Function.prototype.toString requires that 'this' be a Function"))
@@ -130,30 +144,11 @@ impl Engine {
         put(b"function ");
         put(name.as_bytes());
         put(b"() { [native code] }");
-        let closure_name = match self.heap.class(o)? {
-            Class::Closure { code: Some(c), .. } => match self.heap.class(*c)? {
-                Class::Code(code) => code.name.string(),
-                _ => None,
-            },
-            _ => None,
-        };
-        let Some(cname) = closure_name else {
-            let bytes = text.get(..len).ok_or_else(fault)?;
-            return Ok(self
-                .heap
-                .alloc_string(crate::StrView::Latin1(bytes))?
-                .into());
-        };
-        // `function NAME() { [native code] }` around the closure's name.
-        self.rooted(|e| {
-            let head = e.heap.intern_str("function ")?;
-            e.tpush(head.into())?;
-            let tail = e.heap.intern_str("() { [native code] }")?;
-            e.tpush(tail.into())?;
-            let s = e.concat(head, cname)?;
-            e.tpush(s.into())?;
-            Ok(e.concat(s, tail)?.into())
-        })
+        let bytes = text.get(..len).ok_or_else(fault)?;
+        Ok(self
+            .heap
+            .alloc_string(crate::StrView::Latin1(bytes))?
+            .into())
     }
 
     /// InstanceofOperator (§13.10.2): `@@hasInstance` first, then

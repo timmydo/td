@@ -180,7 +180,7 @@ fn function_prototype() {
         ("var b = Math_max.bind(null, 1); function Math_max(a, b) { return a > b ? a : b } var bb = b.bind(null, 5); print(bb(), bb.name)", "5 bound bound Math_max\n"),
         ("print(Object.prototype.hasOwnProperty.name, Object.prototype.hasOwnProperty.length, Object.defineProperty.length, Function.prototype.name === '', Function.prototype.length)", "hasOwnProperty 1 3 true 0\n"),
         ("var d = Object.getOwnPropertyDescriptor(Object.keys, 'name'); print(d.value, d.writable, d.enumerable, d.configurable)", "keys false false true\n"),
-        ("print(Object.keys.toString(), (function nm() {}).toString())", "function keys() { [native code] } function nm() { [native code] }\n"),
+        ("print(Object.keys.toString(), (function nm() {}).toString())", "function keys() { [native code] } function nm() {}\n"),
         ("print(Object.getOwnPropertyDescriptor(Object.prototype, '__proto__').get.name, Object.getOwnPropertyDescriptor(Symbol.prototype, 'description').get.name)", "get __proto__ get description\n"),
         ("function f(n) { return n ? f.call(null, n - 1) + 1 : 0 } print(f(500))", "500\n"),
         ("function f(n) { return n ? f.apply(null, [n - 1]) + 1 : 0 } print(f(500))", "500\n"),
@@ -897,4 +897,18 @@ fn json_stringify() {
 fn json_deep_inputs_use_heap_stacks() {
     let r=run("var s='['.repeat(1200)+'0'+']'.repeat(1200);print(JSON.stringify(JSON.parse(s,(k,v)=>v))===s)");
     assert_eq!(r.out, "true\n");
+}
+
+/// §13.2.8.4, §20.2.3.5 and §22.1.2.4. Site identity, receiver,
+/// invalid escapes, original source and frozen raw and cooked strings.
+#[test]
+fn tagged_templates_and_source() {
+    cases(&[
+        ("let a=Object.getOwnPropertyDescriptor(Function.prototype,'caller');let b=Object.getOwnPropertyDescriptor(Function.prototype,'arguments');print(a.get===b.set,a.configurable,b.enumerable);try{Function.prototype.caller}catch(e){print(e.name)}try{(function(){}).arguments=1}catch(e){print(e.name)}","true true false\nTypeError\nTypeError\n"),
+        ("let g=Object.getOwnPropertyDescriptor({get y() {return 1}},'y').get;print(g.toString())","get y() {return 1}\n"),
+        (r#"var obj={tag(a,b){print(this===obj,a[0].length,a.raw[0].length,b,Object.isFrozen(a),Object.isFrozen(a.raw))}};obj.tag`a\n${3}!`"#,"true 2 3 3 true true\n"),
+        (r#"function f(){return (a=>a)`x`}print(f()===f(),f()===(a=>a)`x`,String.raw`a\n${2}b`)"#,"true false a\\n2b\n"),
+        (r#"print((a=>a[0])`\xQ`,(a=>a.raw[0])`\xQ`)"#,"undefined \\xQ\n"),
+        ("function f( x ) { /*hi*/ return x } print(f.toString(),(x => x+1).toString(),({a() {}}).a.toString())","function f( x ) { /*hi*/ return x } x => x+1 a() {}\n"),
+    ]);
 }

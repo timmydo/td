@@ -125,6 +125,16 @@ pub(crate) fn validate(program: &Program, index: usize, budget: &Budget) -> V<()
         .units
         .get(index)
         .ok_or(Invalid::Bounds("no such unit"))?;
+    if let Some(bytes) = &program.source {
+        let range = unit.span.start as usize..unit.span.end as usize;
+        if bytes.get(range.clone()).is_none()
+            || [range.start, range.end]
+                .iter()
+                .any(|i| matches!(bytes.get(*i), Some(0x80..=0xbf)))
+        {
+            return Err(Invalid::Bounds("source span"));
+        }
+    }
     let c = Checker { program, unit };
     let ops: &[u8] = &unit.ops;
     let len = ops.len();

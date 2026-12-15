@@ -243,6 +243,8 @@ pub enum CodeKind {
 /// One function's compiled code, installed in the heap as a hidden object
 /// no script reaches. It never changes once installed.
 pub struct Code {
+    pub source: Option<td_alloc::BudgetShared<BudgetVec<u8>>>,
+    pub span: crate::Span,
     pub ops: BudgetVec<u8>,
     pub consts: BudgetVec<Value>,
     pub children: BudgetVec<ObjRef>,

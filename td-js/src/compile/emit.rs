@@ -32,6 +32,7 @@ pub(crate) enum Const {
     Text(Text),
     /// A numeric property key: its canonical string, interned.
     NumKey(f64),
+    Template(crate::ast::List),
 }
 
 /// Where a function's name comes from.
@@ -45,6 +46,7 @@ pub(crate) enum NameSrc {
 
 /// One function's bytecode and tables, before installation.
 pub(crate) struct Unit {
+    pub span: crate::Span,
     pub ops: BudgetVec<u8>,
     pub consts: BudgetVec<Const>,
     /// Inner functions, as indices of units.
@@ -64,6 +66,7 @@ pub(crate) struct Unit {
 
 /// A script's units, the script first.
 pub(crate) struct Program {
+    pub source: Option<td_alloc::BudgetShared<BudgetVec<u8>>>,
     pub units: BudgetVec<Unit>,
 }
 
@@ -315,7 +318,10 @@ pub(crate) fn compile(ast: &Ast, root: NodeId, budget: &Budget) -> R<Program> {
         e.function(next)?;
         next += 1;
     }
-    Ok(Program { units: e.units })
+    Ok(Program {
+        units: e.units,
+        source: None,
+    })
 }
 
 fn get_func_of(an: &Analysis, node: NodeId) -> R<u32> {
@@ -1134,7 +1140,14 @@ impl Emitter<'_> {
             },
             _ => name,
         };
+        let function = self
+            .an
+            .funcs
+            .get(f as usize)
+            .ok_or(CompileError::Internal)?
+            .node;
         let u = Unit {
+            span: self.ast.node(function).ok_or(CompileError::Internal)?.span,
             ops: core::mem::replace(&mut self.ops, BudgetVec::new(self.budget).map_err(oom)?),
             consts: core::mem::replace(&mut self.consts, BudgetVec::new(self.budget).map_err(oom)?),
             children: core::mem::replace(

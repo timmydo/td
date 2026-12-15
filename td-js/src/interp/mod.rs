@@ -469,12 +469,17 @@ impl Engine {
             }
         };
         let budget = self.heap.budget.try_clone().map_err(oom)?;
-        let program = match compile(&self.ast, root, &budget) {
+        let mut program = match compile(&self.ast, root, &budget) {
             Ok(p) => p,
             Err(CompileError::OutOfMemory) => return Err(Termination::OutOfMemory),
             Err(CompileError::Internal) => return Err(Termination::Fault(Fault::Corrupt)),
             Err(e) => return Ok(Prepared::EarlyError(e.message())),
         };
+        if program.units.len() > 1 {
+            let mut bytes = BudgetVec::with_capacity(&budget, source.len()).map_err(oom)?;
+            bytes.try_extend_from_slice(source).map_err(oom)?;
+            program.source = Some(BudgetShared::new(&budget, bytes).map_err(oom)?);
+        }
         match validate_program(&program, &budget) {
             Ok(()) => Ok(Prepared::Program(program)),
             Err(Invalid::OutOfMemory) => Err(Termination::OutOfMemory),
@@ -607,6 +612,7 @@ impl Engine {
                 .retry(|h| Ok(BudgetVec::with_capacity(&h.budget, unit.consts.len())?))?;
             for &c in unit.consts.iter() {
                 let v: Value = match c {
+                    Const::Template(list) => self.template_object(list)?,
                     Const::Number(x) => Value::number(x),
                     Const::Atom(a) => self.intern_ast(AstText::Atom(a))?.into(),
                     Const::Text(t) => self.intern_ast(AstText::Text(t))?.into(),
@@ -660,6 +666,13 @@ impl Engine {
             .try_extend_from_slice(&unit.handlers)
             .map_err(oom)?;
         let code = Code {
+            span: unit.span,
+            source: program
+                .source
+                .as_ref()
+                .map(|s| s.try_clone())
+                .transpose()
+                .map_err(oom)?,
             ops,
             consts,
             children,
@@ -673,6 +686,51 @@ impl Engine {
             name,
         };
         Ok(BudgetShared::new(budget, code).map_err(oom)?)
+    }
+
+    /// One pair of frozen arrays per syntactic site, shared by all
+    /// closures over this code (§13.2.8.4 GetTemplateObject).
+    fn template_object(&mut self, list: crate::ast::List) -> X<Value> {
+        self.rooted(|e| {
+            let cooked = e.new_array()?;
+            e.tpush(cooked.into())?;
+            let raw = e.new_array()?;
+            e.tpush(raw.into())?;
+            let key = PropertyKey::String(e.heap.intern_str("raw")?);
+            e.heap.define_own(cooked, key, raw.into(), Attrs::new(0))?;
+            for i in 0..list.len {
+                let id = *e.ast.list(list).get(i as usize).ok_or_else(fault)?;
+                let crate::Kind::TemplateElement { cooked: c, raw: r } =
+                    e.ast.node(id).ok_or_else(fault)?.kind
+                else {
+                    return Err(fault());
+                };
+                let index = e.index_atom(i, true)?.ok_or_else(fault)?;
+                let mark = e.tpush(index.into())?;
+                for (obj, piece) in [(cooked, c), (raw, Some(r))] {
+                    let v = match piece {
+                        Some(t) => e.intern_ast(AstText::Text(t))?.into(),
+                        None => Value::UNDEFINED,
+                    };
+                    e.heap.define_own(
+                        obj,
+                        PropertyKey::String(index),
+                        v,
+                        Attrs::new(Attrs::ENUMERABLE),
+                    )?;
+                }
+                e.trunc(mark);
+            }
+            for obj in [cooked, raw] {
+                let Class::Array { length, .. } = e.heap.class_mut(obj)? else {
+                    return Err(fault());
+                };
+                *length = list.len;
+                e.heap.fix_length(obj)?;
+                e.heap.prevent_extensions(obj)?;
+            }
+            Ok(cooked.into())
+        })
     }
 
     fn intern_ast(&mut self, text: AstText) -> X<StrRef> {

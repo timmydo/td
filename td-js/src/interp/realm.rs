@@ -535,6 +535,27 @@ impl Engine {
             Attrs::new(Attrs::CONFIGURABLE),
         )?;
         let function_proto = self.intr_obj(I::FunctionProto)?;
+        let thrower = self.intr(I::ThrowTypeError)?;
+        for name in ["caller", "arguments"] {
+            self.rooted(|e| {
+                let pair = e.heap.alloc_class(
+                    None,
+                    Class::Accessor {
+                        get: thrower,
+                        set: thrower,
+                    },
+                )?;
+                e.tpush(pair.into())?;
+                let key = e.key(K::Str(name))?;
+                e.heap.define_own(
+                    function_proto,
+                    key,
+                    pair.into(),
+                    Attrs::new(Attrs::ACCESSOR | Attrs::CONFIGURABLE),
+                )?;
+                Ok(())
+            })?;
+        }
         let key = self.key(K::Sym(I::SymHasInstance))?;
         self.put_native(function_proto, key, Native::FunctionHasInstance, 0)?;
         Ok(())
