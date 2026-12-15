@@ -119,6 +119,7 @@ pub(crate) fn run(
             | "publish"
             | "publish-through"
             | "publish-queue"
+            | "publish-live"
     ) {
         return mirror::run(admission, command, path, args, out);
     }
@@ -146,6 +147,24 @@ pub(crate) fn run(
         };
         let ticket = checks::digest(arg(&ticket)?)?;
         return review::audit(path, &ticket, out);
+    }
+    if command == "prepare-live" {
+        let (Some(who), Some(suite), Some(seconds), None) =
+            (args.next(), args.next(), args.next(), args.next())
+        else {
+            return Err(Failure::Usage);
+        };
+        let identity = arg(&who)?;
+        let suite = checks::digest(arg(&suite)?)?;
+        return schedule::repeat(command, arg(&seconds)?, || {
+            schedule::prepare(
+                admission,
+                path,
+                identity,
+                schedule::Mode::Automatic(&suite),
+                &mut out,
+            )
+        });
     }
     if command == "prepare-queue" {
         let (Some(who), None) = (args.next(), args.next()) else {

@@ -671,3 +671,199 @@ fn no_pool_protocol_downgrade() {
         assert!(!output.status.success() && output.stdout.is_empty());
     }
 }
+
+#[test]
+#[ignore = "requires host Git and Linux host sandbox"]
+fn from_ssh_to_two_mirrors_with_a_reconnecting_builder() {
+    use std::process::Stdio;
+    let (mut f, base) = ssh::fixture("sha1");
+    let (_guard, mut paths) = inputs(&f);
+    mirror::bare(&f, "trusted", "sha1");
+    f.git(&[
+        "-C",
+        "trusted",
+        "remote",
+        "add",
+        "origin",
+        f.scratch.path().to_str().unwrap(),
+    ]);
+    paths[1] = f
+        .scratch
+        .join("trusted/objects")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let who = "Scheduler <s@example.test>";
+    f.reject(&["prepare-live", "repo", who, SUITE, "once"]);
+    f.reject(&["prepare-live", "repo", who, &"b".repeat(64), "1"]);
+    f.reject(&[
+        "publish-live",
+        "repo",
+        "primary",
+        "0",
+        "--",
+        &receiver(),
+        "primary",
+    ]);
+    let prep = schedule::Service(
+        f.command(&["prepare-live", "repo", who, SUITE, "1"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    f.git(&["switch", "-c", "work/topic"]);
+    fs::write(f.scratch.join("notes.md"), "Notes\n").unwrap();
+    f.git(&["add", "notes.md"]);
+    f.git(&[
+        "commit",
+        "-m",
+        "docs: notes\n\nReview-waiver: docs-only\nChecks: prose checked",
+    ]);
+    let tip = f.git(&["rev-parse", "HEAD"]);
+    ssh::git_ssh(&f, &["push", "host:td.git", "HEAD"], true);
+    let pin = format!("3:{tip}");
+    wait_for(|| !f.run(&["candidate-log", "repo", TOPIC, &pin]).is_empty());
+    let plan = schedule::latest(&f, &pin);
+    drop(prep);
+    f.db.restart();
+    let log = f.scratch.join("worker.log");
+    let worker = schedule::Service(
+        f.command(&["work-ready", SUITE, "daemon"])
+            .args(&paths)
+            .args([
+                "--connect",
+                SERVER,
+                "serve-ready",
+                "repo",
+                "laptop",
+                who,
+                SUITE,
+            ])
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for(|| fs::read_to_string(&log).unwrap().contains("reconnecting"));
+    f.run(&["set-builder", "repo", "laptop", "0", "10", "1"]);
+    wait_for(|| {
+        let s = plan.status(&f);
+        assert!(!s.contains("fail"), "{s}");
+        s.starts_with("pass ")
+    });
+    assert_eq!(f.git(&["-C", "trusted", "rev-parse", MAIN]), base);
+    assert!(!git_output(
+        &f.scratch.join("trusted"),
+        &["cat-file", "-e", &tip],
+        Path::new("")
+    )
+    .status
+    .success());
+    f.reject(&plan.land());
+    let status = plan.status(&f);
+    let digest = status.split_whitespace().nth(2).unwrap();
+    f.run(&["approve", "repo", &plan.ticket, &plan.tip, "1", digest]);
+    f.run(&plan.land());
+    drop(worker);
+    f.db.restart();
+    for name in ["primary", "backup"] {
+        mirror::register(&f, name, &plan, "-");
+    }
+    f.reject(&[
+        "publish-live",
+        "repo",
+        "primary",
+        "1",
+        "--",
+        &receiver(),
+        "backup",
+    ]);
+    mirror::bare(&f, "primary", "sha1");
+    let publish = |name: &str| {
+        schedule::Service(
+            f.command(&["publish-live", "repo", name, "1", "--", &receiver(), name])
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let _a = publish("primary");
+    let _b = publish("backup");
+    let state = |name: &str| f.run(&["mirror-status", "repo", name]);
+    wait_for(|| state("primary").contains(" current ") && state("backup").contains(" retry "));
+    mirror::bare(&f, "staged", "sha1");
+    fs::rename(f.scratch.join("staged"), f.scratch.join("backup")).unwrap();
+    wait_for(|| state("backup").contains(" current "));
+    for name in ["primary", "backup"] {
+        assert_eq!(f.git(&["-C", name, "rev-parse", MAIN]), plan.tip);
+        f.git(&["-C", name, "fsck", "--strict"]);
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn daemon_rejects_bad_mirrors_and_stops_after_missing_base() {
+    let (f, _) = start("sha1", "candidate");
+    let (_guard, mut paths) = inputs(&f);
+    let cmd = |paths: &[String; 6]| {
+        let mut command = f.command(&["work-ready", SUITE, "daemon"]);
+        command.args(paths).args([
+            "--connect",
+            SERVER,
+            "serve-ready",
+            "repo",
+            "laptop",
+            "Scheduler <s@example.test>",
+            SUITE,
+        ]);
+        command
+    };
+    let reject = |paths: &[String; 6]| {
+        let output = cmd(paths).output().unwrap();
+        assert!(
+            !output.status.success() && output.stderr.starts_with(b"usage:"),
+            "{output:?}"
+        );
+    };
+    reject(&paths);
+    mirror::bare(&f, "trusted", "sha1");
+    mirror::bare(&f, "empty", "sha1");
+    paths[1] = f
+        .scratch
+        .join("trusted/objects")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    reject(&paths);
+    f.git(&[
+        "-C",
+        "trusted",
+        "remote",
+        "add",
+        "origin",
+        f.scratch.join("empty").to_str().unwrap(),
+    ]);
+    let file = f.scratch.join("trusted/objects/info/alternates");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink("missing", &file).unwrap();
+    reject(&paths);
+    fs::remove_file(file).unwrap();
+    docs(&f, true);
+    f.run(&["set-builder", "repo", "laptop", "0", "10", "1"]);
+    let log = f.scratch.join("worker.log");
+    let mut worker = schedule::Service(
+        cmd(&paths)
+            .stderr(fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for(|| worker.0.try_wait().unwrap().is_some());
+    assert!(!worker.0.wait().unwrap().success());
+    let log = fs::read_to_string(log).unwrap();
+    assert!(
+        log.contains("worker main unavailable")
+            && log.contains("inspect job-log")
+            && !log.contains("reconnecting"),
+        "{log}"
+    );
+}

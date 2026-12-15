@@ -2,7 +2,7 @@ use super::*;
 use std::io::{Read, Write};
 use std::process::Stdio;
 
-fn fixture(format: &str) -> (Fixture, String) {
+pub(super) fn fixture(format: &str) -> (Fixture, String) {
     let f = Fixture::new(format);
     let base = f.git(&["rev-parse", "HEAD"]);
     let mode = if format == "sha1" {
@@ -33,7 +33,7 @@ fn fixture(format: &str) -> (Fixture, String) {
     (f, base)
 }
 
-fn git_ssh(f: &Fixture, args: &[&str], ok: bool) -> String {
+pub(super) fn git_ssh(f: &Fixture, args: &[&str], ok: bool) -> String {
     let output = channel(
         f.scratch.path(),
         f.db.run(),
@@ -214,4 +214,109 @@ fn ssh_revoke_or_land_during_push() {
         assert!(f.run(&["agent-pushes", "repo"]).is_empty());
         assert!(!f.run(&["show-ref", "repo"]).contains(TOPIC));
     }
+}
+
+#[test]
+#[ignore = "set TD_FORGE_SSH_BIN to the directory containing td-sshd, td-ssh and td-ssh-keygen"]
+fn private_git_over_td_sshd() {
+    let Some(bin) = std::env::var_os("TD_FORGE_SSH_BIN") else {
+        return;
+    };
+    let bin = Path::new(&bin);
+    let (f, base) = fixture("sha256");
+    let root = f.scratch.path().canonicalize().unwrap();
+    let grant = fs::read_to_string(root.join("grant")).unwrap();
+    for p in [root.as_path(), bin, f.db.run(), Path::new(SERVER)] {
+        assert!(
+            p.is_absolute()
+                && p.to_str()
+                    .unwrap()
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"/-_.".contains(&c))
+        );
+    }
+    for key in ["host", "client"] {
+        assert!(Command::new(bin.join("td-ssh-keygen"))
+            .args(["-q", "-t", "ed25519", "-N", "", "-f", key])
+            .current_dir(&root)
+            .status()
+            .unwrap()
+            .success());
+    }
+    let public = fs::read_to_string(root.join("client.pub")).unwrap();
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(root.join(".ssh"))
+        .unwrap();
+    fs::write(root.join(".ssh/authorized_keys"),format!(
+        "restrict,command=\"/bin/env TD_FORGE_RUN={} {SERVER} ssh {}/repo td.git alpha {grant}\" {public}", f.db.run().display(),root.display()
+    )).unwrap();
+    fs::set_permissions(
+        root.join(".ssh/authorized_keys"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let config = root.join("sshd_config");
+    fs::write(&config, format!("Port 0\nListenAddress 127.0.0.1\nHostKey {}/host\nAuthorizedKeysFile .ssh/authorized_keys\nPermitRootLogin no\n",root.display())).unwrap();
+    let log = root.join("sshd.log");
+    let mut daemon = schedule::Service(
+        Command::new(bin.join("td-sshd"))
+            .arg("-f")
+            .arg(config)
+            .args(["--single-user", "tester"])
+            .env("HOME", &root)
+            .env("SHELL", "/bin/sh")
+            .stderr(fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let start = std::time::Instant::now();
+    let port = loop {
+        let text = fs::read_to_string(&log).unwrap();
+        if let Some(rest) = text.split("listening on port ").nth(1) {
+            if let Some(port) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u16>().ok())
+            {
+                break port;
+            }
+        }
+        assert!(
+            start.elapsed().as_secs() < 20 && daemon.0.try_wait().unwrap().is_none(),
+            "{text}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let key = fs::read_to_string(root.join("host.pub")).unwrap();
+    fs::write(
+        root.join("known_hosts"),
+        format!("[127.0.0.1]:{port} {key}"),
+    )
+    .unwrap();
+    let url = "tester@127.0.0.1:td.git";
+    let remote = |args: &[&str]| {
+        let cmd = format!("{}/td-ssh -F /dev/null -p {port} -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile={}/known_hosts -i {}/client",bin.display(),root.display(),root.display());
+        let reply = git_command(&root, f.db.run())
+            .args(args)
+            .env("GIT_SSH_COMMAND", cmd)
+            .env("GIT_SSH_VARIANT", "simple")
+            .output()
+            .unwrap();
+        assert!(
+            reply.status.success(),
+            "{args:?} {} {}",
+            String::from_utf8_lossy(&reply.stderr),
+            fs::read_to_string(&log).unwrap()
+        );
+    };
+    remote(&["clone", url, "reader"]);
+    assert_eq!(f.git(&["-C", "reader", "rev-parse", "HEAD"]), base);
+    f.git(&["commit", "--allow-empty", "-m", "new"]);
+    remote(&["push", url, "HEAD:refs/heads/work/topic"]);
+    let tip = f.git(&["rev-parse", "HEAD"]);
+    remote(&["-C", "reader", "fetch", &format!("{url}/topic"), TOPIC]);
+    assert_eq!(f.git(&["-C", "reader", "rev-parse", "FETCH_HEAD"]), tip);
+    assert_eq!(f.run(&["inbox", "repo"]), format!("3 {TOPIC} {tip}\n"));
 }

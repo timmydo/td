@@ -10,6 +10,7 @@ pub(super) use transfer::Transfer;
 pub(in crate::repository::integrate) use transfer::{read_report, report_digest};
 
 pub(super) struct Config {
+    sync: bool,
     builder: OsString,
     objects: OsString,
     sources: OsString,
@@ -21,6 +22,77 @@ pub(super) struct Config {
 }
 
 impl Config {
+    fn mirror(&self) -> Result<&Path, Failure> {
+        let path = Path::new(&self.objects);
+        if path.file_name() != Some(std::ffi::OsStr::new("objects")) {
+            return Err(Failure::Usage);
+        }
+        path.parent().ok_or(Failure::Usage)
+    }
+
+    fn git(&self, args: &[&str]) -> Result<bool, Failure> {
+        use std::process::{Command, Stdio};
+        let mut cmd = Command::new("git");
+        cmd.current_dir(self.mirror()?)
+            .env_clear()
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .args(["--git-dir=.", "-c", "core.hooksPath=/dev/null"])
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        for name in ["PATH", "HOME", "SSH_AUTH_SOCK"] {
+            if let Some(value) = std::env::var_os(name) {
+                cmd.env(name, value);
+            }
+        }
+        Ok(cmd.status()?.success())
+    }
+
+    pub(super) fn enable_sync(&mut self) -> Result<(), Failure> {
+        if !self.git(&["config", "--local", "--get", "core.bare", "^true$"])?
+            || !self.git(&["remote", "get-url", "origin"])?
+        {
+            return Err(Failure::Usage);
+        }
+        match std::fs::symlink_metadata(child_path(
+            Path::new(&self.objects),
+            "info/alternates",
+            &mut [0; 4096],
+        )?) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+            Ok(_) => return Err(Failure::Usage),
+        }
+        self.sync = true;
+        Ok(())
+    }
+
+    fn sync_base(&self, against: &str) -> Result<(), Failure> {
+        let includes = || self.git(&["merge-base", "--is-ancestor", against, "refs/heads/main"]);
+        // Serialize refreshes across slots without holding the lock during a build.
+        let lock = directory(self.mirror()?)?;
+        lock.lock()?;
+        if !includes()?
+            && (!self.git(&[
+                "fetch",
+                "--no-tags",
+                "--no-recurse-submodules",
+                "--no-write-fetch-head",
+                "--no-auto-maintenance",
+                "--no-prune",
+                "--no-write-commit-graph",
+                "origin",
+                "refs/heads/main:refs/heads/main",
+            ])? || !includes()?)
+        {
+            return Err(io::Error::other("worker main unavailable").into());
+        }
+        Ok(())
+    }
+
     pub(super) fn parse(
         suite: &std::ffi::OsStr,
         mut args: impl Iterator<Item = OsString>,
@@ -81,6 +153,7 @@ impl Config {
             return Err(Failure::Usage);
         }
         Ok(Self {
+            sync: false,
             builder,
             objects,
             sources,
@@ -194,6 +267,9 @@ fn execute(
     }
     let scratch = td_fs::TempDir::new_in(Path::new(&config.scratch), "forge-ready")?;
     let bundle = receive(job, scratch.path(), input, size)?;
+    if config.sync {
+        config.sync_base(job.against)?;
+    }
     let run = sandbox::check(admission, config, scratch.path(), job)?;
     scratch.cleanup()?;
     let report = record::encode(admission, job, builder, bundle, &run)?;

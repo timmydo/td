@@ -384,7 +384,7 @@ fn program(
     Ok(argv)
 }
 
-fn interval(mode: &str) -> Result<Option<std::time::Duration>, Failure> {
+pub(super) fn interval(mode: &str) -> Result<Option<std::time::Duration>, Failure> {
     match mode {
         "once" => Ok(None),
         n => match revision_number(n)? {

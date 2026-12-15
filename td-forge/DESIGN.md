@@ -28,7 +28,7 @@ can approve and land a ticket there and see mirror progress. A queue
 command prepares submissions and hands checks to an operator-supplied
 bridge. Builders can also connect outbound to request a job. A separate
 command can publish a page of landings to a bound destination. The
-operator provides the timer, login and HTTPS listener. The optional
+operator provides supervision, login and the HTTPS listener. The optional
 td runner uses a trusted td-builder and local Git on the worker.
 A [ready pool](#shared-ready-reports) can retain its check reports
 on the forge, deliver a prior pass to another machine for a clean
@@ -1063,11 +1063,12 @@ machine to a fixed `serve-ready REPO NAME IDENTITY SUITE` on
 the forge. On the builder run:
 
 ```text
-work-ready SUITE one|live BUILDER OBJECTS SOURCES TOOLCHAIN SCRATCH REPORTS [--build-cache DIR] --connect TRANSPORT [ARG ...]
+work-ready SUITE one|live|daemon BUILDER OBJECTS SOURCES TOOLCHAIN SCRATCH REPORTS [--build-cache DIR] --connect TRANSPORT [ARG ...]
 ```
 
-Both modes offer a live slot until assigned. Use `one` to exit
-after a receipt, `live` to reconnect immediately. The same
+All modes offer a live slot until assigned. Use `one` to exit
+after a receipt, `live` to reconnect after success or `daemon`
+to reconnect on idle disconnects as well. The same
 priority, capacity, heartbeat and assignment rules apply. Only
 the operator may pin an explicit retry by appending `TICKET JOB
 running|fail` to the fixed server command for one connection.
@@ -1078,6 +1079,25 @@ assignment. No worker chooses its own assignment.
 Use a dedicated suite for this protocol. Manual or digest-only
 passes have no report to transfer. Skip their record jobs and
 require operator reconciliation.
+
+In daemon mode require OBJECTS to be the objects directory of a
+dedicated trusted bare main mirror with an origin and no alternates.
+After receiving the job, before starting isolation, verify that
+AGAINST is an ancestor of the mirror's main. Only if missing, fetch
+the fixed main ref from origin without force, tags, submodules or
+maintenance and repeat the check. Serialize these refreshes on the
+mirror directory. Never import candidate data into this mirror.
+The trusted host Git command keeps only HOME, PATH and SSH_AUTH_SOCK
+from the service environment. Disable hooks and terminal prompting.
+Use a fixed read-only origin and a dedicated service home. Manage
+toolchain, source and build cache snapshots separately.
+
+After an idle disconnect back off from one second to sixty and reset
+on a heartbeat or receipt. Each connection asks for new work.
+After an assignment starts, exit on failure with the job ID when
+available. Never retry an outstanding assignment implicitly. A lost
+receipt or a missing base can leave a running attempt. Require
+operator inspection before restarting a failed worker.
 
 Send `td-forge check 3` and LF with the raw suite digest. Keep the
 live protocol's challenge and assignment frames. Between claim
@@ -1099,6 +1119,26 @@ mismatches. On uncertain delivery inspect the logs before retrying.
 `check-report REPO JOB` returns the verified original bytes only
 for a registered job. Never interpret raw output on a terminal.
 Protect backups like the private review service.
+
+### Persistent services
+
+Run one foreground process per role. `prepare-live REPO IDENTITY
+SUITE SECONDS` runs automatic queue preparation even when no builder
+is connected. Preserve existing selections and unchanged blockers.
+Connected workers still schedule by priority as slots arrive.
+`publish-live REPO NAME SECONDS -- PROGRAM [ARG ...]` authorizes
+all subsequent protected landings for one bound peer. Each pass
+has the same transaction and recovery rules as publish-queue.
+Never approve or land automatically. Stop the services before
+restoring or replacing the store.
+
+Run immediately and sleep 1 to 3600 seconds between passes.
+After a transient connection error, busy database or unconfirmed
+publication, back off and reread durable state. Double the delay
+up to the larger of the configured interval and sixty seconds. Exit on policy or binding mismatch, divergence,
+an outstanding send or uncertain transaction. Supervise each
+process group independently, bound transport time and log failures.
+A restart uses the same durable queue without client-side cursors.
 
 ### Unattended review preparation
 
@@ -1545,7 +1585,7 @@ Later landings beyond the selected endpoint remain pending.
 
 `publish-queue REPO NAME -- PROGRAM [ARG ...]` explicitly authorizes
 the first page of pending protected landings for one bound destination
-at invocation. Use a separate timer per destination only if every
+at invocation. Use a timer or publish-live per destination only if every
 future landing may go there. Registration, checks, approval and
 landing never start this command. The public snapshot is separate.
 
@@ -2214,7 +2254,10 @@ and compares stock Git clone, first push, advance, no-op push and
 topic fetch on the last two commits. A local shim supplies the forced
 command environment and Git's actual command text. Compare against
 file transport with v0, alternating order and verifying results
-outside the timed calls. These samples omit network and login time.
+outside the timed calls. These samples omit network and login time. For a separate loopback
+check set TD_FORGE_SSH_BIN to the absolute directory of built td-ssh,
+td-sshd and td-ssh-keygen and run the ignored private_git_over_td_sshd
+client test under an unprivileged account.
 
 Use the same final landing for `public-clone`, `public-tree` and,
 with `TD_FORGE_BENCH_PATH`, `public-file`. Compare the standalone

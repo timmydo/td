@@ -263,15 +263,23 @@ pub(super) fn run(
         })?;
         Ok::<_, Failure>((argv, binding))
     };
-    if command == "publish-queue" {
+    if matches!(command, "publish-queue" | "publish-live") {
+        let delay = if command == "publish-live" {
+            Some(args.next().ok_or(Failure::Usage)?)
+        } else {
+            None
+        };
         let (argv, binding) = bound(args)?;
-        return send::Peer {
+        let peer = send::Peer {
             path,
             name,
             argv: &argv,
             binding: &binding,
-        }
-        .batch(admission, None);
+        };
+        return match delay {
+            Some(raw) => schedule::repeat(command, arg(&raw)?, || peer.batch(admission, None)),
+            None => peer.batch(admission, None),
+        };
     }
     if command == "resume-mirror" {
         let raw = args.next().ok_or(Failure::Usage)?;

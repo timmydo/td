@@ -23,6 +23,55 @@ pub(super) fn committer<'a>(identity: &str, buf: &'a mut [u8; 1024]) -> Result<&
     Ok(who)
 }
 
+pub(super) fn repeat(
+    role: &str,
+    seconds: &str,
+    mut pass: impl FnMut() -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    let delay = jobs::interval(seconds)?.ok_or(Failure::Usage)?;
+    let mut wait = delay;
+    loop {
+        use io::ErrorKind::*;
+        use td_db_client::client::{Error, Refusal};
+        let error = match pass() {
+            Ok(()) => {
+                wait = delay;
+                std::thread::sleep(delay);
+                continue;
+            }
+            Err(e) => e,
+        };
+        let cause: &dyn std::fmt::Display = match &error {
+            Failure::Io(e)
+                if matches!(
+                    e.kind(),
+                    ConnectionRefused
+                        | ConnectionReset
+                        | ConnectionAborted
+                        | BrokenPipe
+                        | TimedOut
+                        | WouldBlock
+                        | Interrupted
+                ) =>
+            {
+                e
+            }
+            Failure::Database(
+                e @ (Error::Send(_) | Error::Receive(_) | Error::Refused(Refusal::Busy)),
+            ) => e,
+            Failure::MirrorTransport => &"mirror publication unconfirmed",
+            _ => return Err(error),
+        };
+        writeln!(
+            io::stderr().lock(),
+            "td-forge: {role}: {cause}, retrying in {}s",
+            wait.as_secs()
+        )?;
+        std::thread::sleep(wait);
+        wait = (wait * 2).min(delay.max(std::time::Duration::from_secs(60)));
+    }
+}
+
 pub(super) fn prepare(
     admission: &impl Reservations,
     path: &Path,
@@ -124,4 +173,30 @@ fn persist(
             ],
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use td_db_client::client::{Error, Refusal};
+
+    #[test]
+    fn live_queues_stop_on_operator_errors() {
+        for refusal in [
+            Refusal::Barrier,
+            Refusal::Deadline,
+            Refusal::Fatal,
+            Refusal::Corrupt { blob: None },
+            Refusal::SchemaChanged,
+            Refusal::Denied,
+        ] {
+            let mut passes = 0;
+            let result = repeat("queue", "1", || {
+                passes += 1;
+                assert_eq!(passes, 1);
+                Err(Failure::Database(Error::Refused(refusal)))
+            });
+            assert!(matches!(result, Err(Failure::Database(Error::Refused(r))) if r==refusal));
+        }
+    }
 }

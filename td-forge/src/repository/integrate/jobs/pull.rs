@@ -128,17 +128,37 @@ enum Runner {
     Ready(ready::Config),
 }
 
+#[derive(Default)]
+struct Connection {
+    live: bool,
+    daemon: bool,
+    backoff: u64,
+    assigned: bool,
+}
+
+impl Connection {
+    fn reconnect(&self, error: &io::Error) -> bool {
+        use io::ErrorKind::*;
+        self.daemon
+            && !self.assigned
+            && matches!(
+                error.kind(),
+                BrokenPipe | UnexpectedEof | ConnectionReset | ConnectionAborted | TimedOut
+            )
+    }
+}
+
 fn exchange(
     admission: &impl Reservations,
     suite: &[u8; 32],
     runner: &Runner,
-    live: bool,
+    connection: &mut Connection,
     mut input: impl Read,
     mut output: impl Write,
 ) -> Result<Option<(Id, bridge::Report)>, Failure> {
     output.write_all(match runner {
         Runner::Ready(_) => READY,
-        Runner::Program(_) if live => LIVE,
+        Runner::Program(_) if connection.live => LIVE,
         _ => MAGIC,
     })?;
     output.write_all(suite)?;
@@ -147,13 +167,15 @@ fn exchange(
         hello(&mut input)?;
         let n = usize::from(u16::from_be_bytes(receive(&mut input)?));
         if n != 0 {
+            connection.assigned = true;
             break n;
         }
-        if !live {
+        if !connection.live {
             drop(output);
             crate::require_eof(input)?;
             return Ok(None);
         }
+        connection.backoff = 1;
         output.write_all(b"+")?;
         output.flush()?;
     };
@@ -166,6 +188,14 @@ fn exchange(
     input.read_exact(line)?;
     let id = header(line, suite)?;
     let report = match runner {
+        Runner::Ready(config) if connection.daemon => config
+            .exchange(admission, line, size, &mut input, &mut output)
+            .inspect_err(|_| {
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "td-forge: check {id} interrupted, inspect job-log"
+                );
+            })?,
         Runner::Ready(config) => config
             .exchange(admission, line, size, &mut input, &mut output)
             .map_err(|_| Failure::CheckTransport(id))?,
@@ -203,7 +233,7 @@ fn poll(
     suite: &[u8; 32],
     runner: &Runner,
     transport: &[OsString],
-    live: bool,
+    connection: &mut Connection,
     out: &mut impl Write,
 ) -> Result<(), Failure> {
     let (bin, args) = transport.split_first().ok_or(Failure::Usage)?;
@@ -218,7 +248,7 @@ fn poll(
             admission,
             suite,
             runner,
-            live,
+            connection,
             child.stdout.take().ok_or_else(invalid)?,
             child.stdin.take().ok_or_else(invalid)?,
         )
@@ -310,7 +340,8 @@ pub(crate) fn worker(
     let suite_name = suite;
     let suite = checks::digest(arg(suite)?)?;
     let mode = args.next().ok_or(Failure::Usage)?;
-    let live = mode == "live";
+    let daemon = ready && mode == "daemon";
+    let live = mode == "live" || daemon;
     let delay = if ready {
         if !live && mode != "one" {
             return Err(Failure::Usage);
@@ -328,7 +359,11 @@ pub(crate) fn worker(
     }
     let spec = args.by_ref().take_while(|a| a != "--connect");
     let runner = if ready {
-        Runner::Ready(ready::Config::parse(suite_name, spec)?)
+        let mut config = ready::Config::parse(suite_name, spec)?;
+        if daemon {
+            config.enable_sync()?;
+        }
+        Runner::Ready(config)
     } else {
         Runner::Program(program(admission, spec)?)
     };
@@ -336,16 +371,39 @@ pub(crate) fn worker(
     program_words(args, |a| {
         td_alloc::push_in(admission, &mut transport, a).map_err(|_| refs::Error::Allocation.into())
     })?;
+    let mut connection = Connection {
+        live: live || ready,
+        daemon,
+        backoff: 1,
+        assigned: false,
+    };
     loop {
         if gate.available()? {
-            poll(
+            let result = poll(
                 admission,
                 &suite,
                 &runner,
                 &transport,
-                live || ready,
+                &mut connection,
                 &mut out,
-            )?;
+            );
+            match result {
+                Err(Failure::Io(e)) if connection.reconnect(&e) => {
+                    let backoff = connection.backoff;
+                    writeln!(
+                        io::stderr().lock(),
+                        "td-forge: idle transport failed ({e}), reconnecting in {backoff}s"
+                    )?;
+                    std::thread::sleep(std::time::Duration::from_secs(backoff));
+                    connection.backoff = (backoff * 2).min(60);
+                    continue;
+                }
+                Err(e) => return Err(e),
+                Ok(()) => {
+                    connection.backoff = 1;
+                    connection.assigned = false;
+                }
+            }
             if live {
                 continue;
             }
@@ -374,6 +432,37 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_only_before_assignment() {
+        let mut connection = Connection {
+            live: true,
+            daemon: true,
+            backoff: 60,
+            assigned: false,
+        };
+        let mut idle = MAGIC.to_vec();
+        idle.extend_from_slice(&[0; 2]);
+        let broken = io::Error::from(io::ErrorKind::UnexpectedEof);
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let run = |data: &[u8], c: &mut Connection| {
+            exchange(
+                &admission,
+                &[1; 32],
+                &Runner::Program(Vec::new()),
+                c,
+                data,
+                io::sink(),
+            )
+        };
+        assert!(run(&idle, &mut connection).is_err());
+        assert!(connection.reconnect(&broken));
+        assert_eq!(connection.backoff, 1);
+        idle.extend_from_slice(MAGIC);
+        idle.extend_from_slice(&[0, 1]);
+        assert!(run(&idle, &mut connection).is_err());
+        assert!(!connection.reconnect(&broken));
+    }
+
+    #[test]
     fn bounded_frames_and_suite() {
         let suite = [0xab; 32];
         let admission = td_alloc::Alloc::UNLIMITED;
@@ -382,7 +471,7 @@ mod tests {
                 &admission,
                 &suite,
                 &Runner::Program(Vec::new()),
-                false,
+                &mut Connection::default(),
                 data,
                 io::sink(),
             )

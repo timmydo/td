@@ -215,7 +215,7 @@ fn unconfirmed_transport_and_concurrent_reconciliation() {
         .starts_with("peer current 4 "));
 }
 
-fn bare(f: &Fixture, path: &str, format: &str) {
+pub(super) fn bare(f: &Fixture, path: &str, format: &str) {
     f.git(&[
         "init",
         "--bare",
@@ -226,7 +226,7 @@ fn bare(f: &Fixture, path: &str, format: &str) {
     ]);
 }
 
-fn register(f: &Fixture, path: &str, plan: &Plan, old: &str) {
+pub(super) fn register(f: &Fixture, path: &str, plan: &Plan, old: &str) {
     f.run(&[
         "add-mirror",
         "repo",

@@ -127,6 +127,14 @@ from 1 to 3600. Supervise the process and bound worker time and memory.
 A failed verdict leaves other tickets moving. A transport failure
 stops the pass. Restarting skips running and failed attempts.
 
+To prepare tickets even with all builders offline, supervise the
+following foreground service on the forge. It wakes every five
+seconds and uses the same committer identity and suite as serve-ready.
+
+```sh
+"$forge" prepare-live "$repo" "$identity" "$suite" 5
+```
+
 ### Offer capacity from your own machines
 
 Run the same outbound worker on every trusted machine. Start with
@@ -241,8 +249,9 @@ Set the following absolute paths.
   Keep the reports outside all job mounts.
 - `mirror` is a dedicated bare Git repository with only trusted
   main history, no alternates and no private objects. Set `main_url`
-  to the trusted read-only main source. Refresh before offering work
-  and keep up with new landings. Do not prune or replace mounted
+  to the trusted read-only main source. On the forge use a separate
+  key forced to run `td-forge upload-ref refs/heads/main REPO` with
+  TD_FORGE_RUN set. Do not prune or replace mounted
   inputs during a job.
 
 To prepare a fresh `sources` directory from a trusted main build,
@@ -262,15 +271,22 @@ Start a worker from the prepared inputs.
 
 ```sh
 git clone --bare --single-branch --branch main --no-tags "$main_url" "$mirror"
-git -C "$mirror" fetch --no-tags origin refs/heads/main:refs/heads/main
-"$forge" work-ready "$suite" live "$builder" "$mirror/objects" "$sources" \
+"$forge" work-ready "$suite" daemon "$builder" "$mirror/objects" "$sources" \
     "$tools" "$scratch" "$reports" \
     --connect /usr/bin/ssh -T -oBatchMode=yes forge-checks
 ```
 
-Use `one` in place of `live` to wait for a single assignment and exit
-after its receipt. Jobs can read the toolchain, system runtime, main
-objects and sources. Keep personal files and credentials outside
+Run one daemon per slot under a supervisor. Configure a trusted HOME,
+PATH, host key file and noninteractive origin access. Limit fetch
+and transport time. The daemon refreshes missing main history as
+needed and reconnects after idle disconnects. Disable automatic
+restart on job errors. Inspect interrupted job IDs and fix any
+worker fault before restarting. Follow the recovery procedure below.
+Stopping the daemon withdraws the slot. Drain first if a check is running.
+
+Use `one` for a single assignment or `live` to reconnect after
+success only. In those modes keep the mirror current yourself.
+Jobs can read the toolchain, system runtime, main objects and sources. Keep personal files and credentials outside
 those paths. The worker discards the checkout and writable build
 outputs. Never seed it with unchecked verdicts or a writable shared
 target directory. See the [isolation contract](DESIGN.md#optional-ready-runner).
@@ -563,8 +579,7 @@ with a preconfigured identity and host key, a fixed repository path,
 and a noninteractive Git receive-pack service. Choose the actual
 absolute path to SSH. Keep credentials out of arguments. Run each
 publication under a supervisor with a deadline for the whole process
-group and allow only one job per destination. Set the deadline and
-any publication timer outside the forge.
+group and allow only one job per destination. Enforce the deadline on each transport, including in live mode.
 
 Pick the first completed landing to publish from `landing-log`. Use
 its ticket, result and AGAINST as `ticket`, `result` and `old`. Check
@@ -609,8 +624,18 @@ landings for this destination. It is safe to invoke when current.
     /usr/bin/ssh -T -oBatchMode=yes forge-primary "git-receive-pack 'owner/repo.git'"
 ```
 
-On a transient failure the next invocation resumes at the first
-unconfirmed landing. Stop the timer and investigate an interrupted
+Or run a persistent publisher per destination. Keep the transport
+and its exact arguments from registration. For example, supervise
+the following as a foreground service for the primary destination
+and another independently for the backup.
+
+```sh
+"$forge" publish-live "$repo" primary 5 -- \
+    /usr/bin/ssh -T -oBatchMode=yes forge-primary "git-receive-pack 'owner/repo.git'"
+```
+
+On a transient failure the next pass resumes at the first
+unconfirmed landing. Stop the service or timer and investigate an interrupted
 send, divergence or restore. The private review queue links to
 **Publication status** for each mirror's last confirmation and
 next landing. That page reads local records only. Public snapshot
