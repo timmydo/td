@@ -184,8 +184,12 @@ Set the following absolute paths.
   checks include the native static standard library on td, or
   the self-contained x86_64 musl target on a foreign Linux host.
   Test a representative check on each worker before enrollment.
-- `sources` is a dedicated, populated td source cache. Warm it
-  outside jobs. All job networking is offline.
+- `sources` is a dedicated, populated td source cache. For checks
+  with Rust registry dependencies include the full prepared
+  `crate-vendor` tree. A flat archive cache alone misses upstream
+  package metadata needed offline. Full jobs copy the tree with
+  `/bin/cp -a --reflink=auto`. Allow disk space for this copy.
+  The builder checks archive hashes against the candidate's locks.
 - `scratch` and `reports` are separate private directories. Choose
   disk-backed scratch outside /tmp with room for a fresh build.
   Keep the reports outside all job mounts.
@@ -194,6 +198,21 @@ Set the following absolute paths.
   to the trusted read-only main source. Refresh before offering work
   and keep up with new landings. Do not prune or replace mounted
   inputs during a job.
+
+To prepare a fresh `sources` directory from a trusted main build,
+run the following from its warmed checkout while idle. Use only
+a dedicated trusted tree. All of these files are visible to jobs.
+Install the copy owned by the worker account. Refresh it for pin
+or lock changes before scheduling a check that needs new inputs.
+Jobs have no network and cannot repair incomplete vendor sets.
+
+```sh
+mkdir -m 700 "$sources"
+cp -a --reflink=auto -- "$HOME/.td/sources/." "$sources/"
+cp -a --reflink=auto -- .td-build-cache/crate-vendor "$sources/"
+```
+
+Start a worker from the prepared inputs.
 
 ```sh
 git clone --bare --single-branch --branch main --no-tags "$main_url" "$mirror"

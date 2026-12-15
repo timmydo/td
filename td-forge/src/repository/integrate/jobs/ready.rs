@@ -69,6 +69,7 @@ impl Config {
         for dir in [&objects, &sources, &tools, &scratch] {
             directory(Path::new(dir))?;
         }
+        sandbox::vendor_present(Path::new(&sources))?;
         // Check the backing directory even when configured via a symlink.
         let scratch = std::fs::canonicalize(scratch)?;
         if scratch.as_os_str().len() > 1024

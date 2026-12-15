@@ -46,6 +46,7 @@ fn isolated_ready_and_record() {
         let (f, base) = start(format, "split");
         let (_guard, [builder, objects, cache, tools, scratch, reports]) = inputs(&f);
         let seed = f.scratch.join("snapshot");
+        fs::create_dir(Path::new(&cache).join("crate-vendor")).unwrap();
         for dir in ["seed-store", "seed-db", "build-cache"] {
             fs::create_dir_all(seed.join(dir)).unwrap();
         }
@@ -85,6 +86,10 @@ fn isolated_ready_and_record() {
             let log = String::from_utf8_lossy(&bytes);
             assert_eq!(
                 log.contains("td-forge: seeded private build cache"),
+                stage == "full"
+            );
+            assert_eq!(
+                log.contains("td-forge: seeded private vendor sets"),
                 stage == "full"
             );
             assert!(
@@ -166,6 +171,9 @@ fn selected_code_runs_with_only_private_writes() {
         .to_string_lossy()
         .into_owned();
     fs::write(Path::new(&cache).join("input"), "warm").unwrap();
+    let vendored = Path::new(&cache).join("crate-vendor/test/vendor");
+    fs::create_dir_all(&vendored).unwrap();
+    fs::write(vendored.join("input.crate"), "archive").unwrap();
     fs::write(Path::new(&reports).join("private"), "outside").unwrap();
     for d in ["ci", "tests"] {
         fs::create_dir(root.join(d)).unwrap();
@@ -211,6 +219,12 @@ fn main() {{
     assert!(!std::path::Path::new("{reports}/private").exists());
     assert_eq!(std::fs::read_to_string("/sources/input").unwrap(),"warm");
     assert!(std::fs::write("/sources/input","changed").is_err());
+    let archive = std::path::Path::new(".td-build-cache/crate-vendor/test/vendor/input.crate");
+    assert_eq!(std::fs::read_to_string(archive).unwrap(),"archive");
+    std::fs::write(archive,"changed").unwrap();
+    let source = "/sources/crate-vendor/test/vendor/input.crate";
+    assert_eq!(std::fs::read_to_string(source).unwrap(),"archive");
+    assert!(std::fs::write(source,"changed").is_err());
     let local=std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".td/build-daemon/ladder-shared-v1");
     let lock=std::fs::File::open(local.with_file_name("ladder-shared-v1.lock")).unwrap();
     assert!(matches!(lock.try_lock(),Err(std::fs::TryLockError::WouldBlock)));
@@ -273,6 +287,10 @@ RUST
     assert_eq!(
         fs::read_to_string(seed.join("build-cache/fixture")).unwrap(),
         "clean"
+    );
+    assert_eq!(
+        fs::read_to_string(vendored.join("input.crate")).unwrap(),
+        "archive"
     );
     let log = fs::read_to_string(Path::new(&reports).join(line.split_whitespace().last().unwrap()))
         .unwrap();

@@ -39,6 +39,39 @@ pub(super) fn mount_cache(root: &Path, mut mount: impl FnMut(&Path, &str)) -> Re
     Ok(())
 }
 
+pub(super) fn vendor_present(sources: &Path) -> io::Result<bool> {
+    let mut buf = [0; 4096];
+    let vendor = child_path(sources, "crate-vendor", &mut buf)?;
+    match fs::symlink_metadata(vendor) {
+        Ok(meta) if meta.is_dir() => Ok(true),
+        Ok(_) => Err(invalid()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn seed_vendor() -> io::Result<()> {
+    if vendor_present(Path::new("/sources"))? {
+        // A submitted path must never redirect the copy.
+        fs::create_dir("repo/.td-build-cache")?;
+        copy_seed(["/sources/crate-vendor"], "repo/.td-build-cache")?;
+        writeln!(io::stderr().lock(), "td-forge: seeded private vendor sets")?;
+    }
+    Ok(())
+}
+
+fn copy_seed<'a>(inputs: impl IntoIterator<Item = &'a str>, dest: &str) -> io::Result<()> {
+    let status = Command::new("/bin/cp")
+        .args(["-a", "--reflink=auto", "--"])
+        .args(inputs)
+        .arg(dest)
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other("cannot copy ready cache"));
+    }
+    Ok(())
+}
+
 fn seed_cache() -> io::Result<Option<File>> {
     if !Path::new("/warm").try_exists()? {
         return Ok(None);
@@ -46,14 +79,7 @@ fn seed_cache() -> io::Result<Option<File>> {
     let dest = "home/.td/build-daemon/ladder-shared-v1";
     fs::create_dir_all(dest)?;
     // No hard links back to the trusted snapshot. Prefer copy-on-write.
-    let mut copy = Command::new("/bin/cp");
-    copy.args(["-a", "--reflink=auto", "--"]);
-    for &(_, src) in CACHE {
-        copy.arg(src);
-    }
-    if !copy.arg(dest).status()?.success() {
-        return Err(io::Error::other("cannot copy ready cache"));
-    }
+    copy_seed(CACHE.iter().map(|&(_, src)| src), dest)?;
     // Keep unused outputs alive between checks as each adds its own roots.
     let guard = File::create_new("home/.td/build-daemon/ladder-shared-v1.lock")?;
     guard.lock_shared()?;
@@ -265,6 +291,7 @@ pub(crate) fn child() -> Result<std::process::ExitCode, Failure> {
     verify("HEAD", job.result)?;
     verify("HEAD^{tree}", job.tree)?;
     let _cache_reader = if job.prior.is_none() {
+        seed_vendor()?;
         seed_cache()?
     } else {
         None
@@ -291,6 +318,22 @@ pub(crate) fn child() -> Result<std::process::ExitCode, Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validate_optional_vendor_snapshot() -> io::Result<()> {
+        let root = td_fs::TempDir::new("forge-vendor")?;
+        let vendor = root.join("crate-vendor");
+        assert!(!vendor_present(root.path())?);
+        fs::write(&vendor, b"")?;
+        assert!(vendor_present(root.path()).is_err());
+        fs::remove_file(&vendor)?;
+        std::os::unix::fs::symlink(".", &vendor)?;
+        assert!(vendor_present(root.path()).is_err());
+        fs::remove_file(&vendor)?;
+        fs::create_dir(&vendor)?;
+        assert!(vendor_present(root.path())?);
+        Ok(())
+    }
 
     #[test]
     fn reject_partial_and_redirected_cache() -> io::Result<()> {

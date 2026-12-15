@@ -963,6 +963,14 @@ Expose the machine's trusted system runtime (/bin, /usr, /lib, /lib64,
 /td/store and /etc/os-release where present), a synthetic account
 for tools that clear HOME, the two trusted programs, base objects,
 toolchain and sources read-only. Supply only dedicated input trees.
+If present, `SOURCES/crate-vendor` must be a real directory from an
+idle, trusted main build. Full jobs copy it into a fresh checkout
+cache with the same private copy procedure as the build cache.
+Include the package metadata, vendor markers and locked archives.
+These markers let td-feed skip fetching the package from the registry
+to read its shipped lock. They confer no check verdict. td-builder
+still verifies recipe inputs against the committed lock. Refresh the
+snapshot when pins change. Record checks skip the copy.
 Keep personal data, other jobs, shared daemons, transport authority
 and reports outside them. The reusable caches are immutable inputs.
 Each job gets fresh writable build and verdict state. Supervise the
