@@ -722,6 +722,40 @@ fn array_getters() {
 /// §23.1.1–3. Length, holes and observable creation and mutation order.
 #[test]
 fn array_creation_and_edits() {
+    let (_budget, mut e) = engine(Opts::default());
+    let mut host = TestHost::default();
+    assert_eq!(
+        e.run_script(
+            &mut host,
+            b"Array.prototype.copyWithin.call({length:4294967300},4294967299,4294967298)",
+            100_000
+        ),
+        Ok(Outcome::Normal)
+    );
+    assert!(e
+        .heap()
+        .lookup_atom(crate::StrView::Latin1(b"4294967299"))
+        .is_none());
+    cases(&[("let a={length:4294967300};Object.defineProperty(a,4294967299,{value:1});try{Array.prototype.copyWithin.call(a,4294967299,4294967298)}catch(e){print(e.name,a[4294967299])}","TypeError 1\n")]);
+    throws(&[
+        (
+            "Array.of.call(Symbol.bind(),1)",
+            "TypeError: Symbol is not a constructor",
+        ),
+        (
+            "let a=[];a.constructor={[Symbol.species]:Symbol};a.slice()",
+            "TypeError: Symbol is not a constructor",
+        ),
+        (
+            "Array.of.call(Symbol,1)",
+            "TypeError: Symbol is not a constructor",
+        ),
+        (
+            "Array.from.call(Symbol,[2])",
+            "TypeError: Symbol is not a constructor",
+        ),
+    ]);
+    cases(&[("let a={length:4294967300,4294967298:3};Array.prototype.copyWithin.call(a,4294967298,4294967296,4294967298);print(4294967298 in a)","false\n")]);
     cases(&[
  ("var a=Array(3);print(Array.isArray(a),a.length,0 in a,Array.of(3).length,new Array('s'),a instanceof Array)","true 3 false 1 s true\n"),
  ("var a=[1,,3];print(a.push(4,5),a.pop(),a.shift(),a.unshift('x','y'),a,2 in a);print(a.reverse(),1 in a)","5 5 1 5 x,y,,3,4 false\n4,3,,y,x true\n"),

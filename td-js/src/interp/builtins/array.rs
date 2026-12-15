@@ -27,21 +27,22 @@ impl Engine {
             Ok(Key::Prop(PropertyKey::String(self.number_atom(i as f64)?)))
         }
     }
+    fn existing_position(&self, i: u64) -> X<Option<Key>> {
+        if i < u32::MAX as u64 {
+            return Ok(Some(Key::Index(i as u32)));
+        }
+        use super::super::numconv::{number_to_text, NUMBER_TEXT};
+        let mut buf = [0; NUMBER_TEXT];
+        let n = number_to_text(i as f64, &mut buf);
+        Ok(self
+            .heap
+            .lookup_atom(crate::StrView::Latin1(buf.get(..n).ok_or_else(fault)?))
+            .map(|s| Key::Prop(PropertyKey::String(s))))
+    }
     fn read_at(&mut self, h: &mut dyn Host, o: Value, i: u64, skip: bool) -> X<Option<Value>> {
         self.charge(h, 1)?;
-        let k = if i < u32::MAX as u64 {
-            Key::Index(i as u32)
-        } else {
-            use super::super::numconv::{number_to_text, NUMBER_TEXT};
-            let mut buf = [0; NUMBER_TEXT];
-            let n = number_to_text(i as f64, &mut buf);
-            let Some(s) = self
-                .heap
-                .lookup_atom(crate::StrView::Latin1(buf.get(..n).ok_or_else(fault)?))
-            else {
-                return Ok(if skip { None } else { Some(Value::UNDEFINED) });
-            };
-            Key::Prop(PropertyKey::String(s))
+        let Some(k) = self.existing_position(i)? else {
+            return Ok(if skip { None } else { Some(Value::UNDEFINED) });
         };
         if skip && !self.has(h, o.object().ok_or_else(fault)?, k)? {
             return Ok(None);
@@ -64,7 +65,14 @@ impl Engine {
             if let Some(v) = v {
                 e.tpush(v)?;
             }
-            let key = e.position(i)?;
+            let key = if v.is_none() {
+                let Some(k) = e.existing_position(i)? else {
+                    return Ok(());
+                };
+                k
+            } else {
+                e.position(i)?
+            };
             if let Key::Prop(p) = key {
                 e.tpush(p.value())?;
             }
@@ -108,10 +116,7 @@ impl Engine {
                 return Ok(false);
             };
             match self.heap.class(o)? {
-                Class::Native(id) => {
-                    return Ok(super::super::natives::is_constructor(*id)
-                        && !self.is_native(v, N::SymbolCtor)?)
-                }
+                Class::Native(id) => return Ok(super::super::natives::is_constructor(*id)),
                 Class::Closure { code: Some(c), .. } => {
                     return Ok(
                         matches!(self.heap.class(*c)?,Class::Code(c) if c.kind==CodeKind::Normal),
