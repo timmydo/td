@@ -76,11 +76,7 @@ pub const CHORDS: &[Row] = &[
     },
     Row {
         keys: "SUPER+A",
-        action: "ASK TD-AGENT ABOUT SCREEN",
-    },
-    Row {
-        keys: "SUPER+SHIFT+A",
-        action: "VOICE PROMPT",
+        action: "ASK TD-AGENT BY VOICE OR TEXT",
     },
 ];
 
@@ -340,7 +336,7 @@ mod tests {
         );
         // The paired card, `Super+l`'s row included, fits 800x600 whole
         // too, and the title clears the first row by more than a row gap.
-        assert_eq!(card_height(true), 538);
+        assert_eq!(card_height(true), 518);
         assert!(card_height(true) <= 600 - CARD_PADDING * 2);
         const _: () = assert!(TITLE_TOP + ROW_STEP < FIRST_ROW_TOP);
     }

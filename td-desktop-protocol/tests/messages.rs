@@ -164,13 +164,18 @@ fn reply_status_text_and_unknown_discriminants() {
 }
 
 #[test]
-fn voice_is_one_bounded_even_clip_with_an_explicit_mode() {
+fn desktop_prompts_accept_printable_text_or_one_bounded_clip() {
     let pcm = vec![0; MAX_REQUEST - 2];
-    for navigate in [false, true] {
-        let request = Request::Voice {
-            navigate,
-            pcm: &pcm,
-        };
+    let request = Request::Prompt(b"Open news");
+    assert_eq!(
+        Request::decode(&request.with_bytes(|f| f.concat()).unwrap()),
+        Ok(request)
+    );
+    for bad in [b"".as_slice(), b" ", b"ab\0c", b"x\ny", &[b'x'; 257]] {
+        assert!(Request::Prompt(bad).with_bytes(|_| ()).is_err());
+    }
+    for bad_mode in [0, 2] {
+        let request = Request::Voice(&pcm);
         let mut message = request.with_bytes(|f| f.concat()).unwrap();
         assert_eq!(Request::decode(&message), Ok(request));
         message.push(0);
@@ -178,7 +183,7 @@ fn voice_is_one_bounded_even_clip_with_an_explicit_mode() {
         message.truncate(3203);
         assert!(Request::decode(&message).is_err());
         message.truncate(3202);
-        *message.get_mut(1).unwrap() = 2;
+        *message.get_mut(1).unwrap() = bad_mode;
         assert!(Request::decode(&message).is_err());
     }
 }

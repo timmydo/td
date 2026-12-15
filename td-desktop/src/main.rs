@@ -26,7 +26,7 @@ fn run() -> Result<(), String> {
         second.as_deref(),
     ) {
         (Some("--help"), None) => {
-            println!("{USAGE}\nThe desktop matches the window when the host supports resizing. --fit keeps the remote layout and scales the whole desktop.\nF7 asks td-agent about the remote screen on supported hosts. On td, Super+Shift+A records a voice prompt for a version 4 host. F8 opens remote apps and workspaces. F9 copies text from the desktop. F10 sends local clipboard text.");
+            println!("{USAGE}\nThe desktop matches the window when the host supports resizing. --fit keeps the remote layout and scales the whole desktop.\nF7 asks td-agent about the remote screen on supported hosts. On td, Super+A takes voice or text for a version 5 host. F8 opens remote apps and workspaces. F9 copies text from the desktop. F10 sends local clipboard text.");
             Ok(())
         }
         // Previously installed viewport viewers invoke the second spelling.

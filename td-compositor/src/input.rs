@@ -720,16 +720,15 @@ impl KeyBindings {
             let control = self.pressed(KEY_LEFTCTRL) || self.pressed(KEY_RIGHTCTRL);
             if self.asking {
                 let meta = self.pressed(KEY_LEFTMETA) || self.pressed(KEY_RIGHTMETA);
-                decision.screenshot = if event.code == KEY_A && meta {
-                    if !control
-                        && !self.pressed(KEY_LEFTALT)
-                        && !self.pressed(KEY_RIGHTALT)
-                        && (self.pressed(KEY_LEFTSHIFT) || self.pressed(KEY_RIGHTSHIFT))
-                    {
-                        Some(ScreenshotAction::Voice)
-                    } else {
-                        Some(ScreenshotAction::Pause)
-                    }
+                decision.screenshot = if event.code == KEY_A
+                    && meta
+                    && !control
+                    && !self.pressed(KEY_LEFTALT)
+                    && !self.pressed(KEY_RIGHTALT)
+                    && !self.pressed(KEY_LEFTSHIFT)
+                    && !self.pressed(KEY_RIGHTSHIFT)
+                {
+                    Some(ScreenshotAction::Pause)
                 } else if event.code == KEY_ESC || (event.code == KEY_G && control) {
                     Some(ScreenshotAction::Cancel)
                 } else if !meta && !self.pressed(KEY_LEFTALT) && !self.pressed(KEY_RIGHTALT) {
@@ -760,15 +759,14 @@ impl KeyBindings {
         // Require the exact sharing chord. Print still takes any modifiers.
         let share = event.code == KEY_A
             && meta
+            && !shift
             && !self.pressed(KEY_LEFTCTRL)
             && !self.pressed(KEY_RIGHTCTRL)
             && !self.pressed(KEY_LEFTALT)
             && !self.pressed(KEY_RIGHTALT);
         if share || event.code == KEY_SYSRQ || event.code == KEY_PRINT {
             self.consumed.insert(physical);
-            decision.screenshot = Some(if share && shift {
-                ScreenshotAction::Voice
-            } else if share {
+            decision.screenshot = Some(if share {
                 ScreenshotAction::Ask
             } else {
                 ScreenshotAction::Take
@@ -4841,7 +4839,7 @@ fn deliver_screenshot<T: InputTarget>(
     bindings: &mut KeyBindings,
     action: ScreenshotAction,
 ) -> Result<(), String> {
-    if matches!(action, ScreenshotAction::Ask | ScreenshotAction::Voice) {
+    if action == ScreenshotAction::Ask {
         bindings.asking = true;
     }
     let answer = runtime.screenshot(action);
@@ -8347,7 +8345,7 @@ mod tests {
 
         fn screenshot(&mut self, action: ScreenshotAction) -> Result<bool, String> {
             self.screenshots.push(action);
-            self.screenshot_up = matches!(action, ScreenshotAction::Take | ScreenshotAction::Voice);
+            self.screenshot_up = matches!(action, ScreenshotAction::Take | ScreenshotAction::Ask);
             if let Some(error) = self.screenshot_error.take() {
                 self.screenshot_up = false;
                 return Err(error);
@@ -9212,8 +9210,7 @@ mod tests {
                 Bound::Launch(LaunchRequest::Install(_)) => "INSTALL",
                 Bound::Launcher(_) | Bound::Pointer(_, Pointing::Launcher) => "OPEN LAUNCHER",
                 Bound::Help(_) => "THIS HELP",
-                Bound::Screenshot(ScreenshotAction::Ask) => "ASK TD-AGENT ABOUT SCREEN",
-                Bound::Screenshot(ScreenshotAction::Voice) => "VOICE PROMPT",
+                Bound::Screenshot(ScreenshotAction::Ask) => "ASK TD-AGENT BY VOICE OR TEXT",
                 Bound::Screenshot(_) => "SCREENSHOT",
                 Bound::Close => "CLOSE WINDOW",
                 Bound::ForceQuit => "FORCE QUIT APP",
@@ -9320,11 +9317,6 @@ mod tests {
                 &[KEY_LEFTMETA],
                 KEY_A,
                 Bound::Screenshot(ScreenshotAction::Ask),
-            ),
-            (
-                &[KEY_LEFTMETA, KEY_LEFTSHIFT],
-                KEY_A,
-                Bound::Screenshot(ScreenshotAction::Voice),
             ),
             (&[KEY_LEFTMETA], KEY_L, Bound::Lock),
             (&[KEY_LEFTMETA, KEY_LEFTSHIFT], KEY_Q, Bound::ForceQuit),
@@ -9756,17 +9748,20 @@ mod tests {
     }
 
     #[test]
-    fn desktop_voice_shortcut_remains_available_inside_the_prompt() {
+    fn desktop_prompt_has_one_exact_shortcut() {
         let mut target = RecordingTarget::default();
         let mut bindings = KeyBindings::default();
-        deliver_screenshot(&mut target, &mut bindings, ScreenshotAction::Voice).unwrap();
-        assert!(bindings.asking && bindings.screenshot_open);
         press(&mut bindings, KEY_LEFTMETA);
         press(&mut bindings, KEY_LEFTSHIFT);
+        assert_eq!(bindings.feed(key(KEY_A, KEY_PRESS)).screenshot, None);
+        bindings.feed(key(KEY_A, KEY_RELEASE));
+        bindings.feed(key(KEY_LEFTSHIFT, KEY_RELEASE));
         assert_eq!(
             bindings.feed(key(KEY_A, KEY_PRESS)).screenshot,
-            Some(ScreenshotAction::Voice)
+            Some(ScreenshotAction::Ask)
         );
+        deliver_screenshot(&mut target, &mut bindings, ScreenshotAction::Ask).unwrap();
+        assert!(bindings.asking && bindings.screenshot_open);
     }
 
     #[test]

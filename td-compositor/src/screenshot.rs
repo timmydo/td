@@ -37,7 +37,6 @@ const MAX_SUFFIX: u32 = 9;
 pub enum ScreenshotAction {
     Take,
     Ask,
-    Voice,
     Pause,
     Tab,
     CodexPrompt,
@@ -471,9 +470,25 @@ fn columns(width: usize) -> usize {
     (width.saturating_sub(16).min(800).saturating_sub(24) / crate::text::CELL_WIDTH).max(1)
 }
 
+const BLOCK_BYTES: usize = 64000;
+const BLOCKS: usize = crate::desktop_wire::MAX_VOICE / BLOCK_BYTES;
+
+pub(crate) struct Caption {
+    pub id: u64,
+    pub until: Instant,
+    pub pcm: Option<Vec<u8>>,
+}
+
 pub(crate) struct Recording {
     pub viewer: Option<crate::commit::Target>,
-    pub navigate: Option<bool>,
+    pub submitting: bool,
+    pub held: Option<Vec<u8>>,
+    snapshots: Receiver<Vec<u8>>,
+    prefix: Vec<u8>,
+    changed: bool,
+    pub failed: bool,
+    pub caption: Option<Caption>,
+    pub words: [u8; 512],
     until: Instant,
     stop: SyncSender<()>,
     result: Receiver<Vec<u8>>,
@@ -484,6 +499,9 @@ impl Recording {
         admission: &impl crate::allocation::Reservations,
         viewer: Option<crate::commit::Target>,
     ) -> Option<Self> {
+        if cfg!(test) {
+            return None;
+        }
         Self::begin(admission, viewer, || {
             UnixStream::connect("/run/td-voice/record").ok()
         })
@@ -496,19 +514,40 @@ impl Recording {
     ) -> Option<Self> {
         let clip =
             crate::allocation::filled_vec(admission, crate::desktop_wire::MAX_VOICE, 0u8).ok()?;
+        // Reserve all blocks before the microphone starts. Only the final
+        // clip and new two-second increments cross the worker boundary.
+        let mut blocks: [Vec<u8>; BLOCKS] = std::array::from_fn(|_| Vec::new());
+        for block in &mut blocks {
+            *block = crate::allocation::filled_vec(admission, BLOCK_BYTES, 0u8).ok()?;
+        }
+        let mut prefix = Vec::new();
+        crate::allocation::reserve_vec_exact(
+            admission,
+            &mut prefix,
+            crate::desktop_wire::MAX_VOICE,
+        )
+        .ok()?;
+        let (samples, snapshots) = mpsc::sync_channel(BLOCKS);
         let (stop, commands) = mpsc::sync_channel(1);
         let (send, result) = mpsc::sync_channel(1);
         let until = Instant::now() + Duration::from_secs(12);
         thread::Builder::new()
             .spawn(move || {
-                let pcm = Self::capture(connect()?, commands, until, clip)?;
+                let pcm = Self::capture(connect()?, commands, until, clip, blocks, samples)?;
                 send.send(pcm).ok()
             })
             .ok()?;
         Some(Self {
             viewer,
-            navigate: None,
-            until,
+            submitting: false,
+            held: None,
+            snapshots,
+            prefix,
+            changed: false,
+            failed: false,
+            caption: None,
+            words: [0; 512],
+            until: until + Duration::from_secs(4),
             stop,
             result,
         })
@@ -521,6 +560,8 @@ impl Recording {
         commands: Receiver<()>,
         until: Instant,
         mut clip: Vec<u8>,
+        blocks: [Vec<u8>; BLOCKS],
+        samples: SyncSender<Vec<u8>>,
     ) -> Option<Vec<u8>> {
         use std::io::{ErrorKind, Read};
         if Instant::now() >= until
@@ -533,25 +574,50 @@ impl Recording {
         }
         stream.set_nonblocking(true).ok()?;
         stream.write_all(&[2]).ok()?;
+        let mut blocks = blocks.into_iter();
+        let mut stopping = false;
+        stream.set_read_timeout(Some(Duration::from_secs(1))).ok()?;
         loop {
-            if Instant::now() >= until {
-                return None;
+            if !stopping {
+                match commands.recv_timeout(Duration::from_millis(10)) {
+                    Ok(()) => stopping = true,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        stopping = Instant::now() + Duration::from_millis(500) >= until
+                    }
+                }
+                if stopping {
+                    stream.set_nonblocking(false).ok()?;
+                    stream
+                        .set_write_timeout(Some(Duration::from_secs(1)))
+                        .ok()?;
+                    stream.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
+                    stream.write_all(&[1]).ok()?;
+                }
             }
-            match commands.recv_timeout(Duration::from_millis(10)) {
-                Ok(()) => break,
-                Err(mpsc::RecvTimeoutError::Disconnected) => return None,
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-            }
-            match stream.read(&mut [0]) {
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => (),
+            let mut marker = [0];
+            match stream.read(&mut marker) {
+                Err(e)
+                    if e.kind() == ErrorKind::Interrupted
+                        || (!stopping && e.kind() == ErrorKind::WouldBlock) =>
+                {
+                    continue
+                }
+                Ok(1) if stopping && marker == [0] => break,
+                Ok(1) if marker == [255] => {}
                 _ => return None,
             }
+            // A partial block may have crossed the stop request.
+            stream.set_nonblocking(false).ok()?;
+            let mut block = blocks.next()?;
+            stream.read_exact(&mut block).ok()?;
+            if !stopping {
+                stream.set_nonblocking(true).ok()?;
+                samples.try_send(block).ok()?;
+            }
         }
-        stream.write_all(&[1]).ok()?;
-        stream.set_nonblocking(false).ok()?;
-        stream.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
         let mut header = [0; 4];
-        stream.read_exact(&mut header).ok()?;
+        stream.read_exact(header.get_mut(1..)?).ok()?;
         let len = u32::from_be_bytes(header) as usize;
         if !crate::desktop_wire::valid_voice(len) {
             return None;
@@ -561,30 +627,73 @@ impl Recording {
         Some(clip)
     }
 
-    pub fn stop(&mut self, navigate: bool) -> bool {
-        if self.navigate.is_some() {
-            return true;
+    pub fn latest(
+        &mut self,
+        admission: &impl crate::allocation::Reservations,
+        now: Instant,
+    ) -> Option<Vec<u8>> {
+        if self.submitting || self.failed {
+            return None;
         }
-        self.navigate = Some(navigate);
-        self.until = Instant::now() + Duration::from_secs(5);
-        self.stop.try_send(()).is_ok()
+        if self.caption.as_ref().is_some_and(|c| now >= c.until) {
+            self.caption = None;
+        }
+        // Keep accumulating while the previous transcription streams.
+        for block in self.snapshots.try_iter() {
+            if crate::allocation::extend_from_slice_in(admission, &mut self.prefix, &block).is_err()
+            {
+                self.failed = true;
+                return None;
+            }
+            self.changed |= block
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .any(|s| i16::from_le_bytes(*s).unsigned_abs() > 128);
+        }
+        if self.caption.is_some() || !self.changed {
+            return None;
+        }
+        self.changed = false;
+        crate::allocation::copy_vec(admission, &self.prefix).ok()
     }
 
-    pub fn poll(&self) -> Result<Option<Vec<u8>>, ()> {
+    pub fn stop(&mut self) {
+        if self.submitting {
+            return;
+        }
+        self.submitting = true;
+        self.caption = None;
+        self.until = Instant::now() + Duration::from_secs(5);
+        let _ = self.stop.try_send(());
+    }
+
+    pub fn poll(&mut self) -> Result<Option<Vec<u8>>, ()> {
         if Instant::now() >= self.until {
             return Err(());
         }
-        match self.result.try_recv() {
-            Ok(pcm) => Ok(Some(pcm)),
-            Err(mpsc::TryRecvError::Empty) => Ok(None),
-            Err(mpsc::TryRecvError::Disconnected) => Err(()),
+        if self.held.is_none() {
+            match self.result.try_recv() {
+                Ok(pcm) => {
+                    self.held = Some(pcm);
+                    self.until = Instant::now() + Duration::from_secs(60);
+                }
+                Err(mpsc::TryRecvError::Empty) => return Ok(None),
+                Err(mpsc::TryRecvError::Disconnected) => return Err(()),
+            }
         }
+        Ok(if self.submitting {
+            self.held.take()
+        } else {
+            None
+        })
     }
 }
 
 /// The prompt owns one submission. The pixels leave it at most once.
 pub(crate) struct Prompt {
     pub recording: Option<Recording>,
+    pub viewer: Result<Option<crate::commit::Target>, ()>,
     pub audio: Vec<u8>,
     pub question: [u8; 256],
     pub pending: Option<(u64, Instant, Option<Capture>)>,
@@ -607,6 +716,7 @@ impl Prompt {
         Self {
             question: [0; 256],
             recording: None,
+            viewer: Ok(None),
             audio: Vec::new(),
             pending: None,
             answer: [0; 512],
@@ -648,7 +758,7 @@ impl Prompt {
     }
 
     pub fn edit(&mut self, action: ScreenshotAction) -> bool {
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.viewer.is_err() {
             return false;
         }
         if self.page.take().is_some() {
@@ -728,12 +838,12 @@ impl Prompt {
     }
 
     pub fn preview(&mut self, answer: &[u8]) {
-        self.answer.fill(0);
-        for (out, b) in self
-            .answer
-            .iter_mut()
-            .zip(answer.iter().take_while(|b| **b != 0))
-        {
+        Self::display(&mut self.answer, answer);
+    }
+
+    pub fn display(bytes: &mut [u8], answer: &[u8]) {
+        bytes.fill(0);
+        for (out, b) in bytes.iter_mut().zip(answer.iter().take_while(|b| **b != 0)) {
             *out = if b.is_ascii_graphic() { *b } else { b' ' };
         }
     }
@@ -775,8 +885,19 @@ impl Prompt {
             .get(..trim(&self.question))
             .unwrap_or_default();
         let answer = self.answer.get(..trim(&self.answer)).unwrap_or_default();
+        let words = self
+            .recording
+            .as_ref()
+            .and_then(|r| r.words.get(..trim(&r.words)))
+            .unwrap_or_default();
         let rows = self.draft.as_ref().map_or_else(
-            || question.len().div_ceil(columns).max(1) + answer.len().div_ceil(columns),
+            || {
+                if self.recording.is_some() {
+                    2 + words.len().div_ceil(columns)
+                } else {
+                    question.len().div_ceil(columns).max(1) + answer.len().div_ceil(columns)
+                }
+            },
             |draft| draft.rows(columns),
         );
         let h = (65 + rows * 19).min(height.saturating_sub(16));
@@ -828,24 +949,47 @@ impl Prompt {
                 card,
             )
         };
+        if self.viewer.is_err() {
+            line(0, "TD-AGENT   Viewer unavailable", accent);
+            line(1, "Update both desktops to use Super+A.", accent);
+            line(2, "Press Esc, then F7 to type a remote prompt.", accent);
+            return;
+        }
         if let Some(recording) = &self.recording {
             line(
                 0,
-                if recording.navigate.is_some() {
+                if recording.submitting {
                     "TD-AGENT   Preparing voice prompt..."
+                } else if recording.held.is_some() {
+                    if recording.viewer.is_some() {
+                        "MIC OFF   Recording ready for remote desktop"
+                    } else {
+                        "MIC OFF   Recording ready for local desktop"
+                    }
                 } else if recording.viewer.is_some() {
-                    "MIC ON   Voice to remote desktop   12s limit"
+                    "MIC ON   Voice to remote desktop   Up to 11.5s"
                 } else {
-                    "MIC ON   Voice to local desktop   12s limit"
+                    "MIC ON   Voice to local desktop   Up to 11.5s"
                 },
                 accent,
             );
-            line(1, "Enter send   Esc discard", accent);
             line(
-                2,
-                "Agent can request the screen and control the desktop",
+                1,
+                "Provider captions on   Enter sends audio   Type for text",
                 accent,
             );
+            line(
+                2,
+                "Ctrl+P suggest a Codex prompt   Esc discard   Desktop tools enabled",
+                accent,
+            );
+            for (row, chunk) in words.chunks(columns).enumerate() {
+                line(
+                    row + 3,
+                    std::str::from_utf8(chunk).unwrap_or_default(),
+                    accent,
+                );
+            }
             return;
         }
         if let Some(draft) = &self.draft {
@@ -910,6 +1054,8 @@ impl Prompt {
                 std::str::from_utf8(&progress)
                     .unwrap_or_default()
                     .trim_end_matches('\0')
+            } else if matches!(self.viewer, Ok(Some(_))) {
+                "TD-AGENT   Can view and control the remote desktop"
             } else {
                 "TD-AGENT   Can view and control this desktop"
             },
@@ -1157,6 +1303,13 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
         }
         _ => return Ok(()),
     }
+    let caption = runtime.lock().map_err(|_| String::new())?.take_caption();
+    if let Some((id, pcm)) = caption {
+        crate::control::write_answer(&mut stream, &id.to_be_bytes(), deadline)?;
+        crate::control::write_answer(&mut stream, &[0; 256], deadline)?;
+        crate::control::write_answer(&mut stream, &(pcm.len() as u32).to_be_bytes(), deadline)?;
+        return crate::control::write_answer(&mut stream, &pcm, deadline);
+    }
     let (id, question, capture, history, context, audio) = {
         let mut rt = runtime.lock().map_err(|_| String::new())?;
         let Some((id, question, capture, history, context)) = rt.take_agent_capture() else {
@@ -1286,6 +1439,55 @@ fn save(home: &Path, stamp: &str, png: &[u8]) -> Result<String, String> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+
+    #[test]
+    fn desktop_caption_timeout_keeps_newest_speech_and_stop_drains_inflight_block() {
+        use std::io::Read;
+        let admission = crate::allocation::Alloc::UNLIMITED;
+        let (client, mut mic) = UnixStream::pair().unwrap();
+        mic.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut r = Recording::begin(&admission, None, move || Some(client)).unwrap();
+        let mut control = [0];
+        mic.read_exact(&mut control).unwrap();
+        assert_eq!(control, [2]);
+        let now = Instant::now();
+        let until = now + Duration::from_secs(10);
+        r.caption = Some(Caption {
+            id: 1,
+            until,
+            pcm: None,
+        });
+        for b in [0, 2, 3] {
+            mic.write_all(&[255]).unwrap();
+            mic.write_all(&[b; BLOCK_BYTES]).unwrap();
+        }
+        while r.prefix.len() < 3 * BLOCK_BYTES {
+            assert!(r.latest(&admission, now).is_none());
+            assert!(now.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(1));
+        }
+        let latest = r.latest(&admission, until).unwrap();
+        assert!(r.caption.is_none());
+        assert_eq!(latest.len(), 3 * BLOCK_BYTES);
+        assert_eq!(&latest[2 * BLOCK_BYTES..], &[3; BLOCK_BYTES]);
+        r.stop();
+        mic.read_exact(&mut control).unwrap();
+        assert_eq!(control, [1]);
+        mic.write_all(&[255]).unwrap();
+        mic.write_all(&[4; BLOCK_BYTES]).unwrap();
+        mic.write_all(&(4 * BLOCK_BYTES as u32).to_be_bytes())
+            .unwrap();
+        mic.write_all(&latest).unwrap();
+        mic.write_all(&[4; BLOCK_BYTES]).unwrap();
+        loop {
+            if let Some(clip) = r.poll().unwrap() {
+                assert_eq!(&clip[..latest.len()], latest.as_slice());
+                assert_eq!(&clip[latest.len()..], &[4; BLOCK_BYTES]);
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
 
     #[test]
     fn task_reserves_the_last_round_for_finishing() {

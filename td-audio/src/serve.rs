@@ -88,6 +88,7 @@ fn record(mut stream: UnixStream, card: u32, device: u32, mut clip: Vec<u8>) -> 
     let start = Instant::now();
     let mut file = crate::alsa::microphone(card, device)?;
     let mut mono = Mono::default();
+    let mut sent = 0;
     let mut buffer = [0; 8192];
     loop {
         if start.elapsed() >= Duration::from_secs(12) {
@@ -111,6 +112,16 @@ fn record(mut stream: UnixStream, card: u32, device: u32, mut clip: Vec<u8>) -> 
                 std::thread::sleep(Duration::from_millis(5))
             }
             Err(e) => return Err(e),
+        }
+        // Two seconds of mono PCM. The final length always starts with zero.
+        let end = sent + 64000;
+        if mono.bytes >= end {
+            stream.set_nonblocking(false)?;
+            stream.set_write_timeout(Some(Duration::from_millis(300)))?;
+            stream.write_all(&[255])?;
+            stream.write_all(clip.get(sent..end).ok_or(io::ErrorKind::InvalidData)?)?;
+            sent = end;
+            stream.set_nonblocking(true)?;
         }
     }
     drop(file);

@@ -667,7 +667,6 @@ binding in this list but Print is ONE chord on `Super`:
   it the client's;
 - Super+A with no other modifiers opens the desktop question prompt
   on installed sessions ("Desktop questions" below).
-- Super+Shift+A opens or submits a voice task on the physical seat.
 - Print (evdev's `KEY_SYSRQ`, or `KEY_PRINT` where a keyboard sends it
   apart), with or without modifiers and never a client's, takes a
   screenshot and puts up its card ("Screenshots" below): `C` or either
@@ -724,8 +723,8 @@ keymap, so the glyph names (`?`, `V`, `T`) are literals — remapping a key in
 `keys.rs` would make the sheet lie with the suite green. The card is
 sized FROM the table too, so adding a row cannot push the last one past the
 bottom edge, and every pixel is clipped to it on an output too small to
-hold it. Its rows are 20 pixels apart. The paired card fits all twenty-four rows
-on an 800x600 output at a height of 538 pixels.
+hold it. Its rows are 20 pixels apart. The paired card fits all twenty-three rows
+on an 800x600 output at a height of 518 pixels.
 
 ### Desktop questions
 
@@ -742,30 +741,40 @@ to a status badge. The same shortcut resumes. Pausing cancels pending work. Ctrl
 Escape ends the session, including its last three successful text
 exchanges. A viewer attaching clears a paused local session.
 
-Super+Shift+A starts one microphone clip from an empty local prompt
-or opens that prompt first. Its card identifies the destination.
-Enter or the shortcut again submits the request. Escape, a pointer press, Backspace or pausing
-discards the recording. Closing the prompt cancels the worker that
-connects and reads the clip. Check the result on status ticks.
+Super+A starts a microphone clip on opening an empty local prompt.
+The card identifies the destination. Enter submits the original audio.
+Typing or Ctrl+P cancels it and switches to text. Escape, a pointer
+press, Backspace or pausing discards it. The worker stops just before
+12 seconds and holds the clip for Enter for up to another minute.
+Closing cancels the worker. Every two seconds an audible block can
+queue the clip so far for captions on the physical seat. Bound this
+to one outstanding request and keep the newest cumulative prefix while
+it runs. A request expires in ten seconds. A provider failure stops
+further caption requests for the clip. Use the normal wake,
+claim and liveness protocol. An empty 256-byte question precedes only
+the length and PCM. Keep captions in the recording card alone. Dropping
+the recording or submitting revokes the caption serial. Check the result on status ticks.
 The worker uses the separate
 compositor connection in applications/audio.md, “Desktop voice prompts”.
 The model receives the original audio again at each step. A spoken
 question leaves only a generic voice marker and answer in history.
 
 When the focused tile identifies as td-desktop, require a viewer
-connection registered through agent-picture opcode 10. Match its kernel
+connection registered through agent-picture opcode 10. If unavailable,
+show a notice with no editor. Escape, Tab or Super+A closes it so the
+next prompt can check the destination afresh. Match the connection's kernel
 peer to the human Wayland client by process ID and pinned proc directory
 inode. Check the same focus, surface generation and app ID at delivery.
-Write one mode byte (1 for a task), a big-endian u32 byte length
-and that many PCM bytes to the viewer. It registers again for the next
-clip. The app ID is a claim. A human process can present its own viewer
-and receive clips explicitly directed there. The remote seat accepts
-the bounded clip on its ordinary desktop connection and never opens a
+Write one mode byte (1 for audio, 2 for text), a big-endian u32 byte
+length and that many bytes to the viewer. It registers again for the
+next prompt. The app ID is a claim. A human process can present its own viewer
+and receive requests directed there. The remote seat accepts
+the bounded request on its ordinary desktop connection and never opens a
 microphone (REMOTE-DESKTOP.md).
 
 Ctrl+P fills an empty question with a request for the next Codex
-prompt. It takes the same Enter and shares the same picture and
-context as a typed question. Ctrl+T after a successful answer opens
+prompt. It takes the same Enter and allows the same tools as a typed
+question. Ctrl+T after a successful answer opens
 a separate editable copy of its displayed bytes. Left, Right,
 Backspace, Delete and printable input edit that copy within 512 bytes.
 Enter does nothing in review. Ctrl+T discards the edits and returns
@@ -910,7 +919,9 @@ All integers are big endian. After a fixed Agent launch, 1 consumes a
 ten-second launch indication and returns one byte (0 ordinary window,
 1 wake broker, 2 canceled). A simultaneous ordinary launch can consume
 the indication. Opcode 9 collects a live submission once or gets EOF.
-The response holds a u64 request number, 256 zero-padded question bytes,
+The response starts with a u64 request number and 256 zero-padded
+question bytes. For an all-zero question the only remaining fields
+are a u32 clip length and mono PCM for captions. Otherwise follow with
 three prior question and answer pairs of 256 and 512 zero-padded bytes
 each in chronological order, unused pairs first, a u32 byte length
 and up to 20480 bytes of UTF-8 window context, a u32 clip length (zero

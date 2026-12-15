@@ -1,7 +1,14 @@
 pub const PROGRAM: &str = "td-desktop";
 pub const NATIVE_VERSION: u32 = 2;
 pub const SIZED_VERSION: u32 = 3;
-pub const VERSION: u32 = 4;
+pub const VOICE_VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
+
+pub fn valid_prompt(text: &[u8]) -> bool {
+    (1..=256).contains(&text.len())
+        && text.iter().all(|b| (32..=126).contains(b))
+        && text.iter().any(u8::is_ascii_graphic)
+}
 pub const MAX_TEXT: usize = 64 * 1024;
 pub const MAX_PIXELS: usize = 4096 * 2160;
 pub const MAX_REPLY: usize = 1 + 8 + 4 + MAX_PIXELS * 4;
@@ -37,10 +44,8 @@ pub struct Position {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request<'a> {
-    Voice {
-        navigate: bool,
-        pcm: &'a [u8],
-    },
+    Voice(&'a [u8]),
+    Prompt(&'a [u8]),
     Frame,
     /// Linux evdev keycode, as sent by wl_keyboard.key, and its transition.
     Key {
@@ -142,13 +147,13 @@ impl<'a> Request<'a> {
             [1] => Self::Frame,
             [10] => {
                 let [mode] = take(&mut bytes)?;
-                if mode > 1 || !valid_voice(bytes.len()) {
+                if mode != 1 || !valid_voice(bytes.len()) {
                     return Err(Invalid);
                 }
-                return Ok(Self::Voice {
-                    navigate: mode == 1,
-                    pcm: bytes,
-                });
+                return Ok(Self::Voice(bytes));
+            }
+            [11] if valid_prompt(bytes) => {
+                return Ok(Self::Prompt(bytes));
             }
             [2] => {
                 let code = u16::from_be_bytes(take(&mut bytes)?);
@@ -203,9 +208,8 @@ impl<'a> Request<'a> {
                 emit(&[&[9], &width.to_be_bytes(), &height.to_be_bytes()])
             }
             Self::Frame => emit(&[&[1]]),
-            Self::Voice { navigate, pcm } if valid_voice(pcm.len()) => {
-                emit(&[&[10, u8::from(navigate)], pcm])
-            }
+            Self::Voice(pcm) if valid_voice(pcm.len()) => emit(&[&[10, 1], pcm]),
+            Self::Prompt(text) if valid_prompt(text) => emit(&[&[11], text]),
             Self::Key { code, down } => {
                 let [hi, lo] = code.to_be_bytes();
                 emit(&[&[2, hi, lo, u8::from(down)]])

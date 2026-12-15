@@ -868,13 +868,23 @@ The remote equivalent is F7 in
 supplies the picture, model, key, provider policy and spending account.
 `td-agent --remote HOST` still attaches a conversation window.
 
-Super+Shift+A on td opens a voice prompt. Speak for less than 12 seconds.
-Enter or Super+Shift+A again submits the request. Escape discards it. Focus td-desktop for a voice prompt
-to the remote machine. The card shows the destination before sending.
-Use a model listing both audio and image input. The user message sends
-the clip directly as base64 WAV in an `input_audio` part. There is no transcript step. Each follow-up model call
-for a task receives the same clip. Audio stays in memory for the task
-and only a generic voice marker takes its place in the text history.
+On td, Super+A starts recording on the physical seat. Focus td-desktop
+to direct the prompt to the remote machine. Speak for up to 11.5 seconds.
+Enter submits the recording. Typing or Ctrl+P switches to text and drops
+the clip. Escape cancels. Recording failures leave text available.
+
+The viewer's td-agent sends cumulative audio to its configured provider
+for captions while you speak, even if you later type or cancel. These
+requests can cost money on the viewer. Each two-second block above the
+silence threshold can trigger a new transcription. Provider latency can
+delay updates. An all-zero question on collection marks a caption. Its
+only payload is a length-prefixed clip. No tools, desktop context or
+history accompany it. The transcript stays on the viewer as display text.
+
+Choose a desktop model on each machine. The submitted audio travels
+directly as base64 WAV in an `input_audio` part. Each follow-up model
+call receives the same clip. Audio stays in memory for the task and
+only a generic voice marker takes its place in the text history.
 
 The same compositor render works across native and foreign clients.
 For example, tile td-mail beside td-news and ask which claims in the

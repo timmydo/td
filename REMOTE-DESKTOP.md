@@ -106,11 +106,14 @@ See td-agent/DESIGN.md, "Desktop questions", for scope and retention.
 On older hosts F7 can reach the focused application. Check for the
 prompt before typing.
 
-For voice, focus the viewer on an installed td machine and press
-Super+Shift+A. Check the card says remote desktop. Speak into the
-viewer machine's microphone for less than 12 seconds. Enter or the shortcut again sends the request. Escape discards
-the clip. The viewer sends the clip over SSH. The host supplies the
-screen and model. A foreign Wayland viewer supports typed prompts.
+On an installed td viewer, focus the viewer and press Super+A. Check
+that the card says remote desktop. The viewer microphone starts and
+the viewer's td-agent sends audio to its configured provider for live
+captions before Enter. Type to discard the recording and use text.
+Enter sends only the chosen request over SSH. Escape discards the
+prompt. Already sent caption audio cannot be recalled. The host's
+td-agent handles the request and can ask for the host screen.
+F7 also works from a foreign Wayland viewer for typed prompts.
 
 By default `td-desktop HOST` matches the ordinary desktop to the viewer's
 content area. After a resize settles for 150 ms the next frame requests its
@@ -125,12 +128,12 @@ picture to fit the window. Both modes start the same SSH helper,
 The `td-desktop-protocol` codec uses `core` alone. Its encoders lend the
 validated fields, including the original text or pixel slice, to the
 transport in wire order. The transport owns framing, allocation and I/O.
-Version 4 adds request 10 on the control stream. Hosts require mode
-byte 1 and return Unavailable for a legacy question (0). The clip
-contains 3200 to 384000 bytes of 16 kHz
-mono signed 16-bit little-endian PCM, always whole samples. No reply
-requests audio. The viewer registers for locally initiated voice clips
-only with a version 4 host. It also accepts versions 2 and 3.
+Version 5 uses request 10 with mode byte 1 preceding 3200 to 384000
+bytes of 16 kHz mono signed 16-bit little-endian PCM, always whole
+samples. Request 11 carries 1 to 256 printable ASCII bytes including
+a non-space. No reply requests audio. Only version 5 hosts get the
+local Super+A handoff. The viewer also accepts versions 2 through 4
+for ordinary use.
 Version 3 supports sized frames. With a version 2 helper the viewer fits
 the native image automatically, using the same SSH connection. Update the
 viewer first when upgrading from a version 2 installation. Window matching

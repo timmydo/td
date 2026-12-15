@@ -472,9 +472,11 @@ Use a duplex PCM on the active output, otherwise the first offered
 duplex PCM. Verify identity and configure 48 kHz S16_LE interleaved
 stereo as for playback. Prepare and start explicitly. Read nonblocking
 on the worker and average three frames into each 16 kHz mono sample.
-Return a big-endian u32 byte count and 3200 to 384000 bytes of little
-endian PCM. EOF without a complete reply means failure. Only a local
-voice shortcut opens this socket. The compositor owns the indicator,
+Every two seconds write byte 255 followed by the next 64000 bytes
+of mono PCM for captions. The final reply starts with a big-endian
+u32 byte count (first byte zero) and repeats the entire clip, 3200
+to 384000 bytes of little endian PCM. EOF without a complete reply
+means failure. Only the local Super+A prompt opens this socket. The compositor owns the indicator,
 destination and cancellation (td-compositor/DESIGN.md, “Desktop questions”).
 
 **Device discovery reads `/proc/asound/pcm`, not `/proc/asound/cards`.**

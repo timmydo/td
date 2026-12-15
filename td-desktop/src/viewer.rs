@@ -29,7 +29,7 @@ struct Command {
 }
 enum Update {
     Connected(Link),
-    Voice(bool, Vec<u8>),
+    Prompt(bool, Vec<u8>),
     Reply(u32, Option<u32>, bool, Vec<u8>),
     End(String),
 }
@@ -48,13 +48,16 @@ fn listen_voice(updates: td_alloc::BudgetShared<SyncSender<Update>>) -> Option<(
         stream.read_exact(&mut header).ok()?;
         let [mode, a, b, c, d] = header;
         let len = u32::from_be_bytes([a, b, c, d]) as usize;
-        if mode > 1 || !td_desktop_protocol::valid_voice(len) {
+        if !matches!(mode, 1 | 2)
+            || (mode == 1 && !td_desktop_protocol::valid_voice(len))
+            || (mode == 2 && !(1..=256).contains(&len))
+        {
             return None;
         }
         let mut pcm = td_alloc::filled_vec(updates.budget(), len, 0u8).ok()?;
         stream.set_read_timeout(Some(Duration::from_secs(4))).ok()?;
         stream.read_exact(&mut pcm).ok()?;
-        updates.send(Update::Voice(mode == 1, pcm)).ok()?;
+        updates.send(Update::Prompt(mode == 1, pcm)).ok()?;
     }
 }
 
@@ -72,6 +75,7 @@ fn connect(
         &[
             td_desktop_protocol::NATIVE_VERSION,
             td_desktop_protocol::SIZED_VERSION,
+            td_desktop_protocol::VOICE_VERSION,
         ],
     )
     .map_err(diagnostic)?;
@@ -363,7 +367,7 @@ impl Viewer {
         };
         sender
             .try_send(Command {
-                voice: matches!(request, Request::Voice { .. }),
+                voice: matches!(request, Request::Voice(_) | Request::Prompt(_)),
                 bytes: transport::encode(&self.budget, request)?,
                 copy,
             })
@@ -510,21 +514,22 @@ impl Viewer {
 
     fn update(&mut self, update: Update) -> Result<()> {
         match update {
-            Update::Voice(navigate, pcm) => {
+            Update::Prompt(audio, data) => {
                 // The local prompt owns keyboard focus until it hands us
-                // the clip. The compositor has checked the selected tile.
+                // the request. The compositor has checked the selected tile.
                 if self.shown.is_some() && !self.paused {
                     self.client.set_title(&self.title)?;
                     self.submit(
-                        Request::Voice {
-                            navigate,
-                            pcm: &pcm,
+                        if audio {
+                            Request::Voice(&data)
+                        } else {
+                            Request::Prompt(&data)
                         },
                         None,
                     )?;
                 } else {
                     self.client
-                        .set_title("td-desktop — voice discarded, desktop unavailable")?;
+                        .set_title("td-desktop — prompt discarded, desktop unavailable")?;
                 }
             }
             Update::Connected(link) => {
@@ -546,7 +551,7 @@ impl Viewer {
                 let reply = Reply::decode(&bytes).map_err(diagnostic)?;
                 if voice && reply == Reply::Unavailable {
                     self.client
-                        .set_title("td-desktop — voice unavailable on remote desktop")?;
+                        .set_title("td-desktop — prompt unavailable on remote desktop")?;
                 }
                 if channel == transport::DISPLAY {
                     if reply == Reply::Applied && self.frame.is_some() {
