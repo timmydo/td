@@ -1,6 +1,6 @@
 //! Clipboard and primary selection lifetimes on one Wayland seat.
 
-use crate::client::{Globals, InitialRequest, Kind, Objects, Tag, DISPLAY};
+use crate::client::{Globals, Kind, Objects, Request, Tag, DISPLAY};
 use crate::data::{Board, DeviceAction, Offers};
 use crate::wire::Message;
 use td_std::string::String;
@@ -30,7 +30,7 @@ impl Selections {
         objects: &mut Objects<T>,
         seat: Option<u32>,
         wants_primary: bool,
-        mut send: impl FnMut(InitialRequest<'_>) -> Result<(), String>,
+        mut send: impl FnMut(Request<'_>) -> Result<(), String>,
     ) -> Result<(), String> {
         let Some(seat) = seat else { return Ok(()) };
         let error = |why| td_alloc::string_in(admission, why).unwrap_or_default();
@@ -44,13 +44,13 @@ impl Selections {
             };
             let manager = objects.allocate(Kind::DataManager(board)).map_err(error)?;
             let device = objects.allocate(Kind::DataDevice(board)).map_err(error)?;
-            send(InitialRequest::Bind {
+            send(Request::Bind {
                 global,
                 name,
                 version,
                 id: manager,
             })?;
-            send(InitialRequest::Words(manager, 1, &[device, seat]))?;
+            send(Request::Words(manager, 1, &[device, seat]))?;
             *self.pair(board).0 = Some(Binding {
                 global,
                 manager,
@@ -563,10 +563,10 @@ mod tests {
                 selections.bind_in(&none, &globals, &mut objects, seat, primary, |request| {
                     count += 1;
                     if count == 2 {
-                        assert_eq!(request, InitialRequest::Words(11, 1, &[12, 10]));
+                        assert_eq!(request, Request::Words(11, 1, &[12, 10]));
                     }
                     if count == 4 {
-                        assert_eq!(request, InitialRequest::Words(13, 1, &[14, 10]));
+                        assert_eq!(request, Request::Words(13, 1, &[14, 10]));
                     }
                     if count > limit {
                         Err(String::new())

@@ -24,8 +24,8 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use td_widgets::client::{
-    bind_request_in, outcome, Events, Globals, InitialRequest, ObjectEvent, Objects, Seat,
-    SurfaceEvent, SurfaceState, TurnWait, Turns,
+    bind_request_in, outcome, Events, Globals, ObjectEvent, Objects, Request, Route, Router, Seat,
+    SurfaceState, TurnWait, Turns,
 };
 use td_widgets::frames::{self, FrameBuffer, ReleaseError};
 use td_widgets::present::{
@@ -479,15 +479,15 @@ impl<T: Tag> Client<T> {
         self.surface.buffer_scale()
     }
 
-    fn send_initial(connection: &mut Connection, request: InitialRequest<'_>) -> Result<()> {
+    fn send_request(connection: &mut Connection, request: Request<'_>) -> Result<()> {
         match request {
-            InitialRequest::Bind {
+            Request::Bind {
                 global,
                 name,
                 version,
                 id,
             } => Self::bind_global(connection, global, name, version, id),
-            InitialRequest::Words(object, opcode, words) => connection.words(object, opcode, words),
+            Request::Words(object, opcode, words) => connection.words(object, opcode, words),
         }
     }
 
@@ -991,64 +991,25 @@ impl<T: Tag> Client<T> {
     /// the consumer's clock, the millisecond its `tick` last saw, which
     /// retimes an armed repeat when the keyboard's timing changes.
     pub fn handle(&mut self, message: &Message, now: u64) -> Result<Handled> {
-        if let Some(board) = self.seat.selections.offer_board(message.object) {
-            self.seat
-                .selections
-                .announce_in(&EVENT_STORAGE, board, message)?;
-            return Ok(Handled::Done);
-        }
-        match (message.object, message.opcode) {
-            (DISPLAY, _) => {
-                self.objects.display_in(&EVENT_STORAGE, message)?;
+        let id = message.object;
+        let mut router = Router {
+            globals: &mut self.globals,
+            objects: &mut self.objects,
+            seat: &mut self.seat,
+            surface: &mut self.surface,
+        };
+        match router.route_in(
+            &EVENT_STORAGE,
+            message,
+            self.frames.presentation.callback,
+            |request| Self::send_request(&mut self.connection, request),
+        )? {
+            Route::Deliver(event) => Ok(event),
+            Route::ShowCursor => {
+                self.show_cursor()?;
                 Ok(Handled::Done)
             }
-            (REGISTRY, 0) => {
-                self.globals.announce_in(&EVENT_STORAGE, &message.payload)?;
-                Ok(Handled::Done)
-            }
-            (REGISTRY, 1) => self.globals.removed_in(
-                &EVENT_STORAGE,
-                message,
-                &mut self.objects,
-                &mut self.seat,
-                |id, opcode, words| self.connection.words(id, opcode, words),
-            ),
-            (SYNC, 0) if !self.globals.bound() => {
-                self.globals.complete_in(
-                    &EVENT_STORAGE,
-                    message,
-                    &mut self.objects,
-                    &mut self.seat,
-                    self.surface.prefer_buffer_scale,
-                    |request| Self::send_initial(&mut self.connection, request),
-                )?;
-                Ok(Handled::Bound)
-            }
-            (WM | SHM | TOPLEVEL | XDG_SURFACE | SURFACE, _) => {
-                match self
-                    .surface
-                    .handle_in(&EVENT_STORAGE, message, self.globals.bound())?
-                {
-                    SurfaceEvent::Done => {}
-                    SurfaceEvent::ShowCursor => self.show_cursor()?,
-                    SurfaceEvent::Pong(serial) => self.connection.words(WM, 3, &[serial])?,
-                    SurfaceEvent::Close => return Ok(Handled::CloseRequested),
-                    SurfaceEvent::Configure(configure) => {
-                        return Ok(Handled::Configure {
-                            size: configure.size,
-                            serial: configure.serial,
-                        })
-                    }
-                }
-                Ok(Handled::Done)
-            }
-            (id, _) => match self.objects.route_in(
-                &EVENT_STORAGE,
-                message,
-                self.seat.id,
-                self.frames.presentation.callback,
-                self.surface.prefer_buffer_scale,
-            )? {
+            Route::Object(event) => match event {
                 ObjectEvent::Ignore => Ok(Handled::Done),
                 ObjectEvent::CursorRelease => {
                     if !self

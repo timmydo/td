@@ -717,9 +717,9 @@ enum Removal {
     Global { id: u32, required: bool },
 }
 
-/// Requests for publishing the fixed ids and optional seat and devices.
+/// Registry binds and word requests issued while routing events.
 #[derive(Debug, PartialEq, Eq)]
-pub enum InitialRequest<'a> {
+pub enum Request<'a> {
     Bind {
         global: u32,
         name: &'static str,
@@ -810,7 +810,7 @@ impl Globals {
         objects: &mut Objects<T>,
         seat: &mut Seat,
         prefer_buffer_scale: bool,
-        mut send: impl FnMut(InitialRequest<'_>) -> Result<(), String>,
+        mut send: impl FnMut(Request<'_>) -> Result<(), String>,
     ) -> Result<(), String> {
         if self.bound || message.object != SYNC || message.opcode != 0 {
             return Err(unexpected_event_in(admission, message));
@@ -833,7 +833,7 @@ impl Globals {
         admission: &dyn td_alloc::Reservations,
         objects: &mut Objects<T>,
         prefer_buffer_scale: bool,
-        mut send: impl FnMut(InitialRequest<'_>) -> Result<(), String>,
+        mut send: impl FnMut(Request<'_>) -> Result<(), String>,
     ) -> Result<Option<u32>, String> {
         let versions = self.versions(prefer_buffer_scale);
         for (name, version, id) in [
@@ -842,7 +842,7 @@ impl Globals {
             ("xdg_wm_base", 1, WM),
         ] {
             self.bind_in(admission, name, version, |global| {
-                send(InitialRequest::Bind {
+                send(Request::Bind {
                     global,
                     name,
                     version,
@@ -850,9 +850,9 @@ impl Globals {
                 })
             })?;
         }
-        send(InitialRequest::Words(COMPOSITOR, 0, &[SURFACE]))?;
-        send(InitialRequest::Words(WM, 2, &[XDG_SURFACE, SURFACE]))?;
-        send(InitialRequest::Words(XDG_SURFACE, 1, &[TOPLEVEL]))?;
+        send(Request::Words(COMPOSITOR, 0, &[SURFACE]))?;
+        send(Request::Words(WM, 2, &[XDG_SURFACE, SURFACE]))?;
+        send(Request::Words(XDG_SURFACE, 1, &[TOPLEVEL]))?;
         let Some(version) = versions.seat else {
             return Ok(None);
         };
@@ -861,7 +861,7 @@ impl Globals {
             .map_err(|why| td_alloc::string_in(admission, why).unwrap_or_default())?;
         let name = "wl_seat";
         self.bind_in(admission, name, version, |global| {
-            send(InitialRequest::Bind {
+            send(Request::Bind {
                 global,
                 name,
                 version,
@@ -1117,6 +1117,96 @@ pub fn unexpected_event_in(admission: &dyn td_alloc::Reservations, message: &Mes
         ),
     )
     .unwrap_or_default()
+}
+
+/// The protocol state borrowed for one message. Server offers have
+/// their own namespace and must be tried before the client object table.
+pub struct Router<'a, T: Tag> {
+    pub globals: &'a mut Globals,
+    pub objects: &'a mut Objects<T>,
+    pub surface: &'a mut SurfaceState,
+    pub seat: &'a mut Seat,
+}
+
+#[derive(Debug)]
+pub enum Route<R> {
+    Deliver(Handled<R>),
+    ShowCursor,
+    Object(ObjectEvent),
+}
+
+impl<T: Tag> Router<'_, T> {
+    pub fn route_in<R>(
+        &mut self,
+        admission: &(dyn td_alloc::Reservations + Sync),
+        message: &Message,
+        callback: Option<u32>,
+        mut send: impl FnMut(Request<'_>) -> Result<(), String>,
+    ) -> Result<Route<R>, String> {
+        if let Some(board) = self.seat.selections.offer_board(message.object) {
+            self.seat
+                .selections
+                .announce_in(admission, board, message)?;
+            return Ok(Route::Deliver(Handled::Done));
+        }
+        match (message.object, message.opcode) {
+            (DISPLAY, _) => self.objects.display_in(admission, message)?,
+            (REGISTRY, 0) => self.globals.announce_in(admission, &message.payload)?,
+            (REGISTRY, 1) => {
+                return self
+                    .globals
+                    .removed_in(
+                        admission,
+                        message,
+                        self.objects,
+                        self.seat,
+                        |id, opcode, words| send(Request::Words(id, opcode, words)),
+                    )
+                    .map(Route::Deliver)
+            }
+            (SYNC, 0) if !self.globals.bound() => {
+                self.globals.complete_in(
+                    admission,
+                    message,
+                    self.objects,
+                    self.seat,
+                    self.surface.prefer_buffer_scale,
+                    send,
+                )?;
+                return Ok(Route::Deliver(Handled::Bound));
+            }
+            (WM | SHM | TOPLEVEL | XDG_SURFACE | SURFACE, _) => {
+                match self
+                    .surface
+                    .handle_in(admission, message, self.globals.bound())?
+                {
+                    SurfaceEvent::Done => {}
+                    SurfaceEvent::ShowCursor => return Ok(Route::ShowCursor),
+                    SurfaceEvent::Pong(serial) => send(Request::Words(WM, 3, &[serial]))?,
+                    SurfaceEvent::Close => return Ok(Route::Deliver(Handled::CloseRequested)),
+                    SurfaceEvent::Configure(configure) => {
+                        return Ok(Route::Deliver(Handled::Configure {
+                            size: configure.size,
+                            serial: configure.serial,
+                        }))
+                    }
+                }
+            }
+            _ => {
+                return self
+                    .objects
+                    .route_in(
+                        admission,
+                        message,
+                        self.seat.id,
+                        callback,
+                        self.surface.prefer_buffer_scale,
+                    )
+                    .map(Route::Object)
+            }
+        }
+        Ok(Route::Deliver(Handled::Done))
+    }
 }
 
 /// What `Client::handle` did with an event, and what the consumer does
@@ -1664,6 +1754,46 @@ mod tests {
     }
 
     #[test]
+    fn routing_sends_pongs_only_after_binding_and_forwards_cursor_work_once() {
+        let storage = td_alloc::Alloc::UNLIMITED;
+        let mut router = Router {
+            globals: &mut advertised(),
+            objects: &mut Objects::<bool>::default(),
+            seat: &mut Seat::default(),
+            surface: &mut SurfaceState::default(),
+        };
+        let mut ping = event(0, &[27]);
+        ping.object = WM;
+        assert!(router
+            .route_in::<()>(&storage, &ping, None, |_| Ok(()))
+            .is_err());
+        let mut sync = event(0, &[1]);
+        sync.object = SYNC;
+        assert!(matches!(
+            router.route_in::<()>(&storage, &sync, None, |_| Ok(())),
+            Ok(Route::Deliver(Handled::Bound))
+        ));
+        let mut sent = 0;
+        let result = router.route_in::<()>(&storage, &ping, None, |request| {
+            sent += 1;
+            assert_eq!(request, Request::Words(WM, 3, &[27]));
+            Err("transport".into())
+        });
+        assert_eq!(sent, 1);
+        assert_eq!(result.unwrap_err(), "transport");
+        let mut format = event(0, &[0]);
+        format.object = SHM;
+        assert!(matches!(
+            router.route_in::<()>(&storage, &format, None, |_| Ok(())),
+            Ok(Route::ShowCursor)
+        ));
+        assert!(matches!(
+            router.route_in::<()>(&storage, &format, None, |_| Ok(())),
+            Ok(Route::Deliver(Handled::Done))
+        ));
+    }
+
+    #[test]
     fn primary_removal_leaves_clipboard_live_and_a_failed_seat_release_keeps_its_name() {
         let storage = td_alloc::Alloc::UNLIMITED;
         let mut globals = advertised();
@@ -1771,28 +1901,28 @@ mod tests {
             let mut count = 0;
             let result = globals.initialize_in(&storage, &mut slots, true, |request| {
                 let expected = [
-                    InitialRequest::Bind {
+                    Request::Bind {
                         global: 31,
                         name: "wl_compositor",
                         version: 6,
                         id: 4,
                     },
-                    InitialRequest::Bind {
+                    Request::Bind {
                         global: 9,
                         name: "wl_shm",
                         version: 1,
                         id: 5,
                     },
-                    InitialRequest::Bind {
+                    Request::Bind {
                         global: 40,
                         name: "xdg_wm_base",
                         version: 1,
                         id: 6,
                     },
-                    InitialRequest::Words(4, 0, &[7]),
-                    InitialRequest::Words(6, 2, &[8, 7]),
-                    InitialRequest::Words(8, 1, &[9]),
-                    InitialRequest::Bind {
+                    Request::Words(4, 0, &[7]),
+                    Request::Words(6, 2, &[8, 7]),
+                    Request::Words(8, 1, &[9]),
+                    Request::Bind {
                         global: 5,
                         name: "wl_seat",
                         version: 7,
