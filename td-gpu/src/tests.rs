@@ -165,3 +165,155 @@ fn last_byte_must_fit_the_vector_offset() {
         );
     }
 }
+
+#[test]
+fn transfers_match_wave32_assembly_and_separate_pitches() {
+    // LLVM 23 assembler on gfx1103 and gfx1151.
+    let copy: &[u32] = &[
+        0x96090408, // s_mul_i32 s9, s8, s4
+        0x96080508, // s_mul_i32 s8, s8, s5
+        0xd6460000, 0x04010a07, // v_lshl_add_u32 v0, s7, 5, v0
+        0x7d980006, // v_cmpx_gt_u32_e32 s6, v0
+        0xd6460001, 0x00210500, // v_lshl_add_u32 v1, v0, 2, s8
+        0xd6460000, 0x00250500, // v_lshl_add_u32 v0, v0, 2, s9
+        0xdc520000, 0x01020001, // global_load_b32 v1, v1, s[2:3]
+        0xbf8903f7, // s_waitcnt vmcnt(0)
+        0x360802ff, 0x00ffffff, // v_and_b32_e32 v4, 0x00ffffff, v1
+        0xdc6a0000, 0x00000400, // global_store_b32 v0, v4, s[0:1]
+        0xbc7c0000, // s_waitcnt_vscnt null, 0
+        0xbfb00000, // s_endpgm
+    ];
+    let over: &[u32] = &[
+        0x96090408, // s_mul_i32 s9, s8, s4
+        0x96080508, // s_mul_i32 s8, s8, s5
+        0xd6460000, 0x04010a07, // v_lshl_add_u32 v0, s7, 5, v0
+        0x7d980006, // v_cmpx_gt_u32_e32 s6, v0
+        0xd6460001, 0x00210500, // v_lshl_add_u32 v1, v0, 2, s8
+        0xd6460000, 0x00250500, // v_lshl_add_u32 v0, v0, 2, s9
+        0xdc520000, 0x01020001, // global_load_b32 v1, v1, s[2:3]
+        0xdc520000, 0x02000000, // global_load_b32 v2, v0, s[0:1]
+        0xbf8903f7, // s_waitcnt vmcnt(0)
+        0x32060298, // v_lshrrev_b32_e32 v3, 24, v1
+        0x4c0606ff, 0x000000ff, // v_sub_nc_u32_e32 v3, 255, v3
+        0x7e080280, // v_mov_b32_e32 v4, 0
+        0xd6100005, 0x02212102, // v_bfe_u32 v5, v2, 16, 8
+        0x160a0b03, // v_mul_u32_u24_e32 v5, v3, v5
+        0x160a0aff, 0x00008081, // v_mul_u32_u24_e32 v5, 0x8081, v5
+        0x320a0a97, // v_lshrrev_b32_e32 v5, 23, v5
+        0xd6100006, 0x02212101, // v_bfe_u32 v6, v1, 16, 8
+        0x4a0a0b06, // v_add_nc_u32_e32 v5, v6, v5
+        0x260a0aff, 0x000000ff, // v_min_u32_e32 v5, 255, v5
+        0xd6460004, 0x04151104, // v_lshl_add_u32 v4, v4, 8, v5
+        0xd6100005, 0x02211102, // v_bfe_u32 v5, v2, 8, 8
+        0x160a0b03, // v_mul_u32_u24_e32 v5, v3, v5
+        0x160a0aff, 0x00008081, // v_mul_u32_u24_e32 v5, 0x8081, v5
+        0x320a0a97, // v_lshrrev_b32_e32 v5, 23, v5
+        0xd6100006, 0x02211101, // v_bfe_u32 v6, v1, 8, 8
+        0x4a0a0b06, // v_add_nc_u32_e32 v5, v6, v5
+        0x260a0aff, 0x000000ff, // v_min_u32_e32 v5, 255, v5
+        0xd6460004, 0x04151104, // v_lshl_add_u32 v4, v4, 8, v5
+        0xd6100005, 0x02210102, // v_bfe_u32 v5, v2, 0, 8
+        0x160a0b03, // v_mul_u32_u24_e32 v5, v3, v5
+        0x160a0aff, 0x00008081, // v_mul_u32_u24_e32 v5, 0x8081, v5
+        0x320a0a97, // v_lshrrev_b32_e32 v5, 23, v5
+        0xd6100006, 0x02210101, // v_bfe_u32 v6, v1, 0, 8
+        0x4a0a0b06, // v_add_nc_u32_e32 v5, v6, v5
+        0x260a0aff, 0x000000ff, // v_min_u32_e32 v5, 255, v5
+        0xd6460004, 0x04151104, // v_lshl_add_u32 v4, v4, 8, v5
+        0xdc6a0000, 0x00000400, // global_store_b32 v0, v4, s[0:1]
+        0xbc7c0000, // s_waitcnt_vscnt null, 0
+        0xbfb00000, // s_endpgm
+    ];
+    let source = Target {
+        base: 0x2233_4455_6678,
+        pitch: 268,
+        ..SURFACE
+    };
+    for chip in CHIPS {
+        for (mode, expected) in [(Blit::Copy, copy), (Blit::Over, over)] {
+            let job = chip.blit(PROGRAM, source, SURFACE, mode).unwrap();
+            assert_eq!(job.program, expected);
+            assert!(job.program.len() <= 64);
+            assert_eq!(
+                job.commands.as_slice(),
+                &[
+                    0xc0027602, 0x20c, 0x3456789a, 0x12, 0xc0027602, 0x212, 0x60000000, 0x18e,
+                    0xc0017602, 0x228, 0, 0xc0037602, 0x207, 32, 1, 1, 0xc0077602, 0x240,
+                    0x89abc000, 0x4567, 0x44556678, 0x2233, 320, 268, 65, 0xc0031502, 3, 3, 1,
+                    0x8005
+                ]
+            );
+        }
+    }
+}
+
+#[test]
+fn blit_checks_both_rectangles_and_every_pair_of_ranges() {
+    for mode in [Blit::Copy, Blit::Over] {
+        for base in [SURFACE.base - 900, SURFACE.base + 900] {
+            let other = Target { base, ..SURFACE };
+            assert!(Chip::Gfx1151.blit(PROGRAM, other, SURFACE, mode).is_ok());
+        }
+        for (other, error) in [
+            (
+                Target {
+                    width: 64,
+                    ..SURFACE
+                },
+                Error::Geometry,
+            ),
+            (
+                Target {
+                    height: 2,
+                    ..SURFACE
+                },
+                Error::Geometry,
+            ),
+            (
+                Target {
+                    base: SURFACE.base + 896,
+                    ..SURFACE
+                },
+                Error::Overlap,
+            ),
+            (
+                Target {
+                    base: PROGRAM + 252,
+                    ..SURFACE
+                },
+                Error::Overlap,
+            ),
+            (
+                Target {
+                    bytes: 899,
+                    ..SURFACE
+                },
+                Error::Length,
+            ),
+            (
+                Target {
+                    pitch: u32::MAX - 3,
+                    ..SURFACE
+                },
+                Error::Offset,
+            ),
+        ] {
+            for (src, dst) in [(other, SURFACE), (SURFACE, other)] {
+                assert_eq!(
+                    Chip::Gfx1151.blit(PROGRAM, src, dst, mode).err(),
+                    Some(error)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn blend_reciprocal_matches_integer_division() {
+    for dst in 0..=255u32 {
+        for alpha in 0..=255 {
+            let product = dst * (255 - alpha);
+            assert_eq!((product * 0x8081) >> 23, product / 255);
+        }
+    }
+}

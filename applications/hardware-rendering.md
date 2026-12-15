@@ -929,8 +929,8 @@ the helper, not the compositor.
 
 ## td-gpu: the compositor's GPU backend
 
-**Scope.** [`td-gpu`](../td-gpu/DESIGN.md) encodes a solid fill and
-its compute dispatch offline and forbids unsafe code. Device access
+**Scope.** [`td-gpu`](../td-gpu/DESIGN.md) encodes solid fills, linear
+copies and source-over dispatches offline and forbids unsafe code. Device access
 will require an `UNSAFE.md` roster entry and an `unsafe/td-gpu.md`
 record. CPU composition remains active. The backend design below
 describes the intended integration. It composites the

@@ -8,9 +8,9 @@ integration contract lives in
 
 ## Targets
 
-| GC IP | Compiler target | Fill shader and PM4 layout |
+| GC IP | Compiler target | Shader and PM4 layout |
 | --- | --- | --- |
-| 11.0.1 | gfx1103 | Wave32, five user SGPRs |
+| 11.0.1 | gfx1103 | Wave32, five user SGPRs for fill and seven for transfers |
 | 11.5.1 | gfx1151 | Same |
 
 Match the complete device IP tuple. Linux
@@ -59,6 +59,27 @@ narrows EXEC to lanes with X below width before the only store.
 Each active lane adds four times X to the row offset and stores v1
 through the base address. All paths end with a store wait and
 `S_ENDPGM`. A wave-local wait provides no host completion signal.
+
+## Linear transfers
+
+`Chip::blit` takes two equally sized pre-clipped rectangles. Both
+follow the fill span rules and must also be disjoint from each other.
+The seven user registers hold the destination and source address
+pairs, their respective byte pitches, and width. Group IDs move to
+s7 and s8. The shader derives the row offsets in s9 and s8, masks
+the last wave before any memory access, then uses v1 and v0 for the
+source and destination offsets. Both programs fit the same 256-byte
+slot and minimum register allocation on both chips.
+
+Copy masks off the high byte. Over reads premultiplied ARGB8888 and
+an opaque destination. It extracts each channel, multiplies the
+destination by inverse alpha and computes floor division by 255
+with a multiply by 32897 and a right shift of 23. The largest
+intermediate fits a u32. Saturating the sum with the source channel
+also matches the CPU for malformed premultiplied input. Both modes
+write XRGB8888 with a zero high byte. Each invocation owns its pixel.
+Ordering across invocations that touch the same pixel is the caller's
+responsibility.
 
 ## Verification and limits
 

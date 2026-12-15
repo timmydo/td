@@ -11,6 +11,25 @@ pub enum Chip {
     Gfx1151,
 }
 
+// The program determines the user register count and thus the group ID registers.
+macro_rules! dispatch {
+    ($shader:expr, $va:expr, $dst:ident, $($arg:expr),+ ) => {{
+        let users = [$(stringify!($arg)),+].len() as u32;
+        Dispatch {
+            program: $shader,
+            commands: [
+                set_sh(2), PGM_LO, ($va >> 8) as u32, ($va >> 40) as u32,
+                set_sh(2), PGM_RSRC1, WGP_MODE | MEM_ORDERED, (users << 1) | TGID_X | TGID_Y,
+                set_sh(1), PGM_RSRC3, 0,
+                set_sh(3), NUM_THREAD_X, 32, 1, 1,
+                set_sh(users), USER_DATA_0, $($arg),+,
+                DISPATCH_DIRECT, u32::from($dst.width).div_ceil(32), u32::from($dst.height), 1,
+                CS_ENABLE | START_AT_ZERO | WAVE32,
+            ],
+        }
+    }};
+}
+
 impl Chip {
     pub const fn from_gc(major: u32, minor: u32, revision: u32) -> Option<Self> {
         match (major, minor, revision) {
@@ -21,21 +40,86 @@ impl Chip {
     }
 
     /// One linear XRGB8888 fill. Both chips share these instructions and registers.
-    pub fn fill(self, program_va: u64, target: Target, rgb: [u8; 3]) -> Result<Fill, Error> {
+    pub fn fill(
+        self,
+        program_va: u64,
+        target: Target,
+        rgb: [u8; 3],
+    ) -> Result<Dispatch<28>, Error> {
+        target.check(program_va)?;
+        let [r, g, b] = rgb;
+        let color = u32::from_le_bytes([b, g, r, 0]);
+        Ok(dispatch!(
+            wave32::FILL,
+            program_va,
+            target,
+            target.base as u32,
+            (target.base >> 32) as u32,
+            color,
+            target.pitch,
+            u32::from(target.width)
+        ))
+    }
+
+    /// Transfer equally sized, pre-clipped rectangles with independent pitches.
+    pub fn blit(
+        self,
+        program_va: u64,
+        source: Target,
+        target: Target,
+        mode: Blit,
+    ) -> Result<Dispatch<30>, Error> {
+        if (source.width, source.height) != (target.width, target.height) {
+            return Err(Error::Geometry);
+        }
+        let input = source.check(program_va)?;
+        let output = target.check(program_va)?;
+        if input.start < output.end && output.start < input.end {
+            return Err(Error::Overlap);
+        }
+        let shader = match mode {
+            Blit::Copy => wave32::COPY,
+            Blit::Over => wave32::OVER,
+        };
+        Ok(dispatch!(
+            shader,
+            program_va,
+            target,
+            target.base as u32,
+            (target.base >> 32) as u32,
+            source.base as u32,
+            (source.base >> 32) as u32,
+            target.pitch,
+            source.pitch,
+            u32::from(target.width)
+        ))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Blit {
+    /// Copy XRGB8888 and clear the unused high byte.
+    Copy,
+    /// Premultiplied ARGB8888 over opaque XRGB8888.
+    Over,
+}
+
+impl Target {
+    fn check(self, program_va: u64) -> Result<core::ops::Range<u64>, Error> {
         let Target {
             base,
             bytes,
             pitch,
             width,
             height,
-        } = target;
+        } = self;
         let width = u32::from(width);
         let height = u32::from(height);
         let row = width * 4;
         if width == 0 || height == 0 || pitch < row || !pitch.is_multiple_of(4) {
             return Err(Error::Geometry);
         }
-        // The global store adds one unsigned 32-bit byte offset to the base.
+        // Each global access adds one unsigned 32-bit byte offset to the base.
         let last = (height - 1)
             .checked_mul(pitch)
             .and_then(|y| y.checked_add(row - 1))
@@ -49,42 +133,7 @@ impl Chip {
             return Err(Error::Overlap);
         }
 
-        let [r, g, b] = rgb;
-        let color = u32::from_le_bytes([b, g, r, 0]);
-        let groups = width.div_ceil(32);
-        Ok(Fill {
-            program: wave32::FILL,
-            commands: [
-                set_sh(2),
-                PGM_LO,
-                (program_va >> 8) as u32,
-                (program_va >> 40) as u32,
-                set_sh(2),
-                PGM_RSRC1,
-                WGP_MODE | MEM_ORDERED,
-                (5 << 1) | TGID_X | TGID_Y,
-                set_sh(1),
-                PGM_RSRC3,
-                0,
-                set_sh(3),
-                NUM_THREAD_X,
-                32,
-                1,
-                1,
-                set_sh(5),
-                USER_DATA_0,
-                base as u32,
-                (base >> 32) as u32,
-                color,
-                pitch,
-                width,
-                DISPATCH_DIRECT,
-                groups,
-                height,
-                1,
-                CS_ENABLE | START_AT_ZERO | WAVE32,
-            ],
-        })
+        Ok(output)
     }
 }
 
@@ -100,9 +149,9 @@ pub struct Target {
 
 /// Little-endian dwords. The PM4 fragment omits queue and cache management.
 #[derive(Debug)]
-pub struct Fill {
+pub struct Dispatch<const N: usize> {
     pub program: &'static [u32],
-    pub commands: [u32; 28],
+    pub commands: [u32; N],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
