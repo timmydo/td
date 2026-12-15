@@ -14,12 +14,42 @@ pub enum Action {
     All,
 }
 
+enum Status {
+    Message(&'static str),
+    Report(td_alloc::SmallText<64>),
+}
+
+impl From<&'static str> for Status {
+    fn from(value: &'static str) -> Self {
+        Self::Message(value)
+    }
+}
+
+impl Status {
+    fn report(args: fmt::Arguments<'_>) -> Self {
+        // The edit has already completed. Formatting must never turn it into a refusal.
+        let mut storage = [0; 64];
+        td_alloc::format_into(&mut storage, args)
+            .ok()
+            .and_then(td_alloc::SmallText::copy)
+            .map(Self::Report)
+            .unwrap_or(Self::Message("Replacement result unavailable."))
+    }
+
+    fn text(&self) -> &str {
+        match self {
+            Self::Message(message) => message,
+            Self::Report(report) => report.as_str(),
+        }
+    }
+}
+
 pub struct Prompt {
     target: crate::PromptTarget,
     query: String,
     replacement: String,
     with: bool,
-    status: String,
+    status: Status,
 }
 
 impl Prompt {
@@ -45,7 +75,12 @@ impl Prompt {
     }
 
     pub fn entry(&self) -> (&str, &str, bool, &str) {
-        (&self.query, &self.replacement, self.with, &self.status)
+        (
+            &self.query,
+            &self.replacement,
+            self.with,
+            self.status.text(),
+        )
     }
 
     pub fn apply(
@@ -100,13 +135,13 @@ impl Prompt {
                         history.cancel_wrap();
                         let noun = if count == 1 { "match" } else { "matches" };
                         self.status = if self.query == self.replacement {
-                            format!("{count} {noun}; text unchanged.")
+                            Status::report(format_args!("{count} {noun}; text unchanged."))
                         } else {
-                            format!("Replaced {count} {noun}.")
+                            Status::report(format_args!("Replaced {count} {noun}."))
                         };
                     }
                     Err(detail) => {
-                        self.status = format!("Replace refused: {detail}");
+                        self.status = Status::report(format_args!("Replace refused: {detail}"));
                         return Ok(());
                     }
                 }
@@ -169,7 +204,7 @@ impl Prompt {
         }
         td_alloc::format_into(storage, format_args!(
             "{}\nFind {} {}\nWith {} {}\nTab: field; Return: find next\nAlt+R: replace; Alt+A: replace all\nEsc/Ctrl+G: close; Ctrl+U: clear",
-            paused.unwrap_or(&self.status),
+            paused.unwrap_or(self.status.text()),
             if self.with { " " } else { ">" }, tail(&self.query),
             if self.with { ">" } else { " " }, tail(&self.replacement),
         ))
@@ -181,6 +216,15 @@ impl Prompt {
 mod tests {
     use super::*;
     use td_widgets::editor_model::Selection;
+
+    #[test]
+    fn reports_fit_the_largest_count_and_keep_a_static_fallback() {
+        let count = usize::MAX;
+        let report = Status::report(format_args!("{count} matches; text unchanged."));
+        assert_eq!(report.text(), format!("{count} matches; text unchanged."));
+        let overflow = Status::report(format_args!("{count:065}"));
+        assert_eq!(overflow.text(), "Replacement result unavailable.");
+    }
 
     fn controller(text: &str) -> Controller {
         let mut ui = Controller::default();
