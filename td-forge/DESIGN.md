@@ -30,6 +30,9 @@ bridge. Builders can also connect outbound to request a job. A separate
 command can publish a page of landings to a bound destination. The
 operator provides the timer, login and HTTPS listener. The optional
 td runner uses a trusted td-builder and local Git on the worker.
+A [ready pool](#shared-ready-reports) can retain its check reports
+on the forge, deliver a prior pass to another machine for a clean
+replay and show the log in private review.
 
 Build from this checkout with stable Rust and Cargo on Linux. The
 repository's test runner needs td-builder for tests. A release build and
@@ -187,7 +190,8 @@ explicitly protected main has a landing policy. Other
 branches have no ownership or approval checks.
 
 Each repository uses a dedicated td-db store with [forge.tdb](forge.tdb)
-and one directory of packs. The standalone bundle and snapshot commands
+and one directory of immutable packs and check reports. The standalone
+bundle and snapshot commands
 need no database. For branches, build td-db-server from the same checkout
 on x86-64 Linux. No td installation is required. Use a private local
 filesystem with hard links and directory sync. Keep the paths stable.
@@ -953,9 +957,9 @@ The runner checks the claim grammar, suite, prior proof and exact v3
 bundle header. It invokes the trusted builder's Linux `host-sandbox`
 per job, with a new job directory, empty environment apart from fixed
 runtime settings, private home, private /tmp and offline networking.
-Expose the machine's trusted system runtime (/bin, /usr, /lib, /lib64
-/td/store and /etc/os-release where present), a synthetic account for tools that
-clear HOME, the two trusted programs, base objects,
+Expose the machine's trusted system runtime (/bin, /usr, /lib, /lib64,
+/td/store and /etc/os-release where present), a synthetic account
+for tools that clear HOME, the two trusted programs, base objects,
 toolchain and sources read-only. Supply only dedicated input trees.
 Keep personal data, other jobs, shared daemons, transport authority
 and reports outside them. The reusable caches are immutable inputs.
@@ -972,8 +976,8 @@ only for a record job with a verified prior full pass. An exit of
 one means ready did not pass. This includes internal check host
 and provisioning errors which ready also maps to one. Inspect
 the log before attributing a failure to the submission. Refuse
-runner setup failures and abnormal ready exits without a verdict. No host
-fallback is allowed. Discard the workspace before reporting.
+runner setup failures and abnormal ready exits without a verdict.
+No host fallback is allowed. Discard the workspace before reporting.
 
 Retain each report by its SHA-256 as an immutable file. It begins
 with `td-forge ready 1` and LF, the exact claim line and LF, then
@@ -1991,8 +1995,10 @@ or destruction of an attempt.
 
 ### Optional td policy
 
-To use the local split policy for td, keep the runner outside the
-forge. The operator retains and verifies two separate reports.
+For td use the [shared ready pool](#shared-ready-reports) to
+automate the two checks below, or handle them manually on a trusted
+builder. Keep the runner outside the forge. The operator verifies
+two separate reports.
 
 1. Run trusted `td-builder ready` on the selected work in a disposable
    worker checkout with the intended base. Retain the exact input
@@ -2007,8 +2013,9 @@ forge. The operator retains and verifies two separate reports.
 
 Only approve with both passing reports in hand. A trusted worker
 can use the optional ready runner above. The server delegates
-trailer checks to the worker and authentication to the transport. Do not grant a worker the forge database role. The standalone
-server has no dependency on the builder.
+trailer checks to the worker and authentication to the transport.
+Do not grant a worker the forge database role. The standalone server
+has no dependency on the builder.
 
 - Preserve the existing branch-as-submission workflow and per-commit
   records in [DEVELOPMENT.md](../DEVELOPMENT.md). Keep rolling branches

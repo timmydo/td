@@ -5,7 +5,7 @@ td-db server running, and one agent topic. See
 [repository setup](DESIGN.md#local-branch-transactions)
 and [topic pushes](DESIGN.md#local-topic-pushes). For a local trial,
 use an ordinary trusted Git client in place of an agent. The operator
-runs the forge commands. Keep the database socket and pack directory private.
+runs the forge commands. Keep the database socket and object directory private.
 Keep the agent and worker away from both.
 Use SSH for the full workflow. For the decision step you can also
 [review in a browser](#review-in-a-browser) behind a trusted HTTPS
@@ -57,8 +57,10 @@ Use [connected builders](#offer-capacity-from-your-own-machines) for
 a shared queue. If you prefer to dispatch directly from the forge,
 first provision a trusted program implementing
 the [check transport](DESIGN.md#check-transport). Set `bridge` to its
-absolute path. This checkout includes the forge side of that protocol.
-It does not provision a worker or include a production td-ready bridge.
+absolute path. For td use the [ready pool](#run-td-ready-on-connected-builders)
+below to retain reports on the forge. The standalone
+[ready runner](DESIGN.md#optional-ready-runner) also works as a
+direct bridge with a separate trusted report directory.
 Keep the program and its configuration under operator control. It
 runs in `/` with an empty environment and must handle all submitted
 content in an isolated worker. Keep worker reports outside the checkout.
@@ -95,7 +97,8 @@ to two jobs before the laptop takes one. A VM can help if you start it.
 
 The first zero enrolls a machine. Record its name in the authenticated
 transport configuration on the forge. Give each machine access only
-to its own fixed command. For the laptop, configure this endpoint.
+to its own fixed command. For a td pool follow the ready instructions
+below. For a custom digest-only runner, configure this laptop endpoint.
 
 ```sh
 "$forge" serve-builder "$repo" laptop "$identity" "$suite"
@@ -148,6 +151,76 @@ Keep all endpoints on the same private forge directory. Leave its
 empty `builder-*` lock files in place. Stop the endpoints before
 restoring a repository. Never copy live session state into a restore.
 
+### Run td ready on connected builders
+
+Use a dedicated suite with `split` or `candidate` policy. Include
+the trusted td-builder and td-forge binaries, Rust toolchain, runtime
+and check policy in its definition. Use the same trusted versions
+on each builder. On the forge configure the laptop's fixed command
+as follows. Substitute the enrolled name on each other endpoint.
+
+```sh
+"$forge" serve-ready "$repo" laptop "$identity" "$suite"
+```
+
+This grants access to private submissions and their prerequisite
+reports. The worker can attest check results. Use the same transport
+and supervisor protections as above. Keep the endpoint separate
+from publisher and review access. Never accept arguments from SSH
+clients. Never run submitted code on the forge.
+
+On each Linux builder prepare an unprivileged development account
+with working user namespaces, Git, compiler, headers and libraries.
+Use a dedicated VM if you need a separate kernel. Limit the entire
+worker process group, including its memory, disk use and runtime.
+Set the following absolute paths.
+
+- `builder` is a trusted executable built from reviewed source.
+- `tools` is a prepared Rust sysroot with Cargo and the check tools.
+  Use real binaries that work under an empty home. For full td
+  checks include the native static standard library on td, or
+  the self-contained x86_64 musl target on a foreign Linux host.
+  Test a representative check on each worker before enrollment.
+- `sources` is a dedicated, populated td source cache. Warm it
+  outside jobs. All job networking is offline.
+- `scratch` and `reports` are separate private directories. Choose
+  disk-backed scratch outside /tmp with room for a fresh build.
+  Keep the reports outside all job mounts.
+- `mirror` is a dedicated bare Git repository with only trusted
+  main history, no alternates and no private objects. Set `main_url`
+  to the trusted read-only main source. Refresh before offering work
+  and keep up with new landings. Do not prune or replace mounted
+  inputs during a job.
+
+```sh
+git clone --bare --single-branch --branch main --no-tags "$main_url" "$mirror"
+git -C "$mirror" fetch --no-tags origin refs/heads/main:refs/heads/main
+"$forge" work-ready "$suite" live "$builder" "$mirror/objects" "$sources" \
+    "$tools" "$scratch" "$reports" \
+    --connect /usr/bin/ssh -T -oBatchMode=yes forge-checks
+```
+
+Use `one` in place of `live` to wait for a single assignment and exit
+after its receipt. Jobs can read the toolchain, system runtime, main
+objects and sources. Keep personal files and credentials outside
+those paths. The worker discards the checkout and writable build
+outputs. Never seed it with unchecked verdicts or a writable shared
+target directory. See the [isolation contract](DESIGN.md#optional-ready-runner).
+
+The forge saves each report with the private repository. Include
+these objects in the [logical backup](DESIGN.md#backing-up-a-repository).
+A second machine receives the verified full report when assigned
+a record check. It needs no access to the first worker's files.
+Use the private review page or retrieve the exact report by job.
+Treat the file as untrusted binary data, including the log. The
+report contains up to the last 256 KiB. The browser shows up to
+the last 96 KiB. The output hash covers every byte. A failed check
+can also mean the builder was missing a tool or cached input.
+
+```sh
+"$forge" check-report "$repo" "$job" > "$out/report"
+```
+
 ### Standalone polling
 
 Use this separate mode for standalone checks. Standalone endpoints
@@ -176,7 +249,18 @@ check. Read both logs, including after losing command output.
 "$forge" check-log "$repo" "$topic" "$pin" "$key"
 ```
 
-If you recovered and verified a report for a running job, use
+For a ready pool, fix the cause first, such as stale main history
+on a builder. For one connection only, the operator can set a fixed
+retry command on that builder's endpoint. Pin the observed ticket,
+job and state (`running` or `fail`). Run the worker in `one` mode.
+Restore the ordinary endpoint after the attempt. Check the logs
+again if the response is lost.
+
+```sh
+"$forge" serve-ready "$repo" laptop "$identity" "$suite" "$ticket" "$job" "$state"
+```
+
+For a digest-only deployment, if you recovered and verified a report for a running job, use
 `complete-check` with its job ID, verdict and evidence digest. If
 you need to replace the attempt, stop the old worker and use the
 current ticket with the observed job ID and state (`running` or
@@ -350,7 +434,10 @@ login, expiry and isolation with a disposable repository first.
    and check reporting still use the commands above.
 2. Review the proposed commits and combined and individual file
    changes. Check the main and result IDs. Inspect the retained reports
-   against the evidence digests. Use the CLI or worker checkout for
+   against the evidence digests. Follow **View ready report and log**
+   to see the tested inputs, elapsed time and output. For a reused
+   pass, compare the original ticket with the new result and inspect
+   the new record check. Use the CLI or worker checkout for
    binary content and changes over the display limits.
 3. Choose **Approve this result** to record approval. Follow **Review
    and land** and choose **Land on main** to advance the protected ref.
