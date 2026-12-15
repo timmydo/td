@@ -1270,97 +1270,35 @@ fn ifs_text(sh: &Shell) -> &str {
         .unwrap_or(" \t\n")
 }
 
-/// Pathname expansion. With no match (or `set -f`) the field is used as written,
-/// which is what POSIX requires and what scripts rely on.
 fn glob_field(sh: &Shell, field: &[QChar]) -> R<Vec<String>> {
-    let mut matched = if sh.opts.noglob {
-        Vec::new()
-    } else {
-        glob_walk(sh, field)?
-    };
-    if matched.is_empty() {
-        let literal = QChar::text(&sh.allowance, field).map_err(exec::oom)?;
-        allocation::push_in(&sh.allowance, &mut matched, literal).map_err(exec::oom)?;
-    }
-    matched.sort_unstable();
-    Ok(matched)
-}
-fn glob_walk(sh: &Shell, field: &[QChar]) -> R<Vec<String>> {
-    let chars = pattern::preglob(&sh.allowance, field).map_err(exec::oom)?;
-    if !pattern::has_meta_chars(&chars) {
-        return Ok(Vec::new());
-    }
-    // A trailing separator selects directories only. Belt-and-braces on Linux,
-    // where the trailing slash left ON the path below makes the kernel refuse to
-    // stat anything else -- this states the rule locally instead of resting on
-    // that, and on the slash surviving `resolve`.
-    let trailing_slash = chars.last() == Some(&'/');
-
-    // The result is built out of the ORIGINAL text, separators included, as
-    // ash's `expmeta` builds `expdir`. Repeated slashes are therefore copied
-    // rather than normalised -- `dir//*` lists `dir//f1` -- and an EMPTY
-    // component is exactly what carries the extra one. A leading empty
-    // component is what roots the walk, so absoluteness needs no flag.
-    let mut results: Vec<String> = vec![String::new()];
-    let mut globbed = false;
-    for (i, comp) in pattern::path_components(&chars).enumerate() {
-        if i > 0 {
-            for r in &mut results {
-                r.push('/');
-            }
-        }
-        if !pattern::has_meta_chars(comp) {
-            // The literal components are PATHS, not patterns, so their escapes
-            // are spent here rather than handed to the matcher.
-            let lit = pattern::unescape(&sh.allowance, comp).map_err(exec::oom)?;
-            for r in &mut results {
-                r.push_str(&lit);
-            }
-            continue;
-        }
-        globbed = true;
-        let units = pattern::compile_chars(&sh.allowance, comp).map_err(exec::oom)?;
-        // A leading `.` is only matched by an explicit literal `.`, and ash
-        // steps over ONE leading backslash before asking (ash.c:7957), so `\.f*`
-        // reaches dotfiles exactly as `.f*` does.
-        let dot_at = usize::from(comp.first() == Some(&'\\'));
-        let literal_dot = comp.get(dot_at) == Some(&'.');
-        let mut next = Vec::new();
-        for base in &results {
+    crate::pathname::expand(
+        &sh.allowance,
+        field,
+        sh.opts.noglob,
+        |base, accept| {
             let dir = if base.is_empty() {
                 sh.cwd.clone()
             } else {
                 sh.resolve(base)
             };
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return Ok(());
             };
             for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name.starts_with('.') && !literal_dot {
-                    continue;
-                }
-                if pattern::matches(&units, &name) {
-                    next.push(format!("{base}{name}"));
-                }
+                accept(&entry.file_name().to_string_lossy())?;
             }
-        }
-        results = next;
-    }
-    if !globbed {
-        return Ok(Vec::new());
-    }
-    // The trailing separator is already on the path, the empty final component
-    // having carried it, so this only decides WHICH results survive.
-    results.retain(|p| {
-        let full = sh.resolve(p);
-        if trailing_slash {
-            full.is_dir()
-        } else {
-            full.symlink_metadata().is_ok()
-        }
-    });
-    Ok(results)
+            Ok(())
+        },
+        |path, dir_only| {
+            let full = sh.resolve(path);
+            if dir_only {
+                full.is_dir()
+            } else {
+                full.symlink_metadata().is_ok()
+            }
+        },
+    )
+    .map_err(exec::oom)
 }
 
 /// Assignment values take tilde expansion after `=` and after every unquoted

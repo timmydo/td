@@ -56,6 +56,8 @@ mod line;
 mod line_edit;
 #[path = "../../td-sh-syntax/src/parser.rs"]
 mod parser;
+#[path = "../../td-sh-syntax/src/pathname.rs"]
+mod pathname;
 #[path = "../../td-sh-syntax/src/pattern.rs"]
 mod pattern;
 mod process;
@@ -729,6 +731,10 @@ mod confinement {
         ),
         ("exec.rs", include_str!("exec.rs")),
         ("expand.rs", include_str!("expand.rs")),
+        (
+            "pathname.rs",
+            include_str!("../../td-sh-syntax/src/pathname.rs"),
+        ),
         (
             "fields.rs",
             include_str!("../../td-sh-syntax/src/fields.rs"),
