@@ -12478,7 +12478,7 @@ mod tests {
     }
 
     #[test]
-    fn unicode_paths_run_mail_consumers_without_distro_checks() {
+    fn unicode_paths_run_js_and_mail_consumers_without_distro_checks() {
         let root = repo_root();
         if !root.join("td-mta/Cargo.toml").is_file() {
             eprintln!("SKIP: builder-only sandbox has no mail sources");
@@ -12491,7 +12491,7 @@ mod tests {
                 let path = format!("{name}/{leaf}");
                 let commands = cargo_test_cmds(&root, std::slice::from_ref(&path)).unwrap();
                 for action in ["test", "clippy"] {
-                    for krate in [name, "td-mime"] {
+                    for krate in [name, "td-mime", "td-js"] {
                         assert!(
                             commands.iter().any(|command| command.contains(&format!(
                                 "cargo {action} --frozen --manifest-path {krate}/Cargo.toml"
@@ -12911,7 +12911,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 consumers,
-                ["td-mime", "td-mta"],
+                ["td-js", "td-mime", "td-mta"],
                 "td-nfc gained a reader; revisit its affected-check mapping"
             );
             let consumers = readers
@@ -12921,7 +12921,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 consumers,
-                ["td-mime"],
+                ["td-js", "td-mime"],
                 "td-unicode gained a reader; revisit its affected-check mapping"
             );
             let consumers = readers

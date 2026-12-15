@@ -10,9 +10,10 @@ mod grammar;
 mod heap;
 mod interp;
 mod mutator;
-mod run;
-#[path = "../../../engine/src/sha256.rs"]
-mod sha256;
+pub(crate) mod run;
+#[path = "../../../td-unicode/examples/support/unicode_inputs.rs"]
+pub(crate) mod unicode_inputs;
+use unicode_inputs::sha256;
 mod test262;
 mod tree;
 mod value;

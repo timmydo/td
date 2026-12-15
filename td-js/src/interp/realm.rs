@@ -109,6 +109,27 @@ const PROTO_METHODS: &[(I, K, Native)] = &[
     ),
     (I::StringProto, K::Str("substr"), Native::StringSubstr),
     (I::StringProto, K::Str("substring"), Native::StringSubstring),
+    (I::StringProto, K::Str("normalize"), Native::StringNormalize),
+    (
+        I::StringProto,
+        K::Str("toLowerCase"),
+        Native::StringToLowerCase,
+    ),
+    (
+        I::StringProto,
+        K::Str("toUpperCase"),
+        Native::StringToUpperCase,
+    ),
+    (
+        I::StringProto,
+        K::Str("toLocaleLowerCase"),
+        Native::StringToLocaleLowerCase,
+    ),
+    (
+        I::StringProto,
+        K::Str("toLocaleUpperCase"),
+        Native::StringToLocaleUpperCase,
+    ),
     (I::StringProto, K::Str("trim"), Native::StringTrim),
     (I::StringProto, K::Str("trimEnd"), Native::StringTrimEnd),
     (I::StringProto, K::Str("trimStart"), Native::StringTrimStart),

@@ -21,20 +21,22 @@ impl core::fmt::Display for InvalidTable {
 }
 impl core::error::Error for InvalidTable {}
 
-/// One to four recursively decomposed scalars, still in source order.
+/// A nonempty scalar sequence in source order. The canonical bound is four.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Decomposition {
-    values: [char; 4],
+pub struct Decomposition<const N: usize = 4> {
+    values: [char; N],
     len: u8,
 }
-impl Decomposition {
+impl<const N: usize> Decomposition<N> {
     pub fn iter(&self) -> impl ExactSizeIterator<Item = char> + '_ {
         self.values.iter().copied().take(usize::from(self.len))
     }
 }
-fn sequence(values: impl IntoIterator<Item = u32>) -> Result<Decomposition, InvalidTable> {
+fn sequence<const N: usize>(
+    values: impl IntoIterator<Item = u32>,
+) -> Result<Decomposition<N>, InvalidTable> {
     let mut result = Decomposition {
-        values: ['\0'; 4],
+        values: ['\0'; N],
         len: 0,
     };
     for value in values {
@@ -53,6 +55,24 @@ fn sequence(values: impl IntoIterator<Item = u32>) -> Result<Decomposition, Inva
 
 /// No work meter is changed; the enclosing cursor charges this bounded lookup.
 pub fn decompose(value: char) -> Result<Decomposition, InvalidTable> {
+    decomposition(value)
+}
+
+/// Fully expanded compatibility mappings can contain up to 18 scalars.
+pub fn normalization_decomposition(
+    value: char,
+    compatibility: bool,
+) -> Result<Decomposition<18>, InvalidTable> {
+    if !compatibility {
+        return decomposition(value);
+    }
+    match mapping(value, tables::COMPATIBILITY, tables::COMPATIBLE)? {
+        Some(result) => Ok(result),
+        None => decomposition(value),
+    }
+}
+
+fn decomposition<const N: usize>(value: char) -> Result<Decomposition<N>, InvalidTable> {
     let code = u32::from(value);
     if (0xac00..=0xd7a3).contains(&code) {
         let index = code - 0xac00;
@@ -63,21 +83,24 @@ pub fn decompose(value: char) -> Result<Decomposition, InvalidTable> {
         ];
         return sequence(values.into_iter().take(if index % 28 == 0 { 2 } else { 3 }));
     }
-    match tables::DECOMPOSITION.binary_search_by_key(&code, |row| row.0) {
-        Err(_) => sequence([code]),
-        Ok(index) => {
-            let &(_, start, len) = tables::DECOMPOSITION.get(index).ok_or(InvalidTable)?;
-            let start = usize::from(start);
-            let end = start.checked_add(usize::from(len)).ok_or(InvalidTable)?;
-            sequence(
-                tables::DECOMPOSED
-                    .get(start..end)
-                    .ok_or(InvalidTable)?
-                    .iter()
-                    .copied(),
-            )
-        }
+    match mapping(value, tables::DECOMPOSITION, tables::DECOMPOSED)? {
+        Some(result) => Ok(result),
+        None => sequence([code]),
     }
+}
+
+fn mapping<const N: usize>(
+    value: char,
+    rows: &[(u32, u16, u8)],
+    pool: &[u32],
+) -> Result<Option<Decomposition<N>>, InvalidTable> {
+    let Ok(index) = rows.binary_search_by_key(&u32::from(value), |row| row.0) else {
+        return Ok(None);
+    };
+    let &(_, start, len) = rows.get(index).ok_or(InvalidTable)?;
+    let start = usize::from(start);
+    let end = start.checked_add(usize::from(len)).ok_or(InvalidTable)?;
+    sequence(pool.get(start..end).ok_or(InvalidTable)?.iter().copied()).map(Some)
 }
 
 pub fn combining_class(value: char) -> Result<u8, InvalidTable> {
@@ -127,13 +150,72 @@ pub fn compose(left: char, right: char) -> Result<Option<char>, InvalidTable> {
 
 /// Simple lowercase, not full folding, contextual casing or normalization.
 pub fn simple_lowercase(value: char) -> Result<char, InvalidTable> {
-    match tables::LOWERCASE.binary_search_by_key(&u32::from(value), |row| row.0) {
+    simple_map(value, tables::LOWERCASE)
+}
+
+pub fn simple_fold(value: char) -> Result<char, InvalidTable> {
+    simple_map(value, tables::FOLDING)
+}
+
+fn simple_map(value: char, rows: &[(u32, u32)]) -> Result<char, InvalidTable> {
+    match rows.binary_search_by_key(&u32::from(value), |row| row.0) {
         Err(_) => Ok(value),
         Ok(index) => {
-            let row = tables::LOWERCASE.get(index).ok_or(InvalidTable)?;
+            let row = rows.get(index).ok_or(InvalidTable)?;
             char::from_u32(row.1).ok_or(InvalidTable)
         }
     }
+}
+
+/// Default unconditional mapping. The caller handles Final_Sigma.
+pub fn full_lowercase(value: char) -> Result<Decomposition<2>, InvalidTable> {
+    let (special, a, b) = tables::SPECIAL_LOWERCASE;
+    if u32::from(value) == special {
+        sequence([a, b])
+    } else {
+        sequence([u32::from(simple_lowercase(value)?)])
+    }
+}
+
+pub fn full_uppercase(value: char) -> Result<Decomposition<3>, InvalidTable> {
+    match mapping(value, tables::UPPERCASE, tables::UPPER)? {
+        Some(result) => Ok(result),
+        None => sequence([u32::from(value)]),
+    }
+}
+
+fn contains(value: char, ranges: &[(u32, u32)]) -> bool {
+    let code = u32::from(value);
+    ranges
+        .binary_search_by(|&(start, end)| {
+            if code < start {
+                Ordering::Greater
+            } else if code > end {
+                Ordering::Less
+            } else {
+                Ordering::Equal
+            }
+        })
+        .is_ok()
+}
+
+pub fn is_id_start(value: char) -> bool {
+    contains(value, tables::ID_START)
+}
+pub fn is_id_continue(value: char) -> bool {
+    contains(value, tables::ID_CONTINUE)
+}
+pub fn is_cased(value: char) -> bool {
+    contains(value, tables::CASED)
+}
+pub fn is_case_ignorable(value: char) -> bool {
+    contains(value, tables::CASE_IGNORABLE)
+}
+pub fn is_white_space(value: char) -> bool {
+    contains(value, tables::WHITE_SPACE)
+}
+pub fn is_space_separator(value: char) -> bool {
+    contains(value, tables::SEPARATORS)
 }
 
 #[cfg(test)]
@@ -244,9 +326,9 @@ mod tests {
         ] {
             assert_eq!(compose(left, right).unwrap(), None);
         }
-        assert!(sequence([]).is_err());
-        assert!(sequence([0xd800]).is_err());
-        assert!(sequence([0x110000]).is_err());
-        assert!(sequence([0x41; 5]).is_err());
+        assert!(sequence::<4>([]).is_err());
+        assert!(sequence::<4>([0xd800]).is_err());
+        assert!(sequence::<4>([0x110000]).is_err());
+        assert!(sequence::<4>([0x41; 5]).is_err());
     }
 }

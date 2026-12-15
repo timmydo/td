@@ -3,9 +3,7 @@
 //! it. It allocates nothing and never recurses; each token costs time
 //! linear in its length.
 
-use crate::chars::{
-    hex_value, is_ascii_id_part, is_ascii_id_start, is_line_terminator, is_whitespace, ZWJ, ZWNJ,
-};
+use crate::chars::{hex_value, is_id_part, is_id_start, is_line_terminator, is_whitespace};
 use crate::number;
 use crate::token::{
     Cooked, Error, ErrorKind, Flags, Legacy, Part, Punct, Span, Token, TokenKind, Word,
@@ -293,8 +291,6 @@ impl<'s> Lexer<'s> {
             }
             '#' => {
                 cur.bump();
-                // Only an IdentifierName can follow `#`; one starting
-                // outside ASCII is refused by `scan_name`, past its end.
                 if !starts_name(cur) {
                     return Err(error(ErrorKind::InvalidCharacter, start, start + 1));
                 }
@@ -304,8 +300,6 @@ impl<'s> Lexer<'s> {
                     len: name.len,
                 }
             }
-            // A start outside ASCII is refused by `scan_name`, past the
-            // name's end.
             _ if starts_name(cur) => {
                 let name = scan_name(cur, &mut Count(0))?;
                 TokenKind::Name {
@@ -315,7 +309,6 @@ impl<'s> Lexer<'s> {
                 }
             }
             _ if c.is_ascii() => TokenKind::Punct(punctuator(cur)?),
-            // ZWNJ and ZWJ, which cannot start a name.
             _ => {
                 return Err(error(
                     ErrorKind::InvalidCharacter,
@@ -532,10 +525,8 @@ impl Name {
 }
 
 /// Scans an IdentifierName (§12.7) from its first character, which the
-/// caller saw is an ASCII IdentifierStartChar, `\`, or a character
-/// outside ASCII that could start one (`could_be_name`). A refused
-/// escape or character is reported once the rest of the name is scanned
-/// past.
+/// caller checked with `starts_name`. Report a bad escape after scanning
+/// the rest of the name.
 fn scan_name(cur: &mut Cursor, sink: &mut impl Sink) -> Result<Name, Error> {
     let mut name = Name {
         escaped: false,
@@ -554,32 +545,21 @@ fn scan_name(cur: &mut Cursor, sink: &mut impl Sink) -> Result<Name, Error> {
             } else {
                 None
             };
-            let refused = match c {
-                Some(c) if could_be_name(c) => Some(ErrorKind::UnsupportedIdentifier),
-                Some(c) if first && is_ascii_id_start(c) => None,
-                Some(c) if !first && (is_ascii_id_part(c) || c == ZWNJ || c == ZWJ) => None,
-                _ => Some(ErrorKind::InvalidNameEscape),
-            };
-            match (c, refused) {
-                (Some(c), None) => {
+            let accepts = if first { is_id_start } else { is_id_part };
+            match c {
+                Some(c) if accepts(c) => {
                     name.escaped = true;
                     c
                 }
-                (_, kind) => {
-                    let kind = kind.unwrap_or(ErrorKind::InvalidNameEscape);
-                    failure = failure.or(Some(error(kind, at, cur.pos)));
+                _ => {
+                    failure = failure.or(Some(error(ErrorKind::InvalidNameEscape, at, cur.pos)));
                     first = false;
                     continue;
                 }
             }
-        } else if is_ascii_id_part(c) || (!first && (c == ZWNJ || c == ZWJ)) {
+        } else if is_id_part(c) {
             cur.bump();
             c
-        } else if continues_name(c) {
-            cur.bump();
-            failure = failure.or(Some(error(ErrorKind::UnsupportedIdentifier, at, cur.pos)));
-            first = false;
-            continue;
         } else {
             break;
         };
@@ -592,9 +572,8 @@ fn scan_name(cur: &mut Cursor, sink: &mut impl Sink) -> Result<Name, Error> {
             }
             _ => None,
         };
-        // Every character a name may hold today is in the BMP.
-        name.len = name.len.saturating_add(1);
-        sink.put(c as u16);
+        name.len = name.len.saturating_add(c.len_utf16() as u32);
+        sink.put_code_point(u32::from(c));
         first = false;
     }
     match failure {
@@ -905,14 +884,9 @@ fn scan_regexp(cur: &mut Cursor) -> Result<(Span, Flags), Error> {
             // IdentifierPartChar), and is passed whole.
             skip_escape(cur);
             None
-        } else if is_ascii_id_part(c) {
+        } else if is_id_part(c) {
             cur.bump();
             Flags::bit(c).filter(|bit| flags & bit == 0)
-        } else if continues_name(c) {
-            // A character outside ASCII is no flag, whether or not it
-            // continues the name.
-            cur.bump();
-            None
         } else {
             break;
         };
@@ -1035,10 +1009,7 @@ fn misplaced_bigint(cur: &mut Cursor, start: usize) -> Option<Error> {
     }
     let mut after = *cur;
     after.pos += 1;
-    if after
-        .peek()
-        .is_some_and(|c| is_ascii_id_part(c) || c == '\\' || continues_name(c))
-    {
+    if after.peek().is_some_and(|c| is_id_part(c) || c == '\\') {
         return None;
     }
     cur.pos += 1;
@@ -1096,12 +1067,12 @@ fn check_after_number(cur: &mut Cursor) -> Result<(), Error> {
     let at = cur.pos;
     // ZWNJ and ZWJ are IdentifierPartChars, not IdentifierStartChars.
     match cur.peek() {
-        Some(c) if is_ascii_id_part(c) || c == '\\' || could_be_name(c) => {
+        Some(c) if c.is_ascii_digit() || is_id_start(c) || c == '\\' => {
             let e = error(ErrorKind::IdentifierAfterNumber, at, at + c.len_utf8());
             while let Some(c) = cur.peek() {
                 if c == '\\' {
                     skip_escape(cur);
-                } else if is_ascii_id_part(c) || continues_name(c) {
+                } else if is_id_part(c) {
                     cur.bump();
                 } else {
                     break;
@@ -1123,22 +1094,9 @@ fn skip_escape(cur: &mut Cursor) {
     }
 }
 
-/// A character outside ASCII that is neither white space nor a line
-/// terminator: only a name could hold it.
-fn continues_name(c: char) -> bool {
-    !c.is_ascii() && !is_whitespace(c) && !is_line_terminator(c)
-}
-
-/// A character outside ASCII that may start a name for all the lexer
-/// knows before td-unicode: `continues_name` but ZWNJ and ZWJ.
-fn could_be_name(c: char) -> bool {
-    continues_name(c) && c != ZWNJ && c != ZWJ
-}
-
 /// What `scan_name` may start from.
 fn starts_name(cur: &Cursor) -> bool {
-    cur.peek()
-        .is_some_and(|c| is_ascii_id_start(c) || c == '\\' || could_be_name(c))
+    cur.peek().is_some_and(|c| is_id_start(c) || c == '\\')
 }
 
 /// A Punctuator, DivPunctuator or RightBracePunctuator (§12.8).
@@ -1283,8 +1241,8 @@ mod tests {
             assert!(!t[0].newline_before);
         }
         // NEL (U+0085) and ZWSP (U+200B) are neither.
-        assert_eq!(err("a\u{85}b", SCRIPT), ErrorKind::UnsupportedIdentifier);
-        assert_eq!(err("\u{200B}", SCRIPT), ErrorKind::UnsupportedIdentifier);
+        assert_eq!(err("a\u{85}b", SCRIPT), ErrorKind::InvalidCharacter);
+        assert_eq!(err("\u{200B}", SCRIPT), ErrorKind::InvalidCharacter);
         assert_eq!(err("a\u{0}", SCRIPT), ErrorKind::InvalidCharacter);
     }
 
@@ -1441,7 +1399,7 @@ mod tests {
         }
         // An escape naming white space or a line terminator (§12.2,
         // §12.3) names no identifier character under any Unicode
-        // version: a bad escape, not an unsupported identifier.
+        // version.
         for bad in [
             "a\\u00A0",
             "a\\u2028",
@@ -1454,18 +1412,29 @@ mod tests {
         }
     }
 
-    // td-js/DESIGN.md, "Lexer": a code point outside ASCII where only an
-    // identifier could stand is refused until td-unicode carries
-    // ID_Start and ID_Continue; in strings, templates, comments and
-    // regular expressions it is plain text.
     #[test]
-    fn non_ascii_identifiers_are_refused_until_td_unicode() {
-        for bad in ["é", "aé", "π = 1", "a\\u00e9", "\\u{1F600}", "x = 日本"] {
-            assert_eq!(
-                err(bad, SCRIPT),
-                ErrorKind::UnsupportedIdentifier,
-                "{bad:?}"
+    fn unicode_identifier_values_and_escapes_are_utf16() {
+        for (source, spelling) in [
+            ("é", "é"),
+            ("π", "π"),
+            ("日本", "日本"),
+            ("a\\u00e9", "aé"),
+            ("\\u{10400}a", "𐐀a"),
+            ("𐐀\\u{10400}", "𐐀𐐀"),
+            ("a\\u0301", "a\u{301}"),
+            ("\u{323B0}", "\u{323B0}"),
+        ] {
+            assert_eq!(cooked(source, SCRIPT, Goal::DIV), utf16(spelling));
+            let token = first(source, SCRIPT, Goal::DIV).unwrap();
+            assert!(
+                matches!(token.kind, TokenKind::Name {word:None,len,..} if len as usize == spelling.encode_utf16().count())
             );
+        }
+        for bad in ["\\u{1F600}", "\\u0301", "a\\u{1F600}"] {
+            assert_eq!(err(bad, SCRIPT), ErrorKind::InvalidNameEscape);
+        }
+        for bad in ["😀", "\u{301}", "x😀"] {
+            assert_eq!(err(bad, SCRIPT), ErrorKind::InvalidCharacter);
         }
         assert_eq!(texts("'é' /* π */ `日本` // ✓", SCRIPT), ["'é'", "`日本`"]);
         let t = first("/π/u", SCRIPT, Goal::REGEXP).unwrap();
@@ -1497,10 +1466,8 @@ mod tests {
         assert_eq!(err("#1", SCRIPT), ErrorKind::InvalidCharacter);
         assert_eq!(err("#", SCRIPT), ErrorKind::InvalidCharacter);
         assert_eq!(err("#\u{200C}", SCRIPT), ErrorKind::InvalidCharacter);
-        // Only a name follows `#`, so one outside ASCII is the refusal
-        // td-unicode lifts (td-js/DESIGN.md, "Lexer").
-        assert_eq!(err("#é", SCRIPT), ErrorKind::UnsupportedIdentifier);
-        assert_eq!(err("#\\u00e9", SCRIPT), ErrorKind::UnsupportedIdentifier);
+        assert_eq!(cooked("#é", SCRIPT, Goal::DIV), utf16("é"));
+        assert_eq!(cooked("#\\u{10400}", SCRIPT, Goal::DIV), utf16("𐐀"));
     }
 
     // §12.8 Punctuators, each alone and the longest match first.
@@ -2163,7 +2130,7 @@ mod tests {
         let next = lx.next_token(Goal::DIV).unwrap();
         assert_eq!(lx.text(next.span), "c");
         assert!(next.newline_before);
-        let mut lx = lexer("@@é", SCRIPT);
+        let mut lx = lexer("@@😀", SCRIPT);
         assert!(lx.next_token(Goal::DIV).is_err());
         assert!(lx.next_token(Goal::DIV).is_err());
         assert!(lx.next_token(Goal::DIV).is_err());
@@ -2173,11 +2140,7 @@ mod tests {
         for (src, options, kind) in [
             (r"'\1abc' x", STRICT, ErrorKind::LegacyInStrict),
             (r"'\x4g\u{' x", SCRIPT, ErrorKind::InvalidEscape),
-            ("ébc x", SCRIPT, ErrorKind::UnsupportedIdentifier),
             (r"a\x41bc x", SCRIPT, ErrorKind::InvalidNameEscape),
-            ("aébc x", SCRIPT, ErrorKind::UnsupportedIdentifier),
-            ("#ébc x", SCRIPT, ErrorKind::UnsupportedIdentifier),
-            ("a\\u00e9bc x", SCRIPT, ErrorKind::UnsupportedIdentifier),
             ("3in x", SCRIPT, ErrorKind::IdentifierAfterNumber),
             ("0x1g\\u0067é x", SCRIPT, ErrorKind::IdentifierAfterNumber),
             ("/a/gxi x", SCRIPT, ErrorKind::InvalidRegExpFlag),

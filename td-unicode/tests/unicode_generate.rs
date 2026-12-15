@@ -87,3 +87,91 @@ fn exact_offline_regeneration_and_compiled_table_bounds() {
         (2081, 3450, 403, 961, 1488)
     );
 }
+
+#[test]
+fn javascript_tables_are_sorted_bounded_and_reachable() {
+    let mut bytes = 0;
+    for rows in [
+        tables::ID_START,
+        tables::ID_CONTINUE,
+        tables::CASED,
+        tables::CASE_IGNORABLE,
+        tables::WHITE_SPACE,
+        tables::SEPARATORS,
+    ] {
+        bytes += size_of_val(rows);
+        assert!(rows
+            .windows(2)
+            .all(|w| w.first().unwrap().1 < w.get(1).unwrap().0));
+        assert!(rows.iter().all(|&(a, b)| a <= b
+            && !(a..=b).contains(&0xd800)
+            && char::from_u32(a).is_some()
+            && char::from_u32(b).is_some()));
+    }
+    for (rows, pool, max) in [
+        (tables::COMPATIBILITY, tables::COMPATIBLE, 18),
+        (tables::UPPERCASE, tables::UPPER, 3),
+    ] {
+        bytes += size_of_val(rows) + size_of_val(pool);
+        assert!(rows
+            .windows(2)
+            .all(|w| w.first().unwrap().0 < w.get(1).unwrap().0));
+        let mut offset = 0;
+        for &(code, start, len) in rows {
+            assert_eq!(start as usize, offset);
+            assert!((1..=max).contains(&len));
+            offset += len as usize;
+            let expected = pool.get(start as usize..offset).unwrap().iter().copied();
+            let c = char::from_u32(code).unwrap();
+            if max == 18 {
+                assert!(td_unicode::normalization_decomposition(c, true)
+                    .unwrap()
+                    .iter()
+                    .map(u32::from)
+                    .eq(expected));
+            } else {
+                assert!(td_unicode::full_uppercase(c)
+                    .unwrap()
+                    .iter()
+                    .map(u32::from)
+                    .eq(expected));
+            }
+        }
+        assert_eq!(offset, pool.len());
+    }
+    assert_eq!(tables::SPECIAL_LOWERCASE, (0x130, 0x69, 0x307));
+    bytes += size_of_val(tables::FOLDING);
+    assert!(tables::FOLDING
+        .windows(2)
+        .all(|w| w.first().unwrap().0 < w.get(1).unwrap().0));
+    for &(a, b) in tables::FOLDING {
+        assert_eq!(
+            td_unicode::simple_fold(char::from_u32(a).unwrap()).unwrap(),
+            char::from_u32(b).unwrap()
+        );
+    }
+    assert_eq!(bytes, 102_464);
+}
+
+#[test]
+fn property_and_default_case_examples() {
+    assert!(td_unicode::is_id_start('\u{323B0}'));
+    assert!(!td_unicode::is_id_start('\u{301}'));
+    assert!(td_unicode::is_id_continue('\u{301}'));
+    assert!(!td_unicode::is_id_continue('😀'));
+    assert!(td_unicode::is_white_space('\u{85}'));
+    assert!(!td_unicode::is_space_separator('\u{85}'));
+    assert!(td_unicode::is_case_ignorable('\u{345}'));
+    assert!(td_unicode::is_cased('\u{345}'));
+    assert_eq!(td_unicode::simple_fold('ς').unwrap(), 'σ');
+    assert_eq!(td_unicode::simple_fold('ẞ').unwrap(), 'ß');
+    assert_eq!(td_unicode::simple_fold('İ').unwrap(), 'İ');
+    assert!(td_unicode::full_lowercase('İ')
+        .unwrap()
+        .iter()
+        .eq("i\u{307}".chars()));
+    assert!(td_unicode::full_uppercase('ß')
+        .unwrap()
+        .iter()
+        .eq("SS".chars()));
+}

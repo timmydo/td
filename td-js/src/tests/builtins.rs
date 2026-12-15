@@ -1210,3 +1210,64 @@ fn mapped_arguments() {
         ("function f(a){var x=Object.create(arguments);x[0]=7;print(a,arguments[0],x[0]);delete x[0];a=9;print(x[0])}f(1)", "1 1 7\n9\n"),
     ]);
 }
+/// §12.7 and §22.1.3. Unicode identifiers preserve their spelling and
+/// String methods interpret scalar runs separated by lone surrogates.
+#[test]
+fn unicode_string_methods() {
+    cases(&[
+        (
+            r"print('\u0345Σ'.toLowerCase() === '\u0345σ', 'ΑΣ\u0345'.toLowerCase() === 'ας\u0345')",
+            "true true\n",
+        ),
+        (
+            r"var 𐐀 = 3, é = 1, e\u0301 = 2; print(\u{10400}, é, é)",
+            "3 1 2\n",
+        ),
+        (
+            "print('Straße ﬃ 𐐨'.toUpperCase(), 'İ 𐐀'.toLowerCase())",
+            "STRASSE FFI 𐐀 i\u{307} 𐐨\n",
+        ),
+        (
+            r"print('ΟΣ Σ ΑΣΣ Α\u0301Σ. ΑΣ\u0301Β'.toLowerCase())",
+            "ος σ ασς α\u{301}ς. ασ\u{301}β\n",
+        ),
+        (
+            r"print('I'.toLocaleLowerCase('tr'), 'i'.toLocaleUpperCase('tr'))",
+            "i I\n",
+        ),
+        (
+            r"print('Σ\uD800Σ'.toLowerCase() === 'σ\uD800σ', '\uDC00ß'.toUpperCase() === '\uDC00SS')",
+            "true true\n",
+        ),
+        (
+            r"print('a\u030A'.normalize(), 'å'.normalize('NFD'), 'ﬁ'.normalize('NFKC'), '㍍'.normalize('NFKD'))",
+            "å a\u{30A} fi メートル\n",
+        ),
+        (
+            r"print('\u1100\u1161\u11a8'.normalize(), '각'.normalize('NFD').length, '\uFDFA'.normalize('NFKD').length)",
+            "각 3 18\n",
+        ),
+        (
+            r"print('A\uD800\u030A\uDC00e\u0301'.normalize() === 'A\uD800\u030A\uDC00é')",
+            "true\n",
+        ),
+        (
+            r"var marks = '\u0315'.repeat(300); print(('A' + marks + '\u030A').normalize() === 'Å' + marks)",
+            "true\n",
+        ),
+        (
+            r"print(String.prototype.normalize.call({toString(){print(1); return 'ﬁ'}}, {toString(){print(2); return 'NFKC'}}))",
+            "1\n2\nfi\n",
+        ),
+    ]);
+    throws(&[
+        (
+            "'a'.normalize('nfc')",
+            "RangeError: Invalid normalization form",
+        ),
+        (
+            "String.prototype.toUpperCase.call(null)",
+            "TypeError: String method requires a receiver",
+        ),
+    ]);
+}

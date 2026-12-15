@@ -277,6 +277,9 @@ impl Engine {
                 };
                 self.substring_value(h, s, left, right)
             }
+            StringNormalize => self.normalize_string(h, s, x, &mut out),
+            StringToLowerCase | StringToLocaleLowerCase => self.change_case(h, s, false, &mut out),
+            StringToUpperCase | StringToLocaleUpperCase => self.change_case(h, s, true, &mut out),
             StringTrim | StringTrimStart | StringTrimEnd => {
                 let (mut l, mut r) = (0, len);
                 if n != StringTrimEnd {
@@ -348,7 +351,7 @@ impl Engine {
             _ => Err(fault()),
         }
     }
-    fn next_code_point(&self, s: StrRef, i: &mut usize) -> X<Option<u32>> {
+    pub(super) fn next_code_point(&self, s: StrRef, i: &mut usize) -> X<Option<u32>> {
         let len = self.heap.string_len(s)?;
         if *i >= len {
             return Ok(None);

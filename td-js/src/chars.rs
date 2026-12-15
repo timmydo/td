@@ -1,7 +1,5 @@
 //! Character classes of ECMA-262 §12 ("ECMAScript Language: Lexical
-//! Grammar"). Identifiers are ASCII until td-unicode carries ID_Start and
-//! ID_Continue (td-js/DESIGN.md, "Lexer"); the space separators are the
-//! fixed set Unicode has held stable since 6.3.
+//! Grammar"). Unicode properties come from the shared 17.0.0 tables.
 
 /// ZWNJ and ZWJ, which IdentifierPartChar names beside ID_Continue
 /// (§12.7).
@@ -10,20 +8,8 @@ pub const ZWJ: char = '\u{200D}';
 
 /// WhiteSpace (§12.2): TAB, VT, FF, ZWNBSP and every Zs code point.
 pub fn is_whitespace(c: char) -> bool {
-    matches!(
-        c,
-        '\u{0009}'
-            | '\u{000B}'
-            | '\u{000C}'
-            | '\u{FEFF}'
-            | '\u{0020}'
-            | '\u{00A0}'
-            | '\u{1680}'
-            | '\u{202F}'
-            | '\u{205F}'
-            | '\u{3000}'
-            | '\u{2000}'..='\u{200A}'
-    )
+    matches!(c, '\u{0009}' | '\u{000B}' | '\u{000C}' | '\u{FEFF}' | ' ')
+        || (!c.is_ascii() && td_unicode::is_space_separator(c))
 }
 
 /// LineTerminator (§12.3): LF, CR, LS and PS.
@@ -31,14 +17,22 @@ pub fn is_line_terminator(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
 }
 
-/// IdentifierStartChar (§12.7) within ASCII.
-pub fn is_ascii_id_start(c: char) -> bool {
-    c.is_ascii_alphabetic() || c == '$' || c == '_'
+/// IdentifierStartChar (§12.7).
+pub fn is_id_start(c: char) -> bool {
+    if c.is_ascii() {
+        c.is_ascii_alphabetic() || c == '$' || c == '_'
+    } else {
+        td_unicode::is_id_start(c)
+    }
 }
 
-/// IdentifierPartChar (§12.7) within ASCII.
-pub fn is_ascii_id_part(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '$' || c == '_'
+/// IdentifierPartChar (§12.7).
+pub fn is_id_part(c: char) -> bool {
+    if c.is_ascii() {
+        c.is_ascii_alphanumeric() || c == '$' || c == '_'
+    } else {
+        matches!(c, ZWNJ | ZWJ) || td_unicode::is_id_continue(c)
+    }
 }
 
 /// A HexDigit's value (§12.9.3).
@@ -88,11 +82,11 @@ mod tests {
     #[test]
     fn ascii_identifier_classes() {
         for c in ['a', 'Z', '$', '_'] {
-            assert!(is_ascii_id_start(c) && is_ascii_id_part(c));
+            assert!(is_id_start(c) && is_id_part(c));
         }
-        assert!(!is_ascii_id_start('0') && is_ascii_id_part('9'));
-        for c in ['-', '#', '\\', '@', ZWNJ] {
-            assert!(!is_ascii_id_start(c) && !is_ascii_id_part(c));
+        assert!(!is_id_start('0') && is_id_part('9'));
+        for c in ['-', '#', '\\', '@'] {
+            assert!(!is_id_start(c) && !is_id_part(c));
         }
     }
 }

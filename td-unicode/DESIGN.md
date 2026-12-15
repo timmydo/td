@@ -14,3 +14,13 @@ through td-nfc. Hangul decomposition and composition are algorithmic.
 Simple lowercase maps one scalar to one scalar. A compiled mapping
 outside the generated bounds returns `InvalidTable`. Noncharacter
 classification uses the scalar value directly.
+
+`normalization_decomposition` returns the full recursive mapping for
+canonical or compatibility normalization, with room for 18 scalars.
+The compatibility table stores only mappings that differ from their
+canonical counterpart. The default uppercase and lowercase mappings
+expand to at most three and two scalars respectively. They are
+unconditional. Callers decide Final_Sigma from Cased and Case_Ignorable.
+Simple folding uses statuses C and S in CaseFolding.txt. ID_Start,
+ID_Continue, White_Space and space separators are Unicode properties.
+Consumers apply their own grammar additions and exclusions.

@@ -15,6 +15,7 @@ mod object;
 mod primitive;
 mod string;
 mod text;
+mod unicode;
 mod uri;
 
 use super::props::{Desc, Key, Own};

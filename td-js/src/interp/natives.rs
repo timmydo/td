@@ -103,6 +103,11 @@ natives! {
     StringStartsWith = "startsWith", 1, false;
     StringSubstr = "substr", 2, false;
     StringSubstring = "substring", 2, false;
+    StringNormalize = "normalize", 0, false;
+    StringToLowerCase = "toLowerCase", 0, false;
+    StringToUpperCase = "toUpperCase", 0, false;
+    StringToLocaleLowerCase = "toLocaleLowerCase", 0, false;
+    StringToLocaleUpperCase = "toLocaleUpperCase", 0, false;
     StringTrim = "trim", 0, false;
     StringTrimEnd = "trimEnd", 0, false;
     StringTrimStart = "trimStart", 0, false;
@@ -348,6 +353,11 @@ impl Engine {
             | N::StringStartsWith
             | N::StringSubstr
             | N::StringSubstring
+            | N::StringNormalize
+            | N::StringToLowerCase
+            | N::StringToUpperCase
+            | N::StringToLocaleLowerCase
+            | N::StringToLocaleUpperCase
             | N::StringTrim
             | N::StringTrimEnd
             | N::StringTrimStart

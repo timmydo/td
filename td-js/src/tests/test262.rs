@@ -214,7 +214,7 @@ fn execute(src: &str, meta: &Meta, strict: bool, files: &Files) -> Result<char, 
                     | K::TooDeep
                     | K::TooLarge
                     | K::Lex(ErrorKind::SourceTooLong) => 'L',
-                    K::NotSupported(_) | K::Lex(ErrorKind::UnsupportedIdentifier) => 'U',
+                    K::NotSupported(_) => 'U',
                     _ if meta.phase == "parse" && meta.error == "SyntaxError" => 'P',
                     _ => 'S',
                 });

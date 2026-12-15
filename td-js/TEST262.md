@@ -47,7 +47,7 @@ to see filenames and outcomes, including unchanged cases.
 | Code | Outcome |
 | --- | --- |
 | P | Met the test's expectation |
-| U | Unsupported syntax or identifier |
+| U | Unsupported syntax |
 | S | Unexpected syntax error |
 | M | Module support pending |
 | H | Harness or include failed |

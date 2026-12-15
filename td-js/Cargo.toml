@@ -33,3 +33,5 @@ indexing_slicing = "deny"
 [dependencies]
 td-alloc = { path = "../td-alloc" }
 td-math = { path = "../td-math" }
+td-nfc = { path = "../td-nfc" }
+td-unicode = { path = "../td-unicode" }

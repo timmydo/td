@@ -3,4 +3,8 @@
 17.0.0/UnicodeData.txt -text -diff
 17.0.0/DerivedNormalizationProps.txt -text -diff
 17.0.0/NormalizationTest.txt -text -diff
+17.0.0/CaseFolding.txt -text -diff
+17.0.0/DerivedCoreProperties.txt -text -diff
+17.0.0/PropList.txt -text -diff
+17.0.0/SpecialCasing.txt -text -diff
 17.0.0/license.txt -text

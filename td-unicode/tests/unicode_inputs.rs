@@ -11,11 +11,8 @@ fn root() -> PathBuf {
 #[test]
 fn committed_corpus_matches_every_approved_pin() {
     let loaded = inputs::load(&root()).unwrap();
-    assert_eq!(loaded.len(), 4);
-    assert_eq!(
-        loaded.iter().map(|i| i.text.len()).sum::<usize>(),
-        6_405_215
-    );
+    assert_eq!(loaded.len(), 8);
+    assert_eq!(loaded.iter().map(|i| i.text.len()).sum::<usize>(), 7790051);
     for input in &loaded {
         assert_eq!(input.text.len() as u64, input.pin.bytes);
     }

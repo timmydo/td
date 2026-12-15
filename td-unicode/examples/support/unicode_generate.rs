@@ -14,6 +14,11 @@ struct Tables {
     decomposition: BTreeMap<u32, Vec<u32>>,
     classes: BTreeMap<u32, u8>,
     lowercase: BTreeMap<u32, u32>,
+    compatibility: BTreeMap<u32, Vec<u32>>,
+    uppercase: BTreeMap<u32, Vec<u32>>,
+    lower_special: BTreeMap<u32, Vec<u32>>,
+    folding: BTreeMap<u32, u32>,
+    separators: Vec<(u32, u32)>,
     composition: BTreeMap<(u32, u32), u32>,
 }
 
@@ -75,6 +80,7 @@ impl Tables {
             let category = field(&fields, 2)?;
             let class = field(&fields, 3)?.parse::<u8>().map_err(io::Error::other)?;
             let mapping = field(&fields, 5)?;
+            let upper = field(&fields, 12)?;
             let lower = field(&fields, 13)?;
             if let Some((start, base, saved)) = first.take() {
                 if range_name(name, ", Last>").as_deref() != Some(&base)
@@ -96,7 +102,12 @@ impl Tables {
                 continue;
             }
             if let Some(base) = range_name(name, ", First>") {
-                if class != 0 || !mapping.is_empty() || !lower.is_empty() {
+                if class != 0
+                    || !mapping.is_empty()
+                    || !lower.is_empty()
+                    || !upper.is_empty()
+                    || category == "Zs"
+                {
                     return Err(invalid("range has unsupported nondefault table properties"));
                 }
                 first = Some((code, base, properties(&fields)?.to_vec()));
@@ -111,6 +122,12 @@ impl Tables {
             }
             if class != 0 {
                 tables.classes.insert(code, class);
+            }
+            if category == "Zs" {
+                tables.separators.push((code, code));
+            }
+            if !upper.is_empty() {
+                tables.uppercase.insert(code, vec![scalar(upper)?]);
             }
             if !lower.is_empty() {
                 tables.lowercase.insert(code, scalar(lower)?);
@@ -134,6 +151,8 @@ impl Tables {
                 }
                 if !compatibility {
                     tables.decomposition.insert(code, values);
+                } else {
+                    tables.compatibility.insert(code, values);
                 }
             }
         }
@@ -156,11 +175,65 @@ impl Tables {
                 }
             }
         }
+        tables.compatibility.extend(tables.decomposition.clone());
+        tables.compatibility = expand_to(&tables.compatibility, 18)?;
         tables.decomposition = expand(&tables.decomposition)?;
+        tables
+            .compatibility
+            .retain(|code, mapping| tables.decomposition.get(code) != Some(mapping));
         Ok(tables)
     }
 
-    fn render(&self, license: &str) -> io::Result<String> {
+    fn casing(&mut self, special: &str, folding: &str) -> io::Result<()> {
+        let mut seen = BTreeSet::new();
+        for fields in records(special) {
+            let code = scalar(field(&fields, 0)?)?;
+            match fields.as_slice() {
+                [_, _, _, _, ""] => {}
+                [_, _, _, _, condition, ""] if !condition.is_empty() => continue,
+                _ => return Err(invalid("malformed SpecialCasing record")),
+            }
+            if !seen.insert(code) {
+                return Err(invalid("duplicate unconditional SpecialCasing record"));
+            }
+            let mapping = |index| -> io::Result<Vec<u32>> {
+                let result = field(&fields, index)?
+                    .split_ascii_whitespace()
+                    .map(scalar)
+                    .collect::<io::Result<Vec<_>>>()?;
+                if !(1..=3).contains(&result.len()) {
+                    return Err(invalid("unexpected full case mapping length"));
+                }
+                Ok(result)
+            };
+            let lower = mapping(1)?;
+            if lower.as_slice() != [self.lowercase.get(&code).copied().unwrap_or(code)] {
+                self.lower_special.insert(code, lower);
+            }
+            let upper = mapping(3)?;
+            if upper.as_slice() == [code] {
+                self.uppercase.remove(&code);
+            } else {
+                self.uppercase.insert(code, upper);
+            }
+        }
+        for fields in records(folding) {
+            let [code, status, values, ""] = fields.as_slice() else {
+                return Err(invalid("malformed CaseFolding record"));
+            };
+            let code = scalar(code)?;
+            match *status {
+                "C" | "S" => {}
+                "T" | "F" => continue,
+                _ => return Err(invalid("unknown CaseFolding status")),
+            }
+            if self.folding.insert(code, scalar(values)?).is_some() {
+                return Err(invalid("duplicate simple folding"));
+            }
+        }
+        Ok(())
+    }
+    fn render(&self, license: &str, core: &str, props: &str) -> io::Result<String> {
         let mut out = String::new();
         for line in license.lines() {
             if line.is_empty() {
@@ -179,36 +252,29 @@ impl Tables {
             "// Do not edit; UNICODE.md pins inputs and regeneration."
         )
         .map_err(io::Error::other)?;
-        writeln!(out, "\npub static DECOMPOSITION: &[(u32, u16, u8)] = &[")
-            .map_err(io::Error::other)?;
-        let mut values = Vec::new();
-        for (&code, mapping) in &self.decomposition {
-            let offset = u16::try_from(values.len()).map_err(io::Error::other)?;
-            let len = u8::try_from(mapping.len()).map_err(io::Error::other)?;
-            writeln!(out, "    (0x{code:04X}, {offset}, {len}),").map_err(io::Error::other)?;
-            values.extend_from_slice(mapping);
+        for (name, pool, rows) in [
+            ("DECOMPOSITION", "DECOMPOSED", &self.decomposition),
+            ("COMPATIBILITY", "COMPATIBLE", &self.compatibility),
+            ("UPPERCASE", "UPPER", &self.uppercase),
+        ] {
+            render_sequences(&mut out, name, pool, rows)?;
         }
-        u16::try_from(values.len()).map_err(io::Error::other)?;
-        writeln!(out, "];\npub static DECOMPOSED: &[u32] = &[").map_err(io::Error::other)?;
-        // Fixed numeric tokens packed to the repository's default 100 columns.
-        let mut line = String::from("    ");
-        for code in values {
-            let token = format!("0x{code:06X},");
-            if line.len() > 4 && line.len() + 1 + token.len() > 100 {
-                writeln!(out, "{line}").map_err(io::Error::other)?;
-                line.clear();
-                line.push_str("    ");
-            }
-            if line.len() > 4 {
-                line.push(' ');
-            }
-            line.push_str(&token);
+        let mut special = self.lower_special.iter();
+        let Some((&code, lower)) = special.next() else {
+            return Err(invalid("missing special lowercase"));
+        };
+        let [a, b] = lower.as_slice() else {
+            return Err(invalid("expected a lowercase expansion pair"));
+        };
+        if special.next().is_some() {
+            return Err(invalid("unexpected second special lowercase"));
         }
-        if line.len() > 4 {
-            writeln!(out, "{line}").map_err(io::Error::other)?;
-        }
-        writeln!(out, "];\npub static CLASSES: &[(u32, u32, u8)] = &[")
-            .map_err(io::Error::other)?;
+        writeln!(
+            out,
+            "pub const SPECIAL_LOWERCASE: (u32, u32, u32) = (0x{code:04X}, 0x{a:04X}, 0x{b:04X});"
+        )
+        .map_err(io::Error::other)?;
+        writeln!(out, "pub static CLASSES: &[(u32, u32, u8)] = &[").map_err(io::Error::other)?;
         let mut range: Option<(u32, u32, u8)> = None;
         for (&code, &class) in &self.classes {
             if let Some((_, end, old_class)) = range.as_mut() {
@@ -238,21 +304,88 @@ impl Tables {
             writeln!(out, "    (0x{code:04X}, 0x{lower:04X}),").map_err(io::Error::other)?;
         }
         writeln!(out, "];").map_err(io::Error::other)?;
+        writeln!(out, "pub static FOLDING: &[(u32, u32)] = &[").map_err(io::Error::other)?;
+        for (&code, &fold) in &self.folding {
+            writeln!(out, "    (0x{code:04X}, 0x{fold:04X}),").map_err(io::Error::other)?;
+        }
+        writeln!(out, "];").map_err(io::Error::other)?;
+        for (name, spans) in [
+            ("ID_START", ranges(core, "ID_Start")?),
+            ("ID_CONTINUE", ranges(core, "ID_Continue")?),
+            ("CASED", ranges(core, "Cased")?),
+            ("CASE_IGNORABLE", ranges(core, "Case_Ignorable")?),
+            ("WHITE_SPACE", ranges(props, "White_Space")?),
+            ("SEPARATORS", self.separators.clone()),
+        ] {
+            writeln!(out, "pub static {name}: &[(u32, u32)] = &[").map_err(io::Error::other)?;
+            for (first, last) in spans {
+                writeln!(out, "    (0x{first:04X}, 0x{last:04X}),").map_err(io::Error::other)?;
+            }
+            writeln!(out, "];").map_err(io::Error::other)?;
+        }
         Ok(out)
     }
 }
 
+fn render_sequences(
+    out: &mut String,
+    name: &str,
+    pool: &str,
+    rows: &BTreeMap<u32, Vec<u32>>,
+) -> io::Result<()> {
+    writeln!(out, "\npub static {name}: &[(u32, u16, u8)] = &[").map_err(io::Error::other)?;
+    let mut values = Vec::new();
+    for (&code, mapping) in rows {
+        let offset = u16::try_from(values.len()).map_err(io::Error::other)?;
+        let len = u8::try_from(mapping.len()).map_err(io::Error::other)?;
+        writeln!(out, "    (0x{code:04X}, {offset}, {len}),").map_err(io::Error::other)?;
+        values.extend_from_slice(mapping);
+    }
+    u16::try_from(values.len()).map_err(io::Error::other)?;
+    writeln!(out, "];\npub static {pool}: &[u32] = &[").map_err(io::Error::other)?;
+    // Fixed numeric tokens packed to the repository's default 100 columns.
+    let mut line = String::from("    ");
+    for code in values {
+        let token = format!("0x{code:06X},");
+        if line.len() > 4 && line.len() + 1 + token.len() > 100 {
+            writeln!(out, "{line}").map_err(io::Error::other)?;
+            line.clear();
+            line.push_str("    ");
+        }
+        if line.len() > 4 {
+            line.push(' ');
+        }
+        line.push_str(&token);
+    }
+    if line.len() > 4 {
+        writeln!(out, "{line}").map_err(io::Error::other)?;
+    }
+
+    writeln!(out, "];").map_err(io::Error::other)
+}
+
+fn records(text: &str) -> impl Iterator<Item = Vec<&str>> {
+    text.lines()
+        .map(|line| line.split('#').next().unwrap_or_default().trim())
+        .filter(|s| !s.is_empty())
+        .map(|line| line.split(';').map(str::trim).collect())
+}
+
 fn exclusions(text: &str) -> io::Result<BTreeSet<u32>> {
-    let mut result = BTreeSet::new();
-    let mut previous = None;
-    for line in text.lines() {
-        let content = line.split('#').next().unwrap_or_default().trim();
-        let fields: Vec<_> = content.split(';').map(str::trim).collect();
-        if fields.get(1) != Some(&"Full_Composition_Exclusion") {
+    Ok(ranges(text, "Full_Composition_Exclusion")?
+        .into_iter()
+        .flat_map(|(start, end)| start..=end)
+        .collect())
+}
+
+fn ranges(text: &str, property: &str) -> io::Result<Vec<(u32, u32)>> {
+    let mut result: Vec<(u32, u32)> = Vec::new();
+    for fields in records(text) {
+        if fields.get(1) != Some(&property) {
             continue;
         }
         if fields.len() != 2 {
-            return Err(invalid("invalid Full_Composition_Exclusion record"));
+            return Err(invalid("invalid Unicode property record"));
         }
         let span = field(&fields, 0)?;
         let (start, end) = if let Some((start, end)) = span.split_once("..") {
@@ -261,16 +394,27 @@ fn exclusions(text: &str) -> io::Result<BTreeSet<u32>> {
             let value = scalar(span)?;
             (value, value)
         };
-        if start > end || previous.is_some_and(|p| start <= p) || (start..=end).contains(&0xd800) {
-            return Err(invalid("unsorted, overlapping or invalid exclusion range"));
+        if start > end
+            || result.last().is_some_and(|&(_, end)| start <= end)
+            || (start..=end).contains(&0xd800)
+        {
+            return Err(invalid("unsorted, overlapping or invalid property range"));
         }
-        previous = Some(end);
-        result.extend(start..=end);
+        if let Some((_, last)) = result.last_mut() {
+            if *last + 1 == start {
+                *last = end;
+                continue;
+            }
+        }
+        result.push((start, end));
     }
     Ok(result)
 }
 
 fn expand(raw: &BTreeMap<u32, Vec<u32>>) -> io::Result<BTreeMap<u32, Vec<u32>>> {
+    expand_to(raw, 4)
+}
+fn expand_to(raw: &BTreeMap<u32, Vec<u32>>, limit: usize) -> io::Result<BTreeMap<u32, Vec<u32>>> {
     let mut done: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     let mut active = BTreeSet::new();
     for &root in raw.keys() {
@@ -299,15 +443,15 @@ fn expand(raw: &BTreeMap<u32, Vec<u32>>) -> io::Result<BTreeMap<u32, Vec<u32>>> 
                     } else {
                         flattened.push(*child);
                     }
-                    if flattened.len() > 4 {
-                        return Err(invalid("canonical decomposition exceeds four scalars"));
+                    if flattened.len() > limit {
+                        return Err(invalid("decomposition exceeds fixed bound"));
                     }
                 }
                 active.remove(&code);
                 done.insert(code, flattened);
             } else {
                 if !active.insert(code) {
-                    return Err(invalid("cyclic canonical decomposition"));
+                    return Err(invalid("cyclic decomposition"));
                 }
                 stack.push((code, true));
                 for &child in mapping.iter().rev() {
@@ -330,7 +474,7 @@ pub fn generate(directory: &Path) -> io::Result<String> {
             .map(|input| input.text.as_str())
             .ok_or_else(|| invalid("missing approved input"))
     };
-    let tables = Tables::parse(
+    let mut tables = Tables::parse(
         source("UnicodeData.txt")?,
         source("DerivedNormalizationProps.txt")?,
     )?;
@@ -346,7 +490,12 @@ pub fn generate(directory: &Path) -> io::Result<String> {
             "Unicode 17 must contain 55 nonzero combining classes",
         ));
     }
-    tables.render(source("license.txt")?)
+    tables.casing(source("SpecialCasing.txt")?, source("CaseFolding.txt")?)?;
+    tables.render(
+        source("license.txt")?,
+        source("DerivedCoreProperties.txt")?,
+        source("PropList.txt")?,
+    )
 }
 
 #[cfg(test)]
@@ -454,6 +603,42 @@ mod tests {
             + &row("00C1", "B", "Lu", "0", "0041 0300", "");
         assert!(Tables::parse(&duplicate, "").is_err());
     }
+    #[test]
+    fn extra_property_and_case_records_are_bounded() {
+        let mut t = Tables::default();
+        let dotted = "0130;0069 0307;0130;0130;\n";
+        t.casing(dotted, "0041;C;0061;\n00DF;F;0073 0073;").unwrap();
+        assert_eq!(t.lower_special.get(&0x130).unwrap(), &[0x69, 0x307]);
+        assert!(!t.uppercase.contains_key(&0x130));
+        assert_eq!(t.folding, BTreeMap::from([(0x41, 0x61)]));
+        for bad in [
+            dotted.repeat(2),
+            "0041;0041;0041;0041".to_string(),
+            "0041;0041;0041;0041;tr;extra".to_string(),
+            "0041;0041;0041;0041 0042 0043 0044;".to_string(),
+        ] {
+            assert!(Tables::default().casing(&bad, "").is_err());
+        }
+        for bad in [
+            "0041;C;0061",
+            "0041;X;0061;",
+            "0041;S;0041 0042;",
+            "0041;S;0041;\n0041;C;0061;",
+        ] {
+            assert!(Tables::default().casing("", bad).is_err());
+        }
+        assert_eq!(
+            ranges("0041;Cased\n0042..0044;Cased", "Cased").unwrap(),
+            [(0x41, 0x44)]
+        );
+        assert!(ranges("D7FF..E000;Cased", "Cased").is_err());
+        let range = row("3400", "<CJK, First>", "Lo", "0", "", "")
+            + &row("4DBF", "<CJK, Last>", "Lo", "0", "", "");
+        assert!(Tables::parse(&range.replace(";Lo;", ";Zs;"), "").is_err());
+        assert!(Tables::parse(&range.replace(";N;;;;;", ";N;;;0041;;"), "").is_err());
+        assert!(expand_to(&BTreeMap::from([(0x1000, vec![0x41; 19])]), 18).is_err());
+    }
+
     #[test]
     fn expansion_is_iterative_bounded_and_rejects_cycles() {
         let nested = BTreeMap::from([(0x1000, vec![0x1001, 0x1001]), (0x1001, vec![0x41, 0x301])]);

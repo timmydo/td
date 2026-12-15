@@ -75,9 +75,10 @@ input:
   implements, which also computes the SHA-256 digests a Content
   Security Policy's hashes are compared with.
 - **`td-unicode`**: shared Unicode 17.0.0 tables. It supplies td-mime’s
-  normalization and simple lowercase tables, with identifier, case and
-  regular expression properties to come (AGENTS.md
-  principle 2; td-mime/UNICODE.md, "Shared tables").
+  normalization and simple lowercase tables and td-js’s identifier,
+  whitespace, case and normalization tables. Regular expression
+  properties follow with td-ecma-regex (td-mime/UNICODE.md,
+  "Shared tables").
 
 None reaches the system: they are computation in td-web's process, so
 they add no syscall and td-web's allowlist (applications/jail.md,
@@ -144,15 +145,13 @@ after a number (one beginning with `n` included, where the number
 takes no BigInt suffix), and a lone `n` on such a number. It never
 recurses, and a token costs time linear in its length.
 
-Until td-unicode lands, identifiers are ASCII: a code point outside
-ASCII where only an identifier could stand (outside strings, templates,
-comments and regular expressions, and neither white space nor a line
-terminator) is refused with "identifiers outside ASCII are not
-supported yet", as is a `\u` escape naming one, except ZWNJ and ZWJ
-after a name's first character, which the grammar names itself. White
-space is tab, vertical tab, form feed, U+FEFF and the seventeen space
-separators, a set unchanged since Unicode 6.3; td-unicode's tables take
-over both when they land.
+Identifiers use Unicode 17 ID_Start and ID_Continue together with the
+grammar's dollar sign, underscore and continuation joiners. Raw and
+escaped characters receive the same checks and cook into UTF-16 without
+normalization. This includes supplementary code points written with a
+braced escape. An invalid escape or a character that cannot begin any
+token is a syntax error. White space is tab, vertical tab, form feed,
+U+FEFF and the seventeen Zs space separators.
 
 ## Parser
 
@@ -764,7 +763,7 @@ As built:
   trimming, slicing (including Annex B's `substr`), literal searches,
   split and replacement with substitutions, callbacks and symbol hooks.
   Literal matching uses a budgeted prefix table. Case mapping and
-  normalization await td-unicode, pattern matching awaits RegExp.
+  normalization use td-unicode. Pattern matching awaits RegExp.
   `localeCompare` compares code points, and `trimLeft` and `trimRight`
   alias `trimStart` and `trimEnd`. The Annex B HTML methods remain
   with the rest of Annex B.
@@ -1003,21 +1002,34 @@ controls").
 
 ## Unicode tables
 
-td-unicode holds, from Unicode 17.0.0: ID_Start and ID_Continue for
-identifiers, White_Space and the separators for the lexer, full case
-mappings (SpecialCasing's unconditional ones, with Final_Sigma decided
-in context) and simple case folding, canonical and compatibility
-decompositions and composition for `normalize` over td-nfc's engine
-(which orders and composes; NFD and NFKD are the same engine given a
-`compose` that answers none, td-nfc/DESIGN.md),
-and for td-ecma-regex General_Category, Script, Script_Extensions, the
-binary properties ECMAScript names and the emoji properties of
-strings. Its inputs, their pins and its generator are
-td-mime/UNICODE.md's ("Shared tables"), one generation for every
-consumer: a pin within an existing class, reviewed as such (TRUST.md,
-"Pinned upstream data"). td-js consults no ambient Rust or host Unicode
-table: `char`'s case methods follow Rust's Unicode version, not the
-pin.
+td-unicode supplies Unicode 17.0.0 ID_Start, ID_Continue, White_Space,
+space separators, default case mappings and simple case folding, and
+canonical and compatibility decomposition and composition. For
+td-ecma-regex it will also supply General_Category, Script,
+Script_Extensions, the binary properties ECMAScript names and the
+emoji properties of strings. The inputs, pins and generator are
+td-mime/UNICODE.md's ("Shared tables"). They are reviewed pins within
+the existing class (TRUST.md, "Pinned upstream data"). td-js uses no
+ambient Rust or host Unicode tables.
+
+The case and normalization methods walk the rooted, flat receiver by
+scalar and preserve lone UTF-16 surrogates as boundaries. Default case
+conversion applies the unconditional SpecialCasing mappings. Lowercase
+also tests Final_Sigma, tracking the preceding non-ignorable scalar
+and scanning through any following case-ignorable run. Each probe ends
+by the next sigma, so total lookahead is linear. The locale methods
+use the same default mapping.
+
+`normalize` uses td-nfc's ordering and composition engine with the
+canonical or compatibility decomposition. For NFD and NFKD, the source
+answers no composition. The source checkpoint holds the string handle,
+extent, offset and pending decomposition of at most 18 scalars in at
+most 128 bytes. The cursor including its four checkpoints takes at most
+768 bytes plus the separate 3,072-byte scratch on the target stack.
+These are live only after any form coercion has returned. One scratch
+serves all runs. The source, lookahead, replay, transitions and output
+are charged to the active interpreter and its host checks. The result
+uses the usual budgeted UTF-16 buffer and string length bound.
 
 ## Web bindings
 
@@ -1682,9 +1694,7 @@ whatever its `credentials`, and no request a `referer`; a synchronous
 `XMLHttpRequest` is refused, and a script request past `SCRIPT_WAIT`
 fails; `localStorage` lasts the run alone at first; `alert`, `confirm`
 and `prompt` show nothing at first; no CSP report is sent, and a
-report-only policy is not read; identifiers outside ASCII are refused
-until td-unicode lands, and the syntax "Parser" lists as to come until
-the rest of the language does. The bounds
-above (`MAX_SOURCE`,
+report-only policy is not read. The engine rejects syntax listed as
+pending under "Parser". The bounds above (`MAX_SOURCE`,
 `MAX_STRING`, `MAX_FRAMES` and the rest) are the implementation limits
 the specifications leave to an engine.

@@ -7,7 +7,7 @@ use std::{
 };
 #[path = "../../../engine/src/sha256.rs"]
 #[allow(dead_code)]
-mod sha256;
+pub(crate) mod sha256;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Pin {
@@ -30,6 +30,26 @@ pub const PINS: &[Pin] = &[
         name: "NormalizationTest.txt",
         bytes: 2827429,
         sha256: "5019ffd530751a741900c849c0e010332f142a3612234639bd200b82138a87db",
+    },
+    Pin {
+        name: "CaseFolding.txt",
+        bytes: 87539,
+        sha256: "ff8d8fefbf123574205085d6714c36149eb946d717a0c585c27f0f4ef58c4183",
+    },
+    Pin {
+        name: "DerivedCoreProperties.txt",
+        bytes: 1134783,
+        sha256: "24c7fed1195c482faaefd5c1e7eb821c5ee1fb6de07ecdbaa64b56a99da22c08",
+    },
+    Pin {
+        name: "PropList.txt",
+        bytes: 145465,
+        sha256: "130dcddcaadaf071008bdfce1e7743e04fdfbc910886f017d9f9ac931d8c64dd",
+    },
+    Pin {
+        name: "SpecialCasing.txt",
+        bytes: 17049,
+        sha256: "efc25faf19de21b92c1194c111c932e03d2a5eaf18194e33f1156e96de4c9588",
     },
     Pin {
         name: "license.txt",

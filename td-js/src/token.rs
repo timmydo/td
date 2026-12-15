@@ -483,9 +483,6 @@ pub enum ErrorKind {
     InvalidUtf8,
     /// A code point no token begins with.
     InvalidCharacter,
-    /// A code point outside ASCII where only an identifier could stand:
-    /// refused until td-unicode carries ID_Start and ID_Continue.
-    UnsupportedIdentifier,
     /// A `\` in an identifier not followed by a Unicode escape of an
     /// identifier character (§12.7.1).
     InvalidNameEscape,
@@ -525,7 +522,6 @@ impl ErrorKind {
             ErrorKind::SourceTooLong => "source is longer than the engine takes",
             ErrorKind::InvalidUtf8 => "source is not UTF-8",
             ErrorKind::InvalidCharacter => "invalid character",
-            ErrorKind::UnsupportedIdentifier => "identifiers outside ASCII are not supported yet",
             ErrorKind::InvalidNameEscape => "invalid escape in identifier",
             ErrorKind::UnterminatedComment => "unterminated comment",
             ErrorKind::UnterminatedString => "unterminated string literal",
@@ -663,7 +659,6 @@ mod tests {
             SourceTooLong,
             InvalidUtf8,
             InvalidCharacter,
-            UnsupportedIdentifier,
             InvalidNameEscape,
             UnterminatedComment,
             UnterminatedString,
@@ -685,7 +680,6 @@ mod tests {
                 SourceTooLong
                 | InvalidUtf8
                 | InvalidCharacter
-                | UnsupportedIdentifier
                 | InvalidNameEscape
                 | UnterminatedComment
                 | UnterminatedString
@@ -706,10 +700,6 @@ mod tests {
                 assert_ne!(kind.message(), other.message());
             }
         }
-        assert_eq!(
-            UnsupportedIdentifier.message(),
-            "identifiers outside ASCII are not supported yet"
-        );
         assert_eq!(Span::new(3, 7).len(), 4);
         assert!(Span::new(5, 5).is_empty());
     }

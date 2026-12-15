@@ -23,6 +23,10 @@ notice.
 | UnicodeData.txt | 2198209 | `2e1efc1dcb59c575eedf5ccae60f95229f706ee6d031835247d843c11d96470c` |
 | DerivedNormalizationProps.txt | 1377582 | `71fd6a206a2c0cdd41feb6b7f656aa31091db45e9cedc926985d718397f9e488` |
 | NormalizationTest.txt | 2827429 | `5019ffd530751a741900c849c0e010332f142a3612234639bd200b82138a87db` |
+| CaseFolding.txt | 87539 | `ff8d8fefbf123574205085d6714c36149eb946d717a0c585c27f0f4ef58c4183` |
+| DerivedCoreProperties.txt | 1134783 | `24c7fed1195c482faaefd5c1e7eb821c5ee1fb6de07ecdbaa64b56a99da22c08` |
+| PropList.txt | 145465 | `130dcddcaadaf071008bdfce1e7743e04fdfbc910886f017d9f9ac931d8c64dd` |
+| SpecialCasing.txt | 17049 | `efc25faf19de21b92c1194c111c932e03d2a5eaf18194e33f1156e96de4c9588` |
 | license.txt | 1995 | `e7a93b009565cfce55919a381437ac4db883e9da2126fa28b91d12732bc53d96` |
 
 Retain the complete Unicode License V3 notice with generated tables and test
@@ -34,8 +38,7 @@ complete SHA-256 and UTF-8 before returning any corpus. The license is
 verified against its full approved digest. Tests do not consume Markdown;
 review checks this pin table against the compiled declarations. Final input
 symlinks are refused; ordinary parent-path resolution remains operator
-controlled. No ambient cache or network fallback is used. The three large
-upstream corpora use compact Git binary summaries; their approved pins and
+controlled. No ambient cache or network fallback is used. All upstream data files use compact Git binary summaries; their approved pins and
 byte-verifying tests are the review boundary. The license remains a normal
 text diff. No data is edited or normalized in transit.
 
@@ -82,7 +85,7 @@ compiles the tables, and checks ordering, scalar values, offsets, class
 count and payload size. The full license notice is retained as comments in
 the generated source.
 
-The current tables contain 2081 decomposition entries (u32 scalar, u16
+The mail tables contain 2081 decomposition entries (u32 scalar, u16
 offset, u8 length), 3450 u32 decomposed scalars, 403 combining-class ranges
 (u32 start, u32 end, u8 class), 961 composition triples (three u32 scalars)
 and 1488 simple lowercase pairs (two u32 scalars). Their compiled array
@@ -92,7 +95,7 @@ library through checked fixed lookups and implements algorithmic Hangul.
 Their static payload fits within the existing process allowance in
 ../td-mta/RESOURCES.md.
 
-Decomposition entries are fully recursively expanded, without canonical
+Canonical decomposition entries are fully recursively expanded, without canonical
 reordering. The normalizer must still order combining classes and compose.
 Expansion uses an explicit cold work stack with cycle detection and rejects
 more than four output scalars. Composition pairs come from the original
@@ -102,7 +105,7 @@ revision 36. No ambient Rust or host Unicode tables are consulted.
 
 Generate sorted compact arrays for canonical decomposition, nonzero canonical
 combining class, canonical composition, and simple lowercase mapping.
-UnicodeData's compatibility decompositions are excluded. Composition excludes
+The mail tables exclude compatibility decompositions. Composition excludes
 every Full_Composition_Exclusion from DerivedNormalizationProps. Hangul
 decomposition/composition is algorithmic. Absent entries mean identity or
 combining class zero as appropriate, including scalars unassigned in 17.0.0.
@@ -135,19 +138,23 @@ re-exports these lookups under its unicode module and uses them with
 td-nfc. Its mail-specific cursor and admission policy stay in td-mime.
 The 58,720-byte payload above covers the mail tables alone.
 
-For td-js and td-ecma-regex (td-js/DESIGN.md, "Unicode tables"), add, from the same Unicode 17.0.0
-release and under the same rules (exact size and SHA-256 checked by the
-ordinary tests, offline generation compared byte for byte, no ambient
-tables): the derived core and binary properties, `PropList.txt`, the
-full and special case mappings and `CaseFolding.txt`, `Scripts.txt`
-and `ScriptExtensions.txt`, the property and value aliases, the
-compatibility decompositions this document's tables leave out, and
-the emoji data and sequences ECMAScript's property escapes name, each
-listed in the pin table above when it is added, with its size and
-digest, and its whole URL where it lies outside the `ucd/` directory,
-as the emoji sequences do. These are more files of a pin td already
-takes, reviewed as such, not a new class (TRUST.md, "Pinned upstream
-data").
+For td-js the generator adds 102,464 bytes of array payload plus
+the single unconditional lowercase expansion as a constant. Derived
+core properties supply ID_Start, ID_Continue, Cased and Case_Ignorable.
+White_Space comes from PropList and space separators from UnicodeData.
+Default case conversion combines UnicodeData with the unconditional
+SpecialCasing records. Simple folding takes C and S from CaseFolding.
+Compatibility decomposition expands both tagged and canonical mappings
+before storing differences from the mail tables. The expansion limit
+is 18 scalars. The same verified NormalizationTest corpus exercises
+all four forms in td-js.
+
+For td-ecma-regex add the remaining binary properties, Scripts.txt,
+ScriptExtensions.txt, property and value aliases and the emoji data
+and sequences ECMAScript names. Each addition needs a size, SHA-256
+and source here, including the whole URL outside the ucd/ directory.
+The same offline verification and generation rules apply. These files
+belong to the existing pin class (TRUST.md, "Pinned upstream data").
 
 ## Normalization
 
