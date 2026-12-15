@@ -1013,10 +1013,7 @@ impl<A: App> Turns for Driver<'_, A> {
         self.0.client().closed()
     }
     fn begin(&mut self, budget: Duration, idle: Duration) -> Result<()> {
-        let connection = &mut self.0.client().connection;
-        connection.budget(budget)?;
-        connection.set_wait(idle);
-        Ok(())
+        self.0.client().connection.begin_turn(budget, idle)
     }
     fn end(&mut self, now: u64, idle: bool) -> Result<()> {
         self.0.end_turn(now, idle)

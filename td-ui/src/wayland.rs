@@ -20,8 +20,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use td_widgets::inbox::{Inbox, Read, ReadWait};
-pub use td_widgets::inbox::{DESCRIPTORS, PENDING_BYTES, READ_BYTES};
+use td_widgets::inbox::{Inbox, Read, Schedule};
+pub use td_widgets::inbox::{DESCRIPTORS, IDLE_WAIT, PENDING_BYTES, READ_BYTES};
 
 use td_widgets::outbox::{self, Error as WriteError};
 use td_widgets::transfer::Attempt;
@@ -45,8 +45,6 @@ fn write_error(admission: &dyn td_alloc::Reservations, failure: WriteError<io::E
 pub const WRITE_DEADLINE: Duration = Duration::from_secs(5);
 /// A path connection attempt is abandoned after this long.
 pub const CONNECT_DEADLINE: Duration = Duration::from_secs(5);
-/// The idle reader's wait when nothing else is due.
-pub const IDLE_WAIT: Duration = Duration::from_millis(100);
 static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
 
 /// Where the display is: an inherited socket descriptor, or a socket path.
@@ -140,9 +138,12 @@ pub struct Connection {
     stream: UnixStream,
     inbox: Inbox<OwnedFd>,
     read: [u8; READ_BYTES],
-    startup_deadline: Option<Instant>,
-    wait: Duration,
+    schedule: Schedule<Instant>,
     waker: Option<(UnixDatagram, Waker)>,
+}
+
+fn remaining(deadline: Instant) -> Option<Duration> {
+    deadline.checked_duration_since(Instant::now())
 }
 
 impl Connection {
@@ -154,8 +155,7 @@ impl Connection {
             stream,
             inbox: Inbox::new_in(&STORAGE).map_err(|_| String::new())?,
             read: [0; READ_BYTES],
-            startup_deadline: None,
-            wait: IDLE_WAIT,
+            schedule: Schedule::default(),
             waker: None,
         })
     }
@@ -254,29 +254,30 @@ impl Connection {
     /// waker, a wake also ends the wait, having drained at most 64 queued
     /// wakes; one left queued ends the next wait.
     pub fn read_more(&mut self) -> Result<()> {
-        let wait = self.budget(self.wait)?;
-        let read_wait = if let Some((own, _)) = &self.waker {
-            let polled = Instant::now();
-            let Some(remaining) = td_widgets::inbox::wait_for_stream(
-                wait,
-                |millis| {
-                    sys::readable(&self.stream, own, millis)
-                        .map_err(|e| io_error_in(&STORAGE, "Wayland", e))
-                },
-                || match own.recv(&mut [0; 1]) {
-                    Ok(_) => Ok(true),
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(false),
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(true),
-                    Err(e) => Err(io_error_in(&STORAGE, "waker", e)),
-                },
-                || polled.elapsed(),
-            )?
-            else {
-                return Ok(());
-            };
-            ReadWait::Polled(remaining)
-        } else {
-            ReadWait::Direct(wait)
+        let Some(read_wait) = self.schedule.read_in(
+            &STORAGE,
+            remaining,
+            self.waker.as_ref(),
+            |(own, _), wait| {
+                let polled = Instant::now();
+                td_widgets::inbox::wait_for_stream(
+                    wait,
+                    |millis| {
+                        sys::readable(&self.stream, own, millis)
+                            .map_err(|e| io_error_in(&STORAGE, "Wayland", e))
+                    },
+                    || match own.recv(&mut [0; 1]) {
+                        Ok(_) => Ok(true),
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(false),
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(true),
+                        Err(e) => Err(io_error_in(&STORAGE, "waker", e)),
+                    },
+                    || polled.elapsed(),
+                )
+            },
+        )?
+        else {
+            return Ok(());
         };
         self.stream
             .set_read_timeout(Some(read_wait.timeout()))
@@ -307,10 +308,11 @@ impl Connection {
     /// `limit`, or what is left of the startup deadline if that is less;
     /// an expired startup deadline is the error.
     pub fn budget(&self, limit: Duration) -> Result<Duration> {
-        td_widgets::inbox::budget(self.startup_deadline, limit, |deadline| {
-            deadline.checked_duration_since(Instant::now())
-        })
-        .map_err(|why| td_alloc::string_in(&STORAGE, why).unwrap_or_default())
+        self.schedule.budget_in(&STORAGE, limit, remaining)
+    }
+
+    pub(crate) fn begin_turn(&mut self, limit: Duration, idle: Duration) -> Result<()> {
+        self.schedule.begin_in(&STORAGE, limit, idle, remaining)
     }
 
     /// The oldest received right not yet consumed, if any; an event's
@@ -326,21 +328,21 @@ impl Connection {
     }
 
     pub fn wait(&self) -> Duration {
-        self.wait
+        self.schedule.wait
     }
 
     pub fn set_wait(&mut self, wait: Duration) {
-        self.wait = wait;
+        self.schedule.wait = wait;
     }
 
     pub fn startup_deadline(&self) -> Option<Instant> {
-        self.startup_deadline
+        self.schedule.deadline
     }
 
     /// Until the first frame is submitted every wait and write is capped
     /// by this deadline; clearing it lets an occluded surface wait.
     pub fn set_startup_deadline(&mut self, deadline: Option<Instant>) {
-        self.startup_deadline = deadline;
+        self.schedule.deadline = deadline;
     }
 }
 

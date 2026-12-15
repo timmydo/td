@@ -10,6 +10,65 @@ pub const READ_BYTES: usize = 16 * 1024;
 pub const PENDING_BYTES: usize = 128 * 1024;
 pub const DESCRIPTORS: usize = 8;
 
+pub const IDLE_WAIT: Duration = Duration::from_millis(100);
+
+/// Scheduling shared by turn startup, reads and writes. The host
+/// measures time left to an absolute deadline.
+pub struct Schedule<D> {
+    pub deadline: Option<D>,
+    pub wait: Duration,
+}
+
+impl<D> Default for Schedule<D> {
+    fn default() -> Self {
+        Self {
+            deadline: None,
+            wait: IDLE_WAIT,
+        }
+    }
+}
+
+impl<D: Copy> Schedule<D> {
+    pub fn budget_in(
+        &self,
+        admission: &dyn Reservations,
+        limit: Duration,
+        remaining: impl FnOnce(D) -> Option<Duration>,
+    ) -> Result<Duration, String> {
+        budget(self.deadline, limit, remaining)
+            .map_err(|why| td_alloc::string_in(admission, why).unwrap_or_default())
+    }
+
+    /// Reset the per-turn idle wait only after checking startup expiry.
+    pub fn begin_in(
+        &mut self,
+        admission: &dyn Reservations,
+        limit: Duration,
+        idle: Duration,
+        remaining: impl FnOnce(D) -> Option<Duration>,
+    ) -> Result<(), String> {
+        self.budget_in(admission, limit, remaining)?;
+        self.wait = idle;
+        Ok(())
+    }
+
+    /// No waker means a direct receive. A wake without stream readiness
+    /// ends this turn before the host installs a socket timeout.
+    pub fn read_in<W>(
+        &self,
+        admission: &dyn Reservations,
+        remaining: impl FnOnce(D) -> Option<Duration>,
+        waker: Option<W>,
+        poll: impl FnOnce(W, Duration) -> Result<Option<Duration>, String>,
+    ) -> Result<Option<ReadWait>, String> {
+        let wait = self.budget_in(admission, self.wait, remaining)?;
+        match waker {
+            None => Ok(Some(ReadWait::Direct(wait))),
+            Some(waker) => Ok(poll(waker, wait)?.map(ReadWait::Polled)),
+        }
+    }
+}
+
 /// A zero scheduling interval is valid, but an expired startup deadline
 /// must stop even a zero-wait turn.
 pub fn budget<D>(
@@ -26,7 +85,7 @@ pub fn budget<D>(
         .ok_or("Wayland initial commit deadline")
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReadWait {
     Direct(Duration),
     Polled(Duration),
@@ -317,6 +376,48 @@ mod tests {
         assert_eq!(inbox.pop(), None);
         assert_eq!(clocks.get(), 0);
         assert_eq!(inbox.pending, [1]);
+    }
+
+    #[test]
+    fn turn_setup_and_poll_share_one_startup_deadline() {
+        let none = Alloc::new(0);
+        let mut schedule = Schedule::default();
+        assert_eq!(schedule.wait, IDLE_WAIT);
+        schedule.wait = Duration::ZERO;
+        schedule.deadline = Some(Duration::ZERO);
+        assert_eq!(
+            schedule.begin_in(&none, IDLE_WAIT, IDLE_WAIT, Some),
+            Err(String::new())
+        );
+        assert_eq!(schedule.wait, Duration::ZERO);
+        let mut polls = 0;
+        let mut poll = |stream: bool, wait| {
+            polls += 1;
+            assert_eq!(wait, IDLE_WAIT / 2);
+            Ok(stream.then_some(IDLE_WAIT / 4))
+        };
+        assert_eq!(
+            schedule.read_in(&none, Some, Some(true), &mut poll),
+            Err(String::new())
+        );
+        schedule.deadline = Some(IDLE_WAIT / 2);
+        schedule
+            .begin_in(&none, IDLE_WAIT, IDLE_WAIT, Some)
+            .unwrap();
+        assert_eq!(
+            schedule.read_in(&none, Some, Some(false), &mut poll),
+            Ok(None)
+        );
+        assert_eq!(
+            schedule.read_in(&none, Some, Some(true), &mut poll),
+            Ok(Some(ReadWait::Polled(IDLE_WAIT / 4)))
+        );
+        schedule.deadline = None;
+        assert_eq!(
+            schedule.read_in(&none, |_| None, None, &mut poll),
+            Ok(Some(ReadWait::Direct(IDLE_WAIT)))
+        );
+        assert_eq!(polls, 2);
     }
 
     #[test]

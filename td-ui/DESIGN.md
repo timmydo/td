@@ -1839,7 +1839,8 @@ and the packed RGB body from the original XRGB storage.
   timeout installation, writes and sleep. Socket and wake diagnostics
   report an OS code or error kind under the transport allowance. If the
   diagnostic is refused it is empty.
-  The no_std inbox caps each read and write by the remaining startup
+  The no_std `inbox::Schedule` checks expiry before resetting the idle
+  wait each turn and caps each read and write by the remaining startup
   budget. It rejects expiry even for a zero wait. A direct read uses
   the smallest positive timeout for a zero wait, subject to the kernel's
   timer resolution. Only an unpolled read can sleep for the remainder
