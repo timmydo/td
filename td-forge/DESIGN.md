@@ -1303,8 +1303,8 @@ regular files without final symlinks. Offline readers check for growth
 after reading a measured bundle, head or index. These checks cannot
 protect against concurrent in-place edits.
 
-The operator selects a **trusted, immutable, wholly public** bundle
-file or snapshot directory. Every byte of its pack, including extra or unreachable
+For standalone `upload-pack` the operator selects a **trusted,
+immutable, wholly public** bundle file or snapshot directory. Every byte of its pack, including extra or unreachable
 objects, can reach any client. Never point this command at a submission,
 a private store or a file chosen by a remote caller. A publisher must
 verify the object graph and pack integrity before installation. The
@@ -1352,10 +1352,11 @@ assemble their compressed entries in order in memory within the pack
 limit and write a new count and Git trailer. Each offset delta still
 points within its original increment. Every external reference base
 is covered by the acknowledged commit. Never search another branch.
-There is no shallow, partial or sideband transfer. The request allows
-up to 1,048,576 packets of at most 1024 payload bytes each. A malformed
-request or I/O failure ends the session. Supervisors must impose session
-deadlines and concurrency limits before exposing this transport.
+Stateful v0 offers no shallow, partial or sideband transfer. The
+request allows up to 1,048,576 packets of at most 1024 payload bytes
+each. A malformed request or I/O failure ends the session. Supervisors
+must impose session deadlines and concurrency limits before exposing
+this transport.
 
 ### Outbound push protocol
 

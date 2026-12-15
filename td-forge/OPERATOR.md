@@ -229,7 +229,118 @@ A successful probe leaves the remote untouched. If the remote is
 several landings ahead, recover a consistent backup before resuming.
 See [restore reconciliation](DESIGN.md#resuming-publication-after-restore).
 
-## Stage a public snapshot
+## Publish a public snapshot
+
+Authorize the entire history reachable from the chosen landing,
+including messages, author information and files deleted in later
+commits. Keep the private database, submissions, check reports and
+mirror configuration out of the public service. This step has its
+own publication decision and leaves every mirror position unchanged.
+
+### Set up the store once
+
+Choose a new absolute path for `public` outside the private store.
+Use a trusted local filesystem with directory sync, atomic renames
+and advisory locks. Allow space for two full snapshots, staging
+and any packs still held by downloads in progress.
+
+```sh
+"$forge" init-public "$public"
+"$forge" public-status "$public"
+```
+
+### Advance and verify
+
+Read `ticket` and `result` from the private landing log. Check
+`public-status` before each publication. Set `old_public` to `-`
+for an empty store or to the exact public commit ID in the second
+field. You can skip ahead to a later landing if its history still
+contains that commit.
+
+```sh
+"$forge" landing-log "$repo"
+"$forge" public-status "$public"
+"$forge" publish-public "$repo" "$ticket" "$result" "$old_public" "$public"
+"$forge" public-status "$public"
+"$forge" verify-public "$public" "$result"
+```
+
+Expect the new ID in the status line. Verification succeeds silently
+after checking the entire selected pack and Git index. With the same
+ID, you can inspect a directory or save a file. The listing uses NUL
+terminators. Treat both outputs as untrusted bytes.
+
+```sh
+"$forge" public-tree "$public" "$result" > root.list
+"$forge" public-file "$public" "$result" "$path_in_repo" > preview
+```
+
+For a local smoke test set `consumer` to a fresh directory name.
+Use absolute paths without shell metacharacters or spaces.
+
+```sh
+git -c protocol.version=0 clone --bare --no-local \
+    --upload-pack="$forge upload-public" "file://$public" "$consumer"
+git -C "$consumer" show-ref
+git -C "$consumer" fsck --strict
+```
+
+Expect only `refs/heads/main` at `result`. After an interrupted
+publication, check the active ID before trying again. If it has
+advanced, verify that ID. If it remains at the expected old ID,
+retry the same publication. Stop if the ID is unexpected or a
+verification fails. Take a damaged store offline and rebuild it at
+a fresh path from a known good landing. Never edit the selector or
+expose the other slot directly.
+
+### Serve the browser and Git over HTTPS
+
+A Linux web server with a CGI adapter can run the release binary
+on td or another distribution. Give its isolated viewer a read-only
+mount of the public store, with the owner UID mapped so it can
+read the owner-only files. Provide procfs at `/proc`. Give it no
+access to private repositories, database sockets or publisher
+credentials. No Git executable is needed on the serving side.
+
+Before exposing this service to the Internet, test isolation from
+private data, slow downloads and exhausted workers on the actual
+host. See [qualification](DESIGN.md#qualification).
+
+Mount one fixed command such as
+`/opt/td-forge public-cgi /srv/forge/public` at a URL such as
+`https://forge.example.org/project.git`. Keep the arguments fixed
+even for queries without an equals sign. Disable static file serving
+there. Route requests to that command with the following CGI fields.
+
+| Request | CGI input |
+| --- | --- |
+| All | `REQUEST_METHOD`, raw `QUERY_STRING` and the suffix as `PATH_INFO` |
+| Browser GET | Empty suffix or `/`. Start with an empty query. |
+| Discovery GET | `/info/refs` with query `service=git-upload-pack` |
+| Fetch POST | `/git-upload-pack`, empty query, `CONTENT_TYPE`, `CONTENT_LENGTH` and the framed request body on stdin |
+
+Forward Git-Protocol as `HTTP_GIT_PROTOCOL` and Content-Encoding as
+`HTTP_CONTENT_ENCODING`. Require HTTPS and set time, concurrency,
+memory and request limits at the front end. Cap the framed POST body
+at 16 MiB. The command also caps decoded data at 16 MiB. Forward
+the CGI status, headers and body, streaming large responses.
+
+Open the URL to browse the current root. File links carry the
+displayed commit. A 409 means main moved, so return to the current
+root. To test the Git routes use another fresh destination.
+
+```sh
+git -c protocol.version=2 clone --bare https://forge.example.org/project.git public.git
+git -C public.git show-ref
+git -C public.git fsck --strict
+```
+
+The [HTTP service](DESIGN.md#smart-http-for-public-main) serves only
+public main. Each transfer sends a full pack. If the tip changes
+during negotiation, restart the fetch. Push and private review
+remain separate.
+
+### Export a standalone snapshot for offline use
 
 Check that the entire reachable history may be public. For a public
 landing, export the logged result and import it into a fresh directory.
@@ -252,5 +363,4 @@ git -C "$consumer" show-ref
 git -C "$consumer" fsck --strict
 ```
 
-Keep the private repository, ticket log and check reports off the public host.
-Staging this snapshot leaves all mirror positions unchanged.
+This export also leaves the active public store unchanged.
