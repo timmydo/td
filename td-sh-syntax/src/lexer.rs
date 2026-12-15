@@ -7,8 +7,9 @@
 //! here: whether `in` is a keyword or an argument depends on grammar position,
 //! which only the parser knows.
 
+use crate::ast::ShellAllowance;
 use crate::ast::{is_name, Elem, Param, ParamOp, Seg, Subscript, Syn, SynErr, Word};
-use crate::exec::ShellAllowance;
+use td_std::prelude::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
@@ -779,7 +780,7 @@ impl Scan {
     }
 
     pub fn take_heredocs(&mut self) -> Vec<Word> {
-        std::mem::take(&mut self.lx.heredocs)
+        core::mem::take(&mut self.lx.heredocs)
     }
 
     /// Here-document bodies collected so far, in `Op::DLess` id order.
@@ -865,7 +866,7 @@ impl Scan {
                     // consumed, and re-reading them on every refill is what
                     // makes a large body quadratic. Progress stays; the scan is
                     // resumable from exactly where it stopped.
-                    if std::mem::take(&mut self.lx.committed) {
+                    if core::mem::take(&mut self.lx.committed) {
                         return Chunk {
                             toks,
                             incomplete: true,
@@ -1623,7 +1624,7 @@ impl Lexer {
                 self.committed = true;
             }
             let (body, body_line) = match self.pending.first_mut() {
-                Some(p) => (std::mem::take(&mut p.body), p.body_line.max(1)),
+                Some(p) => (core::mem::take(&mut p.body), p.body_line.max(1)),
                 None => (String::new(), 1),
             };
             let word = if quoted {
@@ -2321,7 +2322,7 @@ impl Lexer {
         // left to scan can be the whole script, and copying it at every `$(`
         // would be quadratic in a script that uses many -- so an error must not
         // leave this lexer holding none.
-        self.sc.src = std::mem::take(&mut lx.sc.src);
+        self.sc.src = core::mem::take(&mut lx.sc.src);
         let (body_end, close_end) = match found {
             Ok(pair) => pair,
             // A body the lexer cannot read cannot be SPLIT by lexing either,
@@ -2442,7 +2443,7 @@ impl Lexer {
             committed: false,
             fatal: false,
             sc: Scanner {
-                src: std::mem::take(&mut self.sc.src),
+                src: core::mem::take(&mut self.sc.src),
                 pos: self.sc.pos,
                 line: self.sc.line,
                 continued: false,
@@ -3106,7 +3107,9 @@ mod tests {
 
     #[test]
     fn refused_nested_lexing_keeps_the_allocation_error() {
-        let allowance = ShellAllowance(Some(std::sync::Arc::new(crate::allocation::Alloc::new(0))));
+        let allowance = ShellAllowance(Some(td_std::sync::Arc::new(
+            crate::allocation::Alloc::new(0),
+        )));
         for source in ["echo $(a=(word))", "echo <(a=(word))"] {
             assert!(
                 matches!(tokenize(&allowance, source, 1), Err(e) if e.is_out_of_memory()),
@@ -3123,7 +3126,7 @@ mod tests {
         let mut limit = 0;
         loop {
             let lexed = tokenize(
-                &ShellAllowance(Some(std::sync::Arc::new(crate::allocation::Alloc::new(
+                &ShellAllowance(Some(td_std::sync::Arc::new(crate::allocation::Alloc::new(
                     limit,
                 )))),
                 "a=(x y z)",

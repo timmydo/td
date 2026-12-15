@@ -7,7 +7,8 @@
 //! the ordinary `?` operator carries it out to the right handler. A normal
 //! command just leaves its status in `Shell::status`.
 
-use crate::allocation::{Alloc, Reservations};
+use crate::allocation::Reservations;
+pub use crate::ast::ShellAllowance;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -168,24 +169,6 @@ impl Opts {
             }
         }
         s
-    }
-}
-
-/// Forked shell threads share a finite allowance supplied by the caller.
-#[derive(Default)]
-pub struct ShellAllowance(pub Option<Arc<Alloc>>);
-
-impl ShellAllowance {
-    pub fn share(&self) -> Self {
-        Self(self.0.as_ref().map(Arc::clone))
-    }
-}
-
-impl Reservations for ShellAllowance {
-    fn admit_allocation(&self) -> Result<(), crate::allocation::Error> {
-        self.0
-            .as_deref()
-            .map_or(Ok(()), Reservations::admit_allocation)
     }
 }
 

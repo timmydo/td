@@ -31,6 +31,7 @@
 #[path = "../../td-alloc/src/lib.rs"]
 mod allocation;
 mod arith;
+#[path = "../../td-sh-syntax/src/ast.rs"]
 mod ast;
 mod builtin;
 mod complete;
@@ -41,9 +42,11 @@ mod funcs;
 #[path = "../../td-alloc-std/src/hash_map.rs"]
 mod hash_map;
 mod jobs;
+#[path = "../../td-sh-syntax/src/lexer.rs"]
 mod lexer;
 mod limits;
 mod line;
+#[path = "../../td-sh-syntax/src/parser.rs"]
 mod parser;
 #[path = "../../td-sh-syntax/src/pattern.rs"]
 mod pattern;
@@ -704,7 +707,7 @@ mod confinement {
             include_str!("../../td-alloc-std/src/hash_map.rs"),
         ),
         ("arith.rs", include_str!("arith.rs")),
-        ("ast.rs", include_str!("ast.rs")),
+        ("ast.rs", include_str!("../../td-sh-syntax/src/ast.rs")),
         ("builtin.rs", include_str!("builtin.rs")),
         ("complete.rs", include_str!("complete.rs")),
         ("exec.rs", include_str!("exec.rs")),
@@ -712,10 +715,13 @@ mod confinement {
         ("fd_exec.rs", include_str!("fd_exec.rs")),
         ("funcs.rs", include_str!("funcs.rs")),
         ("jobs.rs", include_str!("jobs.rs")),
-        ("lexer.rs", include_str!("lexer.rs")),
+        ("lexer.rs", include_str!("../../td-sh-syntax/src/lexer.rs")),
         ("limits.rs", include_str!("limits.rs")),
         ("line.rs", include_str!("line.rs")),
-        ("parser.rs", include_str!("parser.rs")),
+        (
+            "parser.rs",
+            include_str!("../../td-sh-syntax/src/parser.rs"),
+        ),
         (
             "pattern.rs",
             include_str!("../../td-sh-syntax/src/pattern.rs"),

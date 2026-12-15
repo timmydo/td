@@ -7,7 +7,26 @@
 //! eligible). Flattening early is exactly what makes naive shells mis-split
 //! `$x` or glob a quoted `*`.
 
-use std::sync::Arc;
+use crate::allocation::{Alloc, Reservations};
+use td_std::{prelude::*, sync::Arc};
+
+/// Forked shell threads share a finite allowance supplied by the caller.
+#[derive(Default)]
+pub struct ShellAllowance(pub Option<Arc<Alloc>>);
+
+impl ShellAllowance {
+    pub fn share(&self) -> Self {
+        Self(self.0.as_ref().map(Arc::clone))
+    }
+}
+
+impl Reservations for ShellAllowance {
+    fn admit_allocation(&self) -> Result<(), crate::allocation::Error> {
+        self.0
+            .as_deref()
+            .map_or(Ok(()), Reservations::admit_allocation)
+    }
+}
 
 /// A lex/parse error: the message the caller prefixes with `$0: `, and whether
 /// the input simply ENDED early -- which the interactive reader answers with a
@@ -86,8 +105,8 @@ impl From<&str> for SynErr {
     }
 }
 
-impl std::fmt::Display for SynErr {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for SynErr {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(self.text())
     }
 }

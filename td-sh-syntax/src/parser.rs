@@ -7,8 +7,9 @@
 //! reason -- only the grammar knows which positions can start a command word --
 //! and happens at the token fetch, as dash's does.
 
-use crate::exec::ShellAllowance;
-use std::sync::Arc;
+use crate::ast::ShellAllowance;
+use td_std::prelude::*;
+use td_std::sync::Arc;
 
 use crate::ast::{
     is_name, AndOr, ArithCmp, Assign, CaseItem, Cmd, CondExpr, CondOp, Conn, IfArm, List, Pipeline,
@@ -17,7 +18,7 @@ use crate::ast::{
 use crate::lexer::{tokenize, Op, Placed, Scan, Tok};
 
 /// Alias name -> replacement text. Ordered so `alias` lists deterministically.
-pub type Aliases = std::collections::BTreeMap<String, String>;
+pub type Aliases = td_std::collections::BTreeMap<String, String>;
 
 /// Parse with no aliases in force. Every runtime path carries a table, so this
 /// is the grammar tests' entry point.
