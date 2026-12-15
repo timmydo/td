@@ -1881,7 +1881,9 @@ and the packed RGB body from the original XRGB storage.
   At most 256 events are dispatched before the turn ends and draws again.
   The first buffer must be submitted within 20 seconds of the registry
   request; after it a hidden surface may wait indefinitely for its frame
-  callback. `present` refuses a zero axis, an axis past the raster's 8192
+  callback. The no_std `Presentation` tracks submission eligibility,
+  callback retirement and whether a first frame has made live retries
+  possible. `present` refuses a zero axis, an axis past the raster's 8192
   ceiling or a frame over 32 MiB before any request. The client reserves
   three buffer slots at startup. The no_std `td-widgets::client::frame_slot`
   checks the raster extent and selects among these slots using only the

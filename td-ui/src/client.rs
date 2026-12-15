@@ -27,7 +27,7 @@ use td_widgets::client::{
     bind_request_in, event_word, frame_slot, Dispatch, FrameSlot, Globals, InitialRequest,
     ObjectEvent, Objects, Removal, Seat, SurfaceEvent, SurfaceState,
 };
-use td_widgets::present::{BufferState, CursorImage, Geometry, Layout, Retry};
+use td_widgets::present::{BufferState, CursorImage, Geometry, Layout, Presentation, Retry};
 
 static EVENT_STORAGE: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 
@@ -157,18 +157,14 @@ pub struct Client<T: Tag> {
     objects: Objects<T>,
     buffers: Vec<Buffer>,
     repaint: td_draw::Repaint,
-    configured: bool,
+    presentation: Presentation,
     surface: SurfaceState,
-    presented: Option<u32>,
     cursor_image: Option<CursorImage>,
-    callback: Option<u32>,
     seat: Seat,
     wants_primary: bool,
     bound: bool,
-    closed: bool,
     temporary: PathBuf,
     pool_diagnostics: td_alloc::Alloc,
-    retry_live_pools: bool,
     frame_retry: PoolRetry,
     cursor_retry: PoolRetry,
 }
@@ -282,19 +278,15 @@ impl<T: Tag> Client<T> {
             buffers: td_alloc::with_capacity_in(&EVENT_STORAGE, BUFFERS)
                 .map_err(|_| String::new())?,
             repaint: td_draw::Repaint::default(),
-            configured: false,
+            presentation: Presentation::default(),
             surface: Default::default(),
-            presented: None,
             pool_diagnostics,
-            retry_live_pools: false,
             frame_retry: PoolRetry::default(),
             cursor_retry: PoolRetry::default(),
             cursor_image: None,
-            callback: None,
             seat: Seat::default(),
             wants_primary: false,
             bound: false,
-            closed: false,
             temporary,
         })
     }
@@ -820,7 +812,7 @@ impl<T: Tag> Client<T> {
     /// Acknowledges a configure after its size was applied.
     pub fn acknowledge(&mut self, serial: u32) -> Result<()> {
         self.connection.words(XDG_SURFACE, 4, &[serial])?;
-        self.configured = true;
+        self.presentation.configured = true;
         Ok(())
     }
 
@@ -837,12 +829,12 @@ impl<T: Tag> Client<T> {
 
     /// The buffer the last `present` attached, until another replaces it.
     pub fn presented(&self) -> Option<u32> {
-        self.presented
+        self.presentation.presented
     }
 
     /// At least one configure was acknowledged.
     pub fn configured(&self) -> bool {
-        self.configured
+        self.presentation.configured
     }
 
     /// Test support, public because a consumer's tests are another crate:
@@ -850,18 +842,18 @@ impl<T: Tag> Client<T> {
     /// consumer's tests can check what it refuses until then.
     #[doc(hidden)]
     pub fn unconfigure(&mut self) {
-        self.configured = false;
+        self.presentation.configured = false;
     }
 
     /// `run` returns once this is set.
     pub fn closed(&self) -> bool {
-        self.closed
+        self.presentation.closed
     }
 
     /// Ends the window. A buffer a scrub left for its release is zeroed
     /// now: no release will come, and the window no longer shows it.
     pub fn close(&mut self) {
-        self.closed = true;
+        self.presentation.closed = true;
         for buffer in &mut self.buffers {
             buffer.finish_scrub();
         }
@@ -869,7 +861,7 @@ impl<T: Tag> Client<T> {
 
     /// The outstanding frame callback, if a presented frame awaits it.
     pub fn frame_callback(&self) -> Option<u32> {
-        self.callback
+        self.presentation.callback
     }
 
     pub fn buffers(&self) -> &[Buffer] {
@@ -888,7 +880,7 @@ impl<T: Tag> Client<T> {
 
     /// Keep an already mapped session alive when local frame storage fills.
     pub fn retry_live_pool_writes(&mut self) {
-        self.retry_live_pools = true;
+        self.presentation.retry_live_pools = true;
     }
 
     pub(crate) fn frame_deferred(&self) -> bool {
@@ -927,7 +919,7 @@ impl<T: Tag> Client<T> {
                     &self.pool_diagnostics,
                     error,
                     &self.temporary,
-                    self.retry_live_pools && self.presented.is_some(),
+                    self.presentation.may_retry(),
                 )
             }
         };
@@ -950,11 +942,8 @@ impl<T: Tag> Client<T> {
     /// Whether `present` can submit now: configured, XRGB advertised, no
     /// frame callback outstanding, not closed.
     pub fn can_present(&self) -> bool {
-        self.configured
-            && self.surface.xrgb
-            && self.callback.is_none()
-            && !self.closed
-            && self.frame_retry.timer.due(Instant::now)
+        self.presentation
+            .ready(self.surface.xrgb, &self.frame_retry.timer, Instant::now)
     }
 
     /// Paints and submits one `width` by `height` XRGB frame when a buffer
@@ -1038,7 +1027,7 @@ impl<T: Tag> Client<T> {
                         &self.pool_diagnostics,
                         error,
                         &self.temporary,
-                        self.retry_live_pools && self.presented.is_some(),
+                        self.presentation.may_retry(),
                     )?;
                     return Ok(false);
                 }
@@ -1084,7 +1073,7 @@ impl<T: Tag> Client<T> {
                 &self.pool_diagnostics,
                 error,
                 &self.temporary,
-                self.retry_live_pools && self.presented.is_some(),
+                self.presentation.may_retry(),
             )?;
             return Ok(false);
         }
@@ -1113,11 +1102,10 @@ impl<T: Tag> Client<T> {
                 Ok::<_, String>(callback)
             })?
             .ok_or_else(|| event_error("buffer unavailable"))?;
-        self.presented = Some(id);
+        self.presentation.submitted(id, callback);
         // Occluded surfaces may receive no callback until visible. Only the
         // initial handshake and submission have a deadline.
         self.connection.set_startup_deadline(None);
-        self.callback = Some(callback);
         Ok(true)
     }
 
@@ -1241,7 +1229,7 @@ impl<T: Tag> Client<T> {
                 &EVENT_STORAGE,
                 message,
                 self.seat.id,
-                self.callback,
+                self.presentation.callback,
                 self.surface.prefer_buffer_scale,
             )? {
                 ObjectEvent::Ignore => Ok(Handled::Done),
@@ -1256,8 +1244,9 @@ impl<T: Tag> Client<T> {
                     Ok(Handled::Done)
                 }
                 ObjectEvent::FrameDone => {
-                    self.callback = None;
-                    self.retire(id)?;
+                    self.presentation
+                        .complete(&mut self.objects, id)
+                        .map_err(event_error)?;
                     Ok(Handled::FrameDone)
                 }
                 ObjectEvent::BufferRelease => {
@@ -1378,7 +1367,7 @@ pub fn run<A: App>(app: &mut A) -> Result<()> {
         .set_startup_deadline(Some(Instant::now() + INITIAL_DEADLINE));
     client.connection.words(DISPLAY, 1, &[REGISTRY])?;
     client.connection.words(DISPLAY, 0, &[SYNC])?;
-    while !app.client().closed {
+    while !app.client().presentation.closed {
         app.client().connection.budget(WRITE_DEADLINE)?;
         app.client().connection.set_wait(IDLE_WAIT);
         dispatch.begin_turn();
@@ -1402,7 +1391,7 @@ pub fn run<A: App>(app: &mut A) -> Result<()> {
                 .ok_or_else(|| event_error("missing Wayland event"))?;
             app.tick(now()?)?;
             app.event(message)?;
-            if app.client().closed {
+            if app.client().presentation.closed {
                 break;
             }
         }
@@ -1415,7 +1404,7 @@ pub fn run<A: App>(app: &mut A) -> Result<()> {
         let client = app.client();
         let next = dispatch
             .finish_turn(
-                client.closed,
+                client.presentation.closed,
                 client.connection.wait(),
                 IDLE_WAIT,
                 [client.frame_retry.timer, client.cursor_retry.timer],
@@ -1482,7 +1471,7 @@ mod tests {
         let (stream, _peer) = UnixStream::pair().unwrap();
         let mut ordinary = Client::<Never>::new(stream, directory.to_owned()).unwrap();
         ordinary.surface.xrgb = true;
-        ordinary.configured = true;
+        ordinary.presentation.configured = true;
         assert_eq!(
             ordinary.present(2, 2, &mut |_| Ok(())).unwrap_err(),
             expected
@@ -1498,14 +1487,14 @@ mod tests {
             )
             .unwrap();
             client.surface.xrgb = true;
-            client.configured = true;
+            client.presentation.configured = true;
             let message = client.present(2, 2, &mut |_| Ok(())).unwrap_err();
             let direct =
                 crate::wayland::backing_file_in(&td_alloc::Alloc::new(attempts), directory, 16)
                     .unwrap_err();
             assert_eq!(direct, message);
             assert!(client.buffers.is_empty());
-            assert!(client.presented.is_none());
+            assert!(client.presentation.presented.is_none());
             if !message.is_empty() {
                 assert_eq!(message, expected);
                 assert!(attempts > 0);
@@ -1523,7 +1512,7 @@ mod tests {
             let (stream, _peer) = UnixStream::pair().unwrap();
             let mut client = Client::<Never>::new(stream, std::env::temp_dir()).unwrap();
             client.surface.xrgb = true;
-            client.configured = true;
+            client.presentation.configured = true;
             for _ in 0..3 {
                 assert!(client
                     .present(2, 2, &mut |pixels| {
@@ -1586,7 +1575,7 @@ mod tests {
             )
             .unwrap();
             client.surface.xrgb = true;
-            client.configured = true;
+            client.presentation.configured = true;
             assert!(client.present(2, 2, &mut |_| Ok(())).unwrap());
             client.temporary = directory.to_owned();
             client.seat.pointer = Some(client.allocate_kind(Kind::Pointer).unwrap());
@@ -1655,7 +1644,7 @@ mod tests {
                 .unwrap();
         client.retry_live_pool_writes();
         client.surface.xrgb = true;
-        client.configured = true;
+        client.presentation.configured = true;
         assert!(client
             .present(2, 2, &mut |p| {
                 p.fill(1);
@@ -1663,7 +1652,7 @@ mod tests {
             })
             .unwrap());
         let original = client.presented();
-        client.callback = None;
+        client.presentation.callback = None;
         assert!(client.buffers[0].state.release(|| Ok::<_, ()>(())).unwrap());
         let full = std::fs::OpenOptions::new()
             .write(true)
@@ -1680,7 +1669,7 @@ mod tests {
         .unwrap());
         assert!(td_alloc::Reservations::admit_allocation(&client.pool_diagnostics).is_ok());
         assert_eq!(client.presented(), original);
-        assert!(client.callback.is_none());
+        assert!(client.presentation.callback.is_none());
         assert!(!client.can_present());
         assert!(client.buffers[0].state.held().is_none());
         client.buffers[0].file = file;
@@ -1754,7 +1743,7 @@ mod tests {
         let mut handler = Presses::default();
         let (socket, _peer) = UnixStream::pair().unwrap();
         let mut w = Window::new(&mut handler, socket, std::env::temp_dir()).unwrap();
-        w.client().configured = true;
+        w.client().presentation.configured = true;
         w.client().surface.xrgb = true;
         let pointer = w.client().allocate_kind(Kind::Pointer).unwrap();
         w.client().seat.pointer = Some(pointer);

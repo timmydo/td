@@ -53,6 +53,51 @@ impl<D: Copy + Ord> Retry<D> {
     }
 }
 
+/// Lifetime of submissions to the main surface. A callback permits the
+/// next submission independently of whether its buffer has been released.
+#[derive(Default)]
+pub struct Presentation {
+    pub configured: bool,
+    pub closed: bool,
+    pub retry_live_pools: bool,
+    pub presented: Option<u32>,
+    pub callback: Option<u32>,
+}
+
+impl Presentation {
+    pub fn ready<D: Copy + Ord>(
+        &self,
+        xrgb: bool,
+        retry: &Retry<D>,
+        now: impl FnOnce() -> D,
+    ) -> bool {
+        self.configured && xrgb && self.callback.is_none() && !self.closed && retry.due(now)
+    }
+
+    /// Startup failures are terminal even when live retries are enabled.
+    pub fn may_retry(&self) -> bool {
+        self.retry_live_pools && self.presented.is_some()
+    }
+
+    pub fn submitted(&mut self, buffer: u32, callback: u32) {
+        self.presented = Some(buffer);
+        self.callback = Some(callback);
+    }
+
+    pub fn complete<T: crate::client::Tag>(
+        &mut self,
+        objects: &mut crate::client::Objects<T>,
+        id: u32,
+    ) -> Result<(), &'static str> {
+        if self.callback != Some(id) {
+            return Err("unexpected frame callback");
+        }
+        objects.retire(id)?;
+        self.callback = None;
+        Ok(())
+    }
+}
+
 /// Tight four-byte pixels, bounded by the raster or fixed cursor extent.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Layout {
@@ -282,6 +327,36 @@ impl BufferState {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_successful_submission_enables_live_retries_and_blocks_the_next_frame() {
+        let mut state = Presentation {
+            retry_live_pools: true,
+            ..Default::default()
+        };
+        let mut retry = Retry::default();
+        let ready = |state: &Presentation, retry: &Retry<u64>| state.ready(true, retry, || 7);
+        assert!(!state.may_retry());
+        assert!(!ready(&state, &retry));
+        state.configured = true;
+        assert!(!state.ready(false, &retry, || 7));
+        assert!(ready(&state, &retry));
+        let mut objects = crate::client::Objects::<bool>::default();
+        let id = objects.allocate(crate::client::Kind::Frame).unwrap();
+        state.submitted(8, id);
+        assert!(state.may_retry());
+        assert!(!ready(&state, &retry));
+        assert!(state.complete(&mut objects, id + 1).is_err());
+        assert_eq!(state.callback, Some(id));
+        state.complete(&mut objects, id).unwrap();
+        assert_eq!(state.presented, Some(8));
+        assert!(ready(&state, &retry));
+        retry.defer(|_| 8);
+        assert!(!ready(&state, &retry));
+        retry.clear();
+        state.closed = true;
+        assert!(!ready(&state, &retry));
+    }
 
     #[test]
     fn live_pool_retries_are_independent_and_never_extend_the_wait() {
