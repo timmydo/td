@@ -2393,12 +2393,13 @@ each caller comparing a raw format number against a `wl_shm` enumerant, which
 a DRM fourcc would satisfy or fail by accident. `ShmSnapshot::new` and
 `DmabufBuffer::new` each admit only the two formats that rule is total over
 in their namespace, so the predicate never meets a value it cannot answer
-for. `opacity` answers the same question once per
-buffer, every pixel or those whose alpha is `u8::MAX`, so the renderer can
-copy the opaque prefix of a row four pixels at a time. Starting at the
-first group containing a translucent pixel or a short final group, it
-handles one pixel at a time. Each opaque pixel lands with its fourth
-byte cleared. A test holds the two answers together, and randomized tests
+for. `opacity` answers the same question once per buffer, every pixel
+or those whose alpha is `u8::MAX`. The renderer copies opaque buffers
+four pixels at a time without inspecting alpha. For alpha buffers it
+tests each group independently, so a translucent pixel costs per-pixel
+work only in its own group. A short final group uses the per-pixel
+path. Each opaque pixel lands with its fourth byte cleared. A test
+holds the two answers together, and randomized tests
 hold the renderer's row paths byte-equal to the per-pixel ones over
 crops, clips, strides and alphas. Because a tile layer drawn from an
 `Opaque` buffer overwrites every byte it draws, the renderer skips

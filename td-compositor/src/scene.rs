@@ -5104,46 +5104,59 @@ fn frame_span(
 /// a zero fourth byte, a translucent one is blended premultiplied and leaves
 /// the frame's fourth byte alone.
 fn composite_row(target: &mut [u8], source: &[u8], opacity: Opacity) {
-    // Copy the opaque prefix in groups of four, even on unaligned crops.
-    // Leave the first mixed group and everything after it to the pixel loop.
-    const ALPHA: u128 = 0xff00_0000_ff00_0000_ff00_0000_ff00_0000;
-    let mut copied = 0;
-    for (to, from) in target
-        .as_chunks_mut::<16>()
-        .0
-        .iter_mut()
-        .zip(source.as_chunks::<16>().0)
-    {
-        let word = u128::from_le_bytes(*from);
-        if opacity == Opacity::Alpha && word & ALPHA != ALPHA {
-            break;
-        }
-        *to = (word & !ALPHA).to_le_bytes();
-        copied += 16;
-    }
-    let (Some(target), Some(source)) = (target.get_mut(copied..), source.get(copied..)) else {
+    let len = target.len().min(source.len());
+    let (Some(target), Some(source)) = (target.get_mut(..len), source.get(..len)) else {
         return;
     };
-    let target = target.as_chunks_mut::<4>().0;
-    let source = source.as_chunks::<4>().0;
+    let (out, rest) = target.as_chunks_mut::<16>();
+    let (blocks, tail) = source.as_chunks::<16>();
     if opacity == Opacity::Opaque {
-        for (to, [blue, green, red, _]) in target.iter_mut().zip(source) {
-            *to = [*blue, *green, *red, 0];
+        copy_opaque_blocks(out, blocks);
+        for (to, [b, g, r, _]) in rest
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(tail.as_chunks::<4>().0)
+        {
+            *to = [*b, *g, *r, 0];
         }
         return;
     }
+    for (to, from) in out.iter_mut().zip(blocks) {
+        let word = u128::from_le_bytes(*from);
+        if word & BLOCK_ALPHA == BLOCK_ALPHA {
+            *to = (word & !BLOCK_ALPHA).to_le_bytes();
+        } else {
+            blend_group(to, from);
+        }
+    }
+    blend_group(rest, tail);
+}
+
+const BLOCK_ALPHA: u128 = 0xff00_0000_ff00_0000_ff00_0000_ff00_0000;
+
+// Inlining this loop at opt-level=s splits the vector mask into scalar ops.
+#[inline(never)]
+fn copy_opaque_blocks(out: &mut [[u8; 16]], blocks: &[[u8; 16]]) {
+    for (to, from) in out.iter_mut().zip(blocks) {
+        *to = (u128::from_le_bytes(*from) & !BLOCK_ALPHA).to_le_bytes();
+    }
+}
+
+fn blend_group(target: &mut [u8], source: &[u8]) {
+    let target = target.as_chunks_mut::<4>().0;
+    let source = source.as_chunks::<4>().0;
     for (to, [blue, green, red, alpha]) in target.iter_mut().zip(source) {
         if *alpha == u8::MAX {
             *to = [*blue, *green, *red, 0];
             continue;
         }
-        let inverse = u16::from(u8::MAX.saturating_sub(*alpha));
-        let [to_blue, to_green, to_red, _] = to;
-        for (channel, source) in [(to_blue, blue), (to_green, green), (to_red, red)] {
-            *channel = u16::from(*source)
-                .saturating_add(u16::from(*channel) * inverse / 255)
-                .min(255) as u8;
-        }
+        let inverse = u16::from(u8::MAX - *alpha);
+        let blend = |dst: u8, src: u8| src.saturating_add((u16::from(dst) * inverse / 255) as u8);
+        let [b, g, r, _] = to;
+        *b = blend(*b, *blue);
+        *g = blend(*g, *green);
+        *r = blend(*r, *red);
     }
 }
 
@@ -12374,6 +12387,36 @@ mod tests {
                     composite_row(&mut frame[3..3 + 4 * pixels], &source[1..], opacity);
                     assert_eq!(frame, expected, "{pixels}, {translucent}, {opacity:?}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_groups_and_tail_saturate_even_for_nonpremultiplied_input() {
+        for alpha in 0..=u8::MAX {
+            let mut source = [[7, 11, 13, 255]; 13];
+            for i in [0, 3, 9, 12] {
+                source[i] = [255, 10, 0, alpha];
+            }
+            let mut frame = [[211, 129, 255, 73]; 13];
+            composite_row(
+                frame.as_flattened_mut(),
+                source.as_flattened(),
+                Opacity::Alpha,
+            );
+            for (pixel, [b, g, r, a]) in frame.into_iter().zip(source) {
+                let blend = |dst: u16, src: u8| {
+                    (u16::from(src) + dst * u16::from(255 - a) / 255).min(255) as u8
+                };
+                assert_eq!(
+                    pixel,
+                    [
+                        blend(211, b),
+                        blend(129, g),
+                        blend(255, r),
+                        if a == 255 { 0 } else { 73 }
+                    ]
+                );
             }
         }
     }
