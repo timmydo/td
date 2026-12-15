@@ -59,6 +59,10 @@ const MODULES: &[(&str, &str)] = &[
     ("ast", include_str!("../../../td-sh-syntax/src/ast.rs")),
     ("builtin", include_str!("../../../td-sh/src/builtin.rs")),
     ("complete", include_str!("../../../td-sh/src/complete.rs")),
+    (
+        "completion",
+        include_str!("../../../td-sh-syntax/src/completion.rs"),
+    ),
     ("exec", include_str!("../../../td-sh/src/exec.rs")),
     ("expand", include_str!("../../../td-sh/src/expand.rs")),
     ("funcs", include_str!("../../../td-sh/src/funcs.rs")),
@@ -91,6 +95,7 @@ fn module_path(name: &str) -> String {
         "hash_map" => "{src}/td-alloc-std/src/hash_map.rs".into(),
         "arithmetic" => "{src}/td-sh-syntax/src/arithmetic.rs".into(),
         "line_edit" => "{src}/td-sh-syntax/src/line_edit.rs".into(),
+        "completion" => "{src}/td-sh-syntax/src/completion.rs".into(),
         "ast" => "{src}/td-sh-syntax/src/ast.rs".into(),
         "lexer" => "{src}/td-sh-syntax/src/lexer.rs".into(),
         "parser" => "{src}/td-sh-syntax/src/parser.rs".into(),

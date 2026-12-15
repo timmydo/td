@@ -3717,10 +3717,9 @@ td-sh/src/builtin.rs	allocating-conversion	51
 td-sh/src/builtin.rs	allocation-macro	70
 td-sh/src/builtin.rs	heap-owner	3
 td-sh/src/builtin.rs	unchecked-growth-or-clone	110
-td-sh/src/complete.rs	allocating-constructor	2
-td-sh/src/complete.rs	allocating-conversion	8
-td-sh/src/complete.rs	allocation-macro	2
-td-sh/src/complete.rs	unchecked-growth-or-clone	18
+td-sh/src/complete.rs	allocating-conversion	5
+td-sh/src/complete.rs	allocation-macro	1
+td-sh/src/complete.rs	unchecked-growth-or-clone	5
 td-sh/src/exec.rs	allocating-constructor	3
 td-sh/src/exec.rs	allocating-conversion	24
 td-sh/src/exec.rs	allocation-macro	6

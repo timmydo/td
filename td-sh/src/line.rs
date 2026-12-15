@@ -34,7 +34,8 @@
 //! the safe error, since over-counting can only shorten the row, and correcting
 //! it needs full grapheme segmentation rather than a range table.
 
-pub use crate::line_edit::display_cols;
+#[cfg(test)]
+use crate::line_edit::display_cols;
 use crate::line_edit::{
     character, effective_uid_in, escape, next_boundary, prev_boundary, render_prompt, visible,
     word_back, word_forward, word_start, Escape, Key, PromptFacts,
@@ -528,11 +529,17 @@ impl Editor {
                 // DRAWN as a space (see `visible`) so one buffer character stays
                 // one column.
                 b'\t' => match complete::complete(&buf, pos, src) {
-                    None => {
+                    // Leave the line untouched when a completion cannot be built.
+                    Err(_) => {}
+                    Ok(None) => {
+                        if crate::allocation::reserve_string_in(src.admission, &mut buf, 1).is_err()
+                        {
+                            continue;
+                        }
                         buf.insert(pos, '\t');
                         pos += 1;
                     }
-                    Some(c) => {
+                    Ok(Some(c)) => {
                         // A UNIQUE match finished the word, so the next Tab is
                         // not a double-tab -- busybox clears `lastWasTab` in
                         // exactly that branch (lineedit.c:1329). Without this,
@@ -543,11 +550,21 @@ impl Editor {
                         // `end` is `pos`, which the invariant above keeps on a
                         // boundary.
                         if Some(c.insert.as_str()) != buf.get(c.start..c.end) {
+                            let extra =
+                                c.insert.len().saturating_sub(c.end.saturating_sub(c.start));
+                            if crate::allocation::reserve_string_in(src.admission, &mut buf, extra)
+                                .is_err()
+                            {
+                                last_tab = false;
+                                continue;
+                            }
                             buf.replace_range(c.start..c.end, &c.insert);
                             pos = c.start.saturating_add(c.insert.len());
                         } else if was_tab {
-                            let _ = writeln!(out);
-                            let _ = write!(out, "{}", complete::listing(&c.matches, width));
+                            if let Ok(list) = complete::listing(src.admission, &c.matches, width) {
+                                let _ = writeln!(out);
+                                let _ = write!(out, "{list}");
+                            }
                             // The listing is on the screen, so the Tab AFTER
                             // it does nothing and the one after that lists
                             // again -- busybox's same alternation, which beeps
@@ -1885,6 +1902,7 @@ mod tests {
         let c = |_: &str| Vec::new();
         let e = |_: &str, _: &str| Vec::new();
         let comp = complete::Source {
+            admission: &crate::exec::ShellAllowance::default(),
             commands: &c,
             entries: &e,
         };
@@ -1920,6 +1938,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_refused_completion_leaves_the_line_unchanged() {
+        let a = crate::allocation::Alloc::new(0);
+        let comp = complete::Source {
+            admission: &a,
+            commands: &|_| vec!["echo".into()],
+            entries: &|_, _| Vec::new(),
+        };
+        let (got, _) = typed_in(&mut Editor::new(), b"ec\t\r", 80, true, &comp);
+        assert!(matches!(got,Input::Line(ref t) if t=="ec"));
+    }
+
+    #[test]
+    fn refusal_after_matching_preserves_text_and_cursor() {
+        let commands = |_: &str| vec!["echo".repeat(64)];
+        let entries = |_: &str, _: &str| Vec::new();
+        // Find the first allowance that finishes the match. Inserting
+        // it into the short line then needs one more reservation.
+        let limit = (0..64)
+            .find(|&n| {
+                let a = crate::allocation::Alloc::new(n);
+                let src = complete::Source {
+                    admission: &a,
+                    commands: &commands,
+                    entries: &entries,
+                };
+                matches!(complete::complete("ec!", 2, &src), Ok(Some(_)))
+            })
+            .unwrap();
+        let a = crate::allocation::Alloc::new(limit);
+        let src = complete::Source {
+            admission: &a,
+            commands: &commands,
+            entries: &entries,
+        };
+        let (got, _) = typed_in(&mut Editor::new(), b"ec!\x1b[D\tz\r", 80, true, &src);
+        assert!(matches!(got,Input::Line(ref t) if t=="ecz!"));
+    }
+
     /// Tab completes the word under the cursor, a SECOND Tab lists what it
     /// could not choose between, and with nothing to complete the byte is
     /// still TYPED -- which is what `<<-EOF` depends on.
@@ -1940,6 +1997,7 @@ mod tests {
                 .collect()
         };
         let comp = complete::Source {
+            admission: &crate::exec::ShellAllowance::default(),
             commands: &c,
             entries: &e,
         };
@@ -2086,6 +2144,7 @@ mod tests {
             &mut out,
             true,
             &complete::Source {
+                admission: &crate::exec::ShellAllowance::default(),
                 commands: &c,
                 entries: &e,
             },
@@ -2733,6 +2792,7 @@ mod tests {
             &mut out,
             true,
             &complete::Source {
+                admission: &crate::exec::ShellAllowance::default(),
                 commands: &c,
                 entries: &e,
             },

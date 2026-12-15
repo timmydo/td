@@ -37,6 +37,8 @@ mod arithmetic;
 mod ast;
 mod builtin;
 mod complete;
+#[path = "../../td-sh-syntax/src/completion.rs"]
+mod completion;
 mod exec;
 mod expand;
 mod fd_exec;
@@ -658,6 +660,7 @@ fn read_complete(editor: &mut line::Editor, sh: &mut Shell, line: u32) -> (ReadR
         let cmds = |p: &str| complete::commands(sh, p);
         let ents = |d: &str, p: &str| complete::entries(sh, d, p);
         let src = complete::Source {
+            admission: &sh.allowance,
             commands: &cmds,
             entries: &ents,
         };
@@ -718,6 +721,10 @@ mod confinement {
         ("ast.rs", include_str!("../../td-sh-syntax/src/ast.rs")),
         ("builtin.rs", include_str!("builtin.rs")),
         ("complete.rs", include_str!("complete.rs")),
+        (
+            "completion.rs",
+            include_str!("../../td-sh-syntax/src/completion.rs"),
+        ),
         ("exec.rs", include_str!("exec.rs")),
         ("expand.rs", include_str!("expand.rs")),
         ("fd_exec.rs", include_str!("fd_exec.rs")),
