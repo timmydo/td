@@ -519,6 +519,10 @@ command add_mirror(name text(64), binding bytes(32), epoch bytes(16), ticket byt
         values ($name, $binding, $epoch, l.generation, $expected);
 }
 
+query mirror_names(after text(64)) for forge {
+    select name from mirrors where name > $after order by key limit 32
+}
+
 query mirror(name text(64)) for forge {
     select binding, epoch, first_g, acknowledged, expected, attempt from mirrors where name = $name
 }

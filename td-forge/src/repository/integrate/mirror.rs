@@ -154,20 +154,11 @@ impl Mirror {
         if let Some(token) = self.restore {
             write!(out, " {}", Id::Sha256(token))?;
         }
-        writeln!(out)?;
-        Ok(out.flush()?)
+        Ok(writeln!(out)?)
     }
 }
 
-pub(super) fn run(
-    admission: &(impl Reservations + Sync),
-    command: &str,
-    path: &Path,
-    mut args: impl Iterator<Item = OsString>,
-    out: impl Write,
-) -> Result<(), Failure> {
-    let raw = args.next().ok_or(Failure::Usage)?;
-    let name = arg(&raw)?;
+fn check_name(name: &str) -> Result<(), Failure> {
     if name.len() > 64
         || !name
             .as_bytes()
@@ -179,6 +170,63 @@ pub(super) fn run(
     {
         return Err(Failure::Usage);
     }
+    Ok(())
+}
+
+fn list(
+    admission: &impl Reservations,
+    path: &Path,
+    after: &str,
+    mut out: impl Write,
+) -> Result<(), Failure> {
+    let page = connect(|db| {
+        Objects::open(path, &db.ready.store_id, false)?;
+        db.snapshot(|db| {
+            let (format, _) = current(db)?;
+            let mut names = Vec::new();
+            db.query("mirror_names", &[Arg::Value(Text(after))], |r| {
+                let name = text(&r, 0)?;
+                check_name(name).map_err(|_| invalid())?;
+                let name =
+                    td_alloc::string_in(admission, name).map_err(|_| refs::Error::Allocation)?;
+                td_alloc::push_in(admission, &mut names, name)
+                    .map_err(|_| refs::Error::Allocation)?;
+                Ok(())
+            })?;
+            let mut page = Vec::new();
+            for name in names {
+                let mirror = Mirror::read(db, format, &name)?;
+                td_alloc::push_in(admission, &mut page, (name, mirror))
+                    .map_err(|_| refs::Error::Allocation)?;
+            }
+            Ok(page)
+        })
+    })?;
+    for (name, mirror) in page {
+        mirror.show(&name, &mut out)?;
+    }
+    Ok(out.flush()?)
+}
+
+pub(super) fn run(
+    admission: &(impl Reservations + Sync),
+    command: &str,
+    path: &Path,
+    mut args: impl Iterator<Item = OsString>,
+    mut out: impl Write,
+) -> Result<(), Failure> {
+    let raw = args.next();
+    let name = raw.as_deref().map(arg).transpose()?;
+    if let Some(name) = name {
+        check_name(name)?;
+    }
+    if command == "mirrors" {
+        if args.next().is_some() {
+            return Err(Failure::Usage);
+        }
+        return list(admission, path, name.unwrap_or(""), out);
+    }
+    let name = name.ok_or(Failure::Usage)?;
     if command == "mirror-log" {
         let after = match (args.next(), args.next()) {
             (None, None) => 0,
@@ -198,7 +246,8 @@ pub(super) fn run(
                 Mirror::read(db, format, name)
             })
         })?;
-        return mirror.show(name, out);
+        mirror.show(name, &mut out)?;
+        return Ok(out.flush()?);
     }
     let bound = |args| {
         let mut argv = Vec::new();

@@ -77,6 +77,7 @@ pub(crate) fn run(
     if matches!(
         command,
         "add-mirror"
+            | "mirrors"
             | "mirror-status"
             | "mirror-log"
             | "resume-mirror"

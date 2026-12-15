@@ -979,6 +979,12 @@ zero. The state is `pending` before attempting the next landing,
 `current` with no work. An epoch change overrides these with `restore`.
 This is recorded progress only. The command makes no remote connection.
 
+`mirrors REPO [AFTER]` returns up to 32 such rows in name order,
+strictly after the given name or from the beginning. Use the last
+name as AFTER to continue. Each page is a separate snapshot. Start
+over to include newly registered names before the cursor. Discard
+incomplete output. Neither status command contacts a destination.
+
 ### Publish a landing
 
 `publish REPO NAME TICKET RESULT PREVIOUS -- PROGRAM [ARG ...]` runs

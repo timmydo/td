@@ -885,3 +885,48 @@ pub(super) fn batch_limit(f: &Fixture, first: &Plan, end: &Plan, last: &Plan) {
         32
     );
 }
+
+#[test]
+#[ignore = "requires host Git"]
+fn overview_pages_pin_each_mirror_status() {
+    let (mut f, base) = start("sha256", "topic");
+    let p = landed(&f, &base, 3, "one");
+    let first = ["mirrors", "repo"];
+    assert_eq!(f.run(&first), "");
+    for n in (0..34).rev() {
+        register(&f, &format!("m{n:02}"), &p, "-");
+    }
+    bare(&f, "m00", "sha256");
+    send(&f, "m00", &p);
+    let page = f.run(&first);
+    assert!(page.starts_with("m00 current 4 "));
+    assert!(page.lines().nth(1).unwrap().starts_with("m01 pending 0 "));
+    let rest = f.run(&["mirrors", "repo", "m31"]);
+    assert_eq!(page.lines().count(), 32);
+    assert_eq!(rest.lines().count(), 2);
+    for (n, row) in page.lines().chain(rest.lines()).enumerate() {
+        assert_eq!(
+            row,
+            f.run(&["mirror-status", "repo", &format!("m{n:02}")])
+                .trim_end()
+        );
+    }
+    assert_eq!(f.run(&["mirrors", "repo", "m31a"]), rest);
+    assert_eq!(f.run(&["mirrors", "repo", "m33"]), "");
+    check_full(&f.db, f.scratch.path(), &first);
+    f.db.restore(f.scratch.path());
+    let restored = f.run(&first);
+    assert_eq!(restored.lines().count(), 32);
+    assert!(restored
+        .lines()
+        .all(|line| line.split_whitespace().nth(1) == Some("restore")));
+    let mut tokens = std::collections::BTreeSet::new();
+    for (n, row) in restored.lines().enumerate() {
+        assert_eq!(
+            row,
+            f.run(&["mirror-status", "repo", &format!("m{n:02}")])
+                .trim_end()
+        );
+        assert!(tokens.insert(row.split_whitespace().nth(9).unwrap()));
+    }
+}
