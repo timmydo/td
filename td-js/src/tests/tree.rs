@@ -88,8 +88,13 @@ pub(crate) fn dump(p: &Parsed, id: NodeId) -> String {
             opt(p, update),
             dump(p, body)
         ),
-        Kind::ForIn { left, right, body } => format!(
-            "(for-in {} {} {})",
+        Kind::ForIn { left, right, body } | Kind::ForOf { left, right, body } => format!(
+            "(for-{} {} {} {})",
+            if matches!(kind(p, id), Kind::ForOf { .. }) {
+                "of"
+            } else {
+                "in"
+            },
             dump(p, left),
             dump(p, right),
             dump(p, body)
@@ -378,10 +383,14 @@ fn stmt(p: &Parsed, id: NodeId, out: &mut String) {
             out.push_str(") ");
             stmt(p, b, out);
         }
-        Kind::ForIn { left, right, body } => {
+        Kind::ForIn { left, right, body } | Kind::ForOf { left, right, body } => {
             out.push_str("for (");
             for_part(p, left, out);
-            out.push_str(" in ");
+            out.push_str(if matches!(kind(p, id), Kind::ForOf { .. }) {
+                " of "
+            } else {
+                " in "
+            });
             expr(p, right, out);
             out.push_str(") ");
             stmt(p, body, out);
@@ -794,6 +803,18 @@ pub(crate) fn same(a: &Parsed, x: NodeId, b: &Parsed, y: NodeId) -> bool {
             },
         ) => opts(i, j) && opts(t, v) && opts(u, w) && same(a, s, b, r),
         (
+            K::ForOf {
+                left: l,
+                right: r,
+                body: s,
+            },
+            K::ForOf {
+                left: m,
+                right: q,
+                body: t,
+            },
+        )
+        | (
             K::ForIn {
                 left: l,
                 right: r,

@@ -62,9 +62,9 @@ pub enum ParseErrorKind {
     LetBinding,
     /// A `const` declaration without an initializer (§14.3.1.1).
     MissingInitializer,
-    /// An initializer in a `for`-`in` head (§14.7.5.1).
+    /// An initializer in a `for`-`in` or `for`-`of` head (§14.7.5.1).
     ForInInitializer,
-    /// A `for`-`in` head declaring more than one name (§14.7.5).
+    /// A `for`-`in` or `for`-`of` head declaring more than one binding (§14.7.5).
     ForInMultiple,
     /// An expression that cannot be assigned to (§13.15.1, §13.4.1,
     /// §14.7.5.1).
@@ -124,7 +124,6 @@ pub enum Feature {
     /// Spread elements and arguments, rest parameters.
     Spread,
     DefaultParameters,
-    ForOf,
     Modules,
     Super,
     /// The `with` statement.
@@ -145,7 +144,6 @@ impl Feature {
             Feature::Destructuring => "destructuring is not supported yet",
             Feature::Spread => "spread and rest syntax are not supported yet",
             Feature::DefaultParameters => "default parameters are not supported yet",
-            Feature::ForOf => "for-of loops are not supported yet",
             Feature::Modules => "modules are not supported yet",
             Feature::Super => "super is not supported yet",
             Feature::With => "with statements are not supported yet",
@@ -181,8 +179,10 @@ impl ParseErrorKind {
             ParseErrorKind::Redeclaration => "name already declared in this scope",
             ParseErrorKind::LetBinding => "let cannot be a lexically bound name",
             ParseErrorKind::MissingInitializer => "missing initializer in const declaration",
-            ParseErrorKind::ForInInitializer => "for-in loop head with an initializer",
-            ParseErrorKind::ForInMultiple => "for-in loop head declaring more than one name",
+            ParseErrorKind::ForInInitializer => "for-in or for-of loop head with an initializer",
+            ParseErrorKind::ForInMultiple => {
+                "for-in or for-of loop head declaring more than one name"
+            }
             ParseErrorKind::InvalidAssignmentTarget => "invalid assignment target",
             ParseErrorKind::InvalidArrowParameters => "invalid arrow function parameters",
             ParseErrorKind::LineBreakBeforeArrow => "line break before =>",

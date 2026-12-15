@@ -157,7 +157,7 @@ over both when they land.
 ## Parser
 
 The parser takes a Script (§16.1) of the core subset and gives a syntax
-tree: every statement of §14 but `for`-`of`, `for await` and `with`;
+tree: every statement of §14 but `for await` and `with`;
 function declarations and expressions, arrow functions with either
 body, and methods, getters and setters in object literals, each with
 plain identifier parameters and an optional trailing comma; `var`,
@@ -208,9 +208,10 @@ grammar wants where it stands, and again at most when a `}` turns out
 to close a template substitution, when a `/` was looked at before the
 grammar knew whether an operand stands there, when a "use strict"
 directive changes what the next token may be, or when `let` at a
-statement's or a `for` head's start turns out to be an identifier and
-it and the token after it are read again; each step does constant work
-beyond the tokens it takes and the list it finishes, so a parse is
+statement's or a `for` head's start, or `async` at a `for` head's
+start, is an identifier and it and the next token are read again.
+Each step does constant work beyond the tokens it takes and the
+list it finishes, so a parse is
 linear in its source, and the work it did (tokens lexed, steps taken,
 name-table slots visited) is the caller's to read.
 
@@ -233,7 +234,7 @@ strict); duplicate parameters where strict code, an arrow or a method
 forbids them;
 redeclarations against §14.2.1, §14.12.1, §14.15.1, §15.2.1 and §16.1.1,
 `let` as a lexical name and `const` without an initializer; assignment,
-update and `for`-`in` targets; arrow parameters through
+update, `for`-`in` and `for`-`of` targets; arrow parameters through
 CoverParenthesizedExpressionAndArrowParameterList; `**` after a unary
 operator and `??` beside `||` or `&&`; an untagged template's escape
 without a value, a template or a `new` on an optional chain; a
@@ -256,7 +257,7 @@ To come, each with the stage that parses it, refused until then as
 private names; generators; async functions and arrows, and `for
 await`; destructuring patterns and an object literal's `a = b`; spread
 elements and arguments and rest parameters; default parameters;
-`for`-`of`; modules, `import()` and `import.meta`; the `with`
+modules, `import()` and `import.meta`; the `with`
 statement in sloppy code; and Annex B's syntax: function declarations
 labelled or as an `if` statement's branch, duplicate function
 declarations in a sloppy block, a `var` redeclaring a catch parameter,
@@ -564,9 +565,14 @@ consecutive registers at the top, where the callee's frame begins.
 A lexical binding is the hole until initialized; a read or write of
 one checks it (§9.1.1.1). A `for` loop's `let` bindings, when captured,
 are copied to a new environment each iteration (§14.7.4.4); a
-`for`-`in` head's binding is in its TDZ while the object is evaluated,
-and each iteration copies that environment before binding the key, so
-a closure the head made keeps the TDZ one. A script's completion value (§14,
+lexical `for`-`in` or `for`-`of` binding is in its TDZ while the right
+side is evaluated. Each iteration copies the environment with its
+bindings uninitialized, so a closure the head made keeps the TDZ one.
+A `for`-`of` loop keeps the iterator, its `next` and a completion flag
+in registers. Its handler covers the assignment and the body. A jump
+or return that exits the loop closes the iterator through the same
+dispatch as a `finally`; a throw takes the path that preserves its
+exception. A script's completion value (§14,
 UpdateEmpty) is kept in one register: `if`, loops, `switch` and `try`
 set it to `undefined` as they begin and as a `catch` begins, expression
 statements write it, and a `finally` block writes one of its own,
@@ -783,12 +789,12 @@ built-in by the elements, code units or limbs it visits, so a
 `sort` of a long array or a long string's `replace` costs what it does.
 As built: `FUEL_PLAIN` (1), a property or global access, `in` or
 `instanceof` `FUEL_PROPERTY` (2), an instruction that allocates an
-object, closure or environment `FUEL_ALLOC` (4), a call or `new`
+object, closure or environment `FUEL_ALLOC` (4), a call, `new` or iterator operation
 `FUEL_CALL` (16), and a backward jump `FUEL_BACK_EDGE` (4) more;
 a built-in charges one for each element, key or code unit it visits
 ("Built-ins").
-The interpreter checks fuel at every backward jump and every call,
-before charging it, and at every exception handler entered at or
+The interpreter checks fuel at every backward jump, call and iterator
+operation, before charging it, and at every exception handler entered at or
 before the instruction that threw, a back edge too, after the handler
 is entered (the task resumes there, the exception in flight), so a
 slice always runs at least one instruction, and the

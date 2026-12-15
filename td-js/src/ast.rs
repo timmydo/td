@@ -80,6 +80,13 @@ pub enum Kind {
         right: NodeId,
         body: NodeId,
     },
+    /// `for (left of right)`; unlike `for`-`in`, `right` is an
+    /// AssignmentExpression.
+    ForOf {
+        left: NodeId,
+        right: NodeId,
+        body: NodeId,
+    },
     While {
         test: NodeId,
         body: NodeId,

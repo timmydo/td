@@ -1621,7 +1621,14 @@ impl Engine {
         let a = |i: usize| operand(ops, at, i).ok_or_else(fault);
         let next = pc.checked_add(op.len() as u32).ok_or_else(fault)?;
         let cost = match op {
-            Op::Call | Op::Eval | Op::New => FUEL_CALL,
+            Op::Call
+            | Op::Eval
+            | Op::New
+            | Op::IterStart
+            | Op::IterStep
+            | Op::IterSkip
+            | Op::IterClose
+            | Op::IterCloseThrow => FUEL_CALL,
             Op::NewObject
             | Op::NewArray
             | Op::MakeClosure
@@ -1654,7 +1661,7 @@ impl Engine {
         }
         // Fuel is checked before a resumable instruction is charged, so a
         // slice always runs at least one.
-        if backward || matches!(op, Op::Call | Op::Eval | Op::New) {
+        if backward || cost == FUEL_CALL {
             self.checkpoint()?;
         }
         self.fuel = self.fuel.saturating_sub(cost);
@@ -1981,6 +1988,40 @@ impl Engine {
                 let v = self.heap.thrown;
                 self.heap.thrown = Value::UNDEFINED;
                 self.set_reg(base, a(0)?, v)?;
+            }
+            Op::IterStart => {
+                let src = self.reg(base, a(2)?)?;
+                let (it, next) = self.rooted(|e| {
+                    let method = e.iterator_method(host, src)?;
+                    e.iterator_record(host, src, method)
+                })?;
+                self.set_reg(base, a(0)?, it)?;
+                self.set_reg(base, a(1)?, next)?;
+            }
+            Op::IterStep | Op::IterSkip => {
+                let read = op == Op::IterStep;
+                let i = usize::from(read);
+                let done = a(i + 2)?;
+                let mut v = Value::UNDEFINED;
+                if self.reg(base, done)? == Value::FALSE {
+                    // Step failures do not call return during unwinding.
+                    self.set_reg(base, done, Value::TRUE)?;
+                    let it = self.reg(base, a(i)?)?;
+                    let next = self.reg(base, a(i + 1)?)?;
+                    if let Some(value) = self.iterator_step(host, it, next, read)? {
+                        self.set_reg(base, done, Value::FALSE)?;
+                        v = value;
+                    }
+                }
+                if read {
+                    self.set_reg(base, a(0)?, v)?;
+                }
+            }
+            Op::IterClose | Op::IterCloseThrow => {
+                if self.reg(base, a(1)?)? == Value::FALSE {
+                    self.set_reg(base, a(1)?, Value::TRUE)?;
+                    self.iterator_close(host, self.reg(base, a(0)?)?, op == Op::IterCloseThrow)?;
+                }
             }
             Op::ForInStart => {
                 let o = self.reg(base, a(1)?)?;

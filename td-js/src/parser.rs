@@ -364,6 +364,7 @@ pub(crate) struct SwitchState {
 pub(crate) struct ForState {
     start: u32,
     scoped: bool,
+    starts_let: bool,
 }
 
 /// What a parent does with its child's result.
@@ -521,10 +522,12 @@ pub(crate) enum Frame {
         update: Option<NodeId>,
     },
     ForInRight {
+        of: bool,
         f: ForState,
         left: NodeId,
     },
     ForInBody {
+        of: bool,
         f: ForState,
         left: NodeId,
         right: NodeId,
@@ -1068,29 +1071,36 @@ impl Parser<'_, '_> {
                     f.start,
                 )
             }
-            Frame::ForInRight { f, left } => {
+            Frame::ForInRight { f, left, of } => {
                 self.expect(Punct::RParen, DIV)?;
                 self.enter_loop(false)?;
                 self.push_frame(Frame::ForInBody {
+                    of,
                     f,
                     left,
                     right: value,
                 })?;
                 Ok(Step::Start(Want::Stmt(Place::LoopBody)))
             }
-            Frame::ForInBody { f, left, right } => {
+            Frame::ForInBody { f, left, right, of } => {
                 self.leave_loop(false)?;
                 if f.scoped {
                     self.close_scope()?;
                 }
-                self.done(
+                let kind = if of {
+                    Kind::ForOf {
+                        left,
+                        right,
+                        body: value,
+                    }
+                } else {
                     Kind::ForIn {
                         left,
                         right,
                         body: value,
-                    },
-                    f.start,
-                )
+                    }
+                };
+                self.done(kind, f.start)
             }
             Frame::ReturnArg { start } => {
                 self.semicolon()?;
@@ -3051,35 +3061,43 @@ impl Parser<'_, '_> {
         }
         self.expect(Punct::LParen, DIV)?;
         let t = self.peek(REGEXP)?;
+        let mut f = ForState {
+            start,
+            scoped: false,
+            starts_let: is_word(&t, Word::Let),
+        };
         if is_punct(&t, Punct::Semicolon) {
-            return self.for_after_init(
-                ForState {
-                    start,
-                    scoped: false,
-                },
-                None,
-            );
+            return self.for_after_init(f, None);
         }
         if is_word(&t, Word::Var) {
             self.bump();
-            self.push_frame(Frame::ForInit {
-                f: ForState {
-                    start,
-                    scoped: false,
-                },
-            })?;
+            self.push_frame(Frame::ForInit { f })?;
             return self.declaration(DeclKind::Var, t.span.start, true);
         }
         if is_word(&t, Word::Const) {
             self.bump();
             self.open_scope()?;
-            self.push_frame(Frame::ForInit {
-                f: ForState {
-                    start,
-                    scoped: true,
-                },
-            })?;
+            f.scoped = true;
+            self.push_frame(Frame::ForInit { f })?;
             return self.declaration(DeclKind::Const, t.span.start, true);
+        }
+        if is_word(&t, Word::Async) {
+            let mark = self.mark().ok_or_else(|| self.internal())?;
+            self.bump();
+            let next = self.peek(DIV)?;
+            if is_word(&next, Word::Of) {
+                // An async arrow with parameter `of` can start a
+                // three-clause for statement, but not a for-of.
+                if !next.newline_before {
+                    self.bump();
+                    let after = self.peek(DIV)?;
+                    if is_punct(&after, Punct::Arrow) && !after.newline_before {
+                        return Err(Self::not_supported(Feature::Async, t.span));
+                    }
+                }
+                return Self::fail(K::InvalidAssignmentTarget, t.span);
+            }
+            self.rewind(mark);
         }
         if is_word(&t, Word::Let) {
             let Some(mark) = self.mark() else {
@@ -3092,22 +3110,13 @@ impl Parser<'_, '_> {
                 || is_punct(&next, Punct::LBrace)
             {
                 self.open_scope()?;
-                self.push_frame(Frame::ForInit {
-                    f: ForState {
-                        start,
-                        scoped: true,
-                    },
-                })?;
+                f.scoped = true;
+                self.push_frame(Frame::ForInit { f })?;
                 return self.declaration(DeclKind::Let, t.span.start, true);
             }
             self.rewind(mark);
         }
-        self.push_frame(Frame::ForInit {
-            f: ForState {
-                start,
-                scoped: false,
-            },
-        })?;
+        self.push_frame(Frame::ForInit { f })?;
         Ok(Step::Start(Want::Expr {
             no_in: true,
             cover: false,
@@ -3120,7 +3129,8 @@ impl Parser<'_, '_> {
             Some(Kind::Declaration { kind, declarators }) => Some((kind, declarators)),
             _ => None,
         };
-        if is_word(&t, Word::In) {
+        let of = is_word(&t, Word::Of);
+        if of || is_word(&t, Word::In) {
             match declaration {
                 Some((kind, declarators)) => {
                     let first = self.ast.list(declarators).first().copied();
@@ -3132,7 +3142,7 @@ impl Parser<'_, '_> {
                     {
                         let span = self.span_of(init);
                         return Self::fail(
-                            if kind == DeclKind::Var && !self.strict() {
+                            if !of && kind == DeclKind::Var && !self.strict() {
                                 K::NotSupported(Feature::AnnexB)
                             } else {
                                 K::ForInInitializer
@@ -3141,17 +3151,21 @@ impl Parser<'_, '_> {
                         );
                     }
                 }
+                None if of && f.starts_let => {
+                    return Self::fail(K::InvalidAssignmentTarget, self.span_of(init));
+                }
                 None => self.check_target(init, true)?,
             }
             self.bump();
-            self.push_frame(Frame::ForInRight { f, left: init })?;
-            return Ok(Step::Start(Want::Expr {
-                no_in: false,
-                cover: false,
+            self.push_frame(Frame::ForInRight { f, left: init, of })?;
+            return Ok(Step::Start(if of {
+                Want::Assign { no_in: false }
+            } else {
+                Want::Expr {
+                    no_in: false,
+                    cover: false,
+                }
             }));
-        }
-        if is_word(&t, Word::Of) {
-            return Err(Self::not_supported(Feature::ForOf, t.span));
         }
         if let Some((DeclKind::Const, declarators)) = declaration {
             for i in 0..declarators.len {

@@ -77,6 +77,9 @@ impl Emitter<'_> {
     }
 
     fn add_op(&mut self, op: Op, args: &[u32]) -> R<()> {
+        if args.len() != op.operands().len() || args.len() > 4 {
+            return Err(CompileError::Internal);
+        }
         self.add(Self::op3(op, args))
     }
 
@@ -354,7 +357,12 @@ impl Emitter<'_> {
                 update,
                 body,
             } => self.for_stmt(node, init, test, update, body, labels)?,
-            Kind::ForIn { left, right, body } => self.for_in(node, left, right, body, labels)?,
+            Kind::ForIn { left, right, body } => {
+                self.for_each(node, left, right, body, labels, false)?
+            }
+            Kind::ForOf { left, right, body } => {
+                self.for_each(node, left, right, body, labels, true)?
+            }
             Kind::Labeled { .. } => {
                 let start = len32(&self.label_atoms)?;
                 let mut at = node;
@@ -368,6 +376,7 @@ impl Emitter<'_> {
                     | Kind::DoWhile { .. }
                     | Kind::For { .. }
                     | Kind::ForIn { .. }
+                    | Kind::ForOf { .. }
                     | Kind::Switch { .. } => self.stmt(at, labels)?,
                     _ => {
                         let brk = self.label()?;
@@ -527,38 +536,87 @@ impl Emitter<'_> {
         Ok(())
     }
 
-    fn for_in(
+    // The head's TDZ environment stays alive for closures created on
+    // the right. The left gets fresh uninitialized bindings on each pass.
+    fn fresh_iteration(&mut self, scope: u32) -> R<()> {
+        if self.scope_has_env(scope)? {
+            self.add_op(Op::CopyEnv, &[])?;
+        }
+        let hole = self.temp()?;
+        self.add_op(Op::LoadHole, &[hole])?;
+        let mut b = self.scope_bindings(scope)?;
+        while b != NONE {
+            self.add(W::Store {
+                b,
+                atom: NONE,
+                src: hole,
+                init: true,
+            })?;
+            b = self
+                .an
+                .bindings
+                .get(b as usize)
+                .ok_or(CompileError::Internal)?
+                .next;
+        }
+        self.next_reg = hole;
+        Ok(())
+    }
+
+    fn for_each(
         &mut self,
         node: NodeId,
         left: NodeId,
         right: NodeId,
         body: NodeId,
         labels: (u32, u32),
+        of: bool,
     ) -> R<()> {
         self.undef_completion()?;
         let s = get(&self.an.node_scope, node.0)?;
         let base = self.next_reg;
-        let obj = self.temp()?;
-        let it = self.temp()?;
-        let key = self.temp()?;
-        // The head's TDZ scope (§14.7.5.6 ForIn/OfHeadEvaluation) is
-        // entered once; each iteration copies its environment, so a
-        // closure the head made keeps the TDZ one and each body its own.
-        let copy = s != NONE && self.scope_has_env(s)?;
         if s != NONE {
-            self.add(W::Enter(s))?;
+            self.enter(s)?;
         }
+        let (obj, it, key) = (self.temp()?, self.temp()?, self.temp()?);
+        let (brk, top) = (self.label()?, self.label()?);
         self.add(W::Expr(right, obj))?;
-        self.add_op(Op::ForInStart, &[it, obj])?;
-        let (brk, next) = (self.label()?, self.label()?);
+        // A local continue resumes directly. A local break enters the
+        // close path below. Other jumps and returns use finally dispatch.
+        let close = if of {
+            let (next, done) = (self.temp()?, self.temp()?);
+            let (kind, val) = (self.temp()?, self.temp()?);
+            let (start, entry, after) = (self.label()?, self.label()?, self.label()?);
+            let fin = len32(&self.fin_return)?;
+            push(&mut self.fin_return, false)?;
+            self.add_op(Op::IterStart, &[it, next, obj])?;
+            self.add_op(Op::LoadFalse, &[done])?;
+            self.add(W::Bind(top))?;
+            self.add_op(Op::IterStep, &[key, it, next, done])?;
+            self.add_op(Op::JumpIfTrue, &[done, after])?;
+            self.add(W::PushCtl(Ctl {
+                kind: CtlKind::Finally {
+                    kind,
+                    val,
+                    entry,
+                    fin,
+                },
+                labels: (0, 0),
+            }))?;
+            self.add(W::Bind(start))?;
+            Some((start, entry, after, kind, val, fin, done))
+        } else {
+            self.add_op(Op::ForInStart, &[it, obj])?;
+            self.add(W::Bind(top))?;
+            self.add_op(Op::ForInNext, &[key, it, brk])?;
+            None
+        };
         self.add(W::PushCtl(Ctl {
-            kind: CtlKind::Loop { brk, cont: next },
+            kind: CtlKind::Loop { brk, cont: top },
             labels,
         }))?;
-        self.add(W::Bind(next))?;
-        self.add_op(Op::ForInNext, &[key, it, brk])?;
-        if copy {
-            self.add_op(Op::CopyEnv, &[])?;
+        if s != NONE {
+            self.fresh_iteration(s)?;
         }
         match kind(self.ast, left)? {
             Kind::Declaration {
@@ -568,10 +626,13 @@ impl Emitter<'_> {
                 let &[d] = self.ast.list(declarators) else {
                     return Err(CompileError::Internal);
                 };
+                let Kind::Declarator { name, .. } = kind(self.ast, d)? else {
+                    return Err(CompileError::Internal);
+                };
                 let b = self.node_ref(d)?;
                 self.add(W::Store {
                     b,
-                    atom: NONE,
+                    atom: name.0,
                     src: key,
                     init: dk != DeclKind::Var,
                 })?;
@@ -582,9 +643,30 @@ impl Emitter<'_> {
             })?,
         }
         self.add(W::Stmt(body))?;
-        self.add_op(Op::Jump, &[next])?;
+        self.add_op(Op::Jump, &[top])?;
         self.add(W::PopCtl)?;
-        self.add(W::Bind(brk))?;
+        if let Some((start, entry, after, kind, val, fin, done)) = close {
+            let end = self.label()?;
+            self.add(W::PopCtl)?;
+            self.add(W::Bind(end))?;
+            self.add(W::Handler {
+                start,
+                end,
+                target: end,
+                scope: self.state,
+            })?;
+            self.add_op(Op::Catch, &[val])?;
+            self.add_op(Op::IterCloseThrow, &[it, done])?;
+            self.add_op(Op::Throw, &[val])?;
+            self.add(W::Bind(brk))?;
+            self.add_op(Op::LoadInt, &[kind, FIN_NORMAL])?;
+            self.add(W::Bind(entry))?;
+            self.add_op(Op::IterClose, &[it, done])?;
+            self.add(W::FinallyDispatch { kind, val, fin })?;
+            self.add(W::Bind(after))?;
+        } else {
+            self.add(W::Bind(brk))?;
+        }
         if s != NONE {
             self.add(W::Exit(s))?;
         }

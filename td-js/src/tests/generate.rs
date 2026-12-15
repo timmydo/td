@@ -267,7 +267,11 @@ impl Gen {
                 };
                 let right = self.expression(d);
                 let body = self.loop_body(d);
-                compound(format!("for ({left} in {right}) {body}"))
+                if self.rng.one_in(2) {
+                    compound(format!("for ({left} in {right}) {body}"))
+                } else {
+                    compound(format!("for ({left} of ({right})) {body}"))
+                }
             }
             6 => {
                 let test = self.expression(d);
@@ -721,6 +725,7 @@ const NESTING: &[(&str, &str, &str)] = &[
     ("do ", ";", " while (a)"),
     ("for (;;) ", ";", ""),
     ("for (a in b) ", ";", ""),
+    ("for (a of b) ", ";", ""),
     ("switch (a) { case 1: ", "", "}"),
     ("a ? ", "b", " : c"),
 ];
@@ -794,6 +799,7 @@ fn generated_programs_round_trip() {
         "If",
         "For",
         "ForIn",
+        "ForOf",
         "While",
         "DoWhile",
         "Continue",

@@ -200,6 +200,15 @@ opcodes! {
     ForInStart = [Reg, Reg],
     /// dst key, iterator, where to go when done.
     ForInNext = [Reg, Reg, Jump],
+    /// Iterator record (iterator, next), source.
+    IterStart = [Reg, Reg, Reg],
+    /// dst, iterator, next, done. A failed step marks the iterator done.
+    IterStep = [Reg, Reg, Reg, Reg],
+    /// Like IterStep, without reading the result's value.
+    IterSkip = [Reg, Reg, Reg],
+    /// iterator, done. A throw completion wins over a throwing return.
+    IterClose = [Reg, Reg],
+    IterCloseThrow = [Reg, Reg],
 }
 
 impl Op {

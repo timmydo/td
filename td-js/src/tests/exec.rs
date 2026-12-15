@@ -1047,3 +1047,89 @@ fn validator_checks_source_and_spans() {
     p.source = attach(&[0xed, 0x80, 0xff]);
     assert_eq!(validate(&p), Err(Invalid::Bounds("source encoding")));
 }
+
+/// §14.7.5.7, §7.4. Close exactly on abrupt exits after a successful
+/// step. Suspend on both sides of calls, including iterator operations.
+#[test]
+fn for_of_closes_on_abrupt_exit() {
+    for (src, expected) in [
+        (
+            "let it=[2,3].values(); it.return=()=>{print('close');return {}};for (let v of it) { if(v===2)continue; print(v);break; }",
+            "3\nclose\n",
+        ),
+        (
+            "let it=[2,3].values();it.return=()=>print('bad');for(const x of it){print(x);continue}",
+            "2\n3\n",
+        ),
+        (
+            "let it=[1].values();it.return=()=>3;try{for(let x of it)break}catch(e){print(e.name)}",
+            "TypeError\n",
+        ),
+        (
+            "let it=[1].values();Object.defineProperty(it,'return',{get(){print('get');throw 9}});try{for(let x of it)throw {v:x}}catch(e){print(e.v)}",
+            "get\n1\n",
+        ),
+        (
+            "let it=[1].values();it.return=()=>{print('close');return 0};try{for(let x of it)throw x}catch(e){print(e)}",
+            "close\n1\n",
+        ),
+        (
+            "let it=[1].values();it.return=()=>{throw 9};function f(){for(const v of it){try{return v} finally{print('fin')}}}try{f()}catch(e){print(e)}",
+            "fin\n9\n",
+        ),
+        (
+            "let it=[1].values();it.return=()=>{print('close');return {}};function f(){try{for(let v of it)return ()=>v}finally{print('outer')}}print(f()())",
+            "close\nouter\n1\n",
+        ),
+        (
+            "let it=[1].values();it.return=()=>{print('closed');return {}}; let o={set x(v){throw v}};try{for(o.x of it)print('bad')}catch(e){print(e)}",
+            "closed\n1\n",
+        ),
+        (
+            "let it=[1].values();it.return=()=>print('bad');it.next=()=>({get value(){throw 5}});try{for(const v of it)break}catch(e){print(e)}",
+            "5\n",
+        ),
+        (
+            "let cs=[];out:for(let a of [1,2]){let it=[a].values();it.return=()=>{print(a);return {}};for(let b of it){cs.push(()=>a+b);try{continue out}finally{print('fin')}}}print(cs[0](),cs[1]())",
+            "fin\n1\nfin\n2\n2 4\n",
+        ),
+        (
+            "let f,x=10;for(const x of (f=()=>x,[1,2])){print(x);try{f()}catch(e){print(e.name)}}print(x)",
+            "1\nReferenceError\n2\nReferenceError\n10\n",
+        ),
+        (
+            "let it=[1].values();it.return=()=>{print('closed');return {}}; let a=[it];let x=a.values();x.return=()=>{print('outer');return {}}; out: for(let z of x)for(let w of z)break out;",
+            "closed\nouter\n",
+        ),
+    ] {
+        let (out, outcome, _, slices) = sliced(src, 1, Opts {
+            stress: true,
+            verify: true,
+            ..Opts::default()
+        });
+        assert!(slices > 0);
+        assert_eq!((out.as_str(), outcome), (expected, Outcome::Normal), "{src}");
+    }
+}
+
+/// An elision advances the iterator without reading its result's value.
+/// Replace a step with a skip and keep the remaining offsets unchanged.
+#[test]
+fn iterator_skip_ignores_value() {
+    let (_b, mut e, mut p) = fresh(
+        "let it=[1].values(); it.next=()=>({get value(){throw 1}});
+         it.return=()=>{print('closed');return {}};for(let x of it)break",
+    );
+    let ops = &mut p.units[0].ops;
+    let (pc, _) = starts(ops)
+        .into_iter()
+        .find(|&(_, op)| op == Op::IterStep)
+        .unwrap();
+    ops[pc] = Op::IterSkip as u8;
+    ops.copy_within(pc + 5..pc + Op::IterStep.len(), pc + 1);
+    ops[pc + Op::IterSkip.len()..pc + Op::IterStep.len()].fill(Op::Nop as u8);
+    assert_eq!(validate(&p), Ok(()));
+    let mut host = TestHost::default();
+    assert_eq!(e.run_program(&mut host, p, 10_000), Ok(Outcome::Normal));
+    assert_eq!(host.out, "closed\n");
+}

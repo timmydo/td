@@ -425,8 +425,15 @@ fn control_statements() {
         tree("for (var a = (b in c);;);"),
         "(script (for (var (a (paren (in b c)))) _ _ (empty)))"
     );
-    assert_eq!(err("for (a of b);"), K::NotSupported(Feature::ForOf));
-    assert_eq!(err("for (let a of b);"), K::NotSupported(Feature::ForOf));
+    assert_eq!(tree("for (a of b);"), "(script (for-of a b (empty)))");
+    assert_eq!(
+        tree("for (let a of b);"),
+        "(script (for-of (let a) b (empty)))"
+    );
+    assert_eq!(
+        tree("for (const a of b);"),
+        "(script (for-of (const a) b (empty)))"
+    );
     assert_eq!(err("for await (a of b);"), K::NotSupported(Feature::Async));
     assert_eq!(err("for (a; b);"), K::Unexpected);
     assert_eq!(

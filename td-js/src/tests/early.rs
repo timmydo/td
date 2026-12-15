@@ -616,6 +616,21 @@ fn for_in_heads() {
     );
     assert_eq!(err("for (var a, b in c);"), K::ForInMultiple);
     assert_eq!(err("for (let a, b in c);"), K::ForInMultiple);
+    assert_eq!(err("for (var a, b of c);"), K::ForInMultiple);
+    assert_eq!(err("for (var a = 1 of c);"), K::ForInInitializer);
+    assert_eq!(err("for (let a = 1 of c);"), K::ForInInitializer);
+    assert_eq!(err("for (a of b, c);"), K::Unexpected);
+    assert_eq!(err("for (async of c);"), K::InvalidAssignmentTarget);
+    assert_eq!(err("for (async\nof c);"), K::InvalidAssignmentTarget);
+    assert_eq!(
+        err("for (async of => {}; ; ) {}"),
+        K::NotSupported(Feature::Async)
+    );
+    ok(r"for (\u0061sync of c); for (\u006cet of c);");
+    assert_eq!(err("for (let.p of c);"), K::InvalidAssignmentTarget);
+    assert_eq!(err("for (a() of b);"), K::InvalidAssignmentTarget);
+    assert_eq!(strict("for (eval of c);"), K::StrictEvalOrArguments);
+    ok("for ((async) of c); for (var async of c); for (let of of c);");
 }
 
 // §14.6.1, §14.7.1.1, §14.13.1: declarations where only a statement may
@@ -699,7 +714,6 @@ fn refusals_name_their_feature() {
         ("[...a]", Feature::Spread),
         ("function f(a = 1) {}", Feature::DefaultParameters),
         ("var [a] = b;", Feature::Destructuring),
-        ("for (a of b);", Feature::ForOf),
         ("import('a')", Feature::Modules),
         ("super.a", Feature::Super),
         ("with (a) b;", Feature::With),
@@ -817,7 +831,6 @@ fn every_error_has_a_message() {
         Feature::Destructuring,
         Feature::Spread,
         Feature::DefaultParameters,
-        Feature::ForOf,
         Feature::Modules,
         Feature::Super,
         Feature::With,

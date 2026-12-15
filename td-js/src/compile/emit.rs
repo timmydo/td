@@ -130,7 +130,7 @@ enum W {
     Expr(NodeId, u32),
     /// An expression whose value is dropped.
     Discard(NodeId),
-    Op(Op, [u32; 3]),
+    Op(Op, [u32; 4]),
     Bind(u32),
     FreeTo(u32),
     Enter(u32),
@@ -457,14 +457,14 @@ impl Emitter<'_> {
     }
 
     fn op3(op: Op, args: &[u32]) -> W {
-        let mut a = [0u32; 3];
+        let mut a = [0u32; 4];
         for (slot, &v) in a.iter_mut().zip(args) {
             *slot = v;
         }
         W::Op(op, a)
     }
 
-    fn emit_w(&mut self, op: Op, a: [u32; 3]) -> R<()> {
+    fn emit_w(&mut self, op: Op, a: [u32; 4]) -> R<()> {
         let n = op.operands().len();
         self.op(op, a.get(..n).ok_or(CompileError::Internal)?)
     }
