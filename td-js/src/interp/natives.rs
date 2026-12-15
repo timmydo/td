@@ -56,6 +56,10 @@ natives! {
     PromiseThrower = "", 0, false;
     PromiseOnValue = "", 1, false;
     PromiseOnReason = "", 1, false;
+    AsyncIteratorIdentity = "[Symbol.asyncIterator]", 0, false;
+    AsyncFromSyncNext = "next", 0, false;
+    AsyncFromSyncReturn = "return", 0, false;
+    AsyncFromSyncThrow = "throw", 0, false;
     IteratorIdentity = "[Symbol.iterator]", 0, false;
     ArrayKeys = "keys", 0, false;
     ArrayValues = "values", 0, false;
@@ -331,7 +335,10 @@ impl Engine {
             | N::PromiseThrower
             | N::PromiseOnValue
             | N::PromiseOnReason => self.promise_builtin(host, n, &a),
-            N::IteratorIdentity => Ok(a.this),
+            N::IteratorIdentity | N::AsyncIteratorIdentity => Ok(a.this),
+            N::AsyncFromSyncNext | N::AsyncFromSyncReturn | N::AsyncFromSyncThrow => {
+                self.async_from_sync(host, n, &a)
+            }
             N::ArrayKeys
             | N::ArrayValues
             | N::ArrayEntries

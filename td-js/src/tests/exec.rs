@@ -622,6 +622,25 @@ fn fresh(src: &str) -> (Budget, Engine, Program) {
 #[test]
 fn validator_checks_async_registers_and_code_kind() {
     use crate::bytecode::{CodeKind, REG_PARAMS};
+    let (_b, _e, mut p) = fresh("async function f(x) { for await (let v of x) break }");
+    assert_eq!(validate(&p), Ok(()));
+    p.units[1].kind = CodeKind::Normal;
+    // Erase each forbidden instruction in turn so validation reaches
+    // the next one without shifting any jump or handler offsets.
+    for (pc, op) in starts(&p.units[1].ops) {
+        if matches!(
+            op,
+            Op::Await
+                | Op::AsyncIterStart
+                | Op::AsyncIterNext
+                | Op::AsyncIterUnpack
+                | Op::AsyncIterReturn
+        ) {
+            assert_eq!(validate(&p), Err(Invalid::Opcode(pc as u32)));
+            p.units[1].ops[pc..pc + op.len()].fill(Op::Nop as u8);
+        }
+    }
+    assert_eq!(validate(&p), Ok(()));
     let (_b, _e, mut p) = fresh("async function f(x) { return await arguments[0] }");
     assert_eq!(validate(&p), Ok(()));
     let args = p.units[1].arguments_reg;

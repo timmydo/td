@@ -103,6 +103,11 @@ pub enum Class {
         keys: BudgetVec<Value>,
         next: u32,
     },
+    /// The adapter retains the synchronous record, including its cached next.
+    AsyncFromSync {
+        iterator: ObjRef,
+        next: Value,
+    },
     /// Iterator closure (§23.1.5.1, §22.1.5). A completed iterator
     /// releases its source by resetting it to undefined.
     Iterator {
@@ -465,6 +470,10 @@ impl Heap {
                 }
             }
             Class::Arguments { env: Some(e), .. } => *first = Edge::Env(*e),
+            Class::AsyncFromSync { iterator, next } => {
+                *first = Edge::Value((*iterator).into());
+                *second = Edge::Value(*next);
+            }
             Class::Accessor { get, set } => {
                 *first = Edge::Value(*get);
                 *second = Edge::Value(*set);

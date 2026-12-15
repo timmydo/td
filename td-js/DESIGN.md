@@ -157,7 +157,7 @@ U+FEFF and the seventeen Zs space separators.
 ## Parser
 
 The parser takes a Script (§16.1) of the core subset and gives a syntax
-tree: every statement of §14 but `for await` and `with`;
+tree: every statement of §14 but `with`;
 ordinary, generator and async function declarations, expressions and
 methods, ordinary and async arrows with either body, and getters
 and setters in object literals, each with parameters including
@@ -277,12 +277,13 @@ Async functions, methods and arrows admit `await` at unary precedence
 (§15.8, §15.9). A call of the unescaped name `async` with no line
 break before the opening parenthesis can become an async arrow head
 when followed by `=>`. The parser checks for forbidden `await` in the
-parameters, including in defaults and computed keys. Nested functions
-have their own grammar.
+parameters, including in defaults and computed keys. Their bodies
+admit `for await` with an `of` head (§14.7.5), including `async` as
+an assignment target. Nested functions have their own grammar.
 
 To come, each with the stage that parses it, refused until then as
-"not supported yet" with its span (`Feature`): async generators
-and `for await`; modules, `import()` and `import.meta`; the `with`
+"not supported yet" with its span (`Feature`): async generators;
+modules, `import()` and `import.meta`; the `with`
 statement in sloppy code; and Annex B's syntax: function declarations
 labelled or as an `if` statement's branch, duplicate function
 declarations in a sloppy block, a `var` redeclaring a catch parameter,
@@ -312,7 +313,8 @@ and string iterators, promises and their resolving functions, and the
 engine's hidden objects no script value ever names: a function's
 compiled code, immutable once made and shared by its closures; an
 accessor property's getter and setter; a `for`-`in` enumeration's
-state, pending reactions, queued jobs and promise combinator records.
+state, async-from-sync adapters, pending reactions, queued jobs and
+promise combinator records.
 Keeping code in the object arena lets a handle scope root it while it
 is installed. Each
 arena is a vector of slots under the heap's budget, each slot live,
@@ -616,7 +618,14 @@ A `for`-`of` loop keeps the iterator, its `next` and a completion flag
 in registers. Its handler covers the assignment and the body. A jump
 or return that exits the loop closes the iterator through the same
 dispatch as a `finally`; a throw takes the path that preserves its
-exception. A script's completion value (§14,
+exception. A `for await` loop awaits each `next` result before
+checking `done` or reading `value`. On an early exit it looks up
+`return` once and awaits its result if present. A separate handler
+keeps the original exception when closing throws or rejects. The
+same dispatch resumes returns and outer jumps after a successful
+close.
+
+A script's completion value (§14,
 UpdateEmpty) is kept in one register: `if`, loops, `switch` and `try`
 set it to `undefined` as they begin and as a `catch` begins, expression
 statements write it, and a `finally` block writes one of its own,
@@ -843,6 +852,16 @@ As built:
   `Array.from`, `Object.fromEntries` and `Object.groupBy` cache `next`,
   closing the iterator if processing an item throws. The original
   exception takes precedence over any thrown by `return`.
+- **Asynchronous iteration** (§7.4, §27.1.3–4) first tries
+  `@@asyncIterator`. If absent or null, an adapter holds the synchronous
+  iterator and its cached `next`. Its `next`, `throw` and `return` methods
+  preserve argument presence. They turn synchronous errors into
+  rejections and unwrap each result's value with intrinsic promise
+  operations. A reaction creates a fresh result object. Two details
+  follow the pinned suite's rules beyond ECMAScript 2024. A failure
+  resolving an unfinished `next` or `throw` value closes the source
+  while preserving the rejection. A missing `throw` closes the source
+  and rejects with TypeError if closing succeeds.
 - **Number** (§21.1) also has its constants, predicates, formatting
   methods and `parseInt` and `parseFloat`, the same functions as the
   globals. The global `isNaN` and `isFinite` coerce their arguments.
@@ -968,7 +987,8 @@ to the task that forced it, counting toward its slices and
   instruction boundary in its function, every constant, name, inner
   function and scope in its tables, every inner function after its
   parent (installation goes last first), generator operations confined
-  to generator code, await confined to async code, and the `arguments`
+  to generator code, await and async iteration confined to async
+  code, and the `arguments`
   register past the fixed registers, incoming parameters and any
   result promise. A parameter map
   index must be in range in sloppy code with simple parameters and

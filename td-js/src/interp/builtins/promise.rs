@@ -80,6 +80,25 @@ impl Engine {
                 self.clear_jobs()?;
             }
             let r = match reaction {
+                Reaction::AsyncFromSync {
+                    target,
+                    done,
+                    close,
+                } => self.rooted(|e| {
+                    e.tpush(job.into())?;
+                    let Record::Settled { value, rejected } = e.promise_record(promise)? else {
+                        return Err(fault());
+                    };
+                    if rejected {
+                        if let Some(it) = close {
+                            e.iterator_close(h, it.into(), true)?;
+                        }
+                        e.reject_promise(h, target, value)
+                    } else {
+                        let out = e.iterator_result(h, value, done)?;
+                        e.resolve_promise(h, target, out)
+                    }
+                }),
                 Reaction::Await(owner) => {
                     let Record::Settled { value, rejected } = self.promise_record(promise)? else {
                         return Err(fault());

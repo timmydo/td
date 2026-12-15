@@ -449,7 +449,8 @@ fn control_statements() {
         tree("for (const a of b);"),
         "(script (for-of (const a) b (empty)))"
     );
-    assert_eq!(err("for await (a of b);"), K::NotSupported(Feature::Async));
+    assert_eq!(err("for await (a of b);"), K::Unexpected);
+    assert!(tree("async function f(){for await (a of b);}").contains("(for-await-of a b (empty))"));
     assert_eq!(err("for (a; b);"), K::Unexpected);
     assert_eq!(
         tree("try {} catch (e) {}"),

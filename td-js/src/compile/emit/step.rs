@@ -74,6 +74,13 @@ fn logical_jump(op: AssignOp) -> Option<Op> {
 const UNSUPPORTED_REGEXP: &str = "regular expressions are not supported yet";
 const UNSUPPORTED_BIGINT: &str = "BigInt is not supported yet";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Iteration {
+    In,
+    Of,
+    AwaitOf,
+}
+
 impl Emitter<'_> {
     fn add(&mut self, item: W) -> R<()> {
         push(&mut self.pending, item)
@@ -405,10 +412,20 @@ impl Emitter<'_> {
                 body,
             } => self.for_stmt(node, init, test, update, body, labels)?,
             Kind::ForIn { left, right, body } => {
-                self.for_each(node, left, right, body, labels, false)?
+                self.for_each(node, left, right, body, labels, Iteration::In)?
             }
-            Kind::ForOf { left, right, body } => {
-                self.for_each(node, left, right, body, labels, true)?
+            Kind::ForOf {
+                left,
+                right,
+                body,
+                asynchronous,
+            } => {
+                let iteration = if asynchronous {
+                    Iteration::AwaitOf
+                } else {
+                    Iteration::Of
+                };
+                self.for_each(node, left, right, body, labels, iteration)?
             }
             Kind::Labeled { .. } => {
                 let start = len32(&self.label_atoms)?;
@@ -617,7 +634,7 @@ impl Emitter<'_> {
         right: NodeId,
         body: NodeId,
         labels: (u32, u32),
-        of: bool,
+        iteration: Iteration,
     ) -> R<()> {
         self.undef_completion()?;
         let s = get(&self.an.node_scope, node.0)?;
@@ -630,16 +647,25 @@ impl Emitter<'_> {
         self.add(W::Expr(right, obj))?;
         // A local continue resumes directly. A local break enters the
         // close path below. Other jumps and returns use finally dispatch.
-        let close = if of {
+        let asynchronous = iteration == Iteration::AwaitOf;
+        let close = if iteration != Iteration::In {
             let (next, done) = (self.temp()?, self.temp()?);
             let (kind, val) = (self.temp()?, self.temp()?);
             let (start, entry, after) = (self.label()?, self.label()?, self.label()?);
             let fin = len32(&self.fin_return)?;
             push(&mut self.fin_return, false)?;
-            self.add_op(Op::IterStart, &[it, next, obj])?;
-            self.add_op(Op::LoadFalse, &[done])?;
-            self.add(W::Bind(top))?;
-            self.add_op(Op::IterStep, &[key, it, next, done])?;
+            if asynchronous {
+                self.add_op(Op::AsyncIterStart, &[it, next, obj])?;
+                self.add(W::Bind(top))?;
+                self.add_op(Op::AsyncIterNext, &[key, it, next])?;
+                self.await_value(key, done)?;
+                self.add_op(Op::AsyncIterUnpack, &[key, done])?;
+            } else {
+                self.add_op(Op::IterStart, &[it, next, obj])?;
+                self.add_op(Op::LoadFalse, &[done])?;
+                self.add(W::Bind(top))?;
+                self.add_op(Op::IterStep, &[key, it, next, done])?;
+            }
             self.add_op(Op::JumpIfTrue, &[done, after])?;
             self.add(W::PushCtl(Ctl {
                 kind: CtlKind::Finally {
@@ -702,12 +728,21 @@ impl Emitter<'_> {
                 scope: self.state,
             })?;
             self.add_op(Op::Catch, &[val])?;
-            self.add_op(Op::IterCloseThrow, &[it, done])?;
-            self.add_op(Op::Throw, &[val])?;
+            if asynchronous {
+                self.add_op(Op::LoadInt, &[kind, FIN_THROW])?;
+                self.add_op(Op::Jump, &[entry])?;
+            } else {
+                self.add_op(Op::IterCloseThrow, &[it, done])?;
+                self.add_op(Op::Throw, &[val])?;
+            }
             self.add(W::Bind(brk))?;
             self.add_op(Op::LoadInt, &[kind, FIN_NORMAL])?;
             self.add(W::Bind(entry))?;
-            self.add_op(Op::IterClose, &[it, done])?;
+            if asynchronous {
+                self.async_close(entry, it, key, done, kind)?;
+            } else {
+                self.add_op(Op::IterClose, &[it, done])?;
+            }
             self.add(W::FinallyDispatch { kind, val, fin })?;
             self.add(W::Bind(after))?;
         } else {
@@ -718,6 +753,37 @@ impl Emitter<'_> {
         }
         self.add(W::FreeTo(base))?;
         Ok(())
+    }
+
+    fn await_value(&mut self, value: u32, mode: u32) -> R<()> {
+        let done = self.label()?;
+        self.add_op(Op::Await, &[value, mode])?;
+        self.add_op(Op::JumpIfInt, &[mode, FIN_NORMAL, done])?;
+        self.add_op(Op::Throw, &[value])?;
+        self.add(W::Bind(done))
+    }
+
+    // AsyncIteratorClose saves the original throw across both the
+    // return call and the await. Other exits propagate close failures.
+    fn async_close(&mut self, start: u32, it: u32, result: u32, mode: u32, kind: u32) -> R<()> {
+        let (end, catch, closed) = (self.label()?, self.label()?, self.label()?);
+        self.add_op(Op::AsyncIterReturn, &[result, it, closed])?;
+        self.await_value(result, mode)?;
+        self.add(W::Bind(end))?;
+        self.add_op(Op::JumpIfInt, &[kind, FIN_THROW, closed])?;
+        self.add_op(Op::CheckIterResult, &[result])?;
+        self.add_op(Op::Jump, &[closed])?;
+        self.add(W::Bind(catch))?;
+        self.add(W::Handler {
+            start,
+            end,
+            target: catch,
+            scope: self.state,
+        })?;
+        self.add_op(Op::Catch, &[result])?;
+        self.add_op(Op::JumpIfInt, &[kind, FIN_THROW, closed])?;
+        self.add_op(Op::Throw, &[result])?;
+        self.add(W::Bind(closed))
     }
 
     fn try_stmt(
@@ -1243,12 +1309,8 @@ impl Emitter<'_> {
             }
             Kind::Await(argument) => {
                 let mode = self.temp()?;
-                let done = self.label()?;
                 self.add(W::Expr(argument, dst))?;
-                self.add_op(Op::Await, &[dst, mode])?;
-                self.add_op(Op::JumpIfInt, &[mode, FIN_NORMAL, done])?;
-                self.add_op(Op::Throw, &[dst])?;
-                self.add(W::Bind(done))?;
+                self.await_value(dst, mode)?;
                 self.add(W::FreeTo(base))?;
             }
             Kind::Function(_) => self.closure_expr(node, dst)?,

@@ -221,7 +221,15 @@ fn validate(program: &Program, index: usize, budget: &Budget) -> V<()> {
         {
             return Err(Invalid::Opcode(pc32));
         }
-        if op == Op::Await && !unit.kind.is_async() {
+        if matches!(
+            op,
+            Op::Await
+                | Op::AsyncIterStart
+                | Op::AsyncIterNext
+                | Op::AsyncIterUnpack
+                | Op::AsyncIterReturn
+        ) && !unit.kind.is_async()
+        {
             return Err(Invalid::Opcode(pc32));
         }
         let next = pc.checked_add(op.len()).ok_or(Invalid::Truncated(pc32))?;

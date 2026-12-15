@@ -27,6 +27,13 @@ impl Engine {
         Ok((it, next))
     }
 
+    pub(crate) fn check_iter_result(&mut self, result: Value) -> X<()> {
+        if result.object().is_none() {
+            return Err(self.type_error("Iterator result is not an object"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn iterator_step(
         &mut self,
         h: &mut dyn Host,
@@ -36,20 +43,27 @@ impl Engine {
     ) -> X<Option<Value>> {
         self.charge(h, 1)?;
         let result = self.call(h, next, it, &[])?;
-        if result.object().is_none() {
-            return Err(self.type_error("Iterator result is not an object"));
-        }
         self.rooted(|e| {
             e.tpush(result)?;
-            let done = e.get(h, result, e.intr_key(I::Done)?)?;
-            if e.truthy(done)? {
-                Ok(None)
-            } else if read {
-                Ok(Some(e.get(h, result, e.intr_key(I::Value)?)?))
-            } else {
-                Ok(Some(Value::UNDEFINED))
-            }
+            e.iterator_value(h, result, read)
         })
+    }
+
+    pub(crate) fn iterator_value(
+        &mut self,
+        h: &mut dyn Host,
+        result: Value,
+        read: bool,
+    ) -> X<Option<Value>> {
+        self.check_iter_result(result)?;
+        let done = self.get(h, result, self.intr_key(I::Done)?)?;
+        if self.truthy(done)? {
+            Ok(None)
+        } else if read {
+            Ok(Some(self.get(h, result, self.intr_key(I::Value)?)?))
+        } else {
+            Ok(Some(Value::UNDEFINED))
+        }
     }
 
     pub(crate) fn iterator_close(&mut self, h: &mut dyn Host, it: Value, throwing: bool) -> X<()> {

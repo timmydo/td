@@ -749,13 +749,28 @@ fn try_needs_a_handler() {
     assert_eq!(err("try {} a;"), K::TryWithoutHandler);
 }
 
+#[test]
+fn for_await_heads() {
+    ok("async function f(){for\nawait (async of x);for await (const [a] of y);}");
+    ok("let f=async()=>{for await (var a of x);}");
+    for src in [
+        "function f(){for await (a of b);}",
+        "async function f(){function g(){for await (a of b);}}",
+        "async function f(){for await (;;);}",
+        "async function f(){for await (a in b);}",
+        "async function f(){for await (a;b;c);}",
+        "async function f(){for await (var a in b);}",
+    ] {
+        assert_eq!(err(src), K::Unexpected, "{src}");
+    }
+}
+
 // The syntax a later stage parses is refused by name.
 #[test]
 fn refusals_name_their_feature() {
     for (src, feature) in [
         ("async function* f() {}", Feature::Async),
         ("({async *m() {}})", Feature::Async),
-        ("for await (a of b);", Feature::Async),
         ("import('a')", Feature::Modules),
         ("with (a) b;", Feature::With),
         ("if (a) function f() {}", Feature::AnnexB),

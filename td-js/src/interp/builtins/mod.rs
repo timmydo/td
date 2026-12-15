@@ -5,6 +5,7 @@
 //! elements.
 
 mod array;
+mod async_iterator;
 mod dynamic;
 mod error;
 mod function;

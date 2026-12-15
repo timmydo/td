@@ -88,9 +88,20 @@ pub(crate) fn dump(p: &Parsed, id: NodeId) -> String {
             opt(p, update),
             dump(p, body)
         ),
-        Kind::ForIn { left, right, body } | Kind::ForOf { left, right, body } => format!(
+        Kind::ForIn { left, right, body }
+        | Kind::ForOf {
+            left, right, body, ..
+        } => format!(
             "(for-{} {} {} {})",
-            if matches!(kind(p, id), Kind::ForOf { .. }) {
+            if matches!(
+                kind(p, id),
+                Kind::ForOf {
+                    asynchronous: true,
+                    ..
+                }
+            ) {
+                "await-of"
+            } else if matches!(kind(p, id), Kind::ForOf { .. }) {
                 "of"
             } else {
                 "in"
@@ -413,8 +424,23 @@ fn stmt(p: &Parsed, id: NodeId, out: &mut String) {
             out.push_str(") ");
             stmt(p, b, out);
         }
-        Kind::ForIn { left, right, body } | Kind::ForOf { left, right, body } => {
-            out.push_str("for (");
+        Kind::ForIn { left, right, body }
+        | Kind::ForOf {
+            left, right, body, ..
+        } => {
+            out.push_str(
+                if matches!(
+                    kind(p, id),
+                    Kind::ForOf {
+                        asynchronous: true,
+                        ..
+                    }
+                ) {
+                    "for await ("
+                } else {
+                    "for ("
+                },
+            );
             for_part(p, left, out);
             out.push_str(if matches!(kind(p, id), Kind::ForOf { .. }) {
                 " of "
@@ -894,17 +920,19 @@ pub(crate) fn same(a: &Parsed, x: NodeId, b: &Parsed, y: NodeId) -> bool {
         ) => opts(i, j) && opts(t, v) && opts(u, w) && same(a, s, b, r),
         (
             K::ForOf {
+                asynchronous: x,
                 left: l,
                 right: r,
                 body: s,
             },
             K::ForOf {
+                asynchronous: y,
                 left: m,
                 right: q,
                 body: t,
             },
-        )
-        | (
+        ) => x == y && same(a, l, b, m) && same(a, r, b, q) && same(a, s, b, t),
+        (
             K::ForIn {
                 left: l,
                 right: r,

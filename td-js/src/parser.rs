@@ -384,6 +384,7 @@ pub(crate) struct SwitchState {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ForState {
     start: u32,
+    asynchronous: bool,
     scoped: bool,
     starts_let: bool,
 }
@@ -1309,6 +1310,7 @@ impl Parser<'_, '_> {
                 }
                 let kind = if of {
                     Kind::ForOf {
+                        asynchronous: f.asynchronous,
                         left,
                         right,
                         body: value,
@@ -3461,13 +3463,21 @@ impl Parser<'_, '_> {
     fn start_for(&mut self, start: u32) -> R<Step> {
         self.bump();
         let t = self.peek(DIV)?;
-        if is_word(&t, Word::Await) {
-            return Err(Self::not_supported(Feature::Async, t.span));
+        let asynchronous = is_word(&t, Word::Await);
+        if asynchronous {
+            if !self
+                .fn_ctx()
+                .is_some_and(|c| matches!(c.mode, Mode::Async | Mode::AsyncGenerator))
+            {
+                return Err(self.unexpected(&t));
+            }
+            self.bump();
         }
         self.expect(Punct::LParen, DIV)?;
         let t = self.peek(REGEXP)?;
         let mut f = ForState {
             start,
+            asynchronous,
             scoped: false,
             starts_let: is_word(&t, Word::Let),
         };
@@ -3491,6 +3501,12 @@ impl Parser<'_, '_> {
             self.bump();
             let next = self.peek(DIV)?;
             if is_word(&next, Word::Of) {
+                // Only for-await-of permits the bare target `async`.
+                if asynchronous {
+                    let name = self.intern(&t)?;
+                    let init = self.node(Kind::Identifier(name), t.span)?;
+                    return self.resume_for_init(f, init);
+                }
                 // An async arrow with parameter `of` can start a
                 // three-clause for statement, but not a for-of.
                 self.bump();
@@ -3532,6 +3548,9 @@ impl Parser<'_, '_> {
             _ => None,
         };
         let of = is_word(&t, Word::Of);
+        if f.asynchronous && !of {
+            return Err(self.unexpected(&t));
+        }
         if of || is_word(&t, Word::In) {
             match declaration {
                 Some((kind, declarators)) => {
@@ -3587,6 +3606,10 @@ impl Parser<'_, '_> {
     }
 
     fn for_after_init(&mut self, f: ForState, init: Option<NodeId>) -> R<Step> {
+        if f.asynchronous {
+            let t = self.peek(DIV)?;
+            return Err(self.unexpected(&t));
+        }
         self.expect(Punct::Semicolon, DIV)?;
         let t = self.peek(REGEXP)?;
         if is_punct(&t, Punct::Semicolon) {

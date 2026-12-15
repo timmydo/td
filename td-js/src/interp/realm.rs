@@ -686,6 +686,20 @@ impl Engine {
         self.set_intr(I::IteratorProto, proto.into())?;
         let iterator = self.key(K::Sym(I::SymIterator))?;
         self.put_native(proto, iterator, Native::IteratorIdentity, METHOD)?;
+        let asynchronous = self.heap.alloc_object(Some(object))?;
+        self.set_intr(I::AsyncIteratorProto, asynchronous.into())?;
+        let key = self.key(K::Sym(I::SymAsyncIterator))?;
+        self.put_native(asynchronous, key, Native::AsyncIteratorIdentity, METHOD)?;
+        let adapter = self.heap.alloc_object(Some(asynchronous))?;
+        self.set_intr(I::AsyncFromSyncIteratorProto, adapter.into())?;
+        for (name, n) in [
+            (I::Next, Native::AsyncFromSyncNext),
+            (I::Return, Native::AsyncFromSyncReturn),
+            (I::Throw, Native::AsyncFromSyncThrow),
+        ] {
+            let key = PropertyKey::String(self.intr_atom(name)?);
+            self.put_native(adapter, key, n, METHOD)?;
+        }
         let tag = self.key(K::Sym(I::SymToStringTag))?;
         for (slot, name, next) in [
             (I::ArrayIteratorProto, "Array Iterator", Native::ArrayNext),

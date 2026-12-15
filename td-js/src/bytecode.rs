@@ -259,6 +259,15 @@ opcodes! {
     ForInNext = [Reg, Reg, Jump],
     /// Iterator record (iterator, next), source.
     IterStart = [Reg, Reg, Reg],
+    /// As for IterStart, preferring @@asyncIterator.
+    AsyncIterStart = [Reg, Reg, Reg],
+    /// Result to await, iterator, next.
+    AsyncIterNext = [Reg, Reg, Reg],
+    /// Awaited result replaced by the value, done flag.
+    AsyncIterUnpack = [Reg, Reg],
+    /// Result to await, iterator, where to go if return is absent.
+    AsyncIterReturn = [Reg, Reg, Jump],
+    CheckIterResult = [Reg],
     /// dst, iterator, next, done. A failed step marks the iterator done.
     IterStep = [Reg, Reg, Reg, Reg],
     /// Like IterStep, without reading the result's value.

@@ -80,9 +80,10 @@ pub enum Kind {
         right: NodeId,
         body: NodeId,
     },
-    /// `for (left of right)`; unlike `for`-`in`, `right` is an
-    /// AssignmentExpression.
+    /// `for (left of right)` or `for await (left of right)`.
+    /// The right side is an AssignmentExpression.
     ForOf {
+        asynchronous: bool,
         left: NodeId,
         right: NodeId,
         body: NodeId,

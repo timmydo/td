@@ -7,6 +7,11 @@ use crate::value::{ObjRef, Value};
 #[derive(Clone, Copy)]
 pub(crate) enum Reaction {
     Await(ObjRef),
+    AsyncFromSync {
+        target: ObjRef,
+        done: bool,
+        close: Option<ObjRef>,
+    },
     Thenable {
         receiver: Value,
         then: Value,
@@ -71,6 +76,9 @@ impl Record {
                 next,
             } => {
                 let [a, b, c, d] = match reaction {
+                    Reaction::AsyncFromSync { target, close, .. } => {
+                        [target.into(), obj(close), u, u]
+                    }
                     Reaction::Await(owner) => [owner.into(), u, u, u],
                     Reaction::Thenable { receiver, then } => [receiver, then, u, u],
                     Reaction::Then {

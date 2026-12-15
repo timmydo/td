@@ -296,6 +296,11 @@ impl Heap {
                 next,
             } => {
                 let valid_owner = match reaction {
+                    Reaction::AsyncFromSync {
+                        target,
+                        done,
+                        close,
+                    } => promise(target) && !(done && close.is_some()),
                     Reaction::Await(o) => matches!(class(o), Some(Class::Continuation(_))),
                     _ => true,
                 };
@@ -416,6 +421,10 @@ impl Heap {
             Class::Accessor { get, set } => {
                 self.live_value(*get, "getter", index)?;
                 self.live_value(*set, "setter", index)?;
+            }
+            Class::AsyncFromSync { iterator, next } => {
+                self.live_value((*iterator).into(), "synchronous iterator", index)?;
+                self.live_value(*next, "synchronous next", index)?;
             }
             Class::Iterator {
                 target, kind, next, ..

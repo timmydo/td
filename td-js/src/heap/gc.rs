@@ -250,6 +250,7 @@ impl Heap {
                 }
                 return Ok(());
             }
+            Class::AsyncFromSync { iterator, next } => ([(*iterator).into(), *next], 0),
             Class::Primitive(v) | Class::Iterator { target: v, .. } => ([*v, Value::UNDEFINED], 0),
             Class::Bound { target, this, args } => ([*target, *this], args.len()),
             Class::Closure {

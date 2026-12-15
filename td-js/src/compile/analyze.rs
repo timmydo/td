@@ -782,7 +782,10 @@ impl Declarer<'_> {
                     push(stack, Item::Visit(n))?;
                 }
             }
-            Kind::ForIn { left, right, body } | Kind::ForOf { left, right, body } => {
+            Kind::ForIn { left, right, body }
+            | Kind::ForOf {
+                left, right, body, ..
+            } => {
                 if Self::lexical_decl(ast, Some(left))? {
                     self.enter_block(node, stack)?;
                 }
@@ -1044,7 +1047,10 @@ fn resolve(
                         push(stack, Item::Visit(n))?;
                     }
                 }
-                Kind::ForIn { left, right, body } | Kind::ForOf { left, right, body } => {
+                Kind::ForIn { left, right, body }
+                | Kind::ForOf {
+                    left, right, body, ..
+                } => {
                     let s = *get(&a.node_scope, node.0)?;
                     if s != NONE {
                         push(stack, Item::ExitScope(mark(&undo)?))?;

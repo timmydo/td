@@ -182,6 +182,8 @@ pub(crate) enum I {
     Reason,
     Status,
     IteratorProto,
+    AsyncIteratorProto,
+    AsyncFromSyncIteratorProto,
     GeneratorProto,
     GeneratorFunctionProto,
     AsyncFunctionProto,
@@ -1824,6 +1826,10 @@ impl Engine {
             | Op::YieldResult
             | Op::Delegate
             | Op::IterStart
+            | Op::AsyncIterStart
+            | Op::AsyncIterNext
+            | Op::AsyncIterUnpack
+            | Op::AsyncIterReturn
             | Op::IterStep
             | Op::IterSkip
             | Op::IterClose
@@ -2299,15 +2305,40 @@ impl Engine {
                 self.heap.thrown = Value::UNDEFINED;
                 self.set_reg(base, a(0)?, v)?;
             }
-            Op::IterStart => {
+            Op::IterStart | Op::AsyncIterStart => {
                 let src = self.reg(base, a(2)?)?;
                 let (it, next) = self.rooted(|e| {
+                    if op == Op::AsyncIterStart {
+                        return e.async_iterator_record(host, src);
+                    }
                     let method = e.iterator_method(host, src)?;
                     e.iterator_record(host, src, method)
                 })?;
                 self.set_reg(base, a(0)?, it)?;
                 self.set_reg(base, a(1)?, next)?;
             }
+            Op::AsyncIterNext => {
+                let it = self.reg(base, a(1)?)?;
+                let next = self.reg(base, a(2)?)?;
+                let value = self.call(host, next, it, &[])?;
+                self.set_reg(base, a(0)?, value)?;
+            }
+            Op::AsyncIterUnpack => {
+                let result = self.reg(base, a(0)?)?;
+                let value = self.iterator_value(host, result, true)?;
+                self.set_reg(base, a(0)?, value.unwrap_or(Value::UNDEFINED))?;
+                self.set_reg(base, a(1)?, Value::bool(value.is_none()))?;
+            }
+            Op::AsyncIterReturn => {
+                let it = self.reg(base, a(1)?)?;
+                if let Some(f) = self.get_method(host, it, self.intr_key(I::Return)?)? {
+                    let result = self.call(host, f, it, &[])?;
+                    self.set_reg(base, a(0)?, result)?;
+                } else {
+                    self.frame_mut()?.pc = a(2)?;
+                }
+            }
+            Op::CheckIterResult => self.check_iter_result(self.reg(base, a(0)?)?)?,
             Op::IterStep | Op::IterSkip => {
                 let read = op == Op::IterStep;
                 let i = usize::from(read);
