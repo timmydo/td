@@ -386,6 +386,11 @@ fn approval_requires_origin_and_fresh_checks() {
     let land = form(&get(&mut request(&f, &key), 200), "land");
     p.pass(&f, &pin, 1);
     post(&f, &land, 409);
+    let history = get(&mut request(&f, &format!("history={}", p.ticket)), 200);
+    assert!(history.contains("No longer eligible") && !history.contains("Current review"));
+    assert!(history.contains("Full check &middot; Attempt 1"));
+    assert!(history.contains("Result check &middot; Attempt 2"));
+    assert!(history.contains("<strong>Approved</strong><span>alex</span>"));
     assert_eq!(
         f.run(&["review-audit", "repo", &p.ticket]),
         "3 approve alex\n"
@@ -511,6 +516,68 @@ fn web_dispositions_are_bound_to_the_review() {
         let stale = form(&html, action);
         f.submit("new work");
         post(&f, &stale, 409);
+        let history = get(&mut request(&f, &format!("history={}", p.ticket)), 200);
+        assert!(history.contains("No longer eligible") && !history.contains("Current review"));
+        let expected = match action {
+            "changes" => "Changes requested",
+            "deferred" => "Deferred",
+            _ => "Rejected",
+        };
+        assert!(history.contains(expected) && history.contains("<span>alex</span>"));
+        let displaced = get(&mut request(&f, &format!("history={}", q.ticket)), 200);
+        assert!(displaced.contains("No longer eligible") && displaced.contains("No approval"));
         assert_eq!(f.run(&["review-audit", "repo", &q.ticket]), "");
     }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn history_recovers_a_lost_landing_response() {
+    let (mut f, base) = start("sha256", "candidate");
+    let tip = f.submit("one");
+    let pin = format!("3:{tip}");
+    let p = prepare(&f, &pin, &base, &tip, "0");
+    p.pass(&f, &pin, 0);
+    let key = format!("ticket={}", p.ticket);
+    let history = format!("history={}", p.ticket);
+    let read = |f: &Fixture| get(&mut request(f, &history), 200);
+    let first = get(&mut request(&f, &key), 200);
+    assert!(first.contains(&history));
+    let pending = read(&f);
+    assert!(!pending.contains("<form") && pending.contains("No approval"));
+    p.approve(&f, "1");
+    let page = read(&f);
+    assert!(
+        page.contains("Approved")
+            && page.contains(EVIDENCE)
+            && page.contains("No browser decisions")
+    );
+    let land = form(&get(&mut request(&f, &key), 200), "land");
+    let error = response(
+        send(submit(&f, &land).env_remove("TD_FORGE_RUN"), &land),
+        500,
+    );
+    assert!(error.contains(&history) && !error.contains("TD_FORGE_RUN"));
+    assert!(post(&f, &land, 200).contains(&history));
+    f.db.restart();
+    assert!(post(&f, &land, 409).contains(&history));
+    assert!(get(&mut request(&f, &key), 409).contains(&history));
+    let page = read(&f);
+    for value in [
+        &tip,
+        &base,
+        &p.ticket,
+        TOPIC,
+        "Landed at generation 4",
+        "Landed on main",
+        "alex",
+        EVIDENCE,
+    ] {
+        assert!(page.contains(value), "{value}");
+    }
+    assert!(!page.contains("<form"));
+    for q in [format!("{history}&{key}"), "history=".to_owned()] {
+        get(&mut request(&f, &q), 400);
+    }
+    get(&mut request(&f, &format!("history={EVIDENCE}")), 404);
 }

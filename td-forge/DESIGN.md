@@ -1278,6 +1278,11 @@ This disposition applies to the whole submission even on a prefix
 review. It invalidates the ticket and any approval. Returning to pending
 requires the CLI and a new preparation. Feedback is separate.
 
+GET with `history=TICKET` shows the original selection, recorded
+approval evidence, landing generation if any and browser decisions.
+Link this read-only view from the review, receipt and stale responses.
+Keep it usable after a check retry, new push or completed landing.
+
 Local CLI actions do not create web history. After a lost response
 inspect status and history before retrying.
 

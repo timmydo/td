@@ -98,7 +98,7 @@ pub(crate) fn run(
             return Err(Failure::Usage);
         };
         let ticket = checks::digest(arg(&ticket)?)?;
-        return review::history(path, &ticket, out);
+        return review::audit(path, &ticket, out);
     }
     if command == "queue" {
         if args.next().is_some() {

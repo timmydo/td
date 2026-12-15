@@ -31,7 +31,7 @@ pub(in super::super) fn commit(
     }
 }
 
-pub(in super::super) fn history(
+pub(in super::super) fn audit(
     path: &Path,
     ticket: &[u8; 32],
     mut out: impl Write,
@@ -221,6 +221,7 @@ pub(super) fn submit(
     page: &mut Page<'_, impl Reservations + Sync>,
     path: &Path,
     actor: &str,
+    requested: &mut Option<Id>,
 ) -> Result<(), Failure> {
     let mut buf = [0; 1024];
     let body = read(&mut buf)?;
@@ -232,6 +233,7 @@ pub(super) fn submit(
         return Err(Failure::Usage);
     }
     let token = parse(value)?;
+    *requested = Some(Id::Sha256(token));
     let (proposed, checks, state) = snapshot(path, &token)?;
     if value != binding(&mut [0; 512], &token, proposed, state, &checks)? {
         return Err(refs::Error::Stale.into());

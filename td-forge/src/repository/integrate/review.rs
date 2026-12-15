@@ -1,8 +1,9 @@
 //! One private CGI request, under a fixed integrator identity.
 use super::*;
 mod actions;
-pub(super) use actions::{commit, history};
+pub(super) use actions::{audit, commit};
 mod diff;
+mod history;
 mod lines;
 use crate::html::{Page, Render};
 use std::env;
@@ -79,6 +80,7 @@ pub(super) fn run(
         body: Vec::new(),
         tip: "",
     };
+    let mut requested = None;
     let result = query.to_str().ok_or(Failure::Usage).and_then(|query| {
         page.text(include_str!("review.html"))?;
         page.escape(actor.as_bytes(), false)?;
@@ -87,11 +89,17 @@ pub(super) fn run(
             if !query.is_empty() {
                 return Err(Failure::Usage);
             }
-            actions::submit(&mut page, path, actor)?;
+            actions::submit(&mut page, path, actor, &mut requested)?;
+            if let Some(key) = requested {
+                history::link(&mut page, key)?;
+            }
+        } else if let Some(id) = query.strip_prefix("history=") {
+            history::show(&mut page, path, &checks::digest(id)?)?;
         } else if query.is_empty() {
             inbox(&mut page, path)?;
         } else {
             let (token, choice) = diff::parse(query)?;
+            requested = Some(Id::Sha256(token));
             detail(&mut page, path, &token, choice)?;
         }
         page.text("</main></body></html>")?;
@@ -102,11 +110,7 @@ pub(super) fn run(
         Err(Failure::Usage) => respond(out, "400 Bad Request", b"Invalid review request."),
         Err(Failure::MissingCandidate) => respond(out, "404 Not Found", b"Unknown ticket."),
         Err(Failure::Refs(refs::Error::Stale) | Failure::StaleTip | Failure::CandidateMismatch) => {
-            respond(
-                out,
-                "409 Conflict",
-                b"Review inputs changed. <a href=\"?\">Return to the queue</a>",
-            )
+            history::problem(out, "409 Conflict", "Review inputs changed.", requested)
         }
         Err(Failure::Pack(Error::Limit)) if post => respond(
             out,
@@ -118,10 +122,11 @@ pub(super) fn run(
             "422 Unprocessable Content",
             b"Review exceeds the display limit. Use the CLI.",
         ),
-        Err(_) if post => respond(
+        Err(_) if post => history::problem(
             out,
             "500 Internal Server Error",
-            b"Review action unavailable. Check the queue and audit log before retrying.",
+            "Review response unavailable. Check decision history before retrying.",
+            requested,
         ),
         Err(_) => respond(out, "500 Internal Server Error", b"Review unavailable."),
     }
@@ -293,6 +298,7 @@ fn detail(
         ticket.result,
         Id::Sha256(*token)
     ))?;
+    history::link(page, Id::Sha256(*token))?;
     if choice.is_some() {
         return diff::render(page, &ticket, selected, Id::Sha256(*token), choice);
     }
