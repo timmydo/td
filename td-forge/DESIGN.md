@@ -20,9 +20,10 @@ branches together, receive topic pushes from a trusted Git client and
 serve a selected branch. The [operator walkthrough](OPERATOR.md) covers
 preparing a private submission, recording checks, approving and landing
 on protected main, publishing to independent Git destinations, and
-staging a public snapshot. The native publisher speaks receive-pack
-over an operator-supplied transport. There is no listener, login,
-background publisher or web endpoint yet.
+switching the public snapshot. The native publisher speaks receive-pack
+over an operator-supplied transport. A read-only CGI adapter serves
+the public browser. There is no built-in listener, login or
+background publisher.
 
 Build from this checkout with stable Rust and Cargo on Linux. The
 repository's test runner needs td-builder for tests. A release build and
@@ -1001,6 +1002,31 @@ The trusted store must contain the verified closure. The reader
 checks the v2 index and all accessed entries as for `cat-object`.
 Neither command writes until lookup succeeds. Treat the bytes as
 untrusted and discard incomplete output.
+
+### Public browser
+
+`public-cgi DIR` serves one CGI request for a fixed, read-only
+public store. Configure the web server to pass an empty PATH_INFO
+or `/` and the raw QUERY_STRING. Use GET without a query for the
+current root, `tree=ID` for a pinned root, and `tree=ID&path=PATH`
+or `file=ID&path=PATH` for entries. Encode bytes outside ASCII
+letters, digits and `-._~/` with percent escapes. Reject malformed
+routes. Return HTTP 409 if a link no longer identifies the active
+snapshot. Use the same pinned readers as the public CLI.
+
+Escape names and file contents as inert HTML. Render non-UTF-8 names
+with byte escapes. Show link text without following symlinks. Leave
+submodules and names beyond the path bounds unlinked. Preview UTF-8
+files without NUL up to 128 KiB. The normal Git lookup limits apply
+even to a file without a preview. Build a complete page of at most
+2 MiB before responding. The error pages carry no filesystem or
+database diagnostics.
+
+Isolate the viewer with a read-only mount of the public store and
+map its process UID to the public store owner so it can read owner-only
+files. Give it no private mounts or database access. The front end supplies HTTPS, time, request size,
+memory and concurrency limits. Pass no request-derived arguments
+and expose no files directly. This adapter opens no listener.
 
 ### Mirror destinations
 

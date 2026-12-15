@@ -1,6 +1,7 @@
 //! Atomic selection of an independently verified, wholly public main.
 use super::*;
 use td_git::refs;
+pub(crate) mod web;
 
 const CURRENT: &str = "current";
 
@@ -154,16 +155,27 @@ fn indexed<'a>(
     expected: &str,
     buf: &'a mut [u8; 512],
 ) -> Result<Indexed<'a>, Failure> {
-    if ![td_git::Format::Sha1, td_git::Format::Sha256]
-        .into_iter()
-        .any(|f| Id::from_hex(f, expected).is_some())
-    {
+    if !valid_id(expected) {
         return Err(Failure::Usage);
     }
+    select(path, Some(expected), buf)
+}
+
+fn valid_id(expected: &str) -> bool {
+    [td_git::Format::Sha1, td_git::Format::Sha256]
+        .into_iter()
+        .any(|f| Id::from_hex(f, expected).is_some())
+}
+
+fn select<'a>(
+    path: &Path,
+    expected: Option<&str>,
+    buf: &'a mut [u8; 512],
+) -> Result<Indexed<'a>, Failure> {
     let root = directory(path)?;
     root.lock_shared()?;
     let active = active(&root, buf)?.ok_or(Failure::MissingBranch)?;
-    if active.data.tip.id() != expected {
+    if expected.is_some_and(|id| active.data.tip.id() != id) {
         return Err(Failure::StaleTip);
     }
     let (index, len) = open(&active.dir, INDEX)?;

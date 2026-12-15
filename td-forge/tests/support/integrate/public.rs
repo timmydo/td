@@ -364,3 +364,6 @@ fn browse_active_snapshot_against_git() {
         f.reject(&["public-file", "site", &b.tip, "script"]);
     }
 }
+
+#[path = "public/web.rs"]
+mod web;
