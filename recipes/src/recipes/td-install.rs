@@ -14,7 +14,7 @@ use crate::types::{Recipe, Step};
 // td-boot passes td-tpm;
 // td-tpm and td-fido include the same engine SHA-256 by `#[path]`. The
 // storage worker (`storage-operation`) admits and writes the ESP through
-// td-fat, a std-only rlib like the others, asks a disk proof's security key
+// td-fat over td-fat-format, asks a disk proof's security key
 // through td-fido's disk flows, linked directly, and compiles td-authd's
 // consent descriptions and td-secret's worker endpoint and memory rules by
 // `#[path]`.
@@ -250,6 +250,14 @@ pub fn recipe() -> Recipe {
         },
         Step::MkDir {
             path: "{src}/td-fido/src".into(),
+        },
+        Step::MkDir {
+            path: "{src}/td-fat-format/src".into(),
+        },
+        Step::WriteFile {
+            path: "{src}/td-fat-format/src/lib.rs".into(),
+            content: include_str!("../../../td-fat-format/src/lib.rs").into(),
+            exec: false,
         },
         Step::MkDir {
             path: "{src}/td-fat/src".into(),
@@ -577,7 +585,12 @@ pub fn recipe() -> Recipe {
     // The sibling libraries, dependencies first, under the binary's profile.
     for (name, lib, externs) in [
         ("td_fido", "{src}/td-fido/src/lib.rs", &[][..]),
-        ("td_fat", "{src}/td-fat/src/lib.rs", &[]),
+        ("td_fat_format", "{src}/td-fat-format/src/lib.rs", &[]),
+        (
+            "td_fat",
+            "{src}/td-fat/src/lib.rs",
+            &["--extern", "td_fat_format={root}/libtd_fat_format.rlib"],
+        ),
         (
             "td_tpm",
             "{src}/td-tpm/src/lib.rs",
@@ -728,6 +741,7 @@ mod tests {
                 "td-luks",
                 "td-protector",
                 "td-fat",
+                "td-fat-format",
             ],
         );
     }

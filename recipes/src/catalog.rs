@@ -434,12 +434,12 @@ mod tests {
                 );
             }
             if stem == "td-boot" {
-                // Its td-fido, td-fat, td-tpm, td-alloc, td-std, td-json,
+                // Its td-fido, td-fat-format, td-fat, td-tpm, td-alloc, td-std, td-json,
                 // td-luks and td-protector rlibs, then the binary, under each
                 // of two roots.
                 assert_eq!(
                     remap_sources.len(),
-                    18,
+                    20,
                     "td-boot must build its libraries and binary at two roots"
                 );
                 let mut roots = remap_sources.clone();
@@ -449,7 +449,7 @@ mod tests {
                 for root in &roots {
                     assert_eq!(
                         remap_sources.iter().filter(|seen| *seen == root).count(),
-                        9,
+                        10,
                         "td-boot must build its libraries and binary under each root"
                     );
                 }
@@ -713,6 +713,7 @@ mod tests {
                 "td-editor",
                 "td-encoding",
                 "td-fat",
+                "td-fat-format",
                 "td-fetch-client",
                 "td-fido",
                 "td-firstboot",

@@ -10,6 +10,9 @@ clippy-all-targets = true
 
 [workspace]
 
+[dependencies]
+td-fat-format = { path = "../td-fat-format" }
+
 [lints.rust]
 unsafe_code = "forbid"
 

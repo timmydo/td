@@ -36,6 +36,7 @@ pub fn recipe() -> Recipe {
             "td-json",
             "td-std",
             "td-fat",
+            "td-fat-format",
             "engine",
             "td-test-compositor",
         ])
@@ -79,6 +80,7 @@ mod tests {
                 "td-json".into(),
                 "td-std".into(),
                 "td-fat".into(),
+                "td-fat-format".into(),
                 "engine".into(),
                 "td-test-compositor".into(),
             ])

@@ -221,6 +221,14 @@ pub fn recipe() -> Recipe {
             path: "{src}/td-fido/src".into(),
         },
         Step::MkDir {
+            path: "{src}/td-fat-format/src".into(),
+        },
+        Step::WriteFile {
+            path: "{src}/td-fat-format/src/lib.rs".into(),
+            content: include_str!("../../../td-fat-format/src/lib.rs").into(),
+            exec: false,
+        },
+        Step::MkDir {
             path: "{src}/td-fat/src".into(),
         },
         Step::WriteFile {
@@ -633,7 +641,10 @@ pub fn recipe() -> Recipe {
     // transform must all converge byte for byte.
     for root in ["{root}/profile-repro-a", "{root}/profile-repro-b"] {
         steps.push(library(root, "td_fido", "td-fido", &[]));
-        steps.push(library(root, "td_fat", "td-fat", &[]));
+        steps.extend([
+            library(root, "td_fat_format", "td-fat-format", &[]),
+            library(root, "td_fat", "td-fat", &["td_fat_format"]),
+        ]);
         steps.push(library(root, "td_tpm", "td-tpm", &["td_fido"]));
         steps.extend([
             library(root, "td_std", "td-std", &[]),
@@ -702,6 +713,7 @@ mod tests {
                 "td-luks",
                 "td-protector",
                 "td-fat",
+                "td-fat-format",
             ],
         );
     }

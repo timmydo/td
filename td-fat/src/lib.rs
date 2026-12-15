@@ -2,8 +2,8 @@
 //! (td-fat/DESIGN.md). It admits the ESP td's layout writes, reads a file's
 //! chain, reclaims clusters no entry reaches, stages a new selector pair and
 //! commits one with a single write of the `EFI/BOOT` directory's first
-//! sector (td-install/ENCRYPTION.md, "Selector update"). Pure `std`, no
-//! `unsafe`, no dependency.
+//! sector (td-install/ENCRYPTION.md, "Selector update"). The allocation-free
+//! format layer owns the on-disk representations.
 #![forbid(unsafe_code)]
 #![cfg_attr(
     test,
@@ -18,55 +18,17 @@
 use std::fmt;
 use std::io::{self, Read};
 
-/// The four names an update touches, as 11-byte short-name fields.
-pub const KERNEL: [u8; 11] = *b"BOOTX64 EFI";
-pub const INITRD: [u8; 11] = *b"INITRD     ";
-pub const STAGED_KERNEL: [u8; 11] = *b"BOOTX64 NEW";
-pub const STAGED_INITRD: [u8; 11] = *b"INITRD  NEW";
-const EFI_DIR: [u8; 11] = *b"EFI        ";
-const BOOT_DIR: [u8; 11] = *b"BOOT       ";
-const DOT: [u8; 11] = *b".          ";
-const DOTDOT: [u8; 11] = *b"..         ";
+use td_fat_format::{
+    self as format, delete_entry, file_len, put, put_entry, set_target, BootSector, DirEntry,
+    Geometry, Kind, BACKUP_BOOT_SECTOR, BAD, BOOT_DIR, DELETED, DOT, DOTDOT, EFI_DIR, END, ENTRY,
+    EOC, FSINFO_SECTOR, FSINFO_UNKNOWN,
+};
+pub use td_fat_format::{
+    FileEntry, Pair, INITRD, KERNEL, MAX_CLUSTERS, MAX_CLUSTER_BYTES, MAX_DEPTH, MAX_ENTRIES,
+    MIN_CLUSTERS, STAGED_INITRD, STAGED_KERNEL,
+};
 
-/// FAT32's floor: below it a volume is FAT16 whatever its BPB says.
-pub const MIN_CLUSTERS: u32 = 65_525;
-/// td-fat's ceiling, which bounds the two FATs it holds (4 MiB each) and its
-/// reachability map. td's 512 MiB ESP has about 65 536.
-pub const MAX_CLUSTERS: u32 = 1 << 20;
-/// Directory nesting walked below the root.
-pub const MAX_DEPTH: usize = 8;
-/// Directory entries walked in all, deleted and long-name ones included.
-pub const MAX_ENTRIES: usize = 1 << 16;
-/// The largest cluster FAT allows.
-pub const MAX_CLUSTER_BYTES: u32 = 32 * 1024;
-/// Bytes read or written per device call while streaming a file.
 const CHUNK: usize = 1 << 20;
-
-const ENTRY: usize = 32;
-/// Every entry an update writes lies in the directory's first 512 bytes,
-/// the smallest logical sector a device has, so a commit's one changed unit
-/// is whole on power loss whatever sector size the BPB claims.
-const ATOMIC_ENTRIES: usize = 512 / ENTRY;
-const MASK: u32 = 0x0fff_ffff;
-const BAD: u32 = 0x0fff_fff7;
-const EOC_MIN: u32 = 0x0fff_fff8;
-const EOC: u32 = 0x0fff_ffff;
-const ATTR_VOLUME: u8 = 0x08;
-const ATTR_DIRECTORY: u8 = 0x10;
-const ATTR_ARCHIVE: u8 = 0x20;
-const ATTR_LONG_NAME: u8 = 0x0f;
-/// The attribute bits a long-name entry's test reads: an entry is one only
-/// when these are exactly `ATTR_LONG_NAME`, so a directory or archive bit
-/// beside the low four leaves it to `kind`, which calls it damage.
-const ATTR_LONG_NAME_MASK: u8 = 0x3f;
-const DELETED: u8 = 0xe5;
-const END: u8 = 0x00;
-/// 1980-01-01, the write date td's layout gives every entry
-/// (`engine/src/fat.rs`'s `FAT_EPOCH_DATE`).
-const FAT_EPOCH_DATE: u16 = 0x0021;
-const FSINFO_SECTOR: u32 = 1;
-const BACKUP_BOOT_SECTOR: u32 = 6;
-const FSINFO_UNKNOWN: u32 = 0xffff_ffff;
 
 /// Positioned I/O on the device that holds the ESP. Every call is whole:
 /// a short read or write is an error.
@@ -164,20 +126,15 @@ impl fmt::Display for CommitError {
 
 impl std::error::Error for CommitError {}
 
-/// One file entry of `EFI/BOOT`'s first sector.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct FileEntry {
-    /// Index of the 32-byte entry within the first sector.
-    pub index: usize,
-    pub first_cluster: u32,
-    pub size: u32,
-}
-
-/// A kernel and initramfs pair.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Pair {
-    pub kernel: FileEntry,
-    pub initrd: FileEntry,
+impl From<format::Error> for Error {
+    fn from(error: format::Error) -> Self {
+        match error {
+            format::Error::Volume(why) => Self::Volume(why),
+            format::Error::Foreign(why) => Self::Foreign(why),
+            format::Error::Damaged(why) => Self::Damaged(why),
+            format::Error::Input(why) => Self::Input(why),
+        }
+    }
 }
 
 /// `EFI/BOOT`'s first sector as it was read, with the pair it names and the
@@ -195,50 +152,6 @@ pub struct BootDir {
 pub struct Input<'a> {
     pub len: u64,
     pub reader: &'a mut dyn Read,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Geometry {
-    bps: u32,
-    spc: u32,
-    reserved: u32,
-    fat_sectors: u32,
-    clusters: u32,
-    root: u32,
-}
-
-impl Geometry {
-    fn cluster_bytes(&self) -> u32 {
-        self.bps.saturating_mul(self.spc)
-    }
-
-    /// Offset of the FAT `which` (0 or 1) from the volume's start.
-    fn fat_offset(&self, which: u32) -> Option<u64> {
-        u64::from(self.reserved)
-            .checked_add(u64::from(which).checked_mul(u64::from(self.fat_sectors))?)?
-            .checked_mul(u64::from(self.bps))
-    }
-
-    fn cluster_offset(&self, cluster: u32) -> Option<u64> {
-        let index = cluster.checked_sub(2)?;
-        if index >= self.clusters {
-            return None;
-        }
-        u64::from(self.reserved)
-            .checked_add(u64::from(self.fat_sectors).checked_mul(2)?)?
-            .checked_mul(u64::from(self.bps))?
-            .checked_add(u64::from(index).checked_mul(u64::from(self.cluster_bytes()))?)
-    }
-
-    fn last_cluster(&self) -> u32 {
-        self.clusters.saturating_add(1)
-    }
-
-    /// Clusters a file of `len` bytes occupies.
-    fn clusters_for(&self, len: u64) -> Option<u32> {
-        let cb = u64::from(self.cluster_bytes());
-        u32::try_from(len.checked_add(cb.checked_sub(1)?)? / cb).ok()
-    }
 }
 
 /// The admitted ESP: its geometry, both FATs, which clusters a directory
@@ -299,7 +212,7 @@ impl<D: Device> Esp<D> {
     }
 
     pub fn bytes_per_sector(&self) -> u32 {
-        self.geo.bps
+        self.geo.bytes_per_sector()
     }
 
     pub fn cluster_bytes(&self) -> u32 {
@@ -307,7 +220,7 @@ impl<D: Device> Esp<D> {
     }
 
     pub fn cluster_count(&self) -> u32 {
-        self.geo.clusters
+        self.geo.cluster_count()
     }
 
     /// Clusters free in both FATs.
@@ -375,26 +288,7 @@ impl<D: Device> Esp<D> {
     /// The staged pair's two slots, chosen from the sector as it will be
     /// once an earlier staged pair is deleted, before anything is written.
     fn staging_slots(&self) -> Result<(usize, usize)> {
-        let mut cleared = self.boot.sector.clone();
-        if let Some(staged) = self.boot.staged {
-            delete_entry(&mut cleared, staged.kernel.index)?;
-            delete_entry(&mut cleared, staged.initrd.index)?;
-        }
-        let slots: Vec<usize> = (2..ATOMIC_ENTRIES.min(cleared.len() / ENTRY))
-            .filter(|index| {
-                matches!(
-                    cleared.get(index * ENTRY).copied(),
-                    Some(END) | Some(DELETED)
-                )
-            })
-            .take(2)
-            .collect();
-        match slots.as_slice() {
-            &[kslot, islot] => Ok((kslot, islot)),
-            _ => Err(Error::Foreign(
-                "no room for two entries in its first 512 bytes",
-            )),
-        }
+        format::staging_slots(&self.boot.sector, self.boot.staged).map_err(Into::into)
     }
 
     /// Each file's length and cluster count, once the space check passes:
@@ -579,9 +473,9 @@ impl<D: Device> Esp<D> {
             .unwrap_or(FSINFO_UNKNOWN);
         for sector in [FSINFO_SECTOR, BACKUP_BOOT_SECTOR + 1] {
             let at = u64::from(sector)
-                .checked_mul(u64::from(self.geo.bps))
+                .checked_mul(u64::from(self.geo.bytes_per_sector()))
                 .ok_or(Error::Volume("FSInfo offset overflows"))?;
-            let mut bytes = vec![0u8; to_usize(self.geo.bps)?];
+            let mut bytes = vec![0u8; to_usize(self.geo.bytes_per_sector())?];
             self.dev.read_at(self.at(at)?, &mut bytes)?;
             put(&mut bytes, 488, &free.to_le_bytes())?;
             put(&mut bytes, 492, &hint.to_le_bytes())?;
@@ -673,13 +567,9 @@ impl<D: Device> Esp<D> {
     /// Cluster `c`'s entry in FAT `which`, its reserved high bits masked; a
     /// cluster outside the FAT reads as bad.
     fn entry(&self, which: usize, c: u32) -> u32 {
-        let at = (c as usize).saturating_mul(4);
         self.fats
             .get(which)
-            .and_then(|fat| fat.get(at..at.saturating_add(4)))
-            .and_then(|b| b.try_into().ok())
-            .map_or(BAD, u32::from_le_bytes)
-            & MASK
+            .map_or(BAD, |fat| format::entry(fat, c))
     }
 
     fn is_free(&self, c: u32) -> bool {
@@ -697,13 +587,9 @@ impl<D: Device> Esp<D> {
             .checked_mul(4)
             .ok_or(Error::Damaged("a FAT offset overflows"))?;
         for fat in &mut self.fats {
-            let slot = fat
-                .get_mut(at..at.saturating_add(4))
-                .ok_or(Error::Damaged("a cluster lies outside the FAT"))?;
-            let old = u32::from_le_bytes(four(slot)?);
-            slot.copy_from_slice(&((old & !MASK) | (value & MASK)).to_le_bytes());
+            format::set_entry(fat, at, value)?;
         }
-        let sector = at / to_usize(self.geo.bps)?;
+        let sector = at / to_usize(self.geo.bytes_per_sector())?;
         if !dirty.contains(&sector) {
             dirty.push(sector);
         }
@@ -712,7 +598,7 @@ impl<D: Device> Esp<D> {
 
     /// Write the dirty FAT sectors to both FATs, then sync.
     fn flush_fats(&mut self, dirty: &[usize]) -> Result<()> {
-        let bps = to_usize(self.geo.bps)?;
+        let bps = to_usize(self.geo.bytes_per_sector())?;
         for which in 0..2u32 {
             let base = self
                 .geo
@@ -745,25 +631,11 @@ impl<D: Device> Esp<D> {
         }
         let mut c = first;
         loop {
-            if c < 2 || c > self.geo.last_cluster() {
-                return Err(Error::Damaged("a chain leaves the volume"));
-            }
-            if chain.len() >= self.geo.clusters as usize {
-                return Err(Error::Damaged("a chain loops"));
-            }
-            let next = self.entry(0, c);
-            if self.entry(1, c) != next {
-                return Err(Error::Damaged(
-                    "the two FATs disagree on a reachable cluster",
-                ));
-            }
+            let next = self
+                .geo
+                .next(self.fats.each_ref().map(Vec::as_slice), c, chain.len())?;
             chain.push(c);
-            if next >= EOC_MIN {
-                return Ok(chain);
-            }
-            if next == BAD || next < 2 {
-                return Err(Error::Damaged("a chain reaches a bad or free cluster"));
-            }
+            let Some(next) = next else { return Ok(chain) };
             c = next;
         }
     }
@@ -775,7 +647,7 @@ impl<D: Device> Esp<D> {
             reach: vec![0u8; to_usize(self.geo.last_cluster())? + 1],
             entries: 0,
         };
-        let root = self.chain(self.geo.root)?;
+        let root = self.chain(self.geo.root_cluster())?;
         walk.claim(&root, 1)?;
         let mut boot = None;
         let mut efi = None;
@@ -857,7 +729,7 @@ impl<D: Device> Esp<D> {
                     _ => {}
                 }
                 let e = DirEntry::parse(raw)?;
-                if e.attr & ATTR_LONG_NAME_MASK == ATTR_LONG_NAME {
+                if e.long_name() {
                     continue;
                 }
                 out.push(e);
@@ -877,65 +749,11 @@ impl<D: Device> Esp<D> {
             .geo
             .cluster_offset(first)
             .ok_or(Error::Damaged("BOOT lies outside the volume"))?;
-        let bps = to_usize(self.geo.bps)?;
+        let bps = to_usize(self.geo.bytes_per_sector())?;
         let mut sector = vec![0u8; bps];
         let offset = self.at(cluster_offset)?;
         self.dev.read_at(offset, &mut sector)?;
-        let mut ended = false;
-        let mut found: [Option<FileEntry>; 4] = [None; 4];
-        for (index, raw) in sector.as_chunks::<ENTRY>().0.iter().enumerate() {
-            let lead = raw.first().copied().unwrap_or(END);
-            if ended {
-                if lead != END {
-                    return Err(Error::Foreign("an entry follows its end marker"));
-                }
-                continue;
-            }
-            if lead == END {
-                ended = true;
-                continue;
-            }
-            if index < 2 {
-                let e = DirEntry::parse(raw)?;
-                let (name, cluster) = if index == 0 {
-                    (DOT, first)
-                } else {
-                    (DOTDOT, efi)
-                };
-                if e.name != name || e.attr & ATTR_DIRECTORY == 0 || e.first_cluster != cluster {
-                    return Err(Error::Foreign("its . and .. are not td's"));
-                }
-                continue;
-            }
-            if lead == DELETED {
-                continue;
-            }
-            if index >= ATOMIC_ENTRIES {
-                return Err(Error::Foreign("a boot file lies past its first 512 bytes"));
-            }
-            let e = DirEntry::parse(raw)?;
-            let slot = [KERNEL, INITRD, STAGED_KERNEL, STAGED_INITRD]
-                .iter()
-                .position(|n| *n == e.name)
-                .ok_or(Error::Foreign("it holds a file td does not write"))?;
-            if e.attr & !ATTR_ARCHIVE != 0 {
-                return Err(Error::Foreign("a boot file is not a plain file"));
-            }
-            if e.size == 0 {
-                return Err(Error::Foreign("a boot file is empty"));
-            }
-            let place = found
-                .get_mut(slot)
-                .ok_or(Error::Foreign("it holds a file td does not write"))?;
-            if place.is_some() {
-                return Err(Error::Foreign("a boot file appears twice"));
-            }
-            *place = Some(FileEntry {
-                index,
-                first_cluster: e.first_cluster,
-                size: e.size,
-            });
-        }
+        let mut directory = BootSector::parse(&sector, first, efi)?;
         // The rest of the directory must hold nothing live.
         let mut rest = vec![0u8; to_usize(self.geo.cluster_bytes())?];
         for (n, &c) in chain.iter().enumerate() {
@@ -945,35 +763,21 @@ impl<D: Device> Esp<D> {
                 .ok_or(Error::Damaged("BOOT lies outside the volume"))?;
             self.dev.read_at(self.at(offset)?, &mut rest)?;
             let skip = if n == 0 { bps } else { 0 };
-            for raw in rest.get(skip..).unwrap_or_default().as_chunks::<ENTRY>().0 {
-                let lead = raw.first().copied().unwrap_or(END);
-                if ended {
-                    if lead != END {
-                        return Err(Error::Foreign("an entry follows its end marker"));
-                    }
-                } else if lead == END {
-                    ended = true;
-                } else if lead != DELETED {
-                    return Err(Error::Foreign("an entry lies past its first sector"));
-                }
-            }
+            directory.check_rest(rest.get(skip..).unwrap_or_default())?;
         }
-        let [Some(kernel), Some(initrd), staged_kernel, staged_initrd] = found else {
-            return Err(Error::Foreign("it lacks BOOTX64.EFI or INITRD"));
-        };
-        let staged = match (staged_kernel, staged_initrd) {
-            (Some(kernel), Some(initrd)) => Some(Pair { kernel, initrd }),
-            (None, None) => None,
-            _ => return Err(Error::Foreign("it holds half a staged pair")),
-        };
+        let (Pair { kernel, initrd }, staged) = directory.finish()?;
         // The walk must have reached BOOT and every boot file, so nothing
         // this directory names can be taken for unreachable and reclaimed.
-        let mut named = vec![boot];
-        named.extend(
-            [Some(kernel), Some(initrd), staged_kernel, staged_initrd]
-                .into_iter()
-                .flatten()
-                .map(|f| f.first_cluster),
+        let named = core::iter::once(boot).chain(
+            [
+                Some(kernel),
+                Some(initrd),
+                staged.map(|p| p.kernel),
+                staged.map(|p| p.initrd),
+            ]
+            .into_iter()
+            .flatten()
+            .map(|f| f.first_cluster),
         );
         for first in named {
             for c in self.chain(first)? {
@@ -998,64 +802,6 @@ impl<D: Device> Esp<D> {
             staged,
         };
         Ok(())
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct DirEntry {
-    name: [u8; 11],
-    attr: u8,
-    first_cluster: u32,
-    size: u32,
-}
-
-/// What a live short-name entry is. One answer serves both the walk and
-/// the search for `EFI` and `BOOT`, so a name it finds is always walked.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Kind {
-    Label,
-    Directory,
-    File,
-}
-
-impl DirEntry {
-    /// A volume label is the volume bit alone, perhaps with the archive bit,
-    /// and owns no cluster; any other entry with the volume bit is damage.
-    fn kind(&self) -> Result<Kind> {
-        if self.attr & ATTR_VOLUME != 0 {
-            if self.attr & !(ATTR_VOLUME | ATTR_ARCHIVE) != 0
-                || self.first_cluster != 0
-                || self.size != 0
-            {
-                return Err(Error::Damaged("an entry is a volume label and more"));
-            }
-            return Ok(Kind::Label);
-        }
-        if self.attr & ATTR_DIRECTORY != 0 {
-            return Ok(Kind::Directory);
-        }
-        Ok(Kind::File)
-    }
-
-    fn parse(raw: &[u8]) -> Result<Self> {
-        let field = |range: std::ops::Range<usize>| {
-            raw.get(range)
-                .ok_or(Error::Damaged("a directory entry is short"))
-        };
-        let mut name = [0u8; 11];
-        name.copy_from_slice(field(0..11)?);
-        let attr = *field(11..12)?
-            .first()
-            .ok_or(Error::Damaged("no attribute"))?;
-        let hi = u16::from_le_bytes(two(field(20..22)?)?);
-        let lo = u16::from_le_bytes(two(field(26..28)?)?);
-        let size = u32::from_le_bytes(four(field(28..32)?)?);
-        Ok(Self {
-            name,
-            attr,
-            first_cluster: (u32::from(hi) << 16) | u32::from(lo),
-            size,
-        })
     }
 }
 
@@ -1091,90 +837,8 @@ impl Walk {
 fn read_geometry<D: Device>(dev: &D, base: u64, len: u64) -> Result<Geometry> {
     let mut head = [0u8; 512];
     dev.read_at(base, &mut head)?;
-    let u16_at = |at: usize| -> Result<u32> {
-        Ok(u32::from(u16::from_le_bytes(two(head
-            .get(at..at + 2)
-            .ok_or(Error::Volume("short boot sector"))?)?)))
-    };
-    let u32_at = |at: usize| -> Result<u32> {
-        Ok(u32::from_le_bytes(four(
-            head.get(at..at + 4)
-                .ok_or(Error::Volume("short boot sector"))?,
-        )?))
-    };
-    let byte = |at: usize| -> u32 { u32::from(head.get(at).copied().unwrap_or(0)) };
-    if !matches!(head.first(), Some(0xeb) | Some(0xe9)) {
-        return Err(Error::Volume("no jump at the boot sector's start"));
-    }
-    if head.get(510..512) != Some(&[0x55, 0xaa][..]) {
-        return Err(Error::Volume("no boot sector signature"));
-    }
-    let bps = u16_at(11)?;
-    if !matches!(bps, 512 | 1024 | 2048 | 4096) {
-        return Err(Error::Volume("unsupported bytes per sector"));
-    }
-    let spc = byte(13);
-    if spc == 0 || !spc.is_power_of_two() || bps.saturating_mul(spc) > MAX_CLUSTER_BYTES {
-        return Err(Error::Volume("unsupported sectors per cluster"));
-    }
-    let reserved = u16_at(14)?;
-    if byte(16) != 2 {
-        return Err(Error::Volume("not two FATs"));
-    }
-    if u16_at(17)? != 0 || u16_at(19)? != 0 || u16_at(22)? != 0 {
-        return Err(Error::Volume("FAT12 or FAT16 fields are set"));
-    }
-    let total = u32_at(32)?;
-    let fat_sectors = u32_at(36)?;
-    if u16_at(40)? != 0 {
-        return Err(Error::Volume("the FATs are not both live"));
-    }
-    if u16_at(42)? != 0 {
-        return Err(Error::Volume("an unknown FAT32 version"));
-    }
-    let root = u32_at(44)?;
-    if u16_at(48)? != FSINFO_SECTOR || u16_at(50)? != BACKUP_BOOT_SECTOR {
-        return Err(Error::Volume(
-            "FSInfo or the backup boot sector is not where td puts it",
-        ));
-    }
-    if reserved <= BACKUP_BOOT_SECTOR + 1 {
-        return Err(Error::Volume("too few reserved sectors"));
-    }
-    if head.get(82..90) != Some(&b"FAT32   "[..]) {
-        return Err(Error::Volume("not labelled FAT32"));
-    }
-    let bytes = u64::from(total)
-        .checked_mul(u64::from(bps))
-        .ok_or(Error::Volume("the volume size overflows"))?;
-    if total == 0 || bytes > len {
-        return Err(Error::Volume("the volume is larger than its partition"));
-    }
-    let data = total
-        .checked_sub(reserved)
-        .and_then(|s| s.checked_sub(fat_sectors.checked_mul(2)?))
-        .ok_or(Error::Volume("the metadata exceeds the volume"))?;
-    let clusters = data / spc;
-    if clusters < MIN_CLUSTERS {
-        return Err(Error::Volume("too few clusters for FAT32"));
-    }
-    if clusters > MAX_CLUSTERS {
-        return Err(Error::Volume("more clusters than td-fat holds"));
-    }
-    if u64::from(fat_sectors) * u64::from(bps) / 4 < u64::from(clusters) + 2 {
-        return Err(Error::Volume("the FAT cannot address every cluster"));
-    }
-    if root < 2 || root > clusters + 1 {
-        return Err(Error::Volume("the root cluster lies outside the volume"));
-    }
-    let geo = Geometry {
-        bps,
-        spc,
-        reserved,
-        fat_sectors,
-        clusters,
-        root,
-    };
+    let geo = format::geometry(&head, len)?;
+    let bps = geo.bytes_per_sector();
     let mut sector = vec![0u8; to_usize(bps)?];
     dev.read_at(base, &mut sector)?;
     if sector.get(510..512) != Some(&[0x55, 0xaa][..]) {
@@ -1186,18 +850,13 @@ fn read_geometry<D: Device>(dev: &D, base: u64, len: u64) -> Result<Geometry> {
             .ok_or(Error::Volume("an offset overflows"))?,
         &mut sector,
     )?;
-    if sector.get(0..4) != Some(&b"RRaA"[..])
-        || sector.get(484..488) != Some(&b"rrAa"[..])
-        || sector.get(508..512) != Some(&[0, 0, 0x55, 0xaa][..])
-    {
-        return Err(Error::Volume("FSInfo's signatures are wrong"));
-    }
+    format::validate_fsinfo(&sector)?;
     Ok(geo)
 }
 
 fn read_fats<D: Device>(dev: &D, base: u64, geo: &Geometry) -> Result<[Vec<u8>; 2]> {
-    let entries = u64::from(geo.clusters) + 2;
-    let bps = u64::from(geo.bps);
+    let entries = u64::from(geo.cluster_count()) + 2;
+    let bps = u64::from(geo.bytes_per_sector());
     let len = to_usize_u64((entries * 4).div_ceil(bps) * bps)?;
     let mut fats = [vec![0u8; len], vec![0u8; len]];
     for (which, fat) in fats.iter_mut().enumerate() {
@@ -1209,53 +868,6 @@ fn read_fats<D: Device>(dev: &D, base: u64, geo: &Geometry) -> Result<[Vec<u8>; 
     }
     Ok(fats)
 }
-
-/// A new regular file's entry, as td's layout writes one: the archive
-/// attribute, no creation or access stamp and FAT's epoch as its write date.
-fn put_entry(
-    sector: &mut [u8],
-    index: usize,
-    name: &[u8; 11],
-    (cluster, size): (u32, u32),
-) -> Result<()> {
-    let mut e = [0u8; ENTRY];
-    put(&mut e, 0, name)?;
-    put(&mut e, 11, &[ATTR_ARCHIVE])?;
-    put(&mut e, 24, &FAT_EPOCH_DATE.to_le_bytes())?;
-    let at = index.saturating_mul(ENTRY);
-    sector
-        .get_mut(at..at.saturating_add(ENTRY))
-        .ok_or(Error::Foreign("an entry lies outside its sector"))?
-        .copy_from_slice(&e);
-    set_target(sector, index, (cluster, size))
-}
-
-/// Point the entry at `index` at a first cluster and a size.
-fn set_target(sector: &mut [u8], index: usize, (cluster, size): (u32, u32)) -> Result<()> {
-    let at = index.saturating_mul(ENTRY);
-    let e = sector
-        .get_mut(at..at.saturating_add(ENTRY))
-        .ok_or(Error::Foreign("an entry lies outside its sector"))?;
-    put(e, 20, &((cluster >> 16) as u16).to_le_bytes())?;
-    put(e, 26, &((cluster & 0xffff) as u16).to_le_bytes())?;
-    put(e, 28, &size.to_le_bytes())
-}
-
-fn delete_entry(sector: &mut [u8], index: usize) -> Result<()> {
-    let slot = sector
-        .get_mut(index.saturating_mul(ENTRY))
-        .ok_or(Error::Foreign("an entry lies outside its sector"))?;
-    *slot = DELETED;
-    Ok(())
-}
-
-fn put(buf: &mut [u8], at: usize, bytes: &[u8]) -> Result<()> {
-    buf.get_mut(at..at.saturating_add(bytes.len()))
-        .ok_or(Error::Damaged("a field lies outside its buffer"))?
-        .copy_from_slice(bytes);
-    Ok(())
-}
-
 fn read_full(reader: &mut dyn Read, mut buf: &mut [u8]) -> Result<()> {
     while !buf.is_empty() {
         match reader.read(buf) {
@@ -1266,21 +878,6 @@ fn read_full(reader: &mut dyn Read, mut buf: &mut [u8]) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn file_len(len: u64) -> Result<u32> {
-    if len == 0 {
-        return Err(Error::Input("it is empty"));
-    }
-    u32::try_from(len).map_err(|_| Error::Input("it exceeds FAT32's 4 GiB file limit"))
-}
-
-fn two(b: &[u8]) -> Result<[u8; 2]> {
-    b.try_into().map_err(|_| Error::Damaged("a field is short"))
-}
-
-fn four(b: &[u8]) -> Result<[u8; 4]> {
-    b.try_into().map_err(|_| Error::Damaged("a field is short"))
 }
 
 fn to_usize(n: u32) -> Result<usize> {
