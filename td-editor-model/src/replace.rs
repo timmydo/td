@@ -89,6 +89,34 @@ impl Prompt {
         history: &mut History,
         action: Action,
     ) -> Result<()> {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        self.apply_in(ui, history, action, &admission)
+    }
+
+    fn apply_in(
+        &mut self,
+        ui: &mut Controller,
+        history: &mut History,
+        action: Action,
+        admission: &dyn td_alloc::Reservations,
+    ) -> Result<()> {
+        match self.try_apply(ui, history, action, admission) {
+            Err(crate::Error::Limit) => {
+                // Keep the prompt and both fields available for correction.
+                self.status = "Replace refused: limit".into();
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
+    fn try_apply(
+        &mut self,
+        ui: &mut Controller,
+        history: &mut History,
+        action: Action,
+        admission: &dyn td_alloc::Reservations,
+    ) -> Result<()> {
         let (tab, revision) = self.target(ui.editor())?;
         if self.query.is_empty() {
             self.status = "Enter a nonempty Find string.".into();
@@ -96,22 +124,32 @@ impl Prompt {
         }
         match action {
             Action::Find => {
-                self.status = match history.find(ui, tab, revision, &self.query, false)? {
-                    Found::Match => "Match selected.",
-                    Found::Wrapped => "Wrapped; match selected.",
-                    Found::End => "End; Return again to wrap.",
-                    Found::Missing => "No matches in this document.",
-                }
-                .into();
+                self.status =
+                    match history.find_in(ui, tab, revision, &self.query, false, admission)? {
+                        Found::Match => "Match selected.",
+                        Found::Wrapped => "Wrapped; match selected.",
+                        Found::End => "End; Return again to wrap.",
+                        Found::Missing => "No matches in this document.",
+                    }
+                    .into();
             }
             Action::One | Action::All => {
                 let doc = ui.editor().document(tab)?;
+                let copy = |text: &str| {
+                    td_alloc::string_in(admission, text).map_err(|_| crate::Error::Limit)
+                };
                 let (count, command) = if matches!(action, Action::All) {
+                    let count = doc.text().matches(&self.query).count();
+                    if count == 0 {
+                        self.status = "No matches in this document.".into();
+                        history.cancel_wrap();
+                        return Ok(());
+                    }
                     (
-                        doc.text().matches(&self.query).count(),
+                        count,
                         Command::ReplaceAll {
-                            needle: self.query.clone(),
-                            replacement: self.replacement.clone(),
+                            needle: copy(&self.query)?,
+                            replacement: copy(&self.replacement)?,
                         },
                     )
                 } else {
@@ -119,13 +157,8 @@ impl Prompt {
                         self.status = "Select a match with Return first.".into();
                         return Ok(());
                     }
-                    (1, Command::Insert(self.replacement.clone()))
+                    (1, Command::Insert(copy(&self.replacement)?))
                 };
-                if count == 0 {
-                    self.status = "No matches in this document.".into();
-                    history.cancel_wrap();
-                    return Ok(());
-                }
                 match ui.dispatch(Event::Edit {
                     tab,
                     revision,
@@ -216,6 +249,46 @@ impl Prompt {
 mod tests {
     use super::*;
     use td_widgets::editor_model::Selection;
+
+    #[test]
+    fn refused_command_copies_preserve_the_target_and_permit_retry() {
+        let mut ui = controller("x x");
+        let mut history = History::default();
+        let mut prompt =
+            Prompt::new(ui.editor(), 1, 0, &history, &td_alloc::Alloc::new(2)).unwrap();
+        prompt.type_chord("x", &mut history);
+        prompt.apply(&mut ui, &mut history, Action::Find).unwrap();
+        prompt.type_chord("Tab", &mut history);
+        prompt.type_chord("y", &mut history);
+        for (action, attempts) in [
+            (Action::Find, 0),
+            (Action::One, 0),
+            (Action::All, 0),
+            (Action::All, 1),
+        ] {
+            assert_eq!(
+                prompt.apply_in(
+                    &mut ui,
+                    &mut history,
+                    action,
+                    &td_alloc::Alloc::new(attempts)
+                ),
+                Ok(())
+            );
+            assert_eq!(prompt.entry(), ("x", "y", true, "Replace refused: limit"));
+            assert_eq!(prompt.target(ui.editor()), Ok((1, 0)));
+            assert_eq!(ui.editor().document(1).unwrap().text(), "x x");
+            assert_eq!(history.query(), "x");
+        }
+        prompt
+            .apply_in(&mut ui, &mut history, Action::All, &td_alloc::Alloc::new(2))
+            .unwrap();
+        assert_eq!(ui.editor().document(1).unwrap().text(), "y y");
+        prompt
+            .apply_in(&mut ui, &mut history, Action::All, &td_alloc::Alloc::new(0))
+            .unwrap();
+        assert_eq!(prompt.entry().3, "No matches in this document.");
+    }
 
     #[test]
     fn reports_fit_the_largest_count_and_keep_a_static_fallback() {
