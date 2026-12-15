@@ -795,7 +795,9 @@ td-vm's own disk operations. The independent `vm-lifecycle` step runs
 two real KVM guests on
 private raw disks, kills one supervisor, proves lock retention and
 duplicate-launch and deletion refusal, then force-stops each guest
-through its own endpoint.
+through its own endpoint. It also boots a managed desktop without a
+host window and verifies that repeated opens and a viewer launch failure
+leave the original monitor running.
 
 The `native-deploy-rollback` step boots a private desktop Btrfs volume
 three times. The B key requests rollback from the secure-attention menu.

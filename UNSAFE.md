@@ -111,8 +111,7 @@ recorded account-authentication surface,
 binary roots `forbid(unsafe_code)`; only the registrar root uses `deny`
 with its one function-scoped allowance. The separate `td-review`
 package forbids unsafe code package-wide and contains no VM binaries or
-services. The manager links the disk library whose fixed
-open-file-description lock operation is recorded in `unsafe/td-vm.md`.
+services. The VM disk library forbids unsafe code.
 
 The test-only allocation probe in `td-mta` has the separately recorded
 surface `unsafe/td-mta-allocation-probe.md`;
@@ -258,9 +257,8 @@ one.
 | [`td-dmabuf-copy`](unsafe/td-dmabuf-copy.md) | `write(2)` on its socket, `recvmsg(2)`, `mmap(2)`/`munmap(2)` pinned to a read-only shared mapping of a received dmabuf, `ioctl(2)` with one value-pinned request (`DMA_BUF_IOCTL_SYNC`), `prctl(2)` pinned to `PR_SET_NO_NEW_PRIVS`, `seccomp(2)` with one operation and no flags; plus one received-descriptor adoption, one read-only mapping that lends no slice, and SSE4.1 streaming loads through it |
 
 Each surface's full record is its own file under `unsafe/`, named for
-its crate. The host-only records are `unsafe/td-vm-registrar.md`,
-`unsafe/td-vmm.md` (including KVM vCPU IDs zero through seven) and
-`unsafe/td-vm.md`. The test-only records are
+its crate. The host-only records are `unsafe/td-vm-registrar.md` and
+`unsafe/td-vmm.md` (including KVM vCPU IDs zero through seven). The test-only records are
 `unsafe/td-mta-allocation-probe.md`,
 `unsafe/td-mta-termination-sender.md`,
 `unsafe/td-secret-pty-fixture.md`, `unsafe/td-cloud-fixture.md` and

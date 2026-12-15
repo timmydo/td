@@ -108,6 +108,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), String
         let exe = env::current_exe().map_err(|e| error("locate viewer", e))?;
         Some(Process(
             Command::new(exe)
+                .env_remove("TD_VM_INSTANCE")
                 .args(devices.iter().map(SocketPath::as_path))
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())

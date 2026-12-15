@@ -1,77 +1,51 @@
-use std::fs::File;
-use std::io;
-use std::os::unix::fs::FileExt;
-use td_fs::TempDir;
-use td_vm::disk::{create_blank, create_overlay, lock_idle};
+use std::{
+    fs::{self, File},
+    io,
+    os::unix::fs::FileExt,
+};
+use td_vm::{
+    disk::{copy_raw, lock_idle},
+    template::disk_digest,
+};
 
 #[test]
-fn exclusive_image_excludes_a_second_manager_and_template_reader() -> io::Result<()> {
-    let dir = TempDir::new("vm-disk-lock")?;
-    let base = dir.join("base");
-    let overlay = dir.join("overlay");
-    create_blank(&base, 5 << 20)?;
-    let first = lock_idle(&base)?;
-    assert!(lock_idle(&base).is_err());
-    assert!(create_overlay(&overlay, &base).is_err());
-    assert!(!overlay.exists());
-    drop(first);
-    create_overlay(&overlay, &base)?;
-    assert!(create_blank(&base, 512).is_err());
+fn writers_exclude_managers_and_template_copies() -> io::Result<()> {
+    let root = td_fs::TempDir::new("disk-lock")?;
+    let disk = root.join("image");
+    let dest = root.join("copy");
+    fs::write(&disk, [0; 512])?;
+    let lock = lock_idle(&disk)?;
+    assert!(lock_idle(&disk).is_err());
+    assert!(copy_raw(&disk, &dest).is_err());
+    assert!(!dest.exists());
+    drop(lock);
+    copy_raw(&disk, &dest)?;
+    assert!(copy_raw(&disk, &dest).is_err());
     Ok(())
 }
 
 #[test]
-fn large_geometry_counts_all_initial_metadata_clusters() -> io::Result<()> {
-    let dir = TempDir::new("vm-disk-tables")?;
-    let path = dir.join("base");
-    let cluster = 65536u64;
-    let capacity = (4u64 << 40) + 512;
-    create_blank(&path, capacity)?;
-    let file = File::open(path)?;
-    let mut word = [0; 4];
-    file.read_exact_at(&mut word, 36)?;
-    assert_eq!(u32::from_be_bytes(word), 8193);
-    assert_eq!(file.metadata()?.len(), 5 * cluster);
-    let mut counts = [0; 12];
-    file.read_exact_at(&mut counts, 2 * cluster)?;
-    assert_eq!(counts, [0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 0]);
+fn digest_distinguishes_size_offset_and_partial_last_chunk() -> io::Result<()> {
+    let root = td_fs::TempDir::new("disk-hash")?;
+    let path = root.join("disk");
+    let disk = File::create_new(&path)?;
+    let hash = || disk_digest(File::open(&path)?);
+    assert!(hash().is_err());
+    disk.set_len(131072)?;
+    let empty = hash()?;
+    disk.write_all_at(&[0; 65536], 0)?;
+    assert_eq!(empty, hash()?);
+    disk.write_all_at(b"x", 0)?;
+    let first = hash()?;
+    assert_ne!(first, empty);
+    disk.write_all_at(&[0], 0)?;
+    disk.write_all_at(b"x", 65536)?;
+    assert_ne!(first, hash()?);
+    disk.set_len(65536 + 512)?;
+    let tail = hash()?;
+    disk.write_all_at(b"y", 65536 + 511)?;
+    assert_ne!(tail, hash()?);
+    disk.set_len(65536)?;
+    assert_ne!(empty, hash()?);
     Ok(())
 }
-
-#[test]
-fn an_invalid_refcount_order_cannot_publish_an_overlay() -> io::Result<()> {
-    let dir = TempDir::new("vm-disk-header")?;
-    let base = dir.join("base");
-    let overlay = dir.join("overlay");
-    create_blank(&base, 512)?;
-    File::options()
-        .write(true)
-        .open(&base)?
-        .write_all_at(&7u32.to_be_bytes(), 96)?;
-    assert!(create_overlay(&overlay, &base).is_err());
-    assert!(!overlay.exists());
-    Ok(())
-}
-
-#[test]
-fn only_the_private_lock_function_calls_fcntl() {
-    let raw = include_str!("../src/disk_lock.rs");
-    let disk = include_str!("../src/disk.rs");
-    assert_eq!(
-        raw.trim()
-            .lines()
-            .map(str::trim)
-            .collect::<String>()
-            .bytes()
-            .fold(0xcbf29ce484222325u64, |h, b| (h ^ u64::from(b))
-                .wrapping_mul(0x100000001b3)),
-        LOCK_ABI
-    );
-    assert_eq!(raw.matches("unsafe").count(), 3);
-    assert!(raw.contains("fcntl(file.as_raw_fd(), cmd, &mut lock as *mut Flock)"));
-    assert!(disk.contains("disk_lock::template(&file)?"));
-    assert!(disk.contains("disk_lock::idle(&file)?"));
-    assert!(!disk.contains("unsafe"));
-}
-
-const LOCK_ABI: u64 = 0x9b3446e83f693965;

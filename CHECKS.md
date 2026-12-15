@@ -497,9 +497,8 @@ The evaluator's own tree, `recipes/src/bin/td-recipe-eval.rs` and
 change there runs the workspace legs and repository formatting, plus
 the legs of each standalone crate that names `recipes/src/bin` or
 `td_recipe_eval` (or may reach a recipe directory through fragments,
-as above) and that crate's reader closure. That crate is td-vm,
-whose boot-profile test includes evaluator checks. Recipe-checks still
-treats an evaluator path as a miss and lists every check.
+as above) and that crate's reader closure. No standalone crate currently
+reads that tree. Recipe-checks still treats an evaluator path as a miss and lists every check.
 
 # Image build parallelism
 

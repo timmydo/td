@@ -3,7 +3,7 @@
 ## Status and scope
 
 The first milestone is **import an existing clean td system image, create
-independent persistent instances, and open their QEMU desktops from a TUI**.
+independent persistent instances, and open their td-vmm desktops from a TUI**.
 Login reuse follows usable VM lifecycle, copy/paste, verified download reuse,
 and the development/Git workflow. It is not a prerequisite for creating or
 booting a VM.
@@ -22,85 +22,36 @@ sockets, and atomic settings updates. It owns the VM manager,
 Git dispatcher and account-authenticated registrar binaries. `td-review` is
 a separate review tool; their integration is ordinary Git branches. The VM
 TUI owns its terminal helpers in `src/term.rs`, with no source or Cargo
-dependency on the review tool. It imports
-the `./build-qcow` bundle format, verifies and privately copies the
-kernel, selector and disk, and creates one persistent qcow2 overlay per
-instance. `./build-qcow` exists only as this import source: a kernel,
-selector initramfs, uncompressed qcow2 disk and `SHA256SUMS`, with no
-launcher, until td-vm's graphical backend runs on td-vmm. The TUI offers
-import,
-create, open, template listing, bounded log-tail viewing, refresh, confirmed
-force-stop, and confirmed deletion. Equivalent CLI commands are available.
+dependency on the review tool.
 
-```text
-cargo build --release --manifest-path td-vm/Cargo.toml --bins
-td-vm/target/release/td-vm import current /path/to/dist/td-vm-x86-64
-td-vm/target/release/td-vm create worker-a current
-td-vm/target/release/td-vm create worker-b current
-td-vm/target/release/td-vm
+### Run a desktop
+
+On Linux x86-64 with KVM and a Wayland session, build the three host
+programs from the same checkout. From a clean source tree run
+
+```sh
+cargo build --release --frozen --manifest-path td-vm/Cargo.toml --bin td-vm
+cargo build --release --frozen --manifest-path td-vmm/Cargo.toml
+cargo build --release --frozen --manifest-path td-vmm-viewer/Cargo.toml
+export PATH="$PWD/td-vm/target/release:$PWD/td-vmm/target/release:$PWD/td-vmm-viewer/target/release:$PATH"
+./build-vm current
+td-vm create desk current 2 4096
+td-vm open desk
 ```
 
-Import an unused bundle from the existing image producer; importing a running
-or personalized disk is not template preparation. Import never builds the
-image. If no bundle exists, `./build-qcow` prepares one once. Later create/open
-operations reuse those bytes. `TD_VM_HOME` selects manager storage, defaulting
-to `~/.local/share/td-vm`; keep that directory at its original absolute path
-because overlays refer to their managed bases there.
+The last two numbers are vCPUs (1–8) and MiB of RAM (512–16384).
+The private root defaults to `~/.local/share/td-vm`. Set `TD_VM_HOME`
+consistently to override it. Use a private directory with no `..` path
+components. Its resolved path must fit in 57 bytes to leave room for
+the longest instance socket name. The build checks the destination
+with the manager before building the system. Names have 1–32 lowercase ASCII letters, digits
+or hyphens and cannot start with a hyphen. Use a fresh root when keeping
+legacy qcow2 data. The manager refuses to use or delete those disks and
+does no in-place conversion. Retain the old manager for access to them.
 
-Open defaults to GTK and automatic KVM/TCG selection. CLI options select
-`--display sdl`, `--accel kvm` (strict), or `--accel tcg`. KVM initialization
-failure falls through within QEMU's accelerator selection; unrelated errors
-are not retried. A successful QMP query records the actual accelerator.
-Existing windows are identified by their `td-vm: NAME` title; select one through
-the host desktop when Open finds an existing QEMU process. Window focusing is
-not implemented yet.
-
-The table's `live` state means a QEMU process exists, including a guest paused
-on a host disk I/O fault. `td-vm status NAME` or `h` in the TUI explicitly
-queries QEMU execution and disk I/O status. Opening an existing instance also
-shows that snapshot. Table refresh remains a local process/disk inspection;
-it does not contact every monitor or claim that a live process is executing.
-Status is read-only and does not create manager state. Monitor errors remain
-unavailable status, never permission to start another QEMU or delete its disk.
-
-`td-vm resume NAME` or `R` resumes `paused`, `io-error`, or `prelaunch` states.
-Resolve the reported fault first: `nospace` means a host backing-disk allocation
-failed, which is separate from free space inside the guest. Resume is explicit,
-serialized with other instance operations, and checks QEMU execution again
-after `cont`. An already running guest is unchanged; other execution states
-are refused. A successful snapshot does not prove a disk fault cannot recur.
-A paused VM retains its lifetime and disk locks throughout recovery. These
-backend controls use QMP; guest clipboard, artifact and power integration keep
-the td-owned protocol described below. See QEMU's
-[run-state schema](https://github.com/qemu/qemu/blob/master/qapi/run-state.json)
-and [block I/O schema](https://github.com/qemu/qemu/blob/master/qapi/block-core.json).
-
-A separate supervisor waits for each QEMU independently of TUI exit. The TUI
-reaps its completed supervisors through waiting threads. A slow template
-verification remains visibly starting and continues in the background; it
-does not turn a startup observation deadline into a failed launch. QEMU
-inherits the supervisor's lifetime lock on its unused stdin descriptor, so a
-supervisor exit cannot release that exclusion while QEMU lives. Operation
-locks serialize changes to one instance, QEMU's own disk lock remains in
-force, and a stopped disk must pass a writable lock probe before deletion.
-The manager writes sparse qcow2 v3 overlays for the ordinary standalone
-templates produced by import. Its 64 KiB clusters carry a refcount table,
-a refcount block and an empty L1 table sized for the template's exact
-capacity. The backing format and absolute path are explicit. Legacy
-formats use the existing qemu-img writer. Import still uses qemu-img
-to inspect and convert foreign bundle disks. Workspace creation and Git
-enrollment tests create native empty qcow2 bases.
-
-Before preparing a stopped workspace or deleting an instance, the
-manager holds both a Linux flock and a nonblocking open-file-description
-write lock covering the whole disk through the operation. The latter
-conflicts with QEMU's permission-byte locks. A template reader announces consistent-read permission, denies write
-and resize permissions and checks for conflicts using QEMU's permission
-bytes. Multiple read-only guests can share the base. The host-only disk library's
-fixed fcntl call and ABI are recorded in `unsafe/td-vm.md`.
-Imports prepare under individual staging leases outside the short catalog
-publication lock. Those leases are removed with their transient staging;
-reusable instance/template lock inodes remain stable. Referenced templates cannot be removed. Read-only CLI
+Imports and creates prepare under individual staging leases outside the
+short catalog publication lock. Removing staging also removes its lease.
+Reusable instance and template lock inodes remain stable. Read-only CLI
 listing does not create manager state or take catalog locks.
 
 The stock desktop supports per-instance Git keys, enrollment and explicit
@@ -114,24 +65,14 @@ td-owned clipboard, feed and workspace bridges require a matching updated
 system image. `stop NAME` or TUI S queues orderly guest poweroff;
 `stop NAME --force` or TUI X explicitly cuts power. Disk deletion requires `--yes` or
 typing the instance name in the TUI and reports unsubmitted work as unknown.
-The table reports allocated overlay space (`HOST MiB`) and virtual disk
-capacity (`CAP MiB`), rounded down to whole MiB. Allocation excludes the shared
-template and logs; capacity is the guest's block-device size, not filesystem
-size or free space. Refresh reads the qcow2 header without contacting QMP or
-taking a disk lock, so it also works while a VM runs. This read does not
-validate qcow2 allocation tables. Invalid or truncated headers make that row
-unavailable. The field layout follows the
-[qcow2 format](https://www.qemu.org/docs/master/interop/qcow2.html).
-Disk expansion, configurable free-space reserves, and on-disk log rotation
-remain outstanding.
-Log display reads bounded tails, but QEMU's retained serial log can grow.
+The table reports allocated disk space (`HOST MiB`) and logical capacity
+(`CAP MiB`) from file metadata. Neither measures guest free space.
+Disk expansion, configurable free-space reserves and on-disk log rotation
+remain outstanding. Log display reads bounded tails, but retained serial
+output can grow.
 
-The sections below specify the remaining complete workflow. Features described
-there are not implied by the lifecycle increment's successful launch.
-
-The host is Linux x86-64 with a graphical session. KVM is preferred; QEMU TCG
-software emulation is a supported fallback. The fallback changes performance,
-not which td image boots or which development features are available.
+The sections below also describe planned capabilities. A successful launch
+alone establishes neither provisioning nor account readiness.
 
 ## Headless KVM instances
 
@@ -181,14 +122,13 @@ Escape sequences in names, guest messages, and logs are rendered as text.
 | Action | Behavior |
 | --- | --- |
 | New | Choose name; use the configured repository, template, and resource defaults. |
-| Open / Enter | Boot a stopped instance in its own QEMU graphics window. For a running instance, identify its existing window and focus it where the host permits; never launch a second QEMU on its disk. |
-| Stop | Request an orderly guest shutdown and report completion. |
-| Restart | Request an orderly guest reboot within the same QEMU process. |
+| Open / Enter | Boot the desktop if stopped. Attach a viewer if needed or identify the existing window. |
+| Stop | Request orderly guest shutdown. |
 | Delete | Show the exact instance and its persistent data, then remove it only when stopped. |
 | Templates | Prepare/import a verified template, select the default, inspect references, or remove an unused template. |
 | Host integration | Show settings compatibility and account-link status; synchronize settings or reconnect an expired account. |
 | Logs | Inspect bounded boot/provisioning diagnostics without exposing credentials. |
-| Quit | Close the manager; leave running QEMU windows and their supervisors alive. |
+| Quit | Leave monitors, supervisors and viewers running. |
 
 Equivalent noninteractive subcommands use the same operations. Instance creation
 does not ask for an SSH identity, port, terminal emulator, or tmux session.
@@ -196,8 +136,10 @@ does not ask for an SSH identity, port, terminal emulator, or tmux session.
 ```mermaid
 flowchart LR
     TUI[Host td-vm TUI] --> Supervisor[Host instance supervisor]
-    Supervisor --> QEMU[QEMU graphics window]
-    QEMU --> Compositor[td-compositor]
+    Supervisor --> Monitor[td-vmm]
+    TUI --> Viewer[td-vmm-viewer]
+    Viewer <--> Monitor
+    Monitor --> Compositor[Guest td-compositor]
     Compositor --> Terminal[td-term]
     Terminal --> Agent[shell / td-agent]
     Host[Host settings and account adapter] --> Bridge[Private VM bridge]
@@ -209,60 +151,53 @@ flowchart LR
 The guest owns terminal rendering, scrollback, input, and application launch.
 td-vm does not relay terminal bytes or implement terminal multiplexing.
 
-## QEMU and window lifetime
+## Monitor and window lifetime
 
-Use a native QEMU GTK or SDL window with td's canonical virtual GPU, input,
-audio, boot kernel, selector, and deployment layout. Keep the display backend
-in the host profile; its absence is a specific host dependency error, not a
-reason to open a serial shell instead. Window titles include the instance name.
+The manager serializes operations on one instance and hands its exclusive
+run lock to a separate supervisor on stdin. The supervisor verifies the
+inherited inode and lock, starts the guest bridge and launches td-vmm with
+the same lifetime lease. The monitor locks the writable disk. Loss of the
+supervisor leaves the guest protected. Status, resume, viewer attachment
+and explicit force-stop use the monitor directly. Bridge operations need
+the supervisor and become available again on the next boot.
 
-Automatic acceleration tries KVM, including its actual initialization, then
-TCG if acceleration is unavailable. Use a CPU model supported by both modes
-and sufficient for the image's compiled CPU baseline; `-cpu host` cannot be
-carried blindly into TCG. Record the accelerator actually selected through
-QMP. The table says `Software (TCG)` when appropriate. An explicit `--accel
-tcg` is available for reproducible fallback tests; `--accel kvm` requests a
-strict diagnostic instead of fallback. Disk, display, and boot errors are
-reported as themselves, not retried as presumed KVM failures.
+The desktop uses ACPI, user networking, silent audio, a screen, keyboard,
+tablet and named VM port. KVM is required. Open waits for monitor control
+and device endpoints. A startup timeout leaves the run lease authoritative.
+Check status and logs before retrying. Both desktop and headless guests
+use the control and disk-full recovery protocol above.
 
-Closing the host TUI is independent of the VM. Native QEMU windows are not
-detachable viewers: minimizing a window keeps it running. Configure
-`window-close=off` on the supported GTK/SDL backends so the window-manager
-close button cannot accidentally cut power; use Stop or the guest's shutdown
-action. QEMU crashes or an explicit force-stop are unclean exits. Report them,
-retain the disk, and let the next boot perform normal filesystem recovery.
-No promise is made to reconstruct a live QEMU display after its process dies.
-QEMU documents accelerator fallback and these display controls in its
-[invocation reference](https://www.qemu.org/docs/master/system/invocation.html).
+`open NAME --headless` skips the window for a desktop. Ordinary Open
+starts td-vmm-viewer with the instance name in its title and its own
+per-instance lease. Closing the window or losing the host display leaves
+the guest running. Open again to attach. An early viewer failure is
+reported separately and does not cut power. Guest reset exits the monitor.
+Open again to start another boot. Only explicit force-stop asks the
+monitor to cut power.
 
-One small supervisor per running instance owns QEMU, QMP, and its guest bridge.
-It survives TUI exit and has a private reconnectable control socket. Restarting
-the TUI discovers these supervisors; it does not infer ownership from a process
-name. A supervisor failure must not start a replacement guest until the
-existing QEMU and disk lock are accounted for. Request orderly power actions
-through the guest helper, which invokes td-svc's existing fixed power
-operations. Force-stop is a distinct destructive action through QMP.
+## Templates and instances
 
-## Templates and isolated persistent state
+`./build-vm NAME` stages the verified system deployment, selector and a
+fresh Btrfs volume containing the clean checkout's release source. It
+checks the source revision again and runs this checkout's manager to
+install the private template. An existing name is never replaced.
 
-A reusable template starts from the existing clean `system-x86-64` deployment
-and `./build-qcow` bundle. Reuse its kernel, selector, deployment, and
-Btrfs/EROFS layout. Add missing development capabilities through that same
-image producer, rather than introducing a second distro image pipeline. No
-maintainer-operated image server or binary cache is introduced.
-Cold template preparation may require the full bootstrap build; show that as
-template preparation, never hide it inside every New operation.
+For a trusted offline source, `td-vm import NAME DIRECTORY` accepts
+`bzImage`, `selector-initramfs.cpio`, a sector-aligned raw
+`td-system.img` and `SHA256SUMS`. Checksums verify the copy. They cannot
+authenticate an untrusted source. The producer and managed templates use
+`TDVM-SHA256` with the same filenames and ordinary SHA-256 for boot files.
+The disk digest hashes the bytes `td-vm-sparse-v1` followed by NUL and the
+logical size, then the byte offset and contents of every nonzero 64 KiB
+chunk in order. The last chunk ends at EOF. Sizes and offsets are unsigned
+64-bit little-endian. The digest is independent of host hole layout.
 
-Import verifies consumed files against bundle checksums; the existing boot
-selector retains responsibility for deployment authentication. Checksums alone
-do not authenticate an untrusted image. The stock bundle is a valid desktop
-base without a development manifest. A later development-capability manifest
-records source revision, CLI versions, guest protocol version, and development
-capabilities; its absence prevents workspace/agent readiness, not desktop boot.
-Reject external qcow2 backing/data dependencies. Copy imported
-bytes into manager-owned storage before publishing an immutable template.
+Import verifies the staged copies and protects the files read-only before
+publication. Create holds the template lease while copying the raw disk
+to a new sparse file and checking its digest. Boot rechecks the kernel
+and selector. Referenced templates cannot be removed.
 
-Each instance has an independent qcow2 overlay, machine identity, home,
+Each instance has an independent raw disk, machine identity, home,
 repository clone, Git metadata, build outputs, store/cache writes, runtime
 sockets, and agent session history. Template identities and credentials must
 be absent. Do not turn a used instance into a template by merely deleting a
@@ -281,7 +216,7 @@ host-wide finite resources even though build locks are isolated.
 ## Add development capabilities to the existing image
 
 Use one standard system image, including its source-built development tools;
-there is no separate desktop/development profile. The common `./build-qcow`
+there is no separate desktop/development profile. The common `./build-vm`
 producer prepares the template once, and instances reuse that immutable
 base. Extend the existing system image where its capability checks identify
 a gap. These are requirements for development readiness, not prerequisites
@@ -320,22 +255,20 @@ retries do not erase work, rerun a clone over a modified checkout, or reset CLI 
 Subsequent boots reuse that state and report any required migration.
 
 Distinguish `Booting`, `Preparing workspace`, `Needs host attention`, and
-`Ready`. A successful QEMU spawn or a visible desktop alone is not Ready.
+`Ready`. A successful td-vmm spawn or a visible desktop alone is not Ready.
 In particular, toolchain checks and a provider-authentication probe must pass
 before displaying an agent as ready. Probes do not submit prompts or paid
 model requests merely to check login.
 
 The native-toolchain increment packs td's Rust/Cargo and td-link, its
 linker and the image's `cc`, into that standard image; it carries no C
-compiler. Newly published
-bundles have a 256 GiB sparse disk and Btrfs filesystem, shared by the signed
-deployment and private writable `@var` state. Untouched capacity consumes no
-host space; writes grow each instance's overlay. The bundle carries the disk
-as an uncompressed qcow2, which stores only allocated clusters. Boot/update
-fixtures retain their separate 14.375 GiB budget for
-three deployments with debug companions and application caches. Existing bundles and instances keep
-their original size; importing a new bundle does not resize them. This is
-working space, not a claim that every cold distribution build fits. The guest
+compiler. New templates have a 256 GiB sparse disk and Btrfs filesystem,
+shared by the signed deployment and private writable `@var` state. Each
+copy consumes host space for its nonzero chunks and later writes. Boot
+and update fixtures retain their separate 14.375 GiB budget for three
+deployments with debug companions and application caches. Existing
+instances keep their original size. A cold distribution build can still
+exhaust the available space. The guest
 workspace helper now pins private development-store placement; concurrent
 full-check capacity and the complete round trip remain to be accepted before
 reporting the repository workflow ready. The standard
@@ -344,7 +277,7 @@ Assigned VM CPUs come online at boot. The profiler observes kernel CPU
 notifications and restarts with a new baseline after a topology change,
 recording the affected capture's uncertainty instead of requiring a patched
 kernel with CPU hotplug disabled. CPU allocation in the manager still applies
-at boot; live QEMU CPU-device management is not implemented.
+at boot; live td-vmm CPU-device management is not implemented.
 The standard
 Rust toolchain also ships upstream's cargo-clippy and clippy-driver, with an
 offline clean/denied-lint/repaired recipe probe.
@@ -406,7 +339,7 @@ check alone does not prove private-store preparation or a complete build.
 ## Copy/paste before account linking
 
 Make ordinary text copy/paste work in both directions between the host desktop
-and td-term in the selected QEMU window. Treat this as a first-class development
+and td-term in the selected viewer window. Treat this as a first-class development
 capability. The compositor has a focus-scoped Wayland clipboard; td-term
 supports selection copy and bounded UTF-8 paste using Control+Shift+C/V,
 including application-requested bracketed paste. The td-owned host/guest transport uses the private VM bridge below.
@@ -414,14 +347,13 @@ including application-requested bracketed paste. The td-owned host/guest transpo
 Use the existing compositor clipboard and terminal PTY input paths. Preserve
 UTF-8, multiline text, selection ownership, and bracketed paste when the child
 requests it. Pasting inserts text; it must not add an Enter key to run it.
-Do not simulate characters with QMP keycodes or turn terminal escape sequences
+Do not simulate characters with synthetic keycodes or turn terminal escape sequences
 into an implicit host clipboard-write interface. Initial support is text;
 file drag/drop is a separate capability.
 
-The compositor owns the guest protocol; QEMU only carries bytes on the standard
-virtio-serial device. No QEMU guest agent, SPICE/vdagent protocol, QEMU clipboard
-extension, or QEMU patch participates. Explicit actions in the host manager
-select one instance. QEMU-window focus and clipboard shortcuts are not exposed
+The compositor owns the guest protocol. The monitor carries bytes on
+the standard virtio-serial device. Explicit actions in the host manager
+select one instance. Viewer focus and clipboard shortcuts are not exposed
 by this transport and are not claimed by this increment.
 
 In the TUI, `v` opens a bracketed-paste prompt in the host terminal. Paste with
@@ -479,7 +411,7 @@ locks, and writable caches on each instance's disk. Serving immutable download
 bytes does not make a shared writable filesystem part of the design.
 
 The existing building blocks are `td-feed ensure-serve`, its verified artifact
-store, and the `TD_FEED_BASE` fetch routing setting. With QEMU user networking,
+store, and the `TD_FEED_BASE` fetch routing setting. With td-vmm user networking,
 provision a guest-reachable endpoint for the host feed, such as
 `http://10.0.2.2:<port>` after testing the actual listener/network pairing. Do
 not copy a host `127.0.0.1` URL unchanged into a guest. Keep the listener local
@@ -490,7 +422,7 @@ port in each image.
 Run `td-feed ensure-serve` on the host to obtain its loopback port, then
 `td-vm feed NAME PORT` (or `f` in the TUI). The manager records only
 `http://10.0.2.2:PORT` and replays this idempotent configuration when the bridge
-becomes available, including after a reboot in the same QEMU process. If the
+becomes available, including after a new boot. If the
 guest does not acknowledge, the command reports the reason and returns failure;
 the desired configuration remains saved for a later supervisor retry.
 `td-vm feed NAME off` clears it. The compositor publishes the endpoint as
@@ -512,7 +444,7 @@ again, but takes the feed's word for which signed commit is current, so
 the feed decides freshness, not integrity. Only `td-app update` reads
 the endpoint; a present file that is not canonical fails the update
 rather than sending it to Flathub. A guest no bridge serves, such as a
-QEMU oracle, can be given the same endpoint on its kernel command line
+boot oracle, can be given the same endpoint on its kernel command line
 as `td.feed=http://10.0.2.2:PORT`: on a boot that also carries the
 autotest token, the deployment init writes it to a root-owned
 `/run/td-feed`, which td-app reads when the bridge's file is absent; a
@@ -662,8 +594,8 @@ entries, missing pins, mismatched hashes, interrupted transfers, and host feed
 restart. Corruption must fail verification rather than becoming a trusted
 artifact because it came from the host.
 
-Built-output reuse is separate from download reuse. The imported system image
-already shares its immutable deployment bytes through overlays. Any additional
+Built-output reuse is separate from download reuse. Each private disk has
+its own copy of the immutable deployment. Any additional
 binary substitution must use td's existing provenance/closure contract and
 retain foreign-payload marks; exposing the host's executable store as recipe
 inputs is not an artifact-cache optimization. This milestone does not require
@@ -736,10 +668,10 @@ still be necessary for a managed credential; no per-image repetition is planned.
 
 ## The host/guest bridge
 
-The initial bridge uses one named virtio-serial port, `org.td.vm.1`. QEMU
+The initial bridge uses one named virtio-serial port, `org.td.vm.1`. td-vmm
 connects it to a private Unix socket inside the instance directory. A separate
 supervisor control socket accepts local manager actions and serializes access
-to that carrier. The carrier and QMP are separate sockets. Only the supervisor
+to that carrier. The carrier and monitor control are separate sockets. Only the supervisor
 speaks to the guest; restarting the TUI reconnects to the supervisor.
 
 The standard image kernel builds `CONFIG_VIRTIO_CONSOLE=y`. At boot td-seatd
@@ -751,10 +683,8 @@ bounded worker. Missing or invalid bridge devices do not prevent compositor
 startup. Seat assignment removes a stale record when the named port is absent;
 a changed assignment is refused before ownership of a replacement is granted.
 Stock boots without this named device have no bridge. Hot
-unplug does not authorize opening another device. A new bridge-capable bundle
-comes from the existing `build-qcow` producer and can be imported once and
-reused for every new instance; an older template still boots its desktop but
-cannot acquire the new capabilities without an image update.
+unplug does not authorize opening another device. Build a bridge-capable
+template once with `./build-vm` and reuse it for new instances.
 
 The implemented vocabulary is `snapshot`, `put`, `get`, `feed`, `git-key`,
 `workspace`, `ok`, and `error`.
@@ -783,7 +713,7 @@ the ordinary cancellation and focused-offer paths. Transport errors are not
 permission to replay clipboard actions; configuration retries are idempotent.
 Idle loops back off to 100 ms. Saved feed configuration is replayed every two
 seconds with a 500 ms budget, including an explicit `off`, so it survives a
-guest reboot inside the same QEMU process. An unchanged guest file is not
+guest reboot. An unchanged guest file is not
 rewritten. The initial protocol has no asynchronous guest-reboot notification.
 The host does not accept unsolicited guest requests, paths, commands or URLs.
 
@@ -793,10 +723,10 @@ and power operations need
 separate fixed-purpose guest endpoints and their own reviewed authority; the
 current worker does not implement them. Git uses ordinary outbound SSH to the
 host; neither an SSH daemon in the guest nor a host-to-guest port-forward is
-required. Interactive sessions use the QEMU window, with no shared writable
+required. Interactive sessions use the viewer window, with no shared writable
 filesystem or tmux.
 
-The host binds identity to the socket/QEMU pair it launched, not to an instance
+The host binds identity to the socket/td-vmm pair it launched, not to an instance
 name supplied by the guest. A versioned, bounded protocol carries fixed requests
 for provisioning/status, selected settings generations, selected provider
 credentials, Git public-key enrollment/branch reservations, and power operations.
@@ -808,9 +738,9 @@ user/application-scoped endpoints. Credentials reach the intended CLI through
 its declared launch/credential interface, using volatile storage or descriptors
 where supported. A file backend requiring persistence needs an explicit
 per-instance credential-storage decision. No credentials belong in a template,
-repo, seed manifest, QEMU argv, serial log, or TUI output. Do not send them via
+repo, seed manifest, td-vmm argv, serial log, or TUI output. Do not send them via
 synthetic keystrokes or the clipboard. A required environment variable is set
-only at the final CLI launch boundary, not on QEMU or the whole desktop.
+only at the final CLI launch boundary, not on td-vmm or the whole desktop.
 
 A running guest receiving a bearer credential can use that identity. VM
 isolation does not confine the provider account or protect it from guest root.
@@ -931,7 +861,7 @@ known_hosts and an SSH profile selecting the instance key, `IdentitiesOnly`,
 strict host-key checking, and no agent forwarding. Obtain that host key through
 the trusted host setup/provisioning path, not an unauthenticated first network
 connection. A host-key change requires updating the trusted profile. The SSH
-address must work from QEMU's configured network; a LAN address can serve other
+address must work from td-vmm's configured network; a LAN address can serve other
 machines too. No inbound guest SSH listener is part of this arrangement.
 
 Deleting or revoking an instance removes its registry key and stops accepting
@@ -1119,7 +1049,7 @@ renamed under the existing catalog and instance locks, then the instance
 directory is synced. A failure of that last sync reports an error even if
 the new record is already visible. Interrupted temporary files are reclaimed
 only under those same locks. New-instance records travel inside the existing
-private creation staging directory and are published with the overlay.
+private creation staging directory and are published with the raw disk.
 
 The snapshot is immutable. Repeating prepare with the same branch returns
 the saved identity/profile even when the manager default changed or vanished;
@@ -1446,8 +1376,8 @@ implementation landings; this proposal does not relax them.
 
 ## Implementation sequence and acceptance
 
-1. **Create/open from the existing image.** Import a clean existing bundle;
-   implement the TUI, independent overlays, QEMU windows, KVM/TCG behavior,
+1. **Create/open from the existing image.** Install a clean template and
+   implement the TUI, independent disks, Wayland windows, KVM startup,
    lifetime recovery, and safe deletion. Boot two desktops from the same base
    without image preparation on each create. Keep remaining capabilities
    visibly pending. The host lifecycle increment above starts this milestone.
@@ -1490,12 +1420,11 @@ Required evidence includes:
   expiry/refresh, host CLI activity, account
   change, host-adapter restart, guest reboot, and deletion of a sibling VM.
   A stale snapshot cannot overwrite the host's newer login state.
-- KVM and forced TCG boot the same image. Missing and permission-denied KVM
-  select TCG automatically; unrelated boot failures remain clear diagnostics.
-- Keyboard input, paste, cursor movement, resize, focus, and interactive agent
-  redraw are verified in the real QEMU desktop, not just a serial smoke test.
-- TUI exit/restart preserves running windows; duplicate opens do not duplicate
-  QEMU. Orderly stop/reboot preserves work; force-stop is visibly unclean.
+- Missing or permission-denied KVM yields clear diagnostics.
+- Verify keyboard input, paste, cursor movement, resize, focus and interactive
+  agent redraw in a real guest desktop.
+- TUI exit and restart preserve running windows. Duplicate opens retain
+  one monitor. Orderly stop preserves work. Force-stop can lose work.
 - Failed provisioning retries safely; bad manifests, full disks, interrupted
   creation, stale process records, and busy disk deletion preserve other data.
 - Templates and exported diagnostics contain no linked credentials or host
@@ -1503,11 +1432,9 @@ Required evidence includes:
   commands, modify another instance, or change the configured origin mapping.
 
 The integration tier runs the native lifecycle on hardware KVM and runs
-the workspace and enrollment cases using td's own disk tools. The
-graphical backend also has an opt-in KVM compatibility test for qcow2
-overlay isolation, paused-guest status, resume and duplicate opens.
-On a host with QEMU, run it with
-`cargo test --manifest-path td-vm/Cargo.toml --bin td-vm -- --ignored graphical_integration_`.
+workspace and enrollment cases using td's own disk tools. The desktop
+case exercises repeated opens, failure to attach a viewer, live deletion
+refusal, resume and force-stop without requiring a Wayland session.
 
 Host lifecycle tests alone do not prove these guest behaviors. Keep the design
 and implementation status explicit until this evidence exists.
@@ -1748,7 +1675,7 @@ The compositor invalidates any clipboard lease and atomically replaces its
 volatile `vm-poweroff` request with exactly `TDVM-POWEROFF-1\n`. The reply
 `poweroff queued` acknowledges publication only. It does not claim supervisor
 acceptance, service exit, successful unmount, or durable user writes. Status
-observes QEMU exit separately. Clipboard sharing and keyboard focus do not
+observes td-vmm exit separately. Clipboard sharing and keyboard focus do not
 gate this lifecycle operation; public Wayland and control clients cannot send
 it. The protocol accepts no action name, executable, path, or argument.
 
@@ -1757,9 +1684,9 @@ request. Its identity, endpoint ownership checks and bounded supervisor
 handoff are specified in [the guest helper design](../td-vm-guest/DESIGN.md).
 The ordinary identity/clone helper remains unprivileged. The existing td-svc
 poweroff path stops services, runs the standard shutdown teardown, then
-powers off. No QMP power command, keyboard shortcut or guest login is used.
-A missing bridge/helper, refused handoff or timeout never falls back to QMP
-quit. Repeating Stop republishes the request for explicit retry; X/`--force`
+powers off. No keyboard shortcut or guest login is used. A missing
+bridge/helper, refused handoff or timeout never falls back to a power
+cut. Repeating Stop republishes the request for explicit retry. X/`--force`
 remains a distinct power cut. Templates predating this helper must be updated
 before orderly Stop is available. The standard-image proof must write without
 an explicit guest sync, stop through this route, require the teardown marker,
@@ -1768,7 +1695,7 @@ then reopen and verify the write and the sibling VM's continued operation.
 
 ## Automatic workspace provisioning on Open
 
-For an instance with a saved workspace plan, each QEMU supervisor attempts
+For an instance with a saved workspace plan, each td-vmm supervisor attempts
 provisioning automatically. It waits for the guest-generated public key, uses
 exactly the explicit enrollment/retention path, ensures the private clone and
 worktree, then submits the fixed task-terminal request. Instances without a
@@ -1778,23 +1705,23 @@ cancel provisioning. Opening an already running instance identifies its window;
 it does not start another provisioning attempt or terminal.
 
 A worker thread advances one step at a time while the main supervisor reaps
-its owned QEMU independently. Individual operations use the existing instance
+its owned td-vmm independently. Individual operations use the existing instance
 lock; contention defers the attempt without changing its phase. Enrollment
 holds that same lock through clone-plan construction. Waiting between attempts
 holds no operation lock. Each Git profile/registrar subprocess has a fifteen-
 second deadline covering connection, bounded output, and observed exit; timeout
 kills and reaps that recorded child and leaves uncertain mutations recoverable. No global
-catalog lock spans enrollment or cloning. The QEMU lifetime lock still excludes
+catalog lock spans enrollment or cloning. The td-vmm lifetime lock still excludes
 deletion throughout. Registrar subprocesses retain the operation lock even if
-the supervisor dies. The worker retains a clone of the QEMU lifetime lease while any step remains
-in flight; cancellation does not delay reaping QEMU or release that exclusion
-early. After reaping QEMU, the supervisor cancels the worker, closes its bridge and
+the supervisor dies. The worker retains a clone of the td-vmm lifetime lease while any step remains
+in flight; cancellation does not delay reaping td-vmm or release that exclusion
+early. After reaping td-vmm, the supervisor cancels the worker, closes its bridge and
 joins the worker before exiting. An in-flight bounded profile capture therefore
 keeps its deadline and child cleanup owner through ordinary VM shutdown. The
 instance can remain finishing shutdown while those bounded calls return; hard
 supervisor death retains the existing orphan-client exclusion limitation.
-There is no separate provisioning process to survive the QEMU supervisor. Loss of the supervisor still requires the existing
-QEMU-lifetime recovery; another Open cannot launch a second VM.
+There is no separate provisioning process to survive the td-vmm supervisor. Loss of the supervisor still requires the existing
+td-vmm-lifetime recovery; another Open cannot launch a second VM.
 
 The new revision-zero `workspace-ensure` operation carries the exact same public
 plan. It publishes a missing or changed request, but preserves a matching safe
@@ -1834,7 +1761,7 @@ request.
 The supervisor atomically saves bounded progress observations in its private
 `provisioning` file and logs changes. `workspace show` / TUI w displays the last
 Open observation, explicitly separate from live guest state and durable
-registration. Starting a new QEMU clears the previous observation. Manual
+registration. Starting a new monitor clears the previous observation. Manual
 recovery can supersede it; it is neither continuous workspace inspection nor a
 claim that a queued terminal mapped successfully or that a private build
 completed or agent login is ready.

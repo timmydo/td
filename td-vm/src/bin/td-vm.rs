@@ -2,26 +2,22 @@
 
 use std::env;
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
-use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-#[allow(dead_code)]
-#[path = "../../../engine/src/sha256.rs"]
-mod sha256;
+use td_vm::{
+    sha256,
+    template::{self, IMAGE, INITRD, KERNEL, MANIFEST},
+};
 
 #[allow(dead_code)]
 #[path = "../term.rs"]
 mod term;
-
-#[allow(dead_code)]
-#[path = "../../../engine/src/json.rs"]
-mod json;
 
 #[path = "../vm_bridge.rs"]
 mod vm_bridge;
@@ -45,11 +41,11 @@ mod vm_workspace;
 type Result<T> = std::result::Result<T, String>;
 const TABLE_HEADER: &str = "NAME                             STATE    ACCEL    TEMPLATE         CPU RAM MiB HOST MiB  CAP MiB";
 const DISK_LEGEND: &str =
-    "HOST: allocated overlay; CAP: virtual capacity. Neither is guest free space.";
+    "HOST: allocated disk; CAP: virtual capacity. Neither is guest free space.";
 const HELP: &str = "td-vm: manage persistent graphical td instances
 
   td-vm                              open the TUI
-  td-vm import TEMPLATE BUNDLE        verify and copy an existing clean bundle
+  td-vm import TEMPLATE DIRECTORY     verify and copy a raw template
   td-vm templates
   td-vm remove-template TEMPLATE
   td-vm create-native NAME RAW_IMAGE     create a private copy for a headless KVM guest
@@ -57,9 +53,9 @@ const HELP: &str = "td-vm: manage persistent graphical td instances
   td-vm create NAME TEMPLATE [CPUS MEMORY_MIB]
   td-vm create NAME TEMPLATE --branch BRANCH [CPUS MEMORY_MIB]
   td-vm list
-  td-vm status NAME                  inspect guest execution and QEMU disk I/O state
+  td-vm status NAME                  inspect guest execution and host space faults
   td-vm resume NAME                  resume a suspended or paused guest
-  td-vm open NAME [--accel auto|kvm|tcg] [--display gtk|sdl]
+  td-vm open NAME [--headless]         boot or reattach the Wayland viewer
   td-vm stop NAME                     request orderly guest poweroff
   td-vm stop NAME --force             cut power (guest work may be lost)
   td-vm delete NAME --yes             delete a stopped instance and its work
@@ -80,8 +76,9 @@ const HELP: &str = "td-vm: manage persistent graphical td instances
   td-vm workspace clone NAME          provision its private guest clone and worktree
   td-vm workspace terminal NAME       open a terminal in its prepared task worktree
 
-TD_VM_HOME defaults to ~/.local/share/td-vm. Graphical launch requires host QEMU. Native launch uses td-vmm on PATH. Bundle import requires qemu-img.
-Reuse dist/td-vm-x86-64 from ./build-qcow; no image rebuild on create/open.
+TD_VM_HOME defaults to ~/.local/share/td-vm. Launch requires KVM and td-vmm on PATH.
+Use ./build-vm NAME to install a template from a clean checkout.
+Open uses td-vmm-viewer on PATH unless --headless is given.
 Clipboard and feed actions require a bridge-capable system image. Workspace
 automatic provisioning on Open uses the updated image. Shut down from inside td;
 Stop requests guest poweroff; --force explicitly cuts power.";
@@ -168,7 +165,13 @@ fn run(admission: td_alloc::Budget, args: impl Iterator<Item = String>) -> Resul
         ["run-native", value, kernel, initrd, line] => {
             manager.run_native(value, kernel, initrd, line)
         }
-        ["import", name, bundle] => manager.import(name, Path::new(bundle)),
+        ["_prepare-home"] => io(
+            td_fs::check_private_socket_parent(
+                &manager.path(&manager.root, &["instances", "ctl"])?,
+            ),
+            "check VM socket directory",
+        ),
+        ["import", name, directory] => manager.import(name, Path::new(directory)),
         ["workspace", "prepare", name, branch] => {
             println!(
                 "{}",
@@ -222,11 +225,9 @@ fn run(admission: td_alloc::Budget, args: impl Iterator<Item = String>) -> Resul
             println!("{}", term::scrub_lines(&manager.resume(name)?));
             Ok(())
         }
-        ["open" | "start", name, options @ ..] => manager.start(name, Launch::parse(options)?),
-        ["_supervise", name, accel, display] => manager.supervise(
-            name,
-            Launch::parse(&["--accel", accel, "--display", display])?,
-        ),
+        ["open" | "start", name] => manager.start(name, true),
+        ["open" | "start", name, "--headless"] => manager.start(name, false),
+        ["_supervise", name] => manager.supervise(name),
         ["stop", name] => {
             println!("{}", manager.poweroff(name)?);
             Ok(())
@@ -268,13 +269,7 @@ fn run(admission: td_alloc::Budget, args: impl Iterator<Item = String>) -> Resul
 }
 
 fn name(value: &str) -> Result<&str> {
-    if value.is_empty()
-        || value.len() > 32
-        || !value
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        || value.starts_with('-')
-    {
+    if !template::valid_name(value) {
         return Err("names must be 1–32 lowercase letters, digits or hyphens, starting with a letter or digit".into());
     }
     Ok(value)
@@ -301,22 +296,6 @@ fn metadata_file(path: &Path) -> Result<File> {
         return Err(format!("{} must be a regular file", path.display()));
     }
     File::open(path).map_err(|e| format!("open {}: {e}", path.display()))
-}
-
-fn fixed_metadata<'a>(path: &Path, buffer: &'a mut [u8; METADATA_LIMIT + 1]) -> Result<&'a str> {
-    let file = metadata_file(path)?;
-    let n = io(
-        std::io::copy(
-            &mut file.take(buffer.len() as u64),
-            &mut buffer.as_mut_slice(),
-        ),
-        "read metadata",
-    )? as usize;
-    if n > METADATA_LIMIT {
-        return Err("metadata exceeds 64 KiB".into());
-    }
-    std::str::from_utf8(buffer.get(..n).ok_or("invalid metadata read")?)
-        .map_err(|_| "metadata is not UTF-8".into())
 }
 
 fn text(admission: &impl td_alloc::Reservations, path: &Path) -> Result<String> {
@@ -382,174 +361,77 @@ fn check_private_dir(path: &Path) -> Result<()> {
     td_fs::check_private_dir(path).map_err(|e| e.to_string())
 }
 
-fn command(command: &mut Command) -> Result<()> {
-    let status = io(
-        command.status(),
-        &format!("start {:?}", command.get_program()),
-    )?;
-    if !status.success() {
-        return Err(format!("{:?} exited {status}", command.get_program()));
-    }
-    Ok(())
-}
-
 struct Manager {
     admission: td_alloc::Budget,
     root: PathBuf,
 }
 
-fn stage_bundle(
-    admission: &impl td_alloc::Reservations,
-    bundle: &Path,
-    scratch: &Path,
-) -> Result<(&'static str, &'static str)> {
-    let (disk, format) = match (
-        bundle.join("td-system.qcow2").is_file(),
-        bundle.join("td-system.img").is_file(),
-    ) {
-        (true, false) => ("td-system.qcow2", "qcow2"),
-        (false, true) => ("td-system.img", "raw"),
-        _ => {
-            return Err(
-                "bundle must contain exactly one of td-system.qcow2 or td-system.img".into(),
-            )
-        }
-    };
-    let manifest = text(admission, &bundle.join("SHA256SUMS"))?;
-    for file in ["bzImage", "selector-initramfs.cpio", disk] {
-        if !io(
-            fs::symlink_metadata(bundle.join(file)),
-            "inspect bundle artifact",
-        )?
-        .is_file()
-        {
-            return Err(format!("bundle artifact {file} must be a regular file"));
-        }
-        let mut rows = manifest
-            .lines()
-            .filter_map(|line| line.split_once("  "))
-            .filter(|(_, name)| *name == file);
-        let (expected, _) = rows
-            .next()
-            .ok_or_else(|| format!("SHA256SUMS omits {file}"))?;
-        if rows.next().is_some()
-            || expected.len() != 64
-            || !expected
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
-            return Err(format!(
-                "SHA256SUMS has a duplicate or malformed digest for {file}"
-            ));
-        }
-        println!("copying and verifying {file}...");
-        let staged = scratch.join(file);
-        io(fs::copy(bundle.join(file), &staged), "copy bundle artifact")?;
-        if io(
-            sha256::sha256_file(&staged),
-            "verify staged bundle artifact",
-        )? != expected
-        {
-            return Err(format!("bundle checksum mismatch for {file}"));
-        }
+fn refuse_legacy(dir: &Path, file: &str) -> Result<()> {
+    match fs::symlink_metadata(dir.join(file)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => io(Err(e), "inspect old disk"),
+        Ok(_) => Err("legacy qcow2 disk retained. Use the previous manager for that data and a fresh TD_VM_HOME for raw disks".into()),
     }
-    if format == "qcow2" {
-        let info = io(
-            Command::new("qemu-img")
-                .args(["info", "--output=json", "-f", "qcow2"])
-                .arg(scratch.join(disk))
-                .output(),
-            "inspect staged qcow2",
-        )?;
-        if !info.status.success() {
-            return Err(format!(
-                "qemu-img rejected staged disk: {}",
-                String::from_utf8_lossy(&info.stderr)
-            ));
-        }
-        let info = String::from_utf8_lossy(&info.stdout);
-        if info.contains("\"backing-filename\"") || info.contains("\"data-file\"") {
-            return Err("bundle disk must be self-contained; external backing/data files are not covered by SHA256SUMS".into());
-        }
-    }
-    Ok((disk, format))
 }
 
-fn verify_template(admission: &impl td_alloc::Reservations, base: &Path) -> Result<()> {
-    let manifest = text(admission, &base.join("SHA256SUMS"))?;
-    for file in ["bzImage", "selector-initramfs.cpio", "disk.qcow2"] {
-        let path = base.join(file);
-        if !io(fs::symlink_metadata(&path), "inspect template")?.is_file() {
-            return Err(format!("template {file} must be a regular file"));
-        }
-        let digest = io(sha256::sha256_file(&path), "verify template")?;
-        if manifest
-            .lines()
-            .filter(|line| *line == format!("{digest}  {file}"))
-            .count()
-            != 1
-        {
-            return Err(format!(
-                "template checksum mismatch: {file}; import a clean bundle under a new name"
-            ));
-        }
+fn verify_digest(manifest: &str, file: &str, actual: &str) -> Result<()> {
+    let mut matches = manifest
+        .lines()
+        .filter_map(|line| line.split_once("  "))
+        .filter(|(_, name)| *name == file);
+    let (expected, _) = matches
+        .next()
+        .ok_or_else(|| format!("manifest omits {file}"))?;
+    if matches.next().is_some() {
+        return Err(format!("duplicate digest for {file}"));
+    }
+    if expected != actual {
+        return Err(format!("template checksum mismatch for {file}"));
     }
     Ok(())
 }
 
-// Read only the stable header fields, including while QEMU owns the disk.
-// This is capacity reporting, not validation of the image's allocation tables.
-fn disk_usage(path: &Path) -> Result<(u64, u64)> {
-    if !io(fs::symlink_metadata(path), "inspect disk")?.is_file() {
-        return Err("disk must be a regular qcow2 file".into());
-    }
-    // Linux O_NOFOLLOW | O_NONBLOCK: replacement cannot follow a link or
-    // block on a FIFO before the opened-file type check.
-    let mut file = io(
-        OpenOptions::new()
-            .read(true)
-            .custom_flags(0x20000 | 0x800)
-            .open(path),
-        "open disk header",
+fn image_hash(path: &Path) -> Result<String> {
+    let digest = io(
+        template::disk_digest(metadata_file(path)?),
+        "fingerprint raw disk",
     )?;
-    let metadata = io(file.metadata(), "inspect opened disk")?;
-    if !metadata.is_file() {
-        return Err("disk must be a regular qcow2 file".into());
+    Ok(sha256::to_base16(&digest))
+}
+
+fn boot_hash(path: &Path) -> Result<String> {
+    io(
+        sha256::sha256_reader(metadata_file(path)?),
+        "verify boot payload",
+    )
+}
+
+fn verify_boot(admission: &impl td_alloc::Reservations, base: &Path) -> Result<()> {
+    let manifest = text(admission, &manager_path(admission, base, &[MANIFEST])?)?;
+    for file in [KERNEL, INITRD] {
+        let path = manager_path(admission, base, &[file])?;
+        verify_digest(&manifest, file, &boot_hash(&path)?)?;
     }
-    let mut header = [0u8; 104];
-    let prefix = header.get_mut(..72).ok_or("invalid disk header buffer")?;
-    io(file.read_exact(prefix), "read qcow2 header")?;
-    if header.get(..4) != Some(b"QFI\xfb") {
-        return Err("disk has no qcow2 header".into());
+    Ok(())
+}
+
+fn private_log(path: &Path, append: bool) -> Result<File> {
+    let file = io(
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .custom_flags(0x20000 | 0x800)
+            .mode(0o600)
+            .open(path),
+        "open VM log",
+    )?;
+    if !io(file.metadata(), "inspect VM log")?.is_file() {
+        return Err("expected a regular VM log file".into());
     }
-    let word = |bytes: Option<&[u8]>| -> Result<u32> {
-        Ok(u32::from_be_bytes(
-            bytes
-                .and_then(|bytes| bytes.try_into().ok())
-                .ok_or("short qcow2 field")?,
-        ))
-    };
-    match word(header.get(4..8))? {
-        2 => {}
-        3 => {
-            io(
-                file.read_exact(header.get_mut(72..).ok_or("invalid disk header buffer")?),
-                "read qcow2 v3 header",
-            )?;
-            let length = u64::from(word(header.get(100..104))?);
-            if length < 104 || length % 8 != 0 || length > metadata.len() {
-                return Err("invalid qcow2 header length".into());
-            }
-        }
-        _ => return Err("unsupported qcow2 version".into()),
+    if !append {
+        io(file.set_len(0), "reset VM log")?;
     }
-    let capacity = u64::from_be_bytes(
-        header
-            .get(24..32)
-            .and_then(|bytes| bytes.try_into().ok())
-            .ok_or("short qcow2 capacity")?,
-    );
-    Ok((metadata.blocks() / 2048, capacity / (1024 * 1024)))
+    Ok(file)
 }
 
 fn lock_file(path: &Path, key: &str, retry: bool) -> Result<File> {
@@ -689,7 +571,7 @@ impl Manager {
         path_text(&root)?;
         // Linux sockaddr_un has room for 107 pathname bytes plus its NUL.
         if root.as_os_str().len() + "/instances/".len() + 32 + "/bridge".len() > 107 {
-            return Err("TD_VM_HOME is too long for QEMU Unix sockets; use a shorter path".into());
+            return Err("TD_VM_HOME is too long for Unix sockets; use a shorter path".into());
         }
         let manager = Self { admission, root };
         for path in [
@@ -824,6 +706,7 @@ impl Manager {
     fn instance(&self, value: &str) -> Result<PathBuf> {
         let dir = self.path(&self.root, &["instances", name(value)?])?;
         check_private_dir(&dir)?;
+        refuse_legacy(&dir, "disk.qcow2")?;
         Ok(dir)
     }
 
@@ -983,45 +866,74 @@ impl Manager {
     fn template(&self, value: &str) -> Result<PathBuf> {
         let dir = self.root.join("templates").join(name(value)?);
         check_private_dir(&dir)?;
+        refuse_legacy(&dir, "disk.qcow2")?;
         Ok(dir)
     }
 
-    fn import(&self, value: &str, bundle: &Path) -> Result<()> {
+    fn import(&self, value: &str, source: &Path) -> Result<()> {
         name(value)?;
-        let _template = self.lock(&format!("template-{value}"))?;
-        let dir = self.root.join("templates").join(value);
-        if dir.exists() {
-            return Err("template already exists; import a new name for a new version".into());
+        let _template = self.lock(&self.render(format_args!("template-{value}"))?)?;
+        let dir = self.path(&self.root, &["templates", value])?;
+        if io(dir.try_exists(), "inspect template destination")? {
+            return Err("template already exists. Use a new name for a new version".into());
         }
+        refuse_legacy(source, "td-system.qcow2")?;
+        let sparse = io(source.join(MANIFEST).try_exists(), "inspect disk manifest")?;
+        let sums = source.join("SHA256SUMS");
+        if sparse && io(sums.try_exists(), "inspect checksums")? {
+            return Err("ambiguous template manifests".into());
+        }
+        let manifest = text(
+            &self.admission,
+            &source.join(if sparse { MANIFEST } else { "SHA256SUMS" }),
+        )?;
         let (scratch, lease, _staging) = self.staging("import")?;
         let result = (|| {
-            let (disk, format) = stage_bundle(&self.admission, bundle, &scratch)?;
-            println!("preparing managed qcow2 base...");
-            command(
-                Command::new("qemu-img")
-                    .args(["convert", "-p", "-f", format, "-O", "qcow2"])
-                    .arg(scratch.join(disk))
-                    .arg(scratch.join("disk.qcow2")),
-            )?;
+            let mut boot = String::new();
+            for file in [KERNEL, INITRD] {
+                let dest = self.path(&scratch, &[file])?;
+                let mut input = metadata_file(&source.join(file))?;
+                let mut output = io(File::create_new(&dest), "stage boot file")?;
+                io(std::io::copy(&mut input, &mut output), "copy boot file")?;
+                io(output.sync_all(), "sync boot file")?;
+                let hash = boot_hash(&dest)?;
+                verify_digest(&manifest, file, &hash)?;
+                let line = self.render(format_args!("{hash}  {file}\n"))?;
+                td_alloc::push_str_in(&self.admission, &mut boot, &line)
+                    .map_err(|_| String::new())?;
+            }
+            println!("Copying and verifying the raw template...");
+            let disk = self.path(&scratch, &["disk.raw"])?;
             io(
-                fs::remove_file(scratch.join(disk)),
-                "remove staged source disk",
+                td_vm::disk::copy_raw(&source.join(IMAGE), &disk),
+                "copy template disk",
             )?;
-            let mut manifest = String::new();
-            for file in ["bzImage", "selector-initramfs.cpio", "disk.qcow2"] {
-                let path = scratch.join(file);
-                println!("recording immutable checksum for {file}...");
-                let hash = io(sha256::sha256_file(&path), "hash managed template")?;
-                manifest.push_str(&format!("{hash}  {file}\n"));
-                let mut permissions =
-                    io(fs::metadata(&path), "inspect template file")?.permissions();
-                permissions.set_readonly(true);
+            let mut magic = [0; 4];
+            io(
+                metadata_file(&disk)?.read_exact(&mut magic),
+                "read disk header",
+            )?;
+            if &magic == b"QFI\xfb" {
+                return Err("expected a raw image, found qcow2".into());
+            }
+            let hash = image_hash(&disk)?;
+            if sparse {
+                verify_digest(&manifest, IMAGE, &hash)?;
+            } else {
+                verify_digest(&manifest, IMAGE, &boot_hash(&disk)?)?;
+            }
+            let record = self.render(format_args!("{boot}{hash}  {IMAGE}\n"))?;
+            write_new(&self.path(&scratch, &[MANIFEST])?, record.as_bytes())?;
+            for file in [KERNEL, INITRD, "disk.raw", MANIFEST] {
+                use std::os::unix::fs::PermissionsExt;
                 io(
-                    fs::set_permissions(&path, permissions),
-                    "make template read-only",
+                    fs::set_permissions(
+                        self.path(&scratch, &[file])?,
+                        fs::Permissions::from_mode(0o400),
+                    ),
+                    "protect template",
                 )?;
             }
-            write_new(&scratch.join("SHA256SUMS"), manifest.as_bytes())?;
             let _catalog = self.lock("catalog")?;
             io(fs::remove_file(&lease), "remove published staging lease")?;
             io(fs::rename(&scratch, &dir), "publish template")?;
@@ -1084,29 +996,28 @@ impl Manager {
         };
         let config = Config {
             template: Some(name(template)?.into()),
-            cpus: number(cpus, 1, 256, "vCPUs")?,
-            memory: number(memory, 512, 1048576, "memory MiB")?,
+            cpus: number(cpus, 1, 8, "vCPUs")?,
+            memory: number(memory, 512, 16384, "memory MiB")?,
         };
+        // Pin this template through publication without blocking unrelated
+        // catalog operations during the sparse scan.
+        let _template = self.lock(&self.render(format_args!("template-{template}"))?)?;
+        let base = self.template(template)?;
         self.publish_instance(
             value,
-            |_| Ok(()),
             |scratch| {
-                let base = self.template(template)?;
+                verify_boot(&self.admission, &base)?;
+                let manifest = text(&self.admission, &self.path(&base, &[MANIFEST])?)?;
+                let disk = self.path(scratch, &["disk.raw"])?;
+                io(
+                    td_vm::disk::copy_raw(&self.path(&base, &["disk.raw"])?, &disk),
+                    "copy template disk",
+                )?;
+                verify_digest(&manifest, IMAGE, &image_hash(&disk)?)
+            },
+            |scratch| {
                 if let Some(workspace) = &workspace {
                     self.check_workspace(value, workspace)?;
-                }
-                let disk = scratch.join("disk.qcow2");
-                let backing = base.join("disk.qcow2");
-                match td_vm::disk::create_overlay(&disk, &backing) {
-                    Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
-                        command(
-                            Command::new("qemu-img")
-                                .args(["create", "-f", "qcow2", "-F", "qcow2", "-b"])
-                                .arg(backing)
-                                .arg(disk),
-                        )?;
-                    }
-                    result => io(result, "create qcow2 overlay")?,
                 }
                 config.write(scratch)?;
                 if let Some(workspace) = &workspace {
@@ -1200,10 +1111,10 @@ impl Manager {
             false,
         )
         .map_err(|error| format!("stop the instance before preparing its workspace: {error}"))?;
-        if ProcessProbe::new(&self.admission, &dir)?.running()? {
-            return Err("stop the instance before preparing its workspace".into());
-        }
-        let _disk = lock_disk_if_present(&self.path(&dir, &["disk.qcow2"])?)?;
+        let _disk = io(
+            td_vm::disk::lock_idle(&self.path(&dir, &["disk.raw"])?),
+            "lock stopped disk",
+        )?;
         let workspace = vm_workspace::Workspace::new(branch, vm_git_profile::load(&self.root)?)?;
         self.check_workspace(value, &workspace)?;
         workspace.publish(&dir)?;
@@ -1232,40 +1143,28 @@ impl Manager {
             let row = (|| {
                 let dir = self.instance(&value)?;
                 let config = Config::read(&self.admission, &dir)?;
-                let (host_mib, capacity_mib) = if config.template.is_some() {
-                    disk_usage(&dir.join("disk.qcow2"))?
-                } else {
-                    let meta = io(
-                        fs::metadata(self.path(&dir, &["disk.raw"])?),
-                        "inspect native disk",
-                    )?;
-                    (meta.blocks() / 2048, meta.len() >> 20)
-                };
-                let state = if ProcessProbe::new(&self.admission, &dir)?.running()?
-                    || (config.template.is_none()
-                        && Self::native_control(&self.path(&dir, &["ctl"])?, false)?.is_some())
-                {
-                    "live"
-                } else if self.active(&value)? {
-                    "starting"
-                } else {
+                let meta = io(
+                    fs::symlink_metadata(self.path(&dir, &["disk.raw"])?),
+                    "inspect disk",
+                )?;
+                if !meta.is_file() || meta.len() == 0 || !meta.len().is_multiple_of(512) {
+                    return Err("invalid raw disk".into());
+                }
+                let (host_mib, capacity_mib) = (meta.blocks() / 2048, meta.len() >> 20);
+                let state = if !self.active(&value)? {
                     "stopped"
-                };
-                let recorded;
-                let accel = if config.template.is_none() {
-                    "KVM"
+                } else if Self::native_control(&self.path(&dir, &["ctl"])?, false)?.is_some() {
+                    "live"
                 } else {
-                    recorded =
-                        fs::read_to_string(dir.join("accel")).unwrap_or_else(|_| "unknown".into());
-                    recorded.trim()
+                    "starting"
                 };
                 self.render(format_args!(
-                        "{value:<32} {state:<8} {:<8} {:<16} {:>3} {:>7} {host_mib:>8} {capacity_mib:>8}",
-                        accel.trim(),
-                        config.template.as_deref().unwrap_or("raw"),
-                        config.cpus,
-                        config.memory
-                    ))
+                    "{value:<32} {state:<8} {:<8} {:<16} {:>3} {:>7} {host_mib:>8} {capacity_mib:>8}",
+                    "KVM",
+                    config.template.as_deref().unwrap_or("raw"),
+                    config.cpus,
+                    config.memory
+                ))
             })();
             let row = match row {
                 Ok(text) => text,
@@ -1315,8 +1214,6 @@ impl Manager {
     }
 
     fn staging(&self, operation: &str) -> Result<(PathBuf, PathBuf, File)> {
-        // An orphaned qemu-img can outlive its manager. Never reuse its path,
-        // even if a later manager receives the same PID after a crash.
         let mut random = [0u8; 16];
         io(
             io(File::open("/dev/urandom"), "open host randomness")?.read_exact(&mut random),
@@ -1348,9 +1245,7 @@ impl Manager {
     }
 
     fn clear_staging(&self) -> Result<()> {
-        // Imports prepare outside the catalog lock. Each live staging owner
-        // holds its own lock; orphaned qemu-img writes can only hit that
-        // never-reused, unpublished staging directory.
+        // Each live operation holds its own staging lease.
         for entry in io(fs::read_dir(&self.root), "inspect staging")? {
             let entry = io(entry, "read staging entry")?;
             let value = entry.file_name();
@@ -1391,90 +1286,6 @@ impl Manager {
         self.clear_staging()
     }
 
-    fn start(&self, value: &str, launch: Launch) -> Result<()> {
-        name(value)?;
-        let _lock = self.instance_lock(value)?;
-        let dir = self.instance(value)?;
-        let probe = ProcessProbe::new(&self.admission, &dir)?;
-        if probe.running()? {
-            println!(
-                "{}",
-                term::scrub_lines(&status_or_error(self.status(value))?)
-            );
-            println!("{value} already has a QEMU process; select its existing td-vm window");
-            return Ok(());
-        }
-        Config::read(&self.admission, &dir)?.graphical_template()?;
-        // A supervisor may still be starting or reaping a guest without QMP.
-        if self.active(value)? {
-            println!("{value} is already starting or finishing shutdown; inspect its logs");
-            return Ok(());
-        }
-        let workspace_path = self.path(&dir, &[vm_workspace::FILE])?;
-        let accel_path = self.path(&dir, &["accel"])?;
-        let log = io(
-            OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .mode(0o600)
-                .open(dir.join("supervisor.log")),
-            "open supervisor log",
-        )?;
-        let mut command = Command::new(io(env::current_exe(), "resolve td-vm executable")?);
-        command
-            .args(["_supervise", value, launch.accel, launch.display])
-            .env("TD_VM_HOME", &self.root)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(io(log.try_clone(), "duplicate log")?))
-            .stderr(Stdio::from(log))
-            .process_group(0);
-        let completion = reap_command(command)?;
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            if probe.running()? && accel_path.is_file() {
-                let workspace = match vm_workspace::load_at(&workspace_path) {
-                    Ok(Some(_)) => "saved workspace provisioning continues in the background (w / workspace show)",
-                    Ok(None) => "workspace unconfigured; prepare it while stopped",
-                    Err(e) if e.is_empty() => return Err(e),
-                    Err(_) => "workspace plan unavailable; inspect logs",
-                };
-                println!(
-                    "opened {value} ({}); {workspace}",
-                    fixed_metadata(&accel_path, &mut [0; METADATA_LIMIT + 1])?.trim()
-                );
-                return Ok(());
-            }
-            match completion.try_recv() {
-                Ok(result) => {
-                    return Err(format!(
-                        "supervisor ended: {:?}\n{}",
-                        result,
-                        self.logs(value)?
-                    ))
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    return Err("supervisor waiter disconnected; inspect instance state".into())
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            }
-            if Instant::now() >= deadline {
-                println!("{value} continues starting in the background; refresh the table or inspect its logs");
-                return Ok(());
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
-    }
-
-    fn supervise(&self, value: &str, launch: Launch) -> Result<()> {
-        let config = Config::read(&self.admission, &self.instance(value)?)?;
-        let base = self.template(config.graphical_template()?)?;
-        self.run_qemu(
-            value,
-            qemu_command(&self.instance(value)?, &base, &config, launch)?,
-        )
-    }
-
     fn run_native(&self, value: &str, kernel: &str, initrd: &str, line: &str) -> Result<()> {
         name(value)?;
         let operation = self.instance_lock(value)?;
@@ -1507,61 +1318,165 @@ impl Manager {
         }
     }
 
-    fn run_qemu(&self, value: &str, mut command: Command) -> Result<()> {
-        let lifetime = self.lock(&self.render(format_args!("run-{value}"))?)?;
+    fn start(&self, value: &str, window: bool) -> Result<()> {
+        name(value)?;
+        let _operation = self.instance_lock(value)?;
         let dir = self.instance(value)?;
-        if ProcessProbe::new(&self.admission, &dir)?.running()? {
-            return Err("instance already has a live QEMU".into());
+        Config::read(&self.admission, &dir)?.graphical_template()?;
+        let viewer = self.lock_path(&self.render(format_args!("viewer-{value}"))?)?;
+        let control = self.path(&dir, &["ctl"])?;
+        let consoles = [
+            self.path(&dir, &["screen"])?,
+            self.path(&dir, &["keys"])?,
+            self.path(&dir, &["tablet"])?,
+            self.path(&dir, &["guest"])?,
+        ];
+        let mut completion = None;
+        if !self.active(value)? {
+            let lifetime = self.lock(&self.render(format_args!("run-{value}"))?)?;
+            if Self::active_at(&viewer)? {
+                return Err("previous viewer is closing. Retry Open".into());
+            }
+            drop(io(
+                td_vm::disk::lock_idle(&self.path(&dir, &["disk.raw"])?),
+                "lock stopped disk",
+            )?);
+            cleanup_runtime(&dir)?;
+            let log = private_log(&self.path(&dir, &["supervisor.log"])?, false)?;
+            let mut command = Command::new(io(env::current_exe(), "resolve td-vm executable")?);
+            // Hand off the same open description without a gap in exclusion.
+            command
+                .args(["_supervise", value])
+                .env("TD_VM_HOME", &self.root)
+                .stdin(lifetime)
+                .stdout(io(log.try_clone(), "duplicate log")?)
+                .stderr(log)
+                .process_group(0);
+            completion = Some(reap_command(command)?);
         }
-        let config = Config::read(&self.admission, &dir)?;
-        println!(
-            "verifying template {} before launch...",
-            config.graphical_template()?
-        );
-        verify_template(
-            &self.admission,
-            &self.template(config.graphical_template()?)?,
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(rx) = &completion {
+                match rx.try_recv() {
+                    Ok(result) => {
+                        return Err(format!(
+                            "supervisor ended: {result:?}\n{}",
+                            self.logs(value)?
+                        ))
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        return Err("supervisor waiter disconnected. Check logs".into())
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => (),
+                }
+            }
+            // A socket becomes visible at bind, before chmod makes it usable.
+            if std::iter::once(&control)
+                .chain(&consoles)
+                .all(|path| td_fs::check_private_socket(path).is_ok())
+                && Self::native_control(&control, false)?.is_some()
+            {
+                break;
+            }
+            if !self.active(value)? {
+                return Err(format!(
+                    "guest exited during startup\n{}",
+                    self.logs(value)?
+                ));
+            }
+            if Instant::now() >= deadline {
+                return Err("monitor unavailable. Check logs and retry Open. The guest may still be starting".into());
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        println!("{}", term::scrub_lines(&self.status(value)?));
+        if !window {
+            return Ok(());
+        }
+        let Some(lease) = optional_lock(&viewer, "viewer", true)? else {
+            println!("Select the existing td-vm window for {value}");
+            return Ok(());
+        };
+        let log = private_log(&self.path(&dir, &["supervisor.log"])?, true)?;
+        let mut command = Command::new("td-vmm-viewer");
+        let [screen, keys, tablet, _] = consoles;
+        command.args([screen, keys, tablet]);
+        command
+            .env("TD_VM_INSTANCE", value)
+            .stdin(lease)
+            .stdout(Stdio::null())
+            .stderr(log)
+            .process_group(0);
+        let result = reap_command(command)?;
+        match result.recv_timeout(Duration::from_millis(400)) {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(()),
+            Ok(Ok(status)) if status.success() => Ok(()),
+            _ => Err(
+                "could not open td-vmm-viewer. Check PATH, Wayland and the instance logs. \
+                The guest was left running. Retry Open to attach"
+                    .into(),
+            ),
+        }
+    }
+
+    fn desktop_command(&self, dir: &Path, base: &Path, config: &Config) -> Result<Command> {
+        let mut command = Command::new("td-vmm");
+        command
+            .arg(self.path(base, &[KERNEL])?)
+            .arg(self.path(base, &[INITRD])?)
+            .arg("console=ttyS0 rdinit=/init")
+            .arg("--memory-mib")
+            .arg(self.render(format_args!("{}", config.memory))?)
+            .arg("--cpus")
+            .arg(self.render(format_args!("{}", config.cpus))?)
+            .args([
+                "--acpi",
+                "--net",
+                "user",
+                "--sound",
+                "silent",
+                "--pause-on-full",
+            ]);
+        for (flag, file) in [
+            ("--disk-rw", "disk.raw"),
+            ("--control", "ctl"),
+            ("--screen", "screen"),
+            ("--keyboard", "keys"),
+            ("--pointer", "tablet"),
+            ("--vm-port", "guest"),
+        ] {
+            command.arg(flag).arg(self.path(dir, &[file])?);
+        }
+        Ok(command)
+    }
+
+    fn supervise(&self, value: &str) -> Result<()> {
+        use std::os::fd::AsFd;
+        let lifetime = File::from(io(
+            std::io::stdin().as_fd().try_clone_to_owned(),
+            "inherit run lock",
+        )?);
+        let actual = io(lifetime.metadata(), "inspect inherited run lock")?;
+        let expected = io(
+            fs::symlink_metadata(self.lifetime_path(value)?),
+            "inspect run lock",
         )?;
-        drop(lock_disk_if_present(&self.path(&dir, &["disk.qcow2"])?)?);
-        cleanup_runtime(&dir)?;
+        if !actual.is_file() || (actual.dev(), actual.ino()) != (expected.dev(), expected.ino()) {
+            return Err("missing inherited run lock".into());
+        }
+        io(lifetime.try_lock().map_err(Into::into), "retain run lock")?;
+        let dir = self.instance(value)?;
+        let config = Config::read(&self.admission, &dir)?;
+        let base = self.template(config.graphical_template()?)?;
+        verify_boot(&self.admission, &base)?;
+        let mut command = self.desktop_command(&dir, &base, &config)?;
+        command.stdout(private_log(&self.path(&dir, &["serial.log"])?, false)?);
         let worker_admission = self.admission.try_clone().map_err(|_| String::new())?;
         let worker_root = self.path(&self.root, &[])?;
         let worker_name = td_alloc::string_in(&self.admission, value).map_err(|_| String::new())?;
         let worker_lifetime = io(lifetime.try_clone(), "retain provisioning lifetime lock")?;
         let bridge = vm_bridge::Supervisor::start(&dir)?;
-        // QEMU never reads stdin (serial goes to a file). Keeping the same
-        // locked open-file description on fd 0 preserves exclusion even if
-        // the supervisor dies before QEMU publishes its monitor or pidfile.
         let mut child = spawn_locked(&mut command, &lifetime)?;
-        // QEMU owns its pidfile and disk lock. Never unlink them on a timed-out
-        // startup: that child may still be coming up after its supervisor dies.
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            if let Some(status) = io(child.try_wait(), "inspect QEMU startup")? {
-                return Err(format!("QEMU exited during startup: {status}"));
-            }
-            if let Ok(mut qmp) = Qmp::connect(&dir.join("qmp")) {
-                let result = qmp.execute("query-kvm").and_then(|result| {
-                    let accel = if result.get("enabled").is_some_and(json::Json::is_true) {
-                        "KVM"
-                    } else {
-                        "TCG"
-                    };
-                    write_new(&dir.join("accel"), accel.as_bytes())
-                });
-                if let Err(error) = result {
-                    eprintln!("accelerator status unavailable: {error}");
-                }
-                break;
-            }
-            if Instant::now() >= deadline {
-                eprintln!(
-                    "QEMU has not opened its monitor; retaining its lifetime lock while it runs"
-                );
-                break;
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
         let provision = vm_provision::Worker::start(
             worker_admission,
             worker_root,
@@ -1573,65 +1488,43 @@ impl Manager {
         // Closing the listener also releases a worker queued in connect.
         drop(bridge);
         drop(provision);
-        let status = io(status, "wait for QEMU")?;
-        println!("QEMU ended: {status}; disks retained");
+        let status = io(status, "wait for td-vmm")?;
+        println!("td-vmm ended: {status}; disks retained");
         if status.success() {
             Ok(())
         } else {
-            Err(format!("QEMU exited {status}; inspect boot diagnostics"))
+            Err(format!("td-vmm exited {status}; inspect boot diagnostics"))
         }
     }
 
     fn status(&self, value: &str) -> Result<String> {
         let dir = self.instance(value)?;
-        if !ProcessProbe::new(&self.admission, &dir)?.running()? {
-            let active = self.active(value)?;
-            if active && Config::read(&self.admission, &dir)?.template.is_none() {
-                if let Some(state) = self.native_state(value, &dir, false)? {
-                    return Ok(state);
-                }
-            }
-            return self.render(format_args!(
-                "{value}: {}",
-                if active {
-                    "starting or finishing shutdown"
-                } else {
-                    "stopped"
-                }
-            ));
+        if !self.active(value)? {
+            return self.render(format_args!("{value}: stopped"));
         }
-        let mut qmp = Qmp::connect(&dir.join("qmp"))
-            .map_err(|e| format!("{value}: process live; QEMU status unavailable: {e}"))?;
-        Health::query(&mut qmp)
-            .map(|health| health.describe(value))
-            .map_err(|e| format!("{value}: process live; QEMU status unavailable: {e}"))
+        match self.native_state(value, &dir, false)? {
+            Some(report) => Ok(report),
+            None => self.render(format_args!("{value}: starting or finishing shutdown")),
+        }
     }
 
     fn resume(&self, value: &str) -> Result<String> {
         name(value)?;
         let _lock = self.instance_lock(value)?;
         let dir = self.instance(value)?;
-        if !ProcessProbe::new(&self.admission, &dir)?.running()? {
-            if self.active(value)? && Config::read(&self.admission, &dir)?.template.is_none() {
-                return self
-                    .native_state(value, &dir, true)?
-                    .ok_or_else(|| "native monitor unavailable".into());
-            }
+        if !self.active(value)? {
             return Err("instance has no live guest to resume".into());
         }
-        let mut qmp = Qmp::connect(&dir.join("qmp"))
-            .map_err(|e| format!("{value}: process live; resume monitor unavailable: {e}"))?;
-        resume_qmp(&mut qmp)
-            .map(|health| health.describe(value))
-            .map_err(|e| format!("{value}: resume failed: {e}"))
+        self.native_state(value, &dir, true)?
+            .ok_or_else(|| "native monitor unavailable".into())
     }
 
     fn poweroff(&self, value: &str) -> Result<String> {
         name(value)?;
         let _lock = self.instance_lock(value)?;
         let dir = self.instance(value)?;
-        if !ProcessProbe::new(&self.admission, &dir)?.running()? {
-            return Err("instance has no reachable running QEMU; inspect its logs".into());
+        if !self.active(value)? || Config::read(&self.admission, &dir)?.template.is_none() {
+            return Err("instance has no active desktop".into());
         }
         vm_bridge::ask(&dir, vm_wire::POWEROFF, Vec::new())
             .map_err(|e| format!("Guest poweroff confirmation unavailable: {e}. Inspect status; no forced stop was sent."))?;
@@ -1644,47 +1537,31 @@ impl Manager {
         name(value)?;
         let _lock = self.instance_lock(value)?;
         let dir = self.instance(value)?;
-        let probe = ProcessProbe::new(&self.admission, &dir)?;
-        if !probe.running()? {
-            let lifetime = self.lifetime_path(value)?;
-            if !Self::active_at(&lifetime)? {
-                return Err("instance is stopped".into());
-            }
-            if Config::read(&self.admission, &dir)?.template.is_some() {
-                return Err("instance has no reachable running QEMU; inspect its logs".into());
-            }
-            let control = self.path(&dir, &["ctl"])?;
-            let deadline = Instant::now() + Duration::from_secs(10);
-            loop {
-                if let Some(socket) = Self::native_control(&control, false)? {
-                    io(socket.send(b"stop"), "stop native guest")?;
-                    break;
-                }
-                if !Self::active_at(&lifetime)? {
-                    return Ok(());
-                }
-                if Instant::now() >= deadline {
-                    return Err("native control endpoint unavailable; retain the disk".into());
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-            while Self::active_at(&lifetime)? {
-                if Instant::now() >= deadline {
-                    return Err("native guest still holds its lifetime lock".into());
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-            return Ok(());
+        let lifetime = self.lifetime_path(value)?;
+        if !Self::active_at(&lifetime)? {
+            return Err("instance is stopped".into());
         }
-        let request = Qmp::connect(&probe.qmp)?.execute("quit");
+        Config::read(&self.admission, &dir)?;
+        let control = self.path(&dir, &["ctl"])?;
         let deadline = Instant::now() + Duration::from_secs(10);
-        // During QEMU shutdown its pidfile can disappear before its monitor.
-        // Such an indeterminate state is still busy, never permission to delete.
-        while !matches!(probe.running(), Ok(false)) {
-            if Instant::now() >= deadline {
-                return Err(format!("QEMU has not finished shutdown; retain the disk and inspect logs (quit: {request:?})"));
+        loop {
+            if let Some(socket) = Self::native_control(&control, false)? {
+                io(socket.send(b"stop"), "stop native guest")?;
+                break;
             }
-            thread::sleep(Duration::from_millis(100));
+            if !Self::active_at(&lifetime)? {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err("native control endpoint unavailable; retain the disk".into());
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        while Self::active_at(&lifetime)? {
+            if Instant::now() >= deadline {
+                return Err("native guest still holds its lifetime lock".into());
+            }
+            thread::sleep(Duration::from_millis(20));
         }
         println!("force-stopped {value}; the next boot may need filesystem recovery");
         Ok(())
@@ -1703,13 +1580,12 @@ impl Manager {
             ))
             .unwrap_or_default()
         })?;
-        if ProcessProbe::new(&self.admission, &dir)?.running()? {
-            return Err("refusing to delete a running instance; stop it first".into());
-        }
-        // Open raw read/write without writing: require QEMU's write lock while
-        // permitting a damaged header. Read-only raw opens do NOT test this lock.
-        let _disk = lock_disk_if_present(&self.path(&dir, &["disk.qcow2"])?)?;
-        let _raw_disk = lock_disk_if_present(&self.path(&dir, &["disk.raw"])?)?;
+        let _viewer = self.lock(&self.render(format_args!("viewer-{value}"))?)?;
+        Config::read(&self.admission, &dir)?;
+        let _disk = io(
+            td_vm::disk::lock_idle(&self.path(&dir, &["disk.raw"])?),
+            "lock stopped disk",
+        )?;
         // Future enrollment formats need their own revocation path. An older
         // manager must refuse unknown/corrupt state rather than erase its disk.
         if let Some(mut workspace) = self.load_workspace(&dir)? {
@@ -1762,17 +1638,6 @@ fn reap_command(
     Ok(receiver)
 }
 
-fn lock_disk_if_present(path: &Path) -> Result<Option<File>> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() => {
-            io(td_vm::disk::lock_idle(path), "lock stopped disk").map(Some)
-        }
-        Ok(_) => Err("instance disk is not a regular file".into()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("inspect disk: {e}")),
-    }
-}
-
 struct Config {
     template: Option<String>,
     cpus: u32,
@@ -1801,14 +1666,14 @@ impl Config {
                 cpus: 1,
                 memory: 256,
             }),
-            (Some("td-vm-graphical-v1"), Some(template), Some(cpus), Some(memory), None) => {
+            (Some("td-vm-graphical-v2"), Some(template), Some(cpus), Some(memory), None) => {
                 Ok(Self {
                     template: Some(
                         td_alloc::string_in(admission, name(template)?)
                             .map_err(|_| String::new())?,
                     ),
-                    cpus: number(cpus, 1, 256, "CPUs")?,
-                    memory: number(memory, 512, 1048576, "memory")?,
+                    cpus: number(cpus, 1, 8, "CPUs")?,
+                    memory: number(memory, 512, 16384, "memory")?,
                 })
             }
             _ => Err("invalid instance config".into()),
@@ -1818,7 +1683,7 @@ impl Config {
         write_new(
             &dir.join("config"),
             format!(
-                "td-vm-graphical-v1\n{}\n{}\n{}\n",
+                "td-vm-graphical-v2\n{}\n{}\n{}\n",
                 self.graphical_template()?,
                 self.cpus,
                 self.memory
@@ -1902,7 +1767,15 @@ fn provisioning_observation(dir: &Path) -> Result<String> {
 }
 
 fn cleanup_runtime(dir: &Path) -> Result<()> {
-    for file in ["qmp", "pid", "accel", "guest", "bridge", "provisioning"] {
+    for file in [
+        "ctl",
+        "screen",
+        "keys",
+        "tablet",
+        "guest",
+        "bridge",
+        "provisioning",
+    ] {
         match fs::remove_file(dir.join(file)) {
             Ok(()) => (),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
@@ -1910,444 +1783,6 @@ fn cleanup_runtime(dir: &Path) -> Result<()> {
         }
     }
     Ok(())
-}
-
-struct ProcessProbe {
-    pid: PathBuf,
-    qmp: PathBuf,
-}
-
-impl ProcessProbe {
-    fn new(admission: &impl td_alloc::Reservations, dir: &Path) -> Result<Self> {
-        Ok(Self {
-            pid: manager_path(admission, dir, &["pid"])?,
-            qmp: manager_path(admission, dir, &["qmp"])?,
-        })
-    }
-
-    fn running(&self) -> Result<bool> {
-        let running = self.recorded_process()?;
-        if !running && UnixStream::connect(&self.qmp).is_ok() {
-            return Err("a live QEMU monitor has no matching process record; refusing to treat the instance as stopped".into());
-        }
-        Ok(running)
-    }
-
-    fn recorded_process(&self) -> Result<bool> {
-        match fs::symlink_metadata(&self.pid) {
-            Ok(meta) if meta.is_file() => {}
-            Ok(_) => return Err("QEMU pid record is not a regular file".into()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(format!("inspect QEMU pid record: {e}")),
-        }
-        // A partial pid record proves nothing. Monitor and disk-lock checks
-        // still prevent destructive recovery of a live guest.
-        let mut buffer = [0; METADATA_LIMIT + 1];
-        let text = fixed_metadata(&self.pid, &mut buffer)?;
-        let Ok(pid) = text.trim().parse::<u32>() else {
-            return Ok(false);
-        };
-        if pid == 0 {
-            return Ok(false);
-        }
-        let mut path = [0; 32];
-        let mut rest = path.as_mut_slice();
-        io(write!(rest, "/proc/{pid}/cmdline"), "format process path")?;
-        let used = 32 - rest.len();
-        let path = std::str::from_utf8(path.get(..used).ok_or("invalid process path")?)
-            .map_err(|_| "invalid process path")?;
-        let file = match File::open(path) {
-            Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(format!("inspect recorded QEMU process: {e}")),
-        };
-        has_pidfile(file, self.pid.as_os_str().as_encoded_bytes())
-    }
-}
-
-/// Match adjacent NUL-delimited argv words, including across read boundaries.
-fn has_pidfile(mut file: impl Read, expected: &[u8]) -> Result<bool> {
-    let flag = b"-pidfile";
-    let mut buffer = [0; 1024];
-    let mut previous_flag = false;
-    let mut matches_flag = true;
-    let mut matches_path = true;
-    let mut offset = 0usize;
-    loop {
-        let n = match file.read(&mut buffer) {
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            result => io(result, "read QEMU command line")?,
-        };
-        if n == 0 {
-            return Ok(previous_flag && matches_path && offset == expected.len());
-        }
-        for &byte in buffer.get(..n).ok_or("invalid process read")? {
-            if byte == 0 {
-                if previous_flag && matches_path && offset == expected.len() {
-                    return Ok(true);
-                }
-                previous_flag = matches_flag && offset == flag.len();
-                matches_flag = true;
-                matches_path = true;
-                offset = 0;
-            } else {
-                matches_flag &= flag.get(offset) == Some(&byte);
-                matches_path &= expected.get(offset) == Some(&byte);
-                offset = offset.saturating_add(1);
-            }
-        }
-    }
-}
-
-fn qemu_command(dir: &Path, base: &Path, config: &Config, launch: Launch) -> Result<Command> {
-    let mut cmd = Command::new("qemu-system-x86_64");
-    cmd.args(["-M", "pc"]);
-    for accel in launch.accelerators() {
-        cmd.args(["-accel", accel]);
-    }
-    cmd.args(["-m", &config.memory.to_string()])
-        .args([
-            "-no-user-config",
-            "-vga",
-            "none",
-            "-netdev",
-            "user,id=net0",
-            "-device",
-            "virtio-net-pci,netdev=net0",
-            "-device",
-            "virtio-vga",
-            "-audiodev",
-            "none,id=audio0",
-            "-device",
-            "intel-hda",
-            "-device",
-            "hda-output,audiodev=audio0",
-            "-device",
-            "virtio-tablet-pci",
-        ])
-        .args([
-            "-display",
-            launch.backend(),
-            "-smp",
-            &config.cpus.to_string(),
-        ])
-        .args([
-            "-name",
-            &format!(
-                "td-vm: {}",
-                dir.file_name()
-                    .and_then(|n| n.to_str())
-                    .ok_or("invalid instance directory")?
-            ),
-        ])
-        .arg("-pidfile")
-        .arg(dir.join("pid"))
-        .arg("-qmp")
-        .arg(format!("unix:{}/qmp,server=on,wait=off", path_text(dir)?))
-        .args(["-device", "virtio-serial-pci,id=tdbridge"])
-        .arg("-chardev")
-        .arg(format!(
-            "socket,id=tdbridge,path={}/guest,server=on,wait=off",
-            path_text(dir)?
-        ))
-        .args([
-            "-device",
-            &format!(
-                "virtserialport,bus=tdbridge.0,chardev=tdbridge,name={}",
-                vm_wire::PORT
-            ),
-        ])
-        .arg("-serial")
-        .arg(format!("file:{}/serial.log", path_text(dir)?))
-        .arg("-kernel")
-        .arg(base.join("bzImage"))
-        .arg("-initrd")
-        .arg(base.join("selector-initramfs.cpio"))
-        .args(["-append", "console=ttyS0 rdinit=/init"])
-        .arg("-drive")
-        .arg(format!(
-            "file={}/disk.qcow2,format=qcow2,if=none,id=disk0",
-            path_text(dir)?
-        ))
-        .args(["-device", "virtio-blk-pci,drive=disk0"]);
-    Ok(cmd)
-}
-
-#[derive(Clone, Copy)]
-struct Launch {
-    accel: &'static str,
-    display: &'static str,
-}
-impl Launch {
-    fn parse(options: &[&str]) -> Result<Self> {
-        let mut launch = Self {
-            accel: "auto",
-            display: "gtk",
-        };
-        let mut accel_seen = false;
-        let mut display_seen = false;
-        for pair in options.chunks(2) {
-            match pair {
-                ["--accel", value] if !accel_seen => {
-                    launch.accel = match *value {
-                        "auto" => "auto",
-                        "kvm" => "kvm",
-                        "tcg" => "tcg",
-                        _ => return Err("accel must be auto, kvm or tcg".into()),
-                    };
-                    accel_seen = true;
-                }
-                ["--display", value] if !display_seen => {
-                    launch.display = match *value {
-                        "gtk" => "gtk",
-                        "sdl" => "sdl",
-                        _ => return Err("display must be gtk or sdl".into()),
-                    };
-                    display_seen = true;
-                }
-                _ => {
-                    return Err(
-                        "expected --accel auto|kvm|tcg and/or --display gtk|sdl, once each".into(),
-                    )
-                }
-            }
-        }
-        Ok(launch)
-    }
-    fn accelerators(self) -> &'static [&'static str] {
-        match self.accel {
-            "kvm" => &["kvm"],
-            "tcg" => &["tcg"],
-            _ => &["kvm", "tcg"],
-        }
-    }
-    fn backend(self) -> &'static str {
-        match self.display {
-            "sdl" => "sdl,window-close=off",
-            _ => "gtk,window-close=off",
-        }
-    }
-}
-
-struct Qmp {
-    stream: BufReader<UnixStream>,
-}
-
-fn qmp_json(line: &str) -> Result<json::Json> {
-    // The shared recipe parser is recursive. Bound nesting before handing it
-    // even a size-bounded local monitor response.
-    let mut depth = 0u32;
-    let mut quoted = false;
-    let mut escaped = false;
-    for byte in line.bytes() {
-        if quoted {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                quoted = false;
-            }
-        } else {
-            match byte {
-                b'"' => quoted = true,
-                b'{' | b'[' => {
-                    depth += 1;
-                    if depth > 64 {
-                        return Err("QMP nesting limit exceeded".into());
-                    }
-                }
-                b'}' | b']' => depth = depth.saturating_sub(1),
-                _ => {}
-            }
-        }
-    }
-    json::parse(line)
-}
-
-impl Qmp {
-    fn connect(path: &Path) -> Result<Self> {
-        let stream = io(UnixStream::connect(path), "connect QEMU monitor")?;
-        io(
-            stream.set_read_timeout(Some(Duration::from_secs(3))),
-            "set QMP read timeout",
-        )?;
-        io(
-            stream.set_write_timeout(Some(Duration::from_secs(3))),
-            "set QMP write timeout",
-        )?;
-        let mut qmp = Self {
-            stream: BufReader::new(stream),
-        };
-        if qmp_json(&qmp.line()?)?.get("QMP").is_none() {
-            return Err("invalid QMP greeting".into());
-        }
-        qmp.execute("qmp_capabilities")?;
-        Ok(qmp)
-    }
-
-    fn line(&mut self) -> Result<String> {
-        let mut bytes = Vec::new();
-        io(
-            self.stream
-                .by_ref()
-                .take(65537)
-                .read_until(b'\n', &mut bytes),
-            "read QMP response",
-        )?;
-        if bytes.is_empty() || bytes.len() > 65536 {
-            return Err("QMP closed or exceeded response limit".into());
-        }
-        String::from_utf8(bytes).map_err(|_| "QMP response is not UTF-8".into())
-    }
-
-    fn execute(&mut self, verb: &str) -> Result<json::Json> {
-        io(
-            self.stream
-                .get_mut()
-                .write_all(format!("{{\"execute\":\"{verb}\",\"id\":\"td-vm\"}}\n").as_bytes()),
-            "write QMP command",
-        )?;
-        for _ in 0..64 {
-            let line = self.line()?;
-            let value = qmp_json(&line)?;
-            if value.get("event").is_some() {
-                continue;
-            }
-            if value.get("error").is_some() {
-                return Err(format!("QEMU refused {verb}: {}", line.trim()));
-            }
-            if value.get("id").and_then(json::Json::as_str) == Some("td-vm") {
-                return value
-                    .get("return")
-                    .cloned()
-                    .ok_or("QMP response lacks return value".into());
-            }
-            return Err("unexpected QMP response".into());
-        }
-        Err("QMP event limit exceeded".into())
-    }
-}
-
-#[derive(Debug)]
-struct Health {
-    state: String,
-    disk_errors: Vec<(String, String)>,
-}
-
-impl Health {
-    fn query(qmp: &mut Qmp) -> Result<Self> {
-        let status = qmp.execute("query-status")?;
-        let blocks = qmp.execute("query-block")?;
-        Self::parse(&status, &blocks)
-    }
-
-    fn parse(status: &json::Json, blocks: &json::Json) -> Result<Self> {
-        let state = status
-            .get("status")
-            .and_then(json::Json::as_str)
-            .filter(|s| {
-                !s.is_empty()
-                    && s.len() <= 64
-                    && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
-            })
-            .ok_or("QEMU status lacks a valid execution state")?;
-        let runnable = match status.get("running") {
-            Some(json::Json::Bool(value)) => *value,
-            _ => return Err("QEMU status lacks a boolean running field".into()),
-        };
-        if runnable != (state == "running") {
-            return Err("QEMU status has inconsistent execution fields".into());
-        }
-        let blocks = blocks
-            .as_arr()
-            .filter(|v| v.len() <= 256)
-            .ok_or("QEMU disk status is not a bounded device list")?;
-        let mut disk_errors = Vec::new();
-        for block in blocks {
-            let Some(io_status) = block.get("io-status") else {
-                continue;
-            };
-            let io_status = io_status
-                .as_str()
-                .filter(|s| !s.is_empty() && s.len() <= 64)
-                .ok_or("QEMU disk I/O status is malformed")?;
-            if io_status == "ok" {
-                continue;
-            }
-            let device = [
-                block.get("device"),
-                block.get("qdev"),
-                block.get("inserted").and_then(|v| v.get("node-name")),
-            ]
-            .into_iter()
-            .flatten()
-            .filter_map(json::Json::as_str)
-            .find(|s| !s.is_empty() && s.len() <= 256)
-            .ok_or("QEMU disk identity is malformed")?;
-            disk_errors.push((device.to_string(), io_status.to_string()));
-        }
-        Ok(Self {
-            state: state.to_string(),
-            disk_errors,
-        })
-    }
-
-    fn runnable(&self) -> bool {
-        self.state == "running"
-    }
-
-    fn resumable(&self) -> bool {
-        matches!(self.state.as_str(), "paused" | "io-error" | "prelaunch")
-    }
-
-    fn describe(&self, name: &str) -> String {
-        let mut report = format!(
-            "{name}: QEMU {}; guest CPUs {}",
-            self.state,
-            if self.runnable() {
-                "running"
-            } else {
-                "not running"
-            }
-        );
-        for (device, status) in &self.disk_errors {
-            report.push_str(&format!("\ndisk {device}: {status}"));
-        }
-        if self.disk_errors.iter().any(|(_, state)| state == "nospace") {
-            report.push_str(
-                "\nThe host backing disk could not allocate space. Restore host capacity first.",
-            );
-        }
-        if self.resumable() {
-            report.push_str(&format!(
-                "\nAfter correcting any fault, use td-vm resume {name} (R in the TUI)."
-            ));
-        }
-        report
-    }
-}
-
-fn resume_qmp(qmp: &mut Qmp) -> Result<Health> {
-    let health = Health::query(qmp)?;
-    if health.runnable() {
-        return Ok(health);
-    }
-    if !health.resumable() {
-        return Err(format!(
-            "refusing resume from QEMU {}; inspect status and logs",
-            health.state
-        ));
-    }
-    qmp.execute("cont")?;
-    let health = Health::query(qmp)?;
-    if !health.runnable() {
-        return Err(format!(
-            "QEMU remains {}; inspect status and correct the fault before retrying",
-            health.state
-        ));
-    }
-    Ok(health)
 }
 
 fn prompt(terminal: &mut term::Terminal, title: &str) -> Result<Option<String>> {
@@ -2389,8 +1824,9 @@ fn status_or_error(result: Result<String>) -> Result<String> {
 fn tui(manager: &Manager) -> Result<()> {
     let mut terminal = term::Terminal::open().map_err(|e| e.to_string())?;
     let mut selected = 0usize;
-    let mut status =
-        String::from("Import a clean ./build-qcow bundle with i, then create an instance with n.");
+    let mut status = String::from(
+        "Prepare a template with ./build-vm NAME or import with i, then create with n.",
+    );
     loop {
         let rows = manager.rows()?;
         selected = selected.min(rows.len().saturating_sub(1));
@@ -2416,7 +1852,7 @@ fn tui(manager: &Manager) -> Result<()> {
             frame.push_text("No instances yet.", term::Style::dim());
         }
         frame.push_text(
-            "Live means a QEMU process exists. h inspects guest execution and disk faults.",
+            "Live means a td-vmm process exists. h inspects guest execution and disk faults.",
             term::Style::dim(),
         );
         frame.push_text(DISK_LEGEND, term::Style::dim());
@@ -2446,9 +1882,9 @@ fn tui(manager: &Manager) -> Result<()> {
                     let Some(name) = prompt(&mut terminal, "Template name")? else {
                         break;
                     };
-                    let Some(bundle) = prompt(&mut terminal, "Existing bundle directory (bzImage, selector-initramfs.cpio, disk, SHA256SUMS)")? else { break; };
+                    let Some(directory) = prompt(&mut terminal, "Raw image directory (bzImage, selector-initramfs.cpio, td-system.img, SHA256SUMS)")? else { break; };
                     terminal
-                        .suspend(|| manager.import(&name, Path::new(&bundle)))
+                        .suspend(|| manager.import(&name, Path::new(&directory)))
                         .map_err(|e| e.to_string())?
                 }
                 term::Key::Char('n') => {
@@ -2554,7 +1990,7 @@ fn tui(manager: &Manager) -> Result<()> {
                 term::Key::Enter if current.is_some() => {
                     let name = current.ok_or("no instance selected")?;
                     terminal
-                        .suspend(|| manager.start(name, Launch::parse(&[])?))
+                        .suspend(|| manager.start(name, true))
                         .map_err(|e| e.to_string())?
                 }
                 term::Key::Char('S') if current.is_some() => {
@@ -2670,7 +2106,7 @@ fn tui(manager: &Manager) -> Result<()> {
                     let (height, width) = terminal.size();
                     let mut frame = term::Frame::new(height, width);
                     let title = if key == term::Key::Char('h') {
-                        "QEMU status snapshot — any key returns"
+                        "td-vmm status snapshot — any key returns"
                     } else if key == term::Key::Char('w') {
                         "Workspace plan — any key returns"
                     } else {
@@ -2715,7 +2151,6 @@ mod tests {
     use super::*;
 
     use std::os::unix::fs::symlink;
-    use std::os::unix::net::UnixListener;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
@@ -2878,14 +2313,6 @@ mod tests {
     }
 
     #[test]
-    fn pidfile_arguments_can_span_reads() {
-        let mut words = vec![b'x'; 1021];
-        words.extend_from_slice(b"\0-pidfile\0/some/pid\0tail");
-        assert!(has_pidfile(words.as_slice(), b"/some/pid").unwrap());
-        assert!(!has_pidfile(words.as_slice(), b"/some").unwrap());
-    }
-
-    #[test]
     fn refused_native_creation_leaves_no_partial_disk_or_staging() {
         let root = td_fs::TempDir::new("vm-admit").unwrap();
         let raw = root.join("input");
@@ -3012,40 +2439,84 @@ mod tests {
     }
 
     #[test]
-    fn copied_bundle_bytes_must_match_each_unique_checksum() {
-        let scratch = Scratch::new();
-        let source = scratch.0.join("source");
-        let dest = scratch.0.join("dest");
+    fn import_checks_copies_and_creation_verifies_each_private_disk() {
+        use std::os::unix::fs::{FileExt, PermissionsExt};
+        let root = td_fs::TempDir::new("vm-import").unwrap();
+        let manager = Manager::new(limited(usize::MAX), &root).unwrap();
+        let source = root.join("source");
         private_dir(&source).unwrap();
-        private_dir(&dest).unwrap();
-        for file in ["bzImage", "selector-initramfs.cpio", "td-system.img"] {
-            fs::write(source.join(file), b"fixture").unwrap();
+        for file in [KERNEL, INITRD, IMAGE] {
+            fs::write(source.join(file), [7; 512]).unwrap();
         }
-        checksums(&source, "td-system.img");
-        assert_eq!(
-            stage_bundle(&UNLIMITED, &source, &dest).unwrap(),
-            ("td-system.img", "raw")
-        );
-        fs::write(source.join("bzImage"), b"truncated").unwrap();
-        assert!(stage_bundle(&UNLIMITED, &source, &dest)
+        checksums(&source, IMAGE);
+        fs::write(source.join(KERNEL), b"truncated").unwrap();
+        assert!(manager
+            .import("bad", &source)
             .unwrap_err()
-            .contains("checksum mismatch for bzImage"));
-        checksums(&source, "td-system.img");
+            .contains("checksum mismatch"));
+        fs::write(source.join(KERNEL), [7; 512]).unwrap();
         let manifest = fs::read_to_string(source.join("SHA256SUMS")).unwrap();
         fs::write(source.join("SHA256SUMS"), format!("{manifest}{manifest}")).unwrap();
-        assert!(stage_bundle(&UNLIMITED, &source, &dest)
+        assert!(manager
+            .import("bad", &source)
             .unwrap_err()
             .contains("duplicate"));
-        fs::write(source.join("td-system.qcow2"), b"ambiguous").unwrap();
-        assert!(stage_bundle(&UNLIMITED, &source, &dest)
+        fs::write(source.join("SHA256SUMS"), manifest).unwrap();
+        manager.import("base", &source).unwrap();
+        assert!(manager.import("base", &source).is_err());
+        let disk = manager.template("base").unwrap().join("disk.raw");
+        assert_eq!(fs::metadata(&disk).unwrap().mode() & 0o777, 0o400);
+        assert!(manager.create("bad", "base", "9", "4096").is_err());
+        assert!(manager.create("bad", "base", "1", "16385").is_err());
+        for value in ["one", "two"] {
+            manager.create(value, "base", "2", "4096").unwrap();
+        }
+        let first = manager.instance("one").unwrap().join("disk.raw");
+        let second = manager.instance("two").unwrap().join("disk.raw");
+        File::options()
+            .write(true)
+            .open(&first)
+            .unwrap()
+            .write_all_at(b"one", 0)
+            .unwrap();
+        assert_eq!(fs::read(&second).unwrap(), [7; 512]);
+        assert_eq!(fs::read(&disk).unwrap(), [7; 512]);
+        assert!(manager.remove_template("base").is_err());
+        fs::set_permissions(&disk, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&disk, [3; 512]).unwrap();
+        assert!(manager
+            .create("bad", "base", "2", "4096")
             .unwrap_err()
-            .contains("exactly one"));
+            .contains("checksum mismatch"));
+        assert!(!root.join("instances/bad").exists());
+        let held = td_vm::disk::lock_idle(&second).unwrap();
+        assert!(manager.delete("two").is_err());
+        drop(held);
+        manager.delete("two").unwrap();
+        manager.delete("one").unwrap();
+        manager.remove_template("base").unwrap();
+    }
+
+    #[test]
+    fn old_images_are_not_opened_or_deleted() {
+        let root = td_fs::TempDir::new("vm-legacy").unwrap();
+        let manager = Manager::new(limited(usize::MAX), &root).unwrap();
+        for area in ["instances", "templates"] {
+            let dir = root.join(area).join("old");
+            private_dir(&dir).unwrap();
+            fs::write(dir.join("disk.qcow2"), b"retained").unwrap();
+        }
+        assert!(manager.start("old", true).is_err());
+        assert!(manager.delete("old").is_err());
+        assert!(manager.remove_template("old").is_err());
+        assert!(root.join("instances/old/disk.qcow2").exists());
+        assert!(root.join("templates/old/disk.qcow2").exists());
     }
 
     #[test]
     fn names_and_metadata_refuse_path_and_option_injection() {
         for bad in [
-            "", "../other", "-qmp", "a/b", "a.b", "a b", "a\n", "A", "a;true",
+            "", "../other", "-control", "a/b", "a.b", "a b", "a\n", "A", "a;true",
         ] {
             assert!(name(bad).is_err(), "{bad:?}");
         }
@@ -3065,7 +2536,7 @@ mod tests {
         );
         fs::write(
             scratch.0.join("config"),
-            "td-vm-graphical-v1\n../base\n4\n8192\n",
+            "td-vm-graphical-v2\n../base\n4\n8192\n",
         )
         .unwrap();
         assert!(Config::read(&UNLIMITED, &scratch.0).is_err());
@@ -3099,235 +2570,16 @@ mod tests {
     }
 
     #[test]
-    fn stale_pid_never_claims_an_unrelated_process_and_live_monitor_fails_closed() {
-        let scratch = Scratch::new();
-        assert!(!ProcessProbe::new(&UNLIMITED, &scratch.0)
-            .unwrap()
-            .running()
-            .unwrap());
-        fs::write(scratch.0.join("pid"), std::process::id().to_string()).unwrap();
-        assert!(!ProcessProbe::new(&UNLIMITED, &scratch.0)
-            .unwrap()
-            .running()
-            .unwrap());
-        let _listener = UnixListener::bind(scratch.0.join("qmp")).unwrap();
-        assert!(ProcessProbe::new(&UNLIMITED, &scratch.0)
-            .unwrap()
-            .running()
-            .is_err());
-        fs::remove_file(scratch.0.join("pid")).unwrap();
-        assert!(ProcessProbe::new(&UNLIMITED, &scratch.0)
-            .unwrap()
-            .running()
-            .is_err());
-    }
-
-    #[test]
-    fn qmp_negotiates_and_skips_events_but_refuses_errors() {
-        let scratch = Scratch::new();
-        let path = scratch.0.join("qmp");
-        let listener = UnixListener::bind(&path).unwrap();
-        let worker = thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            let mut stream = BufReader::new(stream);
-            stream.get_mut().write_all(b"{\"QMP\":{}}\r\n").unwrap();
-            let mut line = String::new();
-            stream.read_line(&mut line).unwrap();
-            assert!(line.contains("qmp_capabilities"));
-            stream
-                .get_mut()
-                .write_all(b"{\"event\":\"RESET\"}\n{\"return\":{},\"id\":\"td-vm\"}\n")
-                .unwrap();
-            line.clear();
-            stream.read_line(&mut line).unwrap();
-            assert!(line.contains("quit"));
-            stream
-                .get_mut()
-                .write_all(b"{\"error\":{\"desc\":\"denied\"},\"id\":\"td-vm\"}\n")
-                .unwrap();
-        });
-        let mut qmp = Qmp::connect(&path).unwrap();
-        assert!(qmp.execute("quit").unwrap_err().contains("denied"));
-        worker.join().unwrap();
-    }
-
-    #[test]
-    fn health_refuses_malformed_status_and_reports_disk_exhaustion() {
-        let blocks = json::parse(r#"[{"device":"disk0","io-status":"nospace"}]"#).unwrap();
-        let status = json::parse(r#"{"status":"io-error","running":false}"#).unwrap();
-        let health = Health::parse(&status, &blocks).unwrap();
-        assert!(!health.runnable());
-        assert!(health.resumable());
-        let report = health.describe("worker");
-        assert!(report.contains("disk disk0: nospace"));
-        assert!(report.contains("Restore host capacity"));
-        assert!(report.contains("td-vm resume worker"));
-        for (blocks, label) in [
-            (
-                r#"[{"device":"","qdev":"/machine/disk","io-status":"nospace"}]"#,
-                "/machine/disk",
-            ),
-            (
-                r#"[{"device":"","inserted":{"node-name":"data"},"io-status":"failed"}]"#,
-                "data",
-            ),
-        ] {
-            let health = Health::parse(&status, &json::parse(blocks).unwrap()).unwrap();
-            assert!(health
-                .describe("worker")
-                .contains(&format!("disk {label}:")));
-        }
-        for bad in [
-            r#"{"status":"paused","running":true}"#,
-            r#"{"status":"running","running":false}"#,
-            r#"{"status":"paused"}"#,
-            r#"{"status":"paused","running":"false"}"#,
-            r#"{"status":"paused\u001b","running":false}"#,
-        ] {
-            assert!(Health::parse(&json::parse(bad).unwrap(), &blocks).is_err());
-        }
-        assert!(Health::parse(&status, &json::Json::Null).is_err());
-        assert!(Health::parse(&status, &json::parse(r#"[{"io-status":false}]"#).unwrap()).is_err());
-        let future = json::parse(r#"{"status":"future-state","running":false}"#).unwrap();
-        assert!(!Health::parse(&future, &blocks).unwrap().resumable());
-    }
-
-    fn scripted_qmp(script: Vec<(&'static str, &'static str)>) -> (Qmp, thread::JoinHandle<()>) {
-        let (client, server) = UnixStream::pair().unwrap();
-        client
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        server
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let worker = thread::spawn(move || {
-            let mut server = BufReader::new(server);
-            for (verb, response) in script {
-                let mut request = String::new();
-                server.read_line(&mut request).unwrap();
-                let request = json::parse(&request).unwrap();
-                assert_eq!(
-                    request.get("execute").and_then(json::Json::as_str),
-                    Some(verb)
-                );
-                writeln!(
-                    server.get_mut(),
-                    "{{\"return\":{response},\"id\":\"td-vm\"}}"
-                )
-                .unwrap();
-            }
-            let mut request = String::new();
-            assert_eq!(
-                server.read_line(&mut request).unwrap(),
-                0,
-                "unexpected mutation: {request}"
-            );
-        });
-        (
-            Qmp {
-                stream: BufReader::new(client),
-            },
-            worker,
-        )
-    }
-
-    #[test]
-    fn resume_checks_the_state_and_verifies_execution_after_cont() {
-        let paused = r#"{"status":"io-error","running":false}"#;
-        let active = r#"{"status":"running","running":true}"#;
-        let blocks = r#"[{"device":"disk0","io-status":"nospace"}]"#;
-        let (mut qmp, worker) = scripted_qmp(vec![
-            ("query-status", paused),
-            ("query-block", blocks),
-            ("cont", "{}"),
-            ("query-status", active),
-            ("query-block", "[]"),
-        ]);
-        assert!(resume_qmp(&mut qmp).unwrap().runnable());
-        drop(qmp);
-        worker.join().unwrap();
-        let (mut qmp, worker) = scripted_qmp(vec![
-            ("query-status", paused),
-            ("query-block", blocks),
-            ("cont", "{}"),
-            ("query-status", paused),
-            ("query-block", blocks),
-        ]);
-        assert!(resume_qmp(&mut qmp)
-            .unwrap_err()
-            .contains("remains io-error"));
-        drop(qmp);
-        worker.join().unwrap();
-        let (mut qmp, worker) = scripted_qmp(vec![
-            (
-                "query-status",
-                r#"{"status":"internal-error","running":false}"#,
-            ),
-            ("query-block", "[]"),
-        ]);
-        assert!(resume_qmp(&mut qmp)
-            .unwrap_err()
-            .contains("refusing resume"));
-        drop(qmp);
-        worker.join().unwrap();
-        let (mut qmp, worker) = scripted_qmp(vec![("query-status", active), ("query-block", "[]")]);
-        assert!(resume_qmp(&mut qmp).unwrap().runnable());
-        drop(qmp);
-        worker.join().unwrap();
-    }
-
-    #[test]
-    fn qmp_refuses_oversize_responses() {
-        let (client, mut server) = UnixStream::pair().unwrap();
-        let worker = thread::spawn(move || {
-            let _ = server.write_all(&vec![b'x'; 65537]);
-        });
-        let mut qmp = Qmp {
-            stream: BufReader::new(client),
-        };
-        assert!(qmp.line().is_err());
-        worker.join().unwrap();
-        assert!(qmp_json(&format!("{}0{}", "[".repeat(65), "]".repeat(65))).is_err());
-        assert!(qmp_json(r#"{"return":"[[[quoted text]]]","id":"td-vm"}"#).is_ok());
-    }
-
-    fn constant<'a>(source: &'a str, name: &str) -> &'a str {
-        source
-            .split_once(&format!("const {name}: "))
-            .unwrap()
-            .1
-            .split_once('=')
-            .unwrap()
-            .1
-            .split_once(';')
-            .unwrap()
-            .0
-            .trim()
-    }
-
-    fn managed_platform(values: &[String]) -> Vec<String> {
-        let mut result = Vec::new();
-        let mut iter = values.iter();
-        while let Some(flag) = iter.next() {
-            if flag == "-no-user-config" {
-                result.push(flag.clone());
-                continue;
-            }
-            let value = iter.next().unwrap();
-            match flag.as_str() {
-                "-accel" | "-display" | "-smp" | "-name" | "-pidfile" | "-qmp" | "-serial"
-                | "-kernel" | "-initrd" | "-append" | "-drive" | "-chardev" => {}
-                "-device"
-                    if value == "virtio-blk-pci,drive=disk0"
-                        || value == "virtio-serial-pci,id=tdbridge"
-                        || value.starts_with("virtserialport,bus=tdbridge.0,") => {}
-                _ => {
-                    result.push(flag.clone());
-                    result.push(value.clone());
-                }
-            }
-        }
-        result
+    fn supervisor_and_viewer_diagnostics_append_after_reset() {
+        let dir = td_fs::TempDir::new("vm-log").unwrap();
+        let path = dir.join("supervisor.log");
+        fs::write(&path, b"old").unwrap();
+        let mut supervisor = private_log(&path, false).unwrap();
+        let mut viewer = private_log(&path, true).unwrap();
+        viewer.write_all(b"viewer\n").unwrap();
+        supervisor.write_all(b"monitor\n").unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"viewer\nmonitor\n");
+        assert!(private_log(&dir, false).is_err());
     }
 
     #[test]
@@ -3351,104 +2603,42 @@ mod tests {
     }
 
     #[test]
-    fn graphical_launch_uses_canonical_devices_and_acceleration_fallback() {
-        for (option, expected) in [
-            ("auto", vec!["kvm", "tcg"]),
-            ("kvm", vec!["kvm"]),
-            ("tcg", vec!["tcg"]),
-        ] {
-            let values = args(
-                &qemu_command(
-                    Path::new("/tmp/instance"),
-                    Path::new("/tmp/base"),
-                    &config(),
-                    Launch::parse(&["--accel", option]).unwrap(),
-                )
-                .unwrap(),
-            );
-            let pair = |a: &str, b: &str| values.windows(2).any(|v| v == [a, b]);
-            assert!(pair("-M", "pc"));
-            assert_eq!(
-                values
-                    .windows(2)
-                    .filter(|p| p.first().map(String::as_str) == Some("-accel"))
-                    .filter_map(|p| p.get(1).map(String::as_str))
-                    .collect::<Vec<_>>(),
-                expected
-            );
-            assert!(!values.contains(&"-cpu".into()));
-            assert!(pair("-display", "gtk,window-close=off"));
-            assert!(pair("-netdev", "user,id=net0"));
-            assert!(pair(
-                "-drive",
-                "file=/tmp/instance/disk.qcow2,format=qcow2,if=none,id=disk0"
-            ));
-            assert!(!values.iter().any(|v| v.contains("hostfwd")
-                || v.contains("snapshot")
-                || v.contains("daemonize")));
-            assert_eq!(
-                managed_platform(&values),
-                [
-                    "-M",
-                    "pc",
-                    "-m",
-                    "8192",
-                    "-no-user-config",
-                    "-vga",
-                    "none",
-                    "-netdev",
-                    "user,id=net0",
-                    "-device",
-                    "virtio-net-pci,netdev=net0",
-                    "-device",
-                    "virtio-vga",
-                    "-audiodev",
-                    "none,id=audio0",
-                    "-device",
-                    "intel-hda",
-                    "-device",
-                    "hda-output,audiodev=audio0",
-                    "-device",
-                    "virtio-tablet-pci",
-                ]
-            );
-            assert!(pair(
-                "-chardev",
-                "socket,id=tdbridge,path=/tmp/instance/guest,server=on,wait=off"
-            ));
-            assert!(pair(
-                "-device",
-                "virtserialport,bus=tdbridge.0,chardev=tdbridge,name=org.td.vm.1"
-            ));
-            assert!(!values
-                .iter()
-                .any(|value| value.contains("vdagent") || value.contains("spice")));
-            assert!(pair("-append", "console=ttyS0 rdinit=/init"));
-            assert!(pair("-device", "virtio-blk-pci,drive=disk0"));
-            // The names `stage_bundle` and `import` read are the ones
-            // `./build-qcow` writes.
-            let bundle = include_str!("../../../recipes/src/bin/td_recipe_eval/checks/bundle.rs");
-            for (key, expected) in [
-                ("KERNEL_NAME", "bzImage"),
-                ("INITRD_NAME", "selector-initramfs.cpio"),
-                ("DISK_NAME", "td-system.qcow2"),
-                ("CHECKSUMS_NAME", "SHA256SUMS"),
-            ] {
-                assert_eq!(constant(bundle, key).trim_matches('"'), expected);
-            }
-            assert!(!values.contains(&"-no-reboot".into()));
-        }
-        for options in [
-            &["--accel"][..],
-            &["--accel", "host"],
-            &["--display", "none"],
-            &["--accel", "kvm", "--accel", "tcg"],
-        ] {
-            assert!(Launch::parse(options).is_err());
-        }
+    fn graphical_launch_uses_native_devices() {
+        let root = td_fs::TempDir::new("vm-args").unwrap();
+        let manager = Manager::new(limited(usize::MAX), &root).unwrap();
+        let command = manager
+            .desktop_command(Path::new("/instance"), Path::new("/base"), &config())
+            .unwrap();
+        assert_eq!(command.get_program(), "td-vmm");
         assert_eq!(
-            Launch::parse(&["--display", "sdl"]).unwrap().backend(),
-            "sdl,window-close=off"
+            args(&command),
+            [
+                "/base/bzImage",
+                "/base/selector-initramfs.cpio",
+                "console=ttyS0 rdinit=/init",
+                "--memory-mib",
+                "8192",
+                "--cpus",
+                "4",
+                "--acpi",
+                "--net",
+                "user",
+                "--sound",
+                "silent",
+                "--pause-on-full",
+                "--disk-rw",
+                "/instance/disk.raw",
+                "--control",
+                "/instance/ctl",
+                "--screen",
+                "/instance/screen",
+                "--keyboard",
+                "/instance/keys",
+                "--pointer",
+                "/instance/tablet",
+                "--vm-port",
+                "/instance/guest"
+            ]
         );
     }
 
@@ -3479,220 +2669,5 @@ mod tests {
         let absent = scratch.0.join("absent");
         assert!(Manager::existing(td_alloc::Budget::new(usize::MAX).unwrap(), &absent).is_err());
         assert!(!absent.exists());
-    }
-
-    #[test]
-    fn capacity_header_refuses_truncation_unknown_format_and_non_files() {
-        let scratch = Scratch::new();
-        let path = scratch.0.join("disk.qcow2");
-        let mut header = [0u8; 104];
-        header[..4].copy_from_slice(b"QFI\xfb");
-        header[4..8].copy_from_slice(&3u32.to_be_bytes());
-        header[24..32].copy_from_slice(&(10u64 * 1024 * 1024 * 1024).to_be_bytes());
-        header[100..104].copy_from_slice(&104u32.to_be_bytes());
-        for length in [0, 31, 71, 72, 103] {
-            fs::write(&path, &header[..length]).unwrap();
-            assert!(disk_usage(&path).is_err(), "accepted length {length}");
-        }
-        fs::write(&path, header).unwrap();
-        assert_eq!(disk_usage(&path).unwrap().1, 10240);
-        for length in [72u32, 105, 112] {
-            header[100..104].copy_from_slice(&length.to_be_bytes());
-            fs::write(&path, header).unwrap();
-            assert!(disk_usage(&path).is_err());
-        }
-        let mut extended = header.to_vec();
-        extended.resize(112, 0);
-        fs::write(&path, extended).unwrap();
-        assert_eq!(disk_usage(&path).unwrap().1, 10240);
-        header[4..8].copy_from_slice(&2u32.to_be_bytes());
-        fs::write(&path, &header[..72]).unwrap();
-        assert_eq!(disk_usage(&path).unwrap().1, 10240);
-        for version in [0u32, 1, 4, u32::MAX] {
-            header[4..8].copy_from_slice(&version.to_be_bytes());
-            fs::write(&path, header).unwrap();
-            assert!(disk_usage(&path).is_err());
-        }
-        header[4..8].copy_from_slice(&2u32.to_be_bytes());
-        header[0] = 0;
-        fs::write(&path, header).unwrap();
-        assert!(disk_usage(&path).is_err());
-        header[0] = b'Q';
-        fs::write(&path, header).unwrap();
-        assert_eq!(disk_usage(&path).unwrap().1, 10240);
-        let link = scratch.0.join("link");
-        std::os::unix::fs::symlink(&path, &link).unwrap();
-        assert!(disk_usage(&link).is_err());
-        assert!(disk_usage(&scratch.0).is_err());
-    }
-    fn firmware_command(dir: &Path) -> Command {
-        // Exercise the production devices/acceleration/disk command with only
-        // boot payloads removed and display disabled: no td image in host gates.
-        let command = qemu_command(
-            dir,
-            Path::new("/unused"),
-            &Config {
-                template: Some("base".into()),
-                cpus: 1,
-                memory: 64,
-            },
-            Launch::parse(&["--accel", "kvm"]).unwrap(),
-        )
-        .unwrap();
-        let mut child = Command::new(command.get_program());
-        let values = args(&command);
-        let mut iter = values.iter();
-        while let Some(flag) = iter.next() {
-            if flag == "-no-user-config" {
-                child.arg(flag);
-                continue;
-            }
-            let value = iter.next().unwrap();
-            match flag.as_str() {
-                "-kernel" | "-initrd" | "-append" => {}
-                "-display" => {
-                    child.args(["-display", "none"]);
-                }
-                _ => {
-                    child.args([flag, value]);
-                }
-            }
-        }
-        child.arg("-S");
-        child
-    }
-
-    fn wait_running(dir: &Path) {
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while !dir.join("accel").exists() {
-            assert!(
-                Instant::now() < deadline,
-                "QEMU did not become available: {}",
-                dir.display()
-            );
-            thread::sleep(Duration::from_millis(50));
-        }
-        assert!(ProcessProbe::new(&UNLIMITED, dir)
-            .unwrap()
-            .running()
-            .unwrap());
-    }
-
-    struct StopGuests(Vec<PathBuf>);
-    impl Drop for StopGuests {
-        fn drop(&mut self) {
-            for dir in &self.0 {
-                if let Ok(mut qmp) = Qmp::connect(&dir.join("qmp")) {
-                    let _ = qmp.execute("quit");
-                }
-            }
-        }
-    }
-
-    #[test]
-    #[ignore = "graphical compatibility check requires QEMU tools and hardware KVM"]
-    fn graphical_integration_overlay_pause_resume_and_duplicate_open() {
-        let scratch = td_fs::TempDir::new_in(Path::new("/tmp"), "vm").unwrap();
-        let manager = Manager::new(
-            td_alloc::Budget::new(usize::MAX).unwrap(),
-            &scratch.join("state"),
-        )
-        .unwrap();
-        let bundle = scratch.join("bundle");
-        private_dir(&bundle).unwrap();
-        fs::write(bundle.join("bzImage"), b"fixture").unwrap();
-        fs::write(bundle.join("selector-initramfs.cpio"), b"fixture").unwrap();
-        command(
-            Command::new("qemu-img")
-                .args(["create", "-f", "qcow2"])
-                .arg(bundle.join("td-system.qcow2"))
-                .arg("16M"),
-        )
-        .unwrap();
-        checksums(&bundle, "td-system.qcow2");
-        manager.import("base", &bundle).unwrap();
-        verify_template(&UNLIMITED, &manager.template("base").unwrap()).unwrap();
-        for name in ["one", "two"] {
-            manager.create(name, "base", "1", "512").unwrap();
-        }
-        let one = manager.instance("one").unwrap();
-        let two = manager.instance("two").unwrap();
-        assert_eq!(disk_usage(&one.join("disk.qcow2")).unwrap().1, 16);
-        assert_eq!(
-            disk_usage(&one.join("disk.qcow2")).unwrap().0,
-            fs::metadata(one.join("disk.qcow2")).unwrap().blocks() / 2048
-        );
-        command(
-            Command::new("qemu-io")
-                .args(["-f", "qcow2", "-c", "write -P 0x5a 0 4096"])
-                .arg(one.join("disk.qcow2")),
-        )
-        .unwrap();
-        assert_eq!(
-            disk_usage(&one.join("disk.qcow2")).unwrap().0,
-            fs::metadata(one.join("disk.qcow2")).unwrap().blocks() / 2048
-        );
-        for path in [manager.template("base").unwrap(), two.clone()] {
-            command(
-                Command::new("qemu-io")
-                    .args(["-r", "-f", "qcow2", "-c", "read -P 0 0 4096"])
-                    .arg(path.join("disk.qcow2")),
-            )
-            .unwrap();
-        }
-        assert!(manager.remove_template("base").is_err());
-        let _cleanup = StopGuests(vec![one.clone(), two.clone()]);
-        let root = manager.root.clone();
-        let cmd = firmware_command(&one);
-        let supervisor = thread::spawn(move || {
-            Manager::existing(td_alloc::Budget::new(usize::MAX).unwrap(), &root)
-                .unwrap()
-                .run_qemu("one", cmd)
-        });
-        wait_running(&one);
-        let (allocated, capacity) = disk_usage(&one.join("disk.qcow2")).unwrap();
-        assert_eq!(capacity, 16);
-        assert_eq!(
-            allocated,
-            fs::metadata(one.join("disk.qcow2")).unwrap().blocks() / 2048
-        );
-        assert!(manager.status("one").unwrap().contains("prelaunch"));
-        manager.resume("one").unwrap();
-        Qmp::connect(&one.join("qmp"))
-            .unwrap()
-            .execute("stop")
-            .unwrap();
-        assert!(manager.status("one").unwrap().contains("paused"));
-        assert!(manager
-            .rows()
-            .unwrap()
-            .iter()
-            .any(|(name, row)| name == "one" && row.contains("live")));
-        assert!(
-            manager.delete("one").is_err(),
-            "a paused guest still owns its disk"
-        );
-        manager.resume("one").unwrap();
-        assert!(manager
-            .status("one")
-            .unwrap()
-            .contains("guest CPUs running"));
-        let held = Qmp::connect(&one.join("qmp")).unwrap();
-        assert!(
-            manager.start("one", Launch::parse(&[]).unwrap()).is_ok(),
-            "an occupied monitor does not turn an existing open into a failed launch"
-        );
-        drop(held);
-        assert!(
-            manager.start("one", Launch::parse(&[]).unwrap()).is_ok(),
-            "duplicate open discovers existing QEMU"
-        );
-        assert!(manager.delete("one").is_err());
-        assert!(lock_disk_if_present(&one.join("disk.qcow2")).is_err());
-        manager.stop("one").unwrap();
-        supervisor.join().unwrap().unwrap();
-        manager.delete("one").unwrap();
-        manager.delete("two").unwrap();
-        manager.remove_template("base").unwrap();
     }
 }

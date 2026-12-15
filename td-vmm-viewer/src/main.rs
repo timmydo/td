@@ -35,7 +35,28 @@ impl client::Tag for Object {
     }
 }
 
+fn window_titles(instance: Option<&str>) -> Result<(String, String)> {
+    let name = instance.filter(|name| {
+        !name.is_empty()
+            && !name.starts_with('-')
+            && name.len() <= 32
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    });
+    let title = match name {
+        Some(name) => td_alloc::format_in(&DIAGNOSTICS, format_args!("td-vm: {name}")),
+        None => td_alloc::format_in(&DIAGNOSTICS, format_args!("td-vmm")),
+    }
+    .map_err(|_| String::new())?;
+    let waiting = td_alloc::format_in(&DIAGNOSTICS, format_args!("{title} — waiting for display"))
+        .map_err(|_| String::new())?;
+    Ok((title, waiting))
+}
+
 struct Viewer {
+    title: String,
+    waiting: String,
     client: Client<Object>,
     window: (usize, usize),
     shown: Option<screen::View>,
@@ -78,7 +99,7 @@ impl App for Viewer {
         }
         match handled {
             Handled::Bound => {
-                self.client.set_title("td-vmm — waiting for display")?;
+                self.client.set_title(&self.waiting)?;
                 self.client.set_app_id(APP_ID)?;
                 self.client.commit()?;
             }
@@ -173,9 +194,9 @@ impl App for Viewer {
             drop(screen);
             if self.shown.is_some() != next.is_some() {
                 if next.is_some() {
-                    self.client.set_title("td-vmm")?;
+                    self.client.set_title(&self.title)?;
                 } else {
-                    self.client.set_title("td-vmm — waiting for display")?;
+                    self.client.set_title(&self.waiting)?;
                     self.client.cancel_repeat();
                     self.input.release()?;
                 }
@@ -213,7 +234,10 @@ fn run() -> Result<()> {
     let mut client = Client::new(wayland::connect(endpoint)?, env::temp_dir())?;
     let budget = Budget::new(7 << 20).map_err(|_| String::new())?;
     let screen = screen::start(&budget, screen, client.connection().waker()?)?;
+    let (title, waiting) = window_titles(env::var("TD_VM_INSTANCE").ok().as_deref())?;
     let mut viewer = Viewer {
+        title,
+        waiting,
         client,
         window: (1280, 800),
         shown: None,
@@ -242,5 +266,22 @@ fn main() -> ExitCode {
             );
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn titles_only_identify_valid_managed_instances() -> std::result::Result<(), String> {
+        let default = window_titles(None)?;
+        for bad in ["", "-desk", "a\nb", &"x".repeat(33)] {
+            assert_eq!(window_titles(Some(bad))?, default);
+        }
+        let (title, waiting) = window_titles(Some("desk-1"))?;
+        assert_eq!(title, "td-vm: desk-1");
+        assert!(waiting.starts_with(&title));
+        Ok(())
     }
 }

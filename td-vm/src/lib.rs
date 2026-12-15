@@ -1,4 +1,6 @@
-//! Disk operations shared by the manager and its host integration fixtures.
-#![deny(unsafe_code)]
+//! Raw instance storage and host template verification.
+#![forbid(unsafe_code)]
 pub mod disk;
-mod disk_lock;
+#[path = "../../engine/src/sha256.rs"]
+pub mod sha256;
+pub mod template;

@@ -535,9 +535,9 @@ mod tests {
         let runner = include_str!("check_runner.rs");
         let wiring = "crate::warm::preflight(&runner, &targets)?;";
         // Three call sites, and all are commands whose operator asked for the
-        // fetch: `warm` itself, and `bundle` and `server-image`, which are
+        // fetch: `warm` itself, and `vm-template` and `server-image`, which are
         // built to run unattended and so cannot lean on the terminal-gated
-        // automatic warm — a backgrounded bundle on a cold checkout climbed
+        // automatic warm — a backgrounded build on a cold checkout climbed
         // the whole ladder before dying on an unvendored crate directory. Any
         // further fatal caller should be a deliberate decision, which is what
         // this count keeps it.

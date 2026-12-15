@@ -551,7 +551,7 @@ regular file, so td-jail's host `/etc` entries keep carrying it, which a
 `MUTABLE_ETC` link into `/run` would not. Because the commit comes from the
 booted deployment rather than from `/var`, a rollback reports the previous
 deployment's own commit, if that deployment's init has this step.
-A deployment no one assembled, such as a raw recipe output or `./build-qcow`'s,
+A deployment no one assembled, such as a raw recipe output or `./build-vm`'s,
 keeps the unversioned image file and names no build; a failed step does the same, a bind
 left writable by a failed remount being unmounted again, and costs only its
 console line. `/etc/rootcheck` fails a boot whose `/etc/os-release` accepts a

@@ -1,4 +1,5 @@
 //! Real local-account and Git-registry process fixtures.
+mod common;
 use std::error::Error;
 use std::fs::{self, DirBuilder};
 use std::io::{Read, Write};
@@ -716,9 +717,12 @@ fn vm_integration_enrollment_retries_and_revokes_before_deletion() -> Result<()>
         &["git-profile", "set", input.to_str().ok_or("profile path")?],
         true,
     )?;
-    let template = home.join("templates/base");
-    DirBuilder::new().mode(0o700).create(&template)?;
-    td_vm::disk::create_blank(&template.join("disk.qcow2"), 4 << 20)?;
+    let source = root.join("source");
+    common::source(&source, b"kernel", b"initrd")?;
+    manager(
+        &["import", "base", source.to_str().ok_or("template path")?],
+        true,
+    )?;
     for name in ["one", "two"] {
         manager(&["create", name, "base"], true)?;
     }
@@ -779,14 +783,14 @@ fn vm_integration_enrollment_retries_and_revokes_before_deletion() -> Result<()>
     assert_eq!(git_cmd(&["rev-parse", "refs/heads/one"])?.stdout, main);
     drop(server);
     manager(&["delete", "one", "--yes"], false)?;
-    assert!(home.join("instances/one/disk.qcow2").is_file());
+    assert!(home.join("instances/one/disk.raw").is_file());
     assert!(fs::read_to_string(&record)?.contains("\nrevoking\n"));
     manager(&["workspace", "enroll", "one"], false)?;
     let _server = launch(&socket, &policy, uid)?;
     let ref_lock = repository.join(format!("{anchor}.lock"));
     fs::write(&ref_lock, "blocked ref cleanup")?;
     manager(&["delete", "one", "--yes"], false)?;
-    assert!(home.join("instances/one/disk.qcow2").is_file());
+    assert!(home.join("instances/one/disk.raw").is_file());
     assert!(!fs::read_to_string(&policy)?.contains(&format!("key={id} ")));
     assert_eq!(git_cmd(&["rev-parse", &anchor])?.stdout, main);
     fs::remove_file(ref_lock)?;
@@ -794,7 +798,7 @@ fn vm_integration_enrollment_retries_and_revokes_before_deletion() -> Result<()>
     let anchor_bytes = fs::read(&anchor_path)?;
     fs::write(&anchor_path, format!("{}\n", "0".repeat(start.len())))?;
     manager(&["delete", "one", "--yes"], false)?;
-    assert!(home.join("instances/one/disk.qcow2").is_file());
+    assert!(home.join("instances/one/disk.raw").is_file());
     assert!(fs::read_to_string(&record)?.contains("\nrevoking\n"));
     fs::write(&anchor_path, anchor_bytes)?;
     manager(&["delete", "one", "--yes"], true)?;

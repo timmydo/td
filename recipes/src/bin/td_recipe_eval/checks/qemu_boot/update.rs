@@ -1509,7 +1509,7 @@ fn write_copy(
     }
     let output = private_file(destination)?;
     let result = (|| {
-        let copied = crate::checks::bundle::sparse::copy(
+        let copied = crate::checks::vm_template::sparse::copy(
             input.take(length),
             &output,
             &mut [0; 64 * 1024],

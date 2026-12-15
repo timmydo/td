@@ -39,10 +39,7 @@
 //!                         --iso a live medium, that admits
 //!                         NAME (default $USER) over SSH with the given keys
 //!                         (default the Ed25519 ~/.ssh/*.pub)
-//!   bundle [--out DIR] [--force]
-//!                         build system-x86-64 and write td-vm's template
-//!                         source: the boot payloads, a qcow2 volume and
-//!                         SHA256SUMS for `td-vm import`
+//!   vm-template NAME      install a private raw system template in td-vm
 //!   warm [TARGET] [--flathub]
 //!                         fetch missing declared inputs (default
 //!                         system-x86-64), building nothing; `--flathub` also
@@ -448,9 +445,9 @@ fn main() {
                 die_runner(&e);
             }
         }
-        Some("bundle") => {
+        Some("vm-template") => {
             let rest = args.get(2..).unwrap_or(&[]);
-            if let Err(e) = check_runner::bundle_cli(&admission, rest) {
+            if let Err(e) = check_runner::vm_template_cli(&admission, rest) {
                 die_runner(&e);
             }
         }
@@ -550,7 +547,7 @@ fn main() {
                 die(&e);
             }
         }
-        _ => die("usage: td-recipe-eval list|emit|check-list|check-count|check-script|check-run|build-run|check-history|clear-store|gc-store|native-secret|native-secret-system|native-login-system|native-boot-kernel|native-boot-uefi|record-eventlog|native-boot-media|native-install-system|native-install-encrypted|native-boot-encrypted|native-boot-live|compose-iso|build-iso|server-image|test-iso|native-boot-erofs|native-boot-system|native-boot-audio|native-boot-dmabuf|native-boot-audio-hotplug|native-deploy-rollback|native-admin-update|native-remote-desktop|qemu-remote-desktop|native-update|native-boot-net|native-boot-kexec|run|bundle|warm|verify-store|payload-closure|application-closure|vendor-warm-args|source-pins|source-watches|build-root-pins|build-root-seed|source-pin|seed-digests|local-source-roster"),
+        _ => die("usage: td-recipe-eval list|emit|check-list|check-count|check-script|check-run|build-run|check-history|clear-store|gc-store|native-secret|native-secret-system|native-login-system|native-boot-kernel|native-boot-uefi|record-eventlog|native-boot-media|native-install-system|native-install-encrypted|native-boot-encrypted|native-boot-live|compose-iso|build-iso|server-image|test-iso|native-boot-erofs|native-boot-system|native-boot-audio|native-boot-dmabuf|native-boot-audio-hotplug|native-deploy-rollback|native-admin-update|native-remote-desktop|qemu-remote-desktop|native-update|native-boot-net|native-boot-kexec|run|vm-template|warm|verify-store|payload-closure|application-closure|vendor-warm-args|source-pins|source-watches|build-root-pins|build-root-seed|source-pin|seed-digests|local-source-roster"),
     }
 }
 

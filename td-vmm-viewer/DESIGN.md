@@ -18,6 +18,9 @@ td-vmm-viewer/target/release/td-vmm-viewer "$dir/screen" "$dir/keys" "$dir/table
 
 The launcher owns the guest and the directory. Closing the window
 detaches. Removing or closing the screen listener ends the viewer.
+The manager supplies the instance name in `TD_VM_INSTANCE` to label
+the window. It retains a separate viewer lock on the viewer's stdin
+so a second Open cannot attach a competing input source.
 All three sockets must belong to that guest. Use one input source at
 a time. Root and the current user are trusted namespace writers.
 

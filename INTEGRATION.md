@@ -16,10 +16,12 @@ a td-mta store on a PostgreSQL 17 cluster, `td-mta-pg2db/DESIGN.md`) and
 `postgresql-x86-64-test#1`, the recipe-built server's cluster. The package
 step warms its declared closure and bypasses its recipe verdict memo. The
 `vm-workspace` step runs the VM workspace and Git enrollment assertions
-with native qcow2 creation and disk locking. `vm-lifecycle` builds td-vmm
+with verified raw templates and disk locking. `vm-lifecycle` builds td-vmm
 and boots two small x86 guests on KVM. Each reports execution on its serial
 port. The case kills one supervisor, verifies the guest retains both locks
-and stops the two instances independently. The `native-boot-server`
+and stops the two instances independently. A third boot uses the desktop
+device set and checks repeated opens, failed viewer attachment and live
+deletion refusal without a host display. The `native-boot-server`
 step boots a freshly composed published server disk from its EFI system
 partition and the published live ISO from a read-only virtio-scsi CD-ROM
 using pinned OVMF. The live selector must find `/dev/sr0` and boot the

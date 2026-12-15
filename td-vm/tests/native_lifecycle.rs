@@ -1,4 +1,5 @@
 //! A serial byte from the guest proves it ran on KVM before the crash.
+mod common;
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::{fs::FileExt, net::UnixDatagram};
@@ -102,6 +103,7 @@ fn guest_image(root: &Path) -> io::Result<()> {
     image[0x214..0x218].copy_from_slice(&0x100000u32.to_le_bytes());
     image[0x22c..0x230].copy_from_slice(&0x1fffffu32.to_le_bytes());
     image[0x236] = 1;
+    image[0x238..0x23c].copy_from_slice(&4095u32.to_le_bytes());
     image[4096..].copy_from_slice(&[
         0x66, 0xba, 0xf8, 0x03, 0xb0, b'K', 0xee, 0xb0, 10, 0xee, 0xfa, 0xf4, 0xf4,
     ]);
@@ -178,5 +180,54 @@ fn vm_integration_supervisor_loss_and_independent_stop() -> Result<()> {
     drop(lock);
     fixture.invoke(&["delete", "two", "--yes"], true)?;
     assert!(!disk_two.exists());
+
+    // Boot the desktop device set without requiring a host Wayland session.
+    let source = fixture.root.join("template");
+    common::source(&source, &fs::read(fixture.root.join("kernel"))?, &[0])?;
+    fixture.invoke(
+        &["import", "base", source.to_str().ok_or("template path")?],
+        true,
+    )?;
+    fixture.invoke(&["create", "desk", "base", "2", "512"], true)?;
+    let desktop = instances.join("desk");
+    struct Cut(PathBuf, PathBuf);
+    impl Drop for Cut {
+        fn drop(&mut self) {
+            if let Ok(socket) = UnixDatagram::unbound() {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let _ = socket.set_nonblocking(true);
+                while Instant::now() < deadline {
+                    if File::open(&self.1).is_ok_and(|lease| lease.try_lock().is_ok()) {
+                        break;
+                    }
+                    let _ = socket.send_to(b"stop", &self.0);
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+        }
+    }
+    let _cut = Cut(
+        desktop.join("ctl"),
+        fixture.root.join("state/locks/run-desk"),
+    );
+    fixture.invoke(&["open", "desk", "--headless"], true)?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while fs::read(desktop.join("serial.log"))? != b"K\n" {
+        assert!(Instant::now() < deadline, "desktop never booted");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    use std::os::unix::fs::MetadataExt;
+    let identity = fs::metadata(desktop.join("ctl"))?.ino();
+    for socket in ["screen", "keys", "tablet", "guest", "bridge"] {
+        assert!(desktop.join(socket).exists());
+    }
+    fixture.invoke(&["open", "desk", "--headless"], true)?;
+    fixture.invoke(&["open", "desk"], false)?; // viewer is absent
+    assert_eq!(identity, fs::metadata(desktop.join("ctl"))?.ino());
+    fixture.invoke(&["delete", "desk", "--yes"], false)?;
+    fixture.invoke(&["resume", "desk"], true)?;
+    fixture.invoke(&["stop", "desk", "--force"], true)?;
+    fixture.invoke(&["delete", "desk", "--yes"], true)?;
+    fixture.invoke(&["remove-template", "base"], true)?;
     Ok(())
 }

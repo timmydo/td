@@ -1,4 +1,4 @@
-//! One automatic provisioning attempt per QEMU supervisor lifetime.
+//! One automatic provisioning attempt per td-vmm supervisor lifetime.
 use crate::vm_wire::workspace::{Plan, Progress};
 use std::time::{Duration, Instant};
 
@@ -147,7 +147,7 @@ impl Provision {
     }
 }
 
-/// Cancel after reaping QEMU, close the bridge, then join before supervisor
+/// Cancel after reaping td-vmm, close the bridge, then join before supervisor
 /// exit so in-flight profile clients retain their deadline and cleanup owner.
 pub struct Worker {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,

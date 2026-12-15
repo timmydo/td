@@ -314,11 +314,10 @@ which every worktree uses.
 
 # Repository entry scripts
 
-The repository-root entry scripts are `./start`, `./build-qcow`,
+The repository-root entry scripts are `./start`, `./build-vm`,
 `./build-iso` and `./build-server-image`, which build the system through
-the Cargo runner (`./build-qcow` writes td-vm's template source, the
-kernel, selector initramfs, qcow2 disk and `SHA256SUMS` that `td-vm import`
-reads; it is not a redistributable), `./test-iso`,
+the Cargo runner (`./build-vm NAME` installs a verified private raw
+template for [td-vm](td-vm/DESIGN.md#run-a-desktop)), `./test-iso`,
 which boots a retained ISO with a private td-vmm disk, `./publish`, which
 publishes the current clean checkout with optional tests (net/OPERATIONS.md),
 and `./install-fonts`,

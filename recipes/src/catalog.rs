@@ -1181,7 +1181,7 @@ mod named_dirs_tests {
     /// step), and qemu_boot is a boot harness no recipe check runs
     /// (`no_recipe_check_runs_a_boot_harness`), so no check scope is owed.
     /// The primary-account codec, signed-delivery TempDir guard and
-    /// sparse disk copier use the same host-only mounting contract.
+    /// sparse disk copier and VM template fingerprint use the same host-only mounting contract.
     #[test]
     fn the_evaluator_embeds_crate_files_only_in_its_test_modules() {
         use td_engine::embed_scan::{block_end, strip_comments};
@@ -1312,7 +1312,7 @@ mod named_dirs_tests {
             "the test modules' own embeds prove the spans: {in_tests}"
         );
         assert_eq!(
-            mounted, 16,
+            mounted, 17,
             "the fingerprinted face, font search, arithmetic, Unifont, server-account, disk and fixture mounts"
         );
     }

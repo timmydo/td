@@ -2,7 +2,7 @@
 # The checkout entry points must bootstrap the Cargo runner before `cargo run`
 # can ask that runner to execute td-recipe-eval.
 #
-# `start` boots the system, `build-qcow` bundles it, `build-iso` writes it to an
+# `start` boots the system, `build-vm` installs a template, `build-iso` writes it to an
 # ISO, `build-server-image` writes the server to a disk image and `test-iso`
 # runs td-vmm — and they share one sourced `host-preflight.sh`
 # precisely so the bootstrap and the Rust floor cannot differ between them. The
@@ -54,7 +54,7 @@ ln -s "$root/tests/start.sh" "$work/rust/bin/rustc"
 make_fixture() {
     mkdir -p "$1/.cargo"
     cp "$root/start" "$1/start"
-    cp "$root/build-qcow" "$1/build-qcow"
+    cp "$root/build-vm" "$1/build-vm"
     cp "$root/build-iso" "$1/build-iso"
     cp "$root/publish" "$1/publish"
     cp "$root/build-server-image" "$1/build-server-image"
@@ -106,9 +106,9 @@ EOF
 
 # A provisioned compiler without stable try_update must be diagnosed after the
 # runner bootstrap and before Cargo starts building the system — from EITHER
-# entry point. `build-qcow` runs a far longer build than `start`, so an
+# entry point. `build-vm` runs a far longer build than `start`, so an
 # unenforced floor there is the more expensive one to discover.
-for script in start build-qcow build-iso build-server-image test-iso publish; do
+for script in start build-vm build-iso build-server-image test-iso publish; do
     old_rust=$work/old-rust-$script
     make_fixture "$old_rust"
     old_rust_log=$work/old-rust-$script.log
@@ -142,7 +142,7 @@ done
 
 # A successful Cargo exit without the promised artifact must not reach the
 # system build through an old or dangling runner.
-for script in start build-qcow build-iso build-server-image test-iso publish; do
+for script in start build-vm build-iso build-server-image test-iso publish; do
     missing=$work/missing-$script
     make_fixture "$missing"
     missing_log=$work/missing-$script.log
@@ -203,23 +203,23 @@ test -z "$third" || {
     exit 1
 }
 
-# `build-qcow` bootstraps identically and then execs the bundle command,
+# `build-vm` bootstraps identically and then execs the vm-template command,
 # forwarding its arguments verbatim rather than interpreting them.
 bundle_log=$work/bundle.log
 : > "$bundle_log"
-run_entry_point "$fixture" "$bundle_log" build-qcow --out /tmp/somewhere --force
+run_entry_point "$fixture" "$bundle_log" build-vm current --source-branch stable
 
 bundle_first=$(sed -n '1p' "$bundle_log")
 bundle_second=$(sed -n '2p' "$bundle_log")
 bundle_third=$(sed -n '3p' "$bundle_log")
 
-assert_isolated_runner_build "$bundle_first" "$fixture" build-qcow
-test "$bundle_second" = "$ambient_target|wrong-target|$ambient_home|$fixture|run --release --manifest-path recipes/Cargo.toml --bin td-recipe-eval -- bundle --out /tmp/somewhere --force" || {
-    echo "FAIL: build-qcow did not exec the bundle build after bootstrapping: $bundle_second" >&2
+assert_isolated_runner_build "$bundle_first" "$fixture" build-vm
+test "$bundle_second" = "$ambient_target|wrong-target|$ambient_home|$fixture|run --release --manifest-path recipes/Cargo.toml --bin td-recipe-eval -- vm-template current --source-branch stable" || {
+    echo "FAIL: build-vm did not exec the template build after bootstrapping: $bundle_second" >&2
     exit 1
 }
 test -z "$bundle_third" || {
-    echo "FAIL: build-qcow issued an unexpected third Cargo command: $bundle_third" >&2
+    echo "FAIL: build-vm issued an unexpected third Cargo command: $bundle_third" >&2
     exit 1
 }
 
@@ -305,7 +305,7 @@ test -x "$fixture/$runner_path" || {
     exit 1
 }
 
-echo "PASS: start, build-qcow, build-iso, build-server-image and test-iso require Rust 1.95 and bootstrap their Cargo runner"
+echo "PASS: start, build-vm, build-iso, build-server-image and test-iso require Rust 1.95 and bootstrap their Cargo runner"
 
 # Publishing preserves the caller's config path and makes tests an explicit flag.
 publish_log=$work/publish.log

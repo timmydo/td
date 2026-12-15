@@ -247,7 +247,7 @@ fn published(
         let digest = crate::sha256::sha256_file(&seed)
             .map_err(|e| error(runner.admission, "hash seed", e))?;
         let copy = peer::child(runner.admission, seeded_root, "server.img")?;
-        crate::checks::bundle::copy_sparse_new(&disk, &copy)
+        crate::checks::vm_template::copy_sparse_new(&disk, &copy)
             .map_err(|e| error(runner.admission, "copy published disk before first boot", e))?;
         let expected = super::server::seeded_markers("/dev/vdb");
         let metadata = expected.each_ref().map(String::as_str);
@@ -499,7 +499,7 @@ impl Machine<'_> {
         super::server::write_server_seed(&seed, key)?;
         let digest = crate::sha256::sha256_file(&seed)
             .map_err(|e| error(runner.admission, "hash seed", e))?;
-        crate::checks::bundle::copy_sparse_new(self.volume, &volume)
+        crate::checks::vm_template::copy_sparse_new(self.volume, &volume)
             .map_err(|e| error(runner.admission, "copy fresh server volume", e))?;
         let expected = super::server::seeded_markers("/dev/vdb");
         let metadata = expected.each_ref().map(String::as_str);
@@ -677,7 +677,7 @@ exec /bin/reboot -f
             format_args!("{} {initial}", protocol::SELECTED_PREVIOUS_MARKER),
         )?;
         // Keep the power-cut original for the failed-boot sequence.
-        crate::checks::bundle::copy_sparse_new(self.volume, trial)
+        crate::checks::vm_template::copy_sparse_new(self.volume, trial)
             .map_err(|e| error(admission, "copy installed candidate disk", e))?;
         let successful = Machine {
             volume: trial,

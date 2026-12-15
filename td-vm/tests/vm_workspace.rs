@@ -1,4 +1,5 @@
 //! Host processes prove immutable workspace binding independently of guest boot.
+mod common;
 use std::fs::{self, File};
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -39,7 +40,7 @@ fn vm_integration_workspace_snapshots_survive_recreation() -> Result<()> {
     };
     vm(&["workspace", "show", "one"], false)?;
     assert!(!home.exists());
-    // Supply a tiny real qcow2 template. Firmware bytes are not executed here.
+    // Supply a tiny raw template. Firmware bytes are not executed here.
     vm(&["list"], true)?;
     let input = root.join("profile");
     fs::write(&input, profile("/srv/git/td.git"))?;
@@ -49,10 +50,12 @@ fn vm_integration_workspace_snapshots_survive_recreation() -> Result<()> {
         true,
     )?;
     vm(&["workspace", "show", "missing"], false)?;
-    let template = home.join("templates/base");
-    fs::create_dir(&template)?;
-    fs::set_permissions(&template, fs::Permissions::from_mode(0o700))?;
-    td_vm::disk::create_blank(&template.join("disk.qcow2"), 4 << 20)?;
+    let source = root.join("source");
+    common::source(&source, b"kernel", b"initrd")?;
+    vm(
+        &["import", "base", source.to_str().ok_or("template path")?],
+        true,
+    )?;
     vm(&["create", "one", "base", "--branch", "topic/a"], true)?;
     vm(
         &["create", "two", "base", "--branch", "topic/b", "2", "1024"],
@@ -114,7 +117,7 @@ fn vm_integration_workspace_snapshots_survive_recreation() -> Result<()> {
         false,
     )?;
     assert!(!record(&home, "plain").exists());
-    let disk = home.join("instances/plain/disk.qcow2");
+    let disk = home.join("instances/plain/disk.raw");
     let disk_before = fs::read(&disk)?;
     let config = fs::read(home.join("instances/plain/config"))?;
     vm(

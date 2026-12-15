@@ -95,7 +95,11 @@ impl Tools {
     }
 }
 
-fn diagnostic(admission: &Alloc, operation: &str, cause: impl std::fmt::Display) -> String {
+pub(super) fn diagnostic(
+    admission: &Alloc,
+    operation: &str,
+    cause: impl std::fmt::Display,
+) -> String {
     allocation::format_in(admission, format_args!("{operation}: {cause}")).unwrap_or_default()
 }
 

@@ -1063,61 +1063,20 @@ pub fn run_cli(admission: &allocation::Alloc, args: &[String]) -> Result<(), Str
     crate::checks::run::run(&runner, lock)
 }
 
-/// `td-recipe-eval bundle [--out DIR] [--force]` — build the distro and write
-/// td-vm's template source: the boot payloads, the persistent volume as an
-/// uncompressed qcow2 and `SHA256SUMS`, which `td-vm import` verifies
-/// (td-vm/DESIGN.md).
-///
-/// Sibling of `run_cli`, and deliberately NOT terminal-gated: `run` needs a
-/// terminal because it hands the guest one, and this boots nothing, so an
-/// operator may background it or drive it from a script.
-pub fn bundle_cli(admission: &allocation::Alloc, args: &[String]) -> Result<(), String> {
+/// Install one new raw desktop template from a clean checkout.
+pub fn vm_template_cli(admission: &allocation::Alloc, args: &[String]) -> Result<(), String> {
     const STEM: &str = "system-x86-64";
-    let options = parse_bundle_args(args)?;
-    // The conversion's qemu-img, found before anything is fetched or built.
-    let qemu_img = crate::checks::bundle::qemu_img()?;
-
-    // Provenance planning FIRST — before the runner exists, so a rejected graph
-    // spawns no subprocess at all (re #469), matching every other host command.
+    let options = parse_template_args(admission, args)?;
     let targets = [STEM, "td-btrfs"];
     ensure_targets_provenance(&targets)?;
-
     let root = env::current_dir().map_err(|e| format!("current dir: {e}"))?;
     let source = crate::checks::release_source::ReleaseSource::inspect(&root)?;
-    let scratch_name = scratch_name("bundle", &[STEM]);
+    let scratch_name = scratch_name("vm-template", &[STEM]);
     let runner = RecipeCheckRunner::new(admission, root, &scratch_name)?.with_streamed_progress();
-    // Settle the destination before the warm, for the same reason the warm
-    // itself moved ahead of the build: `--out` naming an existing file, a
-    // directory holding somebody else's files, or a path that cannot be
-    // created at all is knowable in microseconds and was being reported only
-    // after a multi-minute fetch and setup. This creates `out` — that is how
-    // an uncreatable one is detected — but never clears it: an early clear
-    // would delete a good previous bundle and then spend the build
-    // discovering the replacement is impossible, leaving the operator with
-    // neither.
-    crate::checks::bundle::ensure_out_dir(&runner, &options)?;
-    // Warm UNCONDITIONALLY, not through `warm_operator_inputs`, and treat a
-    // failure as this command's failure.
-    //
-    // `warm_operator_inputs` warms only from a terminal, which is right for the
-    // interactive commands: an operator watching a prompt consented to the
-    // fetch by being there. This one is built to run unattended, and inheriting
-    // that gate makes the cold-cache case fail LATE and obscurely — a
-    // backgrounded run on a fresh checkout climbed the whole ladder before
-    // dying inside `build-plan` on an absent vendored crate directory, with a
-    // message about a `td-builder check` the operator never asked for.
-    //
-    // Asking for the directory IS the consent, exactly as `warm_cli` argues for
-    // asking to warm, so this warms without the terminal gate. Fatal rather than
-    // advisory because a cold declared input is not something the offline build
-    // below can recover from: reporting it here costs seconds, and reporting it
-    // there costs the climb.
+    let manager = crate::checks::vm_template::prepare(&runner, &options.name)?;
     crate::warm::preflight(&runner, &targets)?;
     let lock = lock_ladder_for_run(&runner)?;
-    // The lock goes to the callee: it releases it once the volume is built and
-    // before the qcow2 conversion and checksums, which read only the private
-    // TMPDIR scratch, guarded against the ladder as `run`'s is.
-    crate::checks::bundle::run(&runner, lock, &options, &source, &qemu_img)
+    crate::checks::vm_template::run(manager, &runner, lock, &options, &source)
 }
 
 /// `build-iso`: the signed system deployment on a bootable installation ISO
@@ -1133,15 +1092,15 @@ pub fn build_iso_cli(
     let root = env::current_dir().map_err(|e| format!("current dir: {e}"))?;
     let scratch_name = scratch_name("build-iso", &[STEM]);
     let runner = RecipeCheckRunner::new(admission, root, &scratch_name)?.with_streamed_progress();
-    // Settled before the build, as `bundle` does: a refused destination is
+    // Settled before the build, as `vm-template` does: a refused destination is
     // knowable now, and learning it after the climb is the expensive way.
     // The ladder guard before `check_out` creates the parent directory, and
     // again after, when a `..` beneath a new directory resolves.
-    crate::checks::bundle::check_outside_ladder(&options.out, runner.ladder_work_dir())?;
+    crate::checks::vm_template::check_outside_ladder(&options.out, runner.ladder_work_dir())?;
     let admitted = crate::checks::qemu_boot::build_iso::check_out(&options)?;
-    crate::checks::bundle::check_outside_ladder(&options.out, runner.ladder_work_dir())?;
+    crate::checks::vm_template::check_outside_ladder(&options.out, runner.ladder_work_dir())?;
     if let Some(path) = retain {
-        crate::checks::bundle::check_outside_ladder(path, runner.ladder_work_dir())?;
+        crate::checks::vm_template::check_outside_ladder(path, runner.ladder_work_dir())?;
         if path.try_exists().map_err(|e| e.to_string())? {
             return Err("retained deployment already exists".into());
         }
@@ -1174,43 +1133,28 @@ pub fn server_image_cli(admission: &allocation::Alloc, args: &[String]) -> Resul
     let runner = RecipeCheckRunner::new(admission, root, &scratch_name)?.with_streamed_progress();
     // Before `check_out` creates the parent directory, and again after, when
     // a `..` beneath a new directory resolves, as `build_iso_cli` does.
-    crate::checks::bundle::check_outside_ladder(&options.out, runner.ladder_work_dir())?;
+    crate::checks::vm_template::check_outside_ladder(&options.out, runner.ladder_work_dir())?;
     server_image::check_out(&options.out)?;
-    crate::checks::bundle::check_outside_ladder(&options.out, runner.ladder_work_dir())?;
+    crate::checks::vm_template::check_outside_ladder(&options.out, runner.ladder_work_dir())?;
     crate::warm::preflight(&runner, &targets)?;
     let lock = lock_ladder_for_run(&runner)?;
     server_image::run(&runner, lock, &options, &account)
 }
 
-fn bundle_usage() -> String {
-    format!(
-        "usage: bundle [--out DIR] [--force] [--source-origin URL] [--source-branch BRANCH]\n       \
-         writes td-vm's template source (kernel, selector initramfs, qcow2 disk,\n       \
-         SHA256SUMS) for `td-vm import`\n       \
-         --source-origin URL  HTTPS origin (default https://github.com/timmydo/td.git)\n       \
-         --source-branch BRANCH  select its tracking branch (default main)\n       \
-         --out DIR   where to write it (default {})\n       \
-         --force     replace a directory this command wrote in DIR\n       \
-         \n       \
-         Needs several GiB free in TMPDIR: the volume is built there in full\n       \
-         and only the finished files are moved into DIR.",
-        crate::checks::bundle::DEFAULT_OUT
-    )
-}
-
-/// Parse `bundle`'s flags.
-///
-/// Split out and pure so the argument handling is testable without a ladder:
-/// otherwise every one of these errors costs a full distro build to reach.
-fn parse_bundle_args(args: &[String]) -> Result<crate::checks::bundle::BundleOptions, String> {
-    let mut out: Option<PathBuf> = None;
-    let mut force = false;
+fn parse_template_args(
+    admission: &allocation::Alloc,
+    args: &[String],
+) -> Result<crate::checks::vm_template::Options, String> {
+    const USAGE: &str = "usage: vm-template NAME [--source-origin URL] [--source-branch BRANCH]";
+    let (name, flags) = args.split_first().ok_or(USAGE)?;
+    if !crate::checks::vm_template::template::valid_name(name) {
+        return Err(USAGE.into());
+    }
     let mut source_origin = None;
     let mut source_branch = None;
-    let mut rest = args.iter();
+    let mut rest = flags.iter();
     while let Some(argument) = rest.next() {
         match argument.as_str() {
-            "--force" => force = true,
             "--source-origin" | "--source-branch" => {
                 let value = rest
                     .next()
@@ -1224,17 +1168,7 @@ fn parse_bundle_args(args: &[String]) -> Result<crate::checks::bundle::BundleOpt
                     return Err(format!("{argument} given twice"));
                 }
             }
-            "--out" => {
-                let value = rest
-                    .next()
-                    .ok_or_else(|| format!("--out needs a directory\n{}", bundle_usage()))?;
-                if out.replace(PathBuf::from(value)).is_some() {
-                    return Err(format!("--out given twice\n{}", bundle_usage()));
-                }
-            }
-            // A bare path would be ambiguous with the recipe stem every other
-            // subcommand takes in that position, and this builds exactly one.
-            other => return Err(format!("unknown argument '{other}'\n{}", bundle_usage())),
+            _ => return Err(USAGE.into()),
         }
     }
     use crate::checks::release_source::{upstream::Upstream, DEFAULT_BRANCH, DEFAULT_ORIGIN};
@@ -1242,9 +1176,8 @@ fn parse_bundle_args(args: &[String]) -> Result<crate::checks::bundle::BundleOpt
         source_origin.unwrap_or(DEFAULT_ORIGIN),
         source_branch.unwrap_or(DEFAULT_BRANCH),
     )?;
-    Ok(crate::checks::bundle::BundleOptions {
-        out: out.unwrap_or_else(|| PathBuf::from(crate::checks::bundle::DEFAULT_OUT)),
-        force,
+    Ok(crate::checks::vm_template::Options {
+        name: allocation::string_in(admission, name).map_err(|_| String::new())?,
         source_upstream,
     })
 }
@@ -6978,13 +6911,12 @@ mod tests {
             assert_eq!(run(&allocation::Alloc::UNLIMITED), expected);
         }
     }
-    /// `--out` is how an operator sends a multi-hundred-MiB bundle somewhere
-    /// other than the default, so a swallowed or duplicated one writes a large
-    /// artifact to the wrong place after a long build.
     #[test]
     fn source_upstream_options_are_explicit_and_bounded() {
         let parse = |args: &[&str]| {
-            parse_bundle_args(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+            let mut words = vec!["current".to_owned()];
+            words.extend(args.iter().map(|s| s.to_string()));
+            parse_template_args(&allocation::Alloc::UNLIMITED, &words)
         };
         let built_in = parse(&[]).unwrap().source_upstream;
         assert_eq!(built_in.origin, "https://github.com/timmydo/td.git");
@@ -7033,63 +6965,17 @@ mod tests {
     }
 
     #[test]
-    fn bundle_arguments_parse_into_the_documented_options() {
-        let parse = |args: &[&str]| {
-            let owned: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
-            parse_bundle_args(&owned)
-        };
-
-        let default = parse(&[]).expect("no arguments is the ordinary invocation");
-        assert_eq!(
-            default.out,
-            PathBuf::from(crate::checks::bundle::DEFAULT_OUT)
-        );
-        assert!(!default.force);
-
-        let full = parse(&["--out", "/tmp/td-vm", "--force"]).expect("both");
-        assert_eq!(full.out, PathBuf::from("/tmp/td-vm"));
-        assert!(full.force);
-
-        // Order must not matter; nothing here is positional.
-        let reordered = parse(&["--force", "--out", "/tmp/td-vm"]).expect("reordered");
-        assert_eq!(reordered.out, full.out);
-        assert_eq!(reordered.force, full.force);
-
-        // The launcher's options are gone with it: no image format choice and
-        // no private installation VM.
-        for retired in ["--raw", "--zlib", "--installation"] {
-            let error = parse(&[retired]).expect_err(retired);
-            assert!(error.contains("unknown argument"), "{retired}: {error}");
-        }
-    }
-
-    /// Every rejection names the usage, because the alternative to reading it
-    /// is starting a build that only fails once it reaches the destination.
-    #[test]
-    fn bundle_rejects_malformed_arguments_before_any_build() {
-        let parse = |args: &[&str]| {
-            let owned: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
-            parse_bundle_args(&owned)
-        };
-
-        // A missing value would otherwise silently take the default and write
-        // the bundle somewhere the operator did not ask for.
-        let error = parse(&["--out"]).expect_err("--out with no directory");
-        assert!(error.contains("--out needs a directory"), "{error}");
-
-        // Two of them is an operator who believes one of the two took effect.
-        let error = parse(&["--out", "a", "--out", "b"]).expect_err("--out twice");
-        assert!(error.contains("given twice"), "{error}");
-
-        // No positional argument: every other subcommand takes a recipe stem
-        // there, and silently ignoring one here would build the default target
-        // while looking like it built the named one.
-        let error = parse(&["system-x86-64"]).expect_err("a bare stem");
-        assert!(error.contains("unknown argument"), "{error}");
-
-        for bad in ["-o", "--raws", "--Force", ""] {
-            let error = parse(&[bad]).expect_err(bad);
-            assert!(error.contains("usage: bundle"), "{bad}: {error}");
+    fn templates_require_one_valid_name_and_reject_export_options() {
+        for words in [
+            &[][..],
+            &["../base"],
+            &["--force"],
+            &["one", "two"],
+            &["one", "--out", "dest"],
+            &["one", "--force"],
+        ] {
+            let args = words.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            assert!(parse_template_args(&allocation::Alloc::UNLIMITED, &args).is_err());
         }
     }
 
@@ -9265,7 +9151,7 @@ chmod 755 '{}'
             "qemu-secret-system-system-secret-vm-test-8",
             "qemu-boot-native-login-system-10",
             "warm-codex-4243",
-            "bundle-system-x86-64-77",
+            "vm-template-system-x86-64-77",
             "gc-store-901",
             "oracle-memo-qemu-boot-live-55",
             "verify-store-902",
@@ -9840,7 +9726,7 @@ chmod 755 '{}'
     /// Which entries may hold the ladder EXCLUSIVELY, pinned in source because the
     /// compiler cannot see what a mode costs: a boot harness holding it that way for
     /// its whole run starves every worktree's gates on the machine. Every entry that
-    /// boots or bundles acquires through `lock_ladder_for_run` and nothing else; the
+    /// boots or prepares a template acquires through `lock_ladder_for_run` and nothing else; the
     /// exclusive literal survives only where the whole ladder is rewritten or read as
     /// a whole, plus the policy that arms it for an eviction cap and the acquisition
     /// that honours it. One file suffices: `lock_ladder`, `lock_file` and
@@ -9927,7 +9813,7 @@ chmod 755 '{}'
             "run_cli",
             "test_iso_cli",
             "server_image_cli",
-            "bundle_cli",
+            "vm_template_cli",
         ] {
             assert!(
                 through_run.contains(harness),
@@ -11249,7 +11135,7 @@ chmod 755 '{}'
     #[test]
     fn no_recipe_check_runs_a_boot_harness() {
         const HARNESSES: &[&str] = &[
-            "bundle",
+            "vm_template",
             "provisioned_account",
             "publish",
             "qemu_boot",
@@ -11349,9 +11235,8 @@ chmod 755 '{}'
         let expected: BTreeSet<String> = [
             // The host commands, each a `td-recipe-eval` subcommand.
             "build_iso_cli",
-            "bundle_cli",
-            "bundle_usage",
-            "parse_bundle_args",
+            "vm_template_cli",
+            "parse_template_args",
             "native_boot_cli",
             "qemu_remote_desktop_cli",
             "record_eventlog_cli",

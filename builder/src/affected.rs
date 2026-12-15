@@ -1100,13 +1100,13 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
     }
 
     // The repository-root entry points and the preflight fragment they
-    // source, plus the test that drives them. `build-qcow`, `build-iso`,
+    // source, plus the test that drives them. `build-vm`, `build-iso`,
     // `build-server-image`, `test-iso`, `publish` and `host-preflight.sh` route here
     // rather than to the generic shell arm because `start-bootstrap` is what
-    // actually proves them: sh -n would accept a `build-qcow` that had
+    // actually proves them: sh -n would accept a `build-vm` that had
     // quietly stopped running the preflight.
     if p == "start"
-        || p == "build-qcow"
+        || p == "build-vm"
         || p == "build-iso"
         || p == "build-server-image"
         || p == "test-iso"
@@ -1926,7 +1926,7 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
 /// The shell scripts' syntax check, one `sh -n` per script: given several
 /// names at once, sh checks the first and hands the rest to it as its
 /// arguments.
-const SHELL_SYNTAX: &str = "for f in start build-qcow build-iso build-server-image test-iso publish host-preflight.sh install-fonts install-apps tests/*.sh ci/*.sh; do sh -n \"$f\" || exit 1; done";
+const SHELL_SYNTAX: &str = "for f in start build-vm build-iso build-server-image test-iso publish host-preflight.sh install-fonts install-apps tests/*.sh ci/*.sh; do sh -n \"$f\" || exit 1; done";
 
 fn gate_executable(admission: &allocation::Alloc) -> Result<PathBuf, String> {
     std::env::current_exe().map_err(|e| {
@@ -3332,8 +3332,8 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     assert_preflight!("start", "start-bootstrap");
     assert_preflight!("tests/start.sh", "shell-syntax");
     assert_preflight!("tests/start.sh", "start-bootstrap");
-    assert_preflight!("build-qcow", "shell-syntax");
-    assert_preflight!("build-qcow", "start-bootstrap");
+    assert_preflight!("build-vm", "shell-syntax");
+    assert_preflight!("build-vm", "start-bootstrap");
     assert_preflight!("build-iso", "shell-syntax");
     assert_preflight!("build-iso", "start-bootstrap");
     assert_preflight!("build-server-image", "shell-syntax");
@@ -6372,8 +6372,7 @@ fn may_read_recipe_definitions(text: &str) -> bool {
 struct CrateReaderGraph {
     readers: Vec<(String, Vec<String>)>,
     recipe_definitions: bool,
-    /// Roster crates that may read the evaluator's sources, which td-vm's
-    /// boot-profile test does by `include_str!`.
+    /// Roster crates that may read the evaluator's sources.
     evaluator_readers: Vec<String>,
 }
 
@@ -11575,25 +11574,14 @@ mod tests {
         }
         let all = cargo_test_cmds_all(&root).unwrap();
         let workspace = cargo_test_cmds(&root, &["builder/src/main.rs".to_string()]).unwrap();
-        // td-vm's boot-profile test includes evaluator checks; its readers follow.
-        let readers = cargo_test_cmds(
-            &root,
-            &[
-                "builder/src/main.rs".to_string(),
-                "td-vm/src/lib.rs".to_string(),
-            ],
-        )
-        .unwrap();
         for path in [
             "recipes/src/bin/td-recipe-eval.rs",
             "recipes/src/bin/td_recipe_eval/check_runner.rs",
             "recipes/src/bin/td_recipe_eval/checks/qemu_boot.rs",
         ] {
             let selected = cargo_test_cmds(&root, &[path.to_string()]).unwrap();
-            // CHECKS.md names td-vm as the only reader: a new one reds here
-            // until the doc says so.
-            assert_eq!(selected, readers, "{path}");
-            assert!(workspace.iter().all(|c| selected.contains(c)), "{path}");
+            // Keep the current evaluator reader set in sync with CHECKS.md.
+            assert_eq!(selected, workspace, "{path}");
             assert!(selected.len() < all.len(), "{path}");
         }
         for path in [
@@ -13884,8 +13872,7 @@ mod tests {
             assert_eq!(
                 args,
                 match name {
-                    "td-vm" =>
-                        "--include-ignored --skip vm_integration_ --skip graphical_integration_",
+                    "td-vm" => "--include-ignored --skip vm_integration_",
                     "td-forge" => "--include-ignored --test-threads=4",
                     _ => "--include-ignored",
                 }
@@ -15424,7 +15411,7 @@ mod tests {
                 "  check.sh",
                 "",
                 "Selected checks:",
-                "  for f in start build-qcow build-iso build-server-image test-iso publish host-preflight.sh install-fonts install-apps tests/*.sh ci/*.sh; do sh -n \"$f\" || exit 1; done",
+                "  for f in start build-vm build-iso build-server-image test-iso publish host-preflight.sh install-fonts install-apps tests/*.sh ci/*.sh; do sh -n \"$f\" || exit 1; done",
                 &full_cargo,
                 "  td-builder check check",
                 defers,

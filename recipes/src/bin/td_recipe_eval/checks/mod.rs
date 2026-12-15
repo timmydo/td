@@ -3,12 +3,10 @@ use td_recipe::types::CheckRunner;
 use crate::check_runner::RecipeCheckRunner;
 
 mod basic;
-// bundle is NOT a CheckRunner variant either: it builds the distro and writes
-// td-vm's template source, which needs host qemu-img and a writable destination.
-// Exposed as `td-recipe-eval bundle` (check_runner::bundle_cli).
-pub(crate) mod bundle;
+// Managed VM templates are host commands outside the recipe graph.
 pub(crate) mod provisioned_account;
 pub(crate) mod release_source;
+pub(crate) mod vm_template;
 // VM boot commands own their runner outside the recipe gate.
 pub(crate) mod qemu_boot;
 pub(crate) mod run;
