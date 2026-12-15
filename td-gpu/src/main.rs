@@ -242,3 +242,5 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod checks;
+#[cfg(test)]
+mod model;

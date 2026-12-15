@@ -970,7 +970,7 @@ mod tests {
                         .strip_prefix("mod ")?
                         .strip_suffix(';')
                 }) {
-                    if !matches!(module, "checks" | "tests") {
+                    if !matches!(module, "checks" | "tests" | "model") {
                         let file = format!("td-gpu/src/{module}.rs");
                         assert!(GPU.iter().any(|(path, _)| *path == file));
                     }

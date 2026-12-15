@@ -33,7 +33,7 @@ impl Device for &Fake {
     fn submit(&self, pass: Pass) -> Result<u64> {
         assert_eq!(self.submits.get(), pass as usize);
         self.submits.set(self.submits.get() + 1);
-        reference(pass, &mut self.image.borrow_mut());
+        model::run(&mut self.image.borrow_mut(), pass);
         Ok(self.submits.get() as u64)
     }
     fn done(&self, seq: u64) -> Result<bool> {
@@ -180,6 +180,7 @@ mod confinement {
             "frames.rs",
             "tests.rs",
             "checks.rs",
+            "model.rs",
         ];
         let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let files = std::fs::read_dir(directory).unwrap();

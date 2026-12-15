@@ -94,6 +94,15 @@ and mask headers, and AMD's
 [SH register addresses](https://github.com/GPUOpen-Drivers/pal/blob/dev/src/core/hw/gfxip/gfx9/chip/gfx9_plus_merged_offset.h).
 Packet and instruction words serialize little-endian.
 
+The host-only instruction model follows the IB descriptor, decodes
+the emitted PM4 and runs each lane of the supported Wave32 subset.
+It checks fetch, read and write permissions against the mapping table,
+checks for duplicate stores and compares all pages after each pass
+with the separate scalar reference. Clipped, overlapping plans also
+run against a per-pixel reference across wave boundaries. The fake
+device uses the interpreter to produce its readback. Execution is
+serial and cannot establish cache coherence, scheduling or timing.
+
 Before enabling live composition, compare against recorded hardware
 packets and run the fixed-scene selftest on both targets. A word
 comparison or a CPU model of the lane addresses cannot certify execution.
