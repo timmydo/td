@@ -9,7 +9,7 @@ use td_widgets::editor_search::{Intent, QUERY_BYTES};
 
 pub struct Prompt {
     intent: Intent,
-    pub text: String,
+    text: String,
     pub backward: bool,
 }
 
@@ -18,17 +18,25 @@ impl Prompt {
         editor: &Editor,
         tab: TabId,
         revision: u64,
-        text: String,
+        mut text: String,
         backward: bool,
     ) -> Result<Self> {
         if text.len() > QUERY_BYTES {
             return Err(Error::Limit);
         }
+        let intent = Intent::capture(editor, tab, revision, backward)?;
+        let remaining = QUERY_BYTES - text.len();
+        td_alloc::reserve_string_in(&td_alloc::Alloc::UNLIMITED, &mut text, remaining)
+            .map_err(|_| Error::Limit)?;
         Ok(Self {
-            intent: Intent::capture(editor, tab, revision, backward)?,
+            intent,
             text,
             backward,
         })
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
     }
 
     pub fn target(&self, editor: &Editor) -> Result<(TabId, u64)> {
@@ -38,6 +46,29 @@ impl Prompt {
             return Err(Error::StaleRevision);
         }
         Ok((self.intent.point().tab(), self.intent.point().revision()))
+    }
+
+    /// Empty submissions keep the prompt and any chosen direction.
+    pub fn input(
+        &mut self,
+        editor: &Editor,
+        profile: td_widgets::editor_keys::Profile,
+        chord: &str,
+    ) -> Result<Option<(TabId, u64)>> {
+        match chord {
+            "Return" => {}
+            "C-s" | "C-r" if profile == td_widgets::editor_keys::Profile::Emacs => {
+                self.backward = chord == "C-r";
+            }
+            _ => {
+                self.type_chord(chord);
+                return Ok(None);
+            }
+        }
+        if self.text.is_empty() {
+            return Ok(None);
+        }
+        self.target(editor).map(Some)
     }
 
     pub fn notice(&self) -> String {
@@ -66,6 +97,7 @@ impl Prompt {
                 let mut chars = text.chars();
                 if let (Some(c), None) = (chars.next(), chars.next()) {
                     if !c.is_control() && self.text.len() + c.len_utf8() <= QUERY_BYTES {
+                        // The full query was reserved at capture. Edits retain capacity.
                         self.text.push(c);
                     }
                 }
@@ -81,6 +113,28 @@ mod tests {
     use td_widgets::editor::{Controller, Event};
     use td_widgets::editor_model::{Command, Selection};
     use td_widgets::editor_search::History;
+
+    #[test]
+    fn an_empty_reverse_search_changes_direction_without_submitting() {
+        use td_widgets::editor_keys::Profile;
+        let ui = controller("a");
+        let editor = ui.editor();
+        let mut prompt = Prompt::new(editor, 1, 0, String::new(), false).unwrap();
+        assert_eq!(prompt.input(editor, Profile::Emacs, "C-r").unwrap(), None);
+        assert!(prompt.backward);
+        assert_eq!(prompt.input(editor, Profile::Emacs, "a").unwrap(), None);
+        assert_eq!(prompt.input(editor, Profile::Windows, "C-s").unwrap(), None);
+        assert!(prompt.backward);
+        assert_eq!(
+            prompt.input(editor, Profile::Emacs, "Return").unwrap(),
+            Some((1, 0))
+        );
+        assert_eq!(
+            prompt.input(editor, Profile::Emacs, "C-s").unwrap(),
+            Some((1, 0))
+        );
+        assert!(!prompt.backward);
+    }
 
     fn controller(text: &str) -> Controller {
         let mut ui = Controller::default();
@@ -100,12 +154,15 @@ mod tests {
         assert_eq!(prompt.text, "λ");
         prompt.type_chord("Backspace");
         assert!(prompt.text.is_empty());
-        prompt.text = "x".repeat(QUERY_BYTES - 1);
+        let capacity = prompt.text.capacity();
+        assert!(capacity >= QUERY_BYTES);
+        prompt.text.push_str(&"x".repeat(QUERY_BYTES - 1));
         prompt.type_chord("λ");
         assert_eq!(prompt.text.len(), QUERY_BYTES - 1);
         prompt.type_chord("y");
         prompt.type_chord("z");
         assert_eq!(prompt.text.len(), QUERY_BYTES);
+        assert_eq!(prompt.text.capacity(), capacity);
         assert!(prompt.notice().contains("..."));
         assert!(prompt.target(ui.editor()).is_ok());
         prompt.backward = true;

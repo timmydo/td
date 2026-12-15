@@ -2714,7 +2714,7 @@ impl Window {
             };
             snapshot.target = Some(prompt.target(self.ui.editor()));
             snapshot.field = "text";
-            snapshot.text = &prompt.text;
+            snapshot.text = prompt.text();
         } else if let Some(prompt) = &self.replace {
             let (query, replacement, with, status) = prompt.entry();
             snapshot.kind = "replace";
@@ -4894,26 +4894,13 @@ impl Window {
             }
             return Ok(());
         }
-        let emacs_search =
-            self.ui.keys().profile() == Profile::Emacs && matches!(chord, "C-s" | "C-r");
-        if chord == "Return" || emacs_search {
-            if emacs_search {
-                prompt.backward = chord == "C-r";
-            }
-            if prompt.text.is_empty() {
-                self.search = Some(prompt);
-                return Ok(());
-            }
-            match prompt.target(self.ui.editor()) {
-                Ok((tab, revision)) => self.find(tab, revision, &prompt.text, prompt.backward),
-                Err(e) => self.notify(format!(
-                    "Find cancelled: document or selection changed ({e})."
-                )),
-            }
-            return Ok(());
+        match prompt.input(self.ui.editor(), self.ui.keys().profile(), chord) {
+            Ok(Some((tab, revision))) => self.find(tab, revision, prompt.text(), prompt.backward),
+            Ok(None) => self.search = Some(prompt),
+            Err(e) => self.notify(format!(
+                "Find cancelled: document or selection changed ({e})."
+            )),
         }
-        prompt.type_chord(chord);
-        self.search = Some(prompt);
         Ok(())
     }
 
@@ -6304,7 +6291,7 @@ mod tests {
             for code in [24, 49, 18] {
                 key(&mut w, keyboard, code);
             }
-            assert_eq!(w.search.as_ref().unwrap().text, "one");
+            assert_eq!(w.search.as_ref().unwrap().text(), "one");
             assert_eq!(w.ui.editor().document(1).unwrap().selection().range(), 0..0);
             key(&mut w, keyboard, 28);
             assert!(w.search.is_none());
@@ -6335,7 +6322,7 @@ mod tests {
             } else {
                 w.event(message(keyboard, 4, &[0, 4, 0, 0, 0])).unwrap();
                 key(&mut w, keyboard, 31);
-                assert_eq!(w.search.as_ref().unwrap().text, "one");
+                assert_eq!(w.search.as_ref().unwrap().text(), "one");
                 key(&mut w, keyboard, 31); // explicit C-s submits, no live incremental edits
                 assert_eq!(
                     w.ui.editor().document(1).unwrap().selection().range(),
@@ -6357,7 +6344,7 @@ mod tests {
         let (mut w, _peer, keyboard) = find_fixture(Profile::Emacs);
         w.search_request("find", 1, 0).unwrap();
         w.chord("x", true).unwrap();
-        assert!(w.search.as_ref().unwrap().text.is_empty());
+        assert!(w.search.as_ref().unwrap().text().is_empty());
         w.chord("Return", false).unwrap();
         assert!(w.search.is_some());
         w.chord("C-r", false).unwrap();
@@ -6370,7 +6357,7 @@ mod tests {
         w.chord("o", false).unwrap();
         w.event(message(keyboard, 2, &[0, SURFACE])).unwrap();
         assert!(w.search_notice().unwrap().contains("paused"));
-        assert_eq!(w.search.as_ref().unwrap().text, "o");
+        assert_eq!(w.search.as_ref().unwrap().text(), "o");
         focus(&mut w, keyboard);
         w.ui.dispatch(Event::New).unwrap();
         w.chord("Return", false).unwrap();
@@ -6522,7 +6509,7 @@ mod tests {
         })
         .unwrap();
         w.search_request("find", 2, 0).unwrap();
-        assert!(w.search.as_ref().unwrap().text.is_empty());
+        assert!(w.search.as_ref().unwrap().text().is_empty());
         w.event(message(keyboard, 2, &[0, SURFACE])).unwrap();
         assert!(w.search.is_some());
     }
@@ -7803,7 +7790,7 @@ mod tests {
         w.search_request("find", 1, 0).unwrap();
         let full = "λ".repeat(td_ui::editor_search::QUERY_BYTES / 2);
         prompt_answer(&mut w, K::FindForward, A::Entry(full.clone()));
-        assert_eq!(w.search.as_ref().unwrap().text, full);
+        assert_eq!(w.search.as_ref().unwrap().text(), full);
         let (incoming, _producer) =
             crate::transfer::Incoming::begin(w.ui.editor(), 1, 0, 0).unwrap();
         w.clipboard.incoming = Some(incoming);
@@ -7820,7 +7807,7 @@ mod tests {
         assert!(w.client.repeat(1000).unwrap().is_some());
         let request = prompt_answer_request(&w, K::FindForward, A::Entry(full.clone()));
         assert_eq!(w.control_response(&request), "1\t41\tok\t");
-        assert_eq!(w.search.as_ref().unwrap().text, full);
+        assert_eq!(w.search.as_ref().unwrap().text(), full);
         assert!(w.clipboard.incoming.is_none() && !w.pointer.held);
         assert!(w.client.repeat(2000).unwrap().is_none());
         assert!(w
@@ -7875,7 +7862,7 @@ mod tests {
             .control_response(&request)
             .contains("\terror\tstale-revision\t"));
         assert_eq!(prompt_snapshot(&mut w), before);
-        assert_eq!(w.search.as_ref().unwrap().text, "x");
+        assert_eq!(w.search.as_ref().unwrap().text(), "x");
         configure(&mut w, 800, 600);
         decoded_key(&mut w, "Escape");
         assert!(w.search.is_none());
@@ -8253,7 +8240,7 @@ mod tests {
         assert!(answer.ends_with(&format!("{}\tcompletion=idle", w.control_dialog_fields())));
         assert!(answer.contains(",conflict,question,2,0,"));
         w.chord("x", false).unwrap();
-        assert_eq!(w.search.as_ref().unwrap().text, "x");
+        assert_eq!(w.search.as_ref().unwrap().text(), "x");
     }
 
     #[test]
