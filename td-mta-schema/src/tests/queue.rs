@@ -1393,6 +1393,23 @@ fn phase_receipts_are_capped_as_postgres_caps_them() {
             }
         });
     }
+    // More than 1,024 attempts can stop before reaching phase 3.
+    // A lopsided ledger must still stop at 2,048 total.
+    with_world(64, |m, _, e, _| {
+        claimed(m, e, 1);
+        for tag in [0x51, 0x52] {
+            ok(m.txn(
+                e,
+                OWNER,
+                &[("s5_phase_receipts", vec![acct(), u(2), nids(0..1024, tag)])],
+            ));
+        }
+        let calls = [
+            begin(11, NOW),
+            receipt("attempt_phase_receipt_add", 12, 2, 1),
+        ];
+        assert_eq!(m.txn(e, RELAY, &calls), End::Refused(1, m.code("capacity")));
+    });
     // The acceptance receipt counts the claims left after its consume.
     with_world(64, |m, _, e, _| {
         claimed(m, e, 1);
@@ -1760,6 +1777,29 @@ fn recovery_settles_as_postgres_recovers() {
     });
 }
 
+fn reclaim_page(m: &mut Mta<'_>, e: &mut Eng<'_>, at: Option<i64>) -> Vec<Vec<V>> {
+    let (role, route) = if at.is_some() {
+        (RELAY, s(ROUTE))
+    } else {
+        (OWNER, null())
+    };
+    let page = m.all(e, role, "reclaim_candidates", &[acct(), route.clone()]);
+    if !page.is_empty() {
+        let mut calls = vec![];
+        if let Some(now) = at {
+            calls.push(hold(now));
+        }
+        let ids = A::Arr(page.iter().map(|r| r[0].clone()).collect());
+        calls.push(("attempts_reclaim", vec![acct(), route, ids]));
+        let mut got = ok(m.txn(e, role, &calls));
+        let mut want = page.clone();
+        got.sort();
+        want.sort();
+        assert_eq!(got, want);
+    }
+    page
+}
+
 #[test]
 fn reclamation_deletes_what_postgres_deletes() {
     with_world(64, |m, _, e, clock| {
@@ -1966,7 +2006,7 @@ fn reclamation_deletes_what_postgres_deletes() {
         model.sort_by(|x, y| (x.prepared, &x.id).cmp(&(y.prepared, &y.id)));
         model.truncate(64);
         let want: Vec<Vec<V>> = model.iter().map(|x| vec![x.id.clone()]).collect();
-        let got = ok(m.txn(e, OWNER, &[("attempts_reclaim", vec![acct(), null()])]));
+        let got = reclaim_page(m, e, None);
         // Oldest first, by submission_attempts_prepared.
         assert_eq!(got, want);
         assert_eq!(got.len(), 64);
@@ -2007,30 +2047,67 @@ fn reclamation_deletes_what_postgres_deletes() {
             .collect();
         rest.sort_by(|x, y| (x.prepared, &x.id).cmp(&(y.prepared, &y.id)));
         let rest: Vec<Vec<V>> = rest.iter().map(|x| vec![x.id.clone()]).collect();
-        let got = ok(m.txn(
-            e,
-            RELAY,
-            &[hold(now), ("attempts_reclaim", vec![acct(), s(ROUTE)])],
-        ));
+        let got = reclaim_page(m, e, Some(now));
         assert_eq!(got, rest);
         assert_eq!(got.len(), 10);
         assert_eq!(got.last(), Some(&vec![nid(102, 0x70)]));
-        assert!(ok(m.txn(
-            e,
-            RELAY,
-            &[hold(now), ("attempts_reclaim", vec![acct(), s(ROUTE)])],
-        ))
-        .is_empty());
+        assert!(reclaim_page(m, e, Some(now)).is_empty());
         let ids: Vec<V> = left(dump(m, e, "d5_attempts"));
         assert!(ids.contains(&nid(100, 0x70)) && !ids.contains(&nid(101, 0x70)));
     });
 }
 
 #[test]
+fn reclamation_rechecks_a_stale_page() {
+    with_world(64, |m, _, e, _| {
+        seed_owner(m, e);
+        // Every probe hits, none may delete. Include an active
+        // attempt, one awaiting a route reset and 62 on another
+        // route just at the one-hour cutoff.
+        let cutoff = NOW - 3_600_000;
+        let others: Vec<u8> = (3..=64).collect();
+        ok(m.txn(
+            e,
+            OWNER,
+            &[
+                attempt(id(1), ROUTE, 1, NOW, true),
+                attempt(id(2), ROUTE, 1, NOW, false),
+                ("s5_acceptance_receipts", vec![acct(), ids(&[2])]),
+                (
+                    "s5_attempts",
+                    vec![acct(), s("other"), t(cutoff), ids(&others)],
+                ),
+            ],
+        ));
+        let before = world_state(m, e);
+        let all: Vec<u8> = (1..=64).collect();
+        let reclaim = ("attempts_reclaim", vec![acct(), s(ROUTE), ids(&all)]);
+        assert!(ok(m.txn(e, RELAY, &[hold(NOW), reclaim])).is_empty());
+        assert_eq!(world_state(m, e), before);
+    });
+    with_world(64, |m, _, e, _| {
+        ok(m.txn(
+            e,
+            OWNER,
+            &[("s5_attempts", vec![acct(), s(ROUTE), t(NOW), ids(&[1, 2])])],
+        ));
+        let page = m.all(e, OWNER, "reclaim_candidates", &[acct(), s(ROUTE)]);
+        assert_eq!(page, [vec![id(1)], vec![id(2)]]);
+        ok(m.txn(
+            e,
+            OWNER,
+            &[("s5_reservation", vec![acct(), a(id(1)), a(enc(&[0]))])],
+        ));
+        let reclaim = || ("attempts_reclaim", vec![acct(), s(ROUTE), ids(&[1, 2])]);
+        assert_eq!(ok(m.txn(e, OWNER, &[reclaim()])), [vec![id(2)]]);
+        assert!(ok(m.txn(e, OWNER, &[reclaim()])).is_empty());
+        assert_eq!(dump(m, e, "d5_attempts"), [vec![id(1), V::B(false)]]);
+    });
+}
+
+#[test]
 fn reclamation_walks_an_account_s_every_attempt() {
-    // attempt_claim holds an account to 1,024 attempts: with 1,023 the
-    // walk passes ahead of the one eligible (reserved, pending a reset,
-    // recent elsewhere), it still reaches it: 2,049 visits, the scan.
+    // The only eligible attempt follows a page of protected history.
     with_world(128, |m, _, e, clock| {
         seed_owner(m, e);
         let now = later(m, e, clock, 4_000_000);
@@ -2078,7 +2155,7 @@ fn reclamation_walks_an_account_s_every_attempt() {
                 ),
                 (
                     "s5_attempts",
-                    vec![acct(), s("r9"), t(now - 9), nids(0..223, 0x75)],
+                    vec![acct(), s("r9"), t(now - 9), nids(0..224, 0x75)],
                 ),
                 (
                     "s5_attempts",
@@ -2086,14 +2163,12 @@ fn reclamation_walks_an_account_s_every_attempt() {
                 ),
             ],
         ));
+        assert_eq!(dump(m, e, "d5_attempts").len(), 1025);
+        let (plan, cuts) = pages(m, e, "reclaim_candidates", &[acct(), s(ROUTE)]);
+        assert!(cuts > 0);
+        assert_eq!(plan, [vec![nid(0, 0x74)]]);
+        assert_eq!(reclaim_page(m, e, Some(now)), plan);
         assert_eq!(dump(m, e, "d5_attempts").len(), 1024);
-        let got = ok(m.txn(
-            e,
-            RELAY,
-            &[hold(now), ("attempts_reclaim", vec![acct(), s(ROUTE)])],
-        ));
-        assert_eq!(got, [vec![nid(0, 0x74)]]);
-        assert_eq!(dump(m, e, "d5_attempts").len(), 1023);
     });
 }
 
@@ -2962,9 +3037,8 @@ fn route_receipt_expiry_deletes_what_postgres_deletes() {
 fn route_reads_return_postgres_s_rows() {
     with_world(64, |m, _, e, _| {
         claimed(m, e, 1);
-        // 1,020 attempts of no current owner ahead, then the reserved
-        // ones: 1,024, attempt_claim's cap, which the scan of 1,025
-        // holds whole with its end.
+        // 1,020 attempts of no current owner ahead, then four more.
+        // The scan of 1,025 holds all 1,024 plus the end probe.
         ok(m.txn(
             e,
             OWNER,
@@ -3003,6 +3077,18 @@ fn route_reads_return_postgres_s_rows() {
         );
         assert_eq!(dump(m, e, "d5_attempts").len(), 1024);
         assert_eq!(cuts, 0);
+        // More history forces a cut before the second result.
+        ok(m.txn(
+            e,
+            OWNER,
+            &[(
+                "s5_attempts",
+                vec![acct(), s("other"), t(NOW), nids(1020..1024, 0x70)],
+            )],
+        ));
+        let (resumed, cuts) = pages(m, e, "route_reserved", &[acct()]);
+        assert!(cuts > 0);
+        assert_eq!(resumed, rows);
         // route_health_keys and route_receipt_operations read the
         // account's whole sets, 1,024 and one more.
         let names: Vec<V> = (0..1024).map(|n| txt(&format!("h{n:04}"))).collect();
@@ -3040,7 +3126,7 @@ fn excess_recovery_receipts_block_both_attempt_deletes() {
                 ],
             ));
             let args = if name == "attempts_reclaim" {
-                vec![acct(), s(ROUTE)]
+                vec![acct(), s(ROUTE), ids(&[0x57])]
             } else {
                 vec![acct(), u(10), ids(&[0x57])]
             };
@@ -3749,7 +3835,7 @@ fn the_attempt_discovery_reads_are_postgres_s() {
         assert!(!busy(m, e, "r6"));
         // reclaim_abandoned's `a.active AND NOT EXISTS(current owner)`.
         let abandoned = |m: &mut Mta<'_>, e: &Eng<'_>| -> Vec<V> {
-            m.query(e, RELAY, "abandoned_attempts", &[acct()])
+            m.all(e, RELAY, "abandoned_attempts", &[acct(), s("")])
                 .into_iter()
                 .map(|r| r[0].clone())
                 .collect()

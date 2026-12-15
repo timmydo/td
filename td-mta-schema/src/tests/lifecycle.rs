@@ -2478,6 +2478,97 @@ fn blobs_retire(next: u64, blobs: &[u8]) -> Call {
 }
 
 #[test]
+fn retention_passes_a_submission_with_excess_attempt_history() {
+    with_world(64, |m, _, e, _| {
+        seed_owner(m, e, NOW - 10);
+        let sub = id(0x80);
+        let later = id(0x81);
+        ok(m.txn(
+            e,
+            OWNER,
+            &[
+                usage(100, 1, 0, 4, 2),
+                submission(sub.clone(), 1, LATE, Some(NOW - 2), 0),
+                submission(later.clone(), 1, LATE, Some(NOW - 1), 0),
+            ],
+        ));
+        let history: Vec<_> = (1..=130)
+            .map(|n| attempt(n, sub.clone(), 1, false))
+            .collect();
+        ok(m.txn(e, OWNER, &history));
+        let (got, cuts) = pages(
+            m,
+            e,
+            RELAY,
+            "retention_candidates",
+            &[acct(), t(NOW), t(i64::MIN), a(id(0))],
+        );
+        assert!(cuts > 0);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[1][0], later);
+        // The later submission can retire before the oldest. Drain
+        // one full page then single rows to observe 66, 65 and 64.
+        ok(m.txn(e, RELAY, &[relay_begin(10, NOW), retire_call(11, later, 0)]));
+        let history = [acct(), a(sub.clone())];
+        for take in [64, 1, 1] {
+            assert_eq!(
+                m.all(e, RELAY, "submission_attempt_ids", &history).len(),
+                65
+            );
+            let page = m.all(e, RELAY, "reclaim_candidates", &[acct(), s(ROUTE)]);
+            let ids = A::Arr(page.into_iter().take(take).map(|r| r[0].clone()).collect());
+            let got = ok(m.txn(
+                e,
+                RELAY,
+                &[
+                    relay_hold(NOW),
+                    ("attempts_reclaim", vec![acct(), s(ROUTE), ids]),
+                ],
+            ));
+            assert_eq!(got.len(), take);
+        }
+        let rest = m.all(e, RELAY, "submission_attempt_ids", &history);
+        assert_eq!(rest.len(), 64);
+        let ids = A::Arr(rest.into_iter().map(|r| r[0].clone()).collect());
+        ok(m.txn(
+            e,
+            RELAY,
+            &[
+                relay_begin(11, NOW),
+                ("attempts_retire", vec![acct(), u(12), ids]),
+                retire_call(12, sub, 0),
+            ],
+        ));
+        assert!(dump(m, e, "d6_submissions").is_empty());
+        assert!(m
+            .all(e, RELAY, "submission_attempt_ids", &history)
+            .is_empty());
+    });
+}
+
+#[test]
+fn retention_still_excludes_an_active_attempt_after_a_cut() {
+    with_world(64, |m, _, e, _| {
+        seed_owner(m, e, NOW - 10);
+        let sub = id(0x80);
+        let mut history = vec![submission(sub.clone(), 1, LATE, Some(NOW - 2), 0)];
+        history.extend((1..=131).map(|n| attempt(n, sub.clone(), 1, n == 131)));
+        history.push(submission(id(0x81), 1, LATE, Some(NOW - 1), 0));
+        ok(m.txn(e, OWNER, &history));
+        let (got, cuts) = pages(
+            m,
+            e,
+            RELAY,
+            "retention_candidates",
+            &[acct(), t(NOW), t(i64::MIN), a(id(0))],
+        );
+        assert!(cuts > 0);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0][0], id(0x81));
+    });
+}
+
+#[test]
 fn retention_candidates_are_postgres_s() {
     with_world(64, |m, db, e, _| {
         seed_owner(m, e, NOW - 10);
@@ -3028,7 +3119,7 @@ fn a_retirement_passes_an_attempt_reclaimed_since_its_snapshot() {
             RELAY,
             &[
                 relay_hold(NOW),
-                ("attempts_reclaim", vec![acct(), s(ROUTE)]),
+                ("attempts_reclaim", vec![acct(), s(ROUTE), ids(&[0xA5])]),
             ],
         ));
         assert_eq!(reclaimed, [vec![id(0xA5)]]);

@@ -1435,8 +1435,8 @@ query attempt_row(account bytes(16), attempt bytes(16))
 -- answered from attempt_row), the route owner current at the claim's
 -- time `at` and at the commit's clock (check_locked_observed before and
 -- after: generation, boot, operation, destination, unexpired, its
--- last_clock not ahead), no active attempt on the route (Busy), fewer
--- than 1,024 attempts (Capacity), the account's sequence advanced, the
+-- last_clock not ahead), no active attempt on the route (Busy),
+-- the account's sequence advanced, the
 -- submission on the route (Missing) and due at `at` and at the commit's
 -- clock (NotDue), each claimed recipient still in `states` and due at
 -- `at`, then `UPDATE td_mta.recipients SET state=2,..`, the
@@ -1493,10 +1493,6 @@ command attempt_claim(account bytes(16), old u64, selection u64,
     require none submission_attempts using active_route_attempt
         where account = $account and route_name = $route and active
         else busy;
-    let attempts = select count(*) from submission_attempts
-        where account = $account limit 1024;
-    require one accounts where id = $account and attempts < 1024
-        else capacity;
     require one accounts
         where id = $account and len($encoded) = len($ordinals) + len($ordinals)
             + len($ordinals) + len($ordinals)
@@ -3370,14 +3366,9 @@ command attempt_phase_receipt_add(account bytes(16), next u64,
     require one accounts where id = $account and sequence = $next else stale;
     require one accounts where id = $account and $old + 1 = $next
         else integrity;
-    -- A let counts at most 1,024 rows (gap 21): the two phases' counts,
-    -- each at most 1,024 (an attempt holds one receipt a phase, an
-    -- account at most 1,024 attempts), sum to PostgreSQL's LIMIT 2048.
-    let body = select count(*) from attempt_phase_receipts
-        where account = $account and phase = 2 limit 1024 scan 2049;
-    let possible = select count(*) from attempt_phase_receipts
-        where account = $account and phase = 3 limit 1024 scan 2049;
-    require one accounts where id = $account and body + possible < 2048
+    let held = select count(*) from attempt_phase_receipts
+        where account = $account limit 2048;
+    require one accounts where id = $account and held < 2048
         else capacity;
     insert attempt_phase_receipts (account, attempt_id, phase, request_digest,
             recipient_count, old_sequence, new_sequence)
@@ -3490,12 +3481,14 @@ command attempt_recovery_receipt_add(account bytes(16), next u64,
 -- refusal, recovery, and health receipts of action 1 and 3) and the
 -- attempts. Returns the attempts reclaimed. Each keyed receipt table
 -- holds at most its phases' rows an attempt (two, or one), and a
--- recovery commits at most once an attempt, as it deactivates it. An
--- account holds at most 1,024 attempts (attempt_claim's Capacity), each
--- an index entry and its row, two visits, so a scan of 2,049 is whole.
-command attempts_reclaim(account bytes(16), route text(64)?)
+-- recovery commits at most once an attempt, as it deactivates it.
+-- Plan in a snapshot, following continuation tokens until the 64
+-- oldest eligible attempts or the end. Recheck the named rows under
+-- the writer. Two sweepers may race, so plan again from the start
+-- while the snapshot filled its page. The returned ids are a set.
+query reclaim_candidates(account bytes(16), route text(64)?)
         for relay, migadu, owner {
-    let reclaimed = select attempt_id from submission_attempts as a
+    select attempt_id from submission_attempts as a
             using submission_attempts_prepared
         where a.account = $account and not a.active
             and (a.route_name = $route or a.prepared_at < now() - 3600000)
@@ -3514,7 +3507,30 @@ command attempts_reclaim(account bytes(16), route text(64)?)
                             and k.action = 3))
             and not exists(select ordinals from attempt_final_reservations as f
                 where f.account = $account and f.attempt_id = a.attempt_id)
-        order by key limit 64 scan 2049;
+        order by key limit 64 scan 2049
+}
+
+command attempts_reclaim(account bytes(16), route text(64)?, ids [bytes(16); 64])
+        for relay, migadu, owner {
+    let reclaimed = select attempt_id from submission_attempts as a
+        where a.account = $account and a.attempt_id in $ids and not a.active
+            and (a.route_name = $route or a.prepared_at < now() - 3600000)
+            and not exists(select phase from attempt_acceptance_receipts as c
+                where c.account = $account and c.attempt_id = a.attempt_id
+                    and c.phase = 4
+                    and exists(select generation from route_owners as o
+                        where o.account = $account
+                            and o.route_name = a.route_name
+                            and o.destination = a.destination
+                            and o.generation = a.generation
+                            and o.owner_boot = a.owner_boot
+                            and o.operation = a.owner_operation)
+                    and not exists(select action from route_health_receipts as k
+                        where k.account = $account and k.operation = a.attempt_id
+                            and k.action = 3))
+            and not exists(select ordinals from attempt_final_reservations as f
+                where f.account = $account and f.attempt_id = a.attempt_id)
+        limit 64 scan 128;
     for r in reclaimed {
         delete from attempt_phase_receipts
             where account = $account and attempt_id = r.attempt_id and phase = 2;
@@ -3568,14 +3584,13 @@ query route_active_attempt(account bytes(16), route text(64))
 -- NOT EXISTS(SELECT 1 FROM td_mta.route_owners o ..)`: the active
 -- attempts of no current owner (after 4a's route_reclaim clears the
 -- lapsed owners' fences), which td-mta then tests as release_canceled
--- does and names to it one a call. An account's active
--- attempts are at most 1,024 (one a route, attempt_claim's cap), each
--- an index entry and its row.
-query abandoned_attempts(account bytes(16))
+-- does and names to it one a call. Start after the empty name,
+-- then after the last route returned. Active names are unique.
+query abandoned_attempts(account bytes(16), after text(64))
         for frontend, relay, migadu, owner {
     select attempt_id, submission_id, route_name, destination, generation
     from submission_attempts as a using active_route_attempt
-    where a.account = $account and a.active
+    where a.account = $account and a.active and a.route_name > $after
         and not exists(select generation from route_owners as o
             where o.account = $account and o.route_name = a.route_name
                 and o.destination = a.destination
@@ -4753,13 +4768,14 @@ query retention_candidates(account bytes(16), cutoff time, lower time,
 -- attempts retire_locked's first statement deletes (`WITH attempts AS
 -- (SELECT attempt_id FROM td_mta.submission_attempts WHERE account=$1
 -- AND submission_id=ANY($2)) ..`), read in the snapshot for
--- attempts_retire. An account holds at most 1,024.
+-- attempts_retire. A 65th id means defer this submission, drain
+-- eligible history with attempts_reclaim and replan without it.
 query submission_attempt_ids(account bytes(16), submission bytes(16))
         for frontend, relay, migadu, owner {
     select attempt_id from submission_attempts
         using submission_attempts_submission
     where account = $account and submission_id = $submission
-    order by key limit 1024
+    order by key limit 65
 }
 
 -- That statement's receipt deletes and `DELETE FROM
@@ -5651,7 +5667,8 @@ command receive_notice(account bytes(16), old u64, generation u64,
 -- the table's check); every pending recipient's submission open and
 -- unnotified (recovery_pending, Integrity). Then recovery_quarantine
 -- calls for each submission with pending recipients, 256 of them a
--- call, a recovery_account call an account, and recovery_release,
+-- call. Drain each account's recovery_attempts and recovery_owners
+-- pages before recovery_account. Finish with recovery_release,
 -- which renews the epoch and lowers the barrier only once nothing is
 -- left to clean. A release cut short leaves the barrier raised, the
 -- old epoch and every submission it had not finished open; run again,
@@ -5781,17 +5798,37 @@ command recovery_owners(epoch bytes(16), account bytes(16)) for owner {
     return pending = 1;
 }
 
+-- Drain active attempts under the same barrier as leases. Inactive
+-- attempts never enter the scan. Repeat while the result is true.
+command recovery_attempts(epoch bytes(16), account bytes(16)) for owner {
+    require one store_identity where singleton = true and epoch = $epoch
+        else epoch;
+    require one runtime_barrier where singleton = true else integrity;
+    require one runtime_barrier where singleton = true and blocked
+        else barrier;
+    require one accounts where id = $account and sequence > 0
+        else integrity;
+    let held = select attempt_id from submission_attempts using active_route_attempt
+        where account = $account and active order by key limit 64;
+    for x in held {
+        update submission_attempts set active = false
+            where account = $account and attempt_id = x.attempt_id;
+    }
+    let pending = select count(*) from submission_attempts using active_route_attempt
+        where account = $account and active limit 1;
+    return pending = 1;
+}
+
 -- The release's per-account rewrites: `UPDATE td_mta.submission_attempts
--- SET active=false WHERE active` (attempt_claim holds an account to
--- 1,024 attempts); `UPDATE td_mta.route_owners SET owner_boot=NULL,
+-- SET active=false WHERE active` (one remaining page at most);
+-- `UPDATE td_mta.route_owners SET owner_boot=NULL,
 -- operation=NULL,expires_at=NULL WHERE owner_boot IS NOT NULL` (the
 -- last recovery_owners page at most); `DELETE FROM
 -- td_mta.attempt_final_reservations` (one an attempt); `UPDATE
 -- td_mta.accounts SET floor=sequence`. The account must exist at a
 -- sequence above 0 (Integrity). Each capped write is followed by a
 -- check that it left nothing (Integrity): a restored store past a cap
--- is refused, not left half rewritten (a scan reached aborts Budget,
--- also a refusal).
+-- is refused, not left half rewritten.
 command recovery_account(epoch bytes(16), account bytes(16)) for owner {
     require one store_identity where singleton = true and epoch = $epoch
         else epoch;
@@ -5800,9 +5837,12 @@ command recovery_account(epoch bytes(16), account bytes(16)) for owner {
         else barrier;
     require one accounts where id = $account and sequence > 0
         else integrity;
-    update submission_attempts set active = false
-        where account = $account and active
-        limit 1024 scan 1025;
+    let held = select attempt_id from submission_attempts using active_route_attempt
+        where account = $account and active order by key limit 64;
+    for x in held {
+        update submission_attempts set active = false
+            where account = $account and attempt_id = x.attempt_id;
+    }
     require none submission_attempts using active_route_attempt
         where account = $account and active
         else integrity;

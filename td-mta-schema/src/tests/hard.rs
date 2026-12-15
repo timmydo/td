@@ -2561,33 +2561,10 @@ fn a_claim_s_guards_refuse_and_apply_nothing() {
         );
         assert_eq!(state(m, e, ACCOUNT), before);
     });
-    // 1,024 attempts: Capacity.
+    // A full page of inactive history cannot block a claim.
     with_world(48, |m, _, e, _| {
         claim_world(m, e);
         let ids: Vec<V> = (0..1024).map(|n| nid(n, 0xAE)).collect();
-        ok(m.txn(
-            e,
-            OWNER,
-            &[(
-                "s2_attempts",
-                vec![
-                    a(id(ACCOUNT)),
-                    a(id(SUB)),
-                    s(ROUTE),
-                    a(V::B(false)),
-                    arr(&ids),
-                ],
-            )],
-        ));
-        assert_eq!(
-            m.txn(e, RELAY, &[Claim::new().call()]),
-            End::Refused(0, m.code("capacity"))
-        );
-    });
-    // 1,023: the claim commits.
-    with_world(48, |m, _, e, _| {
-        claim_world(m, e);
-        let ids: Vec<V> = (0..1023).map(|n| nid(n, 0xAE)).collect();
         ok(m.txn(
             e,
             OWNER,
