@@ -381,20 +381,12 @@ impl<'h, H: Handler> Window<'h, H> {
 
     /// The client's clipboard outcomes: the window's half of each.
     fn clipboard(&mut self, event: ClipboardEvent) {
-        match event {
-            ClipboardEvent::Selection => self.cancel_paste(Cancel::Selection),
-            ClipboardEvent::Send(right) => {
-                if let Err(why) = self
-                    .board
-                    .offered
-                    .send(|text| Outgoing::begin_text(right, text, self.clock).ok())
-                {
-                    self.handler.notice(why);
-                }
-            }
-            ClipboardEvent::Cancelled => self.board.offered.cancelled(),
-            ClipboardEvent::Released => self.release_clipboard(),
-        }
+        self.board.event(
+            event,
+            |right, text| Outgoing::begin_text(right, text, self.clock).ok(),
+            Outgoing::cancel,
+            |why| self.handler.notice(why),
+        );
     }
 
     /// The data device went with its seat or its manager: the transfers

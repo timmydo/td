@@ -97,6 +97,25 @@ impl Cancel {
     }
 }
 
+/// What one of the seat's selections hands the consumer: the clipboard's
+/// as `Handled::Clipboard`, the primary selection's as `Handled::Primary`.
+#[derive(Debug)]
+pub enum ClipboardEvent<R> {
+    /// The device's `selection`: the board's selection now names the offer
+    /// to receive from, or nothing; every other offer is retired.
+    Selection,
+    /// The source's `send` on the live source for a supported text MIME:
+    /// the consumer writes the text it offered to this right and closes
+    /// it, or drops it while another send is in progress.
+    Send(R),
+    /// The compositor cancelled the live source, now retired; the
+    /// consumer drops the text it kept for it.
+    Cancelled,
+    /// The manager's global went away: the source and the device are
+    /// released, and the consumer ends its transfers.
+    Released,
+}
+
 /// One window's source and incoming request have independent lifetimes.
 pub struct Transfers<I, O> {
     pub offered: Offered<O>,
@@ -113,6 +132,26 @@ impl<I, O> Default for Transfers<I, O> {
 }
 
 impl<I, O> Transfers<I, O> {
+    /// Only a send for an idle, live source opens its destination.
+    pub fn event<R, E>(
+        &mut self,
+        event: ClipboardEvent<R>,
+        begin: impl FnOnce(R, Source) -> Option<O>,
+        cancel: impl FnOnce(O) -> Result<(), E>,
+        mut notice: impl FnMut(&'static str),
+    ) {
+        match event {
+            ClipboardEvent::Selection => self.cancel_paste(Cancel::Selection, notice),
+            ClipboardEvent::Send(right) => {
+                if let Err(why) = self.offered.send(|text| begin(right, text)) {
+                    notice(why);
+                }
+            }
+            ClipboardEvent::Cancelled => self.offered.cancelled(),
+            ClipboardEvent::Released => self.release(cancel, notice),
+        }
+    }
+
     pub fn pending(&self) -> bool {
         self.paste.active() || self.offered.sending()
     }
@@ -765,6 +804,46 @@ mod tests {
             ]
         );
         Ok(())
+    }
+
+    #[test]
+    fn a_busy_send_drops_only_its_new_right_and_release_ends_the_first() {
+        use core::cell::Cell;
+        struct Right<'a>(&'a Cell<u32>);
+        impl Drop for Right<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        let drops = Cell::new(0);
+        let mut board = Transfers::<(), _>::default();
+        board.offered.text = Some(Source::Legacy("test".into()));
+        let mut notices = Vec::new();
+        let mut opened = 0;
+        let mut cancelled = 0;
+        for (event, expected) in [
+            (ClipboardEvent::Send(Right(&drops)), 0),
+            (ClipboardEvent::Send(Right(&drops)), 1),
+            (ClipboardEvent::Cancelled, 1),
+            (ClipboardEvent::Released, 2),
+        ] {
+            board.event(
+                event,
+                |right, _| {
+                    opened += 1;
+                    Some(right)
+                },
+                |_| {
+                    cancelled += 1;
+                    Ok::<_, ()>(())
+                },
+                |why| notices.push(why),
+            );
+            assert_eq!(drops.get(), expected);
+        }
+        assert_eq!((opened, cancelled), (1, 1));
+        assert!(notices.is_empty());
+        assert!(!board.pending());
     }
 
     #[test]

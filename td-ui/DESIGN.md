@@ -3029,7 +3029,9 @@ press (from a poll, a repeat, a paste or the button's release) has no
 serial and is refused. A press serial belongs to its handler callback
 alone. Opening the key list can deliver a nested pointer cancellation,
 which gets no serial. The text is kept behind
-the live source: each `wl_data_source.send` the client hands on begins
+the live source. The no_std `Transfers::event` consumes clipboard events
+with the send endpoint supplied by the host. Each `wl_data_source.send`
+the client hands on begins
 an `Outgoing` over its right, a send arriving while one is pending
 drops exactly its right, the source's cancellation drops the text (a
 send already begun keeps its own), and the device's release with its

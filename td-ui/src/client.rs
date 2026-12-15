@@ -104,24 +104,8 @@ impl Buffer {
     }
 }
 
-/// What one of the seat's selections hands the consumer: the clipboard's
-/// as `Handled::Clipboard`, the primary selection's as `Handled::Primary`.
-#[derive(Debug)]
-pub enum ClipboardEvent {
-    /// The device's `selection`: the board's selection now names the offer
-    /// to receive from, or nothing; every other offer is retired.
-    Selection,
-    /// The source's `send` on the live source for a supported text MIME:
-    /// the consumer writes the text it offered to this right and closes
-    /// it, or drops it while another send is in progress.
-    Send(OwnedFd),
-    /// The compositor cancelled the live source, now retired; the
-    /// consumer drops the text it kept for it.
-    Cancelled,
-    /// The manager's global went away: the source and the device are
-    /// released, and the consumer ends its transfers.
-    Released,
-}
+/// A selection event with an owned send descriptor.
+pub type ClipboardEvent = td_widgets::clipboard::ClipboardEvent<OwnedFd>;
 
 /// What `Client::handle` did with an event, and what the consumer does
 /// next. A send's right makes this incomparable; tests match on it.
