@@ -10,6 +10,7 @@ pub(super) fn prepare(
     admission: &impl Reservations,
     path: &Path,
     identity: &str,
+    suite: Option<&[u8; 32]>,
     mut out: impl Write,
 ) -> Result<(), Failure> {
     let now = SystemTime::now()
@@ -22,6 +23,9 @@ pub(super) fn prepare(
         .as_bytes();
     td_git::object::Committer::parse(who).ok_or(Failure::Usage)?;
     let queue = queue::read(admission, path)?;
+    if suite.is_some_and(|s| *s != queue.policy.suite) {
+        return Err(refs::Error::Stale.into());
+    }
     let mut main = [0; 64];
     let against = hex(&mut main, queue.main)?;
     for item in &queue.items {

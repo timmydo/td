@@ -113,13 +113,20 @@ impl Job<'_> {
     }
 }
 
+enum Dispatch<'a> {
+    Print,
+    One(&'a [OsString]),
+    AllFull(&'a [OsString]),
+    AllRecords(&'a [OsString]),
+}
+
 fn claim(
     admission: &impl Reservations,
     path: &Path,
     suite: &[u8; 32],
     retry: Option<&Retry>,
-    program: Option<&[OsString]>,
-    out: impl Write,
+    dispatch: Dispatch<'_>,
+    mut out: impl Write,
 ) -> Result<(), Failure> {
     let queue = queue::select(admission, path, retry.map(|r| &r.ticket))?;
     if &queue.policy.suite != suite {
@@ -157,6 +164,13 @@ fn claim(
         } else {
             continue;
         };
+        let program = match dispatch {
+            Dispatch::Print => None,
+            Dispatch::One(argv) => Some(argv),
+            Dispatch::AllFull(argv) if prerequisite.is_none() => Some(argv),
+            Dispatch::AllRecords(argv) if prerequisite.is_some() => Some(argv),
+            _ => continue,
+        };
         let mut id = [0; 32];
         td_primitives::random::fill(&mut id).map_err(|_| io::Error::other("job ID"))?;
         let job = Job {
@@ -182,9 +196,16 @@ fn claim(
         };
         match job.start(path) {
             Ok(()) => {
-                return match input {
-                    Some((program, bundle)) => bridge::dispatch(path, program, job, bundle, out),
-                    None => job.write(out).map_err(Failure::CheckStarted),
+                let Some((program, bundle)) = input else {
+                    return job.write(out).map_err(Failure::CheckStarted);
+                };
+                let result = bridge::dispatch(path, program, job, bundle, &mut out);
+                if matches!(dispatch, Dispatch::One(_)) {
+                    return result;
+                }
+                match result {
+                    Ok(()) | Err(Failure::Refs(refs::Error::Stale)) => (),
+                    Err(e) => return Err(e),
                 }
             }
             Err(Failure::Refs(refs::Error::Stale)) => continue,
@@ -197,13 +218,24 @@ fn claim(
     Ok(())
 }
 
-fn finish(path: &Path, job: &[u8; 32], verdict: &str, proof: &[u8; 32]) -> Result<(), Failure> {
+fn finish(
+    path: &Path,
+    expected: Option<&queue::Queue>,
+    job: &[u8; 32],
+    verdict: &str,
+    proof: &[u8; 32],
+) -> Result<(), Failure> {
     if !matches!(verdict, "pass" | "fail") {
         return Err(Failure::Usage);
     }
     connect(|db| {
         Objects::open(path, &db.ready.store_id, false)?;
         let epoch = db.ready.store_epoch;
+        if expected
+            .is_some_and(|q| q.ready.store_id != db.ready.store_id || q.ready.store_epoch != epoch)
+        {
+            return Err(io::Error::other("check queue store changed").into());
+        }
         apply(
             db,
             "complete_check",
@@ -260,6 +292,48 @@ fn log(path: &Path, pin: Pin<'_>, key: &[u8; 32], mut out: impl Write) -> Result
     Ok(out.flush()?)
 }
 
+fn program(
+    admission: &impl Reservations,
+    args: impl Iterator<Item = OsString>,
+) -> Result<Vec<OsString>, Failure> {
+    let mut argv = Vec::new();
+    program_args(args, |a| {
+        td_alloc::push_in(admission, &mut argv, a).map_err(|_| refs::Error::Allocation.into())
+    })?;
+    Ok(argv)
+}
+
+fn watch(
+    admission: &impl Reservations,
+    path: &Path,
+    identity: &str,
+    mut args: impl Iterator<Item = OsString>,
+    mut out: impl Write,
+) -> Result<(), Failure> {
+    let (Some(suite), Some(mode)) = (args.next(), args.next()) else {
+        return Err(Failure::Usage);
+    };
+    let suite = checks::digest(arg(&suite)?)?;
+    let interval = match arg(&mode)? {
+        "once" => None,
+        n => match revision_number(n)? {
+            seconds @ 1..=3600 => Some(std::time::Duration::from_secs(seconds)),
+            _ => return Err(Failure::Usage),
+        },
+    };
+    let argv = program(admission, args)?;
+    loop {
+        schedule::prepare(admission, path, identity, Some(&suite), &mut out)?;
+        for dispatch in [Dispatch::AllFull(&argv), Dispatch::AllRecords(&argv)] {
+            claim(admission, path, &suite, None, dispatch, &mut out)?;
+        }
+        let Some(interval) = interval else {
+            return Ok(());
+        };
+        std::thread::sleep(interval);
+    }
+}
+
 pub(super) fn run(
     admission: &impl Reservations,
     command: &str,
@@ -268,6 +342,9 @@ pub(super) fn run(
     out: impl Write,
 ) -> Result<(), Failure> {
     let first = args.next().ok_or(Failure::Usage)?;
+    if command == "check-queue" {
+        return watch(admission, path, arg(&first)?, args, out);
+    }
     if matches!(command, "run-check" | "claim-check" | "retry-check") {
         let suite = checks::digest(arg(&first)?)?;
         let mut args = args.peekable();
@@ -282,24 +359,22 @@ pub(super) fn run(
         } else {
             None
         };
-        let mut argv = Vec::new();
-        let program = if command == "run-check" {
-            program_args(args, |a| {
-                td_alloc::push_in(admission, &mut argv, a)
-                    .map_err(|_| refs::Error::Allocation.into())
-            })?;
-            Some(argv.as_slice())
+        let argv;
+        let dispatch = if command == "run-check" {
+            argv = program(admission, args)?;
+            Dispatch::One(&argv)
         } else {
             if args.next().is_some() {
                 return Err(Failure::Usage);
             }
-            None
+            Dispatch::Print
         };
-        return claim(admission, path, &suite, retry.as_ref(), program, out);
+        return claim(admission, path, &suite, retry.as_ref(), dispatch, out);
     }
     match (command, args.next(), args.next(), args.next()) {
         ("complete-check", Some(verdict), Some(proof), None) => finish(
             path,
+            None,
             &checks::digest(arg(&first)?)?,
             arg(&verdict)?,
             &checks::digest(arg(&proof)?)?,

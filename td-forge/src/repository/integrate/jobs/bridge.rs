@@ -99,7 +99,14 @@ pub(super) fn dispatch(
         return Err(failure());
     }
     let report = result.ok_or_else(failure)?;
-    finish(path, &job.id, report.verdict, &report.evidence).inspect_err(|_| {
+    finish(
+        path,
+        Some(job.queue),
+        &job.id,
+        report.verdict,
+        &report.evidence,
+    )
+    .inspect_err(|_| {
         let _ = writeln!(
             io::stderr().lock(),
             "td-forge: could not confirm job {id}, inspect job-log"

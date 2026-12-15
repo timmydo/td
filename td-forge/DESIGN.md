@@ -931,6 +931,30 @@ leave the attempt running. Inspect the logs before explicit recovery,
 including after a missing or uncertain response. Keep the forge and
 its sockets, publish keys and other submissions away from the worker.
 
+### Unattended review preparation
+
+`check-queue REPO IDENTITY SUITE once|SECONDS -- PROGRAM [ARG ...]`
+combines preparation and check transport. Validate the operator command
+and expected suite before preparing anything. An iteration makes one
+preparation pass, one full check pass and one split result pass in
+that order. Each uses a fresh queue snapshot. Dispatch at most one
+job per eligible ticket per pass, sequentially. Revalidate every
+claim transactionally. A new submission may wait until the next
+iteration. A reported failure blocks that key without stopping other
+submissions. Discard a late result for a replaced submission or
+superseded attempt and continue. A changed store or restore epoch
+at completion stops the pass. Emit the same lines as `prepare-queue`
+and `run-check` for preparation and recorded results respectively.
+Never approve, land, publish or retry from this command.
+
+Use `once` with a timer or a supervisor deadline. A positive decimal
+interval from 1 through 3600 sleeps that many seconds after each
+iteration and then repeats. Bound the bridge's runtime independently
+in continuous mode. A suite mismatch, transport or storage error
+stops the process. Reconcile any outstanding jobs before replacing
+them. A restart skips live claims. Multiple processes can share one
+protected queue.
+
 ### Approval
 
 `candidate-status REPO TICKET` reads one snapshot and prints

@@ -21,6 +21,22 @@ fn main() {
     fs::write(dir.join("bridge.job"), header).unwrap();
     let id = header.split_ascii_whitespace().next().unwrap();
     match mode.as_str() {
+        "mixed" => {
+            let verdict = if header.contains(" refs/heads/work/topic ") {
+                "fail"
+            } else {
+                "pass"
+            };
+            println!("{id} {verdict} {proof}");
+        }
+        "wait" => {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !dir.join("release").exists() {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            println!("{id} pass {proof}");
+        }
         "wrong" => println!("{proof} pass {proof}"),
         "extra" => println!("{id} pass {proof}\nextra"),
         "exit" => {

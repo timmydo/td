@@ -127,11 +127,11 @@ pub(crate) fn run(
         let (Some(who), None) = (args.next(), args.next()) else {
             return Err(Failure::Usage);
         };
-        return schedule::prepare(admission, path, arg(&who)?, out);
+        return schedule::prepare(admission, path, arg(&who)?, None, out);
     }
     if matches!(
         command,
-        "run-check" | "retry-check" | "claim-check" | "complete-check" | "job-log"
+        "check-queue" | "run-check" | "retry-check" | "claim-check" | "complete-check" | "job-log"
     ) {
         return jobs::run(admission, command, path, args, out);
     }

@@ -701,3 +701,229 @@ fn local_bundle_failure_precedes_claim_and_spawn() {
     f.reject(&args);
     assert!(f.run(&log).ends_with(" full running -\n"));
 }
+
+#[test]
+#[ignore = "requires host Git"]
+fn unattended_cycle_stops_for_review_and_reuses_eligible_work() {
+    let (f, base) = start("sha1", "split");
+    let tip = f.submit("one");
+    let pin = format!("3:{tip}");
+    let bin = bridge(f.scratch.path());
+    let dir = f.scratch.path().to_str().unwrap();
+    let run = [
+        "check-queue",
+        "repo",
+        IDENTITY,
+        SUITE,
+        "once",
+        "--",
+        &bin,
+        dir,
+        "pass",
+        EVIDENCE,
+    ];
+    for bad in ["0", "01", "3601", "once!"] {
+        f.reject(&["check-queue", "repo", IDENTITY, SUITE, bad, "--", &bin]);
+    }
+    f.reject(&[
+        "check-queue",
+        "repo",
+        IDENTITY,
+        EVIDENCE,
+        "once",
+        "--",
+        &bin,
+    ]);
+    f.reject(&[
+        "check-queue",
+        "repo",
+        IDENTITY,
+        SUITE,
+        "once",
+        "--",
+        "relative",
+    ]);
+    assert_eq!(f.run(&["candidate-log", "repo", TOPIC, &pin]), "");
+    let refs = f.run(&["ref-log", "repo"]);
+    let output = f.run(&run);
+    assert!(output.starts_with(&format!("prepared {TOPIC} {pin}\n")));
+    assert_eq!(output.matches(" pass ").count(), 2);
+    let p = latest(&f, &pin);
+    assert!(p.status(&f).starts_with("pass "));
+    f.reject(&p.land());
+    assert_eq!(refs, f.run(&["ref-log", "repo"]));
+    assert_eq!(f.run(&run), "");
+    advance_main(&f, &base, 5);
+    let output = f.run(&run);
+    assert_eq!(output.matches(" pass ").count(), 1);
+    let q = latest(&f, &pin);
+    assert_eq!(p.context, q.context);
+    assert!(q.status(&f).starts_with("pass "));
+    assert!(fs::read_to_string(f.scratch.join("bridge.job"))
+        .unwrap()
+        .contains(&format!(" record {} ", q.ticket)));
+    f.run(&[
+        "approve", "repo", &q.ticket, &q.tip, "1", EVIDENCE, "1", EVIDENCE,
+    ]);
+    assert_eq!(f.run(&run), "");
+    assert!(q.status(&f).starts_with("approved "));
+    f.run(&q.land());
+    assert_eq!(f.run(&run), "");
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn periodic_scheduler_finds_later_work_and_stops_on_policy_change() {
+    use std::time::{Duration, Instant};
+    let (f, base) = start("sha1", "candidate");
+    let bin = bridge(f.scratch.path());
+    let dir = f.scratch.path().to_str().unwrap();
+    let run = [
+        "check-queue",
+        "repo",
+        IDENTITY,
+        SUITE,
+        "1",
+        "--",
+        &bin,
+        dir,
+        "pass",
+        EVIDENCE,
+    ];
+    let mut service = Service(
+        f.command(&run)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    for name in ["one", "two"] {
+        let tip = f.submit(name);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let queue = f.run(&["queue", "repo"]);
+            if queue.contains(&tip) && queue.contains(" pass ") {
+                break;
+            }
+            assert!(
+                service.0.try_wait().unwrap().is_none() && Instant::now() < deadline,
+                "{queue}"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    f.run(&["protect-main", "repo", &base, "1", "candidate", EVIDENCE]);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(status) = service.0.try_wait().unwrap() {
+            assert!(!status.success());
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(!f
+        .run(&["ref-log", "repo"])
+        .contains(&format!(" {MAIN} {base} ")));
+}
+
+struct Service(std::process::Child);
+impl Drop for Service {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn one_cycle_isolates_failed_running_and_displaced_jobs() {
+    use std::time::{Duration, Instant};
+    let (f, base) = start("sha1", "split");
+    let bin = bridge(f.scratch.path());
+    let dir = f.scratch.path().to_str().unwrap();
+    let cycle = |mode: &str| {
+        f.command(&[
+            "check-queue",
+            "repo",
+            IDENTITY,
+            SUITE,
+            "once",
+            "--",
+            &bin,
+            dir,
+            mode,
+            EVIDENCE,
+        ])
+    };
+    let tip = f.submit("first");
+    also_submit(&f, &base);
+    let mut child = Service(
+        cycle("wait")
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !f.scratch.join("bridge.job").exists() {
+        assert!(child.0.try_wait().unwrap().is_none() && Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let p = latest(&f, &format!("3:{tip}"));
+    let second = f.submit("second");
+    fs::write(f.scratch.join("release"), "").unwrap();
+    assert!(child.0.wait().unwrap().success());
+    use std::io::Read;
+    let mut output = String::new();
+    child
+        .0
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut output)
+        .unwrap();
+    assert_eq!(output.matches(" pass ").count(), 2);
+    assert!(!p.status(&f).starts_with("pass "));
+    assert!(f.run(&["queue", "repo"]).contains(&second));
+    let run = cycle("fail").output().unwrap();
+    assert!(run.status.success());
+    assert_eq!(
+        String::from_utf8(run.stdout)
+            .unwrap()
+            .matches(" fail ")
+            .count(),
+        1
+    );
+    let third = f.submit("third");
+    f.run(PREPARE);
+    let line = f.run(CLAIM);
+    assert!(line.contains(&third));
+    let idle = cycle("pass").output().unwrap();
+    assert!(idle.status.success() && idle.stdout.is_empty());
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn verdict_does_not_stop_other_topics() {
+    let (f, base) = start("sha256", "split");
+    let bin = bridge(f.scratch.path());
+    let dir = f.scratch.path().to_str().unwrap();
+    f.submit("first");
+    also_submit(&f, &base);
+    let run = [
+        "check-queue",
+        "repo",
+        IDENTITY,
+        SUITE,
+        "once",
+        "--",
+        &bin,
+        dir,
+        "mixed",
+        EVIDENCE,
+    ];
+    let lines = f.run(&run);
+    assert_eq!(lines.matches(" pass ").count(), 2);
+    assert_eq!(lines.matches(" fail ").count(), 1);
+    assert_eq!(f.run(&run), "");
+}
