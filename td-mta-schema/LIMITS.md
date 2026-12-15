@@ -78,9 +78,9 @@ time, so neither can move alone). The cites tried were the earlier hand
 reading's, the review's, and every test that calls a statement and
 spells one of its numbers or one off: of 447 statement cites, 184 stood;
 of 81 constant cites, 29. A row whose cites all fell says "none", a gap.
-The PostgreSQL-era rows' numbers are td-mta's own and were not mutated,
-so they cite nothing. For category 2 a row says separately whether any
-test shows draining under sustained traffic.
+The PostgreSQL-era rows have no mutation citations for td-mta's
+own constants. For category 2 a row says separately whether any
+test shows draining under sustained traffic on td-db.
 
 ## The statements' numbers
 
@@ -240,8 +240,8 @@ with active devices, with no limit across pages.
 | `material_bindings_add`, `certificate_bindings_add` | 16 / 64 / 16 / 179; 16 / 64 / 64 / 16 | a login's 179 materials (`inputs::MAX_SLOTS`); its 16 certificates | 1 | none: the configuration holds no more | n/a | none |
 | `bindings_clear` | 16 / 716 / 64 | material and certificate bindings deleted: four logins of 179 materials and 16 certificates; a row left is `integrity` | 1 | Capacity/owner: the configuration's publication fails while more bindings exist | n/a: bindings come only from publish_bindings within those bounds | `service::bindings_are_replaced_as_publish_bindings_replaces_them` (716, 64) |
 | `acme_claim` | 64 / 32 / 16 / 32,768 / 180,000 / 180,000 | the ACME lease's length in ms, on insert and on a claim | - | refuses nothing: a lease lapsed past it may be claimed by another owner | n/a | `service::acme_claims_are_postgres_s` (180,000) |
-| `log_sweep` | 60,000 / 60,000 / 2,592,000,000 / 1,024 | the log's minute window in ms, for its restart and its count; retention in ms (30 days, `RETENTION_MS`); rows past it deleted a sweep | - | refuses nothing: the rest go at the next append | n/a | `service::log_appends_write_what_postgres_writes` (60,000); `service::log_retention_is_postgres_s` (1,024) |
-| `log_record` | 64 / 1,024 / 60,000 / 60,000 / 600 / 18,446,744,073,709,551,615 / 600 / 18,446,744,073,709,551,615 / 600 | the minute's window in ms twice; events stored a minute (`PER_MINUTE`); `evicted`'s saturation; the 600 again for `suppressed`, and its saturation; the 600 again for the result; `postgres_logs` | 2 | events past 600 a minute are counted in `suppressed`, not stored | the window restarts each minute | `service::log_appends_write_what_postgres_writes` (60,000, 600, 18,446,744,073,709,551,615); sustained: none |
+| `log_sweep` | 60,000 / 60,000 / 2,592,000,000 / 1,024 | the log's minute window in ms, for its restart and its count; retention in ms (30 days, `RETENTION_MS`); rows past it deleted a sweep | - | refuses nothing: the rest go at the next append | n/a | `service::log_appends_write_what_postgres_writes` (60,000); `service::log_retention_is_postgres_s` (1,024); sustained: `service::sustained_logs_cross_the_ring_and_drain` (60,000, 2,592,000,000, 1,024) |
+| `log_record` | 64 / 1,024 / 60,000 / 60,000 / 600 / 18,446,744,073,709,551,615 / 600 / 18,446,744,073,709,551,615 / 600 | the minute's window in ms twice; events stored a minute (`PER_MINUTE`); `evicted`'s saturation; the 600 again for `suppressed`, and its saturation; the 600 again for the result; `postgres_logs` | 2 | events past 600 a minute are counted in `suppressed`, not stored | the window restarts each minute | `service::log_appends_write_what_postgres_writes` (60,000, 600, 18,446,744,073,709,551,615); sustained: `service::sustained_logs_cross_the_ring_and_drain` (60,000, 600) |
 | `receive_summaries`, `blob_summaries_add`, `summary_put` | 16 / 16 / 16 / 16 / 32 / 16,384 / 4 / 4; 16 / 16 / 32 / 16,384 / 4 / 4; 16 / 16 / 16 / 32 / 16,384 / 4 / 4 | for the first, 16 accounts a delivery's call; a summary's four fields of up to 16 KiB | 1 | the fanout makes a further call | n/a | `service::receive_s_notice_writes_what_write_notice_writes` (receive_summaries 4) |
 | `receive_interpretations`, `receive_authentication`, `receive_signature` | 16 / 16 / 16 / 16 / 32 / 32,768 / 32; 16 / 16 / 16 / 9 / 253 / 9 / 253 / 253 / 10 / 4; 16 / 16 / 16 / 9 / 14 / 253 / 253 | 16 accounts a delivery's call | 1 | the fanout makes a further call | n/a | none |
 
@@ -422,7 +422,7 @@ an overflow and deletes up to 1,024 in `email_destroy_wide`.
 The caps above name their PostgreSQL source. These others bound what
 td-mta sends, outside any statement. Their numbers are td-mta's own
 constants, which this ratchet does not read and the mutation check did
-not change, so their Test cells cite nothing:
+not change. Sustained coverage refers to the td-db port.
 
 | Cap | Value | Meaning, where | Cat | At it | What clears it | Test |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -431,7 +431,7 @@ not change, so their Test cells cite nothing:
 | Recipients a claim | 100 | publish_inner's; `attempt_claim`'s `ordinals` | 1 | a further attempt, no refusal | n/a | not mutated here |
 | Retention batch | 64 / 2,048 / 64 MiB | submissions, recipients and bytes a pass; `postgres_submission_retention` | 1 | a later retention pass takes the rest | n/a | not mutated here |
 | Queue submissions an account | 10,000 | the configured `queue_submissions`' ceiling (`limits.rs`), which `route_health_retire`'s `scan 20001`, `route_open_submission`'s `scan 20001` and `notice_candidates`' `scan 10001` rely on | 2 | `overQuota` on EmailSubmission/set create | delivery or bounce of queued mail | not mutated here |
-| Application log | 65,536 / 600 / 30 days | ring slots, events a minute, retention; `postgres_logs` | 2 | events past 600 a minute are counted in `suppressed`, not stored | the ring overwrites; the window restarts each minute | not mutated here; sustained: none |
+| Application log | 65,536 / 600 / 30 days | ring slots, events a minute, retention; `postgres_logs` | 2 | events past 600 a minute are counted in `suppressed`, not stored | the ring overwrites; the window restarts each minute | not mutated here; sustained: `service::sustained_logs_cross_the_ring_and_drain` on td-db |
 
 ## Category 3
 

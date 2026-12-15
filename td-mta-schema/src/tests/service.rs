@@ -1282,6 +1282,73 @@ fn check_log(m: &mut Mta<'_>, e: &Eng<'_>, st: &LogState, logs: &Logs, what: &st
     assert_eq!(m.all(e, OWNER, "d7_logs", &[]), log_rows(logs), "{what}");
 }
 
+/// Compare every row through the production id index. The test
+/// dump query stops at 4,096 rows.
+fn check_log_pages(m: &mut Mta<'_>, e: &Eng<'_>, logs: &Logs) {
+    let mut expected: Vec<_> = logs.values().collect();
+    expected.sort_unstable_by_key(|r| r.0);
+    let mut before = u64::MAX;
+    while !expected.is_empty() {
+        let page = m.query(e, FRONTEND, "log_page", &[u(before)]);
+        assert_eq!(page.len(), expected.len().min(100));
+        for row in page {
+            let (id, at, profile, event) = expected.pop().unwrap();
+            assert_eq!(row, [V::U(*id), V::T(*at), txt(profile), txt(event)]);
+            before = *id;
+        }
+    }
+    assert!(m.query(e, FRONTEND, "log_page", &[u(before)]).is_empty());
+}
+
+#[test]
+fn sustained_logs_cross_the_ring_and_drain() {
+    with_world(128, |m, _, e, clock| {
+        let mut st = LogState {
+            next: 1,
+            window: 0,
+            used: 0,
+            suppressed: 0,
+            evicted: 0,
+        };
+        let mut logs = Logs::new();
+        let batch = events(301, "traffic");
+        let append = |m: &mut Mta<'_>,
+                      e: &mut Eng<'_>,
+                      at: i64,
+                      batch: &[String],
+                      st: &mut LogState,
+                      logs: &mut Logs| {
+            set_clock(m, clock, at);
+            let (stored, suppressed) = write_model(st, logs, at, FRONTEND, batch);
+            assert_eq!(
+                append_port(m, e, FRONTEND, FRONTEND, batch),
+                outcome(stored, suppressed)
+            );
+            assert_eq!(m.query(e, OWNER, "d7_log_state", &[]), [st.row()]);
+        };
+        // Each new minute accepts writes again. Overwrite 464 slots.
+        for minute in 0..110 {
+            let at = LATER + minute * 60_000;
+            append(m, e, at, &batch, &mut st, &mut logs);
+            append(m, e, at + 59_999, &batch, &mut st, &mut logs);
+        }
+        assert_eq!((st.evicted, st.suppressed), (464, 220));
+        assert_eq!(logs.len(), 65_536);
+        check_log_pages(m, e, &logs);
+        // Expire the full ring. Regular appends also sweep the
+        // backlog, 1,024 at a time, without dropping fresh events.
+        let at = LATER + 110 * 60_000 + RETENTION;
+        append(m, e, at, &batch[..1], &mut st, &mut logs);
+        assert_eq!(logs.len(), 65_536 - 1024 + 1);
+        check_log_pages(m, e, &logs);
+        for _ in 1..64 {
+            append(m, e, at, &batch[..1], &mut st, &mut logs);
+        }
+        assert_eq!(logs.len(), 64);
+        check_log(m, e, &st, &logs, "ring drained under traffic");
+    });
+}
+
 #[test]
 fn log_appends_write_what_postgres_writes() {
     with_world(48, |m, _db, e, clock| {
