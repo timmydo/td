@@ -1915,6 +1915,9 @@ and the packed RGB body from the original XRGB storage.
   writes of at most 64 KiB and stops on the first failed write. A
   retry restarts at offset zero. Closing the pool retries all pending
   scrubs, including busy buffers. The host retries any failures on drop.
+  The initial empty commit and frame commits share
+  `Presentation::commit`. Only a successful configure acknowledgement
+  makes the surface configured. A later send failure preserves that state.
   A submitted buffer is immutable until
   `wl_buffer.release`, a frame callback does not release it, a free buffer
   of the frame's pixel extent is preferred (the extent alone sizes the pool,

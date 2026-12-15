@@ -84,6 +84,22 @@ pub struct Presentation {
 }
 
 impl Presentation {
+    /// A failed acknowledgement cannot make a new surface drawable.
+    pub fn acknowledge<E>(
+        &mut self,
+        serial: u32,
+        send: impl FnOnce(u32, u16, &[u32]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        send(crate::client::XDG_SURFACE, 4, &[serial])?;
+        self.configured = true;
+        Ok(())
+    }
+
+    /// Both the initial empty commit and frame submissions target the main surface.
+    pub fn commit<E>(send: impl FnOnce(u32, u16, &[u32]) -> Result<(), E>) -> Result<(), E> {
+        send(crate::client::SURFACE, 6, &[])
+    }
+
     pub fn ready(&self, xrgb: bool, due: impl FnOnce() -> bool) -> bool {
         self.configured && xrgb && self.callback.is_none() && !self.closed && due()
     }
@@ -428,7 +444,7 @@ impl Geometry {
             None => send(SURFACE, 9, &[0, 0, w, h])?,
         }
         send(SURFACE, 3, &[callback])?;
-        send(SURFACE, 6, &[])
+        Presentation::commit(send)
     }
 }
 
@@ -502,6 +518,28 @@ impl BufferState {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initial_commit_does_not_enable_frames_until_acknowledgement_succeeds() {
+        let mut state = Presentation::default();
+        Presentation::commit(|id, opcode, words| {
+            assert_eq!((id, opcode, words), (crate::client::SURFACE, 6, &[][..]));
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+        assert!(!state.ready(true, || true));
+        for (serial, result, ready) in [(1, Err(7), false), (2, Ok(()), true), (3, Err(9), true)] {
+            assert_eq!(
+                state.acknowledge(serial, |id, opcode, words| {
+                    assert_eq!((id, opcode), (crate::client::XDG_SURFACE, 4));
+                    assert_eq!(words, [serial]);
+                    result
+                }),
+                result
+            );
+            assert_eq!(state.ready(true, || true), ready);
+        }
+    }
 
     #[test]
     fn only_successful_submission_enables_live_retries_and_blocks_the_next_frame() {

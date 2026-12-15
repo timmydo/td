@@ -643,14 +643,15 @@ impl<T: Tag> Client<T> {
 
     /// Commits the surface's pending state.
     pub fn commit(&mut self) -> Result<()> {
-        self.connection.words(SURFACE, 6, &[])
+        Presentation::commit(|id, op, words| self.connection.words(id, op, words))
     }
 
     /// Acknowledges a configure after its size was applied.
     pub fn acknowledge(&mut self, serial: u32) -> Result<()> {
-        self.connection.words(XDG_SURFACE, 4, &[serial])?;
-        self.protocol.frames.presentation.configured = true;
-        Ok(())
+        self.protocol
+            .frames
+            .presentation
+            .acknowledge(serial, |id, op, words| self.connection.words(id, op, words))
     }
 
     /// Past the initial roundtrip.
