@@ -15,7 +15,8 @@
 //! descriptor-adoption allowance in UNSAFE.md, td-audio.
 
 use crate::tag;
-use std::fmt;
+use core::fmt;
+use td_std::prelude::*;
 
 /// Five big-endian `u32`.
 pub const DESCRIPTOR_LEN: usize = 20;

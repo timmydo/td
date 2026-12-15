@@ -44,14 +44,28 @@ const MODULES: &[(&str, &str)] = &[
 /// The protocol codec crate the daemon links: its root and its modules, staged
 /// at the crate's own path and compiled to an rlib before the daemon.
 const PULSE_LIB_RS: &str = include_str!("../../../td-pulse/src/lib.rs");
+const PROTOCOL_RS: &str = include_str!("../../../td-pulse-protocol/src/lib.rs");
 const PULSE: &[(&str, &str)] = &[
+    ("protocol", PROTOCOL_RS),
     ("lib", PULSE_LIB_RS),
-    ("apps", include_str!("../../../td-pulse/src/apps.rs")),
-    ("client", include_str!("../../../td-pulse/src/client.rs")),
-    ("proto", include_str!("../../../td-pulse/src/proto.rs")),
+    (
+        "apps",
+        include_str!("../../../td-pulse-protocol/src/apps.rs"),
+    ),
+    (
+        "client",
+        include_str!("../../../td-pulse-protocol/src/client.rs"),
+    ),
+    (
+        "proto",
+        include_str!("../../../td-pulse-protocol/src/proto.rs"),
+    ),
     ("socket", include_str!("../../../td-pulse/src/socket.rs")),
-    ("tag", include_str!("../../../td-pulse/src/tag.rs")),
-    ("wire", include_str!("../../../td-pulse/src/wire.rs")),
+    ("tag", include_str!("../../../td-pulse-protocol/src/tag.rs")),
+    (
+        "wire",
+        include_str!("../../../td-pulse-protocol/src/wire.rs"),
+    ),
 ];
 
 /// Where a file is staged: the shared sources at the paths the crate root's
@@ -61,12 +75,14 @@ fn staged_path(name: &str) -> String {
     // The three shared paths stay literal: the affected self-test finds each
     // `#[path]` source's staging in this text.
     match name {
+        "protocol" => "{src}/td-pulse-protocol/src/lib.rs".into(),
         "allocation" => "{src}/td-alloc/src/lib.rs".into(),
         "app_policy" => "{src}/td-busd/src/app_policy.rs".into(),
         "workload_accounts" => "{src}/engine/src/workload_accounts.rs".into(),
         _ => {
             let dir = match name {
-                "lib" | "apps" | "client" | "proto" | "socket" | "tag" | "wire" => "td-pulse",
+                "lib" | "socket" => "td-pulse",
+                "apps" | "client" | "proto" | "tag" | "wire" => "td-pulse-protocol",
                 _ => "td-audio",
             };
             format!("{{src}}/{dir}/src/{name}.rs")
@@ -154,6 +170,38 @@ pub fn recipe() -> Recipe {
             "{src}",
             rustc,
             &[
+                "--extern",
+                "td_std={root}/libtd_std.rlib",
+                "--edition",
+                "2021",
+                "--crate-type",
+                "rlib",
+                "--crate-name",
+                "td_pulse_protocol",
+                "-C",
+                "opt-level=s",
+                "--target",
+                "x86_64-unknown-linux-gnu",
+                "-C",
+                "target-feature=+crt-static",
+                "-C",
+                "relocation-model=static",
+                "-C",
+                "panic=abort",
+                "-o",
+                "{src}/libtd_pulse_protocol.rlib",
+                "{src}/td-pulse-protocol/src/lib.rs",
+            ],
+        )
+        .env("SOURCE_DATE_EPOCH", "1"),
+        target_rustc(
+            "{src}",
+            rustc,
+            &[
+                "--extern",
+                "td_pulse_protocol={src}/libtd_pulse_protocol.rlib",
+                "-L",
+                "dependency={root}",
                 "--edition",
                 "2021",
                 "--crate-type",
@@ -182,6 +230,8 @@ pub fn recipe() -> Recipe {
             &[
                 "--extern",
                 "td_pulse={src}/libtd_pulse.rlib",
+                "-L",
+                "dependency={src}",
                 "--extern",
                 "td_std={root}/libtd_std.rlib",
                 "--edition",
@@ -237,9 +287,10 @@ mod tests {
         assert_eq!(written.len(), 17);
 
         let mut pulse_declared = declared_in(PULSE_LIB_RS);
+        pulse_declared.extend(declared_in(PROTOCOL_RS));
         let mut pulse_written: Vec<_> = PULSE
             .iter()
-            .filter(|(name, _)| *name != "lib")
+            .filter(|(name, _)| !matches!(*name, "lib" | "protocol"))
             .map(|(name, _)| name.to_string())
             .collect();
         pulse_declared.sort_unstable();
@@ -416,7 +467,9 @@ mod tests {
             let expected = match name.as_str() {
                 "td-audio/src/main.rs" => KEYWORD_USES_IN_MAIN,
                 "td-audio/src/sys.rs" => KEYWORD_USES_IN_SYS,
-                "td-pulse/src/lib.rs" => KEYWORD_USES_IN_PULSE_ROOT,
+                "td-pulse/src/lib.rs" | "td-pulse-protocol/src/lib.rs" => {
+                    KEYWORD_USES_IN_PULSE_ROOT
+                }
                 "td-alloc/src/lib.rs" => KEYWORD_USES_IN_ALLOCATION,
                 "td-std/src/lib.rs" => {
                     assert!(text.contains(concat!("#![forbid(un", "safe_code)]")));
@@ -437,13 +490,16 @@ mod tests {
             !staged.contains(concat!("#[cfg_", "attr(")),
             "the staged tree writes an attribute conditionally"
         );
-        // No module is declared anywhere but the two crate roots. One declared in `sys`
+        // No module is declared anywhere but the three crate roots. One declared in `sys`
         // would resolve to `sys/extra.rs`, which this recipe stages nowhere and
         // no scan here reads — a confirmation pass put a back door there and
         // every assertion passed. Each staged module has no submodules, so the build would
         // fail on the missing file; failing in the scan says why.
         for (name, text) in &files {
-            if name == "td-audio/src/main.rs" || name == "td-pulse/src/lib.rs" {
+            if matches!(
+                name.as_str(),
+                "td-audio/src/main.rs" | "td-pulse/src/lib.rs" | "td-pulse-protocol/src/lib.rs"
+            ) {
                 continue;
             }
             assert!(
@@ -493,7 +549,7 @@ mod tests {
         let files = staged_files();
         assert!(files
             .iter()
-            .any(|(name, _)| name == "td-pulse/src/proto.rs"));
+            .any(|(name, _)| name == "td-pulse-protocol/src/proto.rs"));
         const NODE: &str = concat!("/dev/snd/cont", "rolC");
         for (name, source) in &files {
             assert!(

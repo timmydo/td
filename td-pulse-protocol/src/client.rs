@@ -25,14 +25,15 @@
 use crate::proto::{self, command};
 use crate::tag::{self, Property, Reader, Writer};
 use crate::wire::{self, Decoder, Frame};
+use td_std::prelude::*;
 
 /// The bytes between the client and the server.
 pub trait Transport {
     type Error;
     /// Send all of `bytes`.
-    fn send(&mut self, bytes: &[u8]) -> std::result::Result<(), Self::Error>;
+    fn send(&mut self, bytes: &[u8]) -> core::result::Result<(), Self::Error>;
     /// Read what has arrived into `buffer`; `0` means the server closed.
-    fn receive(&mut self, buffer: &mut [u8]) -> std::result::Result<usize, Self::Error>;
+    fn receive(&mut self, buffer: &mut [u8]) -> core::result::Result<usize, Self::Error>;
 }
 
 /// Why a request did not complete.
@@ -76,7 +77,7 @@ impl<E> From<tag::Error> for Error<E> {
     }
 }
 
-pub type Result<T, E> = std::result::Result<T, Error<E>>;
+pub type Result<T, E> = core::result::Result<T, Error<E>>;
 
 /// How much one read asks the transport for.
 const READ_CHUNK: usize = 4096;
@@ -220,7 +221,7 @@ impl ClientInfo {
 fn text_property<'a>(properties: &'a [Property], key: &str) -> Option<&'a str> {
     let property = properties.iter().find(|property| property.key == key)?;
     let value = property.value.strip_suffix(&[0]).unwrap_or(&property.value);
-    std::str::from_utf8(value).ok()
+    core::str::from_utf8(value).ok()
 }
 
 /// `PA_VOLUME_NORM`: unity, and the loudest td's mixer plays anything.
@@ -767,7 +768,7 @@ impl<T: Transport> Client<T> {
     /// dropped. They name what changed, not how, so a caller that re-reads
     /// the state it shows has lost nothing; this says when to.
     pub fn take_missed_events(&mut self) -> bool {
-        std::mem::take(&mut self.missed_events)
+        core::mem::take(&mut self.missed_events)
     }
 
     #[cfg(test)]
@@ -1163,12 +1164,12 @@ mod tests {
 
     impl Transport for Scripted {
         type Error = ();
-        fn send(&mut self, bytes: &[u8]) -> std::result::Result<(), ()> {
+        fn send(&mut self, bytes: &[u8]) -> core::result::Result<(), ()> {
             self.sends_left = self.sends_left.checked_sub(1).ok_or(())?;
             self.sent.extend_from_slice(bytes);
             Ok(())
         }
-        fn receive(&mut self, buffer: &mut [u8]) -> std::result::Result<usize, ()> {
+        fn receive(&mut self, buffer: &mut [u8]) -> core::result::Result<usize, ()> {
             let left = &self.incoming[self.at..];
             let count = left.len().min(buffer.len()).min(self.chunk);
             buffer[..count].copy_from_slice(&left[..count]);

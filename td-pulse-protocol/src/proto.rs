@@ -397,13 +397,14 @@ pub(crate) mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use crate::tag;
+    use td_std::prelude::*;
 
     pub(crate) fn unhex(text: &str) -> Vec<u8> {
         text.as_bytes()
             .as_chunks::<2>()
             .0
             .iter()
-            .filter_map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+            .filter_map(|pair| u8::from_str_radix(core::str::from_utf8(pair).ok()?, 16).ok())
             .collect()
     }
 

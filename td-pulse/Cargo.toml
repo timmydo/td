@@ -12,6 +12,9 @@ clippy-all-targets = true
 
 [workspace]
 
+[dependencies]
+td-pulse-protocol = { path = "../td-pulse-protocol" }
+
 [lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"

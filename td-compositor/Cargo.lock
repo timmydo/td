@@ -18,6 +18,16 @@ dependencies = [
 [[package]]
 name = "td-pulse"
 version = "0.1.0"
+dependencies = [
+ "td-pulse-protocol",
+]
+
+[[package]]
+name = "td-pulse-protocol"
+version = "0.1.0"
+dependencies = [
+ "td-std",
+]
 
 [[package]]
 name = "td-std"

@@ -11,25 +11,37 @@
 //! safe code: the daemon's syscall surface stays in `td-audio`.
 #![forbid(unsafe_code)]
 
-pub mod apps;
-pub mod client;
-pub mod proto;
 pub mod socket;
-pub mod tag;
-pub mod wire;
+pub use td_pulse_protocol::{apps, client, proto, tag, wire};
 
 #[cfg(test)]
 mod tests {
-    /// Every source file of this crate, read at compile time.
+    /// Every source file of both crates, read at compile time.
     fn sources() -> Vec<(&'static str, &'static str)> {
         vec![
-            ("apps.rs", include_str!("apps.rs")),
-            ("client.rs", include_str!("client.rs")),
+            (
+                "apps.rs",
+                include_str!("../../td-pulse-protocol/src/apps.rs"),
+            ),
+            (
+                "client.rs",
+                include_str!("../../td-pulse-protocol/src/client.rs"),
+            ),
             ("lib.rs", include_str!("lib.rs")),
-            ("proto.rs", include_str!("proto.rs")),
+            (
+                "protocol.rs",
+                include_str!("../../td-pulse-protocol/src/lib.rs"),
+            ),
+            (
+                "proto.rs",
+                include_str!("../../td-pulse-protocol/src/proto.rs"),
+            ),
             ("socket.rs", include_str!("socket.rs")),
-            ("tag.rs", include_str!("tag.rs")),
-            ("wire.rs", include_str!("wire.rs")),
+            ("tag.rs", include_str!("../../td-pulse-protocol/src/tag.rs")),
+            (
+                "wire.rs",
+                include_str!("../../td-pulse-protocol/src/wire.rs"),
+            ),
         ]
     }
 
@@ -55,33 +67,44 @@ mod tests {
     }
 
     /// The scanned list, the declared modules and the files on disk are one
-    /// set, and the crate is flat: a nested module or an unlisted file would
+    /// set, and both crates are flat: a nested module or an unlisted file would
     /// be compiled and read by no assertion here.
     #[test]
     fn the_scan_covers_every_file_and_module() {
-        let mut declared: Vec<String> = declared_in(include_str!("lib.rs"))
-            .into_iter()
-            .map(|name| format!("{name}.rs"))
-            .chain(std::iter::once("lib.rs".to_string()))
-            .collect();
-        let mut scanned: Vec<String> = sources().iter().map(|(f, _)| f.to_string()).collect();
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut on_disk = Vec::new();
-        for entry in dir.read_dir().unwrap() {
-            let entry = entry.unwrap();
-            let name = entry.file_name().to_string_lossy().into_owned();
-            assert!(entry.file_type().unwrap().is_file(), "{name} is not a file");
-            if name.ends_with(".rs") {
-                on_disk.push(name);
+        for (root, path) in [
+            ("lib.rs", dir.clone()),
+            ("protocol.rs", dir.join("../../td-pulse-protocol/src")),
+        ] {
+            let inventory = sources();
+            let source = inventory.iter().find(|(name, _)| *name == root).unwrap().1;
+            let mut declared: Vec<String> = declared_in(source)
+                .into_iter()
+                .map(|name| format!("{name}.rs"))
+                .chain(std::iter::once("lib.rs".to_string()))
+                .collect();
+            let mut scanned: Vec<String> = inventory
+                .iter()
+                .filter(|(name, _)| matches!(*name, "lib.rs" | "socket.rs") == (root == "lib.rs"))
+                .map(|(name, _)| if *name == root { "lib.rs" } else { name }.to_string())
+                .collect();
+            let mut on_disk = Vec::new();
+            for entry in path.read_dir().unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                assert!(entry.file_type().unwrap().is_file(), "{name} is not a file");
+                if name.ends_with(".rs") {
+                    on_disk.push(name);
+                }
             }
+            declared.sort();
+            scanned.sort();
+            on_disk.sort();
+            assert_eq!(declared, scanned);
+            assert_eq!(on_disk, scanned);
         }
-        declared.sort();
-        scanned.sort();
-        on_disk.sort();
-        assert_eq!(declared, scanned);
-        assert_eq!(on_disk, scanned);
         for (file, text) in sources() {
-            if file != "lib.rs" {
+            if !matches!(file, "lib.rs" | "protocol.rs") {
                 assert!(declared_in(text).is_empty(), "{file} declares a submodule");
             }
         }
@@ -106,7 +129,7 @@ mod tests {
     fn the_codec_is_safe_and_self_contained() {
         let keyword = concat!("un", "safe");
         for (file, text) in sources() {
-            let expected = usize::from(file == "lib.rs");
+            let expected = usize::from(matches!(file, "lib.rs" | "protocol.rs"));
             assert_eq!(text.matches(keyword).count(), expected, "{file}");
             let squeezed = code(text);
             for refused in [
@@ -118,7 +141,12 @@ mod tests {
                 assert!(!squeezed.contains(refused), "{file} contains {refused}");
             }
         }
-        assert!(code(include_str!("lib.rs")).contains(concat!("#![forbid(", "un", "safe_code)]")));
+        for root in [
+            include_str!("lib.rs"),
+            include_str!("../../td-pulse-protocol/src/lib.rs"),
+        ] {
+            assert!(code(root).contains(concat!("#![forbid(", "un", "safe_code)]")));
+        }
     }
 
     /// The only lines that may name these modules, each in one file, exactly
@@ -206,6 +234,11 @@ mod tests {
     fn the_codec_reaches_no_device_or_operating_system_facility() {
         for (file, text) in sources() {
             let mut squeezed: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+            if file == "lib.rs" {
+                let exports = concat!("pub", "usetd_pulse_protocol::{apps,client,proto,tag,wire};");
+                assert_eq!(squeezed.matches(exports).count(), 1);
+                squeezed = squeezed.replacen(exports, "", 1);
+            }
             assert!(!public(&squeezed, "use"), "{file} re-exports");
             // A path split across lines by a comment would squeeze to one
             // the list below never sees whole. Cut at the first `//`, and

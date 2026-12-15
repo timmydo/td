@@ -36,7 +36,8 @@
 //! and channel counts are all bounded here rather than at the call site, and a
 //! value that exceeds its bound is a decode error rather than an allocation.
 
-use std::fmt;
+use core::fmt;
+use td_std::prelude::*;
 
 /// `PA_TAG_STRING`.
 const TAG_STRING: u8 = b't';
@@ -135,7 +136,7 @@ impl fmt::Display for Error {
     }
 }
 
-pub type Result<T> = std::result::Result<T, Error>;
+pub type Result<T> = core::result::Result<T, Error>;
 
 /// A sample specification: format, channels, rate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -350,7 +351,7 @@ impl<'a> Reader<'a> {
             });
         }
         let text = rest.get(..len).unwrap_or(&[]);
-        let text = std::str::from_utf8(text).map_err(|_| Error::BadString { at: start })?;
+        let text = core::str::from_utf8(text).map_err(|_| Error::BadString { at: start })?;
         self.at = start.saturating_add(len).saturating_add(1);
         Ok(Some(text.to_string()))
     }
@@ -667,7 +668,7 @@ pub(crate) mod tests {
             .0
             .iter()
             .filter_map(|pair| {
-                let s = std::str::from_utf8(pair).ok()?;
+                let s = core::str::from_utf8(pair).ok()?;
                 u8::from_str_radix(s, 16).ok()
             })
             .collect()
@@ -1048,7 +1049,7 @@ ffffff4cffffffff4c000000007602000100000001000030303030303030303050746d656469612e
     #[test]
     fn an_over_long_string_is_refused() {
         let mut bytes = vec![b't'];
-        bytes.extend(std::iter::repeat_n(b'a', STRING_MAX + 1));
+        bytes.extend(core::iter::repeat_n(b'a', STRING_MAX + 1));
         bytes.push(0);
         let mut reader = Reader::new(&bytes);
         assert!(matches!(

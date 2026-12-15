@@ -9,9 +9,9 @@ that serves clients over a Unix socket. Nothing here creates an account
 or a directory.
 
 The protocol codec, meaning the framing, tagstruct and command table, lives
-in `td-pulse`, which the daemon links by path and the td-audio recipe
-compiles to an rlib. That crate forbids `unsafe` and names no device or
-refused request, and no OS facility outside its `socket` module's
+in `td-pulse-protocol`, which the daemon links through `td-pulse`.
+The recipe compiles both to rlibs. Both crates forbid `unsafe` and name
+no device or refused request. The only OS facilities are `td-pulse`’s
 connected Unix stream, the stream's path, its io traits and errors and a
 monotonic clock: the safe std transport its controllers share. Its own
 tests, and the recipe's scans of every

@@ -3069,7 +3069,7 @@ pub(crate) mod tests {
         // batch is one pass and its tags are distinct within it. By name at
         // 75%, then by index with uneven channels; then mute by index; then
         // pactl's mute of the sink named "0", which is already muted.
-        let fixtures = include_str!("../../td-pulse/src/proto.rs");
+        let fixtures = include_str!("../../td-pulse-protocol/src/proto.rs");
         let batches: &[&[(&str, u32, usize)]] = &[
             &[
                 (

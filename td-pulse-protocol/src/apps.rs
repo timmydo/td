@@ -5,8 +5,8 @@
 //! controller with the same `shown`.
 
 use crate::client::{level, SinkInput};
-use std::borrow::Borrow;
-use std::fmt;
+use core::borrow::Borrow;
+use core::fmt;
 
 /// Whether a character may reach a controller's display. Control characters
 /// (C0, DEL, C1) would let a name drive a terminal; the bidirectional
@@ -146,6 +146,7 @@ pub fn title(stream: &SinkInput) -> &str {
 mod tests {
     use super::*;
     use crate::tag;
+    use td_std::prelude::*;
 
     fn stream(index: u32, client: u32, application: Option<&str>) -> SinkInput {
         SinkInput {

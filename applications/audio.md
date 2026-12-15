@@ -675,10 +675,10 @@ client's side. Each command but `watch`'s wait for events has one
 five-second deadline, which a daemon that drips bytes cannot stretch;
 `play`'s adds twice the tone's length. The protocol codec they share
 with the daemon, the pstream framing, the tagstruct reader and writer
-and the captured command table, is the separate safe, std-only
-`td-pulse` crate, which forbids `unsafe` and which the td-audio recipe
-compiles to an rlib before linking the daemon against it; the unsafe
-surface stays in td-audio. td-pulse also holds the blocking control
+and the captured command table, lives in the safe `no_std`
+`td-pulse-protocol` crate. The daemon and compositor recipes build its
+rlib before the `td-pulse` socket adapter, which re-exports the protocol.
+The syscall surface stays in td-audio. The protocol also holds the blocking control
 client the personalities, the compositor and the mixer panel are built
 on, and the one playback stream a connection of it may play. Its `apps`
 module is what a controller shows and groups of a stream listing, the

@@ -275,31 +275,33 @@ const STAGED_FILES: &[(&str, &str)] = &[
 /// rather than shared with that recipe because each recipe file names the
 /// sources it reads.
 const PULSE_LIB_RS: &str = include_str!("../../../td-pulse/src/lib.rs");
+const PROTOCOL_RS: &str = include_str!("../../../td-pulse-protocol/src/lib.rs");
 const PULSE: &[(&str, &str)] = &[
+    ("td-pulse-protocol/src/lib.rs", PROTOCOL_RS),
     ("td-pulse/src/lib.rs", PULSE_LIB_RS),
     (
-        "td-pulse/src/apps.rs",
-        include_str!("../../../td-pulse/src/apps.rs"),
+        "td-pulse-protocol/src/apps.rs",
+        include_str!("../../../td-pulse-protocol/src/apps.rs"),
     ),
     (
-        "td-pulse/src/client.rs",
-        include_str!("../../../td-pulse/src/client.rs"),
+        "td-pulse-protocol/src/client.rs",
+        include_str!("../../../td-pulse-protocol/src/client.rs"),
     ),
     (
-        "td-pulse/src/proto.rs",
-        include_str!("../../../td-pulse/src/proto.rs"),
+        "td-pulse-protocol/src/proto.rs",
+        include_str!("../../../td-pulse-protocol/src/proto.rs"),
     ),
     (
         "td-pulse/src/socket.rs",
         include_str!("../../../td-pulse/src/socket.rs"),
     ),
     (
-        "td-pulse/src/tag.rs",
-        include_str!("../../../td-pulse/src/tag.rs"),
+        "td-pulse-protocol/src/tag.rs",
+        include_str!("../../../td-pulse-protocol/src/tag.rs"),
     ),
     (
-        "td-pulse/src/wire.rs",
-        include_str!("../../../td-pulse/src/wire.rs"),
+        "td-pulse-protocol/src/wire.rs",
+        include_str!("../../../td-pulse-protocol/src/wire.rs"),
     ),
 ];
 
@@ -377,6 +379,7 @@ pub fn recipe() -> Recipe {
         "{src}/td-calendar/src",
         "{src}/td-disks/src",
         "{src}/td-pulse/src",
+        "{src}/td-pulse-protocol/src",
         "{src}/td-std/src",
         "{src}/td-dmabuf-copy/src",
     ] {
@@ -437,32 +440,6 @@ pub fn recipe() -> Recipe {
                 "--crate-type",
                 "rlib",
                 "--crate-name",
-                "td_pulse",
-                "--target",
-                "x86_64-unknown-linux-gnu",
-                "-C",
-                "opt-level=s",
-                "-C",
-                "target-feature=+crt-static",
-                "-C",
-                "relocation-model=static",
-                "-o",
-                "{src}/libtd_pulse.rlib",
-                "{src}/td-pulse/src/lib.rs",
-            ],
-        )
-        .env("SOURCE_DATE_EPOCH", "1"),
-        // Without panic=abort, as td-pulse: the session tests link it with
-        // the test harness's unwinding.
-        target_rustc(
-            "{src}",
-            rustc,
-            &[
-                "--edition",
-                "2021",
-                "--crate-type",
-                "rlib",
-                "--crate-name",
                 "td_std",
                 "--target",
                 "x86_64-unknown-linux-gnu",
@@ -483,9 +460,65 @@ pub fn recipe() -> Recipe {
             rustc,
             &[
                 "--extern",
+                "td_std={src}/libtd_std.rlib",
+                "--edition",
+                "2021",
+                "--crate-type",
+                "rlib",
+                "--crate-name",
+                "td_pulse_protocol",
+                "--target",
+                "x86_64-unknown-linux-gnu",
+                "-C",
+                "opt-level=s",
+                "-C",
+                "target-feature=+crt-static",
+                "-C",
+                "relocation-model=static",
+                "-o",
+                "{src}/libtd_pulse_protocol.rlib",
+                "{src}/td-pulse-protocol/src/lib.rs",
+            ],
+        )
+        .env("SOURCE_DATE_EPOCH", "1"),
+        target_rustc(
+            "{src}",
+            rustc,
+            &[
+                "--extern",
+                "td_pulse_protocol={src}/libtd_pulse_protocol.rlib",
+                "-L",
+                "dependency={src}",
+                "--edition",
+                "2021",
+                "--crate-type",
+                "rlib",
+                "--crate-name",
+                "td_pulse",
+                "--target",
+                "x86_64-unknown-linux-gnu",
+                "-C",
+                "opt-level=s",
+                "-C",
+                "target-feature=+crt-static",
+                "-C",
+                "relocation-model=static",
+                "-o",
+                "{src}/libtd_pulse.rlib",
+                "{src}/td-pulse/src/lib.rs",
+            ],
+        )
+        .env("SOURCE_DATE_EPOCH", "1"),
+        target_rustc(
+            "{src}",
+            rustc,
+            &[
+                "--extern",
                 "td_backlight={src}/libtd_backlight.rlib",
                 "--extern",
                 "td_pulse={src}/libtd_pulse.rlib",
+                "-L",
+                "dependency={src}",
                 "--extern",
                 "td_std={src}/libtd_std.rlib",
                 "--edition",
@@ -563,6 +596,8 @@ pub fn recipe() -> Recipe {
                 "td_backlight={src}/libtd_backlight.rlib",
                 "--extern",
                 "td_pulse={src}/libtd_pulse.rlib",
+                "-L",
+                "dependency={src}",
                 "--extern",
                 "td_std={src}/libtd_std.rlib",
                 "--edition",
@@ -764,7 +799,10 @@ mod tests {
             })
             .filter(|argv| argv.windows(2).any(|pair| pair == facade))
             .collect();
-        assert_eq!(linked.len(), 2, "the binary and the session tests");
+        assert_eq!(linked.len(), 3, "protocol, binary and session tests");
+        assert!(linked
+            .iter()
+            .any(|args| args.iter().any(|arg| arg == "td_pulse_protocol")));
         assert!(linked
             .iter()
             .any(|argv| argv.iter().any(|arg| arg == "{out}/bin/td-compositor")));
@@ -916,18 +954,23 @@ mod tests {
     /// rlib both compositor builds link.
     #[test]
     fn recipe_stages_td_pulse_whole() {
-        let mut declared: Vec<&str> = PULSE_LIB_RS
-            .lines()
-            .filter_map(|line| line.trim().strip_prefix("pub mod ")?.strip_suffix(';'))
-            .chain(std::iter::once("lib"))
-            .collect();
-        let mut staged: Vec<&str> = PULSE
-            .iter()
-            .filter_map(|(path, _)| path.strip_prefix("td-pulse/src/")?.strip_suffix(".rs"))
-            .collect();
-        declared.sort_unstable();
-        staged.sort_unstable();
-        assert_eq!(staged, declared);
+        for (root, prefix) in [
+            (PULSE_LIB_RS, "td-pulse/src/"),
+            (PROTOCOL_RS, "td-pulse-protocol/src/"),
+        ] {
+            let mut declared: Vec<&str> = root
+                .lines()
+                .filter_map(|line| line.trim().strip_prefix("pub mod ")?.strip_suffix(';'))
+                .chain(std::iter::once("lib"))
+                .collect();
+            let mut staged: Vec<&str> = PULSE
+                .iter()
+                .filter_map(|(path, _)| path.strip_prefix(prefix)?.strip_suffix(".rs"))
+                .collect();
+            declared.sort_unstable();
+            staged.sort_unstable();
+            assert_eq!(staged, declared);
+        }
         let steps = recipe().steps.unwrap_or_default();
         let linked = steps
             .iter()

@@ -752,6 +752,7 @@ mod tests {
                 "td-protector",
                 "td-pty",
                 "td-pulse",
+                "td-pulse-protocol",
                 "td-regex",
                 "td-remote",
                 "td-review",
