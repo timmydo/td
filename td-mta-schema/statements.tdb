@@ -3198,9 +3198,8 @@ query attempt_reservation(account bytes(16), attempt bytes(16))
 -- and reply, and the new states, replies, reasons and retries.
 
 -- final_capacity::reserve, phase 3 (AcceptancePossible): admit_receipt
--- for Accepted, Refused, Recovery and Expiry (expiry receipts past
--- RECEIPT_RETENTION_MS 3,600,000 go first, at the store clock), each
--- `used + claims >= 1024` Capacity and claims past 1,024 Integrity,
+-- for Accepted, Refused and Recovery, each used + claims < 1024,
+-- and sweep a page of expiry receipts older than an hour,
 -- then `INSERT INTO td_mta.attempt_final_reservations VALUES($1,$2,$3)`.
 -- `ordinals` are the reserved ordinals as attempt_claim's `encoded`:
 -- td-mta holds them sorted, distinct and the attempt's.
@@ -3208,9 +3207,6 @@ command attempt_reserve(account bytes(16), next u64, attempt bytes(16),
                         ordinals bytes(..400))
         for relay, migadu, owner {
     require one accounts where id = $account and sequence = $next else stale;
-    delete from submission_expiry_receipts
-        where account = $account and published_at < now() - 3600000
-        limit 1024 scan 1025;
     let claims = select count(*) from attempt_final_reservations
         where account = $account limit 1024;
     let accepted = select count(*) from attempt_acceptance_receipts
@@ -3219,13 +3215,13 @@ command attempt_reserve(account bytes(16), next u64, attempt bytes(16),
         where account = $account limit 1024;
     let recovered = select count(*) from attempt_recovery_receipts
         where account = $account limit 1024;
-    let expired = select count(*) from submission_expiry_receipts
-        where account = $account limit 1024;
     require one accounts
         where id = $account and accepted + claims < 1024
             and refused + claims < 1024 and recovered + claims < 1024
-            and expired + claims < 1024
         else capacity;
+    delete from submission_expiry_receipts using submission_expiry_receipts_age
+        where account = $account and published_at < now() - 3600000
+        limit 64;
     insert attempt_final_reservations (account, attempt_id, ordinals)
         values ($account, $attempt, $ordinals);
 }
@@ -4472,10 +4468,10 @@ query expiry_receipt(account bytes(16), operation bytes(16))
     where account = $account and operation = $operation
 }
 
--- publish()'s last writes: admit_receipt for Expiry (expiry receipts
--- past RECEIPT_RETENTION_MS 3,600,000 go at the store clock, then `used
--- + claims >= 1024` Capacity, the claims counted with a consumed one
--- gone), `INSERT INTO td_mta.submission_expiry_receipts
+-- Sweep the oldest expiry receipts past the one-hour replay window.
+-- A backlog drains across publications and final reservations, with
+-- no receipt count on either write path. Keep the receipt and rate
+-- guard atomic: `INSERT INTO td_mta.submission_expiry_receipts
 -- VALUES($1,..,$9)` (cutoff_at `at`, published_at the commit's clock),
 -- and the progress row: the rate limit of its `SELECT published_at ..
 -- FOR UPDATE` (a previous publication less than 1,000 ms before the
@@ -4502,15 +4498,9 @@ command expiry_receipt_add(account bytes(16), next u64, operation bytes(16),
     require none queue_expiry_progress
         where singleton = true and published_at + 1000 > $at
         else rate_limited;
-    delete from submission_expiry_receipts
+    delete from submission_expiry_receipts using submission_expiry_receipts_age
         where account = $account and published_at < now() - 3600000
-        limit 1024 scan 1025;
-    let claims = select count(*) from attempt_final_reservations
-        where account = $account limit 1024;
-    let used = select count(*) from submission_expiry_receipts
-        where account = $account limit 1024;
-    require one accounts where id = $account and used + claims < 1024
-        else capacity;
+        limit 64;
     insert submission_expiry_receipts (account, operation, request_digest,
             submission_id, recipient_count, cutoff_at, published_at,
             old_sequence, new_sequence)
@@ -5906,8 +5896,8 @@ command recovery_release(epoch bytes(16), new_epoch bytes(16)) for owner {
 -- 7), so cap+1 still tells exhausted from over the cap; a swept table's
 -- live rows (postgres_receipt_expiry::live and its siblings: `.. AND
 -- created_at>=now-retention`) take the cutoff td-mta computes from the
--- store clock and the table's retention. HTTP ledgers seek the cutoff
--- by index. A residual count cut by its scan or storage reads continues
+-- store clock and the table's retention. HTTP and queue expiry ledgers seek
+-- the cutoff by index. A count cut by scan or storage reads continues
 -- by token with its running count. The route health tables use 4d's occupancy
 -- reads (route_health_keys, route_reserved, route_receipt_operations).
 -- The relation size and connection metrics (`pg_total_relation_size`,
@@ -6022,9 +6012,8 @@ query capacity_recovery_receipts(account bytes(16)) for owner {
 
 -- postgres_queue_expiry::RECEIPT_RETENTION_MS on `published_at`.
 query capacity_expiry_receipts(account bytes(16), cutoff time) for owner {
-    select count(*) from submission_expiry_receipts
-    where account = $account and published_at >= $cutoff
-    limit 1025 scan 4096
+    select count(*) from submission_expiry_receipts using submission_expiry_receipts_age
+    where account = $account and published_at >= $cutoff limit 1025
 }
 
 -- A 65th row indicates a backlog outside the generation window.

@@ -1522,28 +1522,15 @@ fn an_expiry_s_guards_refuse_and_apply_nothing() {
             )],
         );
         ok(m.txn(e, OWNER, &[("s6_progress", vec![t(at - 1_000)])]));
-        // admit_receipt: 1,023 live receipts and ATT's claim refuse.
+        // Even at the former receipt cap the reserved subset commits.
         ok(m.txn(
             e,
             OWNER,
             &[(
                 "s5_expiry_receipts",
-                vec![acct(), t(NOW), nids(0..1023, 0x33)],
+                vec![acct(), t(NOW), nids(0..1024, 0x33)],
             )],
         ));
-        refusals(
-            m,
-            e,
-            db,
-            RELAY,
-            vec![(
-                "1,023 receipts and a claim",
-                base(),
-                End::Refused(2, m.code("capacity")),
-            )],
-        );
-        // The reserved publication consumes the claim first and commits
-        // under the same 1,023: the claims are counted after consume.
         let before = recipients_of(m, e, sub.clone());
         ok(m.txn(
             e,
@@ -1688,7 +1675,7 @@ fn an_expiry_of_no_recipients_cannot_be_sent() {
 
 #[test]
 fn expiry_receipts_and_the_token_are_postgres_s() {
-    with_world(48, |m, db, e, clock| {
+    with_world(48, |m, _db, e, clock| {
         // An hour and more on, so that receipts an hour old have a
         // non-negative publication time.
         let t0 = NOW + 4_000_000;
@@ -1712,32 +1699,79 @@ fn expiry_receipts_and_the_token_are_postgres_s() {
                 ),
             ],
         ));
-        // admit_receipt's sweep, `published_at<clock-3600000`: receipts
-        // exactly an hour old are live and refuse; a millisecond later
-        // they go.
-        refusals(
-            m,
+        // The oldest sorts last by id. Of the next 64 tied receipts
+        // only the last should remain beside the 1,024 exactly an hour old.
+        ok(m.txn(
             e,
-            db,
-            RELAY,
-            vec![(
-                "1,024 receipts an hour old",
-                expiry_txn(10, 0x61, id(0x91), t0 - 5, &[0]),
-                End::Refused(2, m.code("capacity")),
-            )],
-        );
-        clock.advance_ms(1);
+            OWNER,
+            &[
+                (
+                    "s5_expiry_receipts",
+                    vec![acct(), t(t0 - 3_600_002), nids(1024..1025, 0x35)],
+                ),
+                (
+                    "s5_expiry_receipts",
+                    vec![acct(), t(t0 - 3_600_001), nids(0..64, 0x34)],
+                ),
+            ],
+        ));
         ok(m.txn(e, RELAY, &expiry_txn(10, 0x61, id(0x91), t0 - 5, &[0])));
-        assert_eq!(dump(m, e, "d6_expiry_receipts").len(), 1);
+        let check = |m: &mut Mta<'_>, e: &Eng<'_>, mut want: Vec<V>| {
+            want.sort();
+            let rows = dump(m, e, "d6_expiry_receipts");
+            let ids: Vec<_> = rows.into_iter().map(|r| r[0].clone()).collect();
+            assert_eq!(ids, want);
+        };
+        let mut want: Vec<_> = (0..1024).map(|i| nid(i, 0x33)).collect();
+        want.extend([nid(63, 0x34), id(0x61)]);
+        check(m, e, want);
         // validate_expiry's token: the commit's clock 9,999 ms after the
         // cutoff commits (10,000 refused in the guards test).
-        clock.advance_ms(11_999);
+        clock.advance_ms(12_000);
         let at = t0 + 12_000 - 9_999;
         ok(m.txn(e, RELAY, &expiry_txn(11, 0x62, id(0x92), at, &[0])));
+        let mut want: Vec<_> = (63..1024).map(|i| nid(i, 0x33)).collect();
+        want.extend([id(0x61), id(0x62)]);
+        check(m, e, want);
         assert_eq!(
             m.query(e, RELAY, "expiry_progress", &[]),
             [vec![V::T(t0 + 12_000)]]
         );
+        let mut now = t0 + 12_000;
+        let mut live = vec![id(0x61), id(0x62)];
+        for page in 1..=17u8 {
+            // The last short page reaches the first publication at
+            // exactly an hour. Then pass the second by one millisecond.
+            let next = match page {
+                16 => t0 + 3_600_000,
+                17 => t0 + 12_000 + 3_600_001,
+                _ => now + 1000,
+            };
+            move_to(m, e, clock, now, next);
+            now = next;
+            let sub = id(0x92 + page);
+            ok(m.txn(
+                e,
+                OWNER,
+                &[
+                    submission(sub.clone(), 1, t0 - 1, None, 0),
+                    queued(0x92 + page),
+                ],
+            ));
+            let op = 0x62 + page;
+            ok(m.txn(
+                e,
+                RELAY,
+                &expiry_txn(11 + u64::from(page), op, sub, now, &[0]),
+            ));
+            if page == 17 {
+                live.drain(..2);
+            }
+            live.push(id(op));
+            let mut want = live.clone();
+            want.extend((63 + 64 * u16::from(page)..1024).map(|i| nid(i, 0x33)));
+            check(m, e, want);
+        }
     });
 }
 

@@ -656,6 +656,7 @@ table submission_expiry_receipts {
     new_sequence u64,
     primary key (account, operation),
     foreign key (account) references accounts,
+    index submission_expiry_receipts_age (account, published_at),
     -- Retention deletes a retired submission's receipts by it.
     index submission_expiry_receipts_submission (account, submission_id, published_at),
     check (recipient_count >= 1 and recipient_count <= 100),

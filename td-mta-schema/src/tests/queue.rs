@@ -1137,7 +1137,7 @@ fn final_reservations_are_admitted_as_postgres_admits_them() {
         };
         let code = |m: &Mta<'_>, n: &str| m.code(n);
         // admit_receipt: `used + claims >= 1024` is Capacity, for each
-        // of the four ledgers. 1,023 accepted and no claim admit; one
+        // of the three capped ledgers. 1,023 accepted and no claim admit; one
         // claim more refuses.
         ok(m.txn(
             e,
@@ -1183,20 +1183,13 @@ fn final_reservations_are_admitted_as_postgres_admits_them() {
         assert_eq!(world_state(m, e), before2);
         drop(before);
     });
-    // The other three ledgers, each at 1,023 with one claim refused and
-    // at 1,022 admitted; the expiry ledger's receipts past 3,600,000 ms go
-    // first, one at the boundary staying.
-    for ledger in [
-        "s5_refusal_receipts",
-        "s5_recovery_receipts",
-        "s5_expiry_receipts",
-    ] {
+    // The other two capped ledgers with one claim.
+    for ledger in ["s5_refusal_receipts", "s5_recovery_receipts"] {
         for (n, admitted) in [(1022u16, true), (1023, false)] {
             with_world(64, |m, _, e, _| {
                 claimed(m, e, 2);
                 let args = match ledger {
                     "s5_recovery_receipts" => vec![acct(), a(id(ATT)), nids(0..n, 0x42)],
-                    "s5_expiry_receipts" => vec![acct(), t(NOW), nids(0..n, 0x43)],
                     _ => vec![acct(), nids(0..n, 0x44)],
                 };
                 ok(m.txn(e, OWNER, &[(ledger, args)]));
@@ -1236,32 +1229,43 @@ fn final_reservations_are_admitted_as_postgres_admits_them() {
             });
         }
     }
-    // Expired expiry receipts go before the count: 1,023 published one
-    // millisecond past the retention are swept, the 1,024th at it stays.
-    with_world(64, |m, _, e, clock| {
-        claimed(m, e, 2);
-        ok(m.txn(
-            e,
-            OWNER,
-            &[
-                (
+    // The reservation sweeps just the oldest page of expiry receipts.
+    // A second page and live receipts at the boundary do not gate it.
+    for expired in [1, 1024] {
+        with_world(64, |m, _, e, clock| {
+            claimed(m, e, 2);
+            for (at, tag, n) in [(NOW - 1, 0x43, expired), (NOW, 0x45, 1024)] {
+                ok(m.txn(
+                    e,
+                    OWNER,
+                    &[("s5_expiry_receipts", vec![acct(), t(at), nids(0..n, tag)])],
+                ));
+            }
+            // The oldest receipt sorts last by operation id.
+            ok(m.txn(
+                e,
+                OWNER,
+                &[(
                     "s5_expiry_receipts",
-                    vec![acct(), t(NOW - 1), nids(0..1023, 0x43)],
+                    vec![acct(), t(NOW - 2), nids(1024..1025, 0x46)],
+                )],
+            ));
+            let now = later(m, e, clock, 3_600_000);
+            let calls = vec![
+                begin(11, now),
+                (
+                    "attempt_reserve",
+                    vec![acct(), u(12), a(id(ATT)), a(enc(&[0, 1]))],
                 ),
-                ("s5_expiry_receipts", vec![acct(), t(NOW), nids(0..1, 0x45)]),
-            ],
-        ));
-        let now = later(m, e, clock, 3_600_000);
-        let calls = vec![
-            begin(11, now),
-            (
-                "attempt_reserve",
-                vec![acct(), u(12), a(id(ATT)), a(enc(&[0, 1]))],
-            ),
-        ];
-        ok(m.txn(e, RELAY, &calls));
-        assert_eq!(dump(m, e, "d5_expiry_receipts"), [vec![nid(0, 0x45)]]);
-    });
+            ];
+            ok(m.txn(e, RELAY, &calls));
+            let rows = dump(m, e, "d5_expiry_receipts");
+            let mut want: Vec<_> = (0..1024).map(|i| vec![nid(i, 0x45)]).collect();
+            want.extend((63..expired).map(|i| vec![nid(i, 0x43)]));
+            want.sort();
+            assert_eq!(rows, want);
+        });
+    }
     // consume: none reserved with null, exactly the reserved ordinals
     // otherwise; Integrity each other way, nothing applied.
     with_world(64, |m, _, e, _| {

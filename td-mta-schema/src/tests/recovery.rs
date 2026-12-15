@@ -276,6 +276,11 @@ command s8_recovery_receipts(account bytes(16), ids [bytes(16); 1024])
                 x, 1, 1, 2);
     }
 }
+query d8_expiry_scan(account bytes(16), cutoff time) for owner {
+    select count(*) from submission_expiry_receipts
+    where account = $account and published_at >= $cutoff
+    limit 1025 scan 4096
+}
 query d8_identity() for owner {
     select epoch from store_identity where singleton = true
 }
@@ -1439,6 +1444,9 @@ fn the_ledgers_live_counts_are_postgres_s() {
         }
         let (got, cuts) = count(m, e, "capacity_expiry_receipts", &[big(), t(CUTOFF)]);
         assert_eq!(got, 30);
+        assert_eq!(cuts, 0);
+        let (scanned, cuts) = count(m, e, "d8_expiry_scan", &[big(), t(CUTOFF)]);
+        assert_eq!(scanned, got);
         assert!(cuts > 0);
     });
 }
