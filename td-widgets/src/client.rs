@@ -36,7 +36,58 @@ pub trait Events {
     fn deliver(&mut self, now: u64, message: Message) -> Result<bool, String>;
 }
 
-pub fn millis_in(admission: &dyn td_alloc::Reservations, elapsed: Duration) -> Result<u64, String> {
+/// Operations that can touch the transport, clock or application state.
+pub trait Turns: Events {
+    type Deadline: Copy + Ord;
+    fn request(&mut self, id: u32, opcode: u16, words: &[u32]) -> Result<(), String>;
+    fn closed(&mut self) -> bool;
+    fn begin(&mut self, budget: Duration, idle: Duration) -> Result<(), String>;
+    fn end(&mut self, now: u64, idle: bool) -> Result<(), String>;
+    fn retry_cursor(&mut self) -> Result<(), String>;
+    fn draw(&mut self) -> Result<(), String>;
+    fn retries(&mut self) -> [crate::present::Retry<Self::Deadline>; 2];
+    fn wait(&mut self) -> Duration;
+    fn receive(&mut self, next: TurnWait) -> Result<(), String>;
+}
+
+/// Start the registry roundtrip under the host's startup deadline, then
+/// give each turn a fresh idle wait. Only a drained turn can fire repeats.
+pub fn run_in<D: Turns>(
+    admission: &dyn td_alloc::Reservations,
+    driver: &mut D,
+    timeout: Duration,
+    idle: Duration,
+    mut elapsed: impl FnMut() -> Duration,
+    mut remaining: impl FnMut(D::Deadline) -> Option<Duration>,
+) -> Result<(), String> {
+    let mut dispatch = Dispatch::default();
+    driver.request(DISPLAY, 1, &[REGISTRY])?;
+    driver.request(DISPLAY, 0, &[SYNC])?;
+    while !driver.closed() {
+        driver.begin(timeout, idle)?;
+        dispatch.drain_in(admission, driver, &mut elapsed, timeout)?;
+        driver.end(millis_in(admission, elapsed())?, dispatch.idle())?;
+        let [_, cursor] = driver.retries();
+        if cursor.pending() {
+            driver.retry_cursor()?;
+        }
+        driver.draw()?;
+        let next = dispatch
+            .finish_turn(
+                driver.closed(),
+                driver.wait(),
+                idle,
+                driver.retries(),
+                &mut remaining,
+                &mut elapsed,
+            )
+            .map_err(|why| td_alloc::string_in(admission, why).unwrap_or_default())?;
+        driver.receive(next)?;
+    }
+    Ok(())
+}
+
+fn millis_in(admission: &dyn td_alloc::Reservations, elapsed: Duration) -> Result<u64, String> {
     u64::try_from(elapsed.as_millis())
         .map_err(|e| td_alloc::format_in(admission, format_args!("{e}")).unwrap_or_default())
 }
@@ -1854,6 +1905,7 @@ mod tests {
         missing: bool,
         waits: usize,
         delivered: Vec<(u64, Message)>,
+        steps: Vec<&'static str>,
     }
 
     impl Events for Queue {
@@ -1871,6 +1923,86 @@ mod tests {
             self.delivered.push((now, message));
             Ok(true)
         }
+    }
+
+    impl Turns for Queue {
+        type Deadline = Duration;
+        fn request(&mut self, id: u32, opcode: u16, words: &[u32]) -> Result<(), String> {
+            assert_eq!(id, DISPLAY);
+            match opcode {
+                1 => {
+                    assert_eq!(words, [REGISTRY]);
+                    self.steps.push("registry");
+                }
+                _ => {
+                    assert_eq!((opcode, words), (0, &[SYNC][..]));
+                    self.steps.push("sync");
+                }
+            }
+            Ok(())
+        }
+        fn closed(&mut self) -> bool {
+            !self.delivered.is_empty()
+        }
+        fn begin(&mut self, budget: Duration, idle: Duration) -> Result<(), String> {
+            assert_eq!(budget, Duration::from_secs(2));
+            assert_eq!(idle, Duration::from_millis(30));
+            self.steps.push("begin");
+            Ok(())
+        }
+        fn end(&mut self, now: u64, idle: bool) -> Result<(), String> {
+            assert_eq!(now, 7);
+            self.steps.push(if idle { "idle" } else { "busy" });
+            Ok(())
+        }
+        fn retry_cursor(&mut self) -> Result<(), String> {
+            self.steps.push("cursor");
+            Ok(())
+        }
+        fn draw(&mut self) -> Result<(), String> {
+            self.steps.push("draw");
+            Ok(())
+        }
+        fn retries(&mut self) -> [crate::present::Retry<Duration>; 2] {
+            let mut cursor = crate::present::Retry::default();
+            cursor.defer(|_| Duration::from_millis(9));
+            [Default::default(), cursor]
+        }
+        fn wait(&mut self) -> Duration {
+            Duration::from_millis(20)
+        }
+        fn receive(&mut self, next: TurnWait) -> Result<(), String> {
+            assert_eq!(next.wait, Duration::from_millis(9));
+            assert_eq!(next.read, self.missing);
+            self.steps.push(if next.read { "read" } else { "stop" });
+            self.missing = false;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn parked_turn_draws_before_reading_and_a_closing_turn_never_reads() {
+        let mut queue = Queue {
+            missing: true,
+            ..Default::default()
+        };
+        run_in(
+            &td_alloc::Alloc::new(0),
+            &mut queue,
+            Duration::from_secs(2),
+            Duration::from_millis(30),
+            || Duration::from_millis(7),
+            Some,
+        )
+        .unwrap();
+        assert_eq!(
+            queue.steps,
+            [
+                "registry", "sync", "begin", "busy", "cursor", "draw", "read", "begin", "idle",
+                "cursor", "draw", "stop"
+            ]
+        );
+        assert_eq!((queue.reads, queue.waits), (1, 1));
     }
 
     #[test]

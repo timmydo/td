@@ -1929,7 +1929,10 @@ and the packed RGB body from the original XRGB storage.
   Later calls only re-send `set_cursor` with the new
   serial, relying on core wl_surface content staying attached across pointer
   leave and unmapping (enter makes the pointer-image association undefined,
-  not the cursor surface's committed contents). `run` starts every turn from
+  not the cursor surface's committed contents). The no_std client loop
+  requests the registry and initial sync, then schedules event delivery,
+  the consumer's end of turn, cursor retries, drawing and the next read.
+  The host supplies the clock and transport. Each turn starts from
   the idle wait, so what the consumer's `end_turn` sets decides each turn's
   wait. The no_std `td_widgets::client::Dispatch` drains events in wire
   order, stops delivery on close, enforces the turn cap

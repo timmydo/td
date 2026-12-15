@@ -24,8 +24,8 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use td_widgets::client::{
-    bind_request_in, event_word, millis_in, Dispatch, Events, Globals, InitialRequest, ObjectEvent,
-    Objects, Removal, Seat, SurfaceEvent, SurfaceState,
+    bind_request_in, event_word, Events, Globals, InitialRequest, ObjectEvent, Objects, Removal,
+    Seat, SurfaceEvent, SurfaceState, TurnWait, Turns,
 };
 use td_widgets::frames::{self, FrameBuffer, ReleaseError};
 use td_widgets::present::{
@@ -1299,6 +1299,46 @@ impl<A: App> Events for Driver<'_, A> {
     }
 }
 
+impl<A: App> Turns for Driver<'_, A> {
+    type Deadline = Instant;
+    fn request(&mut self, id: u32, opcode: u16, words: &[u32]) -> Result<()> {
+        self.0.client().connection.words(id, opcode, words)
+    }
+    fn closed(&mut self) -> bool {
+        self.0.client().closed()
+    }
+    fn begin(&mut self, budget: Duration, idle: Duration) -> Result<()> {
+        let connection = &mut self.0.client().connection;
+        connection.budget(budget)?;
+        connection.set_wait(idle);
+        Ok(())
+    }
+    fn end(&mut self, now: u64, idle: bool) -> Result<()> {
+        self.0.end_turn(now, idle)
+    }
+    fn retry_cursor(&mut self) -> Result<()> {
+        self.0.client().show_cursor()
+    }
+    fn draw(&mut self) -> Result<()> {
+        self.0.draw()
+    }
+    fn retries(&mut self) -> [Retry<Instant>; 2] {
+        let client = self.0.client();
+        [client.frame_retry.timer, client.cursor_retry.timer]
+    }
+    fn wait(&mut self) -> Duration {
+        self.0.client().connection.wait()
+    }
+    fn receive(&mut self, next: TurnWait) -> Result<()> {
+        let connection = &mut self.0.client().connection;
+        connection.set_wait(next.wait);
+        if next.read {
+            connection.read_more()?;
+        }
+        Ok(())
+    }
+}
+
 /// The turn loop: requests the registry and the initial sync under the
 /// startup deadline, then until the client is closed dispatches at most
 /// `MESSAGES_PER_TURN` events (parking one whose right has not arrived, for
@@ -1307,47 +1347,17 @@ impl<A: App> Events for Driver<'_, A> {
 /// decides the wait, and a parked event caps it by its remaining deadline.
 pub fn run<A: App>(app: &mut A) -> Result<()> {
     let started = Instant::now();
-    let mut dispatch = Dispatch::default();
-    let client = app.client();
-    client
+    app.client()
         .connection
         .set_startup_deadline(Some(Instant::now() + INITIAL_DEADLINE));
-    client.connection.words(DISPLAY, 1, &[REGISTRY])?;
-    client.connection.words(DISPLAY, 0, &[SYNC])?;
-    while !app.client().frames.presentation.closed {
-        app.client().connection.budget(WRITE_DEADLINE)?;
-        app.client().connection.set_wait(IDLE_WAIT);
-        dispatch.drain_in(
-            &EVENT_STORAGE,
-            &mut Driver(app),
-            || started.elapsed(),
-            WRITE_DEADLINE,
-        )?;
-        app.end_turn(
-            millis_in(&EVENT_STORAGE, started.elapsed())?,
-            dispatch.idle(),
-        )?;
-        if app.client().cursor_retry.timer.pending() {
-            app.client().show_cursor()?;
-        }
-        app.draw()?;
-        let client = app.client();
-        let next = dispatch
-            .finish_turn(
-                client.frames.presentation.closed,
-                client.connection.wait(),
-                IDLE_WAIT,
-                [client.frame_retry.timer, client.cursor_retry.timer],
-                |d| d.checked_duration_since(Instant::now()),
-                || started.elapsed(),
-            )
-            .map_err(event_error)?;
-        client.connection.set_wait(next.wait);
-        if next.read {
-            client.connection.read_more()?;
-        }
-    }
-    Ok(())
+    td_widgets::client::run_in(
+        &EVENT_STORAGE,
+        &mut Driver(app),
+        WRITE_DEADLINE,
+        IDLE_WAIT,
+        || started.elapsed(),
+        |d| d.checked_duration_since(Instant::now()),
+    )
 }
 
 fn write_pixels(
