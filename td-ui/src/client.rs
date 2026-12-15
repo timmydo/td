@@ -986,14 +986,23 @@ impl<A: App> Events for Driver<'_, A> {
         self.0.client().connection.take()
     }
 
-    fn missing_descriptor(&mut self, message: &Message) -> Result<bool> {
-        let required =
-            self.0.client().needs_descriptor(message)? || self.0.needs_descriptor(message)?;
-        Ok(required && self.0.client().descriptors() == 0)
+    fn client_descriptor(&mut self, message: &Message) -> Result<bool> {
+        self.0.client().needs_descriptor(message)
+    }
+
+    fn app_descriptor(&mut self, message: &Message) -> Result<bool> {
+        self.0.needs_descriptor(message)
+    }
+
+    fn descriptors(&mut self) -> usize {
+        self.0.client().descriptors()
+    }
+
+    fn cancel_repeat(&mut self) {
+        self.0.client().cancel_repeat();
     }
 
     fn descriptor_wait(&mut self) {
-        self.0.client().cancel_repeat();
         self.0.descriptor_wait();
     }
 

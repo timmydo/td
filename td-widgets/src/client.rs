@@ -32,7 +32,10 @@ pub struct TurnWait {
 /// Host transport and consumer operations for the ordered event queue.
 pub trait Events {
     fn read(&mut self) -> Result<Option<Message>, String>;
-    fn missing_descriptor(&mut self, message: &Message) -> Result<bool, String>;
+    fn client_descriptor(&mut self, message: &Message) -> Result<bool, String>;
+    fn app_descriptor(&mut self, message: &Message) -> Result<bool, String>;
+    fn descriptors(&mut self) -> usize;
+    fn cancel_repeat(&mut self);
     fn descriptor_wait(&mut self);
     /// Tick and deliver one event. Return whether the consumer closed.
     fn deliver(&mut self, now: u64, message: Message) -> Result<bool, String>;
@@ -107,8 +110,10 @@ impl Dispatch {
         let error = |why| td_alloc::string_in(admission, why).unwrap_or_default();
         self.begin_turn();
         while let Some(message) = self.front(admission, || events.read(), &mut elapsed, timeout)? {
-            if events.missing_descriptor(message)? {
+            let required = events.client_descriptor(message)? || events.app_descriptor(message)?;
+            if required && events.descriptors() == 0 {
                 self.remaining(elapsed()).map_err(error)?;
+                events.cancel_repeat();
                 events.descriptor_wait();
                 break;
             }
@@ -2737,6 +2742,9 @@ mod tests {
     struct Queue {
         reads: u32,
         missing: bool,
+        app_right: bool,
+        invalid: bool,
+        checks: Vec<&'static str>,
         waits: usize,
         delivered: Vec<(u64, Message)>,
         steps: Vec<&'static str>,
@@ -2747,10 +2755,26 @@ mod tests {
             self.reads += 1;
             Ok(Some(event(0, &[self.reads])))
         }
-        fn missing_descriptor(&mut self, _: &Message) -> Result<bool, String> {
-            Ok(self.missing)
+        fn client_descriptor(&mut self, _: &Message) -> Result<bool, String> {
+            self.checks.push("client");
+            if self.invalid {
+                return Err("schema".into());
+            }
+            Ok(!self.app_right)
+        }
+        fn app_descriptor(&mut self, _: &Message) -> Result<bool, String> {
+            self.checks.push("app");
+            Ok(self.app_right)
+        }
+        fn descriptors(&mut self) -> usize {
+            self.checks.push("count");
+            usize::from(!self.missing)
+        }
+        fn cancel_repeat(&mut self) {
+            self.checks.push("cancel");
         }
         fn descriptor_wait(&mut self) {
+            self.checks.push("wait");
             self.waits += 1;
         }
         fn deliver(&mut self, now: u64, message: Message) -> Result<bool, String> {
@@ -2837,6 +2861,51 @@ mod tests {
             ]
         );
         assert_eq!((queue.reads, queue.waits), (1, 1));
+    }
+
+    #[test]
+    fn preflight_precedes_count_and_repeat_cancellation_precedes_the_app_wait() {
+        let none = td_alloc::Alloc::new(0);
+        for app_right in [false, true] {
+            let mut events = Queue {
+                missing: true,
+                app_right,
+                ..Default::default()
+            };
+            let mut dispatch = Dispatch::default();
+            dispatch
+                .drain_in(
+                    &none,
+                    &mut events,
+                    || Duration::ZERO,
+                    Duration::from_secs(1),
+                )
+                .unwrap();
+            let mut expected = vec!["client"];
+            if app_right {
+                expected.push("app");
+            }
+            expected.extend(["count", "cancel", "wait"]);
+            assert_eq!(events.checks, expected);
+            assert!(events.delivered.is_empty());
+        }
+        let mut invalid = Queue {
+            invalid: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            Dispatch::default()
+                .drain_in(
+                    &none,
+                    &mut invalid,
+                    || Duration::ZERO,
+                    Duration::from_secs(1)
+                )
+                .unwrap_err(),
+            "schema"
+        );
+        assert_eq!(invalid.checks, ["client"]);
+        assert!(invalid.delivered.is_empty());
     }
 
     #[test]

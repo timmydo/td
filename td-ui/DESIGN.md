@@ -1959,7 +1959,10 @@ and the packed RGB body from the original XRGB storage.
   wait. The no_std `td_widgets::client::Dispatch` drains events in wire
   order, stops delivery on close, enforces the turn cap
   and keeps a single event whose right has not arrived at the front of
-  the queue. After drawing, Dispatch caps the consumer's
+  the queue. Dispatch checks the client schema first, consulting the
+  application only if the client requires no right. When a required
+  right is missing it checks the deadline and cancels repeat before
+  notifying the application. After drawing, Dispatch caps the consumer's
   wait by the frame and cursor retries. An open, non-full turn reads
   with that wait capped again by the parked event's original deadline,
   using elapsed time supplied by the client. The consumer's `descriptor_wait` is told
