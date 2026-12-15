@@ -7,7 +7,6 @@
 // The shared core's refusals are the window's own.
 pub use td_ui::editor_error::{Error, Result};
 
-mod command;
 pub mod control;
 mod control_frame;
 mod control_jobs;
@@ -15,9 +14,8 @@ mod directory;
 pub mod files;
 // The compositor's font and wire sources reach this crate through td-ui,
 // which mounts them by repository path; nothing here mounts a source.
+use td_editor_model::{command, menu, number, replace, search};
 pub use td_ui::font;
-mod menu;
-use td_editor_model::{number, replace, search};
 mod path_completion;
 pub mod preview;
 pub mod remote;

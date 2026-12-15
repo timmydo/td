@@ -5299,6 +5299,19 @@ pub fn file_window(options: FileWindowOptions) -> io::Result<()> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
+    trait SelectMenuRow {
+        fn select(&mut self, index: usize);
+    }
+    impl SelectMenuRow for crate::menu::Menu {
+        fn select(&mut self, index: usize) {
+            let row = self.row(index).unwrap();
+            self.event(
+                Some(self.stamp()),
+                td_ui::menus::Event::Move { x: row.x, y: row.y },
+            )
+            .unwrap();
+        }
+    }
     impl super::Window {
         fn control_dialog_fields(&self) -> String {
             let mut out = String::new();
@@ -6111,7 +6124,7 @@ mod tests {
             assert_eq!(w.ui.editor().tabs().count(), 1);
             key(&mut w, keyboard, 68); // F10
             assert_eq!(
-                w.menu.as_ref().map(|menu| menu.group()),
+                w.menu.as_ref().map(|menu| menu.header_group().unwrap()),
                 Some(crate::menu::Group::File)
             );
             key(&mut w, keyboard, 57); // space chooses File > New
@@ -6151,8 +6164,8 @@ mod tests {
             key(&mut w, keyboard, 108); // Down
             key(&mut w, keyboard, 108);
             let menu = w.menu.as_ref().unwrap();
-            assert_eq!(menu.group(), Group::Help);
-            assert_eq!(menu.selected(), 2);
+            assert_eq!(menu.header_group().unwrap(), Group::Help);
+            assert_eq!(menu.selected().unwrap(), 2);
             key(&mut w, keyboard, 28); // Return
             assert!(w.key_list.is_open() && w.menu.is_none(), "{profile:?}");
             key(&mut w, keyboard, 1); // Escape
@@ -6203,7 +6216,7 @@ mod tests {
         for chord in ["F10", "Right", "Right", "Right", "Down", "Down"] {
             decoded_key(&mut w, chord);
         }
-        assert_eq!(w.menu.as_ref().unwrap().selected(), 2);
+        assert_eq!(w.menu.as_ref().unwrap().selected().unwrap(), 2);
         decoded_key(&mut w, "Return");
         assert!(!w.key_list.is_open() && w.menu.is_none());
         assert!(w.notice.as_deref().unwrap().contains("press F1"));
@@ -9034,7 +9047,7 @@ mod tests {
             let panel = w.menu.as_ref().unwrap().panel(w.ui.geometry()).unwrap();
             let (x, y) = (panel.x + 4, panel.y + index * 24 + 4);
             remote_pointer(&mut w, "move", x, y, false);
-            assert_eq!(w.menu.as_ref().unwrap().selected(), index as usize);
+            assert_eq!(w.menu.as_ref().unwrap().selected().unwrap(), index as usize);
             remote_pointer(&mut w, "press", x, y, false);
             assert!(w.menu.is_none());
             assert!(w.client.source().is_none() && w.activation_serial.is_none());
@@ -13473,7 +13486,10 @@ mod tests {
         // The echo of the editor's own copy arrives under the open menu.
         selection_offer(&mut w, device, 0xff00_0010, &[UTF8]);
         let menu = w.menu.as_ref().unwrap();
-        assert_eq!((menu.group(), menu.selected()), (Group::Edit, 3));
+        assert_eq!(
+            (menu.header_group().unwrap(), menu.selected().unwrap()),
+            (Group::Edit, 3)
+        );
         assert!(menu.enabled(Item::Paste) && menu.enabled(Item::Copy));
         assert!(w.notice.is_none());
         // Paste is chosen from the menu the echo left open.
@@ -13494,7 +13510,7 @@ mod tests {
         w.menu.as_mut().unwrap().select(3);
         w.event(message(device, 5, &[0])).unwrap();
         let menu = w.menu.as_ref().unwrap();
-        assert_eq!(menu.selected(), 3);
+        assert_eq!(menu.selected().unwrap(), 3);
         assert!(!menu.enabled(Item::Paste));
         // A highlighted Paste the removal disables loses its highlight
         // only; Down starts again at the first enabled row.
@@ -13504,11 +13520,14 @@ mod tests {
         assert!(w.menu.is_some());
         w.chord("Down", false).unwrap();
         let menu = w.menu.as_ref().unwrap();
-        assert_eq!(menu.group().items()[menu.selected()], Item::Cut);
+        assert_eq!(
+            menu.header_group().unwrap().items()[menu.selected().unwrap()],
+            Item::Cut
+        );
         w.menu.as_mut().unwrap().select(3);
         selection_offer(&mut w, device, 0xff00_0011, &[PLAIN]);
         let menu = w.menu.as_ref().unwrap();
-        assert_eq!(menu.selected(), 3);
+        assert_eq!(menu.selected().unwrap(), 3);
         assert!(menu.enabled(Item::Paste));
 
         // A menu already stale for its document is not revived: it stays
@@ -13544,7 +13563,10 @@ mod tests {
             }
             let device = w.client.keyboard().unwrap();
             key(&mut w, device, 68); // F10 through the real keymap.
-            assert_eq!(w.menu.as_ref().unwrap().group(), Group::File);
+            assert_eq!(
+                w.menu.as_ref().unwrap().header_group().unwrap(),
+                Group::File
+            );
             assert!(!w.ui.keys().pending());
             w.chord("Return", true).unwrap();
             assert_eq!(w.ui.editor().tabs().count(), 1);
@@ -13552,7 +13574,7 @@ mod tests {
             assert_eq!(format!("{:?}", w.ui.editor()), before);
             menu_click(&mut w, Group::Edit, 2); // Disabled Cut.
             assert!(w.menu.is_some());
-            assert_ne!(w.menu.as_ref().unwrap().selected(), 2);
+            assert_ne!(w.menu.as_ref().unwrap().selected().unwrap(), 2);
             assert_eq!(format!("{:?}", w.ui.editor()), before);
             // First click outside a popup only dismisses; it does not move
             // the document caret or start a drag under the old menu.
@@ -13565,7 +13587,10 @@ mod tests {
             w.chord("Down", false).unwrap(); // Redo/Cut/Copy/Paste disabled.
             let menu = w.menu.as_ref().unwrap();
             assert_eq!(
-                menu.group().items().get(menu.selected()),
+                menu.header_group()
+                    .unwrap()
+                    .items()
+                    .get(menu.selected().unwrap()),
                 Some(&Item::SelectAll)
             );
             w.chord("Return", false).unwrap();
@@ -13753,11 +13778,20 @@ mod tests {
         let pointer = w.client.pointer().unwrap();
         w.chord("F10", false).unwrap();
         w.chord("Left", false).unwrap();
-        assert_eq!(w.menu.as_ref().unwrap().group(), Group::Directory);
+        assert_eq!(
+            w.menu.as_ref().unwrap().header_group().unwrap(),
+            Group::Directory
+        );
         w.chord("Right", false).unwrap();
-        assert_eq!(w.menu.as_ref().unwrap().group(), Group::File);
+        assert_eq!(
+            w.menu.as_ref().unwrap().header_group().unwrap(),
+            Group::File
+        );
         w.chord("Right", false).unwrap();
-        assert_eq!(w.menu.as_ref().unwrap().group(), Group::Edit);
+        assert_eq!(
+            w.menu.as_ref().unwrap().header_group().unwrap(),
+            Group::Edit
+        );
         let tab = w.ui.editor().active().unwrap();
         let before = w.ui.tab_view(tab).unwrap();
         w.event(message(pointer, 8, &[0, 100])).unwrap();

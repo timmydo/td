@@ -1,17 +1,41 @@
 //! Bounded menu descriptions and geometry, independent of display and files.
 
-use td_ui::chrome::{self, Bar};
-use td_ui::editor_dialog::Target;
-use td_ui::editor_keys::Profile;
-use td_ui::editor_render::{Geometry, MENU_LABELS};
-use td_ui::keys;
-use td_ui::menus;
-use td_ui::raster::Raster;
-#[cfg(test)]
-use td_ui::raster::Rect;
+use td_std::prelude::*;
+use td_widgets::chrome::{self, Bar};
+use td_widgets::editor_dialog::Target;
+use td_widgets::editor_keys::Profile;
+use td_widgets::editor_render::{Geometry, MENU_LABELS};
+use td_widgets::keys;
+use td_widgets::menus;
+use td_widgets::raster::Raster;
+use td_widgets::raster::Rect;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Sort {
+    #[default]
+    Name,
+    Size,
+    Modified,
+}
+impl Sort {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Size => "size",
+            Self::Modified => "modified",
+        }
+    }
+    pub fn next(self) -> Self {
+        match self {
+            Self::Name => Self::Size,
+            Self::Size => Self::Modified,
+            Self::Modified => Self::Name,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Group {
+pub enum Group {
     File,
     Edit,
     Format,
@@ -20,14 +44,14 @@ pub(crate) enum Group {
 }
 
 impl Group {
-    pub(crate) const ALL: [Self; 5] = [
+    pub const ALL: [Self; 5] = [
         Self::File,
         Self::Edit,
         Self::Format,
         Self::Help,
         Self::Directory,
     ];
-    pub(crate) fn index(self) -> usize {
+    pub fn index(self) -> usize {
         match self {
             Self::File => 0,
             Self::Edit => 1,
@@ -36,7 +60,7 @@ impl Group {
             Self::Directory => 4,
         }
     }
-    pub(crate) fn items(self) -> &'static [Item] {
+    pub fn items(self) -> &'static [Item] {
         use Item::*;
         match self {
             Self::File => &[New, Open, Save, SaveAs, Close, CopyPath, Quit],
@@ -85,7 +109,7 @@ impl Group {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Item {
+pub enum Item {
     New,
     Open,
     Save,
@@ -132,7 +156,7 @@ pub(crate) enum Item {
 }
 
 impl Item {
-    pub(crate) fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::New => "New",
             Self::Open => "Open...",
@@ -181,7 +205,7 @@ impl Item {
     }
     /// What the item does, as the key list says it beside the item's
     /// shortcut; the menu panel shows `label`.
-    pub(crate) fn what(self) -> &'static str {
+    pub fn what(self) -> &'static str {
         match self {
             Self::New => "open a new untitled tab",
             Self::Open => "open a file",
@@ -228,7 +252,7 @@ impl Item {
             Self::GoToLine => "go to a line by its number",
         }
     }
-    pub(crate) fn shortcut(self, profile: Profile) -> &'static str {
+    pub fn shortcut(self, profile: Profile) -> &'static str {
         match (self, profile) {
             (Self::CopyEntryPath, _) => "w",
             (Self::RenameEntry, _) => "R",
@@ -274,27 +298,27 @@ impl Item {
     }
 }
 
-pub(crate) struct Data {
-    pub(crate) target: Target,
-    pub(crate) profile: Profile,
-    pub(crate) file_window: bool,
-    pub(crate) directory: bool,
-    pub(crate) directory_entry: bool,
-    pub(crate) directory_sort: crate::directory::Sort,
-    pub(crate) directory_reverse: bool,
-    pub(crate) undo: bool,
-    pub(crate) redo: bool,
-    pub(crate) wrap: bool,
-    pub(crate) line_numbers: bool,
-    pub(crate) auto_fill: bool,
-    pub(crate) cut: bool,
-    pub(crate) copy: bool,
-    pub(crate) copy_path: bool,
-    pub(crate) paste: bool,
+pub struct Data {
+    pub target: Target,
+    pub profile: Profile,
+    pub file_window: bool,
+    pub directory: bool,
+    pub directory_entry: bool,
+    pub directory_sort: Sort,
+    pub directory_reverse: bool,
+    pub undo: bool,
+    pub redo: bool,
+    pub wrap: bool,
+    pub line_numbers: bool,
+    pub auto_fill: bool,
+    pub cut: bool,
+    pub copy: bool,
+    pub copy_path: bool,
+    pub paste: bool,
 }
 
 impl Data {
-    pub(crate) fn enabled(&self, item: Item) -> bool {
+    pub fn enabled(&self, item: Item) -> bool {
         if self.directory
             && matches!(
                 item,
@@ -338,11 +362,9 @@ impl Data {
     }
     fn checked(&self, item: Item) -> bool {
         match item {
-            Item::SortName => self.directory && self.directory_sort == crate::directory::Sort::Name,
-            Item::SortSize => self.directory && self.directory_sort == crate::directory::Sort::Size,
-            Item::SortModified => {
-                self.directory && self.directory_sort == crate::directory::Sort::Modified
-            }
+            Item::SortName => self.directory && self.directory_sort == Sort::Name,
+            Item::SortSize => self.directory && self.directory_sort == Sort::Size,
+            Item::SortModified => self.directory && self.directory_sort == Sort::Modified,
             Item::SortReverse => self.directory && self.directory_reverse,
             Item::Windows => self.profile == Profile::Windows,
             Item::Emacs => self.profile == Profile::Emacs,
@@ -352,19 +374,19 @@ impl Data {
             _ => false,
         }
     }
-    pub(crate) fn stamp(&self) -> Stamp {
+    pub fn stamp(&self) -> Stamp {
         (self.target, self.profile)
     }
 }
 
-pub(crate) type Stamp = (Target, Profile);
+pub type Stamp = (Target, Profile);
 
-pub(crate) struct Menu {
+pub struct Menu {
     data: Data,
     controller: menus::Controller<'static, Item, Stamp>,
 }
 
-impl std::ops::Deref for Menu {
+impl core::ops::Deref for Menu {
     type Target = Data;
     fn deref(&self) -> &Data {
         &self.data
@@ -372,7 +394,7 @@ impl std::ops::Deref for Menu {
 }
 
 impl Menu {
-    pub(crate) fn new(data: Data, group: Group, geometry: Geometry) -> Result<Self, menus::Error> {
+    pub fn new(data: Data, group: Group, geometry: Geometry) -> Result<Self, menus::Error> {
         let model = Self::model(&data)?;
         let mut controller =
             menus::Controller::new(model, geometry.surface(), menus::Fit::Complete)?;
@@ -384,7 +406,7 @@ impl Menu {
     /// disabled) and the menu's stamp; answers whether the menu is still
     /// open. Data for another stamp is not taken: a stale menu stays
     /// stale, to be dismissed visibly by its next input.
-    pub(crate) fn refresh(&mut self, data: Data) -> Result<bool, menus::Error> {
+    pub fn refresh(&mut self, data: Data) -> Result<bool, menus::Error> {
         if data.stamp() != self.data.stamp() {
             return Ok(true);
         }
@@ -428,56 +450,45 @@ impl Menu {
         }
         menus::Model::new(menus::Kind::Bar, data.stamp(), &nodes)
     }
-    pub(crate) fn valid(&self, stamp: Option<Stamp>, geometry: Geometry) -> bool {
+    pub fn valid(&self, stamp: Option<Stamp>, geometry: Geometry) -> bool {
         self.controller.valid(stamp, geometry.surface())
     }
-    pub(crate) fn event(
+    pub fn event(
         &mut self,
         stamp: Option<Stamp>,
         event: menus::Event,
     ) -> Result<menus::Outcome<Item>, menus::Error> {
         self.controller.event(stamp, event)
     }
-    pub(crate) fn paint(&self, raster: &mut Raster<'_, '_>, geometry: Geometry) {
+    pub fn paint(&self, raster: &mut Raster<'_, '_>, geometry: Geometry) {
         if self.controller.surface() == geometry.surface() {
             self.controller
                 .emit(geometry.bounds(), &mut |draw| raster.draw(draw));
         }
     }
-    #[cfg(test)]
-    pub(crate) fn panel(&self, geometry: Geometry) -> Option<Rect> {
+    pub fn panel(&self, geometry: Geometry) -> Option<Rect> {
         if self.controller.surface() != geometry.surface() {
             return None;
         }
         self.controller.panel(0)
     }
-    pub(crate) fn header_group(&self) -> Option<Group> {
+    pub fn header_group(&self) -> Option<Group> {
         self.controller
             .group()
             .and_then(|index| Group::ALL.get(index))
             .copied()
     }
-    #[cfg(test)]
-    pub(crate) fn group(&self) -> Group {
-        self.header_group().unwrap()
-    }
-    #[cfg(test)]
-    pub(crate) fn selected(&self) -> usize {
+    pub fn selected(&self) -> Option<usize> {
         let menus::Selection::Node(index) = self.controller.selection() else {
-            panic!("no selection")
+            return None;
         };
-        let menus::Item::Action(item) = self.controller.model().node(index).unwrap().item else {
-            panic!("not an action")
+        let menus::Item::Action(item) = self.controller.model().node(index)?.item else {
+            return None;
         };
-        self.group()
-            .items()
-            .iter()
-            .position(|i| *i == item)
-            .unwrap()
+        self.header_group()?.items().iter().position(|i| *i == item)
     }
-    #[cfg(test)]
-    pub(crate) fn row(&self, index: usize) -> Option<Rect> {
-        let item = self.group().items().get(index)?;
+    pub fn row(&self, index: usize) -> Option<Rect> {
+        let item = self.header_group()?.items().get(index)?;
         (0..menus::ENTRIES).find_map(|node| {
             let entry = self.controller.model().node(node)?;
             match entry.item {
@@ -485,15 +496,6 @@ impl Menu {
                 _ => None,
             }
         })
-    }
-    #[cfg(test)]
-    pub(crate) fn select(&mut self, index: usize) {
-        let row = self.row(index).unwrap();
-        self.event(
-            Some(self.stamp()),
-            menus::Event::Move { x: row.x, y: row.y },
-        )
-        .unwrap();
     }
     #[cfg(test)]
     fn step(&mut self, backward: bool) {
@@ -512,7 +514,7 @@ impl Menu {
     }
 }
 
-pub(crate) fn header(geometry: Geometry, x: i64, y: i64) -> Option<Group> {
+pub fn header(geometry: Geometry, x: i64, y: i64) -> Option<Group> {
     let index = Bar::new(geometry.surface(), &MENU_LABELS).hit(x, y)?;
     Group::ALL.get(index).copied()
 }
@@ -609,11 +611,7 @@ impl Group {
 /// keys; it is left out of a window that cannot show a listing
 /// (`listings` false) and comes first when the active tab is one
 /// (`in_listing`). A group with no bound item has no section.
-pub(crate) fn key_sections(
-    profile: Profile,
-    listings: bool,
-    in_listing: bool,
-) -> Vec<keys::Section> {
+pub fn key_sections(profile: Profile, listings: bool, in_listing: bool) -> Vec<keys::Section> {
     let mut directory = keys::Section {
         title: Group::Directory.title(),
         rows: Group::Directory.rows(profile),
@@ -650,13 +648,13 @@ pub(crate) fn key_sections(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use td_ui::raster::Scale;
+    use td_widgets::raster::Scale;
 
     fn data() -> Data {
         Data {
             directory: false,
             directory_entry: false,
-            directory_sort: crate::directory::Sort::Name,
+            directory_sort: Sort::Name,
             directory_reverse: false,
             target: Target {
                 tab: 1,
@@ -720,17 +718,30 @@ mod tests {
     fn keyboard_navigation_skips_disabled_entries_and_wraps_within_the_group() {
         let mut menu = Menu::new(data(), Group::Edit, Geometry::default()).unwrap();
         assert_eq!(
-            menu.group().items().get(menu.selected()),
+            menu.header_group()
+                .unwrap()
+                .items()
+                .get(menu.selected().unwrap()),
             Some(&Item::SelectAll)
         );
         menu.step(true);
         assert_eq!(
-            menu.group().items().get(menu.selected()),
+            menu.header_group()
+                .unwrap()
+                .items()
+                .get(menu.selected().unwrap()),
             Some(&Item::GoToLine)
         );
         for _ in 0..100 {
             menu.step(false);
-            assert!(menu.enabled(*menu.group().items().get(menu.selected()).unwrap()));
+            assert!(menu.enabled(
+                *menu
+                    .header_group()
+                    .unwrap()
+                    .items()
+                    .get(menu.selected().unwrap())
+                    .unwrap()
+            ));
         }
         assert_eq!(Item::Save.shortcut(Profile::Emacs), "C-x C-s");
         assert_eq!(Item::Save.shortcut(Profile::Windows), "Ctrl+S");
@@ -851,7 +862,7 @@ mod tests {
             assert!(sections
                 .iter()
                 .flat_map(|section| &section.rows)
-                .all(|r| r.keys != keys::CHORD && r.keys != td_ui::theme::CHORD));
+                .all(|r| r.keys != keys::CHORD && r.keys != td_widgets::theme::CHORD));
         }
     }
 

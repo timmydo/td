@@ -21,29 +21,7 @@ pub(crate) struct Snapshot {
     parent_identity: (u64, u64),
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) enum Sort {
-    #[default]
-    Name,
-    Size,
-    Modified,
-}
-impl Sort {
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Name => "name",
-            Self::Size => "size",
-            Self::Modified => "modified",
-        }
-    }
-    pub(crate) fn next(self) -> Self {
-        match self {
-            Self::Name => Self::Size,
-            Self::Size => Self::Modified,
-            Self::Modified => Self::Name,
-        }
-    }
-}
+pub(crate) use td_editor_model::menu::Sort;
 
 #[derive(Clone)]
 struct Entry {

@@ -39,7 +39,6 @@ fn identifier_count(text: &str, identifier: &str) -> usize {
 fn source_inventory_and_allowances_are_closed() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let expected: BTreeSet<_> = [
-        "command.rs",
         "control.rs",
         "control_frame.rs",
         "control_jobs.rs",
@@ -47,7 +46,6 @@ fn source_inventory_and_allowances_are_closed() {
         "files.rs",
         "lib.rs",
         "main.rs",
-        "menu.rs",
         "path_completion.rs",
         "preview.rs",
         "remote.rs",
@@ -66,7 +64,9 @@ fn source_inventory_and_allowances_are_closed() {
     check_inventory(
         &root.join("../td-editor-model"),
         [
+            "command.rs",
             "lib.rs",
+            "menu.rs",
             "number.rs",
             "replace.rs",
             "search.rs",
@@ -135,7 +135,7 @@ fn check_inventory(root: &Path, expected: BTreeSet<String>, model: bool) {
         // of files: the input adapter, which also paints the minibuffer
         // through `td_ui::chrome` and publishes the control socket and its
         // worker; the crate root, which re-exports the shared font and wire
-        // modules; the menu, which composes `td_ui::chrome`; `control`,
+        // modules; the menu, which composes `td_widgets::chrome`; `control`,
         // whose requests ride the toolkit's framing and envelope and
         // specialise its worker; `replay`, on the toolkit's frame runner;
         // `main`, which prints `td_ui::notices`; `preview`, which paints
@@ -513,7 +513,7 @@ fn native_prompt_answers_pin_context_before_cleanup_and_never_route_global_keys(
         assert!(!entry.contains(forbidden), "entry: {forbidden}");
     }
     assert_eq!(entry.matches("prompt.type_chord(").count(), 4);
-    let command = include_str!("../src/command.rs");
+    let command = include_str!("../../td-editor-model/src/command.rs");
     let names = command
         .split("const NAMES:")
         .nth(1)

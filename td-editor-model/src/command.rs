@@ -2,9 +2,10 @@
 
 use crate::menu::Item;
 use crate::{Error, Result};
-use td_ui::editor_model::{Editor, RevisionPoint, Selection, TabId};
+use td_std::prelude::*;
+use td_widgets::editor_model::{Editor, RevisionPoint, Selection, TabId};
 
-pub(crate) const BYTES: usize = 64;
+pub const BYTES: usize = 64;
 const NAMES: &[(&str, Item)] = &[
     ("auto-fill-mode", Item::AutoFill),
     ("display-line-numbers-mode", Item::LineNumbers),
@@ -16,7 +17,7 @@ const NAMES: &[(&str, Item)] = &[
     ("set-fill-column", Item::FillColumn),
 ];
 
-pub(crate) struct Prompt {
+pub struct Prompt {
     point: RevisionPoint,
     selection: Selection,
     text: String,
@@ -146,8 +147,8 @@ impl Prompt {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use td_ui::editor::{Controller, Event};
-    use td_ui::editor_model::Command;
+    use td_widgets::editor::{Controller, Event};
+    use td_widgets::editor_model::Command;
 
     fn controller() -> Controller {
         let mut ui = Controller::default();
@@ -175,13 +176,13 @@ mod tests {
         let menu = crate::menu::Data {
             directory: false,
             directory_entry: false,
-            directory_sort: crate::directory::Sort::Name,
+            directory_sort: crate::menu::Sort::Name,
             directory_reverse: false,
-            target: td_ui::editor_dialog::Target {
+            target: td_widgets::editor_dialog::Target {
                 tab: 1,
                 revision: 0,
             },
-            profile: td_ui::editor_keys::Profile::Windows,
+            profile: td_widgets::editor_keys::Profile::Windows,
             file_window: false,
             undo: false,
             redo: false,
