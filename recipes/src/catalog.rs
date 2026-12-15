@@ -737,6 +737,7 @@ mod tests {
                 "td-markdown",
                 "td-math",
                 "td-mixer",
+                "td-mixer-model",
                 "td-news",
                 "td-open",
                 "td-page",

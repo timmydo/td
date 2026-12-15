@@ -1,0 +1,25 @@
+[package]
+name = "td-mixer-model"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Sound panel snapshots and actions over a caller-provided PulseAudio transport"
+
+[workspace]
+
+[package.metadata.td-gate]
+clippy-all-targets = true
+
+[dependencies]
+td-alloc = { path = "../td-alloc" }
+td-pulse-protocol = { path = "../td-pulse-protocol" }
+td-std = { path = "../td-std" }
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"

@@ -705,7 +705,9 @@ worth of bytes without its answer, and any entry that breaks its schema.
 After any failure but a refusal the connection is broken, since its
 framing or tags are no longer known.
 
-The sound panel, `td-mixer`, is one more controller over td-pulse, with
+The sound panel keeps its snapshots, volume steps and action requests in
+`td-mixer-model`, a `no_std` library over the same protocol client. The
+worker supplies the socket and deadlines. The panel, `td-mixer`, runs with
 no rights the CLI lacks: a td-ui window listing the playing output's
 level first, then the microphone mute when the daemon shows one
 (`applications/audio.md#reaching-the-hardware`), then every output, the

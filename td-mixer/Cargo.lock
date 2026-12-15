@@ -63,8 +63,18 @@ name = "td-mixer"
 version = "0.1.0"
 dependencies = [
  "td-alloc",
+ "td-mixer-model",
  "td-pulse",
  "td-ui",
+]
+
+[[package]]
+name = "td-mixer-model"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
+ "td-pulse-protocol",
+ "td-std",
 ]
 
 [[package]]

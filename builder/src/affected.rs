@@ -1639,7 +1639,7 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
 
     // The sound panel the same way: td-mixer-test runs the static
     // binary's usage and font notices.
-    if p.starts_with("td-mixer/") && !p.contains("..") {
+    if (p.starts_with("td-mixer/") || p.starts_with("td-mixer-model/")) && !p.contains("..") {
         sel.add_preflight("cargo-test");
         sel.add_target("check");
         sel.add_target("recipe-checks");
@@ -3316,6 +3316,7 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     assert_target!("td-software/src/worker.rs", "check");
     assert_target!("td-software/Cargo.lock", "recipe-checks");
     // The sound panel as well: td-mixer-test runs its headless modes.
+    assert_target!("td-mixer-model/src/lib.rs", "recipe-checks");
     assert_preflight!("td-mixer/src/app.rs", "cargo-test");
     assert_target!("td-mixer/src/worker.rs", "check");
     assert_target!("td-mixer/Cargo.lock", "recipe-checks");

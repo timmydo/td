@@ -6,7 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
-pub mod model;
+pub use td_mixer_model as model;
 pub mod worker;
 
 /// td-audio's socket (`td_engine::permissions::TD_AUDIO_SOCKET_PATH`).

@@ -2,14 +2,11 @@ use crate::types::Recipe;
 
 /// td-mixer, the sound panel (applications/audio.md#the-daemon-and-its-account), built as a TARGET
 /// recipe from the checkout's own trees. The crate depends by path on
-/// td-alloc, the Pulse client td-pulse and the shared UI toolkit td-ui;
+/// td-mixer-model, td-alloc, the Pulse client td-pulse and the shared UI toolkit td-ui;
 /// the toolkit mounts the compositor's font reader, its pinned Unifont face and
 /// its Wayland wire codec by relative `#[path]` and embeds the licence
 /// notices under `td-compositor/assets`, so that tree is staged beside
-/// them. Its lock lists only itself, those three, td-pulse-protocol and td-ui's td-draw, td-keyboard, td-widgets, td-encoding, td-coverage,
-/// td-font, td-math and
-/// td-std, so the closure is std
-/// and the vendor set is empty; the binary is linked fully static. The
+/// them. The closure uses only sibling crates and the binary is linked fully static. The
 /// image copies the complete output, debug companion included, and links
 /// `/bin/td-mixer` to it; the launcher's SOUND entry starts it through
 /// td-authd's request `30`. `td-mixer-test` is its realized-output check.
@@ -18,6 +15,7 @@ pub fn recipe() -> Recipe {
         .local_source("td-mixer")
         .local_source_trees(&[
             "td-alloc",
+            "td-mixer-model",
             "td-pulse",
             "td-pulse-protocol",
             "td-draw",
@@ -54,6 +52,7 @@ mod tests {
             Some(
                 [
                     "td-alloc",
+                    "td-mixer-model",
                     "td-pulse",
                     "td-pulse-protocol",
                     "td-draw",

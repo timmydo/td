@@ -3,12 +3,16 @@
 //! grouped and named as `td-audio apps` does (td-pulse's `apps`), and the
 //! writes each of the panel's actions asks for.
 
-use td_pulse::apps::{self, shown, App};
-use td_pulse::client::{
+#![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
+
+use td_pulse_protocol::apps::{self, shown, App};
+use td_pulse_protocol::client::{
     self, level, levels_like, percent, volume_of, Client, Transport, DEFAULT_SINK, MAX_PERCENT,
 };
-use td_pulse::proto::error;
-use td_pulse::tag;
+use td_pulse_protocol::proto::error;
+use td_pulse_protocol::tag;
+use td_std::prelude::*;
 
 /// The most outputs and applications a snapshot keeps: the daemon offers
 /// at most 64 outputs, and 128 streams at most could each be another
@@ -328,14 +332,17 @@ mod tests {
     #[test]
     fn a_label_drops_what_a_display_acts_on_and_is_bounded() {
         assert_eq!(
-            label(&crate::UNLIMITED, "Built-in\u{202e} Audio\u{1b}").unwrap(),
+            label(&td_alloc::Alloc::UNLIMITED, "Built-in\u{202e} Audio\u{1b}").unwrap(),
             "Built-in Audio"
         );
         assert_eq!(
-            label(&crate::UNLIMITED, &"é".repeat(MAX_LABEL_CHARS + 5))
-                .unwrap()
-                .chars()
-                .count(),
+            label(
+                &td_alloc::Alloc::UNLIMITED,
+                &"é".repeat(MAX_LABEL_CHARS + 5)
+            )
+            .unwrap()
+            .chars()
+            .count(),
             MAX_LABEL_CHARS
         );
     }

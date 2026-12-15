@@ -13,6 +13,7 @@ license = "MIT"
 
 [dependencies]
 td-alloc = { path = "../td-alloc" }
+td-mixer-model = { path = "../td-mixer-model" }
 td-pulse = { path = "../td-pulse" }
 td-ui = { path = "../td-ui" }
 
