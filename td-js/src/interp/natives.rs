@@ -97,7 +97,7 @@ natives! {
     StringFromCodePoint = "fromCodePoint", 1, false;
     StringRaw = "raw", 1, false;
     NumberLocale = "toLocaleString", 0, false;
- NumberToFixed = "toFixed", 1, false;
+    NumberToFixed = "toFixed", 1, false;
     NumberToPrecision = "toPrecision", 1, false;
     NumberToExponential = "toExponential", 1, false;
     NumberIsFinite = "isFinite", 1, false;
@@ -143,6 +143,8 @@ natives! {
     MathTrunc = "trunc", 1, false;
     GlobalIsNaN = "isNaN", 1, false;
     GlobalIsFinite = "isFinite", 1, false;
+    JsonParse = "parse", 2, false;
+    JsonStringify = "stringify", 3, false;
     Noop = "", 0, false;
     Print = "print", 0, false;
     ThrowTypeError = "", 0, false;
@@ -259,6 +261,7 @@ impl Engine {
 N::ArrayAt | N::ArrayConcat | N::ArrayCopyWithin | N::ArrayEvery | N::ArrayFill | N::ArrayFilter | N::ArrayFind | N::ArrayFindIndex | N::ArrayFindLast | N::ArrayFindLastIndex | N::ArrayFlat | N::ArrayFlatMap | N::ArrayForEach | N::ArrayIncludes | N::ArrayIndexOf | N::ArrayJoin | N::ArrayLastIndexOf | N::ArrayMap | N::ArrayPop | N::ArrayPush | N::ArrayReduce | N::ArrayReduceRight | N::ArrayReverse | N::ArrayShift | N::ArraySlice | N::ArraySome | N::ArraySort | N::ArraySplice | N::ArrayToLocaleString | N::ArrayToReversed | N::ArrayToSorted | N::ArrayToSpliced | N::ArrayUnshift | N::ArrayWith | N::ArrayFrom | N::ArrayIsArray | N::ArrayOf | N::ArrayCtor | N::ArraySpecies => self.array_builtin(host, n, &a),
 N::StringAt | N::StringLocaleCompare | N::StringCharAt | N::StringCharCodeAt | N::StringCodePointAt | N::StringConcat | N::StringEndsWith | N::StringIncludes | N::StringIndexOf | N::StringLastIndexOf | N::StringPadEnd | N::StringPadStart | N::StringRepeat | N::StringReplace | N::StringReplaceAll | N::StringSlice | N::StringSplit | N::StringStartsWith | N::StringSubstr | N::StringSubstring | N::StringTrim | N::StringTrimEnd | N::StringTrimStart | N::StringIsWellFormed | N::StringToWellFormed | N::StringFromCharCode | N::StringFromCodePoint | N::StringRaw => self.string_builtin(host, n, &a),
 N::NumberLocale | N::NumberToFixed | N::NumberToPrecision | N::NumberToExponential | N::NumberIsFinite | N::NumberIsInteger | N::NumberIsNaN | N::NumberIsSafeInteger | N::NumberParseFloat | N::NumberParseInt | N::MathAbs | N::MathAcos | N::MathAcosh | N::MathAsin | N::MathAsinh | N::MathAtan | N::MathAtanh | N::MathAtan2 | N::MathCbrt | N::MathCeil | N::MathClz32 | N::MathCos | N::MathCosh | N::MathExp | N::MathExpm1 | N::MathFloor | N::MathFround | N::MathHypot | N::MathImul | N::MathLog | N::MathLog1p | N::MathLog10 | N::MathLog2 | N::MathMax | N::MathMin | N::MathPow | N::MathRandom | N::MathRound | N::MathSign | N::MathSin | N::MathSinh | N::MathSqrt | N::MathTan | N::MathTanh | N::MathTrunc | N::GlobalIsNaN | N::GlobalIsFinite => self.numeric_builtin(host, n, &a),
+N::JsonParse | N::JsonStringify => self.json_builtin(host, n, &a),
             N::Noop => Ok(Value::UNDEFINED),
             N::Print => self.print(host, &a),
             N::ThrowTypeError => Err(self.type_error(

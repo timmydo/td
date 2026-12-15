@@ -11,7 +11,7 @@ use td_alloc::BudgetVec;
 
 /// What EnumerableOwnProperties (§7.3.23) gives.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(super) enum Kind {
     Keys,
     Values,
     Entries,
@@ -460,7 +460,7 @@ impl Engine {
     }
 
     /// EnumerableOwnProperties (§7.3.23) as a new array.
-    fn enumerable_own(&mut self, host: &mut dyn Host, v: Value, kind: Kind) -> X<Value> {
+    pub(super) fn enumerable_own(&mut self, host: &mut dyn Host, v: Value, kind: Kind) -> X<Value> {
         let o = self.object_of(v)?;
         self.rooted(|e| {
             e.tpush(o.into())?;

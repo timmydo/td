@@ -726,6 +726,11 @@ As built:
   `localeCompare` compares code points, and `trimLeft` and `trimRight`
   alias `trimStart` and `trimEnd`. The Annex B HTML methods remain
   with the rest of Annex B.
+- **JSON** (§25.5): `parse` builds realm objects directly, including
+  own `__proto__` data properties and UTF-16 code units. `stringify`
+  supports property lists, space, replacers and `toJSON`. Parsing and
+  the traversal for revivers and serialization use explicit stacks
+  bounded by `MAX_FRAMES`. A cycle during serialization is a TypeError.
 - Primitive wrapper objects and ToObject (§7.1.18): a primitive's
   properties are looked up on its wrapper's prototype, with the
   primitive as the receiver (a setter there runs with it as `this`); a
@@ -740,7 +745,7 @@ To come, each with its stage: the `Function` constructor and `eval`
 (with `eval` in the core subset; until then `Function(...)` throws a
 SyntaxError saying so); a closure's source text from
 `Function.prototype.toString`, which until then gives the built-in form
-with the closure's name; JSON; `Object.fromEntries` and `groupBy`, and
+with the closure's name; `Object.fromEntries` and `groupBy`, and
 the iterators (`keys`, `values`, `entries` and `@@iterator` on arrays,
 strings and arguments), which come with the rest of the language's
 iterators; mapped arguments (§10.4.4.7) with the rest of the language;
@@ -1571,7 +1576,7 @@ of Rust with their tests; the mutable tree runs beside the first three:
   Annex B.
 - **The library**, 20 to 25 thousand: `RegExp` over td-ecma-regex,
   `Date`, the collections and weak ones, typed arrays and
-  `ArrayBuffer`, `BigInt`, JSON, the en-US `toLocale*`.
+  `ArrayBuffer`, `BigInt`, the en-US `toLocale*`.
 - **Performance and hardening**, 8 to 15 thousand: shapes and inline
   caches, incremental marking, the fuzzers' and differentials' findings.
 - **The mutable tree and its update pipeline**, 10 to 20 thousand,

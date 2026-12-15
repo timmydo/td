@@ -463,6 +463,14 @@ impl Engine {
             self.put_native(target, key, native, METHOD)?;
         }
         self.numeric_globals(global)?;
+        let json = self.namespace(global, "JSON")?;
+        for (name, native) in [
+            ("parse", Native::JsonParse),
+            ("stringify", Native::JsonStringify),
+        ] {
+            let key = self.key(K::Str(name))?;
+            self.put_native(json, key, native, METHOD)?;
+        }
         if self.options.print {
             let key = self.key(K::Str("print"))?;
             self.put_native(global, key, Native::Print, METHOD)?;

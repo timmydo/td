@@ -826,3 +826,75 @@ fn math_namespace() {
 ("var x=Math.random();print(x>=0,x<1,x!==Math.random(),Object.prototype.toString.call(Math)); print(Math.max(NaN,{valueOf(){print('called');return 42}}))","true true true [object Math]\ncalled\nNaN\n"),
 ]);
 }
+
+/// §25.5.1, JSON.parse and InternalizeJSONProperty.
+#[test]
+fn json_parse_and_revive() {
+    cases(&[
+        ("let r; print(JSON.parse('1',function(){r=this;return 2}),r['']);JSON.parse('{}',function(){r=this});print(typeof r[''])","2 1\nobject\n"),
+        (
+            r#"var o=JSON.parse('{"__proto__":true,"a":3,"a":2,"b":[-0,null,4.5e2]}');print(Object.hasOwn(o,'__proto__'),o.a,1/o.b[0],o.b[1],o.b[2])"#,
+            "true 2 -Infinity null 450\n",
+        ),
+        (
+            r#"var log='';var a=JSON.parse('{"x":[1,2],"b":3}',function(k,v){log+=k+',';if(k!=='0')return typeof v==='number'?2*v:v});print(log,0 in a.x,a.x[1],a.b)"#,
+            "0,1,x,b,, false 4 6\n",
+        ),
+        (
+            r#"print(JSON.parse('"\\uD800"').charCodeAt(0),JSON.parse('1e400'),JSON.parse('123',function(){return undefined}))"#,
+            "55296 Infinity undefined\n",
+        ),
+    ]);
+    for text in [
+        "",
+        "00",
+        "1.",
+        "+2",
+        "-",
+        "1e",
+        "[1,]",
+        "[,2]",
+        "{a:1}",
+        "{\"a\":1,}",
+        "true null",
+        "NaN",
+        "\"\\q\"",
+        "\"\\u12\"",
+        "\"\n\"",
+    ] {
+        let src = format!("JSON.parse({text:?})");
+        throws(&[(&src, "SyntaxError: Invalid JSON")]);
+    }
+}
+/// §25.5.2, toJSON, replacer, property list, gap and cycle handling.
+#[test]
+fn json_stringify() {
+    cases(&[
+        ("let log='';print(JSON.stringify({get toJSON(){log+='a';return ()=>({a:3})}},function(k,v){log+=k;return v}),log)", "{\"a\":3} aa\n"),
+        (
+            r#"print(JSON.stringify({b:undefined,a:[1,,null,Infinity,Symbol(),()=>1],c:'\uD800',d:'\n"'}))"#,
+            "{\"a\":[1,null,null,null,null,null],\"c\":\"\\ud800\",\"d\":\"\\n\\\"\"}\n",
+        ),
+        (
+            r#"print(JSON.stringify({a:2,b:1,c:0},['b',new String('a'),'a'],2))"#,
+            "{\n  \"b\": 1,\n  \"a\": 2\n}\n",
+        ),
+        (
+            r#"var o={toJSON(k){return k+'!'}};print(JSON.stringify({x:o,y:o},function(k,v){return k==='x'?v+'?':v}))"#,
+            "{\"x\":\"x!?\",\"y\":\"y!\"}\n",
+        ),
+        (
+            r#"var o=Object.create({x:3});o.y=1;print(JSON.stringify(o,['x','y']),JSON.stringify([new Number(2),new Boolean(false),new String('xy')]),JSON.stringify(undefined))"#,
+            "{\"x\":3,\"y\":1} [2,false,\"xy\"] undefined\n",
+        ),
+    ]);
+    throws(&[(
+        "var a=[];a[0]=a;JSON.stringify(a)",
+        "TypeError: Converting circular structure to JSON",
+    )]);
+}
+#[test]
+fn json_deep_inputs_use_heap_stacks() {
+    let r=run("var s='['.repeat(1200)+'0'+']'.repeat(1200);print(JSON.stringify(JSON.parse(s,(k,v)=>v))===s)");
+    assert_eq!(r.out, "true\n");
+}
