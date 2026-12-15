@@ -3,6 +3,19 @@ use crate::client::{frame_slot, FrameSlot, Objects, Tag};
 use crate::present::{BufferState, Geometry, Layout, Presentation};
 use td_std::{string::String, vec::Vec};
 
+/// Overwrite the exact file extent in bounded positional writes.
+/// A failed scrub stays pending and starts from zero on retry.
+pub fn zero<E>(size: usize, mut write: impl FnMut(u64, &[u8]) -> Result<(), E>) -> Result<(), E> {
+    static ZEROS: [u8; 64 * 1024] = [0; 64 * 1024];
+    let mut at = 0;
+    while at < size {
+        let chunk = ZEROS.get(..size - at).unwrap_or(&ZEROS);
+        write(at as u64, chunk)?;
+        at += chunk.len();
+    }
+    Ok(())
+}
+
 /// Access to the file requires an exclusive borrow of its owner.
 pub trait FrameBuffer {
     type File;
@@ -418,6 +431,35 @@ mod tests {
         }
         fn parts(&mut self) -> (&mut BufferState, &u32) {
             (&mut self.state, &self.id)
+        }
+    }
+
+    #[test]
+    fn zero_writes_exact_ranges_and_stops_on_failure() {
+        let mut writes = Vec::new();
+        let block = 64 * 1024;
+        for (size, fail, expected) in [
+            (0, false, &[][..]),
+            (block, false, &[(0, block)]),
+            (block * 2 + 3, true, &[(0, block), (65536, block)]),
+            (
+                block * 2 + 3,
+                false,
+                &[(0, block), (65536, block), (131072, 3)],
+            ),
+        ] {
+            writes.clear();
+            let result = zero(size, |offset, bytes| {
+                assert!(bytes.iter().all(|b| *b == 0));
+                writes.push((offset, bytes.len()));
+                if fail && offset != 0 {
+                    Err(7)
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(result, if fail { Err(7) } else { Ok(()) });
+            assert_eq!(writes, expected);
         }
     }
 

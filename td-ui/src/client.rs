@@ -1193,15 +1193,9 @@ fn write_pixels(
 
 /// Writes `size` zero bytes over a buffer's backing file.
 fn zero(file: &File, size: usize) -> std::result::Result<(), PoolError> {
-    static ZEROS: [u8; 64 * 1024] = [0; 64 * 1024];
-    let mut at = 0;
-    while at < size {
-        let n = (size - at).min(ZEROS.len());
-        let chunk = ZEROS.get(..n).ok_or(PoolError::Other("zero chunk"))?;
-        write_pixels(file, chunk, at as u64, "zero Wayland frame")?;
-        at += n;
-    }
-    Ok(())
+    frames::zero(size, |offset, bytes| {
+        write_pixels(file, bytes, offset, "zero Wayland frame")
+    })
 }
 
 #[cfg(test)]
