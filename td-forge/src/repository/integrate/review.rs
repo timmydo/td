@@ -7,6 +7,7 @@ mod diff;
 mod history;
 mod lines;
 mod origin;
+mod report;
 use crate::html::{Page, Render};
 use std::env;
 use td_git::pack::Error;
@@ -104,6 +105,13 @@ pub(super) fn run(
             }
         } else if query == "builders" {
             capacity::show(&mut page, path)?;
+        } else if let Some(id) = query.strip_prefix("report=") {
+            let job = checks::digest(id)?;
+            let data = match ready::read_report(admission, path, &job) {
+                Err(Failure::Refs(refs::Error::Stale)) => return Err(Failure::MissingCandidate),
+                result => result?,
+            };
+            report::show(&mut page, &data)?;
         } else if let Some(id) = query.strip_prefix("history=") {
             history::show(&mut page, path, &checks::digest(id)?)?;
         } else if let Some(after) = query.strip_prefix("mirrors=") {
@@ -121,7 +129,7 @@ pub(super) fn run(
     match result {
         Ok(()) => respond(out, "200 OK", &page.body),
         Err(Failure::Usage) => respond(out, "400 Bad Request", b"Invalid review request."),
-        Err(Failure::MissingCandidate) => respond(out, "404 Not Found", b"Unknown ticket."),
+        Err(Failure::MissingCandidate) => respond(out, "404 Not Found", b"Not found."),
         Err(Failure::Refs(refs::Error::Stale) | Failure::StaleTip | Failure::CandidateMismatch) => {
             if matches!(requested, Target::Builders) {
                 respond(

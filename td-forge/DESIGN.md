@@ -1614,7 +1614,14 @@ Pass empty PATH_INFO or `/`. GET with no query lists the queue,
 grouping passing and approved tickets separately. GET with
 `ticket=TICKET` reads the current preparation, policy and checks
 from one database snapshot. A displaced preparation returns 409.
-Display evidence digests only. Inspect the retained reports separately.
+Show evidence digests and link retained ready reports by job from
+both current checks and historical approvals. GET with `report=JOB`
+verifies the registered file before displaying the original inputs,
+stage, verdict, timing and digests. Show the end of the output.
+Escape at most 96 KiB of raw bytes.
+Label truncation, distinguish the worker's metadata from untrusted
+output and keep actions on the ticket page. Use `check-report` for
+all retained bytes. Manual and digest-only evidence stays external.
 Buffer the whole escaped page up to 2 MiB. Responses forbid caching,
 framing and scripts. Errors contain no database or path diagnostics.
 

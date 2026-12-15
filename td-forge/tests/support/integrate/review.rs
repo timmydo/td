@@ -3,7 +3,7 @@ use super::*;
 const HOST: &str = "review.example.org";
 const USER: &str = "alex";
 
-fn request(f: &Fixture, query: &str) -> Command {
+pub(super) fn request(f: &Fixture, query: &str) -> Command {
     let mut cmd = f.command(&["review-cgi", "repo", HOST, USER]);
     cmd.env_clear()
         .env("TD_FORGE_RUN", f.db.run())
@@ -45,7 +45,7 @@ fn response(output: std::process::Output, status: u16) -> String {
     body.to_owned()
 }
 
-fn get(cmd: &mut Command, status: u16) -> String {
+pub(super) fn get(cmd: &mut Command, status: u16) -> String {
     response(cmd.output().unwrap(), status)
 }
 
@@ -54,6 +54,13 @@ fn get(cmd: &mut Command, status: u16) -> String {
 fn private_gateway_and_errors() {
     get(&mut request(&Fixture::new("sha1"), ""), 500);
     get(&mut request(&Fixture::new("sha1"), "mirrors="), 500);
+    {
+        let f = Fixture::new("sha1");
+        let query = format!("report={SUITE}");
+        get(&mut request(&f, &query), 404);
+        fs::rename(f.scratch.join("repo"), f.scratch.join("offline")).unwrap();
+        get(&mut request(&f, &query), 500);
+    }
     let (f, base) = start("sha1", "topic");
     f.reject(&["review-cgi", "repo", HOST]);
     f.reject(&["review-cgi", "repo", HOST, USER, "extra"]);
@@ -149,6 +156,7 @@ fn review_queue_and_ticket() {
         p.pass(&f, &pin, 0);
         let detail = get(&mut request(&f, &key), 200);
         assert!(detail.contains(EVIDENCE) && detail.contains("Awaiting result check"));
+        assert!(!detail.contains("?report="));
         p.records().pass(&f, &pin, 0);
         assert!(get(&mut request(&f, ""), 200).contains("Ready to approve"));
         prepare(&f, &pin, &base, &tip, "1");

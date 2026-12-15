@@ -344,6 +344,58 @@ fn record_on_another_machine_after_main_moves() {
     assert_ne!(proof, digest);
     assert!(replay.status(&f).contains(&proof));
     f.reject(&replay.land());
+    use review::{get, request};
+    let ticket = get(&mut request(&f, &format!("ticket={}", replay.ticket)), 200);
+    for value in [
+        &format!("?report={job}"),
+        &format!("?report={id}"),
+        "Reused check",
+        "desktop",
+        "portable",
+    ] {
+        assert!(ticket.contains(value), "{value}");
+    }
+    let key = format!("report={job}");
+    get(request(&f, &key).env_remove("REMOTE_USER"), 403);
+    get(&mut request(&f, "report=/"), 400);
+    get(&mut request(&f, &format!("report={digest}")), 404);
+    let page = get(&mut request(&f, &key), 200);
+    for value in [
+        "Full check",
+        "READY:",
+        &digest,
+        &original.ticket,
+        &base,
+        &original.context,
+    ] {
+        assert!(page.contains(value), "{value}");
+    }
+    let page = get(&mut request(&f, &format!("report={id}")), 200);
+    for value in [
+        "Record check",
+        "RECORD OK:",
+        &proof,
+        &digest,
+        &replay.ticket,
+        &replay.tip,
+    ] {
+        assert!(page.contains(value), "{value}");
+    }
+    assert!(!page.contains("<form"));
+    f.run(&[
+        "approve",
+        "repo",
+        &replay.ticket,
+        &replay.tip,
+        "1",
+        &digest,
+        "1",
+        &proof,
+    ]);
+    let history = get(&mut request(&f, &format!("history={}", replay.ticket)), 200);
+    for job in [&job, &id] {
+        assert!(history.contains(&format!("?report={job}")));
+    }
     f.reject(&["check-report", "repo", &digest]);
     f.db.restore(f.scratch.path());
     assert_eq!(f.run(&["check-report", "repo", &id]), record);
@@ -354,6 +406,7 @@ fn record_on_another_machine_after_main_moves() {
     )
     .unwrap();
     f.reject(&["check-report", "repo", &job]);
+    get(&mut request(&f, &key), 500);
 }
 
 #[test]
@@ -405,6 +458,11 @@ fn reject_wrong_bundle_report_and_retry() {
     assert!(!child.wait().unwrap().success());
     assert!(plan.status(&f).starts_with("running "));
     f.reject(&["check-report", "repo", id]);
+    let pending = review::get(
+        &mut review::request(&f, &format!("ticket={}", plan.ticket)),
+        200,
+    );
+    assert!(!pending.contains("?report="));
     let _high = live(&f, &paths, "priority", "100");
     let (new, proof) = work(&f, &paths, "test", &[&plan.ticket, id, "running"]);
     assert_ne!(id, new);

@@ -3,6 +3,7 @@ use super::*;
 
 pub(super) struct Origin {
     job: Id,
+    retained: bool,
     assignment: Option<(String, u64, u64)>,
     ticket: [u8; 32],
     main: Id,
@@ -34,6 +35,7 @@ pub(super) fn read(
             let parse = |s: &str| Id::from_hex(format, s).ok_or_else(invalid);
             origin = Some(Origin {
                 assignment: None,
+                retained: false,
                 job: Id::Sha256(bytes(&r, 0)?),
                 ticket: bytes(&r, 1)?,
                 main: parse(main)?,
@@ -45,6 +47,7 @@ pub(super) fn read(
     )?;
     if let Some(o) = &mut origin {
         if let Id::Sha256(job) = o.job {
+            o.retained = ready::report_digest(db, &job)?.is_some();
             db.query("job_builder", &[Arg::Value(Bytes(&job))], |r| {
                 let name = td_alloc::string_in(admission, text(&r, 0)?)
                     .map_err(|_| refs::Error::Allocation)?;
@@ -72,9 +75,15 @@ pub(super) fn show(
             "</strong> &middot; Version {version} &middot; Turn {turn}</p>"
         ))?;
     }
+    if o.retained {
+        page.markup(format_args!(
+            "<p><a href=\"?report={}\">View ready report and log</a></p>",
+            o.job
+        ))?;
+    }
     if o.ticket != *token {
         let note = if passed {
-            "Reused check"
+            "Reused check for the same selection and suite"
         } else {
             "Check started for another ticket"
         };

@@ -18,7 +18,7 @@ fn number_field(s: &str) -> io::Result<u64> {
     previous_number(s).map_err(|_| invalid())
 }
 
-pub(super) struct Request<'a> {
+pub(in crate::repository::integrate) struct Request<'a> {
     pub line: &'a str,
     pub id: Id,
     pub suite: [u8; 32],
@@ -27,6 +27,7 @@ pub(super) struct Request<'a> {
     pub against: &'a str,
     pub result: &'a str,
     pub tree: &'a str,
+    pub key: &'a str,
     pub scope: &'a str,
     pub attempt: u64,
     pub prior: Option<(u64, [u8; 32])>,
@@ -84,6 +85,7 @@ impl<'a> Request<'a> {
             against,
             result,
             tree,
+            key,
             scope,
             attempt,
             prior,
@@ -92,8 +94,12 @@ impl<'a> Request<'a> {
     }
 }
 
-pub(super) struct Record<'a> {
+pub(in crate::repository::integrate) struct Record<'a> {
     pub request: Request<'a>,
+    pub output: [u8; 32],
+    pub length: u64,
+    pub millis: u64,
+    pub log: &'a [u8],
     pub bundle: [u8; 32],
     pub builder: [u8; 32],
     pub verdict: &'static str,
@@ -119,7 +125,7 @@ impl<'a> Record<'a> {
         let bundle = digest(field()?)?;
         let output = digest(field()?)?;
         let length = number_field(field()?)?;
-        number_field(field()?)?;
+        let millis = number_field(field()?)?;
         let log = lines.next().ok_or_else(invalid)?;
         if fields.next().is_some()
             || log.len() as u64 != length.min(LOG as u64)
@@ -129,6 +135,10 @@ impl<'a> Record<'a> {
         }
         Ok(Self {
             request,
+            output,
+            length,
+            millis,
+            log,
             builder,
             bundle,
             verdict,

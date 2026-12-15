@@ -3,10 +3,11 @@ use super::*;
 mod record;
 mod sandbox;
 mod transfer;
-use record::{Record, Request};
+pub(in crate::repository::integrate) use record::Record;
+use record::Request;
 pub(crate) use sandbox::child;
-pub(in crate::repository::integrate) use transfer::read_report;
 pub(super) use transfer::Transfer;
+pub(in crate::repository::integrate) use transfer::{read_report, report_digest};
 
 pub(super) struct Config {
     builder: OsString,
