@@ -24,8 +24,8 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use td_widgets::client::{
-    bind_request_in, event_word, frame_slot, Dispatch, FrameSlot, Globals, InitialRequest,
-    ObjectEvent, Objects, Removal, Seat, SurfaceEvent, SurfaceState,
+    bind_request_in, event_word, Dispatch, Globals, InitialRequest, ObjectEvent, Objects, Removal,
+    Seat, SurfaceEvent, SurfaceState,
 };
 use td_widgets::frames::{self, FrameBuffer, ReleaseError};
 use td_widgets::present::{
@@ -1019,33 +1019,23 @@ impl<T: Tag> Client<T> {
         if !self.can_present() {
             return Ok(false);
         }
-        let (surface, slot) = frame_slot(width, height, &self.buffers, |b| {
-            b.state.available().then_some(b.size())
-        })
-        .map_err(event_error)?;
-        let layout = Layout::frame(surface).map_err(event_error)?;
-        let size = layout.bytes();
-        let reusable = match slot {
-            FrameSlot::Wait => return Ok(false),
-            FrameSlot::Reuse(index) => Some(index),
-            FrameSlot::Replace(_) | FrameSlot::Create => None,
+        let Some(frames::FramePlan {
+            surface,
+            layout,
+            reusable,
+        }) = frames::prepare_in(
+            &EVENT_STORAGE,
+            &mut self.objects,
+            &mut self.buffers,
+            width,
+            height,
+            |id, op, words| self.connection.words(id, op, words),
+        )?
+        else {
+            return Ok(false);
         };
         let fresh = if reusable.is_none() {
-            if let FrameSlot::Replace(index) = slot {
-                let tail = self
-                    .buffers
-                    .get_mut(index..)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| event_error("buffer slot"))?;
-                tail.rotate_left(1);
-                let old = self
-                    .buffers
-                    .pop()
-                    .ok_or_else(|| event_error("buffer slot"))?;
-                self.connection.words(old.id, 0, &[])?;
-                self.retire(old.id)?;
-            }
-            match self.frame_retry.backing(&self.temporary, size) {
+            match self.frame_retry.backing(&self.temporary, layout.bytes()) {
                 Ok(file) => Some(file),
                 Err(error) => {
                     self.frame_retry.failed(

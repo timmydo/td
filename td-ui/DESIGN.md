@@ -1887,7 +1887,9 @@ and the packed RGB body from the original XRGB storage.
   ceiling or a frame over 32 MiB before any request. The client reserves
   three buffer slots at startup. The no_std `td-widgets::client::frame_slot`
   checks the raster extent and selects among these slots using only the
-  sizes of released buffers. At most three backing files stay live.
+  sizes of released buffers. The no_std `frames::prepare_in` retires a
+  replaced buffer before the host creates a file and preserves the order
+  of the remaining slots. At most three backing files stay live.
   The no_std `td_widgets::present::Layout` supplies the pool size, stride
   and pixel format for both XRGB frames and the ARGB cursor. Only the SHM
   pool creation request borrows the file. The no_std publisher reserves
