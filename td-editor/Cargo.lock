@@ -45,6 +45,7 @@ dependencies = [
 name = "td-editor"
 version = "0.1.0"
 dependencies = [
+ "td-alloc",
  "td-civil",
  "td-editor-model",
  "td-fs",

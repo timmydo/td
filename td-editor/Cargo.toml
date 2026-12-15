@@ -13,6 +13,7 @@ license = "MIT"
 # layer, and the font and wire codecs it mounts, reach this crate only
 # through `td_ui::`.
 [dependencies]
+td-alloc = { path = "../td-alloc" }
 td-civil = { path = "../td-civil" }
 td-editor-model = { path = "../td-editor-model" }
 td-remote = { path = "../td-remote" }

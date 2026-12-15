@@ -82,7 +82,7 @@ struct Window {
     control_pointer: Option<td_ui::editor_model::RevisionPoint>,
     frames: crate::control_frame::Frames,
     clock: u64,
-    notice: Option<String>,
+    notice: Option<std::borrow::Cow<'static, str>>,
     /// The browser command a followed link is opened with; none, as in
     /// production, is `BROWSER` then `xdg-open` (`td_ui::open`).
     browser: Option<String>,
@@ -483,14 +483,19 @@ impl Window {
     }
 
     fn notify(&mut self, detail: impl AsRef<str>) {
-        self.notice = Some(
+        self.notice = Some(std::borrow::Cow::Owned(
             detail
                 .as_ref()
                 .chars()
                 .take(512)
                 .map(|c| if c.is_control() { ' ' } else { c })
                 .collect(),
-        );
+        ));
+        self.frames.invalidate(true);
+    }
+
+    fn notify_limit(&mut self, message: &'static str) {
+        self.notice = Some(std::borrow::Cow::Borrowed(message));
         self.frames.invalidate(true);
     }
 
@@ -4603,14 +4608,24 @@ impl Window {
     }
 
     fn replace_request(&mut self, tab: td_ui::editor_model::TabId, revision: u64) -> Result<()> {
-        let prompt =
-            match crate::replace::Prompt::new(self.ui.editor(), tab, revision, &self.searches) {
-                Ok(prompt) => prompt,
-                Err(detail) => {
-                    self.notify(format!("Replace refused: {detail}"));
-                    return Ok(());
-                }
-            };
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let prompt = match crate::replace::Prompt::new(
+            self.ui.editor(),
+            tab,
+            revision,
+            &self.searches,
+            &admission,
+        ) {
+            Err(crate::Error::Limit) => {
+                self.notify_limit("Replace refused: limit");
+                return Ok(());
+            }
+            Ok(prompt) => prompt,
+            Err(detail) => {
+                self.notify(format!("Replace refused: {detail}"));
+                return Ok(());
+            }
+        };
         self.ui.dispatch(Event::CancelInput).map_err(error)?;
         self.stop_pointer();
         self.client.cancel_repeat();
@@ -4803,24 +4818,25 @@ impl Window {
             self.find(tab, revision, &query, backward);
             return Ok(());
         }
-        let doc = self.ui.editor().document(tab).map_err(error)?;
-        let selected = doc.text().get(doc.selection().range()).unwrap_or_default();
-        let query = if !selected.is_empty()
-            && selected.len() <= td_ui::editor_search::QUERY_BYTES
-            && !selected.chars().any(char::is_control)
-        {
-            selected.to_owned()
-        } else {
-            self.searches.query().to_owned()
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let prompt = match crate::search::Prompt::new(
+            self.ui.editor(),
+            tab,
+            revision,
+            &self.searches,
+            backward,
+            &admission,
+        ) {
+            Err(crate::Error::Limit) => {
+                self.notify_limit("Find refused: limit");
+                return Ok(());
+            }
+            Ok(prompt) => prompt,
+            Err(e) => {
+                self.notify(format!("Find refused: {e}"));
+                return Ok(());
+            }
         };
-        let prompt =
-            match crate::search::Prompt::new(self.ui.editor(), tab, revision, query, backward) {
-                Ok(prompt) => prompt,
-                Err(e) => {
-                    self.notify(format!("Find refused: {e}"));
-                    return Ok(());
-                }
-            };
         if let Err(e) = self.ui.dispatch(Event::CancelInput) {
             self.notify(format!("Find refused: {e}"));
             return Ok(());
@@ -8304,7 +8320,7 @@ mod tests {
         assert!(w.clipboard.incoming.is_some());
         assert!(w.client.repeat(w.clock + 1000).unwrap().is_some());
         let query = crate::control::Request::parse(b"1\t33\tprompt-state").unwrap();
-        w.notice = Some("x".repeat(crate::control::PROMPT_BYTES + 1));
+        w.notice = Some("x".repeat(crate::control::PROMPT_BYTES + 1).into());
         let frames = w.frames.fields().unwrap();
         assert!(w.control_response(&query).contains("\terror\tlimit\t"));
         assert_eq!(w.frames.fields().unwrap(), frames);

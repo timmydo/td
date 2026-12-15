@@ -23,22 +23,18 @@ pub struct Prompt {
 }
 
 impl Prompt {
-    pub fn new(editor: &Editor, tab: TabId, revision: u64, history: &History) -> Result<Self> {
+    pub fn new(
+        editor: &Editor,
+        tab: TabId,
+        revision: u64,
+        history: &History,
+        admission: &dyn td_alloc::Reservations,
+    ) -> Result<Self> {
         let target = crate::PromptTarget::capture(editor, tab, revision)?;
-        let doc = editor.document(tab)?;
-        let selected = doc.text().get(doc.selection().range()).unwrap_or_default();
-        let query = if !selected.is_empty()
-            && selected.len() <= QUERY_BYTES
-            && !selected.chars().any(char::is_control)
-        {
-            selected
-        } else {
-            history.query()
-        };
         Ok(Self {
             target,
-            query: query.to_owned(),
-            replacement: String::new(),
+            query: crate::search::initial_query(editor, tab, history, admission)?,
+            replacement: crate::search::field("", admission)?,
             with: false,
             status: "Literal, case-sensitive".into(),
         })
@@ -196,7 +192,8 @@ mod tests {
     fn explicit_find_replace_and_wrap_keep_one_edit_per_confirmation() {
         let mut ui = controller("é é");
         let mut history = History::default();
-        let mut prompt = Prompt::new(ui.editor(), 1, 0, &history).unwrap();
+        let mut prompt =
+            Prompt::new(ui.editor(), 1, 0, &history, &td_alloc::Alloc::new(2)).unwrap();
         prompt.type_chord("é", &mut history);
         prompt.type_chord("Tab", &mut history);
         prompt.type_chord("λ", &mut history);
@@ -248,8 +245,11 @@ mod tests {
         })
         .unwrap();
         let mut history = History::default();
-        let mut prompt = Prompt::new(ui.editor(), 1, 0, &history).unwrap();
+        let mut prompt =
+            Prompt::new(ui.editor(), 1, 0, &history, &td_alloc::Alloc::new(2)).unwrap();
         assert_eq!(prompt.query, "aa");
+        assert!(prompt.query.capacity() >= QUERY_BYTES);
+        assert!(prompt.replacement.capacity() >= QUERY_BYTES);
         prompt.type_chord("Tab", &mut history);
         prompt.type_chord("λ", &mut history);
         prompt.apply(&mut ui, &mut history, Action::All).unwrap();
@@ -280,7 +280,8 @@ mod tests {
     fn entries_are_scalar_bounded_and_unknown_empty_identical_or_missing_are_nonediting() {
         let mut ui = controller("x");
         let mut history = History::default();
-        let mut prompt = Prompt::new(ui.editor(), 1, 0, &history).unwrap();
+        let mut prompt =
+            Prompt::new(ui.editor(), 1, 0, &history, &td_alloc::Alloc::new(2)).unwrap();
         for action in [Action::One, Action::All, Action::Find] {
             prompt.apply(&mut ui, &mut history, action).unwrap();
             assert!(prompt
@@ -336,7 +337,8 @@ mod tests {
     fn foreign_tab_selection_revision_and_document_limit_never_retarget_or_partially_edit() {
         let mut ui = controller(&"x".repeat(4097));
         let mut history = History::default();
-        let mut prompt = Prompt::new(ui.editor(), 1, 0, &history).unwrap();
+        let mut prompt =
+            Prompt::new(ui.editor(), 1, 0, &history, &td_alloc::Alloc::new(2)).unwrap();
         prompt.query = "x".into();
         prompt.replacement = "y".repeat(QUERY_BYTES);
         let before = format!("{:?}", ui.editor());
@@ -357,7 +359,8 @@ mod tests {
         })
         .unwrap();
         assert!(prompt.apply(&mut ui, &mut history, Action::All).is_err());
-        let mut prompt = Prompt::new(ui.editor(), 1, 0, &history).unwrap();
+        let mut prompt =
+            Prompt::new(ui.editor(), 1, 0, &history, &td_alloc::Alloc::new(2)).unwrap();
         ui.dispatch(Event::New).unwrap();
         assert!(prompt.apply(&mut ui, &mut history, Action::All).is_err());
         ui.dispatch(Event::SelectTab(1)).unwrap();
@@ -384,7 +387,8 @@ mod tests {
         })
         .unwrap();
         let mut history = History::default();
-        let mut prompt = Prompt::new(ui.editor(), 1, 0, &history).unwrap();
+        let mut prompt =
+            Prompt::new(ui.editor(), 1, 0, &history, &td_alloc::Alloc::new(2)).unwrap();
         prompt.type_chord("Tab", &mut history);
         prompt.type_chord("x", &mut history);
         prompt.apply(&mut ui, &mut history, Action::One).unwrap();
@@ -420,7 +424,8 @@ mod tests {
     fn long_scalar_tails_and_pause_preserve_six_rows_of_action_guidance() {
         let ui = controller("");
         let mut history = History::default();
-        let mut prompt = Prompt::new(ui.editor(), 1, 0, &history).unwrap();
+        let mut prompt =
+            Prompt::new(ui.editor(), 1, 0, &history, &td_alloc::Alloc::new(2)).unwrap();
         for _ in 0..25 {
             prompt.type_chord("λ", &mut history);
         }

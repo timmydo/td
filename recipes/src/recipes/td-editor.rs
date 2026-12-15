@@ -6,7 +6,7 @@ use crate::types::Recipe;
 /// Unifont face and Wayland wire codec. The toolkit embeds the licence notices under
 /// `td-compositor/assets` by `include_str!`, so both sibling trees are staged beside td-editor and
 /// cargo compiles exactly what the crate names: the td-taskmgr shape. Its lock lists only itself,
-/// td-calendar, td-civil, td-editor-model, td-remote, td-ui (with its td-alloc, td-draw, td-keyboard, td-widgets, td-encoding, td-coverage, td-pixels, td-font, td-math and
+/// td-alloc, td-calendar, td-civil, td-editor-model, td-remote, td-ui (with its td-draw, td-keyboard, td-widgets, td-encoding, td-coverage, td-pixels, td-font, td-math and
 /// td-std), td-fs (td-remote's, and the PATH lookup its tests use) and td-test-compositor, the
 /// native harness its tests use (each staged too: cargo reads a dev-dependency to resolve the
 /// lock), so the closure is std and the vendor set is empty; the binary is linked fully static, as
@@ -106,6 +106,7 @@ mod tests {
         assert_eq!(
             declared,
             [
+                "td-alloc = { path = \"../td-alloc\" }",
                 "td-civil = { path = \"../td-civil\" }",
                 "td-editor-model = { path = \"../td-editor-model\" }",
                 "td-remote = { path = \"../td-remote\" }",
