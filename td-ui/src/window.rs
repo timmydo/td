@@ -19,7 +19,6 @@
 use crate::client::{App, Client, ClipboardEvent, Handled, KeyboardEvent, Tag};
 use crate::clipboard::{Incoming, Outgoing, PasteError};
 use crate::keys::Help;
-use crate::pointer;
 use crate::prose::Faces;
 use crate::raster::Surface;
 use crate::theme::Theme;
@@ -30,7 +29,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
 use td_widgets::clipboard::{Access, Cancel, Device, StartError, Transfers};
-use td_widgets::session::{Host, Session};
+use td_widgets::session::{Host, Session, Themes};
 use td_widgets::window::{Action, Presenter, Submission, Turn, TurnTarget, View};
 
 type Result<T> = std::result::Result<T, String>;
@@ -113,7 +112,19 @@ impl td_widgets::window::Control for Client<Object> {
     }
 }
 
+impl Themes for Kept {
+    fn advance(&mut self) -> Result<()> {
+        Kept::advance(self)
+    }
+}
+
 impl Host for Client<Object> {
+    fn arm(&mut self, key: u32, now: u64) {
+        Client::arm(self, key, now);
+    }
+    fn cancel_repeat(&mut self) {
+        Client::cancel_repeat(self);
+    }
     type SendError = std::io::Error;
     fn cancel_send(transfer: Outgoing) -> std::io::Result<()> {
         transfer.cancel()
@@ -233,6 +244,7 @@ impl<'h, H: Handler> Window<'h, H> {
             handler: self.handler,
             view: &mut self.view,
             board: &mut self.board,
+            theme: &mut self.theme,
             clock: self.clock,
             storage: &WINDOW_STORAGE,
         }
@@ -243,50 +255,14 @@ impl<'h, H: Handler> Window<'h, H> {
         self.act(action)
     }
 
-    fn next_theme(&mut self) {
-        if let Err(why) = self.theme.advance() {
-            self.handler.notice(&why);
-        }
-    }
-
     fn act(&mut self, action: Action<'_>) -> Result<()> {
-        match action {
-            Action::Middle(x, y) => self
-                .session()
-                .deliver_with(None, |handler, _| handler.middle(x, y))?,
-            Action::Theme => self.next_theme(),
-            Action::OpenKeys => self.session().show_keys()?,
-            Action::Arm(key) => self.client.arm(key, self.clock),
-            Action::CancelRepeat => self.client.cancel_repeat(),
-            Action::Ignore => {}
-            Action::Deliver { serial, input, arm } => {
-                if matches!(input, Input::Focus(false)) {
-                    self.session().cancel_paste(Cancel::Focus);
-                }
-                self.session()
-                    .deliver_with(serial, |handler, clipboard| handler.input(input, clipboard))?;
-                if let Some(key) = self.view.arm_after_input(self.client.closed(), arm) {
-                    self.client.arm(key, self.clock);
-                }
-            }
-        }
-        Ok(())
+        self.session().act(action)
     }
 
     fn keyboard(&mut self, event: KeyboardEvent) -> Result<()> {
         let action = self
             .view
             .keyboard_in(&WINDOW_STORAGE, &event, |why| self.handler.notice(why));
-        self.act(action)
-    }
-
-    fn pointer(&mut self, event: pointer::Event) -> Result<()> {
-        let action = self.view.pointer_in(
-            &WINDOW_STORAGE,
-            event,
-            self.client.entered().is_some(),
-            self.client.input().held(),
-        )?;
         self.act(action)
     }
 
@@ -407,7 +383,7 @@ impl<H: Handler> App for Window<'_, H> {
                 self.session().deliver(Input::Close)?;
             }
             Handled::Keyboard(event) => self.keyboard(event)?,
-            Handled::Pointer(event) => self.pointer(event)?,
+            Handled::Pointer(event) => self.session().pointer(event)?,
             Handled::Clipboard(event) => self.clipboard(event),
             // The widget window never asks for the primary selection.
             Handled::Primary(_) => {}

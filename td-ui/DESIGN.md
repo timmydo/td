@@ -2861,8 +2861,9 @@ Its pointer state translates decoded events into handler input and key
 list actions. It remembers motion and Control hover separately across
 gesture resets, including the change to no position for each.
 The no_std `td_widgets::session::Session` borrows the window for one
-operation. It delivers callbacks, finishes their requests and updates
-motion before hover. The client supplies the pointer presence and
+operation. It applies the view's actions, delivers callbacks and updates
+motion before hover. It asks the host to advance the theme or control
+repeat, arming a delivered press only after its callback completes. The client supplies the pointer presence and
 modifiers. Only delivered presses carry a clipboard serial.
 The client gets its fixed cursor image through `wayland` from
 `td-widgets::pointer`. The `Handler` names the toplevel and its

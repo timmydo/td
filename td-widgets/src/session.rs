@@ -1,16 +1,23 @@
 //! A widget window borrowed for one event, turn or draw.
 use crate::clipboard::{Cancel, Device, Transfers, WindowClipboard};
 use crate::window::{
-    finish_callback, Clipboard, Control, Flow, Handler, Input, PointerContext, View,
+    finish_callback, Action, Clipboard, Control, Flow, Handler, Input, PointerContext, View,
 };
 use td_keyboard::keyboard::Held;
 use td_std::string::String;
 
 type Result<T> = core::result::Result<T, String>;
 
+/// Theme persistence is supplied by the host.
+pub trait Themes {
+    fn advance(&mut self) -> Result<()>;
+}
+
 pub trait Host: Device + Control {
     type SendError;
     fn cancel_send(transfer: Self::Outgoing) -> core::result::Result<(), Self::SendError>;
+    fn arm(&mut self, key: u32, now: u64);
+    fn cancel_repeat(&mut self);
     fn pointer_state(&self) -> (bool, Held);
 }
 
@@ -20,6 +27,7 @@ pub struct Session<'a, H, C: Host> {
     pub handler: &'a mut H,
     pub view: &'a mut View,
     pub board: &'a mut Transfers<C::Incoming, C::Outgoing>,
+    pub theme: &'a mut dyn Themes,
     pub clock: u64,
     pub storage: &'a dyn td_alloc::Reservations,
 }
@@ -35,7 +43,7 @@ impl<H: Handler, C: Host> Session<'_, H, C> {
 
     /// `deliver`, the handler told by `tell`, and the same edges asked
     /// after it.
-    pub fn deliver_with(
+    fn deliver_with(
         &mut self,
         serial: Option<u32>,
         tell: impl FnOnce(&mut H, &mut dyn Clipboard) -> Flow,
@@ -113,7 +121,7 @@ impl<H: Handler, C: Host> Session<'_, H, C> {
     /// Opens the key list from its top with the handler's keys as they
     /// are now, then the window's own. A drag under way ends first, as
     /// the list takes the pointer; a closed window opens nothing.
-    pub fn show_keys(&mut self) -> Result<()> {
+    fn show_keys(&mut self) -> Result<()> {
         if self.client.closed() {
             return Ok(());
         }
@@ -133,9 +141,217 @@ impl<H: Handler, C: Host> Session<'_, H, C> {
         Ok(())
     }
 
+    fn next_theme(&mut self) {
+        if let Err(why) = self.theme.advance() {
+            self.handler.notice(&why);
+        }
+    }
+
+    pub fn act(&mut self, action: Action<'_>) -> Result<()> {
+        match action {
+            Action::Middle(x, y) => self.deliver_with(None, |handler, _| handler.middle(x, y))?,
+            Action::Theme => self.next_theme(),
+            Action::OpenKeys => self.show_keys()?,
+            Action::Arm(key) => self.client.arm(key, self.clock),
+            Action::CancelRepeat => self.client.cancel_repeat(),
+            Action::Ignore => {}
+            Action::Deliver { serial, input, arm } => {
+                if matches!(input, Input::Focus(false)) {
+                    self.cancel_paste(Cancel::Focus);
+                }
+                self.deliver_with(serial, |handler, clipboard| handler.input(input, clipboard))?;
+                if let Some(key) = self.view.arm_after_input(self.client.closed(), arm) {
+                    self.client.arm(key, self.clock);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn pointer(&mut self, event: crate::pointer::Event) -> Result<()> {
+        let (entered, held) = self.client.pointer_state();
+        let action = self.view.pointer_in(self.storage, event, entered, held)?;
+        self.act(action)
+    }
+
     /// Motion precedes Control hover, including on device loss.
     pub fn update_pointer(&mut self) -> Result<()> {
         self.moved();
         self.hover()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clipboard::{Access, StartError};
+    use crate::raster::{Raster, Surface};
+    use td_std::vec::Vec;
+
+    #[derive(Default)]
+    struct Display {
+        closed: bool,
+        serials: Vec<u32>,
+        armed: Option<(u32, u64)>,
+    }
+
+    impl Device for Display {
+        type Incoming = Vec<u8>;
+        type Outgoing = ();
+        type Error = &'static str;
+        fn access(&self) -> Access {
+            Access {
+                device: true,
+                focused: true,
+            }
+        }
+        fn has_text(&self) -> bool {
+            true
+        }
+        fn has_image(&self) -> bool {
+            false
+        }
+        fn publish(&mut self, serial: u32) -> Result<()> {
+            self.serials.push(serial);
+            Ok(())
+        }
+        fn request_text(
+            &mut self,
+            _: &dyn td_alloc::Reservations,
+            _: u64,
+        ) -> core::result::Result<Vec<u8>, StartError<Self::Error>> {
+            Ok(b"text".to_vec())
+        }
+        fn request_image(
+            &mut self,
+            _: &dyn td_alloc::Reservations,
+            _: u64,
+        ) -> core::result::Result<(Vec<u8>, String), StartError<Self::Error>> {
+            Err(StartError::Endpoint("disabled"))
+        }
+    }
+    impl Control for Display {
+        fn closed(&self) -> bool {
+            self.closed
+        }
+        fn withdraw(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn scrub(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn close(&mut self) {
+            self.closed = true;
+        }
+    }
+    impl Host for Display {
+        type SendError = ();
+        fn cancel_send(_: ()) -> core::result::Result<(), ()> {
+            Ok(())
+        }
+        fn arm(&mut self, key: u32, now: u64) {
+            self.armed = Some((key, now));
+        }
+        fn cancel_repeat(&mut self) {
+            self.armed = None;
+        }
+        fn pointer_state(&self) -> (bool, Held) {
+            (true, Held::default())
+        }
+    }
+    impl Themes for () {
+        fn advance(&mut self) -> Result<()> {
+            Err("theme failed".into())
+        }
+    }
+
+    #[derive(Default)]
+    struct App {
+        calls: Vec<&'static str>,
+        help: bool,
+        quit: bool,
+    }
+    impl Handler for App {
+        fn app_id(&self) -> &str {
+            "test"
+        }
+        fn title(&self) -> &str {
+            "test"
+        }
+        fn poll(&mut self, _: u64) -> Flow {
+            Flow::Continue
+        }
+        fn wait_ms(&self, _: u64) -> u64 {
+            55
+        }
+        fn needs_redraw(&self) -> bool {
+            true
+        }
+        fn paint(&mut self, _: &mut Raster<'_, '_>, _: Surface) -> Result<()> {
+            Ok(())
+        }
+        fn notice(&mut self, _: &str) {
+            self.calls.push("notice");
+        }
+        fn take_show_keys(&mut self) -> bool {
+            core::mem::take(&mut self.help)
+        }
+        fn input(&mut self, input: Input<'_>, clipboard: &mut dyn Clipboard) -> Flow {
+            match input {
+                Input::Key { repeat: false, .. } => {
+                    self.calls.push("key");
+                    assert_eq!(clipboard.copy("copy".into()), Ok(()));
+                }
+                _ => self.calls.push("input"),
+            }
+            if self.quit {
+                Flow::Quit
+            } else {
+                Flow::Continue
+            }
+        }
+    }
+
+    fn run(check: impl FnOnce(&mut Session<'_, App, Display>) -> Result<()>) -> Result<()> {
+        let storage = td_alloc::Alloc::UNLIMITED;
+        check(&mut Session {
+            client: &mut Display::default(),
+            handler: &mut App::default(),
+            view: &mut View::new_in(&storage)?,
+            board: &mut Transfers::default(),
+            clock: 27,
+            storage: &storage,
+            theme: &mut (),
+        })
+    }
+
+    #[test]
+    fn only_a_key_that_returns_to_the_handler_arms_repeat() -> Result<()> {
+        for (quit, help, armed) in [
+            (false, false, Some((13, 27))),
+            (true, false, None),
+            (false, true, None),
+        ] {
+            run(|window| {
+                window.act(Action::Theme)?;
+                window.handler.quit = quit;
+                window.handler.help = help;
+                window.act(Action::Deliver {
+                    serial: Some(7),
+                    input: Input::Key {
+                        chord: "a",
+                        repeat: false,
+                    },
+                    arm: Some(13),
+                })?;
+                assert_eq!(window.client.serials, [7]);
+                assert_eq!(window.client.armed, armed);
+                assert_eq!(window.view.help().is_open(), help);
+                assert_eq!(window.client.closed, quit);
+                assert_eq!(window.handler.calls, ["notice", "key"]);
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 }
