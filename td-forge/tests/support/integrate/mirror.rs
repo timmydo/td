@@ -134,7 +134,9 @@ fn bind_first_landing_and_order_destinations() {
             &recv,
             "first.git",
         ]);
-        assert_eq!(f.run(&status), row.replace("pending", "restore"));
+        assert!(f
+            .run(&status)
+            .starts_with(row.replace("pending", "restore").trim_end()));
     }
 }
 
@@ -480,11 +482,33 @@ fn delivery_attempts_survive_restart_and_pin_the_outcome() {
     check_full(&f.db, f.scratch.path(), &log);
 }
 
+fn held_transfer(f: &Fixture, mut command: Command) -> (std::process::Child, String) {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let mut child = command
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "core.filesRefLockTimeout")
+        .env("GIT_CONFIG_VALUE_0", "30000")
+        .stderr(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    let row = loop {
+        let row = f.run(&["mirror-status", "repo", "peer"]);
+        if row.starts_with("peer sending ") {
+            break row;
+        }
+        assert!(child.try_wait().unwrap().is_none() && Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    (child, row)
+}
+
 #[test]
 #[ignore = "requires host Git"]
 fn stale_completion_cannot_advance_or_replace_a_retry() {
-    use std::process::Stdio;
-    use std::time::{Duration, Instant};
     let (mut f, base) = start("sha256", "topic");
     let p = landed(&f, &base, 3, "one");
     let recv = receiver();
@@ -501,23 +525,7 @@ fn stale_completion_cannot_advance_or_replace_a_retry() {
     };
     let status = ["mirror-status", "repo", "peer"];
     let log = ["mirror-log", "repo", "peer"];
-    let mut child = publish("0")
-        .env("GIT_CONFIG_COUNT", "1")
-        .env("GIT_CONFIG_KEY_0", "core.filesRefLockTimeout")
-        .env("GIT_CONFIG_VALUE_0", "15000")
-        .stderr(Stdio::piped())
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
-    let until = Instant::now() + Duration::from_secs(10);
-    let row = loop {
-        let row = f.run(&status);
-        if row.starts_with("peer sending ") {
-            break row;
-        }
-        assert!(child.try_wait().unwrap().is_none() && Instant::now() < until);
-        std::thread::sleep(Duration::from_millis(10));
-    };
+    let (child, row) = held_transfer(&f, publish("0"));
     let binding = row.split_whitespace().last().unwrap();
     assert_eq!(
         row,
@@ -589,4 +597,142 @@ fn paged_attempts_and_full_width_divergence() {
         f.run(&["mirror-log", "repo", "peer", "32"]),
         format!("33 4 {} diverged {base}\n", p.ticket)
     );
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn restored_publishers_need_per_destination_reconciliation() {
+    let (mut f, base) = start("sha1", "topic");
+    let p = landed(&f, &base, 3, "one");
+    for path in ["empty", "sent", "current", "other"] {
+        bare(&f, path, "sha1");
+        register(&f, path, &p, "-");
+    }
+    bare(&f, "missing", "sha1");
+    register(&f, "missing", &p, &base);
+    send(&f, "current", &p);
+    f.git(&["push", "sent", &format!("{}:{MAIN}", p.tip)]);
+    f.git(&["push", "other", &format!("{base}:{MAIN}")]);
+    let recv = receiver();
+    let token = |f: &Fixture, name: &str| {
+        let row = f.run(&["mirror-status", "repo", name]);
+        assert!(row.starts_with(&format!("{name} restore ")));
+        assert_eq!(row.split_whitespace().count(), 10);
+        row.split_whitespace().last().unwrap().to_string()
+    };
+    f.db.restore(f.scratch.path());
+    let prior = token(&f, "empty");
+    f.db.restore(f.scratch.path());
+    let fresh = token(&f, "empty");
+    let missing = token(&f, "missing");
+    f.reject(&[
+        "resume-mirror",
+        "repo",
+        "missing",
+        &missing,
+        "--",
+        &recv,
+        "missing",
+    ]);
+    assert_eq!(missing, token(&f, "missing"));
+    assert_ne!(prior, fresh);
+    f.reject(&[
+        "publish", "repo", "empty", &p.ticket, &p.tip, "0", "--", &recv, "empty",
+    ]);
+    f.reject(&[
+        "resume-mirror",
+        "repo",
+        "empty",
+        &prior,
+        "--",
+        &recv,
+        "empty",
+    ]);
+    f.reject(&[
+        "resume-mirror",
+        "repo",
+        "empty",
+        &fresh,
+        "--",
+        &recv,
+        "sent",
+    ]);
+    f.reject(&["resume-mirror", "repo", "sent", &fresh, "--", &recv, "sent"]);
+    for name in ["empty", "current", "sent"] {
+        let value = token(&f, name);
+        let resume = ["resume-mirror", "repo", name, &value, "--", &recv, name];
+        f.run(&resume);
+        f.reject(&resume);
+    }
+    assert!(!git_output(
+        &f.scratch.join("empty"),
+        &["rev-parse", "--verify", MAIN],
+        Path::new("")
+    )
+    .status
+    .success());
+    assert!(f
+        .run(&["mirror-status", "repo", "current"])
+        .starts_with("current current 4 "));
+    assert!(f
+        .run(&["mirror-status", "repo", "sent"])
+        .starts_with("sent pending 0 "));
+    send(&f, "sent", &p);
+    send(&f, "empty", &p);
+    let blocked = token(&f, "other");
+    f.reject(&[
+        "resume-mirror",
+        "repo",
+        "other",
+        &blocked,
+        "--",
+        &recv,
+        "other",
+    ]);
+    assert_eq!(blocked, token(&f, "other"));
+    assert_eq!(f.git(&["-C", "other", "rev-parse", MAIN]), base);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn resume_retires_pre_restore_sending_and_blocks_late_completion() {
+    let (mut f, base) = start("sha256", "topic");
+    let p = landed(&f, &base, 3, "one");
+    let recv = receiver();
+    bare(&f, "peer", "sha256");
+    register(&f, "peer", &p, &base);
+    f.git(&["push", "peer", &format!("{base}:{MAIN}")]);
+    let lock = f.scratch.join("peer/refs/heads/main.lock");
+    fs::write(&lock, []).unwrap();
+    let (sender, _) = held_transfer(
+        &f,
+        f.command(&[
+            "publish", "repo", "peer", &p.ticket, &p.tip, "0", "--", &recv, "peer",
+        ]),
+    );
+    f.db.restore(f.scratch.path());
+    let status = ["mirror-status", "repo", "peer"];
+    let token = |f: &Fixture| f.run(&status).split_whitespace().last().unwrap().to_owned();
+    let old = token(&f);
+    f.race(&["resume-mirror", "repo", "peer", &old, "--", &recv, "peer"]);
+    fs::remove_file(lock).unwrap();
+    assert!(!sender.wait_with_output().unwrap().status.success());
+    assert!(f.run(&status).starts_with("peer retry 0 "));
+    assert_eq!(
+        f.run(&["mirror-log", "repo", "peer"]),
+        format!("1 4 {} uncertain -\n", p.ticket)
+    );
+    send(&f, "peer", &p);
+    f.db.restore(f.scratch.path());
+    assert_ne!(old, token(&f));
+    f.reject(&["resume-mirror", "repo", "peer", &old, "--", &recv, "peer"]);
+    let token = token(&f);
+    let resume = ["resume-mirror", "repo", "peer", &token, "--", &recv, "peer"];
+    f.git(&["-C", "peer", "update-ref", "-d", MAIN, &p.tip]);
+    f.reject(&resume);
+    let later = f.submit("later");
+    f.git(&["push", "peer", &format!("{later}:{MAIN}")]);
+    f.reject(&resume);
+    assert_eq!(f.git(&["-C", "peer", "rev-parse", MAIN]), later);
+    assert!(f.run(&status).starts_with("peer restore 4 "));
 }

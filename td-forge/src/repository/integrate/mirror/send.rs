@@ -124,6 +124,63 @@ fn exchange(
     Ok(action)
 }
 
+pub(super) fn resume(
+    admission: &(impl Reservations + Sync),
+    path: &Path,
+    name: &str,
+    token: &[u8; 32],
+    argv: &[OsString],
+    binding: &[u8; 32],
+) -> Result<(), Failure> {
+    let (ready, format, mirror) = connect(|db| {
+        Objects::open(path, &db.ready.store_id, false)?;
+        db.snapshot(|db| {
+            let (format, _) = current(db)?;
+            let mirror = Mirror::read(db, format, name)?;
+            if mirror.binding != *binding {
+                return Err(Failure::MirrorBinding);
+            }
+            if mirror.restore.as_ref() != Some(token) {
+                return Err(refs::Error::Stale.into());
+            }
+            Ok((db.ready, format, mirror))
+        })
+    })?;
+    let target = mirror
+        .next
+        .map(|landing| landing.result)
+        .or(mirror.expected)
+        .ok_or_else(invalid)?;
+    let mut buf = [0; 64];
+    let spelling = format_into(&mut buf, format_args!("{target}")).map_err(|_| invalid())?;
+    let tip = Tip::from_ref(format, spelling, MAIN).ok_or_else(invalid)?;
+    // No source means discovery only, even when the old ID matches.
+    if let Action::Diverged(id) =
+        exchange(admission, argv, tip, mirror.expected, None).map_err(|error| match error {
+            Failure::MirrorTransport => Failure::MirrorProbe,
+            other => other,
+        })?
+    {
+        return Err(Failure::MirrorDiverged(id));
+    }
+    connect(|db| {
+        if db.ready.store_id != ready.store_id || db.ready.store_epoch != ready.store_epoch {
+            return Err(refs::Error::Stale.into());
+        }
+        apply(
+            db,
+            "resume_mirror",
+            &[
+                Arg::Value(Text(name)),
+                Arg::Value(Bytes(binding)),
+                Arg::Value(Bytes(&ready.store_epoch)),
+                Arg::Value(Uint(mirror.confirmed)),
+                Arg::Value(Uint(mirror.attempt)),
+            ],
+        )
+    })
+}
+
 pub(super) fn publish(
     admission: &(impl Reservations + Sync),
     path: &Path,
@@ -143,7 +200,7 @@ pub(super) fn publish(
             }
             let next = mirror.next.ok_or(refs::Error::Stale)?;
             if mirror.attempt != prior
-                || mirror.restored
+                || mirror.restore.is_some()
                 || &next.ticket != ticket
                 || next.result != Id::from_hex(format, result).ok_or(Failure::Usage)?
             {

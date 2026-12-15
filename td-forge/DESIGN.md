@@ -967,7 +967,7 @@ command line only. Never put secrets in arguments.
 `mirror-status REPO NAME` returns one snapshot.
 
 ```text
-NAME STATE ACKNOWLEDGED EXPECTED NEXT TICKET RESULT ATTEMPT BINDING
+NAME STATE ACKNOWLEDGED EXPECTED NEXT TICKET RESULT ATTEMPT BINDING [RESTORE_TOKEN]
 ```
 
 ACKNOWLEDGED is the last confirmed landing generation, initially
@@ -1041,6 +1041,28 @@ may instead require absence.
 - `retry` records an unconfirmed outcome, including local pack errors,
   receiver rejection, failed transport or missing readback. As with
   `sending` and `uncertain`, the dash conveys no remote observation.
+
+### Resuming publication after restore
+
+A restored mirror appends RESTORE_TOKEN to its status. Fence all
+old publishers and compare the backup with the destinations before
+resuming. The token binds the current store ID and epoch, transport
+binding and mirror name. It guards against stale operator requests
+and grants no access by itself.
+
+`resume-mirror REPO NAME TOKEN -- PROGRAM [ARG ...]` probes the
+registered transport without sending a ref update. Require the
+advertised tip or absence to match EXPECTED, or the exact next
+result if there is one. Reject anything else, including a remote
+several landings ahead of the backup. Investigate and recover a
+consistent backup before retrying. Do not rewind a destination to
+match a backup.
+
+Re-enable just that mirror after a successful probe. In the same
+transaction mark an unfinished attempt from before restore
+`uncertain`. Its status becomes `retry`. No generation is acknowledged.
+Publishing still requires the pending ticket and a fresh discovery.
+A subsequent restore requires another reconciliation.
 
 ### Integration queue
 

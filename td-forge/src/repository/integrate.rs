@@ -76,7 +76,7 @@ pub(crate) fn run(
 ) -> Result<(), Failure> {
     if matches!(
         command,
-        "add-mirror" | "mirror-status" | "mirror-log" | "publish"
+        "add-mirror" | "mirror-status" | "mirror-log" | "resume-mirror" | "publish"
     ) {
         return mirror::run(admission, command, path, args, out);
     }

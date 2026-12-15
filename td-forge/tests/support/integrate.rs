@@ -559,6 +559,8 @@ fn integration_syntax_precedes_database_access() {
             "approve", "repo", SUITE, &id, "1", EVIDENCE, "1", SUITE, "extra",
         ],
         &["queue", "repo", "extra"],
+        &["resume-mirror", "repo", "name", "invalid", "--", "/bin/a"],
+        &["resume-mirror", "repo", "name", SUITE, "--"],
         &["publish", "repo", "name", SUITE, "bad", "0", "--", "/bin/a"],
         &[
             "add-mirror",

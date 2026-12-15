@@ -35,7 +35,7 @@ struct Landing {
 
 struct Mirror {
     binding: [u8; 32],
-    restored: bool,
+    restore: Option<[u8; 32]>,
     confirmed: u64,
     attempt: u64,
     pending: &'static str,
@@ -48,16 +48,27 @@ impl Mirror {
         let parse = |s: &str| Id::from_hex(format, s).ok_or_else(invalid);
         let mut entry = None;
         let epoch = db.ready.store_epoch;
+        let store = db.ready.store_id;
         db.query("mirror", &[Arg::Value(Text(name))], |r| {
             let expected = match text(&r, 4)? {
                 "-" => None,
                 id => Some(parse(id)?),
             };
+            let binding = bytes::<32>(&r, 0)?;
+            let restore = (bytes::<16>(&r, 1)? != epoch).then(|| {
+                let mut hash = Sha256::new();
+                hash.update(b"td-forge mirror restore v1\0");
+                hash.update(&store);
+                hash.update(&epoch);
+                hash.update(&binding);
+                hash.update(name.as_bytes());
+                hash.finalize()
+            });
             entry = Some((
                 number(&r, 2)?,
                 Self {
-                    binding: bytes(&r, 0)?,
-                    restored: bytes::<16>(&r, 1)? != epoch,
+                    binding,
+                    restore,
                     confirmed: number(&r, 3)?,
                     attempt: number(&r, 5)?,
                     pending: "pending",
@@ -81,7 +92,7 @@ impl Mirror {
                         "sent" | "observed" => "pending",
                         "diverged" => "diverged",
                         "sending" => "sending",
-                        "retry" => "retry",
+                        "retry" | "uncertain" => "retry",
                         _ => return Err(invalid().into()),
                     });
                     Ok(())
@@ -115,7 +126,7 @@ impl Mirror {
     }
 
     fn show(&self, name: &str, mut out: impl Write) -> Result<(), Failure> {
-        let state = if self.restored {
+        let state = if self.restore.is_some() {
             "restore"
         } else if self.next.is_some() {
             self.pending
@@ -139,7 +150,11 @@ impl Mirror {
         } else {
             write!(out, "0 - - ")?;
         }
-        writeln!(out, "{} {}", self.attempt, Id::Sha256(self.binding))?;
+        write!(out, "{} {}", self.attempt, Id::Sha256(self.binding))?;
+        if let Some(token) = self.restore {
+            write!(out, " {}", Id::Sha256(token))?;
+        }
+        writeln!(out)?;
         Ok(out.flush()?)
     }
 }
@@ -185,6 +200,19 @@ pub(super) fn run(
         })?;
         return mirror.show(name, out);
     }
+    let bound = |args| {
+        let mut argv = Vec::new();
+        let binding = transport(args, |arg| {
+            td_alloc::push_in(admission, &mut argv, arg).map_err(|_| refs::Error::Allocation.into())
+        })?;
+        Ok::<_, Failure>((argv, binding))
+    };
+    if command == "resume-mirror" {
+        let raw = args.next().ok_or(Failure::Usage)?;
+        let token = checks::digest(arg(&raw)?)?;
+        let (argv, binding) = bound(args)?;
+        return send::resume(admission, path, name, &token, &argv, &binding);
+    }
     let (Some(ticket), Some(id)) = (args.next(), args.next()) else {
         return Err(Failure::Usage);
     };
@@ -197,10 +225,7 @@ pub(super) fn run(
     if command == "publish" {
         let raw = args.next().ok_or(Failure::Usage)?;
         let prior = previous_number(arg(&raw)?)?;
-        let mut argv = Vec::new();
-        let binding = transport(args, |arg| {
-            td_alloc::push_in(admission, &mut argv, arg).map_err(|_| refs::Error::Allocation.into())
-        })?;
+        let (argv, binding) = bound(args)?;
         return send::publish(
             admission,
             path,

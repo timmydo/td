@@ -569,3 +569,12 @@ command finish_delivery(name text(64), epoch bytes(16), n u64, ticket bytes(32),
     update deliveries set outcome = $outcome, observed = $observed
         where name = $name and attempt = $n;
 }
+
+command resume_mirror(name text(64), binding bytes(32), epoch bytes(16), previous u64,
+                      attempt u64) for forge {
+    require one mirrors where name = $name and binding = $binding and epoch != $epoch
+        and acknowledged = $previous and attempt = $attempt else stale;
+    update deliveries set outcome = 'uncertain'
+        where name = $name and attempt = $attempt and outcome = 'sending';
+    update mirrors set epoch = $epoch where name = $name;
+}
