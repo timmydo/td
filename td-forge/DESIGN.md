@@ -961,6 +961,12 @@ git clone --no-local --upload-pack="$forge upload-ref refs/heads/main" "file://$
 export TD_FORGE_RUN="$out/run"
 ```
 
+The restored epoch invalidates pending tickets and their approvals.
+Historical landings and evidence remain readable. Reprepare each
+pending selection, run its checks under the new context and approve
+again. Reconcile remote tips before resuming publication, since the
+backup can predate a successful push.
+
 Size the store for the data being restored. Physical backups and log
 archives cover only td-db. Recovery to a later commit also needs every
 pack registered up to that point.

@@ -835,3 +835,70 @@ fn recover_landing_log_from_generation_without_a_live_topic() {
     f.reject(&["landing-log", "repo", "x"]);
     check_full(&f.db, f.scratch.path(), &["landing-log", "repo"]);
 }
+
+#[test]
+#[ignore = "requires host Git"]
+fn restore_retains_landings_but_invalidates_pending_authority() {
+    let (mut f, base) = start("sha256", "topic");
+    let first = f.submit("one");
+    let pin = format!("3:{first}");
+    let p = prepare(&f, &pin, &base, &first, "0");
+    p.pass(&f, &pin, 0);
+    p.approve(&f, "1");
+    f.run(&p.land());
+    let second = f.submit("two");
+    let pin = format!("5:{second}");
+    let q = prepare(&f, &pin, &first, &second, "0");
+    q.pass(&f, &pin, 0);
+    q.approve(&f, "1");
+    let other = "refs/heads/work/pending";
+    f.run(&["fork-ref", "repo", MAIN, &first, other]);
+    let root = f.scratch.path();
+    let receive = format!(r#"--receive-pack="$TD_FORGE_TEST" receive-pack {other}"#);
+    let url = format!("file://{}/repo", root.display());
+    git_run(
+        root,
+        &["push", &receive, &url, &format!("HEAD:{other}")],
+        f.db.run(),
+    );
+    let other_pin = format!("7:{second}");
+    let pending = plan_on(&f, other, &other_pin, &first, &second, "0");
+    pending.pass_on(&f, other, &other_pin, 0);
+    assert_eq!(pending.status(&f), format!("pass 1 {EVIDENCE} 0 -\n"));
+    let records = |f: &Fixture| {
+        [
+            f.run(&["candidate-log", "repo", TOPIC, &pin]),
+            f.run(&["check-log", "repo", TOPIC, &pin, &q.context]),
+        ]
+    };
+    let old = records(&f);
+    let before = f.run(&["landing-log", "repo"]);
+    f.db.restore(f.scratch.path());
+    assert_eq!(before, f.run(&["landing-log", "repo"]));
+    assert_eq!(p.status(&f), format!("landed 1 {EVIDENCE} 1 {EVIDENCE}\n"));
+    assert_eq!(q.status(&f), format!("stale 1 {EVIDENCE} 1 {EVIDENCE}\n"));
+    assert_eq!(records(&f), old);
+    f.reject(&[
+        "approve",
+        "repo",
+        &pending.ticket,
+        &pending.tip,
+        "1",
+        EVIDENCE,
+    ]);
+    f.reject(&q.land());
+    f.reject(&["candidate-bundle", "repo", &q.ticket]);
+    f.run(&["fsck", "repo", MAIN, &first]);
+    let r = prepare(&f, &pin, &first, &second, "1");
+    assert_ne!(r.context, q.context);
+    assert_eq!(r.status(&f), "unchecked 0 - 0 -\n");
+    r.pass(&f, &pin, 0);
+    r.approve(&f, "1");
+    f.run(&r.land());
+    f.db.restart();
+    f.run(&["fsck", "repo", MAIN, &second]);
+    let log = f.run(&["landing-log", "repo"]);
+    assert!(log.starts_with(&before));
+    assert!(log.lines().last().unwrap().contains(&r.ticket));
+    assert_eq!(log.lines().count(), 2);
+}

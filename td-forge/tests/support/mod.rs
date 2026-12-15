@@ -92,6 +92,69 @@ impl Database {
         self.stop();
         self.thread = Some(Self::serve(self.store.join("db"), &self.run));
     }
+    // Rehearse a cold cutover in the disposable fixture. No cache files
+    // or live database handles cross the restore.
+    pub fn restore(&mut self, root: &Path) {
+        use std::os::unix::fs::DirBuilderExt;
+        use td_db_server::logical;
+        self.stop();
+        let backup = TempDir::new_in(self.store.path(), "backup").unwrap();
+        let export = backup.join("metadata.export");
+        let restored = self.store.join("db");
+        logical::export_store(&restored, &export, &mut |_| true).unwrap();
+        fs::rename(&restored, backup.join("original.db")).unwrap();
+        let repo = root.join("repo");
+        let prior = TempDir::new_in(root, "old").unwrap();
+        let original = prior.join("original");
+        let objects = super::repo_entry(root, "objects-");
+        let name = objects.file_name().unwrap();
+        fs::rename(&repo, &original).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&repo).unwrap();
+        let copy = repo.join(name);
+        let count =
+            logical::objects(&export, &original.join(name), Some(&copy), &mut |_| true).unwrap();
+        assert!(count > 0);
+        assert_eq!(
+            logical::objects(&export, &copy, None, &mut |_| true).unwrap(),
+            count
+        );
+        let size = 64 << 20;
+        logical::import(
+            &logical::ImportOptions {
+                input: &export,
+                store: &restored,
+                schema: None,
+                schema_path: None,
+                drop: "",
+                size,
+                log: file::default_log(size),
+            },
+            &mut |_| true,
+        )
+        .unwrap();
+        self.thread = Some(Self::serve(restored, &self.run));
+        let denied = std::process::Command::new(super::SERVER)
+            .env("TD_FORGE_RUN", self.run())
+            .current_dir(root)
+            .args(["show-ref", "repo"])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&denied.stderr);
+        assert!(
+            !denied.status.success() && denied.stdout.is_empty() && err.contains("Barrier"),
+            "{err}"
+        );
+        let mut stream = UnixStream::connect(self.run.join("admin/socket")).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let mut buf = vec![0; BUF];
+        assert!(matches!(
+            admin::call(&mut stream, Admin::SetBarrier, &[0], &mut buf, &mut |_| {}).unwrap(),
+            admin::Reply::Status(n) if admin::status(buf.get(..n).unwrap()).is_ok()
+        ));
+    }
+
     pub fn run(&self) -> &Path {
         self.run.path()
     }
