@@ -107,6 +107,7 @@ pub(crate) struct FnCtx {
     /// Parameters must be unique whatever the strictness: arrows and
     /// methods (UniqueFormalParameters).
     pub unique: bool,
+    pub non_simple: bool,
     pub loops: u32,
     pub breakables: u32,
     pub scope: u32,
@@ -186,6 +187,7 @@ impl Parser<'_, '_> {
             function: kind.is_some(),
             new_target,
             unique,
+            non_simple: false,
             loops: 0,
             breakables: 0,
             scope: u32::try_from(self.s.scopes.len()).map_err(|_| self.too_large())?,
@@ -492,6 +494,17 @@ impl Parser<'_, '_> {
         let Some(ctx) = self.s.fns.last_mut() else {
             return Err(self.internal());
         };
+        if ctx.non_simple {
+            return Err(ParseError {
+                kind: K::Unexpected,
+                span: self
+                    .s
+                    .params
+                    .get(ctx.params_base as usize)
+                    .map(|p| p.span)
+                    .unwrap_or_default(),
+            });
+        }
         if ctx.strict {
             return Ok(());
         }

@@ -299,8 +299,8 @@ fn arrow_functions() {
     assert_eq!(err("(a, b,) + 1"), K::Unexpected);
     assert_eq!(err("x => {} + 1"), K::Unexpected);
     assert_eq!(err("x => {}()"), K::Unexpected);
-    assert_eq!(err("(...a) => 1"), K::NotSupported(Feature::Spread));
-    assert_eq!(err("(a, ...b) => 1"), K::NotSupported(Feature::Spread));
+    tree("(...a) => 1");
+    tree("(a, ...b) => 1");
 }
 
 // §15.1, §15.2 Function declarations and expressions.
@@ -334,11 +334,8 @@ fn functions() {
         err("async function f() {}"),
         K::NotSupported(Feature::Async)
     );
-    assert_eq!(
-        err("function f(a = 1) {}"),
-        K::NotSupported(Feature::DefaultParameters)
-    );
-    assert_eq!(err("function f(...a) {}"), K::NotSupported(Feature::Spread));
+    tree("function f(a = 1) {}");
+    tree("function f(...a) {}");
     assert_eq!(
         err("function f([a]) {}"),
         K::NotSupported(Feature::Destructuring)

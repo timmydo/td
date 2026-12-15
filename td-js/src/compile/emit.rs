@@ -56,6 +56,9 @@ pub(crate) struct Unit {
     pub handlers: BudgetVec<Handler>,
     pub nregs: u32,
     pub nparams: u32,
+    pub length: u32,
+    pub rest: bool,
+    pub simple: bool,
     pub kind: CodeKind,
     pub strict: bool,
     pub arguments_reg: u32,
@@ -607,7 +610,7 @@ impl Emitter<'_> {
                 }
                 Ok(())
             }
-            BindKind::Let | BindKind::Const if !init => {
+            BindKind::Let | BindKind::Const | BindKind::Formal if !init => {
                 let t = self.temp()?;
                 self.load(b, atom, t)?;
                 self.next_reg = t;
@@ -681,7 +684,16 @@ impl Emitter<'_> {
             return Ok(());
         }
         let mode = match kind {
-            BindKind::Let | BindKind::LexFunction => 1,
+            BindKind::Let | BindKind::LexFunction | BindKind::Formal => 1,
+            BindKind::Arguments
+                if self
+                    .an
+                    .funcs
+                    .get(self.func as usize)
+                    .is_some_and(|r| r.param_scope == b.scope) =>
+            {
+                1
+            }
             BindKind::Const => 2,
             BindKind::FuncSelf => 3,
             _ => 0,
@@ -819,6 +831,7 @@ impl Emitter<'_> {
         let (fnode, ck, strict, scope, name_scope) =
             (rec.node, rec.kind, rec.strict, rec.scope, rec.name_scope);
         let uses_arguments = rec.uses_arguments;
+        let param_scope = rec.param_scope;
         self.unit = unit;
         self.func = f;
         self.strict = strict;
@@ -880,7 +893,69 @@ impl Emitter<'_> {
             }
         }
 
-        // The function scope's bindings.
+        if param_scope != NONE {
+            self.function_scope(param_scope, ck, uses_arguments)?;
+            for (i, &p) in self.ast.list(params).iter().enumerate() {
+                let r = REG_PARAMS + i as u32;
+                self.formal(p, r)?;
+                while let Some(item) = self.work.pop() {
+                    self.step(item)?;
+                }
+            }
+        }
+        self.function_scope(scope, ck, uses_arguments)?;
+
+        // Hoisted functions (§10.2.11 step 36), and a script's globals
+        // (§16.1.7).
+        if ck == CodeKind::Script {
+            self.global_declarations(scope)?;
+            let cr = self.temp()?;
+            self.op(Op::LoadUndef, &[cr])?;
+            self.completion = cr;
+        } else {
+            let mut at = self.scope_bindings(scope)?;
+            while at != NONE {
+                let b = self
+                    .an
+                    .bindings
+                    .get(at as usize)
+                    .ok_or(CompileError::Internal)?;
+                let (next, node) = (b.next, b.node);
+                if node != NONE {
+                    let t = self.temp()?;
+                    let k = self.child(NodeId(node))?;
+                    self.op(Op::MakeClosure, &[t, k])?;
+                    self.write(at, t)?;
+                    self.next_reg = t;
+                }
+                at = next;
+            }
+        }
+
+        let body_nodes = self.ast.list(body);
+        let concise = matches!(
+            kind(self.ast, fnode)?,
+            Kind::Function(fun) if fun.kind == FunctionKind::ArrowExpression
+        );
+        push(&mut self.work, W::End)?;
+        if concise {
+            let &[e] = body_nodes else {
+                return Err(CompileError::Internal);
+            };
+            let t = self.temp()?;
+            self.seq(&[W::Expr(e, t), Self::op3(Op::Return, &[t])])?;
+        } else {
+            for &n in body_nodes.iter().rev() {
+                push(&mut self.work, W::Stmt(n))?;
+            }
+        }
+        while let Some(item) = self.work.pop() {
+            self.step(item)?;
+        }
+        self.finish(unit, nparams, ck, strict, f)
+    }
+
+    fn function_scope(&mut self, scope: u32, ck: CodeKind, uses_arguments: bool) -> R<()> {
         let mut captured = 0u32;
         let mut at = self.scope_bindings(scope)?;
         while at != NONE {
@@ -967,54 +1042,24 @@ impl Emitter<'_> {
             }
         }
 
-        // Hoisted functions (§10.2.11 step 36), and a script's globals
-        // (§16.1.7).
-        if ck == CodeKind::Script {
-            self.global_declarations(scope)?;
-            let cr = self.temp()?;
-            self.op(Op::LoadUndef, &[cr])?;
-            self.completion = cr;
-        } else {
-            let mut at = self.scope_bindings(scope)?;
-            while at != NONE {
-                let b = self
-                    .an
-                    .bindings
-                    .get(at as usize)
-                    .ok_or(CompileError::Internal)?;
-                let (next, node) = (b.next, b.node);
-                if node != NONE {
-                    let t = self.temp()?;
-                    let k = self.child(NodeId(node))?;
-                    self.op(Op::MakeClosure, &[t, k])?;
-                    self.write(at, t)?;
-                    self.next_reg = t;
-                }
-                at = next;
+        let mut at = self.scope_bindings(scope)?;
+        while at != NONE {
+            let b = self
+                .an
+                .bindings
+                .get(at as usize)
+                .ok_or(CompileError::Internal)?;
+            let next = b.next;
+            if b.copy_from != NONE && b.node == NONE {
+                let from = b.copy_from;
+                let t = self.temp()?;
+                self.load(from, NONE, t)?;
+                self.write(at, t)?;
+                self.next_reg = t;
             }
+            at = next;
         }
-
-        let body_nodes = self.ast.list(body);
-        let concise = matches!(
-            kind(self.ast, fnode)?,
-            Kind::Function(fun) if fun.kind == FunctionKind::ArrowExpression
-        );
-        push(&mut self.work, W::End)?;
-        if concise {
-            let &[e] = body_nodes else {
-                return Err(CompileError::Internal);
-            };
-            let t = self.temp()?;
-            self.seq(&[W::Expr(e, t), Self::op3(Op::Return, &[t])])?;
-        } else {
-            for &n in body_nodes.iter().rev() {
-                push(&mut self.work, W::Stmt(n))?;
-            }
-        }
-        while let Some(item) = self.work.pop() {
-            self.step(item)?;
-        }
-        self.finish(unit, nparams, ck, strict, f)
+        Ok(())
     }
 
     fn global_declarations(&mut self, scope: u32) -> R<()> {
@@ -1188,6 +1233,19 @@ impl Emitter<'_> {
             .get(f as usize)
             .ok_or(CompileError::Internal)?
             .node;
+        let mut length = nparams;
+        let mut rest = false;
+        let mut simple = true;
+        if let Kind::Function(fun) = super::analyze::kind(self.ast, function)? {
+            for (i, &p) in self.ast.list(fun.params).iter().enumerate() {
+                let item = super::analyze::kind(self.ast, p)?;
+                simple &= matches!(item, Kind::Identifier(_));
+                rest |= matches!(item, Kind::Spread { .. });
+                if matches!(item, Kind::Assign { .. } | Kind::Spread { .. }) {
+                    length = length.min(i as u32);
+                }
+            }
+        }
         let u = Unit {
             span: self.ast.node(function).ok_or(CompileError::Internal)?.span,
             ops: core::mem::replace(&mut self.ops, BudgetVec::new(self.budget).map_err(oom)?),
@@ -1204,6 +1262,9 @@ impl Emitter<'_> {
             ),
             nregs: self.max_reg,
             nparams,
+            length,
+            rest,
+            simple,
             kind,
             strict,
             arguments_reg: self.arguments_reg,

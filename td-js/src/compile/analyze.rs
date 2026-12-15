@@ -23,6 +23,8 @@ pub(crate) enum BindKind {
     Let,
     Const,
     Param,
+    /// A parameter initialized by the prologue, in the TDZ until then.
+    Formal,
     /// A function declared at its function's top level: a `var` the
     /// prologue initializes.
     Function,
@@ -45,7 +47,7 @@ pub(crate) enum BindKind {
 impl BindKind {
     /// Whether a read checks the TDZ.
     pub(crate) fn lexical(self) -> bool {
-        matches!(self, BindKind::Let | BindKind::Const)
+        matches!(self, BindKind::Let | BindKind::Const | BindKind::Formal)
     }
 }
 
@@ -62,6 +64,8 @@ pub(crate) struct Binding {
     pub annexb: u32,
     /// A parameter's position, the last when a name repeats.
     pub pos: u32,
+    /// A body var shadowing an outer parameter copies its initial value.
+    pub copy_from: u32,
     /// Whether a lexical binding is `const`.
     pub konst: bool,
     /// A script-level `var` only sloppy block functions declare (B.3.2.2).
@@ -80,6 +84,7 @@ pub(crate) struct FuncRec {
     pub strict: bool,
     pub scope: u32,
     pub name_scope: u32,
+    pub param_scope: u32,
     pub this_b: u32,
     pub new_target_b: u32,
     pub arguments_b: u32,
@@ -102,6 +107,7 @@ pub(crate) struct Analysis {
 #[derive(Clone, Copy)]
 enum Item {
     Visit(NodeId),
+    EnterBody(u32),
     /// A `switch`'s cases, in the scope they share.
     Cases(NodeId),
     ExitScope(u32),
@@ -145,7 +151,11 @@ fn push_children(ast: &Ast, node: NodeId, stack: &mut BudgetVec<Item>) -> R<()> 
     let mut kids = [None; 4];
     let mut list = crate::ast::List::default();
     match kind(ast, node)? {
-        Kind::Expression(e) | Kind::Throw(e) | Kind::Paren(e) | Kind::Chain(e) => kids[0] = Some(e),
+        Kind::Spread { argument: e, .. }
+        | Kind::Expression(e)
+        | Kind::Throw(e)
+        | Kind::Paren(e)
+        | Kind::Chain(e) => kids[0] = Some(e),
         Kind::Return(e) => kids[0] = e,
         Kind::If {
             test,
@@ -244,6 +254,7 @@ impl Declarer<'_> {
                 node: NONE,
                 annexb: NONE,
                 pos: 0,
+                copy_from: NONE,
                 konst: false,
                 annex: false,
             },
@@ -263,7 +274,7 @@ impl Declarer<'_> {
             return Ok(None);
         }
         let scope = get(&self.a.bindings, b)?.scope;
-        Ok((get(&self.a.scopes, scope)?.func == self.cur_func).then_some(b))
+        Ok((scope == self.func()?.scope).then_some(b))
     }
 
     fn declare_var(&mut self, atom: u32, kind: BindKind) -> R<u32> {
@@ -279,6 +290,15 @@ impl Declarer<'_> {
         let b = self.bind(scope, atom, kind)?;
         let slot = get_mut(&mut self.var_map, atom)?;
         let old = core::mem::replace(slot, b);
+        if old != NONE
+            && kind == BindKind::Var
+            && get(&self.a.bindings, old)?.scope == self.func()?.param_scope
+        {
+            get_mut(&mut self.a.bindings, b)?.copy_from = old;
+            if get(&self.a.bindings, old)?.kind == BindKind::Arguments {
+                get_mut(&mut self.a.funcs, self.cur_func)?.uses_arguments = true;
+            }
+        }
         push(&mut self.var_undo, (atom, old))?;
         Ok(b)
     }
@@ -328,14 +348,21 @@ impl Declarer<'_> {
     /// B.3.2.1: a sloppy block function also sets a function-level `var`
     /// when a `var` of its name would raise no early error there.
     fn settle_annexb(&mut self, from: usize) -> R<()> {
-        let fscope = self.func()?.scope;
+        let func = self.func()?;
+        let outer = if func.param_scope != NONE {
+            func.param_scope
+        } else {
+            func.scope
+        };
         let mut i = from;
         while let Some(&b) = self.annexb.get(i) {
             i += 1;
             let binding = get(&self.a.bindings, b)?;
             let (atom, mut scope) = (binding.atom, binding.scope);
             let mut clash = false;
-            // Every scope out to the function's, the block's own aside.
+            let fresh = self.var_of(atom)?.is_none();
+            // Include the parameter environment even when a declaration
+            // in the body shadows a parameter. Skip the block itself.
             let mut first = true;
             loop {
                 if !first {
@@ -344,14 +371,16 @@ impl Declarer<'_> {
                         let other = get(&self.a.bindings, at)?;
                         if other.atom == atom
                             && at != b
-                            && matches!(
+                            && (matches!(
                                 other.kind,
                                 BindKind::Let
                                     | BindKind::Const
                                     | BindKind::LexFunction
                                     | BindKind::GlobalLex
                                     | BindKind::Param
-                            )
+                                    | BindKind::Formal
+                            ) || other.kind == BindKind::Arguments
+                                && (fresh || other.scope == self.func()?.scope))
                         {
                             clash = true;
                         }
@@ -359,13 +388,12 @@ impl Declarer<'_> {
                     }
                 }
                 first = false;
-                if clash || scope == fscope {
+                if clash || scope == outer {
                     break;
                 }
                 scope = self.parent_of(scope)?;
             }
             if !clash {
-                let fresh = self.var_of(atom)?.is_none();
                 let v = self.declare_var(atom, BindKind::Var)?;
                 let binding = get_mut(&mut self.a.bindings, v)?;
                 // B.3.2.2: a script's var only a block function made is
@@ -425,6 +453,7 @@ impl Declarer<'_> {
         }
         while let Some(item) = stack.pop() {
             match item {
+                Item::EnterBody(scope) => self.cur_scope = scope,
                 Item::ExitScope(prev) => self.cur_scope = prev,
                 Item::ExitFunc { func, scope, undo } => {
                     self.cur_func = func;
@@ -478,6 +507,7 @@ impl Declarer<'_> {
                 strict,
                 scope: NONE,
                 name_scope: NONE,
+                param_scope: NONE,
                 this_b: NONE,
                 new_target_b: NONE,
                 arguments_b: NONE,
@@ -544,16 +574,32 @@ impl Declarer<'_> {
                 let s = self.open()?;
                 get_mut(&mut self.a.funcs, f)?.scope = s;
                 self.cur_scope = s;
+                let split = ast
+                    .list(fun.params)
+                    .iter()
+                    .any(|&p| matches!(ast.node(p).map(|n| n.kind), Some(Kind::Assign { .. })));
                 let mut has_arguments_param = false;
                 for (i, &p) in ast.list(fun.params).iter().enumerate() {
-                    let Kind::Identifier(atom) = kind(ast, p)? else {
+                    let target = match kind(ast, p)? {
+                        Kind::Assign { target, .. } => target,
+                        Kind::Spread { argument, .. } => argument,
+                        _ => p,
+                    };
+                    let Kind::Identifier(atom) = kind(ast, target)? else {
                         return Err(CompileError::Internal);
                     };
                     has_arguments_param |= atom.0 == self.a.arguments_atom;
-                    let b = self.declare_var(atom.0, BindKind::Param)?;
+                    let b = self.declare_var(
+                        atom.0,
+                        if split {
+                            BindKind::Formal
+                        } else {
+                            BindKind::Param
+                        },
+                    )?;
                     let binding = get_mut(&mut self.a.bindings, b)?;
                     binding.pos = u32::try_from(i).map_err(|_| CompileError::TooLarge)?;
-                    *get_mut(&mut self.a.node_ref, p.0)? = b;
+                    *get_mut(&mut self.a.node_ref, target.0)? = b;
                 }
                 if ck != CodeKind::Arrow {
                     if !has_arguments_param && self.a.arguments_atom != NONE {
@@ -568,6 +614,16 @@ impl Declarer<'_> {
                 }
                 for &n in ast.list(fun.body).iter().rev() {
                     push(stack, Item::Visit(n))?;
+                }
+                if split {
+                    let body = self.open()?;
+                    let rec = get_mut(&mut self.a.funcs, f)?;
+                    rec.param_scope = s;
+                    rec.scope = body;
+                    push(stack, Item::EnterBody(body))?;
+                    for &p in ast.list(fun.params).iter().rev() {
+                        push(stack, Item::Visit(p))?;
+                    }
                 }
             }
             Kind::Declaration {
@@ -743,6 +799,7 @@ fn resolve(
     };
     while let Some(item) = stack.pop() {
         match item {
+            Item::EnterBody(s) => enter(a, s, &mut current, &mut undo)?,
             Item::ExitScope(m) => leave(m, &mut current, &mut undo)?,
             Item::ExitFunc { func, undo: m, .. } => {
                 leave(m, &mut current, &mut undo)?;
@@ -811,9 +868,17 @@ fn resolve(
                     if ns != NONE {
                         enter(a, ns, &mut current, &mut undo)?;
                     }
-                    enter(a, s, &mut current, &mut undo)?;
                     for &n in ast.list(fun.body).iter().rev() {
                         push(stack, Item::Visit(n))?;
+                    }
+                    if rec.param_scope != NONE {
+                        enter(a, rec.param_scope, &mut current, &mut undo)?;
+                        push(stack, Item::EnterBody(s))?;
+                        for &p in ast.list(fun.params).iter().rev() {
+                            push(stack, Item::Visit(p))?;
+                        }
+                    } else {
+                        enter(a, s, &mut current, &mut undo)?;
                     }
                 }
                 Kind::Declaration { declarators, .. } => {

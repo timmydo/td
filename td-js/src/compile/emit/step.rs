@@ -969,6 +969,31 @@ impl Emitter<'_> {
         Ok(W::Store { b, atom, src, init })
     }
 
+    pub(super) fn formal(&mut self, p: NodeId, r: u32) -> R<()> {
+        let target = match kind(self.ast, p)? {
+            Kind::Assign { target, value, .. } => {
+                if let Kind::Identifier(atom) = kind(self.ast, target)? {
+                    self.hint(value, 0, NameSrc::Atom(atom.0))?;
+                }
+                let after = self.label()?;
+                self.op(Op::JumpIfDefined, &[r, after])?;
+                self.add(W::Expr(value, r))?;
+                self.add(W::Bind(after))?;
+                target
+            }
+            Kind::Spread { argument, .. } => argument,
+            _ => p,
+        };
+        let b = self.node_ref(target)?;
+        self.add(W::Store {
+            b,
+            atom: NONE,
+            src: r,
+            init: true,
+        })?;
+        self.flush()
+    }
+
     fn declarator(&mut self, d: NodeId, dk: DeclKind) -> R<()> {
         let Kind::Declarator { name, init } = kind(self.ast, d)? else {
             return Err(CompileError::Internal);

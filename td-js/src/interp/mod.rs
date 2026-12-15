@@ -728,6 +728,9 @@ impl Engine {
             handlers,
             nregs: unit.nregs,
             nparams: unit.nparams,
+            length: unit.length,
+            rest: unit.rest,
+            simple: unit.simple,
             kind: unit.kind,
             strict: unit.strict,
             arguments_reg: unit.arguments_reg,
@@ -1239,14 +1242,37 @@ impl Engine {
             }
         }
         self.grow_registers(base, code.nregs)?;
+        let at = off(base, REG_PARAMS)?;
         let arguments = if code.arguments_reg != NO_REG {
-            Some(self.make_arguments(host, off(base, REG_PARAMS)?, argc, callee, code.strict)?)
+            Some(self.make_arguments(host, at, argc, callee, code.strict || !code.simple)?)
+        } else {
+            None
+        };
+        let rest = if code.rest {
+            let first = code.nparams.checked_sub(1).ok_or_else(fault)?;
+            let array = self.rooted(|e| {
+                if let Some(args) = arguments {
+                    e.tpush(args.into())?;
+                }
+                let arr = e.new_array()?;
+                e.tpush(arr.into())?;
+                for i in first..argc {
+                    e.charge(host, 1)?;
+                    let v = e.abs(off(at, i)?)?;
+                    e.array_append(arr, v)?;
+                }
+                Ok(arr)
+            })?;
+            Some((first, array))
         } else {
             None
         };
         let given = argc.min(code.nparams);
         for r in REG_PARAMS.saturating_add(given)..code.nregs {
             self.set_abs(off(base, r)?, Value::UNDEFINED)?;
+        }
+        if let Some((first, arr)) = rest {
+            self.set_abs(off(at, first)?, arr.into())?;
         }
         if let Some(a) = arguments {
             self.set_abs(off(base, code.arguments_reg)?, a.into())?;
@@ -1828,6 +1854,11 @@ impl Engine {
                     self.frame_mut()?.pc = a(1)?;
                 }
             }
+            Op::JumpIfDefined => {
+                if !self.reg(base, a(0)?)?.is_undefined() {
+                    self.frame_mut()?.pc = a(1)?;
+                }
+            }
             Op::JumpIfNullish | Op::JumpIfNotNullish => {
                 let v = self.reg(base, a(0)?)?;
                 let nullish = v.is_undefined() || v.is_null();
@@ -2066,7 +2097,7 @@ impl Engine {
     /// §10.2.10).
     fn make_closure(&mut self, base: u32, dst: u32, child: ObjRef) -> X<()> {
         let (kind, nparams, name) = match self.heap.class(child)? {
-            Class::Code(c) => (c.kind, c.nparams, c.name),
+            Class::Code(c) => (c.kind, c.length, c.name),
             _ => return Err(fault()),
         };
         let env = self.frame()?.env;

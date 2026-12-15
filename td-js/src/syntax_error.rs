@@ -121,9 +121,8 @@ pub enum Feature {
     Generators,
     Async,
     Destructuring,
-    /// Spread elements and arguments, rest parameters.
+    /// Spread elements and arguments.
     Spread,
-    DefaultParameters,
     Modules,
     Super,
     /// The `with` statement.
@@ -142,8 +141,7 @@ impl Feature {
             Feature::Generators => "generators are not supported yet",
             Feature::Async => "async functions are not supported yet",
             Feature::Destructuring => "destructuring is not supported yet",
-            Feature::Spread => "spread and rest syntax are not supported yet",
-            Feature::DefaultParameters => "default parameters are not supported yet",
+            Feature::Spread => "spread elements and arguments are not supported yet",
             Feature::Modules => "modules are not supported yet",
             Feature::Super => "super is not supported yet",
             Feature::With => "with statements are not supported yet",

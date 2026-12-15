@@ -165,6 +165,11 @@ pub enum Kind {
     /// Elements, a `Hole` for each elision.
     Array(List),
     Hole,
+    /// A spread element, or a rest binding in a pattern.
+    Spread {
+        argument: NodeId,
+        comma: bool,
+    },
     /// `Property` nodes.
     Object(List),
     /// A PropertyDefinition: its key is a `Name`, `String`, `Number` or
@@ -236,7 +241,7 @@ pub enum Kind {
 pub struct Function {
     pub kind: FunctionKind,
     pub name: Option<Atom>,
-    /// `Identifier` nodes, the parameters' bindings.
+    /// Formal parameters, including initializers and a final rest binding.
     pub params: List,
     /// The body's statements; an arrow's concise body is one expression.
     pub body: List,

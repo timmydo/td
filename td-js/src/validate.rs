@@ -160,6 +160,12 @@ fn validate(program: &Program, index: usize, budget: &Budget) -> V<()> {
     if nregs > MAX_REGISTERS || nregs < REG_PARAMS.saturating_add(unit.nparams) {
         return Err(Invalid::Bounds("registers"));
     }
+    if unit.length > unit.nparams
+        || (unit.rest && unit.length == unit.nparams)
+        || (unit.simple && unit.length != unit.nparams)
+    {
+        return Err(Invalid::Bounds("formal parameters"));
+    }
     // Past the callee, `this` and new.target, which the call writes and
     // whose callee keeps the frame's code alive while it is pushed.
     if unit.arguments_reg != NO_REG

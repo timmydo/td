@@ -264,10 +264,7 @@ fn arrow_parameters() {
     assert_eq!(err("a.b => 1"), K::InvalidArrowParameters);
     assert_eq!(err("(a)(b) => 1"), K::InvalidArrowParameters);
     assert_eq!(err("new () => 1"), K::InvalidArrowParameters);
-    assert_eq!(
-        err("(a = 1) => 1"),
-        K::NotSupported(Feature::DefaultParameters)
-    );
+    ok("(a = 1) => 1");
     assert_eq!(err("({a}) => 1"), K::NotSupported(Feature::Destructuring));
     assert_eq!(err("([a]) => 1"), K::NotSupported(Feature::Destructuring));
     assert_eq!(
@@ -424,10 +421,7 @@ fn object_literal_errors() {
     ] {
         assert_eq!(err(src), K::AccessorParameters, "{src}");
     }
-    assert_eq!(
-        err("({set a(x = 1) {}})"),
-        K::NotSupported(Feature::DefaultParameters)
-    );
+    ok("({set a(x = 1) {}})");
     ok("({get a() {}, set a(x) {}})");
 }
 
@@ -712,7 +706,6 @@ fn refusals_name_their_feature() {
         ("for await (a of b);", Feature::Async),
         ("f(...a)", Feature::Spread),
         ("[...a]", Feature::Spread),
-        ("function f(a = 1) {}", Feature::DefaultParameters),
         ("var [a] = b;", Feature::Destructuring),
         ("import('a')", Feature::Modules),
         ("super.a", Feature::Super),
@@ -830,7 +823,6 @@ fn every_error_has_a_message() {
         Feature::Async,
         Feature::Destructuring,
         Feature::Spread,
-        Feature::DefaultParameters,
         Feature::Modules,
         Feature::Super,
         Feature::With,
@@ -874,4 +866,44 @@ fn error_spans() {
     let e = parse("a +").err().unwrap();
     assert_eq!(e.kind, K::UnexpectedEnd);
     assert_eq!(e.span.start, 3);
+}
+
+// §15.1, §15.2, §15.3. Only simple lists permit duplicates or strict directives.
+#[test]
+fn formal_parameter_errors() {
+    for src in [
+        "function f(x,x=1){}",
+        "function f(x=1,x){}",
+        "function f(x,...x){}",
+    ] {
+        assert_eq!(err(src), K::DuplicateParameter, "{src}");
+    }
+    for src in [
+        "(x,...a)",
+        "function f(...x, y){}",
+        "function f(...x,){}",
+        "function f(x=1){'use strict'}",
+        "'use strict'; (a=1)=>{'use strict'}",
+        "function f(...a=1){}",
+        "function f(async x){}",
+        "function f(async ()=>1){}",
+        "function f((class {})){}",
+        "function f(a+=class {}){}",
+        "function f(x=>{let a;let a;}){}",
+    ] {
+        assert_eq!(err(src), K::Unexpected, "{src}");
+    }
+    for src in [
+        "(...class {})=>0",
+        "(...super.x)=>0",
+        "(...import('x'))=>0",
+        "function f(...class {}){}",
+        "function f(...super.x){}",
+        "function f(...import('x')){}",
+    ] {
+        assert_eq!(err(src), K::ReservedWord, "{src}");
+    }
+    for src in ["(...a,)=>0", "(...a=b)=>0", "(...async ()=>1)=>0"] {
+        assert_eq!(err(src), K::InvalidArrowParameters, "{src}");
+    }
 }

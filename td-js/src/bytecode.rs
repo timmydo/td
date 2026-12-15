@@ -165,6 +165,7 @@ opcodes! {
     Jump = [Jump],
     JumpIfTrue = [Reg, Jump],
     JumpIfFalse = [Reg, Jump],
+    JumpIfDefined = [Reg, Jump],
     JumpIfNullish = [Reg, Jump],
     JumpIfNotNullish = [Reg, Jump],
     /// Jumps when the register holds exactly this integer.
@@ -269,6 +270,9 @@ pub struct Code {
     pub handlers: BudgetVec<Handler>,
     pub nregs: u32,
     pub nparams: u32,
+    pub length: u32,
+    pub rest: bool,
+    pub simple: bool,
     pub kind: CodeKind,
     pub strict: bool,
     /// Where the call puts the `arguments` object, or `NO_REG`.

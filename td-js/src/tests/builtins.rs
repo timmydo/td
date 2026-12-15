@@ -1098,3 +1098,24 @@ fn iterator_collection() {
         ),
     ]);
 }
+
+// §10.2.11 and §15.1. Parameters initialize left to right, before
+// body declarations, with their own environment for expressions.
+#[test]
+fn formal_parameters() {
+    cases(&[
+        ("function f(a=1){function arguments(){return 1}{function arguments(){return 2}}return arguments()}function g(a=1){var arguments;{function arguments(){return 3}}return arguments()}print(f(),g())","2 3\n"),
+        ("print(Object.getOwnPropertyDescriptor({set x(v=1){}},'x').set.length)", "0\n"),
+        ("function f(a=1){function a(){return 'top'}{function a(){return 'block'}}return a()}print(f())","top\n"),
+        ("function f(){function arguments(){return 1}{function arguments(){return 2}}return arguments()}print(f(),(()=>{{function arguments(){return 3}}return arguments()})())","2 3\n"),
+        ("function f(p=eval('var arguments')){} try{ f() }catch(e){print(e.name)}; function g(a=1){ {function a(){}} print(a) } g()", "SyntaxError\n1\n"),
+        ("function f(a,b=a+1,c=b,...r){print(a,b,c,r,r.length,arguments.length)} f(2); f(3,null,1,4,5); print(f.length)", "2 3 3  0 1\n3 null 1 4,5 2 5\n1\n"),
+        ("var x=7; function f(a=()=>x,b=3,c=()=>b){var x=1,b; print(a(),b); b=8; print(c(),b)} f()", "7 3\n3 8\n"),
+        ("function f(a=arguments[1],b,...r){b=9;print(a,b,arguments[1],r[0]);try{arguments.callee}catch(e){print(e.name)}} f(undefined,4,5)", "4 9 4 5\nTypeError\n"),
+        ("function f(a=()=>b,b=3){return a} print(f()()); print(((a=6,...b)=>a+b.length)(undefined,1,2))","3\n8\n"),
+        ("function f(a=a){ } try{f()}catch(e){print(e.name)}; try{((a=b,b=1)=>a)()}catch(e){print(e.name)}", "ReferenceError\nReferenceError\n"),
+        ("var o={m(a=this.x){return a},x:5};print(o.m(),new Function('x=1','...r','return x+r.length')(undefined,1,2));print(((x=()=>1)=>x.name)())", "5 3\nx\n"),
+        ("function f(x=2,g=()=>x){var x; x=5; print(eval('x'),g())} f()", "5 2\n"),
+        ("function f(a,b,...c){print(b,c.length,arguments.length)} for(let n=0;n<2;n++) { f(1) }", "undefined 0 1\nundefined 0 1\n"),
+    ]);
+}

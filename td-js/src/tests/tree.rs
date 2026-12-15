@@ -181,6 +181,7 @@ pub(crate) fn dump(p: &Parsed, id: NodeId) -> String {
         }
         Kind::TaggedTemplate { tag, quasi } => format!("(tag {} {})", dump(p, tag), dump(p, quasi)),
         Kind::Array(l) => format!("(array{})", items(p, l)),
+        Kind::Spread { argument, .. } => format!("(... {})", dump(p, argument)),
         Kind::Hole => "hole".into(),
         Kind::Object(l) => format!("(object{})", items(p, l)),
         Kind::Property {
@@ -528,6 +529,10 @@ fn expr(p: &Parsed, id: NodeId, out: &mut String) {
     let node = p.ast.node(id).unwrap();
     match node.kind {
         Kind::Identifier(a) | Kind::Name(a) => out.push_str(&atom(p, a)),
+        Kind::Spread { argument, .. } => {
+            out.push_str("...");
+            expr(p, argument, out);
+        }
         Kind::This => out.push_str("this"),
         Kind::Null => out.push_str("null"),
         Kind::Boolean(b) => out.push_str(if b { "true" } else { "false" }),
@@ -752,7 +757,9 @@ pub(crate) fn same(a: &Parsed, x: NodeId, b: &Parsed, y: NodeId) -> bool {
             s == t && lists(l, m)
         }
         (K::Expression(x), K::Expression(y)) | (K::Throw(x), K::Throw(y)) => same(a, x, b, y),
-        (K::Paren(x), K::Paren(y)) | (K::Chain(x), K::Chain(y)) => same(a, x, b, y),
+        (K::Spread { argument: x, .. }, K::Spread { argument: y, .. })
+        | (K::Paren(x), K::Paren(y))
+        | (K::Chain(x), K::Chain(y)) => same(a, x, b, y),
         (
             K::Declaration {
                 kind: k,

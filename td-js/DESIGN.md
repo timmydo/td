@@ -160,7 +160,8 @@ The parser takes a Script (§16.1) of the core subset and gives a syntax
 tree: every statement of §14 but `for await` and `with`;
 function declarations and expressions, arrow functions with either
 body, and methods, getters and setters in object literals, each with
-plain identifier parameters and an optional trailing comma; `var`,
+identifier parameters, defaults and rest parameters, and a trailing
+comma where allowed; `var`,
 `let` and `const`; template literals, tagged or not; array literals
 with holes; object literals with identifier, string, numeric, BigInt
 and computed keys and shorthand properties; every operator of §13 at
@@ -230,8 +231,9 @@ strict code's reserved words, `eval` and `arguments` bound or assigned,
 `delete` of a name, `with`, legacy octal literals and escapes (a
 "use strict" directive refusing one in an earlier directive, and a
 function's name and parameters judged again when its own body is
-strict); duplicate parameters where strict code, an arrow or a method
-forbids them;
+strict); duplicate parameters in strict code, arrows, methods and
+non-simple parameter lists, and strict directives with non-simple
+parameters;
 redeclarations against §14.2.1, §14.12.1, §14.15.1, §15.2.1 and §16.1.1,
 `let` as a lexical name and `const` without an initializer; assignment,
 update, `for`-`in` and `for`-`of` targets; arrow parameters through
@@ -256,7 +258,7 @@ To come, each with the stage that parses it, refused until then as
 "not supported yet" with its span (`Feature`): classes, `super` and
 private names; generators; async functions and arrows, and `for
 await`; destructuring patterns and an object literal's `a = b`; spread
-elements and arguments and rest parameters; default parameters;
+elements and arguments;
 modules, `import()` and `import.meta`; the `with`
 statement in sloppy code; and Annex B's syntax: function declarations
 labelled or as an `if` statement's branch, duplicate function
@@ -551,6 +553,13 @@ declaration, then `var`s as declared);
 the names `var`s bound are the global record's [[VarNames]], a hidden
 object's keys, so a later script's `let` of one is refused even where
 the property stayed configurable.
+
+Parameter expressions run in a separate scope before the body scope
+opens. Parameters initialize left to right from the incoming registers,
+with later bindings still in their temporal dead zone. A body `var`
+sharing a parameter's name starts with its value (§10.2.11). A rest
+parameter gets a fresh array of the remaining actual arguments. The
+function's `length` stops before the first default or rest parameter.
 Sloppy block functions also set a function-level `var` where B.3.2.1
 admits one; a script's such `var`, unless a real `var` shares its name,
 is declared and set only when no other script's lexical binding has
@@ -756,7 +765,8 @@ As built:
   `@@hasInstance`, the intrinsic `Function.prototype[@@hasInstance]`
   followed inline so a chain of bound functions is a loop.
 - An arguments object is of its own class (`[object Arguments]`), its
-  `callee` the function in sloppy code and %ThrowTypeError% in strict.
+  `callee` the function in sloppy code with simple parameters and
+  %ThrowTypeError% otherwise.
 
 Dynamic compilation (§19.2.1, §20.2.1) asks the host's
 `allow_compile_strings` before compiling. A refusal throws EvalError.

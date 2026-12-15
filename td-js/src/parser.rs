@@ -445,6 +445,18 @@ pub(crate) enum Frame {
         base: u32,
         tagged: bool,
     },
+    Spread {
+        start: u32,
+    },
+    Formal {
+        rest: Option<u32>,
+    },
+    Param {
+        start: u32,
+        base: u32,
+        kind: FunctionKind,
+        name: Option<Atom>,
+    },
     FnBody {
         start: u32,
         kind: FunctionKind,
@@ -582,6 +594,7 @@ impl Frame {
                 | Frame::PropKey { .. }
                 | Frame::PropValue { .. }
                 | Frame::Template { .. }
+                | Frame::Param { .. }
                 | Frame::FnBody { .. }
                 | Frame::ArrowConcise { .. }
                 | Frame::BlockEnd { .. }
@@ -765,7 +778,11 @@ impl Parser<'_, '_> {
                     no_in,
                     cover,
                 })?;
-                Ok(Step::Start(Want::Assign { no_in }))
+                if cover {
+                    self.cover_item(no_in)
+                } else {
+                    Ok(Step::Start(Want::Assign { no_in }))
+                }
             }
             Want::Assign { no_in } => {
                 let start = self.peek(REGEXP)?.span.start;
@@ -859,6 +876,56 @@ impl Parser<'_, '_> {
                     start,
                 )?;
                 self.suffix_loop(Suffix { node, ..s })
+            }
+            Frame::Spread { start } => {
+                let comma = is_punct(&self.peek(DIV)?, Punct::Comma);
+                self.done(
+                    Kind::Spread {
+                        argument: value,
+                        comma,
+                    },
+                    start,
+                )
+            }
+            Frame::Formal { rest } => {
+                let next = self.peek(DIV)?;
+                if let Some(start) = rest {
+                    if !is_punct(&next, Punct::RParen) {
+                        return Err(self.unexpected(&next));
+                    }
+                    return self.done(
+                        Kind::Spread {
+                            argument: value,
+                            comma: false,
+                        },
+                        start,
+                    );
+                }
+                if is_punct(&next, Punct::Eq) {
+                    self.bump();
+                    self.push_frame(Frame::AssignRhs {
+                        start: self.span_of(value).start,
+                        op: AssignOp::Assign,
+                        target: value,
+                    })?;
+                    return Ok(Step::Start(Want::Assign { no_in: false }));
+                }
+                Ok(Step::Return(Ret::Node(value)))
+            }
+            Frame::Param {
+                start,
+                base,
+                kind,
+                name,
+            } => {
+                self.s.stack.try_push(value)?;
+                let next = self.peek(DIV)?;
+                if is_punct(&next, Punct::Comma) {
+                    self.bump();
+                    self.parameters(start, base, kind, name, true)
+                } else {
+                    self.parameters(start, base, kind, name, false)
+                }
             }
             Frame::Paren { start } => self.resume_paren(start, value),
             Frame::Array { start, base } => {
@@ -1532,13 +1599,14 @@ impl Parser<'_, '_> {
     ) -> R<Step> {
         self.s.stack.try_push(value)?;
         let t = self.peek(DIV)?;
+        let rest = cover && matches!(self.kind(value), Some(Kind::Spread { .. }));
+        if rest && !is_punct(&t, Punct::RParen) {
+            return Self::fail(K::InvalidArrowParameters, t.span);
+        }
         if is_punct(&t, Punct::Comma) {
             self.bump();
             let next = self.peek(REGEXP)?;
             let finish = cover && is_punct(&next, Punct::RParen);
-            if cover && is_punct(&next, Punct::Ellipsis) {
-                return Err(Self::not_supported(Feature::Spread, next.span));
-            }
             if !finish {
                 self.push_frame(Frame::Seq {
                     start,
@@ -1546,8 +1614,15 @@ impl Parser<'_, '_> {
                     no_in,
                     cover,
                 })?;
-                return Ok(Step::Start(Want::Assign { no_in }));
+                return if cover {
+                    self.cover_item(no_in)
+                } else {
+                    Ok(Step::Start(Want::Assign { no_in }))
+                };
             }
+            self.trailing_comma = true;
+        }
+        if rest {
             self.trailing_comma = true;
         }
         if self.s.stack.len() == base as usize + 1 {
@@ -1725,17 +1800,7 @@ impl Parser<'_, '_> {
         self.bump();
         let params = self.finish_list(base)?;
         self.enter_function(Some(FunctionKind::Arrow), None)?;
-        for i in 0..params.len {
-            let item = self.list_item(params, i)?;
-            let Some(Kind::Identifier(atom)) = self.kind(item) else {
-                return Err(self.internal());
-            };
-            let span = self.span_of(item);
-            if self.strict() {
-                self.check_strict_binding(atom, span)?;
-            }
-            self.declare_param(atom, span)?;
-        }
+        self.declare_parameters(params)?;
         let t = self.peek(REGEXP)?;
         if is_punct(&t, Punct::LBrace) {
             self.bump();
@@ -1753,31 +1818,60 @@ impl Parser<'_, '_> {
     }
 
     fn arrow_param(&mut self, item: NodeId) -> R<()> {
-        let span = self.span_of(item);
-        match self.kind(item) {
-            Some(Kind::Identifier(_)) => {
-                self.s.stack.try_push(item)?;
-                Ok(())
-            }
-            Some(Kind::Assign {
-                op: AssignOp::Assign,
-                target,
-                ..
-            }) => Err(match self.kind(target) {
-                Some(Kind::Identifier(_)) => Self::not_supported(Feature::DefaultParameters, span),
-                Some(Kind::Object(_) | Kind::Array(_)) => {
-                    Self::not_supported(Feature::Destructuring, span)
-                }
-                _ => ParseError {
-                    kind: K::InvalidArrowParameters,
-                    span,
-                },
-            }),
-            Some(Kind::Object(_) | Kind::Array(_)) => {
-                Err(Self::not_supported(Feature::Destructuring, span))
-            }
-            _ => Self::fail(K::InvalidArrowParameters, span),
+        self.s.stack.try_push(item)?;
+        Ok(())
+    }
+
+    fn cover_item(&mut self, no_in: bool) -> R<Step> {
+        let t = self.peek(REGEXP)?;
+        if is_punct(&t, Punct::Ellipsis) {
+            self.bump();
+            self.push_frame(Frame::Spread {
+                start: t.span.start,
+            })?;
+            let token = self.peek(REGEXP)?;
+            let atom = self.binding(&token)?;
+            return self.done(Kind::Identifier(atom), token.span.start);
         }
+        Ok(Step::Start(Want::Assign { no_in }))
+    }
+
+    fn declare_parameters(&mut self, params: List) -> R<()> {
+        let simple = self
+            .ast
+            .list(params)
+            .iter()
+            .all(|&n| matches!(self.kind(n), Some(Kind::Identifier(_))));
+        let Some(ctx) = self.s.fns.last_mut() else {
+            return Err(self.internal());
+        };
+        ctx.unique |= !simple;
+        ctx.non_simple = !simple;
+        for i in 0..params.len {
+            let item = self.list_item(params, i)?;
+            let target = match self.kind(item) {
+                Some(Kind::Assign {
+                    op: AssignOp::Assign,
+                    target,
+                    ..
+                }) => target,
+                Some(Kind::Spread { argument, .. }) if i + 1 == params.len => argument,
+                _ => item,
+            };
+            let span = self.span_of(target);
+            let atom = match self.kind(target) {
+                Some(Kind::Identifier(atom)) => atom,
+                Some(Kind::Array(_) | Kind::Object(_)) => {
+                    return Err(Self::not_supported(Feature::Destructuring, span))
+                }
+                _ => return Self::fail(K::InvalidArrowParameters, span),
+            };
+            if self.strict() {
+                self.check_strict_binding(atom, span)?;
+            }
+            self.declare_param(atom, span)?;
+        }
+        Ok(())
     }
 
     fn resume_prefix(&mut self, start: u32, op: Prefix, argument: NodeId) -> R<Step> {
@@ -2000,9 +2094,6 @@ impl Parser<'_, '_> {
                 return Self::fail(K::Unexpected, t.span);
             }
             return self.done(Kind::EmptyParens, open.span.start);
-        }
-        if is_punct(&t, Punct::Ellipsis) {
-            return Err(Self::not_supported(Feature::Spread, t.span));
         }
         self.trailing_comma = false;
         self.push_frame(Frame::Paren {
@@ -2551,79 +2642,61 @@ impl Parser<'_, '_> {
         self.expect(Punct::LParen, DIV)?;
         self.enter_function(Some(kind), name)?;
         let base = self.stack_len()?;
-        let mut trailing = false;
-        let mut t = self.peek(DIV)?;
-        if is_punct(&t, Punct::RParen) {
-            self.bump();
-        } else {
-            let mut taken = false;
-            loop {
-                // A getter takes no parameter and a setter exactly one,
-                // never a rest one (§15.4.1), whatever the stage.
-                let accessor_refused = match kind {
-                    FunctionKind::Getter => true,
-                    FunctionKind::Setter => taken || is_punct(&t, Punct::Ellipsis),
-                    _ => false,
-                };
-                if accessor_refused {
-                    return Self::fail(
-                        K::AccessorParameters,
-                        Span {
-                            start,
-                            end: t.span.end,
-                        },
-                    );
-                }
-                if is_punct(&t, Punct::Ellipsis) {
-                    return Err(Self::not_supported(Feature::Spread, t.span));
-                }
-                let atom = self.binding(&t)?;
-                self.declare_param(atom, t.span)?;
-                let param = self.node(Kind::Identifier(atom), t.span)?;
-                self.s.stack.try_push(param)?;
-                taken = true;
-                let next = self.peek(DIV)?;
-                match next.kind {
-                    TokenKind::Punct(Punct::Eq) => {
-                        return Err(Self::not_supported(Feature::DefaultParameters, next.span))
-                    }
-                    TokenKind::Punct(Punct::Comma) => {
-                        self.bump();
-                        t = self.peek(DIV)?;
-                        if is_punct(&t, Punct::RParen) {
-                            self.bump();
-                            trailing = true;
-                            break;
-                        }
-                    }
-                    TokenKind::Punct(Punct::RParen) => {
-                        self.bump();
-                        break;
-                    }
-                    _ => return Err(self.unexpected(&next)),
-                }
-            }
-        }
-        let params = self.finish_list(base)?;
-        let accessor_ok = match kind {
-            FunctionKind::Getter => params.len == 0,
-            FunctionKind::Setter => params.len == 1 && !trailing,
-            _ => true,
-        };
-        if !accessor_ok {
+        self.parameters(start, base, kind, name.map(|n| n.atom), false)
+    }
+
+    fn parameters(
+        &mut self,
+        start: u32,
+        base: u32,
+        kind: FunctionKind,
+        name: Option<Atom>,
+        comma: bool,
+    ) -> R<Step> {
+        let t = self.peek(REGEXP)?;
+        let taken = self.s.stack.len() > base as usize;
+        let end = is_punct(&t, Punct::RParen);
+        if kind == FunctionKind::Getter && !end
+            || kind == FunctionKind::Setter
+                && (end && !taken || comma || is_punct(&t, Punct::Ellipsis))
+        {
             return Self::fail(
                 K::AccessorParameters,
                 Span {
                     start,
-                    end: self.prev_end,
+                    end: t.span.end,
                 },
             );
         }
+        if !end {
+            if taken && !comma {
+                return Err(self.unexpected(&t));
+            }
+            self.push_frame(Frame::Param {
+                start,
+                base,
+                kind,
+                name,
+            })?;
+            let rest = if is_punct(&t, Punct::Ellipsis) {
+                self.bump();
+                Some(t.span.start)
+            } else {
+                None
+            };
+            self.push_frame(Frame::Formal { rest })?;
+            let token = self.peek(REGEXP)?;
+            let atom = self.binding(&token)?;
+            return self.done(Kind::Identifier(atom), token.span.start);
+        }
+        self.bump();
+        let params = self.finish_list(base)?;
+        self.declare_parameters(params)?;
         self.expect(Punct::LBrace, DIV)?;
         self.push_frame(Frame::FnBody {
             start,
             kind,
-            name: name.map(|n| n.atom),
+            name,
             params,
         })?;
         Ok(Step::Start(Want::List(ListKind::Function)))
