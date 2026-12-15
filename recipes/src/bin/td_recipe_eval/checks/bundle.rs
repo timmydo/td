@@ -24,7 +24,6 @@
 //! until td-vm's graphical backend runs on td-vmm.
 
 use std::fs;
-use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -36,6 +35,9 @@ use crate::checks::qemu_boot::{
     verify_deployment, verify_selector, RunVolume,
 };
 use crate::checks::release_source::ReleaseSource;
+
+#[path = "../../../../../td-fs/src/sparse.rs"]
+pub(super) mod sparse;
 
 /// The distro image recipe the template carries; its closure pulls in the
 /// kernel.
@@ -494,47 +496,8 @@ pub(super) fn copy_sparse_new(from: &Path, to: &Path) -> std::io::Result<()> {
         .create_new(true)
         .mode(0o600)
         .open(to)?;
-    copy_sparse_data(source, &destination, None)?;
+    sparse::copy(source, &destination, &mut [0; 64 * 1024], None)?;
     destination.set_permissions(permissions)
-}
-
-/// The caller owns both open files and the fresh destination's permissions.
-pub(super) fn copy_sparse_data(
-    mut source: impl Read,
-    mut destination: &fs::File,
-    deadline: Option<std::time::Instant>,
-) -> std::io::Result<u64> {
-    let mut buffer = [0u8; 64 * 1024];
-    let mut length = 0u64;
-    let mut written_position = 0u64;
-    loop {
-        if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
-            return Err(std::io::ErrorKind::TimedOut.into());
-        }
-        let count = match source.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(count) => count,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        };
-        let chunk = buffer
-            .get(..count)
-            .ok_or_else(|| std::io::Error::other("sparse copy read exceeded its buffer"))?;
-        let end = length
-            .checked_add(count as u64)
-            .ok_or_else(|| std::io::Error::other("sparse copy length overflow"))?;
-        if chunk.iter().any(|byte| *byte != 0) {
-            if written_position != length {
-                destination.seek(SeekFrom::Start(length))?;
-            }
-            destination.write_all(chunk)?;
-            written_position = end;
-        }
-        length = end;
-    }
-    // Seeking over the last hole alone does not extend the file.
-    destination.set_len(length)?;
-    Ok(length)
 }
 
 /// The nearest existing ancestor of `path`, canonicalised.

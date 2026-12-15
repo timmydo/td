@@ -15,9 +15,10 @@ an ordinary running desktop.
 
 ### Implemented lifecycle increment
 
-`td-vm` is a standalone, dependency-free host crate: `std` and, by path,
-td's own `td-alloc` for fallible formatting, `td-encoding` for its hex and base64 and `td-fs` for the atomic
-replace its bridge publishes settings through. It owns the VM manager,
+`td-vm` is a standalone host crate that uses `std` and td crates by path.
+It uses `td-alloc` for fallible formatting, `td-encoding` for hex and
+base64, and `td-fs` for sparse disk copies, private directories and
+sockets, and atomic settings updates. It owns the VM manager,
 Git dispatcher and account-authenticated registrar binaries. `td-review` is
 a separate review tool; their integration is ordinary Git branches. The VM
 TUI owns its terminal helpers in `src/term.rs`, with no source or Cargo
@@ -135,9 +136,14 @@ not which td image boots or which development features are available.
 ## Headless KVM instances
 
 `td-vm create-native NAME RAW_IMAGE` copies a sector-aligned regular file
-into a private instance. The native configuration records one vCPU and
-256 MiB. Each instance owns its raw disk and shares the manager's name,
-operation and lifetime lock namespace. A graphical template is unnecessary.
+into a private instance. The manager holds shared locks on the source
+and scans its logical length in 64 KiB chunks. All-zero chunks become
+holes in the new disk, including at the end. The manager checks the
+copied length and source size and syncs the file before publication.
+No instance writes through to its source. The native configuration
+records one vCPU and 256 MiB. Each instance owns its raw disk and
+shares the manager's name, operation and lifetime lock namespace.
+A graphical template is unnecessary.
 
 With td-vmm on PATH, `td-vm run-native NAME KERNEL INITRAMFS CMDLINE`
 runs in the foreground with ACPI and sends guest serial output to

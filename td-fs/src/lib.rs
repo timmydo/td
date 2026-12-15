@@ -4,11 +4,12 @@
 //! the crate. The direct-rustc td-util recipe links the publication module as an rlib.
 //! Single-helper direct-rustc recipes include by
 //! `#[path]` only the file of the helper it uses, so a helper it does not
-//! use, and that helper's file-system calls, never reach it: td-boot,
-//! td-install and the recipe library include `real_file.rs` alone, td-net
+//! use, and that helper's file-system calls, never reach it. td-boot
+//! and td-install include `real_file.rs` alone, td-net includes
 //! `real_file.rs` and `replace.rs`, and td-update and td-vm-guest
-//! `private_dir.rs` alone. The control-plane workspace includes
-//! `temp_dir.rs` only under `cfg(test)` to own disposable fixtures.
+//! include `private_dir.rs` alone. The recipe library includes
+//! `real_file.rs`. The evaluator's host harnesses include `sparse.rs`
+//! for disk copies and `temp_dir.rs` for disposable fixtures.
 
 #![deny(unsafe_code)]
 
@@ -24,6 +25,7 @@ mod on_path;
 mod private_dir;
 mod private_socket;
 mod real_file;
+pub mod sparse;
 mod unix_connect;
 
 pub use bounded::read_bounded;
@@ -41,6 +43,81 @@ pub use unix_connect::{
 
 mod temp_dir;
 pub use temp_dir::TempDir;
+
+#[cfg(test)]
+mod sparse_tests {
+    use super::*;
+    use std::{
+        fs::{self, File},
+        io,
+        time::Instant,
+    };
+
+    #[test]
+    fn holes_survive_short_reads_and_an_interruption() -> io::Result<()> {
+        let dir = TempDir::new("td-sparse")?;
+        let path = dir.join("image");
+        let out = File::options().append(true).create_new(true).open(&path)?;
+        let data = b"\0\0a\0\0\0b\0\0";
+        let input = data.as_slice();
+        struct Interrupted<T>(T, bool);
+        impl<T: io::Read> io::Read for Interrupted<T> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if std::mem::take(&mut self.1) {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                self.0
+                    .read(buf.get_mut(..2).ok_or(io::ErrorKind::InvalidInput)?)
+            }
+        }
+        assert_eq!(
+            sparse::copy(Interrupted(input, true), &out, &mut [0; 8], None)?,
+            data.len() as u64
+        );
+        assert_eq!(fs::read(&path)?, data);
+        Ok(())
+    }
+
+    #[test]
+    fn empty_and_all_zero_streams_need_no_data_blocks() -> io::Result<()> {
+        use std::{io::Read, os::unix::fs::MetadataExt};
+        let dir = TempDir::new("td-sparse-empty")?;
+        for length in [0, (2 << 20) + 3] {
+            let file = File::create_new(dir.join(length.to_string()))?;
+            let count = sparse::copy(io::repeat(0).take(length), &file, &mut [0; 8192], None)?;
+            file.sync_all()?;
+            let info = file.metadata()?;
+            assert_eq!((count, info.len()), (length, length));
+            assert!(info.blocks() * 512 < 128 * 1024);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_or_expired_copies_preserve_the_destination() -> io::Result<()> {
+        let dir = TempDir::new("td-sparse-invalid")?;
+        let path = dir.join("image");
+        let out = File::create_new(&path)?;
+        let input = b"new".as_slice();
+        assert_eq!(
+            sparse::copy(input, &out, &mut [], None)
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        );
+        assert_eq!(
+            sparse::copy(input, &out, &mut [0; 8], Some(Instant::now()))
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::TimedOut)
+        );
+        assert_eq!(out.metadata()?.len(), 0);
+        fs::write(&path, b"retained")?;
+        assert!(sparse::copy(input, &out, &mut [0; 8], None).is_err());
+        assert_eq!(fs::read(&path)?, b"retained");
+        Ok(())
+    }
+}
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]

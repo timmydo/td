@@ -1509,9 +1509,13 @@ fn write_copy(
     }
     let output = private_file(destination)?;
     let result = (|| {
-        let copied =
-            crate::checks::bundle::copy_sparse_data(input.take(length), &output, Some(deadline))
-                .map_err(|e| error(admission, "copy installation", e))?;
+        let copied = crate::checks::bundle::sparse::copy(
+            input.take(length),
+            &output,
+            &mut [0; 64 * 1024],
+            Some(deadline),
+        )
+        .map_err(|e| error(admission, "copy installation", e))?;
         if copied != length {
             return Err("short read copying installation".into());
         }
