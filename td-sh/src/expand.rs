@@ -1066,7 +1066,7 @@ fn random_value(sh: &mut Shell) -> String {
             .map_or(0, |d| d.subsec_nanos());
         crate::random::Rand::unseeded(std::process::id(), clock)
     });
-    let value = gen.next().to_string();
+    let value = gen.draw().to_string();
     sh.random = Some(gen);
     // Written straight into the map: `set_var` would fire the seeding hook and
     // reseed the generator from the value it just produced, which is what ash's

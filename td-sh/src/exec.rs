@@ -580,7 +580,7 @@ impl Shell {
             }
         }
         if let Some(text) = inherited_random {
-            sh.random = Some(crate::random::Rand::seeded(crate::random::seed_of(&text)));
+            sh.random = Some(crate::random::Rand::assigned(&text));
         }
         sh.start_lineno();
         // The names ash seeds itself when the environment carries none. Each is
@@ -745,7 +745,7 @@ impl Shell {
     fn var_hook(&mut self, name: &str, value: &str) {
         match self.vars.get(name).and_then(|v| v.dynamic) {
             Some(Dyn::Random) => {
-                self.random = Some(crate::random::Rand::seeded(crate::random::seed_of(value)));
+                self.random = Some(crate::random::Rand::assigned(value));
                 return;
             }
             // The freeze belongs to `set_var`, which is the only path that

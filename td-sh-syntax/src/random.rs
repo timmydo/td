@@ -27,7 +27,11 @@ impl Rand {
         }
     }
 
-    pub fn next(&mut self) -> u32 {
+    pub fn assigned(value: &str) -> Self {
+        Self::seeded(seed_of(value))
+    }
+
+    pub fn draw(&mut self) -> u32 {
         self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.state;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -41,7 +45,7 @@ impl Rand {
 /// `parse()`, which gets three cases wrong: a leading numeric PREFIX counts
 /// (`5x` is 5), an out-of-range magnitude saturates instead of failing, and a
 /// negative value is negated as UNSIGNED.
-pub fn seed_of(text: &str) -> u32 {
+fn seed_of(text: &str) -> u32 {
     let mut rest = text.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
     let neg = match rest.strip_prefix('-') {
         Some(r) => {
@@ -96,7 +100,7 @@ mod tests {
             (4_294_967_295, [14808, 12432, 30501, 2426, 23432, 32168]),
         ] {
             let mut r = Rand::seeded(seed);
-            let got: Vec<u32> = want.iter().map(|_| r.next()).collect();
+            let got: Vec<u32> = want.iter().map(|_| r.draw()).collect();
             assert_eq!(got, want.to_vec(), "seed {seed}");
         }
     }
@@ -105,7 +109,9 @@ mod tests {
     /// give distinct sequences.
     #[test]
     fn a_seed_names_one_sequence() {
-        let draw = |mut r: Rand| -> Vec<u32> { (0..8).map(|_| r.next()).collect() };
+        let draw = |mut r: Rand| -> Vec<u32> { (0..8).map(|_| r.draw()).collect() };
+        assert_eq!(draw(Rand::assigned(" 9x")), draw(Rand::seeded(9)));
+        assert_eq!(draw(Rand::assigned("-1")), draw(Rand::seeded(u32::MAX)));
         assert_eq!(draw(Rand::seeded(9)), draw(Rand::seeded(9)));
         assert_ne!(draw(Rand::seeded(9)), draw(Rand::seeded(10)));
         assert_ne!(draw(Rand::unseeded(100, 5)), draw(Rand::unseeded(101, 5)));
@@ -119,7 +125,7 @@ mod tests {
         let mut r = Rand::seeded(7);
         let mut seen = vec![false; 32768];
         for _ in 0..400_000 {
-            if let Some(slot) = seen.get_mut(r.next() as usize) {
+            if let Some(slot) = seen.get_mut(r.draw() as usize) {
                 *slot = true;
             }
         }
@@ -130,7 +136,7 @@ mod tests {
     fn every_value_is_in_bashs_range() {
         let mut r = Rand::seeded(7);
         for _ in 0..5000 {
-            assert!(r.next() <= 32767);
+            assert!(r.draw() <= 32767);
         }
     }
 

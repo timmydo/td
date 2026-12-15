@@ -13,5 +13,6 @@ pub mod line_edit;
 pub mod parser;
 pub mod pathname;
 pub mod pattern;
+pub mod random;
 pub mod regex;
 pub mod slices;
