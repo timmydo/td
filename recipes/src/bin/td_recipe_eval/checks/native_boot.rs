@@ -9892,7 +9892,8 @@ mod tests {
     /// by its own thread as it goes (an unconnected datagram queue holds
     /// only a few events), which the guard wakes and joins on drop.
     struct InputDevice {
-        events: std::sync::mpsc::Receiver<Vec<u8>>,
+        events: std::sync::mpsc::Receiver<Option<Vec<u8>>>,
+        control: UnixDatagram,
         path: PathBuf,
         reader: Option<thread::JoinHandle<()>>,
     }
@@ -9900,18 +9901,38 @@ mod tests {
     impl InputDevice {
         fn bind(path: PathBuf) -> Self {
             let socket = UnixDatagram::bind(&path).unwrap();
+            let address = socket.local_addr().unwrap();
+            assert_eq!(address.as_pathname(), Some(path.as_path()));
+            let control = socket.try_clone().unwrap();
+            control
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
             let (tx, events) = std::sync::mpsc::channel();
             let reader = thread::spawn(move || {
                 let mut buf = [0u8; 64];
-                // An empty datagram is the guard's wake-up.
-                while let Ok(n) = socket.recv(&mut buf) {
-                    if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                loop {
+                    let (n, from) = match socket.recv_from(&mut buf) {
+                        Ok(event) => event,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    };
+                    // Only the device sends from its own bound address.
+                    let event = if from.as_pathname() == address.as_pathname() {
+                        if n == 0 {
+                            break;
+                        }
+                        None
+                    } else {
+                        Some(buf[..n].to_vec())
+                    };
+                    if tx.send(event).is_err() {
                         break;
                     }
                 }
             });
             Self {
                 events,
+                control,
                 path,
                 reader: Some(reader),
             }
@@ -9922,28 +9943,40 @@ mod tests {
             let mut out = Vec::new();
             while out.len() < n {
                 match self.events.recv_timeout(Duration::from_secs(5)) {
-                    Ok(event) => out.push(event),
-                    Err(_) => panic!("{} of {n} events: {out:?}", out.len()),
+                    Ok(Some(event)) => out.push(event),
+                    other => panic!("{} of {n} events: {out:?}, got {other:?}", out.len()),
                 }
             }
             self.quiet();
             out
         }
 
-        /// Nothing more arrives.
+        /// Each controller step sends synchronously. A datagram queued
+        /// after it must be next once we have consumed all its events.
         fn quiet(&self) {
-            let extra = self.events.recv_timeout(Duration::from_millis(50));
-            assert!(extra.is_err(), "unexpected event {extra:?}");
+            assert_eq!(self.control.send_to(&[1], &self.path).unwrap(), 1);
+            let next = self.events.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(next, None, "unexpected event");
         }
     }
 
     impl Drop for InputDevice {
         fn drop(&mut self) {
-            let _ = UnixDatagram::unbound().and_then(|s| s.send_to(&[], &self.path));
+            let _ = self.control.send_to(&[], &self.path);
             if let Some(reader) = self.reader.take() {
                 let _ = reader.join();
             }
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "unexpected event")]
+    fn quiet_rejects_an_extra_datagram_even_with_the_control_payload() {
+        let dir = release_delivery::fixture_temp::TempDir::new("td-input-queue").unwrap();
+        let device = InputDevice::bind(dir.join("keyboard"));
+        let seat = UnixDatagram::unbound().unwrap();
+        seat.send_to(&[1], &device.path).unwrap();
+        device.quiet();
     }
 
     /// The key events of `keys` pressed in order and released in reverse.
