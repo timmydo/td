@@ -52,6 +52,9 @@ impl<'a> Settings<'a> {
             }
             Ok(())
         })?;
+        if self.previous != 0 && ordinal.is_none() {
+            return Err(refs::Error::Stale.into());
+        }
         let ordinal = ordinal.unwrap_or(count + 1);
         if ordinal > 64 {
             return Err(refs::Error::Limit.into());

@@ -221,10 +221,14 @@ pub(super) fn submit(
     page: &mut Page<'_, impl Reservations + Sync>,
     path: &Path,
     actor: &str,
-    requested: &mut Option<Id>,
+    requested: &mut Target,
 ) -> Result<(), Failure> {
     let mut buf = [0; 1024];
     let body = read(&mut buf)?;
+    if let Some(value) = body.strip_prefix("builder=") {
+        *requested = Target::Builders;
+        return capacity::edit(page, path, actor, value);
+    }
     let (action, value) = body.split_once('=').ok_or(Failure::Usage)?;
     if !matches!(
         action,
@@ -233,7 +237,7 @@ pub(super) fn submit(
         return Err(Failure::Usage);
     }
     let token = parse(value)?;
-    *requested = Some(Id::Sha256(token));
+    *requested = Target::Ticket(Id::Sha256(token));
     let (proposed, checks, state) = snapshot(path, &token)?;
     if value != binding(&mut [0; 512], &token, proposed, state, &checks)? {
         return Err(refs::Error::Stale.into());

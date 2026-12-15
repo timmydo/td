@@ -3,6 +3,7 @@ use super::*;
 
 pub(super) struct Origin {
     job: Id,
+    assignment: Option<(String, u64, u64)>,
     ticket: [u8; 32],
     main: Id,
     result: Id,
@@ -10,6 +11,7 @@ pub(super) struct Origin {
 }
 
 pub(super) fn read(
+    admission: &impl Reservations,
     db: &mut Db<'_>,
     format: Format,
     revision: u64,
@@ -31,6 +33,7 @@ pub(super) fn read(
             let main = text(&r, 2)?;
             let parse = |s: &str| Id::from_hex(format, s).ok_or_else(invalid);
             origin = Some(Origin {
+                assignment: None,
                 job: Id::Sha256(bytes(&r, 0)?),
                 ticket: bytes(&r, 1)?,
                 main: parse(main)?,
@@ -40,6 +43,16 @@ pub(super) fn read(
             Ok(())
         },
     )?;
+    if let Some(o) = &mut origin {
+        if let Id::Sha256(job) = o.job {
+            db.query("job_builder", &[Arg::Value(Bytes(&job))], |r| {
+                let name = td_alloc::string_in(admission, text(&r, 0)?)
+                    .map_err(|_| refs::Error::Allocation)?;
+                o.assignment = Some((name, number(&r, 1)?, number(&r, 2)?));
+                Ok(())
+            })?;
+        }
+    }
     Ok(origin)
 }
 
@@ -52,6 +65,13 @@ pub(super) fn show(
     let Some(o) = origin else {
         return page.text("<p>Manual attempt</p>");
     };
+    if let Some((name, version, turn)) = o.assignment {
+        page.text("<p>Builder <strong>")?;
+        page.escape(name.as_bytes(), false)?;
+        page.markup(format_args!(
+            "</strong> &middot; Version {version} &middot; Turn {turn}</p>"
+        ))?;
+    }
     if o.ticket != *token {
         let note = if passed {
             "Reused check"

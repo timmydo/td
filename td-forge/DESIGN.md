@@ -1526,13 +1526,29 @@ generation and result, pending landing and any restore or retry state.
 A page uses one local snapshot. Never contact a peer or include the
 transport binding or restore token. Link pending tickets to history.
 
+GET with `builders` shows each enrolled machine, its version, last
+editor, priority and slot limit. List idle and busy sessions. Available
+slots are the lesser of idle sessions and remaining capacity. A zero
+limit shows draining until the last busy session ends. Refresh to read
+again. A pool job's original builder name, configuration version and
+turn also appear with its inputs on the ticket and in approval history.
+
 Only POST without a query can change state. Require an exact Origin
 of `https://HOST` and same-origin Fetch Metadata when Sec-Fetch-Site
 is present. No Referer fallback. The gateway must preserve the browser's
 Origin and Fetch Metadata, reject duplicate headers and ambiguous body
 framing, and provide the exact Content-Length. Accept at most 1024
 bytes of `application/x-www-form-urlencoded` input without compression
-or transfer encoding. Use one named submit button. Bind it to the
+or transfer encoding.
+
+A builder edit accepts exactly
+`builder=NAME.VERSION.DIGEST&priority=P&capacity=C` in that order.
+The digest binds the store, restore epoch, name and version. Require
+a positive current version. Use the same guarded transaction as the
+CLI, recording the authenticated actor. Keep enrollment at the CLI.
+A stale edit requires reloading the page.
+
+For a review decision use one named submit button. Bind it to the
 ticket, proposed result, state and both check states, attempts and
 evidence digests on that page. The reviewer can see all of these.
 They confer no authority by themselves.

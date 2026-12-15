@@ -1,6 +1,7 @@
 //! One private CGI request, under a fixed integrator identity.
 use super::*;
 mod actions;
+mod capacity;
 pub(super) use actions::{audit, commit};
 mod diff;
 mod history;
@@ -9,6 +10,13 @@ mod origin;
 use crate::html::{Page, Render};
 use std::env;
 use td_git::pack::Error;
+
+#[derive(Clone, Copy)]
+enum Target {
+    Queue,
+    Ticket(Id),
+    Builders,
+}
 
 fn valid_host(host: &str) -> bool {
     !host.is_empty()
@@ -81,7 +89,7 @@ pub(super) fn run(
         body: Vec::new(),
         tip: "",
     };
-    let mut requested = None;
+    let mut requested = Target::Queue;
     let result = query.to_str().ok_or(Failure::Usage).and_then(|query| {
         page.text(include_str!("review.html"))?;
         page.escape(actor.as_bytes(), false)?;
@@ -91,9 +99,11 @@ pub(super) fn run(
                 return Err(Failure::Usage);
             }
             actions::submit(&mut page, path, actor, &mut requested)?;
-            if let Some(key) = requested {
+            if let Target::Ticket(key) = requested {
                 history::link(&mut page, key)?;
             }
+        } else if query == "builders" {
+            capacity::show(&mut page, path)?;
         } else if let Some(id) = query.strip_prefix("history=") {
             history::show(&mut page, path, &checks::digest(id)?)?;
         } else if let Some(after) = query.strip_prefix("mirrors=") {
@@ -102,7 +112,7 @@ pub(super) fn run(
             inbox(&mut page, path)?;
         } else {
             let (token, choice) = diff::parse(query)?;
-            requested = Some(Id::Sha256(token));
+            requested = Target::Ticket(Id::Sha256(token));
             detail(&mut page, path, &token, choice)?;
         }
         page.text("</main></body></html>")?;
@@ -113,7 +123,15 @@ pub(super) fn run(
         Err(Failure::Usage) => respond(out, "400 Bad Request", b"Invalid review request."),
         Err(Failure::MissingCandidate) => respond(out, "404 Not Found", b"Unknown ticket."),
         Err(Failure::Refs(refs::Error::Stale) | Failure::StaleTip | Failure::CandidateMismatch) => {
-            history::problem(out, "409 Conflict", "Review inputs changed.", requested)
+            if matches!(requested, Target::Builders) {
+                respond(
+                    out,
+                    "409 Conflict",
+                    br#"Builder settings changed. <a href="?builders">Reload builders</a> before editing."#,
+                )
+            } else {
+                history::problem(out, "409 Conflict", "Review inputs changed.", requested)
+            }
         }
         Err(Failure::Pack(Error::Limit)) if post => respond(
             out,
@@ -124,6 +142,11 @@ pub(super) fn run(
             out,
             "422 Unprocessable Content",
             b"Review exceeds the display limit. Use the CLI.",
+        ),
+        Err(_) if post && matches!(requested, Target::Builders) => respond(
+            out,
+            "500 Internal Server Error",
+            br#"Save could not be confirmed. Check builder-log before retrying. <a href="?builders">Reload builders</a>"#,
         ),
         Err(_) if post => history::problem(
             out,
@@ -178,7 +201,7 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path) -> Result<(), Fail
             Failure::Refs(refs::Error::Stale) => Failure::Io(invalid()),
             other => other,
         })?;
-    page.text("<h1>Review queue</h1><p><a href=\"?mirrors=\">Publication status</a></p>")?;
+    page.text("<h1>Review queue</h1><p><a href=\"?mirrors=\">Publication status</a> &middot; <a href=\"?builders\">Builders</a></p>")?;
     page.markup(format_args!(
         "<p>Main &middot; <code>{}</code></p>",
         queue.main
@@ -296,8 +319,16 @@ fn detail(
                 if choice.is_some() {
                     return Ok((revision, context, checks, state, policy, None, None));
                 }
-                let full = origin::read(db, format, revision, &context, checks.full.attempt)?;
+                let full = origin::read(
+                    page.admission,
+                    db,
+                    format,
+                    revision,
+                    &context,
+                    checks.full.attempt,
+                )?;
                 let record = origin::read(
+                    page.admission,
                     db,
                     format,
                     revision,

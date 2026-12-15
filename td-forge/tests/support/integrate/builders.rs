@@ -53,6 +53,13 @@ fn bounded_roster_and_change_pages() {
         assert!(enroll(i).wait().unwrap().success());
     }
     f.reject(&["set-builder", "repo", "overflow", "0", "1", "1"]);
+    let unknown = f
+        .command(&["set-builder", "repo", "missing", "1", "1", "1"])
+        .output()
+        .unwrap();
+    assert!(
+        !unknown.status.success() && String::from_utf8_lossy(&unknown.stderr).contains("Stale")
+    );
     for i in 1..=64 {
         f.run(&["set-builder", "repo", "host1", &i.to_string(), "9", "0"]);
     }

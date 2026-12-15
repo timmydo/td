@@ -11,18 +11,20 @@ pub(super) fn problem(
     out: impl Write,
     status: &str,
     message: &str,
-    key: Option<Id>,
+    key: Target,
 ) -> Result<(), Failure> {
     let mut buf = [0; 512];
     let queue = "<a href=\"?\">Queue</a>";
     let body = match key {
-        Some(key) => format_into(
+        Target::Ticket(key) => format_into(
             &mut buf,
             format_args!(
                 "{message} <a href=\"?history={key}\">Decision history</a> &middot; {queue}"
             ),
         ),
-        None => format_into(&mut buf, format_args!("Review unavailable. {queue}")),
+        Target::Queue | Target::Builders => {
+            format_into(&mut buf, format_args!("Review unavailable. {queue}"))
+        }
     }
     .map_err(|_| invalid())?;
     respond(out, status, body.as_bytes())
@@ -100,7 +102,14 @@ fn render(
         origin::show(
             page,
             token,
-            origin::read(db, format, revision, &context, a.full.attempt)?,
+            origin::read(
+                page.admission,
+                db,
+                format,
+                revision,
+                &context,
+                a.full.attempt,
+            )?,
             true,
         )?;
         if let Some(r) = a.record {
@@ -108,7 +117,7 @@ fn render(
             origin::show(
                 page,
                 token,
-                origin::read(db, format, revision, token, r.attempt)?,
+                origin::read(page.admission, db, format, revision, token, r.attempt)?,
                 true,
             )?;
         }

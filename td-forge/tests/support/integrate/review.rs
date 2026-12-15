@@ -602,3 +602,87 @@ fn reject_bad_publication_queries() {
         get(&mut request(&f, q), 400);
     }
 }
+
+#[test]
+#[ignore = "requires host Git"]
+fn private_builder_controls() {
+    get(&mut request(&Fixture::new("sha1"), "builders"), 500);
+    let (mut f, _) = start("sha1", "topic");
+    assert!(get(&mut request(&f, ""), 200).contains("href=\"?builders\""));
+    assert!(get(&mut request(&f, "builders"), 200).contains("No builders"));
+    get(request(&f, "builders").env_remove("REMOTE_USER"), 403);
+    let name = "laptop.a_1-2";
+    f.run(&["set-builder", "repo", name, "0", "9", "1"]);
+    let page = get(&mut request(&f, "builders"), 200);
+    for expected in [
+        name,
+        "Offline",
+        "name=\"priority\"",
+        "name=\"capacity\"",
+        "operator",
+    ] {
+        assert!(page.contains(expected), "{page}");
+    }
+    let key = page
+        .split_once("name=\"builder\" value=\"")
+        .unwrap()
+        .1
+        .split('"')
+        .next()
+        .unwrap();
+    let body = format!("builder={key}&priority=100&capacity=0");
+    response(
+        send(submit(&f, &body).env_remove("HTTP_ORIGIN"), &body),
+        403,
+    );
+    for bad in [
+        body.replace(name, "other"),
+        body.replace(".1.", ".0."),
+        body.replace("priority=100", "priority=0100"),
+        body.replace("capacity=0", "capacity=17"),
+        format!("{body}&capacity=1"),
+    ] {
+        let status = if bad.contains("other") { 409 } else { 400 };
+        post(&f, &bad, status);
+    }
+    let lost = response(
+        send(submit(&f, &body).env_remove("TD_FORGE_RUN"), &body),
+        500,
+    );
+    assert!(
+        lost.contains("builder-log")
+            && lost.contains("?builders")
+            && !lost.contains("TD_FORGE_RUN")
+    );
+    race(&f, &body);
+    let stale = post(&f, &body, 409);
+    assert!(stale.contains("changed") && stale.contains("?builders"));
+    assert_eq!(
+        f.run(&["builder-log", "repo", name]),
+        "1 9 1 operator\n2 100 0 alex\n"
+    );
+    let page = get(&mut request(&f, "builders"), 200);
+    assert!(page.contains("Drained") && page.contains("alex"));
+    let key = page
+        .split_once("name=\"builder\" value=\"")
+        .unwrap()
+        .1
+        .split('"')
+        .next()
+        .unwrap();
+    let confirm = post(&f, &format!("builder={key}&priority=5&capacity=2"), 200);
+    assert!(confirm.contains("Saved") && confirm.contains(name));
+    assert_eq!(f.run(&["builders", "repo"]), "laptop.a_1-2 3 5 2 alex\n");
+    let page = get(&mut request(&f, "builders"), 200);
+    let key = page
+        .split_once("name=\"builder\" value=\"")
+        .unwrap()
+        .1
+        .split('"')
+        .next()
+        .unwrap();
+    let pre_restore = format!("builder={key}&priority=3&capacity=4");
+    f.db.restore(f.scratch.path());
+    post(&f, &pre_restore, 409);
+    assert_eq!(f.run(&["builders", "repo"]), "laptop.a_1-2 3 5 2 alex\n");
+}
