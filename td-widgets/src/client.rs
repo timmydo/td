@@ -27,7 +27,46 @@ pub struct TurnWait {
     pub read: bool,
 }
 
+/// Host transport and consumer operations for the ordered event queue.
+pub trait Events {
+    fn read(&mut self) -> Result<Option<Message>, String>;
+    fn missing_descriptor(&mut self, message: &Message) -> Result<bool, String>;
+    fn descriptor_wait(&mut self);
+    /// Tick and deliver one event. Return whether the consumer closed.
+    fn deliver(&mut self, now: u64, message: Message) -> Result<bool, String>;
+}
+
+pub fn millis_in(admission: &dyn td_alloc::Reservations, elapsed: Duration) -> Result<u64, String> {
+    u64::try_from(elapsed.as_millis())
+        .map_err(|e| td_alloc::format_in(admission, format_args!("{e}")).unwrap_or_default())
+}
+
 impl Dispatch {
+    /// Keep a descriptor-bearing event parked until its right arrives.
+    /// Recheck the deadline after the consumer's schema check.
+    pub fn drain_in(
+        &mut self,
+        admission: &dyn td_alloc::Reservations,
+        events: &mut impl Events,
+        mut elapsed: impl FnMut() -> Duration,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let error = |why| td_alloc::string_in(admission, why).unwrap_or_default();
+        self.begin_turn();
+        while let Some(message) = self.front(admission, || events.read(), &mut elapsed, timeout)? {
+            if events.missing_descriptor(message)? {
+                self.remaining(elapsed()).map_err(error)?;
+                events.descriptor_wait();
+                break;
+            }
+            let message = self.take().ok_or_else(|| error("missing Wayland event"))?;
+            if events.deliver(millis_in(admission, elapsed())?, message)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Recheck a parked event after drawing, only if we will read.
     pub fn finish_turn<D: Copy + Ord>(
         &self,
@@ -1807,6 +1846,63 @@ mod tests {
             assert_eq!(objects.needs_descriptor_in(&none, &offer, None), Ok(false));
             offer.payload.pop();
         }
+    }
+
+    #[derive(Default)]
+    struct Queue {
+        reads: u32,
+        missing: bool,
+        waits: usize,
+        delivered: Vec<(u64, Message)>,
+    }
+
+    impl Events for Queue {
+        fn read(&mut self) -> Result<Option<Message>, String> {
+            self.reads += 1;
+            Ok(Some(event(0, &[self.reads])))
+        }
+        fn missing_descriptor(&mut self, _: &Message) -> Result<bool, String> {
+            Ok(self.missing)
+        }
+        fn descriptor_wait(&mut self) {
+            self.waits += 1;
+        }
+        fn deliver(&mut self, now: u64, message: Message) -> Result<bool, String> {
+            self.delivered.push((now, message));
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn draining_parks_in_order_and_stops_after_a_closing_event() {
+        let none = td_alloc::Alloc::new(0);
+        let mut dispatch = Dispatch::default();
+        let mut events = Queue {
+            missing: true,
+            ..Default::default()
+        };
+        let ms = Duration::from_millis;
+        for time in [1, 2] {
+            dispatch
+                .drain_in(&none, &mut events, || ms(time), ms(5))
+                .unwrap();
+            assert!(!dispatch.idle());
+        }
+        assert_eq!((events.reads, events.waits), (1, 2));
+        events.missing = false;
+        dispatch
+            .drain_in(&none, &mut events, || ms(5), ms(5))
+            .unwrap();
+        assert_eq!(events.delivered, [(5, event(0, &[1]))]);
+        assert_eq!(events.reads, 1);
+        events.missing = true;
+        let mut clock = [ms(6), ms(11)].into_iter();
+        assert_eq!(
+            dispatch.drain_in(&none, &mut events, || clock.next().unwrap(), ms(5)),
+            Err(String::new())
+        );
+        assert_eq!(events.waits, 2);
+        assert_eq!(millis_in(&none, Duration::MAX), Err(String::new()));
     }
 
     #[test]

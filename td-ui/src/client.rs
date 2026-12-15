@@ -24,8 +24,8 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use td_widgets::client::{
-    bind_request_in, event_word, Dispatch, Globals, InitialRequest, ObjectEvent, Objects, Removal,
-    Seat, SurfaceEvent, SurfaceState,
+    bind_request_in, event_word, millis_in, Dispatch, Events, Globals, InitialRequest, ObjectEvent,
+    Objects, Removal, Seat, SurfaceEvent, SurfaceState,
 };
 use td_widgets::frames::{self, FrameBuffer, ReleaseError};
 use td_widgets::present::{
@@ -1274,6 +1274,31 @@ pub trait App {
     fn draw(&mut self) -> Result<()>;
 }
 
+struct Driver<'a, A>(&'a mut A);
+
+impl<A: App> Events for Driver<'_, A> {
+    fn read(&mut self) -> Result<Option<Message>> {
+        self.0.client().connection.take()
+    }
+
+    fn missing_descriptor(&mut self, message: &Message) -> Result<bool> {
+        let required =
+            self.0.client().needs_descriptor(message)? || self.0.needs_descriptor(message)?;
+        Ok(required && self.0.client().descriptors() == 0)
+    }
+
+    fn descriptor_wait(&mut self) {
+        self.0.client().cancel_repeat();
+        self.0.descriptor_wait();
+    }
+
+    fn deliver(&mut self, now: u64, message: Message) -> Result<bool> {
+        self.0.tick(now)?;
+        self.0.event(message)?;
+        Ok(self.0.client().closed())
+    }
+}
+
 /// The turn loop: requests the registry and the initial sync under the
 /// startup deadline, then until the client is closed dispatches at most
 /// `MESSAGES_PER_TURN` events (parking one whose right has not arrived, for
@@ -1282,10 +1307,6 @@ pub trait App {
 /// decides the wait, and a parked event caps it by its remaining deadline.
 pub fn run<A: App>(app: &mut A) -> Result<()> {
     let started = Instant::now();
-    let now = || {
-        u64::try_from(started.elapsed().as_millis())
-            .map_err(|e| diagnostic_in(&EVENT_STORAGE, format_args!("{e}")))
-    };
     let mut dispatch = Dispatch::default();
     let client = app.client();
     client
@@ -1296,33 +1317,16 @@ pub fn run<A: App>(app: &mut A) -> Result<()> {
     while !app.client().frames.presentation.closed {
         app.client().connection.budget(WRITE_DEADLINE)?;
         app.client().connection.set_wait(IDLE_WAIT);
-        dispatch.begin_turn();
-        while let Some(message) = dispatch.front(
+        dispatch.drain_in(
             &EVENT_STORAGE,
-            || app.client().connection.take(),
+            &mut Driver(app),
             || started.elapsed(),
             WRITE_DEADLINE,
-        )? {
-            let wants_right =
-                app.client().needs_descriptor(message)? || app.needs_descriptor(message)?;
-            if wants_right && app.client().descriptors() == 0 {
-                dispatch.remaining(started.elapsed()).map_err(event_error)?;
-                // Never fire a repeat ahead of the event it followed.
-                app.client().cancel_repeat();
-                app.descriptor_wait();
-                break;
-            }
-            let message = dispatch
-                .take()
-                .ok_or_else(|| event_error("missing Wayland event"))?;
-            app.tick(now()?)?;
-            app.event(message)?;
-            if app.client().frames.presentation.closed {
-                break;
-            }
-        }
-        // Queued releases and focus changes settle before a repeat can fire.
-        app.end_turn(now()?, dispatch.idle())?;
+        )?;
+        app.end_turn(
+            millis_in(&EVENT_STORAGE, started.elapsed())?,
+            dispatch.idle(),
+        )?;
         if app.client().cursor_retry.timer.pending() {
             app.client().show_cursor()?;
         }

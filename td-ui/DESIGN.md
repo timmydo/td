@@ -1931,7 +1931,8 @@ and the packed RGB body from the original XRGB storage.
   leave and unmapping (enter makes the pointer-image association undefined,
   not the cursor surface's committed contents). `run` starts every turn from
   the idle wait, so what the consumer's `end_turn` sets decides each turn's
-  wait. The no_std `td_widgets::client::Dispatch` enforces the turn cap
+  wait. The no_std `td_widgets::client::Dispatch` drains events in wire
+  order, stops delivery on close, enforces the turn cap
   and keeps a single event whose right has not arrived at the front of
   the queue. After drawing, Dispatch caps the consumer's
   wait by the frame and cursor retries. An open, non-full turn reads
