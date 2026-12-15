@@ -1630,7 +1630,7 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
 
     // The application manager the same way: td-software-test runs the
     // static binary's text modes.
-    if p.starts_with("td-software/") && !p.contains("..") {
+    if (p.starts_with("td-software/") || p.starts_with("td-software-model/")) && !p.contains("..") {
         sel.add_preflight("cargo-test");
         sel.add_target("check");
         sel.add_target("recipe-checks");
@@ -3312,6 +3312,7 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     assert_preflight!("td-ssh-interop/src/main.rs", "cargo-test");
     // The application manager as well: td-software-test runs its text
     // modes.
+    assert_target!("td-software-model/src/lib.rs", "recipe-checks");
     assert_preflight!("td-software/src/app.rs", "cargo-test");
     assert_target!("td-software/src/worker.rs", "check");
     assert_target!("td-software/Cargo.lock", "recipe-checks");

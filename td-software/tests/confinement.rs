@@ -12,7 +12,12 @@ fn root() -> &'static Path {
 }
 
 fn source(name: &str) -> String {
-    std::fs::read_to_string(root().join("src").join(name)).unwrap()
+    let path = if MODEL.contains(&name) {
+        root().join("../td-software-model/src")
+    } else {
+        root().join("src")
+    };
+    std::fs::read_to_string(path.join(name)).unwrap()
 }
 
 /// The text before a file's tail test module, as production compiles it.
@@ -20,6 +25,8 @@ fn production(name: &str) -> String {
     let text = source(name);
     text.split("#[cfg(test)]").next().unwrap().to_owned()
 }
+
+const MODEL: &[&str] = &["grants.rs", "registry.rs", "snapshot.rs"];
 
 const FILES: &[&str] = &[
     "app.rs",
@@ -38,26 +45,41 @@ const PURE: &[&str] = &["app.rs", "grants.rs", "registry.rs", "snapshot.rs"];
 
 #[test]
 fn the_source_inventory_is_closed() {
-    let found: BTreeSet<String> = std::fs::read_dir(root().join("src"))
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .collect();
-    assert_eq!(
-        found.iter().map(String::as_str).collect::<BTreeSet<_>>(),
-        FILES.iter().copied().collect()
-    );
-    assert!(!root().join("build.rs").exists());
-    for name in ["lib.rs", "main.rs"] {
-        assert!(source(name).contains("#![forbid(unsafe_code)]"), "{name}");
+    for (dir, model) in [
+        (root().to_owned(), false),
+        (root().join("../td-software-model"), true),
+    ] {
+        let found: BTreeSet<String> = std::fs::read_dir(dir.join("src"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        let expected = FILES
+            .iter()
+            .copied()
+            .filter(|name| *name == "lib.rs" || MODEL.contains(name) == model)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            found.iter().map(String::as_str).collect::<BTreeSet<_>>(),
+            expected
+        );
+        assert!(!dir.join("build.rs").exists());
+        for name in expected {
+            let text = std::fs::read_to_string(dir.join("src").join(name)).unwrap();
+            if matches!(name, "lib.rs" | "main.rs") {
+                assert!(text.contains("#![forbid(unsafe_code)]"), "{name}");
+            }
+            assert!(!text.contains("#[path"), "{name}");
+            let shared = model && name == "lib.rs";
+            assert_eq!(
+                text.matches("include!(").count(),
+                usize::from(shared),
+                "{name}"
+            );
+            if shared {
+                assert!(text.contains(r#"include!("../../engine/src/flathub_app.rs")"#));
+            }
+        }
     }
-    // The one shared source it compiles in is td-app's status record.
-    for &name in FILES {
-        let text = source(name);
-        let expected = usize::from(name == "lib.rs");
-        assert_eq!(text.matches("#[path").count(), expected, "{name}");
-        assert!(!text.contains("include!("), "{name}");
-    }
-    assert!(source("lib.rs").contains("#[path = \"../../engine/src/flathub_app.rs\"]"));
 }
 
 #[test]

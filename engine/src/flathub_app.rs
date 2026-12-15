@@ -1,11 +1,11 @@
-//! Flathub applications, installed from td-software (applications/updates.md#flathub-applications):
-//! the reviewed declarations, the layout of an application's cache and of the runtime store, and
-//! the pure halves of admission.
-//!
-//! `td-app` (td-net) performs the I/O. Everything here is std-only, does
-//! none and uses no other module, so td-jail can `#[path]`-include it to
-//! read the same `selection` and pointers td-app writes, and td-sandbox and
-//! td-agent to name the same runtimes.
+// Flathub applications, installed from td-software (applications/updates.md#flathub-applications):
+// the reviewed declarations, the layout of an application's cache and of the runtime store, and
+// the pure halves of admission.
+//
+// `td-app` (td-net) performs the I/O. Everything here uses core and heap types, does
+// none and uses no other module, so td-jail can `#[path]`-include it to
+// read the same `selection` and pointers td-app writes, and td-sandbox and
+// td-agent to name the same runtimes.
 
 /// One declared Flathub runtime (applications/updates.md#flathub-applications): the ref fetched and
 /// its td name. The bytes are not reviewed; the ref, Flathub's signing key
@@ -285,14 +285,6 @@ pub const WORKSPACE_RUNTIME_TREES: &[&str] = &["lib", "lib64", "usr"];
 /// (td-sandbox/DESIGN.md, "Runtime"). It is not a declared Flathub runtime
 /// and is never installed.
 pub const NATIVE_GLIBC: &str = "native-glibc";
-
-/// Whether absolute `path` is or lies below one of
-/// `WORKSPACE_RUNTIME_TREES`, by component.
-pub fn in_workspace_runtime_tree(path: &std::path::Path) -> bool {
-    WORKSPACE_RUNTIME_TREES
-        .iter()
-        .any(|tree| path.starts_with(std::path::Path::new("/").join(tree)))
-}
 
 /// An application's cache, relative to its account's home.
 pub const CACHE_DIR: &str = ".td/flathub";
@@ -1491,25 +1483,6 @@ mod tests {
             format!("{with_parent}runtime=other\n"),
         ] {
             assert!(gl.check_metadata(&bad).is_err(), "{bad:?}");
-        }
-    }
-
-    /// A workspace runtime replaces `/usr`, `/lib` and `/lib64`, each
-    /// whole, and nothing that merely shares a prefix.
-    #[test]
-    fn a_workspace_runtime_replaces_three_trees_by_component() {
-        for path in ["/usr", "/usr/bin", "/lib", "/lib64/ld.so", "/lib/x"] {
-            assert!(in_workspace_runtime_tree(path.as_ref()), "{path}");
-        }
-        for path in [
-            "/usrx/bin",
-            "/lib32",
-            "/libx32",
-            "/bin",
-            "/td/store/usr",
-            "/",
-        ] {
-            assert!(!in_workspace_runtime_tree(path.as_ref()), "{path}");
         }
     }
 

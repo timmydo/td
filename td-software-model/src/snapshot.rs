@@ -2,6 +2,8 @@
 //! §15, "Application requests"): the status line, and a status's body,
 //! read as untrusted bounded text. Pure.
 
+use td_std::prelude::*;
+
 pub use crate::flathub_app::{
     Admitted, CacheStatus, DeployStatus, GenerationStatus, Part, Progress, Refusal, Stage, Status,
 };

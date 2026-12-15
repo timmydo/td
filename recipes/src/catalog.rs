@@ -763,6 +763,7 @@ mod tests {
                 "td-secret",
                 "td-setup",
                 "td-software",
+                "td-software-model",
                 "td-source-scan",
                 "td-ssh",
                 "td-ssh-interop",

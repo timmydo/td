@@ -642,16 +642,15 @@ impl App {
     /// Asks every status that is due.
     pub fn tick(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
-        let mut runtimes = [false; crate::flathub_app::FLATHUB_RUNTIMES.len()];
+        let mut runtimes = [false; td_software_model::FLATHUB_RUNTIMES.len()];
         for entry in &self.entries {
             if matches!(
                 entry.running(),
                 Some(Some(Operation::Install | Operation::Update))
             ) {
-                if let Some(source) = crate::flathub_app::flathub_source(&entry.application.name) {
-                    for (needed, runtime) in runtimes
-                        .iter_mut()
-                        .zip(crate::flathub_app::FLATHUB_RUNTIMES)
+                if let Some(source) = td_software_model::flathub_source(&entry.application.name) {
+                    for (needed, runtime) in
+                        runtimes.iter_mut().zip(td_software_model::FLATHUB_RUNTIMES)
                     {
                         *needed |= *runtime == source.runtime;
                     }
@@ -661,7 +660,7 @@ impl App {
         for entry in &mut self.entries {
             if runtimes
                 .iter()
-                .zip(crate::flathub_app::FLATHUB_RUNTIMES)
+                .zip(td_software_model::FLATHUB_RUNTIMES)
                 .any(|(needed, runtime)| *needed && runtime.name == entry.application.name)
             {
                 entry.next_poll = entry
@@ -1611,7 +1610,7 @@ impl App {
         // Progress only as just read: a writer killed mid-download can
         // leave the cache unreadable, and Remove must then stay on.
         let runtime_entry =
-            crate::flathub_app::flathub_source(&entry.application.name).and_then(|source| {
+            td_software_model::flathub_source(&entry.application.name).and_then(|source| {
                 self.entries
                     .iter()
                     .find(|other| other.application.name == source.runtime.name)

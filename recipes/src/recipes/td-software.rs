@@ -2,16 +2,13 @@ use crate::types::Recipe;
 
 /// td-software, the application manager (td-software/DESIGN.md), built as
 /// a TARGET recipe from the checkout's own trees. The crate depends by
-/// path on td-civil, td-fs and the shared UI toolkit `td-ui`, and compiles
-/// td-app's status record from `engine/src/flathub_app.rs` by `#[path]`;
-/// the toolkit mounts the compositor's font reader, its pinned Unifont face and
+/// path on td-software-model, td-alloc, td-civil, td-fs and td-ui. The model reads
+/// td-app's status record from `engine/src/flathub_app.rs` by `include!`.
+/// The toolkit mounts the compositor's font reader, its pinned Unifont face and
 /// its Wayland wire codec by relative `#[path]` and embeds the licence
 /// notices under `td-compositor/assets`, so those trees and `engine` are
-/// staged beside it. Its lock lists only itself, td-calendar, td-civil, td-fs and
-/// td-ui with td-ui's td-alloc, td-draw, td-keyboard, td-widgets, td-encoding, td-coverage, td-pixels, td-font, td-math and td-std,
-/// so the closure is std
-/// and the vendor set is empty; the binary is
-/// linked fully static. The image copies the complete output, debug
+/// staged beside it. Its closure uses only sibling crates.
+/// The binary is linked fully static. The image copies the complete output, debug
 /// companion included, and links `/bin/td-software` to it; the card starts
 /// it through td-authd's request `22`. `td-software-test` is its
 /// realized-output check.
@@ -23,6 +20,7 @@ pub fn recipe() -> Recipe {
             "td-civil",
             "td-fs",
             "td-alloc",
+            "td-software-model",
             "td-draw",
             "td-widgets",
             "td-keyboard",
@@ -61,6 +59,7 @@ mod tests {
                     "td-civil",
                     "td-fs",
                     "td-alloc",
+                    "td-software-model",
                     "td-draw",
                     "td-widgets",
                     "td-keyboard",

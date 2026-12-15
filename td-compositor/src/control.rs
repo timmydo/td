@@ -2190,7 +2190,7 @@ fn decode_grant_answer_in(
     }
     // Only a row root's own validator refuses, held inert, can carry
     // one; each line, tab and newline aside, is shown as td-software
-    // shows it (td-software/src/grants.rs, `shown`).
+    // shows it (td-software-model/src/grants.rs, `shown`).
     let mut shown = String::new();
     crate::allocation::reserve_string_in(admission, &mut shown, body.len())
         .map_err(|_| ControlFailure::OutOfMemory)?;

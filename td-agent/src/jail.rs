@@ -307,6 +307,16 @@ pub(crate) fn host_spec_text(programs: &Programs, policy: &Policy) -> Result<Str
     )
 }
 
+/// Whether absolute `path` is or lies below one of
+/// `WORKSPACE_RUNTIME_TREES`, by component.
+fn in_workspace_runtime_tree(path: &Path) -> bool {
+    path.strip_prefix("/").is_ok_and(|relative| {
+        crate::flathub_app::WORKSPACE_RUNTIME_TREES
+            .iter()
+            .any(|tree| relative.starts_with(tree))
+    })
+}
+
 fn spec_text_with_aliases(
     programs: &Programs,
     policy: &Policy,
@@ -333,9 +343,7 @@ fn spec_text_with_aliases(
     // With a runtime, the host's `/usr`, `/lib` and `/lib64` are not
     // bound, and td-jail refuses a path directory or alias source there,
     // which inside the jail would be the runtime's: nothing there is named.
-    let kept = |path: &Path| {
-        policy.runtime.is_none() || !crate::flathub_app::in_workspace_runtime_tree(path)
-    };
+    let kept = |path: &Path| policy.runtime.is_none() || !in_workspace_runtime_tree(path);
     let mut line = |key: &str, path: &Path| -> Result<(), String> {
         let value = path
             .to_str()
@@ -1109,6 +1117,34 @@ impl Tail {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    /// A workspace runtime replaces `/usr`, `/lib` and `/lib64`, each
+    /// whole, and nothing that merely shares a prefix.
+    #[test]
+    fn a_workspace_runtime_replaces_three_trees_by_component() {
+        for path in [
+            "/usr",
+            "/usr/bin",
+            "/lib",
+            "/lib64/ld.so",
+            "/lib/x",
+            "//usr/lib",
+            "/./lib64",
+        ] {
+            assert!(in_workspace_runtime_tree(path.as_ref()), "{path}");
+        }
+        for path in [
+            "usr/bin",
+            "/usrx/bin",
+            "/lib32",
+            "/libx32",
+            "/bin",
+            "/td/store/usr",
+            "/",
+        ] {
+            assert!(!in_workspace_runtime_tree(path.as_ref()), "{path}");
+        }
+    }
 
     #[test]
     fn host_arguments_charge_the_callers_allowance() -> io::Result<()> {

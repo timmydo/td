@@ -3,6 +3,8 @@
 //! (td-compositor/DESIGN.md §15, "Grant requests"), read as untrusted
 //! bounded text. Pure.
 
+use td_std::prelude::*;
+
 /// The most of a listing td-software reads: every directory row an
 /// account holds at the longest path, with room.
 pub const MAX_ANSWER_BYTES: usize = 40 * 1024;

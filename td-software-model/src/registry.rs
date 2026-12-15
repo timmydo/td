@@ -4,6 +4,8 @@
 //! (applications/architecture.md#the-launcher). Pure: the window reads the files and hands
 //! their text here. Root, not this list, decides what a request may name.
 
+use td_std::prelude::*;
+
 /// The registry the image installs.
 pub const REGISTRY: &str = "/etc/td-applications.tsv";
 /// The launcher table beside it.
