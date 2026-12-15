@@ -141,9 +141,20 @@ pub fn parse_script(
     ast: &mut Ast,
     scratch: &mut Scratch,
 ) -> Result<NodeId, ParseError> {
+    parse_dynamic(source, options, ast, scratch, &[], false)
+}
+
+pub(crate) fn parse_dynamic(
+    source: &[u8],
+    options: &ParseOptions,
+    ast: &mut Ast,
+    scratch: &mut Scratch,
+    lone: &[(usize, u16)],
+    new_target: bool,
+) -> Result<NodeId, ParseError> {
     ast.clear();
     scratch.clear();
-    let lexer = Lexer::new(
+    let mut lexer = Lexer::new(
         source,
         Options {
             module: false,
@@ -155,7 +166,9 @@ pub fn parse_script(
         kind: K::Lex(e.kind),
         span: e.span,
     })?;
+    lexer.lone = lone;
     let mut parser = Parser {
+        eval_target: new_target,
         lexer,
         ast,
         s: scratch,
@@ -171,7 +184,17 @@ pub fn parse_script(
         dup_proto: None,
         statement_body: None,
     };
-    let result = parser.script(source.len());
+    let result = parser.script(source.len()).and_then(|root| {
+        // Direct eval can name the enclosing function's implicit binding.
+        if (0..parser.ast.atom_count()).any(|i| parser.atom_is(Atom(i as u32), "eval")) {
+            let start = parser.ast.units.len();
+            for u in "arguments".encode_utf16() {
+                parser.ast.units.try_push(u)?
+            }
+            parser.intern_cooked(start, Some(Word::Arguments))?;
+        }
+        Ok(root)
+    });
     result.map_err(|mut e| {
         if e.kind == K::OutOfMemory && e.span.is_empty() {
             e.span = parser.here();
@@ -190,6 +213,7 @@ pub(crate) struct Parser<'a, 's> {
     depth: u32,
     pub(crate) clock: u32,
     pub(crate) key: [u64; 2],
+    pub(crate) eval_target: bool,
     pub(crate) options_strict: bool,
     /// A cover's parenthesized list ended with a comma (§13.2.1).
     trailing_comma: bool,

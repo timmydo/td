@@ -15,11 +15,15 @@ pub(crate) struct TestHost {
     pub random: u64,
     pub deadline: Option<u64>,
     pub cancel: bool,
+    pub deny_eval: bool,
     /// Cancel once this many lines have been printed.
     pub cancel_after_lines: Option<usize>,
 }
 
 impl Host for TestHost {
+    fn allow_compile_strings(&self) -> bool {
+        !self.deny_eval
+    }
     fn random_u64(&mut self) -> u64 {
         self.random = self
             .random

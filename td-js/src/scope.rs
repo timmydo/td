@@ -172,7 +172,7 @@ impl Parser<'_, '_> {
             Some(FunctionKind::Arrow | FunctionKind::ArrowExpression)
         );
         let new_target = match kind {
-            None => false,
+            None => self.eval_target,
             Some(_) if arrow => parent.is_some_and(|p| p.new_target),
             Some(_) => true,
         };

@@ -69,7 +69,7 @@ natives! {
     ArrayCtor = "Array", 1, true;
     ArraySpecies = "get [Symbol.species]", 0, false;
     StringAt = "at", 1, false;
-    StringLocaleCompare="localeCompare",1,false;
+    StringLocaleCompare = "localeCompare", 1, false;
     StringCharAt = "charAt", 1, false;
     StringCharCodeAt = "charCodeAt", 1, false;
     StringCodePointAt = "codePointAt", 1, false;
@@ -184,6 +184,7 @@ natives! {
     ObjectLookupGetter = "__lookupGetter__", 1, false;
     ObjectLookupSetter = "__lookupSetter__", 1, false;
     // Function (§20.2).
+    Eval = "eval", 1, false;
     FunctionCtor = "Function", 1, true;
     FunctionApply = "apply", 2, false;
     FunctionBind = "bind", 1, false;
@@ -258,10 +259,123 @@ impl Engine {
         use Native as N;
         let n = native(id)?;
         match n {
-N::ArrayAt | N::ArrayConcat | N::ArrayCopyWithin | N::ArrayEvery | N::ArrayFill | N::ArrayFilter | N::ArrayFind | N::ArrayFindIndex | N::ArrayFindLast | N::ArrayFindLastIndex | N::ArrayFlat | N::ArrayFlatMap | N::ArrayForEach | N::ArrayIncludes | N::ArrayIndexOf | N::ArrayJoin | N::ArrayLastIndexOf | N::ArrayMap | N::ArrayPop | N::ArrayPush | N::ArrayReduce | N::ArrayReduceRight | N::ArrayReverse | N::ArrayShift | N::ArraySlice | N::ArraySome | N::ArraySort | N::ArraySplice | N::ArrayToLocaleString | N::ArrayToReversed | N::ArrayToSorted | N::ArrayToSpliced | N::ArrayUnshift | N::ArrayWith | N::ArrayFrom | N::ArrayIsArray | N::ArrayOf | N::ArrayCtor | N::ArraySpecies => self.array_builtin(host, n, &a),
-N::StringAt | N::StringLocaleCompare | N::StringCharAt | N::StringCharCodeAt | N::StringCodePointAt | N::StringConcat | N::StringEndsWith | N::StringIncludes | N::StringIndexOf | N::StringLastIndexOf | N::StringPadEnd | N::StringPadStart | N::StringRepeat | N::StringReplace | N::StringReplaceAll | N::StringSlice | N::StringSplit | N::StringStartsWith | N::StringSubstr | N::StringSubstring | N::StringTrim | N::StringTrimEnd | N::StringTrimStart | N::StringIsWellFormed | N::StringToWellFormed | N::StringFromCharCode | N::StringFromCodePoint | N::StringRaw => self.string_builtin(host, n, &a),
-N::NumberLocale | N::NumberToFixed | N::NumberToPrecision | N::NumberToExponential | N::NumberIsFinite | N::NumberIsInteger | N::NumberIsNaN | N::NumberIsSafeInteger | N::NumberParseFloat | N::NumberParseInt | N::MathAbs | N::MathAcos | N::MathAcosh | N::MathAsin | N::MathAsinh | N::MathAtan | N::MathAtanh | N::MathAtan2 | N::MathCbrt | N::MathCeil | N::MathClz32 | N::MathCos | N::MathCosh | N::MathExp | N::MathExpm1 | N::MathFloor | N::MathFround | N::MathHypot | N::MathImul | N::MathLog | N::MathLog1p | N::MathLog10 | N::MathLog2 | N::MathMax | N::MathMin | N::MathPow | N::MathRandom | N::MathRound | N::MathSign | N::MathSin | N::MathSinh | N::MathSqrt | N::MathTan | N::MathTanh | N::MathTrunc | N::GlobalIsNaN | N::GlobalIsFinite => self.numeric_builtin(host, n, &a),
-N::JsonParse | N::JsonStringify => self.json_builtin(host, n, &a),
+            N::ArrayAt
+            | N::ArrayConcat
+            | N::ArrayCopyWithin
+            | N::ArrayEvery
+            | N::ArrayFill
+            | N::ArrayFilter
+            | N::ArrayFind
+            | N::ArrayFindIndex
+            | N::ArrayFindLast
+            | N::ArrayFindLastIndex
+            | N::ArrayFlat
+            | N::ArrayFlatMap
+            | N::ArrayForEach
+            | N::ArrayIncludes
+            | N::ArrayIndexOf
+            | N::ArrayJoin
+            | N::ArrayLastIndexOf
+            | N::ArrayMap
+            | N::ArrayPop
+            | N::ArrayPush
+            | N::ArrayReduce
+            | N::ArrayReduceRight
+            | N::ArrayReverse
+            | N::ArrayShift
+            | N::ArraySlice
+            | N::ArraySome
+            | N::ArraySort
+            | N::ArraySplice
+            | N::ArrayToLocaleString
+            | N::ArrayToReversed
+            | N::ArrayToSorted
+            | N::ArrayToSpliced
+            | N::ArrayUnshift
+            | N::ArrayWith
+            | N::ArrayFrom
+            | N::ArrayIsArray
+            | N::ArrayOf
+            | N::ArrayCtor
+            | N::ArraySpecies => self.array_builtin(host, n, &a),
+            N::StringAt
+            | N::StringLocaleCompare
+            | N::StringCharAt
+            | N::StringCharCodeAt
+            | N::StringCodePointAt
+            | N::StringConcat
+            | N::StringEndsWith
+            | N::StringIncludes
+            | N::StringIndexOf
+            | N::StringLastIndexOf
+            | N::StringPadEnd
+            | N::StringPadStart
+            | N::StringRepeat
+            | N::StringReplace
+            | N::StringReplaceAll
+            | N::StringSlice
+            | N::StringSplit
+            | N::StringStartsWith
+            | N::StringSubstr
+            | N::StringSubstring
+            | N::StringTrim
+            | N::StringTrimEnd
+            | N::StringTrimStart
+            | N::StringIsWellFormed
+            | N::StringToWellFormed
+            | N::StringFromCharCode
+            | N::StringFromCodePoint
+            | N::StringRaw => self.string_builtin(host, n, &a),
+            N::NumberLocale
+            | N::NumberToFixed
+            | N::NumberToPrecision
+            | N::NumberToExponential
+            | N::NumberIsFinite
+            | N::NumberIsInteger
+            | N::NumberIsNaN
+            | N::NumberIsSafeInteger
+            | N::NumberParseFloat
+            | N::NumberParseInt
+            | N::MathAbs
+            | N::MathAcos
+            | N::MathAcosh
+            | N::MathAsin
+            | N::MathAsinh
+            | N::MathAtan
+            | N::MathAtanh
+            | N::MathAtan2
+            | N::MathCbrt
+            | N::MathCeil
+            | N::MathClz32
+            | N::MathCos
+            | N::MathCosh
+            | N::MathExp
+            | N::MathExpm1
+            | N::MathFloor
+            | N::MathFround
+            | N::MathHypot
+            | N::MathImul
+            | N::MathLog
+            | N::MathLog1p
+            | N::MathLog10
+            | N::MathLog2
+            | N::MathMax
+            | N::MathMin
+            | N::MathPow
+            | N::MathRandom
+            | N::MathRound
+            | N::MathSign
+            | N::MathSin
+            | N::MathSinh
+            | N::MathSqrt
+            | N::MathTan
+            | N::MathTanh
+            | N::MathTrunc
+            | N::GlobalIsNaN
+            | N::GlobalIsFinite => self.numeric_builtin(host, n, &a),
+            N::JsonParse
+            | N::JsonStringify => self.json_builtin(host, n, &a),
+            N::Eval => self.perform_eval(host, self.arg(&a, 0)?, false),
             N::Noop => Ok(Value::UNDEFINED),
             N::Print => self.print(host, &a),
             N::ThrowTypeError => Err(self.type_error(

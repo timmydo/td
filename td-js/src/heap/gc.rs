@@ -56,7 +56,10 @@ impl Heap {
         }
         for i in 0..self.frames.len() {
             let frame = self.frames.get(i).ok_or(Fault::Corrupt)?;
-            let (code, env) = (frame.code_obj, frame.env);
+            let (code, env, eval) = (frame.code_obj, frame.env, frame.eval);
+            if let Some(e) = eval {
+                self.mark_env(e)?;
+            }
             self.mark_value(code.into())?;
             if let Some(e) = env {
                 self.mark_env(e)?;
@@ -281,6 +284,9 @@ impl Heap {
         let env = self.envs.live_at(index).ok_or(Fault::Corrupt)?;
         let parent = env.parent;
         let len = env.slots.len();
+        if let Some(obj) = env.names {
+            self.mark_value(obj.into())?
+        }
         if let Some(p) = parent {
             self.mark_env(p)?;
         }

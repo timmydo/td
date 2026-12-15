@@ -26,7 +26,7 @@ use crate::bytecode::{
 use crate::compile::{compile, CompileError, Const, NameSrc, Program};
 use crate::heap::object::Class;
 use crate::heap::{Attrs, Fault, Heap, HeapOptions, PropertyKey, Rooted, StrView, Termination};
-use crate::parser::{parse_script, ParseOptions, Scratch};
+use crate::parser::{ParseOptions, Scratch};
 use crate::syntax_error::ParseErrorKind;
 use crate::validate::{validate_program, Invalid};
 use crate::value::{EnvRef, ObjRef, StrRef, Value};
@@ -61,6 +61,8 @@ pub const FUEL_BACK_EDGE: i64 = 4;
 /// queues, module loading and wall clock join with the
 /// stages that need them.
 pub trait Host {
+    /// Host policy for eval and the Function constructor.
+    fn allow_compile_strings(&self) -> bool;
     /// Uniform bits for Math.random, independent of the hash key.
     fn random_u64(&mut self) -> u64;
     /// The test runner's `print` and the console: one line.
@@ -100,6 +102,7 @@ pub enum Outcome {
 
 /// A frame of the interpreter's stack.
 pub(crate) struct Frame {
+    pub(crate) eval: Option<EnvRef>,
     pub(crate) code_obj: ObjRef,
     pub(crate) code: BudgetShared<Code>,
     pub(crate) env: Option<EnvRef>,
@@ -291,6 +294,7 @@ const WELL_KNOWN: &[(I, &str)] = &[
 /// The errors the engine throws itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ErrorKind {
+    Eval,
     Type,
     Reference,
     Range,
@@ -454,11 +458,29 @@ impl Engine {
     }
 
     fn prepare(&mut self, source: &[u8]) -> Result<Prepared, Termination> {
+        self.compile_text(source, false, &[], false, false)
+    }
+
+    fn compile_text(
+        &mut self,
+        source: &[u8],
+        strict: bool,
+        lone: &[(usize, u16)],
+        target: bool,
+        constructor: bool,
+    ) -> Result<Prepared, Termination> {
         let options = ParseOptions {
-            strict: false,
+            strict,
             hash_key: self.options.hash_key,
         };
-        let root = match parse_script(source, &options, &mut self.ast, &mut self.scratch) {
+        let root = match crate::parser::parse_dynamic(
+            source,
+            &options,
+            &mut self.ast,
+            &mut self.scratch,
+            lone,
+            target,
+        ) {
             Ok(root) => root,
             Err(e) => {
                 return match e.kind {
@@ -468,6 +490,13 @@ impl Engine {
                 }
             }
         };
+        let mut anonymous = None;
+        if constructor {
+            let Some(name) = self.constructor_name(root, source.len()) else {
+                return Ok(Prepared::EarlyError("Invalid function source"));
+            };
+            anonymous = Some(name);
+        }
         let budget = self.heap.budget.try_clone().map_err(oom)?;
         let mut program = match compile(&self.ast, root, &budget) {
             Ok(p) => p,
@@ -475,9 +504,18 @@ impl Engine {
             Err(CompileError::Internal) => return Err(Termination::Fault(Fault::Corrupt)),
             Err(e) => return Ok(Prepared::EarlyError(e.message())),
         };
+        if let Some(name) = anonymous {
+            program.units.get_mut(1).ok_or(Fault::Bytecode)?.name = NameSrc::Atom(name);
+        }
         if program.units.len() > 1 {
             let mut bytes = BudgetVec::with_capacity(&budget, source.len()).map_err(oom)?;
             bytes.try_extend_from_slice(source).map_err(oom)?;
+            for &(i, u) in lone {
+                bytes
+                    .get_mut(i..i + 3)
+                    .ok_or(Fault::Corrupt)?
+                    .copy_from_slice(&[0xed, 0x80 | ((u >> 6) as u8 & 63), 0x80 | (u as u8 & 63)]);
+            }
             program.source = Some(BudgetShared::new(&budget, bytes).map_err(oom)?);
         }
         match validate_program(&program, &budget) {
@@ -510,7 +548,7 @@ impl Engine {
             strict: false,
             hash_key: self.options.hash_key,
         };
-        let root = parse_script(
+        let root = crate::parser::parse_script(
             source.as_bytes(),
             &options,
             &mut self.ast,
@@ -775,6 +813,7 @@ impl Engine {
         self.grow_registers(base, code.nregs)?;
         self.set_abs(off(base, REG_THIS)?, global)?;
         self.push_frame(Frame {
+            eval: None,
             code_obj,
             code,
             env: None,
@@ -1212,6 +1251,7 @@ impl Engine {
             self.heap.truncate_registers(end);
         }
         self.push_frame(Frame {
+            eval: None,
             code_obj,
             code,
             env,
@@ -1444,6 +1484,7 @@ impl Engine {
             ErrorKind::Reference => I::ReferenceErrorProto,
             ErrorKind::Range => I::RangeErrorProto,
             ErrorKind::Syntax => I::SyntaxErrorProto,
+            ErrorKind::Eval => I::EvalErrorProto,
         })?;
         let e = self.heap.alloc_class(Some(proto), Class::Error)?;
         // The error is rooted as the exception while its message is made.
@@ -1566,7 +1607,7 @@ impl Engine {
         let a = |i: usize| operand(ops, at, i).ok_or_else(fault);
         let next = pc.checked_add(op.len() as u32).ok_or_else(fault)?;
         let cost = match op {
-            Op::Call | Op::New => FUEL_CALL,
+            Op::Call | Op::Eval | Op::New => FUEL_CALL,
             Op::NewObject
             | Op::NewArray
             | Op::MakeClosure
@@ -1579,6 +1620,8 @@ impl Engine {
             | Op::SetElem
             | Op::GetGlobal
             | Op::SetGlobal
+            | Op::Resolve
+            | Op::PutResolved
             | Op::SetAnnex
             | Op::DeleteProp
             | Op::DeleteElem
@@ -1597,7 +1640,7 @@ impl Engine {
         }
         // Fuel is checked before a resumable instruction is charged, so a
         // slice always runs at least one.
-        if backward || matches!(op, Op::Call | Op::New) {
+        if backward || matches!(op, Op::Call | Op::Eval | Op::New) {
             self.checkpoint()?;
         }
         self.fuel = self.fuel.saturating_sub(cost);
@@ -1631,6 +1674,35 @@ impl Engine {
                 let env = self.env_at(a(0)?)?;
                 let v = self.reg(base, a(2)?)?;
                 self.heap.env_set(env, a(1)?, v)?;
+            }
+            Op::VariableEnv | Op::BindName | Op::BindContext => {
+                let env = self.frame()?.env.ok_or_else(fault)?;
+                match op {
+                    Op::VariableEnv => self.heap.env_mut(env)?.variable = true,
+                    Op::BindName => {
+                        let name = code
+                            .consts
+                            .get(a(0)? as usize)
+                            .and_then(|v| v.string())
+                            .ok_or_else(fault)?;
+                        let names = self.env_names(env)?;
+                        let tag = 4.0 * f64::from(a(1)?) + f64::from(a(2)?);
+                        self.heap.define_own(
+                            names,
+                            PropertyKey::String(name),
+                            Value::number(tag),
+                            Attrs::new(Attrs::ENUMERABLE),
+                        )?;
+                    }
+                    _ => {
+                        *self
+                            .heap
+                            .env_mut(env)?
+                            .context
+                            .get_mut(a(1)? as usize)
+                            .ok_or_else(fault)? = Some(a(0)?)
+                    }
+                }
             }
             Op::PushEnv => {
                 let size = code.scopes.get(a(0)? as usize).ok_or_else(fault)?.size;
@@ -1673,6 +1745,8 @@ impl Engine {
             }
             Op::GetGlobal
             | Op::SetGlobal
+            | Op::Resolve
+            | Op::PutResolved
             | Op::TypeofGlobal
             | Op::DeleteGlobal
             | Op::CheckLex
@@ -1846,9 +1920,19 @@ impl Engine {
                 let done = self.delete(o, key, code.strict)?;
                 self.set_reg(base, a(0)?, Value::bool(done))?;
             }
-            Op::Call | Op::New => {
+            Op::Call | Op::Eval | Op::New => {
                 let ret = base.checked_add(a(0)?).ok_or_else(fault)?;
                 let call = base.checked_add(a(1)?).ok_or_else(fault)?;
+                if op == Op::Eval && self.is_native(self.abs(call)?, natives::Native::Eval)? {
+                    let input = if a(2)? == 0 {
+                        Value::UNDEFINED
+                    } else {
+                        self.abs(off(call, REG_PARAMS)?)?
+                    };
+                    let value = self.perform_eval(host, input, true)?;
+                    self.set_abs(ret, value)?;
+                    return Ok(Flow::Next);
+                }
                 return Ok(match self.enter(host, call, a(2)?, ret, op == Op::New)? {
                     Entered::Frame => Flow::Frame,
                     Entered::Value(v) => {
@@ -1960,9 +2044,8 @@ impl Engine {
     }
 
     /// Adds `key` to the global record's [[VarNames]] (§9.1.1.4.17 step
-    /// 6). A function binding (§9.1.1.4.18) needs no entry: it leaves
-    /// its property non-configurable, which CheckLex refuses already
-    /// and nothing deletes.
+    /// 6). Only eval can make a configurable function property. Ordinary
+    /// function declarations already fail CheckLex as restricted.
     fn add_var_name(&mut self, key: PropertyKey) -> X<()> {
         let names = self.intr_obj(I::GlobalVarNames)?;
         if self.heap.get_own(names, key)?.is_none() {
@@ -1988,6 +2071,8 @@ impl Engine {
             | Op::TypeofGlobal
             | Op::DeleteGlobal
             | Op::SetGlobal
+            | Op::Resolve
+            | Op::PutResolved
             | Op::InitLex
             | Op::SetAnnex => 1,
             _ => 0,
@@ -2000,6 +2085,29 @@ impl Engine {
             .ok_or_else(fault)?;
         let key = PropertyKey::String(name);
         let global = self.intr_obj(I::Global)?;
+        if self.frame()?.env.is_some()
+            && self.dynamic_op(
+                host,
+                code,
+                base,
+                op,
+                key,
+                a(0)?,
+                if op == Op::PutResolved {
+                    a(2)?
+                } else if matches!(op, Op::DeclLex | Op::DeclFunc) {
+                    a(1)?
+                } else {
+                    0
+                },
+            )?
+        {
+            return Ok(());
+        }
+        let eval = self.frame()?.eval.is_some();
+        let decl_attrs = Attrs::new(
+            Attrs::WRITABLE | Attrs::ENUMERABLE | if eval { Attrs::CONFIGURABLE } else { 0 },
+        );
         let lex = self.intr_obj(I::GlobalLex)?;
         let lexical = self.heap.get_own(lex, key)?;
         let tdz = |e: &mut Self| {
@@ -2064,7 +2172,18 @@ impl Engine {
                 };
                 self.set_reg(base, a(0)?, r)?;
             }
-            Op::SetGlobal => {
+            Op::Resolve => {
+                let depth = if code.strict && lexical.is_none() && !self.has(host, global, gkey)? {
+                    -1.0
+                } else {
+                    0.0
+                };
+                self.set_reg(base, a(0)?, Value::number(depth))?;
+            }
+            Op::PutResolved | Op::SetGlobal => {
+                if op == Op::PutResolved && self.reg(base, a(2)?)?.as_number() == Some(-1.0) {
+                    return Err(undeclared(self));
+                }
                 let v = self.reg(base, a(0)?)?;
                 match lexical {
                     Some((old, _)) if old == Value::HOLE => return Err(tdz(self)),
@@ -2126,7 +2245,7 @@ impl Engine {
             }
             Op::DeclVar => {
                 if self.heap.get_own(global, key)?.is_none() {
-                    let attrs = Attrs::new(Attrs::WRITABLE | Attrs::ENUMERABLE);
+                    let attrs = decl_attrs;
                     self.heap.define_own(global, key, Value::UNDEFINED, attrs)?;
                 }
                 self.add_var_name(key)?;
@@ -2160,7 +2279,7 @@ impl Engine {
                 let own = self.heap.get_own(global, key)?.is_some();
                 if lexical.is_none() && (own || self.heap.is_extensible(global)?) {
                     if !own {
-                        let attrs = Attrs::new(Attrs::WRITABLE | Attrs::ENUMERABLE);
+                        let attrs = decl_attrs;
                         self.heap.define_own(global, key, Value::UNDEFINED, attrs)?;
                     }
                     self.add_var_name(key)?;
@@ -2185,9 +2304,12 @@ impl Engine {
                         self.heap.set_own(global, key, f)?;
                     }
                     _ => {
-                        let attrs = Attrs::new(Attrs::WRITABLE | Attrs::ENUMERABLE);
+                        let attrs = decl_attrs;
                         self.heap.define_own(global, key, f, attrs)?;
                     }
+                }
+                if eval {
+                    self.add_var_name(key)?;
                 }
             }
             Op::DeclLex => {

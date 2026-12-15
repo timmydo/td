@@ -95,6 +95,9 @@ impl Heap {
             let Some(env) = self.envs.live_at(index) else {
                 continue;
             };
+            if let Some(obj) = env.names {
+                self.live_value(obj.into(), "environment names", index)?;
+            }
             if let Some(p) = env.parent {
                 self.live_edge(Edge::Env(p), "environment parent", index)?;
             }
@@ -160,6 +163,9 @@ impl Heap {
             let index = u32::try_from(i).unwrap_or(NONE);
             if !self.is_code(frame.code_obj) {
                 return fail("frame code", index);
+            }
+            if let Some(e) = frame.eval {
+                self.live_edge(Edge::Env(e), "eval environment", index)?;
             }
             if let Some(e) = frame.env {
                 self.live_edge(Edge::Env(e), "frame environment", index)?;

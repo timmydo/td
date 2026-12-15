@@ -177,6 +177,9 @@ pub struct Symbol {
 
 /// A closure's captured bindings; the compiler decides their layout.
 pub struct Env {
+    pub(crate) names: Option<ObjRef>,
+    pub(crate) variable: bool,
+    pub(crate) context: [Option<u32>; 2],
     pub(crate) parent: Option<EnvRef>,
     pub(crate) slots: BudgetVec<Value>,
 }
@@ -948,6 +951,7 @@ impl Heap {
                     .get_mut(i)
                     .ok_or(Fault::Corrupt)? = value;
             }
+            h.env_mut(copy)?.names = h.env(r)?.names;
             Ok(copy)
         })
     }
@@ -973,13 +977,22 @@ impl Heap {
             })?;
             let r = h
                 .envs
-                .insert(Env { parent, slots })
+                .insert(Env {
+                    parent,
+                    slots,
+                    names: None,
+                    variable: false,
+                    context: [None; 2],
+                })
                 .map_err(|_| Fault::Corrupt)?;
             Ok(EnvRef(r))
         })
     }
 
-    fn env(&self, r: EnvRef) -> Result<&Env, Termination> {
+    pub(crate) fn env_mut(&mut self, r: EnvRef) -> Result<&mut Env, Termination> {
+        self.envs.get_mut(r.0).ok_or(Fault::StaleHandle.into())
+    }
+    pub(crate) fn env(&self, r: EnvRef) -> Result<&Env, Termination> {
         self.envs.get(r.0).ok_or(Fault::StaleHandle.into())
     }
 

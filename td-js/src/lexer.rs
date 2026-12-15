@@ -69,6 +69,7 @@ pub struct Checkpoint {
 
 pub struct Lexer<'s> {
     text: &'s str,
+    pub(crate) lone: &'s [(usize, u16)],
     pos: usize,
     strict: bool,
     module: bool,
@@ -88,6 +89,7 @@ impl<'s> Lexer<'s> {
             error(ErrorKind::InvalidUtf8, at, at + len)
         })?;
         let mut lexer = Lexer {
+            lone: &[],
             text,
             pos: 0,
             strict: options.strict || options.module,
@@ -142,6 +144,7 @@ impl<'s> Lexer<'s> {
     pub fn newline_at(&self, at: u32) -> bool {
         let mut cur = Cursor {
             text: self.text,
+            lone: self.lone,
             pos: at as usize,
         };
         skip_trivia(&mut cur, self.module).unwrap_or(false)
@@ -181,6 +184,7 @@ impl<'s> Lexer<'s> {
     pub fn cook(&self, token: &Token, out: &mut [u16]) -> Result<usize, Error> {
         let mut cur = Cursor {
             text: self.text,
+            lone: self.lone,
             pos: token.span.start as usize,
         };
         let mut fill = Fill {
@@ -215,6 +219,7 @@ impl<'s> Lexer<'s> {
     pub fn cook_raw(&self, token: &Token, out: &mut [u16]) -> Result<usize, Error> {
         let mut cur = Cursor {
             text: self.text,
+            lone: self.lone,
             pos: token.span.start as usize,
         };
         let mut fill = Fill {
@@ -237,6 +242,7 @@ impl<'s> Lexer<'s> {
     fn cursor(&self) -> Cursor<'s> {
         Cursor {
             text: self.text,
+            lone: self.lone,
             pos: self.pos,
         }
     }
@@ -356,10 +362,23 @@ fn error_at(kind: ErrorKind, span: Span) -> Error {
 #[derive(Clone, Copy)]
 struct Cursor<'s> {
     text: &'s str,
+    pub(crate) lone: &'s [(usize, u16)],
     pos: usize,
 }
 
 impl Cursor<'_> {
+    // Dynamic sources use a three-byte replacement at a lone surrogate.
+    // Only literal text can observe its original code unit.
+    fn literal(&self, at: usize, c: char) -> u32 {
+        if c == '\u{fffd}' {
+            if let Ok(i) = self.lone.binary_search_by_key(&at, |p| p.0) {
+                if let Some(&(_, unit)) = self.lone.get(i) {
+                    return u32::from(unit);
+                }
+            }
+        }
+        single_escape(c)
+    }
     fn peek(&self) -> Option<char> {
         self.text.get(self.pos..)?.chars().next()
     }
@@ -706,10 +725,14 @@ fn scan_string(cur: &mut Cursor, sink: &mut impl Sink) -> Result<Option<Span>, E
                             }
                         }
                     }
-                    _ => sink.put_code_point(single_escape(e)),
+                    _ => sink.put_code_point(cur.literal(at + 1, e)),
                 }
             }
-            _ => sink.put_code_point(u32::from(c)),
+            _ => sink.put_code_point(if c == '\u{fffd}' {
+                cur.literal(at, c)
+            } else {
+                u32::from(c)
+            }),
         }
     }
 }
@@ -792,20 +815,32 @@ fn scan_template(
                         }
                         v
                     }
-                    _ => Some(single_escape(e)),
+                    _ => Some(cur.literal(at + 1, e)),
                 };
                 if let (None, Some(v)) = (invalid, value) {
                     cooked.put_code_point(v);
                 }
-                for r in cur.text.get(at + 1..cur.pos).unwrap_or("").chars() {
-                    raw.put_code_point(u32::from(r));
+                for (i, r) in cur.text.get(at + 1..cur.pos).unwrap_or("").char_indices() {
+                    raw.put_code_point(if r == '\u{fffd}' {
+                        cur.literal(at + 1 + i, r)
+                    } else {
+                        u32::from(r)
+                    });
                 }
             }
             _ => {
                 if invalid.is_none() {
-                    cooked.put_code_point(u32::from(c));
+                    cooked.put_code_point(if c == '\u{fffd}' {
+                        cur.literal(at, c)
+                    } else {
+                        u32::from(c)
+                    });
                 }
-                raw.put_code_point(u32::from(c));
+                raw.put_code_point(if c == '\u{fffd}' {
+                    cur.literal(at, c)
+                } else {
+                    u32::from(c)
+                });
             }
         }
     }

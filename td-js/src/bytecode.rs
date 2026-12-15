@@ -54,9 +54,10 @@ pub enum Operand {
     Depth,
     /// A slot in the environment `Depth` names.
     Slot,
+    LocalSlot,
 }
 
-use Operand::{Child, Const, Count, Depth, Int, Jump, Name, Reg, Scope, Slot};
+use Operand::{Child, Const, Count, Depth, Int, Jump, LocalSlot, Name, Reg, Scope, Slot};
 
 macro_rules! opcodes {
     ($($(#[$doc:meta])* $name:ident = [$($operand:expr),*],)*) => {
@@ -92,6 +93,9 @@ opcodes! {
     /// depth, slot, value.
     SetEnv = [Depth, Slot, Reg],
     PushEnv = [Scope],
+    VariableEnv = [],
+    BindName = [Name, LocalSlot, Count],
+    BindContext = [LocalSlot, Count],
     PopEnv = [],
     /// Replaces the current environment with a copy of it, a loop's
     /// per-iteration bindings (§14.7.4.4).
@@ -102,6 +106,9 @@ opcodes! {
     ThrowConst = [Name],
     GetGlobal = [Reg, Name],
     SetGlobal = [Reg, Name],
+    /// Keep the lexical depth of an assignment target across the RHS.
+    Resolve = [Reg, Name],
+    PutResolved = [Reg, Name, Reg],
     TypeofGlobal = [Reg, Name],
     DeleteGlobal = [Reg, Name],
     /// GlobalDeclarationInstantiation's checks (§16.1.7), then its
@@ -183,6 +190,7 @@ opcodes! {
     /// dst, base, argc: the callee in `base`, `this` after it, a slot
     /// for `new.target`, then the arguments.
     Call = [Reg, Reg, Count],
+    Eval = [Reg, Reg, Count],
     New = [Reg, Reg, Count],
     MakeClosure = [Reg, Child],
     Return = [Reg],

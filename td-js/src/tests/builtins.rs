@@ -194,7 +194,6 @@ fn function_prototype() {
         ("Function.prototype.call.call(1)", "TypeError: 1 is not a function"),
         ("new Object.keys()", "TypeError: function is not a constructor"),
         ("new (function () {}.call)()", "TypeError: function is not a constructor"),
-        ("Function('return 1')", "SyntaxError: the Function constructor is not supported yet"),
         ("var a = [Function.prototype.apply]; a[1] = a; Function.prototype.apply.apply(Function.prototype.apply, a)", "RangeError: too much recursion"),
     ]);
 }
@@ -911,4 +910,61 @@ fn tagged_templates_and_source() {
         (r#"print((a=>a[0])`\xQ`,(a=>a.raw[0])`\xQ`)"#,"undefined \\xQ\n"),
         ("function f( x ) { /*hi*/ return x } print(f.toString(),(x => x+1).toString(),({a() {}}).a.toString())","function f( x ) { /*hi*/ return x } x => x+1 a() {}\n"),
     ]);
+}
+
+/// §19.2.1, §20.2.1. Direct/indirect eval, lexical environments and source.
+#[test]
+fn dynamic_compilation() {
+    cases(&[
+        ("'use strict';globalThis.x=1;eval('');try{x=(delete globalThis.x,2)}catch(e){print(e.name)}print(typeof x)","ReferenceError\nundefined\n"),
+        ("var x=1; function f(){eval('var x=(delete x,2)');print(x,globalThis.x)}f()","2 1\n"),
+        ("var x=1;function f(){eval('var x={valueOf(){delete x;return 4}};x++');print(x,globalThis.x)}f()","5 1\n"),
+        ("var x=1; function f(){x=(eval('var x=2'),3);print(x,globalThis.x)}f()","2 3\n"),
+        ("let x=1; function f(){x+=(eval('var x=2'),3);print(x)}f();print(x)","2\n4\n"),
+        ("function f(){try{throw 1}catch(e){eval('function e(){}');print(e)} print(typeof e)} f()","1\nfunction\n"),
+        ("function f(){eval('var x=1');x=(delete x,2);print(x,typeof globalThis.x)} f()","2 undefined\n"),
+        ("function f(){let x=1;return function(){eval('var x=2'); print(x,delete x,x)}} f()()","2 true 1\n"),
+        ("let f;try{eval('throw 4')}catch(e){print(e)};try{eval('let x=x')}catch(e){print(e.name)};try{Function('}','return 2')}catch(e){print(e.name)}","4\nReferenceError\nSyntaxError\n"),
+        ("let f=Function('x','return function(){return x}');print(f(3)(), String(f(3)))","3 function(){return x}\n"),
+        ("function f(){return eval('f()')}try{f()}catch(e){print(e.name)}","RangeError\n"),
+        ("let x=2;function f(x){let z=5;print(eval('x+=z;x'),x,(0,eval)('x'),eval?.('x'));} f(3)","8 8 2 2\n"),
+        ("function f(){eval('var y=1; function add(v){return y+=v}');print(add(2),y,eval('delete y'),typeof y)}f();print(typeof y,typeof add)","3 3 true undefined\nundefined undefined\n"),
+        ("function f(x){return eval('let z=2;()=>x+=z')} let g=f(1);print(g(),g())","3 5\n"),
+        ("function f(){'use strict'; eval('var a=1'); print(typeof a,eval('this'),eval('arguments[0]'))} f(9)","undefined undefined 9\n"),
+        ("function F(){this.x=1; print((()=>eval('new.target === F && this.x===1'))())} new F()","true\n"),
+        ("function f(){const a=2;try{eval('a=1')}catch(e){print(e.name)}try{eval('var a')}catch(e){print(e.name)} } f()","TypeError\nSyntaxError\n"),
+        ("let x=4; function f(x){return new Function('a','return a+x')} let g=f(3);print(g(1),g.name,g.length,String(g))","5 anonymous 1 function anonymous(a\n) {\nreturn a+x\n}\n"),
+        ("print(Function('return typeof anonymous')(),eval(42));try{Function('a/*','*/return 1')}catch(e){print(e.name)}","undefined 42\nSyntaxError\n"),
+        (r#"let s='\ud800';let f=Function("return '"+s+"'");print(f()===s,String(f).includes(s),eval('String.raw\u0060'+s+'\u0060')===s)"#,"true true true\n"),
+        ("function f(eval){return eval(2)}print(f(x=>x*3))","6\n"),
+        ("let fs=[];for(let i=0;i<3;i++)fs.push(()=>eval('i'));print(fs[0](),fs[2]());","0 2\n"),
+    ]);
+}
+#[test]
+fn global_eval_function_redeclaration() {
+    let (_b, mut e) = engine(STRESS);
+    let mut h = TestHost::default();
+    for (script, outcome) in [
+        ("eval('function g(){}')", Outcome::Normal),
+        ("let g=1", Outcome::Threw),
+        ("print(delete g)", Outcome::Normal),
+        ("let g=1; print(g)", Outcome::Normal),
+    ] {
+        assert_eq!(
+            e.run_script(&mut h, script.as_bytes(), STRESS.fuel),
+            Ok(outcome),
+            "{script}"
+        );
+    }
+    assert_eq!(h.out, "true\n1\n");
+}
+#[test]
+fn host_dynamic_policy() {
+    let (_b, mut e) = engine(STRESS);
+    let mut h = TestHost {
+        deny_eval: true,
+        ..TestHost::default()
+    };
+    assert_eq!(e.run_script(&mut h,b"print(eval(3));try{eval('1')}catch(e){print(e.name)}try{Function()}catch(e){print(e.name)}",STRESS.fuel),Ok(Outcome::Normal));
+    assert_eq!(h.out, "3\nEvalError\nEvalError\n");
 }

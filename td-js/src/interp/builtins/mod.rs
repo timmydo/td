@@ -5,6 +5,7 @@
 //! elements.
 
 mod array;
+mod dynamic;
 mod error;
 mod function;
 mod json;

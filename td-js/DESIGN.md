@@ -59,8 +59,9 @@ input:
   depends on td-ecma-regex, td-unicode, td-math (the `Math` functions,
   so their results never depend on a platform library), td-civil
   (`Date`'s calendar and a zone's TZif rules) and td-nfc (the engine
-  `normalize` runs, "Unicode tables"). td-math provides the arithmetic, trigonometric, hyperbolic,
-  exponential and logarithmic functions (td-math/DESIGN.md).
+  `normalize` runs, "Unicode tables"). td-math provides the arithmetic,
+  trigonometric, hyperbolic, exponential and logarithmic functions
+  (td-math/DESIGN.md).
 - **`td-ecma-regex`**: ECMAScript regular expressions ("Regular
   expressions"). td-js builds `RegExp` on it, and td-page checks a form
   control's `pattern` through it (td-web/DESIGN.md §10, "Form
@@ -108,13 +109,11 @@ HTML-like close comment, `-->`, is a comment only after a line
 terminator, as B.1.1's grammar has it, so never on a script's first
 line.
 
-To come with `eval` in the core subset: the text of an `eval` or a
-`Function` is a string, and may hold a lone surrogate, which no UTF-8
-holds. One can stand only in a string, template, comment or regular
-expression literal, so that stage widens the lexer's input to admit an
-encoded lone surrogate there (generalized UTF-8, each surrogate in its
-three-byte form) and amends this passage; until then the lexer takes
-UTF-8 alone.
+A dynamic source enters as UTF-16. The lexer sees a three-byte
+replacement for each lone surrogate, with its byte offset and original
+unit recorded separately. Literal and template cooking consult that
+table. The retained function source uses three-byte surrogate encodings
+at those offsets. The external script entry still requires UTF-8.
 
 The goal symbol is the caller's: each call says whether a `/` may begin
 a regular expression and whether a `}` closes a template substitution,
@@ -265,9 +264,8 @@ and an initializer in a `for`-`in` head. Where the language refuses
 such syntax anyway, the specific error is reported, not "not supported
 yet": a generator or async function where only a statement may stand,
 Annex B admitting a plain function alone, and a getter's parameter or
-a setter's second or rest one, of whatever form. A function's text for
-`new Function` and the eval code a direct `eval` parses come with
-`eval` in the core subset.
+a setter's second or rest one, of whatever form. Direct eval inherits its caller's
+strictness and permission for `new.target`.
 
 ## Values and the heap
 
@@ -744,9 +742,22 @@ As built:
 - An arguments object is of its own class (`[object Arguments]`), its
   `callee` the function in sloppy code and %ThrowTypeError% in strict.
 
-To come, each with its stage: the `Function` constructor and `eval`
-(with `eval` in the core subset; until then `Function(...)` throws a
-SyntaxError saying so); `Object.fromEntries` and `groupBy`, and
+Dynamic compilation (§19.2.1, §20.2.1) asks the host's
+`allow_compile_strings` before compiling. A refusal throws EvalError.
+A direct call requires both the identifier and the intrinsic function.
+A script containing the name `eval` keeps local bindings in environments
+with private maps from names to slots. Eval declarations use a fresh
+lexical record. In sloppy code variables reach the nearest function
+record or the global object. Closures retain those records. Indirect
+eval and constructed functions start at the global environment.
+Assignments in dynamic code save the target's environment depth before
+evaluating the right-hand side. A nested eval can change the names in
+that chain while the active caller retains the same environments.
+The Function constructor parses the parameters separately and checks
+the combined source is a single function covering the entire wrapper.
+All of these calls share the engine's budget, fuel and recursion bound.
+
+To come with the rest of the language are `Object.fromEntries` and `groupBy`, and
 the iterators (`keys`, `values`, `entries` and `@@iterator` on arrays,
 strings and arguments), which come with the rest of the language's
 iterators; mapped arguments (§10.4.4.7) with the rest of the language;
@@ -1625,8 +1636,7 @@ fails; `localStorage` lasts the run alone at first; `alert`, `confirm`
 and `prompt` show nothing at first; no CSP report is sent, and a
 report-only policy is not read; identifiers outside ASCII are refused
 until td-unicode lands, and the syntax "Parser" lists as to come until
-the rest of the language does; until `eval` lands, the `Function`
-constructor throws; and until the rest of the language a sloppy
+the rest of the language does; and until the rest of the language a sloppy
 function's `arguments` is not mapped to its parameters. The bounds
 above (`MAX_SOURCE`,
 `MAX_STRING`, `MAX_FRAMES` and the rest) are the implementation limits

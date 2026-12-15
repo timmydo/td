@@ -204,16 +204,21 @@ pub(crate) fn validate(program: &Program, index: usize, budget: &Budget) -> V<()
                 Operand::Child => (v as usize) < unit.children.len(),
                 Operand::Scope => (v as usize) < unit.scopes.len(),
                 Operand::Count => match op {
-                    Op::Call | Op::New => {
+                    Op::Call | Op::Eval | Op::New => {
                         let base = operand(ops, pc, 1).ok_or(Invalid::Truncated(pc32))?;
                         base.checked_add(3)
                             .and_then(|b| b.checked_add(v))
                             .is_some_and(|end| end <= nregs)
                     }
-                    Op::DeclLex => v <= 1,
+                    Op::DeclLex | Op::BindContext => v <= 1,
+                    Op::BindName => v <= 3,
                     _ => false,
                 },
-                Operand::Jump | Operand::Int | Operand::Depth | Operand::Slot => true,
+                Operand::Jump
+                | Operand::Int
+                | Operand::Depth
+                | Operand::LocalSlot
+                | Operand::Slot => true,
             };
             if !ok {
                 return Err(match kind {
@@ -302,7 +307,13 @@ pub(crate) fn validate(program: &Program, index: usize, budget: &Budget) -> V<()
                 }
                 c.scope_parent(s, pc32)?
             }
-            Op::CopyEnv => {
+            Op::BindName | Op::BindContext => {
+                if s == ROOT || arg(usize::from(op == Op::BindName))? >= c.env_size(s, 0, pc32)? {
+                    return Err(Invalid::Environment(pc32));
+                }
+                s
+            }
+            Op::CopyEnv | Op::VariableEnv => {
                 if s == ROOT {
                     return Err(Invalid::Environment(pc32));
                 }

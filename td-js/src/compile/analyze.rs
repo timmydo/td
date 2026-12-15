@@ -95,6 +95,7 @@ pub(crate) struct Analysis {
     pub node_scope: BudgetVec<u32>,
     /// Per node: the binding a reference, declarator or declaration names.
     pub node_ref: BudgetVec<u32>,
+    pub dynamic: bool,
     pub arguments_atom: u32,
 }
 
@@ -409,6 +410,8 @@ impl Declarer<'_> {
         self.cur_scope = s;
         let this = self.bind(s, NONE, BindKind::This)?;
         get_mut(&mut self.a.funcs, f)?.this_b = this;
+        let target = self.bind(s, NONE, BindKind::NewTarget)?;
+        get_mut(&mut self.a.funcs, f)?.new_target_b = target;
         push(
             stack,
             Item::ExitFunc {
@@ -644,7 +647,14 @@ pub(crate) fn analyze(ast: &Ast, root: NodeId, budget: &Budget) -> R<Analysis> {
             units.len() == 9 && units.iter().copied().eq("arguments".encode_utf16())
         })
         .map_or(NONE, |i| i as u32);
+    let dynamic = (0..atoms).any(|i| {
+        ast.atom(crate::ast::Atom(i as u32))
+            .iter()
+            .copied()
+            .eq("eval".encode_utf16())
+    });
     let a = Analysis {
+        dynamic,
         funcs: BudgetVec::new(budget).map_err(oom)?,
         scopes: BudgetVec::new(budget).map_err(oom)?,
         bindings: BudgetVec::new(budget).map_err(oom)?,
@@ -667,6 +677,19 @@ pub(crate) fn analyze(ast: &Ast, root: NodeId, budget: &Budget) -> R<Analysis> {
     d.declare(root, &mut stack)?;
     let mut a = d.a;
     resolve(ast, root, &mut a, budget, &mut stack)?;
+    if dynamic {
+        for b in a.bindings.iter_mut() {
+            if !matches!(b.kind, BindKind::Global | BindKind::GlobalLex)
+                && !(matches!(b.kind, BindKind::This | BindKind::NewTarget)
+                    && get(&a.scopes, b.scope)?.func == 0)
+            {
+                b.captured = true
+            }
+        }
+        for f in a.funcs.iter_mut() {
+            f.uses_arguments = f.arguments_b != NONE;
+        }
+    }
     Ok(a)
 }
 

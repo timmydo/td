@@ -2,11 +2,11 @@
 //! `@@hasInstance`, and InstanceofOperator (§13.10.2) with
 //! OrdinaryHasInstance (§7.3.21). `call` and `apply` are unwrapped where
 //! the interpreter enters a callee, so a call through them adds no Rust
-//! frame; the `Function` constructor parses source and comes with `eval`.
+//! frame. The Function constructor shares dynamic compilation with eval.
 
 use super::super::natives::{Args, Native, TABLE};
 use super::super::props::Key;
-use super::super::{fault, Engine, ErrorKind, Host, Piece, I, X};
+use super::super::{fault, Engine, Host, I, X};
 use crate::heap::object::Class;
 use crate::heap::{Attrs, PropertyKey};
 use crate::value::Value;
@@ -20,10 +20,7 @@ impl Engine {
         a: &Args,
     ) -> X<Value> {
         match n {
-            Native::FunctionCtor => Err(self.throw(
-                ErrorKind::Syntax,
-                &[Piece::S("the Function constructor is not supported yet")],
-            )),
+            Native::FunctionCtor => self.dynamic_function(host, a),
             Native::FunctionBind => self.bind(host, a),
             Native::FunctionToString => self.function_to_string(host, a.this),
             Native::FunctionHasInstance => {
@@ -119,9 +116,7 @@ impl Engine {
                     for _ in range.clone() {
                         self.charge(host, 1)?
                     }
-                    let text = core::str::from_utf8(source.get(range).ok_or_else(fault)?)
-                        .map_err(|_| fault())?;
-                    return Ok(self.heap.alloc_str(text)?.into());
+                    return self.source_string(source.get(range).ok_or_else(fault)?);
                 }
                 ""
             }

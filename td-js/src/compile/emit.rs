@@ -534,7 +534,7 @@ impl Emitter<'_> {
     }
 
     fn load(&mut self, b: u32, atom: u32, dst: u32) -> R<()> {
-        let loc = if b == NONE {
+        let loc = if b == NONE || self.an.dynamic && atom != NONE {
             Loc::Global
         } else {
             get(&self.locs, b)?
@@ -581,7 +581,7 @@ impl Emitter<'_> {
     }
 
     fn store(&mut self, b: u32, atom: u32, src: u32, init: bool) -> R<()> {
-        if b == NONE {
+        if b == NONE || self.an.dynamic && !init && atom != NONE {
             let c = self.atom(atom)?;
             return self.op(Op::SetGlobal, &[src, c]);
         }
@@ -654,6 +654,42 @@ impl Emitter<'_> {
         Ok(genv)
     }
 
+    fn bind_eval(&mut self, id: u32, slot: u32) -> R<()> {
+        if !self.an.dynamic {
+            return Ok(());
+        }
+        let b = self
+            .an
+            .bindings
+            .get(id as usize)
+            .ok_or(CompileError::Internal)?;
+        let kind = b.kind;
+        if matches!(kind, BindKind::This | BindKind::NewTarget) {
+            if self
+                .an
+                .funcs
+                .get(self.func as usize)
+                .ok_or(CompileError::Internal)?
+                .kind
+                != CodeKind::Script
+            {
+                self.op(
+                    Op::BindContext,
+                    &[slot, u32::from(kind == BindKind::NewTarget)],
+                )?;
+            }
+            return Ok(());
+        }
+        let mode = match kind {
+            BindKind::Let | BindKind::LexFunction => 1,
+            BindKind::Const => 2,
+            BindKind::FuncSelf => 3,
+            _ => 0,
+        };
+        let name = self.atom(b.atom)?;
+        self.op(Op::BindName, &[name, slot, mode])
+    }
+
     fn pop_env(&mut self) -> R<()> {
         self.op(Op::PopEnv, &[])?;
         self.state = self
@@ -714,6 +750,7 @@ impl Emitter<'_> {
                         .locs
                         .get_mut(at as usize)
                         .ok_or(CompileError::Internal)? = Loc::Env { genv, slot };
+                    self.bind_eval(at, slot)?;
                     slot += 1;
                 }
                 at = next;
@@ -831,6 +868,7 @@ impl Emitter<'_> {
                     .locs
                     .get_mut(b as usize)
                     .ok_or(CompileError::Internal)? = Loc::Env { genv, slot: 0 };
+                self.bind_eval(b, 0)?;
                 self.op(Op::SetEnv, &[0, 0, REG_CALLEE])?;
             } else {
                 let r = self.temp()?;
@@ -880,8 +918,11 @@ impl Emitter<'_> {
                 .ok_or(CompileError::Internal)? = loc;
             at = next;
         }
-        if captured > 0 {
+        if captured > 0 || self.an.dynamic && ck != CodeKind::Script {
             let genv = self.push_env(captured)?;
+            if self.an.dynamic && ck != CodeKind::Script {
+                self.op(Op::VariableEnv, &[])?;
+            }
             let mut slot = 0u32;
             let mut at = self.scope_bindings(scope)?;
             while at != NONE {
@@ -896,6 +937,7 @@ impl Emitter<'_> {
                         .locs
                         .get_mut(at as usize)
                         .ok_or(CompileError::Internal)? = Loc::Env { genv, slot };
+                    self.bind_eval(at, slot)?;
                     let src = match bkind {
                         BindKind::Param => Some(REG_PARAMS + pos),
                         BindKind::This => Some(REG_THIS),

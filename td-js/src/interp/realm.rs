@@ -590,6 +590,7 @@ impl Engine {
                 .define_own(global, key, func, Attrs::new(METHOD))?;
         }
         for (name, native) in [
+            ("eval", Native::Eval),
             ("isNaN", Native::GlobalIsNaN),
             ("isFinite", Native::GlobalIsFinite),
         ] {

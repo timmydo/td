@@ -860,6 +860,33 @@ impl Emitter<'_> {
         self.op(Op::Jump, &[entry])
     }
 
+    // Capture a reference before evaluating an initializer, RHS or
+    // coercion. Global operations also serve code compiled inside eval.
+    fn resolve_store(&mut self, b: u32, atom: u32) -> R<Option<(u32, u32)>> {
+        if self.an.dynamic
+            || matches!(
+                self.binding_kind(b)?,
+                None | Some(BindKind::Global | BindKind::GlobalLex)
+            )
+        {
+            let depth = self.temp()?;
+            let name = self.atom(atom)?;
+            self.op(Op::Resolve, &[depth, name])?;
+            Ok(Some((name, depth)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn prepare_store(&mut self, b: u32, atom: u32, src: u32, init: bool) -> R<W> {
+        if !init {
+            if let Some((name, depth)) = self.resolve_store(b, atom)? {
+                return Ok(Self::op3(Op::PutResolved, &[src, name, depth]));
+            }
+        }
+        Ok(W::Store { b, atom, src, init })
+    }
+
     fn declarator(&mut self, d: NodeId, dk: DeclKind) -> R<()> {
         let Kind::Declarator { name, init } = kind(self.ast, d)? else {
             return Err(CompileError::Internal);
@@ -871,13 +898,9 @@ impl Emitter<'_> {
             Some(i) => {
                 self.hint(i, 0, NameSrc::Atom(name.0))?;
                 let t = self.temp()?;
+                let store = self.prepare_store(b, name.0, t, lexical)?;
                 self.add(W::Expr(i, t))?;
-                self.add(W::Store {
-                    b,
-                    atom: name.0,
-                    src: t,
-                    init: lexical,
-                })?;
+                self.add(store)?;
                 self.add(W::FreeTo(base))?;
             }
             None if lexical => {
@@ -1169,7 +1192,10 @@ impl Emitter<'_> {
                         call + 3 + first + u32::try_from(i).map_err(|_| CompileError::TooLarge)?;
                     self.add(W::Expr(a, r))?;
                 }
-                self.add_op(Op::Call, &[dst, call, argc])?;
+                let direct = !optional
+                    && site.is_none()
+                    && matches!(kind(ast,c)?,Kind::Identifier(atom) if ast.atom(atom).iter().copied().eq("eval".encode_utf16()));
+                self.add_op(if direct { Op::Eval } else { Op::Call }, &[dst, call, argc])?;
                 self.add(W::FreeTo(base))?;
             }
             Kind::New { callee, arguments } => {
@@ -1277,12 +1303,12 @@ impl Emitter<'_> {
             }
             Kind::Identifier(atom) => {
                 let b = self.node_ref(a)?;
-                match self.binding_kind(b)? {
-                    None | Some(BindKind::Global) => {
-                        let c = self.atom(atom.0)?;
-                        self.op(Op::DeleteGlobal, &[dst, c])?;
-                    }
-                    _ => self.op(Op::LoadFalse, &[dst])?,
+                if self.an.dynamic || matches!(self.binding_kind(b)?, None | Some(BindKind::Global))
+                {
+                    let c = self.atom(atom.0)?;
+                    self.op(Op::DeleteGlobal, &[dst, c])?;
+                } else {
+                    self.op(Op::LoadFalse, &[dst])?;
                 }
             }
             _ => {
@@ -1307,10 +1333,15 @@ impl Emitter<'_> {
                 let b = self.node_ref(t)?;
                 let old = self.temp()?;
                 let new = self.temp()?;
+                let target = self.resolve_store(b, atom.0)?;
                 self.load(b, atom.0, old)?;
                 self.op(Op::ToNumeric, &[old, old])?;
                 self.op(step, &[new, old])?;
-                self.store(b, atom.0, new, false)?;
+                if let Some((name, depth)) = target {
+                    self.op(Op::PutResolved, &[new, name, depth])?;
+                } else {
+                    self.store(b, atom.0, new, false)?;
+                }
                 self.op(Op::Move, &[dst, if prefix { new } else { old }])?;
                 self.next_reg = base;
             }
@@ -1358,12 +1389,7 @@ impl Emitter<'_> {
                 if (op == AssignOp::Assign || logical.is_some()) && t == target {
                     self.hint(value, 0, NameSrc::Atom(atom.0))?;
                 }
-                let store = W::Store {
-                    b,
-                    atom: atom.0,
-                    src: dst,
-                    init: false,
-                };
+                let store = self.prepare_store(b, atom.0, dst, false)?;
                 if let Some(jump) = logical {
                     let end = self.label()?;
                     self.load(b, atom.0, dst)?;
@@ -1377,11 +1403,11 @@ impl Emitter<'_> {
                     self.add(W::Expr(value, v))?;
                     self.add_op(o, &[dst, dst, v])?;
                     self.add(store)?;
-                    self.add(W::FreeTo(base))?;
                 } else {
                     self.add(W::Expr(value, dst))?;
                     self.add(store)?;
                 }
+                self.add(W::FreeTo(base))?;
             }
             Kind::Member {
                 object, property, ..
