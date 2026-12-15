@@ -6,7 +6,8 @@
 //! also brings changes made elsewhere, is what the panel then shows, with
 //! the actions it has not yet answered shown over it.
 
-use crate::model::gesture::{self, show};
+use crate::model::gesture;
+use crate::model::pending::{FlushError, Pending};
 pub use crate::model::rows::Key;
 use crate::model::rows::Row;
 use crate::model::{self, Job, Level, Snapshot, Target};
@@ -73,10 +74,7 @@ pub struct App<A = td_alloc::Alloc> {
     at: usize,
     first: usize,
     message: Cow<'static, str>,
-    /// Actions not yet handed to the worker, oldest first.
-    waiting: Vec<Job>,
-    /// Actions handed to the worker and not yet answered, oldest first.
-    flight: Vec<Job>,
+    jobs: Pending,
     /// The row a slider drag began on; the drag ends if it goes.
     dragging: Option<Key>,
     quitting: bool,
@@ -101,8 +99,7 @@ impl<A: Reservations> App<A> {
             at: 0,
             first: 0,
             message: Cow::Borrowed(""),
-            waiting: Vec::new(),
-            flight: Vec::new(),
+            jobs: Pending::default(),
             dragging: None,
             quitting: false,
             redraw: true,
@@ -175,60 +172,26 @@ impl<A: Reservations> App<A> {
     /// Hand the waiting actions to `send`, oldest first. One it gives
     /// back, the worker's queue full, waits with every newer one for the
     /// next flush; one it takes is in flight until a reply answers it.
-    pub fn flush<E>(
-        &mut self,
-        mut send: impl FnMut(Job) -> Result<Option<Job>, E>,
-    ) -> Result<(), E> {
-        if td_alloc::reserve_vec(&self.admission, &mut self.flight, self.waiting.len()).is_err() {
-            self.no_memory();
-            return Ok(());
-        }
-        let mut sent = 0;
-        let mut result = Ok(());
-        for job in &mut self.waiting {
-            let Some(outgoing) = job.copy_in(&self.admission) else {
+    pub fn flush<E>(&mut self, send: impl FnMut(Job) -> Result<Option<Job>, E>) -> Result<(), E> {
+        match self.jobs.flush(&self.admission, send) {
+            Ok(()) => Ok(()),
+            Err(FlushError::Send(e)) => Err(e),
+            Err(FlushError::NoMemory) => {
                 self.no_memory();
-                break;
-            };
-            match send(outgoing) {
-                Ok(None) => sent += 1,
-                Ok(Some(back)) => {
-                    *job = back;
-                    break;
-                }
-                Err(e) => {
-                    result = Err(e);
-                    break;
-                }
+                Ok(())
             }
         }
-        for job in self.waiting.drain(..sent) {
-            // The whole batch was admitted before the first send.
-            let _ = td_alloc::push_in(&self.admission, &mut self.flight, job);
-        }
-        result
     }
 
-    /// Whether an action waits or is in flight.
     pub fn pending(&self) -> bool {
-        !self.waiting.is_empty() || !self.flight.is_empty()
-    }
-
-    fn answered(&mut self, answered: usize) {
-        let answered = answered.min(self.flight.len());
-        self.flight.drain(..answered);
+        self.jobs.pending()
     }
 
     pub fn reply(&mut self, reply: Reply) {
         match reply {
             Reply::Snapshot { snapshot, answered } => {
-                self.answered(answered);
                 self.snapshot = snapshot;
-                // What the daemon has not answered yet still shows as sent,
-                // so an older answer does not undo a newer action.
-                for job in self.flight.iter().chain(&self.waiting) {
-                    show(&mut self.snapshot, job);
-                }
+                self.jobs.reconcile(&mut self.snapshot, answered);
                 if self.daemon != Daemon::Live {
                     self.daemon = Daemon::Live;
                     self.message = Cow::Borrowed("");
@@ -237,9 +200,7 @@ impl<A: Reservations> App<A> {
             }
             Reply::Refused(said) => self.message = said,
             Reply::Unavailable { answered, why } => {
-                self.answered(answered);
-                // The rows go, and with them what was asked of them.
-                self.waiting.clear();
+                self.jobs.unavailable(answered);
                 self.dragging = None;
                 self.daemon = Daemon::Unavailable;
                 self.snapshot = Snapshot::default();
@@ -379,7 +340,7 @@ impl<A: Reservations> App<A> {
     /// one chosen.
     fn adjustable(&mut self) -> Option<(Target, Level)> {
         let row = self.focused()?;
-        if matches!(row, Row::Master(_)) && self.choosing() {
+        if matches!(row, Row::Master(_)) && self.jobs.choosing() {
             return None;
         }
         let level = row.level()?;
@@ -390,36 +351,15 @@ impl<A: Reservations> App<A> {
         target.map(|target| (target, level))
     }
 
-    fn choosing(&self) -> bool {
-        self.flight
-            .iter()
-            .chain(&self.waiting)
-            .any(|job| matches!(job, Job::Choose(_)))
-    }
-
     /// Show `job` at once and queue it; a new action clears what the
     /// status row said about an old one.
     fn send(&mut self, job: Job, next: Option<Job>) {
-        // A level and its unmute are one gesture. Admit both before showing either.
-        let needed = std::iter::once(&job)
-            .chain(next.as_ref())
-            .filter(|job| !self.waiting.iter().any(|waiting| supersedes(job, waiting)))
-            .count();
-        if td_alloc::reserve_vec(&self.admission, &mut self.waiting, needed).is_err() {
+        if !self
+            .jobs
+            .enqueue(&self.admission, &mut self.snapshot, job, next)
+        {
             self.no_memory();
             return;
-        }
-        for job in std::iter::once(job).chain(next) {
-            show(&mut self.snapshot, &job);
-            if let Some(slot) = self
-                .waiting
-                .iter_mut()
-                .find(|waiting| supersedes(&job, waiting))
-            {
-                *slot = job;
-            } else {
-                let _ = td_alloc::push_in(&self.admission, &mut self.waiting, job);
-            }
         }
         if self.daemon == Daemon::Live {
             self.message = Cow::Borrowed("");
@@ -600,16 +540,6 @@ impl<A: Reservations> App<A> {
     }
 }
 
-fn supersedes(new: &Job, old: &Job) -> bool {
-    match (new, old) {
-        (Job::Choose(_), Job::Choose(_)) => true,
-        (Job::Level(one, _), Job::Level(two, _)) | (Job::Mute(one, _), Job::Mute(two, _)) => {
-            one == two
-        }
-        _ => false,
-    }
-}
-
 /// A level as a row's right column says it.
 #[derive(Clone, Copy, Default)]
 struct LevelText {
@@ -748,7 +678,7 @@ impl<A: Reservations> Composition for Frame<'_, A> {
                 // Drawn disabled while it would do nothing: muted, or the
                 // playing output's while a choice of output is unanswered.
                 level.is_some_and(|level| !level.muted)
-                    && !(matches!(focused, Some(Row::Master(_))) && app.choosing()),
+                    && !(matches!(focused, Some(Row::Master(_))) && app.jobs.choosing()),
                 damage,
                 sink,
             );
