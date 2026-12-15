@@ -490,19 +490,26 @@ query route_owner(account bytes(16), route text(64)) for relay, migadu, owner {
 
 -- reclaim_abandoned's fence: `UPDATE td_mta.route_owners SET
 -- owner_boot=NULL,operation=NULL,expires_at=NULL WHERE account=$1 AND
--- expires_at<=$2`, $2 the store clock. At most 1,024 owners an account
--- (MAX_ROWS), which acquire's capacity check holds; the scan counts
--- the cursor's end too.
+-- expires_at<=$2`. Fence the oldest expired leases first. Another
+-- page is due when this returns true. A claim
+-- also checks its own lease directly, including past this page.
 command route_reclaim(account bytes(16)) for relay, migadu, owner {
-    update route_owners set owner_boot = null, operation = null,
-        expires_at = null
-        where account = $account and expires_at <= now()
-        limit 1024 scan 1025;
+    let leases = select route_name from route_owners using route_leases
+        where account = $account and owner_boot is not null and expires_at <= now()
+        order by key limit 64;
+    for lease in leases {
+        update route_owners set owner_boot = null, operation = null, expires_at = null
+            where account = $account and route_name = lease.route_name;
+    }
+    let pending = select count(*) from route_owners using route_leases
+        where account = $account and owner_boot is not null and expires_at <= now()
+        limit 1;
+    return pending = 1;
 }
 
 -- acquire(), after reclaim_abandoned: the clock and lease checks
 -- against the owner row as the snapshot read it (`old` its generation,
--- 0 when there was none), the owner-slot capacity, and the INSERT ..
+-- 0 when there was none) and the INSERT ..
 -- ON CONFLICT (account,route_name) DO UPDATE. The writer serializes
 -- claimants: a second claim from the same snapshot finds the
 -- generation moved (stale) or the lease live (busy). PostgreSQL's FOR
@@ -537,10 +544,6 @@ command route_claim(account bytes(16), route text(64), destination bytes(32),
     require none route_owners
         where account = $account and route_name = $route and expires_at > now()
         else busy;
-    let owners = select count(*) from route_owners
-        where account = $account limit 1024;
-    require one accounts where id = $account and ($old != 0 or owners < 1024)
-        else capacity;
     let grant = insert route_owners (account, route_name, destination,
             generation, owner_boot, operation, last_clock, expires_at)
         values ($account, $route, $destination, $old + 1, $boot, $operation,
@@ -3959,21 +3962,27 @@ command route_health_repair(account bytes(16), route text(64),
 
 -- ---- the route owner's upkeep (postgres_route_owners) ----------------------
 
--- retire_obsolete's first DELETE: `DELETE FROM td_mta.route_owners o
--- WHERE o.account=$1 AND o.route_name<>$2 AND (o.expires_at IS NULL OR
--- o.expires_at<=$3) AND o.last_clock<$3-$4 AND NOT EXISTS(active attempt
--- of the route)`, $3 the commit's clock and $4 IDLE_OWNER_MS (7 days).
-command route_owners_retire(account bytes(16), route text(64))
+-- Page all names in key order, starting with the empty string.
+-- Recheck retire_obsolete's eligibility at the commit clock. A
+-- protected owner cannot hold up a later page of idle owners.
+query route_owner_page(account bytes(16), after text(64))
         for relay, migadu, owner {
-    delete from route_owners
-        where account = $account and route_name != $route
-            and (expires_at is null or expires_at <= now())
-            and last_clock < now() - 604800000
-            and not exists(select attempt_id from submission_attempts as a
-                using active_route_attempt
-                where a.account = $account
-                    and a.route_name = route_owners.route_name and a.active)
-        limit 1024 scan 1025;
+    select route_name from route_owners
+        where account = $account and route_name > $after
+        order by key limit 64
+}
+
+command route_owners_retire(account bytes(16), route text(64), names [text(64); 64])
+        for relay, migadu, owner {
+    for name in $names {
+        delete from route_owners
+            where account = $account and route_name = name and route_name != $route
+                and (expires_at is null or expires_at <= now())
+                and last_clock < now() - 604800000
+                and not exists(select attempt_id from submission_attempts as a
+                    using active_route_attempt
+                    where a.account = $account and a.route_name = name and a.active);
+    }
 }
 
 -- Its second and third, one health row a call, after route_owners_retire
@@ -5750,11 +5759,33 @@ command recovery_quarantine(epoch bytes(16), account bytes(16),
     return quarantined;
 }
 
+-- While blocked, repeat until no leases remain, then finish with
+-- recovery_account. Clearing leases is idempotent across restarts.
+command recovery_owners(epoch bytes(16), account bytes(16)) for owner {
+    require one store_identity where singleton = true and epoch = $epoch
+        else epoch;
+    require one runtime_barrier where singleton = true else integrity;
+    require one runtime_barrier where singleton = true and blocked
+        else barrier;
+    require one accounts where id = $account and sequence > 0
+        else integrity;
+    let leases = select route_name from route_owners using route_leases
+        where account = $account and owner_boot is not null
+        order by key limit 64;
+    for lease in leases {
+        update route_owners set owner_boot = null, operation = null, expires_at = null
+            where account = $account and route_name = lease.route_name;
+    }
+    let pending = select count(*) from route_owners using route_leases
+        where account = $account and owner_boot is not null limit 1;
+    return pending = 1;
+}
+
 -- The release's per-account rewrites: `UPDATE td_mta.submission_attempts
 -- SET active=false WHERE active` (attempt_claim holds an account to
 -- 1,024 attempts); `UPDATE td_mta.route_owners SET owner_boot=NULL,
--- operation=NULL,expires_at=NULL WHERE owner_boot IS NOT NULL` (route
--- claims hold 1,024 owners); `DELETE FROM
+-- operation=NULL,expires_at=NULL WHERE owner_boot IS NOT NULL` (the
+-- last recovery_owners page at most); `DELETE FROM
 -- td_mta.attempt_final_reservations` (one an attempt); `UPDATE
 -- td_mta.accounts SET floor=sequence`. The account must exist at a
 -- sequence above 0 (Integrity). Each capped write is followed by a
@@ -5775,13 +5806,15 @@ command recovery_account(epoch bytes(16), account bytes(16)) for owner {
     require none submission_attempts using active_route_attempt
         where account = $account and active
         else integrity;
-    update route_owners set owner_boot = null, operation = null,
-            expires_at = null
+    let leases = select route_name from route_owners using route_leases
         where account = $account and owner_boot is not null
-        limit 1024 scan 1025;
-    require none route_owners
+        order by key limit 64;
+    for lease in leases {
+        update route_owners set owner_boot = null, operation = null, expires_at = null
+            where account = $account and route_name = lease.route_name;
+    }
+    require none route_owners using route_leases
         where account = $account and owner_boot is not null
-        scan 1025
         else integrity;
     delete from attempt_final_reservations where account = $account
         limit 1024;
@@ -5797,10 +5830,8 @@ command recovery_account(epoch bytes(16), account bytes(16)) for owner {
 -- singleton=true AND blocked=true`, under the old epoch (Epoch) and the
 -- barrier (BarrierRequired). A new epoch equal to the old or all zeros
 -- is release()'s Input, Integrity here. The steps before it must have
--- finished (Integrity): no pending recipient, no active attempt and no
--- reservation in the store, each one probe of its index or key.
--- Route owners have no index on owner_boot; recovery_account's check
--- holds each account's.
+-- finished (Integrity). No pending recipient, active attempt, route
+-- lease or reservation may remain anywhere in the store.
 command recovery_release(epoch bytes(16), new_epoch bytes(16)) for owner {
     require one store_identity where singleton = true and epoch = $epoch
         else epoch;
@@ -5817,6 +5848,8 @@ command recovery_release(epoch bytes(16), new_epoch bytes(16)) for owner {
         where state in (1, 2, 3) or (state = 7 and next_attempt_at is not null)
         else integrity;
     require none submission_attempts using active_route_attempt where active
+        else integrity;
+    require none route_owners using route_leases where owner_boot is not null
         else integrity;
     require none attempt_final_reservations else integrity;
     update queue_expiry_progress set published_at = null

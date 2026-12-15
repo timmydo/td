@@ -1084,7 +1084,9 @@ pub const TABLES: &[TableMap] = &[
 /// set. The submission receipt indexes also order by age within a
 /// submission for retention's preliminary sweep. Partial device indexes
 /// separate the active quota and recovery check from revocation expiry.
+/// Only leased routes enter expiry and recovery scans.
 pub const ADDED_INDEXES: &[&str] = &[
+    "route_leases",
     "devices_active",
     "devices_revoked",
     "config_selection_version_id_fk",

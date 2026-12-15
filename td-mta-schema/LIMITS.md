@@ -182,12 +182,14 @@ them all.
 | `expiry_receipt_add` | 16 / 16 / 32 / 16 / 10,000 / 1,000 / 3,600,000 / 1,024 / 1,025 / 1,024 / 1,024 / 1,024 | the cutoff token's life in ms on the store clock (`clock`); ms between two expiry publications, store-wide, by the singleton `queue_expiry_progress` (`rate_limited`); the expiry receipts' window, sweep limit and scan; the receipts and the claims counted; the cap; `postgres_queue_expiry`, `postgres_final_capacity` | 2 | the token: the publication is refused and td-mta samples a new cutoff; the rate: the queue's expiry publishes one submission a second for the whole store; the cap: Capacity/relay, so expired mail is not bounced | a new cutoff; the next second; expiry receipts an hour after publication, and `submission_retire` | `lifecycle::an_expiry_s_guards_refuse_and_apply_nothing` (10,000, 1,000, 1,024); `lifecycle::expiry_receipts_and_the_token_are_postgres_s` (3,600,000, 1,025); sustained: none |
 | `attempts_reclaim` | 16 / 64 / 3,600,000 / 4 / 3 / 64 / 2,049 / 2 / 3 / 6 / 7 / 8 / 4 / 5 / 3 | the age in ms past which another route's inactive attempt goes; attempts a call; the walk's scan over the account's 1,024 attempts; one recovery receipt per attempt | 1 | repeat on a full batch, Integrity on excess recovery receipts | n/a | `queue::reclamation_deletes_what_postgres_deletes` (64, 3,600,000); `queue::reclamation_walks_an_account_s_every_attempt` (2,049) |
 | `attempts_retire` | 16 / 16 / 64 / 2 / 3 / 6 / 7 / 8 / 4 / 5 / 3 | 64 attempts a call; one recovery receipt per attempt | 1 | Integrity on excess recovery receipts | n/a | none |
-| `recovery_account` | 16 / 16 / 1,024 / 1,025 / 1,024 / 1,025 / 1,025 / 1,024 | the active attempts rewritten and the scan past them; the route owners rewritten, the scan past them and the check's scan; the final reservations deleted; a check after each refusing what is left (`integrity`, or Budget at a scan) | 1 | Capacity/owner: the recovery release refuses a store past the caps, nothing applied | nothing but a store within the caps | `recovery::an_account_s_rewrites_refuse_what_they_cannot_finish` (1,024, 1,025) |
+| `recovery_owners` | 16 / 16 / 64 | 64 leases a page behind the release barrier, checking for another | 1 | another page remains | repeat until false | `recovery::an_account_s_rewrites_refuse_what_they_cannot_finish` (64) |
+| `recovery_account` | 16 / 16 / 1,024 / 1,025 / 64 / 1,024 | active attempts and scan, remaining leases and reservations, checked after each write | 1 | recovery refuses a partial rewrite | drain leases with recovery_owners first | `recovery::an_account_s_rewrites_refuse_what_they_cannot_finish` (64, 1,024, 1,025) |
 
 ### Routes
 
-A route is a configured relay profile's name, so an account has as
-many owner rows as the configuration has relay routes. A claim's
+A route is a configured relay profile's name. Old names can outlive
+their configuration, so ownership has no count guard. The owner
+diagnostic samples up to 1,025 names, including idle ones. A claim's
 grant is the transaction result. Uncertain commits resolve through
 the engine receipt with the same role, nonzero operation, epoch,
 expires_ms and canonical calls. To settle without retrying, or past
@@ -196,10 +198,10 @@ expiry. There is no per-account claim receipt ledger.
 
 | Name | Value | Meaning, where | Cat | At it | What clears it | Test |
 | --- | --- | --- | --- | --- | --- | --- |
-| `route_claim` | 16 / 64 / 32 / 16 / 16 / 16 / 1,024 / 1,024 / 30,000 / 30,000 | owner rows counted, the cap for a new route; the lease's length in ms, inserted and updated; `postgres_route_owners::MAX_ROWS` | 2 | Capacity/relay: the route cannot be claimed | `route_owners_retire`: rows of other routes idle 7 days (`IDLE_OWNER_MS`) | `statements::route_claims_reclaim_fence_and_count` (30,000); sustained: none |
+| `route_claim` | 16 / 64 / 32 / 16 / 16 / 16 / 30,000 / 30,000 | lease length in ms, inserted and updated | - | an expired lease can be claimed | renewal | `statements::route_claims_reclaim_fence_and_count` (30,000) |
 | `route_renew` | 16 / 64 / 32 / 16 / 16 / 16 / 30,000 | the lease's length in ms | - | refuses nothing: a lease not renewed within it lapses and the route may be claimed | renewal | none |
-| `route_reclaim` | 16 / 1,024 / 1,025 | owner rows the reclaim rewrites, and the scan past an account's 1,024 | 1 | none under the cap ("Category 3") | n/a | `statements::route_claims_reclaim_fence_and_count` (1,025) |
-| `route_owners_retire` | 16 / 64 / 604,800,000 / 1,024 / 1,025 | the idle age in ms (7 days); owner rows retired a call and the scan past 1,024 | 1 | the drain of route_claim's cap | n/a | `queue::the_route_owner_s_upkeep_is_postgres_s` (604,800,000) |
+| `route_reclaim` | 16 / 64 | oldest expired leases fenced before a claim | 1 | true if expired leases remain | repeat until false | `statements::route_claims_reclaim_fence_and_count` (64) |
+| `route_owners_retire` | 16 / 64 / 64 / 64 / 604,800,000 | 64 names per call, idle for over seven days | 1 | the page ends | next names | `queue::the_route_owner_s_upkeep_is_postgres_s` (64, 604,800,000) |
 | `route_health_fail` | 16 / 64 / 32 / 16 / 16 / 16 / 32 / 3 / 4 / 5 / 8 / 4 / 5 / 1,024 / 1,024 / 1,024 / 1,024 | health rows counted for a new route and destination, receipts counted, the two caps; `postgres_route_health` | 2 | Capacity/relay: the failure is not recorded | `route_health_retire`; receipts by `route_receipts_expire`, `route_repair_receipt_expire` and with their attempts | `queue::route_health_capacity_is_postgres_s` (1,024); sustained: none |
 | `route_health_reset` | 16 / 64 / 32 / 16 / 16 / 16 / 32 / 4 / 1,024 / 1,024 / 1,024 / 1,024 / 3 | as route_health_fail's | 2 | Capacity/relay: the reset is not recorded, and the accepted attempt it would free is kept | as above | none; sustained: none |
 | `route_health_repair` | 16 / 64 / 32 / 16 / 32 / 1,024 / 1,024 / 2 | health receipts counted, the cap | 2 | Capacity/owner: an explicit route repair fails | as above | `queue::a_repair_is_held_to_the_receipt_cap` (1,024); sustained: none |
@@ -271,6 +273,7 @@ short or partial.
 
 | Name | Value | Meaning, where | Cat | At it | What clears it | Test |
 | --- | --- | --- | --- | --- | --- | --- |
+| `route_owner_page` | 16 / 64 / 64 | 64 owner names after the last name | 1 | page ends | continue after last | `queue::the_route_owner_s_upkeep_is_postgres_s` (64) |
 | `mailbox_list`, `mailbox_count_list`, `receive_mailbox_names` | 16 / 257; 16 / 257; 16 / 256 | an account's 256 mailboxes (`MAX_MAILBOXES`) and, for the first two, a 257th that shows more | 1 | the page ends | n/a | none |
 | `emails_changed`, `mailbox_rows`, `destroy_rows` | 16 / 16 / 256 / 256; 16 / 16 / 256 / 256; 16 / 16 / 256 / 256 | a batch's 256 emails (`MAX_UPDATES`) or mailboxes, as the key array and the limit | 1 | the batch is whole | n/a | none |
 | `flag_keywords` | 16 / 16 / 256 / 512 | a batch's 256 emails, and their `$seen` and `$flagged` rows, two each | 1 | the batch is whole | n/a | none |
@@ -316,7 +319,7 @@ short or partial.
 | `recovery_accounts`, `recovery_pending` | 16 / 4,096; 16 / 16 / 2 / 3 / 7 / 4,096 | a recovery page of 4,096 | 1 | the page ends | n/a | `recovery::the_release_s_reads_continue_past_their_pages` (recovery_pending 4,096) |
 | `capacity_accounts` | 17 | 16 accounts and one more | 1 | the page ends | n/a | `recovery::the_store_counts_are_postgres_s` (17) |
 | `capacity_upload_receipts`, `capacity_draft_receipts`, `capacity_submission_receipts`, `capacity_flag_receipts`, `capacity_mailbox_create_receipts`, `capacity_cancel_receipts`, `capacity_expiry_receipts` | 16 / 1,025; 16 / 1,025; 16 / 1,025; 16 / 1,025; 16 / 1,025; 16 / 1,025; 16 / 1,025 / 4,096 | live receipts sampled by age for HTTP writes and by scan for expiry | 1 | 1,025 means at least that many | n/a | `recovery::the_ledgers_live_counts_are_postgres_s` (capacity_upload_receipts 1,025; capacity_draft_receipts 1,025; capacity_submission_receipts 1,025; capacity_flag_receipts 1,025; capacity_mailbox_create_receipts 1,025; capacity_cancel_receipts 1,025; capacity_expiry_receipts 1,025) |
-| `capacity_mailboxes`, `capacity_attempts`, `capacity_route_owners`, `capacity_reservations`, `capacity_phase_receipts`, `capacity_rcpt_receipts`, `capacity_command_receipts`, `capacity_acceptance_receipts`, `capacity_refusal_receipts`, `capacity_recovery_receipts` | 16 / 257; 16 / 1,025; 16 / 1,025; 16 / 1,025; 16 / 2,049; 16 / 1,025; 16 / 1,025; 16 / 1,025; 16 / 1,025; 16 / 1,025 | an account's rows counted to their cap and one more | 1 | as above | n/a | `recovery::the_account_counts_are_postgres_s` (capacity_mailboxes 257; capacity_attempts 1,025; capacity_route_owners 1,025; capacity_reservations 1,025; capacity_phase_receipts 2,049; capacity_rcpt_receipts 1,025; capacity_command_receipts 1,025; capacity_acceptance_receipts 1,025; capacity_refusal_receipts 1,025; capacity_recovery_receipts 1,025) |
+| `capacity_mailboxes`, `capacity_attempts`, `capacity_route_owners`, `capacity_reservations`, `capacity_phase_receipts`, `capacity_rcpt_receipts`, `capacity_command_receipts`, `capacity_acceptance_receipts`, `capacity_refusal_receipts`, `capacity_recovery_receipts` | 16 / 257; 16 / 1,025; 16 / 1,025; 16 / 1,025; 16 / 2,049; 16 / 1,025; 16 / 1,025; 16 / 1,025; 16 / 1,025; 16 / 1,025 | an account's rows counted to their cap and one more, or a diagnostic sample for route owners | 1 | as above | n/a | `recovery::the_account_counts_are_postgres_s` (capacity_mailboxes 257; capacity_attempts 1,025; capacity_route_owners 1,025; capacity_reservations 1,025; capacity_phase_receipts 2,049; capacity_rcpt_receipts 1,025; capacity_command_receipts 1,025; capacity_acceptance_receipts 1,025; capacity_refusal_receipts 1,025; capacity_recovery_receipts 1,025) |
 | `capacity_active_devices` | 16 / 257 | active devices counted to the quota and one more | 1 | the count stops | n/a | `recovery::the_active_count_stops_one_past_quota` (257) |
 | `capacity_selection_receipts`, `capacity_log_slots` | 65; 4,096 | selection receipts to 64 and one more; the log's slots a page | 1 | as above | n/a | `recovery::the_store_counts_are_postgres_s` (capacity_selection_receipts 65; capacity_log_slots 4,096) |
 | `replica_local_emails` | 16 / 16 / 1,024 / 16 | 1,024 ids a call; 16 emails | 1 | the call is whole | n/a | `replica::local_work_is_select_local_work` (16, 1,024) |
@@ -471,11 +474,9 @@ not change, so their Test cells cite nothing:
   - the receipt sweeps, `limit 1024 scan 1025` over the account's
     prefix (`attempt_reserve`, `expiry_receipt_add`), resting on their caps;
   - `route_receipts_expire` (1,025), on 1,024 health receipts;
-  - `route_reclaim` and `route_owners_retire` (1,025), on 1,024 route
-    owners;
   - `attempt_phase_receipt_add`'s counts and `attempts_reclaim` (2,049),
     on 1,024 attempts;
-  - `recovery_account` (1,025), on the attempt and owner caps;
+  - `recovery_account` (1,025), on the attempt cap;
   - `replica_mailbox_receipts_present` (769), on the replica's mailbox
     receipts, at most 768 (256 each of the graph, the retained and the
     dropped mailboxes);

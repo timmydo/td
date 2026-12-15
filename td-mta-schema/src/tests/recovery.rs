@@ -427,6 +427,10 @@ fn quarantine_from(epoch: u8, account: u8, submission: V, first: u64) -> Call {
     )
 }
 
+fn clear_owners(epoch: u8, account: u8) -> Call {
+    ("recovery_owners", vec![a(id(epoch)), a(id(account))])
+}
+
 fn per_account(epoch: u8, account: u8) -> Call {
     ("recovery_account", vec![a(id(epoch)), a(id(account))])
 }
@@ -514,6 +518,7 @@ fn release_port(
             quarantined += ords.len() as u64;
             completed += 1;
         }
+        while ok(m.txn(e, OWNER, &[clear_owners(old, account)])) == [vec![V::B(true)]] {}
         ok(m.txn(e, OWNER, &[per_account(old, account)]));
     }
     for r in &accounts {
@@ -767,6 +772,7 @@ fn the_release_s_guards_refuse_and_apply_nothing() {
         let steps = |epoch: u8| {
             [
                 quarantine(epoch, ACCOUNT, id(SUB_A)),
+                clear_owners(epoch, ACCOUNT),
                 per_account(epoch, ACCOUNT),
                 release(epoch, id(0xE2)),
             ]
@@ -799,8 +805,8 @@ fn the_release_s_guards_refuse_and_apply_nothing() {
             }
         }
         // Raised again, each step commits; the release refuses until the
-        // cleanup is done: a pending recipient, an active attempt and a
-        // reservation, each alone (Integrity, nothing applied).
+        // cleanup is done: a pending recipient, an active attempt, a
+        // reservation and a route lease, each alone (Integrity, nothing applied).
         ok(m.txn(e, OWNER, &[("s8_rebarrier", vec![])]));
         ok(m.txn(e, OWNER, &[quarantine(OLD_EPOCH, ACCOUNT, sub)]));
         ok(m.txn(e, OWNER, &[per_account(OLD_EPOCH, ACCOUNT)]));
@@ -833,6 +839,19 @@ fn the_release_s_guards_refuse_and_apply_nothing() {
         ));
         refuse_release(m, e, "a reservation");
         ok(m.txn(e, OWNER, &[per_account(OLD_EPOCH, OTHER)]));
+        ok(m.txn(
+            e,
+            OWNER,
+            &[(
+                "s8_held_owners",
+                vec![a(id(OTHER)), A::Arr(vec![txt("missed")])],
+            )],
+        ));
+        refuse_release(m, e, "a route lease");
+        assert_eq!(
+            ok(m.txn(e, OWNER, &[clear_owners(OLD_EPOCH, OTHER)])),
+            [vec![V::B(false)]]
+        );
         ok(m.txn(e, OWNER, &[release(OLD_EPOCH, id(NEW_EPOCH))]));
         assert_eq!(m.query(e, OWNER, "d8_identity", &[]), [vec![id(NEW_EPOCH)]]);
     });
@@ -921,9 +940,8 @@ fn a_quarantine_refuses_a_closed_submission() {
 #[test]
 fn an_account_s_rewrites_refuse_what_they_cannot_finish() {
     with_world(96, |m, db, e, _| {
-        // Accounts at 1,024 of each ledger commit; at 1,025 the capped
-        // write stops short and the account is refused (Integrity),
-        // nothing applied.
+        // The final rewrite accepts one page of each ledger.
+        // Excess rows must leave the whole rewrite unapplied.
         let (at_attempts, over_attempts) = (0x41u8, 0x42u8);
         let (at_owners, over_owners) = (0x43u8, 0x44u8);
         let (at_reservations, over_reservations) = (0x45u8, 0x46u8);
@@ -958,7 +976,7 @@ fn an_account_s_rewrites_refuse_what_they_cannot_finish() {
                 ok(m.txn(e, OWNER, chunk));
             }
         }
-        for (acct, n) in [(at_owners, 1024u16), (over_owners, 1025)] {
+        for (acct, n) in [(at_owners, 64u16), (over_owners, 1025)] {
             let routes: Vec<V> = (0..n).map(|i| txt(&format!("o{i}"))).collect();
             for chunk in routes.chunks(1024) {
                 ok(m.txn(
@@ -1042,6 +1060,22 @@ fn an_account_s_rewrites_refuse_what_they_cannot_finish() {
             );
             assert_eq!(dump(m, e, acct), before, "{acct:x}");
         }
+        assert_eq!(
+            m.txn(e, OWNER, &[clear_owners(NEW_EPOCH, over_owners)]),
+            refused(m, 0, "epoch")
+        );
+        for left in (0..16).rev().map(|n| n * 64 + 1).chain([0usize, 0]) {
+            let pending = ok(m.txn(e, OWNER, &[clear_owners(OLD_EPOCH, over_owners)]));
+            assert_eq!(pending, [vec![V::B(left > 0)]]);
+            assert_eq!(
+                dump(m, e, over_owners)[1]
+                    .iter()
+                    .filter(|r| r[1] != V::N)
+                    .count(),
+                left
+            );
+        }
+        ok(m.txn(e, OWNER, &[per_account(OLD_EPOCH, over_owners)]));
         for acct in [at_attempts, at_owners, at_reservations] {
             ok(m.txn(e, OWNER, &[per_account(OLD_EPOCH, acct)]));
             let after = dump(m, e, acct);
@@ -1053,6 +1087,11 @@ fn an_account_s_rewrites_refuse_what_they_cannot_finish() {
         // Integrity.
         ok(m.txn(e, OWNER, &[("s8_accounts", vec![u(0), ids(&[0x47])])]));
         for acct in [0x48u8, 0x47] {
+            assert_eq!(
+                m.txn(e, OWNER, &[clear_owners(OLD_EPOCH, acct)]),
+                refused(m, 0, "integrity"),
+                "{acct:x}"
+            );
             assert_eq!(
                 m.txn(e, OWNER, &[per_account(OLD_EPOCH, acct)]),
                 refused(m, 0, "integrity"),

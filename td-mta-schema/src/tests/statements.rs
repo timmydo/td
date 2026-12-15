@@ -2049,7 +2049,10 @@ fn release(generation: u64, c: Claimant) -> Vec<(&'static str, Vec<A>)> {
 }
 
 fn grant(generation: u64, at: i64) -> Vec<Vec<V>> {
-    vec![vec![V::U(generation), V::T(at), V::T(at + 30_000)]]
+    vec![
+        vec![V::B(false)],
+        vec![V::U(generation), V::T(at), V::T(at + 30_000)],
+    ]
 }
 
 #[test]
@@ -2219,8 +2222,8 @@ fn route_claims_reclaim_fence_and_count() {
             End::Refused(1, m.code("policy"))
         );
         ok(m.txn(e, OWNER, &[("seed_select", vec![u(1)])]));
-        // MAX_ROWS: with 1,024 owner rows a new route is refused, and an
-        // existing one may still be claimed.
+        // Old configurations leave idle owner rows. They must not
+        // prevent either a new claim or a reclaim of an existing row.
         let routes: Vec<V> = (0..1021).map(|n| txt(&format!("r{n:04}"))).collect();
         ok(m.txn(
             e,
@@ -2232,15 +2235,42 @@ fn route_claims_reclaim_fence_and_count() {
                 .len(),
             1024
         );
-        assert_eq!(
-            m.txn(e, RELAY, &claim("new", 0, B_)),
-            End::Refused(1, m.code("capacity"))
-        );
+        assert_eq!(ok(m.txn(e, RELAY, &claim("new", 0, B_))), grant(1, NOW));
         clock.advance_ms(1);
         assert_eq!(
             ok(m.txn(e, RELAY, &claim("r0007", 1, B_))),
             grant(2, NOW + 1)
         );
+        // The partial index has more than a page of expired leases.
+        let leases: Vec<_> = (0..1024)
+            .map(|n| owner(&format!("z{n:04}"), NOW, Some(NOW + 1)))
+            .collect();
+        for chunk in leases.chunks(256) {
+            ok(m.txn(e, OWNER, chunk));
+        }
+        clock.advance_ms(30_001);
+        // The first 64 expired leases do not include r0007. Take it
+        // over anyway. The next 15 pages must leave the two later
+        // expiries and the new live lease untouched.
+        let mut expected = grant(3, NOW + 30_002);
+        expected[0] = vec![V::B(true)];
+        assert_eq!(ok(m.txn(e, RELAY, &claim("r0007", 2, A_))), expected);
+        let reclaim = [("route_reclaim", vec![acct.clone()])];
+        for _ in 0..15 {
+            assert_eq!(ok(m.txn(e, RELAY, &reclaim)), [vec![V::B(true)]]);
+        }
+        let held = |m: &mut Mta<'_>, e: &Eng<'_>| {
+            m.all(e, OWNER, "dump_owners", std::slice::from_ref(&acct))
+                .into_iter()
+                .filter(|row| row[2] != V::N)
+                .map(|row| row[0].clone())
+                .collect::<BTreeSet<_>>()
+        };
+        assert_eq!(held(m, e), [txt(ROUTE), txt("new"), txt("r0007")].into());
+        for _ in 0..2 {
+            assert_eq!(ok(m.txn(e, RELAY, &reclaim)), [vec![V::B(false)]]);
+            assert_eq!(held(m, e), [txt("r0007")].into());
+        }
     });
 }
 
@@ -3292,6 +3322,7 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("route_health_fail", "relay migadu owner"),
     ("route_health_reset", "relay migadu owner"),
     ("route_health_repair", "relay migadu owner"),
+    ("route_owner_page", "relay migadu owner"),
     ("route_owners_retire", "relay migadu owner"),
     ("route_health_retire", "relay migadu owner"),
     ("upload_receipt", "frontend owner"),
@@ -3365,6 +3396,7 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("recovery_accounts", "owner"),
     ("recovery_pending", "owner"),
     ("recovery_quarantine", "owner"),
+    ("recovery_owners", "owner"),
     ("recovery_account", "owner"),
     ("recovery_release", "owner"),
     ("capacity_accounts", "owner"),

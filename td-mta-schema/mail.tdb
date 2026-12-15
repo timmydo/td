@@ -516,6 +516,7 @@ table route_owners {
     expires_at time?,
     primary key (account, route_name),
     foreign key (account) references accounts,
+    index route_leases (account, expires_at) where owner_boot is not null,
     check (len(route_name) >= 1),
     check (generation > 0),
     check ((owner_boot is null) = (operation is null)

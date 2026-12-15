@@ -3146,11 +3146,28 @@ fn the_route_owner_s_upkeep_is_postgres_s() {
             }
             ok(m.txn(e, OWNER, &seeds));
         }
-        ok(m.txn(
-            e,
-            RELAY,
-            &[hold(now), ("route_owners_retire", vec![acct(), s(ROUTE)])],
-        ));
+        // Cross the former cap and pass over protected leases.
+        let old: Vec<V> = (0..1024).map(|i| txt(&format!("x{i}"))).collect();
+        ok(m.txn(e, OWNER, &[("seed_owners", vec![acct(), A::Arr(old)])]));
+        let mut after = txt("");
+        let mut sizes = vec![];
+        loop {
+            let rows = m.all(e, RELAY, "route_owner_page", &[acct(), a(after.clone())]);
+            let names: Vec<_> = rows.into_iter().map(|r| r[0].clone()).collect();
+            let Some(last) = names.last() else { break };
+            assert!(*last > after);
+            after = last.clone();
+            sizes.push(names.len());
+            ok(m.txn(
+                e,
+                RELAY,
+                &[
+                    hold(now),
+                    ("route_owners_retire", vec![acct(), s(ROUTE), A::Arr(names)]),
+                ],
+            ));
+        }
+        assert_eq!(sizes, [vec![64; 16], vec![6]].concat());
         // `o.route_name<>$2 AND (o.expires_at IS NULL OR o.expires_at<=$3)
         // AND o.last_clock<$3-$4 AND NOT EXISTS(active attempt)`.
         let mut want: Vec<V> = owners
