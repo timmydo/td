@@ -4684,21 +4684,20 @@ impl Window {
             return Ok(());
         }
         if chord == "Return" {
-            let (tab, revision) = match prompt.target(self.ui.editor()) {
-                Ok(target) => target,
+            match prompt.submit(self.ui.editor()) {
+                Ok(Some((tab, revision, item))) => {
+                    let auto_fill = self.ui.editor().document(tab).map_err(error)?.auto_fill();
+                    let wrap = self.ui.tab_view(tab).map_err(error)?.soft_wrap;
+                    return self.activate_item(item, Target { tab, revision }, wrap, auto_fill);
+                }
+                Ok(None) => {}
                 Err(detail) => {
                     self.notify(format!(
                         "Command cancelled: document or selection changed ({detail})."
                     ));
                     return Ok(());
                 }
-            };
-            if let Ok(item) = prompt.action() {
-                let auto_fill = self.ui.editor().document(tab).map_err(error)?.auto_fill();
-                let wrap = self.ui.tab_view(tab).map_err(error)?.soft_wrap;
-                return self.activate_item(item, Target { tab, revision }, wrap, auto_fill);
             }
-            prompt.refused();
         } else {
             prompt.type_chord(chord);
         }

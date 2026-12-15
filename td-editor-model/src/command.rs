@@ -49,8 +49,16 @@ impl Prompt {
             .ok_or(Error::InvalidArgument)
     }
 
-    pub fn refused(&mut self) {
-        self.refused = true;
+    /// A stale target cancels the prompt. An incomplete command stays editable.
+    pub fn submit(&mut self, editor: &Editor) -> Result<Option<(TabId, u64, Item)>> {
+        let (tab, revision) = self.target(editor)?;
+        match self.action() {
+            Ok(item) => Ok(Some((tab, revision, item))),
+            Err(_) => {
+                self.refused = true;
+                Ok(None)
+            }
+        }
     }
 
     fn complete(&mut self) {
@@ -141,6 +149,25 @@ mod tests {
     use td_widgets::editor::{Controller, Event};
     use td_widgets::editor_model::Command;
     use td_widgets::editor_model::Selection;
+
+    #[test]
+    fn submission_distinguishes_incomplete_names_from_stale_targets() {
+        let mut ui = controller();
+        let mut prompt = Prompt::new(ui.editor(), 1, 0).unwrap();
+        prompt.type_chord("g");
+        assert!(matches!(prompt.submit(ui.editor()), Ok(None)));
+        assert_eq!(prompt.entry(), ("g", true));
+        prompt.type_chord("Tab");
+        assert!(matches!(
+            prompt.submit(ui.editor()),
+            Ok(Some((1, 0, Item::GoToLine)))
+        ));
+        ui.dispatch(Event::New).unwrap();
+        assert!(matches!(
+            prompt.submit(ui.editor()),
+            Err(Error::StaleRevision)
+        ));
+    }
 
     fn controller() -> Controller {
         let mut ui = Controller::default();
