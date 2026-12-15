@@ -3587,7 +3587,13 @@ impl Runtime {
                 .as_ref()
                 .is_some_and(|(_, until, _)| now >= *until)
             {
-                prompt.finish(b"No answer from td-agent. Check the model, key and fetch service.");
+                prompt.finish(
+                    if prompt.task.as_ref().is_some_and(|task| now >= task.until) {
+                        b"Task timed out."
+                    } else {
+                        b"No answer from td-agent. Check the model, key and fetch service."
+                    },
+                );
                 if self.desktop.prompt.is_none() {
                     let _ = self.repaint();
                 }
@@ -6357,7 +6363,11 @@ impl Runtime {
         let launch = self.refresh_launch()
             | self.refresh_installed()
             | self.scene.refresh_sandboxes()
+            | self.advance_desktop_task(Instant::now())
             | self.advance_app_starts().unwrap_or_else(|error| {
+                if let Some(p) = self.prompt_mut().filter(|p| p.task.is_some()) {
+                    p.finish(b"Task stopped after a desktop error.");
+                }
                 eprintln!("td-compositor: app start: {error}");
                 true
             });
@@ -6795,10 +6805,9 @@ impl Runtime {
         };
         let destination = plan.destination;
         let keys = plan.slots.map(|s| s?.tile.map(|t| t.surface.key));
-        p.finish(b"Windows arranged.");
         let arranged = match keys {
             [Some(key), None, None] => {
-                p.finish(b"Window focused.");
+                p.performed(destination, b"Window focused.");
                 return self.focus_surface(key);
             }
             [Some(a), Some(b), None] => {
@@ -6812,11 +6821,51 @@ impl Runtime {
             _ => false,
         };
         if arranged {
+            if let Some(p) = self.prompt_mut() {
+                p.performed(destination, b"Windows arranged.");
+            }
             self.settle(true)?;
         } else if let Some(p) = self.prompt_mut() {
             p.finish(b"Could not arrange windows.");
         }
         Ok(())
+    }
+
+    fn advance_desktop_task(&mut self, now: Instant) -> bool {
+        let Some(task) = self.prompt_mut().and_then(|p| p.task.as_ref()) else {
+            return false;
+        };
+        let expired = now >= task.until;
+        let ready = task.ready;
+        if !expired && ready.is_none_or(|(at, _)| at > now) {
+            return false;
+        }
+        let clear = !expired
+            && self.agent_scene_available()
+            && self.desktop_action_idle()
+            && ready
+                .is_some_and(|(_, workspace)| workspace == self.scene.layout().active_workspace());
+        let Some(p) = self.prompt_mut() else {
+            return false;
+        };
+        if !clear || p.paused {
+            p.finish(if expired {
+                b"Task timed out."
+            } else {
+                b"Desktop changed or busy. Task stopped."
+            });
+            return true;
+        }
+        if let Some(task) = &mut p.task {
+            task.ready = None;
+        }
+        p.page = None;
+        if self.submit_prompt(true).is_err() {
+            if let Some(p) = self.prompt_mut() {
+                p.finish(b"Could not continue the task.");
+            }
+        }
+        true
     }
 
     fn run_desktop_action(
@@ -6825,7 +6874,20 @@ impl Runtime {
         answer: &[u8],
     ) -> Result<(), String> {
         use crate::screenshot::DesktopAction;
-        let Some(action) = DesktopAction::parse(choices, answer) else {
+        let text = crate::screenshot::action_text(answer).unwrap_or_default();
+        if let Some(result) = text
+            .strip_prefix(b"DONE ")
+            .map(<[u8]>::trim_ascii)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(p) = self.prompt_mut() {
+                p.complete(result);
+            }
+            return Ok(());
+        }
+        let more = text.strip_prefix(b"MORE ");
+        let command = more.unwrap_or(text).trim_ascii();
+        let Some(mut action) = DesktopAction::parse(choices, command) else {
             if let Some(p) = self.prompt_mut() {
                 p.finish(b"No action taken. Try a window, app or layout.");
             }
@@ -6838,6 +6900,24 @@ impl Runtime {
                 p.finish(b"Workspace changed or input busy. Ask again.");
             }
             return Ok(());
+        }
+        if let Some(mut task) = self.prompt_mut().and_then(|p| p.task.take()) {
+            if let DesktopAction::Apps(plan) = &mut action {
+                plan.until = plan.until.min(task.until);
+            }
+            let label = std::str::from_utf8(command).unwrap_or_default();
+            let recorded = task.record(&self.admission, label, &choices, &action, more.is_some());
+            if let Err(reason) = recorded {
+                if let Some(p) = self.prompt_mut() {
+                    p.finish(reason);
+                }
+                return Ok(());
+            }
+            if more.is_some() {
+                if let Some(p) = self.prompt_mut() {
+                    p.task = Some(task);
+                }
+            }
         }
         let (target, step) = match action {
             DesktopAction::Apps(plan) => {
@@ -6890,14 +6970,17 @@ impl Runtime {
             if !delivered {
                 p.finish(b"Navigation unavailable. Check the window.");
             } else if let Some((down, baseline)) = page {
-                p.finish(if down {
-                    b"Page Down sent"
-                } else {
-                    b"Page Up sent"
-                });
+                p.performed(
+                    choices.workspace,
+                    if down {
+                        b"Page Down sent"
+                    } else {
+                        b"Page Up sent"
+                    },
+                );
                 p.page = Some((target, baseline));
             } else {
-                p.finish(b"Window focused.");
+                p.performed(choices.workspace, b"Window focused.");
             }
         }
         if changed {
@@ -7008,9 +7091,10 @@ impl Runtime {
             width,
             height,
         );
+        let workspace = self.scene.layout().active_workspace();
         if let Some(p) = self.prompt_mut() {
-            p.finish(&[]);
-            p.paused = true;
+            p.performed(workspace, &[]);
+            p.paused = p.task.is_none();
         }
         let focused = aim.click && self.scene.focus_key(key);
         self.settle(focused)
@@ -7097,7 +7181,7 @@ impl Runtime {
     fn prompt_action(&mut self, action: ScreenshotAction) -> Result<(), String> {
         if let Some(p) = self
             .prompt_mut()
-            .filter(|p| p.choices.is_some() || p.apps.is_some())
+            .filter(|p| p.choices.is_some() || p.apps.is_some() || p.task.is_some())
         {
             match action {
                 ScreenshotAction::Pause | ScreenshotAction::Tab => p.finish(&[]),
@@ -7163,9 +7247,13 @@ impl Runtime {
         if !self.prompt_mut().is_some_and(|p| p.edit(action)) {
             return Ok(());
         }
+        self.submit_prompt(action == ScreenshotAction::Navigate)
+    }
+
+    fn submit_prompt(&mut self, navigate: bool) -> Result<(), String> {
         let size = self.desktop_dimensions();
         let (width, height) = (size.width, size.height);
-        let navigation = if action == ScreenshotAction::Navigate {
+        let navigation = if navigate {
             let Some(choices) = self.navigation_choices() else {
                 if let Some(p) = self.prompt_mut() {
                     p.finish(b"Show Mail, News or Firefox and close any menus. Nothing sent.");
@@ -7191,7 +7279,25 @@ impl Runtime {
         };
         self.scene
             .render_screenshot(&mut pixels, width, height, width * 4);
-        let (choices, context) = if let Some((mut choices, header)) = navigation {
+        let (choices, context) = if let Some((mut choices, mut header)) = navigation {
+            if let Some(p) = self
+                .desktop
+                .prompt
+                .as_mut()
+                .or(self.scene.screenshot.prompt.as_mut())
+            {
+                let task = p.task.get_or_insert_with(crate::screenshot::Task::new);
+                if crate::allocation::write_fmt_in(
+                    &self.admission,
+                    &mut header,
+                    format_args!("Round {}/8\n{}", task.steps + 1, task.log),
+                )
+                .is_err()
+                {
+                    p.finish(b"Could not prepare task context.");
+                    return Ok(());
+                }
+            }
             choices.digests = choices.tiles.map(|tile| {
                 let tile = tile?;
                 self.scene
@@ -7230,9 +7336,13 @@ impl Runtime {
             prompt.context = context;
             prompt.success = false;
             prompt.preview(&[]);
+            let until = Instant::now() + Duration::from_secs(90);
             prompt.pending = Some((
                 id,
-                Instant::now() + Duration::from_secs(90),
+                prompt
+                    .task
+                    .as_ref()
+                    .map_or(until, |task| task.until.min(until)),
                 Some(Capture {
                     width,
                     height,
@@ -7331,6 +7441,11 @@ impl Runtime {
                 p.pending = None;
                 if !p.paused {
                     outcome = self.run_desktop_action(choices, answer);
+                    if outcome.is_err() && self.prompt_mut().is_some_and(|p| p.task.is_some()) {
+                        if let Some(p) = self.prompt_mut() {
+                            p.finish(b"Task stopped after a desktop error.");
+                        }
+                    }
                 }
             } else {
                 p.complete(answer);
@@ -11535,6 +11650,146 @@ mod tests {
         rt.commit(key, surface([1, 2, 3, 0])).unwrap();
         rt.set_application_id(key, name).unwrap();
         key
+    }
+
+    #[test]
+    fn desktop_task_observes_the_result_then_answers_locally_or_in_the_viewer() {
+        use ScreenshotAction::*;
+        for remote in [false, true] {
+            let (mut rt, frames) = recorded(remote);
+            let enrolled = login(&[1, 1, 7, 7, 7, 7]).current().unwrap();
+            if remote {
+                rt.first_paint(Some(&enrolled), None).unwrap();
+                assert!(rt.attach_desktop());
+            }
+            let queue = app_launcher(&mut rt);
+            if remote {
+                viewer_press(&mut rt, &[65]);
+                viewer_press(&mut rt, &[30]);
+                viewer_press(&mut rt, &[29, 28]);
+            } else {
+                for action in [Ask, Type(b'a'), Navigate] {
+                    rt.screenshot(action).unwrap();
+                }
+            }
+            assert!(queue.program().is_some());
+            assert_eq!(rt.agent_launch(), 1);
+            let (first, question, original, _, context) = rt.take_agent_capture().unwrap();
+            assert!(context.contains("Round 1/8"));
+            rt.answer_agent(first, b"MORE OPEN news", true).unwrap();
+            assert_eq!(
+                queue.supervised(),
+                Some(crate::authority::Supervised::Start("news".into()))
+            );
+            assert!(!rt.advance_desktop_task(Instant::now() + Duration::from_secs(1)));
+            app_window(&mut rt, 1, "td-news");
+            rt.set_status("mapped".into()).unwrap();
+            assert!(!rt.advance_desktop_task(Instant::now()));
+            assert!(rt.advance_desktop_task(Instant::now() + Duration::from_secs(1)));
+            assert!(queue.program().is_some());
+            assert_eq!(rt.agent_launch(), 1);
+            let (second, goal, result, history, context) = rt.take_agent_capture().unwrap();
+            assert_ne!(first, second);
+            assert_eq!(question, goal);
+            assert_ne!(original.pixels, result.pixels);
+            assert!(context.contains("Round 2/8\nRan OPEN news\n"));
+            assert_eq!(history, [[0; 768]; 3]);
+            rt.answer_agent(first, b"OPEN mail", true).unwrap();
+            assert!(rt.agent_live(second));
+            rt.answer_agent(second, b"DONE   Visible headline", true)
+                .unwrap();
+            let p = rt.prompt_mut().unwrap();
+            assert!(p.success && p.task.is_none() && p.choices.is_none());
+            assert_eq!(p.answer(), b"Visible headline");
+            assert_eq!(queue.supervised(), None);
+            assert!(queue.program().is_none());
+            if remote {
+                assert_eq!(
+                    frames.lock().unwrap().last(),
+                    Some(&lock_surface(Some(&enrolled)))
+                );
+                rt.detach_desktop().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn final_desktop_launch_keeps_the_remaining_task_deadline() {
+        use ScreenshotAction::*;
+        let (mut rt, _) = recorded(false);
+        let queue = app_launcher(&mut rt);
+        for action in [Ask, Type(b'x'), Navigate] {
+            rt.screenshot(action).unwrap();
+        }
+        assert!(queue.program().is_some());
+        let (id, ..) = rt.take_agent_capture().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        rt.prompt_mut().unwrap().task.as_mut().unwrap().until = deadline;
+        rt.answer_agent(id, b"OPEN news", true).unwrap();
+        let p = rt.prompt_mut().unwrap();
+        assert!(p.task.is_none());
+        assert_eq!(p.apps.as_ref().unwrap().until, deadline);
+    }
+
+    #[test]
+    fn desktop_task_stops_on_cancel_timeout_or_an_unchanged_step() {
+        use ScreenshotAction::*;
+        for case in 0..5 {
+            let (mut rt, _frames) = recorded(false);
+            let queue = app_launcher(&mut rt);
+            app_window(&mut rt, 1, "td-news");
+            let (events, _stop) = rt.subscribe_keyboard(1).unwrap().split();
+            for action in [Ask, Type(b'x'), Navigate] {
+                rt.screenshot(action).unwrap();
+            }
+            assert!(queue.program().is_some());
+            assert_eq!(rt.agent_launch(), 1);
+            let (id, ..) = rt.take_agent_capture().unwrap();
+            rt.answer_agent(id, b"MORE DOWN 1", true).unwrap();
+            assert!(rt
+                .prompt_mut()
+                .unwrap()
+                .task
+                .as_ref()
+                .unwrap()
+                .ready
+                .is_some());
+            match case {
+                0 => {
+                    rt.screenshot(Backspace).unwrap();
+                }
+                1 => {
+                    rt.screenshot(Tab).unwrap();
+                }
+                2 => {
+                    rt.screenshot(PointerPress).unwrap();
+                }
+                3 => {
+                    rt.advance_desktop_task(Instant::now() + Duration::from_secs(301));
+                }
+                _ => {
+                    assert!(rt.advance_desktop_task(Instant::now() + Duration::from_secs(1)));
+                    assert!(queue.program().is_some());
+                    let (next, ..) = rt.take_agent_capture().unwrap();
+                    rt.answer_agent(next, b"DOWN 1", true).unwrap();
+                    assert!(rt
+                        .prompt_mut()
+                        .unwrap()
+                        .answer()
+                        .starts_with(b"Stopped before"));
+                }
+            }
+            assert_eq!(
+                events
+                    .try_iter()
+                    .filter(|d| matches!(d, KeyboardDelivery::Page(_)))
+                    .count(),
+                1
+            );
+            assert!(rt.prompt_mut().unwrap().task.is_none());
+            assert!(!rt.advance_desktop_task(Instant::now() + Duration::from_secs(2)));
+            assert!(queue.program().is_none());
+        }
     }
 
     #[test]

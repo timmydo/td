@@ -230,12 +230,77 @@ impl AppPlan {
     }
 }
 
-fn action_text(answer: &[u8]) -> Option<&[u8]> {
+pub(crate) fn action_text(answer: &[u8]) -> Option<&[u8]> {
     let end = answer.iter().position(|b| *b == 0).unwrap_or(answer.len());
     if answer.get(end..)?.iter().any(|b| *b != 0) {
         return None;
     }
     Some(answer.get(..end)?.trim_ascii())
+}
+
+/// Up to seven intermediate actions and a final answer or action.
+/// A task retains no pictures between submissions.
+pub(crate) struct Task {
+    pub until: Instant,
+    pub ready: Option<(Instant, u8)>,
+    pub log: String,
+    pub steps: usize,
+    seen: [[u8; 32]; 7],
+}
+
+impl Task {
+    pub fn new() -> Self {
+        Self {
+            until: Instant::now() + Duration::from_secs(300),
+            ready: None,
+            log: String::new(),
+            steps: 0,
+            seen: [[0; 32]; 7],
+        }
+    }
+
+    pub fn record(
+        &mut self,
+        admission: &impl crate::allocation::Reservations,
+        command: &str,
+        choices: &Choices,
+        action: &DesktopAction,
+        more: bool,
+    ) -> Result<(), &'static [u8]> {
+        let mut hash = crate::sha256::Sha256::new();
+        hash.update(command.as_bytes());
+        hash.update(&[choices.workspace]);
+        for (tile, pixels) in choices.tiles.iter().zip(&choices.digests) {
+            if let Some(tile) = tile {
+                if matches!(action, DesktopAction::Window(target, _) if target != tile) {
+                    continue;
+                }
+                hash.update(&tile.rect.x.to_be_bytes());
+                hash.update(&tile.rect.y.to_be_bytes());
+                if let Some(digest) = pixels {
+                    hash.update(digest);
+                }
+            }
+        }
+        let signature = hash.finalize();
+        if self.seen.iter().take(self.steps).any(|s| *s == signature) {
+            return Err(b"Stopped before repeating a step on an unchanged target.");
+        }
+        if more {
+            let Some(slot) = self.seen.get_mut(self.steps) else {
+                return Err(b"Task reached its step limit. Ask again to continue.");
+            };
+            *slot = signature;
+            crate::allocation::write_fmt_in(
+                admission,
+                &mut self.log,
+                format_args!("Ran {command}\n"),
+            )
+            .map_err(|_| b"Could not keep task progress.".as_slice())?;
+            self.steps += 1;
+        }
+        Ok(())
+    }
 }
 
 pub(crate) enum DesktopAction {
@@ -392,6 +457,7 @@ pub(crate) struct Prompt {
     pub success: bool,
     pub draft: Option<Draft>,
     pub choices: Option<Choices>,
+    pub task: Option<Task>,
     pub page: Option<(PromptTile, u64)>,
     pub apps: Option<AppPlan>,
     pub handed_off: bool,
@@ -410,6 +476,7 @@ impl Prompt {
             success: false,
             draft: None,
             choices: None,
+            task: None,
             page: None,
             apps: None,
             handed_off: false,
@@ -494,7 +561,18 @@ impl Prompt {
         }
     }
 
+    pub fn performed(&mut self, workspace: u8, answer: &[u8]) {
+        if let Some(task) = &mut self.task {
+            task.ready = Some((Instant::now() + Duration::from_millis(350), workspace));
+            self.apps = None;
+            self.preview(answer);
+        } else {
+            self.finish(answer);
+        }
+    }
+
     pub fn finish(&mut self, answer: &[u8]) {
+        self.task = None;
         self.draft = None;
         self.choices = None;
         self.page = None;
@@ -651,12 +729,23 @@ impl Prompt {
             }
             return;
         }
+        let mut progress = [0u8; 64];
+        if let Some(task) = &self.task {
+            let _ = progress.as_mut_slice().write_fmt(format_args!(
+                "TD-AGENT   Step {} of 8   Sharing desktop",
+                task.steps + 1
+            ));
+        }
         line(
             0usize,
             if self.apps.is_some() {
                 "TD-AGENT   Opening windows..."
+            } else if self.task.as_ref().is_some_and(|task| task.ready.is_some()) {
+                "TD-AGENT   Waiting for the desktop..."
             } else if self.choices.is_some() {
-                "TD-AGENT   Working on desktop action..."
+                std::str::from_utf8(&progress)
+                    .unwrap_or_default()
+                    .trim_end_matches('\0')
             } else if self.pending.is_some() {
                 "TD-AGENT   Waiting for answer..."
             } else {
@@ -669,17 +758,17 @@ impl Prompt {
             match self.copied {
                 Some(true) => "Answer copied   Ctrl+T review   Tab pause   Esc end",
                 Some(false) => "Copy unavailable   Tab pause   Esc end",
-                None if self.choices.is_some() || self.apps.is_some() => {
+                None if self.choices.is_some() || self.apps.is_some() || self.task.is_some() => {
                     "Backspace cancel   Tab cancel and pause   Esc end"
                 }
                 None if changed == Some(true) => "Window pixels changed   Tab pause   Esc end",
                 None if changed == Some(false) => "No visual change detected   Tab pause   Esc end",
                 None if self.pending.is_some() => "Tab pause   Esc end",
-                None if !question.is_empty() => "Enter ask   Ctrl+Enter act now   Tab pause   Esc",
+                None if !question.is_empty() => "Enter ask   Ctrl+Enter run task   Tab pause   Esc",
                 None if self.success => {
                     "Ctrl+T review   Ctrl+C copy   Ctrl+P Codex   Tab pause   Esc"
                 }
-                None => "Ctrl+P Codex   Ctrl+Enter act now   Tab pause",
+                None => "Ctrl+P Codex   Ctrl+Enter run task   Tab pause",
             },
             [0x98, 0xa8, 0xb8, 0],
         );
@@ -1021,6 +1110,35 @@ fn save(home: &Path, stamp: &str, png: &[u8]) -> Result<String, String> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+
+    #[test]
+    fn task_reserves_the_last_round_for_finishing() {
+        let mut task = Task::new();
+        let choices = Choices {
+            tiles: [None; 8],
+            samples: [None; 8],
+            digests: [None; 8],
+            workspace: 1,
+        };
+        let admission = crate::allocation::Alloc::UNLIMITED;
+        let action = DesktopAction::parse(choices, b"OPEN news").unwrap();
+        for round in 1..=7 {
+            task.record(
+                &admission,
+                &format!("command {round}"),
+                &choices,
+                &action,
+                true,
+            )
+            .unwrap();
+        }
+        assert!(task
+            .record(&admission, "OPEN news", &choices, &action, true)
+            .is_err());
+        assert!(task
+            .record(&admission, "OPEN news", &choices, &action, false)
+            .is_ok());
+    }
 
     #[test]
     fn desktop_question_draft_edits_at_capacity_and_needs_room_for_review() {

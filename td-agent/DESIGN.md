@@ -857,8 +857,8 @@ including the area behind the prompt, to the configured model provider.
 It includes visible window titles, application IDs, focus and geometry
 and any client-supplied visible text, up to 20 KiB combined. These
 hints are untrusted and can include text too small to read in the JPEG.
-Arrange or hide sensitive content before opening the prompt. No pictures
-are taken between questions. The local prompt owns input while visible.
+Arrange or hide sensitive content before opening the prompt. Only an
+active desktop task can collect follow-up pictures. The local prompt owns input while visible.
 Tab releases input so you can rearrange windows or continue working.
 A small badge shows when an answer arrives. Super+A resumes. Ctrl+C
 copies the current answer explicitly. Escape discards the session.
@@ -885,8 +885,10 @@ anything explicitly copied on the clipboard.
 
 Use Ctrl+Enter to act on the desktop. Enter alone asks a question.
 Both share the same screen, visible text and recent chat. Ctrl+Enter
-asks the model for one desktop action and the compositor carries it
-out immediately on a valid reply. There is no confirmation step.
+starts a task. Each valid action runs immediately. A multi-step task
+shares a fresh picture, window context and progress after each
+intermediate action. Try “Open News and summarize the visible headlines.”
+The prompt reports progress. There is no confirmation step.
 The model can misunderstand your request or be misled by text in a
 window. A click can have lasting effects. Use Enter for advice.
 
@@ -895,7 +897,7 @@ or “Click the address bar in Firefox”. Focus, paging and pointer
 actions work on visible Mail, News and Firefox tiles. Page keys can
 move a selection or scroll. The overlay compares sampled pixels with
 the submitted screen after paging. A pointer request moves the pointer
-or clicks once and then pauses the prompt. Changes in the window,
+or clicks once and pauses the prompt if this ends the task. Changes in the window,
 including animations, can require a fresh request.
 
 Ctrl+Enter can also request “Open Firefox, Mail and News with Firefox
@@ -908,12 +910,14 @@ apps in td-software first. Bring existing windows onto the visible
 workspace and close duplicates.
 
 While waiting, Backspace or a mouse press cancels the action and
-keeps the request for editing. Tab cancels and pauses. Escape ends the session. Apps
-already started can still open. The action adds no conversation turn
-and sends no follow-up picture.
+keeps the request for editing. Tab cancels and pauses. Escape ends the
+session. Apps already started can still open. A task ends within five
+minutes and eight model requests. Repeating the same command against
+an unchanged target stops the task. Only the final text answer and
+original question enter the session history.
 
 The broker recognizes the navigation header at the start of the
-window context and requests a single command. The compositor checks
+window context and requests one command or answer per step. The compositor checks
 the command and the live desktop locally (td-compositor/DESIGN.md,
 “Desktop questions”). There is no mailbox API, browser DOM, terminal
 scrollback, PTY input or automatic Codex submission. The model gets
@@ -925,10 +929,12 @@ reusing any outstanding launch that has yet to check in.
 Before opening a local window the installed program asks whether it
 should wake the broker, using the one-use launch indication in
 td-compositor/DESIGN.md. This wake carries no content and takes over
-no window. The broker reserves one turn against the default model's
+no window. Each step reserves one turn against the default model's
 listed prices and all three spending limits, using the maximum desktop
 pixel count divided by 750 plus 26624 input tokens and at most 1024 output
-tokens, capped by the model. The model must support max_tokens. A missing
+tokens, capped by the model. For a task both the turn and conversation
+limits must also cover the current reservation times the round number.
+The model must support max_tokens. A missing
 model waits for endpoint lookup. A later question retries a failed lookup.
 Two worker slots let a replacement question proceed while a canceled
 request finishes, independently of the model and credit fetcher.
@@ -936,8 +942,7 @@ Each worker collects the question and RGB once, encodes a JPEG in
 memory, checks that the submission is still live and makes one streamed
 Chat Completions request. Only ordinary questions preview visible
 content, at most ten updates per second. A revoked preview stops
-the reader. A JSON reply still works. Only a completed answer to
-an ordinary question enters the session history.
+the reader. A JSON reply still works.
 A picture over the provider byte bound gets
 two lower quality attempts before refusal. It settles against usage as in §5.
 Only an explicit copy changes the clipboard. No desktop exchange enters the transcript, picture store or

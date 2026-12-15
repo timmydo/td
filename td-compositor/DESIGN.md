@@ -765,7 +765,7 @@ paste and submission. Draft text stays out of client key events
 and question history. The viewer uses the same controls and drains
 the handoff chord before sending fresh keys to the terminal.
 
-Ctrl+Enter on a nonblank request asks for one immediate desktop action
+Ctrl+Enter on a nonblank request starts a desktop task
 with the same sharing scope as Enter. It requires a clear workspace
 and either an eligible window or the supervised launcher.
 The compositor numbers up to eight
@@ -777,7 +777,8 @@ The model can choose a wrong target even on an unchanged desktop.
 
 The window context for this mode begins with `Navigation choices`
 on its own line, one line per choice (one-based number, app ID,
-x, y, width and height), then a blank line before the usual window data.
+x, y, width and height), a `Round N/8` line and a `Ran COMMAND` line per
+preceding action, then a blank line before the usual window data.
 Ordinary context is empty or begins with a newline. Only a completed
 successful reply to a live Ctrl+Enter request can act. Accept
 `FOCUS N`, `UP N`, `DOWN N`, `POINT N X Y` or `CLICK N X Y` with N a
@@ -786,6 +787,22 @@ Discard any other reply. Consume the request before dispatch so
 duplicate or late completions cannot repeat it. Streamed updates,
 errors and ordinary answers never trigger actions. Action replies
 stay out of the clipboard and conversation history.
+
+An action alone ends the task. A `DONE ` prefix introduces a final
+text answer to the original request. A `MORE ` prefix on an action
+requests another observation after successful dispatch, including
+any wait for windows to map. The first status tick at least 350 ms
+later rechecks the seat and expected workspace and collects a fresh
+public scene with fresh tile numbers. This delay allows a redraw,
+without guaranteeing the application has finished. Each step gets
+a new single-use submission. Stop before repeating a command with
+the same target digest and position on the same workspace. For
+application commands compare all listed tiles. Retain the command
+log and signatures only for this task. Allow at most seven intermediate
+actions, eight model requests and five minutes including waits.
+An intermediate pointer move places the cursor. The local modal
+prompt takes pointer focus back immediately, whereas the remote
+seat can retain hover. Do not rely on observing a tooltip.
 
 Dispatch directly on both seats. Recheck the workspace, tile and
 input state. A stale target, popup or busy seat blocks dispatch.
@@ -817,8 +834,7 @@ Both pointer actions move the seat pointer. For `CLICK` also focus
 the window and queue one left press and release together in a single
 pointer frame. Commit pointer and focus changes only after the target
 queue accepts delivery. This path handles no shell gesture, held button, drag or
-repeat. The prompt pauses after dispatch. No further picture goes
-to the model.
+repeat. A final pointer action pauses the prompt.
 
 Application requests are exactly `OPEN A`, `SPLIT A B` or
 `SPLIT A B C`, with distinct names from `firefox`, `mail` and

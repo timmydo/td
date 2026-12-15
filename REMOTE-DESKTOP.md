@@ -73,10 +73,12 @@ pauses the prompt to work in other apps. F7 resumes and Ctrl+C copies
 the answer to the remote clipboard.
 
 Press Ctrl+Enter in the viewer prompt to act on the remote desktop.
-It shares the same screen and context as Enter. The host runs one
-valid action on the completed reply, without a confirmation step.
+It shares the same screen and context as Enter. Each intermediate
+step shares a new remote picture and the results so far. The host
+runs up to eight model rounds within five minutes, without confirmation.
+Try “Open News and summarize the visible headlines.”
 The physical lock stays in place. Try “Focus Mail”, “Page down in
-Firefox” or “Point to search in News”. A pointer move or left click
+Firefox” or “Point to search in News”. A final pointer move or left click
 pauses the prompt. If the target changes, ask again. The model may
 choose the wrong control and a click can have lasting effects.
 
