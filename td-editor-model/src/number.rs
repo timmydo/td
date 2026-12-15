@@ -35,7 +35,7 @@ impl Kind {
 
 pub struct Prompt {
     target: crate::PromptTarget,
-    text: String,
+    text: td_alloc::SmallText<DIGITS>,
     invalid: bool,
     kind: Kind,
     column: usize,
@@ -47,7 +47,7 @@ impl Prompt {
         let doc = editor.document(tab)?;
         Ok(Self {
             target,
-            text: String::new(),
+            text: td_alloc::SmallText::new(),
             invalid: false,
             kind,
             column: doc.fill_column(),
@@ -63,7 +63,7 @@ impl Prompt {
     }
 
     pub fn entry(&self) -> (&str, bool) {
-        (&self.text, self.invalid)
+        (self.text.as_str(), self.invalid)
     }
 
     pub fn kind(&self) -> Kind {
@@ -82,6 +82,7 @@ impl Prompt {
     fn parse_value(&self) -> Result<usize> {
         let line = self
             .text
+            .as_str()
             .parse::<usize>()
             .map_err(|_| Error::InvalidArgument)?;
         if line == 0 {
@@ -97,17 +98,16 @@ impl Prompt {
     pub fn type_chord(&mut self, chord: &str) {
         match chord {
             "Backspace" => {
-                self.text.pop();
+                crate::backspace(&mut self.text);
                 self.invalid = false;
             }
             "C-u" => {
-                self.text.clear();
+                self.text = td_alloc::SmallText::new();
                 self.invalid = false;
             }
             _ if matches!(chord.as_bytes(), [b] if b.is_ascii_digit())
-                && self.text.len() < DIGITS =>
+                && self.text.try_push_str(chord).is_ok() =>
             {
-                self.text.push_str(chord);
                 self.invalid = false;
             }
             _ => {}
@@ -119,13 +119,13 @@ impl Prompt {
             return format!(
                 "{}Fill Column: {}|\nAt open: {}; enter 20 through 240\nReturn: set; Escape/Ctrl+G: cancel; Ctrl+U: clear",
                 if self.invalid { "Invalid fill column; use 20 through 240.\n" } else { "" },
-                self.text, self.column,
+                self.text.as_str(), self.column,
             );
         }
         format!(
             "{}Go To Line: {}|\nOne-based logical line\nReturn: go; Escape/Ctrl+G: cancel; Ctrl+U: clear",
             if self.invalid { "Invalid line number; use an existing line.\n" } else { "" },
-            self.text,
+            self.text.as_str(),
         )
     }
 }
@@ -317,10 +317,10 @@ mod tests {
         for _ in 0..30 {
             prompt.type_chord("9");
         }
-        assert_eq!(prompt.text.len(), 20);
+        assert_eq!(prompt.entry().0.len(), 20);
         assert!(prompt.parse_value().is_err());
         prompt.type_chord("Backspace");
-        assert_eq!(prompt.text.len(), 19);
+        assert_eq!(prompt.entry().0.len(), 19);
         assert!(prompt.target(ui.editor()).is_ok());
         let mut foreign = Controller::default();
         foreign.dispatch(Event::Load(b"a\nb")).unwrap();

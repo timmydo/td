@@ -2941,7 +2941,8 @@ Go To Line and Fill Column share the `number` prompt implementation,
 with separate range checks and commands. No old numeric-entry path remains.
 
 Format > Fill Column opens the same numeric modal in either profile. It
-shows the setting captured at opening and starts with empty input. At most 20
+shows the setting captured at opening and starts with empty input. The
+entry uses the same fixed storage as the command prompt. At most 20
 ASCII decimal digits are accepted, including leading zeros; Return accepts
 only a representable value from 20 through 240. Empty/out-of-range/overflow
 input remains visible with an error for correction, including `2400` rather
