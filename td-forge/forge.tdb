@@ -390,7 +390,7 @@ query landed(ticket bytes(32)) for forge {
 }
 
 command land(ticket bytes(32), epoch bytes(16), result text(64), attempt u64, evidence bytes(32), g u64,
-             digest bytes(32), size u64, root bytes(32), prior u64, series u64) for forge {
+             digest bytes(32), size u64, root bytes(32), prior u64, series u64, inherit u64) for forge {
     require one approvals where ticket = $ticket and attempt = $attempt
         and evidence = $evidence else stale;
     require none landings where ticket = $ticket else stale;
@@ -405,11 +405,22 @@ command land(ticket bytes(32), epoch bytes(16), result text(64), attempt u64, ev
         and state = 'pass' and latest = true and evidence = $evidence else stale;
     require one branches where name = 'refs/heads/main' and tip = c.against
         and pack = $root and series = $prior
-        and ($series = 0 or ($prior = 0 and $series = $g)
+        and ($inherit > 0 or $series = 0 or ($prior = 0 and $series = $g)
              or ($prior > 0 and $series = $prior and $g > $prior)) else stale;
-    insert external_objects (digest, size) values ($digest, $size) on conflict ignore;
-    require one external_objects where digest = $digest and size = $size else wrong_size;
-    let delta = select pack from branches where name = 'refs/heads/main' and $series > 0;
+    require one branches where name = c.topic and
+        ($inherit = 0 or (series = $inherit and pack = $root and $series = $g
+            and $g > $prior and $g > $inherit and c.through = c.tip and c.result = c.tip)) else stale;
+    let inherited = select generation, pack from increments
+        where series = $inherit order by key limit 64;
+    for part in inherited {
+        insert increments (series, generation, pack) values ($series, part.generation, part.pack);
+    }
+    let fresh = select pack from branches where name = c.topic and $inherit = 0;
+    for item in fresh {
+        insert external_objects (digest, size) values ($digest, $size) on conflict ignore;
+    }
+    require one external_objects where digest = $digest and (size = $size or $inherit > 0) else wrong_size;
+    let delta = select pack from branches where name = c.topic and $series > 0 and $inherit = 0;
     for part in delta {
         insert increments (series, generation, pack) values ($series, $g, $digest);
     }

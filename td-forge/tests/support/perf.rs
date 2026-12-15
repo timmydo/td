@@ -643,11 +643,13 @@ fn integration_trial(
         &evidence,
     ]);
     forge(&["approve", "repo", ticket, last, "1", &evidence]);
+    let count = packs(root).len();
     times.measure("land-ff", || forge(&["land", "repo", ticket, last]));
     assert!(String::from_utf8(forge(&["show-ref", "repo"]))
         .unwrap()
         .lines()
         .any(|l| l == format!("{last} {MAIN}")));
+    assert_eq!(count, packs(root).len());
     forge(&["fsck", "repo", MAIN, last]);
 }
 

@@ -44,6 +44,16 @@ pub struct CachedIndex {
     pub bytes: Vec<u8>,
 }
 
+impl CachedIndex {
+    /// Cheap filter before copying a cache. This does not verify the
+    /// checksum, object format or contents. Readers still open a view.
+    pub fn matches_binding(&self) -> bool {
+        self.bytes
+            .strip_prefix(MAGIC)
+            .is_some_and(|v| v.starts_with(&self.digest))
+    }
+}
+
 // The trusted cache can be searched in place after checking its
 // binding. Each actual lookup still verifies the canonical Git IDs.
 pub(super) struct View<'a> {

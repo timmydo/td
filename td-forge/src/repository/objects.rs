@@ -678,6 +678,26 @@ impl Objects {
         Ok((id, pack))
     }
 
+    pub(super) fn promote(
+        &self,
+        admission: &impl Reservations,
+        head: &Head,
+        tip: td_git::Tip<'_>,
+        start: usize,
+    ) -> Result<Option<Vec<u8>>, Failure> {
+        let (mut snapshot, size) = self.pin(admission, head, pack::MAX_PACK)?;
+        if !tip.accepts_pack(&snapshot.prefix, size) {
+            return Err(invalid().into());
+        }
+        snapshot.verify_since(head, start)?;
+        // A concurrent advance can replace the cache. Readers always
+        // validate the binding and fall back to the immutable packs.
+        Ok(self
+            .cache(admission, head, tip.reference(), snapshot.binding)?
+            .filter(pack::CachedIndex::matches_binding)
+            .map(|c| c.bytes))
+    }
+
     pub(super) fn candidate_suffix(
         &self,
         admission: &impl Reservations,

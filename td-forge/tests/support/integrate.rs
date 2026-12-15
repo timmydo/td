@@ -667,3 +667,87 @@ fn rewritten_prefix_survives_restart_and_later_push() {
         assert_eq!(f.run(&["inbox", "repo"]), "");
     }
 }
+
+#[test]
+#[ignore = "requires host Git"]
+fn inherit_full_snapshot_but_keep_independent_series() {
+    for format in ["sha1", "sha256"] {
+        let (f, base) = start(format, "topic");
+        let root = packs(f.scratch.path()).pop().unwrap();
+        let damaged = |file: &Path, p: &Plan| {
+            let mut data = fs::read(file).unwrap();
+            *data.get_mut(12).unwrap() ^= 1;
+            fs::write(file, &data).unwrap();
+            f.reject(&p.land());
+            *data.get_mut(12).unwrap() ^= 1;
+            fs::write(file, &data).unwrap();
+        };
+        f.submit("one");
+        let tip = f.submit("two");
+        let pin = format!("4:{tip}");
+        let p = prepare(&f, &pin, &base, &tip, "0");
+        p.pass(&f, &pin, 0);
+        p.approve(&f, "1");
+        let files = || {
+            let mut names = packs(f.scratch.path());
+            names.sort();
+            names
+        };
+        let before = files();
+        assert_eq!(before.len(), 3);
+        for file in &before {
+            if file != &root {
+                damaged(file, &p);
+            }
+            let data = fs::read(file).unwrap();
+            fs::write(file, b"broken").unwrap();
+            f.reject(&p.land());
+            fs::write(file, data).unwrap();
+        }
+        let cache = repo_entry(f.scratch.path(), "verified-ref-");
+        let bytes = fs::read(&cache).unwrap();
+        if format == "sha256" {
+            fs::remove_file(&cache).unwrap();
+        }
+        f.run(&p.land());
+        if format == "sha1" {
+            fs::remove_file(&cache).unwrap();
+            assert_eq!(
+                fs::read(repo_entry(f.scratch.path(), "verified-ref-")).unwrap(),
+                bytes
+            );
+        }
+        assert_eq!(files(), before);
+        let previous = files();
+        let next = f.submit("later");
+        f.run(&["fsck", "repo", MAIN, &tip]);
+        let pin = format!("6:{next}");
+        let q = prepare(&f, &pin, &tip, &next, "0");
+        q.pass(&f, &pin, 0);
+        q.approve(&f, "1");
+        let before = files();
+        damaged(
+            before.iter().find(|file| !previous.contains(file)).unwrap(),
+            &q,
+        );
+        if format == "sha256" {
+            fs::write(repo_entry(f.scratch.path(), "verified-ref-"), bytes).unwrap();
+        }
+        f.run(&q.land());
+        if format == "sha256" {
+            let count = fs::read_dir(f.scratch.join("repo"))
+                .unwrap()
+                .filter(|e| {
+                    e.as_ref()
+                        .unwrap()
+                        .file_name()
+                        .as_encoded_bytes()
+                        .starts_with(b"verified-ref-")
+                })
+                .count();
+            assert_eq!(count, 1);
+        }
+        assert_eq!(files(), before);
+        f.run(&["fsck", "repo", MAIN, &next]);
+    }
+}

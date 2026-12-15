@@ -1,4 +1,4 @@
-//! Rebuild the exact private candidate, then commit under fresh leases.
+//! Promote or rebuild the approved snapshot under fresh leases.
 use super::*;
 use td_git::pack;
 
@@ -10,8 +10,13 @@ struct Advance<'a> {
     prior: u64,
 }
 
+enum Update<'a> {
+    Installed(&'a Pack),
+    Inherit(u64),
+}
+
 impl Advance<'_> {
-    fn commit(&self, db: &mut Db<'_>, pack: &Pack) -> Result<(), Failure> {
+    fn commit(&self, db: &mut Db<'_>, update: Update<'_>) -> Result<(), Failure> {
         let epoch = db.ready.store_epoch;
         let [ticket, epoch, result, attempt, evidence] =
             self.pass.guard(self.ticket, &epoch, self.result);
@@ -20,17 +25,23 @@ impl Advance<'_> {
         for _ in 0..32 {
             let (_, previous) = current(db)?;
             let g = previous.checked_add(1).ok_or_else(invalid)?;
-            let series = if let Some(ext) = pack.extension {
-                if self.root != ext.root || self.prior != ext.series {
-                    return Err(invalid().into());
+            let (digest, size, series, inherit) = match update {
+                Update::Inherit(source) => (&self.root, 0, g, source),
+                Update::Installed(pack) => {
+                    let series = if let Some(ext) = pack.extension {
+                        if self.root != ext.root || self.prior != ext.series {
+                            return Err(invalid().into());
+                        }
+                        if self.prior == 0 {
+                            g
+                        } else {
+                            self.prior
+                        }
+                    } else {
+                        0
+                    };
+                    (&pack.digest, pack.size, series, 0)
                 }
-                if self.prior == 0 {
-                    g
-                } else {
-                    self.prior
-                }
-            } else {
-                0
             };
             let args = [
                 ticket,
@@ -39,11 +50,12 @@ impl Advance<'_> {
                 attempt,
                 evidence,
                 Arg::Value(Uint(g)),
-                Arg::Value(Bytes(&pack.digest)),
-                Arg::Value(Uint(pack.size)),
+                Arg::Value(Bytes(digest)),
+                Arg::Value(Uint(size)),
                 Arg::Value(Bytes(&self.root)),
                 Arg::Value(Uint(self.prior)),
                 Arg::Value(Uint(series)),
+                Arg::Value(Uint(inherit)),
             ];
             if db.txn(&[
                 CallIn {
@@ -97,6 +109,40 @@ pub(super) fn run(
     if Some(id) != Id::from_hex(format, result) {
         return Err(Failure::CandidateMismatch);
     }
+    let change = Advance {
+        ticket: token,
+        result,
+        pass,
+        root: pair.target.digest,
+        prior: pair.target.series,
+    };
+    let commit = |update| {
+        connect(|db| {
+            if db.ready.store_id != ticket.ready.store_id
+                || db.ready.store_epoch != ticket.ready.store_epoch
+            {
+                return Err(refs::Error::Stale.into());
+            }
+            change.commit(db, update)
+        })
+    };
+    let start = pair.target.parts.len();
+    if id == ticket.through
+        && id == pair.submission.id
+        && pair.submission.digest == pair.target.digest
+        && pair.submission.parts.starts_with(&pair.target.parts)
+        && pair.submission.bases.get(start) == Some(&pair.target.id)
+    {
+        let bytes = timed("promote", || {
+            pair.objects
+                .promote(admission, &pair.submission, pair.tip, start)
+        })?;
+        commit(Update::Inherit(pair.submission.series))?;
+        if let Some(bytes) = bytes {
+            pair.objects.cache_branch(MAIN, &bytes);
+        }
+        return Ok(());
+    }
     let tip = td_git::Tip::from_ref(format, result, MAIN).ok_or_else(invalid)?;
     let who = td_git::object::Committer::parse(&ticket.who).ok_or_else(invalid)?;
     let mut data = Vec::new();
@@ -106,25 +152,11 @@ pub(super) fn run(
     let mut buf = [0; 256];
     let header = pack::candidate_header(&mut buf, format, pair.target.id, id)?;
     let incoming = data.strip_prefix(header.as_bytes()).ok_or_else(invalid)?;
-    let change = Advance {
-        ticket: token,
-        result,
-        pass,
-        root: pair.target.digest,
-        prior: pair.target.series,
-    };
     let installed = pair
         .objects
         .receive_pack(admission, Some(pair.target), tip, incoming)?;
     drop(data);
-    connect(|db| {
-        if db.ready.store_id != ticket.ready.store_id
-            || db.ready.store_epoch != ticket.ready.store_epoch
-        {
-            return Err(refs::Error::Stale.into());
-        }
-        change.commit(db, &installed.branch.1)
-    })?;
+    commit(Update::Installed(&installed.branch.1))?;
     if let Some(bytes) = installed.index {
         pair.objects.cache_branch(MAIN, &bytes);
     }

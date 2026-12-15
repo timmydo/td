@@ -860,8 +860,17 @@ worker interface. Restrict the operator role to the human integrator.
 ### Local landing
 
 `land REPO TICKET RESULT` accepts the exact approved fast-forward
-or rewritten result. Reconstruct the pinned candidate privately and verify its pack
-against the current main snapshot with the native receiver. Install the
+or rewritten result. For a full fast-forward where the exact main
+root and increments prefix the submitted snapshot, verify the new
+pack digests and adopt its metadata. Require the same submitted
+series at commit and copy the increment rows to a fresh series as
+for a fork. The original receive verified the closure and preparation
+proved ancestry. Only the new packs need a fresh digest check, as
+for an incremental fetch. A copied branch index remains a cache.
+
+Otherwise reconstruct the pinned candidate privately and verify its
+pack against the current main snapshot with the native receiver.
+Emit whole objects to avoid compounding delta depth. Install the
 immutable bytes before the transaction. A race can leave unreferenced
 bytes under the same collection rules as a push.
 
@@ -1219,8 +1228,9 @@ to model a shared root. Import main, prepare, record synthetic
 passing evidence and approve outside the timing in the disposable
 native store. Check the resulting tip and scrub the native snapshot.
 This compares operator latency. Git performs a ref compare-and-swap.
-The forge also constructs, verifies, stores and indexes the incoming
-pack, checks policy and records the landing and inbox transition.
+The forge also verifies the additional packs, reuses the index,
+checks policy and records the landing and inbox transition.
+Check that no new pack is stored in this shared-root case.
 
 Check the expected refs, the cloned and fetched
 tips and run `git fsck --strict` outside the timings.
