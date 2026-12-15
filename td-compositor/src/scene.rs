@@ -4955,6 +4955,17 @@ fn draw_border(
     );
 }
 
+fn fill_pixels(pixels: &mut [[u8; 4]], color: [u8; 4]) {
+    // Keep thin borders cheaper than building the repeated block.
+    if pixels.len() < 64 {
+        pixels.fill(color);
+        return;
+    }
+    let (blocks, tail) = pixels.as_chunks_mut::<16>();
+    blocks.fill([color; 16]);
+    tail.fill(color);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fill_rect(
     frame: &mut [u8],
@@ -4980,7 +4991,7 @@ fn fill_rect(
     };
     for target_y in first_row..first_row.saturating_add(rows) {
         match frame_span(frame, stride, column, target_y, columns) {
-            Some(span) => span.as_chunks_mut::<4>().0.fill(color),
+            Some(span) => fill_pixels(span.as_chunks_mut::<4>().0, color),
             None => {
                 for target_x in column..column.saturating_add(columns) {
                     put_pixel(
@@ -5048,7 +5059,7 @@ impl Covered {
                         .unwrap_or(end)
                         .min(end);
                     if let Some(gap) = pixels.get_mut(at..next) {
-                        gap.fill(color);
+                        fill_pixels(gap, color);
                     }
                     next
                 }
@@ -12484,10 +12495,25 @@ mod tests {
     }
 
     #[test]
+    fn wide_fills_stop_at_the_clip_and_preserve_every_color_byte() {
+        let color = [0x21, 0x43, 0x65, 0x87];
+        for width in 60..=96 {
+            let mut actual = [0xaa; 401];
+            let mut expected = actual;
+            let end = 3 + width * 4;
+            fill_pixels(actual[3..end].as_chunks_mut::<4>().0, color);
+            for (i, byte) in expected[3..end].iter_mut().enumerate() {
+                *byte = color[i % 4];
+            }
+            assert_eq!(actual, expected, "width {width}");
+        }
+    }
+
+    #[test]
     fn row_fills_paint_exactly_what_the_per_pixel_path_paints() {
         let mut noise = Noise(0x2545_f491_4f6c_dd1d);
         for case in 0..4000 {
-            let width = 1 + noise.below(32);
+            let width = 1 + noise.below(128);
             let height = 1 + noise.below(32);
             let stride = noise.stride(width);
             let length = if noise.below(8) == 0 {
@@ -12496,7 +12522,7 @@ mod tests {
                 stride * height
             };
             let (x, y) = (noise.origin(), noise.origin());
-            let (rect_width, rect_height) = (noise.below(48), noise.below(48));
+            let (rect_width, rect_height) = (noise.below(144), noise.below(48));
             let color = [
                 noise.next() as u8,
                 noise.next() as u8,
@@ -12580,10 +12606,10 @@ mod tests {
         let mut noise = Noise(0x3c6e_f372_fe94_f82b);
         for case in 0..2000 {
             let mut covered = Covered::default();
-            let width = 1 + noise.below(40);
+            let width = 1 + noise.below(128);
             for _ in 0..noise.below(COVERED + 4) {
                 covered.add(Rect {
-                    x: noise.below(48),
+                    x: noise.below(144),
                     y: noise.below(8),
                     width: noise.below(24),
                     height: noise.below(8),
