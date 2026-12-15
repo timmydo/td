@@ -1975,9 +1975,9 @@ and the packed RGB body from the original XRGB storage.
   name over `NAME_BYTES` and an unknown seat event end the connection. A
   released device's events are schema-checked and drained until `delete_id`,
   a keymap's right dropped unread, and its replacement is a fresh id.
-  Removal of the bound seat's global releases the keyboard, the pointer and
-  the seat, forgets the global and is reported as `SeatRemoved`, not as a
-  fatal required removal. Keymaps are the client's one right consumer
+  On removal of the bound seat, `Globals::removed_in` releases the keyboard,
+  pointer, selection devices and seat. It forgets the global and reports
+  `SeatRemoved` only after successful release. Keymaps are the client's one right consumer
   (`unsafe/td-ui.md`): format 1 only, a regular file covering the advertised
   1..=1 MiB extent read positionally at zero, so the compositor's shared
   offset never moves, UTF-8 with one trailing NUL, compiled whole by

@@ -1,5 +1,6 @@
 //! Wayland objects, registry, frame slots, configure and keyboard events.
 
+use crate::clipboard::ClipboardEvent;
 use crate::data::Board;
 use crate::wire::{Cursor, Message};
 use core::time::Duration;
@@ -710,7 +711,7 @@ pub fn bind_request_in<'a>(
 }
 
 #[derive(Debug, Eq, PartialEq)]
-pub enum Removal {
+enum Removal {
     Seat(u32),
     Manager(Board),
     Global { id: u32, required: bool },
@@ -897,7 +898,7 @@ impl Globals {
 
     /// Validate the removal before mutating the registry. A required
     /// seat remains registered until the host has released its devices.
-    pub fn withdraw_in(
+    fn withdraw_in(
         &mut self,
         admission: &(dyn td_alloc::Reservations + Sync),
         message: &Message,
@@ -918,6 +919,33 @@ impl Globals {
             }
         }
         Ok(Removal::Global { id, required })
+    }
+
+    /// Forget the bound seat only after all release requests succeed.
+    pub fn removed_in<T: Tag, R>(
+        &mut self,
+        admission: &(dyn td_alloc::Reservations + Sync),
+        message: &Message,
+        objects: &mut Objects<T>,
+        seat: &mut Seat,
+        send: impl FnMut(u32, u16, &[u32]) -> Result<(), String>,
+    ) -> Result<Handled<R>, String> {
+        let removal = self.withdraw_in(admission, message, seat.id.is_some(), |board| {
+            seat.selections.active_manager(board)
+        })?;
+        match removal {
+            Removal::Manager(board) => {
+                seat.selections
+                    .release_in(admission, objects, board, send)?;
+                Ok(outcome(board, ClipboardEvent::Released))
+            }
+            Removal::Seat(id) => {
+                seat.release_in(admission, objects, send)?;
+                self.remove(id);
+                Ok(Handled::SeatRemoved)
+            }
+            Removal::Global { id, required } => Ok(Handled::GlobalRemoved { id, required }),
+        }
     }
 
     /// A required global stays visible until the consumer has released
@@ -1130,11 +1158,19 @@ pub enum Handled<R> {
     /// The clipboard's outcome: the seat's selection changed, the live
     /// source must send its text, the live source was cancelled, or the
     /// data device went with its manager's global.
-    Clipboard(crate::clipboard::ClipboardEvent<R>),
+    Clipboard(ClipboardEvent<R>),
     /// The same for the primary selection, only after `want_primary`.
-    Primary(crate::clipboard::ClipboardEvent<R>),
+    Primary(ClipboardEvent<R>),
     /// The object is the consumer's (`Kind::App`); dispatch it yourself.
     Unhandled,
+}
+
+/// A board's outcome, under the variant that names it.
+pub fn outcome<R>(board: Board, event: ClipboardEvent<R>) -> Handled<R> {
+    match board {
+        Board::Clipboard => Handled::Clipboard(event),
+        Board::Primary => Handled::Primary(event),
+    }
 }
 
 /// What the live keyboard did, after the client applied it to its `Input`.
@@ -1625,6 +1661,52 @@ mod tests {
                 .unwrap();
         }
         globals
+    }
+
+    #[test]
+    fn primary_removal_leaves_clipboard_live_and_a_failed_seat_release_keeps_its_name() {
+        let storage = td_alloc::Alloc::UNLIMITED;
+        let mut globals = advertised();
+        globals.want_primary();
+        let mut slots = Objects::<bool>::default();
+        let mut seat = Seat::default();
+        let mut sync = event(0, &[0]);
+        sync.object = SYNC;
+        globals
+            .complete_in(&storage, &sync, &mut slots, &mut seat, false, |_| Ok(()))
+            .unwrap();
+        let mut removed = event(1, &[6]);
+        removed.object = REGISTRY;
+        assert!(matches!(
+            globals.removed_in::<_, ()>(
+                &storage,
+                &removed,
+                &mut slots,
+                &mut seat,
+                |_, _, _| Ok(())
+            ),
+            Ok(Handled::Primary(ClipboardEvent::Released))
+        ));
+        assert_eq!(seat.selections.active_manager(Board::Clipboard), Some(5));
+        assert_eq!(seat.selections.active_manager(Board::Primary), None);
+        removed.payload = 4u32.to_ne_bytes().to_vec();
+        let id = seat.id;
+        let result = globals.removed_in::<_, ()>(
+            &storage,
+            &removed,
+            &mut slots,
+            &mut seat,
+            |object, _, _| {
+                if Some(object) == id {
+                    Err("release".into())
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(result.unwrap_err(), "release");
+        assert_eq!(globals.name(4), Some("wl_seat"));
+        assert!(globals.required().contains(&4));
     }
 
     #[test]

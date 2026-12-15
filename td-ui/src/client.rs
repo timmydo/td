@@ -24,7 +24,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use td_widgets::client::{
-    bind_request_in, Events, Globals, InitialRequest, ObjectEvent, Objects, Removal, Seat,
+    bind_request_in, outcome, Events, Globals, InitialRequest, ObjectEvent, Objects, Seat,
     SurfaceEvent, SurfaceState, TurnWait, Turns,
 };
 use td_widgets::frames::{self, FrameBuffer, ReleaseError};
@@ -241,14 +241,6 @@ impl PoolRetry {
                 |delay| Instant::now() + delay,
             )
             .map_err(|error| error.into_message(admission, directory))
-    }
-}
-
-/// A board's outcome, under the variant that names it.
-fn outcome(board: Board, event: ClipboardEvent) -> Handled {
-    match board {
-        Board::Clipboard => Handled::Clipboard(event),
-        Board::Primary => Handled::Primary(event),
     }
 }
 
@@ -520,13 +512,6 @@ impl<T: Tag> Client<T> {
         })
     }
 
-    fn release_seat(&mut self) -> Result<()> {
-        self.seat
-            .release_in(&EVENT_STORAGE, &mut self.objects, |id, opcode, words| {
-                self.connection.words(id, opcode, words)
-            })
-    }
-
     /// Whether a clipboard is available: a live data device on the seat.
     pub fn clipboard(&self) -> bool {
         self.live(Board::Clipboard)
@@ -667,15 +652,6 @@ impl<T: Tag> Client<T> {
             .clear_in(&EVENT_STORAGE, &mut self.objects, |id, opcode, words| {
                 self.connection.words(id, opcode, words)
             })
-    }
-
-    fn release_data(&mut self, board: Board) -> Result<()> {
-        self.seat.selections.release_in(
-            &EVENT_STORAGE,
-            &mut self.objects,
-            board,
-            |id, opcode, words| self.connection.words(id, opcode, words),
-        )
     }
 
     /// A device's events, live or retired: an offer is recorded under the
@@ -1030,26 +1006,13 @@ impl<T: Tag> Client<T> {
                 self.globals.announce_in(&EVENT_STORAGE, &message.payload)?;
                 Ok(Handled::Done)
             }
-            (REGISTRY, 1) => {
-                let removal = self.globals.withdraw_in(
-                    &EVENT_STORAGE,
-                    message,
-                    self.seat.id.is_some(),
-                    |board| self.seat.selections.active_manager(board),
-                )?;
-                match removal {
-                    Removal::Manager(board) => {
-                        self.release_data(board)?;
-                        Ok(outcome(board, ClipboardEvent::Released))
-                    }
-                    Removal::Seat(id) => {
-                        self.release_seat()?;
-                        self.forget_global(id);
-                        Ok(Handled::SeatRemoved)
-                    }
-                    Removal::Global { id, required } => Ok(Handled::GlobalRemoved { id, required }),
-                }
-            }
+            (REGISTRY, 1) => self.globals.removed_in(
+                &EVENT_STORAGE,
+                message,
+                &mut self.objects,
+                &mut self.seat,
+                |id, opcode, words| self.connection.words(id, opcode, words),
+            ),
             (SYNC, 0) if !self.globals.bound() => {
                 self.globals.complete_in(
                     &EVENT_STORAGE,
