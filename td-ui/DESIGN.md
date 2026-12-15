@@ -1951,8 +1951,12 @@ and the packed RGB body from the original XRGB storage.
   and consumes its size. A serial with no proposal keeps activation
   unchanged and supplies no size.
 - The no_std `Router` checks the server offer namespace first, then
-  routes fixed ids and client slots. The host sends its registry binds
-  and word requests and handles any cursor work.
+  routes fixed ids and client slots. It applies seat capabilities,
+  pointer events, selection changes and retirement barriers. The host
+  sends registry binds and word requests and tries to show the cursor
+  before delivering a live pointer enter. Display may wait for ARGB or
+  a storage retry. Retired pointers still require a
+  complete event and cannot request a cursor.
 - The no_std `SurfaceState` tracks formats, preferred scale and toplevel
   state. A complete first ARGB format event prompts the host to show
   any waiting cursor. The host sends ping responses and applies the

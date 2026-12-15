@@ -10,7 +10,6 @@
 
 use crate::data::{Board, Offer, SourceAction};
 use crate::keyboard::{Keymap, Stroke};
-use crate::pointer;
 use crate::repeat::Input;
 use crate::wayland::{
     cursor_pixels, try_backing_file, Connection, PoolError, Result, IDLE_WAIT, WRITE_DEADLINE,
@@ -24,8 +23,8 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use td_widgets::client::{
-    bind_request_in, outcome, Events, Globals, ObjectEvent, Objects, Request, Route, Router, Seat,
-    SurfaceState, TurnWait, Turns,
+    bind_request_in, outcome, Events, Globals, Objects, Request, Route, Router, Seat, SurfaceState,
+    TurnWait, Turns,
 };
 use td_widgets::frames::{self, FrameBuffer, ReleaseError};
 use td_widgets::present::{
@@ -499,19 +498,6 @@ impl<T: Tag> Client<T> {
         self.globals.want_primary();
     }
 
-    fn capabilities(&mut self, bits: u32) -> Result<Handled> {
-        let capabilities = self.seat.capabilities_in(
-            &EVENT_STORAGE,
-            &mut self.objects,
-            bits,
-            |id, opcode, words| self.connection.words(id, opcode, words),
-        )?;
-        Ok(Handled::Capabilities {
-            keyboard: capabilities.keyboard,
-            pointer: capabilities.pointer,
-        })
-    }
-
     /// Whether a clipboard is available: a live data device on the seat.
     pub fn clipboard(&self) -> bool {
         self.live(Board::Clipboard)
@@ -654,25 +640,6 @@ impl<T: Tag> Client<T> {
             })
     }
 
-    /// A device's events, live or retired: an offer is recorded under the
-    /// budgets, and retired at once on a retired device; the selection
-    /// retires every other offer; a drag's offer is retired without
-    /// accepting or finishing it and is never the selection.
-    fn device_event(&mut self, board: Board, message: &Message) -> Result<Handled> {
-        let selected = self.seat.selections.device_in(
-            &EVENT_STORAGE,
-            &mut self.objects,
-            board,
-            message,
-            |id, opcode, words| self.connection.words(id, opcode, words),
-        )?;
-        Ok(if selected {
-            outcome(board, ClipboardEvent::Selection)
-        } else {
-            Handled::Done
-        })
-    }
-
     /// A source's events: a send pops its right and hands it on when the
     /// source is live and the MIME supported, in any ASCII case, or drops
     /// exactly it; cancellation destroys the live source. A retired
@@ -708,26 +675,6 @@ impl<T: Tag> Client<T> {
             self.clear_selections()?;
         }
         Ok(event.map_or(Handled::Done, Handled::Keyboard))
-    }
-
-    /// The live pointer's events are decoded and handed on; enter and
-    /// leave must name this surface, and enter shows the pointer image at
-    /// its serial. A retired pointer's events are schema-checked and
-    /// drained.
-    fn pointer_event(&mut self, message: &Message) -> Result<Handled> {
-        let Some(event) = pointer::route_in(
-            &EVENT_STORAGE,
-            message,
-            self.seat.pointer,
-            &mut self.seat.enter,
-        )?
-        else {
-            return Ok(Handled::Done);
-        };
-        if matches!(event, pointer::Event::Enter { .. }) {
-            self.show_cursor()?;
-        }
-        Ok(Handled::Pointer(event))
     }
 
     fn toplevel_string(&mut self, opcode: u16, value: &str) -> Result<()> {
@@ -1005,56 +952,39 @@ impl<T: Tag> Client<T> {
             |request| Self::send_request(&mut self.connection, request),
         )? {
             Route::Deliver(event) => Ok(event),
-            Route::ShowCursor => {
+            Route::ShowCursor(event) => {
                 self.show_cursor()?;
+                Ok(event)
+            }
+            Route::CursorRelease => {
+                if !self
+                    .cursor_image
+                    .as_mut()
+                    .is_some_and(|image| image.release(id))
+                {
+                    return Err(event_error("unexpected cursor buffer release"));
+                }
                 Ok(Handled::Done)
             }
-            Route::Object(event) => match event {
-                ObjectEvent::Ignore => Ok(Handled::Done),
-                ObjectEvent::CursorRelease => {
-                    if !self
-                        .cursor_image
-                        .as_mut()
-                        .is_some_and(|image| image.release(id))
-                    {
-                        return Err(event_error("unexpected cursor buffer release"));
+            Route::FrameDone => {
+                self.frames
+                    .presentation
+                    .complete(&mut self.objects, id)
+                    .map_err(event_error)?;
+                Ok(Handled::FrameDone)
+            }
+            Route::BufferRelease => {
+                self.frames.release(id, zero).map_err(|error| match error {
+                    ReleaseError::Missing => event_error("missing buffer"),
+                    ReleaseError::Duplicate => event_error("duplicate buffer release"),
+                    ReleaseError::Zero(e) => {
+                        e.into_message(&self.pool_diagnostics, &self.temporary)
                     }
-                    Ok(Handled::Done)
-                }
-                ObjectEvent::FrameDone => {
-                    self.frames
-                        .presentation
-                        .complete(&mut self.objects, id)
-                        .map_err(event_error)?;
-                    Ok(Handled::FrameDone)
-                }
-                ObjectEvent::BufferRelease => {
-                    self.frames.release(id, zero).map_err(|error| match error {
-                        ReleaseError::Missing => event_error("missing buffer"),
-                        ReleaseError::Duplicate => event_error("duplicate buffer release"),
-                        ReleaseError::Zero(e) => {
-                            e.into_message(&self.pool_diagnostics, &self.temporary)
-                        }
-                    })?;
-                    Ok(Handled::Done)
-                }
-                ObjectEvent::Capabilities(bits) => self.capabilities(bits),
-                ObjectEvent::Keyboard => self.keyboard_event(message, now),
-                ObjectEvent::Pointer => self.pointer_event(message),
-                ObjectEvent::Device(board) => self.device_event(board, message),
-                ObjectEvent::Source(board) => self.source_event(board, message),
-                ObjectEvent::Barrier(board) => {
-                    self.seat.selections.barrier_done_in(
-                        &EVENT_STORAGE,
-                        &mut self.objects,
-                        board,
-                        id,
-                        |object, opcode, words| self.connection.words(object, opcode, words),
-                    )?;
-                    Ok(Handled::Done)
-                }
-                ObjectEvent::App => Ok(Handled::Unhandled),
-            },
+                })?;
+                Ok(Handled::Done)
+            }
+            Route::Keyboard => self.keyboard_event(message, now),
+            Route::Source(board) => self.source_event(board, message),
         }
     }
 }

@@ -313,7 +313,7 @@ impl<T> Kind<T> {
 /// Effect of a client-id event after fixed protocol events and server
 /// offers have been handled. Device-specific decoders consume the message.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ObjectEvent {
+enum ObjectEvent {
     Ignore,
     CursorRelease,
     FrameDone,
@@ -352,7 +352,7 @@ impl<T: Tag> Objects<T> {
 
     /// Route by the slot's retained schema. Validate a completion before
     /// the caller retires its id, releases storage or changes capabilities.
-    pub fn route_in(
+    fn route_in(
         &self,
         admission: &(dyn td_alloc::Reservations + Sync),
         message: &Message,
@@ -1131,11 +1131,83 @@ pub struct Router<'a, T: Tag> {
 #[derive(Debug)]
 pub enum Route<R> {
     Deliver(Handled<R>),
-    ShowCursor,
-    Object(ObjectEvent),
+    ShowCursor(Handled<R>),
+    CursorRelease,
+    BufferRelease,
+    FrameDone,
+    Keyboard,
+    Source(Board),
 }
 
 impl<T: Tag> Router<'_, T> {
+    fn object_in<R>(
+        &mut self,
+        admission: &(dyn td_alloc::Reservations + Sync),
+        message: &Message,
+        callback: Option<u32>,
+        send: impl FnMut(u32, u16, &[u32]) -> Result<(), String>,
+    ) -> Result<Route<R>, String> {
+        let event = self.objects.route_in(
+            admission,
+            message,
+            self.seat.id,
+            callback,
+            self.surface.prefer_buffer_scale,
+        )?;
+        let outcome = match event {
+            ObjectEvent::Ignore => Handled::Done,
+            ObjectEvent::App => Handled::Unhandled,
+            ObjectEvent::Keyboard => return Ok(Route::Keyboard),
+            ObjectEvent::Source(board) => return Ok(Route::Source(board)),
+            ObjectEvent::CursorRelease => return Ok(Route::CursorRelease),
+            ObjectEvent::BufferRelease => return Ok(Route::BufferRelease),
+            ObjectEvent::FrameDone => return Ok(Route::FrameDone),
+            ObjectEvent::Capabilities(bits) => {
+                let devices = self
+                    .seat
+                    .capabilities_in(admission, self.objects, bits, send)?;
+                Handled::Capabilities {
+                    keyboard: devices.keyboard,
+                    pointer: devices.pointer,
+                }
+            }
+            ObjectEvent::Pointer => match crate::pointer::route_in(
+                admission,
+                message,
+                self.seat.pointer,
+                &mut self.seat.enter,
+            )? {
+                Some(enter @ crate::pointer::Event::Enter { .. }) => {
+                    return Ok(Route::ShowCursor(Handled::Pointer(enter)))
+                }
+                Some(event) => Handled::Pointer(event),
+                None => Handled::Done,
+            },
+            ObjectEvent::Device(board) => {
+                if self
+                    .seat
+                    .selections
+                    .device_in(admission, self.objects, board, message, send)?
+                {
+                    outcome(board, ClipboardEvent::Selection)
+                } else {
+                    Handled::Done
+                }
+            }
+            ObjectEvent::Barrier(board) => {
+                self.seat.selections.barrier_done_in(
+                    admission,
+                    self.objects,
+                    board,
+                    message.object,
+                    send,
+                )?;
+                Handled::Done
+            }
+        };
+        Ok(Route::Deliver(outcome))
+    }
+
     pub fn route_in<R>(
         &mut self,
         admission: &(dyn td_alloc::Reservations + Sync),
@@ -1181,7 +1253,7 @@ impl<T: Tag> Router<'_, T> {
                     .handle_in(admission, message, self.globals.bound())?
                 {
                     SurfaceEvent::Done => {}
-                    SurfaceEvent::ShowCursor => return Ok(Route::ShowCursor),
+                    SurfaceEvent::ShowCursor => return Ok(Route::ShowCursor(Handled::Done)),
                     SurfaceEvent::Pong(serial) => send(Request::Words(WM, 3, &[serial]))?,
                     SurfaceEvent::Close => return Ok(Route::Deliver(Handled::CloseRequested)),
                     SurfaceEvent::Configure(configure) => {
@@ -1193,16 +1265,9 @@ impl<T: Tag> Router<'_, T> {
                 }
             }
             _ => {
-                return self
-                    .objects
-                    .route_in(
-                        admission,
-                        message,
-                        self.seat.id,
-                        callback,
-                        self.surface.prefer_buffer_scale,
-                    )
-                    .map(Route::Object)
+                return self.object_in(admission, message, callback, |id, opcode, words| {
+                    send(Request::Words(id, opcode, words))
+                })
             }
         }
         Ok(Route::Deliver(Handled::Done))
@@ -1754,6 +1819,53 @@ mod tests {
     }
 
     #[test]
+    fn only_a_live_pointer_enter_requests_a_cursor_before_delivery() {
+        let storage = td_alloc::Alloc::UNLIMITED;
+        let mut router = Router {
+            globals: &mut advertised(),
+            objects: &mut Objects::<bool>::default(),
+            seat: &mut Seat::default(),
+            surface: &mut SurfaceState::default(),
+        };
+        let mut sync = event(0, &[1]);
+        sync.object = SYNC;
+        router
+            .route_in::<()>(&storage, &sync, None, |_| Ok(()))
+            .unwrap();
+        let mut caps = event(0, &[1]);
+        caps.object = router.seat.id.unwrap();
+        assert!(matches!(
+            router.route_in::<()>(&storage, &caps, None, |_| Ok(())),
+            Ok(Route::Deliver(Handled::Capabilities {
+                pointer: true,
+                keyboard: false
+            }))
+        ));
+        let mut enter = event(0, &[42, SURFACE, 0, 0]);
+        enter.object = router.seat.pointer.unwrap();
+        assert!(matches!(
+            router.route_in::<()>(&storage, &enter, None, |_| Ok(())),
+            Ok(Route::ShowCursor(Handled::Pointer(
+                crate::pointer::Event::Enter { serial: 42, .. }
+            )))
+        ));
+        assert_eq!(router.seat.enter, Some(42));
+        caps.payload = 0u32.to_ne_bytes().to_vec();
+        router
+            .route_in::<()>(&storage, &caps, None, |_| Ok(()))
+            .unwrap();
+        assert!(matches!(
+            router.route_in::<()>(&storage, &enter, None, |_| Ok(())),
+            Ok(Route::Deliver(Handled::Done))
+        ));
+        assert_eq!(router.seat.enter, None);
+        enter.payload.clear();
+        assert!(router
+            .route_in::<()>(&storage, &enter, None, |_| Ok(()))
+            .is_err());
+    }
+
+    #[test]
     fn routing_sends_pongs_only_after_binding_and_forwards_cursor_work_once() {
         let storage = td_alloc::Alloc::UNLIMITED;
         let mut router = Router {
@@ -1785,7 +1897,7 @@ mod tests {
         format.object = SHM;
         assert!(matches!(
             router.route_in::<()>(&storage, &format, None, |_| Ok(())),
-            Ok(Route::ShowCursor)
+            Ok(Route::ShowCursor(Handled::Done))
         ));
         assert!(matches!(
             router.route_in::<()>(&storage, &format, None, |_| Ok(())),
