@@ -464,6 +464,25 @@ memory and other directories from the pinned closures. The diff
 has its own tree budget and shares both reader budgets with replay.
 Neither preview writes Git objects.
 
+### Candidate commits
+
+`landing-series REPO TOPIC REV:TIP TARGET AGAINST THROUGH COMMITTER`
+writes the exact candidate commits in the same batch format as
+`series`. Pass the committer as one argument, for example
+`Integrator <integrator@example.org> 1760000000 +0230`. Supply the
+timestamp explicitly for reproducible candidate IDs. Use at most
+1,024 bytes with no ASCII controls and a nonempty name and address.
+This field states authorship of the replay and cannot grant authority.
+
+If the target is the common base, preserve the original commit objects
+and IDs including any signatures. Otherwise use the specified committer
+for every selected commit, starting the parent chain at AGAINST. Keep
+the original author line, exact message bytes and commit boundaries,
+including commits made empty by replay. Reject extra headers on
+rewrite, including signatures that would no longer verify. Limit the
+resulting commit bodies to 16 MiB in aggregate. The final ID identifies
+the proposed tip. The command writes no refs or objects.
+
 ### Changed paths
 
 For `review-overlap`, compare the net changes from the common base

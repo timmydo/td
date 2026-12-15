@@ -61,12 +61,32 @@ fn message<'a>(mut data: &'a [u8], reserved: &[&[u8]]) -> Option<&'a [u8]> {
     }
 }
 
+/// An explicit committer identity and timestamp for a new commit.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct Committer<'a>(pub(crate) &'a [u8]);
+
+impl<'a> Committer<'a> {
+    pub fn parse(bytes: &'a [u8]) -> Option<Self> {
+        if bytes.len() > 1024 || bytes.iter().any(u8::is_ascii_control) {
+            return None;
+        }
+        identity(bytes)?;
+        let (name, tail) = split(bytes, b'<')?;
+        let (mail, _) = split(tail, b'>')?;
+        if name.trim_ascii().is_empty() || mail.trim_ascii().is_empty() {
+            return None;
+        }
+        Some(Self(bytes))
+    }
+}
+
 #[derive(Debug)]
 pub struct Commit<'a> {
     pub tree: Id,
     pub author: &'a [u8],
     pub committer: &'a [u8],
     pub message: &'a [u8],
+    pub(crate) extra_headers: bool,
     parents: &'a [u8],
     format: Format,
 }
@@ -83,9 +103,11 @@ impl<'a> Commit<'a> {
         identity(author)?;
         let committer = line(&mut data)?.strip_prefix(b"committer ")?;
         identity(committer)?;
+        let extra_headers = !data.starts_with(b"\n");
         let message = message(data, &[b"tree", b"parent", b"author", b"committer"])?;
         Some(Self {
             tree,
+            extra_headers,
             parents,
             format,
             author,
@@ -249,6 +271,25 @@ mod tests {
 
     const OID: &str = "0101010101010101010101010101010101010101";
     const WHO: &str = "A <a@example.invalid> 1696588287 -0700";
+
+    #[test]
+    fn explicit_committer_requires_a_bounded_single_line() {
+        let tail = " <t> 1 -0700";
+        let s = format!("{}{tail}", "a".repeat(1024 - tail.len()));
+        assert!(Committer::parse(s.as_bytes()).is_some());
+        assert!(Committer::parse(format!("b{s}").as_bytes()).is_none());
+        assert!(Committer::parse("José <t> 1 -0700".as_bytes()).is_some());
+        for bad in [
+            " <t> 1 +0000",
+            "A <> 1 +0000",
+            "A < > 1 +0000",
+            "A\tB <t> 1 +0000",
+            "A <t> 1 +0000\x7f",
+            "A\0 <t> 1 +0000",
+        ] {
+            assert!(Committer::parse(bad.as_bytes()).is_none());
+        }
+    }
 
     #[test]
     fn merge_parents_and_multiline_headers() {

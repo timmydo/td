@@ -45,7 +45,7 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
     where
         H: Copy,
     {
-        let replay = self.replay(target, through)?;
+        let replay = self.replay(target, through, false)?;
         let old = target.root;
         let admission = self.admission;
         let diff = Diff::new(admission, self.format, output);

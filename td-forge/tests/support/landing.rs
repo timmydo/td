@@ -254,3 +254,160 @@ fn stop_at_the_first_conflict_even_if_later_undone() {
         );
     }
 }
+
+const WHO: &str = "Integrator <i@example.test> 1760000000 +0230";
+
+#[test]
+fn validate_committer_before_database_access() {
+    let tip = "a".repeat(40);
+    for tail in [&[][..], &["bad"], &[WHO, "extra"]] {
+        let r = Command::new(SERVER)
+            .env_remove("TD_FORGE_RUN")
+            .args([
+                "landing-series",
+                "repo",
+                TOPIC,
+                &format!("2:{tip}"),
+                MAIN,
+                &tip,
+                &tip,
+            ])
+            .args(tail)
+            .output()
+            .unwrap();
+        assert!(!r.status.success() && r.stderr.starts_with(b"usage:"));
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn fast_forward_preserves_extra_headers_but_rewrite_fails_atomically() {
+    let f = Fixture::new("sha1");
+    let base = f.git(&["rev-parse", "HEAD"]);
+    f.git(&["checkout", "-b", "work"]);
+    f.file("work", "topic");
+    let first = f.commit("first");
+    let tree = f.git(&["rev-parse", "HEAD^{tree}"]);
+    let raw=format!("tree {tree}\nparent {first}\nauthor {WHO}\ncommitter {WHO}\ngpgsig header\n continuation\n\nsigned\n");
+    fs::write(f.scratch.join("commit"), raw).unwrap();
+    let oid = f.git(&["hash-object", "-t", "commit", "-w", "commit"]);
+    f.git(&["update-ref", "HEAD", &oid]);
+    let tip = f.push();
+    let pin = format!("2:{tip}");
+    let series = |target: &str| {
+        f.command(&[
+            "landing-series",
+            "repo",
+            TOPIC,
+            &pin,
+            MAIN,
+            target,
+            &tip,
+            WHO,
+        ])
+        .output()
+        .unwrap()
+    };
+    let ff = series(&base);
+    assert!(ff.status.success());
+    assert_eq!(ff.stdout, git_series(f.scratch.path(), &base, &tip));
+    f.git(&["checkout", "main"]);
+    let target = f.advance_main(&base);
+    let out = series(&target);
+    assert!(!out.status.success() && out.stdout.is_empty());
+    assert!(String::from_utf8(out.stderr)
+        .unwrap()
+        .contains(&format!("extra headers on commit {tip}")));
+}
+
+fn pick(root: &Path, commit: &str) {
+    let out = git_command(root, Path::new(""))
+        .env("GIT_COMMITTER_NAME", "Integrator")
+        .env("GIT_COMMITTER_EMAIL", "i@example.test")
+        .env("GIT_COMMITTER_DATE", "1760000000 +0230")
+        .args(["cherry-pick", "--empty=keep", commit])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn candidate_objects_match_git_including_empty_steps() {
+    for format in ["sha1", "sha256"] {
+        let f = Fixture::new(format);
+        let root = f.scratch.path();
+        let base = f.git(&["rev-parse", "HEAD"]);
+        f.git(&["checkout", "-b", "work"]);
+        f.file("same", "identical");
+        let first = f.commit("first\n\nReviewed-by: example");
+        f.file("dir/file", "content");
+        let tip = f.submit("second\n\nChecks: retained");
+        let pin = format!("2:{tip}");
+        let candidate = |target: &str, last: &str| {
+            let r = f
+                .command(&[
+                    "landing-series",
+                    "repo",
+                    TOPIC,
+                    &pin,
+                    MAIN,
+                    target,
+                    last,
+                    WHO,
+                ])
+                .output()
+                .unwrap();
+            assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+            r.stdout
+        };
+        assert_eq!(candidate(&base, &tip), git_series(root, &base, &tip));
+        f.git(&["checkout", "main"]);
+        f.file("same", "identical");
+        f.file("dir/target", "target");
+        let target = f.advance_main(&base);
+        let before = f.run(&["ref-log", "repo"]);
+        for commit in [&first, &tip] {
+            pick(root, commit);
+            let output = candidate(&target, commit);
+            assert_eq!(output, git_series(root, &target, "HEAD"));
+            assert_eq!(candidate(&target, commit), output);
+        }
+        assert_eq!(f.run(&["ref-log", "repo"]), before);
+        for invalid in [
+            "bad",
+            "U <u> 1 +0000\nheader x",
+            "A\rB <u> 1 +0000",
+            "U <u> +0000",
+        ] {
+            f.reject(&[
+                "landing-series",
+                "repo",
+                TOPIC,
+                &pin,
+                MAIN,
+                &target,
+                &tip,
+                invalid,
+            ]);
+        }
+        check_full(
+            &f.db,
+            root,
+            &[
+                "landing-series",
+                "repo",
+                TOPIC,
+                &pin,
+                MAIN,
+                &target,
+                &tip,
+                WHO,
+            ],
+        );
+    }
+}

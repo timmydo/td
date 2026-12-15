@@ -10,6 +10,7 @@ const MAX_ITEMS: usize = 1 << 20;
 pub enum ReplayError {
     Invalid(Error),
     NoSelection,
+    ExtraHeaders(Id),
     Conflict { commit: Id, path: Vec<u8> },
 }
 
@@ -25,6 +26,8 @@ impl From<td_alloc::Error> for ReplayError {
 }
 
 pub(super) struct Replay {
+    pub base: Id,
+    pub bodies: Vec<Vec<u8>>,
     pub steps: Vec<(Id, Id)>,
     pub trees: Vec<(Id, Vec<u8>)>,
 }
@@ -38,7 +41,7 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id + Copy> Reader<'_, A, H> {
         through: Id,
         output: &mut Vec<(Id, Id)>,
     ) -> Result<(), ReplayError> {
-        let replay = self.replay(target, through)?;
+        let replay = self.replay(target, through, false)?;
         Ok(extend_from_slice_in(self.admission, output, &replay.steps)?)
     }
 
@@ -58,14 +61,19 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id + Copy> Reader<'_, A, H> {
         &mut self,
         target: &mut Reader<'_, A, H>,
         through: Id,
+        retain_bodies: bool,
     ) -> Result<Replay, ReplayError> {
         let admission = self.admission;
         let mut steps = Vec::new();
         let mut selected = false;
-        let (_, mut old) = self.review_walk(target, |id, tree, _| {
+        let mut bodies = Vec::new();
+        let (base, mut old) = self.review_walk(target, |id, tree, body| {
             selected |= id == through;
             if selected {
                 push_in(admission, &mut steps, (id, tree))?;
+                if retain_bodies {
+                    push_in(admission, &mut bodies, body)?;
+                }
             }
             Ok(())
         })?;
@@ -73,6 +81,7 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id + Copy> Reader<'_, A, H> {
             return Err(ReplayError::NoSelection);
         }
         steps.reverse();
+        bodies.reverse();
         let mut onto = target.root;
         let mut merge = Merge::new(self.admission, self.format, self.hash);
         for (id, tree) in &mut steps {
@@ -90,6 +99,8 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id + Copy> Reader<'_, A, H> {
             *tree = onto;
         }
         Ok(Replay {
+            base,
+            bodies,
             steps,
             trees: merge.generated,
         })

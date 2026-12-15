@@ -1,6 +1,6 @@
 //! Read an entire linear submission before presenting its first record.
 use super::*;
-use crate::object::Commit;
+use crate::object::{Commit, Committer};
 
 const MAX_COMMITS: usize = 1024;
 const MAX_BODIES: usize = 16 << 20;
@@ -89,6 +89,116 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
     }
 }
 
+impl<A: Reservations, H: Fn(Format, &[u8]) -> Id + Copy> Reader<'_, A, H> {
+    /// Build candidate commits without changing either input snapshot.
+    pub fn landing_series(
+        &mut self,
+        target: &mut Reader<'_, A, H>,
+        through: Id,
+        who: Committer<'_>,
+        output: &mut Vec<Revision>,
+    ) -> Result<(), ReplayError> {
+        let replay = self.replay(target, through, true)?;
+        self.rewrite(replay, target.tip, who, output)
+    }
+
+    pub(super) fn rewrite(
+        &self,
+        replay: super::replay::Replay,
+        mut parent: Id,
+        who: Committer<'_>,
+        output: &mut Vec<Revision>,
+    ) -> Result<(), ReplayError> {
+        drop(replay.trees);
+        if replay.steps.len() != replay.bodies.len() {
+            return Err(Error::Index.into());
+        }
+        let fast_forward = replay.base == parent;
+        let start = output.len();
+        let mut scratch = Vec::new();
+        let mut remaining = MAX_BODIES;
+        let result = replay.steps.into_iter().zip(replay.bodies).try_for_each(
+            |((id, tree), body)| -> Result<(), ReplayError> {
+                let step = Step {
+                    source: Revision { id, body },
+                    tree,
+                };
+                let revision = if fast_forward {
+                    step.source
+                } else {
+                    let body = reroot(
+                        self.admission,
+                        self.format,
+                        &step,
+                        parent,
+                        who,
+                        &mut remaining,
+                    )?;
+                    let id = identify(
+                        self.admission,
+                        &mut scratch,
+                        self.format,
+                        &self.hash,
+                        Kind::Commit,
+                        &body,
+                    )?;
+                    Revision { id, body }
+                };
+                parent = revision.id;
+                push_in(self.admission, output, revision)?;
+                Ok(())
+            },
+        );
+        if result.is_err() {
+            output.truncate(start);
+        }
+        result
+    }
+}
+
+struct Step {
+    source: Revision,
+    tree: Id,
+}
+
+fn reroot(
+    admission: &impl Reservations,
+    format: Format,
+    step: &Step,
+    parent: Id,
+    who: Committer<'_>,
+    remaining: &mut usize,
+) -> Result<Vec<u8>, ReplayError> {
+    let raw = &step.source.body;
+    let commit = Commit::parse(format, raw).ok_or(Error::Malformed(Kind::Commit))?;
+    // Replaying would invalidate a signature. Refuse unknown header
+    // semantics too, instead of dropping or misrepresenting them.
+    if commit.extra_headers {
+        return Err(ReplayError::ExtraHeaders(step.source.id));
+    }
+    let mut buf = [0; 160];
+    let head = format_into(
+        &mut buf,
+        format_args!("tree {}\nparent {parent}\nauthor ", step.tree),
+    )
+    .map_err(|_| Error::Limit)?;
+    let parts = [
+        head.as_bytes(),
+        commit.author,
+        b"\ncommitter ",
+        who.0,
+        b"\n\n",
+        commit.message,
+    ];
+    let len = parts.iter().map(|s| s.len()).sum::<usize>();
+    *remaining = remaining.checked_sub(len).ok_or(Error::Limit)?;
+    let mut body = with_capacity_in(admission, len)?;
+    for part in parts {
+        extend_from_slice_in(admission, &mut body, part)?;
+    }
+    Ok(body)
+}
+
 fn walk(
     format: Format,
     mut id: Id,
@@ -171,6 +281,114 @@ mod tests {
         let mut data = text.into_bytes();
         data.extend([255, 0, n]);
         data
+    }
+
+    #[test]
+    fn reroot_preserves_bytes_and_refuses_extension_headers() {
+        let unlimited = Alloc::UNLIMITED;
+        let who = Committer::parse(b"New <n> 3 +0000").unwrap();
+        let mut step = Step {
+            source: Revision {
+                id: id(1),
+                body: body(1, false),
+            },
+            tree: id(5),
+        };
+        let rewrite = |step: &Step, a: &Alloc, n: usize| {
+            let mut left = n;
+            reroot(a, Format::Sha1, step, id(9), who, &mut left)
+        };
+        assert!(
+            matches!(rewrite(&step, &unlimited, MAX_BODIES), Err(ReplayError::ExtraHeaders(n)) if n == id(1))
+        );
+        let mut src = format!(
+            "tree {}\nparent {}\nauthor A <a> 1 +0000\ncommitter B <b> 2 +0000\n\n",
+            id(4),
+            id(2)
+        )
+        .into_bytes();
+        src.extend_from_slice(b"\xff\0message\n\nReviewed-by: foo");
+        step.source.body = src;
+        let mut expected = format!(
+            "tree {}\nparent {}\nauthor A <a> 1 +0000\ncommitter New <n> 3 +0000\n\n",
+            id(5),
+            id(9)
+        )
+        .into_bytes();
+        expected.extend_from_slice(b"\xff\0message\n\nReviewed-by: foo");
+        assert!(matches!(
+            rewrite(&step, &Alloc::new(0), expected.len()),
+            Err(ReplayError::Invalid(Error::Allocation))
+        ));
+        assert!(matches!(
+            rewrite(&step, &unlimited, expected.len() - 1),
+            Err(ReplayError::Invalid(Error::Limit))
+        ));
+        assert_eq!(
+            rewrite(&step, &unlimited, expected.len()).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn landing_series_rolls_back_on_every_refusal() {
+        let a = Alloc::UNLIMITED;
+        let who = Committer::parse(b"New <n> 3 +0000").unwrap();
+        let mut base = Vec::new();
+        whole(&mut base, 1, &body(3, false));
+        whole(&mut base, 2, &[]);
+        let mut left = base.clone();
+        for n in [2, 1] {
+            let mut bytes = format!(
+                "tree {}\nparent {}\nauthor A <a> 1 +0000\ncommitter B <b> 2 +0000\n\n",
+                id(4),
+                id(n + 1)
+            )
+            .into_bytes();
+            bytes.push(n);
+            whole(&mut left, 1, &bytes);
+        }
+        let mut right = base.clone();
+        let mut extra = format!(
+            "tree {}\nparent {}\nauthor T <a> 1 +0000\ncommitter B <b> 2 +0000\n\n",
+            id(4),
+            id(3)
+        )
+        .into_bytes();
+        extra.push(6);
+        whole(&mut right, 1, &extra);
+        let left = pack(4, &left);
+        let right = pack(3, &right);
+        let name = id(6).to_string();
+        let onto = Tip { id: &name, ..TIP };
+        let first = (0..256).find(|&n| {
+            let limit = Alloc::new(n);
+            let mut topic = TIP.reader(&a, &left, None, digest).unwrap();
+            let mut target = onto.reader(&a, &right, None, digest).unwrap();
+            topic.admission = &limit;
+            target.admission = &limit;
+            let mut out = vec![Revision {
+                id: id(7),
+                body: vec![42],
+            }];
+            let result = topic.landing_series(&mut target, id(1), who, &mut out);
+            assert_eq!(out.first().unwrap().body, [42]);
+            if matches!(result, Err(ReplayError::Invalid(Error::Allocation))) {
+                assert_eq!(out.len(), 1);
+                return false;
+            }
+            result.unwrap();
+            assert_eq!(out.len(), 3);
+            let mut parent = id(6);
+            for rev in out.iter().skip(1) {
+                let commit = Commit::parse(Format::Sha1, &rev.body).unwrap();
+                assert!(commit.parents().eq([parent]));
+                assert_eq!(commit.committer, who.0);
+                parent = rev.id;
+            }
+            true
+        });
+        assert!(first.is_some_and(|n| n > 5));
     }
 
     fn fixture(merge: bool) -> Vec<u8> {

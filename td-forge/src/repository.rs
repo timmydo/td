@@ -724,6 +724,7 @@ impl From<td_git::pack::ReplayError> for Failure {
         use td_git::pack::ReplayError;
         match e {
             ReplayError::Invalid(e) => Self::Pack(e),
+            ReplayError::ExtraHeaders(id) => Self::ExtraHeaders(id),
             ReplayError::NoSelection => Self::NoSelection,
             ReplayError::Conflict { commit, path } => Self::Conflict(commit, path),
         }
@@ -731,7 +732,8 @@ impl From<td_git::pack::ReplayError> for Failure {
 }
 
 #[derive(PartialEq)]
-pub(super) enum Landing {
+pub(super) enum Landing<'a> {
+    Commits(td_git::object::Committer<'a>),
     Trees,
     Diff,
     Series,
@@ -742,10 +744,11 @@ pub(super) fn landing(
     pin: Pin<'_>,
     target: (&str, &str),
     through: &str,
-    mode: Landing,
+    mode: Landing<'_>,
     mut out: impl Write,
 ) -> Result<(), Failure> {
     let last = pin.parse_id(through)?;
+    let mut commits = Vec::new();
     let mut steps = Vec::new();
     let mut diff = Vec::new();
     with_pair(
@@ -755,6 +758,11 @@ pub(super) fn landing(
         target,
         Some(&pin),
         |topic, onto, _| {
+            if let Landing::Commits(who) = mode {
+                return Ok(timed("landing-series", || {
+                    topic.landing_series(onto, last, who, &mut commits)
+                })?);
+            }
             if mode == Landing::Trees {
                 return Ok(timed("replay", || {
                     topic.landing_trees(onto, last, &mut steps)
@@ -774,6 +782,7 @@ pub(super) fn landing(
     for (id, tree) in steps {
         writeln!(out, "{id} {tree}")?;
     }
+    write_commits(&mut out, commits)?;
     out.write_all(&diff)?;
     Ok(out.flush()?)
 }
@@ -827,13 +836,18 @@ pub(super) fn compare(
         }
         Ok(())
     })?;
+    write_commits(&mut out, revisions)?;
+    out.write_all(&changes)?;
+    Ok(out.flush()?)
+}
+
+fn write_commits(out: &mut impl Write, revisions: Vec<td_git::pack::Revision>) -> io::Result<()> {
     for revision in revisions {
         writeln!(out, "{} commit {}", revision.id, revision.body.len())?;
         out.write_all(&revision.body)?;
         out.write_all(b"\n")?;
     }
-    out.write_all(&changes)?;
-    Ok(out.flush()?)
+    Ok(())
 }
 
 #[derive(PartialEq)]
