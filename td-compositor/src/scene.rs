@@ -4081,15 +4081,19 @@ impl Scene {
         launcher.paint(frame, width, height, width * 4, &self.text);
     }
 
+    pub(crate) fn clear_of_popups(&self, placements: &[Placement]) -> bool {
+        !self
+            .popups
+            .keys()
+            .any(|key| self.popup_rect(*key, placements).is_some())
+    }
+
     /// Use the same placements as the screenshot, with the focused tile first.
     pub(crate) fn agent_context(&self, width: usize, height: usize) -> String {
         let placements = self.tiled_placements(width, height);
         let mut text = String::new();
         let admission = crate::allocation::Alloc::UNLIMITED;
-        let clear = !self
-            .popups
-            .keys()
-            .any(|key| self.popup_rect(*key, &placements).is_some());
+        let clear = self.clear_of_popups(&placements);
         for tile in placements
             .iter()
             .filter(|p| p.focused)

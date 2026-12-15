@@ -70,7 +70,17 @@ remote workspace, window details and visible text to the remote
 account's configured model. Escape
 ends the session and clears its three exchanges of text context. Tab
 pauses the prompt to work in other apps. F7 resumes and Ctrl+C copies
-the answer to the remote clipboard. F7 uses ordinary viewer key events and the answer
+the answer to the remote clipboard.
+
+For Codex CLI in a visible remote td-term, Ctrl+P fills an empty
+question with a request for the next prompt. Enter sends the question.
+Ctrl+T opens the completed answer for editing. Tab cycles the outlined
+terminals. Check the window and draft, then use Ctrl+C to copy the
+draft on the host, focus the selected tile and pause. Release Ctrl
+and check Codex before pasting with Ctrl+Shift+V. Ctrl+T in review cancels the
+draft. This workflow needs no clipboard transfer to the viewer machine.
+
+F7 uses ordinary viewer key events and the answer
 appears only in viewer frames. The local machine supplies no model
 credentials. A physical lock stays in place. The person can use the
 viewer to act on the answer. The model receives no input controls.

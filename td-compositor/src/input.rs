@@ -722,18 +722,13 @@ impl KeyBindings {
                 let meta = self.pressed(KEY_LEFTMETA) || self.pressed(KEY_RIGHTMETA);
                 decision.screenshot = if event.code == KEY_A && meta {
                     Some(ScreenshotAction::Pause)
-                } else if event.code == KEY_C && control {
-                    Some(ScreenshotAction::CopyAnswer)
                 } else if event.code == KEY_ESC || (event.code == KEY_G && control) {
                     Some(ScreenshotAction::Cancel)
-                } else if !control
-                    && !meta
-                    && !self.pressed(KEY_LEFTALT)
-                    && !self.pressed(KEY_RIGHTALT)
-                {
+                } else if !meta && !self.pressed(KEY_LEFTALT) && !self.pressed(KEY_RIGHTALT) {
                     prompt_action(
                         event.code,
                         self.pressed(KEY_LEFTSHIFT) || self.pressed(KEY_RIGHTSHIFT),
+                        control,
                     )
                 } else {
                     None
@@ -3527,9 +3522,20 @@ fn pin_byte(code: u16, shift: bool) -> Option<u8> {
         .map(|(_, plain, shifted)| if shift { *shifted } else { *plain })
 }
 
-pub(crate) fn prompt_action(code: u16, shift: bool) -> Option<ScreenshotAction> {
+pub(crate) fn prompt_action(code: u16, shift: bool, control: bool) -> Option<ScreenshotAction> {
+    if control {
+        return match code {
+            KEY_C => Some(ScreenshotAction::CopyAnswer),
+            KEY_P => Some(ScreenshotAction::CodexPrompt),
+            KEY_T => Some(ScreenshotAction::Review),
+            _ => None,
+        };
+    }
     match code {
-        KEY_TAB => Some(ScreenshotAction::Pause),
+        KEY_TAB => Some(ScreenshotAction::Tab),
+        KEY_LEFT => Some(ScreenshotAction::Left),
+        KEY_RIGHT => Some(ScreenshotAction::Right),
+        KEY_DELETE => Some(ScreenshotAction::Delete),
         KEY_ESC => Some(ScreenshotAction::Cancel),
         KEY_ENTER | KEY_KPENTER => Some(ScreenshotAction::Submit),
         KEY_BACKSPACE => Some(ScreenshotAction::Backspace),
@@ -9532,6 +9538,34 @@ mod tests {
             assert!(print.forward.is_none() && print.command.is_none());
             assert!(bindings.feed(key(KEY_SYSRQ, KEY_RELEASE)).forward.is_none());
         }
+    }
+
+    #[test]
+    fn desktop_question_review_chords_stay_with_the_card() {
+        let mut bindings = KeyBindings {
+            asking: true,
+            screenshot_open: true,
+            ..KeyBindings::default()
+        };
+        press(&mut bindings, KEY_LEFTCTRL);
+        for (code, action) in [
+            (KEY_P, ScreenshotAction::CodexPrompt),
+            (KEY_T, ScreenshotAction::Review),
+            (KEY_C, ScreenshotAction::CopyAnswer),
+        ] {
+            let decision = bindings.feed(key(code, KEY_PRESS));
+            assert_eq!(decision.screenshot, Some(action));
+            assert!(decision.forward.is_none() && decision.launch.is_none());
+            if code == KEY_C {
+                bindings.settle_screenshot(Some(false));
+            }
+            assert!(bindings.feed(key(code, KEY_RELEASE)).forward.is_none());
+        }
+        // Physical modifiers pass through with their matching releases.
+        assert!(bindings
+            .feed(key(KEY_LEFTCTRL, KEY_RELEASE))
+            .forward
+            .is_some());
     }
 
     #[test]

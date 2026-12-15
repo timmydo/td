@@ -38,6 +38,12 @@ pub enum ScreenshotAction {
     Take,
     Ask,
     Pause,
+    Tab,
+    CodexPrompt,
+    Review,
+    Left,
+    Right,
+    Delete,
     CopyAnswer,
     Type(u8),
     Backspace,
@@ -117,6 +123,71 @@ pub(crate) struct Job {
     pub replaces: Option<crate::runtime::DataSourceIdentity>,
 }
 
+const CODEX: &[u8] = b"Use our discussion and visible windows, including Codex output. \
+    Write only the next prompt for Codex CLI as one plain line for review. ";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Terminal {
+    pub surface: crate::commit::Target,
+    pub rect: crate::layout::Rect,
+}
+
+/// Edits stay out of the answer and the model's conversation.
+pub(crate) struct Draft {
+    pub target: Option<Terminal>,
+    bytes: [u8; 512],
+    cursor: usize,
+}
+
+impl Draft {
+    pub fn text(&self) -> &[u8] {
+        self.bytes.split(|b| *b == 0).next().unwrap_or_default()
+    }
+
+    fn edit(&mut self, action: ScreenshotAction) {
+        let n = self.text().len();
+        match action {
+            ScreenshotAction::Left => self.cursor = self.cursor.saturating_sub(1),
+            ScreenshotAction::Right => self.cursor = (self.cursor + 1).min(n),
+            ScreenshotAction::Type(byte) if n < self.bytes.len() && (32..127).contains(&byte) => {
+                if let Some(tail) = self.bytes.get_mut(self.cursor..=n) {
+                    tail.rotate_right(1);
+                    if let Some(first) = tail.first_mut() {
+                        *first = byte;
+                        self.cursor += 1;
+                    }
+                }
+            }
+            ScreenshotAction::Backspace if self.cursor > 0 => {
+                self.cursor -= 1;
+                self.edit(ScreenshotAction::Delete);
+            }
+            ScreenshotAction::Delete if self.cursor < n => {
+                if let Some(tail) = self.bytes.get_mut(self.cursor..n) {
+                    tail.rotate_left(1);
+                    if let Some(last) = tail.last_mut() {
+                        *last = 0;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn rows(&self, columns: usize) -> usize {
+        (self.text().len() + 1).div_ceil(columns)
+    }
+
+    pub fn fits(&self, width: usize, height: usize) -> bool {
+        // Keep the opposite half of the screen clear for the selected tile.
+        columns(width) >= 60 && height / 2 >= 81 + 19 * self.rows(columns(width))
+    }
+}
+
+fn columns(width: usize) -> usize {
+    (width.saturating_sub(16).min(800).saturating_sub(24) / crate::text::CELL_WIDTH).max(1)
+}
+
 /// The prompt owns one submission. The pixels leave it at most once.
 pub(crate) struct Prompt {
     pub question: [u8; 256],
@@ -127,6 +198,8 @@ pub(crate) struct Prompt {
     pub paused: bool,
     pub copied: Option<bool>,
     pub success: bool,
+    pub draft: Option<Draft>,
+    pub handed_off: bool,
 }
 
 impl Prompt {
@@ -140,6 +213,25 @@ impl Prompt {
             paused: false,
             copied: None,
             success: false,
+            draft: None,
+            handed_off: false,
+        }
+    }
+
+    pub fn resume(&mut self) {
+        self.paused = false;
+        self.handed_off = false;
+        self.copied = None;
+    }
+
+    pub fn review(&mut self, target: Option<Terminal>) {
+        if self.pending.is_none() && self.success {
+            self.copied = None;
+            self.draft = Some(Draft {
+                target,
+                bytes: self.answer,
+                cursor: self.answer().len(),
+            });
         }
     }
 
@@ -148,8 +240,17 @@ impl Prompt {
             return false;
         }
         self.copied = None;
+        if let Some(draft) = &mut self.draft {
+            draft.edit(action);
+            return false;
+        }
         let n = self.question.iter().take_while(|b| **b != 0).count();
         match action {
+            ScreenshotAction::CodexPrompt if n == 0 => {
+                if let Some(dest) = self.question.get_mut(..CODEX.len()) {
+                    dest.copy_from_slice(CODEX);
+                }
+            }
             ScreenshotAction::Type(byte) if (32..127).contains(&byte) => {
                 if let Some(next) = self.question.get_mut(n) {
                     *next = byte;
@@ -185,6 +286,8 @@ impl Prompt {
     }
 
     pub fn finish(&mut self, answer: &[u8]) {
+        self.draft = None;
+        self.handed_off = false;
         self.copied = None;
         self.success = false;
         self.pending = None;
@@ -206,7 +309,9 @@ impl Prompt {
 
     pub fn paint(&self, frame: &mut [u8], width: usize, height: usize, stride: usize, text: &Text) {
         if self.paused {
-            let label = if self.pending.is_some() {
+            let label = if self.handed_off {
+                "TD-AGENT   Draft copied   Check Codex before pasting"
+            } else if self.pending.is_some() {
                 "TD-AGENT   Working..."
             } else if self.success {
                 "TD-AGENT   Answer ready"
@@ -234,17 +339,46 @@ impl Prompt {
             return;
         }
         let w = width.saturating_sub(16).min(800);
-        let columns = (w.saturating_sub(24) / crate::text::CELL_WIDTH).max(1);
+        let columns = columns(width);
         let trim = |bytes: &[u8]| bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
         let question = self
             .question
             .get(..trim(&self.question))
             .unwrap_or_default();
         let answer = self.answer.get(..trim(&self.answer)).unwrap_or_default();
-        let rows = question.len().div_ceil(columns).max(1) + answer.len().div_ceil(columns);
+        let rows = self.draft.as_ref().map_or_else(
+            || question.len().div_ceil(columns).max(1) + answer.len().div_ceil(columns),
+            |draft| draft.rows(columns),
+        );
         let h = (65 + rows * 19).min(height.saturating_sub(16));
         let x = width.saturating_sub(w) / 2;
-        let y = height.saturating_sub(h + 12);
+        let target = self
+            .draft
+            .as_ref()
+            .filter(|d| d.fits(width, height))
+            .and_then(|d| d.target);
+        let mut y = height.saturating_sub(h + 12);
+        if let Some(target) = target {
+            let r = target.rect;
+            if r.y + r.height / 2 > height / 2 {
+                y = 8;
+            }
+            for i in 0..3 {
+                ui::border(
+                    frame,
+                    width,
+                    height,
+                    stride,
+                    (
+                        r.x + i,
+                        r.y + i,
+                        r.width.saturating_sub(2 * i),
+                        r.height.saturating_sub(2 * i),
+                    ),
+                    [0x50, 0xe0, 0xff, 0],
+                );
+            }
+        }
         let card = (x, y, w, h);
         ui::fill(frame, width, height, stride, card, CARD);
         let accent = [0xb0, 0xd8, 0xf0, 0];
@@ -261,21 +395,65 @@ impl Prompt {
                 card,
             )
         };
+        if let Some(draft) = &self.draft {
+            let heading = if !draft.fits(width, height) {
+                "Enlarge window to review"
+            } else if target.is_none() {
+                "No terminal selected   Show td-term and press Tab"
+            } else if self.copied == Some(false) {
+                "Copy unavailable   Check draft and selected window"
+            } else {
+                "CODEX DRAFT   Check outlined window   Type to edit"
+            };
+            line(0, heading, accent);
+            for (i, part) in draft.text().chunks(columns).enumerate() {
+                line(
+                    i + 1,
+                    std::str::from_utf8(part).unwrap_or_default(),
+                    [255, 255, 255, 0],
+                );
+            }
+            line(
+                rows + 1,
+                "Tab next   Ctrl+C copy + focus   Ctrl+T back   Esc end",
+                accent,
+            );
+            if draft.fits(width, height) {
+                ui::fill(
+                    frame,
+                    width,
+                    height,
+                    stride,
+                    (
+                        x + 12 + draft.cursor % columns * crate::text::CELL_WIDTH,
+                        y + 29 + draft.cursor / columns * 19,
+                        2,
+                        16,
+                    ),
+                    accent,
+                );
+            }
+            return;
+        }
         line(
             0usize,
             if self.pending.is_some() {
                 "TD-AGENT   Waiting for answer..."
             } else {
-                "TD-AGENT   Enter sends desktop, window text and recent chat to model"
+                "Enter shares desktop, window text and recent chat with model"
             },
             accent,
         );
         line(
             rows + 1,
             match self.copied {
-                Some(true) => "Answer copied   Tab pauses   Esc ends session",
-                Some(false) => "Copy unavailable   Tab pauses   Esc ends session",
-                None => "Tab pauses   Ctrl+C copies answer   Esc ends session",
+                Some(true) => "Answer copied   Ctrl+T review   Tab pause   Esc end",
+                Some(false) => "Copy unavailable   Tab pause   Esc end",
+                None if self.pending.is_some() => "Tab pause   Esc end",
+                None if self.success => {
+                    "Ctrl+T review   Ctrl+C copy   Ctrl+P Codex   Tab pause   Esc"
+                }
+                None => "Ctrl+P fill Codex question   Tab pause   Esc end",
             },
             [0x98, 0xa8, 0xb8, 0],
         );
@@ -617,6 +795,32 @@ fn save(home: &Path, stamp: &str, png: &[u8]) -> Result<String, String> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+
+    #[test]
+    fn desktop_question_draft_edits_at_capacity_and_needs_room_for_review() {
+        let mut p = Prompt::new();
+        p.finish(b"error");
+        p.review(None);
+        assert!(p.draft.is_none());
+        p.complete(&[b'x'; 512]);
+        p.review(None);
+        let draft = p.draft.as_mut().unwrap();
+        assert!(!draft.fits(320, 600));
+        assert!(!draft.fits(800, 120));
+        assert!(draft.fits(800, 600));
+        draft.edit(ScreenshotAction::Type(b'y'));
+        assert_eq!(draft.text(), &[b'x'; 512]);
+        for _ in 0..513 {
+            draft.edit(ScreenshotAction::Left);
+        }
+        draft.edit(ScreenshotAction::Backspace);
+        draft.edit(ScreenshotAction::Delete);
+        draft.edit(ScreenshotAction::Type(b'\n'));
+        draft.edit(ScreenshotAction::Type(b'y'));
+        assert_eq!(&draft.text()[..2], b"yx");
+        assert_eq!(draft.text().len(), 512);
+        assert_eq!(p.answer(), &[b'x'; 512]);
+    }
 
     #[test]
     fn rgb_drops_the_padding_byte_and_reorders_bgrx() {

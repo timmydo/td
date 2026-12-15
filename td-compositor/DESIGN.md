@@ -743,6 +743,29 @@ while paused. Ctrl+C copies the answer into the host's text selection.
 Escape ends the session, including its last three successful text
 exchanges. A viewer attaching clears a paused local session.
 
+Ctrl+P fills an empty question with a request for the next Codex
+prompt. It takes the same Enter and shares the same picture and
+context as a typed question. Ctrl+T after a successful answer opens
+a separate editable copy of its displayed bytes. Left, Right,
+Backspace, Delete and printable input edit that copy within 512 bytes.
+Enter does nothing in review. Ctrl+T discards the edits and returns
+to the unchanged question and answer. Pausing with the opening
+shortcut also discards the draft.
+
+In review, Tab cycles the outline among visible mapped tiles with
+the client-supplied app ID `td-term`. That label cannot establish
+what is running. The operator checks the highlighted tile. Ctrl+C
+checks the selected surface generation, rectangle, visibility, app
+ID and focus eligibility again. A popup over the workspace, a
+protected interaction or a draft too large to display blocks the
+handoff. A missing or changed target needs a fresh selection.
+On success the compositor focuses the tile, copies the nonblank
+draft to the ordinary shared text clipboard and pauses. Future
+focused clients can read that selection. The operator controls
+paste and submission. Draft text stays out of client key events
+and question history. The viewer uses the same controls and drains
+the handoff chord before sending fresh keys to the terminal.
+
 If a question is canceled and replaced before its fixed launch checks
 in, the same launch handles the replacement. Opening a protected client
 dismisses either prompt, giving up local input capture on the next event.

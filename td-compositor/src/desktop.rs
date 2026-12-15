@@ -23,6 +23,7 @@ pub(crate) struct Seat {
     pub launcher: Option<crate::launcher::Launcher>,
     pub authority: Option<crate::authority::DesktopPrograms>,
     pub menu_keys: [u64; 4],
+    pub draining_handoff: bool,
     pub menu_buttons: u8,
     pub attached: bool,
     pub geometry_epoch: u32,

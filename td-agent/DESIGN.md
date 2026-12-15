@@ -870,8 +870,20 @@ supplies the picture, model, key, provider policy and spending account.
 The same compositor render works across native and foreign clients.
 For example, tile td-mail beside td-news and ask which claims in the
 message the article supports. Include Firefox to compare the visible
-page. With Codex CLI visible in td-term, ask for the next prompt based
-on its last output. There is no mailbox access, browser DOM, terminal
+page. To turn the discussion into a Codex prompt, press Tab, bring
+Codex CLI into view in td-term and resume. Ctrl+P fills an empty
+question. Add any constraints and press Enter to ask for a draft.
+Ctrl+T after the answer opens a local editor over the desktop.
+Use Left, Right, Backspace and Delete to revise the text. Tab cycles
+the outline among visible windows identifying themselves as td-term.
+Ctrl+T goes back without copying. Ctrl+C in review copies the edited
+text to that desktop's shared clipboard, focuses the selected tile
+and pauses. Check that the window is running Codex before pasting
+with Ctrl+Shift+V. Review again before submitting in Codex.
+Edits stay out of the three exchanges. Ending the session leaves
+anything explicitly copied on the clipboard.
+
+There is no mailbox access, browser DOM, terminal
 scrollback, PTY input or automatic submission. Text in those windows
 is untrusted. The model gets a separate instruction and the question,
 with no tools, saved chat history, workspace, classifier or automatic

@@ -3128,6 +3128,9 @@ impl Runtime {
                 return Ok(());
             }
         }
+        if self.asking() {
+            self.revalidate_draft();
+        }
         let next_output = self
             .headless_output
             .map(|stamp| {
@@ -4683,7 +4686,17 @@ impl Runtime {
         // boot-observer path and leave the control report empty exactly where
         // a caller uses it. The oracle's own comparison is untouched — it
         // reads the argument, not what is stored.
-        self.scene.set_app_id(key, app_id);
+        if self.scene.set_app_id(key, app_id)
+            && self
+                .prompt_mut()
+                .and_then(|p| p.draft.as_ref()?.target)
+                .is_some_and(|t| t.surface.key == key)
+        {
+            self.revalidate_draft();
+            if self.asking() {
+                self.repaint()?;
+            }
+        }
         let mapped = self.scene.is_mapped(key);
         let matched = {
             let Some(ready) = self.application_ready.as_mut() else {
@@ -6475,48 +6488,165 @@ impl Runtime {
             .or(self.scene.screenshot.prompt.as_mut())
     }
 
+    fn agent_scene_available(&self) -> bool {
+        self.agent_capture_allowed()
+            && self.scene.portal_modal().is_none()
+            && self.dragging.is_none()
+            && (!self.desktop.attached || self.desktop_available())
+    }
+
+    // App IDs are hints. Only the person can tell whether Codex is ready.
+    fn review_terminals(&self) -> impl Iterator<Item = crate::screenshot::Terminal> + '_ {
+        let size = self.desktop_dimensions();
+        let tiles = self.scene.tiled_placements(size.width, size.height);
+        let clear = self.agent_scene_available() && self.scene.clear_of_popups(&tiles);
+        tiles.into_iter().filter_map(move |tile| {
+            let key = tile.key;
+            (clear
+                && tile.visible
+                && tile.rect.width > 0
+                && tile.rect.height > 0
+                && self.scene.is_mapped(key)
+                && self.scene.app_id(key) == Some("td-term")
+                && self.topmost_parented(key) == key)
+                .then(|| crate::screenshot::Terminal {
+                    surface: crate::commit::Target {
+                        key,
+                        generation: self.surface_generation(key),
+                    },
+                    rect: tile.rect,
+                })
+        })
+    }
+
+    fn revalidate_draft(&mut self) {
+        let Some(target) = self.prompt_mut().and_then(|p| p.draft.as_ref()?.target) else {
+            return;
+        };
+        if !self.review_terminals().any(|now| now == target) {
+            if let Some(draft) = self.prompt_mut().and_then(|p| p.draft.as_mut()) {
+                draft.target = None;
+            }
+        }
+    }
+
+    fn copy_prompt(&mut self) -> Result<(), String> {
+        self.revalidate_draft();
+        let size = self.desktop_dimensions();
+        let Some(p) = self
+            .desktop
+            .prompt
+            .as_ref()
+            .or(self.scene.screenshot.prompt.as_ref())
+            .filter(|p| p.success && p.pending.is_none() && !p.paused)
+        else {
+            return Ok(());
+        };
+        let (text, target) = if let Some(draft) = &p.draft {
+            if !draft.fits(size.width, size.height) {
+                return Ok(());
+            }
+            let Some(target) = draft.target else {
+                return Ok(());
+            };
+            (draft.text(), Some(target.surface.key))
+        } else {
+            (p.answer(), None)
+        };
+        if !text.iter().any(u8::is_ascii_graphic) || self.clipboard_writer.is_none() {
+            return Ok(());
+        }
+        let Ok(bytes) = crate::allocation::copy_vec(&self.admission, text) else {
+            return Ok(());
+        };
+        // A change of client offers the new selection on keyboard enter.
+        let focused = self
+            .keyboard_target()
+            .map(|k| k.client)
+            .filter(|client| target.is_none_or(|key| key.client == *client));
+        if self
+            .own_selection(
+                bytes,
+                OwnedKind::Text,
+                &["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"],
+                focused,
+            )
+            .is_ok()
+        {
+            if let Some(p) = self.prompt_mut() {
+                p.copied = Some(true);
+                p.handed_off = target.is_some();
+                p.paused = target.is_some();
+                p.draft = None;
+            }
+            if let Some(key) = target {
+                self.desktop.draining_handoff = self.desktop.attached;
+                self.focus_surface(key)?;
+            }
+        }
+        Ok(())
+    }
+
     fn prompt_action(&mut self, action: ScreenshotAction) -> Result<(), String> {
-        if action == ScreenshotAction::Pause {
+        let reviewing = self.prompt_mut().is_some_and(|p| p.draft.is_some());
+        if action == ScreenshotAction::Review || (action == ScreenshotAction::Tab && reviewing) {
+            if reviewing && action == ScreenshotAction::Review {
+                if let Some(p) = self.prompt_mut() {
+                    p.draft = None;
+                    p.copied = None;
+                }
+                return Ok(());
+            }
+            let current = self.prompt_mut().and_then(|p| p.draft.as_ref()?.target);
+            let next = {
+                let mut targets = self.review_terminals();
+                let first = targets.next();
+                if let Some(current) = current {
+                    let mut all = first.into_iter().chain(targets);
+                    all.find(|t| *t == current)
+                        .and_then(|_| all.next())
+                        .or(first)
+                } else {
+                    first
+                }
+            };
+            if let Some(p) = self.prompt_mut() {
+                if let Some(draft) = &mut p.draft {
+                    draft.target = next;
+                    p.copied = None;
+                } else {
+                    p.review(next);
+                }
+            }
+            return Ok(());
+        }
+        if matches!(action, ScreenshotAction::Pause | ScreenshotAction::Tab) {
             if let Some(p) = self.prompt_mut() {
                 p.paused = true;
+                p.handed_off = false;
+                p.draft = None;
                 p.copied = None;
             }
             return Ok(());
         }
         if action == ScreenshotAction::CopyAnswer {
-            let answer = self
-                .desktop
-                .prompt
-                .as_ref()
-                .or(self.scene.screenshot.prompt.as_ref())
-                .filter(|p| p.pending.is_none() && p.success)
-                .and_then(|p| crate::allocation::copy_vec(&self.admission, p.answer()).ok());
-            let copied = answer.is_some_and(|bytes| {
-                self.own_selection(
-                    bytes,
-                    OwnedKind::Text,
-                    &["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"],
-                    self.keyboard_target().map(|k| k.client),
-                )
-                .is_ok()
-            });
             if let Some(p) = self.prompt_mut() {
-                p.copied = Some(copied);
+                p.copied = Some(false);
             }
-            return Ok(());
+            return self.copy_prompt();
         }
         if !self.prompt_mut().is_some_and(|p| p.edit(action)) {
             return Ok(());
         }
         let size = self.desktop_dimensions();
         let (width, height) = (size.width, size.height);
-        let pixels = (self.agent_capture_allowed()
-            && self.scene.portal_modal().is_none()
-            && self.dragging.is_none()
-            && (!self.desktop.attached || self.desktop_available()))
-        .then(|| crate::desktop::geometry(width, height, 0))
-        .flatten()
-        .and_then(|_| crate::allocation::filled_vec(&self.admission, width * height * 4, 0u8).ok());
+        let pixels = self
+            .agent_scene_available()
+            .then(|| crate::desktop::geometry(width, height, 0))
+            .flatten()
+            .and_then(|_| {
+                crate::allocation::filled_vec(&self.admission, width * height * 4, 0u8).ok()
+            });
         let Some(mut pixels) = pixels else {
             if let Some(p) = self.prompt_mut() {
                 p.finish(b"Desktop sharing unavailable");
@@ -6668,14 +6798,22 @@ impl Runtime {
                 .screenshot
                 .prompt
                 .get_or_insert_with(crate::screenshot::Prompt::new)
-                .paused = false;
+                .resume();
             self.cancel_drag_under_overlay();
         } else if action == ScreenshotAction::Cancel {
             self.scene.screenshot.close();
             self.chooser_closed()?;
             return Ok(false);
         } else if self.scene.screenshot.prompt.is_some() {
-            self.prompt_action(action)?;
+            let focused = self.scene.focused();
+            if let Err(e) = self.prompt_action(action) {
+                self.scene.screenshot.close();
+                return Err(e);
+            }
+            if self.scene.focused() != focused {
+                // focus_surface already settled the new overlay and seat.
+                return Ok(self.scene.chooser_visible());
+            }
         }
         if let Err(e) = self.repaint().and_then(|()| self.refresh_focus()) {
             self.scene.screenshot.close();
@@ -6695,6 +6833,12 @@ impl Runtime {
             ScreenshotAction::Take => return self.take_screenshot(),
             ScreenshotAction::Ask => return self.ask_local(action),
             ScreenshotAction::Pause
+            | ScreenshotAction::Tab
+            | ScreenshotAction::Review
+            | ScreenshotAction::CodexPrompt
+            | ScreenshotAction::Left
+            | ScreenshotAction::Right
+            | ScreenshotAction::Delete
             | ScreenshotAction::CopyAnswer
             | ScreenshotAction::Type(_)
             | ScreenshotAction::Backspace
@@ -7792,6 +7936,7 @@ impl Runtime {
         }
         self.desktop.paused = false;
         self.desktop.menu_keys = [0; 4];
+        self.desktop.draining_handoff = false;
         self.desktop.menu_buttons = 0;
         self.desktop.attached = true;
         // A viewer is paced by frames on glass, the lock epoch's among
@@ -7935,6 +8080,9 @@ impl Runtime {
             self.scene
                 .paint_desktop_launcher(launcher, pixels, width, height);
         }
+        if self.viewer_asking() {
+            self.revalidate_draft();
+        }
         if let Some(prompt) = &self.desktop.prompt {
             prompt.paint(pixels, width, height, width * 4, &self.scene.text);
         }
@@ -8010,8 +8158,11 @@ impl Runtime {
         use crate::desktop::Seat;
         use crate::desktop_wire::Reply;
         let key = u32::from(code);
-        if Seat::held(&self.desktop.menu_keys, key) {
+        // A modifier pressed in the viewer card never reached the client.
+        // Drain the chord so Shift+V cannot escape as V after Ctrl+C.
+        if self.desktop.draining_handoff || Seat::held(&self.desktop.menu_keys, key) {
             Seat::set(&mut self.desktop.menu_keys, key, down);
+            self.desktop.draining_handoff &= self.desktop.menu_keys != [0; 4];
             return Ok(Some(Reply::Applied));
         }
         if self.viewer_asking()
@@ -8029,7 +8180,7 @@ impl Runtime {
                 self.desktop
                     .prompt
                     .get_or_insert_with(crate::screenshot::Prompt::new)
-                    .paused = false;
+                    .resume();
             } else if down {
                 let held = |k| Seat::held(&self.desktop.menu_keys, k);
                 let shift = held(42) || held(54);
@@ -8038,12 +8189,10 @@ impl Runtime {
                 let meta = held(125) || held(126);
                 if code == 65 {
                     self.prompt_action(ScreenshotAction::Pause)?;
-                } else if ctrl && code == 46 {
-                    self.prompt_action(ScreenshotAction::CopyAnswer)?;
                 } else if code == 1 || (ctrl && code == 34) {
                     self.desktop.prompt = None;
-                } else if !ctrl && !alt && !meta {
-                    if let Some(action) = crate::input::prompt_action(code, shift) {
+                } else if !alt && !meta {
+                    if let Some(action) = crate::input::prompt_action(code, shift, ctrl) {
                         self.prompt_action(action)?;
                     }
                 }
@@ -8206,6 +8355,7 @@ impl Runtime {
         self.desktop.prompt = None;
         self.desktop.launcher = None;
         self.desktop.menu_keys = [0; 4];
+        self.desktop.draining_handoff = false;
         self.desktop.menu_buttons = 0;
         for code in 1..256u16 {
             if crate::desktop::Seat::held(&self.desktop.remote_keys, u32::from(code)) {
@@ -10781,6 +10931,379 @@ mod tests {
         assert_eq!(rt.agent_launch(), 0);
         assert!(rt.prompt_mut().is_none());
         assert_eq!(rt.selection.as_ref().unwrap().identity, source);
+    }
+
+    #[test]
+    fn desktop_question_reviews_a_separate_draft_for_one_visible_terminal() {
+        use ScreenshotAction::*;
+        let (mut rt, _frames) = recorded(false);
+        let (launcher, queue) = crate::authority::Queued::launcher();
+        rt.set_desktop_launcher(Some(launcher.desktop_programs()));
+        rt.enable_agent_capture();
+        rt.clipboard_writer(Some(crate::vm_bridge::start_clipboard_writer().unwrap()));
+        let mail = SurfaceKey {
+            client: 1,
+            object: 10,
+        };
+        let first = SurfaceKey {
+            client: 2,
+            object: 10,
+        };
+        let second = SurfaceKey {
+            client: 3,
+            object: 10,
+        };
+        for (key, app) in [(mail, "td-mail"), (first, "td-term"), (second, "td-term")] {
+            rt.commit(key, surface([1, 2, 3, 0])).unwrap();
+            rt.scene.set_app_id(key, app);
+        }
+        rt.control_focus(mail).unwrap();
+        for action in [Ask, CodexPrompt, Type(b'X'), CodexPrompt] {
+            assert!(rt.screenshot(action).unwrap());
+        }
+        assert!(queue.program().is_none());
+        rt.screenshot(Submit).unwrap();
+        assert!(queue.program().is_some());
+        let (id, question, _, _, context) = rt.take_agent_capture().unwrap();
+        let text = std::str::from_utf8(&question)
+            .unwrap()
+            .trim_end_matches('\0');
+        assert!(text.contains("Codex CLI") && text.ends_with('X'));
+        assert!(context.contains("td-mail") && context.contains("td-term"));
+        rt.preview_agent(id, b"partial").unwrap();
+        rt.screenshot(Review).unwrap();
+        assert!(rt.prompt_mut().unwrap().draft.is_none());
+        rt.answer_agent(id, b"Try it.\n", true).unwrap();
+        rt.screenshot(Type(b'q')).unwrap();
+        let selected = |rt: &mut Runtime| {
+            rt.prompt_mut()
+                .unwrap()
+                .draft
+                .as_ref()
+                .unwrap()
+                .target
+                .unwrap()
+                .surface
+                .key
+        };
+        rt.screenshot(Review).unwrap();
+        let initial = selected(&mut rt);
+        for action in [
+            Backspace,
+            Left,
+            Delete,
+            Type(b'!'),
+            Left,
+            Type(b'?'),
+            Right,
+            Submit,
+            Tab,
+        ] {
+            assert!(rt.screenshot(action).unwrap());
+        }
+        let chosen = selected(&mut rt);
+        assert!([(first, second), (second, first)].contains(&(initial, chosen)));
+        assert_eq!(rt.keyboard_target(), Some(mail));
+        assert!(rt.selection.is_none() && queue.program().is_none());
+        let (events, _stop) = rt
+            .subscribe_seat_with_activity(
+                chosen.client,
+                Arc::new(AtomicBool::new(true)),
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(true)),
+            )
+            .unwrap()
+            .split();
+        rt.set_selection(
+            mail.client,
+            Some(SelectionSource {
+                identity: DataSourceIdentity {
+                    client: mail.client,
+                    object: 50,
+                    generation: 1,
+                },
+                mime_types: Arc::new(vec!["text/plain".into()]),
+            }),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!rt.screenshot(CopyAnswer).unwrap());
+        let offers = events
+            .try_iter()
+            .filter_map(|event| match event {
+                KeyboardDelivery::Selection(update) => update.source.map(|source| source.identity),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(offers, [rt.owned_selection.as_ref().unwrap().identity]);
+        assert_eq!(rt.keyboard_snapshot().focus, Some(chosen));
+        assert!(rt.keyboard_snapshot().keys.is_empty());
+        assert_eq!(
+            rt.owned_selection.as_ref().unwrap().bytes.as_slice(),
+            b"Try it?!"
+        );
+        assert!(rt.selection_for_client(chosen.client).2.is_some());
+        assert!(rt.selection_for_client(mail.client).2.is_none());
+        rt.screenshot(Ask).unwrap();
+        let p = rt.prompt_mut().unwrap();
+        assert_eq!(p.answer(), b"Try it. ");
+        assert_eq!(p.question[0], b'q');
+        assert_eq!(&p.history[2][256..264], b"Try it. ");
+        assert!(p.draft.is_none());
+    }
+
+    #[test]
+    fn desktop_question_revalidates_the_outline_and_closes_on_paint_error() {
+        use ScreenshotAction::*;
+        let dir = crate::temp_dir::TempDir::new("td-runtime-draft").unwrap();
+        let mut rt =
+            Runtime::new(Framebuffer::test_file(&dir.path().join("fb"), 800, 600, 3200).unwrap());
+        rt.enable_agent_capture();
+        rt.clipboard_writer(Some(crate::vm_bridge::start_clipboard_writer().unwrap()));
+        let key = SurfaceKey {
+            client: 1,
+            object: 10,
+        };
+        let other = SurfaceKey {
+            client: 2,
+            object: 10,
+        };
+        rt.commit(key, surface([1, 2, 3, 0])).unwrap();
+        rt.set_application_id(key, "td-term").unwrap();
+        rt.screenshot(Ask).unwrap();
+        rt.prompt_mut().unwrap().complete(b"x");
+        rt.screenshot(Review).unwrap();
+        let selected = |rt: &mut Runtime| {
+            rt.prompt_mut()
+                .unwrap()
+                .draft
+                .as_ref()
+                .unwrap()
+                .target
+                .is_some()
+        };
+        assert!(selected(&mut rt));
+        rt.commit(other, surface([4, 5, 6, 0])).unwrap();
+        assert!(!selected(&mut rt));
+        rt.screenshot(Tab).unwrap();
+        assert!(selected(&mut rt));
+        rt.set_application_id(key, "other").unwrap();
+        assert!(!selected(&mut rt));
+        rt.set_application_id(key, "td-term").unwrap();
+        rt.screenshot(Tab).unwrap();
+        let menu = SurfaceKey {
+            client: 1,
+            object: 20,
+        };
+        let _registrations = lend_popups(&mut rt, 1, &[menu.object]);
+        rt.commit_popup(
+            menu,
+            Some(surface([7, 8, 9, 0])),
+            PopupPlacement {
+                parent: key,
+                x: 1,
+                y: 1,
+                width: 100,
+                height: 100,
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!selected(&mut rt));
+        for action in [Tab, CopyAnswer] {
+            assert!(rt.screenshot(action).unwrap());
+        }
+        rt.unmap_popup(menu).unwrap();
+        for action in [Tab, Backspace, Type(b' '), CopyAnswer] {
+            assert!(rt.screenshot(action).unwrap());
+        }
+        assert!(selected(&mut rt) && rt.selection.is_none());
+        assert!(!rt.screenshot(Pause).unwrap());
+        assert!(rt.prompt_mut().unwrap().draft.is_none());
+        rt.screenshot(Ask).unwrap();
+        rt.screenshot(Review).unwrap();
+        rt.control_focus(other).unwrap();
+        rt.fail_next_repaint();
+        assert!(rt.screenshot(CopyAnswer).is_err());
+        assert!(!rt.scene.modal() && rt.prompt_mut().is_none());
+        rt.clear_repaint_failure();
+        assert!(rt.screenshot(Ask).unwrap());
+        rt.prompt_mut().unwrap().complete(b"draft");
+        rt.screenshot(Review).unwrap();
+        rt.protect_desktop().unwrap();
+        assert!(rt.prompt_mut().is_none());
+    }
+
+    #[test]
+    fn desktop_question_small_output_preserves_the_existing_clipboard() {
+        use ScreenshotAction::*;
+        let (_cleanup, mut rt, _events, source, _) = clipboard_fixture();
+        rt.enable_agent_capture();
+        rt.clipboard_writer(Some(crate::vm_bridge::start_clipboard_writer().unwrap()));
+        rt.set_application_id(
+            SurfaceKey {
+                client: 1,
+                object: 10,
+            },
+            "td-term",
+        )
+        .unwrap();
+        rt.screenshot(Ask).unwrap();
+        rt.prompt_mut().unwrap().complete(b"Draft");
+        rt.screenshot(Review).unwrap();
+        assert!(rt
+            .prompt_mut()
+            .unwrap()
+            .draft
+            .as_ref()
+            .unwrap()
+            .target
+            .is_some());
+        assert!(rt.screenshot(CopyAnswer).unwrap());
+        assert_eq!(rt.selection.as_ref().unwrap().identity, source);
+    }
+
+    #[test]
+    fn desktop_question_refuses_replaced_or_hidden_terminals_without_copying() {
+        use ScreenshotAction::*;
+        let (mut rt, _frames) = recorded(false);
+        rt.enable_agent_capture();
+        rt.clipboard_writer(Some(crate::vm_bridge::start_clipboard_writer().unwrap()));
+        let key = SurfaceKey {
+            client: 1,
+            object: 10,
+        };
+        rt.commit(key, surface([1, 2, 3, 0])).unwrap();
+        rt.scene.set_app_id(key, "td-term");
+        rt.screenshot(Ask).unwrap();
+        rt.prompt_mut().unwrap().complete(b"Draft");
+        rt.screenshot(Review).unwrap();
+        rt.register_surface(key);
+        assert!(rt.screenshot(CopyAnswer).unwrap());
+        assert!(rt
+            .prompt_mut()
+            .unwrap()
+            .draft
+            .as_ref()
+            .unwrap()
+            .target
+            .is_none());
+        rt.screenshot(Tab).unwrap();
+        assert!(rt
+            .prompt_mut()
+            .unwrap()
+            .draft
+            .as_ref()
+            .unwrap()
+            .target
+            .is_some());
+        rt.control_send(key, 2).unwrap();
+        for action in [CopyAnswer, Tab, CopyAnswer, Review] {
+            assert!(rt.screenshot(action).unwrap());
+        }
+        assert!(rt.selection.is_none());
+        assert!(rt.prompt_mut().unwrap().draft.is_none());
+        assert!(rt.keyboard_target().is_none());
+    }
+
+    #[test]
+    fn desktop_question_viewer_handoff_keeps_physical_lock_and_consumes_keys() {
+        use crate::desktop_wire::{Reply, Request};
+        let (mut rt, frames) = recorded(true);
+        let enrolled = login(&[1, 1, 7, 7, 7, 7]).current().unwrap();
+        rt.first_paint(Some(&enrolled), None).unwrap();
+        rt.enable_agent_capture();
+        rt.clipboard_writer(Some(crate::vm_bridge::start_clipboard_writer().unwrap()));
+        let term = SurfaceKey {
+            client: 1,
+            object: 10,
+        };
+        rt.commit(term, surface([1, 2, 3, 0])).unwrap();
+        rt.scene.set_app_id(term, "td-term");
+        rt.commit(
+            SurfaceKey {
+                client: 2,
+                object: 10,
+            },
+            surface([4, 5, 6, 0]),
+        )
+        .unwrap();
+        assert!(rt.attach_desktop());
+        let chord = |rt: &mut Runtime, codes: &[u16]| {
+            for (code, down) in codes
+                .iter()
+                .map(|c| (*c, true))
+                .chain(codes.iter().rev().map(|c| (*c, false)))
+            {
+                assert_eq!(
+                    rt.desktop_input(&DESKTOP_ALLOWANCE, Request::Key { code, down })
+                        .unwrap(),
+                    Reply::Applied
+                );
+            }
+        };
+        chord(&mut rt, &[65]);
+        chord(&mut rt, &[29, 25]);
+        assert_ne!(rt.prompt_mut().unwrap().question[0], 0);
+        rt.prompt_mut().unwrap().complete(b"test");
+        chord(&mut rt, &[29, 20]);
+        chord(&mut rt, &[31]);
+        chord(&mut rt, &[28]);
+        assert!(rt.viewer_asking() && rt.selection.is_none());
+        assert!(rt
+            .desktop_image()
+            .unwrap()
+            .unwrap()
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .contains(&[0x50, 0xe0, 0xff, 0]));
+        for (code, down) in [
+            (29, true),
+            (46, true),
+            (46, false),
+            (42, true),
+            (47, true),
+            (47, false),
+            (42, false),
+            (29, false),
+        ] {
+            assert_eq!(
+                rt.desktop_input(&DESKTOP_ALLOWANCE, Request::Key { code, down })
+                    .unwrap(),
+                Reply::Applied
+            );
+            assert!(rt.keyboard_snapshot().keys.is_empty());
+        }
+        assert!(!rt.viewer_asking());
+        assert_eq!(
+            rt.owned_selection.as_ref().unwrap().bytes.as_slice(),
+            b"tests"
+        );
+        assert_eq!(rt.keyboard_snapshot().focus, Some(term));
+        assert!(rt.keyboard_snapshot().keys.is_empty());
+        assert_eq!(rt.desktop.menu_keys, [0; 4]);
+        for down in [true, false] {
+            let codes = if down { [29, 42, 47] } else { [47, 42, 29] };
+            for code in codes {
+                assert_eq!(
+                    rt.desktop_input(&DESKTOP_ALLOWANCE, Request::Key { code, down })
+                        .unwrap(),
+                    Reply::Applied
+                );
+            }
+            assert_eq!(rt.keyboard_snapshot().keys.contains(&47), down);
+        }
+        // Roll from F8 into Escape before F8 is up.
+        chord(&mut rt, &[66, 1]);
+        assert!(rt.desktop.launcher.is_none());
+        assert_eq!(rt.desktop.menu_keys, [0; 4]);
+        assert_eq!(
+            frames.lock().unwrap().last(),
+            Some(&lock_surface(Some(&enrolled)))
+        );
+        rt.detach_desktop().unwrap();
     }
 
     #[test]
