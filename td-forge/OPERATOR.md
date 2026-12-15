@@ -53,7 +53,9 @@ conflicts or unsupported histories in the private review queue.
 The scheduler skips unchanged blockers. Use `prepare-queue` again
 to retry them immediately.
 
-For automatic checks, first provision a trusted program implementing
+Use [connected builders](#offer-capacity-from-your-own-machines) for
+a shared queue. If you prefer to dispatch directly from the forge,
+first provision a trusted program implementing
 the [check transport](DESIGN.md#check-transport). Set `bridge` to its
 absolute path. This checkout includes the forge side of that protocol.
 It does not provision a worker or include a production td-ready bridge.
@@ -79,41 +81,89 @@ stops the pass. Restarting skips running and failed attempts.
 
 ### Offer capacity from your own machines
 
-For a laptop or desktop, run the worker on that machine. Only the
-worker initiates connections. Use an authenticated, noninteractive
-transport that reaches this fixed command on the forge, with the
-repository, identity and suite supplied by the operator.
+Run the same outbound worker on every trusted machine. Start with
+one process per slot. The forge uses connected capacity only. Choose
+a higher number for machines to use first. Here the desktop gets up
+to two jobs before the laptop takes one. A VM can help if you start it.
 
 ```sh
-"$forge" serve-check "$repo" "$identity" "$suite"
+"$forge" set-builder "$repo" desktop 0 30 2
+"$forge" set-builder "$repo" laptop 0 20 1
+"$forge" set-builder "$repo" spare 0 10 1
+"$forge" builders "$repo"
 ```
 
-The example below assumes an SSH alias `forge-checks` configured
-for that endpoint. Set `runner` to the absolute path of the trusted
-local runner, `pause` to a path in a private local directory and
-`available` to a local executable that tests power and activity
-policy. Adjust the SSH path for the builder. Use `once` for a first
-trial and an interval in seconds under a supervisor.
+The first zero enrolls a machine. Record its name in the authenticated
+transport configuration on the forge. Give each machine access only
+to its own fixed command. For the laptop, configure this endpoint.
+
+```sh
+"$forge" serve-builder "$repo" laptop "$identity" "$suite"
+```
+
+The name, committer identity, repository and suite come from that
+configuration. Each machine must be trusted with private submissions
+and the ability to attest checks. Never expose transport access to the
+checkout. Use the same trusted runner and isolation rules as below.
+
+On the laptop, set `runner` to the absolute path of that local runner.
+Assuming the SSH alias `forge-checks` reaches the fixed command, run
+this long-lived process under a supervisor. Adjust the SSH path for
+the builder.
+
+```sh
+"$forge" work-checks "$suite" live -- "$runner" \
+    --connect /usr/bin/ssh -T -oBatchMode=yes forge-checks
+```
+
+A running worker offers a slot even on battery. Equal priorities
+rotate. If all slots are busy, drained or offline, the work waits.
+The worker reconnects after each successful exchange. Supervise
+transport deadlines and restart with backoff on errors. Check the
+logs before replacing any interrupted job. An idle disconnect frees
+its slot. A lost verdict can leave a job running in the log.
+
+Open **Builders** on the private review page to see current activity.
+Change priority or the slot limit and save that one machine. Set the
+limit to zero to drain it without interrupting checks. An edit from a
+stale page fails. Reload before trying again. On the CLI these commands
+show policy, live slots, the change history and a job's original
+assignment.
+
+```sh
+"$forge" builders "$repo"
+"$forge" builder-status "$repo"
+"$forge" builder-log "$repo" laptop
+"$forge" job-builder "$repo" "$job"
+```
+
+To drain from the CLI, use the current version from the second column
+of `builders`. The example assumes the original version and priority.
+
+```sh
+"$forge" set-builder "$repo" laptop 1 20 0
+```
+
+Keep all endpoints on the same private forge directory. Leave its
+empty `builder-*` lock files in place. Stop the endpoints before
+restoring a repository. Never copy live session state into a restore.
+
+### Standalone polling
+
+Use this separate mode for standalone checks. Standalone endpoints
+and `check-queue` bypass pool limits. Keep them off the automatic
+dispatch path when using priorities. Configure the transport to run
+`"$forge" serve-check "$repo" "$identity" "$suite"` on the forge.
 
 ```sh
 "$forge" work-checks "$suite" 30 --pause-file "$pause" --when "$available" \
-    -- "$runner" --connect /usr/bin/ssh -T -oBatchMode=yes forge-checks
+    -- "$runner" --connect /usr/bin/ssh -T -oBatchMode=yes forge-standalone
 ```
 
-Create the pause file to stop offering capacity and remove it to
-resume. The optional probe runs without arguments in an empty
-environment before connecting. Exit zero to accept work, one to
-skip a poll. Omit `--when` on an always-available host. There is no
-built-in power or desktop activity detector. Pausing does not
-cancel work in progress. Stop on errors and reconcile the logs
-for interrupted jobs. Use the supervisor to restart after outages.
-
-Each process offers one slot. The endpoint prepares pending
-submissions and assigns at most one job per poll. Use these polls
-instead of running a competing `check-queue` on the forge if you
-want only local capacity. The same worker can run on a dedicated
-build VM when needed. A running cloud worker competes for claims
-with all other workers. This command never provisions a VM.
+Use `once` in place of the polling interval for a single trial.
+Both flags are optional and take absolute local paths. An existing
+pause file skips a poll. Otherwise the probe runs without arguments
+in an empty environment. Exit zero to accept work or one to skip.
 
 ### Recover a check
 

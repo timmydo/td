@@ -1629,6 +1629,9 @@ Use it after a lost reply. For the actor on a browser decision, also consult
 A complete logical backup consists of the export and the pack directory
 selected by that export. The server can stay online during the copy.
 Keep the entire pair together and discard an unfinished backup.
+Builder policy, changes and assignments are part of the export.
+Empty builder lock files are local to the running endpoints and can
+be omitted from backup.
 
 ```sh
 mkdir -m 700 "$out/saved"
