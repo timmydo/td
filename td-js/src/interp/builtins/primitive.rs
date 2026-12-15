@@ -164,7 +164,7 @@ impl Engine {
     }
 
     /// thisNumberValue (§21.1.3.7.1).
-    fn this_number(&mut self, v: Value) -> X<f64> {
+    pub(super) fn this_number(&mut self, v: Value) -> X<f64> {
         if let Some(x) = v.as_number() {
             return Ok(x);
         }

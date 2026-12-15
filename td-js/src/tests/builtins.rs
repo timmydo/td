@@ -802,3 +802,27 @@ fn string_search_and_replacement() {
 ("print('a'.replace({get [Symbol.replace](){return function(s,x){return s+x}}},'b'),'aaa'.replaceAll('aa',''))","ab a\n"),
 ]);
 }
+
+/// §21.1.2–3. Exact decimal ties, subnormals and changes of notation.
+#[test]
+fn number_formatting_and_globals() {
+    cases(&[
+("print((2.5).toFixed(),(-2.5).toFixed(0),(1.005).toFixed(2),(0.125).toFixed(2),(-0.001).toFixed(2),(0.00002).toFixed(2))","3 -3 1.00 0.13 -0.00 0.00\n"),
+("print((9.999).toPrecision(3),(99.9).toPrecision(2),(0.000001).toPrecision(2),(0).toPrecision(3),Number.MIN_VALUE.toPrecision(3))","10.0 1.0e+2 0.0000010 0.00 4.94e-324\n"),
+("print((10).toExponential(),(1.25).toExponential(1),(9.99).toExponential(1),(1e21).toFixed(2),(1).toFixed(100).length)","1e+1 1.3e+0 1.0e+1 1e+21 102\n"),
+("print(Number.isNaN('x'),isNaN('x'),Number.isFinite(null),isFinite(null),Number.isInteger(1.5),Number.isSafeInteger(Number.MAX_SAFE_INTEGER+1),Number.EPSILON>0)","false true false true false false true\n"),
+("print(parseInt===Number.parseInt,parseFloat===Number.parseFloat,parseInt('  -0xFFz'),parseInt('zz!',36),parseInt('011',2),parseInt('9007199254740995'),1/parseInt('-0'),parseFloat('-.5e+2z'),parseFloat('1e-'),parseFloat('Infinity!'))","true true -255 1295 3 9007199254740996 -Infinity -50 1 Infinity\n"),
+]);
+}
+/// §21.3. Signed zeros, ties to positive infinity, variadic coercion.
+#[test]
+fn math_namespace() {
+    cases(&[
+("print(Math.hypot(Number.MAX_VALUE,Number.MAX_VALUE,NaN),Math.hypot(Infinity,NaN))","NaN Infinity\n"),
+("try{NaN.toFixed(-1)}catch(e){print(e.name)} print(NaN.toPrecision(-1),NaN.toExponential(-1),parseInt('1'+'0'.repeat(309)),parseInt('0x',16),parseInt('0x',10),parseInt('a',37))","RangeError\nNaN NaN Infinity NaN 0 NaN\n"),
+("print((1234567.1256).toLocaleString(),(-0).toLocaleString(),(1e-8).toLocaleString(),Infinity.toLocaleString())","1,234,567.126 -0 0 ∞\n"),
+("print(Math.round(-1.5),1/Math.round(-0.5),1/Math.min(0,-0),1/Math.max(-0,0),Math.min(),Math.max(),Math.hypot(3,4,12),Math.hypot(NaN,Infinity))","-1 -Infinity -Infinity Infinity Infinity -Infinity 13 Infinity\n"),
+("print(Math.pow(-1,Infinity),Math.cbrt(-8),Math.log2(1024),Math.acos(-1)===Math.PI,Math.atanh(1),Math.sin(0),Math.exp(0),Math.fround(16777217),Math.clz32(0),Math.imul(-2,3))","NaN -2 10 true Infinity 0 1 16777216 32 -6\n"),
+("var x=Math.random();print(x>=0,x<1,x!==Math.random(),Object.prototype.toString.call(Math)); print(Math.max(NaN,{valueOf(){print('called');return 42}}))","true true true [object Math]\ncalled\nNaN\n"),
+]);
+}

@@ -12,6 +12,7 @@ use td_alloc::Budget;
 pub(crate) struct TestHost {
     pub out: String,
     pub clock: u64,
+    pub random: u64,
     pub deadline: Option<u64>,
     pub cancel: bool,
     /// Cancel once this many lines have been printed.
@@ -19,6 +20,13 @@ pub(crate) struct TestHost {
 }
 
 impl Host for TestHost {
+    fn random_u64(&mut self) -> u64 {
+        self.random = self
+            .random
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        self.random
+    }
     fn print(&mut self, text: StrView<'_>) {
         self.out
             .extend(char::decode_utf16(text.units()).map(|c| c.unwrap_or('\u{FFFD}')));

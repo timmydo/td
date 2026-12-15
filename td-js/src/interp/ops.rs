@@ -457,7 +457,7 @@ impl Engine {
 
 /// Number::exponentiate (§6.1.6.1.3): IEEE 754's `pow` but where the
 /// language departs from it, a NaN exponent and ±1 to an infinity.
-fn exponentiate(base: f64, exponent: f64) -> f64 {
+pub(super) fn exponentiate(base: f64, exponent: f64) -> f64 {
     if exponent.is_nan() {
         return f64::NAN;
     }

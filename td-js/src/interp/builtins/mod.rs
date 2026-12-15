@@ -7,6 +7,7 @@
 mod array;
 mod error;
 mod function;
+mod numeric;
 mod object;
 mod primitive;
 mod string;

@@ -54,6 +54,22 @@ const PROTO_METHODS: &[(I, K, Native)] = &[
         K::Str("localeCompare"),
         Native::StringLocaleCompare,
     ),
+    (
+        I::NumberProto,
+        K::Str("toLocaleString"),
+        Native::NumberLocale,
+    ),
+    (I::NumberProto, K::Str("toFixed"), Native::NumberToFixed),
+    (
+        I::NumberProto,
+        K::Str("toPrecision"),
+        Native::NumberToPrecision,
+    ),
+    (
+        I::NumberProto,
+        K::Str("toExponential"),
+        Native::NumberToExponential,
+    ),
     (I::StringProto, K::Str("at"), Native::StringAt),
     (I::StringProto, K::Str("charAt"), Native::StringCharAt),
     (
@@ -219,6 +235,12 @@ const PROTO_METHODS: &[(I, K, Native)] = &[
 ];
 
 const STATIC_METHODS: &[(&str, &str, Native)] = &[
+    ("Number", "isFinite", Native::NumberIsFinite),
+    ("Number", "isInteger", Native::NumberIsInteger),
+    ("Number", "isNaN", Native::NumberIsNaN),
+    ("Number", "isSafeInteger", Native::NumberIsSafeInteger),
+    ("Number", "parseFloat", Native::NumberParseFloat),
+    ("Number", "parseInt", Native::NumberParseInt),
     ("String", "fromCharCode", Native::StringFromCharCode),
     ("String", "fromCodePoint", Native::StringFromCodePoint),
     ("String", "raw", Native::StringRaw),
@@ -440,6 +462,7 @@ impl Engine {
             let key = self.key(K::Str(name))?;
             self.put_native(target, key, native, METHOD)?;
         }
+        self.numeric_globals(global)?;
         if self.options.print {
             let key = self.key(K::Str("print"))?;
             self.put_native(global, key, Native::Print, METHOD)?;
@@ -507,6 +530,118 @@ impl Engine {
         let key = self.key(K::Sym(I::SymHasInstance))?;
         self.put_native(function_proto, key, Native::FunctionHasInstance, 0)?;
         Ok(())
+    }
+
+    fn numeric_globals(&mut self, global: ObjRef) -> X<()> {
+        use core::f64::consts::*;
+        let key = self.key(K::Str("Number"))?;
+        let number = self
+            .heap
+            .get_own(global, key)?
+            .and_then(|p| p.0.object())
+            .ok_or_else(super::fault)?;
+        for (name, x) in [
+            ("EPSILON", f64::EPSILON),
+            ("MAX_VALUE", f64::MAX),
+            ("MIN_VALUE", f64::from_bits(1)),
+            ("MAX_SAFE_INTEGER", 9007199254740991.0),
+            ("MIN_SAFE_INTEGER", -9007199254740991.0),
+            ("POSITIVE_INFINITY", f64::INFINITY),
+            ("NEGATIVE_INFINITY", f64::NEG_INFINITY),
+            ("NaN", f64::NAN),
+        ] {
+            let key = self.key(K::Str(name))?;
+            self.heap
+                .define_own(number, key, Value::number(x), Attrs::new(0))?;
+        }
+        for name in ["parseInt", "parseFloat"] {
+            let key = self.key(K::Str(name))?;
+            let func = self.heap.get_own(number, key)?.ok_or_else(super::fault)?.0;
+            self.heap
+                .define_own(global, key, func, Attrs::new(METHOD))?;
+        }
+        for (name, native) in [
+            ("isNaN", Native::GlobalIsNaN),
+            ("isFinite", Native::GlobalIsFinite),
+        ] {
+            let key = self.key(K::Str(name))?;
+            self.put_native(global, key, native, METHOD)?;
+        }
+        let math = self.namespace(global, "Math")?;
+        for (name, x) in [
+            ("E", E),
+            ("LN10", LN_10),
+            ("LN2", LN_2),
+            ("LOG2E", LOG2_E),
+            ("LOG10E", LOG10_E),
+            ("PI", PI),
+            ("SQRT1_2", FRAC_1_SQRT_2),
+            ("SQRT2", SQRT_2),
+        ] {
+            let key = self.key(K::Str(name))?;
+            self.heap
+                .define_own(math, key, Value::number(x), Attrs::new(0))?;
+        }
+        for (name, native) in [
+            ("abs", Native::MathAbs),
+            ("acos", Native::MathAcos),
+            ("acosh", Native::MathAcosh),
+            ("asin", Native::MathAsin),
+            ("asinh", Native::MathAsinh),
+            ("atan", Native::MathAtan),
+            ("atanh", Native::MathAtanh),
+            ("atan2", Native::MathAtan2),
+            ("cbrt", Native::MathCbrt),
+            ("ceil", Native::MathCeil),
+            ("clz32", Native::MathClz32),
+            ("cos", Native::MathCos),
+            ("cosh", Native::MathCosh),
+            ("exp", Native::MathExp),
+            ("expm1", Native::MathExpm1),
+            ("floor", Native::MathFloor),
+            ("fround", Native::MathFround),
+            ("hypot", Native::MathHypot),
+            ("imul", Native::MathImul),
+            ("log", Native::MathLog),
+            ("log1p", Native::MathLog1p),
+            ("log10", Native::MathLog10),
+            ("log2", Native::MathLog2),
+            ("max", Native::MathMax),
+            ("min", Native::MathMin),
+            ("pow", Native::MathPow),
+            ("random", Native::MathRandom),
+            ("round", Native::MathRound),
+            ("sign", Native::MathSign),
+            ("sin", Native::MathSin),
+            ("sinh", Native::MathSinh),
+            ("sqrt", Native::MathSqrt),
+            ("tan", Native::MathTan),
+            ("tanh", Native::MathTanh),
+            ("trunc", Native::MathTrunc),
+        ] {
+            let key = self.key(K::Str(name))?;
+            self.put_native(math, key, native, METHOD)?;
+        }
+        Ok(())
+    }
+
+    fn namespace(&mut self, global: ObjRef, name: &'static str) -> X<ObjRef> {
+        self.rooted(|e| {
+            let key = e.heap.intern_str(name)?;
+            e.tpush(key.into())?;
+            let obj = e.heap.alloc_object(Some(e.intr_obj(I::ObjectProto)?))?;
+            e.heap.define_own(
+                global,
+                PropertyKey::String(key),
+                obj.into(),
+                Attrs::new(METHOD),
+            )?;
+            let tag = e.key(K::Sym(I::SymToStringTag))?;
+            e.heap
+                .define_own(obj, tag, key.into(), Attrs::new(Attrs::CONFIGURABLE))?;
+
+            Ok(obj)
+        })
     }
 
     /// `Symbol.iterator` and the other well-known symbols (§20.4.2).

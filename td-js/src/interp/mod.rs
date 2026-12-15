@@ -58,9 +58,11 @@ pub const FUEL_CALL: i64 = 16;
 pub const FUEL_BACK_EDGE: i64 = 4;
 
 /// What td-js asks of its host (td-js/DESIGN.md, "The host"). The job
-/// queues, module loading, wall clock and random bits join with the
+/// queues, module loading and wall clock join with the
 /// stages that need them.
 pub trait Host {
+    /// Uniform bits for Math.random, independent of the hash key.
+    fn random_u64(&mut self) -> u64;
     /// The test runner's `print` and the console: one line.
     fn print(&mut self, text: StrView<'_>);
     /// The monotonic clock, in the host's own unit.

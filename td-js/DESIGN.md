@@ -710,6 +710,13 @@ As built:
   merge. Flattening uses an explicit stack bounded by `MAX_FRAMES`.
   A recursive join of an active receiver contributes an empty string.
   Iterable inputs to `from` and the iterator methods come with iterators.
+- **Number** (§21.1) also has its constants, predicates, formatting
+  methods and `parseInt` and `parseFloat`, the same functions as the
+  globals. The global `isNaN` and `isFinite` coerce their arguments.
+  Formatting rounds once from the exact finite decimal expansion,
+  using at most 768 significant digits in fixed storage.
+- **Math** (§21.3): constants and functions, including `random` from
+  the top 53 bits of a fresh host word, separate from the hash key.
 - **String** (§22.1): `fromCharCode`, `fromCodePoint`, `raw`, indexed
   access and UTF-16 well-formedness, concatenation, padding, repetition,
   trimming, slicing (including Annex B's `substr`), literal searches,
@@ -733,10 +740,7 @@ To come, each with its stage: the `Function` constructor and `eval`
 (with `eval` in the core subset; until then `Function(...)` throws a
 SyntaxError saying so); a closure's source text from
 `Function.prototype.toString`, which until then gives the built-in form
-with the closure's name; Number's statics and
-`toFixed`, `toPrecision` and `toExponential`; the global `parseInt`,
-`parseFloat`, `isNaN` and `isFinite`; Math, with td-math's gaps filled
-under td-math/DESIGN.md; JSON; `Object.fromEntries` and `groupBy`, and
+with the closure's name; JSON; `Object.fromEntries` and `groupBy`, and
 the iterators (`keys`, `values`, `entries` and `@@iterator` on arrays,
 strings and arguments), which come with the rest of the language's
 iterators; mapped arguments (§10.4.4.7) with the rest of the language;
@@ -899,7 +903,7 @@ td-js asks nothing of the system; its host trait supplies:
 td-js-web is that host for a page, and td-web, in turn, is td-js-web's
 ("Web bindings"); td-js's own test runner is another ("Testing").
 
-As built, the trait has the print sink, the monotonic clock, the
+As built, the trait has the print sink, random bits, the monotonic clock, the
 deadline on it and the cancel flag; an engine takes its hash key when
 it is made, from the host's random bits. A task is a script run with
 some fuel: it ends normally (its completion value the engine's result),
@@ -909,7 +913,7 @@ that never parsed or compiled throwing its SyntaxError), suspended
 meanwhile), or terminated: out of memory, an engine fault, past the
 deadline or cancelled. After out of memory or a fault the engine
 refuses every later task; after a deadline or a cancel it runs the
-next. The wall clock, the random generator, the job queues and module
+next. The wall clock, the job queues and module
 loading join with the stages that use them.
 
 ## Regular expressions
