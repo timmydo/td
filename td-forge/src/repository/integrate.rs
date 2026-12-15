@@ -66,6 +66,27 @@ fn apply(db: &mut Db<'_>, name: &str, args: &[Arg<'_>]) -> Result<(), Failure> {
     Ok(())
 }
 
+fn program_args(
+    mut args: impl Iterator<Item = OsString>,
+    mut visit: impl FnMut(OsString) -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    if args.next().as_deref() != Some(std::ffi::OsStr::new("--")) {
+        return Err(Failure::Usage);
+    }
+    let mut count = 0;
+    for arg in args {
+        if count >= 32 || arg.len() > 1024 || (count == 0 && !Path::new(&arg).is_absolute()) {
+            return Err(Failure::Usage);
+        }
+        visit(arg)?;
+        count += 1;
+    }
+    if count == 0 {
+        return Err(Failure::Usage);
+    }
+    Ok(())
+}
+
 fn arg(s: &std::ffi::OsStr) -> Result<&str, Failure> {
     s.to_str().ok_or(Failure::Usage)
 }
@@ -110,7 +131,7 @@ pub(crate) fn run(
     }
     if matches!(
         command,
-        "retry-check" | "claim-check" | "complete-check" | "job-log"
+        "run-check" | "retry-check" | "claim-check" | "complete-check" | "job-log"
     ) {
         return jobs::run(admission, command, path, args, out);
     }

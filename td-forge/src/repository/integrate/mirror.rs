@@ -3,27 +3,16 @@ use super::*;
 mod send;
 
 fn transport(
-    mut args: impl Iterator<Item = OsString>,
+    args: impl Iterator<Item = OsString>,
     mut save: impl FnMut(OsString) -> Result<(), Failure>,
 ) -> Result<[u8; 32], Failure> {
-    if args.next().as_deref() != Some(std::ffi::OsStr::new("--")) {
-        return Err(Failure::Usage);
-    }
     let mut digest = Sha256::new();
     digest.update(b"td-forge receive-pack argv v1\0");
-    let mut count = 0;
-    for arg in args {
-        if count >= 32 || arg.len() > 1024 || (count == 0 && !Path::new(&arg).is_absolute()) {
-            return Err(Failure::Usage);
-        }
+    program_args(args, |arg| {
         digest.update(&(arg.len() as u32).to_be_bytes());
         digest.update(arg.as_encoded_bytes());
-        save(arg)?;
-        count += 1;
-    }
-    if count == 0 {
-        return Err(Failure::Usage);
-    }
+        save(arg)
+    })?;
     Ok(digest.finalize())
 }
 

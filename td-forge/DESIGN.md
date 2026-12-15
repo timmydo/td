@@ -896,6 +896,41 @@ A previous full job can belong to a displaced ticket only when the
 current ticket uses exactly the same check key. A result check is
 always ticket-specific. A late completion loses to a committed retry.
 
+### Check transport
+
+`run-check REPO SUITE [TICKET JOB running|fail] -- PROGRAM [ARG ...]`
+claims one job or performs an explicit retry. Resolve the candidate's
+two pinned inputs and materialize the verified incremental bundle
+under the allocation budget before committing the claim. A local
+failure at this point leaves no running job. If no new work is
+available, exit successfully without output or a child. After claiming,
+launch the fixed trusted operator program directly with an empty
+environment, working directory `/` and stderr discarded. Apply the
+same argument size and absolute program path limits as for mirrors.
+No repository value appears in the command line. Use a trusted
+supervisor to bound the whole process group including descendants.
+The synchronous exchange has no built-in timeout.
+
+The program is a trusted bridge to an isolated worker. It runs with
+operator privileges. It must never build or execute submitted code
+itself. Supply the job line from `claim-check` followed immediately
+by the incremental `candidate-bundle` on stdin. The bridge must read
+to EOF before replying. Verify the suite and job, obtain trusted
+base history through AGAINST, validate the bundle and check the
+result commit and tree in isolation. Verify any prior report against
+the full attempt and digest. Preserve the reports independently of
+the disposable worktree. Authenticate worker replies and verify the
+result against these exact inputs before returning the digest.
+Never forward untrusted build stdout as the bridge response.
+
+Return exactly `JOB pass|fail EVIDENCE` with one ASCII space between
+fields and one final LF, then EOF and exit zero. Record the verdict
+only after a complete exchange. Print the same line after recording
+it. An actual failed check is a successful delivery. Transport errors
+leave the attempt running. Inspect the logs before explicit recovery,
+including after a missing or uncertain response. Keep the forge and
+its sockets, publish keys and other submissions away from the worker.
+
 ### Approval
 
 `candidate-status REPO TICKET` reads one snapshot and prints
@@ -1641,8 +1676,8 @@ forge. The operator retains and verifies two separate reports.
    under CONTEXT before proceeding, displacing the previous pass.
 
 Only approve with both passing reports in hand. This is an operator
-attestation. The forge does not launch td, interpret trailers or
-authenticate a worker. Do not grant a worker the forge database role.
+attestation. The forge can invoke the operator's check transport. It does not
+launch td, interpret trailers or authenticate a worker itself. Do not grant a worker the forge database role.
 The standalone server has no dependency on the builder.
 
 - Preserve the existing branch-as-submission workflow and per-commit

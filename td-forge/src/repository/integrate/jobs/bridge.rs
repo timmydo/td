@@ -1,0 +1,155 @@
+//! A fixed trusted transport consumes the entire request before responding.
+use super::*;
+use std::process::{Command, Stdio};
+
+struct Report {
+    verdict: &'static str,
+    evidence: [u8; 32],
+}
+
+fn read(mut input: impl Read, id: Id) -> Option<Report> {
+    let mut bytes = [0; 135];
+    input.read_exact(&mut bytes).ok()?;
+    crate::require_eof(input).ok()?;
+    let line = std::str::from_utf8(&bytes).ok()?.strip_suffix('\n')?;
+    let (job, tail) = line.split_once(' ')?;
+    if Id::from_hex(Format::Sha256, job) != Some(id) {
+        return None;
+    }
+    let (state, digest) = tail.split_once(' ')?;
+    let verdict = match state {
+        "pass" => "pass",
+        "fail" => "fail",
+        _ => return None,
+    };
+    Some(Report {
+        verdict,
+        evidence: checks::digest(digest).ok()?,
+    })
+}
+
+struct Bundle<'a, A> {
+    admission: &'a A,
+    data: Vec<u8>,
+    refused: bool,
+}
+
+impl<A: Reservations> Write for Bundle<'_, A> {
+    fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+        td_alloc::extend_from_slice_in(self.admission, &mut self.data, input).map_err(|_| {
+            self.refused = true;
+            io::Error::from(io::ErrorKind::OutOfMemory)
+        })?;
+        Ok(input.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(super) fn prepare(
+    admission: &impl Reservations,
+    ticket: Ticket,
+    selected: Selected,
+) -> Result<Vec<u8>, Failure> {
+    let mut bundle = Bundle {
+        admission,
+        data: Vec::new(),
+        refused: false,
+    };
+    let result = ticket.inspect(admission, selected, "candidate-bundle", &mut bundle);
+    if bundle.refused {
+        return Err(refs::Error::Allocation.into());
+    }
+    result?;
+    Ok(bundle.data)
+}
+
+pub(super) fn dispatch(
+    path: &Path,
+    program: &[OsString],
+    job: Job<'_>,
+    bundle: Vec<u8>,
+    mut out: impl Write,
+) -> Result<(), Failure> {
+    let id = Id::Sha256(job.id);
+    let failure = || Failure::CheckTransport(id);
+    let (bin, args) = program.split_first().ok_or_else(failure)?;
+    let mut child = Command::new(bin)
+        .args(args)
+        .env_clear()
+        .current_dir("/")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| failure())?;
+    let result = (|| {
+        let mut stream = child.stdin.take()?;
+        job.write(&mut stream).ok()?;
+        stream.write_all(&bundle).ok()?;
+        drop(stream);
+        drop(bundle);
+        read(child.stdout.take()?, id)
+    })();
+    if result.is_none() {
+        let _ = child.kill();
+    }
+    if !child.wait().map_err(|_| failure())?.success() {
+        return Err(failure());
+    }
+    let report = result.ok_or_else(failure)?;
+    finish(path, &job.id, report.verdict, &report.evidence).inspect_err(|_| {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "td-forge: could not confirm job {id}, inspect job-log"
+        );
+    })?;
+    writeln!(
+        out,
+        "{id} {} {}",
+        report.verdict,
+        Id::Sha256(report.evidence)
+    )
+    .and_then(|_| out.flush())
+    .map_err(|e| Failure::CheckDelivered(id, e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn exact_report() {
+        let id = Id::Sha256([0xab; 32]);
+        let proof = "cd".repeat(32);
+        let line = format!("{id} pass {proof}\n");
+        assert!(read(line.as_bytes(), id).is_some());
+        assert!(read(line.as_bytes(), Id::Sha256([1; 32])).is_none());
+        for bad in [
+            line.replace("ab", "AB"),
+            line.replace("cd", "CD"),
+            line.replace("cd", "00"),
+            line.replace("pass", "none"),
+            line.replace('\n', "\r\n"),
+            line.trim_end().to_owned(),
+            format!("{line}x"),
+        ] {
+            assert!(read(bad.as_bytes(), id).is_none());
+        }
+    }
+
+    #[test]
+    fn fixed_program_limits() {
+        let valid =
+            |args: &[&str]| program_args(args.iter().map(OsString::from), |_| Ok(())).is_ok();
+        assert!(!valid(&["/prog"]));
+        assert!(!valid(&["--", "prog"]));
+        assert!(valid(&["--", "/prog", &"x".repeat(1024)]));
+        assert!(!valid(&["--", "/prog", &"x".repeat(1025)]));
+        let mut args = vec!["/prog"; 33];
+        args.insert(0, "--");
+        assert!(!valid(&args));
+        args.pop();
+        assert!(valid(&args));
+    }
+}

@@ -1,5 +1,6 @@
 //! Only the trusted operator can claim or attest check work.
 use super::*;
+mod bridge;
 
 struct Retry {
     ticket: [u8; 32],
@@ -117,7 +118,8 @@ fn claim(
     path: &Path,
     suite: &[u8; 32],
     retry: Option<&Retry>,
-    dispatch: impl FnOnce(Job<'_>) -> Result<(), Failure>,
+    program: Option<&[OsString]>,
+    out: impl Write,
 ) -> Result<(), Failure> {
     let queue = queue::select(admission, path, retry.map(|r| &r.ticket))?;
     if &queue.policy.suite != suite {
@@ -167,8 +169,24 @@ fn claim(
             prepared,
             prerequisite,
         };
+        let input = if let Some(program) = program {
+            match Ticket::load(admission, path, &prepared.ticket, |_, _, _, _| Ok(())) {
+                Ok((ticket, selected, ())) => {
+                    Some((program, bridge::prepare(admission, ticket, selected)?))
+                }
+                Err(Failure::Refs(refs::Error::Stale)) => continue,
+                Err(e) => return Err(e),
+            }
+        } else {
+            None
+        };
         match job.start(path) {
-            Ok(()) => return dispatch(job),
+            Ok(()) => {
+                return match input {
+                    Some((program, bundle)) => bridge::dispatch(path, program, job, bundle, out),
+                    None => job.write(out).map_err(Failure::CheckStarted),
+                }
+            }
             Err(Failure::Refs(refs::Error::Stale)) => continue,
             Err(e) => return Err(e),
         }
@@ -250,29 +268,36 @@ pub(super) fn run(
     out: impl Write,
 ) -> Result<(), Failure> {
     let first = args.next().ok_or(Failure::Usage)?;
-    if command == "retry-check" {
-        let (Some(ticket), Some(job), Some(state), None) =
-            (args.next(), args.next(), args.next(), args.next())
-        else {
-            return Err(Failure::Usage);
+    if matches!(command, "run-check" | "claim-check" | "retry-check") {
+        let suite = checks::digest(arg(&first)?)?;
+        let mut args = args.peekable();
+        let retry = if command == "retry-check"
+            || (command == "run-check" && args.peek().is_some_and(|a| a != "--"))
+        {
+            let (Some(ticket), Some(job), Some(state)) = (args.next(), args.next(), args.next())
+            else {
+                return Err(Failure::Usage);
+            };
+            Some(Retry::parse(arg(&ticket)?, arg(&job)?, arg(&state)?)?)
+        } else {
+            None
         };
-        let retry = Retry::parse(arg(&ticket)?, arg(&job)?, arg(&state)?)?;
-        return claim(
-            admission,
-            path,
-            &checks::digest(arg(&first)?)?,
-            Some(&retry),
-            |job| job.write(out).map_err(Failure::CheckStarted),
-        );
+        let mut argv = Vec::new();
+        let program = if command == "run-check" {
+            program_args(args, |a| {
+                td_alloc::push_in(admission, &mut argv, a)
+                    .map_err(|_| refs::Error::Allocation.into())
+            })?;
+            Some(argv.as_slice())
+        } else {
+            if args.next().is_some() {
+                return Err(Failure::Usage);
+            }
+            None
+        };
+        return claim(admission, path, &suite, retry.as_ref(), program, out);
     }
     match (command, args.next(), args.next(), args.next()) {
-        ("claim-check", None, None, None) => claim(
-            admission,
-            path,
-            &checks::digest(arg(&first)?)?,
-            None,
-            |job| job.write(out).map_err(Failure::CheckStarted),
-        ),
         ("complete-check", Some(verdict), Some(proof), None) => finish(
             path,
             &checks::digest(arg(&first)?)?,

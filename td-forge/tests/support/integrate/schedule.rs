@@ -559,3 +559,145 @@ fn split_job_cannot_retry_against_a_new_ticket() {
     f.reject(&["retry-check", "repo", SUITE, &new.ticket, &old, "running"]);
     f.run(&["complete-check", "repo", &current, "pass", EVIDENCE]);
 }
+
+fn bridge(dir: &Path) -> String {
+    let bin = dir.join("check-bridge");
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/check_bridge.rs");
+    assert!(Command::new("rustc")
+        .args(["--edition=2021", "-C", "linker-features=-lld"])
+        .arg(src)
+        .arg("-o")
+        .arg(&bin)
+        .status()
+        .unwrap()
+        .success());
+    bin.to_str().unwrap().to_owned()
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn dispatch_binds_the_exact_bundle_and_verdict() {
+    let (f, base) = start("sha256", "split");
+    let bin = bridge(f.scratch.path());
+    let dir = f.scratch.path().to_str().unwrap();
+    let run = [
+        "run-check",
+        "repo",
+        SUITE,
+        "--",
+        &bin,
+        dir,
+        "pass",
+        EVIDENCE,
+    ];
+    assert_eq!(f.run(&run), "");
+    assert!(!f.scratch.join("bridge.job").exists());
+    let tip = f.submit("one");
+    let pin = format!("3:{tip}");
+    let p = prepare(&f, &pin, &base, &tip, "0");
+    f.reject(&["run-check", "repo", SUITE, "--", "relative"]);
+    f.reject(&["run-check", "repo", SUITE, "--"]);
+    let expected = f
+        .command(&["candidate-bundle", "repo", &p.ticket])
+        .output()
+        .unwrap();
+    assert!(expected.status.success());
+    for kind in ["full", "record"] {
+        let line = f.run(&run);
+        let sent = fs::read_to_string(f.scratch.join("bridge.job")).unwrap();
+        let id = sent.split_ascii_whitespace().next().unwrap();
+        assert!(sent.contains(&format!(" {kind} {} ", p.ticket)));
+        assert_eq!(line, format!("{id} pass {EVIDENCE}\n"));
+        assert_eq!(
+            fs::read(f.scratch.join("bridge.bundle")).unwrap(),
+            expected.stdout
+        );
+        f.git(&["bundle", "verify", "bridge.bundle"]);
+    }
+    assert!(p.status(&f).starts_with("pass "));
+    assert_eq!(f.run(&run), "");
+    f.reject(&p.land());
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn transport_errors_leave_recoverable_attempts() {
+    let (f, base) = start("sha1", "candidate");
+    let bin = bridge(f.scratch.path());
+    let dir = f.scratch.path().to_str().unwrap();
+    let tip = f.submit("one");
+    let pin = format!("3:{tip}");
+    let p = prepare(&f, &pin, &base, &tip, "0");
+    let mut old = String::new();
+    for mode in ["wrong", "extra", "exit", "short", "long", "oops", "fail"] {
+        let mut args = vec!["run-check", "repo", SUITE];
+        if !old.is_empty() {
+            args.extend([p.ticket.as_str(), old.as_str(), "running"]);
+        }
+        args.extend(["--", &bin, dir, mode, EVIDENCE]);
+        if mode == "fail" {
+            assert!(f.run(&args).contains(" fail "));
+            assert!(p.status(&f).starts_with("fail "));
+            break;
+        }
+        if !old.is_empty() {
+            fs::remove_file(f.scratch.join("bridge.job")).unwrap();
+        }
+        f.reject(&args);
+        assert!(p.status(&f).starts_with("running "));
+        let next = fs::read_to_string(f.scratch.join("bridge.job"))
+            .unwrap()
+            .split_ascii_whitespace()
+            .next()
+            .unwrap()
+            .to_owned();
+        assert_ne!(old, next);
+        old = next;
+    }
+    let sent = fs::read_to_string(f.scratch.join("bridge.job")).unwrap();
+    let failed = sent.split_ascii_whitespace().next().unwrap();
+    assert_ne!(failed, old);
+    check_full(
+        &f.db,
+        f.scratch.path(),
+        &[
+            "run-check",
+            "repo",
+            SUITE,
+            &p.ticket,
+            failed,
+            "fail",
+            "--",
+            &bin,
+            dir,
+            "pass",
+            EVIDENCE,
+        ],
+    );
+    assert!(p.status(&f).starts_with("pass "));
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn local_bundle_failure_precedes_claim_and_spawn() {
+    let (f, base) = start("sha1", "candidate");
+    let tip = f.submit("one");
+    let pin = format!("3:{tip}");
+    let p = prepare(&f, &pin, &base, &tip, "0");
+    let root = f.scratch.path();
+    let log = ["job-log", "repo", TOPIC, &pin, &p.context];
+    let missing = root.join("missing");
+    let args = ["run-check", "repo", SUITE, "--", missing.to_str().unwrap()];
+    let saved = packs(root);
+    assert!(!saved.is_empty());
+    for (i, path) in saved.iter().enumerate() {
+        fs::rename(path, root.join(format!("retained{i}"))).unwrap();
+    }
+    f.reject(&args);
+    assert!(f.run(&log).is_empty());
+    for (i, path) in saved.iter().enumerate() {
+        fs::rename(root.join(format!("retained{i}")), path).unwrap();
+    }
+    f.reject(&args);
+    assert!(f.run(&log).ends_with(" full running -\n"));
+}
