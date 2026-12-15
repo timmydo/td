@@ -96,6 +96,8 @@ pub(super) fn run(
             }
         } else if let Some(id) = query.strip_prefix("history=") {
             history::show(&mut page, path, &checks::digest(id)?)?;
+        } else if let Some(after) = query.strip_prefix("mirrors=") {
+            destinations(&mut page, path, after)?;
         } else if query.is_empty() {
             inbox(&mut page, path)?;
         } else {
@@ -176,7 +178,7 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path) -> Result<(), Fail
             Failure::Refs(refs::Error::Stale) => Failure::Io(invalid()),
             other => other,
         })?;
-    page.text("<h1>Review queue</h1>")?;
+    page.text("<h1>Review queue</h1><p><a href=\"?mirrors=\">Publication status</a></p>")?;
     page.markup(format_args!(
         "<p>Main &middot; <code>{}</code></p>",
         queue.main
@@ -348,5 +350,62 @@ fn detail(
     }
     diff::render(page, &ticket, selected, Id::Sha256(*token), None)?;
     actions::buttons(page, token, ticket.result, state, &checks)?;
+    Ok(())
+}
+
+fn destinations(
+    page: &mut Page<'_, impl Reservations>,
+    path: &Path,
+    after: &str,
+) -> Result<(), Failure> {
+    let entries = mirror::page(page.admission, path, after, true)?;
+    page.text(
+        "<h1>Publication status</h1><p>Recorded progress for main. No live remote queries.</p>",
+    )?;
+    if !after.is_empty() {
+        page.text("<p><a href=\"?mirrors=\">First page</a></p>")?;
+    }
+    if entries.is_empty() {
+        page.text(if after.is_empty() {
+            "<p>No destinations registered.</p>"
+        } else {
+            "<p>No further destinations.</p>"
+        })?;
+    }
+    for (name, mirror) in &entries {
+        let status = match mirror.state() {
+            "pending" => "Pending",
+            "current" => "Current",
+            "sending" => "Sending",
+            "retry" => "Retry needed",
+            "diverged" => "Diverged",
+            "restore" => "Restore reconciliation needed",
+            _ => return Err(invalid().into()),
+        };
+        page.text("<h2>")?;
+        page.escape(name.as_bytes(), false)?;
+        page.markup(format_args!(
+            "</h2><p><strong>{status}</strong> &middot; Attempt {}</p>",
+            mirror.attempt
+        ))?;
+        if mirror.confirmed == 0 {
+            page.text("<p>No confirmed landing.</p>")?;
+        } else {
+            let id = mirror.expected.ok_or_else(invalid)?;
+            page.markup(format_args!(
+                "<p>Last confirmed generation {}<br><code>{id}</code></p>",
+                mirror.confirmed
+            ))?;
+        }
+        if let Some(next) = &mirror.next {
+            page.markup(format_args!("<p><a href=\"?history={}\">Next landing &middot; Generation {}</a><br><code>{}</code></p>",Id::Sha256(next.ticket),next.generation,next.result))?;
+        }
+    }
+    if entries.len() == 32 {
+        let (name, _) = entries.last().ok_or_else(invalid)?;
+        page.markup(format_args!(
+            "<p><a href=\"?mirrors={name}\">Next page</a></p>"
+        ))?;
+    }
     Ok(())
 }

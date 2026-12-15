@@ -349,6 +349,7 @@ fn reconcile_an_already_published_ref_and_refuse_divergence() {
         &receiver(),
         "other",
     ]);
+    assert!(review::view(&f, "mirrors=").contains("Diverged"));
     assert_eq!(
         git(&f.scratch.join("other"), &["rev-parse", MAIN]).trim_end(),
         later
@@ -512,6 +513,7 @@ fn stale_completion_cannot_advance_or_replace_a_retry() {
     let log = ["mirror-log", "repo", "peer"];
     let (child, row) = held_transfer(&f, publish("0"));
     let binding = row.split_whitespace().last().unwrap();
+    assert!(review::view(&f, "mirrors=").contains("Sending"));
     assert_eq!(
         row,
         format!("peer sending 0 - 4 {} {} 1 {binding}\n", p.ticket, p.tip)
@@ -901,6 +903,16 @@ fn overview_pages_pin_each_mirror_status() {
     let page = f.run(&first);
     assert!(page.starts_with("m00 current 4 "));
     assert!(page.lines().nth(1).unwrap().starts_with("m01 pending 0 "));
+    let html = review::view(&f, "mirrors=");
+    assert!(html.contains("?mirrors=m31") && !html.contains("m32"));
+    let later = review::view(&f, "mirrors=m31");
+    assert!(
+        later.contains("m32")
+            && later.contains("m33")
+            && !later.contains("m31")
+            && !later.contains("Next page")
+    );
+    assert!(review::view(&f, "mirrors=m33").contains("No further"));
     let rest = f.run(&["mirrors", "repo", "m31"]);
     assert_eq!(page.lines().count(), 32);
     assert_eq!(rest.lines().count(), 2);
@@ -928,5 +940,61 @@ fn overview_pages_pin_each_mirror_status() {
                 .trim_end()
         );
         assert!(tokens.insert(row.split_whitespace().nth(9).unwrap()));
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn private_review_reports_each_destination_without_transport_data() {
+    for format in ["sha1", "sha256"] {
+        let (mut f, base) = start(format, "topic");
+        let p = landed(&f, &base, 3, "first");
+        assert!(review::view(&f, "").contains("?mirrors="));
+        assert!(review::view(&f, "mirrors=").contains("No destinations"));
+        register(&f, "github", &p, "-");
+        register(&f, "claw1", &p, "-");
+        bare(&f, "github", format);
+        send(&f, "github", &p);
+        let status = review::view(&f, "mirrors=");
+        assert!(status.contains("github") && status.contains("claw1"));
+        assert!(status.contains("Current") && status.contains("Pending"));
+        assert!(status.contains(&format!("?history={}", p.ticket)));
+        assert!(status.contains(&p.tip));
+        assert!(!status.contains("<form"));
+        assert!(!f.scratch.join("claw1").exists());
+        assert!(
+            status.contains("No confirmed landing.")
+                && status.contains("Last confirmed generation 4")
+        );
+        f.reject(&[
+            "publish",
+            "repo",
+            "claw1",
+            &p.ticket,
+            &p.tip,
+            "0",
+            "--",
+            &receiver(),
+            "claw1",
+        ]);
+        let q = landed(&f, &p.tip, 5, "second");
+        let next = review::view(&f, "mirrors=");
+        let (backup, primary) = next.split_once("<h2>github</h2>").unwrap();
+        assert!(
+            backup.contains("Retry needed")
+                && backup.contains("Attempt 1")
+                && backup.contains(&p.tip)
+        );
+        assert!(
+            primary.contains("Pending") && primary.contains(&p.tip) && primary.contains(&q.tip)
+        );
+        f.db.restore(f.scratch.path());
+        let page = review::view(&f, "mirrors=");
+        assert_eq!(page.matches("Restore reconciliation").count(), 2);
+        for line in f.run(&["mirrors", "repo"]).lines() {
+            for field in line.split_whitespace().skip(8) {
+                assert!(!page.contains(field));
+            }
+        }
     }
 }

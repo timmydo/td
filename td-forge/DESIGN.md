@@ -1385,6 +1385,13 @@ Display evidence digests only. Inspect the retained reports separately.
 Buffer the whole escaped page up to 2 MiB. Responses forbid caching,
 framing and scripts. Errors contain no database or path diagnostics.
 
+GET with `mirrors=` shows the first page of recorded publication
+progress. Append a mirror name for the next page as for `mirrors`.
+Show each destination independently, including its last confirmed
+generation and result, pending landing and any restore or retry state.
+A page uses one local snapshot. Never contact a peer or include the
+transport binding or restore token. Link pending tickets to history.
+
 Only POST without a query can change state. Require an exact Origin
 of `https://HOST` and same-origin Fetch Metadata when Sec-Fetch-Site
 is present. No Referer fallback. The gateway must preserve the browser's

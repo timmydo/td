@@ -16,20 +16,20 @@ fn transport(
     Ok(digest.finalize())
 }
 
-struct Landing {
-    generation: u64,
-    ticket: [u8; 32],
-    result: Id,
+pub(super) struct Landing {
+    pub(super) generation: u64,
+    pub(super) ticket: [u8; 32],
+    pub(super) result: Id,
 }
 
-struct Mirror {
+pub(super) struct Mirror {
     binding: [u8; 32],
     restore: Option<[u8; 32]>,
-    confirmed: u64,
-    attempt: u64,
+    pub(super) confirmed: u64,
+    pub(super) attempt: u64,
     pending: &'static str,
-    expected: Option<Id>,
-    next: Option<Landing>,
+    pub(super) expected: Option<Id>,
+    pub(super) next: Option<Landing>,
 }
 
 impl Mirror {
@@ -114,14 +114,18 @@ impl Mirror {
         Ok(mirror)
     }
 
-    fn show(&self, name: &str, mut out: impl Write) -> Result<(), Failure> {
-        let state = if self.restore.is_some() {
+    pub(super) fn state(&self) -> &'static str {
+        if self.restore.is_some() {
             "restore"
         } else if self.next.is_some() {
             self.pending
         } else {
             "current"
-        };
+        }
+    }
+
+    fn show(&self, name: &str, mut out: impl Write) -> Result<(), Failure> {
+        let state = self.state();
         write!(out, "{name} {state} {} ", self.confirmed)?;
         if let Some(id) = self.expected {
             write!(out, "{id} ")?;
@@ -168,10 +172,28 @@ fn list(
     after: &str,
     mut out: impl Write,
 ) -> Result<(), Failure> {
-    let page = connect(|db| {
+    for (name, mirror) in page(admission, path, after, false)? {
+        mirror.show(&name, &mut out)?;
+    }
+    Ok(out.flush()?)
+}
+
+pub(super) fn page(
+    admission: &impl Reservations,
+    path: &Path,
+    after: &str,
+    require_protection: bool,
+) -> Result<Vec<(String, Mirror)>, Failure> {
+    if !after.is_empty() {
+        check_name(after)?;
+    }
+    connect(|db| {
         Objects::open(path, &db.ready.store_id, false)?;
         db.snapshot(|db| {
             let (format, _) = current(db)?;
+            if require_protection && !protected(db)? {
+                return Err(invalid().into());
+            }
             let mut names = Vec::new();
             db.query("mirror_names", &[Arg::Value(Text(after))], |r| {
                 let name = text(&r, 0)?;
@@ -190,11 +212,7 @@ fn list(
             }
             Ok(page)
         })
-    })?;
-    for (name, mirror) in page {
-        mirror.show(&name, &mut out)?;
-    }
-    Ok(out.flush()?)
+    })
 }
 
 pub(super) fn run(

@@ -53,6 +53,7 @@ fn get(cmd: &mut Command, status: u16) -> String {
 #[ignore = "requires host Git"]
 fn private_gateway_and_errors() {
     get(&mut request(&Fixture::new("sha1"), ""), 500);
+    get(&mut request(&Fixture::new("sha1"), "mirrors="), 500);
     let (f, base) = start("sha1", "topic");
     f.reject(&["review-cgi", "repo", HOST]);
     f.reject(&["review-cgi", "repo", HOST, USER, "extra"]);
@@ -584,4 +585,20 @@ fn history_recovers_a_lost_landing_response() {
 
 pub(super) fn view(f: &Fixture, query: &str) -> String {
     get(&mut request(f, query), 200)
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn reject_bad_publication_queries() {
+    let (f, _) = start("sha1", "topic");
+    for q in [
+        "mirrors=/",
+        "mirrors=a&mirrors=b",
+        "mirrors=../",
+        "mirrors=%00",
+        "mirrors=-",
+        "mirrors",
+    ] {
+        get(&mut request(&f, q), 400);
+    }
 }
