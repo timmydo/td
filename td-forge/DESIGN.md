@@ -168,8 +168,9 @@ needs the derived index.
 One repository represents one visibility domain. Only the trusted
 operator may choose a repository, ref or bundle. Never expose these
 commands directly to a contributor. Keep public repositories physically
-separate and fill them only with approved public bundles. There is no
-branch ownership, fast-forward policy or human approval check here.
+separate and fill them only with approved public bundles. Only an
+explicitly protected main has a landing policy. Other
+branches have no ownership or approval checks.
 
 Each repository uses a dedicated td-db store with [forge.tdb](forge.tdb)
 and one directory of packs. The standalone bundle and snapshot commands
@@ -729,6 +730,24 @@ Both commands read one database snapshot. Discard partial output on
 error. Revision numbers are local to one repository history. Re-read
 after restoring a backup. These commands are private operator tools
 and make no assertion about authorship or readiness to land.
+
+### Protecting main
+
+After importing main, use `protect-main REPO EXPECTED PREVIOUS SCOPE SUITE`.
+Pin the current main ID and the current policy version, initially 0.
+A successful write increments the version. `main-policy REPO` prints
+`unprotected` or `VERSION SCOPE SUITE`. Inspect it after a lost reply.
+Protection is permanent. From
+that point a direct replacement or removal of `refs/heads/main` through
+`update-refs` aborts the entire transaction. Ordinary receive and fork
+already refuse that destination. Policy changes leave ref history alone.
+This is a local operator boundary. Restrict access to the database role.
+
+SUITE is a nonzero lowercase SHA-256 of the required suite definition,
+toolchain, environment and policy inputs. Use `candidate` for checks of
+the resulting integration. Use `topic` only when the suite tests the
+submitted work independently of target movement. Rotate the policy for
+changed inputs, even when restoring a previous definition.
 
 ### Operator check results
 

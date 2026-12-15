@@ -613,3 +613,6 @@ fn independently_page_review_decisions_for_same_tip() {
 
 #[path = "landing.rs"]
 mod landing;
+
+#[path = "integrate.rs"]
+mod integrate;

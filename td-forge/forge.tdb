@@ -14,6 +14,17 @@ table repository {
     check (algorithm = 'sha1' or algorithm = 'sha256'),
 }
 
+table protection {
+    singleton u8,
+    version u64,
+    scope text(9),
+    suite bytes(32),
+    primary key (singleton),
+    check (singleton = 1 and version > 0),
+    check (suite != x'0000000000000000000000000000000000000000000000000000000000000000'),
+    check (scope in ('topic', 'candidate')),
+}
+
 table external_objects {
     digest bytes(32),
     size u64,
@@ -85,6 +96,20 @@ table decisions {
     check (disposition in ('pending', 'changes', 'deferred', 'rejected')),
 }
 
+query policy() for forge {
+    select version, scope, suite from protection where singleton = 1
+}
+
+command protect(tip text(64), previous u64, scope text(9), suite bytes(32)) for forge {
+    require one branches where name = 'refs/heads/main' and tip = $tip and
+        ($previous = 0 or exists(select version from protection
+            where singleton = 1 and version = $previous)) else stale;
+    require none protection where singleton = 1 and version != $previous else stale;
+    insert protection (singleton, version, scope, suite)
+        values (1, $previous + 1, $scope, $suite)
+        on conflict update set version = $previous + 1, scope = $scope, suite = $suite;
+}
+
 command initialize(algorithm text(6)) for forge {
     insert repository (singleton, algorithm, generation) values (1, $algorithm, 0);
 }
@@ -135,6 +160,7 @@ command advance(previous u64) for forge {
 
 command publish(g u64, pos u8, name text(211), old text(64), tip text(64),
                 pack bytes(32), size u64, received bool) for forge {
+    require none protection where singleton = 1 and $name = 'refs/heads/main' else stale;
     insert external_objects (digest, size) values ($pack, $size) on conflict ignore;
     require one external_objects where digest = $pack and size = $size else wrong_size;
     insert branches (name, tip, pack, submission) values ($name, $tip, $pack, case when $received then $g else 0 end)
@@ -147,6 +173,7 @@ command publish(g u64, pos u8, name text(211), old text(64), tip text(64),
 
 command extend(g u64, pos u8, name text(211), old text(64), tip text(64),
                pack bytes(32), size u64, root bytes(32), previous u64, series u64) for forge {
+    require none protection where singleton = 1 and $name = 'refs/heads/main' else stale;
     require one branches where name = $name and tip = $old and pack = $root
         and series = $previous and $series > 0 and $g >= $series else stale;
     insert external_objects (digest, size) values ($pack, $size) on conflict ignore;
@@ -176,6 +203,7 @@ command fork(g u64, source text(211), tip text(64), name text(211), series u64) 
 }
 
 command remove(g u64, pos u8, name text(211), old text(64)) for forge {
+    require none protection where singleton = 1 and $name = 'refs/heads/main' else stale;
     delete from branches where name = $name;
     insert events (generation, position, name, old_tip, new_tip)
         values ($g, $pos, $name, $old, '-');

@@ -14,6 +14,7 @@ use td_primitives::sha::{Digest, Sha256};
 
 pub(super) mod checks;
 mod db;
+pub(super) mod integrate;
 mod objects;
 mod receive;
 pub(super) mod triage;
@@ -346,7 +347,8 @@ pub(super) fn update(
     let plan = plan.get_mut(..count).ok_or(Failure::Usage)?;
     let (ready, objects, format) = connect(|db| {
         let objects = Objects::open(path, &db.ready.store_id, false)?;
-        let (format, _, refs) = db.snapshot(|db| state(db, admission))?;
+        let ((format, _, refs), protected) =
+            db.snapshot(|db| Ok((state(db, admission)?, integrate::protected(db)?)))?;
         for (change, (name, old, bundle)) in plan.iter_mut().zip(triples.iter().flatten()) {
             let old = old.to_str().ok_or(refs::Error::Invalid)?;
             *change = Change {
@@ -360,6 +362,9 @@ pub(super) fn update(
             };
         }
         refs.preflight(plan)?;
+        if protected && plan.iter().any(|c| c.name == "refs/heads/main") {
+            return Err(refs::Error::Stale.into());
+        }
         Ok((db.ready, objects, format))
     })?;
 
