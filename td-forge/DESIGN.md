@@ -916,6 +916,25 @@ This is private operator history, including original source identities.
 An entry establishes local integration only. A publisher needs its
 own durable acknowledgement for each destination.
 
+### Integration queue
+
+Use `queue REPO` on a protected repository for an overview in one
+database snapshot. The first line is `MAIN_ID VERSION SCOPE SUITE`.
+Each active submission follows in branch name order.
+
+```text
+TOPIC REV:TIP DECISION DISPOSITION PREVIOUS STATE TICKET THROUGH RESULT CONTEXT
+```
+
+PREVIOUS is the last preparation number for this revision. Zero gives
+`unprepared` and four dashes. Otherwise show that ticket's own
+`candidate-status` state. A `landed` row still here means a partial
+landing with more work on the same revision. Prepare the remainder
+against the new main. A stale row retains the old result for lookup.
+Use the current disposition to decide whether to prepare anything.
+Discard partial output on error. Recheck the ticket and inspect the
+evidence before approval.
+
 ### Private review triage
 
 `triage REPO CONTEXT` lists the inbox in name order with a single

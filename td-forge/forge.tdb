@@ -461,3 +461,13 @@ query landed_after(after u64) for forge {
         join approvals as a on a.ticket = l.ticket
     where l.generation > $after order by key limit 32
 }
+
+query queue() for forge {
+    select name, submission, tip, decision, disposition, prepared
+    from branches where submission > 0 order by key limit 1025 scan 128
+}
+
+query queued(revision u64, sequence u64) for forge {
+    select ticket, through, result, context from candidates
+    where revision = $revision and sequence = $sequence
+}

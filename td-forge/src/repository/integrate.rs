@@ -1,6 +1,7 @@
 //! Local protected main and operator integration policy.
 use super::*;
 mod land;
+mod queue;
 
 #[derive(Clone, Copy)]
 enum Scope {
@@ -72,6 +73,12 @@ pub(crate) fn run(
     mut args: impl Iterator<Item = OsString>,
     mut out: impl Write,
 ) -> Result<(), Failure> {
+    if command == "queue" {
+        if args.next().is_some() {
+            return Err(Failure::Usage);
+        }
+        return queue::list(admission, path, out);
+    }
     if command == "landing-log" {
         let after = match (args.next(), args.next()) {
             (None, None) => 0,
@@ -546,38 +553,39 @@ impl Checks {
     }
 }
 
+fn read_status(db: &mut Db<'_>, ticket: &[u8; 32]) -> Result<(Checks, &'static str), Failure> {
+    let (revision, context, current, split) = eligibility(db, ticket)?;
+    let checks = Checks::read(db, revision, &context, ticket, split)?;
+    let mut landed = false;
+    db.query("landed", &[Arg::Value(Bytes(ticket))], |_| {
+        landed = true;
+        Ok(())
+    })?;
+    let state = if landed {
+        "landed"
+    } else if !current {
+        "stale"
+    } else if checks.accepted().is_some() {
+        "approved"
+    } else if checks.approval.is_some() {
+        "stale"
+    } else if checks.full.state == "pass"
+        && checks.record.as_ref().is_some_and(|r| r.state != "pass")
+    {
+        if checks.record.as_ref().is_some_and(|r| r.state == "fail") {
+            "fail"
+        } else {
+            "await-record"
+        }
+    } else {
+        checks.full.state
+    };
+    Ok((checks, state))
+}
 fn status(path: &Path, ticket: &[u8; 32], mut out: impl Write) -> Result<(), Failure> {
     let (checks, state) = connect(|db| {
         Objects::open(path, &db.ready.store_id, false)?;
-        db.snapshot(|db| {
-            let (revision, context, current, split) = eligibility(db, ticket)?;
-            let checks = Checks::read(db, revision, &context, ticket, split)?;
-            let mut landed = false;
-            db.query("landed", &[Arg::Value(Bytes(ticket))], |_| {
-                landed = true;
-                Ok(())
-            })?;
-            let state = if landed {
-                "landed"
-            } else if !current {
-                "stale"
-            } else if checks.accepted().is_some() {
-                "approved"
-            } else if checks.approval.is_some() {
-                "stale"
-            } else if checks.full.state == "pass"
-                && checks.record.as_ref().is_some_and(|r| r.state != "pass")
-            {
-                if checks.record.as_ref().is_some_and(|r| r.state == "fail") {
-                    "fail"
-                } else {
-                    "await-record"
-                }
-            } else {
-                checks.full.state
-            };
-            Ok((checks, state))
-        })
+        db.snapshot(|db| read_status(db, ticket))
     })?;
     write!(out, "{state}")?;
     let approval = checks.approval.as_ref();

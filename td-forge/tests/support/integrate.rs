@@ -542,6 +542,7 @@ fn integration_syntax_precedes_database_access() {
         &[
             "approve", "repo", SUITE, &id, "1", EVIDENCE, "1", SUITE, "extra",
         ],
+        &["queue", "repo", "extra"],
         &["landing-log", "repo", "01"],
         &["landing-log", "repo", "18446744073709551616"],
         &["landing-log", "repo", "0", "extra"],
@@ -568,6 +569,7 @@ fn require_protection_before_preparing() {
     let pin = format!("3:{tip}");
     f.reject(&["prepare", "repo", TOPIC, &pin, &base, &tip, WHO, "0"]);
     f.reject(&["candidate-log", "/dev/null", TOPIC, &pin]);
+    f.reject(&["queue", "repo"]);
     assert!(f.run(&["candidate-log", "repo", TOPIC, &pin]).is_empty());
 }
 
@@ -898,6 +900,7 @@ fn restore_retains_landings_but_invalidates_pending_authority() {
     let old = records(&f);
     let before = f.run(&["landing-log", "repo"]);
     f.db.restore(f.scratch.path());
+    assert_eq!(f.run(&["queue", "repo"]).matches("1 stale ").count(), 2);
     assert_eq!(before, f.run(&["landing-log", "repo"]));
     assert_eq!(p.status(&f), format!("landed 1 {EVIDENCE} 1 {EVIDENCE}\n"));
     assert_eq!(q.status(&f), format!("stale 1 {EVIDENCE} 1 {EVIDENCE}\n"));
@@ -921,6 +924,7 @@ fn restore_retains_landings_but_invalidates_pending_authority() {
     f.run(&r.land());
     f.db.restart();
     f.run(&["fsck", "repo", MAIN, &second]);
+    assert!(!f.run(&["queue", "repo"]).contains(TOPIC));
     let log = f.run(&["landing-log", "repo"]);
     assert!(log.starts_with(&before));
     assert!(log.lines().last().unwrap().contains(&r.ticket));
@@ -948,6 +952,9 @@ fn split_checks_reuse_full_pass_but_require_live_record_pass() {
         p.status(&f),
         format!("await-record 1 {EVIDENCE} 0 - unchecked 0 - 0 -\n")
     );
+    let queue = f.run(&["queue", "repo"]);
+    assert!(queue.starts_with(&format!("{base} 1 split {SUITE}\n")));
+    assert!(queue.contains("pending 1 await-record "));
     p.records().pass(&f, &pin, 0);
     accept(&f, &p);
     assert_eq!(
@@ -971,6 +978,7 @@ fn split_checks_reuse_full_pass_but_require_live_record_pass() {
         EVIDENCE,
     ]);
     assert!(p.status(&f).starts_with("stale "));
+    assert!(f.run(&["queue", "repo"]).contains("1 stale "));
     f.reject(&p.land());
     let onto = advance_main(&f, &base, 5);
     let q = prepare(&f, &pin, &onto, &tip, "1");
@@ -1002,6 +1010,7 @@ fn split_checks_reuse_full_pass_but_require_live_record_pass() {
         r.status(&f),
         format!("fail 2 {EVIDENCE} 0 - fail 1 {SUITE} 0 -\n")
     );
+    assert!(f.run(&["queue", "repo"]).contains("pending 3 fail "));
     f.reject(&[
         "approve", "repo", &r.ticket, &r.tip, "2", EVIDENCE, "1", SUITE,
     ]);
@@ -1030,4 +1039,103 @@ fn split_checks_reuse_full_pass_but_require_live_record_pass() {
     assert!(f
         .run(&["landing-log", "repo"])
         .ends_with(&format!(" 2 {EVIDENCE} 3 {SUITE}\n")));
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn queue_tracks_each_tickets_own_checks_and_current_main() {
+    let (f, base) = start("sha256", "topic");
+    let header = format!("{base} 1 topic {SUITE}\n");
+    assert_eq!(f.run(&["queue", "repo"]), header);
+    let one = f.submit("one");
+    let tip = f.submit("two");
+    let pin = format!("4:{tip}");
+    let queue = || f.run(&["queue", "repo"]);
+    assert_eq!(
+        queue(),
+        format!("{header}{TOPIC} {pin} 0 pending 0 unprepared - - - -\n")
+    );
+    let p = prepare(&f, &pin, &base, &one, "0");
+    let row = |state: &str| {
+        format!(
+            "{TOPIC} {pin} 0 pending 1 {state} {} {one} {one} {}\n",
+            p.ticket, p.context
+        )
+    };
+    assert_eq!(queue(), header.clone() + &row("unchecked"));
+    p.pass(&f, &pin, 0);
+    assert_eq!(queue(), header.clone() + &row("pass"));
+    p.approve(&f, "1");
+    assert_eq!(queue(), header.clone() + &row("approved"));
+    let onto = advance_main(&f, &base, 6);
+    let header = format!("{onto} 1 topic {SUITE}\n");
+    assert_eq!(queue(), header + &row("stale"));
+    let q = prepare(&f, &pin, &onto, &one, "1");
+    assert!(queue().contains("pending 2 pass "));
+    q.approve(&f, "1");
+    f.run(&q.land());
+    assert_eq!(
+        queue(),
+        format!(
+            "{} 1 topic {SUITE}\n{TOPIC} {pin} 0 pending 2 landed {} {one} {} {}\n",
+            q.tip, q.ticket, q.tip, q.context
+        )
+    );
+    let r = prepare(&f, &pin, &q.tip, &tip, "2");
+    f.run(&["mark-review", "repo", TOPIC, &pin, "0", "changes"]);
+    assert!(queue().contains(&format!("1 changes 3 stale {} {tip} {} ", r.ticket, r.tip)));
+    let other = "refs/heads/work/parallel";
+    f.run(&["fork-ref", "repo", MAIN, &q.tip, other]);
+    let root = f.scratch.path();
+    let url = format!("file://{}/repo", root.display());
+    let receive = format!(r#"--receive-pack="$TD_FORGE_TEST" receive-pack {other}"#);
+    git_run(
+        root,
+        &[
+            "fetch",
+            r#"--upload-pack="$TD_FORGE_TEST" upload-ref refs/heads/main"#,
+            &url,
+            MAIN,
+        ],
+        f.db.run(),
+    );
+    f.git(&["checkout", "--detach", &q.tip]);
+    f.git(&["commit", "--allow-empty", "-m", "parallel"]);
+    git_run(
+        root,
+        &["push", &receive, &url, &format!("HEAD:{other}")],
+        f.db.run(),
+    );
+    let id = f.git(&["rev-parse", "HEAD"]);
+    let other_pin = format!("10:{id}");
+    let next = plan_on(&f, other, &other_pin, &q.tip, &id, "0");
+    next.pass_on(&f, other, &other_pin, 0);
+    let rows = queue();
+    assert_eq!(rows.lines().count(), 3);
+    assert_eq!(
+        rows.lines().nth(1).unwrap(),
+        format!(
+            "{other} {other_pin} 0 pending 1 pass {} {id} {id} {}",
+            next.ticket, next.context
+        )
+    );
+    assert!(rows
+        .lines()
+        .nth(2)
+        .unwrap()
+        .contains(&format!("changes 3 stale {}", r.ticket)));
+    for n in 0..129 {
+        f.run(&[
+            "fork-ref",
+            "repo",
+            MAIN,
+            &q.tip,
+            &format!("refs/heads/archive/{n}"),
+        ]);
+    }
+    assert_eq!(queue(), rows);
+    f.run(&["protect-main", "repo", &q.tip, "1", "candidate", SUITE]);
+    assert!(queue().contains("pending 1 stale "));
+    f.reject(&["queue", "/dev/null"]);
+    check_full(&f.db, f.scratch.path(), &["queue", "repo"]);
 }
