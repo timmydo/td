@@ -543,14 +543,15 @@ and it stays in the software profile.
   - `/sys/dev/char/226:<minor>` is a symlink to the render minor's own
     directory. That directory holds `dev`, `uevent`, and a `device`
     link to the GPU's PCI device directory.
-  - The PCI device directory shows only `vendor`, `device`,
+  - The PCI device directory shows only `vendor`, `device`, `class`,
     `revision`, `subsystem_vendor`, `subsystem_device`, `uevent`, a
     `subsystem` link that resolves to `/sys/bus/pci`, and `drm/` listing
     the render minor.
   - `/sys/bus/pci/devices/<slot>` is a symlink, kept as a row because
-    Firefox's startup probe reads PCI devices through it.
+    Firefox's startup probe uses libpci to read the vendor, device
+    and class through it before testing EGL.
 
-  The PCI directory is synthetic at `/sys/devices/<slot>`. Its eight
+  The PCI directory is synthetic at `/sys/devices/<slot>`. Its nine
   attribute mounts, including the render minor's two, are the only
   host files involved. The profile and device rows are implemented
   together. Selecting them requires the recipe to opt in and both

@@ -214,7 +214,7 @@ on a load-bearing bind is fatal, never degraded:
         security-key view, and under an effective `devices=dri` the
         DRM discovery view (`applications/hardware-rendering.md`,
         "The render-node grant"). The latter builds a synthetic
-        /sys/devices/<slot>/drm/renderDN tree. Only the six PCI and
+        /sys/devices/<slot>/drm/renderDN tree. Only the seven PCI and
         two DRM attribute files are bound from sysfs. Stage 1 checks
         each bind source. Stage 2 verifies the exact entries, the
         four links, file types, read-only nosuid/nodev/noexec mounts

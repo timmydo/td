@@ -2723,6 +2723,7 @@ fn require_drm_dir(path: &str, names: &[&str]) -> io::Result<()> {
 const PCI_ATTRIBUTES: &[&str] = &[
     "vendor",
     "device",
+    "class",
     "revision",
     "subsystem_vendor",
     "subsystem_device",
@@ -2880,6 +2881,7 @@ impl RenderView {
                 "subsystem",
                 "vendor",
                 "device",
+                "class",
                 "revision",
                 "subsystem_vendor",
                 "subsystem_device",
@@ -2943,7 +2945,7 @@ impl RenderView {
                         if !pci_source(&source.root, suffix) {
                             return Err(io::Error::other("wrong DRM attribute source"));
                         }
-                        // All eight attributes must come from one PCI directory.
+                        // All attributes must come from one PCI directory.
                         source.root.pop();
                         if dir == render {
                             source.root.pop();
@@ -10396,6 +10398,7 @@ mod tests {
         for (i, name) in [
             "vendor",
             "device",
+            "class",
             "revision",
             "subsystem_vendor",
             "subsystem_device",
@@ -10415,6 +10418,10 @@ mod tests {
         }
         let verify = |info: &str| view.sysfs(prefix, false, SysfsStep::Verify(info));
         verify(&info)?;
+        let class = format!("{prefix}{pci}/class");
+        fs::remove_file(&class)?;
+        assert!(verify(&info).is_err());
+        fs::write(&class, "")?;
         let host = format!("/sys{base}");
         let sources =
             |info: &str| view.sysfs(prefix, false, SysfsStep::Sources(Path::new(&host), info));
@@ -10457,6 +10464,7 @@ mod tests {
             info.replacen(base, "/devices/pci0000:00/0000:c3:00.0", 1),
             info.replace(" - sysfs", " - tmpfs"),
             info.replace(&format!("{base}/vendor "), &format!("{base}/device ")),
+            info.replace(&format!("{base}/class "), &format!("{base}/revision ")),
             info.replace(
                 &format!("{base}/drm/renderD128/dev "),
                 &format!("{base}/drm/renderD129/dev "),
