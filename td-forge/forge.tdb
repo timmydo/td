@@ -512,3 +512,15 @@ query next_landing(after u64) for forge {
         join candidates as c using by_ticket on c.ticket = l.ticket
     where l.generation > $after order by key limit 1
 }
+
+command acknowledge(name text(64), binding bytes(32), epoch bytes(16), previous u64,
+                    g u64, ticket bytes(32), result text(64)) for forge {
+    require one mirrors where name = $name and binding = $binding and epoch = $epoch
+        and acknowledged = $previous and $g > $previous
+        and ($previous > 0 or $g = first_g) else stale;
+    require none landings using by_generation
+        where generation > $previous and generation < $g and $previous > 0 else stale;
+    require one landings where ticket = $ticket and generation = $g else stale;
+    require one candidates using by_ticket where ticket = $ticket and result = $result else stale;
+    update mirrors set acknowledged = $g, expected = $result where name = $name;
+}

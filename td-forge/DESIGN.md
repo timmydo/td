@@ -977,6 +977,35 @@ RESULT are dashes. The state is `pending` with work, `current` without
 work, or `restore` after the store epoch changes. This is recorded
 progress only. The command makes no remote connection.
 
+### Publish a landing
+
+`publish REPO NAME TICKET RESULT -- PROGRAM [ARG ...]` runs the bound
+transport to publish exactly the pending ticket. This is explicit
+operator authorization for that destination and all Git history at
+RESULT. The transport must provide a stateful receive-pack session on
+standard input and output and exit successfully on completion. The
+operator supplies the entire command line again. The forge never
+constructs a command from database or peer input. It runs the program
+directly with the operator environment except TD_FORGE_RUN, with
+stderr discarded. Use a trusted noninteractive transport, keep the
+working directory private and impose a supervisor deadline on the
+entire process group. There is no built-in timeout.
+
+Read the historical main event and ordered pack references together
+and disconnect before starting the transport. Require the advertised
+main to match EXPECTED before sending any update. Verify the entire
+landed snapshot as for `landed-bundle` before writing any pack bytes.
+After a positive status, start a fresh discovery and require the exact
+result. Only then acknowledge this generation and advance EXPECTED
+together, requiring the original store, epoch, binding and previous
+acknowledgement. The observation is a point in time, not a remote lock.
+
+After interruption, read status and retry the same pending ticket.
+If the destination already advertises the result, acknowledge it
+without sending any pack. An unexpected tip or absence stops the
+update. Resolve divergence separately. No command forces a remote,
+rolls back main or publishes a topic. Serialize jobs per mirror.
+
 ### Integration queue
 
 Use `queue REPO` on a protected repository for an overview in one

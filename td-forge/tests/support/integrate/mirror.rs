@@ -10,8 +10,19 @@ fn landed(f: &Fixture, base: &str, n: u64, message: &str) -> Plan {
     p
 }
 
-fn receiver(f: &Fixture) -> String {
-    format!("{}/git-receive-pack", f.git(&["--exec-path"]))
+fn receiver() -> String {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .chain(std::iter::once_with(|| {
+            let output = Command::new("git").arg("--exec-path").output().unwrap();
+            assert!(output.status.success());
+            std::path::PathBuf::from(String::from_utf8(output.stdout).unwrap().trim_end())
+        }))
+        .map(|dir| dir.join("git-receive-pack"))
+        .find(|file| file.is_absolute() && file.is_file())
+        .unwrap()
+        .into_os_string()
+        .into_string()
+        .unwrap()
 }
 
 #[test]
@@ -19,7 +30,7 @@ fn receiver(f: &Fixture) -> String {
 fn bind_first_landing_and_order_destinations() {
     for format in ["sha1", "sha256"] {
         let (mut f, base) = start(format, "topic");
-        let recv = receiver(&f);
+        let recv = receiver();
         let tip = f.submit("first");
         let pin = format!("3:{tip}");
         let p = prepare(&f, &pin, &base, &tip, "0");
@@ -112,6 +123,16 @@ fn bind_first_landing_and_order_destinations() {
         );
         assert_eq!(f.run(&["landing-log", "repo"]).lines().count(), 2);
         f.db.restore(f.scratch.path());
+        f.reject(&[
+            "publish",
+            "repo",
+            "primary",
+            &p.ticket,
+            &tip,
+            "--",
+            &recv,
+            "first.git",
+        ]);
         assert_eq!(f.run(&status), row.replace("pending", "restore"));
     }
 }
@@ -150,4 +171,197 @@ fn transport_argument_boundaries_and_mirror_names() {
         ))
         .to_string()
     );
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn unconfirmed_transport_and_concurrent_reconciliation() {
+    let (f, base) = start("sha1", "topic");
+    let plan = landed(&f, &base, 3, "one");
+    bare(&f, "peer", "sha1");
+    let recv = receiver();
+    let mut probe = [
+        "add-mirror",
+        "repo",
+        "probe",
+        &plan.ticket,
+        &plan.tip,
+        "-",
+        "--",
+        &recv,
+        "--advertise-refs",
+        "peer",
+    ];
+    f.run(&probe);
+    let trace = f.scratch.join("trace");
+    *probe.first_mut().unwrap() = "publish";
+    let mut args = probe.to_vec();
+    args.remove(5);
+    let output = f
+        .command(&args)
+        .env("GIT_TRACE2_EVENT", &trace)
+        .env("GIT_TRACE2_ENV_VARS", "TD_FORGE_RUN,GIT_TRACE2_EVENT")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("publication unconfirmed"));
+    let events = fs::read_to_string(trace).unwrap();
+    assert!(events.contains("GIT_TRACE2_EVENT") && !events.contains("TD_FORGE_RUN"));
+    assert!(f
+        .run(&["mirror-status", "repo", "probe"])
+        .contains(&plan.ticket));
+    register(&f, "peer", &plan, "-");
+    f.git(&["push", "peer", &format!("{}:{MAIN}", plan.tip)]);
+    f.race(&[
+        "publish",
+        "repo",
+        "peer",
+        &plan.ticket,
+        &plan.tip,
+        "--",
+        &recv,
+        "peer",
+    ]);
+    assert!(f
+        .run(&["mirror-status", "repo", "peer"])
+        .starts_with("peer current 4 "));
+}
+
+fn bare(f: &Fixture, path: &str, format: &str) {
+    f.git(&[
+        "init",
+        "--bare",
+        "-b",
+        "main",
+        &format!("--object-format={format}"),
+        path,
+    ]);
+}
+
+fn register(f: &Fixture, path: &str, plan: &Plan, old: &str) {
+    f.run(&[
+        "add-mirror",
+        "repo",
+        path,
+        &plan.ticket,
+        &plan.tip,
+        old,
+        "--",
+        &receiver(),
+        path,
+    ]);
+}
+
+fn send(f: &Fixture, path: &str, p: &Plan) {
+    f.run(&[
+        "publish",
+        "repo",
+        path,
+        &p.ticket,
+        &p.tip,
+        "--",
+        &receiver(),
+        path,
+    ]);
+    let root = f.scratch.join(path);
+    assert_eq!(git(&root, &["rev-parse", MAIN]).trim_end(), p.tip);
+    git(&root, &["fsck", "--strict"]);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn publish_in_order_and_keep_destinations_independent() {
+    for format in ["sha1", "sha256"] {
+        let (mut f, base) = start(format, "topic");
+        let recv = receiver();
+        bare(&f, "primary", format);
+        f.git(&["push", "primary", &format!("{base}:{MAIN}")]);
+        let a = landed(&f, &base, 3, "first");
+        register(&f, "primary", &a, &base);
+        register(&f, "backup", &a, "-");
+        let b = landed(&f, &a.tip, 5, "second");
+        let reject = |name: &str, p: &Plan, dest: &str| {
+            f.reject(&[
+                "publish", "repo", name, &p.ticket, &p.tip, "--", &recv, dest,
+            ])
+        };
+        reject("primary", &b, "primary");
+        reject("primary", &a, "backup");
+        reject("backup", &a, "backup");
+        f.reject(&[
+            "publish", "repo", "primary", &a.ticket, &b.tip, "--", &recv, "primary",
+        ]);
+        assert_eq!(
+            git(&f.scratch.join("primary"), &["rev-parse", MAIN]).trim_end(),
+            base
+        );
+        send(&f, "primary", &a);
+        reject("primary", &a, "primary");
+        let row = f.run(&["mirror-status", "repo", "primary"]);
+        assert!(
+            row.starts_with(&format!(
+                "primary pending 4 {} 6 {} {} ",
+                a.tip, b.ticket, b.tip
+            )),
+            "{row}"
+        );
+        assert!(!git_output(
+            &f.scratch.join("primary"),
+            &["cat-file", "-e", &b.tip],
+            Path::new("")
+        )
+        .status
+        .success());
+        f.db.restart();
+        assert_eq!(row, f.run(&["mirror-status", "repo", "primary"]));
+        send(&f, "primary", &b);
+        let done = f.run(&["mirror-status", "repo", "primary"]);
+        assert!(
+            done.starts_with(&format!("primary current 6 {} 0 - - ", b.tip)),
+            "{done}"
+        );
+        bare(&f, "backup", format);
+        send(&f, "backup", &a);
+        send(&f, "backup", &b);
+        assert_eq!(f.run(&["mirror-status", "repo", "primary"]), done);
+        assert_eq!(
+            git(&f.scratch.join("backup"), &["show-ref"]),
+            format!("{} {MAIN}\n", b.tip)
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn reconcile_an_already_published_ref_and_refuse_divergence() {
+    let (f, base) = start("sha1", "topic");
+    let a = landed(&f, &base, 3, "first");
+    for path in ["sent", "other"] {
+        bare(&f, path, "sha1");
+        register(&f, path, &a, &base);
+    }
+    f.git(&["push", "sent", &format!("{}:{MAIN}", a.tip)]);
+    send(&f, "sent", &a);
+    assert!(f
+        .run(&["mirror-status", "repo", "sent"])
+        .starts_with("sent current 4 "));
+    let later = f.submit("private");
+    f.git(&["push", "other", &format!("{later}:{MAIN}")]);
+    f.reject(&[
+        "publish",
+        "repo",
+        "other",
+        &a.ticket,
+        &a.tip,
+        "--",
+        &receiver(),
+        "other",
+    ]);
+    assert_eq!(
+        git(&f.scratch.join("other"), &["rev-parse", MAIN]).trim_end(),
+        later
+    );
+    assert!(f
+        .run(&["mirror-status", "repo", "other"])
+        .contains(&a.ticket));
 }

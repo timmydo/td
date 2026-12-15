@@ -74,8 +74,8 @@ pub(crate) fn run(
     mut args: impl Iterator<Item = OsString>,
     mut out: impl Write,
 ) -> Result<(), Failure> {
-    if matches!(command, "add-mirror" | "mirror-status") {
-        return mirror::run(command, path, args, out);
+    if matches!(command, "add-mirror" | "mirror-status" | "publish") {
+        return mirror::run(admission, command, path, args, out);
     }
     if command == "queue" {
         if args.next().is_some() {

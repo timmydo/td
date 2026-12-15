@@ -1,5 +1,6 @@
 //! Each mirror consumes the same immutable landing log independently.
 use super::*;
+mod send;
 
 fn transport(
     mut args: impl Iterator<Item = OsString>,
@@ -122,6 +123,7 @@ impl Mirror {
 }
 
 pub(super) fn run(
+    admission: &(impl Reservations + Sync),
     command: &str,
     path: &Path,
     mut args: impl Iterator<Item = OsString>,
@@ -153,7 +155,7 @@ pub(super) fn run(
         })?;
         return mirror.show(name, out);
     }
-    let (Some(ticket), Some(id), Some(old)) = (args.next(), args.next(), args.next()) else {
+    let (Some(ticket), Some(id)) = (args.next(), args.next()) else {
         return Err(Failure::Usage);
     };
     let ticket = checks::digest(arg(&ticket)?)?;
@@ -162,6 +164,14 @@ pub(super) fn run(
         .into_iter()
         .find(|f| Id::from_hex(*f, result).is_some())
         .ok_or(Failure::Usage)?;
+    if command == "publish" {
+        let mut argv = Vec::new();
+        let binding = transport(args, |arg| {
+            td_alloc::push_in(admission, &mut argv, arg).map_err(|_| refs::Error::Allocation.into())
+        })?;
+        return send::publish(admission, path, name, &ticket, result, &argv, &binding);
+    }
+    let old = args.next().ok_or(Failure::Usage)?;
     let expected = arg(&old)?;
     if expected != "-" && Id::from_hex(algorithm, expected).is_none() {
         return Err(Failure::Usage);
