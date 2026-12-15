@@ -132,7 +132,7 @@ fn cpu_count(text: &str) -> Option<u8> {
 fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<()> {
     let usage = || {
         invalid(
-            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO [--cdrom-bus ahci] | --usb-ro RAW | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--install-bus virtio|nvme|ahci] [--net isolated|user|pair-server|pair-client|feed-guest|feed-server] [--dns ADDRESS] [--cloud azure|ec2] [--endpoint-dir DIR DEVICE INODE] [--control SOCKET] [--sound silent|NEW-WAV (up to twice)] [--sound-hotplug SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--pointer SOCKET] [--vm-port SOCKET] [--serial-input SOCKET] [--acpi] [--tpm STATE] [--side-serial FILE] [--cut-at LINE] [--rtc-base YYYY-MM-DDTHH:MM:SSZ] [--memory-mib 256..16384] [--cpus 1..8]",
+            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO [--cdrom-bus ahci] | --usb-ro RAW | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--install-bus virtio|nvme|ahci] [--net isolated|user|pair-server|pair-client|feed-guest|feed-server] [--dns ADDRESS] [--cloud azure|ec2] [--endpoint-dir DIR DEVICE INODE] [--control SOCKET [--pause-on-full]] [--sound silent|NEW-WAV (up to twice)] [--sound-hotplug SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--pointer SOCKET] [--vm-port SOCKET] [--serial-input SOCKET] [--acpi] [--tpm STATE] [--side-serial FILE] [--cut-at LINE] [--rtc-base YYYY-MM-DDTHH:MM:SSZ] [--memory-mib 256..16384] [--cpus 1..8]",
         )
     };
     let first = args.next().ok_or_else(usage)?;
@@ -149,6 +149,7 @@ fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<()> {
     let mut cloud = None;
     let mut endpoint_dir = None;
     let mut control = None;
+    let mut pause_on_full = false;
     let mut screen = None;
     let mut sound = [None, None];
     let mut hotplug = None;
@@ -164,7 +165,10 @@ fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<()> {
     let mut rtc_base = None;
     let mut acpi = false;
     while let Some(flag) = args.next() {
-        // The one flag without a value: ACPI tables for a direct boot.
+        if flag == "--pause-on-full" && !pause_on_full {
+            pause_on_full = true;
+            continue;
+        }
         if flag == "--acpi" && !acpi {
             acpi = true;
             continue;
@@ -330,6 +334,20 @@ fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<()> {
         medium = Some(virtio::Medium::SataOptical(drive));
     }
     let interface = bus_choice.flatten();
+    if pause_on_full {
+        match &mut medium {
+            Some(virtio::Medium::Disk(disk))
+                if control.is_some() && disk.writable() && interface.is_none() =>
+            {
+                disk.pause_on_full(&firmware::POWER);
+            }
+            _ => {
+                return Err(invalid(
+                    "--pause-on-full needs --control and a virtio --disk-rw",
+                ))
+            }
+        }
+    }
     if matches!(interface, Some(virtio::Interface::Ahci)) && install_sector_size == Some(4096) {
         return Err(invalid("AHCI installer disks have 512-byte sectors"));
     }
@@ -596,6 +614,48 @@ mod tests {
             probe(&["--acpi", "--cut-at", "halt"]),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn pause_on_full_requires_a_controlled_writable_virtio_disk() -> io::Result<()> {
+        let root = td_fs::TempDir::new("td-pause")?;
+        let image = root.join("disk");
+        File::create(&image)?.set_len(512)?;
+        let path = image.as_os_str();
+        let probe = |args: &[&str]| {
+            run(["", "", "", "--pause-on-full"]
+                .into_iter()
+                .chain(args.iter().copied())
+                .map(|value| {
+                    if value == "disk" {
+                        path.to_owned()
+                    } else {
+                        value.into()
+                    }
+                }))
+            .unwrap_err()
+            .kind()
+        };
+        for invalid in [
+            &["--control", "ctl"][..],
+            &["--disk-rw", "disk"],
+            &["--control", "ctl", "--disk-ro", "disk"],
+            &[
+                "--control",
+                "ctl",
+                "--disk-rw",
+                "disk",
+                "--install-bus",
+                "nvme",
+            ],
+        ] {
+            assert_eq!(probe(invalid), io::ErrorKind::InvalidData);
+        }
+        assert_eq!(
+            probe(&["--disk-rw", "disk", "--control", "ctl"]),
+            io::ErrorKind::NotFound
+        );
+        Ok(())
     }
 
     #[test]

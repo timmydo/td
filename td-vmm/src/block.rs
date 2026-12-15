@@ -20,6 +20,7 @@ pub(super) struct Block {
     writable: bool,
     sector_size: u32,
     id: &'static [u8; 20],
+    recovery: Option<&'static crate::firmware::Power>,
 }
 pub(super) fn open_image(path: &Path, writable: bool, sector_size: u64) -> io::Result<(File, u64)> {
     let disk = OpenOptions::new()
@@ -50,6 +51,7 @@ impl Block {
             writable,
             sector_size: 512,
             id: b"td-vmm-disk000000000",
+            recovery: None,
         })
     }
 
@@ -95,6 +97,9 @@ impl Block {
     pub(super) fn image(&self) -> &File {
         &self.disk
     }
+    pub(super) fn pause_on_full(&mut self, power: &'static crate::firmware::Power) {
+        self.recovery = Some(power);
+    }
     pub(super) fn set_seed_id(&mut self) {
         self.id = b"td-vmm-disk000000001";
     }
@@ -107,6 +112,7 @@ impl Block {
             writable: self.writable,
             sector_size: self.sector_size,
             id: self.id,
+            recovery: self.recovery,
         })
     }
     pub(super) fn request(
@@ -126,6 +132,9 @@ impl Block {
         let sector = u64::from_le_bytes(part(&request, 8)?);
         let (status_byte, len) = self.transfer(mem, kind, sector, buffers, negotiated)?;
         mem.write_all_at(&[status_byte], status.addr)?;
+        if let Some(power) = self.recovery {
+            power.finish_disk_request()?;
+        }
         Ok(len)
     }
     fn transfer(
@@ -196,7 +205,14 @@ impl Block {
                     produced += n as u32;
                 } else {
                     mem.read_exact_at(chunk, addr)?;
-                    if self.disk.write_all_at(chunk, offset).is_err() {
+                    // Keep this chunk stable across retries, even if the
+                    // host accepted a prefix before running out of space.
+                    let write = || self.disk.write_all_at(chunk, offset);
+                    let result = match self.recovery {
+                        Some(power) => power.disk_write(write)?,
+                        None => write(),
+                    };
+                    if result.is_err() {
                         return Ok((1, 1));
                     }
                 }
@@ -247,6 +263,58 @@ mod tests {
         );
         assert_eq!(fs::read(&image)?, [0; 512]);
         Ok(())
+    }
+
+    #[test]
+    fn only_an_opted_in_disk_holds_the_request_on_enospc() -> io::Result<()> {
+        use crate::firmware::Power;
+        use std::time::{Duration, Instant};
+        static POWER: Power = Power::new();
+        let root = td_fs::TempDir::new("td-vmm-full")?;
+        let mem = File::create_new(root.join("ram"))?;
+        mem.set_len(1024)?;
+        mem.write_all_at(&1u32.to_le_bytes(), 0)?;
+        let chain = [
+            descriptor(0, 16, 0),
+            descriptor(512, 512, 0),
+            descriptor(16, 1, 2),
+        ];
+        let image = root.join("disk");
+        File::create(&image)?.set_len(512)?;
+        let mut disk = Block::open(&image, true)?;
+        disk.disk = File::options().write(true).open("/dev/full")?;
+        assert_eq!(disk.request(&mem, &chain, FLUSH)?, 1);
+        assert_eq!(read_at::<1>(&mem, 16)?, [1]);
+        mem.write_all_at(&[255], 16)?;
+        disk.pause_on_full(&POWER);
+        // /dev/null accepts writes but refuses fdatasync.
+        disk.disk = File::options().write(true).open("/dev/null")?;
+        assert_eq!(disk.transfer(&mem, 4, 0, &[], FLUSH)?, (1, 1));
+        assert_eq!(
+            disk.transfer(&mem, 1, 0, &[descriptor(512, 512, 0)], 0)?,
+            (1, 1)
+        );
+        assert_eq!(POWER.status(false), Some(b"running".as_slice()));
+        disk.disk = File::options().write(true).open("/dev/full")?;
+        let worker = disk.duplicate()?;
+        std::thread::scope(|scope| {
+            let request = scope.spawn(|| worker.request(&mem, &chain, FLUSH));
+            let until = Instant::now() + Duration::from_secs(5);
+            while POWER.status(false) != Some(b"nospace".as_slice())
+                && !request.is_finished()
+                && Instant::now() < until
+            {
+                std::thread::yield_now();
+            }
+            let status = POWER.status(false);
+            let completion = read_at::<1>(&mem, 16);
+            POWER.stop_storage();
+            assert_eq!(status, Some(b"nospace".as_slice()));
+            assert_eq!(completion?, [255]);
+            assert_eq!(request.join().map_err(|_| invalid("worker panicked"))??, 1);
+            assert_eq!(read_at::<1>(&mem, 16)?, [1]);
+            Ok(())
+        })
     }
 
     #[test]

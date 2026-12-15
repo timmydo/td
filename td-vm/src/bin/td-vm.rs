@@ -766,6 +766,13 @@ impl Manager {
         let suspended = (!resume)
             .then(|| self.render(format_args!("{value}: live (KVM), suspended")))
             .transpose()?;
+        let nospace = (!resume)
+            .then(|| {
+                self.render(format_args!(
+                    "{value}: live (KVM), nospace (free host space or quota, then resume)"
+                ))
+            })
+            .transpose()?;
         let resuming = self.render(format_args!("{value}: live (KVM), resuming"))?;
         let command = if resume { b"resume" } else { b"status" };
         io(socket.send(command), "contact native monitor")?;
@@ -776,10 +783,12 @@ impl Manager {
         )?;
         // Reject a datagram queued between binding and connecting.
         Self::check_reply_peer(peer.as_pathname(), from.as_pathname())?;
-        match (reply.get(..n), suspended) {
-            (Some(b"running"), _) => Ok(Some(running)),
-            (Some(b"resuming"), _) => Ok(Some(resuming)),
-            (Some(b"suspended"), Some(message)) => Ok(Some(message)),
+        match (reply.get(..n), suspended, nospace) {
+            (Some(b"running"), _, _) => Ok(Some(running)),
+            (Some(b"resuming"), _, _) => Ok(Some(resuming)),
+            (Some(b"suspended"), Some(message), _) | (Some(b"nospace"), _, Some(message)) => {
+                Ok(Some(message))
+            }
             _ => Err("invalid native monitor reply".into()),
         }
     }
@@ -1487,7 +1496,8 @@ impl Manager {
             .args([kernel, initrd, line, "--acpi", "--disk-rw"])
             .arg(disk)
             .arg("--control")
-            .arg(control);
+            .arg(control)
+            .arg("--pause-on-full");
         let mut child = spawn_locked(&mut command, &lifetime)?;
         drop(operation);
         if io(child.wait(), "wait for native guest")?.success() {
@@ -2758,6 +2768,9 @@ mod tests {
                 for (command, response) in [
                     (b"status", b"suspended".as_slice()),
                     (b"resume", b"resuming"),
+                    (b"status", b"nospace"),
+                    (b"resume", b"resuming"),
+                    (b"resume", b"nospace"),
                     (b"status", b"suspended!"),
                     (b"resume", b"suspended"),
                 ] {
@@ -2772,6 +2785,12 @@ mod tests {
             });
             assert!(sweep(|n| manager(n)?.status("guest")).contains("suspended"));
             assert!(sweep(|n| manager(n)?.resume("guest")).contains("resuming"));
+            assert!(sweep(|n| manager(n)?.status("guest")).contains("nospace (free host space"));
+            assert!(sweep(|n| manager(n)?.resume("guest")).contains("resuming"));
+            assert!(fixture
+                .resume("guest")
+                .unwrap_err()
+                .contains("invalid native monitor reply"));
             assert!(fixture
                 .status("guest")
                 .unwrap_err()

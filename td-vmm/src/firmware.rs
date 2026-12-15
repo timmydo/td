@@ -391,6 +391,8 @@ const WAK_STS: u8 = 0x80;
 pub(super) struct Power {
     state: std::sync::Mutex<Wake>,
     changed: std::sync::Condvar,
+    // Keep the uncontended KVM entry path free of mutex operations.
+    disk_paused: std::sync::atomic::AtomicBool,
 }
 
 pub(super) static POWER: Power = Power::new();
@@ -402,8 +404,17 @@ enum Phase {
     Resuming,
 }
 
+#[derive(PartialEq, Eq)]
+enum DiskPhase {
+    Ready,
+    Full,
+    Retrying,
+    Stopping,
+}
+
 struct Wake {
     phase: Phase,
+    disk: DiskPhase,
     pending: bool,
 }
 
@@ -412,10 +423,75 @@ impl Power {
         Self {
             state: std::sync::Mutex::new(Wake {
                 phase: Phase::Running,
+                disk: DiskPhase::Ready,
                 pending: false,
             }),
             changed: std::sync::Condvar::new(),
+            disk_paused: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Only the storage worker calls this, outside the bus lock. Never
+    /// retry sync errors: a later sync cannot restore lost writeback.
+    /// The inner result belongs to the disk. A lock error ends the worker.
+    pub(super) fn disk_write(
+        &self,
+        mut write: impl FnMut() -> io::Result<()>,
+    ) -> io::Result<io::Result<()>> {
+        use std::sync::atomic::Ordering;
+        let poisoned = |_| invalid("power state poisoned");
+        let mut result = write();
+        while matches!(&result, Err(e) if matches!(e.kind(), io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded))
+        {
+            let mut state = self.state.lock().map_err(poisoned)?;
+            if state.disk == DiskPhase::Stopping {
+                return Ok(result);
+            }
+            self.disk_paused.store(true, Ordering::Release);
+            state.disk = DiskPhase::Full;
+            while state.disk == DiskPhase::Full {
+                state = self.changed.wait(state).map_err(poisoned)?;
+            }
+            if state.disk == DiskPhase::Stopping {
+                return Ok(result);
+            }
+            drop(state);
+            result = write();
+        }
+        Ok(result)
+    }
+
+    /// A retry can fill the host again in a later chunk or descriptor.
+    pub(super) fn finish_disk_request(&self) -> io::Result<()> {
+        use std::sync::atomic::Ordering;
+        if self.disk_paused.load(Ordering::Acquire) {
+            let poisoned = |_| invalid("power state poisoned");
+            let mut state = self.state.lock().map_err(poisoned)?;
+            if state.disk == DiskPhase::Retrying {
+                state.disk = DiskPhase::Ready;
+                self.disk_paused.store(false, Ordering::Release);
+                self.changed.notify_all();
+            }
+        }
+        Ok(())
+    }
+
+    /// Park at the next entry boundary, without holding any device locks.
+    pub(super) fn before_entry(&self) -> io::Result<()> {
+        if self.disk_paused.load(std::sync::atomic::Ordering::Acquire) {
+            let poisoned = |_| invalid("power state poisoned");
+            let mut state = self.state.lock().map_err(poisoned)?;
+            while matches!(state.disk, DiskPhase::Full | DiskPhase::Retrying) {
+                state = self.changed.wait(state).map_err(poisoned)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn stop_storage(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.disk = DiskPhase::Stopping;
+        self.changed.notify_all();
     }
 
     /// Publish the transition before the host can see the suspend line.
@@ -464,6 +540,18 @@ impl Power {
 
     pub(super) fn status(&self, resume: bool) -> Option<&'static [u8]> {
         let mut state = self.state.lock().ok()?;
+        // An outstanding disk write takes precedence over a concurrent
+        // S3 transition. Only a second resume can release the latter.
+        if resume && state.disk == DiskPhase::Full {
+            state.disk = DiskPhase::Retrying;
+            self.changed.notify_all();
+        }
+        match state.disk {
+            DiskPhase::Full => return Some(b"nospace"),
+            DiskPhase::Retrying => return Some(b"resuming"),
+            DiskPhase::Stopping => return None,
+            DiskPhase::Ready => (),
+        }
         if resume && state.phase == Phase::Suspended {
             state.phase = Phase::Resuming;
             self.changed.notify_all();
@@ -692,6 +780,115 @@ mod tests {
         // S5 still powers a direct boot off.
         direct.port(0xb005, &mut [0x20], false);
         assert!(direct.powered_off());
+    }
+
+    struct StopWrites<'a>(&'a Power);
+
+    impl Drop for StopWrites<'_> {
+        fn drop(&mut self) {
+            self.0.stop_storage();
+        }
+    }
+
+    fn wait_full(power: &Power) {
+        let until = Instant::now() + std::time::Duration::from_secs(5);
+        while power.status(false) != Some(b"nospace".as_slice()) {
+            assert!(Instant::now() < until, "write never paused");
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn full_disk_waits_for_each_retry_without_consuming_an_s3_wake() -> io::Result<()> {
+        use std::io::ErrorKind;
+        let power = Power::new();
+        assert_eq!(power.status(true), Some(b"running".as_slice()));
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                let mut attempts = 0;
+                power.disk_write(|| {
+                    attempts += 1;
+                    match attempts {
+                        1 => Err(ErrorKind::StorageFull.into()),
+                        2 => Err(ErrorKind::QuotaExceeded.into()),
+                        _ => Ok(()),
+                    }
+                })??;
+                let between = power.status(false);
+                let mut full = true;
+                power.disk_write(|| {
+                    if std::mem::take(&mut full) {
+                        Err(ErrorKind::StorageFull.into())
+                    } else {
+                        Ok(())
+                    }
+                })??;
+                power.finish_disk_request()?;
+                Ok::<_, io::Error>((attempts, between))
+            });
+            let _stop = StopWrites(&power);
+            wait_full(&power);
+            let cpu = scope.spawn(|| power.before_entry());
+            power.suspend()?;
+            assert_eq!(power.status(false), Some(b"nospace".as_slice()));
+            assert_eq!(power.status(true), Some(b"resuming".as_slice()));
+            wait_full(&power);
+            assert!(!cpu.is_finished());
+            assert_eq!(power.status(true), Some(b"resuming".as_slice()));
+            wait_full(&power);
+            assert_eq!(power.status(true), Some(b"resuming".as_slice()));
+            assert_eq!(writer.join().unwrap()?, (3, Some(b"resuming".as_slice())));
+            cpu.join().unwrap()?;
+            assert_eq!(power.status(false), Some(b"suspended".as_slice()));
+            assert_eq!(power.status(true), Some(b"resuming".as_slice()));
+            power.wait_for_wake()?;
+            power.resumed()?;
+            assert_eq!(power.status(false), Some(b"running".as_slice()));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn failed_retry_releases_cpus_and_shutdown_cancels_a_pending_write() {
+        use std::io::ErrorKind;
+        for shutdown in [false, true] {
+            let power = Power::new();
+            std::thread::scope(|scope| {
+                let writer = scope.spawn(|| {
+                    let mut error = ErrorKind::StorageFull;
+                    let outcome = power.disk_write(|| {
+                        Err(std::mem::replace(&mut error, ErrorKind::Other).into())
+                    })?;
+                    power.finish_disk_request()?;
+                    outcome
+                });
+                let _stop = StopWrites(&power);
+                wait_full(&power);
+                let cpu = scope.spawn(|| power.before_entry());
+                power.wake();
+                assert_eq!(power.status(false), Some(b"nospace".as_slice()));
+                if shutdown {
+                    power.stop_storage();
+                } else {
+                    assert_eq!(power.status(true), Some(b"resuming".as_slice()));
+                }
+                let error = writer.join().unwrap().unwrap_err();
+                cpu.join().unwrap().unwrap();
+                if shutdown {
+                    assert_eq!(error.kind(), ErrorKind::StorageFull);
+                    assert_eq!(power.status(false), None);
+                    assert!(power
+                        .disk_write(|| Err(ErrorKind::StorageFull.into()))
+                        .unwrap()
+                        .is_err());
+                } else {
+                    assert_eq!(error.kind(), ErrorKind::Other);
+                    assert_eq!(power.status(false), Some(b"running".as_slice()));
+                    power.suspend().unwrap();
+                    assert_eq!(power.status(false), Some(b"resuming".as_slice()));
+                }
+            });
+        }
     }
 
     fn suspended(power: &Power) -> bool {

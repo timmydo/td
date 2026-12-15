@@ -156,8 +156,12 @@ Graphical open and the workspace bridge require the desktop backend.
 
 `td-vm status NAME` queries the live VMM's private control endpoint.
 `td-vm resume NAME` takes the instance lock and releases a guest parked
-at ACPI S3. It leaves an already running guest alone. Both report
-`running`, `suspended` or `resuming` as defined in
+at ACPI S3 or retries a pending write. It leaves an already running
+guest alone. Native guests use `--pause-on-full`. If status reports
+`nospace`, free host disk space or quota before requesting a retry.
+Check status again after `resuming`. The write may fail again or a
+separate S3 suspend may still need a resume. A failed flush remains
+a guest I/O error. Both commands follow
 [td-vmm's control protocol](../td-vmm/DESIGN.md#machine-control).
 A resume acknowledgement can precede the guest's return to userspace.
 Each query connects a fresh Linux abstract datagram socket to the

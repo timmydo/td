@@ -703,13 +703,15 @@ pub(super) fn execute(
 struct StopReceivers<'a>(&'a SharedBus);
 impl Drop for StopReceivers<'_> {
     fn drop(&mut self) {
-        let _guard = self.0.bus.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.0.bus.lock().unwrap_or_else(|e| e.into_inner());
         self.0
             .stopped
             .store(true, std::sync::atomic::Ordering::Release);
         self.0.consumed.notify_all();
         self.0.sound_changed.notify_all();
         self.0.storage_changed.notify_all();
+        drop(guard);
+        self.0.power.stop_storage();
     }
 }
 
@@ -933,6 +935,7 @@ fn run_cpu(
 ) -> io::Result<()> {
     let mut run = Mapping::map(len, &cpu)?;
     loop {
+        shared.power.before_entry()?;
         match enter(&cpu) {
             // A secondary processor can return EAGAIN while awaiting SIPI.
             Err(e)

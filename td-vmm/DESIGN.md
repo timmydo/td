@@ -339,6 +339,22 @@ and takes an exclusive file lock. Use a disposable copy for installation
 and recovery tests. Read-only sessions use a shared lock and open the
 image read-only. Images have a nonzero size in whole 512-byte sectors.
 
+With `--control SOCKET --pause-on-full`, a virtio `--disk-rw` write
+that hits host ENOSPC or EDQUOT stays pending. The storage worker
+retains the current chunk (at most 8192 bytes) and its offset. An
+explicit `resume` retries that same chunk, including any prefix already
+written. The worker holds no bus or power lock during host I/O.
+Until the whole request finishes, no later virtio disk requests
+run and each vCPU parks before its next KVM entry. A later chunk
+of the same request can pause again without releasing the vCPUs.
+This is cooperative. It cannot interrupt an entry already in progress
+and it does not stop device clocks. Shutdown cancels the wait.
+
+This option requires both the control socket and a writable primary
+virtio disk. Other disks, read errors, other write errors and all
+flush failures retain their usual guest-visible error handling.
+Repeating a failed sync cannot recover lost writeback.
+
 With either boot method, `--install-target IMAGE` presents an existing,
 exclusively locked writable raw disk. Direct Linux boot can attach a
 writable installation source with `--disk-rw SOURCE --install-target DEST`.
@@ -877,10 +893,15 @@ The exact datagrams `status` and `resume` require a Linux abstract
 return address consisting of `td-vmm-` followed by 16 random bytes.
 The monitor never follows a sender's pathname. It bounds each reply
 send to 10 ms and continues if the caller has gone away. The reply
-is the monitor's power state. It says `suspended` while parked at S3,
+is `nospace` while waiting for a disk retry and `resuming` while
+retrying. A `resume` permits one retry and acknowledges it with
+`resuming`. Repeated failures need fresh requests. Disk recovery
+takes precedence over S3. The four-byte `wake` affects only S3.
+
+Otherwise the reply says `suspended` while parked at S3,
 `resuming` after a wake until the vCPU's waking vector and registers
 are restored, and `running` otherwise. This does not measure guest
-progress or detect a guest's own idle states. A `resume` releases
+progress or detect a guest's own idle states. In this case `resume` releases
 only a currently suspended guest and replies with the resulting
 state. It never queues a wake. Requests with missing or extra bytes
 are ignored.
