@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use td_svc_model::process::classify;
 
 /// What to append to a "this unit is outside its leaf" line.
 ///
@@ -706,22 +707,6 @@ fn containment_of(entry: &crate::evict::Entry) -> Containment {
         // It leads nothing we can prove, so address it alone rather than
         // guessing at a group that might be td-svc's own.
         _ => Containment::Process(entry.pid),
-    }
-}
-
-fn classify(pid: i32, stat: &procfs::Stat) -> Containment {
-    // Reached only when the unit's `tty=` device could not be resolved — see
-    // `containment`, which prefers `Console` because neither the group nor the
-    // session a `tty=` child leads ever contains the login tree getty makes.
-    if stat.session == pid {
-        Containment::Session(pid)
-    } else if stat.pgrp == pid {
-        // Its own group but not (yet) its own session — a `setpgid` without a
-        // `setsid`. The group is safe precisely because it leads it.
-        Containment::Group(pid)
-    } else {
-        // It leads neither, so both are inherited from td-svc.
-        Containment::Process(pid)
     }
 }
 
