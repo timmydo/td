@@ -6684,8 +6684,11 @@ once so overlapping damage never blends a layer twice. A submitted
 slot starts accruing new damage immediately. Losing the submission or
 abandoning the result invalidates that slot. A reset invalidates both.
 Trusted drawing must be repaired before the slot is used again.
-This contract is exercised on the host. Live presentation stays on
-the CPU.
+Bind a fixed pair of disjoint output mappings. The compute path
+plans the selected slot's repair into caller scratch and encodes one
+complete command buffer before invoking the sender. Only that sender
+may upload commands and submit. Host tests supply it. Live presentation
+stays on the CPU.
 
 The test-only compute submission path uses a fresh read fence from the server
 for each leased linear input. A zero-timeout poll must report only

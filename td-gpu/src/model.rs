@@ -181,15 +181,18 @@ pub(super) fn run(memory: &mut Image, pass: Pass) -> usize {
     let ib: [u32; 64] = memory.as_flattened()[start..start + count]
         .try_into()
         .unwrap();
-    let mut packets = ib.as_slice();
+    execute_ib(memory, &ib)
+}
+
+fn execute_ib(memory: &mut Image, mut packets: &[u32]) -> usize {
     let mut sh = [None; 0x300];
-    let mut writes = None;
-    while let Some(&header) = packets.first() {
+    let mut writes = 0;
+    loop {
+        let header = packets[0];
         let length = 2 + ((header >> 16) & 0x3fff) as usize;
         let (packet, rest) = packets.split_at(length);
         match header & 0xc000_ffff {
             0xc000_7602 => {
-                assert!(writes.is_none());
                 let first = packet[1] as usize;
                 assert!(length > 2);
                 for (i, &value) in packet[2..].iter().enumerate() {
@@ -198,15 +201,31 @@ pub(super) fn run(memory: &mut Image, pass: Pass) -> usize {
                 }
             }
             0xc000_1502 => {
-                assert!(writes.is_none());
-                writes = Some(dispatch(memory, &sh, &packet[1..]));
+                writes += dispatch(memory, &sh, &packet[1..]);
+                // A terminal dispatch is padded to the end of the IB.
+                if rest[0] & 0xc000_ffff == 0xc000_1000 {
+                    assert_eq!(rest.len(), 2 + ((rest[0] >> 16) & 0x3fff) as usize);
+                    return writes;
+                }
+                let (flush, rest) = rest.split_at(2);
+                assert_eq!(flush, &[0xc0004600, 0x80000407], "missing compute drain");
+                let (acquire, rest) = rest.split_at(8);
+                assert_eq!(
+                    acquire,
+                    &[0xc0065800, 0, u32::MAX, 0xffffff, 0, 0, 10, 0x300],
+                    "missing cache invalidation"
+                );
+                // Require each dispatch to program its own complete state.
+                sh[0x207..0x215].fill(None);
+                sh[0x228] = None;
+                sh[0x240..0x247].fill(None);
+                packets = rest;
+                continue;
             }
-            0xc000_1000 => assert!(rest.is_empty()),
             _ => panic!("unexpected packet {header:#x}"),
         }
         packets = rest;
     }
-    writes.unwrap()
 }
 
 #[test]
@@ -293,7 +312,6 @@ fn ordered_plan_preserves_all_pixels_outside_damage() {
             let mut slots = [const { Step::Unused }; 3];
             let mut memory = [[0; 1024]; 4];
             prepare(chip, &mut memory).unwrap();
-            memory[0].fill(0xbf9f0000);
             memory[1].fill(0);
             let [_, _, input, mut expected] = memory;
             for (y, row) in expected
@@ -313,14 +331,7 @@ fn ordered_plan_preserves_all_pixels_outside_damage() {
                     }
                 }
             }
-            for step in scene.plan(damage, &layers, &mut slots).unwrap() {
-                match step {
-                    Step::Fill(job) => install(&mut memory, Pass::Fill, job),
-                    Step::Copy(job) => install(&mut memory, Pass::Copy, job),
-                    Step::Over(job) => install(&mut memory, Pass::Over, job),
-                    Step::Unused => panic!("empty step"),
-                }
-            }
+            render(&mut memory, scene, damage, &layers, &mut slots);
             for (i, word) in expected.iter().enumerate() {
                 assert_eq!(memory[3][i], *word, "{chip:?} {damage:?} word={i}");
             }
@@ -328,15 +339,172 @@ fn ordered_plan_preserves_all_pixels_outside_damage() {
     }
 }
 
-fn install<const N: usize>(memory: &mut Image, pass: Pass, job: &Dispatch<N>) {
-    store(
-        pass,
-        memory,
-        Ok(Dispatch {
-            program: job.program,
-            commands: job.commands,
-        }),
-    )
-    .unwrap();
-    run(memory, pass);
+fn render(memory: &mut Image, scene: Scene, damage: Rect, layers: &[Layer], slots: &mut [Step]) {
+    let plan = scene.plan(damage, layers, slots).unwrap();
+    let mut ib = [0; 256];
+    let words = td_gpu::batch::encode(plan, &mut ib).unwrap();
+    let start = word(IB, FETCH);
+    let end = word(IB + words.len() as u64 * 4 - 4, FETCH);
+    memory.as_flattened_mut()[start..=end].copy_from_slice(words);
+    let page = memory[1];
+    assert!(execute_ib(memory, &page[..words.len()]) > 0);
+}
+
+#[test]
+#[should_panic(expected = "missing cache invalidation")]
+fn a_lost_invalidation_is_not_covered_up_by_serial_execution() {
+    let mut memory = [[0; 1024]; 4];
+    let chip = Chip::Gfx1103;
+    prepare(chip, &mut memory).unwrap();
+    let target = Target {
+        base: OUTPUT,
+        bytes: PAGE,
+        width: 32,
+        height: 1,
+        pitch: 128,
+    };
+    let steps = [
+        Step::Fill(chip.fill(BASE, target, COLOR).unwrap()),
+        Step::Over(
+            chip.blit(
+                BASE + 2 * SLOT,
+                Target {
+                    base: SOURCE,
+                    ..target
+                },
+                target,
+                Blit::Over,
+            )
+            .unwrap(),
+        ),
+    ];
+    let mut ib = [0; 128];
+    let len = td_gpu::batch::encode(&steps, &mut ib).unwrap().len();
+    ib[58] = 0;
+    execute_ib(&mut memory, &ib[..len]);
+}
+
+#[test]
+fn whole_frames_survive_late_completion_and_reset_with_reused_fences() {
+    use td_gpu::frames::{Action, Flip, Frames, Poll, Reset, Slot};
+    for chip in [Chip::Gfx1103, Chip::Gfx1151] {
+        let output = Target {
+            base: OUTPUT,
+            bytes: PAGE,
+            pitch: 320,
+            width: WIDTH,
+            height: HEIGHT,
+        };
+        let scene = Scene {
+            chip,
+            output,
+            programs: BASE,
+            background: COLOR,
+        };
+        let damage = Rect {
+            x: 0,
+            y: 0,
+            width: WIDTH,
+            height: HEIGHT,
+        };
+        let source = Target {
+            base: SOURCE,
+            bytes: PAGE / 2,
+            pitch: 288,
+            ..output
+        };
+        let layers = [
+            Layer {
+                source,
+                x: 0,
+                y: 0,
+                mode: Blit::Copy,
+            },
+            Layer {
+                source: Target {
+                    base: SOURCE + PAGE / 2,
+                    ..source
+                },
+                x: 0,
+                y: 0,
+                mode: Blit::Over,
+            },
+        ];
+        let mut frames = Frames::default();
+        let mut memory = [[[0; 1024]; 4]; 2];
+        for image in &mut memory {
+            prepare(chip, image).unwrap();
+        }
+        let mut cpu = memory[0];
+        let mut steps = [const { Step::Unused }; 2];
+        let index = |slot| if slot == Slot::First { 0 } else { 1 };
+        for pass in [Pass::Copy, Pass::Over] {
+            reference(pass, &mut cpu);
+        }
+        let first = frames
+            .submit(|slot| {
+                render(&mut memory[index(slot)], scene, damage, &layers, &mut steps);
+                Ok(1)
+            })
+            .unwrap();
+        assert_eq!(
+            frames.poll(first, Poll::Signalled, false, |slot| {
+                assert_eq!(memory[index(slot)][3], cpu[3]);
+                Ok(Flip::Queued)
+            }),
+            Action::Display(Flip::Queued)
+        );
+        assert!(frames.flipped(first));
+        let front = memory[index(first.slot())][3];
+        let late = frames.submit(|_| Ok(2)).unwrap();
+        assert_ne!(late.slot(), first.slot());
+        assert_eq!(
+            frames.poll(late, Poll::Busy, true, |_| panic!()),
+            Action::Late
+        );
+        // While the late job still targets slot two, the CPU paints a newer frame.
+        reference(Pass::Fill, &mut cpu);
+        let fallback = cpu[3];
+        render(
+            &mut memory[index(late.slot())],
+            scene,
+            damage,
+            &layers,
+            &mut steps,
+        );
+        assert_eq!(
+            frames.poll(late, Poll::Signalled, false, |_| panic!()),
+            Action::Retired
+        );
+        assert_eq!(memory[index(first.slot())][3], front);
+        assert_eq!(cpu[3], fallback);
+        let lost = frames.submit(|_| Ok(3)).unwrap();
+        let Action::Recover(token) =
+            frames.poll(lost, Poll::Reset(Reset::Innocent), false, |_| panic!())
+        else {
+            panic!()
+        };
+        assert!(frames.retired_onto_cpu(token));
+        for image in &mut memory {
+            prepare(chip, image).unwrap();
+        }
+        assert!(frames.rebuilt(token));
+        let recovered = frames
+            .submit(|slot| {
+                render(&mut memory[index(slot)], scene, damage, &[], &mut steps);
+                Ok(1)
+            })
+            .unwrap();
+        assert_eq!(
+            frames.poll(first, Poll::Signalled, false, |_| panic!()),
+            Action::Ignore
+        );
+        assert_eq!(
+            frames.poll(recovered, Poll::Signalled, false, |slot| {
+                assert_eq!(memory[index(slot)][3], fallback);
+                Ok(Flip::Presented)
+            }),
+            Action::Display(Flip::Presented)
+        );
+    }
 }

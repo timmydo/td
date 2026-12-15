@@ -4,8 +4,8 @@ use crate::output::Damage;
 use std::sync::Arc;
 use td_gpu::frames::Slot;
 use td_gpu::frames::{Action, Failure, Flip, Frames, Job, Poll, Recovery, Reset};
-use td_gpu::scene::Layer;
 use td_gpu::scene::Rect;
+use td_gpu::scene::{Layer, Scene, Step};
 use td_gpu::{Blit, Target};
 
 /// Keep one per pair of private slots. Recreate on a mode change.
@@ -296,6 +296,109 @@ impl<const N: usize> Composition<N> {
     }
     pub fn disable(&mut self) -> Action {
         self.frames.disable()
+    }
+}
+
+/// Bind the same pair of disjoint, private allocations for the lifetime
+/// of this output. The command and program allocations are separate.
+pub struct Output<const N: usize> {
+    composition: Composition<N>,
+    first: Scene,
+    second: Target,
+}
+pub struct Scratch<'a> {
+    pub layers: &'a mut [Layer],
+    pub steps: &'a mut [Step],
+    pub commands: &'a mut [u32],
+}
+impl<const N: usize> Output<N> {
+    pub fn new(first: Scene, second: Target) -> Option<Self> {
+        let a = first.output;
+        let b = second;
+        if (a.width, a.height) != (b.width, b.height)
+            || (a.base < b.base.checked_add(b.bytes)? && b.base < a.base.checked_add(a.bytes)?)
+        {
+            return None;
+        }
+        let second_scene = Scene { output: b, ..first };
+        // Empty damage still validates the output and the program span.
+        let empty = Rect {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        };
+        first.plan(empty, &[], &mut []).ok()?;
+        second_scene.plan(empty, &[], &mut []).ok()?;
+        Some(Self {
+            composition: Composition::new(a.width, a.height),
+            first,
+            second,
+        })
+    }
+
+    pub fn record(&mut self, damage: Damage) {
+        self.composition.record(damage);
+    }
+    pub fn poll(
+        &mut self,
+        job: Job,
+        result: Poll,
+        missed: bool,
+        queue: impl FnOnce(Slot) -> Result<(Flip, DamageRegion), Failure>,
+    ) -> Action {
+        self.composition.poll(job, result, missed, queue)
+    }
+    pub fn flipped(&mut self, job: Job) -> bool {
+        self.composition.flipped(job)
+    }
+    pub fn cpu_modeset(&mut self) {
+        self.composition.cpu_modeset();
+    }
+    pub fn reset(&mut self, cause: Reset) -> Action {
+        self.composition.reset(cause)
+    }
+    pub fn retired_onto_cpu(&mut self, r: Recovery) -> bool {
+        self.composition.retired_onto_cpu(r)
+    }
+    pub fn rebuilt(&mut self, r: Recovery) -> bool {
+        self.composition.rebuilt(r)
+    }
+    pub fn disable(&mut self) -> Action {
+        self.composition.disable()
+    }
+
+    /// The sender copies the entire prefix into resident IB storage and
+    /// returns a single fence. No partial frame can reach the sender.
+    pub fn render(
+        &mut self,
+        clients: &[Client<'_>],
+        scratch: Scratch<'_>,
+        send: impl FnOnce(Slot, &[u32]) -> Result<u64, Failure>,
+    ) -> Result<Job, Action> {
+        let Scratch {
+            layers,
+            steps,
+            commands,
+        } = scratch;
+        self.composition
+            .submit(clients, layers, |slot, rect, layers| {
+                let scene = match slot {
+                    Slot::First => self.first,
+                    Slot::Second => Scene {
+                        output: self.second,
+                        ..self.first
+                    },
+                };
+                let plan = scene
+                    .plan(rect, layers, steps)
+                    .map_err(|_| Failure::Refused)?;
+                let words = td_gpu::batch::encode(plan, commands).map_err(|_| Failure::Refused)?;
+                if words.is_empty() {
+                    return Err(Failure::Refused);
+                }
+                send(slot, words)
+            })
     }
 }
 
@@ -692,5 +795,147 @@ mod tests {
             Err(Action::Cpu)
         );
         assert_eq!(Arc::strong_count(&token), 2);
+    }
+
+    #[test]
+    fn output_encodes_one_complete_batch_for_the_selected_back_buffer() {
+        let first = Scene {
+            chip: td_gpu::Chip::Gfx1103,
+            programs: 4096,
+            output: Target {
+                base: 65536,
+                bytes: 8192,
+                width: 64,
+                height: 32,
+                pitch: 256,
+            },
+            background: [4, 5, 6],
+        };
+        assert!(Output::<1>::new(first, first.output).is_none());
+        let second = Target {
+            base: 131072,
+            ..first.output
+        };
+        for bad in [
+            Target {
+                base: 65536 + 4096,
+                ..second
+            },
+            Target {
+                height: 16,
+                ..second
+            },
+            Target {
+                base: first.programs,
+                ..second
+            },
+        ] {
+            assert!(Output::<1>::new(first, bad).is_none());
+        }
+        let mut output = Output::<1>::new(first, second).unwrap();
+        let s = surface(&Arc::new(LeaseToken));
+        let input = client(&s);
+        let mut ib = [0; 128];
+        let mut steps = [const { Step::Unused }; 2];
+        let mut layers = [EMPTY];
+        for (source, capacity) in [(PRIVATE, 1), (first.output, 2)] {
+            let mut candidate = client(&s);
+            candidate.stable = Some((
+                Target {
+                    width: 4,
+                    height: 4,
+                    ..source
+                },
+                Blit::Copy,
+            ));
+            assert_eq!(
+                output.render(
+                    &[candidate],
+                    Scratch {
+                        layers: &mut layers,
+                        steps: steps.get_mut(..capacity).unwrap(),
+                        commands: &mut ib
+                    },
+                    |_, _| panic!()
+                ),
+                Err(Action::Cpu)
+            );
+        }
+        let mut issue = |out: &mut Output<1>, size, expected| {
+            out.render(
+                std::slice::from_ref(&input),
+                Scratch {
+                    layers: &mut layers,
+                    steps: &mut steps,
+                    commands: ib.get_mut(..size).unwrap(),
+                },
+                |slot, words| {
+                    assert_eq!(size, 128);
+                    assert_eq!(slot, expected);
+                    assert_eq!(words.len(), 128);
+                    let target = if slot == First { first.output } else { second };
+                    assert_eq!(words.get(39), Some(&(target.base as u32)));
+                    assert_eq!(words.get(79), Some(&(PRIVATE.base as u32)));
+                    Ok(9)
+                },
+            )
+        };
+        assert_eq!(issue(&mut output, 64, First), Err(Action::Cpu));
+        let job = issue(&mut output, 128, First).unwrap();
+        assert_eq!(
+            output.poll(job, Poll::Signalled, false, |_| Ok((
+                Flip::Queued,
+                paint(9, 9)
+            ))),
+            Action::Display(Flip::Queued)
+        );
+        assert_eq!(issue(&mut output, 128, Second), Err(Action::Ignore));
+        assert!(output.flipped(job));
+        let job = issue(&mut output, 128, Second).unwrap();
+        assert_eq!(output.poll(job, Poll::Busy, true, no_flip), Action::Late);
+        output.record(Damage::Region(paint(32, 16)));
+        assert_eq!(
+            output.poll(job, Poll::Signalled, false, no_flip),
+            Action::Retired
+        );
+        let job = issue(&mut output, 128, Second).unwrap();
+        assert_eq!(job.slot(), Second);
+        assert_eq!(
+            output.poll(job, Poll::Signalled, false, |_| Ok((
+                Flip::Presented,
+                DamageRegion::default()
+            ))),
+            Action::Display(Flip::Presented)
+        );
+        // First owes the busy client at (3,4), trusted drawing at
+        // (9,9) and fallback damage up to (36,20).
+        let repaired = output
+            .render(
+                &[input],
+                Scratch {
+                    layers: &mut layers,
+                    steps: &mut steps,
+                    commands: &mut ib,
+                },
+                |slot, words| {
+                    assert_eq!(slot, First);
+                    assert_eq!(
+                        words.get(39),
+                        Some(&(first.output.base as u32 + 4 * 256 + 3 * 4))
+                    );
+                    assert_eq!(words.get(43), Some(&33));
+                    assert_eq!(words.get(46), Some(&16));
+                    Ok(10)
+                },
+            )
+            .unwrap();
+        output.cpu_modeset();
+        let Action::Recover(token) = output.reset(Reset::Innocent) else {
+            panic!()
+        };
+        assert_eq!(token.pending, Some(repaired));
+        assert!(output.retired_onto_cpu(token));
+        assert!(output.rebuilt(token));
+        assert_eq!(output.disable(), Action::Disabled);
     }
 }

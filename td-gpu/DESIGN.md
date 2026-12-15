@@ -99,8 +99,9 @@ the emitted PM4 and runs each lane of the supported Wave32 subset.
 It checks fetch, read and write permissions against the mapping table,
 checks for duplicate stores and compares all pages after each pass
 with the separate scalar reference. Clipped, overlapping plans also
-run against a per-pixel reference across wave boundaries. The fake
-device uses the interpreter to produce its readback. Execution is
+run as batches against a per-pixel reference across wave boundaries.
+The model requires a drain and cache invalidation between dispatches.
+The fake device uses the interpreter to produce its readback. Execution is
 serial and cannot establish cache coherence, scheduling or timing.
 
 Before enabling live composition, compare against recorded hardware
