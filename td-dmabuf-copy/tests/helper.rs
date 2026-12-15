@@ -3,7 +3,7 @@
 //! descriptor — a record that carries none is refused, and the
 //! compositor's end closing ends the helper cleanly — so a filter that
 //! killed the helper for its own loop's calls reds them. The copy itself
-//! needs a dma-buf, which the QEMU boot check supplies.
+//! needs a dma-buf, which the td-vmm boot check supplies.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use std::io::{Read, Write};

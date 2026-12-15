@@ -3,7 +3,7 @@ name = "td-dmabuf-probe"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Test-only Wayland client the dmabuf boot check runs as root in a QEMU guest"
+description = "Test-only Wayland client the dmabuf boot check runs as root in a td-vmm guest"
 
 [package.metadata.td-gate]
 clippy-all-targets = true

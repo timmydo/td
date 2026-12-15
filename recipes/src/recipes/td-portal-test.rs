@@ -9,7 +9,7 @@ use crate::types::{CheckRunner, Recipe, RecipeCheck, Step};
 //   2. its own `selftest` subcommand runs green on the target build.
 // It is the portal's companion to td-ui-test, which makes the same split for the
 // compositor's binaries. The behavioural portal proof (stand the service up under
-// the broker and drive a real dialog) belongs to the qemu-boot spike outside this
+// the broker and drive a real dialog) belongs to the native-boot spike outside this
 // host-free sandbox, exactly as td-netd-test defers td-netd's bring-up.
 pub fn recipe() -> Recipe {
     let bin = "{in:td-portal}/bin/td-portal";

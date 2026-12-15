@@ -884,7 +884,7 @@ mod confinement {
         // The GRANT reaches the wire, in the FIELD that carries it. A
         // reviewer replaced `&application.owned_names` with `&[]` and the
         // whole `td-jail` suite stayed green: `launch_application` needs
-        // namespaces, so no unit test reaches this call, and the QEMU gate
+        // namespaces, so no unit test reaches this call, and the td-vmm gate
         // that would is unrun here. That makes it the same class of rule as
         // the orderings below — real, untestable at runtime, and stated in
         // the source or nowhere.

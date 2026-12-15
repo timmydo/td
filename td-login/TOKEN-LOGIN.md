@@ -1544,7 +1544,7 @@ and the oracle that shows it.
      of `/var/lib/td/login` as a root:root mode-0700 directory, through
      the read-only `td-firstboot check-login-directory /`, as
      `TD-LOGIN-DIRECTORY-OK`, a marker of its own outside the flag boot
-     health reads, so the oracles that require it (`qemu-boot-system`,
+     health reads, so the oracles that require it (`native-boot-system`,
      `native-install-system` and
      `native-boot-encrypted`) see the directory while a damaged one still
      boots healthy. It changes every boot, so its landing runs `check

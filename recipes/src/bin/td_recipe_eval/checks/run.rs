@@ -1,6 +1,6 @@
 //! Host-side interactive deployment and checkout-built monitor tools.
 use crate::check_runner::RecipeCheckRunner;
-use crate::checks::qemu_boot::{
+use crate::checks::native_boot::{
     build_btrfs_tools, create_persistent_volume, fixture_path, provision_selector,
     verify_deployment, verify_selector, RunVolume, TempDir, VolumePurpose, SYSTEM_GUEST_MEMORY_MIB,
 };

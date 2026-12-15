@@ -113,7 +113,7 @@ pub const RUST_PROFILED_RECIPES: &[&str] = &[
     "td-firstboot",
     "td-init",
     "td-install",
-    "td-install-qemu-test",
+    "td-install-vm-test",
     "td-jail",
     "td-kexec",
     "td-link",

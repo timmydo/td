@@ -147,10 +147,10 @@ and checks the selection after reconnecting.
 To exercise the foreign-distro build, run `./install-apps` on the Wayland
 host and pass the installed x86-64 Linux viewer to the test. The viewer runs
 inside the peer guest. Dynamically linked builds use the pinned GNU loader,
-glibc and GCC runtime. The compatibility command resolves `td-vmm` on PATH.
+glibc and GCC runtime. Supply the monitor followed by the absolute viewer path.
 
 ```sh
-td-recipe-eval qemu-remote-desktop "$HOME/.local/bin/td-desktop"
+td-recipe-eval native-remote-desktop /absolute/path/to/td-vmm "$HOME/.local/bin/td-desktop"
 ```
 
 - Boot an enrolled guest to its lock screen. Open the viewer over real SSH

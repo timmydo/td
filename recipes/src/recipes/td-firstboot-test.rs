@@ -17,13 +17,13 @@ use crate::types::{CheckRunner, Recipe, RecipeCheck, Step};
 // whole contract is that it mints an identity ONCE and never silently replaces it.
 // So the behavioural legs run it TWICE over the same state directory and assert the
 // first run reports NEW while the second reports STABLE with the identical host-key
-// fingerprint — the same before/after shape the qemu oracle checks across a reboot,
+// fingerprint — the same before/after shape the td-vmm oracle checks across a reboot,
 // but decided here in seconds and without a VM.
 //
 // `--keygen` is pointed at a STUB rather than the real td-ssh package: what needs
 // proving here is td-firstboot's end of the standard `ssh-keygen` contract (the
 // generation and fingerprint argv, and the files it then insists on). The real
-// pairing is exercised by `qemu-boot-system`, which boots the image with the actual
+// pairing is exercised by `native-boot-system`, which boots the image with the actual
 // `/bin/ssh-keygen` and `/bin/td-sshd`. The stub is deliberately
 // also driven into its failure modes — a keygen that exits non-zero, and one that
 // claims success without writing a key — because those are the paths where a

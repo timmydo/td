@@ -598,7 +598,7 @@ mod tests {
     #[test]
     #[allow(clippy::unwrap_used)]
     fn published_peer_refuses_before_building_or_creating_its_fixture() {
-        use crate::checks::qemu_boot::release_delivery::fixture_temp::TempDir;
+        use crate::checks::native_boot::release_delivery::fixture_temp::TempDir;
         use td_engine::allocation::Alloc;
         let root = TempDir::new("peer-storage-refusal").unwrap();
         for attempts in 0..=1 {

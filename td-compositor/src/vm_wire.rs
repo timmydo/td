@@ -156,7 +156,7 @@ pub fn text(bytes: &[u8]) -> Result<&str, &'static str> {
     Ok(text)
 }
 
-/// The initial feed route is deliberately the host alias on QEMU user-net.
+/// The initial feed route is deliberately the gateway on the private VM link.
 /// No guest-supplied URL or host fetch command crosses this protocol.
 pub fn feed(bytes: &[u8]) -> Result<&str, String> {
     let value = std::str::from_utf8(bytes).map_err(|_| "invalid feed endpoint")?;

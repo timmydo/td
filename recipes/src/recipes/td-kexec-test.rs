@@ -3,7 +3,7 @@ use crate::types::{CheckRunner, Recipe, RecipeCheck, Step};
 
 // td-kexec-test: behavioral validation of the target-built guest kexec helper.
 // Running it (an actual kexec) needs a booted guest, which belongs with the
-// operator qemu spike OUTSIDE the host-free sandbox; instead this asserts — per
+// operator td-vmm spike OUTSIDE the host-free sandbox; instead this asserts — per
 // repo policy that recipes test their output — that the shipped binary is the
 // self-contained STATIC ELF the image-based boot requires. It re-proves, with an
 // independent readelf walk, what the producer's `assert_static` fail-closes on:
@@ -13,8 +13,8 @@ use crate::types::{CheckRunner, Recipe, RecipeCheck, Step};
 //      map it, so it runs in a kexec initramfs that ships no ld-linux,
 //   3. it has NO dynamic NEEDED entry (a fully static link has no dynamic
 //      section at all) — an EMPTY runtime closure, no libc.so to resolve.
-// The behavioural proof that it actually kexecs is the operator qemu spike (two-
-// kernel marker boot under -accel tcg), which cannot run in this BuildOnly rung.
+// The behavioural proof that it actually kexecs is the operator td-vmm spike (two-
+// kernel marker boot on KVM), which cannot run in this BuildOnly rung.
 //
 // The walk runs in the Debian build root: its bash, readelf and grep, with
 // PATH the root's /usr/bin alone and td-kexec reached only by its store path.

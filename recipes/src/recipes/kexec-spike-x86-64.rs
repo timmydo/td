@@ -63,7 +63,7 @@ pub fn recipe() -> Recipe {
     // ── Outer initramfs: static td-sh, td-init and td-kexec + a copy of the bzImage + the
     //    inner cpio + a /init that prints STAGE1 then execs td-kexec. The inner cmdline
     //    mirrors the outer kernel command line (console=ttyS0 panic=-1 rdinit=/init) so STAGE2
-    //    lands on the same serial and an inner panic resets (=> qemu exits). If td-kexec
+    //    lands on the same serial and an inner panic resets (=> td-vmm exits). If td-kexec
     //    returns at all it FAILED (reboot(KEXEC) does not return on success), so the
     //    /init prints a failure line and resets so the oracle reds with STAGE1-but-no-
     //    STAGE2 rather than hanging. ──

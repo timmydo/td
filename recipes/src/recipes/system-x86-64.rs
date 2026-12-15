@@ -72,10 +72,10 @@ const BOOT_SUCCESS_RETRY_SECS: u8 = 3;
 /// instead of withholding it.
 const BUS_MARKER_GRACE_SWEEPS: u8 = 2;
 const BOOT_SUCCESS_RETRY_MAX_SECS: u8 = 10;
-/// What ONE iteration of the boot-success loop may cost on a slow TCG guest: nine
+/// What ONE iteration of the boot-success loop may cost on a slow guest: nine
 /// `exec-primary` probe blocks, three `td-boot update` passes and a `rollback`. Exactly ONE of
 /// those copies an image; what the rest add is deployment-sized READS, and the
-/// distinction is worth the words because the QEMU volume budget turns on it
+/// distinction is worth the words because the td-vmm volume budget turns on it
 /// — see BOOTSUCCESS below. Named rather than spelled twice because the td-svc
 /// backstop and the host's own ceiling are both derived from it, and a figure that
 /// drifted between them would leave one of the two killing a healthy boot.
@@ -299,7 +299,7 @@ const AUDIO_GID: u32 = td_engine::permissions::TD_AUDIO_GID;
 pub(super) const AUDIO_RUNTIME: &str = td_engine::permissions::TD_AUDIO_RUNTIME_PATH;
 const PROFILER_CAPTURE_SECS: u16 = 60;
 // A failed profiler must not hold an ordinary boot's greeter for 15 minutes.
-// Only the exact attribution token selects the longer TCG report allowance.
+// Only the exact attribution token selects the longer report allowance.
 const PROFILER_EVIDENCE_TIMEOUT_SECS: u16 = 300;
 const PROFILER_ATTRIBUTION_EVIDENCE_TIMEOUT_SECS: u16 =
     crate::td_profiler_contract::MAX_EVIDENCE_WAIT_SECS;
@@ -1841,7 +1841,7 @@ mod svc_timeouts {
     /// each grant-table change at 3; each run starts a jail and a command.
     pub const SANDBOX_EVIDENCE: u32 = 480;
     /// An oracle's first fetch of an application or runtime from the host's
-    /// feed: about a gigabyte over QEMU's user network, materialized and
+    /// feed: about a gigabyte over the private feed link, materialized and
     /// validated in the VM.
     pub const APPLICATION_FETCH: u32 = 900;
     /// The script's own retry loop is clamped to BOOT_SUCCESS_RETRY_MAX_SECS iterations,
@@ -2255,7 +2255,7 @@ fn build_desktop_td_svc_conf() -> String {
          \n\
          # A trusted one-shot prints the shared boot marker only after one current-boot\n\
          # capture has nonzero samples, complete reports, and no loss/corruption. On\n\
-         # the exact QEMU autotest token it also selects the longer attribution wait,\n\
+         # the exact td-vmm autotest token it also selects the longer attribution wait,\n\
          # supplies a deterministic CPU workload and requires the persisted line report\n\
          # to attribute that named function. Ordinary boots retain the 300-second wait.\n\
          [profiler-evidence]\n\
@@ -2461,12 +2461,12 @@ fn build_desktop_td_svc_conf() -> String {
          # Readiness output is discarded by td-svc. This separate client repeats\n\
          # the exact live Settings, Request and unsupported-portal exchanges\n\
          # with console output, making routing, reply, directed-signal and\n\
-         # refusal QEMU evidence rather than a startup assertion.\n\
+         # refusal td-vmm evidence rather than a startup assertion.\n\
          # Wait for TLS setup: on its failure path it writes to the console\n\
          # unframed (set -eu's shell diagnostics, td-netd or td-test-https\n\
          # errors), so once it has settled td-svc's one-write service prefix\n\
          # is an attributable exact line, as for every exact-line evidence\n\
-         # unit. The edges stay until QEMU evidence shows they can go. This is\n\
+         # unit. The edges stay until td-vmm evidence shows they can go. This is\n\
          # ordering only: TLS setup is not required by portal evidence.\n\
          # td-recipe-eval requires exact {portal_runtime_marker},\n\
          # {portal_request_runtime_marker}, and\n\
@@ -2814,7 +2814,7 @@ fn build_desktop_td_svc_conf() -> String {
          ready-timeout=30\n\
          restart=on-failure\n\
          \n\
-         # The QEMU-only profile is volatile test state, not consent recorded for\n\
+         # The test profile is volatile state, not consent recorded for\n\
          # the installed browser. Mozilla's own automation preferences suppress\n\
          # first-run pre-onboarding only when td.autotest=1 is on the kernel\n\
          # command line. Trust comes from the exact root-owned policy above.\n\
@@ -2826,7 +2826,7 @@ fn build_desktop_td_svc_conf() -> String {
          requires=seat,td-firstboot\n\
          timeout=30\n\
          \n\
-         # Firefox is also QEMU boot evidence. td-login passes a literal argv and\n\
+         # Firefox is also td-vmm boot evidence. td-login passes a literal argv and\n\
          # td-jail resolves argv[0] through the immutable image registry. Under\n\
          # autotest only, Firefox receives the volatile profile, verified URL,\n\
          # and loopback-only Marionette server used by the support oracle;\n\
@@ -2933,7 +2933,7 @@ fn build_desktop_td_svc_conf() -> String {
          after=firefox,netup\n\
          restart=never\n\
          \n\
-         # The first full-system QEMU boot alone asks this root-owned oracle to\n\
+         # The first full-system td-vmm boot alone asks this root-owned oracle to\n\
          # stage physical virtio input. It first waits for the support oracle's\n\
          # atomic completion so two Marionette sessions never race. Firefox then\n\
          # arms content and chrome listeners. The host waits for Firefox's\n\
@@ -3402,16 +3402,16 @@ fn build_deployment_init(sys: &SystemDef) -> String {
          /bin/td-util chmod 0755 /sysroot/var/lib /sysroot/var/lib/td-test\n\
          /bin/td-util chmod 0555 /sysroot{DMABUF_PROBE_PATH}\n\
          fi\n\
-         if /bin/td-util test -e /sysroot{QEMU_ROOT_SSH_REFUSAL_PRIVATE_KEY}; then\n\
-         /bin/td-util test -f /sysroot{QEMU_ROOT_SSH_REFUSAL_PRIVATE_KEY}\n\
+         if /bin/td-util test -e /sysroot{VM_ROOT_SSH_REFUSAL_PRIVATE_KEY}; then\n\
+         /bin/td-util test -f /sysroot{VM_ROOT_SSH_REFUSAL_PRIVATE_KEY}\n\
          /bin/td-util test -f /sysroot{SSHD_AUTHORIZED_KEYS_STATE}\n\
          /bin/td-util chown 0:0 /sysroot/var/lib /sysroot/var/lib/td-test \
-         /sysroot{QEMU_ROOT_SSH_REFUSAL_PRIVATE_KEY} /sysroot/var/lib/td \
+         /sysroot{VM_ROOT_SSH_REFUSAL_PRIVATE_KEY} /sysroot/var/lib/td \
          /sysroot/var/lib/td/ssh /sysroot{SSHD_AUTHORIZED_KEYS_STATE}\n\
          /bin/td-util chmod 0755 /sysroot/var/lib /sysroot/var/lib/td-test \
          /sysroot/var/lib/td\n\
          /bin/td-util chmod 0700 /sysroot/var/lib/td/ssh\n\
-         /bin/td-util chmod 0600 /sysroot{QEMU_ROOT_SSH_REFUSAL_PRIVATE_KEY} \
+         /bin/td-util chmod 0600 /sysroot{VM_ROOT_SSH_REFUSAL_PRIVATE_KEY} \
          /sysroot{SSHD_AUTHORIZED_KEYS_STATE}\n\
          fi\n"
     ));
@@ -3483,7 +3483,7 @@ fn build_deployment_init(sys: &SystemDef) -> String {
 /// 0 -> power off. But if getty/login FAILS to start a session at all (e.g. it cannot open
 /// ttyS0), getty returns non-zero, the `&&` short-circuits, and the wrapper exits non-zero
 /// so init RESPAWNS it — a visible retry loop — rather than firing `reboot` and letting
-/// `-no-reboot` mask a broken greeter as a clean exit-0 shutdown (re #541, Codex review).
+/// a successful monitor exit mask a broken greeter as a clean exit-0 shutdown (re #541, Codex review).
 /// Keeping the `&&` keeps "the greeter never started" and "the user logged out"
 /// distinguishable, which is the only thing that makes a retry loop possible.
 ///
@@ -4287,7 +4287,7 @@ fn build_bootsuccess(sys: &SystemDef) -> String {
         (String::new(), "")
     };
     // The human may read its private self-test key but must not own the public
-    // AuthorizedKeysFile that grants it access. Under the QEMU autotest token, a
+    // AuthorizedKeysFile that grants it access. Under the td-vmm autotest token, a
     // separately preseeded root-only fixture authorizes a loopback root key in the
     // persistent default path, which the boot reads without changing: td-sshd must
     // refuse it, by its check on uid 0 before root's locked field or `PermitRootLogin
@@ -4338,10 +4338,10 @@ fn build_bootsuccess(sys: &SystemDef) -> String {
          /bin/chown {UI_UID}:{UI_GID} /run/td-ssh-known-hosts || fail\n\
          /bin/chmod 0644 /run/td-ssh-known-hosts || fail\n\
          if [ \"$refusal_fixture\" = 1 ]; then \
-         /bin/td-util test -f {QEMU_ROOT_SSH_REFUSAL_PRIVATE_KEY} || fail; \
+         /bin/td-util test -f {VM_ROOT_SSH_REFUSAL_PRIVATE_KEY} || fail; \
          /bin/grep -q -x -F '{ROOT_PASSWD_LINE}' /etc/passwd || \
          {{ echo \"td-login: root's password field is not locked\"; fail; }}; \
-         rootssh=$(/bin/ssh -F /dev/null -v -i {QEMU_ROOT_SSH_REFUSAL_PRIVATE_KEY} \
+         rootssh=$(/bin/ssh -F /dev/null -v -i {VM_ROOT_SSH_REFUSAL_PRIVATE_KEY} \
          -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
          -o UserKnownHostsFile=/run/td-ssh-known-hosts \
          -o GlobalKnownHostsFile=/dev/null \
@@ -4354,7 +4354,7 @@ fn build_bootsuccess(sys: &SystemDef) -> String {
          [ \"$rootssh_status\" = 255 ] || \
          {{ echo \"td-ssh: root login was not refused: $rootssh\"; fail; }}\n\
          case \"$rootssh\" in \
-         *'Offering public key: {QEMU_ROOT_SSH_REFUSAL_PRIVATE_KEY} ED25519 \
+         *'Offering public key: {VM_ROOT_SSH_REFUSAL_PRIVATE_KEY} ED25519 \
          {ROOT_SSH_REFUSAL_KEY_FINGERPRINT}'*'Permission denied (publickey)'*) ;; \
          *) echo \"td-ssh: the root key was not offered and then refused: $rootssh\"; \
          fail;; esac\n\
@@ -4714,7 +4714,7 @@ fn build_profile(sys: &SystemDef) -> String {
     }
     s.push_str("__TD_MOTD__\n");
     // The greeter has been reached (login chain ran, shell live) — the primary success
-    // line the qemu-boot-system oracle keys on.
+    // line the native-boot-system oracle keys on.
     s.push_str(&format!("echo {GREETER_MARKER}\n"));
     // The wizard oracle drives a live session for as long as its script
     // takes, and only the wizard's restart ends it: the greeter parks rather
@@ -4766,8 +4766,8 @@ fn build_profile(sys: &SystemDef) -> String {
 /// `native-boot-net` oracle appends, it additionally self-tests the stack — resolve
 /// the default host via the DHCP-provided nameserver, TCP-reach it, then run an
 /// unprivileged Git HTTPS query with the installed CA trust — printing the four
-/// net markers on ttyS0. Off the token (normal boot, or the `-nic none`
-/// `qemu-boot-system` oracle) the link still comes up but no marker is printed.
+/// net markers on ttyS0. Off the token (normal boot, or the `--net isolated`
+/// `native-boot-system` oracle) the link still comes up but no marker is printed.
 ///
 /// One `td-netd up`: `$up` records whether it configured the link so NET_UP is
 /// asserted only on real success (a DHCP timeout drops the marker and reds the
@@ -4991,7 +4991,7 @@ const MUTABLE_ETC: &[MutableEtc] = &[
 // Required early-boot output; sshd never falls back to an optional config.
 const SSHD_CONFIG: &str = "/run/td-sshd.conf";
 const SSHD_AUTHORIZED_KEYS_STATE: &str = "/var/lib/td/ssh/authorized_keys";
-const QEMU_ROOT_SSH_REFUSAL_PRIVATE_KEY: &str = "/var/lib/td-test/root-ssh-refusal-key";
+const VM_ROOT_SSH_REFUSAL_PRIVATE_KEY: &str = "/var/lib/td-test/root-ssh-refusal-key";
 
 /// td-ssh's one suite (td-ssh/DESIGN.md §2), which the health probes' client
 /// names so that nothing else can pass; td-sshd has no keyword for it.
@@ -5049,7 +5049,7 @@ fn sshd_jail_evidence() -> String {
          /bin/td-util printf '%s\\n' '#!/bin/sh' '{probe}' > {SSHD_JAIL_PROBE} || fail\n\
          /bin/chmod 0700 {SSHD_JAIL_PROBE} || fail\n\
          SSH_ASKPASS={SSHD_JAIL_PROBE} SSH_ASKPASS_REQUIRE=force /bin/ssh -F /dev/null \
-         -i {QEMU_ROOT_SSH_REFUSAL_PRIVATE_KEY} -o IdentitiesOnly=yes \
+         -i {VM_ROOT_SSH_REFUSAL_PRIVATE_KEY} -o IdentitiesOnly=yes \
          -o StrictHostKeyChecking=ask -o UserKnownHostsFile=/dev/null \
          -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=10 \
          -o ServerAliveInterval=5 -o ServerAliveCountMax=2 \
@@ -5212,7 +5212,7 @@ fn profiler_application_roots(sys: &SystemDef) -> String {
     table
 }
 
-/// QEMU-only trusted setup for Firefox's real NSS/TLS proof. The authority's
+/// test-only trusted setup for Firefox's real NSS/TLS proof. The authority's
 /// certificate, server identity and policy live on `/run`, so none survives a
 /// boot or enters the installed browser's ordinary profile; the authority's
 /// private key never leaves `td-test-https mint`.
@@ -6368,7 +6368,7 @@ fn collect_root_steps(
             target: "{in:td-net}/bin/td-net".into(),
             link: "{root}/real-root/bin/td-app".into(),
         })?;
-        // /bin/td-test-https — the QEMU-only Firefox HTTPS origin's mint, server
+        // /bin/td-test-https — the test-only Firefox HTTPS origin's mint, server
         // and readiness probe (applications/packages.md#the-sandboxed-application-marker item 6).
         add(Step::Symlink {
             target: "{in:td-net}/bin/td-net".into(),
@@ -6546,7 +6546,7 @@ fn collect_root_steps(
 /// `/etc/inittab` through `init --dry-run`, and `switch_root`'s fail-early refusal — turning
 /// each into a named build error on a per-change check instead of an unbootable artifact on
 /// a nightly one. The boot ITSELF is still exercised by `td-recipe-eval run` and the headless
-/// `qemu-boot-system` oracle; this only moves the cheaply-decidable half earlier.
+/// `native-boot-system` oracle; this only moves the cheaply-decidable half earlier.
 fn render_shape_check(sys: &SystemDef, server_absent_bin: &str) -> String {
     let immutable = immutable_etc(sys);
     profile_sections(sys.profile, "selector='{out}/boot/selector-initramfs.cpio'; selector_manifest='{out}/boot/manifest'; init='{out}/deployment/initramfs.cpio'; root='{root}/real-root'; disk='{out}/deployment/root.erofs'; manifest='{out}/deployment/manifest'; tu='{in:td-util}/bin/td-util'; \
@@ -8402,7 +8402,7 @@ mod tests {
         assert!(!unit_after("bootsuccess").contains(&"firefox".to_string()));
         // Which marker the ORACLE selects cannot be seen from this crate's
         // lib — it is a `const` in the `td-recipe-eval` bin — so the pin for
-        // that lives beside it, in `qemu_boot.rs`'s own tests.
+        // that lives beside it, in `native_boot.rs`'s own tests.
         assert_eq!(
             unit_key("firefox-tls-setup", "exec").as_deref(),
             Some("/etc/firefox-tls-setup")
@@ -8717,7 +8717,7 @@ mod tests {
         assert!(
             u64::from(APPLICATION_GREETER_WAIT_ITERATIONS)
                 <= crate::shared::DEFAULT_BOOT_TIMEOUT_SECS
-                    .saturating_sub(crate::shared::QEMU_GUEST_WAIT_MARGIN_SECS)
+                    .saturating_sub(crate::shared::VM_GUEST_WAIT_MARGIN_SECS)
                     .saturating_sub(u64::from(BOOT_SUCCESS_ITERATION_BUDGET_SECS)),
             "the default guest wait must preserve the complete Firefox evidence window"
         );
@@ -9828,7 +9828,7 @@ mod tests {
     /// Both halves matter and neither is implied by the other. Without `log=`,
     /// the one shipped service that talks to the network writes to a console
     /// that scrolls and is never kept. Without `console=yes`, capture takes
-    /// sshd's failures OUT of the serial output the qemu boot oracle prints
+    /// sshd's failures OUT of the serial output the td-vmm boot oracle prints
     /// when sshd is the reason the boot failed — which is exactly when they
     /// are needed.
     #[test]
@@ -9936,7 +9936,7 @@ mod tests {
     /// the same REQUEST (12s), then under the nettest token a 3s-timeout resolve and a 5s
     /// connect. A oneshot that outruns its bound is TERMed and marked failed, so netup
     /// would silently not configure the link and sshd would start against a half-open
-    /// network — visible only to the qemu oracle. Under the inittab these jobs had NO
+    /// network — visible only to the td-vmm oracle. Under the inittab these jobs had NO
     /// bound, so a too-tight value is a failure mode this landing introduces, and the
     /// values are therefore reviewed constants rather than free parameters.
     /// The td-svc backstop is not the only clock over this loop: the HOST kills the
@@ -9962,7 +9962,7 @@ mod tests {
         let required = serial
             .saturating_add(guest)
             .saturating_add(predecessor)
-            .saturating_add(crate::shared::QEMU_GUEST_WAIT_MARGIN_SECS);
+            .saturating_add(crate::shared::VM_GUEST_WAIT_MARGIN_SECS);
         assert!(
             crate::shared::DEFAULT_BOOT_TIMEOUT_SECS >= required,
             "the host gives up after {}s while the guest's boot-success loop may run \
@@ -9976,7 +9976,7 @@ mod tests {
             guest,
             serial,
             predecessor,
-            crate::shared::QEMU_GUEST_WAIT_MARGIN_SECS
+            crate::shared::VM_GUEST_WAIT_MARGIN_SECS
         );
     }
 
@@ -11608,7 +11608,7 @@ mod tests {
             unit_key("bootsuccess", "requires").as_deref(),
             Some("terminal,seat-access-evidence,hostname,zram"),
             "deployment health must be skipped when the terminal failed, while the \
-             mutable Firefox launch remains independent QEMU evidence"
+             mutable Firefox launch remains independent td-vmm evidence"
         );
     }
 
@@ -11658,7 +11658,7 @@ mod tests {
             "the graphical client is supervised and restartable"
         );
         // ORDERED after the bus, and STRICT on the compositor plus the two
-        // finite QEMU setup authorities, and the asymmetry is the point.
+        // finite td-vmm setup authorities, and the asymmetry is the point.
         // td-jail RESOLVES /run/td-bus/1000/bus before
         // it unshares and fails the launch if it is not a socket owned by the
         // broker UID, so Firefox needs that socket to EXIST. `busd` and
@@ -14357,14 +14357,14 @@ mod tests {
         };
         let gate = at("if [ \"$refusal_fixture\" = 1 ]; then");
         let key = at(&format!(
-            "/bin/td-util test -f {QEMU_ROOT_SSH_REFUSAL_PRIVATE_KEY} || fail"
+            "/bin/td-util test -f {VM_ROOT_SSH_REFUSAL_PRIVATE_KEY} || fail"
         ));
         let locked = at(&format!(
             "/bin/grep -q -x -F '{ROOT_PASSWD_LINE}' /etc/passwd || \
              {{ echo \"td-login: root's password field is not locked\"; fail; }}"
         ));
         let verbose = at(&format!(
-            "/bin/ssh -F /dev/null -v -i {QEMU_ROOT_SSH_REFUSAL_PRIVATE_KEY} "
+            "/bin/ssh -F /dev/null -v -i {VM_ROOT_SSH_REFUSAL_PRIVATE_KEY} "
         ));
         let login = at("root@127.0.0.1 /bin/echo TD-ROOT-SSH-ADMITTED 2>&1); rootssh_status=$?");
         // Refused means the client offered the seeded key and the daemon then
@@ -14375,7 +14375,7 @@ mod tests {
             "[ \"$rootssh_status\" = 255 ] || \
              {{ echo \"td-ssh: root login was not refused: $rootssh\"; fail; }}\n\
              case \"$rootssh\" in \
-             *'Offering public key: {QEMU_ROOT_SSH_REFUSAL_PRIVATE_KEY} ED25519 \
+             *'Offering public key: {VM_ROOT_SSH_REFUSAL_PRIVATE_KEY} ED25519 \
              {ROOT_SSH_REFUSAL_KEY_FINGERPRINT}'*'Permission denied (publickey)'*) ;; \
              *) echo \"td-ssh: the root key was not offered and then refused: $rootssh\"; \
              fail;; esac\n\
@@ -14403,7 +14403,7 @@ mod tests {
         assert_eq!(bootsuccess.matches(SU_ABSENT_MARKER).count(), 1);
         assert!(
             bootsuccess.contains(&format!("{AUTOTEST_CMDLINE_TOKEN}) refusal_fixture=1")),
-            "only an explicit QEMU autotest boot may expect the disposable root fixture"
+            "only an explicit td-vmm autotest boot may expect the disposable root fixture"
         );
         assert!(
             !bootsuccess.contains(SSHD_AUTHORIZED_KEYS)
@@ -15091,7 +15091,7 @@ mod tests {
                      /bin/td-util chmod 0555 /sysroot{DMABUF_PROBE_PATH}\nfi\n"
                 ))
                 && init.contains(&format!(
-                    "chmod 0600 /sysroot{QEMU_ROOT_SSH_REFUSAL_PRIVATE_KEY}",
+                    "chmod 0600 /sysroot{VM_ROOT_SSH_REFUSAL_PRIVATE_KEY}",
                 ))
                 && init.contains(&format!("/sysroot{SSHD_AUTHORIZED_KEYS_STATE}")),
             "selected init must normalize persistent state ownership and modes"
@@ -16046,7 +16046,7 @@ mod tests {
 
     /// The read-only-root self-check must emit both diagnostic markers the headless
     /// oracle asserts on, and the greeter must emit its marker and honour the autotest
-    /// exit — the seam between the recipe and `qemu-boot-system`.
+    /// exit — the seam between the recipe and `native-boot-system`.
     #[test]
     fn boot_markers_are_wired() {
         let rootcheck = build_rootcheck(&SYSTEM);
@@ -17406,7 +17406,7 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
     /// anywhere in them closes that argument and scatters the rest into the OUTER shell
     /// as stray words: `grep -Eq "^[^ ]+ / erofs ro[, ]"` becomes `grep -Eq ^[^` plus
     /// five loose arguments, `$t` is set in the wrong shell, and the marker can never be
-    /// earned. The result still PARSES, so `sh -n` greens it and only the qemu boot
+    /// earned. The result still PARSES, so `sh -n` greens it and only the td-vmm boot
     /// oracle — a whole-image check — would ever notice. Hence a unit test.
     ///
     /// Two halves, and both are needed: the probes carry no single quote, and they sit
@@ -18361,7 +18361,7 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
     /// `verify-credentials --uid/--gid/--groups` is copied by hand across a crate boundary,
     /// exactly like td-init's refusal diagnostics. Rename one and the probe fails on a
     /// HEALTHY image: TD-LOGIN-RUN-OK is withheld, and the only thing that would have caught
-    /// it is a manual qemu-boot-system run. The recipe already embeds the source via
+    /// it is a manual native-boot-system run. The recipe already embeds the source via
     /// `include_str!`, so the link costs nothing.
     #[test]
     fn the_credential_readback_probe_uses_flags_td_login_parses() {
@@ -18387,7 +18387,7 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
     /// switch", "usage: cttyhack" — copied by hand across a crate boundary. Americanise one
     /// spelling or reword one refusal and the probe stops matching: the marker is withheld on
     /// a HEALTHY image, and the only thing that would have caught it is a manual
-    /// qemu-boot-system run, which no gate runs. The recipe already
+    /// native-boot-system run, which no gate runs. The recipe already
     /// embeds every applet source via `include_str!`, so the link costs nothing.
     #[test]
     fn every_expected_refusal_is_a_string_the_applet_actually_emits() {

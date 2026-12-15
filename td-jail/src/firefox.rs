@@ -663,7 +663,7 @@ const check = async () => {
 check();
 "#;
 
-// This runs only after the exact QEMU autotest launch enabled Marionette and
+// This runs only after the exact td-vmm autotest launch enabled Marionette and
 // opted into privileged script execution. It reads Firefox's own about:support
 // providers and reports Firefox's own child-role mapping. The Rust side binds
 // those namespace PIDs to the live application cgroup and reads their kernel

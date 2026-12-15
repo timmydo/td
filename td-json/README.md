@@ -113,7 +113,7 @@ The mail portable build pins this crate's manifest and lock in
 Manifest or lock changes require a matching reviewed policy amendment;
 ordinary source changes do not change those pins. The crate is shared by
 other td consumers; the recipes that compile it by direct rustc (td-boot,
-td-install, td-luks and td-install-qemu-test) build td-std's rlib before
+td-install, td-luks and td-install-vm-test) build td-std's rlib before
 it. Unsafe code is forbidden crate-wide; the
 incremental string module denies warnings during Clippy runs.
 

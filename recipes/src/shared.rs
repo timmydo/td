@@ -518,7 +518,7 @@ pub(crate) fn assert_sibling_sources_staged(recipe: Recipe, crates: &[&str]) {
 }
 
 /// A td-owned program built by direct rustc from a `local_source` tree of the
-/// checkout named `name` (td-install-qemu-test; the two applications it once
+/// checkout named `name` (td-install-vm-test; the two applications it once
 /// built draw through td-ui and are Cargo builds now, applications/updates.md#td-mail-and-td-news)
 /// and linked static exactly as td-sh is. The interned tree is copied to
 /// `{src}/<name>` before the compile so its paths remap to `/td-build` as
@@ -654,7 +654,7 @@ pub fn post_rust_inputs<'a>(extras: &[&'a str]) -> Vec<&'a str> {
 /// The exact line the bootable-kernel rung's td-sh `/init` prints on ttyS0 once
 /// the kernel has reached userspace, and that the `native-boot-kernel` command asserts
 /// on. SINGLE SOURCE OF TRUTH shared by the `/init` script, both initramfs shape
-/// checks, and the boot tool (`checks/qemu_boot.rs`, via `td_recipe::shared`), so the
+/// checks, and the boot tool (`checks/native_boot.rs`, via `td_recipe::shared`), so the
 /// producer, the gated shape check, and the boot oracle can never silently desync.
 pub const USERLAND_MARKER: &str = "TD-USERLAND-OK";
 
@@ -960,7 +960,7 @@ pub const EROFS_PROBE_CONTENT: &str = "td-erofs-zstd-readback-ok-td-erofs-zstd-r
 // The distro's persistent boot — the initramfs selects a deployment from Btrfs,
 // kexecs it, loop-mounts its read-only EROFS root, mounts persistent state below
 // `/var`, and `switch_root`s into it — proves itself on ttyS0 with lines the headless
-// `qemu-boot-system` oracle asserts on. They are SINGLE SOURCE OF TRUTH shared
+// `native-boot-system` oracle asserts on. They are SINGLE SOURCE OF TRUTH shared
 // by the recipe (`/etc/rootcheck`, `/etc/profile`) and the oracle so they never desync.
 
 /// Printed by `/etc/rootcheck` on the REAL root (post-`switch_root`) once it confirms
@@ -1041,9 +1041,8 @@ pub const SYSTEM_PERSIST_WRITE_MARKER: &str = "TD-PERSIST-WRITE-OK";
 /// first boot survives with its exact content.
 pub const SYSTEM_PERSIST_READ_MARKER: &str = "TD-PERSIST-READ-OK";
 
-/// The host's wall-clock ceiling on one `qemu-boot-system` boot, and the value
-/// `TD_QEMU_BOOT_TIMEOUT_SECS` overrides. A tiny allnoconfig kernel boots to
-/// userspace under TCG in a few seconds, but the persistent system modes hash their
+/// The host's wall-clock ceiling on one `native-boot-system` boot, and the value
+/// `TD_VM_BOOT_TIMEOUT_SECS` overrides. The persistent system modes hash their
 /// deployment, kexec, and boot a second kernel. The poll loop returns as soon as the
 /// selected mode finishes, so this bounds a failed or unusually slow boot alone.
 ///
@@ -1098,7 +1097,7 @@ pub const SYSTEM_PERSIST_READ_MARKER: &str = "TD-PERSIST-READ-OK";
 /// request path (td-authd/DESIGN.md, "Grant requests"), after it, bounded
 /// at 60.
 pub const DEFAULT_BOOT_TIMEOUT_SECS: u64 = 3874;
-pub const QEMU_GUEST_WAIT_MARGIN_SECS: u64 = 30;
+pub const VM_GUEST_WAIT_MARGIN_SECS: u64 = 30;
 
 /// Printed after the running system installs and activates a verified candidate
 /// deployment through td-boot's fsync + atomic-rename transaction.
@@ -1166,14 +1165,14 @@ pub const GIT_RUNTIME_MARKER: &str = "TD-GIT-RUN-OK";
 /// exercises all four, including with stock OpenSSH on the seeded disk boot.
 pub const SSHD_MARKER: &str = "TD-SSHD-OK";
 
-/// Printed by the root-owned health target, only under the QEMU autotest token, after it
+/// Printed by the root-owned health target, only under the td-vmm autotest token, after it
 /// reads the running daemon's `/proc` while a real connection holds a pre-auth worker
 /// open: at least one process of the `sshd` account's uid, the worker among them, every
 /// one with `Seccomp: 2`, `NoNewPrivs: 1`, the jail's group alone, and a root that reads
 /// `/run/sshd-empty` (td-ssh/DESIGN.md section 9).
 pub const SSHD_JAIL_MARKER: &str = "TD-SSHD-JAIL-OK";
 
-/// Printed by the root-owned health target, only under the QEMU autotest token, after
+/// Printed by the root-owned health target, only under the td-vmm autotest token, after
 /// root's `/etc/passwd` password field reads exactly `!` and the running daemon refuses the
 /// loopback root key the disposable test volume seeds into the persistent
 /// authorization file, which the client offered first (td-login/threat-model/real-image-proof.md).
@@ -1328,7 +1327,7 @@ pub const TD_UI_CLIENT_RUNTIME_MARKER: &str = "TD-UI-CLIENT-READY";
 pub const TD_TERM_RUNTIME_MARKER: &str = "TD-TERM-READY";
 
 /// Printed by the compositor for each input device that ANSWERED `EVIOCGABS`
-/// with a span on both axes — QEMU's virtio tablet, on the image the oracle
+/// with a span on both axes — td-vmm's virtio pointer, on the image the oracle
 /// boots.
 ///
 /// It is the one property in that path a unit test cannot hold up: the gate
@@ -1391,11 +1390,11 @@ pub const TD_SANDBOX_KERNEL_MARKER: &str = "TD-SANDBOX-KERNEL-OK";
 /// and the compiled filter read back installed, and PID 1 reaps a filtered descendant.
 pub const TD_JAIL_TRANSITION_MARKER: &str = "TD-JAIL-TRANSITION-OK";
 
-/// Emitted only by the QEMU fixture after its non-shipped C probe installs
+/// Emitted only by the td-vmm fixture after its non-shipped C probe installs
 /// td-jail's exported filter and observes the compiled errno and kill actions.
 pub const TD_JAIL_SECCOMP_PROBE_MARKER: &str = "TD-JAIL-SECCOMP-PROBE-OK";
 
-/// What the same probe prints under a per-application allowlist. The QEMU leg
+/// What the same probe prints under a per-application allowlist. The td-vmm leg
 /// requires it, with no allowance for inherited confinement, before it prints
 /// the marker above.
 pub const TD_JAIL_APPLICATION_FILTER_PROBE_MARKER: &str = "TD-JAIL-APPLICATION-FILTER-PROBE-OK";
@@ -1413,7 +1412,7 @@ pub const TD_JAIL_APPLICATION_FILTER_PROBE_MARKER: &str = "TD-JAIL-APPLICATION-F
 /// commits drive, and the output size and stride frames are rendered at.
 ///
 /// Absent under the fbdev fallback, which the compositor takes only when the
-/// machine has no card; QEMU always attaches one.
+/// machine has no card; the system test attaches one.
 pub const TD_COMPOSITOR_KMS_MARKER: &str = "TD-COMPOSITOR-KMS-READY";
 
 /// The running compositor's first page flip completed and the runtime took it:
@@ -1696,7 +1695,7 @@ pub const DMABUF_PROBE_END_MARKER: &str = "TD-DMABUF-END";
 pub const FIREFOX_AUDIT_CMDLINE_TOKEN: &str = "td.firefox-seccomp-audit=1";
 /// Enables the kernel audit subsystem for that closed proof variant.
 pub const KERNEL_AUDIT_CMDLINE_TOKEN: &str = "audit=1";
-/// Prevents even unconditional seccomp-kill records on non-audit QEMU boots.
+/// Prevents even unconditional seccomp-kill records on non-audit td-vmm boots.
 pub const KERNEL_AUDIT_OFF_CMDLINE_TOKEN: &str = "audit=0";
 /// Keeps the proof's bounded 4096-record interval below the kernel queue.
 pub const FIREFOX_AUDIT_BACKLOG_CMDLINE_TOKEN: &str = "audit_backlog_limit=8192";
@@ -1705,11 +1704,11 @@ pub const FIREFOX_AUDIT_LOG_BUFFER_CMDLINE_TOKEN: &str = "log_buf_len=8M";
 /// Must match the compositor's independently pinned client-cursor dimension cap.
 pub const FIREFOX_CURSOR_MAX_DIMENSION: usize = 256;
 
-/// Kernel-cmdline token the headless `qemu-boot-system` oracle appends so the greeter
+/// Kernel-cmdline token the headless `native-boot-system` oracle appends so the greeter
 /// waits for the root-owned health/update transaction and then exits. `tty-session`
 /// turns that exit into a clean VM poweroff. Without it, the greeter is interactive.
 pub const AUTOTEST_CMDLINE_TOKEN: &str = "td.autotest=1";
-/// Caps greeter completion and failed-boot parking below the host QEMU timeout.
+/// Caps greeter completion and failed-boot parking below the host td-vmm timeout.
 /// Boot time consumes the same host budget, whose deadline remains the final backstop.
 pub const BOOT_SUCCESS_WAIT_CMDLINE_PREFIX: &str = "td.boot-success-wait=";
 
@@ -1762,11 +1761,11 @@ pub const SYSTEM_NET_UP_MARKER: &str = "TD-NET-UP-OK";
 
 /// Printed by `/etc/netup` once `td-netd resolve` returns an address for the test
 /// host via the DHCP-provided nameserver — proves td-netd's own (NSS-free) DNS client
-/// works end to end against qemu user-net's resolver.
+/// works end to end against the resolver provided by td-vmm.
 pub const SYSTEM_NET_RESOLVE_MARKER: &str = "TD-NET-RESOLVE-OK";
 
 /// Printed by `/etc/netup` once `td-netd reach` opens a TCP connection to the test
-/// host — the "reach a host" half of the QEMU user-net test.
+/// host — the "reach a host" half of the td-vmm user network test.
 pub const SYSTEM_NET_REACH_MARKER: &str = "TD-NET-REACH-OK";
 
 /// Printed by `/etc/netup` after unprivileged Git resolves an upstream repository,
@@ -1783,11 +1782,11 @@ pub const FIREFOX_NETWORK_RUNTIME_MARKER: &str = "TD-FIREFOX-NETWORK-HTTPS-OK";
 /// Kernel-cmdline token the `native-boot-net` oracle appends so `/etc/netup`
 /// runs the resolve+reach and Git HTTPS self-tests and prints the four non-Firefox
 /// markers. The later Firefox evidence transaction prints the fifth marker. Absent it
-/// (normal boot, or the `-nic none` `qemu-boot-system` oracle), td-netd still brings
+/// (normal boot, or the `--net isolated` `native-boot-system` oracle), td-netd still brings
 /// the link up but the self-test and its markers are skipped.
 pub const NETTEST_CMDLINE_TOKEN: &str = "td.nettest=1";
 
-/// One upstream endpoint for every network-oracle leg. qemu user-net forwards DNS
+/// One upstream endpoint for every network-oracle leg. td-vmm forwards DNS
 /// and NATs outbound TCP, so td-netd first resolves this host and reaches its HTTPS
 /// port, then Git reads the repository URL on the same service. `/etc/netup` compiles
 /// these in; there is no runtime cmdline override.
@@ -1838,8 +1837,8 @@ pub fn initramfs_cpio_shape_check(initramfs: &str, td_util: &str) -> String {
          for m in init bin/td-sh bin/sh bin/td-init bin/td-util dev/console; do \
              printf '%s\\n' \"$list\" | grep -q -x -F \"$m\" || {{ echo \"initramfs.cpio: cpio member '$m' missing — the bootable userland is incomplete\" >&2; exit 1; }}; \
          done; \
-         grep -q -a {marker} '{initramfs}' || {{ echo 'initramfs.cpio: /init marker not packed — the boot script the qemu tool asserts on is missing' >&2; exit 1; }}; \
-         grep -q -a {erofs_marker} '{initramfs}' || {{ echo 'initramfs.cpio: /init erofs marker not packed — the read-only-root probe the qemu-boot-erofs tool asserts on is missing' >&2; exit 1; }}"
+         grep -q -a {marker} '{initramfs}' || {{ echo 'initramfs.cpio: /init marker not packed — the boot script the td-vmm tool asserts on is missing' >&2; exit 1; }}; \
+         grep -q -a {erofs_marker} '{initramfs}' || {{ echo 'initramfs.cpio: /init erofs marker not packed — the read-only-root probe the native-boot-erofs tool asserts on is missing' >&2; exit 1; }}"
     )
 }
 

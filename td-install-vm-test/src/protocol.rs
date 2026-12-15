@@ -118,7 +118,7 @@ pub const MAX_PREVIEW_BYTES: usize = 1024;
 /// Human name verified on every installed full-system boot.
 pub const USERNAME: &str = "alice";
 /// Machine name verified in the formatted volume and both cold boots.
-pub const HOSTNAME: &str = "td-qemu-installed";
+pub const HOSTNAME: &str = "td-vm-installed";
 /// Geographic choice verified in the formatted volume and both cold boots.
 pub const TIMEZONE_ID: &str = "Europe/London";
 

@@ -1181,9 +1181,7 @@ mod tests {
 
     #[test]
     fn the_key_scan_finds_a_key_split_across_reads() {
-        let dir =
-            std::env::temp_dir().join(format!("td-install-qemu-test-scan-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = td_fs::TempDir::new("td-install-vm-test-scan").unwrap();
         let needles = Needles::new(&RecoveryDigits::new(KEY).unwrap());
         let clean = dir.join("clean");
         let mut bytes = vec![0x5a; (4 << 20) + 100];
@@ -1198,7 +1196,6 @@ mod tests {
         let dirty = dir.join("dirty");
         fs::write(&dirty, &bytes).unwrap();
         assert!(require_key_absent(dirty.to_str().unwrap(), &needles).is_err());
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

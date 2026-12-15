@@ -555,7 +555,7 @@ A deployment no one assembled, such as a raw recipe output or `./build-vm`'s,
 keeps the unversioned image file and names no build; a failed step does the same, a bind
 left writable by a failed remount being unmounted again, and costs only its
 console line. `/etc/rootcheck` fails a boot whose `/etc/os-release` accepts a
-write and prints the line it found, which `qemu-boot-live` requires from a live
+write and prints the line it found, which `native-boot-live` requires from a live
 and an installed boot of an assembled deployment; if the remount and the unbind
 both fail, that check fails the boot rather than let `/etc` stay writable. Each
 deployment carries its own `BUILD_ID`, since each replaces the whole image, and
@@ -1544,7 +1544,7 @@ Btrfs volume, and the per-deployment command line is the one `td-boot`
 already builds for its kexec. The ESP therefore never changes when a
 deployment does, which is D5 restated as a property of the boot flow
 rather than as a rule. A boot entry naming the stub can still add load
-options, which the stub appends to the built-in line; `qemu-boot-live`
+options, which the stub appends to the built-in line; `native-boot-live`
 gives a firmware-booted live medium its test tokens that way.
 
 `td-install layout DESTINATION [EFI-KERNEL SELECTOR-INITRAMFS]` can
@@ -2145,7 +2145,7 @@ that matters: a target binary whose engine sources nothing checks.
 
 Not an engine source, and so not in the table, but the same shape: it is
 `#[path]`-included by `td-install`, `recipes/src/recipes/system-x86-64.rs`
-and `recipes/src/bin/td_recipe_eval/checks/qemu_boot.rs`, and routes with
+and `recipes/src/bin/td_recipe_eval/checks/native_boot.rs`, and routes with
 td-boot's other sources to every gate that compiles one of them.
 
 ### Shared hostname grammar
@@ -2177,7 +2177,7 @@ The test owns all disk paths. The full deployment oracle below exercises
 Btrfs formatting, installation inside the guest and installed deployments.
 
 `td-recipe-eval native-install` runs a guest installation fixture,
-[td-install-qemu-test](../td-install-qemu-test/DESIGN.md). Its source-built
+[td-install-vm-test](../td-install-vm-test/DESIGN.md). Its source-built
 PID 1 runs td-install format, which publishes the deployment through
 a loop over its own claim, on an exclusively created target. Pinned OVMF boots both optical and read-only raw
 media on td-vmm, installs to 512-byte and 4Kn virtio and NVMe disks and
@@ -2222,7 +2222,7 @@ Additional cases exercise real scratch exhaustion before formatting writes
 from both media. The installer also refuses to format its mounted,
 writable virtio source disk. The writable source test requires an exclusive
 open to succeed after source unmounts and preserves both complete images. The
-[fixture design](../td-install-qemu-test/DESIGN.md) owns the complete boot
+[fixture design](../td-install-vm-test/DESIGN.md) owns the complete boot
 roster and the exact evidence for these cases.
 
 The successful small installation matrix covers both 512-byte and
@@ -2267,7 +2267,7 @@ refusal, the same machine identity, and guest-initiated clean shutdown.
 Installation and detached firmware boots run offline. The host removes
 each private target and decoy after use. Target capacity is at least
 6 GiB, or the payload plus 2 GiB and aligned partition headroom. A
-positive `TD_QEMU_BOOT_TIMEOUT_SECS` overrides the default 900-second
+positive `TD_VM_BOOT_TIMEOUT_SECS` overrides the default 900-second
 installation and detached-boot deadline. The diagnostic takes no
 destination operand. Run it directly after warming the feed with
 `td-recipe-eval native-install-system /absolute/path/to/td-vmm`.
@@ -2275,7 +2275,7 @@ destination operand. Run it directly after warming the feed with
 `td-recipe-eval native-install-encrypted /absolute/path/to/td-vmm` is
 "Device-bound formatting"'s oracle and an integration-tier step
 (ENCRYPTION.md "Acceptance evidence"). It builds system-x86-64,
-td-install-qemu-test and ovmf-test-firmware and boots the live fixture through
+td-install-vm-test and ovmf-test-firmware and boots the live fixture through
 pinned OVMF on KVM, from optical firmware media onto a fresh 512-byte
 virtio target, each leg from its own ISO and firmware variables. The TPM
 is td's own (td-vtpm) behind td-vmm's TIS interface, each leg's from a
@@ -2305,7 +2305,7 @@ phase after the key was sent: the host finds the seeded table's ranges
 zero and the header with both keyslots. Every console the host saves or
 prints has key-shaped text redacted, after the check that refuses it.
 This oracle does not boot the installed system; `native-boot-encrypted`
-does. td-install-qemu-test/DESIGN.md "Device-bound installation" owns
+does. td-install-vm-test/DESIGN.md "Device-bound installation" owns
 the guest's side.
 
 `td-recipe-eval native-boot-encrypted /absolute/path/to/td-vmm` is
@@ -2320,7 +2320,7 @@ td-vmm's COM2, backed by a mode-0600 host file the host creates
 the file once and removes it. It then boots the installed disk,
 or a copy of it, through the same firmware code (ENCRYPTION.md names
 the legs that change the TPM state or the attachments), under
-`TD_QEMU_BOOT_TIMEOUT_SECS` (1800 seconds by default) for each boot. The
+`TD_VM_BOOT_TIMEOUT_SECS` (1800 seconds by default) for each boot. The
 legs, in order:
 
 1. first boot;
@@ -2993,7 +2993,7 @@ Beyond the existing deployment/persistence/rollback oracles, this path adds:
 an install onto a regular file that then boots under OVMF, and an update
 that installs a second deployment and rolls back to the first.
 
-The second is BUILT, inside `qemu-boot-system`'s install boot, which is
+The second is BUILT, inside `native-boot-system`'s install boot, which is
 the only place a running td machine exists to drive it from. The
 rollback pass runs after the install one and ends
 where it began — it rolls back to the deployment that is RUNNING, requires the

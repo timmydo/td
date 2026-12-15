@@ -76,13 +76,12 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), S
     let (kernel, _, _) = verify_deployment(&deployment)?;
     let selector = verify_selector(&system.join("boot"))?;
     let identity = RunVolume::generate()?;
-    static SEQ: AtomicU64 = AtomicU64::new(0);
     // Keep large disposable disks with the private TPM scratch. TMPDIR can
     // place this runtime-only fixture on a roomier filesystem than the cache.
-    let scratch = Scratch {
-        dir: create_qmp_scratch_dir(&env::temp_dir(), &SEQ)?,
-    };
-    let initramfs = provision_selector(runner.admission, &selector, &scratch.dir, &identity)?;
+    let scratch = TempDir::new("td-secret-vm").map_err(|e| {
+        native_console::error(runner.admission, "create secret fixture directory", e)
+    })?;
+    let initramfs = provision_selector(runner.admission, &selector, scratch.path(), &identity)?;
     // This provisioned selector is private host fixture input. The shipping
     // selector remains without a measurement policy.
     let policy = fixture_archive(
@@ -105,8 +104,10 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), S
     for (sequence, phases) in SYSTEM_SEQUENCES.iter().enumerate() {
         // Each sequence starts from a fresh volume and a new TPM, whose
         // state td-vmm keeps in this file across the sequence's boots.
-        let volume = scratch.dir.join(format!("secret-system-{sequence}.btrfs"));
-        let tpm = scratch.dir.join(format!("secret-system-{sequence}.tpm"));
+        let volume = scratch
+            .path()
+            .join(format!("secret-system-{sequence}.btrfs"));
+        let tpm = scratch.path().join(format!("secret-system-{sequence}.tpm"));
         create_persistent_volume(
             &deployment,
             &mkfs,
@@ -291,13 +292,12 @@ pub(crate) fn run(
         return Err("base initramfs is not four-byte aligned".into());
     }
     // The disks and TPM states the TPM guests share, this run's alone.
-    static TPM_SEQ: AtomicU64 = AtomicU64::new(0);
-    let tpm_scratch = Scratch {
-        dir: create_qmp_scratch_dir(&env::temp_dir(), &TPM_SEQ)?,
-    };
-    let tpm_disk = fixture_disk(&tpm_scratch.dir, "sealed.img", 1_048_576)?;
-    let store_disk = fixture_disk(&tpm_scratch.dir, "store.img", 256 * 1024 * 1024)?;
-    let recovery_disk = fixture_disk(&tpm_scratch.dir, "recovery-store.img", 256 * 1024 * 1024)?;
+    let tpm_scratch = TempDir::new("td-secret-vm").map_err(|e| {
+        native_console::error(runner.admission, "create secret fixture directory", e)
+    })?;
+    let tpm_disk = fixture_disk(tpm_scratch.path(), "sealed.img", 1_048_576)?;
+    let store_disk = fixture_disk(tpm_scratch.path(), "store.img", 256 * 1024 * 1024)?;
+    let recovery_disk = fixture_disk(tpm_scratch.path(), "recovery-store.img", 256 * 1024 * 1024)?;
     let cases = fixture::CASES
         .iter()
         .chain(fixture::LOGIN_CASES)
@@ -320,8 +320,8 @@ pub(crate) fn run(
         keep: Some(&keep),
         wake: None,
     };
-    let primary = tpm_scratch.dir.join("primary.tpm");
-    let other = tpm_scratch.dir.join("other.tpm");
+    let primary = tpm_scratch.path().join("primary.tpm");
+    let other = tpm_scratch.path().join("other.tpm");
     for ((name, test), is_tpm) in cases {
         // One TPM for the TPM guests, so a later one opens what an
         // earlier one sealed; `tpm-other` alone has another.
@@ -520,11 +520,10 @@ fn run_powercuts(
     base: &[u8],
     contents: &[(&str, Vec<u8>)],
 ) -> Result<(), String> {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let scratch = Scratch {
-        dir: create_qmp_scratch_dir(&env::temp_dir(), &SEQ)?,
-    };
-    let disk = fixture_disk(&scratch.dir, "login.img", 256 * 1024 * 1024)?;
+    let scratch = TempDir::new("td-secret-vm").map_err(|e| {
+        native_console::error(runner.admission, "create secret fixture directory", e)
+    })?;
+    let disk = fixture_disk(scratch.path(), "login.img", 256 * 1024 * 1024)?;
     let (name, test) = fixture::LOGIN_CUT_CASE;
     let archive = case_archive(runner, base, contents, name)?;
     for phase in fixture::LOGIN_CUT_PHASES {

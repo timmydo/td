@@ -222,12 +222,12 @@ fn prepare(
         &public,
     )?;
     copy_tree(Path::new(&delivery.path("repo")?), &public.join("repo"))?;
-    runner.prepare_recipe_target("td-install-qemu-test")?;
-    let built = runner.build_plan("td-install-qemu-test")?;
+    runner.prepare_recipe_target("td-install-vm-test")?;
+    let built = runner.build_plan("td-install-vm-test")?;
     fs::copy(
         runner
-            .ladder_out_from(&built, "td-install-qemu-test")?
-            .join("bin/td-install-qemu-test"),
+            .ladder_out_from(&built, "td-install-vm-test")?
+            .join("bin/td-install-vm-test"),
         public.join("client"),
     )
     .map_err(|e| e.to_string())?;

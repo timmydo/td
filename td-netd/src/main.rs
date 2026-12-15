@@ -1645,7 +1645,7 @@ mod tests {
             [255, 255, 255, 255],
             [10, 128, 0, 1]
         ));
-        // An ordinary lease's router (QEMU, Azure, EC2) is on the subnet.
+        // An ordinary lease's router (td-vmm, Azure, EC2) is on the subnet.
         assert!(!off_link([10, 0, 2, 15], [255, 255, 255, 0], [10, 0, 2, 2]));
         assert!(!off_link(
             [172, 31, 20, 9],

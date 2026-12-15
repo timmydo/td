@@ -275,10 +275,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
         &ColdBoots {
             scratch: &scratch.dir,
             name: "wizard",
-            timeout: installation_timeout(
-                env::var("TD_QEMU_BOOT_TIMEOUT_SECS").ok().as_deref(),
-                900,
-            ),
+            timeout: installation_timeout(env::var("TD_VM_BOOT_TIMEOUT_SECS").ok().as_deref(), 900),
             label: "native-boot-live",
             screen: Some(ScreenExpect {
                 what: "the status bar's clock in the configured zone",
@@ -328,10 +325,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
         &ColdBoots {
             scratch: &scratch.dir,
             name: "reinstalled",
-            timeout: installation_timeout(
-                env::var("TD_QEMU_BOOT_TIMEOUT_SECS").ok().as_deref(),
-                900,
-            ),
+            timeout: installation_timeout(env::var("TD_VM_BOOT_TIMEOUT_SECS").ok().as_deref(), 900),
             label: "native-reinstall-live",
             screen: None,
             session: true,
@@ -571,7 +565,7 @@ fn restarted(console: &str) -> bool {
 
 /// The live session reported the wizard's window focused with the intake
 /// bound, the script ran to its restart, and the guest then shut down in
-/// order and left QEMU by itself under `-no-reboot`.
+/// order and caused td-vmm to exit.
 fn require_live_session(result: &BootResult) -> Result<(), String> {
     let ready = result
         .console

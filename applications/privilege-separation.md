@@ -720,8 +720,8 @@ passes the same scan. The refusal evidence, `TD-ROOT-SSH-REFUSED` and
 autotest token, which `native-boot-system` and `native-install-system`
 drive; `td-login/threat-model/real-image-proof.md` states each marker's
 conditions. The root key the refusal fixture seeds
-(`stage_root_ssh_refusal_fixture` in `qemu_boot.rs`, and
-`td-install-qemu-test`'s `seed_system_autotest` for an installed volume)
+(`stage_root_ssh_refusal_fixture` in `native_boot.rs`, and
+`td-install-vm-test`'s `seed_system_autotest` for an installed volume)
 stays in the persistent authorization file as that evidence. Nothing
 else uses it; a later test that needs root in the guest uses a
 root-owned fixture unit in the test-only system image, as

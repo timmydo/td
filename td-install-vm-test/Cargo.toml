@@ -1,15 +1,18 @@
 [package]
-name = "td-install-qemu-test"
+name = "td-install-vm-test"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Native PID-1 fixture for disposable QEMU installation tests"
+description = "Native PID-1 fixture for disposable td-vmm installation tests"
 
 [package.metadata.td-gate]
 clippy-all-targets = true
 
 [dependencies]
 td-json = { path = "../td-json" }
+
+[dev-dependencies]
+td-fs = { path = "../td-fs" }
 
 [workspace]
 

@@ -143,7 +143,7 @@ const KILL_REAPS_POLL: Duration = Duration::from_millis(10);
 ///
 /// The driver's own deadline is far shorter, so no passing run reaches this.
 /// It exists so that a defect in the probe cannot leave a jailed process
-/// holding a boot open until the QEMU oracle's whole-run timeout, which
+/// holding a boot open until the td-vmm oracle's whole-run timeout, which
 /// would report the failure as something else entirely.
 const KILL_HOLD_CEILING: Duration = Duration::from_secs(120);
 /// The ceiling on the two roles that BLOCK, which is a different problem
@@ -5628,7 +5628,7 @@ fn observe_kill_reaps(
 /// Separate from the driver because a namespace the host cannot create is
 /// exactly the thing these branches are about: `--probe-transition` cannot
 /// run outside the target either, so without this every one of these
-/// rejections would first be exercised by a QEMU boot, and would show up
+/// rejections would first be exercised by a td-vmm boot, and would show up
 /// there as a boot failure rather than as a named wrong assumption.
 fn require_instance_shape(
     stage2: u32,
@@ -12462,7 +12462,7 @@ mod tests {
     ///
     /// So the split is deliberate: the target run proves the teardown, and
     /// these prove the reasoning around it — which is where a wrong
-    /// assumption would otherwise first appear as a QEMU boot failure with
+    /// assumption would otherwise first appear as a td-vmm boot failure with
     /// no name on it.
     #[test]
     fn kill_hold_descendant_helper() {

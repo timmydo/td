@@ -524,7 +524,7 @@ fn observed_destination(device: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// Independently frame the QEMU device observations, so the guest checks the
+/// Independently frame the td-vmm device observations, so the guest checks the
 /// shipped decoder against bytes that its own codec did not produce.
 fn observed_plan(device: &str, deployment: [u8; 32]) -> Result<Vec<u8>, String> {
     frame_observed_plan(&observed_destination(device)?, deployment)
@@ -548,7 +548,7 @@ fn frame_observed_plan(destination: &[u8], deployment: [u8; 32]) -> Result<Vec<u
     bytes.extend_from_slice(fixed);
     bytes.extend_from_slice(&[0, 0]);
     bytes.extend_from_slice(names);
-    for choice in ["alice", "td-qemu-installed", "us", "Europe/London"] {
+    for choice in ["alice", "td-vm-installed", "us", "Europe/London"] {
         put_plan_text(&mut bytes, choice)?;
     }
     Ok(bytes)

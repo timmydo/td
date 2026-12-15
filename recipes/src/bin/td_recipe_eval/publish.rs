@@ -619,7 +619,7 @@ pub(crate) fn cli(admission: &td_engine::allocation::Alloc, args: &[String]) -> 
     }
     if options.test {
         run(&builder, &["check".into()])?;
-        crate::checks::qemu_boot::update::admin::from_checkout(admission, &builder)?;
+        crate::checks::native_boot::update::admin::from_checkout(admission, &builder)?;
         atomic(
             &dir.join("tests-passed"),
             "td-builder check\nnative-admin-update\n",

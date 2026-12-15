@@ -1136,7 +1136,7 @@ fn deploy_rollback(guest: &mut Guest, work: &Path, current: &str, previous: &str
     Ok(())
 }
 
-/// `qemu-deploy-rollback`: the system image on a fixture volume whose
+/// `native-deploy-rollback`: the system image on a fixture volume whose
 /// `current` is a second deployment and `previous` the recipe's
 /// own, the rollback phase and the first hostname phase, then a reboot
 /// that selects `previous` and the second hostname phase, then a reboot
@@ -1662,7 +1662,7 @@ pub(crate) fn monitor<'a>(admission: &Alloc, vmm: &'a str) -> Result<std::borrow
 
 pub(crate) fn run_cli(admission: &Alloc, args: &[String]) -> Result<()> {
     let (vmm, mut options, check_rollback) = options(args)?;
-    crate::checks::qemu_boot::require_native_kvm(admission)?;
+    crate::checks::native_boot::require_native_kvm(admission)?;
     let monitor = monitor(admission, vmm)?;
     let vmm = monitor.as_ref();
     let name = options
@@ -2989,7 +2989,7 @@ mod tests {
     }
 
     #[test]
-    fn release_requires_a_monitor_and_drops_qemu_options() {
+    fn release_requires_a_monitor_and_rejects_legacy_options() {
         let input = std::env::current_exe().unwrap().display().to_string();
         let mut args = vec![
             "td-vmm".into(),

@@ -36,7 +36,7 @@ const MAX_LINE: usize = 39;
 /// the actual news.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 
-/// The one encoder of a readiness line. The QEMU diagnostic and the socket's
+/// The one encoder of a readiness line. The td-vmm diagnostic and the socket's
 /// answer are the same bytes because both come from here — otherwise the
 /// integration test compares two spellings that could drift apart while each
 /// stays internally plausible.

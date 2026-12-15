@@ -459,7 +459,7 @@ pub(crate) fn host_td_net(root: &Path) -> Option<PathBuf> {
 /// not the checkout's, so a checkout needing a newer td-feed verb fails in
 /// that verb. None elsewhere, so a host with C builds net/. net/ compiles no C
 /// itself, so this could go once a native build is proven on a td host: this
-/// is how such a host reaches its next update, and only the qemu tier runs it.
+/// is how such a host reaches its next update, and only the integration tier runs it.
 pub(crate) fn deployed_net_applet(root: &Path, name: &str) -> Option<PathBuf> {
     deployed_applet(&crate::stage0::ProvisionEnv::from_env(root), name)
 }

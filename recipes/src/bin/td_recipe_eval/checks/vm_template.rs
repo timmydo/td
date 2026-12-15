@@ -1,6 +1,6 @@
 //! Build and verify one private raw desktop template for the host manager.
 use crate::check_runner::RecipeCheckRunner;
-use crate::checks::qemu_boot::{
+use crate::checks::native_boot::{
     build_btrfs_tools, create_release_volume, fixture_path, provision_selector, verify_deployment,
     verify_selector, RunVolume, TempDir,
 };

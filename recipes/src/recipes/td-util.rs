@@ -38,9 +38,9 @@ use crate::types::{Recipe, Step};
 // /bin/{clear,diff,flock,which,free,ps,dmesg,hwcheck,less,tar,sha256sum,sha512sum} here, and calls the others as
 // `td-util <applet>` where it used to call `busybox <applet>`. The greeter runs each
 // by its /bin path and emits TD_UTIL_RUNTIME_MARKER only if all of them exit 0, so
-// `td-recipe-eval qemu-boot-system` re-proves the whole
+// `td-recipe-eval native-boot-system` re-proves the whole
 // farm on every boot — including the /proc and /dev/kmsg applets whose legs below
-// are skipped when the build sandbox lacks /proc. That oracle is operator-run (qemu
+// are skipped when the build sandbox lacks /proc. That oracle is operator-run (td-vmm
 // is absent from the host-free gate sandbox), so it is a release gate, not a
 // per-change one. Same staging td-sh follows.
 //

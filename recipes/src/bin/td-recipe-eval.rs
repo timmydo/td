@@ -45,7 +45,7 @@
 //!                         system-x86-64), building nothing; `--flathub` also
 //!                         exports the declared Flathub refs into the host's
 //!                         feed. The host-side operator commands (`run`,
-//!                         `qemu-boot*`) warm from a terminal
+//!                         `native-boot*`) warm from a terminal
 //!   payload-closure [TARGET...]
 //! print applications/packages.md#the-sandboxed-application-marker's closure answer for
 //!                         TARGET (default system-x86-64): how many recipes
@@ -115,7 +115,7 @@ mod seed_digests;
 mod warm;
 // td-coverage's outline face and td-compositor's Unifont, so a screen check draws
 // the compositor's chrome text as td-compositor/src/text.rs draws it
-// (qemu_boot/update.rs, `BarText`). Each sits at the root, where its
+// (native_boot/update.rs, `BarText`). Each sits at the root, where its
 // `crate::` paths look: `face` and `font` get stand-ins from `style`,
 // `font` reads `font_data`, the mounts share `allocation`,
 // td-engine’s mount of td-alloc, and `face` and `coverage` share `math`.
@@ -420,11 +420,11 @@ fn main() {
         }
         Some("native-update") => {
             let rest = args.get(2..).unwrap_or(&[]);
-            if let Err(error) = checks::qemu_boot::update::run_cli(&admission, rest) {
+            if let Err(error) = checks::native_boot::update::run_cli(&admission, rest) {
                 die_runner(&error);
             }
         }
-        Some(command @ ("native-remote-desktop" | "native-login-system" | "native-secret" | "native-secret-system" | "qemu-boot-system" | "native-boot-system" | "qemu-install-system" | "native-install-system" | "qemu-boot-live" | "qemu-boot-audio-hotplug" | "native-boot-audio-hotplug" | "qemu-boot-audio" | "native-boot-audio" | "native-boot-dmabuf" | "native-boot-live" | "qemu-boot" | "qemu-boot-erofs" | "qemu-boot-kexec" | "native-admin-update" | "native-deploy-rollback" | "qemu-deploy-rollback" | "native-boot-kernel" | "native-boot-erofs" | "native-boot-kexec" | "native-boot-server" | "native-install" | "native-install-encrypted" | "native-boot-encrypted" | "native-boot-media" | "native-boot-uefi" | "native-boot-net")) => {
+        Some(command @ ("native-remote-desktop" | "native-login-system" | "native-secret" | "native-secret-system" | "native-boot-system" | "native-install-system" | "native-boot-audio-hotplug" | "native-boot-audio" | "native-boot-dmabuf" | "native-boot-live" | "native-admin-update" | "native-deploy-rollback" | "native-boot-kernel" | "native-boot-erofs" | "native-boot-kexec" | "native-boot-server" | "native-install" | "native-install-encrypted" | "native-boot-encrypted" | "native-boot-media" | "native-boot-uefi" | "native-boot-net")) => {
             if let Err(e) = check_runner::native_boot_cli(&admission, command, args.get(2..).unwrap_or(&[])) {
                 die_runner(&e);
             }
@@ -432,11 +432,6 @@ fn main() {
         Some("record-eventlog") => {
             if let Err(e) = check_runner::record_eventlog_cli(&admission, args.get(2..).unwrap_or(&[])) {
                 die_runner(&e);
-            }
-        }
-        Some("qemu-remote-desktop") => {
-            if let Err(error) = check_runner::qemu_remote_desktop_cli(&admission, args.get(2..).unwrap_or(&[])) {
-                die_runner(&error);
             }
         }
         Some("run") => {
@@ -547,7 +542,7 @@ fn main() {
                 die(&e);
             }
         }
-        _ => die("usage: td-recipe-eval list|emit|check-list|check-count|check-script|check-run|build-run|check-history|clear-store|gc-store|native-secret|native-secret-system|native-login-system|native-boot-kernel|native-boot-uefi|record-eventlog|native-boot-media|native-install-system|native-install-encrypted|native-boot-encrypted|native-boot-live|compose-iso|build-iso|server-image|test-iso|native-boot-erofs|native-boot-system|native-boot-audio|native-boot-dmabuf|native-boot-audio-hotplug|native-deploy-rollback|native-admin-update|native-remote-desktop|qemu-remote-desktop|native-update|native-boot-net|native-boot-kexec|run|vm-template|warm|verify-store|payload-closure|application-closure|vendor-warm-args|source-pins|source-watches|build-root-pins|build-root-seed|source-pin|seed-digests|local-source-roster"),
+        _ => die("usage: td-recipe-eval list|emit|check-list|check-count|check-script|check-run|build-run|check-history|clear-store|gc-store|native-secret|native-secret-system|native-login-system|native-boot-kernel|native-boot-uefi|record-eventlog|native-boot-media|native-install-system|native-install-encrypted|native-boot-encrypted|native-boot-live|compose-iso|build-iso|server-image|test-iso|native-boot-erofs|native-boot-system|native-boot-audio|native-boot-dmabuf|native-boot-audio-hotplug|native-deploy-rollback|native-admin-update|native-remote-desktop|native-update|native-boot-net|native-boot-kexec|run|vm-template|warm|verify-store|payload-closure|application-closure|vendor-warm-args|source-pins|source-watches|build-root-pins|build-root-seed|source-pin|seed-digests|local-source-roster"),
     }
 }
 

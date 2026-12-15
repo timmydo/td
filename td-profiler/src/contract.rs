@@ -1,12 +1,12 @@
 /// Exact line printed only after a current-boot capture has been validated.
-/// A normal boot uses this generic evidence marker; the QEMU system oracle
+/// A normal boot uses this generic evidence marker; the td-vmm system oracle
 /// requires the stronger attribution marker below.
 pub const CAPTURE_MARKER: &str = "TD-PROFILER-CAPTURE-OK";
 
 /// Exact line printed in an autotest boot only after a persisted
 /// `lines.jsonl` row attributes samples to the profiler's deterministic CPU
 /// workload by function symbol, with source-line resolution unavailable.
-/// The host QEMU oracle includes this same source file through td-recipe.
+/// The host td-vmm oracle includes this same source file through td-recipe.
 pub const ATTRIBUTION_MARKER: &str = "TD-PROFILER-ATTRIBUTION-OK";
 
 /// Stable fragment retained inside rustc's mangled symbol name for the

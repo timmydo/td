@@ -10,9 +10,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "td-install-qemu-test"
+name = "td-fs"
+version = "0.1.0"
+
+[[package]]
+name = "td-install-vm-test"
 version = "0.1.0"
 dependencies = [
+ "td-fs",
  "td-json",
 ]
 

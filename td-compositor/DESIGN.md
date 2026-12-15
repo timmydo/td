@@ -1542,7 +1542,7 @@ text.rs's tests, so it stages td-font's test font encoder,
 `tests/fonts/mod.rs`, at `tests/fonts.rs`.
 
 td-recipe-eval mounts the same modules, with this crate's `font` and
-`font_data`, so `qemu-boot-live` draws the status bar's expected clock as
+`font_data`, so `native-boot-live` draws the status bar's expected clock as
 `text.rs` draws it, from the image's own face, and matches the installed
 session's display pixel for pixel. Its tests pin the cell, text row,
 colours, glyph path and blend against `bar.rs` and `text.rs`, and the

@@ -77,8 +77,8 @@ pub mod td_install_timezones;
 mod test_temp;
 
 // Keep the native guest oracle contract inside the catalog dependency scan.
-#[path = "../../td-install-qemu-test/src/protocol.rs"]
-pub mod td_install_qemu_protocol;
+#[path = "../../td-install-vm-test/src/protocol.rs"]
+pub mod td_install_vm_protocol;
 // The boot oracle and target evidence command consume one literal; loading the
 // crate-owned file here keeps the image and host check from drifting.
 #[path = "../../td-update/src/upstream.rs"]

@@ -1203,7 +1203,7 @@ impl Records<'_> {
             let (size, tail) = size.split_at(digits);
             if !(tail.is_empty() || super::is_kernel_record(tail.as_bytes()))
                 || !size.parse::<u64>().is_ok_and(|kib| kib > 0)
-                || !td_recipe::td_install_qemu_protocol::is_v4_volume_uuid(uuid)
+                || !td_recipe::td_install_vm_protocol::is_v4_volume_uuid(uuid)
             {
                 return Err(message(admission, "invalid live RAM volume record"));
             }

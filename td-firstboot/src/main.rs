@@ -122,7 +122,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-/// The markers the qemu boot oracle greps for. DUPLICATED as
+/// The markers the td-vmm boot oracle greps for. DUPLICATED as
 /// `TD_FIRSTBOOT_NEW_MARKER` / `TD_FIRSTBOOT_STABLE_MARKER` /
 /// `TD_FIRSTBOOT_HOST_KEY_PREFIX` in `recipes/src/shared.rs` — this crate is built
 /// from its own source, so it cannot share the consts. The td-firstboot recipe's

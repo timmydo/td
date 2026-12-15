@@ -135,12 +135,12 @@ mod tests {
     }
 
     #[test]
-    fn the_shipped_binary_prints_the_runtime_evidence_the_qemu_scanner_greps() {
+    fn the_shipped_binary_prints_the_runtime_evidence_the_native_scanner_greps() {
         assert!(
             MAIN_RS.contains(&format!(
                 "pub const READY_MARKER: &str = \"{TD_PORTAL_RUNTIME_MARKER}\";"
             )),
-            "the target probe and QEMU scanner must share one exact evidence line"
+            "the target probe and td-vmm scanner must share one exact evidence line"
         );
         assert!(MAIN_RS.contains(&format!(
             "pub const REQUEST_READY_MARKER: &str = \"{TD_PORTAL_REQUEST_RUNTIME_MARKER}\";"

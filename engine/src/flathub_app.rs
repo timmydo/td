@@ -304,7 +304,7 @@ pub const RUNTIME_UID: u32 = 998;
 /// declared runtime, named by its td name, in the cache layout below.
 pub const RUNTIME_STORE: &str = "/var/lib/td/runtimes";
 /// A feed endpoint named on the kernel command line, for a guest no VM
-/// bridge serves (the QEMU oracles): the deployment init writes the token's
+/// bridge serves (the td-vmm oracles): the deployment init writes the token's
 /// value here, root-owned, and td-app reads it after the bridge's.
 pub const BOOT_FEED: &str = "/run/td-feed";
 pub const BOOT_FEED_TOKEN: &str = "td.feed=";

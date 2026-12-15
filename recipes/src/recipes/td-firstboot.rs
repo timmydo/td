@@ -465,7 +465,7 @@ mod tests {
     }
 
     /// The markers are a contract between three places: this crate's `ladder`
-    /// consts, the qemu oracle that greps for them, and the SEPARATE td-firstboot
+    /// consts, the td-vmm oracle that greps for them, and the SEPARATE td-firstboot
     /// crate that prints them. Only the first two share a declaration, so the third
     /// is checked by reading the literals back out of the source the recipe embeds.
     #[test]

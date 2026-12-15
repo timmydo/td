@@ -62,9 +62,7 @@ advanced across the hold. `native-boot-erofs` reads
 its sentinel a second time the same way, so the virtio disk's interrupts
 arrive through the ACPI routing table. `native-boot-kexec` runs
 its handoff with both, and each of its two kernels must find the TPM
-through ACPI. Existing scripts can use
-`qemu-boot`, `qemu-boot-erofs` and `qemu-boot-kexec` with their optional
-recipe name. These names use `td-vmm` from the caller's path.
+through ACPI.
 
 The `native-boot-uefi` step cold-boots the EFI partition produced by
 `td-install layout` and verifies boot from a second disk when the first
@@ -240,7 +238,7 @@ way. No branch's
 selection prints that the tier is deferred to main, and names in its
 notes a change to the boot path — the code, manifest, lock or build
 script of td-boot, td-btrfs, td-desktop-peer, td-firstboot, td-init, td-install,
-td-install-qemu-test, td-json, td-kexec, td-login, td-protector, td-sh,
+td-install-vm-test, td-json, td-kexec, td-login, td-protector, td-sh,
 td-svc, td-tpm, td-vmm or td-vtpm, or the recipe of the same name; the linux-x86-64,
 system-x86-64 or server-x86-64 recipe; the
 oracles' code; or the integration and native test dispatch in `builder/src/`. The cost is that a

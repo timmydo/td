@@ -1,7 +1,7 @@
 //! The protected tier's largest headers written by td-luks must leave
 //! at least 1 KiB of the 12 KiB JSON area spare. Set TD_LUKS to the built
 //! program's absolute path. Reencryption transitions here measure metadata
-//! only; the td-luks QEMU oracle tests actual data rewriting and recovery.
+//! only; the td-luks td-vmm oracle tests actual data rewriting and recovery.
 //!
 //! ```text
 //! cargo test --frozen --manifest-path td-protector/Cargo.toml \

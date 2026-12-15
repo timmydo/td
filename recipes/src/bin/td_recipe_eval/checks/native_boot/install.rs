@@ -4,7 +4,7 @@ use super::*;
 use td_engine::allocation::Alloc;
 use td_engine::cpio::{Entry, Kind};
 
-pub(super) use td_recipe::td_install_qemu_protocol as protocol;
+pub(super) use td_recipe::td_install_vm_protocol as protocol;
 
 const MINIMUM_TARGET_BYTES: u64 = 6 * 1024 * 1024 * 1024;
 // Verifying the full deployment fills page cache before kexec allocates its
@@ -160,7 +160,7 @@ fn image_fingerprint(path: &Path) -> Result<(u64, String), String> {
 }
 
 const OUTPUTS: &[&str] = &[
-    "td-install-qemu-test",
+    "td-install-vm-test",
     "linux-x86-64",
     "td-install",
     "td-firstboot",
@@ -266,7 +266,7 @@ pub(super) struct LiveInstaller {
 
 impl LiveInstaller {
     pub(super) fn load(runner: &RecipeCheckRunner) -> Result<Self, String> {
-        let outputs = runner.build_and_stage("td-install-qemu-test", OUTPUTS)?;
+        let outputs = runner.build_and_stage("td-install-vm-test", OUTPUTS)?;
         let [probe, linux, installer, firstboot, init, boot, kexec, btrfs, tzdata] =
             outputs.as_slice()
         else {
@@ -276,7 +276,7 @@ impl LiveInstaller {
         let base = read(&linux.join("initramfs.cpio"))?;
         let mut common = Vec::new();
         for (name, source) in [
-            ("init", probe.join("bin/td-install-qemu-test")),
+            ("init", probe.join("bin/td-install-vm-test")),
             ("bin/td-init", init.join("bin/td-init")),
             ("bin/mount", init.join("bin/td-init")),
             ("bin/umount", init.join("bin/td-init")),
@@ -382,7 +382,7 @@ pub(crate) fn run_native(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), S
         .unwrap_or_default()
     })?;
     let (code, vars_template) = super::native_server::firmware(runner, scratch.path())?;
-    let timeout = installation_timeout(env::var("TD_QEMU_BOOT_TIMEOUT_SECS").ok().as_deref(), 180);
+    let timeout = installation_timeout(env::var("TD_VM_BOOT_TIMEOUT_SECS").ok().as_deref(), 180);
     let label = "native-install";
     let LiveInstaller {
         kernel,
@@ -1791,7 +1791,7 @@ fn validate_fixture_boot(
 
 /// Install the stock system through firmware, then retain identity on a cold reboot.
 pub(crate) fn run_system(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> {
-    let timeout = installation_timeout(env::var("TD_QEMU_BOOT_TIMEOUT_SECS").ok().as_deref(), 900);
+    let timeout = installation_timeout(env::var("TD_VM_BOOT_TIMEOUT_SECS").ok().as_deref(), 900);
     let (_, selector, source) = build_system(runner)?;
     let LiveInstaller {
         kernel,
@@ -2302,8 +2302,7 @@ fn validate_installed_system(
 }
 
 /// The healthy `installed` system, its volume on `device`, with a fresh
-/// machine identity when `fresh` and a kept one otherwise, on QEMU's
-/// virtio GPU, as the shared fixtures report it.
+/// machine identity when `fresh` and a kept one otherwise, on a virtio GPU, as the shared fixtures report it.
 #[cfg(test)]
 fn validate_installed_as(
     result: &BootResult,
@@ -3651,18 +3650,18 @@ mod tests {
     #[test]
     fn system_install_cli_refuses_operator_destinations() {
         for args in [
-            vec!["linux-x86-64".into()],
-            vec!["/dev/sda".into()],
-            vec!["system-x86-64".into(), "/dev/sda".into()],
+            vec![],
+            vec!["td-vmm".into(), "/dev/sda".into()],
+            vec!["td-vmm".into(), "--target".into(), "/dev/sda".into()],
         ] {
             assert_eq!(
                 crate::check_runner::native_boot_cli(
                     &Alloc::UNLIMITED,
-                    "qemu-install-system",
+                    "native-install-system",
                     &args
                 )
                 .unwrap_err(),
-                "usage: qemu-install-system [system-x86-64]"
+                "usage: native-install-system TD-VMM"
             );
         }
     }
@@ -3828,10 +3827,8 @@ mod tests {
     #[test]
     fn diagnostic_recipe_is_outside_the_system_closure() {
         let system = crate::check_runner::recipe_closure(&["system-x86-64"]).unwrap();
-        assert!(!system
-            .iter()
-            .any(|node| node.stem == "td-install-qemu-test"));
-        let recipe = td_recipe::catalog::lookup("td-install-qemu-test").unwrap();
+        assert!(!system.iter().any(|node| node.stem == "td-install-vm-test"));
+        let recipe = td_recipe::catalog::lookup("td-install-vm-test").unwrap();
         assert!(recipe.checks.is_none());
     }
 

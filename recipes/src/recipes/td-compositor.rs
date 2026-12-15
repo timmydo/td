@@ -1192,9 +1192,9 @@ mod tests {
              check reads"
         );
         // The FIELDS inside `{lit}` are a second copy of the same fact:
-        // discovery's and the swap chain's describe them and `qemu_boot.rs`
+        // discovery's and the swap chain's describe them and `native_boot.rs`
         // reads them with `strip_prefix`. A rename passes every host test in
-        // both crates and then fails every agent's `qemu-boot-system` with a
+        // both crates and then fails every agent's `native-boot-system` with a
         // report the check reads as a broken card.
         let drm = MODULES
             .iter()

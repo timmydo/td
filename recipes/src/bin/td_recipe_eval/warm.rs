@@ -1,4 +1,4 @@
-//! Host prep for the INTERACTIVE operator commands (`run`, `qemu-boot*`): fetch
+//! Host prep for the INTERACTIVE operator commands (`run`, `native-boot*`): fetch
 //! missing declared inputs instead of stopping to tell the operator to run a
 //! warm command by hand.
 //!

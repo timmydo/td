@@ -33,7 +33,7 @@ scratch-exhaustion and corrupt-payload cases run from both optical and USB
 media. A writable virtio source exercises mounted-media exclusion.
 The full-system matrix boots optical and raw-disk media on td-vmm.
 Each fixture boot defaults to 180 seconds. A positive
-TD_QEMU_BOOT_TIMEOUT_SECS overrides that limit.
+TD_VM_BOOT_TIMEOUT_SECS overrides that limit.
 Target discovery also retries a matched node that has not yet appeared in
 /dev or whose read-only open returns ENXIO, within its thirty-second
 deadline. Other metadata/open errors and non-block nodes refuse.
@@ -188,12 +188,12 @@ still proves the expected deployment is installed. The separate full-system
 diagnostic checks its installed desktop under a RAM ceiling. Neither
 diagnostic admits operator target capacity.
 
-The fixture supplies `--timezone Europe/London --hostname td-qemu-installed`
+The fixture supplies `--timezone Europe/London --hostname td-vm-installed`
 to the volume formatter, and the same choices in the service's review. It
 checks exact mode-0644 regular saved files in the formatter's staged @var,
 after mounting the published full-system volume, and on both small-fixture
 cold boots. The full-system host oracle requires
-exactly one `TD-HOSTNAME-READY td-qemu-installed` line on every installed
+exactly one `TD-HOSTNAME-READY td-vm-installed` line on every installed
 boot, including the additional application-evidence boot. That production
 marker follows setting and reading back the kernel hostname; merely
 saving the file cannot satisfy it.
@@ -350,7 +350,7 @@ The small fixture does not launch the compositor or configure an
 account. The separate full-system diagnostic
 uses the ordinary system init after installation to test the desktop.
 The production installer's end-to-end evidence, a complete desktop
-installation with its settings, is `qemu-boot-live` in
+installation with its settings, is `native-boot-live` in
 ../td-install/INSTALLER.md.
 
 All operations use safe Rust and existing td-init/td-boot applets. No syscall

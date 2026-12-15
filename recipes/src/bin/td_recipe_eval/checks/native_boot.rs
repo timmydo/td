@@ -69,7 +69,7 @@ const EROFS_PROBE_CONTENT: &str = td_recipe::shared::EROFS_PROBE_CONTENT;
 
 /// The greeter line the real-root login shell prints via `/etc/profile` once the
 /// two-stage boot (#550) has switch_root'ed into the erofs root and reached an
-/// interactive auto-login shell — the primary success criterion of `qemu-boot-system`.
+/// interactive auto-login shell — the primary success criterion of `native-boot-system`.
 /// Shared with the recipe (system-x86-64.rs) via `td_recipe::shared` so the printed
 /// line and the oracle key can never desync.
 const GREETER_MARKER: &str = td_recipe::shared::GREETER_MARKER;
@@ -308,6 +308,7 @@ jAAAAAtzc2gtZWQyNTUxOQAAACCtLl5XhYEe4+YSA83i38MHbvIrKkW1UZAo6nM8oUPqdw\n\
 AAAEBHFZTEuNzFLCLFfjH5IEcRuyr4XsTVQVPTU0UJZ3n2aa0uXleFgR7j5hIDzeLfwwdu\n\
 8isqRbVRkCjqczyhQ+p3AAAAFHRkLXFlbXUtcm9vdC1yZWZ1c2FsAQ==\n\
 -----END OPENSSH PRIVATE KEY-----\n";
+// The fixture comment must match the original serialized key.
 const ROOT_SSH_REFUSAL_AUTHORIZATION: &str = "restrict,from=\"127.0.0.1\" ssh-ed25519 \
 AAAAC3NzaC1lZDI1NTE5AAAAIK0uXleFgR7j5hIDzeLfwwdu8isqRbVRkCjqczyhQ+p3 \
 td-qemu-root-refusal\n";
@@ -359,7 +360,7 @@ const VGEM_DMABUF_CMDLINE_TOKEN: &str = td_recipe::shared::VGEM_DMABUF_CMDLINE_T
 const TD_APPLICATIONS_PLACED_MARKER: &str = td_recipe::shared::TD_APPLICATIONS_PLACED_MARKER;
 
 /// The line `/etc/rootcheck` prints once it has confirmed `/` is a READ-ONLY erofs
-/// mount (re #550). `qemu-boot-system` asserts it to prove the switched-into root is
+/// mount (re #550). `native-boot-system` asserts it to prove the switched-into root is
 /// the immutable erofs image, not a writable copy.
 const SYSTEM_ROOT_RO_MARKER: &str = td_recipe::shared::SYSTEM_ROOT_RO_MARKER;
 
@@ -387,7 +388,7 @@ const SYSTEM_DEPLOY_ROLLBACK_MARKER: &str = td_recipe::shared::SYSTEM_DEPLOY_ROL
 const SYSTEM_SHUTDOWN_MARKER: &str = td_recipe::shared::SYSTEM_SHUTDOWN_MARKER;
 const BOOKKEEPING_UNAVAILABLE_MARKER: &str = td_boot_protocol::BOOKKEEPING_UNAVAILABLE_MARKER;
 
-/// The kernel-cmdline token `qemu-boot-system` appends so the greeter self-exits and
+/// The kernel-cmdline token `native-boot-system` appends so the greeter self-exits and
 /// the VM powers off — a headless "exit powers off" proof with no terminal to type
 /// into. Shared with the recipe's `/etc/profile` autotest gate via `td_recipe::shared`.
 const AUTOTEST_CMDLINE_TOKEN: &str = td_recipe::shared::AUTOTEST_CMDLINE_TOKEN;
@@ -426,7 +427,7 @@ const KEXEC_STAGE2_MARKER: &str = td_recipe::shared::KEXEC_STAGE2_MARKER;
 /// Default wall-clock ceiling — declared in `ladder` rather than here so the guest
 /// side can assert it outlasts the loop it is waiting for; see there.
 const DEFAULT_BOOT_TIMEOUT_SECS: u64 = td_recipe::shared::DEFAULT_BOOT_TIMEOUT_SECS;
-const GUEST_WAIT_MARGIN_SECS: u64 = td_recipe::shared::QEMU_GUEST_WAIT_MARGIN_SECS;
+const GUEST_WAIT_MARGIN_SECS: u64 = td_recipe::shared::VM_GUEST_WAIT_MARGIN_SECS;
 // The dynamic Firefox jail may use 1.75 GiB while the compositor, terminal and
 // next kexec kernel remain live: its memory-max is the larger of that floor and
 // 35% of the machine, and 35% of this guest is under the floor. Keep the guest
@@ -443,8 +444,8 @@ fn native_deadline() -> Result<Instant, String> {
         .checked_add(NATIVE_IO_TIMEOUT)
         .ok_or("native I/O deadline overflow")?)
 }
-const QMP_ABSOLUTE_EXTENT: u32 = 32_768;
-const QMP_OUTPUT_WIDTH: u32 = 1_280;
+const POINTER_ABSOLUTE_EXTENT: u32 = 32_768;
+const SCREEN_WIDTH: u32 = 1_280;
 const FIREFOX_AUDIO_RATE: u32 = 48_000;
 const FIREFOX_AUDIO_CHANNELS: u16 = 2;
 #[cfg(test)]
@@ -482,20 +483,20 @@ const FIREFOX_AUDIO_KEYED_RMS_TOLERANCE: f64 = 0.08;
 /// At 48 kHz stereo S16, the physical-input boot's host timeout remains below
 /// the 768 MiB absolute capture ceiling: the applications' fetch
 /// (applications/updates.md#flathub-applications) took the timeout past the 640 MiB one, and the
-/// unit test below pins that the default timeout fits. QEMU records leading/trailing silence too,
+/// unit test below pins that the default timeout fits. td-vmm records leading/trailing silence too,
 /// so the disk ceiling covers that whole bound while verification streams it.
 const MAX_AUDIO_CAPTURE_BYTES: u64 = 768 * 1024 * 1024;
-const QMP_OUTPUT_HEIGHT: u32 = 800;
+const SCREEN_HEIGHT: u32 = 800;
 // The file chooser's client rectangle, by td-compositor's
 // `portal_dialog_placement`: a frame three quarters of the output wide and of
 // the height below the 24-row bar, centred there, less its 20-row title band.
 // The portal reports its size; the origin it cannot report, so it is derived.
 const PORTAL_BAR_HEIGHT: usize = 24;
 const PORTAL_TITLE_HEIGHT: usize = 20;
-const PORTAL_USABLE_HEIGHT: usize = QMP_OUTPUT_HEIGHT as usize - PORTAL_BAR_HEIGHT;
-const PORTAL_FRAME_WIDTH: usize = QMP_OUTPUT_WIDTH as usize * 3 / 4;
+const PORTAL_USABLE_HEIGHT: usize = SCREEN_HEIGHT as usize - PORTAL_BAR_HEIGHT;
+const PORTAL_FRAME_WIDTH: usize = SCREEN_WIDTH as usize * 3 / 4;
 const PORTAL_FRAME_HEIGHT: usize = PORTAL_USABLE_HEIGHT * 3 / 4;
-const PORTAL_CLIENT_X: usize = (QMP_OUTPUT_WIDTH as usize - PORTAL_FRAME_WIDTH) / 2;
+const PORTAL_CLIENT_X: usize = (SCREEN_WIDTH as usize - PORTAL_FRAME_WIDTH) / 2;
 const PORTAL_CLIENT_Y: usize =
     PORTAL_BAR_HEIGHT + (PORTAL_USABLE_HEIGHT - PORTAL_FRAME_HEIGHT) / 2 + PORTAL_TITLE_HEIGHT;
 const PORTAL_CLIENT_WIDTH: usize = PORTAL_FRAME_WIDTH;
@@ -503,7 +504,7 @@ const PORTAL_CLIENT_HEIGHT: usize = PORTAL_FRAME_HEIGHT - PORTAL_TITLE_HEIGHT;
 /// Where the pointer waits while the chooser is captured: the output's last
 /// row, inside the gap below the tiles, at the first column of the divider
 /// between the two, outside the chooser and any window.
-const PORTAL_POINTER_PARK: (u32, u32) = (TILE_GAP + TERMINAL_TILE_WIDTH, QMP_OUTPUT_HEIGHT - 1);
+const PORTAL_POINTER_PARK: (u32, u32) = (TILE_GAP + TERMINAL_TILE_WIDTH, SCREEN_HEIGHT - 1);
 // The file chooser renders on td-ui's light palette (increment 7c): a chrome
 // ground, the filter field on paper, and the selected list row highlighted.
 // These are `td_ui::raster::{CHROME, PAPER}` and `td_ui::chrome::SELECTED_ROW`
@@ -517,10 +518,10 @@ const MAX_SCREENSHOT_HEADER_BYTES: usize = 4096;
 // two tiles both are. The terminal is the left of two tiles on the first
 // workspace, and a split's remainder pixel goes to its first child.
 const TILE_GAP: u32 = 2;
-const TERMINAL_TILE_WIDTH: u32 = (QMP_OUTPUT_WIDTH - 3 * TILE_GAP).div_ceil(2);
+const TERMINAL_TILE_WIDTH: u32 = (SCREEN_WIDTH - 3 * TILE_GAP).div_ceil(2);
 const TERMINAL_CONTENT_X: u32 = TILE_GAP;
 const TERMINAL_CONTENT_Y: u32 = PORTAL_BAR_HEIGHT as u32 + TILE_GAP + PORTAL_TITLE_HEIGHT as u32;
-const TERMINAL_CONTENT_HEIGHT: u32 = QMP_OUTPUT_HEIGHT - TERMINAL_CONTENT_Y - TILE_GAP;
+const TERMINAL_CONTENT_HEIGHT: u32 = SCREEN_HEIGHT - TERMINAL_CONTENT_Y - TILE_GAP;
 const TERMINAL_CELL_WIDTH: u32 = 8;
 const TERMINAL_CELL_HEIGHT: u32 = 16;
 const TERMINAL_ROWS: u16 = (TERMINAL_CONTENT_HEIGHT / TERMINAL_CELL_HEIGHT) as u16;
@@ -535,11 +536,11 @@ const MAX_UNIX_SOCKET_PATH_BYTES: usize = 107;
 /// latched the moment it is seen, so trimming older bytes never loses it.
 const CAP: usize = 256 * 1024;
 /// How long a display lost after the guest's last screen, once the
-/// guest's persistent shutdown marker is seen, waits for QEMU's own exit
+/// guest's persistent shutdown marker is seen, waits for td-vmm's own exit
 /// to account for it.
 const SCREEN_EXIT_GRACE: Duration = Duration::from_secs(5);
 
-/// Whether QEMU exits on its own within `grace`; with none, whether it
+/// Whether td-vmm exits on its own within `grace`; with none, whether it
 /// already has.
 fn exits_within(child: &mut Child, grace: Duration) -> bool {
     let deadline = Instant::now() + grace;
@@ -555,15 +556,11 @@ fn exits_within(child: &mut Child, grace: Duration) -> bool {
 }
 
 /// Per-poll read budget. Bounds the inner drain loop so the outer deadline check
-/// runs regularly even if qemu writes ttyS0 as fast as we read it.
+/// runs regularly even if td-vmm writes ttyS0 as fast as we read it.
 const DRAIN_BUDGET: usize = 4 * 1024 * 1024;
 
-/// Disk ceiling on the COMBINED on-disk capture — `console.log` (ttyS0 via
-/// `-serial file:`, or a serial shell's socket logfile) plus `diag.log` (qemu's own stdout/stderr). The in-memory
-/// capture is trimmed to CAP, but both files keep appending on disk, so a guest that
-/// floods ttyS0 OR a qemu that floods stderr could fill the scratch filesystem. When
-/// their sum crosses this ceiling the boot is aborted (qemu killed) and reported as
-/// flooded — generous enough that a normal boot's few KiB of printk never trips it.
+/// Bound the combined serial and diagnostic logs on disk, even if a
+/// guest floods ttyS0 or the monitor floods stderr.
 const MAX_CONSOLE_BYTES: u64 = 64 * 1024 * 1024;
 const PERSISTENT_DEPLOYMENT_COPIES: u64 = 3;
 // Reserve three GiB of non-debug deployment payload per transactional copy,
@@ -759,22 +756,22 @@ struct BootResult {
     /// Protocol evidence latched while reading ttyS0, before the diagnostic tail
     /// is trimmed. This keeps early boot markers authoritative under noisy printk.
     evidence: ConsoleEvidence,
-    /// qemu terminated on its OWN with a success status: a clean guest-initiated
-    /// power-off under `-no-reboot`. Only meaningful when the boot was allowed to run
+    /// td-vmm terminated on its OWN with a success status: a clean guest-initiated
+    /// power-off on reset. Only meaningful when the boot was allowed to run
     /// to the guest's own shutdown (`kill_on_marker = false`); the marker-killed modes
-    /// reap qemu themselves and leave this false. `qemu-boot-system` asserts it — "exit
+    /// reap td-vmm themselves and leave this false. `native-boot-system` asserts it — "exit
     /// powers off" means the VM terminated cleanly, not that the oracle killed it.
     exited_clean: bool,
     /// This runner successfully sent SIGKILL at the marker and reaped that signal.
     marker_killed: bool,
     /// How the boot loop ended, for a FAILED boot's error message.
     reason: String,
-    /// Bounded, lossily-decoded tail of ttyS0 (or qemu's own diagnostics if ttyS0
+    /// Bounded, lossily-decoded tail of ttyS0 (or td-vmm's own diagnostics if ttyS0
     /// was empty), for error context.
     console: String,
-    /// Wall-clock time from qemu spawn through the bounded final console drain.
+    /// Wall-clock time from td-vmm spawn through the bounded final console drain.
     elapsed: Duration,
-    /// The first physical-input boot replaces the silent QEMU audio backend with
+    /// The first physical-input boot replaces silent playback with
     /// a bounded WAV capture. Keeping a failed parse here lets the more specific
     /// browser/guest markers report first, rather than hiding them behind a
     /// secondary missing-file error.
@@ -1088,7 +1085,7 @@ pub(crate) fn run_erofs(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), St
     Ok(())
 }
 
-/// `qemu-boot-system`: the headless end-to-end proof of persistent deployment boot.
+/// `native-boot-system`: the headless end-to-end proof of persistent deployment boot.
 /// It builds a Btrfs volume containing a verified deployment, an incoming candidate,
 /// and @var. One fixture proves a pending candidate is acknowledged and stays free of
 /// attempt state. A fresh
@@ -1309,7 +1306,7 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), S
     check_persistent_volume(&btrfs, &volume)?;
 
     // Audit is deliberately a second physical-input boot. Kernel audit work
-    // measurably perturbs the independent HDA waveform under TCG even when
+    // measurably perturbs the independent playback waveform even when
     // notice records stay off the serial console. The first boot above is the
     // audio authority; this boot repeats the real Firefox workload with the
     // exact LOG filter and audit oracle, but uses the host-silent audio backend.
@@ -2122,20 +2119,21 @@ fn firefox_audio_outcome(
         }
         (FirefoxAudioCapture::Invalid(error), _) => {
             return Err(format!(
-                "Firefox completed its trusted WebAudio stimulus but the QEMU WAV oracle failed: \
+                "Firefox completed its trusted WebAudio stimulus but the td-vmm WAV oracle failed: \
                  {error}. Last serial output:\n{}",
                 tail(console, 80)
             ));
         }
         (FirefoxAudioCapture::NotRequested, true) => {
             return Err(
-                "the Firefox physical-input boot did not request its QEMU WAV capture".to_string(),
+                "the Firefox physical-input boot did not request its td-vmm WAV capture"
+                    .to_string(),
             );
         }
         (FirefoxAudioCapture::NotRequested, false) => {}
         (FirefoxAudioCapture::Verified(_), false) => {
             return Err(
-                "the Firefox audit boot unexpectedly requested the HDA WAV oracle".to_string(),
+                "the Firefox audit boot unexpectedly requested the playback WAV oracle".to_string(),
             );
         }
     }
@@ -2149,7 +2147,7 @@ fn validate_firefox_seccomp_audit(result: &BootResult, expected: bool) -> Result
     let description = if expected {
         "Firefox outer seccomp denials did not match the compiled filter"
     } else {
-        "the HDA-authoritative Firefox boot unexpectedly enabled seccomp audit"
+        "the audio measurement Firefox boot unexpectedly enabled seccomp audit"
     };
     Err(format!(
         "{description}; console evidence {:?} had unexpected presence. \
@@ -2535,7 +2533,7 @@ fn validate_system_boot(
              org.freedesktop.portal.Settings.ReadAll call through td-busd, or their replies \
              differed from /etc/td-portal-settings. The portal-evidence unit is separate from \
              deployment health, so its failure cannot make /etc/bootsuccess lie about the \
-             base system; QEMU nevertheless requires this marker on every validated boot. \
+             base system; the boot test requires this marker on every validated boot. \
              Last serial output:\n{}",
             tail(&result.console, 80)
         ));
@@ -2668,16 +2666,8 @@ fn validate_system_boot(
         return Err(format!(
             "the compositor came up, but no input device reported an absolute position \
              ({TD_POINTER_ABSOLUTE_MARKER:?} was absent) — the guest kernel has no \
-             VIRTIO_INPUT driver, this runner's argv no longer carries \
-             -device virtio-tablet-pci, the compositor's EVIOCGABS was refused, or its \
-             answer was dropped before the reader that maps with it. Those four are what \
-             REACHES here: a qemu that cannot attach the device fails at startup, and a \
-             seat the compositor cannot open kills it before it announces, so the \
-             graphical marker above catches that one. Nothing else notices this: the \
-             compositor still runs, the PS/2 mouse still moves a cursor, and it simply \
-             cannot be pushed to the right or bottom edge of the screen. This is the ONLY \
-             check that a real device answered — the unit gate has no absolute device to \
-             ask. Last serial output:\n{}",
+             VIRTIO_INPUT driver, the monitor lacks --pointer, or the compositor \
+             could not read or use the absolute axes. Last serial output:\n{}",
             tail(&result.console, 80)
         ));
     }
@@ -2881,7 +2871,7 @@ fn validate_system_boot(
         }
     }
     validate_persistent_shutdown(result, &format!("{ordinal} persistent boot"))?;
-    // A kernel panic under `panic=-1` reboots and, with `-no-reboot`, exits qemu 0 — the
+    // A kernel panic under `panic=-1` reboots and can exit td-vmm with status 0 — the
     // SAME exit code as a clean guest power-off. So `exited_clean` alone cannot tell a
     // genuine "exit powers off" from a panic AFTER the markers were printed (the root
     // checks run at sysinit, before the greeter); scan the console for a panic explicitly
@@ -2891,7 +2881,7 @@ fn validate_system_boot(
     if result.evidence.kernel_panic {
         return Err(format!(
             "the markers were printed but the kernel PANICKED rather than powering off cleanly — \
-             under `panic=-1` a panic also exits qemu 0, so this would otherwise masquerade as a \
+             under `panic=-1` td-vmm can also exit successfully after a panic, so this would otherwise masquerade as a \
              clean \"exit powers off\". Last serial output:\n{}",
             tail(&result.console, 80)
         ));
@@ -3280,11 +3270,10 @@ const SWITCH_TONE_MS: u64 = 4_000;
 const SWITCH_AFTER_SECS: u64 = 1;
 /// Time spent on each playback device. The old ring can lose up to
 /// 8192 queued frames at the switch. The combined span also bounds replay.
-const SWITCH_HDA_MS: (u64, u64) = (300, 1_600);
-const SWITCH_USB_MS: (u64, u64) = (2_300, 3_800);
+const SWITCH_PRIMARY_MS: (u64, u64) = (300, 1_600);
+const SWITCH_SECONDARY_MS: (u64, u64) = (2_300, 3_800);
 const SWITCH_TOTAL_MS: (u64, u64) = (3_650, SWITCH_TONE_MS);
-/// The sinks td-audio derives from QEMU's cards: HDA's id `Intel`, the USB
-/// device's `Audio`.
+/// The two virtio-snd sinks as named by td-audio.
 const PRIMARY_PCM: &str = "soundcard-0";
 const SECONDARY_PCM: &str = "soundcard-1-0";
 /// The serial shell's reports.
@@ -3322,16 +3311,16 @@ fn audio_switch_steps() -> Vec<serial_shell::ShellStep> {
 }
 
 /// `td-audio outputs` as one line, `;` for each newline: exactly two
-/// outputs, HDA active as output 0 and USB as output 1.
+/// outputs, the primary active and the secondary idle.
 fn switch_outputs_listed(payload: &str) -> Result<(), String> {
     // Each line's first four words, then its description.
     let begins = |line: Option<&str>, words: [&str; 4]| {
         line.is_some_and(|line| line.split(' ').take(4).eq(words) && line.split(' ').count() > 4)
     };
     let mut lines = payload.split(';').filter(|line| !line.is_empty());
-    let hda = begins(lines.next(), ["output", "0", PRIMARY_PCM, "active"]);
-    let usb = begins(lines.next(), ["output", "1", SECONDARY_PCM, "-"]);
-    match (hda, usb, lines.next()) {
+    let primary = begins(lines.next(), ["output", "0", PRIMARY_PCM, "active"]);
+    let secondary = begins(lines.next(), ["output", "1", SECONDARY_PCM, "-"]);
+    match (primary, secondary, lines.next()) {
         (true, true, None) => Ok(()),
         _ => Err(format!(
             "the daemon did not list {PRIMARY_PCM} active and {SECONDARY_PCM} after it: \
@@ -3341,7 +3330,7 @@ fn switch_outputs_listed(payload: &str) -> Result<(), String> {
 }
 
 /// What `output 1` and `play` printed, with their exit statuses: the
-/// switch named the USB output and succeeded, and the tone was sent whole
+/// switch named the second output and succeeded, and the tone was sent whole
 /// and drained with nothing dropped, and the player saw no seam: one
 /// `STARTED` and no `UNDERFLOW` across the switch (applications/audio.md#reaching-the-hardware).
 fn switch_played(payload: &str) -> Result<(), String> {
@@ -3446,15 +3435,15 @@ pub(crate) fn run_audio(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), St
         println!("   [native-boot-audio] guest: {}", line.trim());
     }
     let ceiling = firefox_audio_capture_ceiling(boot_timeout())?;
-    let hda = verify_tone_capture(&primary_wav, ceiling, SWITCH_HDA_MS, false)
+    let primary = verify_tone_capture(&primary_wav, ceiling, SWITCH_PRIMARY_MS, false)
         .map_err(|error| format!("the primary output, before the switch: {error}"))?;
-    let usb = verify_tone_capture(&secondary_wav, ceiling, SWITCH_USB_MS, false)
+    let secondary = verify_tone_capture(&secondary_wav, ceiling, SWITCH_SECONDARY_MS, false)
         .map_err(|error| format!("the secondary output, after the switch: {error}"))?;
-    let total = hda
+    let total = primary
         .evidence
         .active_ms
-        .saturating_add(usb.evidence.active_ms);
-    for (name, tone) in [("primary", &hda), ("secondary", &usb)] {
+        .saturating_add(secondary.evidence.active_ms);
+    for (name, tone) in [("primary", &primary), ("secondary", &secondary)] {
         let evidence = &tone.evidence;
         println!(
             "   [native-boot-audio] {name}: frames {}..={}, {} ms, peak {}, fitted {:.2} Hz, AC RMS \
@@ -3480,7 +3469,7 @@ pub(crate) fn run_audio(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), St
     println!(
         "PASS: td-audio switched a playing stream from the primary output to the secondary output \
          mid-tone: {} ms then {} ms of the tone, and the player sent and drained all of it",
-        hda.evidence.active_ms, usb.evidence.active_ms
+        primary.evidence.active_ms, secondary.evidence.active_ms
     );
     Ok(())
 }
@@ -4241,7 +4230,7 @@ fn valid_manifest_digest(digest: &str) -> bool {
 /// parser is deliberately strict: one version header, the canonical payload
 /// order, lowercase SHA-256, exactly two separating spaces, and no extra lines.
 /// Hashing again at consumption catches stale, truncated, or tampered staging
-/// before qemu sees any artifact.
+/// before td-vmm sees any artifact.
 pub(crate) fn verify_deployment(deployment: &Path) -> Result<(PathBuf, PathBuf, PathBuf), String> {
     const CANONICAL_NAMES: &[&str] = &["bzImage", "initramfs.cpio", "root.erofs"];
     let manifest_path = deployment.join("manifest");
@@ -4280,7 +4269,7 @@ pub(crate) fn verify_deployment(deployment: &Path) -> Result<(PathBuf, PathBuf, 
 }
 
 /// Verify the direct-boot selector before handing its privileged td-boot/td-kexec
-/// contents to qemu.
+/// contents to td-vmm.
 pub(crate) fn verify_selector(boot: &Path) -> Result<VerifiedSelector, String> {
     const NAME: &str = "selector-initramfs.cpio";
     let manifest_path = boot.join("manifest");
@@ -5432,10 +5421,10 @@ pub(crate) fn find_host_tool(name: &str) -> Option<String> {
     None
 }
 
-/// Wall-clock ceiling, overridable via `TD_QEMU_BOOT_TIMEOUT_SECS` (a positive
+/// Wall-clock ceiling, overridable via `TD_VM_BOOT_TIMEOUT_SECS` (a positive
 /// integer; anything unparsable or zero falls back to the default).
 fn boot_timeout() -> Duration {
-    parse_timeout(env::var("TD_QEMU_BOOT_TIMEOUT_SECS").ok())
+    parse_timeout(env::var("TD_VM_BOOT_TIMEOUT_SECS").ok())
 }
 
 fn guest_success_wait_secs(timeout: Duration) -> u64 {
@@ -5543,20 +5532,20 @@ struct BootPlan<'a> {
     /// installation fixtures may select AHCI or NVMe.
     /// Probe EROFS images are read-only; system volumes allow @var writes.
     disk: Option<BootDisk<'a>>,
-    /// Guest RAM in MiB (qemu `-m`). Diskless/probe and standalone kexec boots use
+    /// Guest RAM in MiB (`--memory-mib`). Diskless/probe and standalone kexec boots use
     /// smaller fixed plans; system boots use `SYSTEM_GUEST_MEMORY_MIB` so repeated
     /// selector handoffs retain room after the deployment populates the page cache.
     mem: &'a str,
     /// The ttyS0 line whose appearance means the boot reached its target state; lets the
     /// boot modes key on different lines (userland vs. read-only-erofs vs. greeter).
     target_marker: &'a str,
-    /// `true`: kill qemu the instant the marker appears — the marker IS the end (the
+    /// `true`: kill td-vmm the instant the marker appears — the marker IS the end (the
     /// diskless and erofs-probe modes). `false`: latch the marker but let the guest run to
     /// its OWN power-off, so `exited_clean` records a clean shutdown (the two-stage
-    /// `qemu-boot-system` mode, whose success includes "exit powers off"). Either way the
+    /// `native-boot-system` mode, whose success includes "exit powers off"). Either way the
     /// boot is bounded by the wall-clock ceiling and the flood guard.
     kill_on_marker: bool,
-    /// Extra kernel cmdline appended after the base (empty for none) — `qemu-boot-system`
+    /// Extra kernel cmdline appended after the base (empty for none) — `native-boot-system`
     /// passes the autotest token so the greeter self-exits headlessly.
     extra_append: &'a str,
     /// `true`: td-vmm's user network (`--net user`, td-vmm/DESIGN.md, "User
@@ -5564,7 +5553,7 @@ struct BootPlan<'a> {
     /// `native-boot-net` uses it, with the host's feed on its loopback; any
     /// other boot is offline or on its own feed link (`feed::native`).
     user_net: bool,
-    /// Attach the exact HDA playback device the system audio service owns.
+    /// Attach the virtio-snd playback device the system audio service owns.
     audio: bool,
     /// Ask the bounded input controller to inject the first boot's staged
     /// Firefox keyboard, tablet, wheel, and outside-click sequence, its
@@ -5572,12 +5561,12 @@ struct BootPlan<'a> {
     physical_input: Option<VolumeFrom>,
     /// Record and validate the physical Firefox WebAudio path. The separate
     /// audit workload remains real physical input but uses the host-silent
-    /// backend so audit scheduling cannot invalidate the HDA timing oracle.
+    /// backend so audit scheduling cannot invalidate the playback timing oracle.
     capture_firefox_audio: bool,
     /// Two native playback captures (`AudioSwitch`).
     audio_switch: Option<AudioSwitch<'a>>,
     /// The state file of td's own TPM under td-vmm, a missing one a new
-    /// TPM. Never a host TPM; a QEMU boot refuses it.
+    /// TPM. Never a host TPM.
     tpm_socket: Option<&'a Path>,
     /// What the display must come to show once the target marker is seen; a
     /// marker kill waits for it, and a boot that ends without it fails.
@@ -5607,8 +5596,7 @@ struct BootPlan<'a> {
 /// display is `--screen` (a VBE framebuffer firmware takes as its GOP) and
 /// the keyboard `--keyboard` (the i8042 controller's keyboard); without
 /// them the machine has no framebuffer, or no controller answering its
-/// ports. A qemu boot always has both: virtio-vga and q35's or pc's
-/// i8042.
+/// ports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Devices {
     display: bool,
@@ -5799,20 +5787,20 @@ struct AudioSwitch<'a> {
 fn wav_u16(bytes: &[u8], offset: usize) -> Result<u16, String> {
     let field = bytes
         .get(offset..offset.saturating_add(2))
-        .ok_or_else(|| "the QEMU WAV header is truncated".to_string())?;
+        .ok_or_else(|| "the td-vmm WAV header is truncated".to_string())?;
     let array: [u8; 2] = field
         .try_into()
-        .map_err(|_| "the QEMU WAV u16 field is truncated".to_string())?;
+        .map_err(|_| "the td-vmm WAV u16 field is truncated".to_string())?;
     Ok(u16::from_le_bytes(array))
 }
 
 fn wav_u32(bytes: &[u8], offset: usize) -> Result<u32, String> {
     let field = bytes
         .get(offset..offset.saturating_add(4))
-        .ok_or_else(|| "the QEMU WAV header is truncated".to_string())?;
+        .ok_or_else(|| "the td-vmm WAV header is truncated".to_string())?;
     let array: [u8; 4] = field
         .try_into()
-        .map_err(|_| "the QEMU WAV u32 field is truncated".to_string())?;
+        .map_err(|_| "the td-vmm WAV u32 field is truncated".to_string())?;
     Ok(u32::from_le_bytes(array))
 }
 
@@ -5820,13 +5808,13 @@ fn wav_sample(data: &[u8], frame: usize, channel: usize) -> Result<i16, String> 
     let offset = frame
         .checked_mul(usize::from(FIREFOX_AUDIO_CHANNELS).saturating_mul(2))
         .and_then(|value| value.checked_add(channel.saturating_mul(2)))
-        .ok_or_else(|| "the QEMU WAV sample offset overflowed".to_string())?;
+        .ok_or_else(|| "the td-vmm WAV sample offset overflowed".to_string())?;
     let sample = data
         .get(offset..offset.saturating_add(2))
-        .ok_or_else(|| "the QEMU WAV sample data is truncated".to_string())?;
+        .ok_or_else(|| "the td-vmm WAV sample data is truncated".to_string())?;
     let array: [u8; 2] = sample
         .try_into()
-        .map_err(|_| "the QEMU WAV sample is truncated".to_string())?;
+        .map_err(|_| "the td-vmm WAV sample is truncated".to_string())?;
     Ok(i16::from_le_bytes(array))
 }
 
@@ -6018,7 +6006,7 @@ fn validate_firefox_tone_correlation(fit: FirefoxToneFit) -> Result<(), String> 
         || fit.right_correlation < FIREFOX_AUDIO_MIN_MEAN_CORRELATION
     {
         return Err(format!(
-            "QEMU WAV best {FIREFOX_AUDIO_MIN_HZ:.0}..={FIREFOX_AUDIO_MAX_HZ:.0} Hz fit is \
+            "td-vmm WAV best {FIREFOX_AUDIO_MIN_HZ:.0}..={FIREFOX_AUDIO_MAX_HZ:.0} Hz fit is \
              {:.2} Hz with mean window correlations {:.4}/{:.4}, below \
              {FIREFOX_AUDIO_MIN_MEAN_CORRELATION:.2}",
             fit.hertz, fit.left_correlation, fit.right_correlation
@@ -6030,7 +6018,7 @@ fn validate_firefox_tone_correlation(fit: FirefoxToneFit) -> Result<(), String> 
         || fit.right_transient_runs > FIREFOX_AUDIO_MAX_TRANSIENT_RUNS
     {
         return Err(format!(
-            "QEMU WAV fit has {}/{} windows below {:.1} in {}/{} runs; limits are \
+            "td-vmm WAV fit has {}/{} windows below {:.1} in {}/{} runs; limits are \
              {FIREFOX_AUDIO_MAX_TRANSIENT_WINDOWS} windows and \
              {FIREFOX_AUDIO_MAX_TRANSIENT_RUNS} runs per channel",
             fit.left_transient_windows,
@@ -6060,12 +6048,12 @@ fn window_zero_crossing_hertz(data: &[u8], frames: usize, channel: usize) -> Res
         }
     }
     let (Some(first), Some(last)) = (first, last) else {
-        return Err("QEMU WAV active span has no positive zero crossings".to_string());
+        return Err("td-vmm WAV active span has no positive zero crossings".to_string());
     };
     let intervals = crossings.saturating_sub(1);
     let distance = last.saturating_sub(first);
     if intervals == 0 || distance == 0 {
-        return Err("QEMU WAV active span has too few positive zero crossings".to_string());
+        return Err("td-vmm WAV active span has too few positive zero crossings".to_string());
     }
     Ok(intervals as f64 * f64::from(FIREFOX_AUDIO_RATE) / distance as f64)
 }
@@ -6118,7 +6106,7 @@ fn firefox_audio_capture_ceiling(timeout: Duration) -> Result<u64, String> {
         .saturating_add(44);
     if required > MAX_AUDIO_CAPTURE_BYTES {
         return Err(format!(
-            "the selected {}-second QEMU boot timeout requires a {required}-byte WAV ceiling, \
+            "the selected {}-second td-vmm boot timeout requires a {required}-byte WAV ceiling, \
              over the absolute {MAX_AUDIO_CAPTURE_BYTES}-byte capture bound",
             timeout.as_secs()
         ));
@@ -6139,9 +6127,9 @@ struct ToneCapture {
     last: usize,
 }
 
-/// A WAV QEMU captured holds one span of the 440 Hz tone, `active_ms` long
+/// A WAV td-vmm captured holds one span of the 440 Hz tone, `active_ms` long
 /// within the inclusive bounds, and silence around it. The tone checks are
-/// Firefox's; only the span's length is the caller's, and whether QEMU was
+/// Firefox's; only the span's length is the caller's, and whether td-vmm was
 /// `killed` before it could finish the header (`validate_wav_header`).
 fn verify_tone_capture(
     path: &Path,
@@ -6153,12 +6141,12 @@ fn verify_tone_capture(
         .map_err(|error| format!("inspect {}: {error}", path.display()))?;
     if !metadata.file_type().is_file() || metadata.len() < 44 {
         return Err(
-            "QEMU did not produce a regular WAV capture with a complete header".to_string(),
+            "td-vmm did not produce a regular WAV capture with a complete header".to_string(),
         );
     }
     if metadata.len() > ceiling {
         return Err(format!(
-            "QEMU WAV capture is {} bytes, over the {ceiling}-byte ceiling",
+            "td-vmm WAV capture is {} bytes, over the {ceiling}-byte ceiling",
             metadata.len()
         ));
     }
@@ -6168,7 +6156,7 @@ fn verify_tone_capture(
         .map_err(|error| format!("read {} header: {error}", path.display()))?;
     let data_len = validate_wav_header(&header, metadata.len(), killed)?;
 
-    // A timeout-sized capture is hundreds of MiB because QEMU writes silence
+    // A timeout-sized capture is hundreds of MiB because td-vmm writes silence
     // for the whole boot. Scan it in one fixed buffer, then seek back and retain
     // only the already-bounded active span for the correlation calculation.
     let mut scratch = [0_u8; 64 * 1024];
@@ -6179,7 +6167,7 @@ fn verify_tone_capture(
         let take = remaining.min(scratch.len());
         let window = scratch
             .get_mut(..take)
-            .ok_or_else(|| "QEMU WAV scan window is out of bounds".to_string())?;
+            .ok_or_else(|| "td-vmm WAV scan window is out of bounds".to_string())?;
         file.read_exact(window)
             .map_err(|error| format!("read {} samples: {error}", path.display()))?;
         for (relative, frame) in window.chunks_exact(4).enumerate() {
@@ -6205,7 +6193,7 @@ fn verify_tone_capture(
     let active_frames = last
         .checked_sub(first)
         .and_then(|span| span.checked_add(1))
-        .ok_or_else(|| "QEMU WAV active-frame span overflowed".to_string())?;
+        .ok_or_else(|| "td-vmm WAV active-frame span overflowed".to_string())?;
     let detail = span.detail();
     validate_tone_shape(
         active_frames,
@@ -6216,19 +6204,19 @@ fn verify_tone_capture(
     .map_err(|error| format!("{error}; {detail}"))?;
     let active_bytes = active_frames
         .checked_mul(4)
-        .ok_or_else(|| "QEMU WAV active-byte span overflowed".to_string())?;
+        .ok_or_else(|| "td-vmm WAV active-byte span overflowed".to_string())?;
     let active_offset = first
         .checked_mul(4)
         .and_then(|offset| offset.checked_add(44))
-        .ok_or_else(|| "QEMU WAV active offset overflowed".to_string())?;
+        .ok_or_else(|| "td-vmm WAV active offset overflowed".to_string())?;
     let active_offset = u64::try_from(active_offset)
-        .map_err(|_| "QEMU WAV active offset does not fit the host file API".to_string())?;
+        .map_err(|_| "td-vmm WAV active offset does not fit the host file API".to_string())?;
     file.seek(SeekFrom::Start(active_offset))
         .map_err(|error| format!("seek {} active samples: {error}", path.display()))?;
     let mut active = Vec::new();
     active
         .try_reserve_exact(active_bytes)
-        .map_err(|_| "could not reserve the bounded QEMU WAV active span".to_string())?;
+        .map_err(|_| "could not reserve the bounded td-vmm WAV active span".to_string())?;
     active.resize(active_bytes, 0);
     file.read_exact(&mut active)
         .map_err(|error| format!("read {} active samples: {error}", path.display()))?;
@@ -6246,9 +6234,9 @@ fn verify_firefox_audio_bytes(bytes: &[u8]) -> Result<FirefoxAudioEvidence, Stri
     let data_len = validate_wav_header(bytes, bytes.len() as u64, false)?;
     let data = bytes
         .get(44..)
-        .ok_or_else(|| "QEMU WAV capture has no sample data".to_string())?;
+        .ok_or_else(|| "td-vmm WAV capture has no sample data".to_string())?;
     if data.len() != data_len {
-        return Err("QEMU WAV data length is inconsistent".to_string());
+        return Err("td-vmm WAV data length is inconsistent".to_string());
     }
     let span = firefox_audio_active_span(data)?;
     let first = span.first;
@@ -6256,13 +6244,13 @@ fn verify_firefox_audio_bytes(bytes: &[u8]) -> Result<FirefoxAudioEvidence, Stri
     let active_end = last
         .checked_add(1)
         .and_then(|frame| frame.checked_mul(4))
-        .ok_or_else(|| "QEMU WAV active end overflowed".to_string())?;
+        .ok_or_else(|| "td-vmm WAV active end overflowed".to_string())?;
     let active_start = first
         .checked_mul(4)
-        .ok_or_else(|| "QEMU WAV active start overflowed".to_string())?;
+        .ok_or_else(|| "td-vmm WAV active start overflowed".to_string())?;
     let active = data
         .get(active_start..active_end)
-        .ok_or_else(|| "QEMU WAV active span is truncated".to_string())?;
+        .ok_or_else(|| "td-vmm WAV active span is truncated".to_string())?;
     verify_tone_active(
         active,
         span.peak,
@@ -6272,9 +6260,9 @@ fn verify_firefox_audio_bytes(bytes: &[u8]) -> Result<FirefoxAudioEvidence, Stri
     .map_err(|error| format!("{error}; {}", span.detail()))
 }
 
-/// The capture's data length, from a header that must be QEMU's exact
-/// 48 kHz stereo S16 one. QEMU writes the two sizes when it closes the file;
-/// a QEMU this run `killed` first leaves the zeros it opened with, and then
+/// The capture's data length, from a header that must be td-vmm's exact
+/// 48 kHz stereo S16 one. td-vmm writes the two sizes when it closes the file;
+/// a monitor this run `killed` first leaves the zeros it opened with, and then
 /// the file's own length, cut to whole frames, is what it wrote.
 fn validate_wav_header(bytes: &[u8], actual_file: u64, killed: bool) -> Result<usize, String> {
     if bytes.get(..4) != Some(b"RIFF")
@@ -6282,7 +6270,7 @@ fn validate_wav_header(bytes: &[u8], actual_file: u64, killed: bool) -> Result<u
         || bytes.get(12..16) != Some(b"fmt ")
         || bytes.get(36..40) != Some(b"data")
     {
-        return Err("QEMU WAV capture does not have the canonical RIFF/PCM layout".to_string());
+        return Err("td-vmm WAV capture does not have the canonical RIFF/PCM layout".to_string());
     }
     let unfinished = killed && wav_u32(bytes, 4)? == 0 && wav_u32(bytes, 40)? == 0;
     let declared_file = if unfinished {
@@ -6299,11 +6287,11 @@ fn validate_wav_header(bytes: &[u8], actual_file: u64, killed: bool) -> Result<u
         || wav_u16(bytes, 32)? != 4
         || wav_u16(bytes, 34)? != 16
     {
-        return Err("QEMU WAV capture is not exact 48 kHz stereo signed 16-bit PCM".to_string());
+        return Err("td-vmm WAV capture is not exact 48 kHz stereo signed 16-bit PCM".to_string());
     }
     if killed && !unfinished {
         return Err(
-            "QEMU was killed before closing its WAV, which then keeps zero sizes, and this one \
+            "td-vmm was killed before closing its WAV, which then keeps zero sizes, and this one \
              has others"
                 .to_string(),
         );
@@ -6311,12 +6299,12 @@ fn validate_wav_header(bytes: &[u8], actual_file: u64, killed: bool) -> Result<u
     if unfinished {
         let written = actual_file.saturating_sub(44);
         return usize::try_from(written - written % 4)
-            .map_err(|_| "QEMU WAV data length does not fit memory".to_string());
+            .map_err(|_| "td-vmm WAV data length does not fit memory".to_string());
     }
     let data_len = usize::try_from(wav_u32(bytes, 40)?)
-        .map_err(|_| "QEMU WAV data length does not fit memory".to_string())?;
+        .map_err(|_| "td-vmm WAV data length does not fit memory".to_string())?;
     if (data_len as u64).saturating_add(44) != actual_file || !data_len.is_multiple_of(4) {
-        return Err("QEMU WAV data length is inconsistent or not frame-aligned".to_string());
+        return Err("td-vmm WAV data length is inconsistent or not frame-aligned".to_string());
     }
     Ok(data_len)
 }
@@ -6352,10 +6340,10 @@ impl FirefoxAudioScan {
     fn finish(self) -> Result<FirefoxAudioSpan, String> {
         let first = self
             .first
-            .ok_or_else(|| "QEMU WAV capture is silent".to_string())?;
+            .ok_or_else(|| "td-vmm WAV capture is silent".to_string())?;
         let last = self
             .last
-            .ok_or_else(|| "QEMU WAV capture has no active tail".to_string())?;
+            .ok_or_else(|| "td-vmm WAV capture has no active tail".to_string())?;
         Ok(FirefoxAudioSpan {
             first,
             last,
@@ -6409,17 +6397,17 @@ fn validate_tone_shape(
     let active_ms = (active_frames as u64).saturating_mul(1_000) / u64::from(FIREFOX_AUDIO_RATE);
     if !(min_ms..=max_ms).contains(&active_ms) {
         return Err(format!(
-            "QEMU WAV active span is {active_ms} ms, outside {min_ms}..={max_ms} ms"
+            "td-vmm WAV active span is {active_ms} ms, outside {min_ms}..={max_ms} ms"
         ));
     }
     if peak < FIREFOX_AUDIO_MIN_PEAK {
         return Err(format!(
-            "QEMU WAV peak {peak} is below the {FIREFOX_AUDIO_MIN_PEAK}-sample floor"
+            "td-vmm WAV peak {peak} is below the {FIREFOX_AUDIO_MIN_PEAK}-sample floor"
         ));
     }
     if longest_internal_quiet > FIREFOX_AUDIO_MAX_INTERNAL_QUIET_FRAMES {
         return Err(format!(
-            "QEMU WAV internal quiet run is {longest_internal_quiet} frames, over the \
+            "td-vmm WAV internal quiet run is {longest_internal_quiet} frames, over the \
              {FIREFOX_AUDIO_MAX_INTERNAL_QUIET_FRAMES}-frame bound"
         ));
     }
@@ -6448,7 +6436,7 @@ fn firefox_audio_keyed_level(
     Err(td_engine::allocation::format_in(
         admission,
         format_args!(
-            "QEMU WAV per-channel AC RMS is {left_ac_rms:.1}/{right_ac_rms:.1}, not the \
+            "td-vmm WAV per-channel AC RMS is {left_ac_rms:.1}/{right_ac_rms:.1}, not the \
          {expected:.1} the volume keys' {:.0}% output plays a quarter-gain tone at \
          ({low:.1}-{high:.1})",
             FIREFOX_AUDIO_KEYED_LEVEL * 100.0
@@ -6464,14 +6452,14 @@ fn verify_tone_active(
     bounds: (u64, u64),
 ) -> Result<FirefoxAudioEvidence, String> {
     if !data.len().is_multiple_of(4) {
-        return Err("QEMU WAV active span is not frame-aligned".to_string());
+        return Err("td-vmm WAV active span is not frame-aligned".to_string());
     }
     let active_frames = data.len() / 4;
     let active_ms = validate_tone_shape(active_frames, peak, longest_internal_quiet, bounds)?;
     let fit = fit_firefox_tone(data, active_frames)?;
     if fit.left_ac_rms < FIREFOX_AUDIO_MIN_AC_RMS || fit.right_ac_rms < FIREFOX_AUDIO_MIN_AC_RMS {
         return Err(format!(
-            "QEMU WAV per-channel AC RMS is {:.1}/{:.1}, below \
+            "td-vmm WAV per-channel AC RMS is {:.1}/{:.1}, below \
              {FIREFOX_AUDIO_MIN_AC_RMS:.1}",
             fit.left_ac_rms, fit.right_ac_rms
         ));
@@ -6482,7 +6470,7 @@ fn verify_tone_active(
         || !(FIREFOX_AUDIO_MIN_HZ..=FIREFOX_AUDIO_MAX_HZ).contains(&right_crossing_hz)
     {
         return Err(format!(
-            "QEMU WAV zero-crossing frequency is {left_crossing_hz:.2}/{right_crossing_hz:.2} \
+            "td-vmm WAV zero-crossing frequency is {left_crossing_hz:.2}/{right_crossing_hz:.2} \
              Hz, outside {FIREFOX_AUDIO_MIN_HZ:.0}..={FIREFOX_AUDIO_MAX_HZ:.0} Hz"
         ));
     }
@@ -6596,7 +6584,7 @@ fn reports_markers(lines: &[&str], markers: &[impl AsRef<str>]) -> bool {
 }
 
 /// Read whatever new bytes are available on the console file into `buf`, opening
-/// it lazily (qemu creates it after spawn). Keeps only the last CAP bytes and
+/// it lazily (td-vmm creates it after spawn). Keeps only the last CAP bytes and
 /// latches protocol evidence before trimming so early boot markers remain
 /// authoritative. Bounded by DRAIN_BUDGET per call so a flooding guest can't
 /// starve the outer deadline check. Marker-killed modes may return on a newly
@@ -6624,7 +6612,7 @@ fn drain_console(
                 return Ok(DrainProgress::More);
             }
             Err(error) => {
-                return Err(format!("open qemu console {}: {error}", path.display()));
+                return Err(format!("open td-vmm console {}: {error}", path.display()));
             }
         }
     }
@@ -6670,7 +6658,7 @@ fn drain_console(
                 return Ok(DrainProgress::More);
             }
             Err(error) => {
-                return Err(format!("read qemu console {}: {error}", path.display()));
+                return Err(format!("read td-vmm console {}: {error}", path.display()));
             }
         }
     }
@@ -6691,7 +6679,7 @@ fn drain_console_to_eof(
         }
     }
     Err(format!(
-        "qemu console {} did not reach EOF within {FINAL_DRAIN_PASSES} bounded final-drain passes",
+        "td-vmm console {} did not reach EOF within {FINAL_DRAIN_PASSES} bounded final-drain passes",
         path.display()
     ))
 }
@@ -8024,7 +8012,7 @@ fn latch_terminal_clipboard_target(
 const HOST_KEY_MAX: usize = 64;
 /// What `/etc/rootcheck` prints before an assembled deployment's `BUILD_ID`
 /// value. Spelled here and in the recipe rather than in `td_recipe::shared`,
-/// which every recipe check is keyed on; `qemu-boot-live` reds if they part.
+/// which every recipe check is keyed on; `native-boot-live` reds if they part.
 const OS_RELEASE_BUILD_PREFIX: &str = "TD-OS-RELEASE BUILD_ID=";
 
 /// The graphic-character token `rest` opens with, if it ends its line within the
@@ -8190,20 +8178,20 @@ enum PhysicalInputPhase {
     FirefoxFileChooserSelect,
 }
 
-fn qmp_absolute_pixel(pixel: u32, extent: u32) -> Result<u16, String> {
+fn absolute_pixel(pixel: u32, extent: u32) -> Result<u16, String> {
     if extent == 0 || pixel >= extent {
-        return Err(format!("QMP pixel {pixel} is outside extent {extent}"));
+        return Err(format!("Pointer pixel {pixel} is outside extent {extent}"));
     }
     let scaled = pixel
-        .checked_mul(QMP_ABSOLUTE_EXTENT)
-        .ok_or_else(|| "QMP absolute coordinate overflow".to_string())?
+        .checked_mul(POINTER_ABSOLUTE_EXTENT)
+        .ok_or_else(|| "Pointer absolute coordinate overflow".to_string())?
         .div_ceil(extent);
-    if scaled >= QMP_ABSOLUTE_EXTENT {
+    if scaled >= POINTER_ABSOLUTE_EXTENT {
         return Err(format!(
-            "QMP absolute coordinate {scaled} is outside its extent"
+            "Pointer absolute coordinate {scaled} is outside its extent"
         ));
     }
-    u16::try_from(scaled).map_err(|_| "QMP absolute coordinate escaped u16".to_string())
+    u16::try_from(scaled).map_err(|_| "Pointer absolute coordinate escaped u16".to_string())
 }
 
 fn terminal_clipboard_coordinates(
@@ -8227,9 +8215,9 @@ fn terminal_clipboard_coordinates(
     let end_x = center(TERMINAL_CONTENT_X, TERMINAL_CELL_WIDTH, end_column)?;
     let y = center(TERMINAL_CONTENT_Y, TERMINAL_CELL_HEIGHT, target.row)?;
     Ok((
-        qmp_absolute_pixel(start_x, QMP_OUTPUT_WIDTH)?,
-        qmp_absolute_pixel(end_x, QMP_OUTPUT_WIDTH)?,
-        qmp_absolute_pixel(y, QMP_OUTPUT_HEIGHT)?,
+        absolute_pixel(start_x, SCREEN_WIDTH)?,
+        absolute_pixel(end_x, SCREEN_WIDTH)?,
+        absolute_pixel(y, SCREEN_HEIGHT)?,
     ))
 }
 
@@ -8304,8 +8292,8 @@ impl PhysicalSeat<'_> {
         // paints its cursor into the screenshot the portal's checksum cannot
         // include. Park it in the gap below the tiles, where focus stays put.
         self.move_absolute_until(
-            qmp_absolute_pixel(PORTAL_POINTER_PARK.0, QMP_OUTPUT_WIDTH)?,
-            qmp_absolute_pixel(PORTAL_POINTER_PARK.1, QMP_OUTPUT_HEIGHT)?,
+            absolute_pixel(PORTAL_POINTER_PARK.0, SCREEN_WIDTH)?,
+            absolute_pixel(PORTAL_POINTER_PARK.1, SCREEN_HEIGHT)?,
             deadline,
         )
     }
@@ -8683,7 +8671,7 @@ const VT_KEY_PACE: Duration = Duration::from_millis(50);
 
 fn validate_portal_frame(bytes: &[u8], presentation: PortalPresentation) -> Result<(), String> {
     let (width, height, pixels) = parse_ppm(bytes)?;
-    if width != QMP_OUTPUT_WIDTH as usize || height != QMP_OUTPUT_HEIGHT as usize {
+    if width != SCREEN_WIDTH as usize || height != SCREEN_HEIGHT as usize {
         return Err(format!(
             "portal screenshot has unexpected dimensions {width}x{height}"
         ));
@@ -8737,7 +8725,7 @@ fn validate_portal_frame(bytes: &[u8], presentation: PortalPresentation) -> Resu
     let checksum = portal_client_checksum(pixels, width)?;
     if checksum != presentation.checksum {
         return Err(format!(
-            "QMP portal pixels have checksum {checksum:016x}, expected {:016x}",
+            "Captured portal pixels have checksum {checksum:016x}, expected {:016x}",
             presentation.checksum
         ));
     }
@@ -8767,14 +8755,14 @@ fn parse_ppm(bytes: &[u8]) -> Result<(usize, usize, &[u8]), String> {
     let height = ppm_number(ppm_token(bytes, &mut cursor)?, "height")?;
     let maximum = ppm_number(ppm_token(bytes, &mut cursor)?, "maximum")?;
     if magic != b"P6" || maximum != 255 {
-        return Err("QMP screenshot is not an eight-bit binary PPM".to_string());
+        return Err("Captured screenshot is not an eight-bit binary PPM".to_string());
     }
     let separator = bytes
         .get(cursor)
         .copied()
-        .ok_or_else(|| "QMP screenshot omits its pixel separator".to_string())?;
+        .ok_or_else(|| "Captured screenshot omits its pixel separator".to_string())?;
     if !separator.is_ascii_whitespace() {
-        return Err("QMP screenshot has an invalid pixel separator".to_string());
+        return Err("Captured screenshot has an invalid pixel separator".to_string());
     }
     cursor = cursor.saturating_add(1);
     if separator == b'\r' && bytes.get(cursor) == Some(&b'\n') {
@@ -8782,14 +8770,14 @@ fn parse_ppm(bytes: &[u8]) -> Result<(usize, usize, &[u8]), String> {
     }
     let pixels = bytes
         .get(cursor..)
-        .ok_or_else(|| "QMP screenshot pixel offset escaped its bytes".to_string())?;
+        .ok_or_else(|| "Captured screenshot pixel offset escaped its bytes".to_string())?;
     let expected = width
         .checked_mul(height)
         .and_then(|count| count.checked_mul(3))
-        .ok_or_else(|| "QMP screenshot dimensions overflow".to_string())?;
+        .ok_or_else(|| "Captured screenshot dimensions overflow".to_string())?;
     if pixels.len() != expected {
         return Err(format!(
-            "QMP screenshot carries {} pixel bytes, expected {expected}",
+            "Captured screenshot carries {} pixel bytes, expected {expected}",
             pixels.len()
         ));
     }
@@ -8808,7 +8796,7 @@ fn ppm_token<'a>(bytes: &'a [u8], cursor: &mut usize) -> Result<&'a [u8], String
             *cursor = cursor.saturating_add(1);
         }
         if *cursor > MAX_SCREENSHOT_HEADER_BYTES {
-            return Err("QMP screenshot header exceeded its byte ceiling".to_string());
+            return Err("Captured screenshot header exceeded its byte ceiling".to_string());
         }
     }
     let start = *cursor;
@@ -8819,21 +8807,21 @@ fn ppm_token<'a>(bytes: &'a [u8], cursor: &mut usize) -> Result<&'a [u8], String
         *cursor = cursor.saturating_add(1);
     }
     if *cursor == start || *cursor > MAX_SCREENSHOT_HEADER_BYTES {
-        return Err("QMP screenshot has a missing or oversized header token".to_string());
+        return Err("Captured screenshot has a missing or oversized header token".to_string());
     }
     bytes
         .get(start..*cursor)
-        .ok_or_else(|| "QMP screenshot header token escaped its bytes".to_string())
+        .ok_or_else(|| "Captured screenshot header token escaped its bytes".to_string())
 }
 
 fn ppm_number(token: &[u8], name: &str) -> Result<usize, String> {
-    let text =
-        std::str::from_utf8(token).map_err(|_| format!("QMP screenshot {name} is not ASCII"))?;
+    let text = std::str::from_utf8(token)
+        .map_err(|_| format!("Captured screenshot {name} is not ASCII"))?;
     let number = text
         .parse::<usize>()
-        .map_err(|_| format!("QMP screenshot {name} is not decimal"))?;
+        .map_err(|_| format!("Captured screenshot {name} is not decimal"))?;
     if number.to_string() != text || number == 0 {
-        return Err(format!("QMP screenshot {name} is not canonical"));
+        return Err(format!("Captured screenshot {name} is not canonical"));
     }
     Ok(number)
 }
@@ -8843,9 +8831,9 @@ fn ppm_pixel(pixels: &[u8], width: usize, x: usize, y: usize) -> Result<[u8; 3],
         .checked_mul(width)
         .and_then(|row| row.checked_add(x))
         .and_then(|pixel| pixel.checked_mul(3))
-        .ok_or_else(|| "QMP screenshot pixel offset overflow".to_string())?;
+        .ok_or_else(|| "Captured screenshot pixel offset overflow".to_string())?;
     let Some([red, green, blue]) = pixels.get(offset..offset.saturating_add(3)) else {
-        return Err("QMP screenshot sample escaped its pixels".to_string());
+        return Err("Captured screenshot sample escaped its pixels".to_string());
     };
     Ok([*red, *green, *blue])
 }
@@ -8859,7 +8847,7 @@ fn ppm_pixel(pixels: &[u8], width: usize, x: usize, y: usize) -> Result<[u8; 3],
 fn create_scratch_dir(base: &Path, seq: &AtomicU64) -> Result<PathBuf, String> {
     for _ in 0..64 {
         let n = seq.fetch_add(1, Ordering::Relaxed);
-        let dir = base.join(format!("qemu-boot-{n}"));
+        let dir = base.join(format!("native-boot-{n}"));
         match fs::DirBuilder::new().mode(0o700).create(&dir) {
             Ok(()) => return Ok(dir),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -8867,38 +8855,9 @@ fn create_scratch_dir(base: &Path, seq: &AtomicU64) -> Result<PathBuf, String> {
         }
     }
     Err(format!(
-        "could not create a fresh qemu-boot scratch dir under {} after 64 attempts",
+        "could not create a fresh native-boot scratch dir under {} after 64 attempts",
         base.display()
     ))
-}
-
-fn qmp_scratch_path(base: &Path, pid: u32, sequence: u64) -> PathBuf {
-    base.join(format!("td-qmp-{pid}-{sequence}"))
-}
-
-/// Keep QMP below `sockaddr_un.sun_path` independently of the checkout and
-/// build scratch lengths while honoring the host's selected temporary
-/// directory. The exclusive 0700 directory also prevents another host user
-/// from connecting to the unauthenticated control socket.
-fn create_qmp_scratch_dir(base: &Path, seq: &AtomicU64) -> Result<PathBuf, String> {
-    for _ in 0..64 {
-        let n = seq.fetch_add(1, Ordering::Relaxed);
-        let dir = qmp_scratch_path(base, std::process::id(), n);
-        let socket = dir.join("qmp.sock");
-        let bytes = socket.as_os_str().as_bytes().len();
-        if bytes > MAX_UNIX_SOCKET_PATH_BYTES {
-            return Err(format!(
-                "QMP socket path is {bytes} bytes, above the {}-byte Unix limit; set TMPDIR to a shorter private or sticky directory",
-                MAX_UNIX_SOCKET_PATH_BYTES
-            ));
-        }
-        match fs::DirBuilder::new().mode(0o700).create(&dir) {
-            Ok(()) => return Ok(dir),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(format!("create {}: {error}", dir.display())),
-        }
-    }
-    Err("could not create a fresh bounded QMP directory after 64 attempts".to_string())
 }
 
 /// Removes its scratch directory on drop, so `boot` leaves no temp files on ANY
@@ -9000,9 +8959,9 @@ mod tests {
                 "TD-SHUTDOWN-OK",
             ),
             (
-                "TD-HOSTNAME-READY td-qemu-installedAdding 2002580k swap on /dev/zram0.  \
+                "TD-HOSTNAME-READY td-vm-installedAdding 2002580k swap on /dev/zram0.  \
                  Priority:100 extents:1 across:2002580k SS",
-                "TD-HOSTNAME-READY td-qemu-installed",
+                "TD-HOSTNAME-READY td-vm-installed",
             ),
         ] {
             assert!(reports_marker(line, marker), "{line}");
@@ -9140,15 +9099,15 @@ mod tests {
     #[test]
     fn the_switch_needs_both_outputs_primary_active_first() {
         let listed =
-            "output 0 soundcard-0 active Generic Analog;output 1 soundcard-1-0 - USB Audio;";
+            "output 0 soundcard-0 active VirtIO Sound;output 1 soundcard-1-0 - VirtIO Sound;";
         assert!(switch_outputs_listed(listed).is_ok());
         for refused in [
             "",
-            "output 0 soundcard-1-0 active USB Audio;output 1 soundcard-0 - Generic Analog;",
-            "output 0 soundcard-0 active Generic Analog;output 1 card2-0 - USB Audio;",
-            "output 0 soundcard-0 active HDA Intel;",
-            "output 0 soundcard-0 - HDA Intel;output 1 soundcard-1-0 active USB Audio;",
-            "output 0 soundcard-0 active HDA Intel;output 2 soundcard-1-0 - USB Audio;",
+            "output 0 soundcard-1-0 active VirtIO Sound;output 1 soundcard-0 - VirtIO Sound;",
+            "output 0 soundcard-0 active VirtIO Sound;output 1 card2-0 - VirtIO Sound;",
+            "output 0 soundcard-0 active VirtIO Sound;",
+            "output 0 soundcard-0 - VirtIO Sound;output 1 soundcard-1-0 active VirtIO Sound;",
+            "output 0 soundcard-0 active VirtIO Sound;output 2 soundcard-1-0 - VirtIO Sound;",
             "output 0 soundcard-0 active A;output 1 soundcard-1-0 - B;output 2 c-0 - C;",
             "td-audio: connect /run/td-audio/native: No such file or directory (os error 2);",
         ] {
@@ -9183,8 +9142,8 @@ mod tests {
     }
 
     /// The hot-plug steps: one line each, the machine changed before the
-    /// adding, removing and returning steps alone, and QMP's device the
-    /// native PCIe slot and capture.
+    /// adding, removing and returning steps alone, and the second card on the
+    /// hotplug PCIe slot.
     #[test]
     fn the_hotplug_steps_plug_in_out_and_back_in() {
         let steps = audio_hotplug_steps();
@@ -9229,23 +9188,23 @@ mod tests {
     fn the_hotplug_reports_hold_each_move_exact() {
         let steps = audio_hotplug_steps();
         let accepts = |at: usize, payload: &str| (steps[at].accepts)(payload);
-        let hda = "output 0 soundcard-0 active Generic Analog;";
-        assert!(accepts(0, hda));
+        let primary = "output 0 soundcard-0 active VirtIO Sound;";
+        assert!(accepts(0, primary));
         assert!(!accepts(
             0,
-            "output 0 soundcard-0 active Generic Analog;output 1 soundcard-1-0 - USB;"
+            "output 0 soundcard-0 active VirtIO Sound;output 1 soundcard-1-0 - VirtIO;"
         ));
         assert!(!accepts(
             0,
             "td-audio: connect: No such file or directory (os error 2);"
         ));
         let added =
-            "output 0 soundcard-0 active Generic Analog;output 1 soundcard-1-0 - USB Audio;";
+            "output 0 soundcard-0 active VirtIO Sound;output 1 soundcard-1-0 - VirtIO Sound;";
         assert!(accepts(1, added));
         for refused in [
-            hda,
-            "output 0 soundcard-0 - Generic Analog;output 1 soundcard-1-0 active USB Audio;",
-            "output 0 soundcard-0 active Generic Analog;output 1 soundcard-1-0 -;",
+            primary,
+            "output 0 soundcard-0 - VirtIO Sound;output 1 soundcard-1-0 active VirtIO Sound;",
+            "output 0 soundcard-0 active VirtIO Sound;output 1 soundcard-1-0 -;",
         ] {
             assert!(!accepts(1, refused), "{refused:?}");
         }
@@ -9258,23 +9217,24 @@ mod tests {
             assert!(!accepts(2, refused), "{refused:?}");
         }
         let fallback = "stream 2 frames 72000 started 1 underflows 0 overflows 0 exit 0 ";
-        assert!(accepts(3, &format!("{hda}| {fallback}")));
+        assert!(accepts(3, &format!("{primary}| {fallback}")));
         for refused in [
             format!("{added}| {fallback}"),
-            format!("output 0 soundcard-0 - Generic Analog;| {fallback}"),
-            format!("{hda}| stream 2 frames 96000 started 1 underflows 0 overflows 0 exit 0"),
-            format!("{hda}| stream 2 frames 72000 started 2 underflows 0 overflows 0 exit 0"),
-            format!("{hda} {fallback}"),
+            format!("output 0 soundcard-0 - VirtIO Sound;| {fallback}"),
+            format!("{primary}| stream 2 frames 96000 started 1 underflows 0 overflows 0 exit 0"),
+            format!("{primary}| stream 2 frames 72000 started 2 underflows 0 overflows 0 exit 0"),
+            format!("{primary} {fallback}"),
         ] {
             assert!(!accepts(3, &refused), "{refused:?}");
         }
-        let back = "output 0 soundcard-0 - Generic Analog;output 2 soundcard-1-0 active USB Audio;";
+        let back =
+            "output 0 soundcard-0 - VirtIO Sound;output 2 soundcard-1-0 active VirtIO Sound;";
         assert!(accepts(4, &format!("{back}| volume 80% exit 0 ")));
         for refused in [
-            "output 0 soundcard-0 - Generic Analog;output 1 soundcard-1-0 active USB Audio;| volume 80% exit 0",
-            "output 0 soundcard-0 active Generic Analog;output 2 soundcard-1-0 - USB Audio;| volume 80% exit 0",
-            "output 0 soundcard-0 - Generic Analog;output 2 soundcard-1-0 active USB Audio;| volume 100% exit 0",
-            "output 0 soundcard-0 - Generic Analog;output 2 soundcard-1-0 active USB Audio; volume 80% exit 0",
+            "output 0 soundcard-0 - VirtIO Sound;output 1 soundcard-1-0 active VirtIO Sound;| volume 80% exit 0",
+            "output 0 soundcard-0 active VirtIO Sound;output 2 soundcard-1-0 - VirtIO Sound;| volume 80% exit 0",
+            "output 0 soundcard-0 - VirtIO Sound;output 2 soundcard-1-0 active VirtIO Sound;| volume 100% exit 0",
+            "output 0 soundcard-0 - VirtIO Sound;output 2 soundcard-1-0 active VirtIO Sound; volume 80% exit 0",
         ] {
             assert!(!accepts(4, refused), "{refused:?}");
         }
@@ -9292,7 +9252,7 @@ mod tests {
         let percent: f64 = HOTPLUG_LEVEL.trim_end_matches('%').parse().unwrap();
         assert!((f64::powi(percent / 100.0, 3) - HOTPLUG_GAIN).abs() < 1e-9);
         assert!(hotplug_level_applied(10_000, 5_120).is_ok());
-        for (hda, usb) in [
+        for (primary, secondary) in [
             (10_000, 10_000),
             (10_000, 9_412),
             (10_000, 4_819),
@@ -9300,7 +9260,10 @@ mod tests {
             (10_000, 4_500),
             (0, 0),
         ] {
-            assert!(hotplug_level_applied(hda, usb).is_err(), "{hda} {usb}");
+            assert!(
+                hotplug_level_applied(primary, secondary).is_err(),
+                "{primary} {secondary}"
+            );
         }
     }
 
@@ -9319,38 +9282,41 @@ mod tests {
         }
     }
 
-    /// One tone verifier, two sets of bounds: a second of tone is the HDA
-    /// side of a switch and not the USB side, and neither is Firefox's.
+    /// A second of tone meets the primary output's switch bounds. The
+    /// secondary output and Firefox each have separate bounds.
     #[test]
     fn a_captured_tone_is_held_to_the_callers_bounds() {
         let dir = crate::test_temp::TempDir::new("td-audio-switch").unwrap();
-        let path = dir.path().join("hda.wav");
+        let path = dir.path().join("primary.wav");
         fs::write(&path, synthetic_firefox_wave(440.0, 1_000)).unwrap();
-        let hda =
-            verify_tone_capture(&path, MAX_AUDIO_CAPTURE_BYTES, SWITCH_HDA_MS, false).unwrap();
-        assert!((990..=1_000).contains(&hda.evidence.active_ms));
+        let primary =
+            verify_tone_capture(&path, MAX_AUDIO_CAPTURE_BYTES, SWITCH_PRIMARY_MS, false).unwrap();
+        assert!((990..=1_000).contains(&primary.evidence.active_ms));
         assert_eq!(
-            hda.first, 4_800,
+            primary.first, 4_800,
             "the synthetic tone starts after 100 ms of silence"
         );
-        let usb =
-            verify_tone_capture(&path, MAX_AUDIO_CAPTURE_BYTES, SWITCH_USB_MS, false).unwrap_err();
-        assert!(usb.contains("outside 2300..=3800 ms"), "{usb}");
+        let secondary =
+            verify_tone_capture(&path, MAX_AUDIO_CAPTURE_BYTES, SWITCH_SECONDARY_MS, false)
+                .unwrap_err();
+        assert!(secondary.contains("outside 2300..=3800 ms"), "{secondary}");
         assert!(verify_firefox_audio(&path, MAX_AUDIO_CAPTURE_BYTES).is_ok());
         fs::write(&path, synthetic_firefox_wave(440.0, 3_000)).unwrap();
-        assert!(verify_tone_capture(&path, MAX_AUDIO_CAPTURE_BYTES, SWITCH_USB_MS, false).is_ok());
+        assert!(
+            verify_tone_capture(&path, MAX_AUDIO_CAPTURE_BYTES, SWITCH_SECONDARY_MS, false).is_ok()
+        );
         assert!(verify_firefox_audio(&path, MAX_AUDIO_CAPTURE_BYTES).is_err());
     }
 
-    /// QEMU killed at the marker never writes its WAV's sizes: the header
+    /// td-vmm killed at the marker never writes its WAV's sizes: the header
     /// keeps the zeros it opened with, and a write may stop mid-frame. That
     /// capture reads as the file's whole frames, but only for a run that
-    /// killed QEMU, and only with QEMU's zeros; any other size, and every
+    /// killed td-vmm, and only with td-vmm's zeros; any other size, and every
     /// format field, is still held exact.
     #[test]
-    fn a_capture_whose_qemu_was_killed_reads_as_written() {
+    fn a_capture_whose_monitor_was_killed_reads_as_written() {
         let dir = crate::test_temp::TempDir::new("td-audio-killed").unwrap();
-        let path = dir.path().join("usb.wav");
+        let path = dir.path().join("secondary.wav");
         let mut wave = synthetic_firefox_wave(440.0, 3_000);
         let finished = verify_tone_capture_bytes(&wave, false);
         wave[4..8].fill(0);
@@ -9358,42 +9324,47 @@ mod tests {
         wave.extend_from_slice(&[1, 2]);
         fs::write(&path, &wave).unwrap();
         let killed =
-            verify_tone_capture(&path, MAX_AUDIO_CAPTURE_BYTES, SWITCH_USB_MS, true).unwrap();
+            verify_tone_capture(&path, MAX_AUDIO_CAPTURE_BYTES, SWITCH_SECONDARY_MS, true).unwrap();
         assert_eq!(killed.evidence.active_ms, finished);
-        // A finished header is no killed QEMU's.
+        // A finished header is no killed td-vmm's.
         let mut finished_wave = synthetic_firefox_wave(440.0, 3_000);
         fs::write(&path, &finished_wave).unwrap();
-        let sized =
-            verify_tone_capture(&path, MAX_AUDIO_CAPTURE_BYTES, SWITCH_USB_MS, true).unwrap_err();
+        let sized = verify_tone_capture(&path, MAX_AUDIO_CAPTURE_BYTES, SWITCH_SECONDARY_MS, true)
+            .unwrap_err();
         assert!(sized.contains("zero sizes"), "{sized}");
-        // A killed QEMU whose USB output never played left a header alone.
+        // A killed monitor whose second output never played left a header alone.
         finished_wave.truncate(44);
         finished_wave[4..8].fill(0);
         finished_wave[40..44].fill(0);
         fs::write(&path, &finished_wave).unwrap();
-        assert!(verify_tone_capture(&path, MAX_AUDIO_CAPTURE_BYTES, SWITCH_USB_MS, true).is_err());
+        assert!(
+            verify_tone_capture(&path, MAX_AUDIO_CAPTURE_BYTES, SWITCH_SECONDARY_MS, true).is_err()
+        );
         let strict =
-            verify_tone_capture(&path, MAX_AUDIO_CAPTURE_BYTES, SWITCH_USB_MS, false).unwrap_err();
+            verify_tone_capture(&path, MAX_AUDIO_CAPTURE_BYTES, SWITCH_SECONDARY_MS, false)
+                .unwrap_err();
         assert!(strict.contains("not exact 48 kHz"), "{strict}");
-        // One size left as QEMU's zero and the other not is no killed
+        // One size left as td-vmm's zero and the other not is no killed
         // capture, and a killed one must still be 48 kHz.
         let mut half = wave.clone();
         half[40..44].copy_from_slice(&4_u32.to_le_bytes());
         fs::write(&path, &half).unwrap();
-        assert!(verify_tone_capture(&path, MAX_AUDIO_CAPTURE_BYTES, SWITCH_USB_MS, true).is_err());
+        assert!(
+            verify_tone_capture(&path, MAX_AUDIO_CAPTURE_BYTES, SWITCH_SECONDARY_MS, true).is_err()
+        );
         let mut slow = wave.clone();
         slow[24..28].copy_from_slice(&44_100_u32.to_le_bytes());
         fs::write(&path, &slow).unwrap();
-        let rate =
-            verify_tone_capture(&path, MAX_AUDIO_CAPTURE_BYTES, SWITCH_USB_MS, true).unwrap_err();
+        let rate = verify_tone_capture(&path, MAX_AUDIO_CAPTURE_BYTES, SWITCH_SECONDARY_MS, true)
+            .unwrap_err();
         assert!(rate.contains("not exact 48 kHz"), "{rate}");
     }
 
     fn verify_tone_capture_bytes(wave: &[u8], killed: bool) -> u64 {
         let dir = crate::test_temp::TempDir::new("td-audio-finished").unwrap();
-        let path = dir.path().join("hda.wav");
+        let path = dir.path().join("primary.wav");
         fs::write(&path, wave).unwrap();
-        verify_tone_capture(&path, MAX_AUDIO_CAPTURE_BYTES, SWITCH_USB_MS, killed)
+        verify_tone_capture(&path, MAX_AUDIO_CAPTURE_BYTES, SWITCH_SECONDARY_MS, killed)
             .unwrap()
             .evidence
             .active_ms
@@ -9878,8 +9849,8 @@ mod tests {
     }
 
     fn portal_test_ppm() -> Vec<u8> {
-        let width = QMP_OUTPUT_WIDTH as usize;
-        let height = QMP_OUTPUT_HEIGHT as usize;
+        let width = SCREEN_WIDTH as usize;
+        let height = SCREEN_HEIGHT as usize;
         let mut pixels = vec![0x11; width.saturating_mul(height).saturating_mul(3)];
         let mut fill =
             |left: usize, top: usize, fill_width: usize, fill_height: usize, color: [u8; 3]| {
@@ -9922,7 +9893,7 @@ mod tests {
             24,
             PORTAL_SELECTED_RGB,
         );
-        let mut ppm = format!("P6\n# qmp fixture\n{width} {height}\n255\n").into_bytes();
+        let mut ppm = format!("P6\n# screen fixture\n{width} {height}\n255\n").into_bytes();
         ppm.extend_from_slice(&pixels);
         ppm
     }
@@ -9956,7 +9927,7 @@ mod tests {
         let (_, _, pixels) = parse_ppm(&bytes).unwrap();
         let pixel_offset = pixels.as_ptr() as usize - bytes.as_ptr() as usize;
         let sample = PORTAL_CLIENT_Y
-            .checked_mul(QMP_OUTPUT_WIDTH as usize)
+            .checked_mul(SCREEN_WIDTH as usize)
             .and_then(|row| row.checked_add(PORTAL_CLIENT_X))
             .and_then(|pixel| pixel.checked_mul(3))
             .and_then(|offset| pixel_offset.checked_add(offset))
@@ -9983,31 +9954,6 @@ mod tests {
         assert!(!contains(&buf, MARKER.as_bytes()));
         buf.extend_from_slice(b"LAND-OK...");
         assert!(contains(&buf, MARKER.as_bytes()));
-    }
-
-    #[test]
-    fn qmp_socket_path_is_private_and_bounded_at_maximal_identifiers() {
-        let base = env::temp_dir();
-        let dir = qmp_scratch_path(&base, u32::MAX, u64::MAX);
-        let path = dir.join("qmp.sock");
-        assert_eq!(dir.parent(), Some(base.as_path()));
-        assert!(path.as_os_str().as_bytes().len() <= MAX_UNIX_SOCKET_PATH_BYTES);
-
-        let seq = AtomicU64::new(9_000);
-        let created = create_qmp_scratch_dir(&base, &seq).unwrap();
-        let guard = Scratch {
-            dir: created.clone(),
-        };
-        assert_eq!(
-            fs::metadata(&created).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
-        drop(guard);
-        assert!(!created.exists());
-
-        let long_base = PathBuf::from(format!("/{}", "x".repeat(108)));
-        let error = create_qmp_scratch_dir(&long_base, &AtomicU64::new(0)).unwrap_err();
-        assert!(error.contains("set TMPDIR to a shorter"));
     }
 
     /// A test socket standing for one of td-vmm's input devices, drained
@@ -10456,9 +10402,9 @@ mod tests {
 
     #[test]
     fn staged_input_waits_for_each_guest_acknowledgement() {
-        assert_eq!(qmp_absolute_pixel(960, QMP_OUTPUT_WIDTH).unwrap(), 24_576);
-        assert_eq!(qmp_absolute_pixel(1_020, QMP_OUTPUT_WIDTH).unwrap(), 26_112);
-        assert_eq!(qmp_absolute_pixel(400, QMP_OUTPUT_HEIGHT).unwrap(), 16_384);
+        assert_eq!(absolute_pixel(960, SCREEN_WIDTH).unwrap(), 24_576);
+        assert_eq!(absolute_pixel(1_020, SCREEN_WIDTH).unwrap(), 26_112);
+        assert_eq!(absolute_pixel(400, SCREEN_HEIGHT).unwrap(), 16_384);
         let firefox_tile_x = 652;
         let first_client_x = 960 - firefox_tile_x;
         let second_client_x = 1_020 - firefox_tile_x;
@@ -10656,8 +10602,8 @@ mod tests {
             PhysicalInputPhase::FirefoxFileChooserFocus
         );
         let park = (
-            qmp_absolute_pixel(PORTAL_POINTER_PARK.0, QMP_OUTPUT_WIDTH).unwrap(),
-            qmp_absolute_pixel(PORTAL_POINTER_PARK.1, QMP_OUTPUT_HEIGHT).unwrap(),
+            absolute_pixel(PORTAL_POINTER_PARK.0, SCREEN_WIDTH).unwrap(),
+            absolute_pixel(PORTAL_POINTER_PARK.1, SCREEN_HEIGHT).unwrap(),
         );
         assert_eq!(park, (16_359, 32_728));
         assert_eq!(
@@ -10698,7 +10644,7 @@ mod tests {
         assert_eq!(keyboard.take(2), chord(&["ret"]));
         pointer.quiet();
         server.join().unwrap();
-        let source = include_str!("qemu_boot.rs");
+        let source = include_str!("native_boot.rs");
         assert!(source
             .contains("seat.capture_portal_frame_until(&self.path, presentation, deadline)?;"));
         assert!(source.contains(concat!(
@@ -11570,7 +11516,7 @@ mod tests {
     fn persistent_fixture_capacity_accounts_for_the_injected_probes() {
         assert!(
             PERSISTENT_VOLUME_BYTES >= td_boot_protocol::MIN_VOLUME_BYTES,
-            "the QEMU volume must still satisfy target-side admission"
+            "the test volume must still satisfy target-side admission"
         );
         assert_eq!(
             PERSISTENT_VOLUME_BYTES,
@@ -11618,7 +11564,7 @@ mod tests {
 
     #[test]
     fn erofs_marker_is_distinct_from_the_userland_marker() {
-        // Both boot modes must key on different lines: the plain check kills qemu on
+        // Both boot modes must key on different lines: the plain check kills td-vmm on
         // MARKER (printed first), the erofs check waits for EROFS_MARKER (printed only
         // after a successful read-only mount). Identical strings would let a diskless
         // boot satisfy the erofs check.
@@ -12602,7 +12548,7 @@ mod tests {
     const HEALTHY_FLIP_REPORT: &str = "cookie=0x2 flip=ok";
 
     #[test]
-    fn firmware_and_qemu_boots_must_bind_their_own_display_driver() {
+    fn the_display_report_must_name_the_expected_driver() {
         let native = HEALTHY_KMS_REPORT.replace("virtio_gpu", "simpledrm");
         for (report, driver, ok) in [
             (native.as_str(), "simpledrm", true),
@@ -13304,13 +13250,13 @@ mod tests {
         let enabled = ["user_net:", "true"].concat();
         let assigned = [".user_net=", "true"].concat();
         let plans = [
-            include_str!("qemu_boot.rs"),
-            include_str!("qemu_boot/install.rs"),
-            include_str!("qemu_boot/encrypted_boot.rs"),
-            include_str!("qemu_boot/live.rs"),
-            include_str!("qemu_boot/secret.rs"),
-            include_str!("qemu_boot/secret/login_system.rs"),
-            include_str!("qemu_boot/native_live.rs"),
+            include_str!("native_boot.rs"),
+            include_str!("native_boot/install.rs"),
+            include_str!("native_boot/encrypted_boot.rs"),
+            include_str!("native_boot/live.rs"),
+            include_str!("native_boot/secret.rs"),
+            include_str!("native_boot/secret/login_system.rs"),
+            include_str!("native_boot/native_live.rs"),
         ];
         let count: usize = plans
             .iter()
@@ -13339,7 +13285,7 @@ mod tests {
         assert!(validate_boot_plan_tokens(&plan).is_ok());
         assert_eq!(VGEM_DMABUF_CMDLINE_TOKEN, "td.vgem-dmabuf=1");
         // The check's plan is that one.
-        let source = include_str!("qemu_boot.rs");
+        let source = include_str!("native_boot.rs");
         assert!(source.contains(
             "\"{AUTOTEST_CMDLINE_TOKEN} {} {VGEM_DMABUF_CMDLINE_TOKEN}\",\n        autotest_wait_token(boot_timeout())"
         ));

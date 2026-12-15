@@ -89,7 +89,7 @@ pub fn recipe() -> Recipe {
     });
     steps.push(Step::WriteFile {
         path: "{out}/result".into(),
-        content: "PASS: kexec-spike-x86-64 is a well-formed two-kernel boot artifact — a bootable bzImage (0xAA55 + HdrS) plus a complete newc outer initramfs carrying static td-sh, td-init and td-kexec, an embedded second-boot bzImage, and a nested inner initramfs, with both the STAGE1 and STAGE2 /init markers packed. The behavioural kexec boot is the operator qemu-boot-kexec oracle.\n".into(),
+        content: "PASS: kexec-spike-x86-64 is a well-formed two-kernel boot artifact — a bootable bzImage (0xAA55 + HdrS) plus a complete newc outer initramfs carrying static td-sh, td-init and td-kexec, an embedded second-boot bzImage, and a nested inner initramfs, with both the STAGE1 and STAGE2 /init markers packed. The behavioural kexec boot is the operator native-boot-kexec oracle.\n".into(),
         exec: false,
     });
     steps.push(Step::Require {

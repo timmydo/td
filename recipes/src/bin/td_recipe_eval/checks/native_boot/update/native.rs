@@ -1,6 +1,6 @@
 //! Physical keyboard, scanout, ttyS0 and power for the native desktop oracle.
 use super::{Guest, Options, Result};
-use crate::checks::qemu_boot::{native_console::Endpoints, native_input, native_server::child};
+use crate::checks::native_boot::{native_console::Endpoints, native_input, native_server::child};
 use std::{
     fs,
     os::unix::net::UnixDatagram,
@@ -62,7 +62,7 @@ pub(super) struct Desktop<'a> {
     tx: UnixDatagram,
 }
 
-use crate::checks::qemu_boot::native_console::error;
+use crate::checks::native_boot::native_console::error;
 impl<'a> Desktop<'a> {
     pub(super) fn boot(
         admission: &'a Alloc,
@@ -85,7 +85,7 @@ impl<'a> Desktop<'a> {
         )?;
         guest.until(Duration::from_secs(1800), |line| {
             observe(line)?;
-            Ok(crate::checks::qemu_boot::reports_marker(
+            Ok(crate::checks::native_boot::reports_marker(
                 line,
                 td_recipe::shared::SYSTEM_BOOT_SUCCESS_MARKER,
             )
@@ -127,7 +127,7 @@ impl<'a> Desktop<'a> {
         let (input, network) = link.transport();
         // Pathname sockets have a 107-byte limit independent of the volume path.
         let dir = Endpoints::new(admission, "td-rb")?;
-        let mut directory = [0; crate::checks::qemu_boot::native_console::FD_PATH_BYTES];
+        let mut directory = [0; crate::checks::native_boot::native_console::FD_PATH_BYTES];
         let sockets = dir.sockets(&mut directory)?;
         let desktop = Self {
             admission,
@@ -203,7 +203,7 @@ impl<'a> Desktop<'a> {
         native_input::key(self.admission, &self.tx, &self.keyboard, keys, end)
     }
     pub(super) fn capture(&self, path: &Path, end: Instant, bytes: &mut Vec<u8>) -> Result<()> {
-        use crate::checks::qemu_boot::native_console;
+        use crate::checks::native_boot::native_console;
         native_console::screen(self.admission, &self.screen, end, bytes)?;
         fs::write(path, bytes)
             .map_err(|e| error(self.admission, "retain native display capture", e))

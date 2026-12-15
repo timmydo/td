@@ -133,22 +133,18 @@ fn pattern_matches(alts: &str, s: &str) -> bool {
 
 /// The crates whose whole tree is a `local_source` seed of their own recipe
 /// (applications/updates.md#td-mail-and-td-news): the name, when `p` lies anywhere beneath one. The
-/// separator matters (`td-install-qemu-tests/x` is not
-/// `td-install-qemu-test/x`), and a `..` names no path a recipe can stage.
+/// separator matters (`td-install-vm-tests/x` is not
+/// `td-install-vm-test/x`), and a `..` names no path a recipe can stage.
 fn local_source_crate(p: &str) -> Option<&'static str> {
     if p.contains("..") {
         return None;
     }
-    [
-        "td-cloud-fixture",
-        "td-dmabuf-probe",
-        "td-install-qemu-test",
-    ]
-    .into_iter()
-    .find(|name| {
-        p.strip_prefix(name)
-            .is_some_and(|rest| rest.starts_with('/'))
-    })
+    ["td-cloud-fixture", "td-dmabuf-probe", "td-install-vm-test"]
+        .into_iter()
+        .find(|name| {
+            p.strip_prefix(name)
+                .is_some_and(|rest| rest.starts_with('/'))
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -409,8 +405,8 @@ const TARGET_STATIC_RECIPES: &[(&str, &str)] = &[
     ("td-protector/src", "recipes/src/recipes/td-install.rs"),
     ("td-protector/src", "recipes/src/recipes/td-boot.rs"),
     (
-        "td-install-qemu-test/src",
-        "recipes/src/recipes/td-install-qemu-test.rs",
+        "td-install-vm-test/src",
+        "recipes/src/recipes/td-install-vm-test.rs",
     ),
     ("td-jail/src", "recipes/src/recipes/td-jail.rs"),
     ("td-std/src", "recipes/src/recipes/td-jail.rs"),
@@ -422,8 +418,8 @@ const TARGET_STATIC_RECIPES: &[(&str, &str)] = &[
     ("td-fido/src", "recipes/src/recipes/td-luks.rs"),
     ("td-json/src", "recipes/src/recipes/td-luks.rs"),
     ("td-encoding/src", "recipes/src/recipes/td-luks.rs"),
-    ("td-json/src", "recipes/src/recipes/td-install-qemu-test.rs"),
-    ("td-std/src", "recipes/src/recipes/td-install-qemu-test.rs"),
+    ("td-json/src", "recipes/src/recipes/td-install-vm-test.rs"),
+    ("td-std/src", "recipes/src/recipes/td-install-vm-test.rs"),
     ("td-std/src", "recipes/src/recipes/td-luks.rs"),
     ("td-std/src", "recipes/src/recipes/td-boot.rs"),
     ("td-std/src", "recipes/src/recipes/td-install.rs"),
@@ -1373,7 +1369,7 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
     // are interpreted by it, and td-login execs it by absolute path — but
     // `system-x86-64` owns no gated check (it is absent from `check-list`), so its
     // `shape_check` probes of the packed shell and the boot oracle behind
-    // `qemu-boot-system` run only in the integration tier (`td-builder check
+    // `native-boot-system` run only in the integration tier (`td-builder check
     // integration`), which main runs after a landing. In the
     // gates, the host-side recipe TESTS are what stand in, and they are
     // cargo-test's.
@@ -1401,7 +1397,7 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
     // (recipe-checks statically links + smoke-runs it via td-txt-test) AND it is
     // packed into system-x86-64, serving /bin/grep and /bin/sed. That farm is on the
     // BOOT PATH — /etc/rootcheck greps /proc/mounts with it — so recipe-checks
-    // is also what runs the qemu boot oracle that waits for TD_TXT_RUNTIME_MARKER. Its
+    // is also what runs the td-vmm boot oracle that waits for TD_TXT_RUNTIME_MARKER. Its
     // RECIPE files under recipes/src/recipes/ are routed by the recipes arm above,
     // not here. spec/ holds corpus DATA (no standalone shell scripts), so no
     // shell-syntax preflight.
@@ -1453,7 +1449,7 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
         return;
     }
 
-    // td-install-qemu-test: a standalone std-only crate OUTSIDE the engine
+    // td-install-vm-test: a standalone std-only crate OUTSIDE the engine
     // workspace, built static by direct rustc like td-util — but from a
     // `local_source` tree rather than `include_str!`, so the whole tree is
     // the `<crate>-source` seed. That identity is re-derived live from the
@@ -2311,7 +2307,7 @@ const BOOT_CRATES: &[&str] = &[
     "td-firstboot",
     "td-init",
     "td-install",
-    "td-install-qemu-test",
+    "td-install-vm-test",
     "td-json",
     "td-kexec",
     "td-login",
@@ -2331,8 +2327,8 @@ const BOOT_FILES: &[&str] = &[
     "recipes/src/recipes/linux-x86-64.config",
     "recipes/src/recipes/system-x86-64.rs",
     "recipes/src/recipes/server-x86-64.rs",
-    "recipes/src/bin/td_recipe_eval/checks/qemu_boot.rs",
-    "recipes/src/bin/td_recipe_eval/checks/qemu_boot/",
+    "recipes/src/bin/td_recipe_eval/checks/native_boot.rs",
+    "recipes/src/bin/td_recipe_eval/checks/native_boot/",
     "recipes/src/bin/td_recipe_eval/checks/provisioned_account.rs",
     "builder/src/integration.rs",
     "builder/src/native_tests.rs",
@@ -3098,17 +3094,17 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
         assert_no_preflight!(path, "local-source-roster");
     }
 
-    // td-install-qemu-test: a standalone std-only crate staged as its own
+    // td-install-vm-test: a standalone std-only crate staged as its own
     // seed, re-derived live: retained paths — the sources, the manifest and
     // lock — select no local-source preflight, and the source paths take
     // the static-link proof through recipe-checks.
-    assert_target!("td-install-qemu-test/src/main.rs", "check");
-    assert_target!("td-install-qemu-test/src/main.rs", "recipe-checks");
-    assert_target!("td-install-qemu-test/src/protocol.rs", "recipe-checks");
-    assert_target!("td-install-qemu-test/Cargo.toml", "recipe-checks");
-    assert_preflight!("td-install-qemu-test/src/main.rs", "cargo-test");
-    assert_no_preflight!("td-install-qemu-test/src/main.rs", "local-source-roster");
-    assert_no_preflight!("td-install-qemu-test/Cargo.lock", "local-source-roster");
+    assert_target!("td-install-vm-test/src/main.rs", "check");
+    assert_target!("td-install-vm-test/src/main.rs", "recipe-checks");
+    assert_target!("td-install-vm-test/src/protocol.rs", "recipe-checks");
+    assert_target!("td-install-vm-test/Cargo.toml", "recipe-checks");
+    assert_preflight!("td-install-vm-test/src/main.rs", "cargo-test");
+    assert_no_preflight!("td-install-vm-test/src/main.rs", "local-source-roster");
+    assert_no_preflight!("td-install-vm-test/Cargo.lock", "local-source-roster");
 
     // td-txt mirrors td-sh: standalone std-only crate, main.rs + modules
     // include_str!'d into the recipe, corpus DATA under spec/ (including the
@@ -3484,7 +3480,7 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
         assert_target!(path, "recipe-checks");
         assert_target!(path, "check");
         assert_no_preflight!(path, "local-source-roster");
-        // A browser edit boots nothing: the qemu oracles stay main's.
+        // A browser edit boots nothing: the td-vmm oracles stay main's.
         assert_no_target!(path, crate::integration::GOAL);
         if boot_path(path) {
             fail(format!("{path}: td-web must not be on the boot path"));
@@ -7757,7 +7753,7 @@ mod tests {
             "td-busd/DESIGN.md",
             "td-mail/DESIGN.md",
             "td-news/DESIGN.md",
-            "td-install-qemu-test/DESIGN.md",
+            "td-install-vm-test/DESIGN.md",
             // A retained document inside a local-source tree used to always
             // select the (now-removed) local-source-digests preflight; that
             // identity is re-derived live (re #469 local-source-roster
@@ -8120,7 +8116,7 @@ mod tests {
         // installation fixture its three protocol codecs.
         assert_eq!(
             readers_of("td-install"),
-            ["td-authd", "td-install-qemu-test", "td-setup"]
+            ["td-authd", "td-install-vm-test", "td-setup"]
         );
         assert!(readers_of("td-review").is_empty(), "{readers:?}");
         // td-mail and td-news take their document pane from td-ui's editor
@@ -8169,19 +8165,19 @@ mod tests {
             "td-svc/src/main.rs",
             "td-kexec/Cargo.toml",
             "td-install/Cargo.lock",
-            "td-install-qemu-test/src/main.rs",
+            "td-install-vm-test/src/main.rs",
             "td-firstboot/src/main.rs",
             "td-protector/src/luks2.rs",
             "td-luks/src/header.rs",
             "td-tpm/src/lib.rs",
             "td-json/Cargo.toml",
             "recipes/src/recipes/td-init.rs",
-            "recipes/src/recipes/td-install-qemu-test.rs",
+            "recipes/src/recipes/td-install-vm-test.rs",
             "recipes/src/recipes/linux-x86-64.rs",
             "recipes/src/recipes/linux-x86-64.config",
             "recipes/src/recipes/system-x86-64.rs",
-            "recipes/src/bin/td_recipe_eval/checks/qemu_boot.rs",
-            "recipes/src/bin/td_recipe_eval/checks/qemu_boot/live.rs",
+            "recipes/src/bin/td_recipe_eval/checks/native_boot.rs",
+            "recipes/src/bin/td_recipe_eval/checks/native_boot/live.rs",
             "builder/src/integration.rs",
         ] {
             let sel = compute_selection(&root, &[path.to_string()]);
@@ -11277,7 +11273,7 @@ mod tests {
                 "td-editor",
                 "td-firstboot",
                 "td-install",
-                "td-install-qemu-test",
+                "td-install-vm-test",
                 "td-jail",
                 "td-login",
                 "td-mail",
@@ -11358,7 +11354,7 @@ mod tests {
                 "td-editor",
                 "td-firstboot",
                 "td-install",
-                "td-install-qemu-test",
+                "td-install-vm-test",
                 "td-jail",
                 "td-login",
                 "td-mail",
@@ -11407,7 +11403,7 @@ mod tests {
                 "td-editor",
                 "td-firstboot",
                 "td-install",
-                "td-install-qemu-test",
+                "td-install-vm-test",
                 "td-jail",
                 "td-kexec",
                 "td-login",
@@ -11594,7 +11590,7 @@ mod tests {
         for path in [
             "recipes/src/bin/td-recipe-eval.rs",
             "recipes/src/bin/td_recipe_eval/check_runner.rs",
-            "recipes/src/bin/td_recipe_eval/checks/qemu_boot.rs",
+            "recipes/src/bin/td_recipe_eval/checks/native_boot.rs",
         ] {
             let selected = cargo_test_cmds(&root, &[path.to_string()]).unwrap();
             // Keep the current evaluator reader set in sync with CHECKS.md.

@@ -291,7 +291,7 @@ mod tests {
             "td-firstboot",
             "td-init",
             "td-install",
-            "td-install-qemu-test",
+            "td-install-vm-test",
             "td-jail",
             "td-kexec",
             "td-link",
@@ -790,7 +790,7 @@ mod tests {
         lone.dedup();
         assert_eq!(
             lone,
-            ["td-cloud-fixture", "td-dmabuf-probe", "td-install-qemu-test"],
+            ["td-cloud-fixture", "td-dmabuf-probe", "td-install-vm-test"],
             "a lone local-source crate joined; add it to builder/src/affected.rs local_source_crate"
         );
     }
@@ -1043,7 +1043,7 @@ mod named_dirs_tests {
                 file("td-calendar", "src/gregorian.rs"),
                 file("td-civil", "src/tzif.rs"),
                 file("td-fs", "src/real_file.rs"),
-                file("td-install-qemu-test", "src/protocol.rs"),
+                file("td-install-vm-test", "src/protocol.rs"),
                 file("td-install", "src/timezones.rs"),
                 file("td-profiler", "src/contract.rs"),
                 "td-std".to_string(),
@@ -1108,7 +1108,7 @@ mod named_dirs_tests {
             assert!(!checks.contains(&shared), "{shared} is check content");
         }
         // The boot harnesses are the oracles' alone.
-        assert!(!checks.contains(&"recipes/src/bin/td_recipe_eval/checks/qemu_boot.rs"));
+        assert!(!checks.contains(&"recipes/src/bin/td_recipe_eval/checks/native_boot.rs"));
         assert!(checks.iter().all(|f| all.contains(f)));
     }
 
@@ -1167,7 +1167,7 @@ mod named_dirs_tests {
     /// key would see it. So every include naming `td-` must lie inside a
     /// top-level `#[cfg(test)] mod`, found by its column-0 attribute over
     /// `mod x {` and closed by brace count outside literals and comments —
-    /// not merely after the file's first `#[cfg(test)]`, which qemu_boot.rs
+    /// not merely after the file's first `#[cfg(test)]`, which native_boot.rs
     /// puts on single items in the middle of production code; a file mount
     /// directly under its own `#[cfg(test)]` onto `mod x;` is test-only as
     /// well. The test modules' own embeds prove the spans are found.
@@ -1177,12 +1177,12 @@ mod named_dirs_tests {
     /// stripped, so the oracles' verdict key holds its bytes (as
     /// `host-evaluator`, `HOST_CHECK_SOURCES`): the face and Unifont
     /// modules the screen oracles draw the compositor's chrome text and
-    /// td-setup's recovery key with. Only `qemu_boot/update.rs` and
-    /// `live.rs`, which serve `qemu-boot-live`, and `recovery_screen.rs` and
+    /// td-setup's recovery key with. Only `native_boot/update.rs` and
+    /// `live.rs`, which serve `native-boot-live`, and `recovery_screen.rs` and
     /// `encrypted_boot.rs`, which serve `native-boot-encrypted`, may name
     /// them. Both are commands rather than recipe checks, run as their own
     /// `td-recipe-eval` verbs (native-boot-encrypted as an integration
-    /// step), and qemu_boot is a boot harness no recipe check runs
+    /// step), and native_boot is a boot harness no recipe check runs
     /// (`no_recipe_check_runs_a_boot_harness`), so no check scope is owed.
     /// The primary-account codec, signed-delivery TempDir guard and
     /// sparse disk copier and VM template fingerprint use the same host-only mounting contract.
@@ -1235,7 +1235,7 @@ mod named_dirs_tests {
                     "encrypted_boot.rs",
                 ]
                 .iter()
-                .any(|name| path.ends_with(format!("checks/qemu_boot/{name}")));
+                .any(|name| path.ends_with(format!("checks/native_boot/{name}")));
                 for module in mounts {
                     assert!(
                         oracle || !code.contains(module),

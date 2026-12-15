@@ -80,7 +80,7 @@
 //!   `invalid magic` are never reached. Where that error then goes depends on
 //!   which archive it came from, and td's SELECTOR initramfs — the one this
 //!   appendix rides, and the one firmware loads — is an INITRD
-//!   (`CONFIG_INITRAMFS_SOURCE=""`, qemu `-initrd`) rather than the built-in
+//!   (`CONFIG_INITRAMFS_SOURCE=""`, an external initramfs) rather than the built-in
 //!   one: it takes `:735-742`, not the `panic_show_mem` at `:723-725`. The
 //!   recipe builds in `CONFIG_BLK_DEV_RAM` for the live volume, so that arm
 //!   is `populate_initrd_image`: a `KERN_INFO` "looks like an initrd" line and

@@ -55,7 +55,7 @@ impl<'a> Bench<'a> {
     /// The bench for td-vmm at `vmm`.
     pub(super) fn new(runner: &RecipeCheckRunner<'a>, vmm: &'a Path) -> Result<Self, String> {
         let timeout = install::installation_timeout(
-            env::var("TD_QEMU_BOOT_TIMEOUT_SECS").ok().as_deref(),
+            env::var("TD_VM_BOOT_TIMEOUT_SECS").ok().as_deref(),
             1800,
         );
         static SEQ: AtomicU64 = AtomicU64::new(0);

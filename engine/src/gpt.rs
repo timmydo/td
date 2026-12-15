@@ -1,11 +1,7 @@
 //! gpt.rs — td-native, zero-dep, DETERMINISTIC GUID Partition Table writer and
 //! readback parser (UEFI 2.10 §5.3).
 //!
-//! This is the first piece of real-hardware boot. Until now the machine only
-//! ever booted by `qemu -kernel`: there is no partitioner and no bootloader
-//! anywhere in the target tree. A UEFI machine needs neither a
-//! third-party partitioner nor a bootloader binary — it needs a GPT whose ESP
-//! the firmware will read, which is bytes, and this module writes them.
+//! This module lays out the GPT and EFI system partition the firmware reads.
 //!
 //! It computes bytes and performs no I/O, so it is a pure function of its
 //! `Layout` and compiles into both planes: the control plane links it as part

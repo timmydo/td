@@ -6,7 +6,7 @@ use crate::types::{Recipe, Step};
 /// service's own codecs.
 pub fn recipe() -> Recipe {
     let mut recipe = crate::shared::static_local_source_program(
-        "td-install-qemu-test",
+        "td-install-vm-test",
         &[
             (
                 "{src}/td-json/src/arena.rs",

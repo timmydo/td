@@ -416,8 +416,8 @@ fn main() -> Result<(), Box<dyn Error>> {
 const HOST_CHECK_SOURCES: &[&str] = &[
     "recipes/src/bin/td_recipe_eval/publish.rs",
     "recipes/src/bin/td_recipe_eval/checks/vm_template.rs",
-    "recipes/src/bin/td_recipe_eval/checks/qemu_boot.rs",
-    "recipes/src/bin/td_recipe_eval/checks/qemu_boot/",
+    "recipes/src/bin/td_recipe_eval/checks/native_boot.rs",
+    "recipes/src/bin/td_recipe_eval/checks/native_boot/",
     "recipes/src/bin/td_recipe_eval/checks/provisioned_account.rs",
     "recipes/src/bin/td_recipe_eval/checks/release_source.rs",
     "recipes/src/bin/td_recipe_eval/checks/run.rs",

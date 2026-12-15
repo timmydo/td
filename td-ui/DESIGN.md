@@ -5178,7 +5178,7 @@ there and td-recipe-eval
 takes td-engine's mount of it. `coverage` states its region bound
 itself rather than reading `picture`, and a test holds the two equal.
 td-recipe-eval mounts them as well, to draw the status bar text its
-`qemu-boot-live` screen oracle expects. td-term/DESIGN.md §3's rule that
+`native-boot-live` screen oracle expects. td-term/DESIGN.md §3's rule that
 host tests and the target consume the same face bytes holds for Unifont.
 `vt_render_spec.rs`'s PPM oracles stay on `render` and the bitmap face;
 the outline painter's oracles use fonts the tests encode (td-font's `tests/fonts`,

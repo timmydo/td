@@ -310,7 +310,7 @@ fn say_memoized(stem: &str, index: usize, key: &str) {
 /// `TD_CHECK_FULL`, set to anything, runs every check in full, memo or not —
 /// the same knob, read the same way, that makes the check loop rerun gates it
 /// has a passing record for. For a change in something the verdict key does
-/// not read (the host's qemu, its kernel, the toolchain that built the
+/// not read (the host's td-vmm, its kernel, the toolchain that built the
 /// evaluator), or when a recorded pass is itself in doubt. `clear-store`
 /// drops the memos with the rest of the ladder work dir.
 pub(crate) const CHECK_FULL_ENV: &str = "TD_CHECK_FULL";
@@ -675,7 +675,7 @@ fn reject_unsafe_clear_target(lw: &Path) -> Result<(), String> {
     Ok(())
 }
 
-const ADMIN_TARGETS: &[&str] = &["system-x86-64", "td-btrfs", "td-install-qemu-test"];
+const ADMIN_TARGETS: &[&str] = &["system-x86-64", "td-btrfs", "td-install-vm-test"];
 
 /// Limit each boot to the declared targets and their inputs.
 fn oracle_reach(targets: &[&str]) -> Result<BTreeSet<String>, String> {
@@ -683,23 +683,6 @@ fn oracle_reach(targets: &[&str]) -> Result<BTreeSet<String>, String> {
         .into_iter()
         .map(|node| node.stem)
         .collect())
-}
-
-pub fn qemu_remote_desktop_cli(
-    admission: &allocation::Alloc,
-    args: &[String],
-) -> Result<(), String> {
-    let viewer = match args {
-        [] => None,
-        [path] if Path::new(path).is_absolute() => Some(Path::new(path)),
-        _ => {
-            return Err(command_diagnostic(
-                admission,
-                &["usage: qemu-remote-desktop [/absolute/path/to/td-desktop]"],
-            ))
-        }
-    };
-    native_desktop_cli(admission, Path::new("td-vmm"), viewer)
 }
 
 fn native_desktop_cli(
@@ -720,18 +703,18 @@ fn native_desktop_cli(
         "openssh-x86-64",
         "glibc-x86-64",
     ];
-    crate::checks::qemu_boot::require_native_kvm(admission)?;
+    crate::checks::native_boot::require_native_kvm(admission)?;
     ensure_targets_provenance(targets)?;
     let root = env::current_dir().map_err(|e| {
         allocation::format_in(admission, format_args!("current dir: {e}")).unwrap_or_default()
     })?;
-    let name = scratch_name("qemu-boot", &["native-remote-desktop"]);
+    let name = scratch_name("vm-boot", &["native-remote-desktop"]);
     let runner = RecipeCheckRunner::new(admission, root, &name)?
         .with_streamed_progress()
         .with_allowed_builds(oracle_reach(targets)?);
     crate::warm::preflight(&runner, targets)?;
     let _lock = lock_ladder_for_run(&runner)?;
-    crate::checks::qemu_boot::update::desktop::run(admission, &runner, vmm, viewer)
+    crate::checks::native_boot::update::desktop::run(admission, &runner, vmm, viewer)
 }
 
 /// Boot a native integration fixture with the specified td-vmm.
@@ -741,16 +724,20 @@ pub fn native_boot_cli(
     args: &[String],
 ) -> Result<(), String> {
     if command == "native-remote-desktop" {
-        let [vmm] = args else {
-            return Err(command_diagnostic(
-                admission,
-                &["usage: native-remote-desktop TD-VMM"],
-            ));
+        let (vmm, viewer) = match args {
+            [vmm] => (vmm, None),
+            [vmm, viewer] if Path::new(viewer).is_absolute() => (vmm, Some(Path::new(viewer))),
+            _ => {
+                return Err(command_diagnostic(
+                    admission,
+                    &["usage: native-remote-desktop TD-VMM [/absolute/path/to/td-desktop]"],
+                ))
+            }
         };
-        return native_desktop_cli(admission, Path::new(vmm), None);
+        return native_desktop_cli(admission, Path::new(vmm), viewer);
     }
     if command == "native-admin-update" {
-        use crate::checks::qemu_boot::update::admin::public;
+        use crate::checks::native_boot::update::admin::public;
         let [vmm, tail @ ..] = args else {
             return Err(command_diagnostic(admission, &[public::USAGE]));
         };
@@ -762,7 +749,7 @@ pub fn native_boot_cli(
         } else {
             Some(public::Public::parse(admission, tail)?)
         };
-        let monitor = crate::checks::qemu_boot::update::monitor(admission, vmm)?;
+        let monitor = crate::checks::native_boot::update::monitor(admission, vmm)?;
         let monitor = monitor.as_ref();
         return match options {
             Some(options) => {
@@ -771,38 +758,18 @@ pub fn native_boot_cli(
                 })
             }
             None => native_fixture(admission, command, ADMIN_TARGETS, |runner| {
-                crate::checks::qemu_boot::update::admin::run(runner, monitor)
+                crate::checks::native_boot::update::admin::run(runner, monitor)
             }),
         };
     }
-    let legacy = match command {
-        "qemu-boot-system" => Some(("native-boot-system", "system-x86-64")),
-        "qemu-boot-audio-hotplug" => Some(("native-boot-audio-hotplug", "system-x86-64")),
-        "qemu-boot-audio" => Some(("native-boot-audio", "system-x86-64")),
-        "qemu-install-system" => Some(("native-install-system", "system-x86-64")),
-        "qemu-boot-live" => Some(("native-boot-live", "system-x86-64")),
-        "qemu-deploy-rollback" => Some(("native-deploy-rollback", "system-x86-64")),
-        "qemu-boot" => Some(("native-boot-kernel", "linux-x86-64")),
-        "qemu-boot-erofs" => Some(("native-boot-erofs", "linux-x86-64")),
-        "qemu-boot-kexec" => Some(("native-boot-kexec", "kexec-spike-x86-64")),
-        _ => None,
-    };
     let mut case = None;
-    let (command, vmm) = if let Some((native, stem)) = legacy {
-        if args.len() > 1 || args.first().is_some_and(|arg| arg != stem) {
-            return Err(command_diagnostic(
-                admission,
-                &["usage: ", command, " [", stem, "]"],
-            ));
-        }
-        (native, "td-vmm")
-    } else if command == "native-secret" {
+    let vmm = if command == "native-secret" {
         // Its one optional selection: `--case NAME` runs that guest alone.
-        let (vmm, only) = crate::checks::qemu_boot::secret::selection(args)?;
+        let (vmm, only) = crate::checks::native_boot::secret::selection(args)?;
         case = only;
-        (command, vmm)
+        vmm
     } else if let [vmm] = args {
-        (command, vmm.as_str())
+        vmm.as_str()
     } else {
         return Err(command_diagnostic(
             admission,
@@ -811,12 +778,15 @@ pub fn native_boot_cli(
     };
     let (targets, run): (&[&str], fn(&RecipeCheckRunner, &Path) -> Result<(), String>) =
         match command {
-            "native-boot-kernel" => (&["linux-x86-64"], crate::checks::qemu_boot::run_kernel),
-            "native-boot-erofs" => (&["linux-x86-64"], crate::checks::qemu_boot::run_erofs),
-            "native-boot-kexec" => (&["kexec-spike-x86-64"], crate::checks::qemu_boot::run_kexec),
+            "native-boot-kernel" => (&["linux-x86-64"], crate::checks::native_boot::run_kernel),
+            "native-boot-erofs" => (&["linux-x86-64"], crate::checks::native_boot::run_erofs),
+            "native-boot-kexec" => (
+                &["kexec-spike-x86-64"],
+                crate::checks::native_boot::run_kexec,
+            ),
             "native-boot-server" => (
                 &[
-                    crate::checks::qemu_boot::server::STEM,
+                    crate::checks::native_boot::server::STEM,
                     "td-cloud-fixture",
                     "openssh-x86-64",
                     "ovmf-test-firmware",
@@ -824,11 +794,11 @@ pub fn native_boot_cli(
                     "td-btrfs",
                     "td-jail-seccomp-probe",
                 ],
-                crate::checks::qemu_boot::native_server::run,
+                crate::checks::native_boot::native_server::run,
             ),
             "native-boot-uefi" => (
                 &["linux-x86-64", "td-install", "ovmf-test-firmware"],
-                crate::checks::qemu_boot::efi::run,
+                crate::checks::native_boot::efi::run,
             ),
             "native-boot-system" => (
                 &[
@@ -838,15 +808,15 @@ pub fn native_boot_cli(
                     "td-net",
                     "td-netd",
                 ],
-                crate::checks::qemu_boot::run_system,
+                crate::checks::native_boot::run_system,
             ),
             "native-boot-audio-hotplug" => (
                 &["system-x86-64", "td-btrfs", "td-jail-seccomp-probe"],
-                crate::checks::qemu_boot::run_audio_hotplug,
+                crate::checks::native_boot::run_audio_hotplug,
             ),
             "native-boot-audio" => (
                 &["system-x86-64", "td-btrfs", "td-jail-seccomp-probe"],
-                crate::checks::qemu_boot::run_audio,
+                crate::checks::native_boot::run_audio,
             ),
             "native-boot-dmabuf" => (
                 &[
@@ -855,18 +825,18 @@ pub fn native_boot_cli(
                     "td-jail-seccomp-probe",
                     "td-dmabuf-probe",
                 ],
-                crate::checks::qemu_boot::run_dmabuf,
+                crate::checks::native_boot::run_dmabuf,
             ),
             "native-install-system" => (
                 &[
                     "system-x86-64",
-                    "td-install-qemu-test",
+                    "td-install-vm-test",
                     "td-btrfs",
                     "ovmf-test-firmware",
                     "td-net",
                     "td-netd",
                 ],
-                crate::checks::qemu_boot::install::run_system,
+                crate::checks::native_boot::install::run_system,
             ),
             "native-boot-live" => (
                 &[
@@ -874,53 +844,49 @@ pub fn native_boot_cli(
                     "ovmf-test-firmware",
                     "jetbrains-mono-nerd-font",
                 ],
-                crate::checks::qemu_boot::live::run,
+                crate::checks::native_boot::live::run,
             ),
             "native-boot-media" => (
                 &["linux-x86-64", "ovmf-test-firmware"],
-                crate::checks::qemu_boot::media::run,
+                crate::checks::native_boot::media::run,
             ),
             "native-login-system" => (
-                crate::checks::qemu_boot::secret::SYSTEM_TARGETS,
-                crate::checks::qemu_boot::secret::login_system::run,
+                crate::checks::native_boot::secret::SYSTEM_TARGETS,
+                crate::checks::native_boot::secret::login_system::run,
             ),
             "native-secret" => (
-                crate::checks::qemu_boot::secret::TARGETS,
-                crate::checks::qemu_boot::secret::run_all,
+                crate::checks::native_boot::secret::TARGETS,
+                crate::checks::native_boot::secret::run_all,
             ),
             "native-secret-system" => (
-                crate::checks::qemu_boot::secret::SYSTEM_TARGETS,
-                crate::checks::qemu_boot::secret::run_system,
+                crate::checks::native_boot::secret::SYSTEM_TARGETS,
+                crate::checks::native_boot::secret::run_system,
             ),
             "native-deploy-rollback" => (
                 &["system-x86-64", "td-btrfs"],
-                crate::checks::qemu_boot::update::run_deploy_rollback,
+                crate::checks::native_boot::update::run_deploy_rollback,
             ),
             // An operator command: it needs the host's outbound DNS and TCP.
             "native-boot-net" => (
                 &["system-x86-64", "td-btrfs", "td-jail-seccomp-probe"],
-                crate::checks::qemu_boot::run_net,
+                crate::checks::native_boot::run_net,
             ),
             "native-install" => (
-                &["td-install-qemu-test", "ovmf-test-firmware"],
-                crate::checks::qemu_boot::install::run_native,
+                &["td-install-vm-test", "ovmf-test-firmware"],
+                crate::checks::native_boot::install::run_native,
             ),
             "native-install-encrypted" => (
-                &[
-                    "system-x86-64",
-                    "td-install-qemu-test",
-                    "ovmf-test-firmware",
-                ],
-                crate::checks::qemu_boot::encrypted::run,
+                &["system-x86-64", "td-install-vm-test", "ovmf-test-firmware"],
+                crate::checks::native_boot::encrypted::run,
             ),
             "native-boot-encrypted" => (
                 &[
                     "system-x86-64",
-                    "td-install-qemu-test",
+                    "td-install-vm-test",
                     "ovmf-test-firmware",
                     "jetbrains-mono-nerd-font",
                 ],
-                crate::checks::qemu_boot::encrypted_boot::run,
+                crate::checks::native_boot::encrypted_boot::run,
             ),
             _ => {
                 return Err(command_diagnostic(
@@ -930,7 +896,7 @@ pub fn native_boot_cli(
             }
         };
     native_fixture(admission, command, targets, |runner| match case {
-        Some(name) => crate::checks::qemu_boot::secret::run(runner, Path::new(vmm), Some(name)),
+        Some(name) => crate::checks::native_boot::secret::run(runner, Path::new(vmm), Some(name)),
         None => run(runner, Path::new(vmm)),
     })
 }
@@ -967,7 +933,9 @@ pub fn record_eventlog_cli(admission: &allocation::Alloc, args: &[String]) -> Re
         admission,
         "record-eventlog",
         &["linux-x86-64", "td-install", "ovmf-test-firmware"],
-        |runner| crate::checks::qemu_boot::eventlog::record(runner, Path::new(vmm), Path::new(out)),
+        |runner| {
+            crate::checks::native_boot::eventlog::record(runner, Path::new(vmm), Path::new(out))
+        },
     )
 }
 
@@ -978,12 +946,12 @@ fn native_fixture(
     targets: &[&str],
     run: impl FnOnce(&RecipeCheckRunner) -> Result<(), String>,
 ) -> Result<(), String> {
-    crate::checks::qemu_boot::require_native_kvm(admission)?;
+    crate::checks::native_boot::require_native_kvm(admission)?;
     ensure_targets_provenance(targets)?;
     let root = env::current_dir().map_err(|e| {
         allocation::format_in(admission, format_args!("current dir: {e}")).unwrap_or_default()
     })?;
-    let name = scratch_name("qemu-boot", &[command]);
+    let name = scratch_name("vm-boot", &[command]);
     let runner = RecipeCheckRunner::new(admission, root, &name)?
         .with_streamed_progress()
         .with_allowed_builds(oracle_reach(targets)?);
@@ -1005,9 +973,9 @@ fn native_fixture(
 }
 
 pub fn test_iso_cli(admission: &allocation::Alloc, args: &[String]) -> Result<(), String> {
-    use crate::checks::qemu_boot::test_iso;
+    use crate::checks::native_boot::test_iso;
     let image = test_iso::parse(args)?;
-    crate::checks::qemu_boot::require_native_kvm(admission)?;
+    crate::checks::native_boot::require_native_kvm(admission)?;
     let targets = ["ovmf-test-firmware"];
     ensure_targets_provenance(&targets)?;
     let root = env::current_dir().map_err(|e| {
@@ -1045,8 +1013,8 @@ pub fn run_cli(admission: &allocation::Alloc, args: &[String]) -> Result<(), Str
         ));
     }
     // Provenance planning FIRST — before the runner exists, so a rejected graph
-    // spawns no subprocess at all (re #469), matching `cli`/`build_cli`/`qemu_boot`.
-    crate::checks::qemu_boot::require_native_kvm(admission)?;
+    // spawns no subprocess at all (re #469), matching `cli`/`build_cli`/`native_boot`.
+    crate::checks::native_boot::require_native_kvm(admission)?;
     let targets = [stem, "td-btrfs"];
     ensure_targets_provenance(&targets)?;
 
@@ -1087,7 +1055,7 @@ pub fn build_iso_cli(
     retain: Option<&Path>,
 ) -> Result<(), String> {
     const STEM: &str = "system-x86-64";
-    let options = crate::checks::qemu_boot::build_iso::parse_args(args)?;
+    let options = crate::checks::native_boot::build_iso::parse_args(args)?;
     ensure_targets_provenance(&[STEM])?;
     let root = env::current_dir().map_err(|e| format!("current dir: {e}"))?;
     let scratch_name = scratch_name("build-iso", &[STEM]);
@@ -1097,7 +1065,7 @@ pub fn build_iso_cli(
     // The ladder guard before `check_out` creates the parent directory, and
     // again after, when a `..` beneath a new directory resolves.
     crate::checks::vm_template::check_outside_ladder(&options.out, runner.ladder_work_dir())?;
-    let admitted = crate::checks::qemu_boot::build_iso::check_out(&options)?;
+    let admitted = crate::checks::native_boot::build_iso::check_out(&options)?;
     crate::checks::vm_template::check_outside_ladder(&options.out, runner.ladder_work_dir())?;
     if let Some(path) = retain {
         crate::checks::vm_template::check_outside_ladder(path, runner.ladder_work_dir())?;
@@ -1108,21 +1076,21 @@ pub fn build_iso_cli(
     crate::warm::preflight(&runner, &[STEM])?;
     let lock = lock_ladder_for_run(&runner)?;
     match retain {
-        Some(path) => crate::checks::qemu_boot::build_iso::run_retaining(
+        Some(path) => crate::checks::native_boot::build_iso::run_retaining(
             &runner,
             lock,
             &options,
             admitted,
             Some(path),
         ),
-        None => crate::checks::qemu_boot::build_iso::run(&runner, lock, &options, admitted),
+        None => crate::checks::native_boot::build_iso::run(&runner, lock, &options, admitted),
     }
 }
 
 /// `server-image`: the server deployment on a UEFI disk image that admits
 /// one account over SSH (td-svc/DESIGN.md §10, "Profiles").
 pub fn server_image_cli(admission: &allocation::Alloc, args: &[String]) -> Result<(), String> {
-    use crate::checks::qemu_boot::server_image;
+    use crate::checks::native_boot::server_image;
     let options = server_image::parse_args(args)?;
     // The account is settled first: a refused name or key costs nothing yet.
     let account = server_image::account(&options)?;
@@ -1190,7 +1158,7 @@ fn parse_template_args(
 /// a terminal.
 ///
 /// `--flathub` also exports every declared Flathub ref into the host's feed
-/// (`td-feed export flathub`, applications/updates.md#flathub-applications), which the QEMU
+/// (`td-feed export flathub`, applications/updates.md#flathub-applications), which the td-vmm
 /// oracles' guests fetch their applications from. It is the integration tier's warm: `./update`'s
 /// does not ask, so a system update needs no Flathub.
 pub fn warm_cli(admission: &allocation::Alloc, args: &[String]) -> Result<(), String> {
@@ -1598,7 +1566,7 @@ fn trailing_pid(name: &str) -> Option<u32> {
 /// Whether a directory name is a per-run scratch tree, and so eligible for reaping:
 /// `scratch_name` output of any prefix, ending in a numeric pid, optionally
 /// `.<n>`-disambiguated. A fixed-name tree (`seed-digests`) is left to its next
-/// claimant. No prefix list: one went stale and leaked every `qemu-install-*` tree.
+/// claimant. No prefix list: one went stale and leaked every `native-install-*` tree.
 ///
 /// Eligible is not reapable: `reap_dead_scratch` also requires the claim file
 /// `claim_scratch` wrote, which is what keeps a foreign `gcc-14` safe, and takes
@@ -2995,7 +2963,7 @@ impl<'a> RecipeCheckRunner<'a> {
     /// Opt into live per-rung build progress: `build_plan` tees the build's stdout and
     /// stderr to this process's stdout/stderr as the ladder climbs, rather than buffering
     /// until the build finishes. Set by the host-side, human-invoked commands (`run`,
-    /// `build-run`, `qemu-boot*`) so a cold multi-minute climb is not a silent wait.
+    /// `build-run`, `native-boot*`) so a cold multi-minute climb is not a silent wait.
     /// `TD_RECIPE_QUIET=1` overrides this back to the buffered path (see `quiet_requested`).
     pub(crate) fn with_streamed_progress(mut self) -> Self {
         self.stream_progress = true;
@@ -3007,7 +2975,7 @@ impl<'a> RecipeCheckRunner<'a> {
     }
 
     /// This runner's private per-invocation scratch directory, freshly created by
-    /// `setup()` under the ladder work dir (NOT world-writable `/tmp`). The qemu
+    /// `setup()` under the ladder work dir (NOT world-writable `/tmp`). The td-vmm
     /// boot tool places its console/diagnostic capture here so those files live on
     /// a private, non-shared path — no cross-user symlink pre-planting is possible.
     pub(crate) fn scratch_dir(&self) -> &Path {
@@ -4426,7 +4394,7 @@ impl<'a> RecipeCheckRunner<'a> {
     /// key that held it would miss on every change to a crate the closure
     /// never reads, which is the case the memo exists for.
     ///
-    /// What the key does not hold is the host: its qemu, its kernel, the
+    /// What the key does not hold is the host: its KVM support, its kernel, the
     /// toolchain that built the evaluator. A check that passed under one and
     /// would fail under another is answered from the memo until
     /// `TD_CHECK_FULL=1` or `clear-store`; the build-run memo makes the same
@@ -6124,8 +6092,8 @@ fn ensure_targets_provenance(targets: &[&str]) -> Result<(), String> {
 /// Fetch missing declared inputs before the ladder lock — the prep an operator
 /// would otherwise be told to run by hand.
 ///
-/// What keeps this off every gate is that no gate invokes `run`/`qemu-boot*` at
-/// all: they need a host qemu and a terminal the sandbox does not have, which is
+/// What keeps this off every gate is that no gate invokes `run`/`native-boot*` at
+/// all: they need KVM and a terminal the sandbox does not have, which is
 /// why they are commands and not checks. The stdin condition is a second belt —
 /// nothing nulls stdin for a gate subprocess, so a future gate shelling out to
 /// one of these from an operator's terminal would still warm; it would also be a
@@ -6518,7 +6486,7 @@ fn with_seed_reset_hint(err: String, lw: &Path) -> String {
 }
 
 /// Whether the human-facing live progress stream is suppressed. `TD_RECIPE_QUIET=1`
-/// reverts `run`/`build-run`/`qemu-boot*` to the buffered path: stdout is captured and
+/// reverts `run`/`build-run`/`native-boot*` to the buffered path: stdout is captured and
 /// flushed on completion, stderr is captured to the err-file and surfaced on failure (the
 /// error tail) — neither is tee'd live as the ladder climbs.
 fn quiet_requested() -> bool {
@@ -6866,7 +6834,7 @@ mod tests {
             (
                 "native-admin-update",
                 &["td-vmm".into(), "--public".into()][..],
-                crate::checks::qemu_boot::update::admin::public::USAGE,
+                crate::checks::native_boot::update::admin::public::USAGE,
             ),
             (
                 "native-admin-update",
@@ -6879,14 +6847,14 @@ mod tests {
                 "usage: native-boot-system TD-VMM",
             ),
             (
-                "qemu-install-system",
-                &["invalid".into()][..],
-                "usage: qemu-install-system [system-x86-64]",
+                "native-install-system",
+                &["td-vmm".into(), "invalid".into()][..],
+                "usage: native-install-system TD-VMM",
             ),
             (
                 "native-remote-desktop",
                 &[][..],
-                "usage: native-remote-desktop TD-VMM",
+                "usage: native-remote-desktop TD-VMM [/absolute/path/to/td-desktop]",
             ),
             (
                 "unknown",
@@ -6894,17 +6862,13 @@ mod tests {
                 "unknown native integration fixture",
             ),
             (
-                "qemu-remote-desktop",
-                &["relative".into()][..],
-                "usage: qemu-remote-desktop [/absolute/path/to/td-desktop]",
+                "native-remote-desktop",
+                &["td-vmm".into(), "relative".into()][..],
+                "usage: native-remote-desktop TD-VMM [/absolute/path/to/td-desktop]",
             ),
         ] {
             let run = |admission: &allocation::Alloc| {
-                if command == "qemu-remote-desktop" {
-                    qemu_remote_desktop_cli(admission, args).unwrap_err()
-                } else {
-                    native_boot_cli(admission, command, args).unwrap_err()
-                }
+                native_boot_cli(admission, command, args).unwrap_err()
             };
             assert!(run(&allocation::Alloc::new(0)).is_empty());
             assert_eq!(run(&allocation::Alloc::new(1)), expected);
@@ -9139,24 +9103,24 @@ chmod 755 '{}'
     #[test]
     fn reapable_scratch_takes_any_per_run_name_whatever_its_prefix() {
         // Every `scratch_name` prefix in use is eligible by name, not just the ones someone
-        // remembered to list: `qemu-install-*` was missing from such a list and every
+        // remembered to list: `native-install-*` was missing from such a list and every
         // install's tree, disk image included, leaked.
         for name in [
             "build-oyacc-4059",
             "check-make-test-1-12345",
-            "qemu-boot-linux-x86-64-22760",
+            "native-boot-linux-x86-64-22760",
             "run-system-x86-64-31820",
-            "qemu-install-system-system-x86-64-127470",
-            "qemu-install-encrypted-system-x86-64-31642",
-            "qemu-secret-system-system-secret-vm-test-8",
-            "qemu-boot-native-login-system-10",
+            "native-install-system-system-x86-64-127470",
+            "native-install-encrypted-system-x86-64-31642",
+            "native-secret-system-system-secret-vm-test-8",
+            "vm-boot-native-login-system-10",
             "warm-codex-4243",
             "vm-template-system-x86-64-77",
             "gc-store-901",
-            "oracle-memo-qemu-boot-live-55",
+            "oracle-memo-native-boot-live-55",
             "verify-store-902",
-            "qemu-secret-linux-x86-64-td-secret-vm-test-9",
-            "qemu-boot-live-system-x86-64-56",
+            "native-secret-linux-x86-64-td-secret-vm-test-9",
+            "native-boot-live-system-x86-64-56",
             "build-iso-system-x86-64-78",
             "application-closure-firefox-79",
             // A claim-disambiguated one, which two same-pid runs in different pid
@@ -9197,15 +9161,15 @@ chmod 755 '{}'
         let scratch_root = lw.join("scratch");
 
         let abandoned = [
-            "qemu-install-system-system-x86-64-999997",
-            "qemu-install-encrypted-system-x86-64-999996",
+            "native-install-system-system-x86-64-999997",
+            "native-install-encrypted-system-x86-64-999996",
             "warm-codex-999995",
             "check-make-test-1-999994",
         ];
         for name in abandoned {
             abandoned_scratch(&scratch_root, name);
         }
-        let live = "qemu-install-system-system-x86-64-999993";
+        let live = "native-install-system-system-x86-64-999993";
         let held = claim_scratch(&scratch_root, live).unwrap().1;
         fs::create_dir_all(scratch_root.join(live)).unwrap();
         let foreign = "gcc-14";
@@ -10431,7 +10395,7 @@ chmod 755 '{}'
             "recipes/locks/no-such/Cargo.lock",
             "recipes/src/recipes/no-such.mk",
             // What the evaluator's own code reads, beside a recipe: the
-            // fixture the qemu secret path mounts, the font recipes catalog
+            // fixture the td-vmm secret path mounts, the font recipes catalog
             // re-exports.
             "recipes/src/fixtures/secret_vm.rs",
             "recipes/src/recipes/jetbrains-mono-nerd-font.rs",
@@ -11138,7 +11102,7 @@ chmod 755 '{}'
             "vm_template",
             "provisioned_account",
             "publish",
-            "qemu_boot",
+            "native_boot",
             "release_source",
             "run",
         ];
@@ -11238,7 +11202,6 @@ chmod 755 '{}'
             "vm_template_cli",
             "parse_template_args",
             "native_boot_cli",
-            "qemu_remote_desktop_cli",
             "record_eventlog_cli",
             "run_cli",
             "test_iso_cli",
@@ -11316,7 +11279,7 @@ chmod 755 '{}'
             .map(|(l, _)| l.trim().to_string())
             .collect();
         let direct = [
-            "checks::qemu_boot::update::run_cli",
+            "checks::native_boot::update::run_cli",
             "publish::cli",
             "publish::build_cli",
         ];
@@ -11344,11 +11307,7 @@ chmod 755 '{}'
             .filter(|(_, _, found)| !found.is_empty())
             .map(|(f, _, _)| f.clone())
             .collect();
-        // The compatibility CLI delegates to native_desktop_cli. Both are
-        // host-only entry points, but only the latter reaches the harness.
-        let mut direct_callers = expected.clone();
-        assert!(direct_callers.remove("qemu_remote_desktop_cli"));
-        assert_eq!(callers, direct_callers);
+        assert_eq!(callers, expected);
         let hosts = &expected;
         for (caller, line, _) in &lines {
             if item_fn(line).is_some() {
@@ -11430,13 +11389,12 @@ chmod 755 '{}'
             ("run_cli", "require_native_kvm("),
             ("test_iso_cli", "require_native_kvm("),
             ("native_desktop_cli", "require_native_kvm("),
-            ("qemu_remote_desktop_cli", "native_desktop_cli("),
             ("native_boot_cli", "native_fixture("),
             ("record_eventlog_cli", "native_fixture("),
         ];
         for declaration in text.split("\npub fn ").skip(1) {
             let (name, _) = declaration.split_once('(').unwrap();
-            if ["native_", "qemu_", "record_eventlog_"]
+            if ["native_", "record_eventlog_"]
                 .iter()
                 .any(|prefix| name.starts_with(prefix))
             {

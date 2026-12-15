@@ -9129,7 +9129,7 @@ fn dispatch(args: Vec<String>) -> ExitCode {
         }
         Some("check-host-serve") => check_host::serve_cli(args.get(2..).unwrap_or(&[])),
         Some("check-host-stop") if args.len() == 2 => check_host::stop_cli(),
-        // main-integration run|status — the qemu oracles on main after
+        // main-integration run|status — the td-vmm oracles on main after
         // landings, which no branch's ready runs. See
         // builder/src/main_integration.rs.
         Some("native-boot") => native_tests::native_boot(&admission, args.get(2..).unwrap_or(&[])),

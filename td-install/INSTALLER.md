@@ -1585,7 +1585,7 @@ installation") and opens the consent channel, so an execute td-authd answers
 with consent installs. Tests drive the core's two ends with fakes and the
 execution on a regular-file disk; `native-install-system` drives the service
 itself as root in a guest, as both of its peers, onto a disposable disk it
-then boots (td-install-qemu-test/DESIGN.md), and `native-install-encrypted`
+then boots (td-install-vm-test/DESIGN.md), and `native-install-encrypted`
 drives it under td's TPM with a display and keyboard, typing the
 recovery key back, and without either probe's device (ENCRYPTION.md
 "Acceptance evidence"). The service holds the source
@@ -2091,7 +2091,7 @@ recovery and has no in-system UI. The saved account and hostname
 activate at boot. The installer sets them up; a user-facing recovery
 flow remains to be implemented, and no root path exists for it: root has
 no login (`applications/privilege-separation.md#elevation`). The QEMU
-installer selects `td-qemu-installed`, checks its saved bytes alongside
+installer selects `td-vm-installed`, checks its saved bytes alongside
 timezone state, and requires activation on both full-system cold boots
 and the additional application-evidence boot. Unit tests retain the same
 saved inode and bytes across a changed deployment default.

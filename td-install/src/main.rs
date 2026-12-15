@@ -7980,7 +7980,7 @@ mod tests {
 
         // The update CHANNEL, empty and 0755. `td-boot update` treats a missing
         // channel as a configuration fault rather than as nothing to do, so a
-        // machine installed without one fails every timer tick — and the qemu
+        // machine installed without one fails every timer tick — and the td-vmm
         // harness stages its own, so no oracle would ever show it. Asserted on
         // the staging tree because that is what `--rootdir` reads, and empty
         // directories do survive into the image.

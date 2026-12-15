@@ -65,9 +65,9 @@ the boot oracle's.
 The boot oracle, `td-recipe-eval native-boot-encrypted
 /absolute/path/to/td-vmm`, is the integration tier's step after
 `native-install-encrypted`. Its legs are the device-bound requirements
-above, except the no-TPM disclosure, which `qemu-boot-live` proves by
+above, except the no-TPM disclosure, which `native-boot-live` proves by
 installing (`native-install-encrypted`'s no-TPM leg reviews and
-withdraws); `qemu-boot-live`, which attaches no TPM, also keeps proving
+withdraws); `native-boot-live`, which attaches no TPM, also keeps proving
 the live selector's skip. A fresh TPM state file, which td-vmm
 manufactures as a new TPM, stands in for a cleared or different TPM: a
 cleared TPM's new storage primary seed has the same effect on these
@@ -204,7 +204,7 @@ that each argument list is spelled exactly, that a child gets no
 environment, and that no key appears in argv.
 
 The evidence for "Keyboard console" and "Activation" extends both
-oracles. `qemu-boot-live`, which attaches no TPM, keeps proving the live
+oracles. `native-boot-live`, which attaches no TPM, keeps proving the live
 selector's skip, and its review must name unencrypted storage for want
 of a TPM, with the keyboard console found (`disclosure=no-tpm`); its
 consent prompt must show exactly `UNENCRYPTED STORAGE, AUTOMATIC LOGIN`
@@ -244,7 +244,7 @@ zero words, over-long and malformed attributes).
   td-vmm's screen socket, never from a console or an evidence line. Its
   reference glyphs are the ten digits drawn by td-ui's own rasterizer
   (`Face` over the `jetbrains-mono-nerd-font` recipe's face, in the
-  style and cell size the page draws the key in), as `qemu-boot-live`
+  style and cell size the page draws the key in), as `native-boot-live`
   draws the status bar's expected text (`update::BarText`); each
   digit cell must match exactly one of them, the row found by its seven
   hyphen cells at either scale td-setup may draw; the QR code beside it

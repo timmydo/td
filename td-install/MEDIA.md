@@ -277,7 +277,7 @@ The `native-install` diagnostic extends the firmware evidence by
 mounting the ISO read-only in Linux and installing its payload files.
 It exercises every media attachment with the same image and then boots the
 destination with media detached. Its exact bounds and fixture-only device
-conventions are specified in [the fixture design](../td-install-qemu-test/DESIGN.md).
+conventions are specified in [the fixture design](../td-install-vm-test/DESIGN.md).
 
 ## Live boot
 

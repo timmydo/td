@@ -8,7 +8,7 @@ pub(crate) mod provisioned_account;
 pub(crate) mod release_source;
 pub(crate) mod vm_template;
 // VM boot commands own their runner outside the recipe gate.
-pub(crate) mod qemu_boot;
+pub(crate) mod native_boot;
 pub(crate) mod run;
 mod rust_toolchain;
 mod ssh_interop;

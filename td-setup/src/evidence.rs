@@ -1,4 +1,4 @@
-//! The installer's boot evidence for the QEMU oracle that drives it. Only
+//! The installer's boot evidence for the td-vmm oracle that drives it. Only
 //! when the boot's command line carries `td.setup-input=1` does the window
 //! say, on standard error, one line per page state the compositor showed
 //! while the window held the keyboard; the oracle sends its next key only
