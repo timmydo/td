@@ -367,3 +367,8 @@ command approve(ticket bytes(32), epoch bytes(16), result text(64),
     require none approvals where ticket = $ticket else stale;
     insert approvals (ticket, attempt, evidence) values ($ticket, $attempt, $evidence);
 }
+
+query ticket(ticket bytes(32)) for forge {
+    select topic, revision, tip, through, against, result, who from candidates using by_ticket
+    where ticket = $ticket
+}

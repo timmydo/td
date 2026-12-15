@@ -264,3 +264,62 @@ fn approve_one_current_pass_and_recheck_on_retry() {
         .unwrap();
     assert!(String::from_utf8_lossy(&r.stderr).contains("candidate not found"));
 }
+
+#[test]
+#[ignore = "requires host Git"]
+fn inspect_recorded_inputs_after_restart() {
+    for format in ["sha1", "sha256"] {
+        let (mut f, base) = start(format, "candidate");
+        fs::write(f.scratch.join("a"), "file").unwrap();
+        f.git(&["add", "a"]);
+        let first = f.submit("first");
+        let tip = f.submit("second");
+        let pin = format!("4:{tip}");
+        let p = prepare(&f, &pin, &base, &first, "0");
+        f.db.restart();
+        for (cmd, refcmd) in [
+            ("candidate-diff", "landing-diff"),
+            ("candidate-diff-series", "landing-diff-series"),
+            ("candidate-series", "landing-series"),
+            ("candidate-bundle", "landing-bundle"),
+        ] {
+            let mut args = vec![refcmd, "repo", TOPIC, &pin, MAIN, &base, &first];
+            if matches!(refcmd, "landing-series" | "landing-bundle") {
+                args.push(WHO);
+            }
+            if refcmd == "landing-bundle" {
+                args.push(&first);
+            }
+            let expected = f.command(&args).output().unwrap();
+            assert!(expected.status.success() && !expected.stdout.is_empty());
+            let r = f.command(&[cmd, "repo", &p.ticket]).output().unwrap();
+            assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+            assert_eq!(r.stdout, expected.stdout);
+            check_full(&f.db, f.scratch.path(), &[cmd, "repo", &p.ticket]);
+        }
+        let full = prepare(&f, &pin, &base, &tip, "1");
+        let actual = f
+            .command(&["candidate-bundle", "repo", &full.ticket])
+            .output()
+            .unwrap();
+        let expected = f
+            .command(&[
+                "landing-bundle",
+                "repo",
+                TOPIC,
+                &pin,
+                MAIN,
+                &base,
+                &tip,
+                WHO,
+                &tip,
+            ])
+            .output()
+            .unwrap();
+        assert!(actual.status.success() && expected.status.success());
+        assert_eq!(actual.stdout, expected.stdout);
+        f.reject(&["candidate-series", "/dev/null", &full.ticket]);
+        f.reject(&["candidate-bundle", "repo", &p.ticket]);
+        f.reject(&["candidate-diff", "repo", &p.ticket]);
+    }
+}

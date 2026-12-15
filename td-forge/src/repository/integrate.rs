@@ -68,6 +68,17 @@ pub(crate) fn run(
     mut args: impl Iterator<Item = OsString>,
     mut out: impl Write,
 ) -> Result<(), Failure> {
+    if matches!(
+        command,
+        "candidate-bundle" | "candidate-diff" | "candidate-series" | "candidate-diff-series"
+    ) {
+        let (Some(raw), None) = (args.next(), args.next()) else {
+            return Err(Failure::Usage);
+        };
+        let ticket = checks::digest(arg(&raw)?)?;
+        let (ticket, selected) = Ticket::load(admission, path, &ticket)?;
+        return ticket.inspect(admission, selected, command, out);
+    }
     if matches!(command, "approve" | "candidate-status") {
         let ticket = args.next().ok_or(Failure::Usage)?;
         let ticket = checks::digest(arg(&ticket)?)?;
@@ -374,24 +385,28 @@ fn approved(db: &mut Db<'_>, ticket: &[u8; 32]) -> Result<Option<Pass>, Failure>
     Ok(result)
 }
 
+fn eligibility(db: &mut Db<'_>, ticket: &[u8; 32]) -> Result<(u64, [u8; 32], bool), Failure> {
+    let mut key = None;
+    let epoch = db.ready.store_epoch;
+    db.query(
+        "eligibility",
+        &[Arg::Value(Bytes(ticket)), Arg::Value(Bytes(&epoch))],
+        |r| {
+            let Some(Value::Bool(current)) = r.get(2) else {
+                return Err(invalid().into());
+            };
+            key = Some((number(&r, 0)?, bytes::<32>(&r, 1)?, current));
+            Ok(())
+        },
+    )?;
+    key.ok_or(Failure::MissingCandidate)
+}
+
 fn status(path: &Path, ticket: &[u8; 32], mut out: impl Write) -> Result<(), Failure> {
     connect(|db| {
         Objects::open(path, &db.ready.store_id, false)?;
         db.snapshot(|db| {
-            let mut key = None;
-            let epoch = db.ready.store_epoch;
-            db.query(
-                "eligibility",
-                &[Arg::Value(Bytes(ticket)), Arg::Value(Bytes(&epoch))],
-                |r| {
-                    let Some(Value::Bool(current)) = r.get(2) else {
-                        return Err(invalid().into());
-                    };
-                    key = Some((number(&r, 0)?, bytes::<32>(&r, 1)?, current));
-                    Ok(())
-                },
-            )?;
-            let (revision, context, current) = key.ok_or(Failure::MissingCandidate)?;
+            let (revision, context, current) = eligibility(db, ticket)?;
             let mut state = "unchecked";
             let mut attempt = 0;
             let mut digest = None;
@@ -436,4 +451,110 @@ fn status(path: &Path, ticket: &[u8; 32], mut out: impl Write) -> Result<(), Fai
             Ok(out.flush()?)
         })
     })
+}
+
+// Own the selected inputs only for the duration of the operator command.
+// The database snapshot ends before opening pack files.
+struct Selected {
+    objects: Objects,
+    submission: Head,
+    target: Head,
+}
+
+struct Ticket {
+    format: Format,
+    ready: td_db_client::wire::Ready,
+    topic: String,
+    tip: String,
+    through: Id,
+    against: String,
+    result: Id,
+    who: Vec<u8>,
+}
+
+impl Ticket {
+    fn load(
+        admission: &impl Reservations,
+        path: &Path,
+        ticket: &[u8; 32],
+    ) -> Result<(Self, Selected), Failure> {
+        connect(|db| {
+            let objects = Objects::open(path, &db.ready.store_id, false)?;
+            db.snapshot(|db| {
+                let (format, _) = current(db)?;
+                let (_, _, current) = eligibility(db, ticket)?;
+                if !current {
+                    return Err(refs::Error::Stale.into());
+                }
+                let mut result = None;
+                let ready = db.ready;
+                db.query("ticket", &[Arg::Value(Bytes(ticket))], |r| {
+                    let field = |i| {
+                        td_alloc::string_in(admission, text(&r, i)?)
+                            .map_err(|_| Failure::Refs(refs::Error::Allocation))
+                    };
+                    let Some(Bytes(who)) = r.get(6) else {
+                        return Err(invalid().into());
+                    };
+                    result = Some(Self {
+                        ready,
+                        format,
+                        topic: field(0)?,
+                        tip: field(2)?,
+                        through: Id::from_hex(format, text(&r, 3)?).ok_or_else(invalid)?,
+                        against: field(4)?,
+                        result: Id::from_hex(format, text(&r, 5)?).ok_or_else(invalid)?,
+                        who: td_alloc::copy_vec(admission, who)
+                            .map_err(|_| refs::Error::Allocation)?,
+                    });
+                    Ok(())
+                })?;
+                let inputs = result.ok_or_else(invalid)?;
+                let submission =
+                    branch(admission, db, format, &inputs.topic)?.ok_or(Failure::MissingBranch)?;
+                let target = branch(admission, db, format, MAIN)?.ok_or(Failure::MissingBranch)?;
+                Ok((
+                    inputs,
+                    Selected {
+                        objects,
+                        submission,
+                        target,
+                    },
+                ))
+            })
+        })
+    }
+
+    fn pair(&self, selected: Selected) -> Result<Pair<'_>, Failure> {
+        let format = self.format;
+        Ok(Pair {
+            ready: self.ready,
+            tip: checked_tip(format, &self.topic, &self.tip, &selected.submission)?,
+            onto: checked_tip(format, MAIN, &self.against, &selected.target)?,
+            objects: selected.objects,
+            submission: selected.submission,
+            target: selected.target,
+        })
+    }
+
+    fn inspect(
+        &self,
+        admission: &impl Reservations,
+        selected: Selected,
+        command: &str,
+        out: impl Write,
+    ) -> Result<(), Failure> {
+        let pair = self.pair(selected)?;
+        let last = self.through;
+        let expected = self.result;
+        let who = td_git::object::Committer::parse(&self.who).ok_or_else(invalid)?;
+        let mode = match command {
+            "candidate-diff" => Landing::Diff,
+            "candidate-diff-series" => Landing::Series,
+            "candidate-bundle" => Landing::Bundle(who, expected),
+            "candidate-series" => Landing::Commits(who, Some(expected)),
+            _ => return Err(Failure::Usage),
+        };
+        render(admission, &pair, last, mode, out)
+    }
 }

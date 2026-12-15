@@ -788,7 +788,7 @@ impl From<td_git::pack::ReplayError> for Failure {
 }
 
 pub(super) enum Landing<'a> {
-    Commits(td_git::object::Committer<'a>),
+    Commits(td_git::object::Committer<'a>, Option<Id>),
     Bundle(td_git::object::Committer<'a>, Id),
     Trees,
     Diff,
@@ -801,13 +801,23 @@ pub(super) fn landing(
     target: (&str, &str),
     through: &str,
     mode: Landing<'_>,
-    mut out: impl Write,
+    out: impl Write,
 ) -> Result<(), Failure> {
     let last = pin.parse_id(through)?;
+    let pair = select_pair(admission, path, (pin.name, pin.tip), target, Some(&pin))?;
+    render(admission, &pair, last, mode, out)
+}
+
+fn render(
+    admission: &impl Reservations,
+    pair: &Pair<'_>,
+    last: Id,
+    mode: Landing<'_>,
+    mut out: impl Write,
+) -> Result<(), Failure> {
     let mut commits = Vec::new();
     let mut steps = Vec::new();
     let mut bytes = Vec::new();
-    let pair = select_pair(admission, path, (pin.name, pin.tip), target, Some(&pin))?;
     if let Some(i) = pair.candidate_suffix(&mode, last) {
         // Release both indexes and their packs before assembling a suffix.
         let base = pair.inspect(admission, |topic, onto| Ok(topic.review_base(onto)?))?;
@@ -821,7 +831,7 @@ pub(super) fn landing(
     }
     pair.inspect(admission, |topic, onto| {
         match mode {
-            Landing::Commits(who) => timed("landing-series", || {
+            Landing::Commits(who, _) => timed("landing-series", || {
                 topic.landing_series(onto, last, who, &mut commits)
             }),
             Landing::Bundle(who, expected) => timed("landing-bundle", || {
@@ -837,6 +847,11 @@ pub(super) fn landing(
         }?;
         Ok(())
     })?;
+    if let Landing::Commits(_, Some(expected)) = mode {
+        if commits.last().map(|v| v.id) != Some(expected) {
+            return Err(Failure::CandidateMismatch);
+        }
+    }
     for (id, tree) in steps {
         writeln!(out, "{id} {tree}")?;
     }

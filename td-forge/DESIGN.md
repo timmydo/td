@@ -777,6 +777,15 @@ selection after a clean replay. Rotating policy, restoring a backup,
 selecting a different prefix or pushing a new revision requires fresh
 evidence. Reuse of a check never carries over approval.
 
+For a current preparation use `candidate-diff REPO TICKET`,
+`candidate-diff-series REPO TICKET`, `candidate-series REPO TICKET`
+and `candidate-bundle REPO TICKET`. These use the corresponding
+landing formats. Read the selection, committer and pins from the
+ticket. Require the active inputs and recompute the result ID before
+exporting commits or a bundle. Review and check work can proceed
+without approval. Each view is advisory and can become stale after
+selection. Always discard incomplete output on failure.
+
 ### Operator check results
 
 Use an inbox pin `REV:TIP` and a CONTEXT per check or suite. CONTEXT
