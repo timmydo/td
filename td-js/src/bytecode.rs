@@ -31,6 +31,10 @@ pub const REG_NEW_TARGET: u32 = 2;
 /// The first parameter's register.
 pub const REG_PARAMS: u32 = 3;
 
+/// For Call, Eval and New, gather the arguments from the dense array
+/// in the new.target slot before entering the callee.
+pub const SPREAD_ARGS: u32 = u32::MAX;
+
 /// What an operand names, which the validator checks it against.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Operand {
@@ -180,6 +184,7 @@ opcodes! {
     /// object, key, function.
     DefineGetter = [Reg, Reg, Reg],
     DefineSetter = [Reg, Reg, Reg],
+    CopyProps = [Reg, Reg],
     /// A literal's `__proto__: value` (§13.2.5.5).
     SetProtoLiteral = [Reg, Reg],
     GetProp = [Reg, Reg, Name],

@@ -44,7 +44,8 @@ fn array_literals() {
         expr("[[a], [b, [c]]]"),
         "(array (array a) (array b (array c)))"
     );
-    assert_eq!(err("[...a]"), K::NotSupported(Feature::Spread));
+    assert_eq!(expr("[...a]"), "(array (... a))");
+    assert_eq!(err("[...]"), K::Unexpected);
     assert_eq!(err("[a"), K::UnexpectedEnd);
     assert_eq!(err("[a b]"), K::Unexpected);
 }
@@ -93,7 +94,13 @@ fn object_literals() {
     assert_eq!(err("({'a'})"), K::Unexpected);
     assert_eq!(err("({a b})"), K::Unexpected);
     assert_eq!(err("({,})"), K::Unexpected);
-    assert_eq!(err("({...a})"), K::NotSupported(Feature::Spread));
+    assert_eq!(expr("({...a})"), "(paren (object (... a)))");
+    assert_eq!(err("({...})"), K::Unexpected);
+    assert_eq!(err("({...a:1})"), K::Unexpected);
+    assert_eq!(
+        err("({__proto__:null,...a,__proto__:null})"),
+        K::DuplicateProto
+    );
     assert_eq!(err("({*g() {}})"), K::NotSupported(Feature::Generators));
     assert_eq!(err("({async m() {}})"), K::NotSupported(Feature::Async));
     assert_eq!(err("({#a: 1})"), K::NotSupported(Feature::Classes));
@@ -158,7 +165,8 @@ fn member_call_and_new() {
     // A tagged template keeps an escape with no template value
     // (§13.2.8.6).
     assert_eq!(expr("tag`\\unicode`"), "(tag tag (template <invalid>))");
-    assert_eq!(err("f(...a)"), K::NotSupported(Feature::Spread));
+    assert_eq!(expr("f(...a)"), "(call f (... a))");
+    assert_eq!(err("f(...a,,)"), K::Unexpected);
     assert_eq!(err("f(a,,)"), K::Unexpected);
     assert_eq!(err("a.#b"), K::NotSupported(Feature::Classes));
     assert_eq!(err("a.1"), K::Unexpected);

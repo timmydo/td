@@ -1300,6 +1300,33 @@ impl Engine {
         Ok(Entered::Frame)
     }
 
+    fn spread_arguments(&mut self, host: &mut dyn Host, call: u32, direct_eval: bool) -> X<u32> {
+        let staging = off(call, REG_NEW_TARGET)?;
+        let array = self.abs(staging)?.object().ok_or_else(fault)?;
+        let len = self.elements_len(array)?;
+        if len as usize > MAX_ARGUMENTS {
+            self.set_abs(staging, Value::UNDEFINED)?;
+            return Err(self.throw(
+                ErrorKind::Range,
+                &[Piece::S("too many arguments in function call")],
+            ));
+        }
+        // All arguments have been evaluated. Direct eval reads only the first.
+        let len = if direct_eval { len.min(1) } else { len };
+        let start = off(call, REG_PARAMS)?;
+        self.grow_registers(start, len)?;
+        for i in 0..len {
+            self.charge(host, 1)?;
+            let value = self.element(array, i)?;
+            if value == Value::HOLE {
+                return Err(fault());
+            }
+            self.set_abs(off(start, i)?, value)?;
+        }
+        self.set_abs(staging, Value::UNDEFINED)?;
+        Ok(len)
+    }
+
     /// `Function.prototype.apply(thisArg, argArray)` (§20.2.3.1) in the
     /// registers from `base`: the target, `this` and the arguments
     /// CreateListFromArrayLike (§7.3.18) makes of `argArray`. Gives the
@@ -1650,6 +1677,7 @@ impl Engine {
             Op::Call
             | Op::Eval
             | Op::New
+            | Op::CopyProps
             | Op::IterStart
             | Op::IterStep
             | Op::IterSkip
@@ -1889,6 +1917,10 @@ impl Engine {
                 };
                 self.array_append(arr, v)?;
             }
+            Op::CopyProps => {
+                let dst = self.reg(base, a(0)?)?.object().ok_or_else(fault)?;
+                self.copy_properties(host, dst, self.reg(base, a(1)?)?, false)?;
+            }
             Op::DefineField => {
                 let o = self.reg(base, a(0)?)?;
                 let key = code.consts.get(a(1)? as usize).copied().ok_or_else(fault)?;
@@ -1975,17 +2007,25 @@ impl Engine {
             Op::Call | Op::Eval | Op::New => {
                 let ret = base.checked_add(a(0)?).ok_or_else(fault)?;
                 let call = base.checked_add(a(1)?).ok_or_else(fault)?;
-                if op == Op::Eval && self.is_native(self.abs(call)?, natives::Native::Eval)? {
-                    let input = if a(2)? == 0 {
+                let direct_eval =
+                    op == Op::Eval && self.is_native(self.abs(call)?, natives::Native::Eval)?;
+                let argc = if a(2)? == crate::bytecode::SPREAD_ARGS {
+                    self.spread_arguments(host, call, direct_eval)?
+                } else {
+                    a(2)?
+                };
+                if direct_eval {
+                    let input = if argc == 0 {
                         Value::UNDEFINED
                     } else {
                         self.abs(off(call, REG_PARAMS)?)?
                     };
                     let value = self.perform_eval(host, input, true)?;
+                    self.fit_registers(off(base, code.nregs)?)?;
                     self.set_abs(ret, value)?;
                     return Ok(Flow::Next);
                 }
-                return Ok(match self.enter(host, call, a(2)?, ret, op == Op::New)? {
+                return Ok(match self.enter(host, call, argc, ret, op == Op::New)? {
                     Entered::Frame => Flow::Frame,
                     Entered::Value(v) => {
                         // A built-in reached through `apply` or a bound

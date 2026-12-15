@@ -1119,3 +1119,22 @@ fn formal_parameters() {
         ("function f(a,b,...c){print(b,c.length,arguments.length)} for(let n=0;n<2;n++) { f(1) }", "undefined 0 1\nundefined 0 1\n"),
     ]);
 }
+
+// §13.2.4, §13.2.5, §13.3.8. Spread consumes iterators in position.
+// CopyDataProperties creates data properties, including symbols.
+#[test]
+fn spread_expressions() {
+    let overflow = run("try{print(...new Array(65537))}catch(e){print(e.name)}print(...[42])");
+    assert_eq!(overflow.outcome, Outcome::Normal);
+    assert_eq!(overflow.out, "RangeError\n42\n");
+    cases(&[
+        ("print(eval(...[]));function f(eval){print(eval(...[2,3]))} f((a,b)=>a+b)", "undefined\n5\n"),
+        ("var a=[,...'A😀',...[1,,3],];print(a,a.length,0 in a,4 in a)",",A,😀,1,,3 6 false true\n"),
+        ("let k=Symbol();let a={get x(){delete this.y;return 1},y:2,[k]:8,['__proto__']:9};let b={set x(v){print('bad')},...null,...a,...'hi'};print(b.x,b.y,b[k],b.__proto__,b[1])","1 undefined 8 9 i\n"),
+        ("let o={x:4,f(...args){return this.x+args.length}};print(o.f(0,...'ab',...[]),o['f']?.(...[1]));print(o.absent?.(...null))","7 5\nundefined\n"),
+        ("function C(a,b){this.n=a+b} print(new C(...[3,4]).n);function f(){let a=7;return eval(...['a',0])} print(f())","7\n7\n"),
+        ("let v={[Symbol.iterator](){print(1);return {next(){print(2);return {done:true}}}}};function g(){print(3);return 4} print(...v,g(),...[5])","1\n2\n3\n4 5\n"),
+        ("let a=new Array(3000);a[2999]=7; function f(x,...tail){print(x,tail.length,tail[tail.length-1])}f(9,...a)","9 3000 7\n"),
+        ("try{print(...{})}catch(e){print(e.name)};try{new Array(...null)}catch(e){print(e.name)}","TypeError\nTypeError\n"),
+    ]);
+}

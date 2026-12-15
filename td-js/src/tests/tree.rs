@@ -580,6 +580,10 @@ fn expr(p: &Parsed, id: NodeId, out: &mut String) {
                 if i > 0 {
                     out.push_str(", ");
                 }
+                if matches!(kind(p, prop), Kind::Spread { .. }) {
+                    expr(p, prop, out);
+                    continue;
+                }
                 let Kind::Property {
                     kind: pk,
                     key: k,

@@ -422,6 +422,9 @@ pub(crate) enum Frame {
         start: u32,
         base: u32,
     },
+    ObjectSpread {
+        o: ObjectState,
+    },
     PropKey {
         o: ObjectState,
         start: u32,
@@ -591,6 +594,7 @@ impl Frame {
                 | Frame::Index { .. }
                 | Frame::Paren { .. }
                 | Frame::Array { .. }
+                | Frame::ObjectSpread { .. }
                 | Frame::PropKey { .. }
                 | Frame::PropValue { .. }
                 | Frame::Template { .. }
@@ -940,6 +944,10 @@ impl Parser<'_, '_> {
                 } else {
                     Err(self.unexpected(&t))
                 }
+            }
+            Frame::ObjectSpread { o } => {
+                self.s.stack.try_push(value)?;
+                self.object_after(o, None)
             }
             Frame::PropKey { o, start, kind } => {
                 self.expect(Punct::RBracket, DIV)?;
@@ -1822,6 +1830,17 @@ impl Parser<'_, '_> {
         Ok(())
     }
 
+    fn spread_or_assignment(&mut self, no_in: bool) -> R<Step> {
+        let t = self.peek(REGEXP)?;
+        if is_punct(&t, Punct::Ellipsis) {
+            self.bump();
+            self.push_frame(Frame::Spread {
+                start: t.span.start,
+            })?;
+        }
+        Ok(Step::Start(Want::Assign { no_in }))
+    }
+
     fn cover_item(&mut self, no_in: bool) -> R<Step> {
         let t = self.peek(REGEXP)?;
         if is_punct(&t, Punct::Ellipsis) {
@@ -2127,12 +2146,9 @@ impl Parser<'_, '_> {
                     let hole = self.node(Kind::Hole, t.span)?;
                     self.s.stack.try_push(hole)?;
                 }
-                TokenKind::Punct(Punct::Ellipsis) => {
-                    return Err(Self::not_supported(Feature::Spread, t.span))
-                }
                 _ => {
                     self.push_frame(Frame::Array { start, base })?;
-                    return Ok(Step::Start(Want::Assign { no_in: false }));
+                    return self.spread_or_assignment(false);
                 }
             }
         }
@@ -2178,7 +2194,10 @@ impl Parser<'_, '_> {
     fn object_property(&mut self, o: ObjectState, t: &Token) -> R<Option<Step>> {
         let start = t.span.start;
         match t.kind {
-            TokenKind::Punct(Punct::Ellipsis) => Err(Self::not_supported(Feature::Spread, t.span)),
+            TokenKind::Punct(Punct::Ellipsis) => {
+                self.push_frame(Frame::ObjectSpread { o })?;
+                self.spread_or_assignment(false).map(Some)
+            }
             TokenKind::Punct(Punct::Star) => Err(Self::not_supported(Feature::Generators, t.span)),
             TokenKind::Name {
                 word: Some(w @ (Word::Get | Word::Set | Word::Async)),
@@ -2558,11 +2577,8 @@ impl Parser<'_, '_> {
             self.call_finish(s, base, call)?;
             return Ok(None);
         }
-        if is_punct(&t, Punct::Ellipsis) {
-            return Err(Self::not_supported(Feature::Spread, t.span));
-        }
         self.push_frame(Frame::Args { s: *s, base, call })?;
-        Ok(Some(Step::Start(Want::Assign { no_in: false })))
+        self.spread_or_assignment(false).map(Some)
     }
 
     fn resume_args(&mut self, mut s: Suffix, base: u32, call: CallKind, value: NodeId) -> R<Step> {
@@ -2571,9 +2587,6 @@ impl Parser<'_, '_> {
         let end = if is_punct(&t, Punct::Comma) {
             self.bump();
             let next = self.peek(REGEXP)?;
-            if is_punct(&next, Punct::Ellipsis) {
-                return Err(Self::not_supported(Feature::Spread, next.span));
-            }
             is_punct(&next, Punct::RParen)
         } else if is_punct(&t, Punct::RParen) {
             true
@@ -2582,7 +2595,7 @@ impl Parser<'_, '_> {
         };
         if !end {
             self.push_frame(Frame::Args { s, base, call })?;
-            return Ok(Step::Start(Want::Assign { no_in: false }));
+            return self.spread_or_assignment(false);
         }
         self.bump();
         self.call_finish(&mut s, base, call)?;

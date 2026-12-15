@@ -228,7 +228,13 @@ fn validate(program: &Program, index: usize, budget: &Budget) -> V<()> {
                     Op::Call | Op::Eval | Op::New => {
                         let base = operand(ops, pc, 1).ok_or(Invalid::Truncated(pc32))?;
                         base.checked_add(3)
-                            .and_then(|b| b.checked_add(v))
+                            .and_then(|b| {
+                                b.checked_add(if v == crate::bytecode::SPREAD_ARGS {
+                                    0
+                                } else {
+                                    v
+                                })
+                            })
                             .is_some_and(|end| end <= nregs)
                     }
                     Op::DeclLex | Op::BindContext => v <= 1,

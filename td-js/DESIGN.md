@@ -163,7 +163,8 @@ body, and methods, getters and setters in object literals, each with
 identifier parameters, defaults and rest parameters, and a trailing
 comma where allowed; `var`,
 `let` and `const`; template literals, tagged or not; array literals
-with holes; object literals with identifier, string, numeric, BigInt
+with holes, spread in arrays and argument lists, object literals with
+spread and identifier, string, numeric, BigInt
 and computed keys and shorthand properties; every operator of §13 at
 its precedence, optional chains and `new.target` among them; and the
 directive prologues that make code strict. Regular expression and
@@ -257,8 +258,7 @@ scopes and `var`s tells whether a `var` came inside a scope.
 To come, each with the stage that parses it, refused until then as
 "not supported yet" with its span (`Feature`): classes, `super` and
 private names; generators; async functions and arrows, and `for
-await`; destructuring patterns and an object literal's `a = b`; spread
-elements and arguments;
+await`; destructuring patterns and an object literal's `a = b`;
 modules, `import()` and `import.meta`; the `with`
 statement in sloppy code; and Annex B's syntax: function declarations
 labelled or as an `if` statement's branch, duplicate function
@@ -779,6 +779,11 @@ eval and constructed functions start at the global environment.
 Assignments in dynamic code save the target's environment depth before
 evaluating the right-hand side. A nested eval can change the names in
 that chain while the active caller retains the same environments.
+Array and argument spread drain the source iterator into a fresh array,
+one step per loop. A call with spread keeps that array in the call's
+new.target slot until the arguments reach their final registers. The
+ordinary argument bound applies. Object spread copies own enumerable
+properties using a key snapshot and rechecks each descriptor before Get.
 The Function constructor parses the parameters separately and checks
 the combined source is a single function covering the entire wrapper.
 All of these calls share the engine's budget, fuel and recursion bound.

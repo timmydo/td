@@ -391,33 +391,49 @@ impl Engine {
             for i in 1..a.argc {
                 e.charge(host, 1)?;
                 let source = e.arg(a, i)?;
-                if source.is_undefined() || source.is_null() {
-                    continue;
-                }
-                let mark = e.heap.registers_len();
-                let from = e.object_of(source)?;
-                e.tpush(from.into())?;
-                let keys = e.own_keys_list(host, from, Keys::All)?;
-                e.tpush(keys.into())?;
-                for j in 0..e.elements_len(keys)? {
-                    e.charge(host, 1)?;
-                    let key = Engine::key_from_list(e.element(keys, j)?)?;
-                    let enumerable = match e.own(from, key)? {
-                        Own::None => false,
-                        Own::Data(_, attrs) | Own::Accessor(_, _, attrs) => {
-                            attrs.has(Attrs::ENUMERABLE)
-                        }
-                    };
-                    if enumerable {
-                        let v = e.get(host, from.into(), key)?;
-                        let at = e.tpush(v)?;
-                        e.set(host, to.into(), key, v, true)?;
-                        e.trunc(at);
-                    }
-                }
-                e.trunc(mark);
+                e.copy_properties(host, to, source, true)?;
             }
             Ok(to.into())
+        })
+    }
+
+    // Object.assign uses Set. Object spread creates own data properties.
+    pub(crate) fn copy_properties(
+        &mut self,
+        host: &mut dyn Host,
+        to: ObjRef,
+        source: Value,
+        assign: bool,
+    ) -> X<()> {
+        if source.is_undefined() || source.is_null() {
+            return Ok(());
+        }
+        self.rooted(|e| {
+            let from = e.object_of(source)?;
+            e.tpush(from.into())?;
+            let keys = e.own_keys_list(host, from, Keys::All)?;
+            e.tpush(keys.into())?;
+            for j in 0..e.elements_len(keys)? {
+                e.charge(host, 1)?;
+                let key = Engine::key_from_list(e.element(keys, j)?)?;
+                let enumerable = match e.own(from, key)? {
+                    Own::None => false,
+                    Own::Data(_, attrs) | Own::Accessor(_, _, attrs) => {
+                        attrs.has(Attrs::ENUMERABLE)
+                    }
+                };
+                if enumerable {
+                    let v = e.get(host, from.into(), key)?;
+                    let at = e.tpush(v)?;
+                    if assign {
+                        e.set(host, to.into(), key, v, true)?;
+                    } else if !e.define_data(host, to.into(), key, v)? {
+                        return Err(e.redefine_error(key));
+                    }
+                    e.trunc(at);
+                }
+            }
+            Ok(())
         })
     }
 

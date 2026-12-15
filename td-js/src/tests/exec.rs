@@ -619,6 +619,24 @@ fn validate(p: &Program) -> Result<(), Invalid> {
     validate_program(p, &budget)
 }
 
+#[test]
+fn validator_checks_spread() {
+    for (op, index) in [(Op::Call, 1), (Op::CopyProps, 0), (Op::CopyProps, 1)] {
+        let (_b, _e, mut p) = fresh("f(...[{...x}])");
+        let unit = &mut p.units[0];
+        let pc = starts(&unit.ops)
+            .into_iter()
+            .find(|&(_, o)| o == op)
+            .unwrap()
+            .0;
+        let last = unit.nregs - if op == Op::Call { 3 } else { 1 };
+        set_operand(&mut unit.ops, pc, index, last);
+        assert_eq!(validate(&p), Ok(()));
+        set_operand(&mut p.units[0].ops, pc, index, last + 1);
+        assert!(matches!(validate(&p), Err(Invalid::Register(_))));
+    }
+}
+
 /// Each rule of "Validation" refuses its breach.
 #[test]
 fn validator_refuses_each_breach() {

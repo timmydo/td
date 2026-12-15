@@ -217,8 +217,18 @@ impl Emitter<'_> {
             W::ArrayElem { expr, dst } => {
                 let base = self.next_reg;
                 let t = self.temp()?;
-                self.add(W::Expr(expr, t))?;
-                self.add_op(Op::ArrayPush, &[dst, t])?;
+                if let Kind::Spread { argument, .. } = kind(self.ast, expr)? {
+                    let it = self.temp()?;
+                    let next = self.temp()?;
+                    let done = self.temp()?;
+                    self.add(W::Expr(argument, t))?;
+                    self.add_op(Op::IterStart, &[it, next, t])?;
+                    self.add_op(Op::LoadFalse, &[done])?;
+                    self.gather(dst, it, next, done, t)?;
+                } else {
+                    self.add(W::Expr(expr, t))?;
+                    self.add_op(Op::ArrayPush, &[dst, t])?;
+                }
                 self.add(W::FreeTo(base))?;
             }
             W::Prop { prop, dst } => self.property(prop, dst)?,
@@ -1248,11 +1258,7 @@ impl Emitter<'_> {
                 };
                 let args = ast.list(arguments);
                 let first = u32::from(site.is_some());
-                let argc = arguments
-                    .len
-                    .checked_add(first)
-                    .ok_or(CompileError::TooLarge)?;
-                let call = self.temps(argc.checked_add(3).ok_or(CompileError::TooLarge)?)?;
+                let (call, argc) = self.call_space(args, first)?;
                 let c = bare(ast, callee)?;
                 match kind(ast, c)? {
                     Kind::Member {
@@ -1294,11 +1300,7 @@ impl Emitter<'_> {
                 if let Some(c) = site {
                     self.add_op(Op::LoadConst, &[call + 3, c])?;
                 }
-                for (i, &a) in args.iter().enumerate() {
-                    let r =
-                        call + 3 + first + u32::try_from(i).map_err(|_| CompileError::TooLarge)?;
-                    self.add(W::Expr(a, r))?;
-                }
+                self.arguments(args, call, argc, first)?;
                 let direct = !optional
                     && site.is_none()
                     && matches!(kind(ast,c)?,Kind::Identifier(atom) if ast.atom(atom).iter().copied().eq("eval".encode_utf16()));
@@ -1307,13 +1309,9 @@ impl Emitter<'_> {
             }
             Kind::New { callee, arguments } => {
                 let args = ast.list(arguments);
-                let argc = u32::try_from(args.len()).map_err(|_| CompileError::TooLarge)?;
-                let call = self.temps(argc.checked_add(3).ok_or(CompileError::TooLarge)?)?;
+                let (call, argc) = self.call_space(args, 0)?;
                 self.add(W::Expr(callee, call))?;
-                for (i, &a) in args.iter().enumerate() {
-                    let r = call + 3 + u32::try_from(i).map_err(|_| CompileError::TooLarge)?;
-                    self.add(W::Expr(a, r))?;
-                }
+                self.arguments(args, call, argc, 0)?;
                 self.add_op(Op::New, &[dst, call, argc])?;
                 self.add(W::FreeTo(base))?;
             }
@@ -1585,8 +1583,58 @@ impl Emitter<'_> {
         Ok(())
     }
 
+    fn call_space(&mut self, args: &[NodeId], first: u32) -> R<(u32, u32)> {
+        if args.iter().any(|&arg| {
+            matches!(
+                self.ast.node(arg).map(|n| n.kind),
+                Some(Kind::Spread { .. })
+            )
+        }) {
+            return Ok((self.temps(3)?, crate::bytecode::SPREAD_ARGS));
+        }
+        let argc = u32::try_from(args.len())
+            .ok()
+            .and_then(|n| n.checked_add(first))
+            .ok_or(CompileError::TooLarge)?;
+        Ok((
+            self.temps(argc.checked_add(3).ok_or(CompileError::TooLarge)?)?,
+            argc,
+        ))
+    }
+    fn arguments(&mut self, args: &[NodeId], call: u32, argc: u32, first: u32) -> R<()> {
+        if argc == crate::bytecode::SPREAD_ARGS {
+            let dst = call + REG_NEW_TARGET;
+            self.add_op(Op::NewArray, &[dst])?;
+            for &expr in args {
+                self.add(W::ArrayElem { expr, dst })?;
+            }
+        } else {
+            for (i, &a) in args.iter().enumerate() {
+                self.add(W::Expr(a, call + 3 + first + i as u32))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn gather(&mut self, dst: u32, it: u32, next: u32, done: u32, t: u32) -> R<()> {
+        let top = self.label()?;
+        let end = self.label()?;
+        self.add(W::Bind(top))?;
+        self.add_op(Op::IterStep, &[t, it, next, done])?;
+        self.add_op(Op::JumpIfTrue, &[done, end])?;
+        self.add_op(Op::ArrayPush, &[dst, t])?;
+        self.add_op(Op::Jump, &[top])?;
+        self.add(W::Bind(end))
+    }
+
     fn property(&mut self, prop: NodeId, dst: u32) -> R<()> {
         let ast = self.ast;
+        if let Kind::Spread { argument, .. } = kind(ast, prop)? {
+            let t = self.temp()?;
+            self.add(W::Expr(argument, t))?;
+            self.add_op(Op::CopyProps, &[dst, t])?;
+            return self.add(W::FreeTo(t));
+        }
         let Kind::Property {
             kind: pk,
             key,
