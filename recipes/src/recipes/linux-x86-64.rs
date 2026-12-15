@@ -495,7 +495,7 @@ fn config_script() -> String {
 // READ-ONLY ROOT (re #549): the config also turns on what the two-stage boot
 // needs to pivot from the initramfs onto a disk-backed, read-only erofs
 // `/td/store` root — the block layer (BLOCK), the PCI bus and virtio-over-PCI
-// transport the `-M pc` qemu machine exposes (PCI, VIRTIO, VIRTIO_PCI), the
+// transport td-vmm exposes (PCI, VIRTIO, VIRTIO_PCI), the
 // virtio block device the erofs image rides (VIRTIO_BLK → /dev/vda), the erofs
 // filesystem itself (EROFS_FS with zstd — matching the `td-builder
 // mkfs-erofs` writer, #548). Writable state is a direct `/var` mount; `/etc`
@@ -514,9 +514,8 @@ fn config_script() -> String {
 // plus an explicit limited-broadcast route — but PACKET is the conventional
 // raw-socket family general net tooling expects, so it is enabled once here). The
 // NIC drivers ride the SAME menuconfig-parent trap the erofs leaves hit (#549):
-// VIRTIO_NET (the qemu user-net `-device virtio-net-pci` NIC) sits under the
-// prompted `menuconfig NETDEVICES`, and E1000 (a real Intel NIC, and qemu's
-// `-device e1000`) sits under `menuconfig ETHERNET` → `config NET_VENDOR_INTEL`.
+// VIRTIO_NET drives td-vmm's PCI NIC under the prompted NETDEVICES menu.
+// The Intel E1000 driver sits under ETHERNET and NET_VENDOR_INTEL.
 // All three parents (NETDEVICES, ETHERNET, NET_VENDOR_INTEL) are forced off by
 // allnoconfig and would drop their leaves under olddefconfig, so they are pinned
 // =y EXPLICITLY alongside the drivers, and the resolved lock re-checks the
@@ -680,8 +679,8 @@ pub fn recipe() -> Recipe {
     //    (PCI / BLOCK are directly selectable, with no menuconfig parent.)
     //
     //    KEXEC (image-based self-boot): the target boots via a two-hop kexec chain —
-    //    a tiny immutable shim kernel+initramfs (loaded by qemu -kernel) mounts the
-    //    persistent volume and kexec_file_load(2)s the selected deployment's
+    //    the selector kernel and initramfs mount the
+    //    persistent volume and call kexec_file_load(2) on the selected deployment's
     //    bzImage+initramfs. Only CONFIG_KEXEC_FILE (the file-based syscall) + the
     //    KEXEC_CORE it selects are used; CONFIG_KEXEC — the legacy segment-based
     //    kexec_load(2) — is pinned OFF and guarded, since nothing here uses it and it
@@ -693,7 +692,7 @@ pub fn recipe() -> Recipe {
     //    needed for kexec itself; dm-crypt below selects CRYPTO separately.
     //    CONFIG_RELOCATABLE=y is REQUIRED: the x86
     //    kexec-bzimage64 loader rejects a non-relocatable image, so a kernel that
-    //    boots fine via `-kernel` still fails via kexec — the classic
+    //    boots directly still fails via kexec — the classic
     //    works-direct/fails-kexec divergence. allnoconfig drops RELOCATABLE despite
     //    its `default y`, so it is set explicitly; enabling it makes RANDOMIZE_BASE
     //    (KASLR, default y) visible, pinned OFF here for a deterministic boot.
@@ -732,22 +731,18 @@ pub fn recipe() -> Recipe {
     //    td-luks performs header and keyslot cryptography in userspace.
     //    No AF_ALG user API is admitted; dm-crypt retains AES-XTS.
     //
-    //    SOFTWARE UI: the first graphical profile writes XRGB8888 through the
-    //    virtio-gpu driver's fbdev client and reads QEMU's PS/2 devices through
-    //    evdev. Every driver is built in because modules remain forbidden.
-    //    VIRTIO_INPUT is the pointer that can reach the edges: QEMU's PS/2 mouse
-    //    reports MOTION, and a host cursor at the last column of the window sends
-    //    a delta the guest accumulates to somewhere short of it — so the right
-    //    and bottom edges are unreachable however far the mouse is pushed. The
-    //    virtio tablet reports a PLACE instead, over a span the compositor asks
-    //    for with EVIOCGABS. It sits under the VIRTIO_MENU parent already pinned
-    //    for the erofs root, and its two dependencies — VIRTIO and INPUT — are
+    //    SOFTWARE UI: simpledrm drives the framebuffer td-vmm passes to
+    //    Linux directly or through the firmware GOP. The guest reads the
+    //    i8042 keyboard and absolute virtio pointer through evdev. The
+    //    compositor gets the coordinate range with EVIOCGABS so the pointer
+    //    reaches the edges of the screen. VIRTIO_INPUT uses VIRTIO_MENU,
+    //    pinned for the erofs root, and its two dependencies — VIRTIO and INPUT — are
     //    both pinned and guarded above, so it needs no new menuconfig parent and
     //    nothing new below it. PS/2 stays on beside it, since a relative device
     //    is still what an ordinary machine has.
-    //    DRM_CLIENT_SELECTION is selected by DRM_VIRTIO_GPU; the explicit pins
-    //    on its fbdev client and default keep /dev/fb0 from depending on a
-    //    Kconfig default. td-compositor drives the card itself and keeps
+    //    DRM_VIRTIO_GPU selects DRM_CLIENT_SELECTION. The fbdev client
+    //    and default pins keep /dev/fb0 available with simpledrm as well
+    //    as native drivers. td-compositor drives the card itself and keeps
     //    /dev/fb0 only as its fallback on a machine without one. The VT/fbcon
     //    console shows until the compositor takes the card and again after it
     //    exits (drm_lastclose); ttyS0 remains /dev/console.
@@ -803,7 +798,7 @@ pub fn recipe() -> Recipe {
     //
     //    AUDIT is compiled in for one test-only use: the physical-input Firefox
     //    audit boot passes audit=1 and asks td-jail's outer filter to log its
-    //    denials. Other direct-kernel QEMU oracles pass audit=0, which prevents
+    //    denials. Other direct-boot tests pass audit=0, which prevents
     //    initialization and even unconditional seccomp-kill printk records.
     //    Firmware defaults omit audit policy: an earlier audit=0 cannot be undone
     //    by a caller's later audit=1, even with CMDLINE_OVERRIDE disabled.
@@ -815,8 +810,8 @@ pub fn recipe() -> Recipe {
     //    workloads a private IPC namespace before executing them.
     // Audio arrives here with td-audio (applications/audio.md#reaching-the-hardware).
     // SOUND/SND/SND_PCM are the core;
-    //    SND_HDA_INTEL and SND_HDA_GENERIC are the codec path that covers both
-    //    QEMU's `-device intel-hda` and ordinary desktop hardware (since 7.2
+    //    SND_VIRTIO drives td-vmm's playback cards. SND_HDA_INTEL and
+    //    SND_HDA_GENERIC cover desktop and laptop codecs (since 7.2
     //    SND_HDA_INTEL depends on PCI itself, not on the SND_PCI menu, which stays
     //    pinned as the menu the other PCI sound drivers sit under), and
     //    SND_ALOOP is the loopback device that lets a test capture what was played
@@ -843,10 +838,9 @@ pub fn recipe() -> Recipe {
     //    SND_HDA_I915; THINKPAD_ACPI selects NVRAM (a root-only /dev/nvram), HWMON
     //    and LEDS; SND_HDA_CODEC_HDMI selects SND_DYNAMIC_MINORS, harmless since
     //    td-audio opens PCMs by name, and defaults in other vendors' HDMI codecs.
-    //    SUSPEND brings PM, PM_SLEEP and ACPI_SLEEP into every kernel, QEMU's
-    //    too: runtime PM is compiled into each driver and /sys/power/state offers
-    //    freeze and mem; td-authd's physical sleep operation writes mem. QEMU binds none of the
-    //    laptop's devices, so /dev/fb0 there stays virtio-gpu's.
+    //    SUSPEND brings PM, PM_SLEEP and ACPI_SLEEP into the shared
+    //    kernel. Runtime PM is compiled into each driver. td-authd writes
+    //    mem to /sys/power/state on machines that offer it.
     //
     //    ThinkPad T14s Gen 4 AMD (Ryzen 7040) drivers arrive the same way
     //    (td-install/INSTALLER.md). It shares thinkpad_acpi, the ACPI
@@ -873,9 +867,8 @@ pub fn recipe() -> Recipe {
     //    IRQ_REMAP, which needs only IOMMU_SUPPORT; with no remapping driver
     //    the kernel would switch such a handover back to xAPIC. AMD_IOMMU is
     //    written so remapping actually runs, keeping x2APIC, and so devices
-    //    are DMA-isolated by the upstream lazy-flush default. Neither QEMU
-    //    machine td boots (pc, q35) has an AMD IOMMU; KVM guests take
-    //    x2APIC from KVM_GUEST (CLOUD GUESTS below), not from this.
+    //    are DMA-isolated by the upstream lazy-flush default. td-vmm exposes
+    //    no AMD IOMMU.
     //
     //    Unasked: X86_AMD_PLATFORM_DEVICE selects COMMON_CLK (with HAVE_CLK
     //    and PM_CLK's def_bool behind it) and PINCTRL; PINCTRL_AMD selects
@@ -942,7 +935,7 @@ pub fn recipe() -> Recipe {
     //
     //    KVM HOST: VIRTUALIZATION is the prompted menu allnoconfig forces
     //    off; KVM with KVM_AMD and KVM_INTEL builds /dev/kvm, so a td
-    //    machine can host QEMU guests at native speed. Desktop sysinit gives
+    //    machine can run guests with td-vmm. Desktop sysinit gives
     //    the primary account's group read/write access to the devtmpfs node.
     //    By default (kvm.enable_virt_at_load) the vendor
     //    modules enable VMX or SVM on every CPU when they load, so a
@@ -1053,17 +1046,16 @@ pub fn recipe() -> Recipe {
     //    HYPERV_VMBUS defaults in HYPERV_KEYBOARD and selects the already
     //    enabled SYSFB; PCI_HYPERV selects PCI_HYPERV_INTERFACE; HYPERV_NET
     //    selects NLS and UCS2_STRING; ENA selects DIMLIB and NET_DEVLINK; GVE
-    //    selects PAGE_POOL. Every other SCSI_LOWLEVEL driver defaults off. So
-    //    QEMU's KVM guests now take kvmclock, x2APIC and paravirtual EOI, and
-    //    register /dev/ptp0; TCG guests and the laptops keep their clocks,
-    //    and each driver binds only its hypervisor's devices, so no other
-    //    device set changes.
+    //    selects PAGE_POOL. Every other SCSI_LOWLEVEL driver defaults off.
+    //    KVM guests use the clock and interrupt features advertised by
+    //    the monitor through CPUID. The cloud drivers bind only where
+    //    their devices are present.
     //
     //    COMPAT_32BIT_TIME has a visible prompt, so allnoconfig turns it off.
     //    It and IA32_EMULATION stay on because td-jail's development syscall
     //    policy admits ordinary i386 code beside x86-64 (applications/jail.md),
     //    and i386 code that issues the 32-bit time syscalls (older libcs, raw
-    //    syscalls) needs COMPAT_32BIT_TIME for its time and futex calls; and the QEMU oracle's seccomp probe runs an
+    //    syscalls) needs COMPAT_32BIT_TIME for its time and futex calls; and the system test's seccomp probe runs an
     //    unconfined i386 syscall before proving td-jail's filter kills one
     //    (UNSAFE.md). td-jail-test runs the same probe on the build host
     //    (TESTING.md, Host kernel).
@@ -1372,15 +1364,15 @@ mod tests {
         ("CONFIG_BINFMT_ELF=y", "BINFMT_ELF off — the kernel could not exec the initramfs userland"),
         ("CONFIG_BINFMT_SCRIPT=y", "BINFMT_SCRIPT off — the kernel could not exec the #! /init script"),
         ("CONFIG_BLK_DEV_INITRD=y", "BLK_DEV_INITRD off — the kernel could not load the initramfs"),
-        ("CONFIG_SERIAL_8250_CONSOLE=y", "8250 serial console off — no ttyS0 boot output for the qemu check"),
+        ("CONFIG_SERIAL_8250_CONSOLE=y", "8250 serial console off — no ttyS0 boot output for the boot tests"),
         ("CONFIG_DEVTMPFS=y", "DEVTMPFS off - init cannot mount /dev, so the userland has no ttyS0/console devices"),
         ("CONFIG_PROC_FS=y", "PROC_FS off - a usable userland (ps/mount/init) needs /proc"),
         ("CONFIG_SYSFS=y", "SYSFS off - a usable userland needs /sys"),
         ("CONFIG_TMPFS=y", "TMPFS off - a usable userland needs writable /var,/tmp,/run mounts"),
         ("CONFIG_BLOCK=y", "BLOCK off - no block layer for the virtio-blk erofs disk"),
-        ("CONFIG_PCI=y", "PCI off - virtio-blk-pci (the -M pc transport) needs the PCI bus"),
+        ("CONFIG_PCI=y", "PCI off - td-vmm’s virtio block transport needs the PCI bus"),
         ("CONFIG_PCI_MSI=y", "PCI_MSI off - target PCI profile selects MSI/MSI-X support"),
-        ("CONFIG_VIRTIO_PCI=y", "VIRTIO_PCI off - no virtio transport on the -M pc PCI bus"),
+        ("CONFIG_VIRTIO_PCI=y", "VIRTIO_PCI off - no virtio transport on the PCI bus"),
         ("CONFIG_VIRTIO_CONSOLE=y", "VIRTIO_CONSOLE off - no td VM bridge"),
         ("CONFIG_VIRTIO_BLK=y", "VIRTIO_BLK off - the erofs disk (/dev/vda) would not appear"),
         ("CONFIG_EROFS_FS_ZIP=y", ""),
@@ -1389,8 +1381,8 @@ mod tests {
         ("CONFIG_PRINTK=y", "PRINTK off — no kernel console output"),
         ("CONFIG_TTY=y", "TTY off — the serial console needs the tty layer"),
         ("CONFIG_UNIX98_PTYS=y", "UNIX98_PTYS off — /dev/ptmx would not exist, so td-term could not allocate a pty and the graphical session would come up with no terminal"),
-        ("CONFIG_KEXEC_FILE=y", "KEXEC_FILE off — the shim boots the selected deployment via kexec_file_load(2)"),
-        ("CONFIG_RELOCATABLE=y", "RELOCATABLE off — a non-relocatable bzImage is rejected by the x86 kexec_file_load loader (boots via -kernel, fails via kexec)"),
+        ("CONFIG_KEXEC_FILE=y", "KEXEC_FILE off — the selector boots the selected deployment via kexec_file_load(2)"),
+        ("CONFIG_RELOCATABLE=y", "RELOCATABLE off — a non-relocatable bzImage is rejected by the x86 kexec_file_load loader (boots directly, fails via kexec)"),
         ("CONFIG_BTRFS_FS=y", "BTRFS_FS off — the persistent volume is one btrfs filesystem (@var plus the loop-mounted EROFS root blobs)"),
         ("CONFIG_MD=y", "MD off — device mapper needs its prompted parent enabled"),
         ("CONFIG_BLK_DEV_DM=y", "BLK_DEV_DM off — encrypted volumes need built-in device mapper"),
@@ -1417,20 +1409,20 @@ mod tests {
         ("CONFIG_PACKET=y", "PACKET off — AF_PACKET raw-socket family unavailable"),
         ("CONFIG_UNIX=y", "UNIX off — AF_UNIX local-socket family unavailable"),
         ("CONFIG_NETDEVICES=y", "NETDEVICES off (menuconfig parent dropped) — no NIC drivers are visible"),
-        ("CONFIG_VIRTIO_NET=y", "VIRTIO_NET off — the qemu user-net virtio NIC would not appear"),
+        ("CONFIG_VIRTIO_NET=y", "VIRTIO_NET off — td-vmm's virtio NIC would not appear"),
         ("CONFIG_E1000=y", "E1000 off (ETHERNET/NET_VENDOR_INTEL menuconfig parents likely dropped) — no real Intel NIC driver"),
         ("CONFIG_INPUT_EVDEV=y", "INPUT_EVDEV off — td-compositor cannot read /dev/input/eventN"),
-        ("CONFIG_KEYBOARD_ATKBD=y", "KEYBOARD_ATKBD off — the qemu PS/2 keyboard would not appear"),
-        ("CONFIG_MOUSE_PS2=y", "MOUSE_PS2 off — the qemu PS/2 pointer would not appear"),
-        ("CONFIG_VIRTIO_INPUT=y", "VIRTIO_INPUT off — the qemu virtio tablet would not appear, so the pointer could not reach the far edges of the screen"),
-        ("CONFIG_SERIO_I8042=y", "SERIO_I8042 off — qemu PS/2 input has no controller"),
+        ("CONFIG_KEYBOARD_ATKBD=y", "KEYBOARD_ATKBD off — td-vmm's AT keyboard would not appear"),
+        ("CONFIG_MOUSE_PS2=y", "MOUSE_PS2 off — a physical PS/2 mouse would not appear"),
+        ("CONFIG_VIRTIO_INPUT=y", "VIRTIO_INPUT off — td-vmm's absolute pointer would not appear, so the pointer could not reach the far edges of the screen"),
+        ("CONFIG_SERIO_I8042=y", "SERIO_I8042 off — td-vmm's keyboard has no controller"),
         ("CONFIG_SYSCALL_USER_DISPATCH=y", "SYSCALL_USER_DISPATCH off — allnoconfig answers n to the prompt Linux 7.3 gave it, removing a prctl applications could use on 7.2"),
         ("CONFIG_VT_CONSOLE=y", "VT_CONSOLE off — the framebuffer recovery console is unavailable"),
-        ("CONFIG_FRAMEBUFFER_CONSOLE=y", "FRAMEBUFFER_CONSOLE off — virtio fbdev cannot host the recovery console"),
-        ("CONFIG_DRM_VIRTIO_GPU=y", "DRM_VIRTIO_GPU off — qemu virtio-vga cannot expose /dev/fb0"),
+        ("CONFIG_FRAMEBUFFER_CONSOLE=y", "FRAMEBUFFER_CONSOLE off — DRM fbdev cannot host the recovery console"),
+        ("CONFIG_DRM_VIRTIO_GPU=y", "DRM_VIRTIO_GPU off — virtio GPUs cannot drive a display"),
         ("CONFIG_DRM_VIRTIO_GPU_KMS=y", "DRM_VIRTIO_GPU_KMS off — virtio-gpu has no scanout"),
         ("CONFIG_DRM_FBDEV_EMULATION=y", "DRM_FBDEV_EMULATION off — td-compositor has no /dev/fb0 software scanout"),
-        ("CONFIG_DRM_CLIENT_DEFAULT_FBDEV=y", "DRM_CLIENT_DEFAULT_FBDEV off — the selected virtio DRM client will not create fb0"),
+        ("CONFIG_DRM_CLIENT_DEFAULT_FBDEV=y", "DRM_CLIENT_DEFAULT_FBDEV off — the DRM fbdev client will not create fb0"),
         ("CONFIG_SYSFB_SIMPLEFB=y", "SYSFB_SIMPLEFB off — a UEFI GOP framebuffer is not offered as a simple-framebuffer device, so the selector has no keyboard console on a display td has no driver for"),
         ("CONFIG_DRM_SIMPLEDRM=y", "DRM_SIMPLEDRM off — nothing drives the firmware framebuffer, so fbcon has no display before or without a native driver"),
         ("CONFIG_ACPI=y", "ACPI off - TPM enrollment requires ACPI discovery and TPM2 device support"),
@@ -1485,7 +1477,8 @@ mod tests {
         ("CONFIG_PSI=y", "PSI off — /proc/pressure/memory does not exist, so td-svc oom-watch acts only at its memory floor, after thrashing has begun"),
         ("CONFIG_ZRAM_DEF_COMP_ZSTD=y", "ZRAM_DEF_COMP_ZSTD off — zram0 would compress with another algorithm than the zstd zram-swap asks for"),
         ("CONFIG_SND_PCM=y", "SND_PCM off — /dev/snd/pcmC*D*p would not exist, so td-audio has no device to open (applications/audio.md#reaching-the-hardware)"),
-        ("CONFIG_SND_HDA_INTEL=y", "SND_HDA_INTEL off — QEMU -device intel-hda and ordinary desktop codecs both go through it, so /proc/asound/pcm would be empty"),
+        ("CONFIG_SND_VIRTIO=y", "SND_VIRTIO off — td-vmm's playback cards would have no driver"),
+        ("CONFIG_SND_HDA_INTEL=y", "SND_HDA_INTEL off — desktop HDA codecs lose their controller"),
         ("CONFIG_SND_HDA_GENERIC=y", "SND_HDA_GENERIC off — the HDA controller would bind no codec, so the card would enumerate with no playback device"),
         ("CONFIG_SND_ALOOP=y", "SND_ALOOP off — nothing can capture what was played, so the tone fixture has no in-image oracle"),
         ("CONFIG_PROC_FS=y", "PROC_FS off — td-audio discovers devices through /proc/asound/pcm"),
@@ -1585,7 +1578,7 @@ mod tests {
         ("CONFIG_SND_HDA_CODEC_ALC882=y", "SND_HDA_CODEC_ALC882 off — the desktop ALC1220 has no Realtek fixups"),
         ("CONFIG_SND_HDA_CODEC_HDMI_ATI=y", "SND_HDA_CODEC_HDMI_ATI off — AMD HDMI and DisplayPort audio has no codec driver"),
         ("CONFIG_VIRTUALIZATION=y", "VIRTUALIZATION off — the KVM menu stays hidden"),
-        ("CONFIG_KVM=y", "KVM off — /dev/kvm is missing, so QEMU guests run only under emulation"),
+        ("CONFIG_KVM=y", "KVM off — /dev/kvm is missing, so td-vmm cannot start guests"),
         ("CONFIG_KVM_X86=y", "KVM_X86 off — no vendor KVM module survived resolution"),
         ("CONFIG_KVM_AMD=y", "KVM_AMD off — AMD-V hosts cannot run KVM guests"),
         ("CONFIG_KVM_INTEL=y", "KVM_INTEL off — VT-x hosts cannot run KVM guests"),
@@ -1928,7 +1921,7 @@ mod tests {
     }
 
     /// The Ryzen desktop's I225-V NIC, the RTC interfaces td-time uses, a
-    /// KVM host for QEMU guests, the filesystems removable and foreign
+    /// KVM host for td-vmm, the filesystems removable and foreign
     /// disks carry, each with the character sets its default mount options
     /// load, and the common wired, USB Ethernet, UAS, USB audio and UDF
     /// families, with usbnet's unused host-to-host links held off.

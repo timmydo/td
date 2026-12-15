@@ -2,10 +2,9 @@ use crate::shared::{initramfs_cpio_shape_check, BUILD_ROOT_PATH as PATH, BUILD_R
 use crate::types::{CheckRunner, Recipe, RecipeCheck, Step};
 
 // linux-x86-64-test: behavioral validation of the source-built kernel (#529).
-// A qemu BOOT is still out of scope for this rung (it belongs with the later
-// qemu boot step, which must run OUTSIDE the host-free sandbox); instead this
-// asserts both artifacts — the `vmlinux` ELF and the bootable `bzImage` — are
-// well-formed, per repo policy that recipes test their output. Checks:
+// The integration tier boots the kernel on td-vmm outside the build
+// sandbox. This check validates both artifacts, the vmlinux ELF and
+// the bootable bzImage.
 //   1. vmlinux is an ELF64 x86-64 *executable* (readelf: class ELF64, machine
 //      x86-64, type EXEC) — the EXEC assertion proves it was linked, so a stray
 //      relocatable `.o` (which would still be ELF64/x86-64 and carry the banner
