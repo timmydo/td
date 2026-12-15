@@ -98,6 +98,37 @@ Before enabling live composition, compare against recorded hardware
 packets and run the fixed-scene selftest on both targets. A word
 comparison or a CPU model of the lane addresses cannot certify execution.
 
+## Output ownership
+
+`frames::Frames` models two private scanout slots and at most one GPU
+submission or flip in flight. It holds no kernel handles. Keep one
+instance per session, with the display thread serializing transitions.
+The submitter pins the inputs, commands and selected slot through
+retirement. Each job has a unique serial in addition to the device
+fence, which can repeat across contexts. Deliver a poll only with
+the job that was actually queried. KMS completion must likewise match
+the job associated with that commit.
+
+A busy poll leaves the job pending. Missing a deadline permanently
+disqualifies that job for presentation. Use the separate CPU chain
+until the late fence signals. A late completion only retires storage.
+Only the callback for a timely signalled job may draw trusted content
+on the slot and queue it. A refused flip leaves the front unchanged.
+A definite refusal before submission also permits retry. A queued
+flip holds both slots until completion or a blocking recovery modeset.
+Even CPU fallback must respect KMS serialization. Call `cpu_modeset`
+only after confirmed displacement onto independent CPU storage.
+
+Reset status takes precedence over a fence signal. Any reset requires
+a whole repaint. After an innocent reset, retain even a submission
+without a returned fence until retirement. Use the latest recovery
+token to confirm retirement and CPU displacement via `retired_onto_cpu`,
+then confirm context and resource recreation via `rebuilt`. A guilty
+reset or ambiguous submission, wait or flip disables GPU use for the
+session. Disable on failed recovery too. Retain uncertain resources on
+the device file. This policy is exercised on the host. The diagnostic
+uses a single offscreen object and the display still uses CPU buffers.
+
 ## Offscreen diagnostic
 
 The compositor supplies a duplicate of its authenticated primary

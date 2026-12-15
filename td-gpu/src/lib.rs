@@ -2,6 +2,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod frames;
 mod wave32;
 
 /// GC IP version from the device, distinct from the compiler's gfx number.

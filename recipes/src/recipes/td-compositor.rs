@@ -308,6 +308,10 @@ const PULSE: &[(&str, &str)] = &[
 
 const GPU: &[(&str, &str)] = &[
     (
+        "td-gpu/src/frames.rs",
+        include_str!("../../../td-gpu/src/frames.rs"),
+    ),
+    (
         "td-gpu/src/lib.rs",
         include_str!("../../../td-gpu/src/lib.rs"),
     ),
@@ -956,10 +960,12 @@ mod tests {
         let path = "{out}/bin/td-gpu-selftest";
         for (name, body) in GPU {
             if name.ends_with("/main.rs") || name.ends_with("/lib.rs") {
-                for module in body
-                    .lines()
-                    .filter_map(|line| line.strip_prefix("mod ")?.strip_suffix(';'))
-                {
+                for module in body.lines().filter_map(|line| {
+                    line.strip_prefix("pub ")
+                        .unwrap_or(line)
+                        .strip_prefix("mod ")?
+                        .strip_suffix(';')
+                }) {
                     if !matches!(module, "checks" | "tests") {
                         let file = format!("td-gpu/src/{module}.rs");
                         assert!(GPU.iter().any(|(path, _)| *path == file));
