@@ -186,3 +186,79 @@ fn interrupted_staging_leaves_current_readable() {
     f.run(&publish(&b, &a.tip));
     assert_eq!(f.run(STATUS), format!("sha1 {}\n", b.tip));
 }
+
+#[test]
+#[ignore = "requires host Git"]
+fn verify_active_pack_and_index_without_database() {
+    for format in ["sha1", "sha256"] {
+        let (f, base) = start(format, "topic");
+        let a = next(&f, &base, 3, "first");
+        let b = next(&f, &a.tip, 5, "later");
+        f.run(&["init-public", "site"]);
+        let verify = ["verify-public", "site", &a.tip];
+        for id in [
+            "-",
+            "bad",
+            &"0".repeat(a.tip.len()),
+            &"B".repeat(a.tip.len()),
+        ] {
+            let response = f.command(&["verify-public", "site", id]).output().unwrap();
+            assert!(!response.status.success() && response.stderr.starts_with(b"usage:"));
+        }
+        f.reject(&["verify-public", "site"]);
+        f.reject(&["verify-public", "site", &a.tip, "extra"]);
+        f.reject(&["verify-public", "/dev/null", &a.tip]);
+        f.reject(&verify);
+        f.run(&publish(&a, "-"));
+        let check = || {
+            f.command(&verify)
+                .env_remove("TD_FORGE_RUN")
+                .output()
+                .unwrap()
+        };
+        let r = check();
+        assert!(r.status.success() && r.stdout.is_empty());
+        f.reject(&["verify-public", "site", &b.tip]);
+        for file in ["snapshot.pack", "snapshot.idx", "snapshot.head"] {
+            let path = f.scratch.join("site/a").join(file);
+            let good = fs::read(&path).unwrap();
+            let mut bad = good.clone();
+            *bad.get_mut(16).unwrap() ^= 1;
+            fs::write(&path, bad).unwrap();
+            let failed = check();
+            assert!(!failed.status.success() && failed.stdout.is_empty());
+            fs::write(&path, good.get(..good.len() - 1).unwrap()).unwrap();
+            assert!(!check().status.success());
+            fs::write(&path, good).unwrap();
+            let r = check();
+            assert!(r.status.success() && r.stdout.is_empty());
+        }
+        // A wrong CRC with a valid index checksum still fails a scrub.
+        let idx = f.scratch.join("site/a/snapshot.idx");
+        let good = fs::read(&idx).unwrap();
+        let mut longer = good.clone();
+        longer.push(0);
+        fs::write(&idx, longer).unwrap();
+        assert!(!check().status.success());
+        fs::remove_file(&idx).unwrap();
+        std::os::unix::fs::symlink("snapshot.pack", &idx).unwrap();
+        assert!(!check().status.success());
+        fs::remove_file(&idx).unwrap();
+        let mut altered = good.clone();
+        let width = a.tip.len() / 2;
+        let count = u32::from_be_bytes(good.get(1028..1032).unwrap().try_into().unwrap()) as usize;
+        *altered.get_mut(1032 + width * count).unwrap() ^= 1;
+        let (prefix, trailer) = altered.split_at_mut(good.len() - width);
+        if width == 20 {
+            trailer.copy_from_slice(&sha1(prefix));
+        } else {
+            trailer.copy_from_slice(&Sha256::digest(prefix));
+        }
+        fs::write(&idx, altered).unwrap();
+        assert!(!check().status.success());
+        fs::write(&idx, good).unwrap();
+        f.run(&publish(&b, &a.tip));
+        f.reject(&verify);
+        f.run(&["verify-public", "site", &b.tip]);
+    }
+}

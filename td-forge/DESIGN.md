@@ -983,6 +983,14 @@ client I/O. A later switch can reuse the slot while the old pack
 descriptor remains readable. Neither command needs the private store
 or a database connection.
 
+`verify-public DIR EXPECTED` pins the selected pack and index for
+the exact public commit ID. Check the complete pack, verify its
+closure and recompute the entire Git v2 index. Require a byte-for-byte
+match. Success is silent. This scrub needs no private store. A new
+publication can supersede the checked files during verification.
+After damage, take the store offline and rebuild under a fresh name
+from a known good landing. Never switch directly to the other slot.
+
 ### Mirror destinations
 
 `add-mirror REPO NAME TICKET RESULT OLD -- PROGRAM [ARG ...]` registers

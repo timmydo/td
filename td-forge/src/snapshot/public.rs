@@ -41,6 +41,7 @@ pub(crate) fn init(path: &Path) -> Result<(), Failure> {
 struct Active<'a> {
     name: char,
     id: Id,
+    dir: File,
     data: Snapshot<'a>,
 }
 
@@ -65,7 +66,12 @@ fn active<'a>(root: &File, buf: &'a mut [u8; 512]) -> Result<Option<Active<'a>>,
         return Err(invalid().into());
     }
     let id = Id::from_hex(data.tip.format(), data.tip.id()).ok_or_else(invalid)?;
-    Ok(Some(Active { name, id, data }))
+    Ok(Some(Active {
+        name,
+        id,
+        dir,
+        data,
+    }))
 }
 
 pub(crate) fn publish(
@@ -135,4 +141,72 @@ pub(crate) fn upload(path: &Path, input: impl Read, out: impl Write) -> Result<(
     let mut buf = [0; 512];
     let data = pin(path, &mut buf)?.ok_or(Failure::MissingBranch)?;
     send(data, input, out)
+}
+
+struct Indexed<'a> {
+    data: Snapshot<'a>,
+    index: File,
+    len: u64,
+}
+
+fn indexed<'a>(
+    path: &Path,
+    expected: &str,
+    buf: &'a mut [u8; 512],
+) -> Result<Indexed<'a>, Failure> {
+    if ![td_git::Format::Sha1, td_git::Format::Sha256]
+        .into_iter()
+        .any(|f| Id::from_hex(f, expected).is_some())
+    {
+        return Err(Failure::Usage);
+    }
+    let root = directory(path)?;
+    root.lock_shared()?;
+    let active = active(&root, buf)?.ok_or(Failure::MissingBranch)?;
+    if active.data.tip.id() != expected {
+        return Err(Failure::StaleTip);
+    }
+    let (index, len) = open(&active.dir, INDEX)?;
+    Ok(Indexed {
+        data: active.data,
+        index,
+        len,
+    })
+}
+
+pub(crate) fn verify(
+    admission: &(impl Reservations + Sync),
+    path: &Path,
+    expected: &str,
+) -> Result<(), Failure> {
+    let mut buf = [0; 512];
+    let Indexed {
+        mut data,
+        mut index,
+        len,
+    } = indexed(path, expected, &mut buf)?;
+    let mut prefix = [0; 12];
+    data.pack.read_exact_at(&mut prefix, 0)?;
+    if len != data.tip.index_length(&prefix, data.size)? as u64 {
+        return Err(pack::Error::Index.into());
+    }
+    let mut bytes = filled_vec(admission, data.size, 0).map_err(|_| pack::Error::Allocation)?;
+    data.pack.read_exact(&mut bytes)?;
+    require_eof(data.pack)?;
+    let encoded = data
+        .tip
+        .verify_with(admission, &bytes, hash, &crate::workers::Threads)?
+        .encode_index(admission)?;
+    if len != encoded.len() as u64 {
+        return Err(pack::Error::Index.into());
+    }
+    let mut scratch = [0; 16384];
+    for chunk in encoded.chunks(scratch.len()) {
+        let part = scratch.get_mut(..chunk.len()).ok_or_else(invalid)?;
+        index.read_exact(part)?;
+        if part != chunk {
+            return Err(pack::Error::Index.into());
+        }
+    }
+    Ok(require_eof(index)?)
 }
