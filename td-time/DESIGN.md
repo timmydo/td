@@ -82,6 +82,10 @@ cannot select network sources, change persistent policy or set clocks.
 
 ## Implementation and evidence
 
+The `no_std` library owns request parsing, packet encoding and validation,
+sample projection, correction bounds and resume detection. The binary
+supplies the query's monotonic offsets relative to a single origin,
+random nonces, network operations and all clock access.
 The library and protocol parsing forbid unsafe code. One binary-only,
 function-scoped syscall boundary owns CLOCK_REALTIME writes and the one
 RTC_SET_TIME request over a borrowed validated character-device descriptor.

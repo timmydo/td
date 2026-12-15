@@ -1,16 +1,25 @@
 //! Bounded SNTP samples. Peer and nonce checks are not authentication.
 use crate::request::{MAX_EPOCH, MIN_EPOCH};
-use std::fs::File;
-use std::io::Read;
-use std::net::{IpAddr, ToSocketAddrs, UdpSocket};
-use std::time::{Duration, Instant};
+use core::net::IpAddr;
+use core::time::Duration;
 
 const OFFSET: u64 = 2_208_988_800;
 const ERA: u64 = 1u64 << 32;
-const MAX_RTT: Duration = Duration::from_secs(2);
-const SERVERS: &[&str] = &["time.cloudflare.com", "time.nist.gov"];
+pub const MAX_RTT: Duration = Duration::from_secs(2);
 
-fn word(packet: &[u8], offset: usize) -> Result<u32, String> {
+pub fn request(nonce: &[u8; 8]) -> Result<[u8; 48], &'static str> {
+    let mut request = [0u8; 48];
+    if let Some(flags) = request.first_mut() {
+        *flags = (4 << 3) | 3;
+    }
+    request
+        .get_mut(40..48)
+        .ok_or("NTP request layout")?
+        .copy_from_slice(nonce);
+    Ok(request)
+}
+
+fn word(packet: &[u8], offset: usize) -> Result<u32, &'static str> {
     let bytes: [u8; 4] = packet
         .get(offset..offset + 4)
         .ok_or("short NTP word")?
@@ -19,7 +28,7 @@ fn word(packet: &[u8], offset: usize) -> Result<u32, String> {
     Ok(u32::from_be_bytes(bytes))
 }
 
-fn stamp(packet: &[u8], offset: usize) -> Result<u64, String> {
+fn stamp(packet: &[u8], offset: usize) -> Result<u64, &'static str> {
     let seconds = u64::from(word(packet, offset)?);
     let fraction = u64::from(word(packet, offset + 4)?);
     for era in [0, ERA] {
@@ -33,14 +42,14 @@ fn stamp(packet: &[u8], offset: usize) -> Result<u64, String> {
             return Ok(unix * 1000 + ((fraction * 1000) >> 32));
         }
     }
-    Err("NTP time outside 2020 through 2099".into())
+    Err("NTP time outside 2020 through 2099")
 }
 
 /// Estimated UTC milliseconds when the reply arrived. The caller uses a
 /// connected UDP socket; this parser additionally binds the echoed nonce.
-pub fn response(packet: &[u8], nonce: &[u8; 8], elapsed: Duration) -> Result<u64, String> {
+pub fn response(packet: &[u8], nonce: &[u8; 8], elapsed: Duration) -> Result<u64, &'static str> {
     if packet.len() != 48 || elapsed > MAX_RTT {
-        return Err("NTP reply length or round-trip delay refused".into());
+        return Err("NTP reply length or round-trip delay refused");
     }
     let flags = *packet.first().ok_or("missing NTP header")?;
     let stratum = *packet.get(1).ok_or("missing NTP stratum")?;
@@ -49,20 +58,20 @@ pub fn response(packet: &[u8], nonce: &[u8; 8], elapsed: Duration) -> Result<u64
         || flags & 7 != 4
         || !(1..=15).contains(&stratum)
     {
-        return Err("NTP server is unavailable or unsynchronized".into());
+        return Err("NTP server is unavailable or unsynchronized");
     }
     if packet.get(24..32) != Some(nonce.as_slice()) {
-        return Err("NTP origin does not match the request".into());
+        return Err("NTP origin does not match the request");
     }
     // Reject negative/excessive signed root delay and excessive dispersion.
     if word(packet, 4)? > 10 << 16 || word(packet, 8)? > 10 << 16 {
-        return Err("NTP root distance refused".into());
+        return Err("NTP root distance refused");
     }
     if [32, 40]
         .iter()
         .any(|offset| packet.get(*offset..*offset + 8) == Some(&[0; 8]))
     {
-        return Err("NTP timestamp is unspecified".into());
+        return Err("NTP timestamp is unspecified");
     }
     let received = stamp(packet, 32)?;
     let transmitted = stamp(packet, 40)?;
@@ -71,121 +80,54 @@ pub fn response(packet: &[u8], nonce: &[u8; 8], elapsed: Duration) -> Result<u64
         .ok_or("NTP timestamps reversed")?;
     let rtt = u64::try_from(elapsed.as_millis()).map_err(|_| "NTP delay overflow")?;
     if processing > rtt.saturating_add(1) {
-        return Err("NTP processing delay exceeds round trip".into());
+        return Err("NTP processing delay exceeds round trip");
     }
     Ok(transmitted + rtt.saturating_sub(processing) / 2)
 }
 
 pub struct Sample {
     pub utc_millis: u64,
-    pub received: Instant,
+    /// Monotonic offset from the start of this query.
+    pub received: Duration,
     pub peer: IpAddr,
 }
 
-pub fn agreement(first: &Sample, second: &Sample, now: Instant) -> Result<u64, String> {
+pub fn agreement(first: &Sample, second: &Sample, now: Duration) -> Result<u64, &'static str> {
     if first.peer == second.peer {
-        return Err("NTP samples came from the same address".into());
+        return Err("NTP samples came from the same address");
     }
-    let project = |sample: &Sample| -> Result<u64, String> {
+    let project = |sample: &Sample| -> Result<u64, &'static str> {
         let elapsed = now
-            .checked_duration_since(sample.received)
+            .checked_sub(sample.received)
             .ok_or("sample is in the future")?;
         if elapsed > Duration::from_secs(15) {
-            return Err("NTP sample is stale".into());
+            return Err("NTP sample is stale");
         }
         sample
             .utc_millis
             .checked_add(u64::try_from(elapsed.as_millis()).map_err(|_| "sample age overflow")?)
-            .ok_or_else(|| "sample projection overflow".into())
+            .ok_or("sample projection overflow")
     };
     let left = project(first)?;
     let right = project(second)?;
     if left.abs_diff(right) > 2000 {
-        return Err("NTP sources disagree by more than two seconds".into());
+        return Err("NTP sources disagree by more than two seconds");
     }
     Ok(left / 2 + right / 2 + (left % 2 + right % 2) / 2)
-}
-
-fn sample(server: &str) -> Result<Sample, String> {
-    // The caller runs this DNS/network-only operation in a deadline-owned
-    // child; std's synchronous resolver itself offers no timeout API.
-    let addresses = (server, 123)
-        .to_socket_addrs()
-        .map_err(|error| format!("resolve {server}: {error}"))?;
-    let mut addresses: Vec<_> = addresses.take(16).collect();
-    let selected: Vec<_> = match (
-        addresses.iter().find(|address| address.is_ipv4()),
-        addresses.iter().find(|address| address.is_ipv6()),
-    ) {
-        (Some(v4), Some(v6)) => vec![*v4, *v6],
-        _ => addresses.drain(..).take(2).collect(),
-    };
-    let mut last = "no NTP address".to_owned();
-    for address in selected {
-        let attempt = || -> Result<Sample, String> {
-            let socket = UdpSocket::bind(if address.is_ipv4() {
-                "0.0.0.0:0"
-            } else {
-                "[::]:0"
-            })
-            .map_err(|error| error.to_string())?;
-            socket.connect(address).map_err(|error| error.to_string())?;
-            socket
-                .set_read_timeout(Some(MAX_RTT))
-                .map_err(|error| error.to_string())?;
-            socket
-                .set_write_timeout(Some(MAX_RTT))
-                .map_err(|error| error.to_string())?;
-            let mut nonce = [0; 8];
-            File::open("/dev/urandom")
-                .and_then(|mut file| file.read_exact(&mut nonce))
-                .map_err(|error| error.to_string())?;
-            let mut request = [0u8; 48];
-            if let Some(flags) = request.first_mut() {
-                *flags = (4 << 3) | 3;
-            }
-            request
-                .get_mut(40..48)
-                .ok_or("NTP request layout")?
-                .copy_from_slice(&nonce);
-            let started = Instant::now();
-            if socket.send(&request).map_err(|error| error.to_string())? != request.len() {
-                return Err("short NTP send".into());
-            }
-            let mut packet = [0; 49];
-            let size = socket
-                .recv(&mut packet)
-                .map_err(|error| error.to_string())?;
-            let received = Instant::now();
-            let utc_millis = response(
-                packet.get(..size).ok_or("NTP receive size")?,
-                &nonce,
-                received.duration_since(started),
-            )?;
-            Ok(Sample {
-                utc_millis,
-                received,
-                peer: address.ip(),
-            })
-        };
-        match attempt() {
-            Ok(value) => return Ok(value),
-            Err(error) => last = error,
-        }
-    }
-    Err(format!("{server}: {last}"))
-}
-
-pub fn query() -> Result<u64, String> {
-    let first = sample(SERVERS.first().ok_or("missing first time source")?)?;
-    let second = sample(SERVERS.get(1).ok_or("missing second time source")?)?;
-    agreement(&first, &second, Instant::now())
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+    #[test]
+    fn request_only_sets_client_mode_version_and_nonce() {
+        let bytes = request(&[7; 8]).unwrap();
+        assert_eq!(bytes[0], 0x23);
+        assert_eq!(bytes[1..40], [0; 39]);
+        assert_eq!(bytes[40..], [7; 8]);
+    }
+
     fn packet(epoch: u64) -> [u8; 48] {
         let mut bytes = [0; 48];
         bytes[0] = (4 << 3) | 4;
@@ -233,7 +175,7 @@ mod tests {
 
     #[test]
     fn consensus_requires_fresh_different_sources_and_projects_elapsed_time() {
-        let now = Instant::now();
+        let now = Duration::from_secs(7);
         let first = Sample {
             utc_millis: 1_793_340_000_000,
             received: now,
@@ -248,6 +190,8 @@ mod tests {
             agreement(&first, &second, now + Duration::from_secs(1)).unwrap(),
             first.utc_millis + 1050
         );
+        assert!(agreement(&first, &second, now - Duration::from_nanos(1)).is_err());
+        assert!(agreement(&first, &second, now + Duration::from_secs(15)).is_ok());
         second.utc_millis += 3000;
         assert!(agreement(&first, &second, now).is_err());
         second.utc_millis = first.utc_millis;

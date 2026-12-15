@@ -1,5 +1,6 @@
 #![deny(unsafe_code)]
 mod clock_sys;
+mod network;
 mod runtime;
 mod state;
 

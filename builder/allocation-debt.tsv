@@ -3962,9 +3962,8 @@ td-time/fixtures/clock_vm.rs	allocation-macro	4
 td-time/fixtures/clock_vm.rs	unchecked-growth-or-clone	3
 td-time/src/clock_sys.rs	allocating-conversion	1
 td-time/src/main.rs	allocating-conversion	4
-td-time/src/ntp.rs	allocating-conversion	10
-td-time/src/ntp.rs	allocation-macro	3
-td-time/src/request.rs	allocating-conversion	1
+td-time/src/network.rs	allocating-conversion	10
+td-time/src/network.rs	allocation-macro	3
 td-time/src/request.rs	allocation-macro	2
 td-time/src/request.rs	unchecked-growth-or-clone	1
 td-time/src/runtime.rs	allocating-conversion	27

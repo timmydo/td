@@ -8,6 +8,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use td_time::request::{format_utc, parse_utc, Change};
+use td_time::{automatic_time, resumed};
 
 #[path = "../../td-civil/src/tzif.rs"]
 #[allow(dead_code, reason = "shared TZif validator")]
@@ -46,7 +47,7 @@ fn uptime() -> Result<u64, String> {
 }
 
 pub(crate) fn worker() -> Result<(), String> {
-    let time = td_time::ntp::query()?;
+    let time = crate::network::query()?;
     let stamp = uptime()?;
     writeln!(std::io::stdout(), "{time} {stamp}").map_err(|e| e.to_string())
 }
@@ -186,17 +187,6 @@ fn status_record(state: &state::State, result: &str, success: Option<u64>) -> Re
     )
 }
 
-pub(crate) fn automatic_time(current: u64, observed: u64, enabled: bool) -> Result<u64, String> {
-    if !enabled {
-        return Err("automatic synchronization was disabled".into());
-    }
-    format_utc(observed / 1000)?;
-    if current.abs_diff(observed) > 86_400_000 {
-        return Err("clock differs by more than one day; manual correction required".into());
-    }
-    Ok(observed)
-}
-
 fn set_clock(state: &state::State, milliseconds: u64, automatic: bool) -> Result<(), String> {
     clock_sys::realtime(milliseconds)?;
     if utc()?.abs_diff(milliseconds) > 2000 {
@@ -255,10 +245,6 @@ pub(crate) fn apply(change: Change) -> Result<(), String> {
         Change::Timezone(name) => timezone(&name),
         Change::Automatic(on) => state.publish("automatic", if on { b"on\n" } else { b"off\n" }),
     }
-}
-
-pub(crate) fn resumed(boot_elapsed: u64, awake_elapsed: Duration) -> bool {
-    u128::from(boot_elapsed) > awake_elapsed.as_millis().saturating_add(5000)
 }
 
 pub(crate) fn serve() -> Result<(), String> {

@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
-use super::{clock_sys, runtime, state};
+use super::{clock_sys, state};
 use std::fs;
 use std::os::unix::fs::symlink;
 use td_time::request::parse_utc;
@@ -23,16 +23,16 @@ fn automatic_policy_repairs_seven_hours_but_honors_disable_and_large_error() {
     let now = parse_utc("2026-10-30T06:11:04Z").unwrap() * 1000;
     for offset in [-86_400_000i64, -25_200_000, 0, 25_200_000, 86_400_000] {
         let local = now.checked_add_signed(offset).unwrap();
-        assert_eq!(runtime::automatic_time(local, now, true).unwrap(), now);
-        assert!(runtime::automatic_time(local, now, false).is_err());
+        assert_eq!(td_time::automatic_time(local, now, true).unwrap(), now);
+        assert!(td_time::automatic_time(local, now, false).is_err());
     }
     for offset in [-86_400_001i64, 86_400_001] {
         assert!(
-            runtime::automatic_time(now.checked_add_signed(offset).unwrap(), now, true).is_err()
+            td_time::automatic_time(now.checked_add_signed(offset).unwrap(), now, true).is_err()
         );
     }
-    assert!(runtime::automatic_time(0, 0, true).is_err());
-    assert!(runtime::automatic_time(u64::MAX, u64::MAX, true).is_err());
+    assert!(td_time::automatic_time(0, 0, true).is_err());
+    assert!(td_time::automatic_time(u64::MAX, u64::MAX, true).is_err());
 }
 
 #[test]
@@ -79,6 +79,7 @@ fn clock_boundary_has_one_instruction_and_only_the_two_fixed_writes() {
             "clock_sys.rs",
             "lib.rs",
             "main.rs",
+            "network.rs",
             "ntp.rs",
             "request.rs",
             "runtime.rs",
@@ -89,6 +90,7 @@ fn clock_boundary_has_one_instruction_and_only_the_two_fixed_writes() {
     for (name, count) in [
         ("lib.rs", 1),
         ("main.rs", 1),
+        ("network.rs", 0),
         ("ntp.rs", 0),
         ("request.rs", 0),
         ("runtime.rs", 0),
@@ -112,9 +114,9 @@ fn slow_queries_do_not_count_as_suspend() {
     use std::time::Duration;
     for query_seconds in [0, 6, 20] {
         let elapsed = Duration::from_secs(query_seconds + 1);
-        assert!(!runtime::resumed((query_seconds + 1) * 1000, elapsed));
-        assert!(runtime::resumed((query_seconds + 7) * 1000, elapsed));
+        assert!(!td_time::resumed((query_seconds + 1) * 1000, elapsed));
+        assert!(td_time::resumed((query_seconds + 7) * 1000, elapsed));
     }
-    assert!(!runtime::resumed(6000, Duration::from_secs(1)));
-    assert!(runtime::resumed(6001, Duration::from_secs(1)));
+    assert!(!td_time::resumed(6000, Duration::from_secs(1)));
+    assert!(td_time::resumed(6001, Duration::from_secs(1)));
 }

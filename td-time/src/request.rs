@@ -1,4 +1,4 @@
-//! Bounded time settings shared with the secure-attention description.
+// Bounded time settings shared with the secure-attention description.
 #[path = "../../td-calendar/src/gregorian.rs"]
 #[allow(dead_code, reason = "shared Gregorian date conversion")]
 mod calendar;
@@ -58,10 +58,9 @@ impl Change {
 }
 
 pub fn timezone_name(name: &str) -> bool {
-    let parts: Vec<_> = name.split('/').collect();
     name.len() <= MAX_VALUE
-        && (2..=3).contains(&parts.len())
-        && parts.iter().all(|part| {
+        && (2..=3).contains(&name.split('/').count())
+        && name.split('/').all(|part| {
             part.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
                 && part
                     .bytes()
@@ -122,10 +121,15 @@ pub fn parse_utc(text: &str) -> Result<u64, String> {
     Ok(days * 86_400 + hour * 3600 + minute * 60 + second)
 }
 
-pub fn format_utc(epoch: u64) -> Result<String, String> {
+pub(crate) fn check_epoch(epoch: u64) -> Result<(), &'static str> {
     if !(MIN_EPOCH..=MAX_EPOCH).contains(&epoch) {
-        return Err("UTC time must be in 2020 through 2099".into());
+        return Err("UTC time must be in 2020 through 2099");
     }
+    Ok(())
+}
+
+pub fn format_utc(epoch: u64) -> Result<String, String> {
+    check_epoch(epoch)?;
     let days = i64::try_from(epoch / 86_400).map_err(|_| "date overflow")?;
     let (year, month, day) = calendar::civil_from_days(days);
     let seconds = epoch % 86_400;
