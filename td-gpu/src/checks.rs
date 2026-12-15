@@ -93,6 +93,33 @@ fn execution_requires_fence_and_clean_context_before_read_or_reuse() {
 }
 
 #[test]
+fn command_processor_and_shader_fetches_require_executable_pages() {
+    let access = |va: u64| sys::ACCESS[((va - BASE) / PAGE) as usize];
+    for chip in [Chip::Gfx1103, Chip::Gfx1151] {
+        let mut image = [[0; 1024]; 4];
+        prepare(chip, &mut image).unwrap();
+        for &pass in PASSES {
+            let [flags, ib, size_and_engine, target] = sys::ib_descriptor(pass);
+            assert_eq!(flags, 1 << 38);
+            assert_eq!(target, 0);
+            assert_eq!(ib, IB + pass.offset());
+            assert_eq!(size_and_engine, (1 << 32) | SLOT);
+            // The command processor fetches the IB before shader launch.
+            assert_eq!(access(ib), 2 | 8, "IB fetch at {ib:#x}");
+            assert_eq!(access(ib + SLOT - 1), 2 | 8);
+            let lo = pass.offset() as usize / 4 + COMPUTE_PREAMBLE.len() + 2;
+            let program = (u64::from(image[1][lo + 1]) << 40) | (u64::from(image[1][lo]) << 8);
+            assert_eq!(program, BASE + pass.offset());
+            assert_eq!(image[1][lo + 1], ((BASE + pass.offset()) >> 40) as u32);
+            assert_eq!(access(program), 2 | 8);
+            assert_eq!(access(program + SLOT - 1), 2 | 8);
+        }
+        assert_eq!(access(SOURCE), 2);
+        assert_eq!(access(OUTPUT), 2 | 4);
+    }
+}
+
+#[test]
 fn scene_slots_are_padded_and_independent() {
     for chip in [Chip::Gfx1103, Chip::Gfx1151] {
         let mut image = [[0; 1024]; 4];
@@ -214,6 +241,9 @@ mod confinement {
             "letop=ifmap{pair(1,flags)}else{pair(2,0)}",
             "Request::Va,[u64::from(self.handle),op,BASE+offset,offset,PAGE,0,0,0,]",
             "Request::Wait,[seq,0,u64::from(COMPUTE),pair(0,self.ctx)]",
+            "letib=ib_descriptor(pass);",
+            "letcommands=[pair(1,8),ib.as_ptr()asu64];",
+            "letchunks=[handles.as_ptr()asu64,commands.as_ptr()asu64];",
             "Request::Submit,[u64::from(self.ctx),2,chunks.as_ptr()asu64]",
         ] {
             assert!(code.contains(required), "{required}");
@@ -245,7 +275,7 @@ mod confinement {
         ] {
             assert!(sys.contains(line));
         }
-        assert_eq!(sys::ACCESS, &[10, 2, 2, 6]);
+        assert_eq!(sys::ACCESS, &[10, 10, 2, 6]);
         assert_eq!(size_of::<Image>(), 16384);
         for (request, count) in [
             ("Request::Version", 3),

@@ -150,7 +150,17 @@ pub(super) fn probe(card: BorrowedFd<'_>) -> Result<Chip> {
 }
 
 const BYTES: usize = size_of::<Image>();
-pub(super) const ACCESS: &[u32] = &[2 | 8, 2, 2, 2 | 4]; // code RX, IB R, source R, output RW
+// Both the shader cores and the command processor perform execute fetches.
+pub(super) const ACCESS: &[u32] = &[2 | 8, 2 | 8, 2, 2 | 4]; // code RX, IB RX, source R, output RW
+
+pub(super) fn ib_descriptor(pass: Pass) -> [u64; 4] {
+    [
+        pair(0, 1 << 6),
+        IB + pass.offset(),
+        pair(SLOT as u32, COMPUTE),
+        0,
+    ]
+}
 
 pub(super) struct Compute<'a> {
     card: BorrowedFd<'a>,
@@ -270,12 +280,7 @@ impl Device for Compute<'_> {
         // kernel to acquire memory before executing our command buffer.
         let entry = u64::from(self.handle);
         let list = [0, pair(1, 8), std::ptr::from_ref(&entry) as u64];
-        let ib = [
-            pair(0, 1 << 6),
-            IB + pass.offset(),
-            pair(SLOT as u32, COMPUTE),
-            0,
-        ];
+        let ib = ib_descriptor(pass);
         let handles = [pair(6, 6), list.as_ptr() as u64];
         let commands = [pair(1, 8), ib.as_ptr() as u64];
         let chunks = [handles.as_ptr() as u64, commands.as_ptr() as u64];

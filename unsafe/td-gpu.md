@@ -53,7 +53,8 @@ over device memory. The same address and byte count go to munmap before
 return. A mapping fault terminates only the diagnostic process.
 
 The object is private to the compositor's DRM file. The GPU mappings
-grant RX for instructions, R for commands and source, RW for output.
+grant RX for shader instructions and indirect commands, R for source
+and RW for output. Neither GPU-executable page is GPU-writable.
 Upload ends before any submission. Every verification follows a
 completed fence and a clean context query. No retry, unmap of GPU
 addresses or explicit recycling follows an ambiguous submission,

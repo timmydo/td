@@ -140,7 +140,11 @@ IP, then creates a normal-priority context and one 16 KiB GTT object.
 The [Linux boundary](../unsafe/td-gpu.md) owns the nine DRM requests,
 the syscall instruction and transfers through the GEM mapping.
 
-Map four GPU pages starting at 4 GiB without replacement. Each program
+Map four GPU pages starting at 4 GiB without replacement. Both the
+shader and indirect buffer pages require GPU read and execute access.
+The command processor fetches the indirect buffer as instructions.
+Only the output page is GPU-writable. Both pixel pages are
+non-executable. Each program
 has its own 256-byte slot padded with S_CODE_END. Each indirect buffer
 has its own 256-byte slot padded with a type 3 NOP. Every IB starts by restoring compute
 resource limits, all eight static thread masks, scratch ring size,
