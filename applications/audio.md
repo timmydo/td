@@ -725,7 +725,8 @@ worth of bytes without its answer, and any entry that breaks its schema.
 After any failure but a refusal the connection is broken, since its
 framing or tags are no longer known.
 
-The sound panel keeps its snapshots, row identities, volume gestures and
+The sound panel keeps its snapshots, row identities, key actions,
+volume gestures and
 pending action queue in `td-mixer-model`, a `no_std` library over the
 same protocol client. The
 worker supplies the socket and deadlines. The panel, `td-mixer`, runs with

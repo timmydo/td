@@ -223,9 +223,7 @@ impl<A: Reservations> App<A> {
     }
 
     fn selected(&self) -> usize {
-        self.rows()
-            .position(|row| row.is(&self.focus))
-            .unwrap_or(self.at)
+        self.snapshot.selected(&self.focus, self.at)
     }
 
     fn focused(&self) -> Option<Row<'_>> {
@@ -291,28 +289,16 @@ impl<A: Reservations> App<A> {
     }
 
     fn key(&mut self, chord: &str, repeat: bool) {
-        let at = self.selected();
-        match chord {
-            "C-q" | "Escape" => self.quitting = true,
-            "Up" | "S-Tab" => {
-                self.select(at.saturating_sub(1));
+        use crate::model::rows::KeyAction;
+        match self.snapshot.key_action(self.selected(), chord, repeat) {
+            Some(KeyAction::Quit) => self.quitting = true,
+            Some(KeyAction::Select(at)) => {
+                self.select(at);
             }
-            "Down" | "Tab" => {
-                self.select(at.saturating_add(1));
-            }
-            "Home" => {
-                self.select(0);
-            }
-            "End" => {
-                self.select(self.count());
-            }
-            "Left" | "-" => self.step(false),
-            "Right" | "+" | "=" => self.step(true),
-            // A held key repeats a step, never a toggle or a switch.
-            _ if repeat => {}
-            "m" | "M" => self.toggle_mute(),
-            "Return" | " " => self.activate(),
-            _ => {}
+            Some(KeyAction::Step(up)) => self.step(up),
+            Some(KeyAction::Toggle) => self.toggle_mute(),
+            Some(KeyAction::Activate) => self.activate(),
+            None => {}
         }
     }
 

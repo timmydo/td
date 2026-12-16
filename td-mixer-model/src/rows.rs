@@ -61,7 +61,40 @@ impl Row<'_> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KeyAction {
+    Quit,
+    Select(usize),
+    Step(bool),
+    Toggle,
+    Activate,
+}
+
 impl Snapshot {
+    pub fn selected(&self, focus: &Key, fallback: usize) -> usize {
+        self.rows()
+            .position(|row| row.is(focus))
+            .unwrap_or(fallback)
+    }
+
+    pub fn key_action(&self, at: usize, chord: &str, repeat: bool) -> Option<KeyAction> {
+        use KeyAction::*;
+        Some(match chord {
+            "C-q" | "Escape" => Quit,
+            "Up" | "S-Tab" => Select(at.saturating_sub(1)),
+            "Down" | "Tab" => Select(at.saturating_add(1)),
+            "Home" => Select(0),
+            "End" => Select(self.rows().count().saturating_sub(1)),
+            "Left" | "-" => Step(false),
+            "Right" | "+" | "=" => Step(true),
+            // A held key repeats a step, never a toggle or switch.
+            _ if repeat => return None,
+            "m" | "M" => Toggle,
+            "Return" | " " => Activate,
+            _ => return None,
+        })
+    }
+
     pub fn rows(&self) -> impl Iterator<Item = Row<'_>> {
         self.master
             .map(Row::Master)
@@ -99,6 +132,18 @@ impl LevelText {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn empty_rows_saturate_and_repeated_switches_are_ignored() {
+        let snapshot = super::Snapshot::default();
+        use super::KeyAction::*;
+        for chord in ["Up", "Home", "End"] {
+            assert_eq!(snapshot.key_action(0, chord, true), Some(Select(0)));
+        }
+        for chord in ["Return", " ", "m", "M"] {
+            assert_eq!(snapshot.key_action(0, chord, true), None);
+        }
+        assert_eq!(snapshot.key_action(0, "+", true), Some(Step(true)));
+    }
     use super::*;
 
     #[test]
