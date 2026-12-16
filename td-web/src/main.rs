@@ -76,9 +76,9 @@ mod pictures;
 mod portal_intake;
 mod profile;
 mod reader;
+mod realms;
 mod save;
-#[cfg(test)]
-pub mod sites;
+mod sites;
 mod submit;
 mod subresource;
 mod suggest;
@@ -167,6 +167,7 @@ fn parse(args: Vec<OsString>) -> Option<Command> {
 }
 
 fn main() -> ExitCode {
+    realms::enter();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let (start, control, private, script) = match parse(args) {
         Some(Command::Run {

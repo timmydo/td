@@ -133,6 +133,7 @@ impl Host for Clock<'_> {
 pub type Live = BudgetShared<Mutex<Running>>;
 
 pub struct Running {
+    route: Option<crate::realms::Route>,
     published: Option<td_js_web::LayoutVersion>,
     // The window must not free a module graph when it drops a request.
     transfer: Option<BudgetShared<Exchange>>,
@@ -207,6 +208,7 @@ fn project<'a>(
 }
 
 pub struct Script {
+    pub site: Option<crate::sites::Document>,
     #[cfg(test)]
     pub canvas_work: Option<u64>,
     pub activity: BudgetShared<Activity>,
@@ -262,6 +264,24 @@ pub(super) fn start(
     url: &td_url::Url,
     encoding: Encoding,
 ) -> Option<(Script, BudgetShared<Tree>)> {
+    let (route, site, _scope) = if let Some(pool) = grant.sites.take() {
+        let navigation = grant.navigation.take()?;
+        if navigation.load(Ordering::SeqCst) {
+            return None;
+        }
+        let route = crate::realms::Route::open(&pool, url)?;
+        if navigation.load(Ordering::SeqCst) {
+            return None;
+        }
+        let scope = route.enter(crate::realms::Stop::Start(navigation))?;
+        let site = route.observer()?;
+        prepared.isolate(route.link());
+        (Some(route), Some(site), Some(scope))
+    } else if cfg!(test) {
+        (None, None, None)
+    } else {
+        return None;
+    };
     let budget = prepared.budget().try_clone().ok()?;
     let options = EngineOptions {
         hash_key: std::array::from_fn(|i| RandomState::new().hash_one(i)),
@@ -314,6 +334,7 @@ pub(super) fn start(
     let live = BudgetShared::new(
         &budget,
         Mutex::new(Running {
+            route,
             published: session.layout_version(),
             worker_turn: true,
             transfer: request.as_ref().map(Request::retain).transpose().ok()?,
@@ -326,6 +347,7 @@ pub(super) fn start(
     .ok()?;
     Some((
         Script {
+            site,
             #[cfg(test)]
             canvas_work: Some(crate::pictures::FIT_WORK),
             activity,
@@ -511,6 +533,7 @@ impl Script {
         self.request = None;
         self.sockets.cancel();
         self.sockets = Sockets::default();
+        self.site = None;
         if let Some(live) = self.live.take() {
             renderer.let_go(super::Dropped::Session(live))
         }
@@ -596,6 +619,7 @@ impl Task {
         let mut sockets = std::mem::take(&mut self.sockets);
         let mut live = self.live.lock().ok()?;
         let Running {
+            route,
             published,
             transfer,
             worker_turn,
@@ -606,6 +630,11 @@ impl Task {
         } = &mut *live;
         let clean = published.filter(|v| !session.dirty() && session.layout_version() == Some(*v));
         let stopped = &self.pending.cancel;
+        let _scope = match route {
+            Some(route) => Some(route.enter(crate::realms::Stop::Task(stopped.try_clone().ok()?))?),
+            None if cfg!(test) => None,
+            None => return None,
+        };
         let mut host = Clock::new(self.epoch, stopped, &grant.activity);
         host.layout = Some(Layout::for_task(self));
         if host.cancelled() {

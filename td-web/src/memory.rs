@@ -24,9 +24,12 @@ mod tests {
     #[allow(clippy::assertions_on_constants)]
     fn the_page_budgets_fit_the_jail() {
         // The window at 3840x2160, §3's measured 144 MB rounded up, and the
-        // jail's memory-high: both copied by hand and reviewed.
+        // jail's memory-high and pids-max are copied by hand and reviewed.
         const WINDOW: usize = 145_000_000;
-        const MEMORY_HIGH: usize = 672 << 20;
+        const MEMORY_HIGH: usize = 1376 << 20;
+        const SITE_COUNT: usize = crate::sites::SITES;
+        const CHILD: usize = crate::sites::SITE_BYTES + (32 << 20);
+        const CHANNEL: usize = crate::realms::TRANSPORT;
         // The subresource bodies in flight, before the render thread
         // decodes them: a sheet's at most 1 MiB, a picture's (increment
         // 9) at most MAX_SUBRESOURCE, held in reserve before it exists.
@@ -76,6 +79,15 @@ mod tests {
             // The filter lists' index and the text it reads ("Blocking").
             + crate::blocking::MEMORY
             + root.limit();
-        assert!(total + 20_000_000 <= MEMORY_HIGH, "{total}");
+        assert!(total + 20_000_000 <= 672 << 20, "{total}");
+        let all = total + SITE_COUNT * CHILD + CHANNEL;
+        assert!(all + 20_000_000 <= MEMORY_HIGH, "{all}");
+        const PIDS_MAX: usize = 48;
+        let tasks = 6
+            + crate::app::MAX_WORKERS
+            + crate::subresource::MAX_SUBRESOURCES
+            + socket::LIMIT
+            + SITE_COUNT * 2;
+        assert!(tasks + 20 <= PIDS_MAX);
     }
 }

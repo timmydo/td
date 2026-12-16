@@ -814,3 +814,82 @@ fn a_solar_plan_round_trips_through_a_worker_indexeddb_and_canvas() {
     assert!(web.finish(), "td-web did not close well");
     compositor.stop();
 }
+
+/// Five small pages fit the tab cache but only four sites fit the pool.
+/// A process eviction must reload the lost page, preserving its Web
+/// Storage outside the process. Privacy mode has its own storage.
+#[test]
+#[ignore = "ready supplies the disposable native compositor"]
+fn site_eviction_reloads_only_the_lost_tab_and_private_state_is_separate() {
+    use td_fs::TempDir;
+    const SITES: &[&str] = &[
+        "https://one.test/",
+        "https://two.test/",
+        "https://three.test/",
+        "https://four.test/",
+        "https://five.test/",
+    ];
+    let server = TempDir::new_in(Path::new("/dev/shm"), "td-site-seat").unwrap();
+    let mut compositor = Compositor::start(server.path(), Controls::default());
+    let runtime = TempDir::new_in(Path::new("/dev/shm"), "td-site-tabs").unwrap();
+    let pages = SITES
+        .iter()
+        .enumerate()
+        .map(|(i, &url)| {
+            (
+                url,
+                "text/html",
+                format!(
+                    r#"<title>waiting</title><p>Site {i}</p><script>
+        const count=Number(localStorage.getItem('loads'))+1;
+        localStorage.setItem('loads',count);
+        document.title='site {i} load '+count;
+        </script>"#
+                )
+                .into_bytes(),
+            )
+        })
+        .collect();
+    let service = MockFetch::start(runtime.path(), pages);
+    let web = Web::launch(runtime.path(), &compositor.display(), SITES[0], true);
+    web.placement(&compositor);
+    let open = |url: &str| {
+        web.request(&["action", "open", &hex(url.as_bytes())]);
+    };
+    let expect = |i: usize, n: usize| {
+        web.until(&[
+            ("loading", "none"),
+            ("title", &format!("site {i} load {n} - td-web")),
+        ]);
+    };
+    expect(0, 1);
+    for (i, &url) in SITES.iter().enumerate().skip(1) {
+        web.request(&["action", "new-tab"]);
+        open(url);
+        expect(i, 1);
+    }
+    web.request(&["action", "previous-tab"]);
+    expect(3, 1);
+    web.request(&["action", "next-tab"]);
+    expect(4, 1);
+    assert_eq!(service.asked(), SITES);
+    web.request(&["action", "next-tab"]);
+    expect(0, 2);
+    assert_eq!(service.asked().len(), 6);
+    for (private, n) in [("1", 1), ("0", 3)] {
+        web.request(&["action", "private"]);
+        web.until(&[("private", private), ("tabs", "1")]);
+        open(SITES[0]);
+        if private == "1" {
+            web.until(&[
+                ("loading", "none"),
+                ("title", "site 0 load 1 - td-web (private)"),
+            ]);
+        } else {
+            expect(0, n);
+        }
+    }
+    web.request(&["action", "close"]);
+    assert!(web.finish(), "td-web did not close well");
+    compositor.stop();
+}

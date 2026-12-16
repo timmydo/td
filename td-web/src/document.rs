@@ -877,6 +877,7 @@ enum Ran {
 }
 
 fn render(job: Job, memory: &Budget) -> Rendered {
+    let _reap = crate::realms::Reap;
     match job {
         Job::Reply(reply) => render_reply(reply, memory),
         Job::Font(decode) => {
@@ -952,6 +953,10 @@ fn render_reply(reply: Reply, memory: &Budget) -> Rendered {
         name,
         ask,
     } = reply;
+    let mut script = script;
+    if let Some(grant) = &mut script {
+        grant.navigation = Some(Arc::clone(&stopped));
+    }
     let mut room = None;
     let made = Document::from_reply(
         url,
@@ -1037,6 +1042,7 @@ pub enum Dropped {
     Session(script::Live),
     Exchange(BudgetShared<crate::subresource::request::Exchange>),
     Storage(BudgetShared<script::storage::Backend>),
+    Sites(crate::sites::Pool),
     Page(Page),
     /// A navigation's answer, with whatever it holds or is yet sent it.
     Arrival(Receiver<Option<(Document, Option<String>)>>),
@@ -1066,11 +1072,13 @@ impl Drop for Unanswered<'_> {
 }
 
 fn lane(item: Lane, _: &Budget) {
+    let _reap = crate::realms::Reap;
     match item {
         Lane::Script(task) => task.run(),
         Lane::Drop(Dropped::Session(session)) => drop(session),
         Lane::Drop(Dropped::Exchange(exchange)) => drop(exchange),
         Lane::Drop(Dropped::Storage(backend)) => backend.sweep(),
+        Lane::Drop(Dropped::Sites(pool)) => pool.reap(),
         Lane::Drop(Dropped::Document(document)) => drop(document),
         Lane::Drop(Dropped::Page(page)) => drop(page),
         Lane::Drop(Dropped::Arrival(answer)) => drop(answer),

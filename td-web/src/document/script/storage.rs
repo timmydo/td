@@ -8,6 +8,7 @@ const STORAGE: usize = 16 << 20;
 
 #[derive(Default)]
 pub struct Window {
+    sites: Option<crate::sites::Pool>,
     active: Option<BudgetShared<Backend>>,
     aside: Option<BudgetShared<Backend>>,
 }
@@ -22,6 +23,8 @@ impl Drop for Tab {
 }
 
 pub struct Grant {
+    pub(super) sites: Option<crate::sites::Pool>,
+    pub(crate) navigation: Option<std::sync::Arc<AtomicBool>>,
     pub(crate) activity: BudgetShared<super::Activity>,
     pub(crate) history: bool,
     pub(crate) fragment: Option<td_alloc::BudgetString>,
@@ -49,6 +52,16 @@ impl Window {
         cookies: &crate::cookies::Shared,
         epoch: std::time::Instant,
     ) -> Option<Grant> {
+        // The libtest executable has no child entry. The compositor
+        // suite drives the shipping executable with live processes.
+        let sites = if cfg!(test) {
+            None
+        } else {
+            if self.sites.is_none() {
+                self.sites = Some(crate::sites::Pool::new(root)?);
+            }
+            Some(self.sites.as_ref()?.try_clone()?)
+        };
         if self.active.is_none() {
             let b = root.child(STORAGE).ok()?;
             let storage = Storage::new(&b).ok()?;
@@ -75,6 +88,8 @@ impl Window {
             .ok()?));
         }
         Some(Grant {
+            sites,
+            navigation: None,
             activity: BudgetShared::new(root, super::Activity::new(epoch)).ok()?,
             history: false,
             fragment: None,
@@ -98,6 +113,15 @@ impl Window {
             backend.clear.store(true, Ordering::Release);
             if let Ok(handle) = backend.try_clone() {
                 renderer.let_go(Dropped::Storage(handle));
+            }
+        }
+    }
+
+    pub(crate) fn revoke_sites(&self, renderer: &Renderer) {
+        if let Some(sites) = &self.sites {
+            sites.reset();
+            if let Some(pool) = sites.try_clone() {
+                renderer.let_go(Dropped::Sites(pool));
             }
         }
     }
@@ -156,6 +180,11 @@ impl Grant {
     // only its resulting permissions and the storage handles.
     pub(super) fn for_session(&self) -> Option<Self> {
         Some(Self {
+            sites: match &self.sites {
+                Some(s) => Some(s.try_clone()?),
+                None => None,
+            },
+            navigation: self.navigation.as_ref().map(std::sync::Arc::clone),
             activity: self.activity.try_clone().ok()?,
             history: self.history,
             fragment: self

@@ -53,27 +53,18 @@ pub fn recipe() -> Recipe {
     // The fetch socket, its one way to the network (no `shared=network`),
     // and the Wayland socket it draws in. No filesystem grant: it keeps
     // nothing between runs. No terminal. One bus name, under `org.td.web.*`,
-    // where the portal finds td-web to hand it a link. `memory-high` is
-    // 672 MiB for td-web's worst on a 3840x2160 output, 670.8 MB: its own
-    // memory with three window buffers (145 MB), td-ui's atlas pages
-    // (13.5), a 16 MiB body for each of four fetches out (67.1), eight
-    // subresource bodies of 4 MiB (33.6), the cookie jar and its headers
-    // (2.2), the filter lists' index and their text (6.8), td-layout's
-    // working allowance (67.1) and the page budgets'
-    // root, `PAGES` of 320 MiB with its
-    // control blocks (335.5) (td-web/DESIGN.md §10, "The jail", which
-    // `the_page_budgets_fit_the_jail` holds to these figures).
-    // `memory-max` is 800 MiB, 128 MiB above it.
-    // The tasks hold the window's thread, td-ui's, the render thread, up
-    // to four fetch threads and eight subresource threads with room, since
-    // td-svc does not restart a program that exits on the cap.
+    // where the portal finds td-web to hand it a link. Keep 672 MiB
+    // for the existing window, page and resource terms. Allow four
+    // 160 MiB site processes and one 64 MiB transport allowance.
+    // td-web/DESIGN.md §10 and the_page_budgets_fit_the_jail own the
+    // accounting. The hard ceiling leaves another 160 MiB.
     let Ok(permissions) = PermissionPolicy::new()
         .with_socket(PermissionSocket::Wayland)
         .and_then(|permissions| permissions.with_socket(PermissionSocket::Fetch))
         .and_then(|permissions| permissions.with_session_bus(LINKS_NAMES, BusAccess::Own))
-        .and_then(|permissions| permissions.with_memory_high(672 * 1024 * 1024))
-        .and_then(|permissions| permissions.with_memory_max(800 * 1024 * 1024))
-        .and_then(|permissions| permissions.with_pids_max(32))
+        .and_then(|permissions| permissions.with_memory_high(1376 * 1024 * 1024))
+        .and_then(|permissions| permissions.with_memory_max(1536 * 1024 * 1024))
+        .and_then(|permissions| permissions.with_pids_max(48))
         .and_then(|permissions| permissions.with_cpu_max(100_000, 100_000))
     else {
         return invalid_recipe("permissions");
@@ -189,7 +180,7 @@ mod tests {
         assert_eq!(permissions.session_bus().count(), 1);
         assert_eq!(
             permissions.to_keyfile(),
-            "format=2\n\n[Context]\nsockets=wayland;fetch\n\n[Session Bus Policy]\norg.td.web.*=own\n\n[Resources]\nmemory-high=704643072\nmemory-max=838860800\npids-max=32\ncpu-max=100000 100000\n"
+            "format=2\n\n[Context]\nsockets=wayland;fetch\n\n[Session Bus Policy]\norg.td.web.*=own\n\n[Resources]\nmemory-high=1442840576\nmemory-max=1610612736\npids-max=48\ncpu-max=100000 100000\n"
         );
         let steps = recipe.steps.as_ref().expect("steps");
         for (file, dest) in [

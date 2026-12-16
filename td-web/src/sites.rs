@@ -203,6 +203,15 @@ impl Pool {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn mock_document(&self, url: &Url) -> Option<Document> {
+        self.open_using(url, || {
+            Some(Connection::Mock(
+                std::os::unix::net::UnixStream::pair().ok()?.0,
+            ))
+        })
+    }
+
     pub fn open(&self, url: &Url) -> Option<Document> {
         self.open_using(url, Connection::spawn)
     }

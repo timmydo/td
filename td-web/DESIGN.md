@@ -26,10 +26,9 @@ and parser-inserted async scripts and dedicated worker sources,
 in this window (§10, "Page scripts"). It also
 grants in-memory Web Storage, IndexedDB, a same-origin HTTPS
 subset of Fetch and same-origin secure WebSockets.
-The application entry never passes it. Script runs
-in td-web's process through td-js, td's own interpreter. Enabling it
-by default requires a content process per site (td-js/DESIGN.md,
-"Process model"). The sections below describe ordinary browsing unless
+The application entry never passes it. Page scripts and workers run
+in separate site processes through td-js, td's own interpreter
+(td-js/DESIGN.md, "Process model"). The sections below describe ordinary browsing unless
 they name script. td-js/DESIGN.md, "Security contract", governs each
 new script facility. td-web never maps executable memory or carries a
 JIT (§2).
@@ -147,9 +146,9 @@ sockets=wayland;fetch
 org.td.web.*=own
 
 [Resources]
-memory-high=704643072
-memory-max=838860800
-pids-max=32
+memory-high=1442840576
+memory-max=1610612736
+pids-max=48
 cpu-max=100000 100000
 ```
 
@@ -206,15 +205,15 @@ pinned faces and the blank page holds 23 MB resident at 1920x1200, 34
 MB at 2880x1800 and 47 MB at 3840x2160, the largest output td
 supports, beside its window's shared-memory buffers, 9, 20 or 32 MB
 each, of which td-ui keeps up to three: 50, 95 or 144 MB in all, §10's
-window term. `memory-high` is 672 MiB (704 MB) and `memory-max` 800
-MiB (839 MB); a test (`the_page_budgets_fit_the_jail`) holds §10's sum
+window term. `memory-high` is 1,376 MiB and `memory-max` 1,536
+MiB. A test (`the_page_budgets_fit_the_jail`) holds §10's sum
 at least 20 MB under `memory-high`. Measured in-process over the
 pinned faces (`app::tests::measure_window`, one frame buffer and no
 fetch client, §10's "Increments"), the costliest page td-layout
 measures, 2 MiB of blocks (115.9 MiB declared), shown with the same
 made beside it peaks at 171 MiB resident (VmHWM) at 1920x1200 and 193
 MiB (202 MB) at 3840x2160: with td-ui's two further buffers, about 266
-MB, under `memory-high` by about 400 MB. A page's text is decoded (§5)
+MB for this in-process measurement. A page's text is decoded (§5)
 on the render thread: sent in valid UTF-8 it is its body, cut in
 place; sent in another encoding, or in UTF-8 holding malformed bytes
 or ending unfinished, it is decoded into a string of at most
@@ -349,7 +348,8 @@ fetches and `MAX_SUBRESOURCES` subresource fetches (§10,
 connect thread (§7), 17, and while files are chosen the one chooser
 thread, which connects itself ("Form controls"), 18. With `--script`
 there may be two additional socket workers (§10, "Page scripts"),
-20, still leaving headroom under 32. Leave this margin since
+20. Allow two threads each for up to four site processes, 28 in
+all, leaving 20 under 48. Leave this margin since
 td-svc does not restart a program that exits on the cap. One CPU,
 twice news's, since a page is made and laid out again on the render
 thread while the window's paints (§10).
@@ -381,16 +381,12 @@ reads, appends and syncs it (`read`, `write`, `lseek`, `fdatasync`,
 `fsync`), cuts a torn tail (`ftruncate`), and renames a rewritten log,
 or a damaged one set aside, into place (`rename`), each on the list.
 
-**Script.** Behind the developer flag, script is
-computation on the render thread, which becomes the content thread,
-and adds no syscall, so the allowlist is derived as before; a page's
-heap and snapshots are charged within `PAGES`, the jail's limits raised
-only once measurement shows the need. Script on by default runs each
-site's pages in a content process of its own inside this jail, each
-narrowing its own seccomp filter and holding no fetch socket and no
-Wayland connection. That integration uses the launch policy above
-and raises `pids-max` and the memory terms by what it measures,
-counting each content process's threads, font data and memory.
+**Script.** The [site pool](SITES.md) launches at most four
+children. The window never holds a script heap. The browser's
+render thread owns document bindings, layout and snapshots while
+one site executes a task. The site's two threads share a 128 MiB
+allocation root under a 512 MiB address-space limit. The browser
+executes no page code when a launch, confinement or admission fails.
 
 **Its own fetch service.** A service-account jail takes the fetch
 socket only from its own runtime directory, owned by its own UID
@@ -1932,7 +1928,17 @@ finds and copies from them, and the render thread, which lays them out
 again; a layout is replaced whole, never edited.
 
 **Page scripts.** With `--script`, the render thread can also hold a
-mutable document in td-js-web. It hands the window an immutable
+mutable document in td-js-web. It opens a route by final scheme and
+host inside one window's pool. Each task scopes dispatch to that
+route and its cancellation flag. The child executes only the page
+or worker realm selected by the browser. Binding calls return to
+the renderer through the current task's host. Native commands are
+bounded by the same document, resource and origin grants as local
+bindings. No browser operation accepts a heap reference. Navigation
+or cancellation ends dispatch. Returning to an evicted tab uses
+the ordinary reload path including any POST prompt. Changing
+privacy mode invalidates the whole pool. The renderer collects
+abandoned routes after its jobs and before new admissions. It hands the window an immutable
 snapshot of the connected tree at each update. The stored markup
 remains the original source.
 
@@ -2030,8 +2036,9 @@ inline text never runs. If discovery terminates, the renderer uses
 the ordinary markup fallback before any execution. The script
 budget holds admitted text until the queue runs on the render thread.
 
-A scripting session, including its live document, has a 32 MiB
-child of the page budget inside `PAGES`. A separate tree child
+The browser side of a scripting session, including its live
+document, has a 32 MiB child of the page budget inside `PAGES`.
+Site heaps count separately (§3). A separate tree child
 bounded by `MAX_TREE_BYTES` plus metadata holds the sequence of
 immutable snapshots. A task borrows the displayed document through
 a shared handle. A new snapshot reuses unchanged node blocks from
@@ -2802,11 +2809,23 @@ relayout does not fit beside it and lets the old layout go first.
 
 With the root's `PAGES` (not td-ui's `prose::PAGES`) that is 145 +
 13.5 + 67.1 + 33.6 + 0.66 + 4.4 + 10.5 + 6.8 + 67.1 + 335.5 ≈ 684.2 MB,
-over 20 MB
-under `memory-high` (704 MB), with `memory-max` 800 MiB, §3's keyfile. A
-test,
+over 20 MB below 672 MiB. The jail also allows four site processes
+of 160 MiB each and 64 MiB for the renderer's transport. Each child gets a 128 MiB
+allocation root, leaving 32 MiB for executable pages, two thread
+stacks and allocator overhead. The channel term covers simultaneous
+16 MiB TDS1 messages and their staging on the single render thread.
+The renderer retains fonts and pictures. The site never receives
+paint lists. In a release run of the native eviction fixture under
+the bitmap face with four sites, the browser's high-water RSS was
+18,524 KiB and each child used 9,312 to 9,728 KiB including shared
+mappings. These small pages establish the cost of live processes
+before script heaps and binding transfers approach their limits.
+These are planning terms under the aggregate jail limit. A child's
+512 MiB address-space limit also counts virtual mappings and does
+not guarantee a 160 MiB resident bound. The jail throttles at
+1,376 MiB and ends the workload at 1,536 MiB. A test,
 `the_page_budgets_fit_the_jail`, holds that sum at least 20 MB under
-`memory-high`, the term ceilings summing to `PAGES` and the root's
+`memory-high`, with the term ceilings summing to `PAGES` and the root's
 limit at `PAGES` and its control blocks, its terms taken from the
 crates' constants (`MAX_TREE_BYTES`, `MAX_PAGE_BYTES`, `WORKING_BYTES`,
 the caller's sheets ceiling, the 200 MiB picture working allowance checked
@@ -5896,9 +5915,5 @@ order; each is its own design amendment when it starts:
 - **Owned budgets** in td-css and td-layout, each replacing
   its declared charge in §10's memory with storage held in a td-alloc
   budget.
-- **Toward replacing Firefox.** Script, td-js's interpreter (§2) with
-  each site's script in a content process of its own inside the one
-  jail, children narrowing their own seccomp filters rather than nested
-  namespaces, which td-jail does not offer (td-js/DESIGN.md, "Process
-  model"); bidirectional text and shaping; and becoming a link handler
-  (§7).
+- **Toward replacing Firefox.** Bidirectional text and shaping,
+  and becoming a link handler (§7).

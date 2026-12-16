@@ -1948,6 +1948,17 @@ impl App {
     /// sent again only once the person says so; a tab with no page has
     /// the address row.
     fn unpark(&mut self, mut parked: Parked) {
+        if let Some(site) = parked
+            .kept
+            .as_ref()
+            .and_then(|k| k.page.doc.script.as_ref()?.site.as_ref())
+        {
+            if site.alive() {
+                site.touch();
+            } else if let Some(lost) = parked.kept.take() {
+                self.let_go_current(lost.page);
+            }
+        }
         if let Some(kept) = parked.kept.take() {
             let here = self.restore(parked);
             let old = std::mem::replace(&mut self.current, kept.page);
@@ -2891,6 +2902,9 @@ impl App {
         });
         if start.is_some_and(|p| p.current.pushes > 0) {
             self.forward.clear();
+        }
+        if let Some(site) = doc.script.as_ref().and_then(|s| s.site.as_ref()) {
+            site.touch();
         }
         let old = std::mem::replace(&mut self.current, Current::new(doc, fragment));
         if beside {
@@ -6040,6 +6054,7 @@ impl App {
         // steps back and forward; every other tab, and every tab closed,
         // with its history, entry and form bodies (DESIGN.md, "Tabs").
         self.end_loading();
+        self.storage.revoke_sites(&self.renderer);
         self.let_pending_go();
         let old = std::mem::replace(&mut self.current, Current::new(Document::blank(), None));
         self.let_go_current(old);

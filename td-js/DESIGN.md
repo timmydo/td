@@ -80,10 +80,10 @@ input:
   regular expression properties for td-ecma-regex (td-mime/UNICODE.md,
   "Shared tables").
 
-None reaches the system: they are computation in td-web's process, so
-they add no syscall and td-web's allowlist (applications/jail.md,
-"Per-application allowlists") is derived as before, until the per-site
-processes ("Process model") change what td-web's own binary does. Their
+These crates add no syscalls. The browser supplies the host and
+the [site launcher](../td-web-content/DESIGN.md) stacks its
+computation filter under the browser's allowlist
+(applications/jail.md, "Per-application allowlists"). The libraries'
 storage is td-alloc's, budgeted, and the allocation guard's inventory
 (td-alloc/DESIGN.md, "Adoption and enforcement") records no debt for
 their production sources, which allocate through td-alloc alone: td-js
@@ -1405,21 +1405,13 @@ layout and takes td-web's own keys ("Events and input"), and it times
 publishes as an atomic, so a task held below a built-in is named slow
 as any is.
 
-Under per-site processes ("Process model") the window thread and the
-content thread are in two processes and share no memory, so neither
-atomic is the window's to touch. Each content process runs a second
-thread, its control thread, which alone reads the pair to td-web and
-hands the content thread its messages through an in-process queue,
-the two threads writing to the pair whole messages, one at a time. A
-stop reaches the control thread while the content thread is held, and
-it sets the cancel flag in its own process; it reads the task's
-published start at least once a second and tells td-web when a task
-passes `SLOW_TASK`, so the window names it slow as before. To end a
-site's process td-web closes its pair, and the control thread, seeing
-the pair end, exits the whole process; one still alive `KILL_GRACE`
-(1 s, initial) after is ended by td-web through the process
-descriptor its spawn kept (`pidfd_send_signal`). A held content thread
-holds only its own site's pages.
+The browser starts the warning clock before requesting execution
+in the child. Its renderer waits for a reply and services binding
+calls while the window can still paint and request cancellation.
+The child's control thread can interrupt its VM thread even inside
+a native callback. The host owns the communication deadline and
+termination through the process descriptor. A blocked task delays
+the shared render lane until it ends or the user stops it.
 
 ## The host
 
@@ -1759,115 +1751,54 @@ listens to keeps today's latency.
 
 ## Threads
 
-td-web's render thread becomes the content thread: a page's script, its
-restyles and its layouts share it, one job at a time, so a forced
-layout is a call on the same thread and a script never races its
-page's layout. The window thread keeps painting, hit-testing, finding
-and copying from the immutable layouts and snapshots it is handed, and
-never runs script. A parked tab's kept page (td-web/DESIGN.md §8,
-"Tabs") runs no rendering update; its timers are throttled to a task a
-second and the page is frozen, running no task at all, once parked
-longer than `FREEZE_AFTER`, both set by measurement at the bindings
-stage. A kept page let go loses its script state: shown again, it is
-fetched again and its scripts run anew.
+td-web's render thread owns the DOM, style and layout. It lends
+a single document's bindings to a site process for each operation.
+The child runs script, including setup, callbacks and workers, and
+waits for synchronous host calls. A forced layout cannot race a DOM
+edit. The window paints, hit-tests, finds and copies from immutable
+snapshots. A parked tab suspends dispatch. On eviction or loss of the
+site process a kept page loses its script state.
 
 ## Memory
 
-A page's heap, its live tree and its bindings' storage are charged to
-a script child of the page's budget, inside `PAGES` (td-web/DESIGN.md
-§10, "Memory"); a laid snapshot is the page term's, as a page's tree,
-styled document and layout are today. The script child's ceiling and
-its place among the page's terms are set at the bindings stage by
-measuring real pages; the jail's limits (td-web/DESIGN.md §3) are
-raised only after that measurement shows the need, never ahead of it.
-The window-side state script adds, the storage of "Storage", is taken
-from `PAGES` as the history's form bodies are, or comes as a jail term
-with a measured rise of the limits in that same landing: the jail's sum
-has about a megabyte to spare over the 20 MB margin its test holds
-(td-web/DESIGN.md §10, "The jail"). Script bodies are held by their
-fetch threads within the subresources' term, as a sheet's are. A heap
-slot retired at its generation's wrap ("Values and the heap") stays
-charged to the script child as a live slot is: a slot per 65,536
-frees at most, so a page that runs for hours grows by little, and
-retirement needs no bound of its own.
+The window charges the live document, binding state and resource
+queues to a 32 MiB child of the page budget inside PAGES. A laid
+snapshot belongs to the page. The JS heaps have separate limits
+in the site process. Each main realm has 32 MiB and each dedicated
+worker has 8 MiB. A 128 MiB root covers all of the site's realms,
+protocol storage and control structures. Retired heap slots still
+count. See td-web/DESIGN.md §10 for the aggregate jail terms.
 
 ## Process model
 
-As the person decided (2026-12-12): script is on by default, and script
-runs in a separate content process per site. The contract that decision
-is read as, and recorded as the person's:
+One site is one scheme and host across ports. Use the admitted
+document's final URL. Separate documents sharing a process still have
+independent heaps and grants. The browser keeps the profile, cookie
+jar, blocking, session bus, network, user input and rendering. The
+site never chooses a document or grant for a host call.
 
-- A **content process** per site, a site being a scheme and a host,
-  HTML's same site as td-web's `Strict` cookies take it
-  (td-web/DESIGN.md §6, "Cookies"): it holds
-  that site's pages, in every tab, with their trees, script heaps,
-  styles and layouts. td-web's process keeps the window, the fetch
-  threads, the cookie jar, the profile, blocking and the session bus;
-  it hands each content process the bodies it fetched for it and takes
-  back snapshots and layouts, or what paints them, whichever the stage
-  measures as cheaper.
-- Inside td-web's one jail, as Firefox's children run inside its
-  (applications/jail.md, "Firefox's nested sandbox"): no nested
-  namespace, which td-jail does not offer and does not need to. Each
-  content process makes itself not dumpable and then installs a
-  seccomp program of its own before it runs any page's script, while
-  it is still single-threaded: a filter binds the thread that installs
-  it and every thread that thread makes later, so one installed before
-  the control thread ("Bounded work") is made binds them all, with no
-  `SECCOMP_FILTER_FLAG_TSYNC`. The outer `web` list admits
-  `seccomp(SECCOMP_SET_MODE_FILTER)` with flags zero. The inner
-  program allows computation alone. It admits memory
-  (`mmap` and `mprotect` never with
-  `PROT_EXEC`, `munmap`, `madvise`, `brk`), `futex`, the clocks and
-  `clock_nanosleep`, `getrandom`, reading and writing on the inherited
-  stream, `clone` with exactly a thread's flags, the
-  signal-return and exit calls, and `tgkill` held to its own process,
-  which the program can name since the process builds it. Every call
-  that names a path (opening, `stat` and `access` in all their forms,
-  `readlink`, `unlink`, `rename`, `mkdir`, `chdir`), every socket call
-  (`socket`, `socketpair`, `connect`), `prlimit64`, `prctl`,
-  `seccomp`, `execve`, `kill` and a `clone` that would make a process
-  are refused. Only the private stream to td-web remains. The child
-  has no fetch socket, Wayland connection, profile or Downloads
-  access. It cannot change limits, restore dumpability or launch
-  another process. The browser disables dumping too. The child
-  filter stacks on the web allowlist and can only narrow it.
-  td-web's crate stays `#![forbid(unsafe_code)]`. The installation
-  surface is in [td-web-content](../unsafe/td-web-content.md).
-- Each content process has its own memory ceiling, its own td-alloc
-  root under a per-process share and a kernel-enforced bound beside it
-  (a hard address-space limit at most 512 MiB set through `prlimit64`
-  at spawn). An exhausted site can lose its process independently
-  of the window. Each process counts its own font data and atlas
-  if it paints. Its threads count against the jail's `pids-max`
-  (today 18 of 32 at td-web's peak,
-  td-web/DESIGN.md §3), which the stage raises with its measurement.
-  At most `MAX_SITE_PROCESSES`, set by that measurement, run at once;
-  past it the least recently
-  shown site's process ends, its pages losing their script state as a
-  kept page let go does. Making the window private, or not
-  (td-web/DESIGN.md §6, "Private windows"), lets every page go, so
-  every content process ends then and none carries script state from
-  one mode into the other.
-- The [td-web-content launcher](../td-web-content/DESIGN.md) re-execs
-  the browser binary with a private stream and tears down a child
-  that outlives it through a confirmed process descriptor. The outer
-  program's argument rules and child filter are recorded together in
-  applications/jail.md, "Per-application allowlists".
+The renderer supplies a unique document key and the current
+cancellation flag for the duration of each job. It checks the route
+on each call, lending only the current task's host. The
+[binding transfer](../td-js/BINDING.md) copies values. The browser
+keeps all DOM and layout handles. This lets existing rendering,
+access checks and resource delivery operate on one tree without
+copying fonts, images or paint lists across the channel. A failed
+exchange never moves the VM into the browser process.
 
-The [site runtime](../td-web-site/DESIGN.md)
-runs separate scripted documents in one child for a given scheme
-and host. A second thread accepts cancellation while a callback is
-running. The window-side test checks the peer, request and drawing
-bounds and can reload after losing a child. This is a host exercise
-with a fixed viewport and inline scripts. The browser still needs
-the resource and input protocols and measured jail changes.
+Each child is a fresh execution of the browser binary through the
+[launcher](../td-web-content/DESIGN.md). It has no Wayland, fetch or
+profile descriptors. It installs a computation-only filter before
+starting the VM thread. The browser and child do not share memory.
+See [site channels](../td-web/SITES.md) for cancellation and failure
+handling. Four sites can be live. Evict the least recently displayed
+site before opening a fifth. Both privacy transitions revoke all
+routes and end their children. The separate td-web-site harness
+exercises an alternative protocol with child-side layout and paint
+commands. It is not part of the browser.
 
-**Staging.** Until the per-site processes land, script runs in td-web's
-own process, on the content thread, and only behind a developer flag
-(`td-web --script`), which the `web` application's entry never passes:
-the shipped td-web runs no script. Turning script on by default is the
-per-site processes' landing, and requires it.
+**Staging.** The application still requires the developer flag
+`td-web --script` until the isolated path passes the browser tests.
 
 The developer-only integration (td-web/DESIGN.md, "Page scripts")
 runs the script queue, pointer clicks, public key presses and edits,
