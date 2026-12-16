@@ -2628,6 +2628,7 @@ impl App {
         let worker = Worker(Arc::clone(&self.workers));
         let spawned = subresource::fetch_thread(budget, "td-web fetch").spawn(move || {
             let _worker = worker;
+            let (mut sheets, renderer, told, channels) = (sheets, renderer, told, channels);
             let arrival = arrive(
                 &mut sheets,
                 &renderer,
@@ -2637,6 +2638,9 @@ impl App {
                 &told,
                 &channels,
             );
+            // Release the navigation's jar and profile before publishing
+            // completion or returning the worker slot.
+            drop(sheets);
             // An answer the window no longer takes is let go on the
             // render thread.
             if let Err(mpsc::SendError(Some((doc, _)))) = channels.send.send(arrival) {
@@ -3799,8 +3803,11 @@ impl App {
             .name(worker_name)
             .spawn(move || {
                 let _worker = worker;
-                let fetcher = fetcher.as_ref();
-                let _ = send.send(saved(fetcher, &cookies, &directory, url, held, &told));
+                let (fetcher, cookies, directory, told, send) =
+                    (fetcher, cookies, directory, told, send);
+                let result = saved(fetcher.as_ref(), &cookies, &directory, url, held, &told);
+                drop(cookies);
+                let _ = send.send(result);
             });
         match spawned {
             Ok(thread) => {

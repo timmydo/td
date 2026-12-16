@@ -151,11 +151,13 @@ fn script_cookie_persistence_and_protected_identity_survive_reopen() {
     let mut app = app_with_profile(table.clone(), &dir);
     app.script = true;
     visit(&mut app, DOC, "kept=ok; convert=ok; session=one");
+    idle(&app);
     drop(app);
     let mut app = app_with_profile(table.clone(), &dir);
     app.script = true;
     visit(&mut app, NEXT, "kept=ok; convert=ok|convert=new");
     assert!(table.sent().last().unwrap().1.contains("server=1"));
+    idle(&app);
     drop(app);
     let mut app = app_with_profile(table.clone(), &dir);
     app.script = true;
@@ -285,6 +287,7 @@ fn full_profile_retains_priority_and_accepts_later_writes() {
             "http=2; Secure; Path=/; Max-Age=3600".into(),
         )],
     );
+    idle(&app);
     drop(app);
     let mut app = app_with_profile(table.clone(), &dir);
     visit(&mut app, NEXT, "done");
@@ -363,6 +366,7 @@ fn a_terminated_page_flushes_completed_cookie_writes() {
     });
     key(&mut app, "Escape");
     assert!(app.loading.is_none());
+    idle(&app);
     drained(&app.renderer);
     app.poll(0);
     drop(app);
