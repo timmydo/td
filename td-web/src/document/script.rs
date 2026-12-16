@@ -82,12 +82,23 @@ pub struct Script {
     next: Option<u64>,
 }
 
-pub(super) fn load(
+pub(super) fn prepare(
     markup: &str,
     page: &Budget,
     stopped: &AtomicBool,
-) -> Option<(Script, BudgetShared<Tree>)> {
+    external: bool,
+) -> Option<td_js_web::Prepared> {
     let budget = page.child(SCRIPT).ok()?;
+    let mut host = Clock::new(Instant::now(), stopped);
+    Session::prepare_classics(markup, &budget, &mut host, external).ok()?
+}
+
+pub(super) fn start(
+    prepared: td_js_web::Prepared,
+    page: &Budget,
+    stopped: &AtomicBool,
+) -> Option<(Script, BudgetShared<Tree>)> {
+    let budget = prepared.budget().try_clone().ok()?;
     let options = EngineOptions {
         hash_key: std::array::from_fn(|i| RandomState::new().hash_one(i)),
         stress: false,
@@ -96,7 +107,7 @@ pub(super) fn load(
     };
     let epoch = Instant::now();
     let mut host = Clock::new(epoch, stopped);
-    let mut session = Session::load(markup, &budget, options, &mut host).ok()??;
+    let mut session = prepared.start(options, &mut host).ok()?;
     let tree = snapshot(&mut session, page)?;
     let next = session.next_timer_ms();
     let live = BudgetShared::new(&budget, Mutex::new(session)).ok()?;

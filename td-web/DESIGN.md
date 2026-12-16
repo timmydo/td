@@ -20,8 +20,9 @@ what a replacement would need.
 
 td-web shows documents: HTML, plain text and images reached by
 `http` and `https`. Script is off by default. The developer switch
-`td-web --script` enables inline classic JavaScript in this window (§10,
-"Inline script"). The application entry never passes it. Script runs
+`td-web --script` enables inline classic JavaScript and same-origin
+HTTPS classic sources in this window (§10, "Page scripts").
+The application entry never passes it. Script runs
 in td-web's process through td-js, td's own interpreter. Enabling it
 by default requires a content process per site (td-js/DESIGN.md,
 "Process model"). The sections below describe ordinary browsing unless
@@ -450,8 +451,11 @@ by who chose them:
   network. Without script td-web makes no request the person did not
   cause by navigating. A `<meta http-equiv=refresh>` is neither
   followed nor shown.
-- To come, a **script's request** is the document's choice too: a
-  `fetch` or `XMLHttpRequest`, a `<script src>` and a navigation a
+- A parser-inserted **script source** (§10, "Page scripts") stays on
+  the HTTPS origin of the final document at every hop. It always
+  uses `public` reach, even on a local page.
+- To come, a **script's request** is the document's choice too. A
+  `fetch` or `XMLHttpRequest` and a navigation a
   script starts are sent `public`, but a page the fetch service reports
   was answered from a local-network address keeps that reach for its
   script's same-origin requests and for its script's navigations that
@@ -495,9 +499,9 @@ sheet blocked is not applied, counted among the page's sheets not
 applied ("Subresources"); a picture blocked keeps its placeholder, its
 frame and its `alt` text, counted not shown; a font blocked fails, as
 one that does not load, its text in the next source or td's faces
-("Web fonts"). To come with script: a `<script src>` is checked as
-kind `script` and a script's request as `xmlhttprequest`, a blocked
-script firing its element's `error` event and never running
+("Web fonts"). Each hop of a `<script src>` is checked as kind
+`script`. A blocked source dispatches an `error` on its element
+instead of running. Future script requests use `xmlhttprequest`
 (td-js/DESIGN.md, "Blocking"). A check td-adblock cannot decide
 within its bounds (td-adblock/DESIGN.md, "A check") lets the request
 go: a check past its bound errs toward allowing. A URL of 4,000 bytes
@@ -1864,7 +1868,7 @@ and shared (`Arc`) between the window thread, which paints, hit-tests,
 finds and copies from them, and the render thread, which lays them out
 again; a layout is replaced whole, never edited.
 
-**Inline script.** With `--script`, the render thread can also hold a
+**Page scripts.** With `--script`, the render thread can also hold a
 mutable document in td-js-web. It hands the window an immutable
 snapshot of the connected tree at each update. The stored markup
 remains the original source.
@@ -1874,10 +1878,28 @@ Content-Range, no encoding override and a complete decode fits this
 path. Source, reader markup and td-web's own pages stay script-free.
 Any Content-Security-Policy or Content-Security-Policy-Report-Only
 header disables it, even empty. td-js-web declines meta CSP before
-running any code. See td-js-web/DESIGN.md for the inline queue,
+running any code. See td-js-web/DESIGN.md for the classic queue,
 exceptions, DOMContentLoaded and promise checkpoints. If admission,
 execution or the first snapshot fails, the ordinary parse still has
-the original source.
+the original source. A failure after admission uses embedded styles.
+
+On HTTPS, after the policy check and before executing any code, the
+navigation thread gathers non-async external classics for the parsed
+queue. It resolves the original references against the first HTML
+base href, or the final document URL. An invalid base precludes
+external sources. Each hop must match the document's scheme, host
+and effective port. It uses the subresource cookie rules, sends no
+referrer and takes the same redirect and blocking checks as a sheet.
+An unsupported integrity or charset attribute, an async script,
+a module and a script created by the page make no request.
+
+Only a complete 200 with a single JavaScript MIME type qualifies.
+The strict response check in td-js-web/DESIGN.md applies. The only
+accepted media parameter is a UTF-8 charset. Require valid UTF-8
+with that label, a UTF-8 BOM or a UTF-8 document. Also accept ASCII
+under the Windows-1252 fallback. A missing or refused source queues
+an error on that element and its inline text never runs. The script
+budget holds admitted text until the queue runs on the render thread.
 
 A scripting session, including its live document, has a 32 MiB
 child of the page budget inside `PAGES`. Each snapshot has a fresh
@@ -1889,7 +1911,7 @@ storage, network, navigation, windows or clipboard. On a scripted
 page only embedded styles apply. Even after stopping script, the page
 requests no sheets, fonts or pictures.
 
-The inline queue, each click and each timer task have a two-second
+The classic queue, each click and each timer task have a two-second
 deadline apiece. A pointer click posts the hit node's identity
 and generation to the render thread on the same lane
 as relayout. Only one task runs on a page at once. The window polls
@@ -2751,13 +2773,14 @@ more 4 MiB bodies out: pictures come about as fast as at four slots
 or better (six is not measured yet), and sheets keep the two the
 bound above gives them.
 
-To come with script (td-js/DESIGN.md, "Fetch"): a script's requests and
-`<script src>` bodies take these slots too, at most `SCRIPT_SLOTS` (4)
-at once, and counted with pictures and fonts toward `PICTURE_SLOTS`,
-so two stay for the next page's sheets whatever a page's pictures,
-fonts and script ask, each hop under its own `SCRIPT_WAIT` deadline,
-and the body a request sends at most `MAX_FORM_BODY` within its slot's
-`MAX_SUBRESOURCE`.
+Script sources count with pictures and fonts toward `PICTURE_SLOTS`.
+Each navigation worker asks for one at a time, at most four across
+the window. Each request has at most 4 MiB of response body. The
+window attempts at most 32 same-origin sources on a page within a single
+30-second deadline including slot waits and redirects. Stopping
+a navigation discards outstanding work and prevents execution.
+The same four slots will also cover script requests when enabled
+(td-js/DESIGN.md, "Fetch").
 
 **Waiting.** A page waits for its sheets, as browsers hold rendering
 for them, rather than being shown and restyled. The render thread
@@ -4882,7 +4905,7 @@ zeroed as the check ends.
 
 ### Out, and the security posture
 
-Not shown, each a later amendment: script beyond "Inline script"
+Not shown, each a later amendment: script beyond "Page scripts"
 (§1; td-js/DESIGN.md); forms beyond
 focusing, checking, choosing, typing and submission (§10,
 "Form controls": a `pattern` checked, and a date or time input
@@ -4983,7 +5006,7 @@ other properties that would hold one (a cursor, a list-style image);
 a custom property keeps a `url()` among its tokens, and nothing
 fetches it but a background image it is substituted into. While no
 script runs, every subresource request is `public` (§4) and of the
-kinds above alone. A later increment adds `<script src>`, `fetch` and
+kinds above alone. A later increment adds `fetch` and
 `XMLHttpRequest`, whose reach td-js/DESIGN.md, "Fetch", gives. A
 `data:` URL makes none. No executable memory (§2).
 

@@ -10,7 +10,7 @@ pub use fetch::{FetchCredentials, FetchMethod, FetchReply, FetchRequest, FetchTi
 pub mod script;
 mod session;
 mod storage;
-pub use session::Session;
+pub use session::{Prepared, Session};
 pub use storage::{Storage, StoredSession};
 #[cfg(test)]
 mod tests;

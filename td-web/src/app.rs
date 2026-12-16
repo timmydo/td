@@ -1187,7 +1187,9 @@ fn arrive(
             let mut doc = match made {
                 Ok(Made::Document(doc)) => doc,
                 Ok(Made::Styles(styling)) => {
-                    let _ = told.styles.send(());
+                    if styling.wanted().is_some() {
+                        let _ = told.styles.send(());
+                    }
                     subresource::gather(
                         &sheets.blocking,
                         &sheets.tally,

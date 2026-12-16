@@ -375,6 +375,24 @@ pub fn subresource(
     ask: Ask,
     stopped: &dyn Fn() -> bool,
 ) -> Result<Loaded, Failure> {
+    subresource_bound(
+        screen, fetcher, cookies, site, foreign, url, ask, stopped, None,
+    )
+}
+
+/// An origin restriction applies before credentials or network on every hop.
+#[allow(clippy::too_many_arguments)]
+pub fn subresource_bound(
+    screen: &Screen<'_>,
+    fetcher: &dyn Fetcher,
+    cookies: &Cookies,
+    site: &Site,
+    foreign: bool,
+    url: Url,
+    ask: Ask,
+    stopped: &dyn Fn() -> bool,
+    origin: Option<&str>,
+) -> Result<Loaded, Failure> {
     let ask = Ask {
         public: true,
         ..ask
@@ -390,6 +408,9 @@ pub fn subresource(
             .is_some_and(|deadline| Instant::now() >= deadline);
         if late || stopped() {
             return Err(Failure::Stopped);
+        }
+        if origin.is_some_and(|expected| url.origin() != expected) {
+            return Err(Failure::Redirect);
         }
         if site.https() && !url.https {
             return Err(Failure::Mixed);
@@ -408,6 +429,21 @@ pub fn subresource(
         let reply = fetcher
             .get(&url.text(), ask, cookie)
             .map_err(|_| Failure::Fetch)?;
+        if origin.is_some() && (stopped() || ask.deadline.is_some_and(|end| Instant::now() >= end))
+        {
+            return Err(Failure::Stopped);
+        }
+        if origin.is_some()
+            && REDIRECTS.contains(&reply.status)
+            && reply
+                .headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("location"))
+                .nth(1)
+                .is_some()
+        {
+            return Err(Failure::Redirect);
+        }
         if on_site && !stopped() {
             cookies.keep(&url, &reply.headers);
         }

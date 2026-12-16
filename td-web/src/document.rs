@@ -365,27 +365,28 @@ impl Document {
                     drop(decoded);
                     let parsed = match markup {
                         Ok(markup) => {
-                            if let Some((script, tree)) = run
-                                .then(|| script::load(&markup, &memory, stopped))
+                            if let Some(prepared) = run
+                                .then(|| script::prepare(&markup, &memory, stopped, url.https))
                                 .flatten()
                             {
-                                let made = pipeline::styled_page(
-                                    tree,
-                                    Some(markup),
-                                    None,
+                                let wait = prepared.has_external();
+                                let gathered = Gathered {
+                                    #[cfg(test)]
+                                    recorder: tests::named(&url),
+                                    url,
+                                    status,
+                                    note,
                                     want,
-                                    &mut measure,
-                                    stopped,
-                                    &memory,
-                                );
-                                let mut doc = Self::of_page(made, url, status, note)?;
-                                if doc.page().is_some_and(|p| {
-                                    p.tree.source() == td_page::tree::Source::Markup
-                                        && p.markup.is_some()
-                                }) {
-                                    doc.script = Some(script);
+                                    draft: Draft::Scripts(prepared, encoding),
+                                    markup,
+                                    sheets: None,
+                                    budget: memory,
+                                };
+                                drop(measure);
+                                if wait {
+                                    return Some(Err(gathered));
                                 }
-                                return Some(Ok(doc));
+                                return gathered.styled(fonts, stopped).map(Ok);
                             }
                             if stopped.load(Ordering::SeqCst) {
                                 return None;
@@ -406,7 +407,7 @@ impl Document {
                                 status,
                                 note,
                                 want,
-                                tree,
+                                draft: Draft::Tree(tree),
                                 markup,
                                 sheets,
                                 budget: memory,
@@ -599,7 +600,14 @@ impl Retry {
     }
 }
 
-/// A markup page parsed whose sheets are to be fetched (DESIGN.md §10,
+// The worker mailboxes carry the document by value.
+#[allow(clippy::large_enum_variant)]
+enum Draft {
+    Tree(BudgetShared<td_page::tree::Tree>),
+    Scripts(td_js_web::Prepared, Encoding),
+}
+
+/// A markup page parsed whose sheets or scripts are to be fetched (DESIGN.md §10,
 /// "Waiting"): its tree and markup, its sheets as they come, and what its
 /// document will say, all in the page's budget.
 pub struct Gathered {
@@ -607,7 +615,7 @@ pub struct Gathered {
     status: u16,
     note: Option<String>,
     want: Want,
-    tree: BudgetShared<td_page::tree::Tree>,
+    draft: Draft,
     markup: BudgetShared<BudgetString>,
     /// None for a page that names none to gather; refused for want of
     /// memory, the page is laid on rung 2.
@@ -628,7 +636,7 @@ impl Gathered {
             status,
             note,
             want,
-            tree,
+            draft,
             markup,
             sheets,
             budget,
@@ -636,6 +644,37 @@ impl Gathered {
                 recorder: _recorder,
         } = self;
         let mut measure = measure_for(fonts, want, &budget);
+        let tree = match draft {
+            Draft::Tree(tree) => tree,
+            Draft::Scripts(prepared, _) => {
+                if stopped.load(Ordering::SeqCst) {
+                    return None;
+                }
+                let Some((script, tree)) = script::start(prepared, &budget, stopped) else {
+                    if stopped.load(Ordering::SeqCst) {
+                        return None;
+                    }
+                    let made = pipeline::markup_page(markup, want, &mut measure, stopped, &budget);
+                    return Document::of_page(made, url, status, note);
+                };
+                let made = pipeline::styled_page(
+                    tree,
+                    Some(markup),
+                    None,
+                    want,
+                    &mut measure,
+                    stopped,
+                    &budget,
+                );
+                let mut doc = Document::of_page(made, url, status, note)?;
+                if doc.page().is_some_and(|p| {
+                    p.tree.source() == td_page::tree::Source::Markup && p.markup.is_some()
+                }) {
+                    doc.script = Some(script);
+                }
+                return Some(doc);
+            }
+        };
         let sheets = sheets
             .map(|sheets| {
                 sheets.and_then(|mut sheets| {
@@ -693,6 +732,13 @@ pub struct Styling {
 }
 
 impl Styling {
+    pub fn scripts(&mut self) -> Option<(&Url, &mut td_js_web::Prepared, Encoding)> {
+        match &mut self.gathered.draft {
+            Draft::Tree(_) => None,
+            Draft::Scripts(prepared, encoding) => Some((&self.gathered.url, prepared, *encoding)),
+        }
+    }
+
     /// The first sheet still to be fetched, and its URL's text.
     pub fn wanted(&self) -> Option<(usize, &str)> {
         self.gathered.sheets()?.wanted()

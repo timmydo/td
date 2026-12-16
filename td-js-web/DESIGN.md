@@ -14,7 +14,7 @@ header. Any HTML meta Content Security Policy in the parsed tree
 declines the session too. The caller then uses its ordinary script-off
 path, as it does if there is no eligible script.
 
-A session parses the whole document with scripting on. It copies the
+The default session parses the whole document with scripting on. It copies the
 text of nonempty inline classic HTML scripts in tree order before
 executing any of them. The queue excludes templates, external scripts,
 modules, nomodule scripts and data blocks. Editing, detaching or
@@ -43,7 +43,7 @@ empty one after URL trimming (C0 and space). It records async and the
 requested CORS mode. Modules always use CORS. The returned source
 reference is unresolved and untrusted. The caller chooses connected
 elements in document order and tracks whether each has already
-started. Session admits only its existing inline classic subset.
+started. `Session::load` admits only its inline classic subset.
 
 `script::check_response` checks a final status and the complete
 sequence of response header fields, including repeats. It reuses
@@ -62,8 +62,20 @@ that requirement, including unknown or conflicting values.
 These checks neither fetch nor execute. An embedding that loads
 external sources must separately check policy including CSP,
 integrity, origin and every redirect, apply the byte limits, check
-completeness and decode the body. td-web grants no external script
-or module loading.
+completeness and decode the body. `script::check_strict_response`
+requires a JavaScript type even on classics. td-web uses this check
+for its developer mode (td-web/DESIGN.md, "Page scripts").
+
+`Session::prepare_classics` lets a caller explicitly include external
+classics in a `Prepared` queue. Meta policy checks precede handoff.
+Async, integrity and charset attributes on external scripts exclude
+them from this subset. The caller reads the base and next source,
+applies its policy and can supply decoded text for the most recent
+node once, charged to the parsed tree's budget. Skipping a request
+leaves it unanswered. `Prepared::start` consumes the queue in document
+order, dispatching an error on each unanswered element and draining
+microtasks between entries. `Storage::start` does the same with an
+explicit storage grant. Neither entry point installs Fetch.
 
 ## Timers and microtasks
 
@@ -258,6 +270,8 @@ Suspension happens at the engine boundary.
 
 Window, document and elements accept listeners. Dispatch fixes the path
 before capture, then visits the target and bubbles up the same path.
+Only a path through the document includes the window. Resource
+errors capture and reach their targets without bubbling.
 Each invocation snapshots its listeners and respects removals, once,
 passive, both propagation stops and click cancellation. Listener
 exceptions are counted. This first surface uses ordinary script

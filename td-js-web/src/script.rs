@@ -125,10 +125,25 @@ pub fn check_response<'a>(
     status: u16,
     headers: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> Result<(), Refusal> {
+    check(kind == Kind::Module, status, headers)
+}
+
+/// Require a JavaScript MIME type even for a classic without nosniff.
+pub fn check_strict_response<'a>(
+    status: u16,
+    headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<(), Refusal> {
+    check(true, status, headers)
+}
+
+fn check<'a>(
+    mut strict: bool,
+    status: u16,
+    headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<(), Refusal> {
     if status != 200 {
         return Err(Refusal::Incomplete);
     }
-    let mut strict = kind == Kind::Module;
     let mut essence = None;
     for (name, value) in headers {
         if !is_token(name.as_bytes()) || value.bytes().any(is_forbidden_control) {

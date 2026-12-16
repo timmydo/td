@@ -89,7 +89,7 @@ fn inline_tasks_update_text_and_style_without_requests() {
         <link rel=stylesheet href="/theme">
         <style>.hide{display:none} p{background-image:url(/bg)}</style>
         <p id=t>before</p><p id=u>visible</p><img src=/image>
-        <script src=/external></script>
+        <script src=https://elsewhere.example/external></script>
         <script>
         const t=document.getElementById('t');
         if(typeof fetch==='undefined' && typeof document.cookie==='undefined') {
@@ -581,4 +581,315 @@ fn timers_wake_the_window_only_on_the_shown_tab() {
         assert!(app.current.task.is_none());
         assert_eq!(app.timer_wait().is_some(), delay != 0);
     }
+}
+
+#[test]
+fn same_origin_classics_share_the_inline_queue() {
+    let table = Arc::new(
+        Table::default()
+            .reply(
+                HERE,
+                200,
+                &[
+                    ("content-type", "text/html"),
+                    ("set-cookie", "k=v; Secure; HttpOnly"),
+                ],
+                br#"<p id=t>before</p><base href=/assets/>
+            <script>const t=document.getElementById('t'); t.textContent='a'</script>
+            <script defer src='first.js'>throw 1</script>
+            <script>t.textContent+='d'</script>
+            <script src='/last.js'></script>"#,
+            )
+            .redirect("https://example.org/assets/first.js", "next.js")
+            .page(
+                "https://example.org/assets/next.js",
+                "text/javascript",
+                "t.textContent+='b';queueMicrotask(()=>t.textContent+='c')",
+            )
+            .page(
+                "https://example.org/last.js",
+                "application/javascript; charset=utf-8",
+                "t.textContent+='é';t.addEventListener('click',()=>t.textContent+='!')",
+            ),
+    );
+    let mut app = app_over(table.clone());
+    app.script = true;
+    app.open(HERE);
+    settle(&mut app);
+    assert_eq!(page_text(&app).trim(), "abcdé");
+    assert_eq!(
+        table.urls(),
+        [
+            HERE,
+            "https://example.org/assets/first.js",
+            "https://example.org/assets/next.js",
+            "https://example.org/last.js"
+        ]
+    );
+    assert!(table
+        .sent()
+        .iter()
+        .skip(1)
+        .all(|(_, cookie)| cookie == "k=v"));
+    assert!(asks(&table, ".js")
+        .iter()
+        .all(|(_, ask)| ask.public && ask.limit == 4 << 20 && ask.deadline.is_some()));
+    assert_eq!(app.slots.out(), 0);
+    dispatch(&mut app);
+    assert_eq!(page_text(&app).trim(), "abcdé!");
+}
+
+#[test]
+fn cross_origin_and_blocked_hops_are_never_asked() {
+    let markup = r#"
+        <p id=t>start</p>
+        <script>
+            const t=document.getElementById('t');
+            document.getElementById('s').addEventListener('error',()=>t.textContent+='!');
+        </script>
+        <script src='//other.example.org/a'></script>
+        <script src='https://example.org:444/b'></script>
+        <script src='http://example.org/c'></script>
+        <script src='data:text/javascript,alert(1)'></script>
+        <script src='https://user@example.org/d'></script>
+        <script src='/bad'></script>
+        <script id=s src='/go'></script>
+        <script src='/hop'></script>
+        <script src='/duplicate'></script>
+        <script src='/ok'></script>
+    "#;
+    let table = Arc::new(
+        Table::default()
+            .page(HERE, "text/html", markup)
+            .redirect("https://example.org/go", "https://other.example.org/js")
+            .redirect("https://example.org/hop", "/bad")
+            .reply(
+                "https://example.org/duplicate",
+                302,
+                &[("location", "/first"), ("location", "/second")],
+                b"",
+            )
+            .page(
+                "https://example.org/ok",
+                "text/javascript",
+                "t.textContent+='ok'",
+            ),
+    );
+    let mut app = blocking_app(&table, "||example.org/bad$script\n");
+    app.script = true;
+    app.open(HERE);
+    settle(&mut app);
+    assert_eq!(
+        table.urls(),
+        [
+            HERE,
+            "https://example.org/go",
+            "https://example.org/hop",
+            "https://example.org/duplicate",
+            "https://example.org/ok"
+        ]
+    );
+    assert_eq!(page_text(&app).trim(), "start!ok");
+}
+
+#[test]
+fn script_admission_precedes_every_external_request() {
+    let markup = "<script src='/x.js'></script>";
+    let policy = [
+        ("content-type", "text/html"),
+        ("content-security-policy", ""),
+    ];
+    for (enabled, status, headers, tail) in [
+        (false, 200, HTML, ""),
+        (true, 206, HTML, ""),
+        (true, 200, &policy, ""),
+        (true, 200, HTML, "<meta http-equiv=content-security-policy>"),
+        (true, 200, HTML, "<base href='https://elsewhere.example/'>"),
+        (true, 200, HTML, "<base href='javascript:'>"),
+    ] {
+        let (_, table) = visit(enabled, status, headers, &format!("{markup}{tail}"));
+        assert_eq!(table.urls(), [HERE]);
+    }
+    let (_, table) = visit(
+        true,
+        200,
+        HTML,
+        r#"<script type=module src=/x></script>
+        <script integrity=missing src=/x></script><script async src=/x></script>
+        <script charset=latin1 src=/x></script><script nomodule src=/x></script>
+        <script>const s=document.createElement('script');s.textContent='throw 1';document.body.appendChild(s)</script>"#,
+    );
+    assert_eq!(table.urls(), [HERE]);
+    let table = Arc::new(Table::default().page("http://example.org/script", "text/html", markup));
+    let mut app = app_over(table.clone());
+    app.script = true;
+    app.open("http://example.org/script");
+    settle(&mut app);
+    assert_eq!(table.urls(), ["http://example.org/script"]);
+}
+
+#[test]
+fn partial_ambiguous_or_non_script_responses_are_not_executed() {
+    let js = ("content-type", "text/javascript");
+    let table = Arc::new(
+        Table::default()
+            .page(
+                HERE,
+                "text/html",
+                r#"
+        <p id=t>start</p>
+        <script>const t=document.getElementById('t')</script>
+        <script src=/a></script><script src=/b></script><script src=/c></script>
+        <script src=/d></script><script src=/e></script><script src=/f></script>
+        <script src=/g></script><script src=/h></script><script src=/i></script>
+        <script>t.textContent+='done'</script>"#,
+            )
+            .reply("https://example.org/a", 206, &[js], b"t.textContent+='a'")
+            .reply(
+                "https://example.org/b",
+                200,
+                &[js, js],
+                b"t.textContent+='b'",
+            )
+            .reply(
+                "https://example.org/c",
+                200,
+                &[js, ("content-range", "bytes 1-2/3")],
+                b"t.textContent+='c'",
+            )
+            .page("https://example.org/d", "image/png", "t.textContent+='d'")
+            .page("https://example.org/e", "text/plain", "t.textContent+='e'")
+            .page(
+                "https://example.org/f",
+                "text/javascript; charset=utf-16le",
+                "t.textContent+='f'",
+            )
+            .reply(
+                "https://example.org/g",
+                200,
+                &[js],
+                b"t.textContent+='g'//\xff",
+            )
+            .page(
+                "https://example.org/h",
+                "application/javascript",
+                "\u{feff}t.textContent+='h'",
+            )
+            .reply("https://example.org/i", 200, &[], b"t.textContent+='i'"),
+    );
+    let mut app = app_over(table.clone());
+    app.script = true;
+    app.open(HERE);
+    settle(&mut app);
+    assert_eq!(table.urls().len(), 10);
+    assert_eq!(page_text(&app).trim(), "starthdone");
+}
+
+#[test]
+fn stopped_script_load_keeps_no_cookie_or_request_queue() {
+    let first = "https://example.org/a";
+    let table = Table::default()
+        .page(
+            HERE,
+            "text/html",
+            "<script src=/a></script><script src=/b></script>",
+        )
+        .reply(
+            first,
+            200,
+            &[
+                ("content-type", "text/javascript"),
+                ("set-cookie", "late=1"),
+            ],
+            b"0",
+        )
+        .page("https://example.org/next", "text/plain", "next");
+    let (gate, release) = gate(table, &[first]);
+    let mut app = app_over(gate.clone());
+    app.script = true;
+    app.open(HERE);
+    wait(&mut app, |_| out(&gate) == 2);
+    app.poll(0);
+    assert!(!notes(&mut app).contains("loading styles"));
+    key(&mut app, "Escape");
+    assert!(app.loading.is_none());
+    release.send(()).unwrap();
+    idle(&app);
+    slots_free(&app);
+    assert_eq!(started(&gate), [HERE, first]);
+    typed(&mut app, "example.org/next");
+    assert_eq!(gate.table.sent().last().unwrap().1, "");
+}
+
+#[test]
+fn script_attempt_limit_keeps_the_rest_of_the_inline_queue() {
+    let foreign = "<script src='//other.example/script'></script>".repeat(32);
+    let scripts = "<script src=/counter></script>".repeat(33);
+    let html = format!(
+        "<p id=t>.</p><script>let n=0</script>{foreign}{scripts}\
+         <script>document.getElementById('t').textContent=String(n)</script>"
+    );
+    let table = Arc::new(Table::default().page(HERE, "text/html", &html).page(
+        "https://example.org/counter",
+        "text/javascript",
+        "n++",
+    ));
+    let mut app = app_over(table.clone());
+    app.script = true;
+    app.open(HERE);
+    settle(&mut app);
+    assert_eq!(table.urls().len(), 33);
+    assert_eq!(page_text(&app).trim(), "32");
+}
+
+#[test]
+fn classic_source_encoding_is_unambiguous() {
+    let table = Arc::new(
+        Table::default()
+            .page(
+                HERE,
+                "text/html; charset=windows-1252",
+                r#"
+        <p id=t>start</p>
+        <script>const t=document.getElementById('t')</script>
+        <script src=/a></script><script src=/b></script>
+        <script src=/c></script><script src=/d></script>
+        <script src=/e></script><script src=/f></script>"#,
+            )
+            .page(
+                "https://example.org/a",
+                "text/javascript",
+                "t.textContent+='a'",
+            )
+            .page(
+                "https://example.org/b",
+                "text/javascript",
+                "t.textContent+='é'",
+            )
+            .page(
+                "https://example.org/c",
+                "text/javascript; charset=\"utf-8\"",
+                "t.textContent+='ç'",
+            )
+            .page(
+                "https://example.org/d",
+                "text/javascript; charset=utf8;",
+                "t.textContent+='δ'",
+            )
+            .page(
+                "https://example.org/e",
+                "text/javascript; charset = utf-8",
+                "t.textContent+='error'",
+            )
+            .page(
+                "https://example.org/f",
+                "text/javascript; charset=utf-8; charset=utf-8",
+                "t.textContent+='error'",
+            ),
+    );
+    let mut app = app_over(table);
+    app.script = true;
+    app.open(HERE);
+    settle(&mut app);
+    assert_eq!(page_text(&app).trim(), "startaçδ");
 }

@@ -422,7 +422,8 @@
             path[length++]=wrap(id);
             id=native("parent",id);
         }
-        path[length++]=window;
+        if(path[length-1]===document) path[length++]=window;
+        const bubbles=type!=="error";
         const keyboard=type==="keydown" || type==="keyup";
         const cancelable=keyboard || type==="click";
         const event={
@@ -430,7 +431,7 @@
             get currentTarget(){return current},
             get eventPhase(){return phase},
             get type(){return type},
-            get bubbles(){return true},
+            get bubbles(){return bubbles},
             get cancelable(){return cancelable},
             get defaultPrevented(){return cancelled},
             preventDefault(){if(!passive && cancelable) cancelled=true},
@@ -477,7 +478,7 @@
             }
         }
         for(let i=length-1;i>=0&&!stop;i--) invoke(i,true);
-        for(let i=0;i<length&&!stop;i++) invoke(i,false);
+        for(let i=0;i<(bubbles?length:1)&&!stop;i++) invoke(i,false);
         current=null;
         phase=0;
         return cancelled;

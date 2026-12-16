@@ -1478,9 +1478,11 @@ uses the usual budgeted UTF-16 buffer and string length bound.
 
 ## Web bindings
 
-The first inline classic script queue, DOM bindings, event dispatch
+The classic script queue, DOM bindings, event dispatch
 and snapshot API are built. td-js-web/DESIGN.md defines their current
-scope. The rest of this section describes the target platform.
+scope. td-web/DESIGN.md, "Page scripts", narrows external sources
+to same-origin HTTPS classics in developer mode. The rest of this
+section describes the target platform.
 
 td-js-web gives a page's script the platform it expects, over the
 crates td-web already makes pages with. What it binds at the
@@ -1784,14 +1786,16 @@ own process, on the content thread, and only behind a developer flag
 the shipped td-web runs no script. Turning script on by default is the
 per-site processes' landing, and requires it.
 
-The first developer-only integration (td-web/DESIGN.md, "Inline
-script") runs the inline queue, pointer clicks and timer tasks with
+The developer-only integration (td-web/DESIGN.md, "Page scripts")
+runs the classic queue, pointer clicks and timer tasks with
 a provisional two-second deadline each. Until the slow-task UI and
 full scheduler land, the host stops the whole session on deadline or
 cancellation. It uses UTC and disables string compilation. Scripted
-pages load no subresources. Kept pages freeze immediately while parked,
-pending the measured background throttle. The browser declines every policy before
-running code pending CSP support.
+pages load no subresources beyond the original same-origin HTTPS
+classic sources gathered before code runs. Kept pages freeze
+immediately while parked, pending the measured background throttle.
+The browser declines every policy before running code pending CSP
+support.
 
 ## Security contract
 

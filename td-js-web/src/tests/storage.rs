@@ -348,3 +348,30 @@ fn termination_is_not_a_quota_error() {
         "<script>if(localStorage.length)throw 1</script>",
     );
 }
+
+#[test]
+fn external_classics_use_the_explicit_storage_grant() {
+    let mut store = storage();
+    let mut host = Clock::default();
+    let mut queue = Session::prepare_classics(
+        "<script src='a.js'></script>",
+        &Budget::new(32 << 20).unwrap(),
+        &mut host,
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    let (id, _) = queue.next_source().unwrap();
+    assert!(queue.supply(id, "sessionStorage.setItem('source','external')"));
+    let page = store
+        .start(A, 1, queue, options(false), &mut host)
+        .unwrap()
+        .unwrap();
+    assert_eq!(page.errors(), 0);
+    check_page(
+        &mut store,
+        A,
+        1,
+        "<script>if(sessionStorage.getItem('source')!=='external')throw 1</script>",
+    );
+}

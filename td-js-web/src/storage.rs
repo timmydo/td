@@ -60,6 +60,18 @@ fn compact<T>(v: &mut BudgetVec<T>) {
     }
 }
 
+fn valid_origin(origin: &str) -> bool {
+    origin.len() <= 2048
+        && origin
+            .strip_prefix("https://")
+            .or_else(|| origin.strip_prefix("http://"))
+            .is_some_and(|s| {
+                !s.is_empty()
+                    && s.bytes().all(|b| b.is_ascii_graphic())
+                    && !s.contains(['/', '?', '#', '@', '\\'])
+            })
+}
+
 impl Storage {
     /// Supply a dedicated budget independent of any individual page.
     pub fn new(memory: &Budget) -> Result<Self, Termination> {
@@ -80,21 +92,29 @@ impl Storage {
         host: &mut dyn Host,
     ) -> Result<Option<StoredSession>, Termination> {
         check(host)?;
-        let authority = origin
-            .strip_prefix("https://")
-            .or_else(|| origin.strip_prefix("http://"));
-        if origin.len() > 2048
-            || authority.is_none_or(|s| {
-                s.is_empty()
-                    || !s.bytes().all(|b| b.is_ascii_graphic())
-                    || s.contains(['/', '?', '#', '@', '\\'])
-            })
-        {
+        if !valid_origin(origin) {
             return Ok(None);
         }
         let Some(page) = Session::prepare(markup, script, host)? else {
             return Ok(None);
         };
+        self.start(origin, tab, page, options, host)
+    }
+
+    /// Grant storage to an already prepared document with an origin
+    /// and tab supplied exclusively by the caller.
+    pub fn start(
+        &mut self,
+        origin: &str,
+        tab: u64,
+        page: Prepared,
+        options: EngineOptions,
+        host: &mut dyn Host,
+    ) -> Result<Option<StoredSession>, Termination> {
+        check(host)?;
+        if !valid_origin(origin) {
+            return Ok(None);
+        }
         let mut index = None;
         for (i, o) in self.origins.iter().enumerate() {
             check(host)?;

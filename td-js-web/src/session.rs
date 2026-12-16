@@ -1,4 +1,4 @@
-//! The content thread's inline script queue. Capture source before the
+//! The content thread's classic script queue. Capture source before the
 //! first task so DOM changes cannot add code to this queue.
 use super::{
     dom,
@@ -12,10 +12,77 @@ use td_html::{
 };
 use td_js::{EngineOptions, Fault, Host, Outcome, Termination};
 
-pub(super) struct Prepared {
+enum Source {
+    Ready(BudgetString),
+    Missing(NodeId),
+}
+
+/// A parsed tree and its fixed list of classic scripts. No code has run.
+pub struct Prepared {
     doc: Document,
     limits: ParseLimits,
-    sources: BudgetVec<BudgetString>,
+    sources: BudgetVec<Source>,
+    base: Option<NodeId>,
+    cursor: usize,
+    requested: Option<usize>,
+    external: bool,
+}
+
+impl Prepared {
+    pub fn budget(&self) -> &Budget {
+        self.doc.budget()
+    }
+
+    /// Unresolved, untrusted base reference from the original document.
+    pub fn base(&self) -> Option<&str> {
+        self.doc.node(self.base?)?.element()?.attribute("href")
+    }
+
+    /// Borrow one untrusted reference. An unanswered request reports an
+    /// error when its turn to run comes.
+    pub fn next_source(&mut self) -> Option<(NodeId, &str)> {
+        self.requested = None;
+        while let Some(source) = self.sources.get(self.cursor) {
+            self.cursor += 1;
+            if let Source::Missing(node) = source {
+                let e = self.doc.node(*node)?.element()?;
+                let src = classify(e)?.src?;
+                self.requested = self.cursor.checked_sub(1);
+                return Some((*node, src));
+            }
+        }
+        None
+    }
+
+    pub fn has_external(&self) -> bool {
+        self.external
+    }
+
+    /// Supply the last requested source once. The caller must first
+    /// check every request and response, its policy, size and decoding.
+    pub fn supply(&mut self, node: NodeId, body: &str) -> bool {
+        let Some(slot) = self.requested.and_then(|i| self.sources.get_mut(i)) else {
+            return false;
+        };
+        if !matches!(slot, Source::Missing(id) if *id==node) {
+            return false;
+        }
+        let Ok(body) = BudgetString::copy(self.doc.budget(), body) else {
+            return false;
+        };
+        self.requested = None;
+        *slot = Source::Ready(body);
+        true
+    }
+
+    /// Execute the prepared script list without fetch or storage grants.
+    pub fn start(
+        self,
+        options: EngineOptions,
+        host: &mut dyn Host,
+    ) -> Result<Session, Termination> {
+        Session::start(self, options, host, false, None)
+    }
 }
 
 pub struct Session {
@@ -89,6 +156,17 @@ impl Session {
         script: &Budget,
         host: &mut dyn Host,
     ) -> Result<Option<Prepared>, Termination> {
+        Self::prepare_classics(markup, script, host, false)
+    }
+
+    /// Collect parser-inserted scripts. The caller may opt into supplying
+    /// synchronous external classic sources after the document policy check.
+    pub fn prepare_classics(
+        markup: &str,
+        script: &Budget,
+        host: &mut dyn Host,
+        external: bool,
+    ) -> Result<Option<Prepared>, Termination> {
         dom::check(host)?;
         let limits = ParseLimits::default();
         let (parsed, _) =
@@ -101,6 +179,8 @@ impl Session {
             Err(_) => return Ok(None),
         };
         let mut sources = BudgetVec::new(script)?;
+        let mut base = None;
+        let mut has_external = false;
         for (id, node) in dom::descendants(&doc, doc.root()) {
             dom::check(host)?;
             let Some(e) = node.element().filter(|e| e.namespace == Namespace::Html) else {
@@ -112,7 +192,21 @@ impl Session {
             {
                 return Ok(None);
             }
-            if !classify(e).is_some_and(|s| s.kind == Kind::Classic && s.src.is_none()) {
+            if base.is_none() && e.name.as_str() == "base" && e.attribute("href").is_some() {
+                base = Some(id);
+            }
+            let Some(candidate) = classify(e).filter(|s| s.kind == Kind::Classic) else {
+                continue;
+            };
+            if candidate.src.is_some() {
+                if external
+                    && !candidate.asynchronous
+                    && e.attribute("integrity").is_none()
+                    && e.attribute("charset").is_none()
+                {
+                    sources.try_push(Source::Missing(id))?;
+                    has_external = true;
+                }
                 continue;
             }
             let mut body = BudgetString::new(script)?;
@@ -122,7 +216,7 @@ impl Session {
                 }
             }
             if !body.is_empty() {
-                sources.try_push(body)?;
+                sources.try_push(Source::Ready(body))?;
             }
         }
         if sources.is_empty() {
@@ -132,6 +226,10 @@ impl Session {
             doc,
             limits,
             sources,
+            base,
+            cursor: 0,
+            requested: None,
+            external: has_external,
         }))
     }
 
@@ -146,18 +244,29 @@ impl Session {
             doc,
             limits,
             sources,
+            ..
         } = page;
         let mut session = Session {
             page: Page::new_inner(doc, limits, options, host, storage, fetch)?,
             exceptions: 0,
         };
-        for src in sources.iter() {
-            let out = session
-                .page
-                .run_script(host, src.as_str().as_bytes(), SLICE)?;
-            session.finish(host, out)?;
+        for src in sources {
+            match src {
+                Source::Ready(body) => {
+                    let out = session
+                        .page
+                        .run_script(host, body.as_str().as_bytes(), SLICE)?;
+                    drop(body);
+                    session.finish(host, out)?;
+                }
+                Source::Missing(node) => {
+                    let out = session
+                        .page
+                        .step(host, Task::Dispatch("error", node), SLICE)?;
+                    session.dispatched(host, out)?;
+                }
+            }
         }
-        drop(sources);
         let page = &mut session.page;
         let root = page.document().root();
         let out = page.step(host, Task::Dispatch("DOMContentLoaded", root), SLICE)?;

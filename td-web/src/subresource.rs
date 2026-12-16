@@ -21,8 +21,11 @@ use td_page::gather::{self, Refused, Sheets};
 use td_page::sheets::SheetBase;
 use td_url::{Reference, Url};
 
+mod scripts;
+
 /// The most subresource fetches out at once, across the window's pages.
 pub const MAX_SUBRESOURCES: usize = 8;
+
 /// The counted requests td-web's fetch service serves at once: its
 /// `[web-fetch]` unit's `--workers` and td-launch's `WEB_FETCH_WORKERS` on a
 /// host, which a recipe test holds equal to this.
@@ -348,6 +351,16 @@ pub fn gather(
     deadline: Instant,
     stopped: &AtomicBool,
 ) -> Option<Document> {
+    let mut styling = styling;
+    if let Some((page, queue, encoding)) = styling.scripts() {
+        scripts::gather(
+            blocking, tally, fetcher, cookies, slots, page, queue, encoding, stopped,
+        );
+        return finished(
+            renderer,
+            renderer.styles(styling, Default::default(), true)?,
+        );
+    }
     let mailbox = Mailbox {
         answers: Mutex::new(Default::default()),
         ready: Condvar::new(),
@@ -361,7 +374,6 @@ pub fn gather(
         );
     };
     let _leaving = Leaving(&mailbox);
-    let mut styling = styling;
     let mut held: Arrivals = Default::default();
     loop {
         if stopped.load(Ordering::SeqCst) {

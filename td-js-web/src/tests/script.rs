@@ -185,3 +185,92 @@ fn ambiguous_and_partial_responses_fail_closed() {
         }
     }
 }
+
+#[test]
+fn prepared_classics_accept_only_the_current_source_once() {
+    let mut h = Clock::default();
+    let memory = Budget::new(32 << 20).unwrap();
+    let html = r#"<p id=x>.</p><base href='/a/'><base href='/b/'>
+        <script>
+            const x=document.getElementById('x');
+            document.getElementById('a').addEventListener('error',()=>x.textContent='a');
+        </script>
+        <script id=a src=missing>throw 1</script>
+        <script src=' supplied '></script>
+        <script>x.textContent+='d'</script>"#;
+    let mut prepared = Session::prepare_classics(html, &memory, &mut h, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(prepared.base(), Some("/a/"));
+    let (failed, reference) = prepared.next_source().unwrap();
+    assert_eq!(reference, "missing");
+    let (current, reference) = prepared.next_source().unwrap();
+    assert_eq!(reference, "supplied");
+    assert!(!prepared.supply(failed, "throw 2"));
+    assert!(prepared.supply(
+        current,
+        "x.textContent+='b';Promise.resolve().then(()=>x.textContent+='c')"
+    ));
+    assert!(!prepared.supply(current, "throw 3"));
+    assert!(prepared.next_source().is_none());
+    let options = || EngineOptions {
+        hash_key: [3, 4],
+        stress: false,
+        verify: true,
+        print: false,
+    };
+    let mut session = prepared.start(options(), &mut h).unwrap();
+    assert_eq!(session.errors(), 0);
+    assert!(session.take_fetch().is_none());
+    assert_timer_text(&mut session, "abcd");
+    let stopped = Session::prepare_classics(html, &memory, &mut h, true)
+        .unwrap()
+        .unwrap();
+    h.stop = true;
+    assert!(matches!(
+        stopped.start(options(), &mut h),
+        Err(Termination::Cancelled)
+    ));
+}
+
+#[test]
+fn resource_errors_use_capture_and_target_only() {
+    let mut host = Clock::default();
+    let memory = Budget::new(32 << 20).unwrap();
+    let html = r#"<p id=x>.</p>
+        <script>
+            const x=document.getElementById('x');
+            window.addEventListener('error',()=>x.textContent+='c',true);
+            document.addEventListener('error',()=>x.textContent+='oops');
+            window.addEventListener('error',()=>x.textContent+='oops');
+            for(const id of ['a','b']){
+                const elem=document.getElementById(id);
+                elem.addEventListener('error',e=>{
+                    if(!e.bubbles && !e.cancelable && e.target===elem) x.textContent+=id;
+                });
+                if(id==='b')elem.parentNode.removeChild(elem);
+            }
+        </script>
+        <script id=a src=missing></script>
+        <script id=b src=detached></script>"#;
+    let mut queue = Session::prepare_classics(html, &memory, &mut host, true)
+        .unwrap()
+        .unwrap();
+    let (id, _) = queue.next_source().unwrap();
+    let hold = memory.charge(memory.limit() - memory.used()).unwrap();
+    assert!(!queue.supply(id, "throw 1"));
+    drop(hold);
+    let mut session = queue
+        .start(
+            EngineOptions {
+                hash_key: [5, 6],
+                stress: false,
+                verify: false,
+                print: false,
+            },
+            &mut host,
+        )
+        .unwrap();
+    assert_eq!(session.errors(), 0);
+    assert_timer_text(&mut session, ".cab");
+}
