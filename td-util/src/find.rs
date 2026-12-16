@@ -454,12 +454,13 @@ impl Walk<'_> {
             }
             Node::Exec { argv, batch: None } => {
                 let path = e.path.as_os_str();
-                let args: Vec<OsString> = argv.iter().map(|a| substitute(a, path)).collect();
+                let mut args = Vec::new();
+                let Ok(uses_path) = substitute(self.admission, argv, path, &mut args) else {
+                    self.memory();
+                    return false;
+                };
                 // An external command receives the displayed name. An
                 // earlier action may have moved it away from our open tree.
-                let uses_path = argv
-                    .iter()
-                    .any(|a| a.as_bytes().windows(2).any(|s| s == b"{}"));
                 (!uses_path || self.unchanged(e.path, e.identity)) && self.run(&args) == Some(0)
             }
             Node::Exec {
@@ -703,23 +704,29 @@ fn pin_parent(root: &Path) -> std::io::Result<Option<(File, &[u8])>> {
 }
 
 /// `{}` anywhere in an `-exec ... ;` argument becomes the path, as GNU does.
-fn substitute(arg: &OsStr, path: &OsStr) -> OsString {
-    let a = arg.as_bytes();
-    if !a.windows(2).any(|w| w == b"{}") {
-        return arg.to_os_string();
-    }
-    let mut out = Vec::with_capacity(a.len() + path.len());
-    let mut i = 0;
-    while i < a.len() {
-        if a.get(i..i + 2) == Some(b"{}") {
-            out.extend_from_slice(path.as_bytes());
-            i += 2;
-        } else if let Some(&b) = a.get(i) {
-            out.push(b);
-            i += 1;
+/// Return whether the caller must recheck the displayed path.
+fn substitute(
+    admission: &allocation::Alloc,
+    argv: &[OsString],
+    path: &OsStr,
+    out: &mut Vec<OsString>,
+) -> Result<bool, allocation::Error> {
+    let start = out.len();
+    allocation::reserve_vec(admission, out, argv.len())?;
+    let mut uses_path = false;
+    for arg in argv {
+        let mut bytes = Vec::new();
+        let raw = arg.as_bytes();
+        uses_path |= raw.windows(2).any(|pair| pair == b"{}");
+        if let Err(e) =
+            crate::model_bytes::replace_in(admission, raw, b"{}", path.as_bytes(), &mut bytes)
+                .and_then(|()| allocation::push_in(admission, out, OsString::from_vec(bytes)))
+        {
+            out.truncate(start);
+            return Err(e);
         }
     }
-    OsString::from_vec(out)
+    Ok(uses_path)
 }
 
 /// The last component, ignoring trailing slashes (`find dir/ -name dir`).
@@ -880,6 +887,35 @@ mod tests {
         assert!(numeric("+").is_err());
         assert_eq!(base_name(Path::new("a/b/")), b"b");
         assert_eq!(base_name(Path::new("/")), b"/");
-        assert_eq!(substitute(OsStr::new("x{}y{}"), OsStr::new("P")), "xPyP");
+    }
+
+    #[test]
+    fn exec_replacement_rechecks_only_paths_and_rolls_back_every_refusal() {
+        let argv = [OsString::from("echo"), OsString::from("x{}y{}")];
+        let path = OsStr::from_bytes(b"\xff{}");
+        let run = |a: &allocation::Alloc| {
+            let mut args = vec![OsString::from("prefix")];
+            let r = substitute(a, &argv, path, &mut args);
+            if r.is_err() {
+                assert_eq!(args, [OsString::from("prefix")]);
+            } else {
+                assert_eq!(
+                    args,
+                    [
+                        OsString::from("prefix"),
+                        OsString::from("echo"),
+                        OsString::from_vec(b"x\xff{}y\xff{}".to_vec())
+                    ]
+                );
+            }
+            r
+        };
+        assert!(matches!(
+            (0..32).position(|n| run(&allocation::Alloc::new(n)) == Ok(true)),
+            Some(1..)
+        ));
+        let a = allocation::Alloc::UNLIMITED;
+        assert_eq!(run(&a), Ok(true));
+        assert_eq!(substitute(&a, &argv[..1], path, &mut Vec::new()), Ok(false));
     }
 }
