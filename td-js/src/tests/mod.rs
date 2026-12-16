@@ -7,6 +7,7 @@ mod async_generators;
 mod async_iterator;
 mod builtins;
 mod classes;
+mod collections;
 mod early;
 mod exec;
 mod generate;

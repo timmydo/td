@@ -311,7 +311,8 @@ its kind and is checked against it: objects, strings, symbols, shapes
 and environments; `BigInt` digits join with the stage that makes them.
 The object arena holds ordinary objects, functions (a closure holding
 its environment and its code; a built-in, its number), arrays, array
-and string iterators, promises and their resolving functions, and the
+and string iterators, maps and sets and their iterators, promises and
+their resolving functions, and the
 engine's hidden objects no script value ever names: a function's
 compiled code, immutable once made and shared by its closures; an
 accessor property's getter and setter; a `for`-`in` enumeration's
@@ -403,6 +404,18 @@ ordinary property keyed by the index's atom, so `a[4294967294] = x`
 costs one property, not four billion slots. The inline caches that
 read shapes come with "Performance and hardening".
 
+Maps and sets share an insertion-ordered table. Each slot holds an
+entry and the head of an independent hash bucket. Keys use the same
+keyed hash as property names over canonical value bits. String keys
+are atoms, negative zero becomes positive zero and all NaNs share a
+representation. This gives SameValueZero without coercing objects.
+Deletion unlinks the entry and releases its edges immediately. A full
+table compacts before the next insertion, doubling only if more than
+half the slots are live. Each insertion has a monotonically increasing
+serial number, preserved through compaction and never reused on clear.
+An iterator or `forEach` resumes at the next serial, by direct offset
+where contiguous and binary search otherwise.
+
 A page's heap is held to a script child of the page's td-alloc budget
 (td-web/DESIGN.md §10, "Memory"; below, "Memory"): every arena, string,
 overflow vector, table and the mark stack are charged to it.
@@ -452,7 +465,9 @@ that every handle-scope local carries the serial of its scope, and that
 shapes, transitions (at most `MAX_TRANSITIONS` counted) and dictionaries
 keep their counts and indices (every index cell empty or naming an
 entry, each live entry named once and found by its probe, a cell left
-empty). It allocates nothing and never recurses.
+empty). It checks each collection's live count, insertion order, hash
+links, lookup of each live key and the brand of each iterator's source.
+It allocates nothing and never recurses.
 A heap made with `verify` runs it after every collection, a failure
 being an engine fault; with `stress`, every safepoint collects. The
 self-differential tests ("Testing") run with both.
@@ -910,6 +925,13 @@ As built:
   resolving an unfinished `next` or `throw` value closes the source
   while preserving the rejection. A missing `throw` closes the source
   and rejects with TypeError if closing succeeds.
+- **Map and Set** (§24.1–2). Their constructors cache the receiver's
+  adder before obtaining the iterator and close on entry or adder
+  errors. Both provide size, insertion, membership, deletion, clearing,
+  live iteration and `forEach`. Map also has `get` and `groupBy`. The
+  pinned suite's `getOrInsert` and `getOrInsertComputed` are supported
+  beyond ES2024. The computed form checks callability even on a hit
+  and looks up the slot again after the callback.
 - **Number** (§21.1) also has its constants, predicates, formatting
   methods and `parseInt` and `parseFloat`, the same functions as the
   globals. The global `isNaN` and `isFinite` coerce their arguments.

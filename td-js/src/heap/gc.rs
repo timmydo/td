@@ -283,6 +283,8 @@ impl Heap {
             Class::IteratorWrapper(super::iterator::Record { iterator, next })
             | Class::AsyncFromSync { iterator, next } => ([(*iterator).into(), *next], 0),
             Class::Primitive(v) | Class::Iterator { target: v, .. } => ([*v, Value::UNDEFINED], 0),
+            Class::CollectionIterator { target, .. } => ([*target, Value::UNDEFINED], 0),
+            Class::Collection(table) => ([Value::UNDEFINED; 2], table.edges()),
             Class::Bound { target, this, args } => ([*target, *this], args.len()),
             Class::Closure {
                 env,
@@ -321,6 +323,7 @@ impl Heap {
                 Class::ForIn { keys, .. } => keys.get(i).copied(),
                 Class::Array { elements, .. } => elements.get(i).copied(),
                 Class::Code(code) => code.consts.get(i).copied(),
+                Class::Collection(table) => table.edge(i),
                 Class::Bound { args, .. } => args.get(i).copied(),
                 _ => None,
             };

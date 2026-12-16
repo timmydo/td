@@ -506,6 +506,30 @@ impl Heap {
                     return fail("invalid iterator", index);
                 }
             }
+            Class::Collection(t) => {
+                if !t.valid(self.hash_key) {
+                    return fail("collection index", index);
+                }
+                for s in t.entries() {
+                    self.live_value(s.key, "collection key", index)?;
+                    self.live_value(s.value, "collection value", index)?;
+                    if s.key.string().is_some_and(|k| self.is_atom(k) != Ok(true)) {
+                        return fail("non-atom collection key", index);
+                    }
+                }
+            }
+            Class::CollectionIterator {
+                target, map, kind, ..
+            } => {
+                if *kind == super::object::Iteration::String {
+                    return fail("collection iterator kind", index);
+                }
+                if !target.is_undefined()
+                    && !matches!(target.object().and_then(|o| self.objects.get(o.0)).map(|obj| &obj.class), Some(Class::Collection(t)) if t.map == *map)
+                {
+                    return fail("collection iterator source", index);
+                }
+            }
             Class::ForIn { target, keys, next } => {
                 self.live_value(*target, "enumerated object", index)?;
                 if *next as usize > keys.len() {

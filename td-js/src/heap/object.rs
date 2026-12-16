@@ -87,6 +87,13 @@ pub(crate) struct Request {
 
 pub enum Class {
     Ordinary,
+    Collection(super::collection::Collection),
+    CollectionIterator {
+        target: Value,
+        map: bool,
+        kind: Iteration,
+        cursor: u64,
+    },
     Continuation(crate::interp::Continuation, Requests),
     AsyncRequest(Request),
     /// A function's object: the environment it closes over and its code,
@@ -348,7 +355,11 @@ fn index_size(entries: usize) -> Result<usize, Termination> {
 
 impl Heap {
     pub(crate) fn key_hash(hash_key: [u64; 2], key: PropertyKey) -> u64 {
-        let bits = key.value().bits();
+        Self::value_hash(hash_key, key.value())
+    }
+
+    pub(crate) fn value_hash(hash_key: [u64; 2], key: Value) -> u64 {
+        let bits = key.bits();
         crate::scope::siphash_units::<1, 3>(hash_key, (0..4).map(|i| (bits >> (16 * i)) as u16))
     }
 
@@ -513,9 +524,9 @@ impl Heap {
                 *first = Edge::Value(*get);
                 *second = Edge::Value(*set);
             }
-            Class::ForIn { target, .. } | Class::Iterator { target, .. } => {
-                *first = Edge::Value(*target)
-            }
+            Class::CollectionIterator { target, .. }
+            | Class::ForIn { target, .. }
+            | Class::Iterator { target, .. } => *first = Edge::Value(*target),
             Class::Bound { target, this, .. } => {
                 *first = Edge::Value(*target);
                 *second = Edge::Value(*this);

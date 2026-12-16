@@ -127,6 +127,31 @@ natives! {
     ArrayFrom = "from", 1, false;
     ArrayIsArray = "isArray", 1, false;
     ArrayOf = "of", 0, false;
+    MapCtor = "Map", 0, true;
+    MapNext = "next", 0, false;
+    MapSize = "get size", 0, false;
+    MapClear = "clear", 0, false;
+    MapDelete = "delete", 1, false;
+    MapEntries = "entries", 0, false;
+    MapForEach = "forEach", 1, false;
+    MapGet = "get", 1, false;
+    MapGetOrInsert = "getOrInsert", 2, false;
+    MapGetOrInsertComputed = "getOrInsertComputed", 2, false;
+    MapHas = "has", 1, false;
+    MapKeys = "keys", 0, false;
+    MapSet = "set", 2, false;
+    MapValues = "values", 0, false;
+    SetCtor = "Set", 0, true;
+    SetNext = "next", 0, false;
+    SetSize = "get size", 0, false;
+    SetAdd = "add", 1, false;
+    SetClear = "clear", 0, false;
+    SetDelete = "delete", 1, false;
+    SetEntries = "entries", 0, false;
+    SetForEach = "forEach", 1, false;
+    SetHas = "has", 1, false;
+    SetValues = "values", 0, false;
+    MapGroupBy = "groupBy", 2, false;
     ArrayCtor = "Array", 1, true;
     ArraySpecies = "get [Symbol.species]", 0, false;
     StringAt = "at", 1, false;
@@ -340,6 +365,31 @@ impl Engine {
         use Native as N;
         let n = native(id)?;
         match n {
+            N::MapCtor
+            | N::MapNext
+            | N::MapSize
+            | N::MapClear
+            | N::MapDelete
+            | N::MapEntries
+            | N::MapForEach
+            | N::MapGet
+            | N::MapGetOrInsert
+            | N::MapGetOrInsertComputed
+            | N::MapHas
+            | N::MapKeys
+            | N::MapSet
+            | N::MapValues
+            | N::SetCtor
+            | N::SetNext
+            | N::SetSize
+            | N::SetAdd
+            | N::SetClear
+            | N::SetDelete
+            | N::SetEntries
+            | N::SetForEach
+            | N::SetHas
+            | N::SetValues
+            | N::MapGroupBy => self.collection_builtin(host, n, &a),
             N::PromiseCtor
             | N::PromiseThen
             | N::PromiseCatch

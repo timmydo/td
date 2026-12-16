@@ -19,6 +19,7 @@ const METHOD: u8 = Attrs::WRITABLE | Attrs::CONFIGURABLE;
 /// well-known symbol.
 #[derive(Clone, Copy)]
 enum K {
+    Atom(I),
     Str(&'static str),
     Sym(I),
 }
@@ -32,6 +33,8 @@ const CONSTRUCTORS: &[(Native, I, &str)] = &[
         I::AggregateErrorProto,
         "AggregateError",
     ),
+    (Native::MapCtor, I::MapProto, "Map"),
+    (Native::SetCtor, I::SetProto, "Set"),
     (Native::ArrayCtor, I::ArrayProto, "Array"),
     (Native::ObjectCtor, I::ObjectProto, "Object"),
     (Native::FunctionCtor, I::FunctionProto, "Function"),
@@ -152,6 +155,28 @@ const PROTO_METHODS: &[(I, K, Native)] = &[
         K::Str("toWellFormed"),
         Native::StringToWellFormed,
     ),
+    (I::MapProto, K::Str("clear"), Native::MapClear),
+    (I::MapProto, K::Str("delete"), Native::MapDelete),
+    (I::MapProto, K::Str("entries"), Native::MapEntries),
+    (I::MapProto, K::Str("forEach"), Native::MapForEach),
+    (I::MapProto, K::Atom(I::Get), Native::MapGet),
+    (I::MapProto, K::Str("getOrInsert"), Native::MapGetOrInsert),
+    (
+        I::MapProto,
+        K::Str("getOrInsertComputed"),
+        Native::MapGetOrInsertComputed,
+    ),
+    (I::MapProto, K::Atom(I::Has), Native::MapHas),
+    (I::MapProto, K::Atom(I::Keys), Native::MapKeys),
+    (I::MapProto, K::Atom(I::Set), Native::MapSet),
+    (I::MapProto, K::Str("values"), Native::MapValues),
+    (I::SetProto, K::Atom(I::Add), Native::SetAdd),
+    (I::SetProto, K::Str("clear"), Native::SetClear),
+    (I::SetProto, K::Str("delete"), Native::SetDelete),
+    (I::SetProto, K::Str("entries"), Native::SetEntries),
+    (I::SetProto, K::Str("forEach"), Native::SetForEach),
+    (I::SetProto, K::Atom(I::Has), Native::SetHas),
+    (I::SetProto, K::Str("values"), Native::SetValues),
     (I::ArrayProto, K::Str("at"), Native::ArrayAt),
     (I::ArrayProto, K::Str("concat"), Native::ArrayConcat),
     (I::ArrayProto, K::Str("copyWithin"), Native::ArrayCopyWithin),
@@ -178,7 +203,7 @@ const PROTO_METHODS: &[(I, K, Native)] = &[
         K::Str("lastIndexOf"),
         Native::ArrayLastIndexOf,
     ),
-    (I::ArrayProto, K::Str("keys"), Native::ArrayKeys),
+    (I::ArrayProto, K::Atom(I::Keys), Native::ArrayKeys),
     (I::ArrayProto, K::Str("map"), Native::ArrayMap),
     (I::ArrayProto, K::Str("pop"), Native::ArrayPop),
     (I::ArrayProto, K::Str("push"), Native::ArrayPush),
@@ -330,6 +355,7 @@ const STATIC_METHODS: &[(&str, &str, Native)] = &[
     ("Object", "seal", Native::ObjectSeal),
     ("Object", "setPrototypeOf", Native::ObjectSetPrototypeOf),
     ("Object", "values", Native::ObjectValues),
+    ("Map", "groupBy", Native::MapGroupBy),
     ("Symbol", "for", Native::SymbolFor),
     ("Symbol", "keyFor", Native::SymbolKeyFor),
 ];
@@ -372,6 +398,8 @@ impl Engine {
             (I::BooleanProto, Class::Primitive(Value::FALSE)),
             (I::NumberProto, Class::Primitive(Value::int(0))),
             (I::StringProto, Class::Primitive(empty)),
+            (I::MapProto, Class::Ordinary),
+            (I::SetProto, Class::Ordinary),
             (I::SymbolProto, Class::Ordinary),
             (I::PromiseProto, Class::Ordinary),
         ] {
@@ -523,6 +551,7 @@ impl Engine {
             let key = self.key(K::Str("print"))?;
             self.put_native(global, key, Native::Print, METHOD)?;
         }
+        self.make_collection_prototypes()?;
         self.make_symbol_statics()?;
         self.make_iterators()?;
         self.make_generators(false)?;
@@ -725,6 +754,8 @@ impl Engine {
         }
         let tag = self.key(K::Sym(I::SymToStringTag))?;
         for (slot, name, next) in [
+            (I::MapIteratorProto, "Map Iterator", Native::MapNext),
+            (I::SetIteratorProto, "Set Iterator", Native::SetNext),
             (I::ArrayIteratorProto, "Array Iterator", Native::ArrayNext),
             (
                 I::StringIteratorProto,
@@ -815,6 +846,39 @@ impl Engine {
         let name = self.heap.intern_str("Iterator Helper")?;
         self.heap
             .define_own(p, tag, name.into(), Attrs::new(Attrs::CONFIGURABLE))?;
+        Ok(())
+    }
+
+    fn make_collection_prototypes(&mut self) -> X<()> {
+        for (slot, name, default, size) in [
+            (I::MapProto, "Map", "entries", Native::MapSize),
+            (I::SetProto, "Set", "values", Native::SetSize),
+        ] {
+            let proto = self.intr_obj(slot)?;
+            let ctor = self
+                .heap
+                .get_own(proto, PropertyKey::String(self.intr_atom(I::Constructor)?))?
+                .and_then(|p| p.0.object())
+                .ok_or_else(super::fault)?;
+            let species = self.key(K::Sym(I::SymSpecies))?;
+            self.put_accessor(ctor, species, Some(Native::ArraySpecies), None)?;
+            let size_key = PropertyKey::String(self.intr_atom(I::Size)?);
+            self.put_accessor(proto, size_key, Some(size), None)?;
+            let key = self.key(K::Str(default))?;
+            let method = self.heap.get_own(proto, key)?.ok_or_else(super::fault)?.0;
+            let iterator = self.key(K::Sym(I::SymIterator))?;
+            self.heap
+                .define_own(proto, iterator, method, Attrs::new(METHOD))?;
+            if slot == I::SetProto {
+                let keys = PropertyKey::String(self.intr_atom(I::Keys)?);
+                self.heap
+                    .define_own(proto, keys, method, Attrs::new(METHOD))?;
+            }
+            let tag = self.key(K::Sym(I::SymToStringTag))?;
+            let value = self.heap.intern_str(name)?;
+            self.heap
+                .define_own(proto, tag, value.into(), Attrs::new(Attrs::CONFIGURABLE))?;
+        }
         Ok(())
     }
 
@@ -959,6 +1023,7 @@ impl Engine {
     /// caller allocates nothing but through `put_native`, which roots it.
     fn key(&mut self, k: K) -> X<PropertyKey> {
         Ok(match k {
+            K::Atom(i) => PropertyKey::String(self.intr_atom(i)?),
             K::Str(s) => PropertyKey::String(self.heap.intern_str(s)?),
             K::Sym(i) => PropertyKey::Symbol(self.intr(i)?.symbol().ok_or_else(super::fault)?),
         })

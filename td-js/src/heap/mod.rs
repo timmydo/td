@@ -9,6 +9,7 @@
 //! root table, a handle scope or the register stack.
 
 pub(crate) mod arena;
+pub(crate) mod collection;
 mod gc;
 pub(crate) mod iterator;
 pub(crate) mod object;
