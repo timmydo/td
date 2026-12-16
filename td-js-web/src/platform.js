@@ -3,6 +3,7 @@
     "use strict";
     const window = globalThis, create = Object.create, stringify = String;
     const apply = Reflect.apply, BadReceiver = TypeError, Invalid = SyntaxError;
+    const define = Object.defineProperty;
     const weakGet = WeakMap.prototype.get, weakSet = WeakMap.prototype.set;
     const slice = String.prototype.slice, states = new WeakMap();
     const wrappers = create(null);
@@ -171,9 +172,85 @@
         s.tail=entry;
     }
     class EventTarget {
-        addEventListener(type, callback, options) { listen(this,type,callback,options,true); }
-        removeEventListener(type, callback, options) { listen(this,type,callback,options,false); }
+        constructor() {register(this,null,EventTarget);}
+        addEventListener(type, callback, options) { listen(this??window,type,callback,options,true); }
+        removeEventListener(type, callback, options) { listen(this??window,type,callback,options,false); }
+        dispatchEvent(event) {return !dispatch(this??window,event,false);}
     }
+
+    const events=new WeakMap(), Failure=Error;
+    function eventState(event) {
+        const s=apply(weakGet,events,[event]);
+        if(!s) throw new BadReceiver("Expected an event");
+        return s;
+    }
+    function constant(object,name,value) {
+        const d=create(null);
+        d.enumerable=true;
+        d.value=value;
+        define(object,name,d);
+    }
+    function trust() {return eventState(this).trusted;}
+    function initEvent(event,args,custom) {
+        if(!args.length) throw new BadReceiver("Expected an event type");
+        const type=string(args[0]);
+        const options=(args.length>1 ? args[1] : null) ?? create(null);
+        if(typeof options!=="object" && typeof options!=="function")
+            throw new BadReceiver("Expected event options");
+        const s={
+            type,bubbles:!!options.bubbles,cancelable:!!options.cancelable,composed:!!options.composed,
+            custom,detail:custom ? options.detail ?? null : null,
+            target:null,current:null,phase:0,path:null,trusted:false,
+            cancelled:false,passive:false,stop:false,immediate:false
+        };
+        apply(weakSet,events,[event,s]);
+        define(event,"isTrusted",{__proto__:null,enumerable:true,get:trust});
+    }
+    class Event {
+        constructor(type) {initEvent(this,arguments,false);}
+        get type() {return eventState(this).type;}
+        get target() {return eventState(this).target;}
+        get currentTarget() {return eventState(this).current;}
+        get eventPhase() {return eventState(this).phase;}
+        get bubbles() {return eventState(this).bubbles;}
+        get cancelable() {return eventState(this).cancelable;}
+        get composed() {return eventState(this).composed;}
+        get defaultPrevented() {return eventState(this).cancelled;}
+        composedPath() {
+            const path=eventState(this).path, result=[];
+            if(path) {
+                const d=create(null);
+                d.enumerable=d.configurable=d.writable=true;
+                for(let i=0;i<path.length;i++) {
+                    d.value=path[i];
+                    define(result,i,d);
+                }
+            }
+            return result;
+        }
+        preventDefault() {
+            const s=eventState(this);
+            if(!s.passive && s.cancelable) s.cancelled=true;
+        }
+        stopPropagation() {eventState(this).stop=true;}
+        stopImmediatePropagation() {
+            const s=eventState(this);
+            s.stop=s.immediate=true;
+        }
+    }
+    // Both constructors need a fresh receiver. A derived constructor's
+    // super call could be redirected by changing its prototype.
+    class CustomEvent {
+        constructor(type) {initEvent(this,arguments,true);}
+        get detail() {
+            const s=eventState(this);
+            if(!s.custom) throw new BadReceiver("Expected a custom event");
+            return s.detail;
+        }
+    }
+
+    Object.setPrototypeOf(CustomEvent.prototype,Event.prototype);
+    Object.setPrototypeOf(CustomEvent,Event);
 
     // Preserve insertion order, including for tokens that look like indices.
     function space(c) {
@@ -229,7 +306,7 @@
         set value(v) {native("setClass",state(this,TokenList).id,string(v));}
         toString() {return this.value;}
     }
-    const listLengths=new WeakMap(), define=Object.defineProperty;
+    const listLengths=new WeakMap();
     const charCode=String.prototype.charCodeAt;
     function lengthOf(list) {
         const n=apply(weakGet,listLengths,[list]);
@@ -296,6 +373,17 @@
         if(!character(s)) throw new BadReceiver("Expected character data");
         return s.id;
     }
+    function contains(id,child) {
+        while(child!==null) {
+            if(child===id) return true;
+            child=native("parent",child);
+        }
+        return false;
+    }
+    function detach(id) {
+        const parent=native("parent",id);
+        if(parent!==null) native("remove",parent,id);
+    }
     class Node extends EventTarget {
         constructor() {throw new BadReceiver("Illegal constructor");}
         get nodeType() {return native("kind",nodeId(this));}
@@ -316,6 +404,12 @@
         get lastChild() {return wrap(native("lastChild",nodeId(this),0));}
         get previousSibling() {return wrap(native("previous",nodeId(this),0));}
         get nextSibling() {return wrap(native("next",nodeId(this),0));}
+        get isConnected() {return contains(root,nodeId(this));}
+        contains(node) {
+            const id=nodeId(this);
+            if(!arguments.length) throw new BadReceiver("Expected a node");
+            return node!=null && contains(id,nodeId(node));
+        }
         appendChild(node) {
             native("insert",nodeId(this),nodeId(node),-1);
             return node;
@@ -332,6 +426,7 @@
         }
     }
     class CharacterData extends Node {
+        remove() {detach(dataId(this));}
         get previousElementSibling() {return wrap(native("previous",dataId(this),1));}
         get nextElementSibling() {return wrap(native("next",dataId(this),1));}
         get data() {return native("text",dataId(this));}
@@ -339,28 +434,39 @@
     }
     class Text extends CharacterData {}
     class Comment extends CharacterData {}
-    class DocumentType extends Node {}
+    class DocumentType extends Node {
+        remove() {detach(state(this,DocumentType).id);}
+    }
+    function insertItems(op,parent,items) {
+        // Convert every DOMString before moving any node. Page-defined
+        // iterators must never supply arguments to the private binding.
+        const args=create(null);
+        args[0]=op;
+        args[1]=parentId(parent);
+        args[2]=items.length;
+        args.length=items.length+3;
+        for(let i=0; i<items.length; i++) {
+            const s=apply(weakGet,states,[items[i]]);
+            args[i+3]=isNode(s) ? s.id : string(items[i]);
+        }
+        apply(native,undefined,args);
+    }
     class ParentNode extends Node {
         get firstElementChild() {return wrap(native("firstChild",parentId(this),1));}
         get lastElementChild() {return wrap(native("lastChild",parentId(this),1));}
-        replaceChildren(...items) {
-            // Convert every DOMString before moving any node. Page-defined
-            // iterators must never supply arguments to the private binding.
-            const args=create(null);
-            args[0]="replace";
-            args[1]=parentId(this);
-            args[2]=items.length;
-            args.length=items.length+3;
-            for(let i=0; i<items.length; i++) {
-                const s=apply(weakGet,states,[items[i]]);
-                args[i+3]=isNode(s) ? s.id : string(items[i]);
-            }
-            apply(native,undefined,args);
+        get childElementCount() {
+            let n=0;
+            for(let child=native("firstChild",parentId(this),1);child!==null;child=native("next",child,1)) n++;
+            return n;
         }
+        append(...items) {insertItems("append",this,items);}
+        prepend(...items) {insertItems("prepend",this,items);}
+        replaceChildren(...items) {insertItems("replace",this,items);}
     }
     class DocumentFragment extends ParentNode {}
     class Element extends ParentNode {
         constructor() {throw new BadReceiver("Illegal constructor");}
+        remove() {detach(receiver(this));}
         matches(selector) {return select("matches",receiver(this),arguments);}
         closest(selector) {return select("closest",receiver(this),arguments);}
         querySelector(selector) {return select("first",receiver(this),arguments);}
@@ -411,76 +517,90 @@
     wrappers[root]=document;
     window.window=window;
     window.document=document;
-    window.addEventListener=(type,callback,options)=>listen(window,type,callback,options,true);
-    window.removeEventListener=(type,callback,options)=>listen(window,type,callback,options,false);
+    Object.setPrototypeOf(window,EventTarget.prototype);
+    for(const [name,value] of [["EventTarget",EventTarget],["Event",Event],["CustomEvent",CustomEvent]]) {
+        define(window,name,{value,writable:true,configurable:true});
+    }
+    for (const object of [Event,Event.prototype]) {
+        constant(object,"NONE",0);
+        constant(object,"CAPTURING_PHASE",1);
+        constant(object,"AT_TARGET",2);
+        constant(object,"BUBBLING_PHASE",3);
+    }
 
-    return (type,id,payload,code,flags)=>{
-        if(type==="timer") return fireTimer();
+    function dispatch(target,event,trusted) {
+        const t=state(target);
+        if(t.kind===TokenList) throw new BadReceiver("Expected an event target");
+        const e=eventState(event);
+        if(e.path) {
+            const error=new Failure("Event already being dispatched");
+            define(error,"name",{__proto__:null,value:"InvalidStateError",configurable:true});
+            throw error;
+        }
+        // Capture the path before any listener runs. Detached subtrees
+        // and standalone targets never propagate to the window.
         const path=create(null);
-        let length=0, current=null, phase=0, cancelled=false, stop=false, immediate=false, passive=false;
-        while (id!==null) {
-            path[length++]=wrap(id);
+        path[0]=target;
+        let length=1, id=t.id;
+        while(id!==null) {
             id=native("parent",id);
+            if(id!==null) path[length++]=wrap(id);
         }
-        if(path[length-1]===document) path[length++]=window;
-        const bubbles=type!=="error";
-        const keyboard=type==="keydown" || type==="keyup";
-        const cancelable=keyboard || type==="click";
-        const event={
-            get target(){return path[0]},
-            get currentTarget(){return current},
-            get eventPhase(){return phase},
-            get type(){return type},
-            get bubbles(){return bubbles},
-            get cancelable(){return cancelable},
-            get defaultPrevented(){return cancelled},
-            preventDefault(){if(!passive && cancelable) cancelled=true},
-            stopPropagation(){stop=true},
-            stopImmediatePropagation(){immediate=stop=true}
-        };
-        function property(name,value) {
-            const descriptor=create(null);
-            descriptor.value=value;
-            descriptor.enumerable=true;
-            descriptor.configurable=true;
-            define(event,name,descriptor);
-        }
-        if(keyboard) {
-            property("key",payload);
-            property("code",code);
-            property("shiftKey",!!(flags&1));
-            property("ctrlKey",!!(flags&2));
-            property("altKey",!!(flags&4));
-            property("metaKey",!!(flags&8));
-            property("repeat",!!(flags&16));
-        }
-        if(type==="input") property("data",typeof payload==="string"?payload:null);
+        if(path[length-1]===document && e.type!=="load") path[length++]=window;
+        path.length=length;
         function invoke(index,capture) {
-            current=path[index];
-            phase=index===0?2:capture?1:3;
+            const current=path[index];
+            e.current=current;
+            e.phase=index===0?2:capture?1:3;
             const s=state(current);
             // Snapshot this invocation, but notice removal during a listener.
             const list=create(null);
             let n=0;
             for(let p=s.head;p;p=p.next)
-                if(p.type===type && p.capture===capture) list[n++]=p;
-            for(let i=0;i<n&&!immediate;i++) {
+                if(p.type===e.type && p.capture===capture) list[n++]=p;
+            for(let i=0;i<n&&!e.immediate;i++) {
                 const p=list[i];
                 if(p.removed) continue;
                 if(p.once) remove(s,p);
-                passive=p.passive;
+                e.passive=p.passive;
                 try {
                     const f=p.callback;
                     if(typeof f==="function") apply(f,current,[event]);
                     else apply(f.handleEvent,f,[event]);
-                } catch(e) {native("error");}
-                passive=false;
+                } catch(error) {native("error");}
+                e.passive=false;
             }
         }
-        for(let i=length-1;i>=0&&!stop;i--) invoke(i,true);
-        for(let i=0;i<(bubbles?length:1)&&!stop;i++) invoke(i,false);
-        current=null;
-        phase=0;
-        return cancelled;
+        e.path=path;
+        e.target=target;
+        e.trusted=trusted;
+        try {
+            for(let i=length-1;i>=0&&!e.stop;i--) invoke(i,true);
+            for(let i=0;i<(e.bubbles?length:1)&&!e.stop;i++) invoke(i,false);
+        } finally {
+            e.current=null;
+            e.phase=0;
+            e.path=null;
+            e.stop=e.immediate=e.passive=false;
+        }
+        return e.cancelled;
+    }
+
+    return (type,id,payload,code,flags)=>{
+        if(type==="timer") return fireTimer();
+        const keyboard=type==="keydown" || type==="keyup";
+        const cancelable=keyboard || type==="click";
+        const event=new Event(type,{bubbles:type!=="error",cancelable,composed:cancelable || type==="input"});
+        if(keyboard) {
+            constant(event,"key",payload);
+            constant(event,"code",code);
+            constant(event,"shiftKey",!!(flags&1));
+            constant(event,"ctrlKey",!!(flags&2));
+            constant(event,"altKey",!!(flags&4));
+            constant(event,"metaKey",!!(flags&8));
+            constant(event,"repeat",!!(flags&16));
+        }
+        if(type==="input") constant(event,"data",typeof payload==="string"?payload:null);
+        return dispatch(wrap(id),event,true);
     };
 })

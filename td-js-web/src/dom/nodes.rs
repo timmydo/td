@@ -21,6 +21,13 @@ pub(super) enum Action {
     CreateText,
     Insert,
     Remove,
+    Contents(Position),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Position {
+    Start,
+    End,
     Replace,
 }
 
@@ -47,7 +54,9 @@ impl Action {
             (b"newText", CreateText),
             (b"insert", Insert),
             (b"remove", Remove),
-            (b"replace", Replace),
+            (b"prepend", Contents(Position::Start)),
+            (b"append", Contents(Position::End)),
+            (b"replace", Contents(Position::Replace)),
         ];
         OPS.iter()
             .find_map(|&(key, action)| name.same(StrView::Latin1(key)).then_some(action))
@@ -96,7 +105,7 @@ impl Dom {
         let id = self.resolve(call.number(1)?)?;
         if matches!(
             action,
-            Write(_) | SetText | CreateElement | CreateText | Insert | Remove | Replace
+            Write(_) | SetText | CreateElement | CreateText | Insert | Remove | Contents(_)
         ) {
             let mut fuel = Fuel::new(MAX_WORK);
             let result = self.change(host, call, action, id, &mut fuel);
@@ -266,8 +275,8 @@ impl Dom {
                 let child = self.resolve(call.number(2)?)?;
                 self.tree.remove_child(id, child, fuel)
             }
-            Replace => {
-                self.replace_contents(host, call, id, fuel)?;
+            Contents(position) => {
+                self.insert_contents(host, call, id, position, fuel)?;
                 Ok(())
             }
             _ => return Err(Termination::Fault(Fault::Corrupt).into()),
@@ -278,16 +287,20 @@ impl Dom {
 
     // DOM §4.2.6 converts strings before moving any nodes. An exception
     // while moving nodes can leave their new fragment parent observable.
-    fn replace_contents(
+    fn insert_contents(
         &mut self,
         host: &mut dyn Host,
         call: &mut Binding<'_>,
         parent: NodeId,
+        position: Position,
         fuel: &mut Fuel,
     ) -> Result<(), BindingError> {
         let count = call.number(2)? as u32;
         if count == 0 {
-            return self.tree.replace_children(parent, None, fuel).map_err(edit);
+            return match position {
+                Position::Replace => self.tree.replace_children(parent, None, fuel).map_err(edit),
+                _ => Ok(()),
+            };
         }
         let mut items = td_alloc::BudgetVec::with_capacity(self.tree.budget(), count as usize)
             .map_err(Termination::from)?;
@@ -330,9 +343,16 @@ impl Dom {
                 }
                 root
             };
-            self.tree
-                .replace_children(parent, Some(node), fuel)
-                .map_err(edit)
+            match position {
+                Position::Replace => self.tree.replace_children(parent, Some(node), fuel),
+                Position::End => self.tree.append_child(parent, node, fuel),
+                Position::Start => {
+                    // Building the fragment may already have moved the first child.
+                    let first = self.tree.node(parent).and_then(Node::first_child);
+                    self.tree.insert_before(parent, node, first, fuel)
+                }
+            }
+            .map_err(edit)
         })();
         if result.is_err() {
             call.charge(count);

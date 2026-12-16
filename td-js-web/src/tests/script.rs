@@ -246,6 +246,7 @@ fn resource_errors_use_capture_and_target_only() {
             for(const id of ['a','b']){
                 const elem=document.getElementById(id);
                 elem.addEventListener('error',e=>{
+                    if(!e.isTrusted || e.composed || (id==='b' && e.composedPath().length!==1))throw 2;
                     if(!e.bubbles && !e.cancelable && e.target===elem) x.textContent+=id;
                 });
                 if(id==='b')elem.parentNode.removeChild(elem);

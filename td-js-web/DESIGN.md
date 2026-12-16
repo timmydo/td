@@ -228,11 +228,13 @@ Node navigation exposes parentNode, parentElement, firstChild,
 lastChild, previousSibling and nextSibling, with element-only siblings
 and first and last element children. Script can inspect nodeType,
 nodeName and nodeValue, edit character data, and read element
-localName, tagName and id, with id writable.
+localName, tagName and id, with id writable. Nodes support contains
+and isConnected. A parent also reports childElementCount.
 
-appendChild, insertBefore and removeChild use td-html's checked edits.
-replaceChildren converts all arguments before any move. Multiple
-arguments move through a temporary fragment in order (DOM §4.2.6).
+appendChild, insertBefore, removeChild and remove use td-html's checked
+edits. append, prepend and replaceChildren convert all arguments
+before any move. Multiple arguments move through a temporary fragment
+in order (DOM §4.2.6). prepend reads the first child after this move.
 An empty temporary fragment is freed. If a later edit refuses, earlier
 moves can leave a fragment observable through parentNode. Each edit
 spends td-html fuel and queues its ordinary mutation records. Creating
@@ -268,15 +270,35 @@ all candidates. A native query checks for cancellation during input
 conversion, after parsing, during indexing and between matches.
 Suspension happens at the engine boundary.
 
-Window, document and elements accept listeners. Dispatch fixes the path
-before capture, then visits the target and bubbles up the same path.
-Only a path through the document includes the window. Resource
-errors capture and reach their targets without bubbling.
+## Script events
+
+Window, nodes and standalone EventTarget objects accept listeners.
+The global object inherits EventTarget methods directly. An unbound
+listener or dispatch call defaults to the window.
+Script can construct Event and CustomEvent objects with bubbles,
+cancelable and composed options. CustomEvent retains the detail value
+by identity. dispatchEvent synchronously calls the same dispatcher as
+the host, returning false if the event was cancelled. It grants no
+activation, performs no browser default action and starts no new task.
+Only the host entry point sets isTrusted. Redispatch from script
+clears it, including on an event originally sent by the host.
+
+Dispatch fixes the path before capture, then visits the target and,
+if bubbles is set, bubbles up the same path. The path of a detached
+node ends at its own root. A document propagates to the window except
+for load events. An error event on a failed external classic script
+is neither bubbling, cancelable nor composed. It follows the element
+even after detachment. There is no shadow tree. During dispatch,
+composedPath returns a fresh copy of the path. Afterwards it returns
+an empty list, currentTarget is null and eventPhase is NONE.
+Redispatch of an active event throws an error named InvalidStateError.
+
 Each invocation snapshots its listeners and respects removals, once,
-passive, both propagation stops and click cancellation. Listener
-exceptions are counted. This first surface uses ordinary script
-objects for events and built-in errors for DOM errors. It has no
-synthetic dispatch API, inline handler attributes or custom event objects.
+passive and both propagation stops. Listener exceptions are counted.
+Cancellation survives redispatch. The setup program keeps dispatch
+state, listener lists and event brands private to the realm. DOM
+exceptions use built-in errors. Dedicated UI event classes, inline
+handler attributes and legacy event initialization remain to come.
 
 ## Page keys and public edits
 
