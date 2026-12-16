@@ -81,6 +81,13 @@ pub enum Wait {
 /// Every method that can block takes an explicit timeout, because the daemon's
 /// one thread also has clients to serve.
 pub trait AudioSink {
+    /// Release an idle playback handle while retaining card controls.
+    /// The server replaces this sink before using the PCM again.
+    fn release_pcm(&mut self) {}
+
+    /// Keep the same card's controls across an idle playback reopen.
+    fn retain_controls(&mut self, _previous: &mut Self) {}
+
     /// What the device actually negotiated.
     fn spec(&self) -> Spec;
 
@@ -322,6 +329,10 @@ impl MemorySink {
 
 #[cfg(test)]
 impl AudioSink for MemorySink {
+    fn release_pcm(&mut self) {
+        self.unplug();
+    }
+
     fn spec(&self) -> Spec {
         self.spec
     }

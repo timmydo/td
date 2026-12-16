@@ -145,10 +145,14 @@ pub fn recipe() -> Recipe {
     let rustc = "{in:rust-toolchain}/bin/rustc";
 
     let [directory, facade, compile_facade] = crate::shared::direct_td_std(rustc);
+    let [power_source, power_library] =
+        crate::shared::direct_td_power(rustc, include_str!("../../../td-power/src/lib.rs"));
     let mut steps = vec![
         directory,
         facade,
         compile_facade,
+        power_source,
+        power_library,
         Step::MkDir {
             path: "{out}/bin".into(),
         },
@@ -230,6 +234,8 @@ pub fn recipe() -> Recipe {
             &[
                 "--extern",
                 "td_pulse={src}/libtd_pulse.rlib",
+                "--extern",
+                "td_power={src}/libtd_power.rlib",
                 "-L",
                 "dependency={src}",
                 "--extern",
@@ -299,16 +305,17 @@ mod tests {
         assert_eq!(pulse_written.len(), 6);
 
         let mut staged: Vec<String> = staged_files().into_iter().map(|(name, _)| name).collect();
-        let mut expected: Vec<String> = ["td-audio/src/main.rs", "td-std/src/lib.rs"]
-            .into_iter()
-            .map(String::from)
-            .chain(
-                MODULES
-                    .iter()
-                    .chain(PULSE)
-                    .map(|(name, _)| staged_path(name).replacen("{src}/", "", 1)),
-            )
-            .collect();
+        let mut expected: Vec<String> =
+            ["td-audio/src/main.rs", "td-std/src/lib.rs", "td_power.rs"]
+                .into_iter()
+                .map(String::from)
+                .chain(
+                    MODULES
+                        .iter()
+                        .chain(PULSE)
+                        .map(|(name, _)| staged_path(name).replacen("{src}/", "", 1)),
+                )
+                .collect();
         staged.sort_unstable();
         expected.sort_unstable();
         assert_eq!(
@@ -471,7 +478,7 @@ mod tests {
                     KEYWORD_USES_IN_PULSE_ROOT
                 }
                 "td-alloc/src/lib.rs" => KEYWORD_USES_IN_ALLOCATION,
-                "td-std/src/lib.rs" => {
+                "td-std/src/lib.rs" | "td_power.rs" => {
                     assert!(text.contains(concat!("#![forbid(un", "safe_code)]")));
                     1
                 }

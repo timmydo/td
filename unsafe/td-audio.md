@@ -17,6 +17,11 @@ monotonic clock: the safe std transport its controllers share. Its own
 tests, and the recipe's scans of every
 staged file, pin this, so it adds nothing to this surface.
 
+The recipe also links the `td-power` rlib for read-only DMI selection
+of the idle playback policy. It forbids `unsafe`. The staged source
+scan pins that prohibition. Closing and reopening playback uses
+the existing file and PCM operations.
+
 **Three syscalls.** `ioctl(2)`, carrying exactly the eleven PCM requests
 `applications/audio.md#reaching-the-hardware` pins and the five control
 requests of the card's mixer; `poll(2)`, which is how a writer waits for

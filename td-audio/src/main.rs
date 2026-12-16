@@ -238,6 +238,7 @@ fn serve_daemon(arguments: &[OsString]) -> io::Result<()> {
     let policy = options.admit(serve::Policy::for_deployment(current_uid()?)?);
     let mut server = serve::Server::bind(admission, &options.socket, sink, policy)?
         .with_outputs(set, open_alsa)
+        .with_idle_release(td_power::t14s())
         .with_input(card::set_input_muted)
         .rescanning(std::mem::take(&mut options.proc_pcm), wanted);
     if !state::directory(&options.state).is_dir() {

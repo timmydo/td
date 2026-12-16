@@ -401,6 +401,7 @@ const DQUOTE: u8 = 0x22;
 /// tree, so an entry cannot be quietly omitted.
 const TARGET_STATIC_RECIPES: &[(&str, &str)] = &[
     ("td-audio/src", "recipes/src/recipes/td-audio.rs"),
+    ("td-power/src", "recipes/src/recipes/td-audio.rs"),
     ("td-std/src", "recipes/src/recipes/td-audio.rs"),
     ("td-authd/src", "recipes/src/recipes/td-authd.rs"),
     ("td-std/src", "recipes/src/recipes/td-authd.rs"),

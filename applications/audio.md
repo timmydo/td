@@ -170,6 +170,17 @@ frames already mixed into the shared ring rather than stranding every peer.
 Deletion or disconnect still discards that stream's private, unmixed queue, as
 Pulse stream teardown does; a client that needs its tail played must `DRAIN` or
 keep the stream alive through a bounded downstream-drain interval.
+On the [T14s Gen 4 type 21F9](../KERNEL-POWER.md), the daemon closes
+the `ALC257 Analog` playback PCM after five seconds with no playback
+streams, recording worker, pending mix or device audio and the device
+stopped. Card controls, jack polling and output discovery stay available.
+The next stream reopens the selected node through the usual identity,
+format and ring checks before mixing, retaining the card handle and
+cached ports and reapplying hardware mute. An open failure is reported
+immediately. The daemon keeps the queued audio for one retry after
+100 ms, then follows the normal device-loss path. This does not
+open a capture device or change capture permissions.
+
 An idle mixer leaves the device clock alone. On an ALSA device advertising
 batch transfers, an explicit drain can end inside the last hardware period.
 When no real audio is runnable, the mixer completes just that partial period

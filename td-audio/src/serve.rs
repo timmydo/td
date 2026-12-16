@@ -594,6 +594,14 @@ struct Rescanning {
     retry: Option<u32>,
 }
 
+#[derive(Clone, Copy)]
+enum IdlePcm {
+    Disabled,
+    Open,
+    Quiet(Instant),
+    Released { failed_at: Option<Instant> },
+}
+
 /// The daemon.
 pub struct Server<S: AudioSink> {
     admission: crate::allocation::Alloc,
@@ -607,6 +615,7 @@ pub struct Server<S: AudioSink> {
     app_levels: [(u32, bool); PLAYER_APPLICATIONS.len()],
     mixer: Mixer,
     sink: S,
+    idle_pcm: IdlePcm,
     /// How another output is opened; `None` for a daemon given one device
     /// and no list, which has nothing to switch to.
     open: Option<Open<S>>,
@@ -690,6 +699,7 @@ impl<S: AudioSink> Server<S> {
             recorder: None,
             mixer: Mixer::with_target_floor(spec, target_floor_frames),
             sink,
+            idle_pcm: IdlePcm::Disabled,
             open: None,
             fallbacks_without_audio: 0,
             rescan: None,
@@ -740,6 +750,13 @@ impl<S: AudioSink> Server<S> {
     fn offer(&mut self, outputs: OutputSet, open: Open<S>) {
         *self.mixer.outputs_mut() = outputs;
         self.open = Some(open);
+    }
+
+    pub fn with_idle_release(mut self, enabled: bool) -> Self {
+        if enabled && self.open.is_some() {
+            self.idle_pcm = IdlePcm::Open;
+        }
+        self
     }
 
     /// Keep what the human sets with `saver`: about two seconds after the
@@ -1723,6 +1740,15 @@ impl<S: AudioSink> Server<S> {
         if position == self.mixer.outputs().active_position() {
             return Ok(());
         }
+        let new = self.open_output(position)?;
+        if !matches!(self.idle_pcm, IdlePcm::Disabled) {
+            self.idle_pcm = IdlePcm::Open;
+        }
+        self.replace_output(position, new);
+        Ok(())
+    }
+
+    fn open_output(&mut self, position: usize) -> Result<S, u32> {
         let Some(playback) = self
             .mixer
             .outputs()
@@ -1735,17 +1761,21 @@ impl<S: AudioSink> Server<S> {
         let Some(open) = self.open else {
             return Err(error::NOTSUPPORTED);
         };
+        let reopening = position == self.mixer.outputs().active_position();
+        let mut report = |message: std::fmt::Arguments<'_>| {
+            if reopening {
+                let _ = writeln!(io::stderr(), "td-audio: idle reopen: {message}");
+            } else {
+                diagnostic(&self.admission, &mut self.diagnostics, message);
+            }
+        };
         let new = match open(playback) {
             Ok(sink) => sink,
             Err(failure) => {
-                diagnostic(
-                    &self.admission,
-                    &mut self.diagnostics,
-                    format_args!(
-                        "/dev/snd/pcmC{}D{}p would not open: {failure}",
-                        playback.card, playback.device
-                    ),
-                );
+                report(format_args!(
+                    "/dev/snd/pcmC{}D{}p would not open: {failure}",
+                    playback.card, playback.device
+                ));
                 return Err(if failure.kind() == io::ErrorKind::PermissionDenied {
                     error::ACCESS
                 } else {
@@ -1757,19 +1787,19 @@ impl<S: AudioSink> Server<S> {
             || new.buffer_frames() != self.sink.buffer_frames()
             || new.period_frames() != self.sink.period_frames()
         {
-            diagnostic(
-                &self.admission,
-                &mut self.diagnostics,
-                format_args!(
-                    "/dev/snd/pcmC{}D{}p would not take the {}-frame ring of {}-frame periods",
-                    playback.card,
-                    playback.device,
-                    self.sink.buffer_frames(),
-                    self.sink.period_frames()
-                ),
-            );
+            report(format_args!(
+                "/dev/snd/pcmC{}D{}p would not take the {}-frame ring of {}-frame periods",
+                playback.card,
+                playback.device,
+                self.sink.buffer_frames(),
+                self.sink.period_frames()
+            ));
             return Err(error::NOTSUPPORTED);
         }
+        Ok(new)
+    }
+
+    fn replace_output(&mut self, position: usize, new: S) {
         let mut old = std::mem::replace(&mut self.sink, new);
         let was_running = old.is_running();
         // Discards what the old ring held. A lost device answers with an
@@ -1787,7 +1817,6 @@ impl<S: AudioSink> Server<S> {
         self.mixer.outputs_mut().set_ports(left, None);
         self.ports_read = None;
         self.mixer.outputs_mut().set_active(position);
-        Ok(())
     }
 
     /// The active output is gone: play on the first other output that opens,
@@ -1993,7 +2022,7 @@ impl<S: AudioSink> Server<S> {
     }
 
     fn observe_device_once(&mut self) -> io::Result<bool> {
-        if !self.mixer.sink_is_running() {
+        if matches!(self.idle_pcm, IdlePcm::Released { .. }) || !self.mixer.sink_is_running() {
             return Ok(false);
         }
         match self.sink.wait(0)? {
@@ -2046,6 +2075,69 @@ impl<S: AudioSink> Server<S> {
         }
     }
 
+    /// True skips this pass's PCM operations. A new stream needs the
+    /// device before its first pump, even if it is still prebuffering.
+    fn idle_playback(&mut self, now: Instant) -> Result<bool, u32> {
+        if matches!(self.idle_pcm, IdlePcm::Disabled) {
+            return Ok(false);
+        }
+        let empty = self.mixer.stream_count() == 0
+            && !self.mixer.sink_is_running()
+            && self.mixer.ring_frames() == 0
+            && !self.sink.is_running();
+        if let IdlePcm::Released { failed_at } = self.idle_pcm {
+            if empty {
+                self.idle_pcm = IdlePcm::Released { failed_at: None };
+                return Ok(true);
+            }
+            if failed_at.is_some_and(|at| now.saturating_duration_since(at) < SWITCH_SETTLE) {
+                return Ok(true);
+            }
+            let mut new = match self.open_output(self.mixer.outputs().active_position()) {
+                Ok(sink) => sink,
+                Err(_) if failed_at.is_none() => {
+                    // Give a busy node one idle poll interval, keeping the
+                    // client queues intact and the server responsive.
+                    self.idle_pcm = IdlePcm::Released {
+                        failed_at: Some(now),
+                    };
+                    return Ok(true);
+                }
+                Err(error) => return Err(error),
+            };
+            new.retain_controls(&mut self.sink);
+            self.sink = new;
+            self.idle_pcm = IdlePcm::Open;
+            self.hardware_muted = None;
+            self.hardware_failed = None;
+            self.follow_hardware();
+            return Ok(false);
+        }
+        if !empty
+            || self.recorder.is_some()
+            || !self
+                .mixer
+                .outputs()
+                .active()
+                .playback
+                .as_ref()
+                .is_some_and(|pcm| pcm.id == "ALC257 Analog")
+        {
+            self.idle_pcm = IdlePcm::Open;
+            return Ok(false);
+        }
+        if let IdlePcm::Quiet(since) = self.idle_pcm {
+            if now.saturating_duration_since(since) >= Duration::from_secs(5) {
+                self.sink.release_pcm();
+                self.idle_pcm = IdlePcm::Released { failed_at: None };
+                return Ok(true);
+            }
+        } else {
+            self.idle_pcm = IdlePcm::Quiet(now);
+        }
+        Ok(false)
+    }
+
     /// Hand at most one period of real audio to the device.
     /// `true` means the device is gone.
     fn drive_device(&mut self) -> io::Result<bool> {
@@ -2053,6 +2145,13 @@ impl<S: AudioSink> Server<S> {
     }
 
     fn drive_device_once(&mut self) -> io::Result<bool> {
+        if !matches!(self.idle_pcm, IdlePcm::Disabled) {
+            match self.idle_playback(Instant::now()) {
+                Ok(true) => return Ok(false),
+                Err(_) => return Ok(true),
+                Ok(false) => {}
+            }
+        }
         match self.sink.wait(0)? {
             crate::sink::Wait::Gone => return Ok(true),
             crate::sink::Wait::Underrun => {
@@ -2230,8 +2329,10 @@ impl<S: AudioSink> Server<S> {
         if self.voice.take().is_some() && self.path == Path::new(SOCKET_PATH) {
             let _ = std::fs::remove_file(VOICE_PATH);
         }
-        let _ = self.mixer.drain_all(&mut self.sink, 64);
-        let _ = self.sink.drain();
+        if !matches!(self.idle_pcm, IdlePcm::Released { .. }) {
+            let _ = self.mixer.drain_all(&mut self.sink, 64);
+            let _ = self.sink.drain();
+        }
         let generation = self.mixer.outputs().generation();
         if let Some(keeping) = self.state.as_mut() {
             let unsaved = keeping.unsaved.is_some() || generation != keeping.seen;
@@ -5268,6 +5369,136 @@ pub(crate) mod tests {
             })
             .collect();
         OutputSet::discovered(&crate::UNLIMITED, found, 0).unwrap()
+    }
+
+    fn idle_server(dir: &td_fs::TempDir, card: u32) -> Server<MemorySink> {
+        Server::bind(
+            crate::allocation::Alloc::UNLIMITED,
+            &dir.path().join("socket"),
+            MemorySink::new(Spec::fixed(), 8_192, 1_024),
+            Policy::for_uid(own_uid()),
+        )
+        .unwrap()
+        .with_outputs(
+            output_set(&[(card, "analog", "ALC257 Analog"), (6, "display", "HDMI 0")]),
+            memory_output,
+        )
+        .with_idle_release(true)
+    }
+
+    #[test]
+    fn idle_pcm_waits_for_quiet_and_reopens_before_playback() {
+        let dir = td_fs::TempDir::new("audio-idle").unwrap();
+        let mut server = idle_server(&dir, 2);
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        assert!(!server.idle_playback(start).unwrap());
+        assert!(!server.idle_playback(at(4)).unwrap());
+        let id = server.mixer.open(4096).unwrap();
+        assert!(!server.idle_playback(at(5)).unwrap());
+        server.mixer.remove(id);
+        assert!(!server.idle_playback(at(10)).unwrap());
+        assert!(server.idle_playback(at(15)).unwrap());
+        assert_eq!(server.sink.wait(0).unwrap(), crate::sink::Wait::Gone);
+        assert!(!server.drive_device().unwrap());
+        server.mixer.set_master_mute(true);
+        let id = server.mixer.open(4096).unwrap();
+        server.mixer.write(id, &[17; 4096]).unwrap();
+        assert!(!server.drive_device().unwrap());
+        assert_eq!(server.sink.followed(), &[true]);
+        assert_eq!(server.sink.frames_written(), 1024);
+        server.mixer.remove(id);
+        assert!(!server.idle_playback(at(20)).unwrap());
+        assert!(!server.idle_playback(at(30)).unwrap());
+        server.shutdown();
+    }
+
+    #[test]
+    fn idle_reopen_retries_once_with_queued_audio() {
+        let dir = td_fs::TempDir::new("audio-idle-retry").unwrap();
+        let mut server = idle_server(&dir, 2);
+        let now = Instant::now();
+        assert!(!server.idle_playback(now).unwrap());
+        assert!(server.idle_playback(now + Duration::from_secs(5)).unwrap());
+        let id = server.mixer.open(4096).unwrap();
+        server.mixer.write(id, &[17; 4096]).unwrap();
+        server.open = Some(|_| Err(io::ErrorKind::PermissionDenied.into()));
+        let first = now + Duration::from_secs(6);
+        assert!(server.idle_playback(first).unwrap());
+        server.open = Some(memory_output);
+        assert!(!server.observe_device().unwrap());
+        assert!(server.idle_playback(first).unwrap());
+        assert!(!server.idle_playback(first + SWITCH_SETTLE).unwrap());
+        assert!(!server.drive_device().unwrap());
+        assert_eq!(server.sink.frames_written(), 1024);
+        assert_eq!(server.mixer.outputs().active_position(), 0);
+        server.shutdown();
+    }
+
+    #[test]
+    fn closing_the_last_stream_cancels_its_reopen_retry() {
+        let dir = td_fs::TempDir::new("audio-idle-cancel").unwrap();
+        let mut server = idle_server(&dir, 7);
+        let at = Instant::now();
+        assert!(!server.idle_playback(at).unwrap());
+        assert!(server.idle_playback(at + Duration::from_secs(5)).unwrap());
+        let id = server.mixer.open(4096).unwrap();
+        let first = at + Duration::from_secs(6);
+        assert!(server.idle_playback(first).unwrap());
+        server.mixer.remove(id);
+        assert!(server.idle_playback(first).unwrap());
+        let _next = server.mixer.open(4096).unwrap();
+        assert!(server.idle_playback(first + SWITCH_SETTLE).unwrap());
+        assert_eq!(
+            server.idle_playback(first + SWITCH_SETTLE * 2),
+            Err(error::ACCESS)
+        );
+        server.shutdown();
+    }
+
+    #[test]
+    fn idle_release_waits_for_recording_and_allows_shutdown() {
+        let dir = td_fs::TempDir::new("audio-idle-record").unwrap();
+        let mut server = idle_server(&dir, 2);
+        let start = Instant::now();
+        let (cancel, _peer) = UnixStream::pair().unwrap();
+        server.recorder = Some((cancel, std::thread::spawn(|| {})));
+        assert!(!server.idle_playback(start).unwrap());
+        server.recorder.take().unwrap().1.join().unwrap();
+        assert!(!server
+            .idle_playback(start + Duration::from_secs(6))
+            .unwrap());
+        assert!(server
+            .idle_playback(start + Duration::from_secs(12))
+            .unwrap());
+        server.shutdown();
+    }
+
+    #[test]
+    fn failed_idle_reopen_uses_normal_fallback_and_leaves_hdmi_open() {
+        let dir = td_fs::TempDir::new("audio-idle-fallback").unwrap();
+        let mut server = idle_server(&dir, 8);
+        let start = Instant::now();
+        assert!(!server.idle_playback(start).unwrap());
+        assert!(server
+            .idle_playback(start + Duration::from_secs(6))
+            .unwrap());
+        let id = server.mixer.open(4096).unwrap();
+        // Card 8 reopens with the wrong buffer geometry.
+        assert!(server.idle_playback(start).unwrap());
+        server.idle_pcm = IdlePcm::Released {
+            failed_at: Some(Instant::now() - SWITCH_SETTLE),
+        };
+        assert!(server.drive_device().unwrap());
+        assert!(server.fall_back());
+        assert!(matches!(server.idle_pcm, IdlePcm::Open));
+        assert_eq!(server.mixer.outputs().active_position(), 1);
+        server.mixer.remove(id);
+        assert!(!server.idle_playback(start).unwrap());
+        assert!(!server
+            .idle_playback(start + Duration::from_secs(6))
+            .unwrap());
+        server.shutdown();
     }
 
     /// A daemon offering `outputs`, `(card, sink name, description)`, the

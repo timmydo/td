@@ -93,7 +93,7 @@ pub(crate) fn microphone(card: u32, device: u32) -> io::Result<File> {
 
 /// A configured playback PCM.
 pub struct AlsaSink {
-    file: File,
+    file: Option<File>,
     spec: Spec,
     identity: Identity,
     period_frames: u64,
@@ -175,7 +175,7 @@ impl AlsaSink {
 
         sys::prepare(fd)?;
         Ok(Self {
-            file,
+            file: Some(file),
             spec,
             identity,
             period_frames: chosen.period_frames,
@@ -193,8 +193,9 @@ impl AlsaSink {
         })
     }
 
-    fn fd(&self) -> RawFd {
-        self.file.as_raw_fd()
+    fn fd(&self) -> io::Result<RawFd> {
+        self.raw_fd()
+            .ok_or_else(|| io::ErrorKind::NotConnected.into())
     }
 
     /// What the kernel said this node is.
@@ -604,12 +605,25 @@ fn completed_drain(waited: io::Result<()>, dropped: io::Result<()>) -> io::Resul
 }
 
 impl AudioSink for AlsaSink {
+    fn release_pcm(&mut self) {
+        self.file = None;
+        self.started = false;
+        self.period_offset = 0;
+    }
+
+    fn retain_controls(&mut self, previous: &mut Self) {
+        if self.card == previous.card {
+            self.mixer = previous.mixer.take();
+            self.ports = previous.ports;
+        }
+    }
+
     fn spec(&self) -> Spec {
         self.spec
     }
 
     fn device_delay(&mut self) -> io::Result<u64> {
-        let frames = sys::delay(self.fd())?;
+        let frames = sys::delay(self.fd()?)?;
         // A negative delay is what some drivers report once a stream has run
         // past its own data. It is not a count of anything that is still to be
         // heard, so it contributes zero rather than being reinterpreted as a
@@ -620,7 +634,7 @@ impl AudioSink for AlsaSink {
     }
 
     fn wait(&mut self, timeout_ms: i32) -> io::Result<Wait> {
-        Ok(match sys::poll_writable(self.fd(), timeout_ms)? {
+        Ok(match sys::poll_writable(self.fd()?, timeout_ms)? {
             Ready::Timeout => Wait::Timeout,
             Ready::Writable => Wait::Writable,
             Ready::Broken => Wait::Underrun,
@@ -633,7 +647,7 @@ impl AudioSink for AlsaSink {
         if frames == 0 {
             return Ok(0);
         }
-        match sys::writei(self.fd(), self.frame_bytes, pcm, frames) {
+        match sys::writei(self.fd()?, self.frame_bytes, pcm, frames) {
             Ok(accepted) => {
                 self.period_offset = (self.period_offset + accepted as u64) % self.period_frames;
                 Ok(accepted)
@@ -686,17 +700,20 @@ impl AudioSink for AlsaSink {
     /// The PCM's own descriptor, so the daemon can wait on the device and its
     /// clients in one `poll(2)`.
     fn raw_fd(&self) -> Option<RawFd> {
-        Some(self.file.as_raw_fd())
+        self.file.as_ref().map(AsRawFd::as_raw_fd)
     }
 
     fn start(&mut self) -> io::Result<()> {
-        sys::start(self.fd())?;
+        sys::start(self.fd()?)?;
         self.started = true;
         Ok(())
     }
 
     fn stop(&mut self) -> io::Result<()> {
-        sys::drop_pcm(self.fd())?;
+        if self.file.is_none() {
+            return Ok(());
+        }
+        sys::drop_pcm(self.fd()?)?;
         self.period_offset = 0;
         self.started = false;
         Ok(())
@@ -710,10 +727,10 @@ impl AudioSink for AlsaSink {
     /// and `POLLHUP` is device loss. The absolute deadline stops a card that
     /// no longer consumes from hanging shutdown.
     fn drain(&mut self) -> io::Result<()> {
-        match sys::drain(self.fd())? {
+        match sys::drain(self.fd()?)? {
             sys::Draining::Finished => {}
             sys::Draining::Started => {
-                let fd = self.fd();
+                let fd = self.fd()?;
                 let waited = wait_for_drain(
                     || sys::delay(fd).map(playback_delay),
                     |timeout| sys::poll_writable(fd, timeout),
@@ -730,7 +747,7 @@ impl AudioSink for AlsaSink {
     }
 
     fn recover(&mut self) -> io::Result<()> {
-        sys::prepare(self.fd())?;
+        sys::prepare(self.fd()?)?;
         self.period_offset = 0;
         self.started = false;
         Ok(())
@@ -758,6 +775,49 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use crate::pcm::HwParamsExt;
+
+    #[test]
+    fn idle_release_drops_the_poll_fd_and_keeps_jack_state_on_reopen() {
+        let root = td_fs::TempDir::new("audio-pcm").unwrap();
+        let sink = || AlsaSink {
+            file: Some(File::open(root.path()).unwrap()),
+            spec: Spec::fixed(),
+            identity: Identity {
+                card: 2,
+                device: 0,
+                subdevice: 0,
+                stream: 0,
+                id: "ALC257 Analog".into(),
+                name: "ALC257 Analog".into(),
+            },
+            period_frames: 1024,
+            buffer_frames: 8192,
+            boundary: boundary_for(8192),
+            fifo_frames: 0,
+            started: false,
+            batch: false,
+            period_offset: 0,
+            frame_bytes: sys::FrameBytes::from_frame_bits(32).unwrap(),
+            card: 2,
+            mixer: None,
+            display: false,
+            ports: None,
+        };
+        let mut old = sink();
+        let ports = Some(crate::sink::Ports {
+            speakers: true,
+            headphones: false,
+        });
+        old.ports = ports;
+        assert!(old.raw_fd().is_some());
+        old.release_pcm();
+        assert!(old.raw_fd().is_none());
+        assert!(old.stop().is_ok());
+        let mut new = sink();
+        new.retain_controls(&mut old);
+        assert_eq!(new.ports, ports);
+        assert!(new.raw_fd().is_some());
+    }
 
     #[test]
     fn setup_after_async_drain_requires_a_successful_drop() {

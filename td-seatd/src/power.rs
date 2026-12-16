@@ -19,6 +19,7 @@ pub(super) fn start() {
 fn watch() {
     let sys = Path::new("/sys");
     let mut cpu = CpuPolicy::default();
+    enable_hda(sys);
     loop {
         if cpu.tick(sys) {
             let _ = writeln!(
@@ -84,6 +85,25 @@ fn store(path: &str, value: &[u8]) -> bool {
     }
 }
 
+fn enable_hda(sys: &Path) {
+    let mut buf = [0; 512];
+    let Ok(path) = format_into(
+        &mut buf,
+        format_args!(
+            "{}/module/snd_hda_intel/parameters/power_save",
+            sys.display()
+        ),
+    ) else {
+        return;
+    };
+    if td_power::attribute(Path::new(path), &mut [0; 16]) == Some("0") && !store(path, b"10\n") {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "td-seatd: HDA power saving unavailable"
+        );
+    }
+}
+
 fn apply_cpu(sys: &Path, ac: bool) -> bool {
     let mut ok = true;
     let mut found = false;
@@ -132,6 +152,21 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use std::fs;
+
+    #[test]
+    fn hda_only_enables_a_disabled_timeout() {
+        let root = td_fs::TempDir::new("seat-hda").unwrap();
+        let dir = root.path().join("module/snd_hda_intel/parameters");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("power_save");
+        enable_hda(root.path());
+        assert!(!path.exists());
+        for (initial, expected) in [("0\n", "10\n"), ("3\n", "3\n"), ("0x\n", "0x\n")] {
+            fs::write(&path, initial).unwrap();
+            enable_hda(root.path());
+            assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+        }
+    }
 
     fn policy(sys: &Path, index: u8, driver: &str, preference: &str) -> std::path::PathBuf {
         let dir = sys.join(format!("devices/system/cpu/cpufreq/policy{index}"));

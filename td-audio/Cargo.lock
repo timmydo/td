@@ -7,12 +7,17 @@ name = "td-audio"
 version = "0.1.0"
 dependencies = [
  "td-fs",
+ "td-power",
  "td-pulse",
  "td-std",
 ]
 
 [[package]]
 name = "td-fs"
+version = "0.1.0"
+
+[[package]]
+name = "td-power"
 version = "0.1.0"
 
 [[package]]

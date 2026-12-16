@@ -17,6 +17,7 @@ name = "td-audio"
 path = "src/main.rs"
 
 [dependencies]
+td-power = { path = "../td-power" }
 td-pulse = { path = "../td-pulse" }
 td-std = { path = "../td-std" }
 

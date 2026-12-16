@@ -15,7 +15,7 @@ even when the machine has all its drivers.
 | CPU frequency | Intel and AMD P-state drivers, ACPI CPPC and schedutil are present. The legacy `X86_ACPI_CPUFREQ` fallback is absent. Check older machines for a scaling driver before deciding whether to add it. |
 | Platform sleep | Suspend, the freezer, AMD PMC and ACPI power, battery, button, thermal and fan support are present. Firmware determines available sleep states. Test suspend separately from display blanking. |
 | Device power | PCIe ASPM follows firmware defaults. USB has a two-second autosuspend delay. Per-device runtime policy, active audio streams, display links and device interrupts can still prevent deep idle. Check actual runtime status before changing policy. |
-| Audio | `SND_HDA_POWER_SAVE_DEFAULT=0` disables automatic HDA power saving. Check both open PCM handles and runtime suspend residency. |
+| Audio | `SND_HDA_POWER_SAVE_DEFAULT=0` disables automatic HDA power saving at boot. The T14s opts in at runtime. Check both open PCM handles and runtime suspend residency. |
 | Workqueues | `WQ_POWER_EFFICIENT_DEFAULT` is off. Measure CPU placement and latency before changing where eligible kernel work runs. |
 | Profiling | The [profiler](td-profiler/DESIGN.md) samples at 19 Hz per online CPU on the T14s Gen 4 AMD type 21F9, 99 Hz elsewhere. Check timer interrupts separately from collector scheduling. |
 
@@ -47,6 +47,12 @@ supply leaves the policies alone. The scaling governor and the platform
 profile are never written. Check all policies after unplug, replug
 and resume. Compare frame delivery and interactive latency on battery.
 
+At startup the same worker changes a disabled
+`/sys/module/snd_hda_intel/parameters/power_save` to ten seconds,
+preserving existing nonzero timeouts. [Audio](applications/audio.md)
+releases the idle Realtek playback PCM after five seconds. Verify the
+closed PCM and rising runtime suspended time separately.
+
 ## Follow-up checks
 
 With tickless idle on `60cac11f5` the T14s still saw about 1,880 local
@@ -69,7 +75,7 @@ This identifies a device to measure, without establishing a wattage cost.
    playback ends. Isolate the held PCM from the
    [HDA timeout](https://docs.kernel.org/sound/designs/powersave.html)
    in separate trials. Check first sound, clicks, headset insertion,
-   HDMI playback and resume before adopting a timeout.
+   HDMI playback and resume with the timeout enabled.
 2. If idle CPUs still wake frequently, compare the default with
    [power-efficient workqueues](https://github.com/torvalds/linux/blob/master/kernel/power/Kconfig)
    in isolation. Check input latency and video frame delivery too.
