@@ -188,6 +188,10 @@ impl Styled {
                 rules.try_push(face.try_clone()?)?;
             }
         }
+        let limits = Limits {
+            canvas: tree.canvases.is_some(),
+            ..limits
+        };
         let styled = StyledDocument::shared(tree.shared()?, set, input_bytes, limits, page)?;
         let mut node_box = BudgetVec::filled(page, tree.document().len(), NONE)?;
         let boxes = styled.boxes();
@@ -796,7 +800,7 @@ fn device(at: f64, size: f64, scale: f64) -> usize {
 /// placeholder drawn. By node index, and the steps it left.
 fn fit(
     layout: &Layout,
-    pictures: &Set,
+    sources: (&Set, Option<&Set>),
     reuse: Option<&Laid>,
     scale: f64,
     cancel: &AtomicBool,
@@ -804,7 +808,8 @@ fn fit(
 ) -> Result<(BudgetVec<Fit>, BudgetVec<Short>, u64), Error> {
     let mut fits = BudgetVec::new(memory)?;
     let mut short = BudgetVec::new(memory)?;
-    let mut work = pictures.work();
+    let (first, extra) = sources;
+    let mut work = first.work().min(extra.map_or(u64::MAX, Set::work));
     // An inline-block's placeholder is no picture.
     let inline = layout
         .lines
@@ -822,7 +827,11 @@ fn fit(
         )
     });
     for (node, x, y, w, h) in inline.chain(blocks) {
-        let Some(picture) = pictures.get(node) else {
+        let Some((pictures, picture)) = [Some(first), extra]
+            .into_iter()
+            .flatten()
+            .find_map(|set| set.get(node).map(|p| (set, p)))
+        else {
             continue;
         };
         if cancel.load(Ordering::SeqCst) {
@@ -945,7 +954,13 @@ fn alt_sizes(
             out.try_push((b.node.index(), size, baseline))?;
             continue;
         }
-        if let Some(size) = pictures.and_then(|set| set.intrinsic(b.node)) {
+        if let Some(size) = styled
+            .tree()
+            .canvases
+            .as_ref()
+            .and_then(|c| c.size(b.node))
+            .or_else(|| pictures.and_then(|set| set.intrinsic(b.node)))
+        {
             out.try_push((b.node.index(), size, None))?;
             continue;
         }
@@ -1212,9 +1227,15 @@ impl Laid {
         let layout = layout_with_budget(styled.styled(), measure, &request, memory)?;
         drop(sizes);
         let scale = f64::from(want.scale.max(1));
-        let (fits, short, mut work) = match pictures {
-            Some(pictures) => fit(&layout, pictures, reuse, scale, cancel, memory)?,
-            None => (BudgetVec::new(memory)?, BudgetVec::new(memory)?, 0),
+        let surfaces = styled
+            .tree()
+            .canvases
+            .as_ref()
+            .and_then(|c| c.painted.as_ref());
+        let (fits, short, mut work) = match (pictures, surfaces) {
+            (Some(set), extra) => fit(&layout, (set, extra), reuse, scale, cancel, memory)?,
+            (None, Some(set)) => fit(&layout, (set, None), reuse, scale, cancel, memory)?,
+            (None, None) => (BudgetVec::new(memory)?, BudgetVec::new(memory)?, 0),
         };
         // Its background pictures' tiles, fitted within what the inline
         // pictures left of the layout's steps.

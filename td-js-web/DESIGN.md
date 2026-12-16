@@ -1062,7 +1062,9 @@ Bitmap bytes count toward the detached sweep threshold. The sweep
 releases storage along with the owning node.
 
 Session, StoredSession and LayoutSource lend the pixel slice and
-intrinsic size for one live node. Empty bytes mean transparent.
+intrinsic size for one live node. LayoutSource::canvas_size reads
+just the dimensions without searching the backing buffers.
+Empty bytes mean transparent.
 An untouched backing has revision zero. Pixel writes change the
 revision and invalidate layout reuse. The host compares node
 identity, dimensions and revision within a session. Attached pixel

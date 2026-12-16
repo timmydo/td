@@ -114,6 +114,8 @@ pub struct Limits<'c> {
     pub cascade_work: usize,
     /// False ignores every element's `style` attribute without reading it.
     pub style_attributes: bool,
+    /// Lay HTML canvases as replaced boxes with caller-supplied sizes.
+    pub canvas: bool,
     /// Read between elements while cascading; another thread may set it.
     pub cancel: Option<&'c AtomicBool>,
 }
@@ -131,6 +133,7 @@ impl Default for Limits<'_> {
             styles: PoolLimits::default(),
             cascade_work: MAX_CASCADE_WORK,
             style_attributes: true,
+            canvas: false,
             cancel: None,
         }
     }
@@ -150,6 +153,7 @@ impl<'c> Limits<'c> {
             styles: self.styles,
             cascade_work: self.cascade_work.min(MAX_CASCADE_WORK),
             style_attributes: self.style_attributes,
+            canvas: self.canvas,
             cancel: self.cancel,
         }
     }
@@ -687,7 +691,12 @@ impl<'d> StyledDocument<'d> {
                 let display = keyword(computed, Property::Display);
                 let kind = if node.text().is_some() {
                     BoxKind::Text
-                } else if replaced(node) {
+                } else if replaced(node)
+                    || (limits.canvas
+                        && node
+                            .element()
+                            .is_some_and(|e| e.namespace == Namespace::Html && e.name == "canvas"))
+                {
                     match node.element().map(|e| e.name.as_str()) {
                         Some("br") => BoxKind::Break,
                         _ => BoxKind::Image,
@@ -1308,6 +1317,39 @@ mod tests {
     fn sheets(css: &str) -> StyleSet {
         StyleSet::new(&[(Origin::UserAgent, HTML_UA_CSS), (Origin::Author, css)]).unwrap()
     }
+    #[test]
+    fn canvas_replacement_leaves_the_dom_and_ordinary_fallback_alone() {
+        let html = "<canvas><b>fallback</b></canvas><p>after";
+        let dom = td_html::document::parse(html).unwrap();
+        let css = sheets("canvas::before { content:'?'; }");
+        for canvas in [false, true] {
+            let limits = Limits {
+                canvas,
+                ..Limits::default()
+            };
+            let styled = StyledDocument::new(&dom, &css, html.len(), limits).unwrap();
+            let boxes = styled.boxes();
+            assert!(boxes.iter().all(|b| b.pseudo.is_none()));
+            assert_eq!(
+                boxes.iter().filter(|b| b.kind == BoxKind::Image).count(),
+                usize::from(canvas)
+            );
+            let texts: Vec<_> = boxes
+                .iter()
+                .filter_map(|b| dom.node(b.node)?.text())
+                .collect();
+            assert_eq!(
+                texts.as_slice(),
+                if canvas {
+                    &["after"][..]
+                } else {
+                    &["fallback", "after"][..]
+                }
+            );
+            assert!(dom.nodes().any(|(_, n)| n.text() == Some("fallback")));
+        }
+    }
+
     #[test]
     fn equal_siblings_share_and_hidden_foreign_template_children_do_not_generate_boxes() {
         let html = "<p>one<p>two<div hidden>gone</div><svg><foreignObject><p>foreign</p></foreignObject></svg><template>hidden</template>";

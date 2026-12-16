@@ -219,6 +219,19 @@ with the page's own styles disabled. The ordinary parse keeps
 and generations carry across. Tree order, links, sheets, pictures and
 form ownership are rebuilt from the connected tree on each copy.
 
+`Tree::with_canvases` takes the sizes and straight RGBA pixels of
+attached HTML canvases outside foreign subtrees and other canvases.
+It enables td-layout's canvas replacement.
+The tree keeps dimensions by node, including for clear and zero-sized
+canvases. A private measurement can omit pixels. Revision zero is
+clear. Up to MAX_PICTURES nonempty bitmaps live in a separate set.
+They use page storage and share an immutable premultiplied picture
+across snapshots of one session when node identity, dimensions and
+revision match. The layout fits both sets in one pass under the
+smaller work allowance, charging canvas fits to a 16 MiB child of
+the page per snapshot. Clear canvases and refused fits are transparent.
+Canvases themselves never enter the image candidate list.
+
 `Sheets::for_script` collects same-origin styles and their imports for
 the caller's own network checks. It omits data URLs and links with
 integrity attributes. The caller decides whether an inline element

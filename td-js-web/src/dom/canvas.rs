@@ -72,12 +72,16 @@ impl Bitmaps {
     pub fn version(&self) -> u64 {
         self.revision
     }
-    pub fn read(&self, doc: &Document, id: NodeId) -> Option<crate::Canvas<'_>> {
+    pub fn size(&self, doc: &Document, id: NodeId) -> Option<(usize, usize)> {
         let (width, height) = dimensions(doc, id)?;
+        Some((width.min(AXIS), height.min(AXIS)))
+    }
+    pub fn read(&self, doc: &Document, id: NodeId) -> Option<crate::Canvas<'_>> {
+        let (width, height) = self.size(doc, id)?;
         let backing = self.items.iter().find(|b| b.id == id);
         Some(crate::Canvas {
-            width: width.min(AXIS),
-            height: height.min(AXIS),
+            width,
+            height,
             rgba: backing.map_or(&[], |b| b.pixels.as_slice()),
             revision: backing.map_or(0, |b| b.revision),
         })

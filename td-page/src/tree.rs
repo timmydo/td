@@ -62,6 +62,7 @@ pub struct Tree {
     named: BudgetVec<Named>,
     /// Live input values for painting and editing, sorted by rank.
     public: BudgetVec<(u32, Display)>,
+    pub(crate) canvases: Option<BudgetShared<crate::canvas::Surfaces>>,
 }
 
 enum Display {
@@ -630,6 +631,7 @@ impl Tree {
             title: text,
             named,
             public,
+            canvases: None,
         })
     }
 

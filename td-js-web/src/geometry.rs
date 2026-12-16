@@ -57,6 +57,11 @@ impl<'a> LayoutSource<'a> {
         self.0.canvases.as_ref()?.read(self.0.tree.document(), node)
     }
 
+    /// Intrinsic dimensions without looking up a bitmap.
+    pub fn canvas_size(&self, node: NodeId) -> Option<(usize, usize)> {
+        self.0.canvases.as_ref()?.size(self.0.tree.document(), node)
+    }
+
     pub fn control(&self, node: NodeId) -> Option<Control<'a>> {
         self.0.controls.read(node)
     }

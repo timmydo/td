@@ -1933,15 +1933,15 @@ fn paint_picture(
     }
     // An inline drawing not painted, or refused, is nothing, as a
     // browser draws a broken one; its frame only shows its link chosen.
-    // A replaced box not a control (painted above) is an `img` or a
-    // drawing (td-layout), so an SVG element's is a drawing's: no walk
-    // up its ancestors each redraw.
+    // A blank scripted canvas is transparent too.
     let drawing = laid
         .tree()
         .document()
         .node(r.node)
         .and_then(|node| node.element())
-        .is_some_and(|e| e.namespace == Namespace::Svg);
+        .is_some_and(|e| {
+            e.namespace == Namespace::Svg || (e.namespace == Namespace::Html && e.name == "canvas")
+        });
     // A clear pixel, measured or empty, draws nothing.
     let blank = laid.blank(r.node).is_some();
     if !selected && (drawing || blank) {
@@ -1971,7 +1971,7 @@ fn paint_picture(
         p.fill(side, frame_colour, clip);
     }
     // A clear pixel is its picture, drawn as nothing: no `alt` text.
-    if fitted.is_some() || blank {
+    if fitted.is_some() || blank || drawing {
         return;
     }
     if let Some(alt) = laid.tree().alt(r.node).filter(|alt| !alt.is_empty()) {
@@ -3154,6 +3154,64 @@ mod tests {
         };
         let (out, _) = draws(markup, chosen);
         assert_eq!((framed(&out, BORDER), framed(&out, SELECTED)), (4, 4));
+    }
+
+    #[test]
+    fn a_clear_or_refused_canvas_draws_only_its_chosen_links_frame() {
+        let memory = Budget::new(32 << 20).unwrap();
+        let markup = "<a href=x><canvas alt=hello style='width:40px;height:20px'></canvas></a>";
+        for revision in [0, 1] {
+            let doc = td_html::document::parse(markup).unwrap();
+            let tree = crate::tree::Tree::from_snapshot(doc, &memory)
+                .unwrap()
+                .with_canvases(&memory, None, 0, |_| {
+                    Some(crate::canvas::Canvas {
+                        width: 1,
+                        height: 1,
+                        revision,
+                        rgba: &[0; 4],
+                    })
+                })
+                .unwrap();
+            let link = tree
+                .document()
+                .nodes()
+                .find_map(|(id, _)| tree.link(id))
+                .unwrap();
+            let laid = crate::pipeline::measure_layout(
+                &td_alloc::BudgetShared::new(&memory, tree).unwrap(),
+                markup.len(),
+                None,
+                WANT,
+                &mut measure(WANT),
+                &core::sync::atomic::AtomicBool::new(false),
+                &memory,
+                || false,
+                None,
+            )
+            .unwrap();
+            assert_eq!(laid.short(), usize::from(revision != 0));
+            for chosen in [false, true] {
+                let marks = Marks {
+                    link: chosen.then_some(link),
+                    ..Marks::default()
+                };
+                let mut out = Vec::new();
+                paint(
+                    &laid,
+                    &mut measure(WANT),
+                    &frame(),
+                    frame().pane,
+                    &marks,
+                    &mut Scratch::new_empty(),
+                    &mut |d| out.push(d),
+                );
+                let framed = fills(&out).iter().filter(|(_, c)| *c == SELECTED).count();
+                assert_eq!(framed, 4 * usize::from(chosen));
+                assert!(!fills(&out).iter().any(|(_, c)| *c == BORDER));
+                assert!(glyphs(&out).is_empty());
+            }
+        }
     }
 
     /// An `img` whose picture is a clear pixel, measured or empty, draws

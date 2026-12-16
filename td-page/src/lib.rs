@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 mod backdrop;
+pub mod canvas;
 pub mod charset;
 pub mod controls;
 mod copy_oracle;

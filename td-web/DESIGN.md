@@ -2034,6 +2034,14 @@ alongside DOM and events. There is no direct script access to
 private form edits, the profile,
 files, navigation, windows or clipboard.
 
+Script pages expose the bounded Canvas 2D subset in td-js-web.
+Each snapshot projects HTML canvas sizes and bitmaps to td-page
+(`Tree::with_canvases`). Pixel edits alone can publish an update.
+The renderer reads only sizes during synchronous measurement, then
+paints the immutable pictures with the usual scaling and clipping.
+There is no network or file access through this surface. Pages
+without a script session keep the element's fallback content.
+
 A scripted HTTPS page may gather stylesheets once. After synchronous
 startup and before any later task, the first snapshot supplies the
 base and the sheet list. Each linked or imported sheet requires both

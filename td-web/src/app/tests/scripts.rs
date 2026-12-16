@@ -1,4 +1,5 @@
 use super::*;
+mod canvas;
 mod computed;
 mod geometry;
 mod resources;

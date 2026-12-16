@@ -117,9 +117,9 @@ pub struct Running {
 fn snapshot(
     session: &mut StoredSession,
     page: &Budget,
-    previous: Option<&Document>,
+    previous: Option<&Tree>,
 ) -> Option<BudgetShared<Tree>> {
-    let document = match previous {
+    let document = match previous.map(Tree::document) {
         Some(old) => session.snapshot_over(old.budget(), Some(old)),
         None => {
             let budget = page
@@ -129,13 +129,29 @@ fn snapshot(
         }
     }
     .ok()?;
-    project(document, page, |id| session.control(id))
+    project(
+        document,
+        page,
+        previous,
+        |id| session.control(id),
+        |id| {
+            let bitmap = session.canvas(id)?;
+            Some(td_page::canvas::Canvas {
+                width: bitmap.width,
+                height: bitmap.height,
+                revision: bitmap.revision,
+                rgba: bitmap.rgba,
+            })
+        },
+    )
 }
 
 fn project<'a>(
     document: Document,
     page: &Budget,
+    previous: Option<&Tree>,
     mut control: impl FnMut(NodeId) -> Option<td_js_web::Control<'a>>,
+    surface: impl FnMut(NodeId) -> Option<td_page::canvas::Canvas<'a>>,
 ) -> Option<BudgetShared<Tree>> {
     use td_page::controls::Public;
     let tree = Tree::from_snapshot_with_controls(document, page, |id| {
@@ -145,6 +161,9 @@ fn project<'a>(
         })
     })
     .ok()?;
+    let tree = tree
+        .with_canvases(page, previous, crate::pictures::FIT_WORK, surface)
+        .ok()?;
     BudgetShared::new(page, tree).ok()
 }
 
@@ -562,7 +581,7 @@ impl Task {
                 request,
             });
         }
-        let tree = snapshot(session, &self.page, Some(self.previous.document()))?;
+        let tree = snapshot(session, &self.page, Some(&self.previous))?;
         drop(live);
         let images_changed = !self.previous.same_images(&tree);
         let sheets_changed = !Sheets::same_sources(&self.previous, &tree);

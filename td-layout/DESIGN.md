@@ -666,7 +666,15 @@ is not timed or charged; the image box it answers for is charged its
 work as before. Inline images are atomic; wrapping modes allow a break
 before or after them. No image decode or load can change geometry inside
 a layout call. SVG/MathML remain excluded with the td-dom projection;
-object/embed/canvas have no content-specific renderer.
+object and embed have no content-specific renderer.
+
+`Limits::canvas` opts into HTML canvas replacement. It leaves the
+element and its children in the DOM for selectors. Each visible canvas
+generates an image box and skips its descendants during box generation.
+The caller gives the bitmap dimensions as its intrinsic size, including
+for a clear bitmap. CSS can size the box independently. The attributes
+set the bitmap size through the caller and supply no second layout hint.
+The default keeps laying out the fallback content.
 
 ### List markers
 
@@ -854,7 +862,7 @@ a badge, `.b::after { content: "3"; position: absolute; top: -4px;
 right: -4px }`, sits on its element's corner. An `img`, an inline drawing, a form control and a `br`
 have no pseudo-element boxes, nor have the elements browsers replace
 by what they embed (`iframe`, `object`, `embed`, `video`, `audio`,
-`canvas`), which td lays as boxes of their fallback content, nor has
+`canvas`), even when laying out their fallback content, nor has
 anything in a subtree laid as none. A pseudo-element whose display is
 `list-item` is laid as a block, neither numbered nor given a marker.
 `content` on an element itself is ignored.

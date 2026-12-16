@@ -80,8 +80,33 @@ impl<'a> Layout<'a> {
         }
         .map_err(|_| Termination::OutOfMemory)?;
         call.charge(u32::try_from(document.len()).unwrap_or(u32::MAX));
-        let tree =
-            project(document, self.page, |id| view.control(id)).ok_or(Termination::OutOfMemory)?;
+        // The private layout needs intrinsic sizes only.
+        let tree = project(
+            document,
+            self.page,
+            None,
+            |id| view.control(id),
+            |id| {
+                if stopped.load(Ordering::SeqCst) {
+                    return None;
+                }
+                call.charge(1);
+                let (width, height) = view.canvas_size(id)?;
+                Some(td_page::canvas::Canvas {
+                    width,
+                    height,
+                    revision: 0,
+                    rgba: &[],
+                })
+            },
+        )
+        .ok_or_else(|| {
+            if stopped.load(Ordering::SeqCst) {
+                Termination::Cancelled
+            } else {
+                Termination::OutOfMemory
+            }
+        })?;
         let same = self
             .previous
             .is_some_and(|old| Sheets::same_sources(old, &tree));
@@ -184,6 +209,9 @@ impl PageHost for Clock<'_> {
     }
     fn initial_fragment(&self) -> Option<&str> {
         self.fragment
+    }
+    fn has_canvas(&self) -> bool {
+        true
     }
 
     fn has_computed_style(&self) -> bool {
