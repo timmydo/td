@@ -170,6 +170,17 @@ fn allocation_error(_: td_alloc::Error) -> Error {
     Error::Io(io::ErrorKind::OutOfMemory.into())
 }
 
+fn resize_record(
+    admission: &dyn td_alloc::Reservations,
+    buf: &mut Vec<u8>,
+    end: usize,
+) -> Result<(), Error> {
+    // Grow geometrically across entries and reuse capacity across chunks.
+    td_alloc::reserve_vec(admission, buf, end.saturating_sub(buf.len()))
+        .map_err(allocation_error)?;
+    td_alloc::resize_in(admission, buf, end, 0).map_err(allocation_error)
+}
+
 /// Accumulates one commit record. The 16-byte header and the entry count are
 /// reserved up front and patched in `finish`.
 struct RecordBuilder<'a> {
@@ -193,10 +204,7 @@ impl<'a> RecordBuilder<'a> {
     fn push(&mut self, table: &str, key: &[u8], value: Option<&[u8]>) -> Result<(), Error> {
         let entry = log::Entry { table, key, value };
         let end = self.plan.next_len(entry)?;
-        let size = end.checked_sub(self.buf.len()).ok_or_else(framing_err)?;
-        // Reserve geometrically across entries, then fill only the new bytes.
-        td_alloc::reserve_vec(self.admission, self.buf, size).map_err(allocation_error)?;
-        td_alloc::resize_in(self.admission, self.buf, end, 0).map_err(allocation_error)?;
+        resize_record(self.admission, self.buf, end)?;
         self.plan.encode_next(entry, self.buf)?;
         Ok(())
     }
@@ -483,28 +491,17 @@ impl Writer {
         file.try_lock().map_err(lock_err)?;
         let mut file = LockedFile(file);
 
-        let mut end = 0u64;
-        let mut live = 0u64;
-        let mut buf = Vec::new();
         let admission = td_alloc::Alloc::UNLIMITED;
-        let mut record = RecordBuilder::new(&admission, &mut buf)?;
-        for (name, map) in tables {
-            for (key, value) in map.iter() {
-                record.push(name, key, Some(value))?;
-                live = live.saturating_add(entry_size(name, key, value));
-                if record.plan.chunk_full() {
-                    let bytes = record.finish()?;
-                    file.write_all(bytes)?;
-                    end = end.saturating_add(as_u64(bytes.len()));
-                    record = RecordBuilder::new(&admission, &mut buf)?;
-                }
-            }
-        }
-        if !record.plan.is_empty() {
-            let bytes = record.finish()?;
-            file.write_all(bytes)?;
-            end = end.saturating_add(as_u64(bytes.len()));
-        }
+        let entries = tables.iter().flat_map(|(name, map)| {
+            map.iter()
+                .map(move |(key, value)| (name.as_str(), key.as_slice(), value.as_ref()))
+        });
+        let (end, live) = log::snapshot(
+            entries,
+            &mut Vec::new(),
+            |buf, n| resize_record(&admission, buf, n),
+            |record| file.write_all(record).map_err(Error::from),
+        )?;
         file.sync_all()?;
         Ok((file, end, live))
     }
@@ -893,6 +890,60 @@ mod tests {
         let txn = store.read();
         let value = txn.table(table)?.get(key)?.to_vec();
         Some(value)
+    }
+
+    #[test]
+    fn snapshot_reuses_capacity_and_preserves_the_last_short_chunk() {
+        let value = vec![7u8; 4 << 20];
+        let entries = [
+            ("table", &b"k"[..], value.as_slice()),
+            ("other", b"empty", b""),
+        ];
+        let run = |a: &td_alloc::Alloc| {
+            let mut calls = 0;
+            let mut size = 0;
+            let result = log::snapshot(
+                entries,
+                &mut Vec::new(),
+                |buf, n| resize_record(a, buf, n),
+                |record| {
+                    let mut seen = 0;
+                    log::visit(&record[HEADER_LEN..], |entry| {
+                        let (table, key, v) = entries[calls];
+                        assert_eq!(
+                            entry,
+                            log::Entry {
+                                table,
+                                key,
+                                value: Some(v)
+                            }
+                        );
+                        seen += 1;
+                    })
+                    .unwrap();
+                    assert_eq!(seen, 1);
+                    size += record.len() as u64;
+                    calls += 1;
+                    Ok(())
+                },
+            );
+            match result {
+                Err(Error::Io(e)) if e.kind() == io::ErrorKind::OutOfMemory => {
+                    assert_eq!(calls, 0);
+                    false
+                }
+                other => {
+                    assert_eq!(calls, 2);
+                    let live = entries.iter().map(|(t, k, v)| entry_size(t, k, v)).sum();
+                    assert_eq!(other.unwrap(), (size, live));
+                    true
+                }
+            }
+        };
+        assert!(!run(&td_alloc::Alloc::new(0)));
+        assert!(run(&td_alloc::Alloc::new(1)));
+        let unlimited = td_alloc::Alloc::UNLIMITED;
+        assert!(run(&unlimited));
     }
 
     #[test]

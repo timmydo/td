@@ -180,6 +180,44 @@ impl RecordPlan {
     }
 }
 
+/// Frame live entries in iteration order. Resize must preserve the prefix
+/// when growing. Discard the staged output on any failure, including an
+/// error after earlier chunks were emitted. Return file and live byte counts.
+pub fn snapshot<'a, B: AsMut<[u8]>, E: From<EncodeError>>(
+    entries: impl IntoIterator<Item = (&'a str, &'a [u8], &'a [u8])>,
+    storage: &mut B,
+    mut resize: impl FnMut(&mut B, usize) -> Result<(), E>,
+    mut emit: impl FnMut(&[u8]) -> Result<(), E>,
+) -> Result<(u64, u64), E> {
+    let mut end = 0u64;
+    let mut live = 0u64;
+    let mut plan = RecordPlan::default();
+    let mut flush = |plan: RecordPlan, buf: &mut [u8]| -> Result<(), E> {
+        plan.finish(buf)?;
+        emit(buf)?;
+        end = end.saturating_add(as_u64(buf.len()));
+        Ok(())
+    };
+    for (table, key, value) in entries {
+        let entry = Entry {
+            table,
+            key,
+            value: Some(value),
+        };
+        let next = plan.next_len(entry)?;
+        resize(storage, next)?;
+        plan.encode_next(entry, storage.as_mut())?;
+        live = live.saturating_add(entry_size(table, key, value));
+        if plan.chunk_full() {
+            flush(core::mem::take(&mut plan), storage.as_mut())?;
+        }
+    }
+    if !plan.is_empty() {
+        flush(plan, storage.as_mut())?;
+    }
+    Ok((end, live))
+}
+
 /// Patch the reserved count and header once all entries are encoded.
 pub fn finish(buf: &mut [u8], count: u32) -> Result<(), EncodeError> {
     write_at(buf, HEADER_LEN, &count.to_le_bytes())?;
@@ -396,6 +434,43 @@ pub fn replay<B: AsMut<[u8]>, E>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_never_emits_an_empty_or_short_frame() {
+        let mut bytes = [0; 64];
+        let mut dest = bytes.as_mut_slice();
+        let empty = snapshot(
+            [],
+            &mut dest,
+            |_, _| Err(EncodeError::Oversize),
+            |_| panic!("empty frame"),
+        );
+        assert_eq!(empty, Ok((0, 0)));
+        let entries = [("t", &b"k"[..], &b"v"[..])];
+        let short = snapshot(
+            entries,
+            &mut dest,
+            |_, _| Ok::<_, EncodeError>(()),
+            |_| panic!("size mismatch"),
+        );
+        assert_eq!(short, Err(EncodeError::Framing));
+        let result = snapshot(
+            entries,
+            &mut dest,
+            |buf, n| {
+                *buf = core::mem::take(buf)
+                    .get_mut(..n)
+                    .ok_or(EncodeError::Oversize)?;
+                Ok::<_, EncodeError>(())
+            },
+            |record| {
+                let header = Header::parse(record[..HEADER_LEN].try_into().unwrap()).unwrap();
+                assert_eq!(header.crc, crc32(&record[HEADER_LEN..]));
+                Err(EncodeError::Oversize)
+            },
+        );
+        assert_eq!(result, Err(EncodeError::Oversize));
+    }
 
     #[test]
     fn replay_repairs_only_the_final_record() {
