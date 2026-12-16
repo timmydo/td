@@ -173,6 +173,18 @@ impl<L: IdentityLock> Snapshot<L> {
             _charge: charge,
         })
     }
+    /// Look up the exact process instance and its resolved parent in this sample.
+    pub fn detail(&self, key: ProcessKey) -> Option<(&Process, Option<ProcessKey>)> {
+        let rows = self.processes();
+        let i = rows.binary_search_by_key(&key, |p| p.key).ok()?;
+        let parent = self
+            .ancestry()
+            .get(i)
+            .and_then(|node| node.parent)
+            .and_then(|p| rows.get(p))
+            .map(|p| p.key);
+        Some((rows.get(i)?, parent))
+    }
     pub fn processes(&self) -> &[Process] {
         &self.processes
     }

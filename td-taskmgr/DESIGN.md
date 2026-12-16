@@ -540,7 +540,9 @@ The `no_std` td-taskmgr-model library owns measurement parsing, bounded device
 records, device continuity and default selection, memory
 accounting, identity versions, snapshots, history, process trees, search,
 ranking, contributor selection, typed action requests and bounded process
-membership planning. The host supplies an `IdentityLock`
+membership planning. It resolves process details within the selected snapshot
+and formats process summaries, graph headings and device details into
+fixed-size text. The host supplies an `IdentityLock`
 backed by its mutex. Poisoning refuses ordinary access and still permits
 the snapshot destructor to release each reference.
 

@@ -934,16 +934,7 @@ impl State {
     fn detail_parent(&self) -> Option<crate::hierarchy::ProcessKey> {
         let key = self.detail?;
         let snapshot = &self.model.history().selected()?.value.processes;
-        let index = snapshot
-            .processes()
-            .binary_search_by_key(&key, |p| p.key)
-            .ok()?;
-        snapshot
-            .ancestry()
-            .get(index)?
-            .parent
-            .and_then(|parent| snapshot.processes().get(parent))
-            .map(|p| p.key)
+        snapshot.detail(key)?.1
     }
     fn parent_rect(&self) -> Option<Rect> {
         self.detail?;
@@ -959,26 +950,12 @@ impl State {
     }
     fn emit_detail_summary(&self, rect: Rect, damage: Rect, sink: &mut dyn FnMut(Draw)) {
         let Some(key) = self.detail else { return };
-        let process = self.model.history().selected().and_then(|sample| {
-            sample
-                .value
-                .processes
-                .processes()
-                .binary_search_by_key(&key, |p| p.key)
-                .ok()
-                .and_then(|index| sample.value.processes.processes().get(index))
-        });
-        let mut line = Text::<256>::new("No longer observed in this snapshot");
-        if let Some(p) = process {
-            line = Text::new("CPU time: ");
-            let _ = write!(
-                line,
-                "{} | CPU {} | RSS {}",
-                Text::<32>::cpu_time(p.cpu_time_ms).as_str(),
-                Text::<32>::percent(p.cpu, false).as_str(),
-                Text::<32>::bytes(p.rss, false).as_str()
-            );
-        }
+        let detail = self
+            .model
+            .history()
+            .selected()
+            .and_then(|sample| sample.value.processes.detail(key));
+        let line = crate::format::process_summary(detail.map(|(p, _)| p));
         if let Some(parent_rect) = self.parent_rect() {
             label(
                 self.surface,
@@ -993,7 +970,7 @@ impl State {
                 damage,
                 sink,
             );
-            if let Some(parent) = self.detail_parent() {
+            if let Some(parent) = detail.and_then(|(_, p)| p) {
                 let mut title = Text::<32>::new("Parent: ");
                 let _ = write!(title, "{} (M-Up)", parent.pid);
                 button(
@@ -2124,21 +2101,12 @@ impl State {
             sink,
         );
         if let Some(layout) = self.split.layout() {
-            let mut title = Text::<128>::new("Resource history");
-            let _ = write!(
-                title,
-                "   {}/{}   PageUp/PageDown: more | Click plot/legend to inspect",
-                self.graph_first + 1,
-                self.card_count()
+            let title = crate::format::history_heading(
+                self.graph_first,
+                self.card_count(),
+                self.detail.map(|key| (key, self.detail_name.as_str())),
             );
-            if let Some(key) = self.detail {
-                title = Text::new("Details: ");
-                let _ = write!(
-                    title,
-                    "{} [{}] | PageUp/PageDown: CPU / RSS",
-                    Text::<60>::truncated(self.detail_name.as_str()).as_str(),
-                    key.pid
-                );
+            if self.detail.is_some() {
                 self.emit_detail_summary(layout.first, damage, sink);
             }
             label(
@@ -2417,28 +2385,7 @@ impl State {
         } else {
             self.devices.disk_count()
         };
-        let mut hint = Text::<256>::default();
-        let _ = write!(
-            hint,
-            "{} selected. Space toggles.{}",
-            count,
-            if count > 1 {
-                " Sum may count overlapping layers."
-            } else {
-                " * marks selection."
-            }
-        );
-        let (omitted, unavailable) = if network {
-            (sample.omitted_networks, sample.network_unavailable)
-        } else {
-            (sample.omitted_disks, sample.disk_unavailable)
-        };
-        if unavailable {
-            let _ = hint.write_str(" Observations unavailable.");
-        }
-        if omitted > 0 {
-            let _ = write!(hint, " Omitted: {omitted}.");
-        }
+        let hint = crate::format::device_hint(count, network, sample);
         label(
             self.surface,
             Rect {
@@ -2492,73 +2439,7 @@ impl State {
                 sink,
             );
         }
-        let mut details = [Text::<256>::default(); 3];
-        if network {
-            if let Some(n) = sample.networks.get(self.device_focus) {
-                if let Some(line) = details.get_mut(0) {
-                    let _ = write!(
-                        line,
-                        "{}: received {}",
-                        n.name.as_str(),
-                        Text::<32>::bytes(Some(n.received), false).as_str()
-                    );
-                }
-                if let Some(line) = details.get_mut(1) {
-                    let _ = write!(
-                        line,
-                        "Sent {} | ifindex {}",
-                        Text::<32>::bytes(Some(n.sent), false).as_str(),
-                        Text::<32>::number(n.ifindex.map(u64::from)).as_str()
-                    );
-                }
-                if let Some(line) = details.get_mut(2) {
-                    let _ = write!(
-                        line,
-                        "{} | {} | namespace-local counters",
-                        if n.up { "Up" } else { "Down/unknown" },
-                        if n.loopback {
-                            "Loopback"
-                        } else if n.device_link {
-                            "Device link"
-                        } else {
-                            "Virtual/unknown"
-                        }
-                    );
-                }
-            }
-        } else if let Some(d) = sample.disks.get(self.device_focus) {
-            if let Some(line) = details.get_mut(0) {
-                let _ = write!(
-                    line,
-                    "IOPS R {} W {} | busy {}",
-                    Text::<32>::number(d.read_iops).as_str(),
-                    Text::<32>::number(d.write_iops).as_str(),
-                    Text::<32>::percent(d.busy, false).as_str()
-                );
-            }
-            if let Some(line) = details.get_mut(1) {
-                let _ = write!(
-                    line,
-                    "Totals R {} W {}",
-                    Text::<32>::bytes(d.read_bytes, false).as_str(),
-                    Text::<32>::bytes(d.written_bytes, false).as_str()
-                );
-            }
-            if let Some(line) = details.get_mut(2) {
-                let _ = write!(
-                    line,
-                    "{} {}:{} | {} | busy != saturation",
-                    d.name.as_str(),
-                    d.major,
-                    d.minor,
-                    match d.whole {
-                        Some(true) => "Whole device",
-                        Some(false) => "Partition",
-                        None => "Topology unknown",
-                    }
-                );
-            }
-        }
+        let details = crate::format::device_details(sample, network, self.device_focus);
         let s = self.surface.scale.value() as u32;
         let area = below(rect, 48 * s);
         let start = area.y + i64::from(area.height.saturating_sub(72 * s));
