@@ -905,12 +905,14 @@ td-inflate for content decoding. So:
    unmasked RFC 6455 frames and UTF-8 after reassembly, answers pings
    and masks each outbound frame with fresh random bytes.
 
-   Two connections per daemon have their own slots. Admission returns
-   the counted worker slot before DNS. Each retains one service thread,
-   two fixed message buffers (1 MiB plus the header each, charged to
-   td-alloc), TLS state and sockets. The daemon refuses a third
-   connection. The opening timeout is 15 seconds, subject to the same
-   blocking DNS gap as counted requests. The relay lasts at most 30
+   Four connections per daemon have their own slots. Admission returns
+   the counted worker slot before DNS. A full pool leaves all twelve
+   counted workers available and holds four extra service threads,
+   TLS state and sockets. Each connection charges its two fixed message
+   buffers (1 MiB plus the header each) to a 2 MiB plus 4 KiB budget,
+   for 8 MiB plus 16 KiB of buffer budgets in all. The daemon refuses
+   a fifth connection. The opening timeout is 15 seconds, subject to
+   the same blocking DNS gap as counted requests. The relay lasts at most 30
    minutes, limits a message to 4096 fragments and stops on stalled
    partial messages (30 seconds), writes (2 seconds), an unanswered
    close (5 seconds) or a disconnected client. It polls between TLS

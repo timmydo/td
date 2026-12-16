@@ -35,7 +35,7 @@ pub use geometry::{Geometry, LayoutSource, LayoutVersion, PageHost, ResolvedStyl
 pub mod script;
 mod session;
 mod socket;
-pub use socket::{SocketEvent, SocketRequest, SocketTicket, SocketWrite};
+pub use socket::{SocketEvent, SocketRequest, SocketTicket, SocketWrite, MAX_SOCKETS};
 mod storage;
 mod url;
 mod workers;

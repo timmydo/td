@@ -1,4 +1,4 @@
-//! Two dedicated workers across the window. Only a displayed script
+//! Four dedicated workers across the window. Only a displayed script
 //! starts a worker. Only a render task touches its session's queue.
 use super::{
     blocking, fetch, fetch_thread, Blocking, BudgetShared, Counts, Kind, Screen, Slots, Tally, Url,
@@ -13,7 +13,7 @@ use td_alloc::Buffer;
 use td_fetch_client::{SocketMessage, WebSocket};
 use td_js_web::{PageHost, SocketEvent, SocketRequest, SocketWrite, Storage, StoredSession};
 
-pub(crate) const LIMIT: usize = 2;
+pub(crate) const LIMIT: usize = td_js_web::MAX_SOCKETS;
 pub(crate) const STACK: usize = 256 << 10;
 const OPEN: Duration = Duration::from_secs(30);
 const CLOSE: Duration = Duration::from_secs(5);
@@ -426,10 +426,14 @@ mod tests {
         let slots = Slots::new(&td_alloc::Budget::new(1024).unwrap()).unwrap();
         let a = Slot::take(&slots).unwrap();
         let _b = Slot::take(&slots).unwrap();
+        let _c = Slot::take(&slots).unwrap();
+        let _d = Slot::take(&slots).unwrap();
         assert!(Slot::take(&slots).is_none());
         assert_eq!(slots.out(), 0);
         let _script = slots.take_script().unwrap();
-        assert_eq!(slots.out(), 1);
+        let _others: [_; 7] = std::array::from_fn(|_| slots.take().unwrap());
+        assert_eq!(slots.out(), 8);
+        assert!(slots.take().is_none());
         drop(a);
         assert!(Slot::take(&slots).is_some());
     }

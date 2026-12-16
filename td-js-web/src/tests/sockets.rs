@@ -100,26 +100,31 @@ fn socket_tickets_and_queues_are_bounded_to_one_session() {
         r#"<p id=x></p><script>
         const n=document.getElementById("x");
         const a=new WebSocket("/a"), b=new WebSocket("wss://t.example/b");
-        try{new WebSocket("/c");throw 1}catch(e){if(!(e instanceof RangeError))throw e}
+        new WebSocket("/c");new WebSocket("/d");
+        try{new WebSocket("/e");throw 1}catch(e){if(!(e instanceof RangeError))throw e}
         a.onopen=()=>{
             for(let i=0;i<32;i++)a.send("x");
             try{a.send("more");throw 2}catch(e){if(!(e instanceof RangeError))throw e}
             a.close();
         };
         b.onerror=()=>n.textContent+="e";
-        b.onclose=e=>{n.textContent+=e.code;new WebSocket("/c")};
+        b.onclose=e=>{n.textContent+=e.code;new WebSocket("/e")};
     </script>"#,
         &mut h,
     );
     assert_eq!(s.errors(), 0);
     let a = s.take_socket().unwrap().ticket;
     let b = s.take_socket().unwrap().ticket;
+    let c = s.take_socket().unwrap().ticket;
+    let d = s.take_socket().unwrap().ticket;
+    assert!(s.take_socket().is_none());
     let mut other = grant("<script>new WebSocket('/x')</script>", &mut h);
     assert!(!other.deliver_socket(&mut h, &b, SocketEvent::Open).unwrap());
     s.deliver_socket(&mut h, &a, SocketEvent::Open).unwrap();
     s.deliver_socket(&mut h, &b, SocketEvent::Failed).unwrap();
     assert_timer_text(&mut s, "e1006");
-    let c = s.take_socket().unwrap();
+    let replacement = s.take_socket().unwrap();
+    assert_eq!(replacement.url.as_str(), "wss://t.example/e");
     assert!(!s.deliver_socket(&mut h, &b, SocketEvent::Open).unwrap());
     for _ in 0..32 {
         assert!(matches!(
@@ -132,7 +137,7 @@ fn socket_tickets_and_queues_are_bounded_to_one_session() {
         Some(SocketWrite::Close { code: None, .. })
     ));
     drop(s);
-    assert!(c.ticket.cancelled() && a.cancelled());
+    assert!(replacement.ticket.cancelled() && a.cancelled() && c.cancelled() && d.cancelled());
 }
 
 #[test]

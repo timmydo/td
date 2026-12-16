@@ -2019,8 +2019,8 @@ the page's blocking policy. Only the fetch service speaks to the peer.
 Allow no redirects, cookies, custom headers, extensions or subprotocols.
 No worker has this grant.
 
-Two socket workers per window have their own slots. Each script
-session has at most two channels with bounded whole messages
+Four socket workers per window have their own slots. Each script
+session has at most four channels with bounded whole messages
 (td-js-web/DESIGN.md, "WebSocket host interface"). Delivery uses
 tasks on the same render lane as timers. The window cancels the
 connections when the page leaves the foreground or its script stops

@@ -9677,6 +9677,19 @@ mod tests {
             .as_deref(),
             Some("\"12\"")
         );
+        // The browser uses the page's bound for its window pool.
+        let sockets = bound(
+            include_str!("../../../td-js-web/src/socket.rs"),
+            "pub const MAX_SOCKETS: usize =",
+        );
+        assert_eq!(sockets.as_deref(), Some("4"));
+        assert_eq!(
+            bound(
+                include_str!("../../../net/src/fetchd/websocket.rs"),
+                "const SLOTS: usize ="
+            ),
+            sockets
+        );
         let exec = unit_key("placement-evidence", "exec").unwrap_or_default();
         assert!(exec.contains(AUTOTEST_CMDLINE_TOKEN), "{exec}");
         assert!(

@@ -5,7 +5,8 @@ use td_alloc::{Budget, BudgetShared, BudgetString, BudgetVec, Buffer};
 use td_js::{Argument, Binding, BindingError, Host, Reply, Termination};
 use td_url::{Url, MAX_URL};
 
-const SLOTS: usize = 2;
+/// Maximum live WebSocket channels per granted page.
+pub const MAX_SOCKETS: usize = 4;
 const MESSAGES: usize = 32;
 const BYTES: usize = 1 << 20;
 const FULL: BindingError = BindingError::Range("Socket limit exceeded");
@@ -79,7 +80,7 @@ impl Queue {
         }
         Ok(Some(Self {
             origin: BudgetString::copy(b, doc.origin())?,
-            slots: td_alloc::BudgetVec::with_capacity(b, SLOTS)?,
+            slots: td_alloc::BudgetVec::with_capacity(b, MAX_SOCKETS)?,
         }))
     }
     pub fn take(&mut self) -> Option<SocketRequest> {
@@ -158,7 +159,7 @@ impl Queue {
         let mut url = BudgetString::copy(b, "wss:").map_err(Termination::from)?;
         url.try_push_str(text.strip_prefix("https:").ok_or(BAD)?)
             .map_err(Termination::from)?;
-        let id = (1..=SLOTS as u32)
+        let id = (1..=MAX_SOCKETS as u32)
             .find(|i| !self.slots.iter().any(|s| s.id == *i))
             .ok_or(FULL)?;
         let identity = BudgetShared::new(b, AtomicBool::new(false)).map_err(Termination::from)?;

@@ -346,9 +346,9 @@ fetches and `MAX_SUBRESOURCES` subresource fetches (§10,
 "Subresources"), 15, and the link intake's thread with its passing
 connect thread (§7), 17, and while files are chosen the one chooser
 thread, which connects itself ("Form controls"), 18. With `--script`
-there may be two additional socket workers (§10, "Page scripts"),
-20. Allow two threads each for up to four site processes, 28 in
-all, leaving 20 under 48. Leave this margin since
+there may be four additional socket workers (§10, "Page scripts"),
+22. Allow two threads each for up to four site processes, 30 in
+all, leaving 18 under 48. Leave this margin since
 td-svc does not restart a program that exits on the cap. One CPU,
 twice news's, since a page is made and laid out again on the render
 thread while the window's paints (§10).
@@ -2288,9 +2288,9 @@ and framing. The service must supply the requesting HTTPS origin.
 Failure to negotiate this protocol fails the connection.
 Permit no redirects, cookies, subprotocols or extensions.
 
-Two worker slots per window are separate from the twelve requests.
+Four worker slots per window are separate from the twelve requests.
 A worker holds its slot until exit, even after cancellation. Refuse
-a third worker. The handshake has 30 seconds on the service stream,
+a fifth worker. The handshake has 30 seconds on the service stream,
 each write two seconds, a partial read 30 seconds and a local close
 five seconds including the write. Each worker lends the render
 thread one complete message at a time in a reusable 1 MiB buffer.
@@ -2828,10 +2828,10 @@ relayout does not fit beside it and lets the old layout go first.
   `MAX_SUBRESOURCE`, below, "Subresources"), a sheet's at most 1 MiB
   and a picture's 4 MiB (`MAX_PICTURE_BODY`), each held by its fetch
   thread, and so by its slot, until the render thread has decoded it;
-- the two WebSocket workers, each a 256 KiB stack and 64 KiB for URL
-  parsing and service setup, 640 KiB in all. Their buffers, queued
+- the four WebSocket workers, each a 256 KiB stack and 64 KiB for URL
+  parsing and service setup, 1,280 KiB in all. Their buffers, queued
   writes and shared mailboxes stay in the 32 MiB script child of
-  `PAGES`. Neither worker needs a cookie header or HTTP body slot;
+  `PAGES`. No socket worker needs a cookie header or HTTP body slot;
 - the cookie jars, 4.4 MB: each its 2 MiB `TERM` and its headers' 96 KiB
   `HEADERS` (§6, "Cookies"), two while the window is private, its own
   kept aside beside the private one (§6, "Private windows"); every
@@ -2856,7 +2856,7 @@ relayout does not fit beside it and lets the old layout go first.
   GitHub's sheets.
 
 With the root's `PAGES` (not td-ui's `prose::PAGES`) that is 145 +
-13.5 + 67.1 + 33.6 + 0.66 + 4.4 + 16.8 + 6.8 + 67.1 + 335.5 ≈ 690.5 MB,
+13.5 + 67.1 + 33.6 + 1.31 + 4.4 + 16.8 + 6.8 + 67.1 + 335.5 ≈ 691.1 MB,
 over 20 MB below 680 MiB. The jail also allows four site processes
 of 160 MiB each and 64 MiB for the renderer's transport. Each child gets a 128 MiB
 allocation root, leaving 32 MiB for executable pages, two thread

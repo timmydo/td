@@ -39,9 +39,10 @@ mod tests {
         assert!(crate::fonts::MAX_FONT_BODY as usize <= MAX_SUBRESOURCE);
         let subresources = crate::subresource::MAX_SUBRESOURCES * MAX_SUBRESOURCE;
         // Socket bodies stay in the page's script child budget. Count
-        // two worker stacks plus URL and service setup separately.
+        // four worker stacks plus URL and service setup separately.
         use crate::subresource::socket;
         let sockets = socket::LIMIT * (socket::STACK + (64 << 10));
+        assert_eq!(sockets, 1280 << 10);
         // td-page holds a page's terms to their sum and the tree and
         // sheets to their terms.
         assert_eq!(PAGE + SHEETS + PICTURES + FONTS, PAGES);
@@ -88,6 +89,6 @@ mod tests {
             + crate::subresource::MAX_SUBRESOURCES
             + socket::LIMIT
             + SITE_COUNT * 2;
-        assert!(tasks + 20 <= PIDS_MAX);
+        assert!(tasks + 18 <= PIDS_MAX);
     }
 }

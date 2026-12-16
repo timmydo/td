@@ -545,9 +545,9 @@ The constructor takes one URL and no protocols. Relative references
 use the current base. Only WSS and its HTTPS spelling with the
 document's origin and no fragment qualify. Trim leading and trailing
 ASCII controls and spaces. The input and its HTTPS spelling must
-each fit the URL limit. Two live channels per
-session each queue 32 whole messages totaling at most 1 MiB, plus a
-close with at most 123 bytes of UTF-8 reason. Validate the code
+each fit the URL limit. A session admits four live channels
+(`MAX_SOCKETS`). Each queues 32 whole messages totaling at most 1 MiB,
+plus a close with at most 123 bytes of UTF-8 reason. Validate the code
 and reason even when closing. Omission of the status code queues
 a bodyless close. A send requires OPEN
 and copies text, a fixed buffer source or Blob. Exceeding an outbox

@@ -19,8 +19,9 @@ use td_alloc::{Budget, Buffer};
 use td_primitives::{random, sha::sha1};
 use td_url::{Url, MAX_URL};
 
-const SLOTS: usize = 2;
+const SLOTS: usize = 4;
 const MESSAGE: usize = 1 << 20;
+const BUFFER_BUDGET: usize = 2 * MESSAGE + 4096;
 const HEAD: usize = 5;
 const TOTAL: Duration = Duration::from_secs(30 * 60);
 const OPEN: Duration = Duration::from_secs(15);
@@ -116,7 +117,7 @@ fn run(
         let mut stream = connect(url, until)?;
         idle(&client, until)?;
         upgrade(&mut stream, url)?;
-        let budget = Budget::new(2 * MESSAGE + 4096).map_err(|_| STOP)?;
+        let budget = Budget::new(BUFFER_BUDGET).map_err(|_| STOP)?;
         Ok::<_, io::Error>((stream, Packet::new(&budget)?, Packet::new(&budget)?))
     })();
     client.set_write_timeout(Some(SEND))?;
@@ -633,7 +634,7 @@ mod tests {
                 allow_loopback,
                 allow_private_loopback: !allow_loopback,
             };
-            let reply = ask_as(&origins, ACTIVE, &local, policy);
+            let reply = ask_as(&origins, ACTIVE, &local, policy, None);
             assert!(reply.starts_with("td-fetch 1\nerror refused:"), "{reply}");
             assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
         }
@@ -652,13 +653,20 @@ mod tests {
                 allow_loopback: true,
                 allow_private_loopback: false,
             },
+            None,
         )
     }
 
-    fn ask_as(origins: &Arc<Origins>, limits: Limits, head: &str, policy: Policy) -> String {
+    fn ask_as(
+        origins: &Arc<Origins>,
+        limits: Limits,
+        head: &str,
+        policy: Policy,
+        slot: Option<Slot>,
+    ) -> String {
         let (mut client, server) = UnixStream::pair().unwrap();
         client.write_all(head.as_bytes()).unwrap();
-        handle(server, policy, limits, origins, None, &[]);
+        handle(server, policy, limits, origins, slot, &[]);
         let mut head = String::new();
         client.read_to_string(&mut head).unwrap();
         head
@@ -1022,11 +1030,12 @@ mod tests {
     }
 
     #[test]
-    fn two_live_duplex_sessions_leave_the_only_counted_worker_free() {
+    fn four_live_duplex_sessions_leave_all_twelve_counted_workers_free() {
+        assert_eq!(SLOTS, 4);
+        assert_eq!(SLOTS * BUFFER_BUDGET, (8 << 20) + (16 << 10));
         let origins = Origins::new(1);
         let active = Arc::new((Mutex::new(0), Condvar::new()));
-        let mut held = Vec::new();
-        for _ in 0..SLOTS {
+        let connect = || {
             let (addr, peer) = server(|mut tls, accept| {
                 handshake(&mut tls, accept);
                 tls.write_all(b"\x01\x02h\xc3\x89\x01!\x80\x01\xa9")
@@ -1048,23 +1057,36 @@ mod tests {
             let worker = serve_local(
                 stream,
                 Arc::clone(&origins),
-                Some(Slot::take(&active, 1).unwrap()),
+                Some(Slot::take(&active, 12).unwrap()),
                 addr,
             );
             received(&mut client, OK);
             received(&mut client, b"\x01\0\0\0\x03h\xc3\xa9");
             assert_eq!(*active.0.lock().unwrap(), 0);
-            held.push((client, worker, peer));
-        }
+            (client, worker, peer)
+        };
+        let mut held: Vec<_> = (0..SLOTS).map(|_| connect()).collect();
+        assert_eq!(*origins.sockets.lock().unwrap(), 4);
         assert!(ask(&origins, ACTIVE, REQUEST).contains("busy"));
         assert_eq!(*origins.open.lock().unwrap(), 0);
-        assert!(ask(
+        assert!(origins.take().is_some());
+        let requests: [_; 11] = std::array::from_fn(|_| Slot::take(&active, 12).unwrap());
+        let last = Slot::take(&active, 12).unwrap();
+        assert_eq!(*active.0.lock().unwrap(), 12);
+        assert!(ask_as(
             &origins,
             ACTIVE,
-            "td-fetch 1\nmethod GET\nurl http://0.0.0.0/\n\n"
+            "td-fetch 1\nmethod GET\nurl http://0.0.0.0/\n\n",
+            Policy {
+                allow_loopback: true,
+                allow_private_loopback: false,
+            },
+            Some(last)
         )
         .contains("unspecified"));
-        for (mut client, worker, peer) in held {
+        assert_eq!(*active.0.lock().unwrap(), 11);
+        drop(requests);
+        let close = |(mut client, worker, peer): (UnixStream, JoinHandle<()>, JoinHandle<()>)| {
             client
                 .write_all(b"\x01\0\0\0\x03hey\x02\0\x10\0\0")
                 .unwrap();
@@ -1075,6 +1097,13 @@ mod tests {
             drop(client);
             worker.join().unwrap();
             peer.join().unwrap();
+        };
+        close(held.pop().unwrap());
+        assert_eq!(*origins.sockets.lock().unwrap(), 3);
+        held.push(connect());
+        assert_eq!(*origins.sockets.lock().unwrap(), 4);
+        for session in held {
+            close(session);
         }
         assert_eq!(*origins.sockets.lock().unwrap(), 0);
     }

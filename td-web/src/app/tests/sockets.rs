@@ -345,11 +345,11 @@ fn reconnect_in_the_close_handler_waits_for_the_worker_slot() {
             r#"
     <p id=x>start</p><script>
     const x=document.querySelector('#x');
-    const a=new WebSocket('held'), b=new WebSocket('other');
+    const a=new WebSocket('held');
     let count=0;
-    a.onopen=b.onopen=()=>{
-        if (++count===2) {x.textContent='both';a.close()}
-    };
+    for(const s of [a,new WebSocket('b'),new WebSocket('c'),new WebSocket('d')]) {
+        s.onopen=()=>{if (++count===4) {x.textContent='full';a.close()}};
+    }
     a.onclose=e=>{
         const c=new WebSocket('replacement');
         c.onopen=()=>x.textContent=e.code+'/'+e.wasClean;
@@ -359,14 +359,14 @@ fn reconnect_in_the_close_handler_waits_for_the_worker_slot() {
         ),
         "",
     );
-    wait(&mut app, "both");
+    wait(&mut app, "full");
     assert!(!stopped.recv_timeout(WAIT).unwrap());
     app.poll(0);
     let posted = app.current.task.is_some();
     peer.release.store(true, Ordering::SeqCst);
     assert!(!posted, "terminal event posted before slot release");
     wait(&mut app, "1005/true");
-    assert_eq!(peer.starts.lock().unwrap().len(), 3);
+    assert_eq!(peer.starts.lock().unwrap().len(), 5);
 }
 
 #[test]
@@ -379,7 +379,7 @@ fn workers_winding_down_still_count_against_the_window() {
                 r#"
     <p id=x>start</p><script>
     let count=0;
-    for(const path of ['a/held','b/held']) {
+    for(const path of ['a/held','b/held','c/held','d/held']) {
         new WebSocket(path).onopen=()=>document.querySelector('#x').textContent=++count;
     }
     </script>"#,
@@ -389,20 +389,20 @@ fn workers_winding_down_still_count_against_the_window() {
                 "text/html",
                 r#"
     <p id=x>start</p><script>
-    new WebSocket('/third').onclose=e=>document.querySelector('#x').textContent=e.code;
+    new WebSocket('/fifth').onclose=e=>document.querySelector('#x').textContent=e.code;
     </script>"#,
             ),
         "",
     );
-    wait(&mut app, "2");
+    wait(&mut app, "4");
     app.open(NEXT);
     settle(&mut app);
     wait(&mut app, "1006");
     peer.release.store(true, Ordering::SeqCst);
-    for _ in 0..2 {
+    for _ in 0..4 {
         assert!(stopped.recv_timeout(WAIT).unwrap());
     }
-    assert_eq!(peer.starts.lock().unwrap().len(), 2);
+    assert_eq!(peer.starts.lock().unwrap().len(), 4);
 }
 
 #[test]
