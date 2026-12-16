@@ -640,7 +640,9 @@ fn gate_timeout_budget(
 
 /// Every hosted check, gate, and persistent-daemon build contends on the same
 /// rootless token files created by the user's lazy check host.
-struct SlotPool;
+struct SlotPool {
+    standard: usize,
+}
 
 enum Grant {
     /// A held memory grant; dropping it releases every token flock.
@@ -652,11 +654,22 @@ enum Grant {
 }
 
 impl SlotPool {
-    fn acquire(&self, aborted: &dyn Fn() -> bool) -> Grant {
+    fn tokens(&self, name: &str) -> usize {
+        // Only inspection and CLI probes remain after host compilation.
+        if prepared_binary_gate(name) {
+            self.standard.min(1)
+        } else {
+            self.standard
+        }
+    }
+
+    fn acquire(&self, name: &str, aborted: &dyn Fn() -> bool) -> Grant {
         if std::env::var_os(crate::check_memory::HOST_CHILD_ENV).is_none() {
             return Grant::Standalone;
         }
-        match crate::check_memory::gate_permit(aborted) {
+        match crate::check_memory::TokenPool::from_env()
+            .and_then(|pool| pool.acquire(self.tokens(name), 0, aborted))
+        {
             Ok(permit) => Grant::Held(permit),
             Err(e) => {
                 eprintln!("gate-run: cannot acquire hosted memory grant: {e}");
@@ -668,10 +681,6 @@ impl SlotPool {
 
 pub(crate) use crate::check_memory::nproc;
 
-fn slot_pool_from_env() -> SlotPool {
-    SlotPool
-}
-
 // ---------------------------------------------------------------------------
 // Execution.
 
@@ -682,11 +691,17 @@ fn now_ns() -> u128 {
         .unwrap_or(0)
 }
 
-/// Append one timing event (`<gate>\tSTART|END\t<ns>` — the format
-/// gate_timing.rs reduces); best-effort (a logging hiccup must
-/// never change a gate's outcome).
 fn timing_event(log: Option<&Path>, gate: &str, kind: &str) {
+    timing_row(log, gate, format_args!("{kind}\t{}", now_ns()));
+}
+
+/// Best effort. A formatted row can take multiple writes to append.
+fn timing_row(log: Option<&Path>, gate: &str, fields: std::fmt::Arguments<'_>) {
     let Some(log) = log else { return };
+    static WRITER: Mutex<()> = Mutex::new(());
+    let _guard = WRITER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(parent) = log.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -695,7 +710,7 @@ fn timing_event(log: Option<&Path>, gate: &str, kind: &str) {
         .append(true)
         .open(log)
     {
-        let _ = writeln!(f, "{gate}\t{kind}\t{}", now_ns());
+        let _ = writeln!(f, "{gate}\t{fields}");
     }
 }
 
@@ -1460,9 +1475,13 @@ fn print_gate_output(name: &str, log_path: &Path, outcome: Outcome, non_blocking
     let _ = lock.flush();
 }
 
+fn prepared_binary_gate(name: &str) -> bool {
+    matches!(name, "stage0-cold-start" | "recipe-rs")
+}
+
 /// A newly prepared executable must be tested in this invocation.
 fn reusable_gate(name: &str) -> bool {
-    !matches!(name, "stage0-cold-start" | "recipe-rs" | "cargo-test")
+    name != "cargo-test" && !prepared_binary_gate(name)
 }
 
 /// The gate verdict journal (`--resume`): a line per gate that passed, per
@@ -1572,6 +1591,18 @@ struct RunCfg {
     /// merely along for the ride, but NOT when it IS the goal: asking "is
     /// this one gate green?" must not silently report green for a red gate.
     explicit_goals: HashSet<usize>,
+}
+
+impl RunCfg {
+    fn admitted_limits(&self, gate: &str, wait: Duration, grant_bytes: u64) -> (u64, u64) {
+        let mib = grant_bytes / (1024 * 1024);
+        timing_row(
+            self.timing_log.as_deref(),
+            gate,
+            format_args!("ADMIT\t{}\t{mib}", wait.as_nanos()),
+        );
+        (self.gate_mem_mib.min(mib), self.gate_tree_mem_mib.min(mib))
+    }
 }
 
 /// True when a node takes a per-user memory grant. Only sub-five-second cheap
@@ -1738,9 +1769,16 @@ fn run_selected(set: &GateSet, selected: &HashSet<usize>, cfg: &RunCfg) -> Resul
                 };
                 let Some(g) = set.gates.get(gi) else { return };
                 let mut slot_hold: Option<crate::check_memory::MemoryPermit> = None;
+                let mut mem_mib = cfg.gate_mem_mib;
+                let mut tree_mib = cfg.gate_tree_mem_mib;
                 if takes_slot(g) {
-                    match cfg.pool.acquire(&|| lock_sched(&sched).fail) {
-                        Grant::Held(permit) => slot_hold = Some(permit),
+                    let requested = std::time::Instant::now();
+                    match cfg.pool.acquire(&g.name, &|| lock_sched(&sched).fail) {
+                        Grant::Held(permit) => {
+                            (mem_mib, tree_mib) =
+                                cfg.admitted_limits(&g.name, requested.elapsed(), permit.bytes());
+                            slot_hold = Some(permit);
+                        }
                         Grant::Standalone => {}
                         Grant::Aborted => {
                             let mut s = lock_sched(&sched);
@@ -1765,8 +1803,8 @@ fn run_selected(set: &GateSet, selected: &HashSet<usize>, cfg: &RunCfg) -> Resul
                     &log_path,
                     cfg.timing_log.as_deref(),
                     &cfg.goal_words,
-                    cfg.gate_mem_mib,
-                    cfg.gate_tree_mem_mib,
+                    mem_mib,
+                    tree_mib,
                     gate_timeout_budget(
                         cfg.gate_timeout_secs,
                         cfg.gate_timeout_factor,
@@ -2034,12 +2072,10 @@ pub fn cli(args: &[String]) -> ExitCode {
     };
 
     if !sandbox
-        && selected.iter().filter_map(|i| set.gates.get(*i)).any(|g| {
-            matches!(
-                g.name.as_str(),
-                "cargo-test" | "stage0-cold-start" | "recipe-rs"
-            )
-        })
+        && selected
+            .iter()
+            .filter_map(|i| set.gates.get(*i))
+            .any(|g| g.name == "cargo-test" || prepared_binary_gate(&g.name))
     {
         eprintln!("gate-run: these goals need host preparation, use td-builder check");
         return ExitCode::FAILURE;
@@ -2057,11 +2093,20 @@ pub fn cli(args: &[String]) -> ExitCode {
     } else {
         Some(root.join(format!(".td-build-cache/gate-timing/run-{}.log", now_ns())))
     };
-    let gate_budget_mib = std::env::var(crate::check_memory::GATE_TOKENS_ENV)
+    let standard = match std::env::var(crate::check_memory::GATE_TOKENS_ENV)
         .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(1)
-        .saturating_mul(crate::check_memory::TOKEN_BYTES / (1024 * 1024));
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|&tokens| tokens > 0)
+    {
+        Some(tokens) => tokens,
+        None if std::env::var_os(crate::check_memory::HOST_CHILD_ENV).is_none() => 1,
+        None => {
+            eprintln!("gate-run: missing or invalid hosted gate token count");
+            return ExitCode::FAILURE;
+        }
+    };
+    let gate_budget_mib =
+        (standard as u64).saturating_mul(crate::check_memory::TOKEN_BYTES / (1024 * 1024));
     let gate_mem_mib = gate_budget_mib.min(4096);
     let tree_key = std::env::var("TD_CHECK_TREE")
         .ok()
@@ -2124,7 +2169,7 @@ pub fn cli(args: &[String]) -> ExitCode {
     let cfg = RunCfg {
         root: root.clone(),
         jobs,
-        pool: slot_pool_from_env(),
+        pool: SlotPool { standard },
         timing_log,
         log_dir: std::env::temp_dir().join(format!("td-gate-run-{}", std::process::id())),
         remove_logs: true,
@@ -2531,7 +2576,7 @@ mod tests {
         RunCfg {
             root: dir.to_path_buf(),
             jobs,
-            pool: SlotPool,
+            pool: SlotPool { standard: 1 },
             timing_log: None,
             log_dir: dir.join("logs"),
             remove_logs: false,
@@ -2551,6 +2596,76 @@ mod tests {
 
     fn tmpdir(tag: &str) -> crate::test_temp::TempDir {
         crate::test_temp::TempDir::new(&format!("td-gates-test-{tag}")).unwrap()
+    }
+
+    #[test]
+    fn prepared_binary_checks_can_use_the_last_token() {
+        use crate::check_memory::{HostBudget, TokenPool, TOKEN_BYTES};
+        let dir = tmpdir("prepared");
+        let budget = HostBudget {
+            work_bytes: 3 * TOKEN_BYTES,
+            reserve_bytes: 0,
+            token_count: 3,
+            base_tokens: 1,
+            gate_tokens: 2,
+        };
+        let pool = TokenPool::create(&dir, &budget).unwrap();
+        let slots = SlotPool {
+            standard: budget.gate_tokens,
+        };
+        // A concurrent fork can inherit locks until exec or exit.
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let late = || std::time::Instant::now() > deadline;
+        let _busy = pool.acquire(budget.token_count - 1, 0, &late).unwrap();
+        let set = load().unwrap();
+        for g in &set.gates {
+            if !matches!(g.name.as_str(), "recipe-rs" | "stage0-cold-start") {
+                assert_eq!(slots.tokens(&g.name), budget.gate_tokens, "{}", g.name);
+            }
+        }
+        assert!(pool
+            .acquire(slots.tokens(BUILD_RECIPES), 0, &|| true)
+            .is_err());
+        for name in ["recipe-rs", "stage0-cold-start"] {
+            assert!(takes_slot(&set.gates[set.index[name]]));
+            let permit = pool.acquire(slots.tokens(name), 0, &late).unwrap();
+            assert_eq!(permit.bytes(), TOKEN_BYTES);
+            assert!(pool.acquire(1, 0, &|| true).is_err());
+        }
+    }
+
+    #[test]
+    fn concurrent_admissions_limit_both_caps_and_round_trip_through_report() {
+        use crate::check_memory::GIB;
+        let dir = tmpdir("admit");
+        let mut c = cfg(&dir, 2, None);
+        assert_eq!(c.admitted_limits("disabled", Duration::ZERO, GIB), (0, 0));
+        c.gate_mem_mib = 4096;
+        c.gate_tree_mem_mib = 8192;
+        c.timing_log = Some(dir.join(".td-build-cache/gate-timing/run-1.log"));
+        std::thread::scope(|scope| {
+            for (name, grant, limits) in [
+                ("recipe-rs", GIB, (1024, 1024)),
+                (BUILD_RECIPES, 8 * GIB, (4096, 8192)),
+            ] {
+                let cfg = &c;
+                scope.spawn(move || {
+                    assert_eq!(
+                        cfg.admitted_limits(name, Duration::from_millis(1234), grant),
+                        limits
+                    );
+                    timing_event(cfg.timing_log.as_deref(), name, "START");
+                    timing_event(cfg.timing_log.as_deref(), name, "END");
+                });
+            }
+        });
+        crate::gate_timing::report(&dir, &[]);
+        let table =
+            std::fs::read_to_string(dir.join(".td-build-cache/gate-timing/latest.txt")).unwrap();
+        for (name, mib) in [("recipe-rs", "1024"), (BUILD_RECIPES, "8192")] {
+            let row = table.lines().find(|line| line.starts_with(name)).unwrap();
+            assert!(row.split_whitespace().skip(3).eq(["1234", mib]));
+        }
     }
 
     #[test]

@@ -41,6 +41,9 @@ the oracles after the host preflight.
   checks the placed release ELF and exercises `list`, `emit` and rejection
   of an unknown `build-run` target.
 
+The hosted sandbox portions of `stage0-cold-start` and `recipe-rs`
+each request one 1 GiB memory token. Compilation has already finished.
+The process and descendant tree limits both respect that smaller grant.
 These gates are blocking. Host provisioning failures stop the request.
 Exit 69 from a gate follows the same failure rules as any nonzero exit.
 Individual recipe checks can still report genuine host gaps. A partial
@@ -98,8 +101,15 @@ rows from the outside in.
   `provision_ms`), host work in `preflight_ms`, warming inputs and
   computing the journal key, then
   `gates_ms` for the sandbox. See the worktree's
-  `.td-build-cache/gate-timing/run-*.log` for individual gate spans and
-  the recipe-check history below for cache misses. Runs requesting the
+  `.td-build-cache/gate-timing/run-*.log` for individual gate spans.
+  A hosted gate records an `ADMIT` row with the elapsed nanoseconds
+  spent acquiring its memory grant and the grant size in MiB. Run
+  `td-builder check gate-timing-report` to see these as `WAIT_MS` and
+  `GRANT_MIB` alongside execution time in `SECONDS`. A dash means no
+  admission data. Waits exclude time before a worker picks the gate
+  and can overlap other gates. Only execution time sets priority and
+  timeout estimates. See the recipe-check history below for cache
+  misses. Runs requesting the
   post-landing tier use `check integration` as their command. Its
   oracle time is included in wall time and broken down separately in
   the recipe-check history.

@@ -5,12 +5,11 @@
 //! to start heavy gates longest-first, so the LPT order is data-driven rather
 //! than hand-renumbered.
 //!
-//! The typed port of tools/gate-timing-report.sh (#318 axis 2 — the loop's
-//! prelude/report helpers leave shell): same event format (`<gate>\tSTART|END\t<ns>`,
-//! integer nanoseconds), same reduction (first START, last END per gate), same
-//! table shape — `duration_table` parses the output it always parsed.
+//! Hosted ADMIT events record elapsed wait and grant size. Keep wait out
+//! of the START/END span that sets scheduling priorities and timeouts.
 
 use std::collections::HashMap;
+use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
 /// `run-*.log` files under `dir`, newest (mtime) first.
@@ -39,12 +38,25 @@ struct Row {
     dur_ns: u128,
     heavy: bool,
     gate: String,
+    admission: Option<Admission>,
 }
 
-/// Reduce the raw event log (`<gate>\tSTART|END\t<ns>` lines) to one row per
+struct Admission {
+    wait_ns: u128,
+    grant_mib: u64,
+}
+
+#[derive(Default)]
+struct Span {
+    start: Option<u128>,
+    end: Option<u128>,
+    admission: Option<Admission>,
+}
+
+/// Reduce the raw event log to one row per
 /// gate that has both a START and an END: span = last END − first START.
 fn reduce(text: &str, heavy: &[String]) -> Vec<Row> {
-    let mut span: HashMap<&str, (Option<u128>, Option<u128>)> = HashMap::new();
+    let mut span: HashMap<&str, Span> = HashMap::new();
     for line in text.lines() {
         let mut it = line.split('\t');
         let (Some(gate), Some(ev), Some(ts)) = (it.next(), it.next(), it.next()) else {
@@ -56,21 +68,29 @@ fn reduce(text: &str, heavy: &[String]) -> Vec<Row> {
         let Ok(ts) = ts.trim().parse::<u128>() else {
             continue;
         };
-        let e = span.entry(gate).or_insert((None, None));
+        let e = span.entry(gate).or_default();
         match ev {
-            "START" => e.0 = Some(e.0.map_or(ts, |old| old.min(ts))),
-            "END" => e.1 = Some(e.1.map_or(ts, |old| old.max(ts))),
+            "START" => e.start = Some(e.start.map_or(ts, |old| old.min(ts))),
+            "END" => e.end = Some(e.end.map_or(ts, |old| old.max(ts))),
+            "ADMIT" => {
+                if let Some(grant_mib) = it.next().and_then(|v| v.trim().parse().ok()) {
+                    e.admission = Some(Admission {
+                        wait_ns: ts,
+                        grant_mib,
+                    });
+                }
+            }
             _ => {}
         }
     }
     let mut rows: Vec<Row> = span
         .into_iter()
-        .filter_map(|(gate, (s, e))| {
-            let (s, e) = (s?, e?);
+        .filter_map(|(gate, span)| {
             Some(Row {
-                dur_ns: e.saturating_sub(s),
+                dur_ns: span.end?.saturating_sub(span.start?),
                 heavy: heavy.iter().any(|h| h == gate),
                 gate: gate.to_string(),
+                admission: span.admission,
             })
         })
         .collect();
@@ -121,7 +141,10 @@ fn render(rows: &[Row], log_name: &str, when_secs: u64) -> String {
     s.push_str(
         "# heavy rows drive the heavy-gate LPT start order (gate-run reads this table back).\n",
     );
-    s.push_str(&format!("{:<34} {:<6} {:>10}\n", "GATE", "KIND", "SECONDS"));
+    s.push_str(&format!(
+        "{:<34} {:<6} {:>10} {:>10} {:>10}\n",
+        "GATE", "KIND", "SECONDS", "WAIT_MS", "GRANT_MIB"
+    ));
     let mut sum_heavy: u128 = 0;
     for r in rows {
         let kind = if r.heavy { "heavy" } else { "cheap" };
@@ -129,11 +152,19 @@ fn render(rows: &[Row], log_name: &str, when_secs: u64) -> String {
             sum_heavy += r.dur_ns;
         }
         s.push_str(&format!(
-            "{:<34} {:<6} {:>10}\n",
+            "{:<34} {:<6} {:>10}",
             r.gate,
             kind,
             fmt_secs(r.dur_ns)
         ));
+        match &r.admission {
+            Some(a) => {
+                let _ = writeln!(s, " {:>10} {:>10}", a.wait_ns / 1_000_000, a.grant_mib);
+            }
+            None => {
+                let _ = writeln!(s, " {:>10} {:>10}", "-", "-");
+            }
+        }
     }
     s.push_str(&format!(
         "# heavy work total (sum across heavy gates, not wall): {}s\n",
@@ -241,19 +272,27 @@ mod tests {
     fn render_round_trips_through_the_runner_parser() {
         // The table this writes is the one gates.rs::duration_table reads back
         // for the LPT order — prove the round trip on this exact bytes.
-        let rows = vec![
-            Row {
-                dur_ns: 83_412_000_000,
-                heavy: true,
-                gate: "build-recipes".to_string(),
-            },
-            Row {
-                dur_ns: 1_002_000_000,
-                heavy: false,
-                gate: "eval".to_string(),
-            },
-        ];
+        let log = [
+            "build-recipes\tADMIT\t429792000000\t8192 ",
+            "build-recipes\tSTART\t500000000000",
+            "eval\tSTART\t501000000000",
+            "eval\tEND\t502002000000",
+            "build-recipes\tEND\t583412000000",
+            "partial\tADMIT\t1000000000\t1024",
+        ]
+        .join("\n");
+        let rows = reduce(&log, &["build-recipes".into()]);
         let text = render(&rows, "run-1.log", 0);
+        assert!(text.lines().any(|line| line.split_whitespace().eq([
+            "build-recipes",
+            "heavy",
+            "83.412",
+            "429792",
+            "8192"
+        ])));
+        assert!(text.lines().any(|line| line
+            .split_whitespace()
+            .eq(["eval", "cheap", "1.002", "-", "-"])));
         let table = crate::gates::parse_duration_table(&text);
         assert_eq!(table.get("build-recipes").copied(), Some(83.412));
         assert_eq!(table.get("eval").copied(), Some(1.002));
