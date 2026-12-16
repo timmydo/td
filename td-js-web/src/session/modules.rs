@@ -4,7 +4,9 @@ use super::{
     classify, Budget, BudgetString, BudgetVec, Document, Fault, Prepared, Session, Source, Task,
     Termination, SLICE,
 };
-use crate::script::ModuleSource;
+mod elements;
+use crate::script::{Kind, ModuleSource};
+use elements::{ElementTask, Pending};
 use td_alloc::BudgetShared;
 use td_js::{Ast, Host, ModuleLoader, ParseErrorKind, ParseOptions, Scratch};
 
@@ -26,6 +28,7 @@ pub(super) struct Graph {
     attempts: Option<usize>,
     base: Option<BudgetString>,
     classics: BudgetVec<BudgetString>,
+    pending: BudgetVec<Pending>,
     gathered: Option<Result<(), Termination>>,
 }
 
@@ -83,6 +86,7 @@ impl Graph {
             attempts: None,
             base: None,
             classics: BudgetVec::new(b)?,
+            pending: BudgetVec::new(b)?,
             gathered: None,
         })
     }
@@ -270,16 +274,17 @@ impl Graph {
         {
             return Ok(None);
         }
-        let first_external = self.units.partition_point(|u| u.request.is_none());
-        let remote = self.units.get(first_external..).ok_or(Fault::Corrupt)?;
-        if let Some(i) = remote
+        if let Some(i) = self
+            .units
             .iter()
             .position(|u| u.request.as_deref() == Some(request.as_str()))
         {
-            return Ok(Some(first_external + i));
+            return Ok(Some(i));
         }
         let id = self.units.len();
-        if id == MAX_UNITS || remote.len() == MAX_EXTERNAL {
+        if id == MAX_UNITS
+            || self.units.iter().filter(|u| u.request.is_some()).count() == MAX_EXTERNAL
+        {
             return Ok(None);
         }
         check(source)?;
@@ -383,6 +388,10 @@ impl Graph {
         self.attempts.is_some() && self.requests_left > 0
     }
 
+    pub(super) fn active(&self) -> bool {
+        self.dynamic() || self.attempts.is_some() && self.waiting()
+    }
+
     pub(super) fn release_inline(&mut self) -> Result<(), Termination> {
         let b = self.document.budget();
         for unit in self.units.iter_mut().filter(|u| u.request.is_none()) {
@@ -414,7 +423,7 @@ impl Graph {
     }
 }
 
-/// The oldest dynamic import. Only one worker can extend a session's
+/// An async script or a dynamic import. Only one worker can extend a session's
 /// module map. Return it to the same session even after a refusal.
 pub struct ImportRequest {
     ticket: BudgetShared<()>,
@@ -424,6 +433,8 @@ pub struct ImportRequest {
     start: usize,
     bytes: usize,
     target: Option<usize>,
+    element: Option<ElementTask>,
+    classic: Option<(BudgetString, BudgetString)>,
 }
 
 impl ImportRequest {
@@ -447,7 +458,7 @@ impl ImportRequest {
         let Some(reference) = self.reference.take() else {
             return Ok(());
         };
-        let result = self.gather_reference(source, &reference);
+        let result = self.gather_reference(source, reference);
         if result.is_err() {
             self.reject();
         }
@@ -457,11 +468,24 @@ impl ImportRequest {
     fn gather_reference(
         &mut self,
         source: &mut dyn ModuleSource,
-        reference: &str,
+        reference: BudgetString,
     ) -> Result<(), Termination> {
+        check(source)?;
+        if self.element.is_some_and(|e| e.kind == Kind::Classic) {
+            return self.load_classic(source, &reference);
+        }
         let graph = &mut self.graph;
-        let Some(id) = graph.load(source, self.parent, reference, false)? else {
-            return Ok(());
+        let id = if self.element.is_some_and(|e| e.inline) {
+            if graph.units.len() >= MAX_UNITS {
+                return Ok(());
+            }
+            graph.inline(reference)?
+        } else {
+            let Some(id) = graph.load(source, self.parent, &reference, self.element.is_some())?
+            else {
+                return Ok(());
+            };
+            id
         };
         if self.start < graph.units.len() {
             graph.discover(source, self.start)?;
@@ -478,6 +502,7 @@ impl ImportRequest {
     pub fn reject(&mut self) {
         self.reference = None;
         self.target = None;
+        self.classic = None;
         self.graph.units.truncate(self.start);
         self.graph.bytes_left = self.bytes;
     }
@@ -492,26 +517,39 @@ impl Session {
     }
 
     fn next_import(&mut self) -> Result<Option<ImportRequest>, Termination> {
-        let Some(graph) = &self.graph else {
-            return Ok(None);
-        };
-        let Some((parent, name)) = self.page.engine.pending_import()? else {
+        let Some(graph) = &mut self.graph else {
             return Ok(None);
         };
         let b = graph.document.budget();
-        let mut reference = BudgetString::new(b)?;
-        let valid = graph.requests_left > 0 && specifier(name.units(), &mut reference)?;
+        let (parent, reference, element) = if let Some(pending) = graph.pending.remove(0) {
+            (
+                None,
+                (pending.element.inline || graph.requests_left > 0).then_some(pending.input),
+                Some(pending.element),
+            )
+        } else {
+            let Some((parent, name)) = self.page.engine.pending_import()? else {
+                return Ok(None);
+            };
+            let mut reference = BudgetString::new(b)?;
+            let valid = graph.requests_left > 0 && specifier(name.units(), &mut reference)?;
+            (parent, valid.then_some(reference), None)
+        };
         let ticket = BudgetShared::new(b, ())?;
         self.importing = Some(ticket.try_clone()?);
         let mut graph = self.graph.take().ok_or(Fault::Corrupt)?;
-        graph.requests_left = graph.requests_left.saturating_sub(1);
+        if !element.is_some_and(|e| e.inline) {
+            graph.requests_left = graph.requests_left.saturating_sub(1);
+        }
         Ok(Some(ImportRequest {
             ticket,
             start: graph.units.len(),
             bytes: graph.bytes_left,
             graph,
             parent,
-            reference: valid.then_some(reference),
+            reference,
+            element,
+            classic: None,
             target: None,
         }))
     }
@@ -521,7 +559,7 @@ impl Session {
     pub fn deliver_import(
         &mut self,
         host: &mut dyn Host,
-        request: ImportRequest,
+        mut request: ImportRequest,
     ) -> Result<bool, Termination> {
         if let Some(t) = self.page.stopped {
             return Err(t);
@@ -534,10 +572,15 @@ impl Session {
             return Ok(false);
         }
         self.importing = None;
-        let out = self
-            .page
-            .step(host, Task::Import(&request.graph, request.target), SLICE)?;
-        self.finish(host, out)?;
+        if let Some(element) = request.element {
+            self.run_element(host, &mut request, element)
+                .map_err(|t| self.stop(t))?;
+        } else {
+            let out = self
+                .page
+                .step(host, Task::Import(&request.graph, request.target), SLICE)?;
+            self.finish(host, out)?;
+        }
         self.page.dom.dynamic_import = request.graph.requests_left > 0;
         self.graph = Some(request.graph);
         Ok(true)

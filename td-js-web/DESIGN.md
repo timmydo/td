@@ -98,6 +98,29 @@ session. The session checks ticket identity and, when applicable, the
 original storage grant before it runs any code. Resolution, evaluation
 and promise handlers run on the realm thread.
 
+## Parser-inserted async scripts
+
+`Session::prepare_async_scripts` includes async external classics
+and async inline and external modules on externally admitted pages.
+The embedding enables the import queue as above. Async sources are
+captured at parse time. More than 128 pending elements terminates
+preparation. Async elements alone do not set `has_external`, which
+indicates work to gather before startup.
+
+After DOMContentLoaded, `take_import` gives out these entries in
+document order before dynamic imports. One worker at a time gathers
+and returns them. They share the module map, request limits and
+remaining fetch allowance. `ModuleSource::fetch_classic` separately
+admits classics up to 4 MiB each. The host sets transfer limits.
+An inline classic still runs in the ordinary startup queue.
+
+A load failure dispatches a non-bubbling error at the original
+element. A fetched external script dispatches a non-bubbling load
+after its initial job checkpoint, even after a script exception.
+Pending targets root their detached component and its listeners until
+dispatch. A removed element can still receive its resource event.
+No document load event is implied by an element load.
+
 ## Script elements and response types
 
 `script::classify` takes an HTML element and returns a borrowed

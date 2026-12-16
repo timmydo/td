@@ -28,6 +28,7 @@ pub(super) struct Dom {
     timer_origin: Option<u64>,
     pub next_timer: Option<u64>,
     pub timer_level: u32,
+    pub pending_scripts: BudgetVec<NodeId>,
     pub dynamic_import: bool,
     pub document_cookie: bool,
     pub fetch: Option<super::fetch::Queue>,
@@ -142,6 +143,7 @@ impl Dom {
         }
         let scratch = BudgetString::new(doc.budget())?;
         let attribute_name = BudgetString::new(doc.budget())?;
+        let pending_scripts = BudgetVec::new(doc.budget())?;
         let tree = MutableDocument::new(doc, limits).map_err(refusal)?;
         Ok(Self {
             collect_at: sweep::threshold(&tree),
@@ -156,6 +158,7 @@ impl Dom {
             timer_origin: None,
             next_timer: None,
             timer_level: 0,
+            pending_scripts,
             dynamic_import: false,
             fetch: None,
             document_cookie: false,

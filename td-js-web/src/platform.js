@@ -1028,7 +1028,7 @@
         if(type==="sweep") return collect();
         const keyboard=type==="keydown" || type==="keyup";
         const cancelable=keyboard || type==="click";
-        const event=new Event(type,{bubbles:type!=="error",cancelable,composed:cancelable || type==="input"});
+        const event=new Event(type,{bubbles:type!=="error" && type!=="load",cancelable,composed:cancelable || type==="input"});
         if(keyboard) {
             constant(event,"key",payload);
             constant(event,"code",code);

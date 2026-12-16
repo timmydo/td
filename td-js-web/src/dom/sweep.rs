@@ -34,6 +34,7 @@ impl Sweep {
     fn plan(
         tree: &MutableDocument,
         ids: &[Option<NodeId>],
+        pending: &[NodeId],
         host: &mut dyn Host,
         call: &mut Binding<'_>,
     ) -> Result<Self, Termination> {
@@ -77,7 +78,28 @@ impl Sweep {
                 node = slot.parent.ok_or(Fault::Corrupt)?;
                 slot.parent = Some(root);
             }
-            if root != tree.root() && ids.get(id.index()) == Some(&Some(id)) {
+        }
+        // A future resource event roots the entire component of its
+        // target, including wrappers that hold the original listeners.
+        for &id in pending {
+            let node = slots.get(id.index()).ok_or(Fault::Corrupt)?;
+            if node.id != Some(id) {
+                return Err(Fault::Corrupt.into());
+            }
+            let root = node.parent.unwrap_or(id);
+            slots.get_mut(root.index()).ok_or(Fault::Corrupt)?.keep = true;
+        }
+        call.charge((doc.len() as u32).saturating_mul(2));
+        for (id, _) in doc.nodes() {
+            check(host)?;
+            let root = slots
+                .get(id.index())
+                .ok_or(Fault::Corrupt)?
+                .parent
+                .unwrap_or(id);
+            if !slots.get(root.index()).ok_or(Fault::Corrupt)?.keep
+                && ids.get(id.index()) == Some(&Some(id))
+            {
                 for index in [id.index(), root.index()] {
                     pairs.try_push((index >> 9) as u16)?;
                     pairs.try_push((index & 511) as u16)?;
@@ -154,7 +176,7 @@ impl Dom {
             if self.sweep.is_some() {
                 return Err(bad.into());
             }
-            let plan = Sweep::plan(&self.tree, &self.ids, host, call)?;
+            let plan = Sweep::plan(&self.tree, &self.ids, &self.pending_scripts, host, call)?;
             self.sweep = Some(plan);
             return Ok(Reply::Utf16(
                 self.sweep

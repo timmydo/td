@@ -206,5 +206,15 @@ pub trait ModuleSource {
         final_url: &mut td_alloc::BudgetString,
         body: &mut td_alloc::BudgetString,
     ) -> bool;
+    /// Supply a classic using the document's encoding rules. Denied
+    /// unless the caller explicitly supports async classic scripts.
+    fn fetch_classic(
+        &mut self,
+        _url: &str,
+        _final_url: &mut td_alloc::BudgetString,
+        _body: &mut td_alloc::BudgetString,
+    ) -> bool {
+        false
+    }
     fn cancelled(&self) -> bool;
 }

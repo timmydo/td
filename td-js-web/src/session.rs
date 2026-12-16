@@ -204,7 +204,7 @@ impl Session {
         host: &mut dyn Host,
         external: bool,
     ) -> Result<Option<Prepared>, Termination> {
-        Self::collect(markup, script, host, external, None, false)
+        Self::collect(markup, script, host, external, None, false, false)
     }
 
     /// Include inline non-async modules. Only classics may be external.
@@ -215,7 +215,15 @@ impl Session {
         external: bool,
         document_url: &str,
     ) -> Result<Option<Prepared>, Termination> {
-        Self::collect(markup, script, host, external, Some(document_url), false)
+        Self::collect(
+            markup,
+            script,
+            host,
+            external,
+            Some(document_url),
+            false,
+            false,
+        )
     }
 
     /// Include non-async modules. With external admission the host can
@@ -227,7 +235,35 @@ impl Session {
         external: bool,
         document_url: &str,
     ) -> Result<Option<Prepared>, Termination> {
-        Self::collect(markup, script, host, external, Some(document_url), external)
+        Self::collect(
+            markup,
+            script,
+            host,
+            external,
+            Some(document_url),
+            external,
+            false,
+        )
+    }
+
+    /// Include async entries in the later import queue. The host must
+    /// enable and service that queue for externally admitted pages.
+    pub fn prepare_async_scripts(
+        markup: &str,
+        script: &Budget,
+        host: &mut dyn Host,
+        external: bool,
+        document_url: &str,
+    ) -> Result<Option<Prepared>, Termination> {
+        Self::collect(
+            markup,
+            script,
+            host,
+            external,
+            Some(document_url),
+            external,
+            external,
+        )
     }
 
     fn collect(
@@ -237,6 +273,7 @@ impl Session {
         external: bool,
         url: Option<&str>,
         external_modules: bool,
+        asynchronous: bool,
     ) -> Result<Option<Prepared>, Termination> {
         dom::check(host)?;
         let mut graph = None;
@@ -270,7 +307,7 @@ impl Session {
             let Some(candidate) = classify(e) else {
                 continue;
             };
-            if candidate.asynchronous
+            if candidate.asynchronous && !asynchronous
                 || candidate.kind == Kind::Module
                     && (url.is_none() || !external_modules && candidate.src.is_some())
             {
@@ -283,7 +320,7 @@ impl Session {
             {
                 continue;
             }
-            if candidate.kind == Kind::Module && graph.is_none() {
+            if (candidate.kind == Kind::Module || candidate.asynchronous) && graph.is_none() {
                 graph = Some(Graph::new(
                     script,
                     url.ok_or(Fault::Corrupt)?,
@@ -291,7 +328,16 @@ impl Session {
                     external_modules,
                 )?);
             }
-            if candidate.src.is_some() {
+            if let Some(src) = candidate.src {
+                if candidate.asynchronous {
+                    graph.as_mut().ok_or(Fault::Corrupt)?.enqueue(
+                        id,
+                        candidate.kind,
+                        false,
+                        BudgetString::copy(script, src)?,
+                    )?;
+                    continue;
+                }
                 sources.try_push(match candidate.kind {
                     Kind::Classic => Source::Missing(id),
                     Kind::Module => Source::RemoteModule(id),
@@ -306,7 +352,12 @@ impl Session {
                 }
             }
             if !body.is_empty() {
-                if candidate.kind == Kind::Module {
+                if candidate.asynchronous {
+                    graph
+                        .as_mut()
+                        .ok_or(Fault::Corrupt)?
+                        .enqueue(id, Kind::Module, true, body)?;
+                } else if candidate.kind == Kind::Module {
                     has_external |=
                         external_modules && (body.contains("import") || body.contains("export"));
                     let graph = graph.as_mut().ok_or(Fault::Corrupt)?;
@@ -316,7 +367,7 @@ impl Session {
                 }
             }
         }
-        if sources.is_empty() {
+        if sources.is_empty() && !graph.as_ref().is_some_and(Graph::waiting) {
             return Ok(None);
         }
         if graph.is_none() && external_modules {
@@ -368,6 +419,9 @@ impl Session {
             exceptions: 0,
         };
         session.page.dom.dynamic_import = graph.as_ref().is_some_and(Graph::dynamic);
+        if let Some(loader) = graph.as_ref().filter(|g| g.active()) {
+            loader.retain_targets(&mut session.page.dom.pending_scripts)?;
+        }
         // Pending resource errors still target the original script
         // elements, including any detached by an earlier script.
         let last_error = sources
@@ -403,7 +457,7 @@ impl Session {
         let root = page.document().root();
         let out = page.step(host, Task::Dispatch("DOMContentLoaded", root), SLICE)?;
         session.dispatched(host, out)?;
-        session.graph = graph.filter(Graph::dynamic);
+        session.graph = graph.filter(Graph::active);
         if let Some(g) = &mut session.graph {
             g.release_inline()?;
         }

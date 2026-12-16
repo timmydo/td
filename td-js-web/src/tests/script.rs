@@ -474,6 +474,33 @@ impl crate::script::ModuleSource for Modules {
         body.try_push_str(text).unwrap();
         true
     }
+    fn fetch_classic(
+        &mut self,
+        name: &str,
+        url: &mut td_alloc::BudgetString,
+        body: &mut td_alloc::BudgetString,
+    ) -> bool {
+        self.requests.push(name.into());
+        if name == "lazy" {
+            url.try_push_str("https://app.test/pkg/classic").unwrap();
+            body.try_push_str(
+                "import('./from-classic').catch(()=>output.textContent+='c');throw 1",
+            )
+            .unwrap();
+            return true;
+        }
+        if name != "classic" {
+            return false;
+        }
+        url.try_push_str("https://app.test/pkg/").unwrap();
+        url.try_push_str(name).unwrap();
+        body.try_push_str(
+            "output.textContent+='a';Promise.resolve().then(()=>output.textContent+='b')",
+        )
+        .unwrap();
+        true
+    }
+
     fn cancelled(&self) -> bool {
         self.cancel_after.is_some_and(|n| self.requests.len() >= n)
     }
@@ -824,4 +851,155 @@ fn classic_referrer_limits_and_exhausted_import_budget() {
     queue.gather_modules(&mut Modules::default()).unwrap();
     queue.enable_dynamic_import(32);
     assert!(start_graph(queue).unwrap().take_import().unwrap().is_none());
+}
+
+fn async_queue(html: &str) -> Prepared {
+    Session::prepare_async_scripts(
+        html,
+        &Budget::new(32 << 20).unwrap(),
+        &mut Clock::default(),
+        true,
+        "https://app.test/",
+    )
+    .unwrap()
+    .unwrap()
+}
+
+#[test]
+fn detached_async_targets_keep_listeners_until_reply() {
+    let mut queue = async_queue(
+        r#"<p id=x></p>
+       <div id=group><script async id=a src=classic></script>
+       <script async id=b type=module src=missing></script></div>
+       <script>
+          const output=document.getElementById('x');
+          document.addEventListener('DOMContentLoaded',()=>output.textContent+='d');
+          (()=>{
+            let a=document.getElementById('a');
+            globalThis.weak=new WeakRef(a);
+            a.addEventListener('load',function(e){if(e.target===this && !e.bubbles)output.textContent+='l'});
+            let b=document.getElementById('b');
+            b.addEventListener('error',function(e){if(e.target===this)output.textContent+='e'});
+            document.getElementById('group').remove();
+          })();
+          for(let i=0;i<1024;i++) document.createElement('div');
+          setTimeout(()=>{
+            for(let i=0;i<1024;i++)document.createElement('div');
+            setTimeout(()=>{if(!weak.deref())output.textContent+='!'},0)
+          },0)
+       </script>"#,
+    );
+    queue.enable_dynamic_import(2);
+    let mut session = start_graph(queue).unwrap();
+    assert_timer_text(&mut session, "d");
+    let mut source = Modules::default();
+    for _ in 0..2 {
+        let mut req = session.take_import().unwrap().unwrap();
+        req.gather(&mut source).unwrap();
+        assert!(session.deliver_import(&mut Clock::default(), req).unwrap());
+    }
+    assert_eq!(source.requests, ["classic", "missing"]);
+    assert_timer_text(&mut session, "dable");
+    let mut h = Clock {
+        ms: 100,
+        ..Clock::default()
+    };
+    assert!(session.run_due_timer(&mut h).unwrap());
+    h.ms = 200;
+    assert!(session.run_due_timer(&mut h).unwrap());
+    assert_timer_text(&mut session, "dable!");
+    assert_eq!(session.errors(), 0);
+}
+
+#[test]
+fn async_entries_share_static_and_dynamic_module_map() {
+    let mut queue = async_queue(
+        r#"<p id=x></p>
+      <script type=module async src=main></script>
+      <script async src=classic></script>
+      <script type=module async>import {inc} from './main';inc();output.textContent+='i'</script>
+      <script>let output=document.getElementById('x');
+         import('./main').then(m=>output.textContent+=m.n)</script>
+      <script type=module>import './main'</script>
+      <script async src=excluded integrity=x></script>"#,
+    );
+    let mut source = Modules::default();
+    assert!(queue.next_source().is_none());
+    queue.gather_modules(&mut source).unwrap();
+    queue.enable_dynamic_import(0);
+    let mut session = start_graph(queue).unwrap();
+    assert_timer_text(&mut session, "lm");
+    for _ in 0..4 {
+        let mut req = session.take_import().unwrap().unwrap();
+        req.gather(&mut source).unwrap();
+        assert!(session.deliver_import(&mut Clock::default(), req).unwrap());
+    }
+    assert!(session.take_import().unwrap().is_none());
+    assert_eq!(source.requests, ["main", "leaf"]);
+    assert_timer_text(&mut session, "lmi1");
+    assert_eq!(session.errors(), 0);
+}
+
+#[test]
+fn async_only_admission_and_limits() {
+    let one = "<script async src=classic></script>";
+    assert!(!async_queue(one).has_external());
+    let b = Budget::new(32 << 20).unwrap();
+    let mut h = Clock::default();
+    assert!(
+        Session::prepare_async_scripts(one, &b, &mut h, false, "http://app.test/")
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(
+        Session::prepare_async_scripts(&one.repeat(129), &b, &mut h, true, "https://app.test/"),
+        Err(Termination::OutOfMemory)
+    ));
+    let mut queue = async_queue(&format!("{}{one}", "<script src=x></script>".repeat(128)));
+    while let Some((id, _)) = queue.next_source() {
+        assert!(queue.supply_at(id, "", "https://app.test/x"));
+    }
+    queue.enable_dynamic_import(1);
+    let mut session = start_graph(queue).unwrap();
+    let mut source = Modules::default();
+    let mut req = session.take_import().unwrap().unwrap();
+    req.gather(&mut source).unwrap();
+    assert!(source.requests.is_empty());
+    assert!(session.deliver_import(&mut h, req).unwrap());
+}
+
+#[test]
+fn async_element_load_does_not_bubble_or_require_normal_completion() {
+    let mut queue = async_queue(
+        r#"<p id=x></p>
+       <script id=a async src=lazy></script>
+       <script id=b async type=module>import './absent'</script>
+       <script id=c async type=module>output.textContent+='i'</script>
+       <script>
+          const output=document.getElementById('x');
+          function trap(e){if(e.target!==document)output.textContent+='!'}
+          document.addEventListener('load',trap);
+          window.addEventListener('load',trap);
+          document.getElementById('a').addEventListener('load',()=>output.textContent+='l');
+          document.getElementById('b').addEventListener('error',()=>output.textContent+='e');
+          document.getElementById('c').addEventListener('load',trap);
+       </script>"#,
+    );
+    queue.enable_dynamic_import(3);
+    let mut session = start_graph(queue).unwrap();
+    let mut source = Modules::default();
+    for _ in 0..4 {
+        let mut req = session.take_import().unwrap().unwrap();
+        req.gather(&mut source).unwrap();
+        assert!(session.deliver_import(&mut Clock::default(), req).unwrap());
+    }
+    assert_eq!(source.requests, ["lazy", "absent", "from-classic"]);
+    let mut request = session.take_import().unwrap().unwrap();
+    request.gather(&mut source).unwrap();
+    assert!(session
+        .deliver_import(&mut Clock::default(), request)
+        .unwrap());
+    assert!(session.take_import().unwrap().is_none());
+    assert_eq!(session.errors(), 1);
+    assert_timer_text(&mut session, "leic");
 }
