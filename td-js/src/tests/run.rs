@@ -18,11 +18,15 @@ pub(crate) struct TestHost {
     pub deadline: Option<u64>,
     pub cancel: bool,
     pub deny_eval: bool,
+    pub imports: bool,
     /// Cancel once this many lines have been printed.
     pub cancel_after_lines: Option<usize>,
 }
 
 impl Host for TestHost {
+    fn allow_dynamic_import(&self) -> bool {
+        self.imports
+    }
     fn allow_compile_strings(&self) -> bool {
         !self.deny_eval
     }

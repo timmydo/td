@@ -807,7 +807,7 @@ fn for_await_heads() {
 #[test]
 fn refusals_name_their_feature() {
     for (src, feature) in [
-        ("import('a')", Feature::Modules),
+        ("import('a', {})", Feature::ImportAttributes),
         ("with (a) b;", Feature::With),
         ("if (a) function f() {}", Feature::AnnexB),
     ] {
@@ -825,7 +825,7 @@ fn every_error_has_a_message() {
         Lex(ErrorKind::InvalidCharacter),
         Unexpected,
         UnexpectedEnd,
-        NotSupported(Feature::Modules),
+        NotSupported(Feature::ImportAttributes),
         TooDeep,
         OutOfMemory,
         TooLarge,
@@ -918,7 +918,7 @@ fn every_error_has_a_message() {
             assert_ne!(kind.message(), other.message(), "{kind:?} {other:?}");
         }
     }
-    const FEATURES: &[Feature] = &[Feature::Modules, Feature::With, Feature::AnnexB];
+    const FEATURES: &[Feature] = &[Feature::ImportAttributes, Feature::With, Feature::AnnexB];
     for (i, f) in FEATURES.iter().enumerate() {
         for g in FEATURES.iter().skip(i + 1) {
             assert_ne!(f.message(), g.message());
@@ -949,7 +949,7 @@ fn error_spans() {
     assert_eq!(span("import a from 'b';"), "a");
     assert_eq!(span("x = import a;"), "a");
     assert_eq!(err("x = import a;"), K::Unexpected);
-    assert_eq!(span("x = import('a');"), "import");
+    assert_eq!(span("x = import();"), ")");
     assert_eq!(err("x = import.meta;"), K::Unexpected);
     assert_eq!(err("import"), K::UnexpectedEnd);
     assert_eq!(span("export var a;"), "export");

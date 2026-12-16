@@ -254,6 +254,7 @@ opcodes! {
     AsyncDelegateResult = [Reg, Reg],
     /// Operand and result, kind of the incoming completion.
     Await = [Reg, Reg],
+    Import = [Reg],
     Return = [Reg],
     Throw = [Reg],
     /// The exception a handler caught.
@@ -383,6 +384,7 @@ impl CodeKind {
 /// One function's compiled code, installed in the heap as a hidden object
 /// no script reaches. It never changes once installed.
 pub struct Code {
+    pub(crate) referrer: Option<usize>,
     pub source: Option<td_alloc::BudgetShared<BudgetVec<u8>>>,
     pub span: crate::Span,
     pub ops: BudgetVec<u8>,

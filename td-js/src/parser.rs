@@ -472,6 +472,12 @@ pub(crate) enum Frame {
         start: u32,
         op: Prefix,
     },
+    ImportCall {
+        start: u32,
+    },
+    ImportOptions {
+        span: Span,
+    },
     SuffixPrimary {
         news_base: u32,
     },
@@ -682,6 +688,8 @@ impl Frame {
                 | Frame::Yield { .. }
                 | Frame::AssignRhs { .. }
                 | Frame::Prefix { .. }
+                | Frame::ImportCall { .. }
+                | Frame::ImportOptions { .. }
                 | Frame::Args { .. }
                 | Frame::Index { .. }
                 | Frame::Paren { .. }
@@ -1002,6 +1010,25 @@ impl Parser<'_, '_> {
                 self.done(Kind::Assign { op, target, value }, start)
             }
             Frame::Prefix { start, op } => self.resume_prefix(start, op, value),
+            Frame::ImportCall { start } => {
+                if is_punct(&self.peek(DIV)?, Punct::Comma) {
+                    self.bump();
+                    let next = self.peek(REGEXP)?;
+                    if !is_punct(&next, Punct::RParen) {
+                        self.push_frame(Frame::ImportOptions { span: next.span })?;
+                        return Ok(Step::Start(Want::Assign { no_in: false }));
+                    }
+                }
+                self.expect(Punct::RParen, DIV)?;
+                self.done(Kind::ImportCall(value), start)
+            }
+            Frame::ImportOptions { span } => {
+                if is_punct(&self.peek(DIV)?, Punct::Comma) {
+                    self.bump();
+                }
+                self.expect(Punct::RParen, DIV)?;
+                Err(Self::not_supported(Feature::ImportAttributes, span))
+            }
             Frame::SuffixPrimary { news_base } => self.suffix_loop(Suffix {
                 news_base,
                 node: value,
@@ -2357,7 +2384,16 @@ impl Parser<'_, '_> {
                                 return self.done(Kind::ImportMeta, t.span.start);
                             }
                             if is_punct(&next, Punct::LParen) {
-                                return Err(Self::not_supported(Feature::Modules, t.span));
+                                if matches!(self.s.frames.last(), Some(Frame::SuffixPrimary { news_base })
+                                    if self.s.news.len() > *news_base as usize)
+                                {
+                                    return Err(self.unexpected(&t));
+                                }
+                                self.bump();
+                                self.push_frame(Frame::ImportCall {
+                                    start: t.span.start,
+                                })?;
+                                return Ok(Step::Start(Want::Assign { no_in: false }));
                             }
                             return Err(self.unexpected(&next));
                         }

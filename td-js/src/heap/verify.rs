@@ -312,6 +312,9 @@ impl Heap {
                         done,
                         close,
                     } => promise(target) && !(done && close.is_some()),
+                    Reaction::Imported { target, namespace } => {
+                        promise(target) && matches!(class(namespace), Some(Class::ModuleNamespace))
+                    }
                     Reaction::Module(o) => matches!(class(o), Some(Class::ModuleWait { .. })),
                     Reaction::Await(o) => matches!(class(o), Some(Class::Continuation(..))),
                     Reaction::AsyncReturn(o) => matches!(

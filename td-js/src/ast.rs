@@ -267,6 +267,7 @@ pub enum Kind {
     Chain(NodeId),
     NewTarget,
     ImportMeta,
+    ImportCall(NodeId),
     Yield {
         value: Option<NodeId>,
         delegate: bool,

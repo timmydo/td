@@ -1240,6 +1240,10 @@ impl Emitter<'_> {
                 let b = self.node_ref(node)?;
                 self.load(b, atom.0, dst)?;
             }
+            Kind::ImportCall(argument) => {
+                self.add(W::Expr(argument, dst))?;
+                self.add_op(Op::Import, &[dst])?;
+            }
             Kind::ImportMeta => {
                 let a = ast
                     .module()

@@ -38,6 +38,8 @@ struct Export {
 }
 struct Unit {
     id: usize,
+    parent: Option<usize>,
+    rank: usize,
     low: usize,
     component: Option<usize>,
     asynchronous: bool,
@@ -46,7 +48,8 @@ struct Unit {
     promise: Option<ObjRef>,
     gate: Option<ObjRef>,
     deps: BudgetVec<usize>,
-    code: ObjRef,
+    code: Option<ObjRef>,
+    failure: Option<Value>,
     body: u32,
     names: ObjRef,
     namespace: ObjRef,
@@ -94,6 +97,12 @@ impl Link<'_> {
         if self.units.len() >= MAX_MODULES {
             return Err(e.throw(ErrorKind::Range, &[Piece::S("Too many modules")]));
         }
+        if self.host.allow_dynamic_import() {
+            self.spend(e, e.imports.cache.len())?;
+            if let Some(index) = e.imports.cache.iter().position(|c| c.id == id) {
+                return self.cached(e, id, index);
+            }
+        }
         let source = self
             .loader
             .source(id)
@@ -120,7 +129,7 @@ impl Link<'_> {
             Prepared::Program(p) => p,
             Prepared::EarlyError(message) => return Err(e.module_error(message)),
         };
-        let code = e.install_in(&program, self.roots)?;
+        let code = e.install_in(&program, self.roots, Some(id))?;
         let names = e.heap.alloc_class(None, Class::ModuleRecord)?;
         e.heap.local(self.roots, names.into())?;
         let namespace = e.heap.alloc_class(None, Class::ModuleNamespace)?;
@@ -128,8 +137,11 @@ impl Link<'_> {
         let b = e.heap.budget.try_clone().map_err(oom)?;
         let mut u = Unit {
             id,
-            code,
+            code: Some(code),
+            failure: None,
             body: program.module_body,
+            parent: None,
+            rank: 0,
             low: self.units.len(),
             component: None,
             asynchronous: program.top_level_await,
@@ -244,6 +256,92 @@ impl Link<'_> {
         Ok(at)
     }
 
+    // Recover the original cells, including indirect bindings, without
+    // invoking namespace getters or touching the temporal dead zone.
+    fn cached(&mut self, e: &mut Engine, id: usize, index: usize) -> X<usize> {
+        let hit = e.imports.cache.get(index).ok_or_else(fault)?;
+        if hit.aborted {
+            return Err(e.type_error("Module evaluation cancelled"));
+        }
+        let ns = e.heap.rooted(&hit.namespace)?.object().ok_or_else(fault)?;
+        let promise = hit
+            .completion
+            .as_ref()
+            .map(|p| e.heap.rooted(p))
+            .transpose()?
+            .and_then(Value::object);
+        let failure = hit.failure.as_ref().map(|p| e.heap.rooted(p)).transpose()?;
+        let count = hit.ambiguous.len();
+        let b = e.heap.budget.try_clone().map_err(oom)?;
+        let mut keys = BudgetVec::new(&b).map_err(oom)?;
+        e.heap.own_keys(ns, &mut keys)?;
+        let mut exports = BudgetVec::new(&b).map_err(oom)?;
+        for n in 0..count {
+            self.spend(e, 1)?;
+            let root = e
+                .imports
+                .cache
+                .get(index)
+                .and_then(|c| c.ambiguous.get(n))
+                .ok_or_else(fault)?;
+            let name = e.heap.rooted(root)?.string().ok_or_else(fault)?;
+            push_link(
+                e,
+                &mut exports,
+                Export {
+                    name,
+                    from: None,
+                    target: Some(Target::Ambiguous),
+                    explicit: false,
+                },
+            )?;
+        }
+        for &key in keys.iter() {
+            let PropertyKey::String(name) = key else {
+                continue;
+            };
+            self.spend(e, 1)?;
+            let (v, _) = e.heap.get_own(ns, key)?.ok_or_else(fault)?;
+            let target = match e.module_binding(v)? {
+                Some((names, k)) => Target::Binding(names, k),
+                None => Target::Namespace(v.object().ok_or_else(fault)?),
+            };
+            e.heap.retry(|_| {
+                Ok(exports.try_push(Export {
+                    name,
+                    from: None,
+                    target: Some(target),
+                    explicit: true,
+                })?)
+            })?;
+        }
+        let at = self.units.len();
+        let unit = Unit {
+            id,
+            code: None,
+            failure,
+            body: 0,
+            parent: None,
+            rank: 0,
+            low: at,
+            component: None,
+            asynchronous: promise.is_some(),
+            promise,
+            gate: None,
+            names: ns,
+            namespace: ns,
+            exports,
+            imports: BudgetVec::new(&b).map_err(oom)?,
+            stars: BudgetVec::new(&b).map_err(oom)?,
+            deps: BudgetVec::new(&b).map_err(oom)?,
+            wait: BudgetVec::new(&b).map_err(oom)?,
+            prior: BudgetVec::new(&b).map_err(oom)?,
+        };
+        e.heap.retry(|_| Ok(self.units.try_reserve(1)?))?;
+        self.units.push_within_capacity(unit).map_err(|_| fault())?;
+        Ok(at)
+    }
+
     // Iterative depth-first traversal, one body per module identity.
     fn visit(&mut self, e: &mut Engine, id: usize) -> X<BudgetVec<usize>> {
         let mut stack = BudgetVec::new(self.units.budget()).map_err(oom)?;
@@ -261,7 +359,9 @@ impl Link<'_> {
                         unit.low = unit.low.min(child);
                     }
                 } else {
+                    let parent = self.unit(at)?.id;
                     let child = self.load(e, id)?;
+                    self.units.get_mut(child).ok_or_else(fault)?.parent = Some(parent);
                     push_link(e, &mut active, child)?;
                     push_link(e, &mut stack, (child, 0))?;
                 }
@@ -428,6 +528,9 @@ impl Link<'_> {
         let label = e.heap.alloc_str("Module")?;
         e.heap.local(self.roots, label.into())?;
         for i in 0..self.units.len() {
+            if self.unit(i)?.code.is_none() {
+                continue;
+            }
             for j in 0..self.unit(i)?.imports.len() {
                 let imp = *self.unit(i)?.imports.get(j).ok_or_else(fault)?;
                 let target = self.lookup(e, imp.id, imp.name)?;
@@ -470,9 +573,32 @@ impl Link<'_> {
         let order = self.visit(e, id)?;
         self.resolve(e)?;
         self.bind_all(e)?;
+        let retain = self.host.allow_dynamic_import();
+        if retain {
+            let fresh = self.units.iter().filter(|u| u.code.is_some()).count();
+            if e.imports.cache.len().saturating_add(fresh) > MAX_MODULES {
+                return Err(e.throw(ErrorKind::Range, &[Piece::S("Too many loaded modules")]));
+            }
+            e.heap.retry(|_| Ok(e.imports.cache.try_reserve(fresh)?))?;
+        }
+        // A previous evaluation error is observed at this dependency's
+        // place in postorder, only after the whole graph has linked.
+        let mut barrier = None;
+        let mut stop = order.len();
+        for (rank, &i) in order.iter().enumerate() {
+            let u = self.units.get_mut(i).ok_or_else(fault)?;
+            u.rank = rank;
+            if let Some(reason) = u.failure.filter(|_| barrier.is_none()) {
+                barrier = Some((rank, u.parent, reason));
+                stop = rank;
+            }
+        }
         // An async parent waits only for dependencies visited before
         // it in postorder. A back edge must not await its own cycle.
         for &i in order.iter() {
+            if self.unit(i)?.code.is_none() {
+                continue;
+            }
             for n in 0..self.unit(i)?.deps.len() {
                 let dep = *self.unit(i)?.deps.get(n).ok_or_else(fault)?;
                 let child = self.find(e, dep)?.ok_or_else(fault)?;
@@ -508,8 +634,12 @@ impl Link<'_> {
         // Stack bodies in reverse evaluation order. Run only their
         // declaration prologues, including hoisted functions, now.
         for (rank, &i) in order.iter().enumerate().rev() {
+            let cycle_end = self.unit(self.unit(i)?.component.ok_or_else(fault)?)?.rank;
             let unit = self.units.get_mut(i).ok_or_else(fault)?;
             let (code, names, end) = (unit.code, unit.names, unit.body);
+            let Some(code) = code else {
+                continue;
+            };
             e.push_script(code)?;
             let env = e.heap.alloc_env(None, 0)?;
             let record = e.heap.env_mut(env)?;
@@ -540,7 +670,10 @@ impl Link<'_> {
             if e.frame()?.pc != end {
                 return Err(fault());
             }
-            if !unit.wait.is_empty() {
+            if rank >= stop {
+                e.heap.frames.pop();
+                e.trunc(base);
+            } else if !unit.wait.is_empty() {
                 let promise = unit.promise.ok_or_else(fault)?;
                 let owner = e.heap.alloc_class(
                     None,
@@ -565,13 +698,12 @@ impl Link<'_> {
                 let root = e.heap.root(gate.into())?;
                 e.heap.retry(|_| Ok(e.module_gates.try_reserve(1)?))?;
                 e.module_gates
-                    .push_within_capacity((rank, root))
+                    .push_within_capacity((cycle_end, root))
                     .map_err(|_| fault())?;
                 e.heap.frames.pop();
                 e.trunc(base);
             }
         }
-        e.module_gates.reverse();
         for &i in order.iter() {
             let unit = self.unit(i)?;
             if let Some(gate) = unit.gate {
@@ -580,6 +712,47 @@ impl Link<'_> {
                 }
             }
         }
+        if retain {
+            e.imports.start = Some(e.imports.cache.len());
+            for unit in self.units.iter().filter(|u| u.code.is_some()) {
+                let rank = unit.rank;
+                let end = self.unit(unit.component.ok_or_else(fault)?)?.rank;
+                let ambiguous = BudgetVec::new(&e.heap.budget).map_err(oom)?;
+                let namespace = e.heap.root(unit.namespace.into())?;
+                let completion = self
+                    .unit(unit.component.ok_or_else(fault)?)?
+                    .promise
+                    .map(|p| e.heap.root(p.into()))
+                    .transpose()?;
+                e.imports
+                    .cache
+                    .push_within_capacity(super::imports::Cached {
+                        id: unit.id,
+                        rank,
+                        end,
+                        ambiguous,
+                        aborted: false,
+                        parent: unit.parent,
+                        namespace,
+                        completion,
+                        failure: None,
+                    })
+                    .map_err(|_| fault())?;
+                // Publish the record before polling. Cancellation can
+                // then unroot every name copied so far.
+                for x in unit.exports.iter() {
+                    e.charge(self.host, 1)?;
+                    if x.target == Some(Target::Ambiguous) {
+                        let root = e.heap.root(x.name.into())?;
+                        let names = &mut e.imports.cache.last_mut().ok_or_else(fault)?.ambiguous;
+                        e.heap.retry(|_| Ok(names.try_reserve(1)?))?;
+                        names.push_within_capacity(root).map_err(|_| fault())?;
+                    }
+                }
+            }
+            e.imports.entry = Some(self.unit(0)?.namespace);
+        }
+        e.imports.barrier = barrier;
         if let Some(promise) = self.unit(0)?.promise {
             e.module_result = Some(e.heap.root(promise.into())?);
         }
@@ -589,17 +762,21 @@ impl Link<'_> {
 
 impl Engine {
     pub(super) fn release_gates(&mut self, stop: usize) -> Result<(), Termination> {
-        while self
-            .module_gates
-            .last()
-            .is_some_and(|(rank, _)| stop == usize::MAX || *rank >= stop)
-        {
-            let (rank, root) = self.module_gates.pop().ok_or(Fault::Corrupt)?;
-            let value = self.heap.rooted(&root)?;
-            self.heap.unroot(root)?;
-            if rank >= stop {
-                self.abort_module(value.object().ok_or(Fault::Corrupt)?)
-                    .map_err(|_| Termination::Fault(Fault::Corrupt))?;
+        // A failing cycle can include parked bodies at earlier ranks.
+        // Retain all roots through the checkpoint for cancellation.
+        if stop != usize::MAX {
+            for i in 0..self.module_gates.len() {
+                let (end, root) = self.module_gates.get(i).ok_or(Fault::Corrupt)?;
+                if *end >= stop {
+                    let gate = self.heap.rooted(root)?.object().ok_or(Fault::Corrupt)?;
+                    self.abort_module(gate)
+                        .map_err(|_| Termination::Fault(Fault::Corrupt))?;
+                }
+            }
+        }
+        if stop == 0 || stop == usize::MAX {
+            while let Some((_, root)) = self.module_gates.pop() {
+                self.heap.unroot(root)?;
             }
         }
         Ok(())
@@ -782,7 +959,18 @@ impl Engine {
             return Ok((self.finish(Err(Abrupt::Term(t)))?, true));
         }
         match result {
-            Err(err) => Ok((self.finish(Err(err))?, true)),
+            Err(err) => {
+                let outcome = self.finish(Err(err))?;
+                if self.imports.target.is_some() {
+                    return Ok((self.import_jobs(host, outcome)?, true));
+                }
+                Ok((outcome, true))
+            }
+            Ok(()) if self.heap.frames.is_empty() => {
+                let completed = self.after_modules(Value::UNDEFINED);
+                let outcome = self.finish(completed)?;
+                Ok((self.import_jobs(host, outcome)?, false))
+            }
             Ok(()) => {
                 self.running = true;
                 Ok((self.run_slice(host)?, false))

@@ -382,3 +382,255 @@ fn cancelling_during_jobs_after_throw_drops_earlier_waiters() {
     );
     assert!(h.out.is_empty());
 }
+
+#[test]
+fn import_requests_are_host_tasks() {
+    let mut h = TestHost {
+        imports: true,
+        ..Default::default()
+    };
+    let graph = Graph(&[
+        ("main", "print('main');import('lib').then(m=>print(m.x));"),
+        ("lib", "print('lib');export let x=await 42;"),
+        ("other", "export {x} from 'lib'"),
+    ]);
+    let (_, mut e) = engine(Opts {
+        stress: true,
+        verify: true,
+        ..Default::default()
+    });
+    assert_eq!(e.run_module(&mut h, &graph, 0, 10000), Ok(Outcome::Normal));
+    assert_eq!(h.out, "main\n");
+    let (from, s) = e.pending_import().unwrap().unwrap();
+    assert_eq!(from, Some(0));
+    assert!(s.units().eq("lib".encode_utf16()));
+    assert_eq!(
+        e.run_import(&mut h, &graph, Some(1), 10000),
+        Ok(Outcome::Normal)
+    );
+    assert_eq!(h.out, "main\nlib\n42\n");
+    let code = br#"import('lib').then(m=>print(m.x));
+        import('other').then(m=>print(m.x));
+        import('missing').catch(e=>print(e instanceof TypeError));
+        import({toString(){throw 7}}).catch(print);"#;
+    assert_eq!(e.run_script(&mut h, code, 10000), Ok(Outcome::Normal));
+    for id in [Some(1), Some(2), None] {
+        assert_eq!(e.run_import(&mut h, &graph, id, 10000), Ok(Outcome::Normal));
+    }
+    assert!(e.pending_import().unwrap().is_none());
+    assert_eq!(h.out, "main\nlib\n42\n7\n42\n42\ntrue\n");
+}
+
+#[test]
+fn denied_and_failed_imports_settle_once() {
+    let (_, mut e) = engine(Opts {
+        stress: true,
+        verify: true,
+        ..Opts::default()
+    });
+    let mut h = TestHost::default();
+    let script = b"import('a').catch(e=>print(e instanceof TypeError));";
+    assert_eq!(e.run_script(&mut h, script, 10000), Ok(Outcome::Normal));
+    assert_eq!(h.out, "true\n");
+    assert!(e.pending_import().unwrap().is_none());
+    h.imports = true;
+    let graph = Graph(&[
+        ("broken", "print('broken'); throw 17"),
+        ("missing", "import 'absent';"),
+        ("badSyntax", "export class"),
+        ("async", "print('async');await 1;throw 23"),
+    ]);
+    for id in [0, 0, 1, 2, 3, 3] {
+        let script = b"import('m').catch(e=>print(e instanceof SyntaxError ? 'syntax' : e))";
+        assert_eq!(e.run_script(&mut h, script, 10000), Ok(Outcome::Normal));
+        let mut out = e.run_import(&mut h, &graph, Some(id), 1).unwrap();
+        while out == Outcome::Suspended {
+            out = e.resume(&mut h, 1).unwrap();
+        }
+        assert_eq!(out, Outcome::Normal);
+    }
+    assert_eq!(
+        h.out,
+        "true\nbroken\n17\n17\nsyntax\nsyntax\nasync\n23\n23\n"
+    );
+}
+
+#[test]
+fn importing_from_an_exported_function_uses_its_defining_url() {
+    let mut h = TestHost {
+        imports: true,
+        ..Default::default()
+    };
+    let graph = Graph(&[
+        ("main", "import {load} from 'lib';globalThis.load=load"),
+        ("lib", "export function load(){return import('later')}"),
+        ("later", "export const x = 8;"),
+    ]);
+    let (_, mut e) = engine(Opts::default());
+    assert_eq!(e.run_module(&mut h, &graph, 0, 10000), Ok(Outcome::Normal));
+    assert_eq!(
+        e.run_script(&mut h, b"load().then(m=>print(m.x))", 10000),
+        Ok(Outcome::Normal)
+    );
+    assert_eq!(e.pending_import().unwrap().unwrap().0, Some(1));
+    assert_eq!(
+        e.run_import(&mut h, &graph, Some(2), 10000),
+        Ok(Outcome::Normal)
+    );
+    assert_eq!(h.out, "8\n");
+}
+
+#[test]
+fn cached_failures_and_ambiguous_stars() {
+    let graph = Graph(&[
+        ("bad", "throw 7"),
+        ("link", "import {x} from 'bad'"),
+        ("effect", "print(1)"),
+        ("ordered", "import 'effect';import 'bad';print(2)"),
+        ("a", "import 'b';throw 9"),
+        ("b", "import 'a'"),
+        ("amb", "export * from 'x';export * from 'y'"),
+        ("x", "export let k=2"),
+        ("y", "export let k=3"),
+        ("third", "export * from 'amb';export * from 'x'"),
+        ("missing", "import {k} from 'third'"),
+    ]);
+    let (_, mut e) = engine(Opts {
+        stress: true,
+        verify: true,
+        ..Default::default()
+    });
+    let mut h = TestHost {
+        imports: true,
+        ..Default::default()
+    };
+    for id in [0, 1, 3, 3, 4, 5, 6, 10] {
+        assert_eq!(
+            e.run_script(
+                &mut h,
+                b"import('m').catch(e=>print(e instanceof SyntaxError ? 'syntax' : e))",
+                10000
+            ),
+            Ok(Outcome::Normal)
+        );
+        assert_eq!(
+            e.run_import(&mut h, &graph, Some(id), 10000),
+            Ok(Outcome::Normal)
+        );
+    }
+    assert_eq!(h.out, "7\nsyntax\n1\n7\n7\n9\n9\nsyntax\n");
+}
+
+#[test]
+fn cancelled_import_owns_only_its_new_requests() {
+    for asynchronous in [false, true] {
+        let graph = Graph(&[
+            ("child", "print('child')"),
+            (
+                "main",
+                if asynchronous {
+                    "import 'child';await 1;print('cancel');while(true){}"
+                } else {
+                    "import 'child';import('discard');print('cancel');while(true){}"
+                },
+            ),
+        ]);
+        let (_, mut e) = engine(Opts::default());
+        let mut h = TestHost {
+            imports: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            e.run_script(
+                &mut h,
+                b"import('main');import('child').then(()=>print('ok'))",
+                10000
+            ),
+            Ok(Outcome::Normal)
+        );
+        h.cancel_after_lines = Some(2);
+        assert_eq!(
+            e.run_import(&mut h, &graph, Some(1), 100000),
+            Err(Termination::Cancelled)
+        );
+        h.cancel_after_lines = None;
+        h.cancel = false;
+        assert!(e.pending_import().unwrap().is_some());
+        assert_eq!(
+            e.run_import(&mut h, &graph, Some(0), 10000),
+            Ok(Outcome::Normal)
+        );
+        assert!(e.pending_import().unwrap().is_none());
+        assert_eq!(
+            e.run_script(&mut h, b"import('main').catch(()=>print('failed'))", 10000),
+            Ok(Outcome::Normal)
+        );
+        assert_eq!(
+            e.run_import(&mut h, &graph, Some(1), 10000),
+            Ok(Outcome::Normal)
+        );
+        assert_eq!(h.out, "child\ncancel\nok\nfailed\n");
+    }
+}
+
+#[test]
+fn module_capacity_precedes_arming_cached_dependencies() {
+    let mut sources = vec![("unused", ""); 1025];
+    sources[0] = ("async", "await 1");
+    sources[1024] = ("extra", "import 'async';print('ran')");
+    let graph = Graph(&sources);
+    let (_, mut e) = engine(Opts::default());
+    let mut h = TestHost {
+        imports: true,
+        ..Default::default()
+    };
+    for id in 0..1024 {
+        assert_eq!(e.run_module(&mut h, &graph, id, 10000), Ok(Outcome::Normal));
+    }
+    assert_eq!(
+        e.run_script(
+            &mut h,
+            b"import('extra').catch(e=>print(e instanceof RangeError))",
+            10000
+        ),
+        Ok(Outcome::Normal)
+    );
+    assert_eq!(
+        e.run_import(&mut h, &graph, Some(1024), 10000),
+        Ok(Outcome::Normal)
+    );
+    assert_eq!(h.out, "true\n");
+}
+
+#[test]
+fn failed_cycle_aborts_earlier_waiters_and_keeps_original_throw() {
+    for cached in [false, true] {
+        let graph = Graph(&[
+            ("slow", "await new Promise(r=>globalThis.finish=r)"),
+            ("entry", "import 'a';import 'bad';print('entry')"),
+            ("a", "import 'slow';import 'entry';print('a')"),
+            ("bad", "throw 9"),
+        ]);
+        let (_, mut e) = engine(Opts::default());
+        let mut h = TestHost {
+            imports: true,
+            ..Default::default()
+        };
+        assert_eq!(e.run_module(&mut h, &graph, 0, 10000), Ok(Outcome::Normal));
+        if cached {
+            assert_eq!(e.run_module(&mut h, &graph, 3, 10000), Ok(Outcome::Threw));
+        }
+        for entry in [1, 1, 2] {
+            assert_eq!(
+                e.run_module(&mut h, &graph, entry, 10000),
+                Ok(Outcome::Threw)
+            );
+            assert_eq!(e.result().unwrap().as_number(), Some(9.0));
+        }
+        assert_eq!(
+            e.run_script(&mut h, b"finish()", 10000),
+            Ok(Outcome::Normal)
+        );
+        assert!(h.out.is_empty());
+    }
+}

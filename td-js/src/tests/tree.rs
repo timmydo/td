@@ -184,6 +184,7 @@ pub(crate) fn dump(p: &Parsed, id: NodeId) -> String {
         | Kind::Private(_)
         | Kind::Super => source(p, node.span).to_string(),
         Kind::ImportMeta => "import.meta".into(),
+        Kind::ImportCall(e) => format!("(import {})", dump(p, e)),
         Kind::This => "this".into(),
         Kind::Null => "null".into(),
         Kind::Boolean(b) => b.to_string(),
@@ -592,6 +593,11 @@ fn expr(p: &Parsed, id: NodeId, out: &mut String) {
             expr(p, argument, out);
         }
         Kind::ImportMeta => out.push_str("import.meta"),
+        Kind::ImportCall(e) => {
+            out.push_str("import(");
+            expr(p, e, out);
+            out.push(')');
+        }
         Kind::This => out.push_str("this"),
         Kind::Null => out.push_str("null"),
         Kind::Boolean(b) => out.push_str(if b { "true" } else { "false" }),
@@ -962,7 +968,7 @@ pub(crate) fn same(a: &Parsed, x: NodeId, b: &Parsed, y: NodeId) -> bool {
                 delegate: e,
             },
         ) => d == e && opts(x, y),
-        (K::Await(x), K::Await(y)) => same(a, x, b, y),
+        (K::ImportCall(x), K::ImportCall(y)) | (K::Await(x), K::Await(y)) => same(a, x, b, y),
         (K::Return(x), K::Return(y)) => opts(x, y),
         (
             K::Try {

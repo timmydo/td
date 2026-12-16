@@ -34,7 +34,9 @@ script. Parse negatives never execute. Runtime negatives require a
 matching exception prototype. Modules resolve relative fixture names
 only inside the verified corpus, reusing the same identity for the
 entry and any self-import. Resolution negatives require a matching
-error during linking, before executing a module body.
+error during linking, before executing a module body. Dynamic imports
+use the same resolver. Each reply is a separate host task, limited to
+1024 tasks per mode and the original host deadline.
 The syntax and compilation precheck
 and the executing realm get separate 64 MiB budgets. The script gets
 one million fuel units. The host deadline bounds work even during

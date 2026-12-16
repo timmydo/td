@@ -294,7 +294,8 @@ or linking.
 `Engine::run_module` takes a closed graph from a synchronous
 `ModuleLoader`. The embedding supplies already admitted bytes, a URL
 for `import.meta` where available and stable identities. It owns
-resolution, fetching and policy. A graph lives for one entry run.
+resolution, fetching and policy. Without dynamic import permission
+a graph lives for one entry run.
 Traversal compiles each identity once with an explicit stack. Named
 and star exports converge to direct bindings, with explicit exports
 taking precedence. Missing and ambiguous imports fail before any
@@ -308,7 +309,28 @@ temporal dead zone. Import cells refer to the exporting record and
 name. Namespace objects expose these cells as live properties in
 UTF-16 order, reject assignment and allow only compatible
 definitions. Bodies run in depth-first postorder as a resumable
-task. Dynamic import is still to come.
+task.
+
+`import(specifier)` evaluates its argument, converts it to a string
+and returns a promise. Conversion errors and denied requests reject
+the promise. A host must explicitly enable dynamic imports and
+service the bounded queue. After a task it reads `pending_import`,
+resolves the specifier relative to its referring module (or the
+script base), and calls `run_import` with an admitted identity and
+loader or a refusal. Each reply starts another resumable task. The
+engine never performs I/O. Import attributes remain unsupported.
+
+An opting-in host supplies stable module identities for the realm.
+At most 1024 pending imports and 1024 linked modules are retained,
+all charged to the same budget. Repeated imports share namespace
+identity, live binding cells and evaluation outcomes. Internal jobs
+adopt an asynchronous graph's completion before resolving a dynamic
+import to its namespace.
+A cached throw takes effect at its place in the evaluation order,
+after linking. Cancellation drops requests made in that task and
+leaves earlier requests queued. Completed dependencies keep their
+identities. A cancelled evaluation cannot restart or supply a
+namespace to another importer, which receives a TypeError.
 
 A module with top-level await, or one waiting on an asynchronous
 dependency, has a result promise. The traversal records strongly
@@ -323,7 +345,7 @@ or throws the rejection at the job checkpoint. An entry waiting on
 a future task instead returns its promise.
 
 To come, each with the stage that parses it, refused until then as
-"not supported yet" with its span (`Feature`): `import()`, the
+"not supported yet" with its span (`Feature`): import attributes, the
 `with` statement in sloppy code and Annex B's
 syntax: function declarations
 labelled or as an `if` statement's branch, duplicate function
@@ -1353,8 +1375,9 @@ refuses every later task; after a deadline or a cancel it runs the
 next, dropping jobs still queued for the terminated task. The engine
 drains promise jobs before reporting the script's completion. An
 exception escaping a job leaves that completion unchanged. There is
-no host notification of unhandled rejections yet. The synchronous
-module loader accepts a graph gathered by the host before execution.
+no host notification of unhandled rejections yet. The loader
+accepts a graph gathered by the host before execution. The optional
+dynamic import queue admits later graphs at task boundaries.
 
 A host may retain a completed task's plain function or arrow as a
 `Callback` and invoke it as a new task. It is rooted on its own heap

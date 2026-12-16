@@ -19,6 +19,7 @@ pub use bindings::{Argument, Binding, BindingError, Callback, Reply};
 mod builtins;
 mod classes;
 mod generators;
+mod imports;
 pub(crate) use generators::Continuation;
 mod modules;
 pub use modules::ModuleLoader;
@@ -73,6 +74,10 @@ pub const FUEL_BACK_EDGE: i64 = 4;
 /// What td-js asks of its host (td-js/DESIGN.md, "The host"). The host task
 /// queues and module loading join with the stages that need them.
 pub trait Host {
+    /// Opt in to servicing queued import requests at task boundaries.
+    fn allow_dynamic_import(&self) -> bool {
+        false
+    }
     /// Only reachable through Argument::Binding.
     fn binding(&mut self, _call: &mut Binding<'_>) -> Result<Reply<'_>, BindingError> {
         Err(BindingError::Type("Host binding unavailable"))
@@ -444,6 +449,7 @@ pub struct Engine {
     result: Rooted,
     module_result: Option<Rooted>,
     module_gates: BudgetVec<(usize, Rooted)>,
+    imports: imports::Imports,
     ast: Ast,
     scratch: Scratch,
     options: EngineOptions,
@@ -492,6 +498,7 @@ impl Engine {
             result,
             module_result: None,
             module_gates: BudgetVec::new(budget).map_err(oom)?,
+            imports: imports::Imports::new(budget)?,
             ast,
             scratch,
             options,
@@ -738,13 +745,12 @@ impl Engine {
 
     fn run_slice(&mut self, host: &mut dyn Host) -> Result<Outcome, Termination> {
         if self.draining.is_none() {
-            let r = self.execute(host, 0);
+            let r = self.execute(host, 0).and_then(|v| self.after_modules(v));
             let outcome = self.finish(r)?;
             if outcome == Outcome::Suspended {
                 return Ok(outcome);
             }
-            self.draining = Some(outcome);
-            self.running = true;
+            self.begin_jobs(host, outcome)?;
         }
         match self.drain_jobs(host) {
             Ok(()) => {
@@ -754,6 +760,7 @@ impl Engine {
                     .take()
                     .ok_or(Termination::Fault(Fault::Corrupt))?;
                 self.release_gates(usize::MAX)?;
+                self.imports.commit_requests();
                 self.module_outcome(outcome)
             }
             Err(e) => self.finish(Err(e)),
@@ -798,6 +805,7 @@ impl Engine {
     /// Discard work from a cancelled or expired task before reusing the engine.
     fn abort_task(&mut self) -> Result<(), Termination> {
         self.release_gates(0)?;
+        self.abort_imports()?;
         if let Some(root) = self.module_result.take() {
             self.heap.unroot(root)?;
         }
@@ -822,7 +830,11 @@ impl Engine {
     fn install(&mut self, program: Program) -> X<()> {
         let scope = self.heap.open_scope()?;
         let r = self
-            .install_in(&program, &scope)
+            .install_in(
+                &program,
+                &scope,
+                self.heap.frames.last().and_then(|f| f.code.referrer),
+            )
             .and_then(|code| self.push_script(code));
         let closed = self.heap.close_scope(&scope);
         r?;
@@ -830,7 +842,12 @@ impl Engine {
     }
 
     /// Makes each unit's code a heap object, inner functions first.
-    fn install_in(&mut self, program: &Program, scope: &crate::heap::Scope) -> X<ObjRef> {
+    fn install_in(
+        &mut self,
+        program: &Program,
+        scope: &crate::heap::Scope,
+        referrer: Option<usize>,
+    ) -> X<ObjRef> {
         let n = program.units.len();
         let mut refs: BudgetVec<Option<ObjRef>> = self
             .heap
@@ -864,10 +881,10 @@ impl Engine {
             self.heap.local(scope, name)?;
             // Building the code changes nothing in the heap: a refusal
             // collects and builds it again once.
-            let shared = match self.make_code(program, i, &refs, &values, name) {
+            let shared = match self.make_code(program, i, &refs, &values, name, referrer) {
                 Err(Abrupt::Term(Termination::OutOfMemory)) => {
                     self.heap.collect()?;
-                    self.make_code(program, i, &refs, &values, name)?
+                    self.make_code(program, i, &refs, &values, name, referrer)?
                 }
                 done => done?,
             };
@@ -886,6 +903,7 @@ impl Engine {
         refs: &BudgetVec<Option<ObjRef>>,
         values: &BudgetVec<Value>,
         name: Value,
+        referrer: Option<usize>,
     ) -> X<BudgetShared<Code>> {
         let unit = program.units.get(i).ok_or_else(fault)?;
         let budget = &self.heap.budget;
@@ -905,6 +923,7 @@ impl Engine {
             .try_extend_from_slice(&unit.handlers)
             .map_err(oom)?;
         let code = Code {
+            referrer,
             span: unit.span,
             source: program
                 .source
@@ -1272,6 +1291,7 @@ impl Engine {
                     .reg(self.frame()?.base, crate::bytecode::REG_CALLEE)?
                     .as_number()
                     .ok_or_else(fault)? as usize;
+                self.failed_graph(rank, self.frame()?.code.referrer)?;
                 self.release_gates(rank)?;
                 return Err(Abrupt::Throw);
             }
@@ -2070,6 +2090,7 @@ impl Engine {
             | Op::New
             | Op::RestProps
             | Op::CopyProps
+            | Op::Import
             | Op::Await
             | Op::GeneratorStart
             | Op::Yield
@@ -2531,6 +2552,11 @@ impl Engine {
                     .copied()
                     .ok_or_else(fault)?;
                 self.make_closure(base, a(0)?, child)?;
+            }
+            Op::Import => {
+                let specifier = self.reg(base, a(0)?)?;
+                let promise = self.request_import(host, code.referrer, specifier)?;
+                self.set_reg(base, a(0)?, promise.into())?;
             }
             Op::Await => {
                 let value = self.reg(base, a(0)?)?;

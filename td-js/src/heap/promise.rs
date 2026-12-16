@@ -8,6 +8,10 @@ use crate::value::{ObjRef, Value};
 pub(crate) enum Reaction {
     Await(ObjRef),
     Module(ObjRef),
+    Imported {
+        target: ObjRef,
+        namespace: ObjRef,
+    },
     AsyncFromSync {
         target: ObjRef,
         done: bool,
@@ -93,6 +97,9 @@ impl Record {
                 next,
             } => {
                 let [a, b, c, d] = match reaction {
+                    Reaction::Imported { target, namespace } => {
+                        [target.into(), namespace.into(), u, u]
+                    }
                     Reaction::AsyncFromSync { target, close, .. } => {
                         [target.into(), obj(close), u, u]
                     }

@@ -68,6 +68,13 @@ impl Engine {
     // allocation. The promise stays pending. Only follow results whose
     // sole producer we are discarding, never a user-supplied capability.
     pub(crate) fn abandon_promise(&mut self, p: ObjRef) -> X<()> {
+        for c in self.imports.cache.iter_mut() {
+            if let Some(root) = &c.completion {
+                if self.heap.rooted(root)?.object() == Some(p) {
+                    c.aborted = true;
+                }
+            }
+        }
         if let Record::Pending {
             first: Some(first),
             last: Some(last),
@@ -82,7 +89,9 @@ impl Engine {
     fn abandon_output(&mut self, reaction: Reaction) -> X<()> {
         match reaction {
             Reaction::Module(wait) => self.abort_module(wait)?,
-            Reaction::AsyncFromSync { target, .. } => self.abandon_promise(target)?,
+            Reaction::Imported { target, .. } | Reaction::AsyncFromSync { target, .. } => {
+                self.abandon_promise(target)?
+            }
             Reaction::Then {
                 intrinsic,
                 yes,
@@ -176,6 +185,17 @@ impl Engine {
                         return Err(fault());
                     };
                     e.complete_requests(h, owner, Some((value, rejected)))
+                }),
+                Reaction::Imported { target, namespace } => self.rooted(|e| {
+                    e.tpush(job.into())?;
+                    let Record::Settled { value, rejected } = e.promise_record(promise)? else {
+                        return Err(fault());
+                    };
+                    if rejected {
+                        e.reject_promise(h, target, value)
+                    } else {
+                        e.resolve_promise(h, target, namespace.into())
+                    }
                 }),
                 Reaction::Module(wait) => {
                     let Record::Settled { value, rejected } = self.promise_record(promise)? else {

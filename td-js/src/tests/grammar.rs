@@ -174,7 +174,15 @@ fn member_call_and_new() {
     assert_eq!(err("a.1"), K::Unexpected);
     assert_eq!(err("a."), K::UnexpectedEnd);
     assert_eq!(err("super.a"), K::Unexpected);
-    assert_eq!(err("import('a')"), K::NotSupported(Feature::Modules));
+    assert_eq!(expr("import(a)"), "(import a)");
+    assert_eq!(expr("import(a,)"), "(import a)");
+    for src in ["import()", "import(...xs)", "new import(x)", "import?.(x)"] {
+        assert_eq!(err(src), K::Unexpected, "{src}");
+    }
+    assert_eq!(
+        err("import('a', {})"),
+        K::NotSupported(Feature::ImportAttributes)
+    );
     assert_eq!(err("import.meta"), K::Unexpected);
 }
 

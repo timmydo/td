@@ -148,8 +148,8 @@ impl<'a> Meta<'a> {
     }
 }
 
-fn negative(e: &Engine, error: &str) -> bool {
-    let Some(obj) = e.result().unwrap().object() else {
+fn negative(e: &Engine, error: &str, reason: crate::Value) -> bool {
+    let Some(obj) = reason.object() else {
         return false;
     };
     let proto = e.heap().proto(obj).unwrap();
@@ -301,6 +301,7 @@ fn execute(
     e.install_test262().unwrap();
     let mut host = TestHost {
         deadline: Some(2048),
+        imports: true,
         ..TestHost::default()
     };
     if !meta.has("raw") {
@@ -316,12 +317,12 @@ fn execute(
             }
         }
     }
-    let (out, link_error) = if module {
-        let loader = Corpus {
-            files,
-            names: std::cell::RefCell::new(vec![name]),
-            entry: script.as_bytes(),
-        };
+    let loader = Corpus {
+        files,
+        names: std::cell::RefCell::new(vec![name]),
+        entry: script.as_bytes(),
+    };
+    let (mut out, link_error) = if module {
         e.run_graph(&mut host, &loader, 0, 1_000_000)?
     } else {
         (
@@ -329,6 +330,47 @@ fn execute(
             false,
         )
     };
+    let entry = if module && out == Outcome::Normal && e.result()?.object().is_some() {
+        Some(e.heap.root(e.result()?)?)
+    } else {
+        None
+    };
+    for _ in 0..1024 {
+        if out != Outcome::Normal {
+            break;
+        }
+        let Some((from, spec)) = e.pending_import()? else {
+            break;
+        };
+        let id = crate::ModuleLoader::resolve(
+            &loader,
+            from.unwrap_or(0),
+            &spec.units().collect::<Vec<_>>(),
+        );
+        out = e.run_import(&mut host, &loader, id, 1_000_000)?;
+    }
+    if out == Outcome::Normal && e.pending_import()?.is_some() {
+        return Ok('L');
+    }
+    let mut reason = e.result()?;
+    if let Some(root) = entry {
+        if out == Outcome::Normal {
+            let obj = e.heap.rooted(&root)?.object().unwrap();
+            match e.heap.class(obj)? {
+                crate::heap::object::Class::Promise(crate::heap::promise::Record::Settled {
+                    value,
+                    rejected: true,
+                }) => {
+                    reason = *value;
+                    out = Outcome::Threw;
+                }
+                crate::heap::object::Class::Promise(crate::heap::promise::Record::Pending {
+                    ..
+                }) => return Ok('A'),
+                _ => {}
+            }
+        }
+    }
     let expected_phase = if link_error { "resolution" } else { "runtime" };
     Ok(match out {
         Outcome::Normal if !meta.phase.is_empty() => 'F',
@@ -345,7 +387,7 @@ fn execute(
             'A'
         }
         Outcome::Normal => 'P',
-        Outcome::Threw if meta.phase == expected_phase && negative(&e, meta.error) => 'P',
+        Outcome::Threw if meta.phase == expected_phase && negative(&e, meta.error, reason) => 'P',
         Outcome::Threw => 'F',
         Outcome::Suspended => 'L',
     })

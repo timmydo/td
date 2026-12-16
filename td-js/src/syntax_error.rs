@@ -118,7 +118,7 @@ pub enum ParseErrorKind {
 /// "Stages", "Parser").
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Feature {
-    Modules,
+    ImportAttributes,
     /// The `with` statement.
     With,
     /// Annex B's syntax: labelled and `if`-bodied function declarations,
@@ -131,7 +131,7 @@ impl Feature {
     #[must_use]
     pub fn message(self) -> &'static str {
         match self {
-            Feature::Modules => "modules are not supported yet",
+            Feature::ImportAttributes => "import attributes are not supported yet",
             Feature::With => "with statements are not supported yet",
             Feature::AnnexB => "this legacy (Annex B) syntax is not supported yet",
         }
