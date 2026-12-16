@@ -160,7 +160,7 @@ fn job_termination() {
         ..Opts::default()
     });
     let mut h = TestHost {
-        deadline: Some(1),
+        deadline: Some(2),
         ..TestHost::default()
     };
     let src = b"function f(){Promise.resolve().then(f)} f()";

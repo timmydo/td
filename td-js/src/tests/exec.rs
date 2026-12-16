@@ -65,8 +65,86 @@ const PROGRAM: &str = "
     'done'
 ";
 
-/// "Suspension": a slice ends at a call or a backward jump and the task
-/// resumes there, whatever the slice's size, to the same end.
+/// "Suspension" applies even with no calls or branches. The accessor
+/// runs below a native frame and its increment happens exactly once.
+#[test]
+fn straight_line_suspension() {
+    for src in [
+        "let x=0; x++; x++; x++; x++; x++; x++; x++; x++; x",
+        "let n=0, o={get x(){n++;return n}}; o.x+o.x+o.x; n+o.x+1",
+        "let n=0; try{ n++; throw {v:3} }catch(x){ n+=x.v }finally{n+=4} n",
+    ] {
+        let (out, outcome, result, stops) = sliced(
+            src,
+            1,
+            Opts {
+                verify: true,
+                stress: true,
+                ..Opts::default()
+            },
+        );
+        assert!(stops > 8, "{src} suspended only {stops} times");
+        assert_eq!(outcome, Outcome::Normal);
+        assert_eq!(out, "");
+        assert_eq!(result, "8");
+    }
+}
+
+/// An overlong native callback completes before suspension, even
+/// when its call was the last expression and only the return remains.
+#[test]
+fn exhausted_callback_yields_before_script_completion() {
+    let (_, mut e) = engine(Opts::default());
+    let mut h = TestHost::default();
+    let src = b"[42].forEach(x=>{for(let i=0;i<1000;i++){} print(x)})";
+    assert_eq!(e.run_script(&mut h, src, 500), Ok(Outcome::Suspended));
+    assert_eq!(h.out, "42\n");
+    assert_eq!(e.resume(&mut h, 100), Ok(Outcome::Normal));
+    assert_eq!(h.out, "42\n");
+}
+
+/// A host stop on the first slice or between tiny slices takes
+/// effect before more script or pending jobs run.
+#[test]
+fn short_slice_entry_checks_host() {
+    for cancel in [true, false] {
+        for suspend in [
+            None,
+            Some("while(true){}"),
+            Some("(async()=>{await 0;for(let i=0;i<2000;i++){} print(0)})()"),
+        ] {
+            let (_, mut e) = engine(Opts::default());
+            let mut h = TestHost::default();
+            if let Some(source) = suspend {
+                assert_eq!(
+                    e.run_script(&mut h, source.as_bytes(), 100),
+                    Ok(Outcome::Suspended)
+                );
+            }
+            let cause = if cancel {
+                h.cancel = true;
+                Termination::Cancelled
+            } else {
+                h.deadline = Some(h.clock + 1);
+                Termination::Deadline
+            };
+            let out = if suspend.is_some() {
+                e.resume(&mut h, 1)
+            } else {
+                e.run_script(&mut h, b"print('unexpected')", 100)
+            };
+            assert_eq!(out, Err(cause));
+            assert!(!e.suspended());
+            h.cancel = false;
+            h.deadline = None;
+            assert_eq!(e.run_script(&mut h, b"print(42)", 100), Ok(Outcome::Normal));
+            assert_eq!(h.out, "42\n");
+        }
+    }
+}
+
+/// "Suspension" resumes the task where it stopped, whatever the
+/// slice's size, to the same end.
 #[test]
 fn fuel_slices_resume_to_the_same_result() {
     let whole = run(PROGRAM);
@@ -84,10 +162,10 @@ fn fuel_slices_resume_to_the_same_result() {
     }
 }
 
-/// Out of fuel, a loop with no call suspends at its backward jump; the
+/// A loop with no call suspends as soon as fuel runs out. The
 /// statements before it ran once, not again on resumption.
 #[test]
-fn suspends_at_backward_jumps() {
+fn loop_resumes_without_repeating_side_effects() {
     let (_b, mut e) = engine(Opts::default());
     let mut host = TestHost::default();
     let src = "print('once'); var n = 0; while (true) { n++; }";
@@ -129,7 +207,7 @@ fn calls_weigh_more() {
 fn deadline_ends_the_task() {
     let (_b, mut e) = engine(Opts::default());
     let mut host = TestHost {
-        deadline: Some(3),
+        deadline: Some(4),
         ..TestHost::default()
     };
     let src = "try { for (;;) {} } catch (e) { print('caught') } finally { print('finally') }";
@@ -1093,8 +1171,7 @@ fn validator_refuses_an_empty_program() {
 /// A handler at or before the instruction that throws is a back edge: a
 /// loop made of a throw and its handler alone ends its slice at the fuel
 /// check and resumes there, the exception still in flight ("Bounded
-/// work": the interpreter checks fuel at every backward jump). Without
-/// the check it never suspends and runs to the test host's deadline.
+/// work" covers backward exception handlers).
 #[test]
 fn a_backward_handler_meets_the_fuel_check() {
     let (_b, mut e, mut p) = fresh("try { throw 0 } catch (e) {}");

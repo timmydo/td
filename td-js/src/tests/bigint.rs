@@ -36,12 +36,12 @@ fn big_bounded_work() {
         ),
         Ok(Outcome::Normal)
     );
-    host.deadline = Some(host.clock + 2);
+    host.deadline = Some(host.clock + 3);
     assert_eq!(
         e.run_script(&mut host, b"a*a", u64::MAX),
         Err(Termination::Deadline)
     );
-    host.deadline = Some(host.clock + 2);
+    host.deadline = Some(host.clock + 3);
     assert_eq!(
         e.run_script(&mut host, b"a>b", u64::MAX),
         Err(Termination::Deadline)

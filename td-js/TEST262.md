@@ -39,8 +39,10 @@ use the same resolver. Each reply is a separate host task, limited to
 1024 tasks per mode and the original host deadline.
 The syntax and compilation precheck
 and the executing realm get separate 64 MiB budgets. The script gets
-one million fuel units. The host deadline bounds work even during
-native callbacks. Worker order does not affect the ledger.
+one million fuel units in one slice. Suspension counts as a limit
+even if only final instructions remain after a long native callback.
+The host deadline bounds work even during native callbacks. Worker
+order does not affect the ledger.
 
 `test262.expected` groups cases by directory. Each space-separated
 token after the path represents one included file in bytewise filename

@@ -511,7 +511,7 @@ fn confirmation_cases() {
             .unwrap(),
         Outcome::Normal
     );
-    host.deadline = Some(host.clock + 1);
+    host.deadline = Some(host.clock + 2);
     let cut = e.run_script(
         &mut host,
         b"Object.defineProperty(a, 0, {writable: false})",
@@ -696,7 +696,7 @@ fn argument_passes_check_deadline() {
     ] {
         let (_b, mut e) = engine(Opts::default());
         let mut host = TestHost {
-            deadline: Some(limit),
+            deadline: Some(limit + 1),
             ..TestHost::default()
         };
         assert_eq!(

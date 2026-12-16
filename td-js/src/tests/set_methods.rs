@@ -186,7 +186,7 @@ fn set_like_iterator_helpers() {
 fn unbounded_walks_observe_deadline() {
     let (_, mut e) = engine(Opts::default());
     let mut host = TestHost {
-        deadline: Some(1),
+        deadline: Some(2),
         ..TestHost::default()
     };
     for src in [

@@ -15,6 +15,8 @@ pub(crate) struct TestHost {
     pub wall_time: i64,
     pub zone: Option<(i64, [i32; 2])>,
     pub random: u64,
+    /// Include the clock read on script entry when targeting a later
+    /// poll in a built-in or job.
     pub deadline: Option<u64>,
     pub cancel: bool,
     pub deny_eval: bool,

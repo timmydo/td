@@ -42,7 +42,7 @@ fn buffer_budget_and_deadline() {
         Ok(Outcome::Normal)
     );
     assert_eq!(host.out, "100\n");
-    host.deadline = Some(host.clock + 3);
+    host.deadline = Some(host.clock + 4);
     assert_eq!(
         e.run_script(&mut host, b"b.resize(500000)", u64::MAX),
         Err(Termination::Deadline)
@@ -93,7 +93,7 @@ fn buffer_transfer_storage() {
     e.heap.collect().unwrap();
     let before = budget.used();
     assert!(before + 900000 < peak);
-    h.deadline = Some(h.clock + 3);
+    h.deadline = Some(h.clock + 4);
     assert_eq!(
         e.run_script(&mut h, b"f.transferToImmutable(1000000)", u64::MAX),
         Err(Termination::Deadline)

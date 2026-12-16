@@ -422,6 +422,30 @@ fn import_requests_are_host_tasks() {
 }
 
 #[test]
+fn cancelled_import_refusal_skips_reactions() {
+    let (_, mut e) = engine(Opts::default());
+    let mut h = TestHost {
+        imports: true,
+        ..Default::default()
+    };
+    let script = b"import('a').catch(()=>print('unexpected')); import('b').catch(()=>print('b'))";
+    assert_eq!(e.run_script(&mut h, script, 1000), Ok(Outcome::Normal));
+    h.cancel = true;
+    assert_eq!(
+        e.run_import(&mut h, &Graph(&[]), None, 1000),
+        Err(Termination::Cancelled)
+    );
+    h.cancel = false;
+    assert_eq!(
+        e.run_import(&mut h, &Graph(&[]), None, 1000),
+        Ok(Outcome::Normal)
+    );
+    assert!(e.pending_import().unwrap().is_none());
+    assert_eq!(h.out, "b\n");
+    e.heap().verify().unwrap();
+}
+
+#[test]
 fn denied_and_failed_imports_settle_once() {
     let (_, mut e) = engine(Opts {
         stress: true,

@@ -98,7 +98,9 @@ impl Link<'_> {
         Ok(k)
     }
     fn load(&mut self, e: &mut Engine, id: usize) -> X<usize> {
-        e.check_host(self.host)?;
+        if !self.units.is_empty() {
+            e.check_host(self.host)?;
+        }
         if self.units.len() >= MAX_MODULES {
             return Err(e.throw(ErrorKind::Range, &[Piece::S("Too many modules")]));
         }
@@ -942,6 +944,9 @@ impl Engine {
         }
         if self.running {
             return Err(Fault::Corrupt.into());
+        }
+        if let Err(e) = self.check_host(host) {
+            return Ok((self.finish(Err(e))?, true));
         }
         self.begin_slice(fuel);
         let scope = match self.heap.open_scope() {

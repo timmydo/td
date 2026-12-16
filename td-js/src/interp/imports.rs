@@ -119,6 +119,9 @@ impl Engine {
         if let Some(id) = id.filter(|_| host.allow_dynamic_import()) {
             return self.run_module(host, loader, id, fuel);
         }
+        if let Err(e) = self.check_host(host) {
+            return self.finish(Err(e));
+        }
         self.begin_slice(fuel);
         let err = self.type_error("Cannot resolve module");
         let outcome = self.finish(Err(err))?;

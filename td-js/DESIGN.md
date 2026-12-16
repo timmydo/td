@@ -1281,19 +1281,23 @@ object, closure or environment `FUEL_ALLOC` (4), a call, `new` or iterator opera
 `FUEL_CALL` (16), and a backward jump `FUEL_BACK_EDGE` (4) more;
 a built-in charges one for each element, key, byte or code unit it visits
 ("Built-ins").
-The interpreter checks fuel at every backward jump, call and iterator
-operation, before charging it, and at every exception handler entered at or
-before the instruction that threw, a back edge too, after the handler
-is entered (the task resumes there, the exception in flight), so a
-slice always runs at least one instruction, and the
-deadline and the cancel flag every `CHECK_EVERY` instructions; a
-built-in checks fuel, the deadline and the cancel flag inside its own
-loops, at least every `CHECK_EVERY` elements, code units or limbs
-(4,096, initial), so `join` over an array-like of length 2³² − 1 is
-seen as soon as any loop is. Running out of fuel ends the slice at the
-next resumable check ("Suspension"); past the task's deadline or a
-cancel the host set, it ends the task at once, from inside a built-in
-as from bytecode. A forced layout's cascade and
+The interpreter checks fuel before charging each instruction or
+advancing its program counter. Exhaustion ends the slice at the next
+resumable check ("Suspension"), even in straight-line code. With
+positive fuel one instruction can run even if it costs more than the
+remaining fuel. A backward exception handler counts as a back edge
+too. The task resumes at the handler with the exception in flight.
+
+The interpreter checks the host's deadline and cancel flag on slice
+entry and at least every `CHECK_EVERY` instructions. A classic script
+checks before parsing. Parsing, compiling, installation and module
+linking still run synchronously. Link-time declaration prologues
+charge fuel and poll the host. A module body may suspend only once
+linking has finished. A built-in charges fuel and checks the deadline and
+cancel flag at least every `CHECK_EVERY` elements, code units or limbs
+(4,096, initial). This covers `join` over an array-like of length
+2³² − 1. A cancellation or expired deadline ends the task as soon
+as it is seen, including inside a built-in. A forced layout's cascade and
 layout work ("Rendering updates") is converted into fuel and charged
 to the task that forced it, counting toward its slices and
 `SLOW_TASK` as its own instructions do.

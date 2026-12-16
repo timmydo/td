@@ -4,10 +4,10 @@
 //! in slices of fuel over frames on its own stack, never a Rust frame per
 //! JavaScript call.
 //!
-//! Every instruction is charged fuel; calls and backward jumps are
-//! charged more and are where a slice may end, the frame's place kept so
-//! `resume` continues there. The deadline and the cancel flag are read
-//! every `CHECK_EVERY` instructions and end the task at once. A built-in
+//! Every instruction is charged fuel. An exhausted slice can end
+//! before the next instruction, keeping the frame's place for `resume`.
+//! Slices check the deadline and cancel flag on entry and at least
+//! every `CHECK_EVERY` instructions. Either ends the task. A built-in
 //! that calls back into script (an accessor, a `valueOf`) runs a nested
 //! loop over the same stack, at most `MAX_NATIVE_DEPTH` deep; a slice
 //! only ends with no such loop below it.
@@ -595,6 +595,9 @@ impl Engine {
         fuel: u64,
     ) -> Result<Outcome, Termination> {
         self.idle()?;
+        if let Err(e) = self.check_host(host) {
+            return self.finish(Err(e));
+        }
         // Parsing, compiling and validating change nothing in the heap: a
         // refusal collects and runs them again once.
         let prepared = match self.prepare(source) {
@@ -747,6 +750,9 @@ impl Engine {
         }
         if !self.running {
             return Err(Termination::Fault(Fault::Corrupt));
+        }
+        if let Err(e) = self.check_host(host) {
+            return self.finish(Err(e));
         }
         self.slice(host, fuel)
     }
@@ -1199,6 +1205,11 @@ impl Engine {
             };
             let depth = self.heap.frames.len();
             loop {
+                // Stop before decoding, charging or advancing the PC.
+                // The preceding instruction has rooted its result.
+                if self.fuel <= 0 && self.native_depth == 0 {
+                    return Err(Abrupt::Suspend);
+                }
                 let pc = self.frame()?.pc;
                 match self.instruction(host, &code, base, pc, stop)? {
                     Flow::Next => {}
@@ -1212,8 +1223,7 @@ impl Engine {
         }
     }
 
-    /// At a call or a backward jump: a stress collection, and the end of
-    /// the slice when fuel is out and no built-in is below.
+    /// Backward exception handlers and job boundaries.
     fn checkpoint(&mut self) -> X<()> {
         if self.options.stress {
             self.heap.collect()?;
@@ -1294,10 +1304,8 @@ impl Engine {
                 // yield* handler restores it if still inside the class.
                 self.frame_mut()?.strict_class = false;
                 self.frame_mut()?.pc = target;
-                // A handler at or before the throwing instruction is a back
-                // edge as a backward jump is: a loop made only of a throw
-                // and its handler still meets the fuel check. The task
-                // resumes at the handler, the exception still in flight.
+                // Charge backward handlers like backward jumps. A task
+                // can resume at any handler with the exception in flight.
                 if target < pc {
                     self.fuel = self.fuel.saturating_sub(FUEL_BACK_EDGE);
                     self.checkpoint()?;
@@ -2172,17 +2180,15 @@ impl Engine {
             _ => FUEL_PLAIN,
         };
         // Any instruction that may jump backward, taken or not, is a back
-        // edge: no loop, however its bytecode was made, escapes the check.
+        // edge for the extra fuel charge and stress collection.
         let mut backward = false;
         for (i, &kind) in op.operands().iter().enumerate() {
             if kind == crate::bytecode::Operand::Jump && a(i)? <= pc {
                 backward = true;
             }
         }
-        // Fuel is checked before a resumable instruction is charged, so a
-        // slice always runs at least one.
-        if backward || cost == FUEL_CALL {
-            self.checkpoint()?;
+        if self.options.stress && (backward || cost == FUEL_CALL) {
+            self.heap.collect()?;
         }
         self.fuel = self.fuel.saturating_sub(cost);
         if backward {
