@@ -425,3 +425,29 @@ fn query_candidates_exclude_foreign_receivers_and_template_contents() {
         Err(Error::InvalidTree)
     ));
 }
+
+#[test]
+fn ordinary_fragment_siblings_and_cancellation() {
+    let doc = td_html::document::parse("<b id=b></b><i id=i><a></a></i>").unwrap();
+    let tree = HtmlTree::new(&doc).unwrap();
+    let b = subject(&tree, "b").node_id();
+    let i = subject(&tree, "i").node_id();
+    drop(tree);
+    let mut live = MutableDocument::new(doc, Default::default()).unwrap();
+    let mut fuel = td_html::document::mutable::Fuel::new(5000);
+    let f = live.create_fragment(&mut fuel).unwrap();
+    live.append_child(f, b, &mut fuel).unwrap();
+    live.append_child(f, i, &mut fuel).unwrap();
+    assert!(matches!(
+        HtmlTree::for_query(&live, i, &mut || true),
+        Err(Error::Work)
+    ));
+    let query = HtmlTree::for_query(&live, i, &mut || false).unwrap();
+    let first = query.element(b).unwrap();
+    let second = query.element(i).unwrap();
+    assert_eq!(first.next_sibling().unwrap().node_id(), i);
+    assert_eq!(second.previous_sibling().unwrap().node_id(), b);
+    assert!(first.parent().is_none() && !first.is_root());
+    assert!(second.is_scope() && !second.is_root());
+    assert_eq!(query.candidates().count(), 1);
+}

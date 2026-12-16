@@ -5,7 +5,7 @@
     const apply = Reflect.apply, BadReceiver = TypeError, Invalid = SyntaxError;
     const weakGet = WeakMap.prototype.get, weakSet = WeakMap.prototype.set;
     const slice = String.prototype.slice, states = new WeakMap();
-    const elements = create(null);
+    const wrappers = create(null);
     function string(value) {
         if (typeof value === "symbol") throw new BadReceiver("Expected a string");
         return stringify(value);
@@ -23,12 +23,15 @@
     }
     function wrap(id) {
         if (id === null) return null;
-        if (!elements[id]) {
-            const node = create(Element.prototype);
-            register(node, id, Element);
-            elements[id] = node;
+        if (!wrappers[id]) {
+            const type=native("kind",id);
+            const kind=type===1 ? Element : type===3 ? Text : type===8 ? Comment
+                : type===10 ? DocumentType : DocumentFragment;
+            const node = create(kind.prototype);
+            register(node, id, kind);
+            wrappers[id] = node;
         }
-        return elements[id];
+        return wrappers[id];
     }
 
     // A private, already fulfilled promise puts callbacks on the same FIFO
@@ -261,14 +264,107 @@
         apply(weakSet,listLengths,[list,result.length/2]);
         return list;
     }
-    class Element extends EventTarget {
+    function isNode(s) {
+        return s && (s.kind===Element || s.kind===Document || s.kind===Text ||
+            s.kind===Comment || s.kind===DocumentType || s.kind===DocumentFragment);
+    }
+    function nodeState(object) {
+        const s=state(object);
+        if(!isNode(s)) throw new BadReceiver("Expected a node");
+        return s;
+    }
+    function nodeId(object) {
+        return nodeState(object).id;
+    }
+    function parentId(object) {
+        const s=nodeState(object);
+        if(s.kind!==Document && s.kind!==Element && s.kind!==DocumentFragment)
+            throw new BadReceiver("Expected a parent node");
+        return s.id;
+    }
+    function character(s) {
+        return s.kind===Text || s.kind===Comment;
+    }
+    function dataId(object) {
+        const s=nodeState(object);
+        if(!character(s)) throw new BadReceiver("Expected character data");
+        return s.id;
+    }
+    class Node extends EventTarget {
+        constructor() {throw new BadReceiver("Illegal constructor");}
+        get nodeType() {return native("kind",nodeId(this));}
+        get nodeName() {return native("name",nodeId(this));}
+        get nodeValue() {
+            const s=nodeState(this);
+            return character(s) ? native("text",s.id) : null;
+        }
+        set nodeValue(value) {
+            const s=nodeState(this), data=value==null?"":string(value);
+            if(character(s)) native("setText",s.id,data);
+        }
+        get textContent() {return native("text",nodeId(this));}
+        set textContent(value) {native("setText",nodeId(this),value==null?"":string(value));}
+        get parentNode() {return wrap(native("parent",nodeId(this)));}
+        get parentElement() {return wrap(native("parentElement",nodeId(this)));}
+        get firstChild() {return wrap(native("firstChild",nodeId(this),0));}
+        get lastChild() {return wrap(native("lastChild",nodeId(this),0));}
+        get previousSibling() {return wrap(native("previous",nodeId(this),0));}
+        get nextSibling() {return wrap(native("next",nodeId(this),0));}
+        appendChild(node) {
+            native("insert",nodeId(this),nodeId(node),-1);
+            return node;
+        }
+        insertBefore(node,reference) {
+            const id=nodeId(this);
+            if(arguments.length<2) throw new BadReceiver("Expected a reference node");
+            native("insert",id,nodeId(node),reference==null?-1:nodeId(reference));
+            return node;
+        }
+        removeChild(node) {
+            native("remove",nodeId(this),nodeId(node));
+            return node;
+        }
+    }
+    class CharacterData extends Node {
+        get previousElementSibling() {return wrap(native("previous",dataId(this),1));}
+        get nextElementSibling() {return wrap(native("next",dataId(this),1));}
+        get data() {return native("text",dataId(this));}
+        set data(value) {native("setText",dataId(this),value===null?"":string(value));}
+    }
+    class Text extends CharacterData {}
+    class Comment extends CharacterData {}
+    class DocumentType extends Node {}
+    class ParentNode extends Node {
+        get firstElementChild() {return wrap(native("firstChild",parentId(this),1));}
+        get lastElementChild() {return wrap(native("lastChild",parentId(this),1));}
+        replaceChildren(...items) {
+            // Convert every DOMString before moving any node. Page-defined
+            // iterators must never supply arguments to the private binding.
+            const args=create(null);
+            args[0]="replace";
+            args[1]=parentId(this);
+            args[2]=items.length;
+            args.length=items.length+3;
+            for(let i=0; i<items.length; i++) {
+                const s=apply(weakGet,states,[items[i]]);
+                args[i+3]=isNode(s) ? s.id : string(items[i]);
+            }
+            apply(native,undefined,args);
+        }
+    }
+    class DocumentFragment extends ParentNode {}
+    class Element extends ParentNode {
         constructor() {throw new BadReceiver("Illegal constructor");}
         matches(selector) {return select("matches",receiver(this),arguments);}
         closest(selector) {return select("closest",receiver(this),arguments);}
         querySelector(selector) {return select("first",receiver(this),arguments);}
         querySelectorAll(selector) {return select("all",receiver(this),arguments);}
-        get textContent() {return native("text",receiver(this));}
-        set textContent(value) {native("setText",receiver(this),value==null?"":string(value));}
+        get previousElementSibling() {return wrap(native("previous",receiver(this),1));}
+        get nextElementSibling() {return wrap(native("next",receiver(this),1));}
+        get localName() {return native("localName",receiver(this));}
+        get tagName() {return native("name",receiver(this));}
+        get id() {return native("getId",receiver(this)) ?? "";}
+        set id(value) {native("setId",receiver(this),string(value));}
         get className() {return native("class",receiver(this)) ?? "";}
         set className(value) {native("setClass",receiver(this),string(value));}
         get classList() {
@@ -279,13 +375,19 @@
             }
             return s.tokens;
         }
-        get parentElement() {
-            const id=native("parent",receiver(this));
-            return id===root ? null : wrap(id);
-        }
     }
-    class Document extends EventTarget {
+    class Document extends ParentNode {
         constructor() {throw new BadReceiver("Illegal constructor");}
+        createElement(name) {
+            const id=state(this,Document).id;
+            if(!arguments.length) throw new BadReceiver("Expected an element name");
+            return wrap(native("element",id,string(name)));
+        }
+        createTextNode(data) {
+            const id=state(this,Document).id;
+            if(!arguments.length) throw new BadReceiver("Expected text");
+            return wrap(native("newText",id,string(data)));
+        }
         querySelector(selector) {return select("first",state(this,Document).id,arguments);}
         querySelectorAll(selector) {return select("all",state(this,Document).id,arguments);}
         getElementById(id) {state(this,Document);return wrap(native("id",string(id)));}
@@ -294,7 +396,7 @@
     const document=create(Document.prototype);
     register(document,root,Document);
     register(window,null,EventTarget);
-    elements[root]=document;
+    wrappers[root]=document;
     window.window=window;
     window.document=document;
     window.addEventListener=(type,callback,options)=>listen(window,type,callback,options,true);

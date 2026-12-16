@@ -73,17 +73,41 @@ tree walks and mutable document operations is charged to the engine.
 Storage for the live tree, script sources, heap and binding tables
 comes from the same script budget.
 
-Only the document and parsed elements have wrappers. Their slots live
-until the page is dropped, including detached subtrees. Repeated
-textContent replacements update a sole text child in place and
-reclaim it on clearing. No text
-node has a wrapper. A host operation resolves an index through the
-binding's table and checks the stored generation against the live
-tree. The caller targets a click with the snapshot's full NodeId.
+Node wrappers are cached by slot in the setup closure. Document and
+element identities are registered from the parse. Newly created nodes
+and nodes reached through navigation also enter the binding table.
+A host operation resolves a slot through that table and checks the
+stored generation against the live tree. Every exposed node keeps its
+slot until the page is dropped, even after detachment. Replacing a
+sole text child through textContent can reuse or free it only while
+no wrapper has exposed its identity. There is no joint DOM and script
+collection yet. Repeated creation and removal can exhaust the page's
+node or byte limits.
+
+The caller targets a click with the snapshot's full NodeId.
 A text hit goes to its nearest element, a stale or detached hit to
 the document. The binding exposes window, document, body, lookup
 by id, parentElement, textContent, className and a live classList
 with value, contains, add, remove and toggle.
+
+Document creates HTML elements and text nodes with createElement and
+createTextNode. Element names follow the DOM Standard's
+[valid element local name](https://dom.spec.whatwg.org/#valid-element-local-name)
+check and ASCII lowercasing. There is no custom element registry.
+Node navigation exposes parentNode, parentElement, firstChild,
+lastChild, previousSibling and nextSibling, with element-only siblings
+and first and last element children. Script can inspect nodeType,
+nodeName and nodeValue, edit character data, and read element
+localName, tagName and id, with id writable.
+
+appendChild, insertBefore and removeChild use td-html's checked edits.
+replaceChildren converts all arguments before any move. Multiple
+arguments move through a temporary fragment in order (DOM §4.2.6).
+An empty temporary fragment is freed. If a later edit refuses, earlier
+moves can leave a fragment observable through parentNode. Each edit
+spends td-html fuel and queues its ordinary mutation records. Creating
+a detached node alone queues none. Rejected edits use built-in errors,
+including TypeError for hierarchy, reference and name errors.
 
 Document and elements have querySelector and querySelectorAll.
 Elements also have matches and closest. They use td-css's selector
@@ -106,7 +130,8 @@ Invalid or unsupported selectors outside forgiving lists throw
 SyntaxError. A td-css resource limit throws RangeError and allocation
 failure terminates the task. Each query charges input conversion and
 parsing by string length, four steps per document slot to cover
-initialization, the root walk and index construction, and the steps
+initialization, template exclusion and index construction, one more
+per slot up to MAX_DEPTH for the root walk, and the steps
 actually used from one td-css MAX_MATCH_STEPS allowance shared by
 all candidates. A native query checks for cancellation during input
 conversion, after parsing, during indexing and between matches.
@@ -118,7 +143,7 @@ Each invocation snapshots its listeners and respects removals, once,
 passive, both propagation stops and click cancellation. Listener
 exceptions are counted. This first surface uses ordinary script
 objects for events and built-in errors for DOM errors. It has no
-synthetic dispatch API, inline handler attributes or element creation.
+synthetic dispatch API, inline handler attributes or custom event objects.
 
 ## Publication
 

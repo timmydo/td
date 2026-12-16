@@ -1,0 +1,347 @@
+//! Live navigation, wrapper admission and DOM mutation.
+use super::*;
+use td_html::document::{Node, NodeKind};
+
+#[derive(Clone, Copy)]
+pub(super) enum Action {
+    Kind,
+    Name,
+    LocalName,
+    Parent,
+    ParentElement,
+    First,
+    Last,
+    Previous,
+    Next,
+    Read(&'static str),
+    Write(&'static str),
+    Text,
+    SetText,
+    CreateElement,
+    CreateText,
+    Insert,
+    Remove,
+    Replace,
+}
+
+impl Action {
+    pub(super) fn parse(name: StrView<'_>) -> Result<Self, BindingError> {
+        use Action::*;
+        const OPS: &[(&[u8], Action)] = &[
+            (b"kind", Kind),
+            (b"name", Name),
+            (b"localName", LocalName),
+            (b"parent", Parent),
+            (b"parentElement", ParentElement),
+            (b"firstChild", First),
+            (b"lastChild", Last),
+            (b"previous", Previous),
+            (b"next", Next),
+            (b"class", Read("class")),
+            (b"setClass", Write("class")),
+            (b"getId", Read("id")),
+            (b"setId", Write("id")),
+            (b"text", Text),
+            (b"setText", SetText),
+            (b"element", CreateElement),
+            (b"newText", CreateText),
+            (b"insert", Insert),
+            (b"remove", Remove),
+            (b"replace", Replace),
+        ];
+        OPS.iter()
+            .find_map(|&(key, action)| name.same(StrView::Latin1(key)).then_some(action))
+            .ok_or(BindingError::Type("Unknown DOM operation"))
+    }
+}
+
+// DOM §1.4 valid element local name. HTML case folding follows validation.
+fn valid_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        None => false,
+        Some(c) if c.is_ascii_alphabetic() => {
+            !chars.any(|c| matches!(c, '\0' | '\t' | '\n' | '\x0c' | '\r' | ' ' | '/' | '>'))
+        }
+        Some(c) if !c.is_ascii() || matches!(c, ':' | '_') => chars.all(|c| {
+            !c.is_ascii() || c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | ':' | '_')
+        }),
+        _ => false,
+    }
+}
+
+impl Dom {
+    fn expose(&mut self, id: NodeId) -> Result<Reply<'static>, BindingError> {
+        while self.ids.len() <= id.index() {
+            self.ids.try_push(None).map_err(Termination::from)?;
+        }
+        let slot = self
+            .ids
+            .get_mut(id.index())
+            .ok_or(Termination::Fault(Fault::Corrupt))?;
+        if slot.is_some_and(|known| known != id) {
+            return Err(Termination::Fault(Fault::Corrupt).into());
+        }
+        *slot = Some(id);
+        Ok(Reply::Number(id.index() as f64))
+    }
+
+    pub(super) fn node_call(
+        &mut self,
+        host: &mut dyn Host,
+        call: &mut Binding<'_>,
+        action: Action,
+    ) -> Result<Reply<'_>, BindingError> {
+        use Action::*;
+        let id = self.resolve(call.number(1)?)?;
+        if matches!(
+            action,
+            Write(_) | SetText | CreateElement | CreateText | Insert | Remove | Replace
+        ) {
+            let mut fuel = Fuel::new(MAX_WORK);
+            let result = self.change(host, call, action, id, &mut fuel);
+            call.charge((MAX_WORK - fuel.left()) as u32);
+            self.trim();
+            return result;
+        }
+        let node = self
+            .tree
+            .node(id)
+            .ok_or(Termination::Fault(Fault::Corrupt))?;
+        if matches!(
+            action,
+            Parent | ParentElement | First | Last | Previous | Next
+        ) {
+            let mut neighbor = match action {
+                Parent => node.parent(),
+                ParentElement => node
+                    .parent()
+                    .filter(|&p| self.tree.node(p).and_then(Node::element).is_some()),
+                First => node.first_child(),
+                Last => node.last_child(),
+                Previous => node.previous_sibling(),
+                _ => node.next_sibling(),
+            };
+            if !matches!(action, Parent | ParentElement) && call.number(2)? != 0.0 {
+                while let Some(id) = neighbor {
+                    call.charge(1);
+                    check(host)?;
+                    let n = self
+                        .tree
+                        .node(id)
+                        .ok_or(Termination::Fault(Fault::Corrupt))?;
+                    if n.element().is_some() {
+                        break;
+                    }
+                    neighbor = if matches!(action, First | Next) {
+                        n.next_sibling()
+                    } else {
+                        n.previous_sibling()
+                    };
+                }
+            }
+            return match neighbor {
+                Some(next) => self.expose(next),
+                None => Ok(Reply::Null),
+            };
+        }
+        let node = self
+            .tree
+            .node(id)
+            .ok_or(Termination::Fault(Fault::Corrupt))?;
+        match action {
+            Kind => Ok(Reply::Number(match node.kind() {
+                NodeKind::Element(_) => 1.0,
+                NodeKind::Text(_) => 3.0,
+                NodeKind::Comment(_) => 8.0,
+                NodeKind::Document => 9.0,
+                NodeKind::Doctype(_) => 10.0,
+                NodeKind::DocumentFragment => 11.0,
+            })),
+            Name | LocalName => Ok(Reply::Text(match node.kind() {
+                NodeKind::Element(e)
+                    if matches!(action, Name) && e.namespace == Namespace::Html =>
+                {
+                    self.scratch.clear();
+                    for c in e.name.chars() {
+                        self.scratch
+                            .try_push(c.to_ascii_uppercase())
+                            .map_err(Termination::from)?;
+                    }
+                    self.scratch.as_str()
+                }
+                NodeKind::Element(e) => e.name.as_str(),
+                NodeKind::Text(_) => "#text",
+                NodeKind::Comment(_) => "#comment",
+                NodeKind::Document => "#document",
+                NodeKind::Doctype(d) => d.name.as_str(),
+                NodeKind::DocumentFragment => "#document-fragment",
+            })),
+            Read(name) => {
+                let e = node
+                    .element()
+                    .ok_or(BindingError::Type("Expected an element"))?;
+                call.charge(e.attributes.len() as u32);
+                Ok(e.attribute(name).map_or(Reply::Null, Reply::Text))
+            }
+            Text => {
+                match node.kind() {
+                    NodeKind::Text(s) | NodeKind::Comment(s) => return Ok(Reply::Text(s.as_str())),
+                    NodeKind::Document | NodeKind::Doctype(_) => return Ok(Reply::Null),
+                    _ => {}
+                }
+                self.scratch.clear();
+                for (_, n) in descendants(self.tree.document(), id) {
+                    call.charge(1);
+                    check(host)?;
+                    if let Some(s) = n.text() {
+                        self.scratch.try_push_str(s).map_err(Termination::from)?;
+                    }
+                }
+                Ok(Reply::Text(self.scratch.as_str()))
+            }
+            _ => Err(Termination::Fault(Fault::Corrupt).into()),
+        }
+    }
+
+    fn change(
+        &mut self,
+        host: &mut dyn Host,
+        call: &mut Binding<'_>,
+        action: Action,
+        id: NodeId,
+        fuel: &mut Fuel,
+    ) -> Result<Reply<'static>, BindingError> {
+        use Action::*;
+        if matches!(action, Write(_) | SetText | CreateElement | CreateText) {
+            string(host, &mut self.scratch, call.text(2)?)?;
+        }
+        match action {
+            CreateElement | CreateText => {
+                let fresh = if matches!(action, CreateElement) {
+                    // Binding::text already charged decoding. Charge validation too.
+                    call.charge(self.scratch.len() as u32);
+                    if !valid_name(self.scratch.as_str()) {
+                        return Err(BindingError::Type("InvalidCharacterError"));
+                    }
+                    self.scratch.make_ascii_lowercase();
+                    self.tree
+                        .create_element(self.scratch.as_str(), Namespace::Html, fuel)
+                } else {
+                    self.tree.create_text(self.scratch.as_str(), fuel)
+                };
+                return self.expose(fresh.map_err(edit)?);
+            }
+            Write(name) => self
+                .tree
+                .set_attribute(id, name, self.scratch.as_str(), fuel),
+            SetText => match self.tree.node(id).map(Node::kind) {
+                Some(NodeKind::Document | NodeKind::Doctype(_)) => Ok(()),
+                Some(NodeKind::Text(_) | NodeKind::Comment(_)) => {
+                    self.tree.set_data(id, self.scratch.as_str(), fuel)
+                }
+                _ => self.set_text(id, fuel),
+            },
+            Insert => {
+                let node = self.resolve(call.number(2)?)?;
+                let reference = call.number(3)?;
+                let before = if reference == -1.0 {
+                    None
+                } else {
+                    Some(self.resolve(reference)?)
+                };
+                self.tree.insert_before(id, node, before, fuel)
+            }
+            Remove => {
+                let child = self.resolve(call.number(2)?)?;
+                self.tree.remove_child(id, child, fuel)
+            }
+            Replace => {
+                self.replace_contents(host, call, id, fuel)?;
+                Ok(())
+            }
+            _ => return Err(Termination::Fault(Fault::Corrupt).into()),
+        }
+        .map_err(edit)?;
+        Ok(Reply::Undefined)
+    }
+
+    // DOM §4.2.6 converts strings before moving any nodes. An exception
+    // while moving nodes can leave their new fragment parent observable.
+    fn replace_contents(
+        &mut self,
+        host: &mut dyn Host,
+        call: &mut Binding<'_>,
+        parent: NodeId,
+        fuel: &mut Fuel,
+    ) -> Result<(), BindingError> {
+        let count = call.number(2)? as u32;
+        if count == 0 {
+            return self.tree.replace_children(parent, None, fuel).map_err(edit);
+        }
+        let mut items = td_alloc::BudgetVec::with_capacity(self.tree.budget(), count as usize)
+            .map_err(Termination::from)?;
+        let mut fragment = None;
+        let clean = self.tree.dropped_records() == 0 && self.tree.records().next().is_none();
+        let mut moved = false;
+        let result = (|| {
+            for i in 0..count {
+                check(host)?;
+                let index = i.checked_add(3).ok_or(Termination::Fault(Fault::Corrupt))?;
+                let item = match call.number(index) {
+                    Ok(value) => (self.resolve(value)?, false),
+                    Err(BindingError::Type(_)) => {
+                        string(host, &mut self.scratch, call.text(index)?)?;
+                        (
+                            self.tree
+                                .create_text(self.scratch.as_str(), fuel)
+                                .map_err(edit)?,
+                            true,
+                        )
+                    }
+                    Err(e) => return Err(e),
+                };
+                items
+                    .push_within_capacity(item)
+                    .map_err(|_| Termination::Fault(Fault::Corrupt))?;
+            }
+            let node = if let [(id, _)] = items.as_slice() {
+                *id
+            } else {
+                let root = self.tree.create_fragment(fuel).map_err(edit)?;
+                fragment = Some(root);
+                for &(id, fresh) in &items {
+                    check(host)?;
+                    let empty = self.tree.node(id).is_some_and(|n| {
+                        matches!(n.kind(), NodeKind::DocumentFragment) && n.first_child().is_none()
+                    });
+                    self.tree.append_child(root, id, fuel).map_err(edit)?;
+                    moved |= !fresh && !empty;
+                }
+                root
+            };
+            self.tree
+                .replace_children(parent, Some(node), fuel)
+                .map_err(edit)
+        })();
+        if result.is_err() {
+            call.charge(count);
+            // If only fresh text moved, the fragment was private and
+            // its records need not force a rendering update.
+            if !moved && clean {
+                self.tree.clear_records();
+            }
+            for &(id, fresh) in &items {
+                if fresh && (!moved || self.tree.node(id).is_some_and(|n| n.parent().is_none())) {
+                    self.tree.free(id).map_err(edit)?;
+                }
+            }
+        }
+        if let Some(id) =
+            fragment.filter(|&f| self.tree.node(f).is_some_and(|n| n.first_child().is_none()))
+        {
+            self.tree.free(id).map_err(edit)?;
+        }
+        result
+    }
+}

@@ -405,6 +405,25 @@ fn replacing_text_at_the_document_node_limit() {
         Ok(Outcome::Normal)
     );
     assert!(page.default_prevented());
+    let fresh = page.document().node(n).unwrap().first_child().unwrap();
+    assert_eq!(fresh.index(), old.index());
+    assert_ne!(fresh.generation(), old.generation());
+    run(
+        &mut page,
+        r#"
+        const text=a.firstChild;
+        let refused=false;
+        try { a.textContent="fourth" } catch(e) { refused=e instanceof RangeError }
+        if(!refused || a.firstChild!==text || text.data!=="third") throw 1;
+        a.textContent="";
+        text.data="detached";
+        if(text.parentNode || a.firstChild) throw 2;
+    "#,
+    );
+    assert_eq!(
+        page.document().node(fresh).unwrap().text(),
+        Some("detached")
+    );
 }
 
 #[test]
@@ -814,4 +833,218 @@ fn a_query_hits_its_deadline_between_candidates() {
         Err(Termination::Deadline)
     );
     assert_eq!(p.snapshot(&b).err(), Some(MutationError::State));
+}
+
+#[test]
+fn mutable_node_identity_and_navigation() {
+    let mut p = page(
+        "<!doctype html><div id=p>first<!--comment--><i></i>last</div>",
+        false,
+    );
+    run(
+        &mut p,
+        r##"
+        const d=document,p=d.getElementById("p");
+        if(d.nodeType!==9 || d.nodeName!=="#document" || d.textContent!==null) throw 1;
+        if(d.firstChild.nodeType!==10 || d.firstChild.nodeName!=="html") throw 2;
+        if(d.firstElementChild.parentNode!==d || d.firstElementChild.parentElement) throw 3;
+        const a=p.firstChild,c=a.nextSibling,i=p.firstElementChild,z=p.lastChild;
+        if(a.nodeType!==3 || a.nodeName!=="#text" || a.parentElement!==p || a.data!=="first") throw 4;
+        if(c.nodeType!==8 || c.data!=="comment" || i.previousSibling!==c || c.previousSibling!==a) throw 5;
+        if(i!==p.lastElementChild || z.previousElementSibling!==i || a.nextElementSibling!==i) throw 6;
+        const b=d.createElement("BuTTon"), t=d.createTextNode("🍀\ud800");
+        if(b.tagName!=="BUTTON" || b.localName!=="button" || b.nodeName!==b.tagName) throw 7;
+        if(b.appendChild(t)!==t || b.textContent!=="🍀\ufffd" || t.nodeValue!==t.data) throw 8;
+        b.id="made";
+        if(p.insertBefore(b,i)!==b || b.nextSibling!==i || b.previousSibling!==c) throw 9;
+        if(d.getElementById("made")!==b || p.querySelector("button")!==b) throw 10;
+        if(p.removeChild(b)!==b || b.parentNode!==null || d.getElementById("made")) throw 11;
+        t.data="updated";
+        if(b.textContent!=="updated") throw 12;
+        b.textContent="changed";
+        if(t.parentNode!==null || t.data!=="updated" || b.firstChild===t) throw 13;
+        p.replaceChildren(b,"!",a,b);
+        if(p.firstChild.data!=="!" || a.nextSibling!==b || p.textContent!=="!firstchanged") throw 14;
+        if(i.parentNode!==null || c.parentNode!==null || z.parentNode!==null) throw 15;
+        p.replaceChildren("");
+        if(!p.firstChild || p.firstChild.data!=="" || p.firstChild!==p.lastChild) throw 16;
+        const empty=p.firstChild;
+        p.replaceChildren();
+        if(empty.parentNode!==null || p.firstChild!==null) throw 17;
+        p.insertBefore(a,null);
+        p.textContent=null;
+        if(a.parentNode!==null || a.data!=="first") throw 18;
+    "##,
+    );
+}
+
+#[test]
+fn malformed_edits_and_conversions() {
+    let mut p = page("<div id=parent><b>one</b><i></i></div>", false);
+    run(
+        &mut p,
+        r#"
+        const d=document, p=d.getElementById("parent"), b=p.firstChild, i=p.lastChild;
+        function reject(f) {try {f()} catch(e){if(e instanceof TypeError) return} throw 1}
+        reject(()=>d.createElement(""));
+        reject(()=>d.createElement("9tag"));
+        reject(()=>d.createElement("bad tag"));
+        reject(()=>d.createElement("a/b"));
+        reject(()=>d.createElement(Symbol()));
+        reject(()=>d.createTextNode());
+        reject(()=>d.createElement.call(p,"div"));
+        reject(()=>p.insertBefore(b));
+        reject(()=>p.insertBefore(b,d.body));
+        reject(()=>d.body.removeChild(b));
+        reject(()=>b.appendChild(p));
+        reject(()=>b.appendChild(d));
+        reject(()=>b.firstChild.appendChild(i));
+        reject(()=>p.appendChild(Object.create(b)));
+        reject(()=>p.appendChild(b.classList));
+        reject(()=>p.appendChild.call(window,b));
+        reject(()=>p.replaceChildren(i,Symbol()));
+        if(p.firstChild!==b || p.lastChild!==i) throw 2;
+    "#,
+    );
+    assert!(!p.dirty());
+    run(
+        &mut p,
+        r#"
+        Array.prototype[Symbol.iterator]=()=>{throw 1};
+        Reflect.apply=WeakMap.prototype.get=()=>{throw 2};
+        p.replaceChildren(i,{toString(){if(i.parentNode!==p) throw 3;return "x"}},b);
+        if(p.textContent!=="xone" || p.firstChild!==i || p.lastChild!==b) throw 4;
+    "#,
+    );
+    assert!(p.dirty());
+}
+
+#[test]
+fn filterable_list_keeps_delegation_across_renders() {
+    let mut h = Clock::default();
+    let mut session=load(r##"
+        <main>
+            <button id=all>All tasks</button><button id=open>Open tasks</button>
+            <ul id=tasks></ul><output id=count></output>
+        </main>
+        <script>
+            const tasks=[{name:"Water",done:false},{name:"Prune",done:true},{name:"Plant",done:false}];
+            const list=document.querySelector("#tasks"), count=document.querySelector("output");
+            let openOnly=false;
+            function render() {
+                const items=[];
+                for(let i=0;i<tasks.length;i++) {
+                    const task=tasks[i];
+                    if(openOnly && task.done) continue;
+                    const item=document.createElement("li");
+                    item.className=task.done?"done":"open";
+                    const button=document.createElement("button");
+                    button.id="task"+i;
+                    button.appendChild(document.createTextNode(task.name));
+                    item.appendChild(button);
+                    items.push(item);
+                }
+                list.replaceChildren(...items);
+                count.textContent=list.querySelectorAll(":scope > li.open").length+" open";
+            }
+            document.getElementById("all").addEventListener("click",()=>{openOnly=false;render()});
+            document.getElementById("open").addEventListener("click",()=>{openOnly=true;render()});
+            list.addEventListener("click",e=>{
+                const target=e.target.closest("li > button");
+                if(!target || e.currentTarget!==list) throw 1;
+                const task=tasks[+target.id.slice(4)];
+                task.done=!task.done;
+                render();
+                if(target.closest("ul")!==null) throw 2;
+            });
+            render();
+        </script>
+    "##,&mut h).unwrap().unwrap();
+    let budget = Budget::new(8 << 20).unwrap();
+    let mut doc = session.snapshot(&budget).unwrap();
+    let count = by_id(&doc, "count");
+    let list = by_id(&doc, "tasks");
+    let attached = |doc: &Document, id: &str| {
+        dom::descendants(doc, list)
+            .find(|(_, n)| n.element().and_then(|e| e.attribute("id")) == Some(id))
+            .map(|(id, _)| id)
+    };
+    let old = attached(&doc, "task0").unwrap();
+    for (target, shown, text) in [
+        ("open", 2, "2 open"),
+        ("task0", 1, "1 open"),
+        ("task2", 0, "0 open"),
+        ("all", 3, "0 open"),
+        ("task1", 3, "1 open"),
+        ("open", 1, "1 open"),
+    ] {
+        let id = attached(&doc, target).unwrap_or_else(|| by_id(&doc, target));
+        assert!(!session.click(&mut h, id).unwrap());
+        assert!(session.dirty());
+        doc = session.snapshot(&budget).unwrap();
+        assert!(!session.dirty());
+        assert_eq!(doc.children(list).count(), shown);
+        assert_eq!(first(&doc, count), text);
+        assert_eq!(session.errors(), 0);
+    }
+    assert!(!session.click(&mut h, old).unwrap());
+    assert!(!session.dirty());
+    assert_eq!(session.errors(), 0);
+}
+
+#[test]
+fn failed_conversion_and_fragment_queries() {
+    let mut p = page("<div><i></i></div><b></b>", false);
+    run(
+        &mut p,
+        r#"
+        const d=document,a=d.querySelector("div"),b=d.querySelector("b");
+        function fails(f) {try{f()}catch(e){if(e instanceof TypeError)return}throw 1}
+        fails(()=>d.replaceChildren("x","y"));
+        fails(()=>a.replaceChildren("x",d));
+    "#,
+    );
+    assert!(!p.dirty());
+    run(
+        &mut p,
+        r#"
+        fails(()=>a.replaceChildren(b,a));
+        if(!a.matches(":scope") || a.matches(":root")) throw 2;
+        if(a.parentElement!==null || a.parentNode.nodeType!==11 || a.parentNode!==b.parentNode) throw 3;
+        if(a.previousElementSibling!==b || !a.matches("b + div:last-child")) throw 4;
+        const i=a.querySelector(":scope > i");
+        if(!i || i.closest("div")!==a || a.querySelectorAll("*").length!==1) throw 5;
+        const fragment=a.parentNode;
+        d.body.appendChild(fragment);
+        if(d.body.firstChild!==b || d.body.lastChild!==a) throw 6;
+    "#,
+    );
+    assert!(p.dirty());
+    p.snapshot(&Budget::new(2 << 20).unwrap()).unwrap();
+    let before = p.dom.tree.live_nodes();
+    run(&mut p, r#"fails(()=>a.replaceChildren("x",fragment,d));"#);
+    assert_eq!(p.dom.tree.live_nodes(), before);
+    assert!(!p.dirty());
+}
+
+#[test]
+fn character_data_and_element_names() {
+    let mut p = page("<!doctype html><svg></svg>", false);
+    run(
+        &mut p,
+        r#"
+        const t=document.createTextNode("a");
+        t.data=null;
+        if(t.data!=="") throw 1;
+        t.data=undefined;
+        if(t.data!=="undefined") throw 2;
+        const svg=document.querySelector("svg");
+        if(svg.tagName!=="svg" || svg.localName!=="svg" || svg.nodeName!=="svg") throw 3;
+        if("nextElementSibling" in document.firstChild || "previousElementSibling" in document) throw 4;
+        for(const name of [":a","_","Éléphant"]) if(document.createElement(name).localName!==name)throw 5;
+        let refused=false;
+        try{document.createElement("a".repeat(1025))}catch(e){refused=e instanceof RangeError}
+        if(!refused) throw 6;
+    "#,
+    );
 }

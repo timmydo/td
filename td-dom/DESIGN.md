@@ -32,8 +32,12 @@ mutable document until matching ends, with the default state provider,
 the same projection and the document's budget. Its receiver must be
 the document or a live element. The index starts at the root found by
 walking at most td-html's MAX_DEPTH parents. It can see ancestors and
-siblings outside the receiver, even in a detached subtree. Template
-contents remain excluded. The index records the contiguous range of
+siblings outside the receiver, even in a detached subtree. For an
+element in an ordinary document fragment, projected top-level siblings
+remain linked with no element parent. For a fragment root only, search
+the arena once for a template hosting that fragment, at most
+MAX_INDEX_NODES slots in addition to traversal, polling cancellation
+every 1,024 live nodes. Template contents remain excluded. The index records the contiguous range of
 the receiver's strict descendants in tree order for `candidates()`.
 An excluded receiver has none. The element receiver remains `:scope`
 for every candidate. For a document query and during styling, `:scope`

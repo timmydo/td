@@ -1,5 +1,6 @@
-//! Only document and element identities cross the binding. No parsed
-//! numeric value is ever used to construct a NodeId.
+//! Numeric slots resolve through a checked table. Only the tree creates
+//! node identities, and a published identity survives detachment.
+mod nodes;
 use td_alloc::{BudgetString, BudgetVec};
 use td_css::selectors::{Element, MatchBudget, SelectorList};
 use td_dom::HtmlTree;
@@ -39,7 +40,8 @@ fn edit(e: MutationError) -> BindingError {
             BindingError::Type("HierarchyRequestError")
         }
         MutationError::NotFound => BindingError::Type("NotFoundError"),
-        MutationError::AttributeBytes
+        MutationError::NameBytes
+        | MutationError::AttributeBytes
         | MutationError::AttributesPerTag
         | MutationError::Nodes
         | MutationError::Attributes => BindingError::Range("Document limit exceeded"),
@@ -216,8 +218,8 @@ impl Dom {
             Err(td_css::Error::InvalidSelector) => return Ok(Reply::Undefined),
             result => result.map_err(css_error)?,
         };
-        // Fund slot initialization, finding the root and two visits per node.
-        call.charge(4 * slots as u32);
+        // Slot initialization, template check, traversal and root search.
+        call.charge((4 * slots + slots.min(td_html::html5::MAX_DEPTH)) as u32);
         let mut stopped = None;
         let tree = HtmlTree::for_query(&self.tree, id, &mut || {
             stopped = check(host).err();
@@ -289,6 +291,7 @@ impl Dom {
                 self.tree
                     .node(c)
                     .is_some_and(|n| n.next_sibling().is_none() && n.text().is_some())
+                    && self.ids.get(c.index()).is_none_or(Option::is_none)
             });
         if let Some(child) = old.filter(|_| !self.scratch.is_empty()) {
             return self.tree.set_data(child, self.scratch.as_str(), fuel);
@@ -304,8 +307,7 @@ impl Dom {
             }
             return Err(error);
         }
-        // Text nodes have no wrappers in this binding. Elements can
-        // still be reachable from a closure after removal.
+        // Only an unexposed sole text child can be reused or reclaimed.
         if let Some(c) = old {
             self.tree.free(c)?;
         }
@@ -416,62 +418,7 @@ impl Host for Environment<'_> {
             let id = dom.resolve(call.number(1)?)?;
             return dom.select(self.host, call, query, id);
         }
-        let (parent, get_text, set_text, get_class, set_class) = (
-            is(b"parent"),
-            is(b"text"),
-            is(b"setText"),
-            is(b"class"),
-            is(b"setClass"),
-        );
-        let id = dom.resolve(call.number(1)?)?;
-        let node = dom
-            .tree
-            .node(id)
-            .ok_or(BindingError::Type("Stale DOM node"))?;
-        if parent {
-            return Ok(node
-                .parent()
-                .map_or(Reply::Null, |p| Reply::Number(p.index() as f64)));
-        }
-        if node.element().is_none() {
-            return Err(BindingError::Type("Expected an element"));
-        }
-        if get_class {
-            let element = dom
-                .tree
-                .node(id)
-                .and_then(|n| n.element())
-                .ok_or(Termination::Fault(Fault::Corrupt))?;
-            let Some(class) = element.attribute("class") else {
-                return Ok(Reply::Null);
-            };
-            return Ok(Reply::Text(class));
-        }
-        if get_text {
-            dom.scratch.clear();
-            for (_, n) in descendants(dom.tree.document(), id) {
-                call.charge(1);
-                check(self.host)?;
-                if let Some(s) = n.text() {
-                    dom.scratch.try_push_str(s).map_err(Termination::from)?;
-                }
-            }
-            return Ok(Reply::Text(dom.scratch.as_str()));
-        }
-        if !(set_text || set_class) {
-            return Err(BindingError::Type("Unknown DOM operation"));
-        }
-        string(self.host, &mut dom.scratch, call.text(2)?)?;
-        let mut fuel = Fuel::new(MAX_WORK);
-        let result = if set_text {
-            dom.set_text(id, &mut fuel)
-        } else {
-            dom.tree
-                .set_attribute(id, "class", dom.scratch.as_str(), &mut fuel)
-        };
-        call.charge((MAX_WORK - fuel.left()) as u32);
-        dom.trim();
-        result.map_err(edit)?;
-        Ok(Reply::Undefined)
+        let action = nodes::Action::parse(op)?;
+        dom.node_call(self.host, call, action)
     }
 }

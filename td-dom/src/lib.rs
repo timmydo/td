@@ -153,11 +153,26 @@ impl<'d> HtmlTree<'d> {
             left: MAX_INDEX_WORK,
             cancelled,
         };
-        let mut next = if root == document.root() {
-            document.node(root).ok_or(Error::InvalidTree)?.first_child()
-        } else {
-            document.node(root).and_then(|n| n.element()).map(|_| root)
+        let start = document.node(root).ok_or(Error::InvalidTree)?;
+        let mut next = match start.kind() {
+            NodeKind::Document => start.first_child(),
+            NodeKind::Element(_) => Some(root),
+            NodeKind::DocumentFragment => {
+                // An ordinary fragment may be observable after conversion.
+                // Exclude the separate tree hosted by a template.
+                for (i, (_, node)) in document.nodes().enumerate() {
+                    if i.is_multiple_of(1024) && (work.cancelled)() {
+                        return Err(Error::Work);
+                    }
+                    if node.element().and_then(|e| e.template_contents) == Some(root) {
+                        return Ok(tree);
+                    }
+                }
+                start.first_child()
+            }
+            _ => return Err(Error::InvalidTree),
         };
+        let mut last_top = None;
         while let Some(id) = next {
             work.step()?;
             let n = document.node(id).ok_or(Error::InvalidTree)?;
@@ -170,8 +185,13 @@ impl<'d> HtmlTree<'d> {
             // for the root.
             match n.kind() {
                 NodeKind::Element(e) if e.namespace == Namespace::Html || drawing(e) => {
-                    let previous =
-                        parent.and_then(|p| tree.links.get(p.index()).and_then(|l| l.last));
+                    let previous = if let Some(parent) = parent {
+                        tree.links.get(parent.index()).and_then(|l| l.last)
+                    } else {
+                        let previous = last_top;
+                        last_top = Some(id);
+                        previous
+                    };
                     let link = tree.links.get_mut(id.index()).ok_or(Error::InvalidTree)?;
                     link.eligible = true;
                     link.parent = parent;
@@ -244,7 +264,7 @@ impl<'d> HtmlTree<'d> {
                     break;
                 }
                 match node.parent() {
-                    Some(parent) if parent != document.root() => {
+                    Some(parent) if parent != root || start.element().is_some() => {
                         work.step()?;
                         current = parent;
                     }
