@@ -919,7 +919,8 @@ mod tests {
     /// Every file under `dir` whose bytes hold `needle`.
     fn holding(dir: &Path, needle: &[u8]) -> Vec<PathBuf> {
         let mut found = Vec::new();
-        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
             let path = entry.path();
             let kind = entry.file_type().unwrap();
             if kind.is_dir() {
@@ -1153,13 +1154,8 @@ mod tests {
         assert!(manifest.contains("\n[features]\ntest-key-root = []\n"));
         assert!(manifest.contains("native-compositor-fixture-feature = \"test-key-root\""));
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        for entry in std::fs::read_dir(src).unwrap().flatten() {
-            let name = entry.file_name();
-            if name != "key.rs" {
-                let text = std::fs::read_to_string(entry.path()).unwrap();
-                assert!(!text.contains("test-key-root"), "{name:?}");
-                assert!(!text.contains("TD_AGENT_TEST_KEY_ROOT"), "{name:?}");
-            }
+        for marker in ["test-key-root", "TD_AGENT_TEST_KEY_ROOT"] {
+            assert_eq!(holding(&src, marker.as_bytes()), [src.join("key.rs")]);
         }
     }
 

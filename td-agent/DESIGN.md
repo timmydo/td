@@ -896,13 +896,22 @@ A text-only default cannot handle even a typed desktop question because
 the model must be able to read an image if it requests the screen.
 Both typed questions and recordings receive text replies on the card.
 Ctrl+H inside Super+A enables hands-free turns until you toggle it off,
-type, pause or close the prompt. Speak, then pause briefly to submit.
+type, enter draft review, pause or close the prompt. Speak, then
+pause briefly to submit.
 After a successful reply the viewer listens again and reads the answer
 aloud. Speaking again interrupts playback. This uses an audio level
 threshold, so background noise and speaker echo can trigger a turn.
 Use headphones. Quiet recordings rotate after about 12 seconds. The
 same clip limit applies to speech. There is no microphone capture
 during reasoning. A failure may need Enter to restart recording.
+
+The physical seat's broker decides when to submit, interrupt playback,
+restart a quiet clip or play a successful reply. It reads eight peak
+magnitudes per 200 ms block while hands-free is on. Two consecutive
+blocks with at least two peaks of magnitude 384 start speech. Four
+quiet blocks end it. The broker handles these events locally even
+while a provider worker is busy. Merely enabling the mode requires no
+model reservation. A viewer keeps this channel on its own machine.
 
 The viewer uses its ordinary td-agent provider by default. Captions
 and final transcription use the selected audio-capable desktop chat
@@ -1075,6 +1084,21 @@ update without input. Local feedback distinguishes a changed target,
 an unchanged one and a skipped step. Repeating the same command against
 an unchanged target stops the task. Only the final text answer and
 original question enter the session history.
+
+The broker keeps task progress with the desktop instruction snapshot.
+It admits only the next serial for an expected round and reserves the
+last round for a final answer or action. It builds the running command
+log from confirmed actions, adds feedback for the latest step and
+carries bounded, untrusted application results forward. The compositor
+retains the independent limits, target identities and duplicate checks
+that guard the seat. It reports only the current step. After dispatch
+the broker waits at least 350 ms and allows another two seconds for a
+missing redraw. A search completion requests an updated window list.
+For a terminal watch, unchanged text qualifies after six seconds or
+one second at a likely question. A visible working indicator keeps
+the watch open. Only the one final summary reaches the provider after
+the watch starts. The broker polls these local decisions outside the
+model workers, so waits consume no model requests.
 
 Quiet PCM with a peak between 64 and 4095 gets up to 8× gain before
 encoding. The recording card warns of peaks at or above 32000.

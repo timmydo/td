@@ -779,9 +779,9 @@ question uses the displayed caption in saved history, falling back to
 the marker if the caption exceeds 256 bytes.
 
 Ctrl+H toggles hands-free submission on the physical seat inside the
-prompt. Start disabled. Two consecutive 200 ms blocks with at least
-two peaks of magnitude 384 and then four quiet blocks submit a turn.
-Restart after a silent clip or a successful answer. Preserve the text.
+prompt. Start disabled. The physical seat's td-agent uses microphone
+levels to decide when to interrupt, submit and restart (td-agent/DESIGN.md,
+“Desktop questions”). Preserve the answer text.
 Give the local agent a speech serial on collection with a 256-byte
 all-255 marker and 512 padded answer bytes. Opcode 15 reports completion
 with the serial and one success byte. Revoke playback on speech, typing,
@@ -806,9 +806,10 @@ microphone (REMOTE-DESKTOP.md).
 
 WATCH N starts one text-only follow-up on the selected td-term. Pause
 the prompt so other work can continue. Keep the surface generation
-and a digest of its latest description. After six quiet seconds, or
-one at a question, request a summary unless a working indicator
-persists. This is a heuristic. Reopening stops a pending watch.
+and a digest of the description sent to td-agent. The broker detects
+working indicators and decides when to request the summary. Check the
+current description against that digest before accepting the decision.
+Reopening stops a pending watch.
 A summary has no further actions. The paused badge shows readiness.
 
 CODEX N text takes an explicit instruction beginning with Ask Codex,
@@ -817,8 +818,11 @@ event 1 on the search object with at most 240 printable bytes.
 At most one such dispatch per task. The terminal checks the foreground
 process again before queuing input. Process names are claims.
 
-Ctrl+T after a successful answer opens
-a separate editable copy of its displayed bytes. Left, Right,
+Ctrl+T after a successful answer ends hands-free mode and opens a
+separate editable copy of the displayed bytes. Cancel a pending voice
+restart or stop playback and discard the new recording if listening
+already restarted. Once submission begins, wait for its result.
+Left, Right,
 Backspace, Delete and printable input edit that copy within 512 bytes.
 Enter does nothing in review. Ctrl+T discards the edits and returns
 to the unchanged question and answer. Pausing with the opening
@@ -840,7 +844,7 @@ the handoff chord before sending fresh keys to the terminal.
 
 Enter starts a desktop task. Before a requested observation the
 compositor keeps window identities locally for named app plans.
-It sends only the round and any previous actions in the header.
+It sends only the round and current step result in the header.
 Observation also works on a workspace without any eligible targets.
 The compositor numbers up to eight
 visible, mapped, focusable tiles at least 64 by 48 pixels that identify
@@ -852,8 +856,12 @@ The model can choose a wrong target even on an unchanged desktop.
 
 The window context for this mode begins with `Navigation choices`
 on its own line, one line per choice (one-based number, app ID,
-x, y, width and height), a `Round N/limit` line and a `Ran COMMAND` line per
-preceding action, then a blank line before the usual window data.
+x, y, width and height), a `Round N/limit` line and a `Result STATUS BYTES`
+line. Exactly BYTES bytes of untrusted result text precede any window
+data. STATUS is ok for observation, done for dispatch, moved, changed,
+unchanged or unknown for target verification, skipped for failed
+dispatch, replied or timeout for native queries and summary for a
+terminal watch. The broker assembles the running task context.
 Without an observation omit choices and window data. Only a completed
 successful tool call for a live request can act. Accept
 `FOCUS N`, `UP N`, `DOWN N`, `POINT N X Y` or `CLICK N X Y` with N a
@@ -866,17 +874,17 @@ in the td-agent window.
 
 An action alone ends the task. A `MORE ` prefix on an action
 requests another decision after successful dispatch, including
-any wait for windows to map. The first status tick at least 350 ms
-later rechecks the seat and expected workspace and submits progress without pixels.
+any wait for windows to map. When td-agent requests continuation,
+recheck the seat and expected workspace and submit progress without pixels.
 Only LOOK or CROP supplies fresh pixels. This delay allows a redraw,
 without guaranteeing the application has finished. Each step gets
 a new single-use submission. Stop before repeating a command with
 the same target digest and position on the same workspace. For
 application commands compare all listed tiles. Retain the command
-signatures and a rolling command log only for this task. Default to
+signatures only for this task. Default to
 48 rounds and 1200 seconds including waits. Reserve the final round
-for completion. For intermediate window actions, wait up to two
-additional seconds for a surface update and report the observed change
+for completion. For intermediate window actions, indicate whether
+the surface updated and report the observed change
 by comparing local digests. WAIT N uses this path without sending
 input. A stale target can be inspected again after a skipped step.
 An intermediate pointer move places the cursor. The local modal
@@ -986,6 +994,26 @@ and up to 20480 bytes of UTF-8 window context, a u32 clip length (zero
 for text), the mono PCM bytes, then u32 width and height and packed
 RGB. Width and height are both zero before a requested capture.
 Opcode 11 takes the number and a 512-byte zero-padded tool command.
+Keep that socket for a deferred result. Opcode 16 connects a separate
+channel for one local hands-free session. Return EOF unless a channel
+is needed. Acknowledge with byte 1, or 2 if a provider submission is
+also pending. Both channels are nonblocking after setup. Send one
+event at a time with an ASCII tag, u16 length and at most 4096 bytes.
+Expect one ASCII decision byte within five seconds. W requests a new
+sample. Drop the channel on cancellation, disconnect or invalid reply.
+
+* For D (action) or R (awaiting redraw), send elapsed milliseconds
+  as u32. C continues without pixels. For Q (query complete or
+  expired), send no data. L continues with window numbers.
+* T carries the watched terminal's eligible UTF-8 text or zero bytes
+  if absent. S requests the text-only summary.
+* V (recording) and H (held clip) carry the current clip's waveform
+  as blocks of eight u16 magnitudes. I interrupts playback and S
+  submits. R may restart a held clip. A (successful answer) has no
+  payload. P requests playback and another recording. Check the
+  current physical seat and viewer binding before applying a decision.
+  Drain and ignore any outstanding decision from a previous turn.
+
 LOOK requests one screen for the next round. LIST requests numbered
 windows without pixels. READ N returns a description and CROP N a
 single rectangle with its desktop origin. Check the listed tile's

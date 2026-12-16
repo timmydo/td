@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 
 #[path = "desktop_log.rs"]
 pub(crate) mod log;
+mod session;
+pub(crate) use session::Voice;
 
 pub(crate) const DOOR: &str = "screen.sock";
 const ENDPOINT: &str = "/run/td-compositor/1000/agent-picture";
@@ -314,6 +316,8 @@ enum Mode {
 pub(crate) struct Instructions(std::sync::Mutex<Option<Snapshot>>);
 
 struct Snapshot {
+    progress: session::Progress,
+    follow_up: Option<session::FollowUp>,
     first: u64,
     last: u64,
     waiting: Option<Instant>,
@@ -339,14 +343,62 @@ impl Instructions {
     // Publish before the command can wake another worker. A cold launch can
     // take 90 seconds. The broker's live history receipt covers longer
     // watches and closes on cancellation.
-    fn continuing(&self, serial: u64, command: &str, now: Instant) {
-        if command == "LOOK" || command.starts_with("MORE ") {
-            if let Ok(mut snapshot) = self.0.lock() {
-                if let Some(s) = snapshot.as_mut().filter(|s| s.last == serial) {
-                    s.waiting = Some(now + Duration::from_secs(120));
+    fn continuing(
+        &self,
+        admission: &td_alloc::Alloc,
+        serial: u64,
+        command: &str,
+        now: Instant,
+    ) -> bool {
+        let Ok(mut snapshot) = self.0.lock() else {
+            return false;
+        };
+        let Some(s) = snapshot.as_mut().filter(|s| s.last == serial) else {
+            return false;
+        };
+        if command == "LOOK"
+            || command.starts_with("MORE ")
+            || command == "LOAD"
+            || command.starts_with("SAVE ")
+        {
+            if s.progress.final_round || s.progress.sent(admission, command).is_none() {
+                return false;
+            }
+            s.waiting = Some(now + Duration::from_secs(120));
+        }
+        true
+    }
+
+    fn follow_up(&self, serial: u64, socket: Option<UnixStream>) {
+        if let Ok(mut snapshot) = self.0.lock() {
+            if let Some(s) = snapshot
+                .as_mut()
+                .filter(|s| s.last == serial && s.waiting.is_some())
+            {
+                s.follow_up = socket.and_then(session::FollowUp::new);
+                if s.follow_up.is_none() {
+                    s.waiting = None;
                 }
             }
         }
+    }
+
+    pub(crate) fn poll(&self, now: Instant) -> bool {
+        let Ok(mut snapshot) = self.0.try_lock() else {
+            return true;
+        };
+        let Some(s) = snapshot.as_mut() else {
+            return false;
+        };
+        if let Some(f) = &mut s.follow_up {
+            if f.poll(now).is_some() {
+                return true;
+            }
+            // The wake for a long watch can arrive after its socket closes.
+            s.waiting = Some(now + Duration::from_secs(120));
+            s.follow_up = None;
+        }
+        false
     }
 
     fn system(
@@ -355,6 +407,7 @@ impl Instructions {
         root: &Path,
         serial: u64,
         round: u64,
+        context: &mut String,
     ) -> Result<std::borrow::Cow<'static, str>, &'static str> {
         let stale = "Desktop task interrupted. Please ask again.";
         let first = serial
@@ -373,6 +426,8 @@ impl Instructions {
             }
             *current = None;
             *current = Some(Snapshot {
+                progress: session::Progress::default(),
+                follow_up: None,
                 first,
                 last: serial,
                 waiting: None,
@@ -386,6 +441,8 @@ impl Instructions {
         }
         s.waiting = None;
         s.last = serial;
+        s.follow_up = None;
+        s.progress.context(admission, round, context).ok_or(stale)?;
         let text = std::str::from_utf8(s.bytes.get(..s.len).ok_or(stale)?).map_err(|_| stale)?;
         if text.is_empty() {
             return Ok(std::borrow::Cow::Borrowed(INSTRUCTION));
@@ -401,7 +458,7 @@ fn build_body(
     admission: &td_alloc::Alloc,
     request: &Request,
     stream: &mut impl Read,
-    instructions: impl FnOnce(u64) -> Result<std::borrow::Cow<'static, str>, &'static str>,
+    instructions: impl FnOnce(u64, &mut String) -> Result<std::borrow::Cow<'static, str>, &'static str>,
 ) -> Result<(String, Mode), &'static str> {
     let invalid = "Could not prepare the desktop image.";
     let mut question = [0; 256];
@@ -442,9 +499,9 @@ fn build_body(
     }
     let mut context = td_alloc::filled_vec(admission, size, 0u8).map_err(|_| invalid)?;
     stream.read_exact(&mut context).map_err(|_| invalid)?;
-    let context = std::str::from_utf8(&context).map_err(|_| invalid)?;
+    let mut context = String::from_utf8(context).map_err(|_| invalid)?;
     let round = if context.starts_with("Navigation choices\n") {
-        let round = task_round(context).ok_or(invalid)?;
+        let round = task_round(&context).ok_or(invalid)?;
         if !(1..=96).contains(&round)
             || request
                 .task_limit
@@ -456,7 +513,8 @@ fn build_body(
     } else {
         1
     };
-    let system = instructions(round)?;
+    let system = instructions(round, &mut context)?;
+    let context = context.as_str();
     let audio = audio_part(admission, request.audio, stream)?;
     stream.read_exact(&mut w).map_err(|_| invalid)?;
     stream.read_exact(&mut h).map_err(|_| invalid)?;
@@ -815,6 +873,10 @@ fn reply(endpoint: &Path, id: [u8; 8], text: &str) {
 }
 
 fn deliver(endpoint: &Path, id: [u8; 8], text: &str, op: u8) -> bool {
+    send(endpoint, id, text, op).is_some()
+}
+
+fn send(endpoint: &Path, id: [u8; 8], text: &str, op: u8) -> Option<UnixStream> {
     let mut answer = [0; 512];
     for (out, ch) in answer.iter_mut().zip(text.chars()) {
         *out = if ch.is_ascii_graphic() {
@@ -825,14 +887,17 @@ fn deliver(endpoint: &Path, id: [u8; 8], text: &str, op: u8) -> bool {
             b'?'
         };
     }
-    connect(endpoint, op).is_some_and(|mut stream| {
+    let mut stream = connect(endpoint, op)?;
+    stream.write_all(&id).ok()?;
+    stream.write_all(&answer).ok()?;
+    if op == 7 {
         let mut ack = [0];
-        stream
-            .write_all(&id)
-            .and_then(|()| stream.write_all(&answer))
-            .is_ok()
-            && (op != 7 || (stream.read_exact(&mut ack).is_ok() && ack == [1]))
-    })
+        stream.read_exact(&mut ack).ok()?;
+        if ack != [1] {
+            return None;
+        }
+    }
+    Some(stream)
 }
 
 /// Only visible text goes to the prompt. Each update replaces the last
@@ -1268,8 +1333,8 @@ fn ask(
         reply(endpoint, id, "Set the API key in td-agent first.");
         return 0;
     };
-    let (body, mode) = match build_body(admission, request, &mut stream, |round| {
-        instructions.system(admission, root, u64::from_be_bytes(id), round)
+    let (body, mode) = match build_body(admission, request, &mut stream, |round, context| {
+        instructions.system(admission, root, u64::from_be_bytes(id), round, context)
     }) {
         Ok(b) => b,
         Err(reason) => {
@@ -1326,27 +1391,37 @@ fn ask(
                         "Codex summary requested an action. Nothing sent.",
                     );
                 } else if let Some(command) = tool(admission, &answer, mode == Mode::Screen) {
-                    let command = if command == "LOAD" || command.starts_with("SAVE ") {
-                        let mut ok = [0];
-                        let valid = connect(endpoint, 14).is_some_and(|mut s| {
-                            s.write_all(&id)
-                                .and_then(|()| s.read_exact(&mut ok))
-                                .is_ok()
-                                && ok == [1]
-                        });
-                        if valid {
-                            layout_tool(root, admission, &command)
+                    let serial = u64::from_be_bytes(id);
+                    if !instructions.continuing(admission, serial, &command, Instant::now()) {
+                        reply(
+                            endpoint,
+                            id,
+                            "Task interrupted or step limit reached. Ask again to continue.",
+                        );
+                    } else {
+                        let command = if command == "LOAD" || command.starts_with("SAVE ") {
+                            let mut ok = [0];
+                            let valid = connect(endpoint, 14).is_some_and(|mut s| {
+                                s.write_all(&id)
+                                    .and_then(|()| s.read_exact(&mut ok))
+                                    .is_ok()
+                                    && ok == [1]
+                            });
+                            if valid {
+                                layout_tool(root, admission, &command)
+                            } else {
+                                None
+                            }
                         } else {
+                            Some(command)
+                        };
+                        let socket = if let Some(command) = command {
+                            send(endpoint, id, &command, 11)
+                        } else {
+                            reply(endpoint, id, "Could not read or save the desktop layout.");
                             None
-                        }
-                    } else {
-                        Some(command)
-                    };
-                    if let Some(command) = command {
-                        instructions.continuing(u64::from_be_bytes(id), &command, Instant::now());
-                        let _ = deliver(endpoint, id, &command, 11);
-                    } else {
-                        reply(endpoint, id, "Could not read or save the desktop layout.");
+                        };
+                        instructions.follow_up(serial, socket);
                     }
                 } else {
                     reply(endpoint, id, "Invalid desktop tool call. No action taken.");
@@ -1496,7 +1571,7 @@ mod tests {
         request: &Request,
         stream: &mut impl Read,
     ) -> Result<(String, Mode), &'static str> {
-        build_body(admission, request, stream, |_| {
+        build_body(admission, request, stream, |_, _| {
             Ok(std::borrow::Cow::Borrowed(INSTRUCTION))
         })
     }
@@ -1946,7 +2021,7 @@ data: [DONE]
                     } else {
                         let mut blank = vec![0; 256 + 3 * 768];
                         blank[0] = b'x';
-                        let context = format!("Navigation choices\nRound {round}/8\n");
+                        let context = format!("Navigation choices\nRound {round}/8\nResult ok 0\n");
                         blank.extend((context.len() as u32).to_be_bytes());
                         blank.extend(context.bytes());
                         if round == 1 {
@@ -2250,6 +2325,41 @@ data: [DONE]
     }
 
     #[test]
+    fn desktop_watch_keeps_progress_until_summary_and_reserves_the_final_round() {
+        let owned = td_fs::TempDir::new("desktop-watch").unwrap();
+        let instructions = Instructions::shared().unwrap();
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let mut context = String::from("Navigation choices\nRound 1/2\nResult ok 0\n");
+        instructions
+            .system(&admission, owned.path(), 10, 1, &mut context)
+            .unwrap();
+        let start = Instant::now();
+        assert!(instructions.continuing(&admission, 10, "MORE WATCH 1", start));
+        let (agent, mut seat) = UnixStream::pair().unwrap();
+        seat.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        instructions.follow_up(10, Some(agent));
+        let mut decision = [0];
+        for (elapsed, expected) in [(0, b'W'), (150, b'S')] {
+            seat.write_all(b"T\0\x04done").unwrap();
+            assert!(instructions.poll(start + Duration::from_secs(elapsed)));
+            seat.read_exact(&mut decision).unwrap();
+            assert_eq!(decision, [expected]);
+        }
+        seat.shutdown(std::net::Shutdown::Both).unwrap();
+        let end = start + Duration::from_secs(151);
+        assert!(!instructions.poll(end));
+        assert!(instructions.waiting(end));
+        context = String::from("Navigation choices\nRound 2/2\nResult summary 4\ndone");
+        instructions
+            .system(&admission, owned.path(), 11, 2, &mut context)
+            .unwrap();
+        assert_eq!(context.lines().nth(2), Some("Codex summary only"));
+        assert!(context.ends_with("done"));
+        assert!(!instructions.continuing(&admission, 11, "MORE LIST", end));
+        assert!(!instructions.continuing(&admission, 10, "LOOK", end));
+    }
+
+    #[test]
     fn desktop_preferences_apply_only_to_the_task_and_stay_fixed_across_rounds() {
         use crate::prompts::{self, Name};
         let owned = td_fs::TempDir::new("desktop-instructions").unwrap();
@@ -2269,7 +2379,7 @@ data: [DONE]
         let ask = |serial, round, picture: bool, spoken: bool| {
             let mut input = vec![0; 256 + 3 * 768];
             input[..17].copy_from_slice(b"set up my desktop");
-            let context = format!("Navigation choices\nRound {round}/8\n");
+            let context = format!("Navigation choices\nRound {round}/8\nResult ok 0\n");
             input.extend((context.len() as u32).to_be_bytes());
             input.extend(context.bytes());
             if spoken {
@@ -2285,8 +2395,8 @@ data: [DONE]
             } else {
                 input.extend([0; 8]);
             }
-            build_body(&admission, &request, &mut input.as_slice(), |r| {
-                prefs.system(&admission, root, serial, r)
+            build_body(&admission, &request, &mut input.as_slice(), |r, context| {
+                prefs.system(&admission, root, serial, r, context)
             })
             .map(|(body, _)| td_json::parse(&body).unwrap())
         };
@@ -2312,19 +2422,24 @@ data: [DONE]
         assert!(instructions.ends_with(layout));
         prompts::save(root, Name::Desktop, Some("Mail on the left")).unwrap();
         let now = Instant::now();
-        prefs.continuing(100, "MORE SPLIT firefox mail news", now);
+        prefs.continuing(&admission, 100, "MORE SPLIT firefox mail news", now);
+        prefs.follow_up(99, None);
+        assert!(prefs.waiting(now));
+        prefs.follow_up(100, None);
+        assert!(!prefs.waiting(now));
+        prefs.continuing(&admission, 100, "MORE SPLIT firefox mail news", now);
         assert!(prefs.waiting(now + Duration::from_secs(90)));
         assert!(!prefs.waiting(now + Duration::from_secs(121)));
         assert_eq!(system(ask(101, 2, true, false).unwrap()), instructions);
         assert!(!prefs.waiting(now));
-        prefs.continuing(101, "SPLIT firefox mail news", now);
+        prefs.continuing(&admission, 101, "SPLIT firefox mail news", now);
         assert!(!prefs.waiting(now));
         assert!(system(ask(102, 1, false, true).unwrap()).ends_with("Mail on the left"));
         assert!(ask(103, 4, false, false).is_err());
         assert!(ask(100, 1, false, false).is_err());
 
         let path = root.join(prompts::DIR).join(Name::Desktop.word());
-        prefs.continuing(102, "LOOK", now);
+        prefs.continuing(&admission, 102, "LOOK", now);
         assert!(prefs.waiting(now));
         std::fs::write(&path, [255]).unwrap();
         assert!(ask(104, 1, false, false)
@@ -2335,7 +2450,7 @@ data: [DONE]
         let mut clip = vec![0; 256];
         clip.extend(3200u32.to_be_bytes());
         clip.extend([42; 3200]);
-        let (_, mode) = build_body(&admission, &request, &mut clip.as_slice(), |_| {
+        let (_, mode) = build_body(&admission, &request, &mut clip.as_slice(), |_, _| {
             Err("caption requested desktop instructions")
         })
         .unwrap();

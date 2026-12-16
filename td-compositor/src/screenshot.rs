@@ -4,6 +4,129 @@
 //! folder, or drops it. Encoding and the file write run on a worker of
 //! their own, so neither holds the runtime lock nor the input reader.
 
+mod link {
+    //! Nonblocking requests to the seat's td-agent. A reply is valid only
+    //! on the socket owned by the current step or hands-free prompt.
+
+    use std::io::{ErrorKind, Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::time::{Duration, Instant};
+
+    pub(crate) struct Link {
+        stream: UnixStream,
+        pending: Option<(u8, [u8; 32], Instant)>,
+    }
+
+    impl Link {
+        pub fn new(stream: UnixStream) -> Result<Self, ()> {
+            stream.set_nonblocking(true).map_err(|_| ())?;
+            Ok(Self {
+                stream,
+                pending: None,
+            })
+        }
+
+        pub fn sample(&mut self, now: Instant, kind: u8, data: &[u8]) -> Result<Option<u8>, ()> {
+            let mut hash = crate::sha256::Sha256::new();
+            if kind == b'T' {
+                hash.update(data);
+            }
+            let digest = hash.finalize();
+            let mut interrupt = false;
+            if let Some((sent, previous, until)) = self.pending {
+                let mut answer = [0];
+                match self.stream.read(&mut answer) {
+                    Ok(1) => {
+                        self.pending = None;
+                        let [decision] = answer;
+                        if sent == kind && previous == digest && decision != b'W' {
+                            if kind == b'V' && decision == b'I' {
+                                interrupt = true;
+                            } else {
+                                return Ok(Some(decision));
+                            }
+                        }
+                    }
+                    Err(e)
+                        if now < until
+                            && matches!(
+                                e.kind(),
+                                ErrorKind::WouldBlock | ErrorKind::Interrupted
+                            ) =>
+                    {
+                        return Ok(None)
+                    }
+                    _ => return Err(()),
+                }
+            }
+            if data.len() > 4096 {
+                return Err(());
+            }
+            let [hi, lo] = (data.len() as u16).to_be_bytes();
+            self.stream
+                .write_all(&[kind, hi, lo])
+                .and_then(|()| self.stream.write_all(data))
+                .map_err(|_| ())?;
+            self.pending = Some((kind, digest, now + Duration::from_secs(5)));
+            Ok(interrupt.then_some(b'I'))
+        }
+    }
+
+    pub(crate) struct HandsFree {
+        until: Instant,
+        link: Option<Link>,
+    }
+
+    impl HandsFree {
+        pub fn start() -> Self {
+            Self {
+                until: Instant::now() + Duration::from_secs(10),
+                link: None,
+            }
+        }
+
+        pub fn waiting(&self) -> bool {
+            self.link.is_none() && Instant::now() < self.until
+        }
+
+        pub fn end_turn(&mut self) {
+            // Drain the old reply even if the next recording also sends V.
+            if let Some((tag, _, _)) = self.link.as_mut().and_then(|l| l.pending.as_mut()) {
+                *tag = 0;
+            }
+        }
+
+        pub fn attach(&mut self, socket: UnixStream, queued: bool) -> Result<(), ()> {
+            if !self.waiting() {
+                return Err(());
+            }
+            let mut link = Link::new(socket)?;
+            link.stream
+                .write_all(&[if queued { 2 } else { 1 }])
+                .map_err(|_| ())?;
+            self.link = Some(link);
+            Ok(())
+        }
+
+        pub fn sample(&mut self, recording: Option<&super::Recording>) -> Result<Option<u8>, ()> {
+            if self.waiting() {
+                return Ok(None);
+            }
+            let link = self.link.as_mut().ok_or(())?;
+            let (kind, data) = match recording {
+                Some(r) if r.submitting => return Ok(None),
+                Some(r) => (
+                    if r.held.is_some() { b'H' } else { b'V' },
+                    r.peaks.get(..r.used).ok_or(())?,
+                ),
+                None => (b'A', &[][..]),
+            };
+            link.sample(Instant::now(), kind, data)
+        }
+    }
+}
+pub(crate) use link::{HandsFree, Link};
+
 use crate::clock::Clock;
 use crate::help::Row;
 use crate::runtime::Runtime;
@@ -263,12 +386,12 @@ pub(crate) fn action_text(answer: &[u8]) -> Option<&[u8]> {
 pub(crate) struct Task {
     pub until: Instant,
     pub ready: Option<(Instant, u8)>,
-    pub log: String,
+    pub follow_up: Option<Link>,
     pub steps: usize,
     pub observed: bool,
     pub listed: bool,
     pub query: Option<(PromptTile, u64)>,
-    pub monitor: Option<(PromptTile, Instant, [u8; 32])>,
+    pub monitor: Option<PromptTile>,
     pub summarizing: bool,
     pub sent_codex: bool,
     pub evidence: String,
@@ -288,10 +411,10 @@ impl Task {
             limit: 48,
             watch: None,
             redrawn: false,
-            feedback: "",
+            feedback: "ok",
             until: started + Duration::from_secs(1200),
             ready: None,
-            log: String::new(),
+            follow_up: None,
             steps: 0,
             observed: false,
             listed: false,
@@ -305,11 +428,9 @@ impl Task {
     }
 
     pub fn skipped(&mut self) {
-        let start = self.log.trim_end().rfind('\n').map_or(0, |i| i + 1);
-        self.log.truncate(start);
         self.seen.pop();
         self.watch = None;
-        self.feedback = "No input sent. Target changed or unavailable. Inspect again.\n";
+        self.feedback = "skipped";
     }
 
     pub fn remember(
@@ -318,10 +439,7 @@ impl Task {
         label: &str,
         text: &str,
     ) -> Result<(), String> {
-        while self.evidence.len() > 7800 {
-            let end = self.evidence.ceil_char_boundary(4096);
-            self.evidence.drain(..end);
-        }
+        self.evidence.clear();
         crate::allocation::write_fmt_in(
             admission,
             &mut self.evidence,
@@ -368,12 +486,7 @@ impl Task {
             }
             crate::allocation::push_in(admission, &mut self.seen, signature)
                 .map_err(|_| b"Could not keep task progress.".as_slice())?;
-            if self.log.len() > 3500 {
-                if let Some(split) = self.log.get(1000..).and_then(|s| s.find('\n')) {
-                    self.log.drain(..1001 + split);
-                }
-            }
-            self.feedback = "";
+            self.feedback = "done";
             if let DesktopAction::Window(target, _) = action {
                 self.watch =
                     choices
@@ -385,12 +498,6 @@ impl Task {
                         });
                 self.redrawn = false;
             }
-            crate::allocation::write_fmt_in(
-                admission,
-                &mut self.log,
-                format_args!("Ran {command}\n"),
-            )
-            .map_err(|_| b"Could not keep task progress.".as_slice())?;
             self.steps += 1;
         }
         Ok(())
@@ -593,29 +700,6 @@ pub(crate) fn quiet_clip(pcm: &[u8]) -> bool {
     peak(pcm) < 64
 }
 
-#[derive(Default)]
-pub(crate) struct Activity {
-    sound: u8,
-    quiet: u8,
-    pub speaking: bool,
-}
-impl Activity {
-    fn observe(&mut self, levels: &[u16]) {
-        if levels.iter().filter(|v| **v >= 384).count() >= 2 {
-            self.sound = self.sound.saturating_add(1);
-            self.quiet = 0;
-            self.speaking |= self.sound >= 2;
-        } else {
-            self.sound = 0;
-            self.quiet = self.quiet.saturating_add(1);
-        }
-    }
-
-    pub fn ended(&self) -> bool {
-        self.speaking && self.quiet >= 4
-    }
-}
-
 pub(crate) struct ViewerAnswer {
     pub socket: UnixStream,
     pub bytes: [u8; 512],
@@ -648,7 +732,8 @@ pub(crate) struct Speech {
 }
 
 pub(crate) struct Recording {
-    pub activity: Activity,
+    peaks: [u8; BLOCKS * WAVE_POINTS * 2],
+    used: usize,
     pub as_text: bool,
     pub transcribing: bool,
     meter: Receiver<[u16; WAVE_POINTS]>,
@@ -721,7 +806,8 @@ impl Recording {
             as_text: true,
             transcribing: false,
             meter,
-            activity: Activity::default(),
+            peaks: [0; BLOCKS * WAVE_POINTS * 2],
+            used: 0,
             wave: [0; WAVE_LENGTH],
             received: false,
             submitting: false,
@@ -831,7 +917,12 @@ impl Recording {
     pub fn update_wave(&mut self) -> bool {
         let mut changed = false;
         while let Ok(block) = self.meter.try_recv() {
-            self.activity.observe(&block);
+            for peak in block {
+                if let Some(bytes) = self.peaks.get_mut(self.used..self.used + 2) {
+                    bytes.copy_from_slice(&peak.to_be_bytes());
+                    self.used += 2;
+                }
+            }
             self.wave.rotate_left(WAVE_POINTS);
             if let Some(tail) = self.wave.last_chunk_mut::<WAVE_POINTS>() {
                 *tail = block;
@@ -952,7 +1043,7 @@ impl Recording {
 
 /// The prompt owns one submission. The pixels leave it at most once.
 pub(crate) struct Prompt {
-    pub hands_free: bool,
+    pub hands_free: Option<HandsFree>,
     pub remote: Option<ViewerAnswer>,
     pub forwarded: bool,
     pub speech: Option<Speech>,
@@ -988,7 +1079,7 @@ impl Prompt {
             recording: None,
             local_mic: false,
             session: None,
-            hands_free: false,
+            hands_free: None,
             remote: None,
             forwarded: false,
             speech: None,
@@ -1039,6 +1130,9 @@ impl Prompt {
 
     pub fn review(&mut self, target: Option<PromptTile>) {
         if self.pending.is_none() && self.success {
+            self.hands_free = None;
+            self.speech = None;
+            self.recording = None;
             self.copied = None;
             self.draft = Some(Draft {
                 target,
@@ -1105,7 +1199,7 @@ impl Prompt {
 
     pub fn performed(&mut self, workspace: u8, answer: &[u8]) {
         if let Some(task) = &mut self.task {
-            task.ready = Some((Instant::now() + Duration::from_millis(350), workspace));
+            task.ready = Some((Instant::now(), workspace));
             self.apps = None;
             self.preview(answer);
         } else {
@@ -1129,12 +1223,15 @@ impl Prompt {
 
     pub fn finish(&mut self, answer: &[u8]) {
         if !answer.is_empty() {
-            self.hands_free = false;
+            self.hands_free = None;
         }
         self.end_turn(answer, false);
     }
 
     fn end_turn(&mut self, answer: &[u8], success: bool) {
+        if let Some(hands) = &mut self.hands_free {
+            hands.end_turn();
+        }
         self.preview(answer);
         if let Some((proposed, mut stream)) =
             self.receipt.take().filter(|_| !self.answer().is_empty())
@@ -1333,9 +1430,9 @@ impl Prompt {
         if let Some(recording) = &self.recording {
             line(
                 0,
-                if self.hands_free && recording.viewer.is_some() {
+                if self.hands_free.is_some() && recording.viewer.is_some() {
                     "Remote desktop   Hands-free   Ctrl+H off"
-                } else if self.hands_free {
+                } else if self.hands_free.is_some() {
                     "TD-AGENT   Hands-free   Ctrl+H off"
                 } else if recording.viewer.is_some() {
                     "TD-AGENT   Remote desktop"
@@ -1382,9 +1479,9 @@ impl Prompt {
                     "Esc discard"
                 } else if recording.failed {
                     "Captions unavailable   Type for text   Esc discard"
-                } else if self.hands_free && self.speech_failed {
+                } else if self.hands_free.is_some() && self.speech_failed {
                     "Voice playback unavailable   Ctrl+H off"
-                } else if self.hands_free {
+                } else if self.hands_free.is_some() {
                     "Pause to send   Speak to interrupt   Esc end"
                 } else {
                     "Provider captions   Ctrl+H hands-free   Esc end"
@@ -1710,6 +1807,13 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
             let launch = runtime.lock().map_err(|_| String::new())?.agent_launch();
             return crate::control::write_answer(&mut stream, &[launch], deadline);
         }
+        [16] => {
+            runtime
+                .lock()
+                .map_err(|_| String::new())?
+                .attach_voice(stream);
+            return Ok(());
+        }
         [15] => {
             let mut id = [0; 8];
             let mut ok = [0];
@@ -1815,10 +1919,11 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
                 return crate::control::write_answer(&mut stream, &[u8::from(live)], deadline);
             }
             if request == [11] {
-                return runtime
-                    .lock()
-                    .map_err(|_| String::new())?
-                    .tool_agent(u64::from_be_bytes(id), &answer);
+                return runtime.lock().map_err(|_| String::new())?.apply_tool(
+                    u64::from_be_bytes(id),
+                    &answer,
+                    stream,
+                );
             }
             return runtime.lock().map_err(|_| String::new())?.answer_agent(
                 u64::from_be_bytes(id),
@@ -1970,23 +2075,6 @@ fn save(home: &Path, stamp: &str, png: &[u8]) -> Result<String, String> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
-
-    #[test]
-    fn desktop_hands_free_requires_sustained_sound_and_a_pause() {
-        let mut a = Activity::default();
-        a.observe(&[500; 8]);
-        a.observe(&[0; 8]);
-        assert!(!a.speaking);
-        for _ in 0..2 {
-            a.observe(&[500; 8]);
-        }
-        assert!(a.speaking);
-        for _ in 0..4 {
-            assert!(!a.ended());
-            a.observe(&[0; 8]);
-        }
-        assert!(a.ended());
-    }
 
     #[test]
     fn desktop_wave_measures_signed_pcm_and_quiet_clips() {
@@ -2189,7 +2277,6 @@ mod tests {
         let admission = crate::allocation::Alloc::UNLIMITED;
         let action = DesktopAction::parse(choices, b"OPEN news").unwrap();
         for round in 1..task.limit {
-            assert!(task.log.len() < 3800);
             task.record(
                 &admission,
                 &format!("command {round:0100}"),

@@ -2905,8 +2905,13 @@ impl Session {
         let mut receipt = None;
         // Allow a replacement question while a canceled POST finishes.
         let mut workers = [None, None];
-        let mut instructions = None;
+        let mut instructions: Option<td_alloc::BudgetShared<crate::screen::Instructions>> = None;
+        let mut voice = None;
         loop {
+            crate::screen::Voice::poll(&mut voice);
+            let following = instructions
+                .as_ref()
+                .is_some_and(|i| i.poll(Instant::now()));
             for slot in &mut workers {
                 if let Err(e) = crate::screen::Worker::settle(slot, &mut self.ledger) {
                     logged!("td-agent: screen spending: {e}");
@@ -2932,6 +2937,12 @@ impl Session {
                         logged!("td-agent: saving desktop history: {error}");
                         self.view.note("Could not save desktop history. Close the prompt and start a new session.");
                     }
+                }
+            }
+            if wake {
+                if let Some((channel, queued)) = crate::screen::Voice::attach() {
+                    voice = Some(channel);
+                    wake = queued;
                 }
             }
             if wake {
@@ -3048,12 +3059,18 @@ impl Session {
                     window = None;
                 }
             }
-            if workers.iter().any(Option::is_some)
+            let desktop_active = workers.iter().any(Option::is_some)
+                || following
                 || receipt.is_some()
                 || instructions
                     .as_ref()
                     .is_some_and(|i| i.waiting(Instant::now()))
-                || screen_requested
+                || screen_requested;
+            if !desktop_active {
+                instructions = None;
+            }
+            if desktop_active
+                || voice.is_some()
                 || window.is_some()
                 || greeting > 0
                 || !claiming.is_empty()
