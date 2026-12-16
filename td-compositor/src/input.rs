@@ -9221,7 +9221,7 @@ mod tests {
                 Bound::Launch(LaunchRequest::Editor) => "TEXT EDITOR",
                 Bound::Launch(LaunchRequest::Photo) => "PHOTOS",
                 Bound::Launch(LaunchRequest::Review) => "CODE REVIEW",
-                Bound::Launch(LaunchRequest::Builder) => "BUILD WORKER",
+                Bound::Launch(LaunchRequest::Settings) => "SETTINGS",
                 Bound::Launch(LaunchRequest::Dua) => "DISK USAGE",
                 Bound::Launch(LaunchRequest::Agent) => "CODING AGENT",
                 Bound::Launch(LaunchRequest::Software) => "SOFTWARE",

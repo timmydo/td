@@ -740,7 +740,7 @@ impl<T> Handler for Window<T> {
     }
 }
 
-pub(crate) fn display_stream(
+fn display_stream(
     socket: Option<std::ffi::OsString>,
     display: Option<std::ffi::OsString>,
 ) -> io::Result<std::os::unix::net::UnixStream> {

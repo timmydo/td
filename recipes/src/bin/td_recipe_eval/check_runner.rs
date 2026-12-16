@@ -8174,6 +8174,7 @@ mod tests {
                 "td-sandbox",
                 "td-seatd",
                 "td-secret",
+                "td-settings",
                 "td-setup",
                 "td-sh",
                 "td-software",
@@ -10480,6 +10481,9 @@ chmod 755 '{}'
         assert!(toolkit.contains_key("td-portal-test"));
         assert!(toolkit.contains_key("td-photo-test"));
         assert!(toolkit.contains_key("td-term-test"));
+        assert!(toolkit.contains_key("td-settings-test"));
+        let settings = checks_reaching(&["td-settings"]).expect("settings source");
+        assert!(settings.contains_key("td-settings-test"));
         let pty = checks_reaching(&["td-pty"]).expect("sibling reach");
         assert!(pty.contains_key("td-term-test"));
         assert!(pty.contains_key("td-mux-test"));

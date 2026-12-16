@@ -1538,12 +1538,11 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
         return;
     }
 
-    // td-review, the integrator's window, is a static target recipe packed
-    // into the image with a realized-output check (td-review-test), as
-    // td-taskmgr is. Its App-level tests drive a real git repo and run only
+    // The review and settings windows are static desktop packages with
+    // realized-output checks. Review's App tests drive a real git repo and run only
     // on the cargo-test preflight (`--include-ignored`); recipe-checks holds
     // the static link.
-    if p.starts_with("td-review/") && !p.contains("..") {
+    if pattern_matches("td-review/*|td-settings/*", p) && !p.contains("..") {
         sel.add_preflight("cargo-test");
         sel.add_target("check");
         sel.add_target("recipe-checks");
@@ -3507,6 +3506,8 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
         "td-review/tests/land.rs",
         "td-review/Cargo.toml",
         "td-review/Cargo.lock",
+        "td-settings/src/services.rs",
+        "td-settings/Cargo.lock",
     ] {
         assert_preflight!(path, "cargo-test");
         assert_target!(path, "recipe-checks");
@@ -11505,6 +11506,7 @@ mod tests {
                 "td-review",
                 "td-seatd",
                 "td-secret",
+                "td-settings",
                 "td-setup",
                 "td-setup-model",
                 "td-software",
@@ -11524,7 +11526,7 @@ mod tests {
         // td-agent's, td-photo's, td-mail's, td-pass's, td-pinentry's and
         // td-web's native cases make their commands three, as do those for
         // td-setup and td-vmm-viewer.
-        // td-dua, td-mux, td-mux-core, td-news, td-review, td-software and td-term, toolkit
+        // td-dua, td-mux, td-mux-core, td-news, td-review, td-settings, td-software and td-term, toolkit
         // consumers with no native case, add two each.
         // td-crypto's test-only P-256 oracle is td-fido's, which reads no
         // compositor source, so td-crypto is not a reader here. The native mail read
@@ -11551,7 +11553,7 @@ mod tests {
         for name in binary_suites {
             assert!(crate_tests(&comp, name).any(|cmd| cmd.ends_with(" --bins")));
         }
-        assert_eq!(comp.len(), 101 + binary_suites.len() + declared, "{comp:?}");
+        assert_eq!(comp.len(), 103 + binary_suites.len() + declared, "{comp:?}");
         // Runtime td-vm/ spellings conservatively connect the same reader set.
         assert_eq!(vm, comp);
         assert_eq!(
@@ -11588,6 +11590,7 @@ mod tests {
                 "td-review",
                 "td-seatd",
                 "td-secret",
+                "td-settings",
                 "td-setup",
                 "td-setup-model",
                 "td-software",

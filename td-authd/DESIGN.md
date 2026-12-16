@@ -1503,8 +1503,8 @@ environment, td-login's alone: no ssh agent, `LANG` or
 `XDG_CONFIG_HOME`, and standard streams on `/dev/null`, so a push that
 needs an agent fails from the card where a terminal's may not.
 
-Request `34` opens `/bin/td-review --builder` in the verified account
-home. This local window bypasses repository discovery. It runs
+Request `34` opens `/bin/td-settings` in the verified account home.
+Its [Optional services](../td-settings/DESIGN.md) section runs
 `/bin/td-forge worker summary` as the human. A local action requests
 `worker enable` or `worker disable` using the human's existing profile.
 Enrollment and interrupted job recovery stay in the terminal. The

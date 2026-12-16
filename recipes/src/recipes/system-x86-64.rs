@@ -6068,6 +6068,14 @@ fn collect_root_steps(
             target: "{in:td-review}/bin/td-review".into(),
             link: "{root}/real-root/bin/td-review".into(),
         })?;
+        add(Step::CopyTree {
+            from: "{in:td-settings}".into(),
+            dest: "{root}/real-root{in:td-settings}".into(),
+        })?;
+        add(Step::Symlink {
+            target: "{in:td-settings}/bin/td-settings".into(),
+            link: "{root}/real-root/bin/td-settings".into(),
+        })?;
         // td-agent, the coding agent's window (td-agent/DESIGN.md §8): a static
         // system-tree program of td's account that runs its tools through
         // `/bin/td-jail --workspace` and `/bin/td-txt`, its workspaces' network
@@ -7391,6 +7399,7 @@ const DESKTOP_INPUTS: &[&str] = &[
     "td-time",
     "td-disks",
     "td-review",
+    "td-settings",
     "td-agent",
     "td-sandbox",
     "td-term",
@@ -7777,6 +7786,7 @@ fn try_system_recipe(admission: &allocation::Alloc, sys: &SystemDef) -> Result<R
                 "td-time",
                 "td-disks",
                 "td-review",
+                "td-settings",
                 "td-agent",
                 "td-sandbox",
                 "td-term",
@@ -10081,6 +10091,7 @@ mod tests {
             ("td-mux", "td-mux"),
             ("td-taskmgr", "td-taskmgr"),
             ("td-review", "td-review"),
+            ("td-settings", "td-settings"),
             ("td-agent", "td-agent"),
             ("td-sandbox", "td-sandbox"),
             ("td-photo", "td-photo"),
@@ -19268,6 +19279,7 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
             "td-pass",
             "td-desktop",
             "td-dua",
+            "td-settings",
             "td-software",
             "td-mixer",
             "td-sandbox",
@@ -19800,6 +19812,7 @@ mod server_tests {
             "td-time",
             "td-disks",
             "td-review",
+            "td-settings",
             "td-agent",
             "td-sandbox",
             "td-photo",

@@ -143,6 +143,7 @@ pub const RUST_PROFILED_RECIPES: &[&str] = &[
     "td-seatd",
     "td-secret",
     "td-secret-vm-test",
+    "td-settings",
     "td-setup",
     "td-sh",
     "td-software",

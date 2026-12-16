@@ -60,12 +60,14 @@ environment variable and either no arguments or the one pair `--select
 NAME`, for an application name in the registry grammar that root checks
 and terminal-exec checks again. Request `30` is the task manager's fixed
 exec of /bin/td-mixer, the sound panel, with no arguments and the fixed
-human Wayland socket. They add no raw syscall, descriptor or credential
-operation. Request 0d starts no human program: root itself runs the
-fixed /bin/td-svc client with `start NAME`, for an application name in
-the registry grammar that root's immutable registry holds, through the
-same cleared spawn, and nothing else; 0f runs it with `status NAME` for
-such a name. Request 0e is refused. They add no raw syscall, descriptor
+human Wayland socket. Request `34` starts /bin/td-settings with no
+arguments in the verified account home. They add no raw syscall,
+descriptor or credential operation. Request 0d starts no human program:
+root itself runs the fixed /bin/td-svc client with `start NAME`, for
+an application name in the registry grammar that root's immutable
+registry holds, through the same cleared spawn, and nothing else.
+Request 0f runs it with `status NAME` for such a name. Request 0e is
+refused. They add no raw syscall, descriptor
 or credential operation either. Request 24 starts no human program
 either: root runs its own fixed /bin/td-authd application-cache with the
 human's UID, a validated application name and one of five fixed verbs

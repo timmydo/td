@@ -3399,10 +3399,11 @@ fn the_landed_sweep_keeps_a_rolling_branch() -> Res<()> {
 }
 
 #[test]
-fn builder_requires_a_standalone_launch() -> Res<()> {
-    let help = Command::new(BIN).args(["--builder", "--help"]).output()?;
-    assert!(help.status.success() && String::from_utf8_lossy(&help.stdout).contains("--builder"));
+fn review_has_no_worker_control_mode() -> Res<()> {
+    let help = Command::new(BIN).arg("--help").output()?;
+    assert!(help.status.success() && !String::from_utf8_lossy(&help.stdout).contains("--builder"));
     for args in [
+        &["--builder"][..],
         &["--builder=yes"][..],
         &["--list", "--builder"],
         &["--builder", "-C", "."],
