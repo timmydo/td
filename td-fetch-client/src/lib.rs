@@ -21,6 +21,9 @@
 
 #![forbid(unsafe_code)]
 
+mod websocket;
+pub use websocket::{SocketMessage, WebSocket};
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
