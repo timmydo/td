@@ -292,8 +292,12 @@ or linking.
 `Engine::run_module` takes a closed graph from a synchronous
 `ModuleLoader`. The embedding supplies already admitted bytes, a URL
 for `import.meta` where available and stable identities. It owns
-resolution, fetching and policy. Without dynamic import permission
-a graph lives for one entry run.
+resolution, fetching and policy. A graph lives for one entry run unless
+the host allows dynamic import or the loader opts into sharing.
+Both use the same realm cache and require stable identities across
+entries. Sharing alone grants no permission to request imports.
+An idle host can release cache roots with `retain_modules` when its
+loader will never refer to those identities again.
 Traversal compiles each identity once with an explicit stack. Named
 and star exports converge to direct bindings, with explicit exports
 taking precedence. Missing and ambiguous imports fail before any

@@ -634,3 +634,44 @@ fn failed_cycle_aborts_earlier_waiters_and_keeps_original_throw() {
         assert!(h.out.is_empty());
     }
 }
+
+#[test]
+fn realm_cache_can_be_released_without_enabling_dynamic_imports() {
+    struct Shared;
+    impl ModuleLoader for Shared {
+        fn source(&self, _: usize) -> Option<&[u8]> {
+            Some(b"print('body');import('./refused').catch(()=>print('denied'))")
+        }
+        fn url(&self, _: usize) -> Option<&str> {
+            None
+        }
+        fn resolve(&self, _: usize, _: &[u16]) -> Option<usize> {
+            None
+        }
+        fn shared(&self) -> bool {
+            true
+        }
+    }
+    let (_, mut e) = engine(Opts::default());
+    let mut host = TestHost::default();
+    for id in [0, 1, 0] {
+        assert_eq!(
+            e.run_module(&mut host, &Shared, id, u64::MAX),
+            Ok(Outcome::Normal)
+        );
+        assert!(e.pending_import().unwrap().is_none());
+    }
+    assert_eq!(host.out, "body\ndenied\nbody\ndenied\n");
+    e.retain_modules(|id| id == 1).unwrap();
+    host.out.clear();
+    assert_eq!(
+        e.run_module(&mut host, &Shared, 1, u64::MAX),
+        Ok(Outcome::Normal)
+    );
+    assert!(host.out.is_empty());
+    assert_eq!(
+        e.run_module(&mut host, &Shared, 0, u64::MAX),
+        Ok(Outcome::Normal)
+    );
+    assert_eq!(host.out, "body\ndenied\n");
+}

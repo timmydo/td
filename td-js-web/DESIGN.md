@@ -35,15 +35,41 @@ admitted source and lets the caller choose when to resume.
 during linking. A suspended task needs only the page to resume.
 The environment refuses dynamic imports.
 
-A host can opt into inline modules with `Session::prepare_scripts`
+A host can opt into modules with `Session::prepare_scripts`
 and supply the document URL for `import.meta.url`. The fixed queue
 interleaves these modules and classics in tree order, using the
 same page and distinct module environments. An immediate rejection
 counts as a script error. A top-level await still pending at its
 job checkpoint does not hold up later tasks. The host gets no
-notification for a later unhandled rejection. This queue admits
-self-contained modules only. Static dependencies fail resolution.
-External and async modules stay outside the queue.
+notification for a later unhandled rejection. Async modules stay
+outside this queue.
+
+With `Session::prepare_module_graph` and external admission,
+`Prepared::gather_modules` asks a host
+`script::ModuleSource` for the external entries and static dependencies.
+This stage precedes execution, runs at most once and never calls the
+classic source interface. The host resolves script src and inline
+dependencies against the document base. An external module uses its
+final response URL for import.meta and relative dependencies. A bare
+import, invalid UTF-16 or refused resolution fails the importer. The
+host checks every URL and response under its own network policy.
+Without admission, inline modules still run but imports cannot resolve.
+
+Each inline element has its own identity. External modules share by
+canonical request URL, including failed fetches. A work list follows
+parsed module requests, including re-exports. A load failure dispatches
+an error on every affected script element, including through cycles.
+Syntax, link and evaluation errors follow the engine path. The realm
+cache shares live bindings across entries. The queue releases these
+cache roots before DOMContentLoaded. Only classics can be external
+under the simpler `prepare_scripts` API. Cancellation or termination
+during gathering leaves the queue unexecutable.
+
+The page admits 1024 identities including at most 128 external ones,
+4096 requests including src, 256 distinct static requests per body, 2048 UTF-8
+bytes per reference and URL, and 4 MiB of decoded external modules.
+Excess inline identities terminate preparation. Other excess requests
+fail as resource errors. The host separately limits transfers.
 
 ## Script elements and response types
 

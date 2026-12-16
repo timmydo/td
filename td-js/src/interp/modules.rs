@@ -8,6 +8,11 @@ use crate::heap::promise::{Reaction, Record};
 use crate::heap::Scope;
 
 pub trait ModuleLoader {
+    /// Opt into the realm's module cache even when dynamic import is
+    /// disabled. All users of this cache must agree on stable ids.
+    fn shared(&self) -> bool {
+        false
+    }
     /// Stable ids identify one source throughout a graph, including cycles.
     fn source(&self, id: usize) -> Option<&[u8]>;
     fn url(&self, id: usize) -> Option<&str>;
@@ -97,7 +102,7 @@ impl Link<'_> {
         if self.units.len() >= MAX_MODULES {
             return Err(e.throw(ErrorKind::Range, &[Piece::S("Too many modules")]));
         }
-        if self.host.allow_dynamic_import() {
+        if self.host.allow_dynamic_import() || self.loader.shared() {
             self.spend(e, e.imports.cache.len())?;
             if let Some(index) = e.imports.cache.iter().position(|c| c.id == id) {
                 return self.cached(e, id, index);
@@ -573,7 +578,7 @@ impl Link<'_> {
         let order = self.visit(e, id)?;
         self.resolve(e)?;
         self.bind_all(e)?;
-        let retain = self.host.allow_dynamic_import();
+        let retain = self.host.allow_dynamic_import() || self.loader.shared();
         if retain {
             let fresh = self.units.iter().filter(|u| u.code.is_some()).count();
             if e.imports.cache.len().saturating_add(fresh) > MAX_MODULES {

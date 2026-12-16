@@ -12,26 +12,14 @@ use td_html::{
 };
 use td_js::{EngineOptions, Fault, Host, Outcome, Termination};
 
+mod modules;
+use modules::Graph;
+
 enum Source {
     Ready(BudgetString),
-    Module(BudgetString),
+    Module(NodeId, usize),
+    RemoteModule(NodeId),
     Missing(NodeId),
-}
-
-struct Inline<'a> {
-    source: &'a str,
-    url: &'a str,
-}
-impl td_js::ModuleLoader for Inline<'_> {
-    fn source(&self, id: usize) -> Option<&[u8]> {
-        (id == 0).then_some(self.source.as_bytes())
-    }
-    fn url(&self, id: usize) -> Option<&str> {
-        (id == 0).then_some(self.url)
-    }
-    fn resolve(&self, _: usize, _: &[u16]) -> Option<usize> {
-        None
-    }
 }
 
 /// A parsed tree and its fixed list of scripts. No code has run.
@@ -39,7 +27,7 @@ pub struct Prepared {
     doc: Document,
     limits: ParseLimits,
     sources: BudgetVec<Source>,
-    module_url: Option<BudgetString>,
+    graph: Option<Graph>,
     base: Option<NodeId>,
     cursor: usize,
     requested: Option<usize>,
@@ -192,11 +180,10 @@ impl Session {
         host: &mut dyn Host,
         external: bool,
     ) -> Result<Option<Prepared>, Termination> {
-        Self::collect(markup, script, host, external, None)
+        Self::collect(markup, script, host, external, None, false)
     }
 
-    /// Also queue non-async inline modules. The host supplies
-    /// the document URL for import.meta. No dependency fetch is granted.
+    /// Include inline non-async modules. Only classics may be external.
     pub fn prepare_scripts(
         markup: &str,
         script: &Budget,
@@ -204,7 +191,19 @@ impl Session {
         external: bool,
         document_url: &str,
     ) -> Result<Option<Prepared>, Termination> {
-        Self::collect(markup, script, host, external, Some(document_url))
+        Self::collect(markup, script, host, external, Some(document_url), false)
+    }
+
+    /// Include non-async modules. With external admission the host can
+    /// provide the graph through Prepared::gather_modules.
+    pub fn prepare_module_graph(
+        markup: &str,
+        script: &Budget,
+        host: &mut dyn Host,
+        external: bool,
+        document_url: &str,
+    ) -> Result<Option<Prepared>, Termination> {
+        Self::collect(markup, script, host, external, Some(document_url), external)
     }
 
     fn collect(
@@ -213,9 +212,10 @@ impl Session {
         host: &mut dyn Host,
         external: bool,
         url: Option<&str>,
+        external_modules: bool,
     ) -> Result<Option<Prepared>, Termination> {
         dom::check(host)?;
-        let mut module_url = None;
+        let mut graph = None;
         let limits = ParseLimits::default();
         let (parsed, _) =
             parse_with_options(markup, limits, script, ParseOptions { scripting: true });
@@ -246,20 +246,33 @@ impl Session {
             let Some(candidate) = classify(e) else {
                 continue;
             };
-            if candidate.kind == Kind::Module
-                && (url.is_none() || candidate.asynchronous || candidate.src.is_some())
+            if candidate.asynchronous
+                || candidate.kind == Kind::Module
+                    && (url.is_none() || !external_modules && candidate.src.is_some())
             {
                 continue;
             }
+            if candidate.src.is_some()
+                && (!external
+                    || e.attribute("integrity").is_some()
+                    || e.attribute("charset").is_some())
+            {
+                continue;
+            }
+            if candidate.kind == Kind::Module && graph.is_none() {
+                graph = Some(Graph::new(
+                    script,
+                    url.ok_or(Fault::Corrupt)?,
+                    [host.random_u64(), host.random_u64()],
+                    external_modules,
+                )?);
+            }
             if candidate.src.is_some() {
-                if external
-                    && !candidate.asynchronous
-                    && e.attribute("integrity").is_none()
-                    && e.attribute("charset").is_none()
-                {
-                    sources.try_push(Source::Missing(id))?;
-                    has_external = true;
-                }
+                sources.try_push(match candidate.kind {
+                    Kind::Classic => Source::Missing(id),
+                    Kind::Module => Source::RemoteModule(id),
+                })?;
+                has_external = true;
                 continue;
             }
             let mut body = BudgetString::new(script)?;
@@ -270,10 +283,10 @@ impl Session {
             }
             if !body.is_empty() {
                 if candidate.kind == Kind::Module {
-                    if module_url.is_none() {
-                        module_url = Some(BudgetString::copy(script, url.ok_or(Fault::Corrupt)?)?);
-                    }
-                    sources.try_push(Source::Module(body))?;
+                    has_external |=
+                        external_modules && (body.contains("import") || body.contains("export"));
+                    let graph = graph.as_mut().ok_or(Fault::Corrupt)?;
+                    sources.try_push(Source::Module(id, graph.inline(body)?))?;
                 } else {
                     sources.try_push(Source::Ready(body))?;
                 }
@@ -286,7 +299,7 @@ impl Session {
             doc,
             limits,
             sources,
-            module_url,
+            graph,
             base,
             cursor: 0,
             requested: None,
@@ -306,10 +319,13 @@ impl Session {
             doc,
             limits,
             sources,
-            module_url,
+            graph,
             document_cookie,
             ..
         } = page;
+        if let Some(loader) = &graph {
+            loader.check()?;
+        }
         let mut session = Session {
             page: Page::new_inner(doc, limits, options, host, storage, fetch, document_cookie)?,
             exceptions: 0,
@@ -318,7 +334,7 @@ impl Session {
         // elements, including any detached by an earlier script.
         let last_error = sources
             .iter()
-            .rposition(|s| matches!(s, Source::Missing(_)));
+            .rposition(|s| matches!(s, Source::Missing(_) | Source::RemoteModule(_)));
         for (i, src) in sources.into_iter().enumerate() {
             session.page.defer_collection = last_error.is_some_and(|last| i < last);
             match src {
@@ -329,16 +345,12 @@ impl Session {
                     drop(body);
                     session.finish(host, out)?;
                 }
-                Source::Module(body) => {
-                    let loader = Inline {
-                        source: body.as_str(),
-                        url: module_url.as_ref().ok_or(Fault::Corrupt)?.as_str(),
-                    };
-                    let out = session.page.run_module(host, &loader, 0, SLICE)?;
-                    drop(body);
+                Source::Module(_, id) => {
+                    let loader = graph.as_ref().ok_or(Fault::Corrupt)?;
+                    let out = session.page.run_module(host, loader, id, SLICE)?;
                     session.finish(host, out)?;
                 }
-                Source::Missing(node) => {
+                Source::Missing(node) | Source::RemoteModule(node) => {
                     let out = session
                         .page
                         .step(host, Task::Dispatch("error", node), SLICE)?;
@@ -347,6 +359,7 @@ impl Session {
             }
         }
         let page = &mut session.page;
+        page.engine.retain_modules(|_| false)?;
         let root = page.document().root();
         let out = page.step(host, Task::Dispatch("DOMContentLoaded", root), SLICE)?;
         session.dispatched(host, out)?;

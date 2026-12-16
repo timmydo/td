@@ -171,6 +171,21 @@ impl Engine {
         Ok(())
     }
 
+    /// Release cache roots for identities the host will never import
+    /// again. Live code and pending jobs retain their own references.
+    pub fn retain_modules(
+        &mut self,
+        mut keep: impl FnMut(usize) -> bool,
+    ) -> Result<(), Termination> {
+        self.idle()?;
+        for i in (0..self.imports.cache.len()).rev() {
+            if !keep(self.imports.cache.get(i).ok_or(Fault::Corrupt)?.id) {
+                self.forget_module(i)?;
+            }
+        }
+        Ok(())
+    }
+
     fn forget_module(&mut self, index: usize) -> Result<(), Termination> {
         let mut cached = self.imports.cache.remove(index).ok_or(Fault::Corrupt)?;
         while let Some(root) = cached.ambiguous.pop() {

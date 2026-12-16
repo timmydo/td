@@ -185,3 +185,26 @@ fn check<'a>(
     }
     Ok(())
 }
+
+/// Browser policy boundary for a prepared page. All references are
+/// untrusted. The host checks origin, every redirect and response, and
+/// enforces its own transfer, time and request limits.
+pub trait ModuleSource {
+    /// Write a canonical request URL. None uses the document base.
+    /// Only a script element's src sets entry.
+    fn resolve(
+        &mut self,
+        referrer: Option<&str>,
+        reference: &str,
+        entry: bool,
+        url: &mut td_alloc::BudgetString,
+    ) -> bool;
+    /// Supply an admitted final URL and decoded JavaScript.
+    fn fetch(
+        &mut self,
+        url: &str,
+        final_url: &mut td_alloc::BudgetString,
+        body: &mut td_alloc::BudgetString,
+    ) -> bool;
+    fn cancelled(&self) -> bool;
+}

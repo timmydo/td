@@ -400,3 +400,258 @@ fn page_module_graph_survives_loader_drop() {
     run(&mut p, "done('after')");
     assert_eq!(first(p.document(), id), "after");
 }
+
+#[derive(Default)]
+struct Modules {
+    requests: Vec<std::string::String>,
+    cancel_after: Option<usize>,
+}
+
+impl crate::script::ModuleSource for Modules {
+    fn resolve(
+        &mut self,
+        from: Option<&str>,
+        name: &str,
+        entry: bool,
+        url: &mut td_alloc::BudgetString,
+    ) -> bool {
+        if entry {
+            assert!(from.is_none());
+        } else {
+            assert!(name.starts_with("./"));
+        }
+        if name == "./leaf" {
+            assert_eq!(from, Some("https://app.test/assets/main"));
+        }
+        url.try_push_str(name.trim_start_matches("./")).unwrap();
+        true
+    }
+    fn fetch(
+        &mut self,
+        name: &str,
+        url: &mut td_alloc::BudgetString,
+        body: &mut td_alloc::BudgetString,
+    ) -> bool {
+        self.requests.push(name.into());
+        url.try_push_str("https://app.test/assets/").unwrap();
+        url.try_push_str(if name == "redirect" { "direct" } else { name })
+            .unwrap();
+        let text = match name {
+            "main" => {
+                r#"export {n, inc} from './leaf';
+                if (import.meta.url !== 'https://app.test/assets/main') throw 1;
+                output.textContent += 'm';"#
+            }
+            "leaf" => {
+                r#"import './main';
+                export let n=await Promise.resolve(0);
+                export function inc(){++n}
+                output.textContent += 'l';"#
+            }
+            "direct"|"redirect"=>"if(import.meta.url!=='https://app.test/assets/direct')throw 1;output.textContent+='x'",
+            "large"=>{body.try_push_str(&" ".repeat((4<<20)+1)).unwrap();return true},
+            "parent" => "import './child';throw 42",
+            "child" => "import './parent';import './absent'",
+            "syntax" => "import './unreachable';const =",
+            "throws" => "output.textContent+='t';throw 1",
+            _ => return false,
+        };
+        body.try_push_str(text).unwrap();
+        true
+    }
+    fn cancelled(&self) -> bool {
+        self.cancel_after.is_some_and(|n| self.requests.len() >= n)
+    }
+}
+
+fn module_queue(html: &str) -> Prepared {
+    let memory = Budget::new(32 << 20).unwrap();
+    Session::prepare_module_graph(
+        html,
+        &memory,
+        &mut Clock::default(),
+        true,
+        "https://app.test/path",
+    )
+    .unwrap()
+    .unwrap()
+}
+
+fn start_graph(queue: Prepared) -> Result<Session, Termination> {
+    queue.start(
+        EngineOptions {
+            hash_key: [123, 456],
+            stress: false,
+            verify: true,
+            print: false,
+        },
+        &mut Clock::default(),
+    )
+}
+
+#[test]
+fn shared_modules_across_static_entries() {
+    let mut queue = module_queue(
+        r#"<p id=x></p>
+        <script>let output=document.getElementById('x')</script>
+        <script type=module src=main></script>
+        <script type=module>import {inc} from './main'; inc()</script>
+        <script type=module src=./main></script>
+        <script type=module>import {n} from './ma\u0069n'; output.textContent+=n</script>"#,
+    );
+    assert!(queue.has_external());
+    assert!(queue.next_source().is_none());
+    let mut source = Modules::default();
+    queue.gather_modules(&mut source).unwrap();
+    queue.gather_modules(&mut source).unwrap();
+    assert_eq!(source.requests, ["main", "leaf"]);
+    let mut session = start_graph(queue).unwrap();
+    assert_eq!(session.errors(), 0);
+    assert_timer_text(&mut session, "lm1");
+}
+
+#[test]
+fn failed_dependency_reaches_all_importers_and_only_them() {
+    let mut queue = module_queue(
+        r#"<p id=x></p>
+        <script>
+          const output=document.getElementById('x');
+          for (const id of ['a','b','c','d']) {
+            const node=document.getElementById(id);
+            node.addEventListener('error',()=>output.textContent+=id);
+            node.remove();
+          }
+        </script>
+        <script type=module id=a src=parent></script>
+        <script type=module id=b>import './absent'</script>
+        <script type=module id=c>import 'package'</script>
+        <script type=module id=d>import './\uD800'</script>
+        <script type=module src=syntax></script>
+        <script type=module src=throws></script>
+        <script type=module src=throws></script>
+        <script type=module>output.textContent+='!'</script>"#,
+    );
+    let mut source = Modules::default();
+    queue.gather_modules(&mut source).unwrap();
+    assert_eq!(
+        source.requests,
+        ["parent", "syntax", "throws", "absent", "child"]
+    );
+    let mut session = start_graph(queue).unwrap();
+    assert_eq!(session.errors(), 3);
+    assert_timer_text(&mut session, "abcdt!");
+}
+
+#[test]
+fn cancelled_graph_cannot_resume_or_execute() {
+    let mut queue = module_queue("<script>throw 1</script><script type=module src=main></script>");
+    let mut source = Modules {
+        cancel_after: Some(1),
+        ..Default::default()
+    };
+    assert_eq!(
+        queue.gather_modules(&mut source),
+        Err(Termination::Cancelled)
+    );
+    source.cancel_after = None;
+    assert_eq!(
+        queue.gather_modules(&mut source),
+        Err(Termination::Cancelled)
+    );
+    assert_eq!(source.requests, ["main"]);
+    assert!(matches!(start_graph(queue), Err(Termination::Cancelled)));
+}
+
+#[test]
+fn no_external_authority_from_classics_inline_or_skipped_sources() {
+    let memory = Budget::new(32 << 20).unwrap();
+    let mut host = Clock::default();
+    let mut source = Modules::default();
+    let html = r#"<script type=module src=excluded></script>
+        <script type=module>import './excluded'</script>
+        <script>void 0</script>"#;
+    let mut queue = Session::prepare_classics(html, &memory, &mut host, true)
+        .unwrap()
+        .unwrap();
+    queue.gather_modules(&mut source).unwrap();
+    assert!(!queue.has_external());
+    assert_eq!(start_graph(queue).unwrap().errors(), 0);
+    let mut queue = Session::prepare_scripts(html, &memory, &mut host, false, "https://app.test/")
+        .unwrap()
+        .unwrap();
+    queue.gather_modules(&mut source).unwrap();
+    assert!(!queue.has_external());
+    assert_eq!(start_graph(queue).unwrap().errors(), 1);
+    let mut queue = module_queue(
+        r#"<script type=module src=excluded integrity=x></script>
+        <script type=module src=excluded charset=x></script>
+        <script type=module src=excluded async></script>
+        <script type=module>import('./excluded').catch(()=>{})</script>"#,
+    );
+    queue.gather_modules(&mut source).unwrap();
+    assert_eq!(start_graph(queue).unwrap().errors(), 0);
+    assert!(source.requests.is_empty());
+}
+
+#[test]
+fn distinct_requests_share_only_the_response_base() {
+    let mut queue = module_queue(&format!(
+        r#"<p id=x></p>
+        <script>let output=document.getElementById('x')</script>
+        <script type=module>{}</script>
+        <script type=module src=redirect></script>
+        <script type=module>import './unneeded'; import 'bare'</script>"#,
+        "import './direct';".repeat(257)
+    ));
+    let mut source = Modules::default();
+    queue.gather_modules(&mut source).unwrap();
+    assert_eq!(source.requests, ["redirect", "direct"]);
+    let mut session = start_graph(queue).unwrap();
+    assert_eq!(session.errors(), 0);
+    assert_timer_text(&mut session, "xx");
+}
+
+#[test]
+fn static_admission_bounds() {
+    let b = Budget::new(32 << 20).unwrap();
+    assert!(matches!(
+        Session::prepare_module_graph(
+            &"<script type=module>1</script>".repeat(1025),
+            &b,
+            &mut Clock::default(),
+            true,
+            "https://app.test/"
+        ),
+        Err(Termination::OutOfMemory)
+    ));
+    let mut html = String::from("<script type=module>");
+    for i in 0..257 {
+        html.push_str(&format!("import './unused{i}';"))
+    }
+    html.push_str("</script>");
+    html.push_str(&format!(
+        "<script type=module src='{}'></script>",
+        "x".repeat(2049)
+    ));
+    for i in 0..129 {
+        html.push_str(&format!("<script type=module src='m{i}'></script>"))
+    }
+    let mut queue = module_queue(&html);
+    let mut source = Modules::default();
+    queue.gather_modules(&mut source).unwrap();
+    assert_eq!(source.requests.len(), 128);
+    assert_eq!(source.requests.first().unwrap(), "m0");
+    let mut queue = module_queue(
+        r#"<p id=x></p><script>document.getElementById('m').addEventListener('error',()=>document.getElementById('x').textContent='limit')</script><script id=m type=module src=large></script>"#,
+    );
+    queue.gather_modules(&mut source).unwrap();
+    assert_timer_text(&mut start_graph(queue).unwrap(), "limit");
+    let html = format!(
+        "{}<script type=module src=direct></script>",
+        "<script type=module src=absent></script>".repeat(4096)
+    );
+    let mut queue = module_queue(&html);
+    let mut source = Modules::default();
+    queue.gather_modules(&mut source).unwrap();
+    assert_eq!(source.requests, ["absent"]);
+}

@@ -413,7 +413,7 @@ impl Host for Environment<'_> {
     fn print(&mut self, s: StrView<'_>) {
         self.host.print(s)
     }
-    // Each inline graph has its own module IDs and no loader after linking.
+    // The prepared graph is available only during startup.
     fn allow_dynamic_import(&self) -> bool {
         false
     }
