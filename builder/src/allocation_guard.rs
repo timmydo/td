@@ -837,6 +837,7 @@ const LAYOUT_STORAGE_SOURCES: &[&str] = &[
 const CSS_STORAGE_SOURCES: &[&str] = &[
     "td-css/src/lib.rs",
     "td-css/src/syntax.rs",
+    "td-css/src/syntax/inline.rs",
     "td-css/src/selectors.rs",
     "td-css/src/cascade.rs",
     "td-css/src/cascade/index.rs",

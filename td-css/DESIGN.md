@@ -1260,7 +1260,31 @@ custom-property counts and pool work bounds limit their construction.
 `syntax::tokenize`, `parse_stylesheet`, `parse_declarations` and
 `parse_components` accept text and return owned, inspectable results.
 Syntax objects expose immutable views; parsing never accepts an arbitrary
-caller-constructed recursive AST. `selectors::SelectorList::parse` and
+caller-constructed recursive AST.
+
+`syntax::InlineStyle` accepts an attribute string and a caller's
+budget. It uses the same declaration parser and value grammar as the
+inline cascade, including stripping a leading BOM. It keeps the last
+important or, failing that, last normal declaration for each supported
+property in winning source order. Property names fold ASCII case and
+grid gap aliases.
+Custom property names preserve case. Sorting by name and then by
+winning order bounds work even for many distinct names. Shorthands
+remain named declarations. Only the cascade expands them and resolves
+overlap with constituent longhands.
+
+Setting a property parses one component list, rejects syntax errors
+and top-level semicolons and exclamation marks, and takes importance
+separately. An empty string removes the declaration. `write` and
+`Declaration::write_value` serialize to caller-provided BudgetString
+storage, using [CSS Syntax §9](https://www.w3.org/TR/css-syntax-3/#serialization)
+token boundaries, escaping names, strings and URLs, and preserving
+number spelling. Comments and original spacing need not survive.
+Parsing and output use the syntax input and nesting limits above.
+A list write counts tokens again because separators can add tokens.
+Callers discard partial output on refusal.
+
+`selectors::SelectorList::parse` and
 `matching_specificity` return a parsed list and `Result<Option<Specificity>>`,
 and `matching_pseudo_specificity` that for a `selectors::PseudoElement`
 ("Pseudo-elements"). For a DOM query, `SelectorList::test` stops at

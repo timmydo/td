@@ -3,6 +3,7 @@
 pub(super) mod controls;
 mod markup;
 mod nodes;
+mod style;
 mod sweep;
 use controls::{Controls, Field};
 use td_alloc::{BudgetString, BudgetVec};
@@ -198,9 +199,11 @@ impl Dom {
     }
 
     pub fn trim(&mut self) {
-        if self.scratch.capacity() > 4096 {
-            if let Ok(empty) = BudgetString::new(self.scratch.budget()) {
-                self.scratch = empty;
+        for buffer in [&mut self.scratch, &mut self.attribute_name] {
+            if buffer.capacity() > 4096 {
+                if let Ok(empty) = BudgetString::new(buffer.budget()) {
+                    *buffer = empty;
+                }
             }
         }
     }
@@ -507,6 +510,13 @@ impl Host for Environment<'_> {
         }
         if is(b"storage") || (dom.document_cookie && is(b"cookie")) {
             return self.host.binding(call);
+        }
+        if is(b"styleKey") {
+            return dom.style_key(call);
+        }
+        if is(b"style") {
+            let id = dom.resolve(call.number(1)?)?;
+            return dom.style(self.host, call, id);
         }
         if is(b"html") || is(b"setHTML") {
             let read = is(b"html");

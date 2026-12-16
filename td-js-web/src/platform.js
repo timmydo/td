@@ -864,7 +864,101 @@
         }
     }
     const lower = String.prototype.toLowerCase;
+    const styles=new WeakMap(), styleOwners=new WeakMap();
+    function styleId(object, supplied=0, required=0) {
+        const id=receiver(apply(weakGet,styleOwners,[object]));
+        if(supplied<required) throw new BadReceiver("Missing argument");
+        return id;
+    }
+    function cssString(value) {return value===null ? "" : string(value);}
+    function setStyle(id,key,value,priority) {
+        value=cssString(value);
+        priority=priority===undefined ? "" : cssString(priority);
+        if(value && priority && (priority.length!==9 || apply(lower,priority,[])!=="important")) return;
+        edit("style",id,"set",key,value,priority ? 1 : 0);
+    }
+    class CSSStyleDeclaration {
+        constructor() {throw new BadReceiver("Illegal constructor");}
+        get parentRule() {styleId(this);return null;}
+        get length() {return native("style",styleId(this),"length");}
+        get cssText() {return native("style",styleId(this),"text");}
+        set cssText(value) {edit("style",styleId(this),"replace",cssString(value));}
+        item(index) {
+            return native("style",styleId(this,arguments.length,1),"item",+index>>>0) ?? "";
+        }
+        getPropertyValue(key) {
+            return native("style",styleId(this,arguments.length,1),"get",string(key));
+        }
+        getPropertyPriority(key) {
+            return native("style",styleId(this,arguments.length,1),"priority",string(key));
+        }
+        setProperty(key,value,priority=undefined) {
+            setStyle(styleId(this,arguments.length,2),string(key),value,priority);
+        }
+        removeProperty(key) {
+            return edit("style",styleId(this,arguments.length,1),"remove",string(key));
+        }
+    }
+    define(CSSStyleDeclaration.prototype,Symbol.toStringTag,{value:"CSSStyleDeclaration",configurable:true});
+    define(window,"CSSStyleDeclaration",{value:CSSStyleDeclaration,writable:true,configurable:true});
+    function styleIndex(key) {
+        if(typeof key!=="string" || key.length>10) return -1;
+        const i=(+key)>>>0;
+        return i!==4294967295 && stringify(i)===key ? i : -1;
+    }
+    function style(owner) {
+        const id=receiver(owner), known=apply(weakGet,styles,[owner]);
+        if(known) return known;
+        function key(t,k) {
+            return typeof k==="string" && !readOwn(t,k) ? native("styleKey",k) : null;
+        }
+        const result=new ProxyType(create(CSSStyleDeclaration.prototype),{
+            __proto__:null,
+            get(t,k,r) {
+                const i=styleIndex(k);
+                if(i>=0) return native("style",id,"item",i);
+                const name=key(t,k);
+                if(name!==null) return native("style",styleId(r),"get",name);
+                return readProp(t,k,r);
+            },
+            has(t,k) {
+                const i=styleIndex(k);
+                return i>=0 ? i<native("style",id,"length") : hasProp(t,k) || key(t,k)!==null;
+            },
+            set(t,k,v,r) {
+                if(styleIndex(k)>=0) return false;
+                const name=key(t,k);
+                if(name===null) return writeProp(t,k,v,r);
+                setStyle(styleId(r),name,v);
+                return true;
+            },
+            defineProperty(t,k,d) {return styleIndex(k)<0 && defineProp(t,k,d);},
+            deleteProperty(t,k) {
+                const i=styleIndex(k);
+                return i<0 ? dropProp(t,k) : i>=native("style",id,"length");
+            },
+            getOwnPropertyDescriptor(t,k) {
+                const i=styleIndex(k);
+                if(i<0) return readOwn(t,k);
+                const value=native("style",id,"item",i);
+                return value===undefined ? undefined :
+                    {__proto__:null,value,enumerable:true,writable:false,configurable:true};
+            },
+            ownKeys(t) {
+                const keys=nullArray([],null), count=native("style",id,"length"), other=propertyKeys(t);
+                for(let i=0;i<count;i++) keys[i]=stringify(i);
+                for(let i=0;i<other.length;i++) keys[keys.length]=other[i];
+                return keys;
+            },
+            preventExtensions() {return false;}
+        });
+        apply(weakSet,styles,[owner,result]);
+        apply(weakSet,styleOwners,[result,owner]);
+        return result;
+    }
     class Element extends ParentNode {
+        get style() {return style(this);}
+        set style(value) {edit("style",receiver(this),"replace",cssString(value));}
         get innerHTML() {return native("html",receiver(this),0);}
         set innerHTML(v) {edit("setHTML",receiver(this),"innerHTML",v===null?"":string(v));}
         get outerHTML() {return native("html",receiver(this),1);}

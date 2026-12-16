@@ -97,7 +97,7 @@ fn valid_attribute(name: &str) -> bool {
 fn writable(name: &str) -> bool {
     matches!(
         name,
-        "class" | "id" | "title" | "hidden" | "lang" | "dir" | "role"
+        "class" | "id" | "title" | "hidden" | "lang" | "dir" | "role" | "style"
     ) || name.starts_with("data-")
         || name.starts_with("aria-")
 }

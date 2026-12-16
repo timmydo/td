@@ -1240,6 +1240,32 @@ pub(crate) fn parse_declaration(
         memory,
     )
 }
+pub(crate) fn canonical(name: &str) -> &str {
+    // Grid 1's gap names, aliases (Box Alignment 3 §8.4).
+    match name {
+        name if name.eq_ignore_ascii_case("grid-gap") => "gap",
+        name if name.eq_ignore_ascii_case("grid-row-gap") => "row-gap",
+        name if name.eq_ignore_ascii_case("grid-column-gap") => "column-gap",
+        name => name,
+    }
+}
+fn sides_for(name: &str) -> Option<&'static [Property]> {
+    match name {
+        "margin" => Some(MARGINS),
+        "padding" => Some(PADDINGS),
+        "inset" => Some(INSETS),
+        "border-width" => Some(BORDERS),
+        "border-style" => Some(layout::BORDER_STYLES),
+        "border-color" => Some(layout::BORDER_COLORS),
+        _ => None,
+    }
+}
+pub(crate) fn supported(name: &str) -> bool {
+    let name = canonical(name);
+    sides_for(name).is_some()
+        || layout::targets(name).is_some()
+        || Property::ALL.iter().any(|p| p.name() == name)
+}
 fn parse_named(
     name: &str,
     values: &[Component],
@@ -1248,23 +1274,9 @@ fn parse_named(
     memory: &Budget,
 ) -> Result<Declarations, Error> {
     let lowered = syntax::lower_text(memory, name)?;
-    // Grid 1's gap names, aliases (Box Alignment 3 §8.4).
-    let name = match lowered.as_str() {
-        "grid-gap" => "gap",
-        "grid-row-gap" => "row-gap",
-        "grid-column-gap" => "column-gap",
-        name => name,
-    };
+    let name = canonical(lowered.as_str());
     let values = syntax::trim(values);
-    let sides = match name {
-        "margin" => Some(MARGINS),
-        "padding" => Some(PADDINGS),
-        "inset" => Some(INSETS),
-        "border-width" => Some(BORDERS),
-        "border-style" => Some(layout::BORDER_STYLES),
-        "border-color" => Some(layout::BORDER_COLORS),
-        _ => None,
-    };
+    let sides = sides_for(name);
     let Some(has_var) = variables::inspect(values) else {
         return Ok(Declarations::Single(None));
     };

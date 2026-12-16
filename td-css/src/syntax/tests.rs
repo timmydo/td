@@ -484,3 +484,157 @@ fn borrowed_ascii_and_normalized_character_storage_produce_identical_trees() {
         assert_eq!(parse_stylesheet(source).unwrap(), parse_stylesheet(&normalized).unwrap());
     }
 }
+
+#[test]
+fn inline_winners_and_mutations() {
+    let m = crate::memory().unwrap();
+    let mut out = BudgetString::new(&m).unwrap();
+    let mut style = InlineStyle::parse("height: unknown; color:red; z-index:0; COLOR:blue !important; color:red; color:oops !important; --x:a; --X:b; --x:c; width:var(--x); text:hi; margin:0 1px", &m).unwrap();
+    assert_eq!(style.len(), 6);
+    assert!(style.get("Color").unwrap().important());
+    assert!(!style.set("color", "blue", true).unwrap());
+    assert!(style.set("color", "red", false).unwrap());
+    assert!(style.set("width", "", true).unwrap());
+    assert!(!style.set("width", "", true).unwrap());
+    let old = style.remove("margin").unwrap();
+    old.write_value(&mut out).unwrap();
+    assert_eq!(out.as_str(), "0 1px");
+    assert!(style.set("border-top", "1px solid red", false).unwrap());
+    style.write(&mut out).unwrap();
+    assert_eq!(
+        out.as_str(),
+        "z-index: 0; color: red; --X: b; --x: c; border-top: 1px solid red;"
+    );
+    for p in crate::Property::ALL {
+        assert!(p.name().len() <= 64);
+        assert!(InlineStyle::supports(p.name()));
+    }
+    for name in [
+        "grid-gap", "font", "margin", "padding", "border", "grid", "--accent",
+    ] {
+        assert!(InlineStyle::supports(name));
+    }
+    assert!(!InlineStyle::supports("unknown"));
+}
+
+#[test]
+fn inline_setting_one_property_cannot_introduce_another() {
+    let m = crate::memory().unwrap();
+    let mut style = InlineStyle::parse("", &m).unwrap();
+    for input in [
+        "red; width:100%",
+        "red !important",
+        "red!important;",
+        "var()",
+        "var(x)",
+        "var(--foo, red; width:100%)",
+        "a )",
+        "url( unquoted url)",
+    ] {
+        for name in ["color", "--a"] {
+            assert!(!style.set(name, input, false).unwrap(), "{name}: {input}");
+        }
+    }
+    assert!(style.is_empty());
+    let name = "--x:a;display:none;--y";
+    assert!(style
+        .set(name, "url(foo) '; display:none' f({;})", true)
+        .unwrap());
+    let mut out = BudgetString::new(&m).unwrap();
+    style.write(&mut out).unwrap();
+    let parsed = InlineStyle::parse(&out, &m).unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed.get(name), style.get(name));
+}
+
+#[test]
+fn inline_serialization_preserves_token_boundaries() {
+    let m = crate::memory().unwrap();
+    let mut out = BudgetString::new(&m).unwrap();
+    for input in [
+        r#"--a: n/**/(1px) foo/**/bar 3/**/px 4/**/.5 2/**/% 8px/**/2 3/**/url(a) --/**/> f(</**/!) -->"#,
+        r#"--a: \31 hi -\32 b \- \> a\;b ; --b: a  /**/  b \1f ; --c: '#\a "' "#,
+        r#"--a: 1\65 2 1\45 -30 1e\+4 #\32 x #123 @media/**/foo URL(hi\ there\)) url('a') [n(x)]"#,
+        r#"--a: @/**/x #/**/-x +/**/2 ./**/3 //**/* x/**/- !important; --b:var(--a,a/**/b)"#,
+    ] {
+        let style = InlineStyle::parse(input, &m).unwrap();
+        assert!(!style.is_empty(), "{input}");
+        style.write(&mut out).unwrap();
+        let round_trip = InlineStyle::parse(&out, &m).unwrap();
+        assert_eq!(round_trip.len(), style.len());
+        for i in 0..style.len() {
+            assert_eq!(style.item(i), round_trip.item(i), "{}", out.as_str());
+        }
+    }
+}
+
+#[test]
+fn inline_limits_propagate() {
+    let m = crate::memory().unwrap();
+    let tiny = Budget::new(Budget::metadata_bytes() + 1).unwrap();
+    assert!(matches!(
+        InlineStyle::parse("color:red", &tiny),
+        Err(Error::Memory(_))
+    ));
+    let mut empty = InlineStyle::parse("", &tiny).unwrap();
+    assert!(!empty
+        .set("unsupported-property-name", "red", false)
+        .unwrap());
+    let mut style = InlineStyle::parse("color:red", &m).unwrap();
+    let deep = core::str::from_utf8(&[b'('; MAX_NESTING + 1]).unwrap();
+    assert!(matches!(
+        style.set("--x", deep, false),
+        Err(Error::Limit("MAX_NESTING"))
+    ));
+    assert_eq!(style.len(), 1);
+    assert!(!style.set("unknown", deep, false).unwrap());
+    assert!(style.write(&mut BudgetString::new(&tiny).unwrap()).is_err());
+}
+
+#[test]
+fn adjacent_tokens_in_inline_values_survive_serialization() {
+    const TOKENS: &[&str] = &[
+        "x", r"\-", "--", "f(x)", "()", "[a]", "@x", "#a", "#2", "1", "2px", "3%", ".2", "-1",
+        "+1", "url(u)", " ", "<!--", "-->", "-", ".", "+", "@", "#", "/", "*", "%", "<", ">", "!",
+    ];
+    let m = crate::memory().unwrap();
+    let mut out = BudgetString::new(&m).unwrap();
+    let mut source = BudgetString::new(&m).unwrap();
+    for a in TOKENS {
+        for b in TOKENS {
+            source.clear();
+            for part in ["--x:f(", a, "/**/", b, ")"] {
+                source.try_push_str(part).unwrap();
+            }
+            let style = InlineStyle::parse(&source, &m).unwrap();
+            assert_eq!(style.len(), 1, "{}", source.as_str());
+            style.write(&mut out).unwrap();
+            let parsed = InlineStyle::parse(&out, &m).unwrap();
+            assert_eq!(
+                parsed.item(0),
+                style.item(0),
+                "{} -> {}",
+                source.as_str(),
+                out.as_str()
+            );
+        }
+    }
+}
+
+#[test]
+fn inline_declarations_follow_the_cascade_grammar() {
+    let memory = crate::memory().unwrap();
+    let source = concat!(
+        "\u{feff}color:red; --x:blue; --x: ReVeRt; ",
+        "--empty: !important; --x:revert-layer !important"
+    );
+    let mut style = InlineStyle::parse(source, &memory).unwrap();
+    let mut out = BudgetString::new(&memory).unwrap();
+    style.write(&mut out).unwrap();
+    assert_eq!(out.as_str(), "color: red; --x: blue; --empty: !important;");
+    assert!(!style.set("--x", "revert-layer", true).unwrap());
+    assert!(!style.set("--x", "REVERT", false).unwrap());
+    assert!(InlineStyle::supports("--X"));
+    assert!(!InlineStyle::supports("GRID-GAP"));
+    assert!(!InlineStyle::supports("COLOR"));
+}

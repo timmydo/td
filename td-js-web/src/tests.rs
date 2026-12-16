@@ -1246,6 +1246,7 @@ mod events;
 mod markup;
 mod observers;
 mod storage;
+mod style;
 mod sweep;
 mod url;
 

@@ -443,12 +443,38 @@ fold ASCII name case. Reads cover non-namespaced attributes except
 nonces and value on inputs outside the public control set below.
 An overlong name cannot be stored, so reads report absence and
 removal is a no-op. Setting or toggling it throws RangeError.
-Mutations admit id, class, title, hidden, lang, dir, role, data-*
+Mutations admit id, class, style, title, hidden, lang, dir, role, data-*
 and aria-*. Other mutations throw TypeError. In particular, the
 binding keeps input type and autocomplete fixed and cannot set
 handlers or change resource and navigation targets this way.
 Writes and toggles check the DOM Standard's
 [attribute name syntax](https://dom.spec.whatwg.org/#valid-attribute-local-name).
+
+Each Element has a stable live style object. Its
+[CSSStyleDeclaration](https://www.w3.org/TR/cssom-1/#the-cssstyledeclaration-interface)
+subset exposes cssText, length, indexed names, item, getPropertyValue,
+getPropertyPriority, setProperty, removeProperty and a null parentRule.
+Assignment to style forwards to cssText. Supported td-css names expose
+dashed and camelCase properties, including cssFloat for float. The
+binding handles these names through a proxy, without individual IDL
+descriptors on the prototype. Custom properties use the methods.
+The style retains its owner through detachment.
+
+Reads parse the current non-namespaced attribute after argument
+conversion. They leave the raw text intact. A successful write commits
+one attribute edit including the ordinary mutation record. Removing
+the last property leaves an empty attribute. Unknown declarations
+and malformed values drop out of cssText. Setting an invalid property
+or priority leaves the attribute unchanged. td-css/DESIGN.md §6
+defines specified value serialization, duplicate handling and the
+named shorthand limitation. There is no computed style access.
+Style reads cannot see the contents of other attributes or live
+control values. URLs have the embedded CSS restrictions below.
+
+Each native operation uses the page budget, charges by input bytes,
+declaration count and output size, and checks cancellation around the
+bounded synchronous parse. CSS limits and the document attribute limit
+on publication raise RangeError. Overlong property names cannot match.
 
 Each Element has one live dataset. Its proxy maps ASCII capitals to
 dash sequences and back following the
