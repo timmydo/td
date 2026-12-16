@@ -303,6 +303,17 @@ impl StoredSession {
         self.inner.control(target)
     }
 
+    /// Restore only the browser-selected public controls.
+    pub fn reset_controls(
+        &mut self,
+        storage: &mut Storage,
+        host: &mut dyn Host,
+        selected: impl FnMut(NodeId) -> bool,
+    ) -> Result<(), Termination> {
+        let mut access = self.access(storage, host)?;
+        self.inner.reset_controls(&mut access, selected)
+    }
+
     /// The host filters private or reserved input before dispatch.
     pub fn keyboard(
         &mut self,

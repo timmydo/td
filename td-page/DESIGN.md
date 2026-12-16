@@ -173,7 +173,10 @@ tree order and lookups check the full node identity. `Tree::public`
 reads this copy. `Tree::control` overlays it on the markup defaults
 for paint and editing. Local `controls::State` edits take precedence
 in paint. The projection leaves attributes, form submission and
-validity unchanged.
+validity unchanged. A caller choosing to supply live text and search
+values through `controls::State` can distinguish the person's edits
+from script values with `user_edit`, keeping length constraints specific
+to user edits.
 
 `View::node_at` reports the snapshot node at a window point, including
 text outside a link, controls and the empty area of a block. The

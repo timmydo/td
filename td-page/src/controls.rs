@@ -88,6 +88,11 @@ pub trait State: core::fmt::Debug {
     fn typed(&self, _node: NodeId) -> Option<&str> {
         None
     }
+    /// Validation applies maxlength and minlength only to user edits.
+    /// A live value may also have come from a script.
+    fn user_edit(&self, node: NodeId) -> bool {
+        self.typed(node).is_some()
+    }
     /// Text field `node`'s caret and selection, while it is edited.
     fn editing(&self, _node: NodeId) -> Option<Editing> {
         None

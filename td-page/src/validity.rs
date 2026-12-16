@@ -270,7 +270,7 @@ fn check<'a>(
                 return None;
             }
             let length = controls::field_scalars(raw).map(char::len_utf16).sum();
-            lengths(element, typed.is_some(), length)
+            lengths(element, state.user_edit(id), length)
         }
         _ => None,
     }

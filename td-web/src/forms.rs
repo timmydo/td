@@ -352,6 +352,68 @@ fn keep<T>(list: &mut BudgetVec<T>, mut kept: impl FnMut(&T) -> bool) {
     list.truncate(count);
 }
 
+/// For validation and submission use the same order as paint: local
+/// edits before the snapshot's public control values, then markup.
+pub struct Displayed<'a> {
+    tree: &'a Tree,
+    forms: &'a Forms,
+}
+
+impl core::fmt::Debug for Displayed<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.forms.fmt(f)
+    }
+}
+impl Forms {
+    pub fn displayed<'a>(&'a self, tree: &'a Tree) -> Displayed<'a> {
+        Displayed { tree, forms: self }
+    }
+
+    /// A public input task reports its final value including any writes
+    /// by handlers. Its snapshot now owns the value for those controls.
+    pub fn published(&mut self, tree: &Tree) {
+        if let Some(list) = self.changed.as_mut() {
+            keep(list, |&(node, _)| tree.public(node).is_none());
+        }
+        if let Some(list) = self.typed.as_mut() {
+            // Retain the edit marker for length validation until a script
+            // replaces that value or the form is reset.
+            keep(list, |(node, text)| match tree.public(*node) {
+                Some(controls::Public::Text(public)) => text.text() == Some(public),
+                _ => true,
+            });
+        }
+    }
+}
+
+impl State for Displayed<'_> {
+    fn user_edit(&self, node: NodeId) -> bool {
+        self.forms.typed(node).is_some()
+    }
+    fn checked(&self, tree: &Tree, node: NodeId) -> Option<bool> {
+        self.forms
+            .checked(tree, node)
+            .or_else(|| match self.tree.public(node)? {
+                controls::Public::Checkbox(b) => Some(b),
+                _ => None,
+            })
+    }
+    fn typed(&self, node: NodeId) -> Option<&str> {
+        self.forms
+            .typed(node)
+            .or_else(|| match self.tree.public(node)? {
+                controls::Public::Text(t) => Some(t),
+                _ => None,
+            })
+    }
+    fn chosen(&self, doc: &Document, node: NodeId) -> Option<NodeId> {
+        self.forms.chosen(doc, node)
+    }
+    fn file(&self, node: NodeId, index: usize) -> Option<ChosenFile<'_>> {
+        self.forms.file(node, index)
+    }
+}
+
 impl State for Forms {
     fn checked(&self, tree: &Tree, node: NodeId) -> Option<bool> {
         let document = tree.document();

@@ -1665,9 +1665,11 @@ person did.
 The current td-js-web binding accepts host-admitted public page keys
 and edits to plain text, search and checkbox inputs. Its budgeted
 control table supplies the live value and checked state for script
-and live selectors. The browser does not yet forward these events
-or use this table to paint or submit. td-js-web/DESIGN.md, "Page keys
-and public edits", defines this intermediate API and its exclusions.
+and live selectors. Under `--script`, td-web forwards these events
+and uses immutable copies of the public values for paint, validation
+and user-initiated submission. Private controls and the editor stay
+with the browser. td-js-web/DESIGN.md, "Page keys and public edits",
+and td-web/DESIGN.md, "Page scripts", define this API and its limits.
 The full integration below includes replacing td-web's form state.
 
 A control's state (a field's value and its dirty flag, a box checked,

@@ -45,8 +45,17 @@ pub(super) struct PageTask {
     origin: Origin,
 }
 
+impl super::Field {
+    pub(super) fn changed(&self) -> bool {
+        self.before_edit
+            .as_ref()
+            .is_some_and(|start| start.as_str() != self.entry.text())
+    }
+}
+
 enum Origin {
     Click(Hit),
+    Reset(NodeId),
     // A timer, Fetch reply or keydown can finish after more input.
     Background(Follow),
 }
@@ -55,6 +64,7 @@ enum Origin {
 struct Follow {
     click: Option<Hit>,
     keys: Keys,
+    commit: Option<NodeId>,
 }
 
 struct Hit {
@@ -165,6 +175,23 @@ impl App {
         if self.loading.is_some() {
             return;
         }
+        if let Some(field) = self
+            .current
+            .field
+            .as_mut()
+            .filter(|f| f.changed() && f.node != click.target)
+        {
+            field.before_edit = None;
+            let node = field.node;
+            self.post_background(
+                Event::Change(node),
+                Follow {
+                    click: Some(click),
+                    ..Follow::default()
+                },
+            );
+            return;
+        }
         let Some(page) = self.current.doc.page() else {
             return;
         };
@@ -223,14 +250,15 @@ impl App {
     }
 
     pub(super) fn supersede_click(&mut self) {
-        if let Some(PageTask {
-            origin: Origin::Background(queued),
-            ..
-        }) = self.current.task.as_mut()
-        {
-            *queued = Follow::default();
-        } else {
-            self.stop_task();
+        match self.current.task.as_mut().map(|task| &mut task.origin) {
+            Some(Origin::Background(queued)) => {
+                queued.click = None;
+                queued.keys = Keys::default();
+            }
+            Some(Origin::Click(_)) => {
+                self.stop_task();
+            }
+            Some(Origin::Reset(_)) | None => {}
         }
     }
 
@@ -311,15 +339,16 @@ impl App {
         let Some(page) = self.current.doc.page() else {
             return;
         };
+        let origin = match &event {
+            Event::Reset(form, _) => Origin::Reset(*form),
+            _ => Origin::Background(follow),
+        };
         if let Some(task) = script.dispatch(&self.renderer, page, self.want(), event) {
             if let Some(relayout) = self.current.relayout.take() {
                 self.cancel_relayout(relayout);
                 self.current.again = true;
             }
-            self.current.task = Some(PageTask {
-                task,
-                origin: Origin::Background(follow),
-            });
+            self.current.task = Some(PageTask { task, origin });
         } else {
             self.stop_script();
             self.message = Some(Cow::Borrowed("script stopped: render queue or memory full"));
@@ -361,11 +390,28 @@ impl App {
                 script.request = request;
             }
         }
-        let background = matches!(origin, Origin::Background(_));
+        let background = !matches!(origin, Origin::Click(_));
         self.redraw |= page.is_some() || !background;
-        let (click, keys) = match origin {
-            Origin::Click(c) => (Some(c), None),
-            Origin::Background(queued) => (queued.click, Some(queued.keys)),
+        let (mut click, keys, commit) = match origin {
+            Origin::Reset(form) => {
+                self.finish_reset(form);
+                (None, None, None)
+            }
+            Origin::Click(c) => {
+                // A click that replaces the layout also drops the editor.
+                // Commit its edit without dispatching that click again.
+                let blur = self.current.field.as_ref().and_then(|f| {
+                    let start = f.before_edit.as_ref()?;
+                    let td_page::controls::Public::Text(value) =
+                        page.as_ref()?.tree.public(f.node)?
+                    else {
+                        return None;
+                    };
+                    (start.as_str() != value).then_some(f.node)
+                });
+                (blur.is_none().then_some(c), None, blur)
+            }
+            Origin::Background(queued) => (queued.click, Some(queued.keys), queued.commit),
         };
         let safe = page.is_none_or(|page| {
             self.publish(
@@ -374,12 +420,23 @@ impl App {
                 background,
             )
         });
-        if let Some(mut click) = click {
+        if !safe && background {
+            if let Some(c) = click.as_mut() {
+                c.action = Action::Plain;
+            }
+        }
+        if let Some(node) = commit {
+            self.post_background(
+                Event::Change(node),
+                Follow {
+                    click,
+                    keys: keys.unwrap_or_default(),
+                    commit: None,
+                },
+            );
+        } else if let Some(click) = click {
             if background {
                 if self.script_hit(click.x, click.y) == Some(click.target) {
-                    if !safe {
-                        click.action = Action::Plain;
-                    }
                     self.post_click(click);
                 }
             } else if safe && !prevented {
@@ -419,6 +476,19 @@ impl App {
                 (Some(Control::Area { text: a, .. }), Some(Control::Area { text: b, .. })) if a != b
             )
         });
+        self.current.forms.published(&page.tree);
+        let mut refreshed = false;
+        if let Some(field) = self.current.field.as_mut() {
+            if let Some(td_page::controls::Public::Text(value)) = page.tree.public(field.node) {
+                if field.entry.text() != value {
+                    super::refill(&mut field.entry, value, false);
+                    refreshed = true;
+                }
+                if !field.changed() {
+                    field.before_edit = None;
+                }
+            }
+        }
         let title = page.tree.title();
         let title = (!title.is_empty())
             .then(|| td_alloc::string_in(&page.budget, title).ok())
@@ -444,8 +514,116 @@ impl App {
             view.focus = focused.and_then(|node| view.index_of(laid, node));
             view.clamp(laid, &pane);
         }
+        if refreshed {
+            self.sync_field(false);
+        }
         self.show_title();
         self.refresh_hover();
         safe
+    }
+}
+
+impl App {
+    fn live_edit(&self) -> bool {
+        self.current
+            .doc
+            .script
+            .as_ref()
+            .is_some_and(|s| s.running())
+            && self.loading.is_none()
+            && !self.blocked_by_prompt()
+    }
+    pub(super) fn commit_public(&mut self, node: NodeId) {
+        if !self.live_edit() {
+            return;
+        }
+        if let Some(task) = self.current.task.as_mut() {
+            if let Origin::Background(follow) = &mut task.origin {
+                follow.commit = Some(node);
+            }
+            return;
+        }
+        self.post_background(Event::Change(node), Follow::default());
+    }
+
+    pub(super) fn changed_text(&mut self, inserted: Option<char>) {
+        use td_page::controls::{Public, State};
+        let (Some(field), Some(page)) = (self.current.field.as_mut(), self.current.doc.page())
+        else {
+            return;
+        };
+        let Some(Public::Text(old)) = page.tree.public(field.node) else {
+            return;
+        };
+        let Some(value) = self.current.forms.typed(field.node) else {
+            return;
+        };
+        if !self
+            .current
+            .doc
+            .script
+            .as_ref()
+            .is_some_and(|s| s.running())
+            || value == old && self.current.task.is_none()
+        {
+            return;
+        }
+        if field.before_edit.is_none() {
+            let Ok(start) = td_alloc::BudgetString::copy(&page.budget, old) else {
+                self.stop_task();
+                self.stop_script();
+                self.message = Some(Cow::Borrowed("script stopped: no memory for edit"));
+                return;
+            };
+            field.before_edit = Some(start);
+        }
+        let node = field.node;
+        let Ok(copy) = td_alloc::BudgetString::copy(&page.budget, value) else {
+            self.stop_task();
+            self.stop_script();
+            self.message = Some(Cow::Borrowed("script stopped: no memory for edit"));
+            return;
+        };
+        self.send_edit(Event::Text(node, copy, inserted));
+    }
+
+    pub(super) fn changed_checkbox(&mut self, node: NodeId, checked: bool) {
+        if self
+            .current
+            .doc
+            .script
+            .as_ref()
+            .is_some_and(|s| s.running())
+        {
+            self.send_edit(Event::Check(node, checked));
+        }
+    }
+
+    fn send_edit(&mut self, event: Event) {
+        if self.stop_task() || !self.live_edit() {
+            self.stop_script();
+            self.message = Some(Cow::Borrowed("script stopped: overlapping edit"));
+            return;
+        }
+        self.post_background(event, Follow::default());
+    }
+}
+
+impl App {
+    pub(super) fn reset_public(&mut self, form: NodeId) {
+        if !self.live_edit() || self.current.task.is_some() {
+            self.message = Some(Cow::Borrowed("form not reset: script stopped or busy"));
+            return;
+        }
+        let Some(tree) = self
+            .current
+            .doc
+            .page()
+            .and_then(|page| page.tree.try_clone().ok())
+        else {
+            self.message = Some(Cow::Borrowed("form not reset: no memory"));
+            return;
+        };
+        self.send_edit(Event::Reset(form, tree));
     }
 }

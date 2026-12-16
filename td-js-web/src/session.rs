@@ -378,6 +378,41 @@ impl Session {
         Ok(self.page.dom.event_target(target) == target)
     }
 
+    /// Restore defaults selected by the browser's form owner check.
+    /// A native reset emits neither input nor change.
+    pub fn reset_controls(
+        &mut self,
+        host: &mut dyn Host,
+        mut selected: impl FnMut(NodeId) -> bool,
+    ) -> Result<(), Termination> {
+        if let Some(t) = self.page.stopped {
+            return Err(t);
+        }
+        let dom = &mut self.page.dom;
+        let mut reset = || -> Result<(), Termination> {
+            dom::check(host)?;
+            for (i, (id, node)) in dom.tree.document().nodes().enumerate() {
+                if i % 128 == 0 {
+                    dom::check(host)?;
+                }
+                let Some(kind) = dom.controls.read(id) else {
+                    continue;
+                };
+                if dom.event_target(id) != id || !selected(id) {
+                    continue;
+                }
+                let e = node.element().ok_or(Fault::Corrupt)?;
+                let default = match kind {
+                    Control::Text(_) => Control::Text(e.attribute("value").unwrap_or("")),
+                    Control::Checkbox(_) => Control::Checkbox(e.attribute("checked").is_some()),
+                };
+                dom.controls.write(id, default)?;
+            }
+            dom::check(host)
+        };
+        reset().map_err(|t| self.stop(t))
+    }
+
     /// Dispatch an admitted public page key. True cancels the default action.
     pub fn keyboard(
         &mut self,

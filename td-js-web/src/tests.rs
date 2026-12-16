@@ -1426,3 +1426,93 @@ fn oversized_script_input_uses_the_encoded_byte_length() {
     );
     assert!(!p.dirty());
 }
+
+#[test]
+fn reset_controls_restores_only_selected_attached_values() {
+    let mut host = Clock::default();
+    let mut session = load(
+        r#"<input id=a value='a&#13;b&#10;c'><input id=b type=checkbox checked>
+      <input id=c value=C><input type=password id=p>
+      <script>
+          document.getElementById("a").value="new";
+          document.getElementById("b").checked=false;
+          const c=document.getElementById("c"); c.value="other"; c.parentNode.removeChild(c);
+      </script>"#,
+        &mut host,
+    )
+    .unwrap()
+    .unwrap();
+    let doc = &session.snapshot(&Budget::new(4 << 20).unwrap()).unwrap();
+    let a = by_id(doc, "a");
+    let b = by_id(doc, "b");
+    let c = by_id(doc, "c");
+    let p = by_id(doc, "p");
+    assert_eq!(session.control(a), Some(Control::Text("new")));
+    session
+        .reset_controls(&mut host, |id| {
+            assert!(id != c && id != p);
+            id == a
+        })
+        .unwrap();
+    assert_eq!(session.control(a), Some(Control::Text("abc")));
+    assert_eq!(session.control(b), Some(Control::Checkbox(false)));
+    assert_eq!(session.control(c), Some(Control::Text("other")));
+    host.stop = true;
+    assert_eq!(
+        session.reset_controls(&mut host, |_| true),
+        Err(Termination::Cancelled)
+    );
+    host.stop = false;
+    assert_eq!(
+        session.reset_controls(&mut host, |_| true),
+        Err(Termination::Cancelled)
+    );
+    assert!(session.control(b).is_none());
+}
+
+#[test]
+fn reset_scan_observes_its_deadline_and_stops_the_session() {
+    struct Tick(u64);
+    impl Host for Tick {
+        fn now(&mut self) -> u64 {
+            self.0 += 1;
+            self.0
+        }
+        fn deadline(&self) -> Option<u64> {
+            Some(3)
+        }
+        fn cancelled(&self) -> bool {
+            false
+        }
+        fn wall_time_ms(&mut self) -> i64 {
+            0
+        }
+        fn print(&mut self, _: StrView<'_>) {}
+        fn random_u64(&mut self) -> u64 {
+            4
+        }
+        fn allow_compile_strings(&self) -> bool {
+            false
+        }
+    }
+    let budget = Budget::new(64 << 10).unwrap();
+    let mut markup = td_alloc::BudgetString::new(&budget).unwrap();
+    for _ in 0..256 {
+        markup.try_push_str("<input>").unwrap();
+    }
+    markup.try_push_str("<script>0</script>").unwrap();
+    let mut session = load(&markup, &mut Clock::default()).unwrap().unwrap();
+    let mut count = 0;
+    assert_eq!(
+        session.reset_controls(&mut Tick(0), |_| {
+            count += 1;
+            true
+        }),
+        Err(Termination::Deadline)
+    );
+    assert!(count > 0 && count < 256);
+    assert_eq!(
+        session.reset_controls(&mut Clock::default(), |_| true),
+        Err(Termination::Deadline)
+    );
+}

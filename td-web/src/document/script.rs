@@ -79,7 +79,14 @@ fn snapshot(session: &mut StoredSession, page: &Budget) -> Option<BudgetShared<T
     let budget = page
         .child(MAX_TREE_BYTES.saturating_add(Budget::metadata_bytes()))
         .ok()?;
-    let tree = Tree::from_snapshot(session.snapshot(&budget).ok()?, page).ok()?;
+    use td_page::controls::Public;
+    let tree = Tree::from_snapshot_with_controls(session.snapshot(&budget).ok()?, page, |id| {
+        session.control(id).map(|v| match v {
+            td_js_web::Control::Text(t) => Public::Text(t),
+            td_js_web::Control::Checkbox(b) => Public::Checkbox(b),
+        })
+    })
+    .ok()?;
     BudgetShared::new(page, tree).ok()
 }
 
@@ -182,6 +189,10 @@ impl Key {
 pub enum Event {
     Click(NodeId),
     Key(NodeId, Key),
+    Text(NodeId, BudgetString, Option<char>),
+    Check(NodeId, bool),
+    Change(NodeId),
+    Reset(NodeId, BudgetShared<Tree>),
     Timer,
     Fetch(Request),
 }
@@ -305,6 +316,41 @@ impl Task {
             Event::Key(target, key) => session
                 .keyboard(storage, &mut host, *target, key.down(&mut [0; 4]))
                 .ok(),
+            Event::Text(target, value, inserted) => {
+                let mut buf = [0; 4];
+                let data = inserted.map(|c| &*c.encode_utf8(&mut buf));
+                session
+                    .input(
+                        storage,
+                        &mut host,
+                        *target,
+                        td_js_web::Control::Text(value.as_str()),
+                        data,
+                    )
+                    .ok()
+            }
+            Event::Check(target, checked) => {
+                session
+                    .input(
+                        storage,
+                        &mut host,
+                        *target,
+                        td_js_web::Control::Checkbox(*checked),
+                        None,
+                    )
+                    .ok()?;
+                session.change(storage, &mut host, *target).ok()
+            }
+            Event::Change(target) => session.change(storage, &mut host, *target).ok(),
+            Event::Reset(form, tree) => {
+                session
+                    .reset_controls(storage, &mut host, |id| {
+                        tree.public(id).is_some()
+                            && td_page::controls::form_owner(tree, id) == Some(*form)
+                    })
+                    .ok()?;
+                Some(false)
+            }
             Event::Fetch(request) => request.deliver(session, storage, &mut host),
             Event::Timer => session
                 .run_due_timer(storage, &mut host)

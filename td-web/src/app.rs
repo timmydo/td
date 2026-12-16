@@ -607,6 +607,8 @@ impl Clock {
 /// change.
 struct Field {
     node: NodeId,
+    /// A public field's value before the first user edit.
+    before_edit: Option<td_alloc::BudgetString>,
     entry: EntryModel,
     /// A text area's: its lines its own, `Return` a line break.
     area: bool,
@@ -4312,7 +4314,7 @@ impl App {
             return false;
         };
         let document = page.tree.document();
-        let Some(control) = controls::control(document, node) else {
+        let Some(control) = page.tree.control(node) else {
             return false;
         };
         if controls::disabled(&page.tree, node) {
@@ -4359,6 +4361,11 @@ impl App {
         };
         if changed.is_err() {
             self.message = Some(Cow::Borrowed("the control is not changed: no room"));
+        } else if let Some(controls::Public::Checkbox(_)) = page.tree.public(node) {
+            use td_page::controls::State;
+            if let Some(checked) = forms.checked(&page.tree, node) {
+                self.changed_checkbox(node, checked);
+            }
         }
         self.redraw = true;
         true
@@ -4491,8 +4498,11 @@ impl App {
         if focused.is_some() && self.current.field.as_ref().map(|f| f.node) == focused {
             return;
         }
-        if self.current.field.take().is_some() {
+        if let Some(old) = self.current.field.take() {
             self.current.forms.edit(None);
+            if old.changed() {
+                self.commit_public(old.node);
+            }
             self.redraw = true;
         }
         let Some(node) = focused else {
@@ -4502,7 +4512,7 @@ impl App {
             return;
         };
         let document = page.tree.document();
-        let (value, masked, area, wrap) = match controls::control(document, node) {
+        let (value, masked, area, wrap) = match page.tree.control(node) {
             Some(Control::Field { value, masked, .. }) => (value, masked, false, false),
             Some(Control::Area { text, wrap, .. }) => (text, false, true, wrap),
             _ => return,
@@ -4532,6 +4542,7 @@ impl App {
         entry.set_masked(masked);
         self.current.field = Some(Field {
             node,
+            before_edit: None,
             entry,
             area,
             wrap,
@@ -4581,7 +4592,7 @@ impl App {
                 .is_err()
         {
             // What the forms hold: the person's text, else the markup's.
-            let markup = match controls::control(page.tree.document(), node) {
+            let markup = match page.tree.control(node) {
                 Some(Control::Field { value, .. }) => value,
                 Some(Control::Area { text, .. }) => text,
                 _ => "",
@@ -4719,6 +4730,13 @@ impl App {
             ) == Edited::Changed;
         }
         self.sync_field(changed);
+        if changed {
+            let data = match action {
+                Some(Action::Insert(c)) => Some(c),
+                _ => None,
+            };
+            self.changed_text(data);
+        }
         true
     }
 
@@ -4760,6 +4778,9 @@ impl App {
             self.message = Some(Cow::Borrowed("not pasted whole: the field is full"));
         }
         self.sync_field(cleared || typed > 0);
+        if cleared || typed > 0 {
+            self.changed_text(None);
+        }
     }
 
     /// Puts the focused text field's caret where a click at window point
@@ -4859,7 +4880,7 @@ impl App {
             &page.tree,
             form,
             submitter,
-            &self.current.forms,
+            &self.current.forms.displayed(&page.tree),
             (url, &base),
             (self.renderer.budget(), self.current.forms.files_total()),
         );
@@ -4924,7 +4945,8 @@ impl App {
         if validity::skips_validation(&page.tree, form, submitter) {
             return false;
         }
-        let found = validity::first_invalid(&page.tree, form, &self.current.forms, &page.budget);
+        let displayed = self.current.forms.displayed(&page.tree);
+        let found = validity::first_invalid(&page.tree, form, &displayed, &page.budget);
         let (node, message) = match found {
             Ok(None) => return false,
             Ok(Some((node, why))) => (
@@ -5046,9 +5068,22 @@ impl App {
     /// editor holds a text the reset let go; one focused later is made
     /// from the markup.
     fn reset_form(&mut self, form: NodeId) {
+        if self.current.doc.script.is_some() {
+            self.reset_public(form);
+            return;
+        }
+        self.finish_reset(form);
+    }
+
+    fn finish_reset(&mut self, form: NodeId) {
         let Some(page) = self.current.doc.page() else {
             return;
         };
+        if self.current.field.as_ref().is_some_and(|field| {
+            td_page::controls::form_owner(&page.tree, field.node) == Some(form)
+        }) {
+            self.current.field = None;
+        }
         self.current.forms.reset(&page.tree, form);
         self.redraw = true;
     }

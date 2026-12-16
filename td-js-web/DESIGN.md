@@ -370,8 +370,9 @@ handler attributes and legacy event initialization remain to come.
 
 Session and StoredSession expose an opt-in event API for the
 embedding host. StoredSession rechecks its grant on every dispatch.
-td-web delivers a subset of keydown events to a scripted document
-or focused link (td-web/DESIGN.md, "Page scripts"). The host
+td-web delivers a subset of keydown events to a scripted document,
+focused link or public control, and input and change to public
+controls (td-web/DESIGN.md, "Page scripts"). The host
 admits only page keys, excluding its own shortcuts, prompts, private
 editor input and any credential or file data, regardless of transport.
 It owns focus, enabled state and default actions.
@@ -407,7 +408,10 @@ created by script. Text strips CR and LF. Assignments to value or
 checked do not fire events. A checkbox's value reflects its value
 attribute and defaults to on. An oversized script value raises
 RangeError. Input type changes, other input modes, selections,
-validation, reset and form submission are outside this binding.
+validation and form submission are outside this binding.
+For a native reset the browser supplies a form owner predicate to
+`reset_controls`. This restores the selected public values from their
+attributes without events, checking cancellation during the scan.
 
 A successful control edit marks the page dirty even without a tree
 mutation. Read `control` on Page or Session alongside a completed

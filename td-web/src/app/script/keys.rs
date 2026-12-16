@@ -4,6 +4,7 @@ use super::{App, Cow, Event, Follow, NodeId, Origin};
 use crate::app::{Action, Focus};
 use crate::document::script::{Key, KeyName};
 use td_alloc::{Budget, BudgetVec};
+use td_page::controls::Public;
 
 const MAX_WAITING: usize = 32;
 
@@ -14,8 +15,8 @@ struct Press {
     scroll: Option<&'static str>,
 }
 
-fn press(chord: &str, repeat: bool, target: NodeId) -> Option<Press> {
-    // Browser commands, selection, shortcuts and form keys stay local.
+fn page_press(chord: &str, repeat: bool, target: NodeId) -> Option<Press> {
+    // Browser commands, selection and shortcuts stay local.
     let (name, scroll) = match chord {
         "Up" => ("ArrowUp", "Up"),
         "Down" => ("ArrowDown", "Down"),
@@ -74,9 +75,41 @@ impl Keys {
 }
 
 impl App {
+    fn key_press(&self, chord: &str, repeat: bool) -> Option<Press> {
+        let target = self.key_target()?;
+        if self.focused_control().is_none() {
+            return page_press(chord, repeat, target);
+        }
+        let name = match self.current.doc.page()?.tree.public(target)? {
+            Public::Checkbox(_) if matches!(chord, "space" | " ") => KeyName::Named(" "),
+            Public::Checkbox(_) => return None,
+            Public::Text(_) => match chord {
+                "Backspace" => KeyName::Named("Backspace"),
+                "Delete" => KeyName::Named("Delete"),
+                "Left" => KeyName::Named("ArrowLeft"),
+                "Right" => KeyName::Named("ArrowRight"),
+                "Home" => KeyName::Named("Home"),
+                "End" => KeyName::Named("End"),
+                "space" => KeyName::Named(" "),
+                _ => match Action::from_chord(chord)? {
+                    Action::Insert(c) => KeyName::Character(c),
+                    _ => return None,
+                },
+            },
+        };
+        Some(Press {
+            target,
+            key: Key {
+                name,
+                repeat,
+                shift: false,
+            },
+            scroll: None,
+        })
+    }
+
     fn key_target(&self) -> Option<NodeId> {
         if self.focus != Focus::Page
-            || self.current.field.is_some()
             || self.blocked_by_prompt()
             || self.loading.is_some()
             || self.gesture.held()
@@ -88,7 +121,11 @@ impl App {
         if self.current.view.focus.is_some() {
             let target = self.focused()?;
             if self.focused_control().is_some() {
-                return None;
+                match laid.tree().public(target)? {
+                    Public::Text(_) if self.current.field.as_ref()?.node == target => {}
+                    Public::Checkbox(_) => {}
+                    _ => return None,
+                }
             }
             return Some(target);
         }
@@ -103,6 +140,7 @@ impl App {
             return false;
         };
         let click = match &task.origin {
+            Origin::Reset(_) => None,
             Origin::Click(c) => Some(c),
             Origin::Background(next) => next.click.as_ref(),
         };
@@ -135,6 +173,14 @@ impl App {
                             | "C-v"
                             | "C-x"
                             | "C-c"
+                            | "C-S-h"
+                            | "C-Home"
+                            | "C-End"
+                            | "C-S-Home"
+                            | "C-S-End"
+                            | "S-Up"
+                            | "S-Down"
+                            | "S-n"
                             | "Up"
                             | "Down"
                             | "PageUp"
@@ -146,10 +192,45 @@ impl App {
     }
 
     pub(in crate::app) fn script_key(&mut self, chord: &str, repeat: bool) -> bool {
-        let Some(key) = self
-            .key_target()
-            .and_then(|target| press(chord, repeat, target))
-        else {
+        // Do not open an editor over the state a pending reset will clear.
+        if matches!(chord, "Tab" | "S-Tab")
+            && self.focus == Focus::Page
+            && self
+                .current
+                .task
+                .as_ref()
+                .is_some_and(|task| matches!(task.origin, Origin::Reset(_)))
+        {
+            self.message = Some(Cow::Borrowed("form reset pending: try Tab again"));
+            return true;
+        }
+        // Never submit an old value ahead of its pending edit. Nor may
+        // the worker replay a Return gesture on a later form.
+        if self.current.task.is_some()
+            && self.focus == Focus::Page
+            && !self.blocked_by_prompt()
+            && matches!(chord, "Return" | "space")
+            && self.focused_control().is_some_and(|id| {
+                use td_page::controls::{self, Press};
+                let Some(page) = self.current.doc.page() else {
+                    return false;
+                };
+                controls::form_owner(&page.tree, id).is_some()
+                    && (matches!(
+                        controls::press(page.tree.document(), id),
+                        Some(Press::Submit)
+                    ) || chord == "Return"
+                        && self.current.field.as_ref().is_some_and(|field| !field.area))
+            })
+        {
+            self.message = Some(Cow::Borrowed(if chord == "Return" {
+                "page busy: press Enter again after editing"
+            } else {
+                "page busy: press Space again after editing"
+            }));
+            return true;
+        }
+        let Some(key) = self.key_press(chord, repeat) else {
             return false;
         };
         if let Some(task) = self.current.task.as_mut() {
@@ -176,7 +257,11 @@ impl App {
         };
         self.post_background(
             Event::Key(key.target, key.key),
-            Follow { click: None, keys },
+            Follow {
+                click: None,
+                keys,
+                commit: None,
+            },
         );
     }
 
@@ -185,9 +270,31 @@ impl App {
             if Some(key.target) != self.key_target() {
                 return;
             }
-            if let Some(chord) = key.scroll.filter(|_| !prevented) {
-                self.page_key(chord);
-                self.redraw = true;
+            if !prevented {
+                if let Some(chord) = key.scroll {
+                    self.page_key(chord);
+                    self.redraw = true;
+                } else if self.focused_control().is_some() {
+                    let mut buf = [0; 4];
+                    let chord = match key.key.name {
+                        KeyName::Character(c) => &*c.encode_utf8(&mut buf),
+                        KeyName::Named(" ") => "space",
+                        KeyName::Named("ArrowLeft") => "Left",
+                        KeyName::Named("ArrowRight") => "Right",
+                        KeyName::Named(name) => name,
+                    };
+                    if self.current.field.is_some() {
+                        self.field_key(chord, &mut td_ui::window::NoClipboard);
+                    } else if chord == "space" {
+                        self.page_key(chord);
+                    }
+                    if let Some(task) = self.current.task.as_mut() {
+                        if let Origin::Background(follow) = &mut task.origin {
+                            follow.keys.waiting = keys.waiting;
+                        }
+                        return;
+                    }
+                }
             }
         }
         if let Some(next) = keys.waiting.as_mut().and_then(|queue| queue.remove(0)) {

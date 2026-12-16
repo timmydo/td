@@ -1960,7 +1960,7 @@ child of the page budget inside `PAGES`. Each snapshot has a fresh
 tree term. The host uses UTC, millisecond clocks and separate keyed
 hashes for engine keys and random words. It disables compilation of
 strings and printing. The window grants storage (§6) alongside DOM
-and events. There is no direct script access to cookies, form edits,
+and events. There is no direct script access to cookies, private form edits,
 files, navigation, windows or clipboard. On a scripted
 page only embedded styles apply. Even after stopping script, the page
 requests no sheets, fonts or pictures.
@@ -1991,7 +1991,7 @@ the render lane is busy. The worker checks cancellation and script abort
 before each hop and on return. An outstanding service call keeps its
 slot until it returns. A cancelled handoff on a resumed page fails.
 
-The script queue, each click, keydown, timer and Fetch task have a two-second
+The script queue and each click, keydown, edit, timer and Fetch task have a two-second
 deadline apiece. A pointer click posts the hit node's identity
 and generation to the render thread on the same lane
 as relayout. Only one task runs on a page at once. The window polls
@@ -2012,7 +2012,7 @@ load, click, keydown, timers or Fetch with Escape.
 On a scripted page, the document or a focused link can receive
 `keydown` for printable characters, arrows, PageUp, PageDown, Home,
 End, Space and Shift+Space. Browser commands (including find and help),
-selection, form and editor keys, paste and prompt answers stay with
+selection, private editor keys, clipboard commands and prompt answers stay with
 the window. The semantic key stream supplies a press and its repeat
 flag. It has no physical key code or release, so `code` is empty and
 there is no `keyup`. Only an explicit Shift chord sets `shiftKey`.
@@ -2024,11 +2024,45 @@ charged to the window. Overflow drops the newest key with a notice.
 The window checks the original target and focus before dispatching
 each waiting press or doing the default scroll. A cancelled key
 does not scroll. A new browser action discards queued keys and any
-pending default scroll.
+pending default action.
 A page key supersedes a click waiting behind a task. While a click
 on a form control is pending, the window drops text, editing keys,
 clipboard commands and pastes with a notice to avoid sending private
-input to the previous focus. This includes printable browser commands.
+input to the previous focus. This includes printable browser commands,
+the password reveal chord and selection and movement within a field.
+
+The focused public controls admitted by td-js-web also receive
+keydown. For text and search fields these are printable characters,
+Space, Left, Right, Home, End, Backspace and Delete. A checkbox takes
+Space. Cancellation suppresses the edit. The window applies a default
+only while the target remains focused, in the ring and public.
+Enter stays with the window. A submit key during a task asks the
+person to try again after editing, even from another control in
+the form. A delayed key never starts a submission.
+
+Each accepted edit posts the full public value in the page budget,
+after maxlength, readonly and field filtering. One input task
+publishes any handler changes before the next queued key. A typed
+character supplies input data. A deletion, cut or deliberate paste
+supplies the resulting value alone. No clipboard object or raw paste
+reaches the page. Leaving a field whose value differs from before
+the first edit commits change. A checkbox
+toggle dispatches input then change. If another local edit overtakes
+a task, the session stops and the window keeps the person's edit.
+Passwords, files, autocomplete purposes other than on or off, text
+areas and all other control types stay local on every transport.
+
+The render thread copies public values into each immutable snapshot,
+leaving markup defaults intact. The editor, paint, validation and
+submission use the same values, with local edits taking precedence
+until publication. A matching user edit still counts for minlength
+and maxlength. Untouched markup, a script replacement and a reset
+do not. Reset restores defaults by form owner on the render thread
+without input or change events. Only on success does the window
+drop the matching local edits. A reset request is refused while
+the session is busy or stopped. A pending reset holds off Tab and
+survives scrolling and repeated reset presses. Only the person's ordinary submit
+action can send the form and the usual prompts still apply.
 
 The window keeps the next timer deadline returned with each completed
 task, on the session's monotonic millisecond clock. It waits at most

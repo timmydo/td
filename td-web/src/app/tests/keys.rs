@@ -201,7 +201,24 @@ fn a_queued_field_click_does_not_turn_the_next_key_into_a_document_key() {
     );
     key(&mut app, "a");
     app.click_at(on_control(&app, by_id(&app, "q")), 5000);
-    for chord in ["n", "N", "/", "?", "Backspace", "Delete", "Return", "x"] {
+    for chord in [
+        "n",
+        "N",
+        "/",
+        "?",
+        "Backspace",
+        "Delete",
+        "Return",
+        "x",
+        "C-S-h",
+        "S-Up",
+        "S-Down",
+        "C-Home",
+        "C-End",
+        "C-S-Home",
+        "C-S-End",
+        "S-n",
+    ] {
         key(&mut app, chord);
         assert_eq!(app.focus, Focus::Page, "{chord}");
         assert!(app.status_text().contains("take focus"), "{chord}");
@@ -211,4 +228,354 @@ fn a_queued_field_click_does_not_turn_the_next_key_into_a_document_key() {
     drain(&mut app);
     assert!(!page_text(&app).contains("leaked"));
     assert!(app.current.field.as_ref().unwrap().password);
+}
+
+#[test]
+fn public_edits_run_after_keydown_publish_and_commit_on_tab() {
+    use td_page::controls::Public;
+    let mut app = page(
+        r#"<input id=q type=search maxlength=4><input type=password><p id=t>.</p>
+        <script>
+        const t=document.getElementById('t'), q=document.getElementById('q');
+        q.value='S';
+        document.addEventListener('keydown',e=>{
+            t.textContent+=e.key;
+            if(e.key==='n')e.preventDefault();
+        });
+        q.addEventListener('input',e=>{
+            t.textContent+='='+(e.data || '-')+':'+q.value+'/';
+            if(q.value==='Sa')q.value='AB';
+        });
+        q.addEventListener('change',e=>t.textContent+='!'+e.target.value);
+    </script>"#,
+    );
+    key(&mut app, "Tab");
+    assert_eq!(app.current.field.as_ref().unwrap().entry.text(), "S");
+    let q = by_id(&app, "q");
+    for k in ["a", "n", "é", "Backspace", "?"] {
+        key(&mut app, k);
+    }
+    drain(&mut app);
+    assert_eq!(app.current.field.as_ref().unwrap().entry.text(), "AB?");
+    assert_eq!(laid(&app).tree().public(q), Some(Public::Text("AB?")));
+    key(&mut app, "Tab");
+    key(&mut app, "x");
+    drain(&mut app);
+    assert!(
+        page_text(&app).contains(".a=a:Sa/né=é:ABé/Backspace=-:AB/?=?:AB?/!AB?"),
+        "{}",
+        page_text(&app)
+    );
+}
+
+#[test]
+fn public_checkboxes_start_from_the_projection_and_click_can_cancel() {
+    use td_page::controls::Public;
+    let mut app = page(
+        r#"<input id=q type=checkbox><p id=t>.</p><script>
+        const q=document.getElementById('q'), t=document.getElementById('t');
+        q.checked=true;
+        q.addEventListener('input',e=>t.textContent+=q.checked?'1':'0');
+        q.addEventListener('change',e=>t.textContent+='!');
+        let first=true;
+        q.addEventListener('click',e=>{if(first)e.preventDefault();first=false;});
+    </script>"#,
+    );
+    let q = by_id(&app, "q");
+    key(&mut app, "Tab");
+    key(&mut app, "space");
+    drain(&mut app);
+    assert_eq!(laid(&app).tree().public(q), Some(Public::Checkbox(false)));
+    for want in [".0!", ".0!1!"] {
+        app.click_at(on_control(&app, q), 5000);
+        drain(&mut app);
+        assert!(page_text(&app).contains(want), "{}", page_text(&app));
+    }
+    key(&mut app, " ");
+    drain(&mut app);
+    assert_eq!(laid(&app).tree().public(q), Some(Public::Checkbox(false)));
+    assert!(page_text(&app).contains(".0!1!0!"));
+}
+
+#[test]
+fn public_submission_uses_the_edited_value_without_a_cancelled_key() {
+    let start = "https://example.org/";
+    let end = "https://example.org/search?q=good";
+    let table=Arc::new(Table::default()
+        .page(start,"text/html",r#"<form action=/search><input required name=q></form>
+        <script>document.addEventListener('keydown',e=>{if(e.key==='x')e.preventDefault()});</script>"#)
+        .page(end,"text/html","sent"));
+    let mut app = app_over(table.clone());
+    app.script = true;
+    app.open(start);
+    settle(&mut app);
+    relaid(&mut app);
+    for k in ["Tab", "g", "x", "o", "o", "d"] {
+        key(&mut app, k);
+    }
+    key(&mut app, "Return");
+    assert!(app.status_text().contains("press Enter again"));
+    assert_eq!(table.urls(), [start]);
+    drain(&mut app);
+    key(&mut app, "Return");
+    settle(&mut app);
+    assert_eq!(table.urls(), [start, end]);
+}
+
+#[test]
+fn pasted_text_stays_in_its_control_and_private_edits_stay_local() {
+    let mut app = page(
+        r#"<input maxlength=4><input type=password><input autocomplete=username><textarea></textarea><p id=t>.</p>
+        <script>document.addEventListener('input',e=>document.getElementById('t').textContent+='['+e.target.value+']')</script>"#,
+    );
+    for value in ["visible", "secret", "private", "area"] {
+        key(&mut app, "Tab");
+        drain(&mut app);
+        app.input(Input::Paste(value), &mut Board::default());
+        drain(&mut app);
+    }
+    assert!(page_text(&app).contains(".[visi]"), "{}", page_text(&app));
+    assert!(!page_text(&app).contains("]["));
+}
+
+#[test]
+fn public_reset_uses_form_ownership_and_dispatches_no_edit() {
+    use td_page::controls::Public;
+    let mut app = page(
+        r#"<form id=f><input id=q value=a><input type=reset></form>
+        <input form=f type=checkbox checked id=c><input id=b value=b><p id=t>.</p>
+        <script>
+        document.getElementById('q').value='A';
+        document.getElementById('c').checked=false;
+        document.getElementById('b').value='B';
+        document.addEventListener('input',()=>document.getElementById('t').textContent='wrong');
+        document.addEventListener('change',()=>document.getElementById('t').textContent='wrong');
+    </script>"#,
+    );
+    for key_name in ["Tab", "Tab", "space"] {
+        key(&mut app, key_name);
+    }
+    drain(&mut app);
+    let tree = laid(&app).tree();
+    assert_eq!(tree.public(by_id(&app, "q")), Some(Public::Text("a")));
+    assert_eq!(tree.public(by_id(&app, "c")), Some(Public::Checkbox(true)));
+    assert_eq!(tree.public(by_id(&app, "b")), Some(Public::Text("B")));
+    assert!(!page_text(&app).contains("wrong"));
+}
+
+#[test]
+fn pointer_blur_commits_before_dispatch_and_keeps_the_destination() {
+    let mut app = page(
+        r#"<input id=q><input id=b type=checkbox><p id=t>.</p><script>
+        const t=document.getElementById('t');
+        let order='.';
+        document.addEventListener('change',e=>{order+='!';if(e.target.checked)t.textContent=order;});
+        document.addEventListener('click',e=>order+='*');
+    </script>"#,
+    );
+    key(&mut app, "Tab");
+    key(&mut app, "a");
+    drain(&mut app);
+    let b = by_id(&app, "b");
+    app.click_at(on_control(&app, b), 5000);
+    drain(&mut app);
+    assert!(page_text(&app).contains(".!*!"), "{}", page_text(&app));
+}
+
+#[test]
+fn removed_control_discards_default_and_queued_keys() {
+    let mut app = page(
+        r#"<input id=q><input id=b><p id=t>.</p><script>
+        const q=document.getElementById('q');
+        document.addEventListener('keydown',e=>{
+            q.parentNode.removeChild(q);
+            document.getElementById('t').textContent+=e.key;
+        });
+        document.addEventListener('input',()=>document.getElementById('t').textContent='wrong');
+    </script>"#,
+    );
+    for k in ["Tab", "a", "b"] {
+        key(&mut app, k);
+    }
+    drain(&mut app);
+    assert!(page_text(&app).contains(".a"), "{}", page_text(&app));
+    assert!(!page_text(&app).contains(".ab"));
+    assert!(app.current.field.is_none());
+}
+
+#[test]
+fn public_length_constraints_distinguish_default_script_and_user_input() {
+    let start = "https://example.org/";
+    let end = "https://example.org/search?q=x&b=y";
+    let table = Arc::new(
+        Table::default()
+            .page(
+                start,
+                "text/html",
+                r#"<form action=/search><input minlength=5 name=q value=x>
+            <input minlength=5 name=b id=b><input type=submit></form>
+            <script>document.getElementById('b').value='y';</script>"#,
+            )
+            .page(end, "text/html", "sent"),
+    );
+    let mut app = app_over(table.clone());
+    app.script = true;
+    app.open(start);
+    settle(&mut app);
+    relaid(&mut app);
+    key(&mut app, "Tab");
+    key(&mut app, "a");
+    drain(&mut app);
+    key(&mut app, "Return");
+    assert_eq!(table.urls(), [start]);
+    assert!(app.status_text().contains("not sent"));
+    app.open(start);
+    settle(&mut app);
+    relaid(&mut app);
+    key(&mut app, "Tab");
+    key(&mut app, "Return");
+    settle(&mut app);
+    assert_eq!(table.urls(), [start, start, end]);
+}
+
+#[test]
+fn reverting_a_public_edit_sends_no_change() {
+    let mut app = page(
+        r#"<input><input type=password><p id=t>.</p><script>
+        document.addEventListener('change',()=>document.getElementById('t').textContent='wrong');
+    </script>"#,
+    );
+    for chord in ["Tab", "a", "Backspace"] {
+        key(&mut app, chord);
+    }
+    drain(&mut app);
+    key(&mut app, "Tab");
+    drain(&mut app);
+    assert!(!page_text(&app).contains("wrong"));
+}
+
+#[test]
+fn mutating_click_in_the_current_editor_commits_on_blur() {
+    let mut app = page(
+        r#"<input id=q><p id=t>.</p><script>
+        const t=document.getElementById('t');
+        document.addEventListener('click',()=>t.textContent+='*');
+        document.addEventListener('change',()=>t.textContent+='!');
+    </script>"#,
+    );
+    for chord in ["Tab", "a"] {
+        key(&mut app, chord);
+    }
+    drain(&mut app);
+    app.click_at(on_control(&app, by_id(&app, "q")), 5000);
+    drain(&mut app);
+    assert!(page_text(&app).contains(".*!"), "{}", page_text(&app));
+}
+
+#[test]
+fn overlapping_paste_keeps_the_user_value_and_stops_the_session() {
+    use td_page::controls::State;
+    let mut app = page("<input id=q><script>0</script>");
+    key(&mut app, "Tab");
+    key(&mut app, "x");
+    app.input(Input::Paste("paste"), &mut Board::default());
+    drain(&mut app);
+    let q = by_id(&app, "q");
+    assert_eq!(app.current.forms.typed(q), Some("paste"));
+    assert!(!app.current.doc.script.as_ref().unwrap().running());
+}
+
+#[test]
+fn reset_cancellation_preserves_both_private_and_public_values() {
+    use td_page::controls::{Public, State};
+    let mut app = page(
+        r#"<form id=f><input id=p type=password><input type=reset><input id=q value=q></form>
+        <script>document.getElementById('q').value='Q';</script>"#,
+    );
+    let p = by_id(&app, "p");
+    let q = by_id(&app, "q");
+    for chord in ["Tab", "x", "Tab", "space"] {
+        key(&mut app, chord);
+    }
+    assert!(app.current.task.is_some());
+    assert_eq!(app.current.forms.typed(p), Some("x"));
+    let form = by_id(&app, "f");
+    app.reset_form(form);
+    assert!(app.status_text().contains("busy"));
+    key(&mut app, "Escape");
+    drain(&mut app);
+    app.reset_form(form);
+    assert!(app.status_text().contains("stopped"));
+    assert_eq!(app.current.forms.typed(p), Some("x"));
+    assert_eq!(laid(&app).tree().public(q), Some(Public::Text("Q")));
+}
+
+#[test]
+fn submit_after_tab_waits_for_the_change_handler_before_another_gesture() {
+    let mut app = page(
+        r#"<form><input id=q><input type=submit></form>
+        <script>document.addEventListener('change',e=>e.target.value='changed');</script>"#,
+    );
+    for k in ["Tab", "a"] {
+        key(&mut app, k);
+    }
+    drain(&mut app);
+    key(&mut app, "Tab");
+    key(&mut app, "space");
+    assert!(app.status_text().contains("press Space again"));
+    key(&mut app, "Return");
+    assert!(app.status_text().contains("press Enter again"));
+    assert!(app.loading.is_none());
+    drain(&mut app);
+    assert_eq!(
+        laid(&app).tree().public(by_id(&app, "q")),
+        Some(td_page::controls::Public::Text("changed"))
+    );
+}
+
+#[test]
+fn reset_survives_repeated_keys_pending_tab_and_wheel() {
+    use td_page::controls::{Public, State};
+    let mut app = page(
+        r#"<form><input id=p type=password><input type=reset><input id=q value=q></form>
+        <script>document.getElementById('q').value='Q';</script>"#,
+    );
+    let p = by_id(&app, "p");
+    let q = by_id(&app, "q");
+    for k in ["Tab", "x", "Tab", "space", "space"] {
+        key(&mut app, k);
+    }
+    assert!(app.status_text().contains("busy"));
+    assert!(app.current.task.is_some());
+    key(&mut app, "S-Tab");
+    assert!(app.current.field.is_none());
+    app.input(
+        Input::Wheel {
+            rows: 1,
+            columns: 0,
+        },
+        &mut Board::default(),
+    );
+    drain(&mut app);
+    assert_eq!(app.current.forms.typed(p), None);
+    assert_eq!(laid(&app).tree().public(q), Some(Public::Text("q")));
+    assert!(app.current.doc.script.as_ref().unwrap().running());
+}
+
+#[test]
+fn reverting_click_does_not_commit_on_editor_blur() {
+    let mut app = page(
+        r#"<input id=q value=base><p id=t>.</p>
+        <script>
+        document.addEventListener('click',e=>e.target.value='base');
+        document.addEventListener('change',()=>document.getElementById('t').textContent='wrong');
+        </script>"#,
+    );
+    key(&mut app, "Tab");
+    key(&mut app, "a");
+    drain(&mut app);
+    app.click_at(on_control(&app, by_id(&app, "q")), 5000);
+    drain(&mut app);
+    assert!(!page_text(&app).contains("wrong"));
+    assert!(app.current.field.is_none());
 }

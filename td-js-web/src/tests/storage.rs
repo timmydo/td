@@ -484,3 +484,27 @@ fn public_edits_follow_the_session_grant() {
         Err(Termination::Cancelled)
     );
 }
+
+#[test]
+fn reset_requires_the_original_tab_grant() {
+    let mut store = storage();
+    let mut host = Clock::default();
+    let mut page = open(
+        &mut store,
+        A,
+        1,
+        "<input type=checkbox id=q><script>document.getElementById('q').checked=true</script>",
+    );
+    let doc = page.snapshot(&Budget::new(4 << 20).unwrap()).unwrap();
+    let q = by_id(&doc, "q");
+    assert_eq!(page.control(q), Some(Control::Checkbox(true)));
+    page.reset_controls(&mut store, &mut host, |_| true)
+        .unwrap();
+    assert_eq!(page.control(q), Some(Control::Checkbox(false)));
+    store.close_tab(1);
+    assert_eq!(
+        page.reset_controls(&mut store, &mut host, |_| true),
+        Err(Termination::Cancelled)
+    );
+    assert!(page.control(q).is_none());
+}
