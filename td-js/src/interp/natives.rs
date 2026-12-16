@@ -385,6 +385,7 @@ natives! {
     ReflectSetPrototypeOf = "setPrototypeOf", 2, false;
     JsonParse = "parse", 2, false;
     JsonStringify = "stringify", 3, false;
+    HostBinding = "", 0, false;
     Noop = "", 0, false;
     Print = "print", 0, false;
     ThrowTypeError = "", 0, false;
@@ -914,6 +915,7 @@ impl Engine {
             #[cfg(test)]
             N::TestDetach => self.test_detach(self.arg(&a, 0)?),
             N::Eval => self.perform_eval(host, self.arg(&a, 0)?, false),
+            N::HostBinding => self.binding(host, &a),
             N::Noop => Ok(Value::UNDEFINED),
 
             N::Print => self.print(host, &a),

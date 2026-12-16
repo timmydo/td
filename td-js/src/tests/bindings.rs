@@ -1,0 +1,207 @@
+use super::run::{engine, Opts};
+use crate::{
+    Argument, Binding, BindingError, Engine, Fault, Host, Outcome, Reply, StrView, Termination,
+};
+
+#[derive(Default)]
+struct Page {
+    value: String,
+    stop: bool,
+    calls: usize,
+}
+impl Host for Page {
+    fn allow_compile_strings(&self) -> bool {
+        false
+    }
+    fn random_u64(&mut self) -> u64 {
+        1
+    }
+    fn print(&mut self, _: StrView<'_>) {}
+    fn wall_time_ms(&mut self) -> i64 {
+        0
+    }
+    fn now(&mut self) -> u64 {
+        0
+    }
+    fn deadline(&self) -> Option<u64> {
+        None
+    }
+    fn cancelled(&self) -> bool {
+        self.stop
+    }
+    fn binding(&mut self, call: &mut Binding<'_>) -> Result<Reply<'_>, BindingError> {
+        self.calls += 1;
+        match call.number(0)? {
+            0.0 => Ok(Reply::Number(self.calls as f64)),
+            1.0 => {
+                self.value.extend(
+                    char::decode_utf16(call.text(1)?.units())
+                        .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)),
+                );
+                call.charge(80);
+                Ok(Reply::Text(&self.value))
+            }
+            3.0 => {
+                call.charge(10_000);
+                Err(BindingError::Range("charged"))
+            }
+            4.0 => Err(Termination::Cancelled.into()),
+            5.0 => Ok(Reply::Bool(true)),
+            6.0 => Ok(Reply::Undefined),
+            7.0 => Ok(Reply::Null),
+            8.0 => Ok(Reply::Text(&self.value)),
+            _ => Err(BindingError::Type("Unknown operation")),
+        }
+    }
+}
+
+fn complete(e: &mut Engine, p: &mut Page, mut out: Outcome) -> Outcome {
+    while out == Outcome::Suspended {
+        out = e.resume(p, 1).unwrap()
+    }
+    out
+}
+
+#[test]
+fn private_binding_and_resumable_callbacks() {
+    let (_, mut e) = engine(Opts {
+        stress: true,
+        verify: true,
+        ..Opts::default()
+    });
+    let mut p = Page::default();
+    let setup = br#"(host => {
+      let count = 0;
+      return input => {
+        count++;
+        let s = host(1, input + count);
+        Promise.resolve().then(()=>host(1,"!"));
+        return s
+      }
+    })"#;
+    assert_eq!(e.run_script(&mut p, setup, 1000), Ok(Outcome::Normal));
+    let init = e.retain_callback().unwrap().unwrap();
+    assert_eq!(
+        e.run_callback(&mut p, &init, &[Argument::Binding], 1000),
+        Ok(Outcome::Normal)
+    );
+    e.release_callback(init).unwrap();
+    let listener = e.retain_callback().unwrap().unwrap();
+    assert_eq!(
+        e.run_script(&mut p, b"typeof host === 'undefined'", 1000),
+        Ok(Outcome::Normal)
+    );
+    assert_eq!(e.result().unwrap().as_bool(), Some(true));
+    for text in ["abcdefghijklmnopqrstuvwxyz0123456789", "\u{1f340}"] {
+        let out = e
+            .run_callback(&mut p, &listener, &[Argument::Text(text)], 1)
+            .unwrap();
+        assert_eq!(out, Outcome::Suspended);
+        assert!(e.retain_callback().is_err());
+        assert_eq!(
+            e.run_script(&mut p, b"0", 1),
+            Err(Termination::Fault(Fault::Corrupt))
+        );
+        assert_eq!(complete(&mut e, &mut p, out), Outcome::Normal);
+    }
+    assert_eq!(p.value, "abcdefghijklmnopqrstuvwxyz01234567891!\u{1f340}2!");
+    assert_eq!(p.calls, 4);
+    let (_, mut other) = engine(Opts::default());
+    assert_eq!(
+        other.run_callback(&mut p, &listener, &[], 100),
+        Err(Termination::Fault(Fault::ForeignHandle))
+    );
+    e.release_callback(listener).unwrap();
+}
+
+#[test]
+fn exceptions_cancellation_and_reuse() {
+    let (_, mut e) = engine(Opts::default());
+    let mut p = Page::default();
+    assert_eq!(e.run_script(&mut p, b"Math.abs", 1000), Ok(Outcome::Normal));
+    assert!(e.retain_callback().unwrap().is_none());
+    let script =
+        br#"((host,x) => { try {return host(x)} catch(e) {if(e instanceof TypeError)throw 42} })"#;
+    assert_eq!(e.run_script(&mut p, script, 1000), Ok(Outcome::Normal));
+    let callback = e.retain_callback().unwrap().unwrap();
+    assert_eq!(
+        e.run_callback(
+            &mut p,
+            &callback,
+            &[Argument::Binding, Argument::Number(2.)],
+            1000
+        ),
+        Ok(Outcome::Threw)
+    );
+    assert_eq!(e.result().unwrap().as_int(), Some(42));
+    p.stop = true;
+    assert_eq!(
+        e.run_callback(
+            &mut p,
+            &callback,
+            &[Argument::Binding, Argument::Number(0.)],
+            1000
+        ),
+        Err(Termination::Cancelled)
+    );
+    p.stop = false;
+    assert_eq!(
+        e.run_callback(
+            &mut p,
+            &callback,
+            &[Argument::Binding, Argument::Number(0.)],
+            1000
+        ),
+        Ok(Outcome::Normal)
+    );
+    assert_eq!(e.result().unwrap().as_int(), Some(2));
+    e.release_callback(callback).unwrap();
+}
+
+#[test]
+fn binding_costs_and_abrupt_completion() {
+    let (_, mut e) = engine(Opts::default());
+    let mut p = Page::default();
+    let src = br#"((host,code) => {
+        if (code===4) Promise.resolve().then(()=>host(1,"old job"));
+        try {return host(code)}
+        catch(e) {return Boolean(e instanceof RangeError)}
+    })"#;
+    assert_eq!(e.run_script(&mut p, src, 1000), Ok(Outcome::Normal));
+    let cb = e.retain_callback().unwrap().unwrap();
+    let invoke = |e: &mut Engine, p: &mut Page, n: f64| {
+        e.run_callback(p, &cb, &[Argument::Binding, Argument::Number(n)], 1000)
+    };
+    assert_eq!(invoke(&mut e, &mut p, 3.), Ok(Outcome::Suspended));
+    assert_eq!(e.resume(&mut p, 1000), Ok(Outcome::Normal));
+    assert_eq!(e.result().unwrap().as_bool(), Some(true));
+    assert_eq!(invoke(&mut e, &mut p, 4.), Err(Termination::Cancelled));
+    assert_eq!(invoke(&mut e, &mut p, 5.), Ok(Outcome::Normal));
+    assert_eq!(e.result().unwrap().as_bool(), Some(true));
+    assert!(p.value.is_empty());
+    for n in [6., 7.] {
+        assert_eq!(invoke(&mut e, &mut p, n), Ok(Outcome::Normal));
+        let v = e.result().unwrap();
+        assert!(if n == 6. {
+            v.is_undefined()
+        } else {
+            v.is_null()
+        });
+    }
+    assert_eq!(invoke(&mut e, &mut p, 1.), Ok(Outcome::Normal));
+    assert_eq!(e.result().unwrap().as_bool(), Some(false));
+    let args: Vec<_> = (0..=crate::interp::MAX_ARGUMENTS)
+        .map(|_| Argument::Number(0.))
+        .collect();
+    assert_eq!(e.run_callback(&mut p, &cb, &args, 1000), Ok(Outcome::Threw));
+    p.value = "z".repeat(crate::MAX_STRING + 1);
+    assert_eq!(invoke(&mut e, &mut p, 8.), Ok(Outcome::Suspended));
+    let oversize = core::mem::take(&mut p.value);
+    assert_eq!(e.resume(&mut p, 1000), Ok(Outcome::Normal));
+    assert_eq!(e.result().unwrap().as_bool(), Some(true));
+    assert_eq!(
+        e.run_callback(&mut p, &cb, &[Argument::Text(&oversize)], 1000),
+        Ok(Outcome::Threw)
+    );
+    e.release_callback(cb).unwrap();
+}

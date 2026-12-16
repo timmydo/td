@@ -13,6 +13,8 @@
 //! only ends with no such loop below it.
 
 mod async_generators;
+mod bindings;
+pub use bindings::{Argument, Binding, BindingError, Callback, Reply};
 mod builtins;
 mod classes;
 mod generators;
@@ -68,6 +70,10 @@ pub const FUEL_BACK_EDGE: i64 = 4;
 /// What td-js asks of its host (td-js/DESIGN.md, "The host"). The host task
 /// queues and module loading join with the stages that need them.
 pub trait Host {
+    /// Only reachable through Argument::Binding.
+    fn binding(&mut self, _call: &mut Binding<'_>) -> Result<Reply<'_>, BindingError> {
+        Err(BindingError::Type("Host binding unavailable"))
+    }
     /// Host policy for eval and the Function constructor.
     fn allow_compile_strings(&self) -> bool;
     /// Uniform bits for Math.random, independent of the hash key.
@@ -550,12 +556,7 @@ impl Engine {
         source: &[u8],
         fuel: u64,
     ) -> Result<Outcome, Termination> {
-        if let Some(t) = self.dead {
-            return Err(t);
-        }
-        if self.running {
-            return Err(Termination::Fault(Fault::Corrupt));
-        }
+        self.idle()?;
         // Parsing, compiling and validating change nothing in the heap: a
         // refusal collects and runs them again once.
         let prepared = match self.prepare(source) {
@@ -712,8 +713,16 @@ impl Engine {
     }
 
     fn slice(&mut self, host: &mut dyn Host, fuel: u64) -> Result<Outcome, Termination> {
+        self.begin_slice(fuel);
+        self.run_slice(host)
+    }
+
+    fn begin_slice(&mut self, fuel: u64) {
         self.fuel = i64::try_from(fuel).unwrap_or(i64::MAX);
         self.native_depth = 0;
+    }
+
+    fn run_slice(&mut self, host: &mut dyn Host) -> Result<Outcome, Termination> {
         if self.draining.is_none() {
             let r = self.execute(host, 0);
             let outcome = self.finish(r)?;

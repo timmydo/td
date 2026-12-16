@@ -1298,6 +1298,18 @@ exception escaping a job leaves that completion unchanged. There is
 no host notification of unhandled rejections yet. Host task queues and
 module loading join with the stages that use them.
 
+A host may retain a completed task's plain function or arrow as a
+`Callback` and invoke it as a new task. It is rooted on its own heap
+until release. Callbacks enter the same interpreter, fuel, suspension,
+termination and promise job machinery as scripts. The host passes
+numbers and strings directly, without building source. Only trusted
+setup code receives the optional native function that calls
+`Host::binding`. No global name publishes it. The binding reads
+numbers and UTF-16 text without calling script, reports bounded work
+against the slice and returns primitive data or an error. Long host
+operations check cancellation themselves. The host used to resume a
+realm must implement the same bindings for that realm.
+
 ## Regular expressions
 
 td-ecma-regex compiles and matches ECMAScript patterns with the `d`,
