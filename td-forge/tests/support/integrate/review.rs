@@ -3,6 +3,9 @@ use super::*;
 const HOST: &str = "review.example.org";
 const USER: &str = "alex";
 
+#[path = "review/sessions.rs"]
+mod sessions;
+
 pub(super) fn request(f: &Fixture, query: &str) -> Command {
     let mut cmd = f.command(&["review-cgi", "repo", HOST, USER]);
     cmd.env_clear()

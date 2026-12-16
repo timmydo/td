@@ -11,11 +11,15 @@ fn binding(ready: &td_db_client::wire::Ready, name: &str, version: u64) -> [u8; 
     digest.finalize()
 }
 
-pub(super) fn show(page: &mut Page<'_, impl Reservations>, path: &Path) -> Result<(), Failure> {
+pub(super) fn show(
+    page: &mut Page<'_, impl Reservations>,
+    path: &Path,
+    paired: bool,
+) -> Result<(), Failure> {
     page.text(
         "<div class=\"row\"><h1>Builders</h1><a href=\"?builders\">Refresh</a></div>
         <p>Higher priority takes the next job. Equal priorities rotate.
-        Set the slot limit to zero to drain a machine. Running checks finish normally.</p>",
+        Running checks finish normally when a machine drains.</p>",
     )?;
     let mut any = false;
     builders::locked(path, |db, root| {
@@ -26,7 +30,7 @@ pub(super) fn show(page: &mut Page<'_, impl Reservations>, path: &Path) -> Resul
             let ready = db.ready;
             pool::visit(db, root, |row, activity| {
                 any = true;
-                machine(page, &ready, row, activity)
+                machine(page, (!paired).then_some(&ready), row, activity)
             })
         })
     })?;
@@ -38,7 +42,7 @@ pub(super) fn show(page: &mut Page<'_, impl Reservations>, path: &Path) -> Resul
 
 fn machine(
     page: &mut Page<'_, impl Reservations>,
-    ready: &td_db_client::wire::Ready,
+    ready: Option<&td_db_client::wire::Ready>,
     row: Row<'_>,
     activity: pool::Activity,
 ) -> Result<(), Failure> {
@@ -59,16 +63,26 @@ fn machine(
         _ => "Available",
     };
     let style = if free > 0 { "badge good" } else { "badge" };
-    let token = Id::Sha256(binding(ready, name, version));
-    page.markup(format_args!(r#"<section class="builder"><div class="row"><h2>{name}</h2>
+    page.markup(format_args!(
+        r#"<section class="builder"><div class="row"><h2>{name}</h2>
 <span class="{style}">{state}</span></div>
-<p>{free} available &middot; {busy} busy &middot; {idle} idle</p>
-<form method="post" action="?">
+<p>{free} available &middot; {busy} busy &middot; {idle} idle</p>"#
+    ))?;
+    if let Some(ready) = ready {
+        let token = Id::Sha256(binding(ready, name, version));
+        page.markup(format_args!(r#"<form method="post" action="?">
 <input type="hidden" name="builder" value="{name}.{version}.{token}">
 <label>Priority <input type="number" name="priority" min="0" max="65535" required value="{priority}"></label>
 <label>Slot limit <input type="number" name="capacity" min="0" max="16" required value="{capacity}"></label>
-<button>Save</button></form>
-<small>Version {version} &middot; Last edited by "#))?;
+<button>Save</button></form>"#))?;
+    } else {
+        page.markup(format_args!(
+            "<p>Priority {priority} &middot; Slot limit {capacity}</p>"
+        ))?;
+    }
+    page.markup(format_args!(
+        r#"<small>Version {version} &middot; Last edited by "#
+    ))?;
     page.escape(actor.as_bytes(), false)?;
     page.text("</small></section>")?;
 

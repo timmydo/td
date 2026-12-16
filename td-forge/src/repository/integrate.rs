@@ -135,6 +135,21 @@ pub(crate) fn run(
     ) {
         return builders::run(command, path, args, out);
     }
+    if command == "review-scgi" {
+        let (Some(host), Some(actor), Some(run), None) =
+            (args.next(), args.next(), args.next(), args.next())
+        else {
+            return Err(Failure::Usage);
+        };
+        return review::listen(path, arg(&host)?, arg(&actor)?, Path::new(&run));
+    }
+    if matches!(command, "pair-review" | "revoke-review") {
+        let code = args.next();
+        if code.is_some() != (command == "pair-review") || args.next().is_some() {
+            return Err(Failure::Usage);
+        }
+        return review::control(path, code.as_deref().map(arg).transpose()?, out);
+    }
     if command == "review-cgi" {
         let (Some(host), Some(actor), None) = (args.next(), args.next(), args.next()) else {
             return Err(Failure::Usage);

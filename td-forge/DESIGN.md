@@ -1487,8 +1487,11 @@ untrusted and discard incomplete output.
 ### Public browser
 
 `public-scgi DIR RUN` serves the same read-only routes on
-`RUN/public.sock`. Give it an existing private runtime directory
-dedicated to this service. The handler holds its lock, replaces only a
+`RUN/public.sock`. Use an existing dedicated directory owned by the
+handler. Mode 0700 gives a 0600 socket. Mode 2710 selects a 0660
+socket for a separate gateway account in the directory's group.
+Trust the parent namespace and give no other account that group.
+The handler holds its lock, replaces only a
 stale socket, and runs up to four concurrent requests with 30 second
 socket inactivity limits. Each pins the published snapshot independently.
 Only the public gateway should connect. It supplies a bounded SCGI/1
@@ -1764,6 +1767,45 @@ and empty selections. Never cache limits, storage errors or races.
 Explicit `prepare-queue` always tries blocked inputs again. A manual
 `prepare` can select a shorter prefix. These diagnostics do not
 replace tickets or change the `queue` output format.
+
+### Paired private review
+
+`review-scgi REPO HOST ACTOR RUN` serves one fixed private origin and
+actor. HOST and ACTOR follow the CGI rules below. Give RUN the same
+ownership and mode as for a public handler, in a separate directory
+and group. Only the trusted private HTTPS gateway can reach
+`RUN/review.sock`. It sees all private traffic and must preserve
+Origin, Fetch Metadata and cookies, enforce TLS and HOST and provide
+no other application at this origin. It gets no operator socket.
+
+Use one SCGI/1 frame per request with up to 32 KiB of fields.
+Require decimal CONTENT_LENGTH first (0 to 1024), SCGI=1, HTTPS=on,
+HTTP_HOST, PATH_INFO=/, REQUEST_METHOD and QUERY_STRING. Optional fields
+are HTTP_COOKIE, HTTP_ORIGIN, HTTP_SEC_FETCH_SITE and CONTENT_TYPE.
+Reject duplicates and other fields. GET takes no body. All POSTs
+including pairing require the same origin and form checks as CGI.
+Run at most four handler threads with 30 second socket inactivity
+limits. Never put request fields in the process environment.
+
+Only a same-origin POST starts pairing. Give the browser a random
+256-bit cookie and display an independent random 16-hex-digit code
+for the operator to approve over SSH. `pair-review RUN CODE` authorizes
+one pending request through `RUN/operator/control.sock`, an owner-only
+socket inside a private subdirectory. A separate POST from the same
+browser consumes that approval and rotates the cookie before repository
+access. Keep only SHA-256 digests of cookies in memory. The host-only
+`__Host-td-review` cookie has Path=/, Secure, HttpOnly and SameSite=Strict.
+Allow 64 pending requests for five minutes and 16 active sessions for
+one hour, measured from creation using the monotonic clock. Expiration
+does not slide. Sign-out removes one pairing or session.
+`revoke-review RUN` and process restart clear all of them. Revocation
+applies to subsequent authorization checks. A previously admitted
+action can still finish. Do not restore a live process from a snapshot.
+
+The paired interface offers the same individual review decisions and
+audit records as CGI. Builder access is read-only. A forged builder
+form is rejected before any database operation. The older operator
+CGI profile retains the explicit administration controls below.
 
 ### Private review CGI
 

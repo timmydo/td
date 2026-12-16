@@ -1,4 +1,4 @@
-//! One private CGI request, under a fixed integrator identity.
+//! Private review under a fixed integrator identity.
 use super::*;
 mod actions;
 mod capacity;
@@ -8,7 +8,9 @@ mod history;
 mod lines;
 mod origin;
 mod report;
+mod sessions;
 use crate::html::{Page, Render};
+pub(super) use sessions::{control, listen};
 use std::env;
 use td_git::pack::Error;
 
@@ -45,6 +47,11 @@ fn valid_actor(actor: &str) -> bool {
 }
 
 fn respond(mut out: impl Write, status: &str, body: &[u8]) -> Result<(), Failure> {
+    headers(&mut out, status)?;
+    finish(out, body)
+}
+
+fn headers(mut out: impl Write, status: &str) -> io::Result<()> {
     write!(out, "Status: {status}\r\n")?;
     if status.starts_with("405 ") {
         out.write_all(b"Allow: GET, POST\r\n")?;
@@ -53,6 +60,10 @@ fn respond(mut out: impl Write, status: &str, body: &[u8]) -> Result<(), Failure
         "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'\r\n",
         "X-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n",
         "Referrer-Policy: same-origin\r\nCross-Origin-Resource-Policy: same-origin\r\n").as_bytes())?;
+    Ok(())
+}
+
+fn finish(mut out: impl Write, body: &[u8]) -> Result<(), Failure> {
     write!(out, "Content-Length: {}\r\n\r\n", body.len())?;
     out.write_all(body)?;
     Ok(out.flush()?)
@@ -85,26 +96,55 @@ pub(super) fn run(
         _ => return respond(out, "405 Method Not Allowed", b"Unknown method."),
     };
     let query = env::var_os("QUERY_STRING").unwrap_or_default();
+    let mut buf = [0; 1024];
+    let form = if post {
+        match actions::read(&mut buf) {
+            Ok(body) => Some(body),
+            Err(Failure::Usage) => {
+                return respond(out, "400 Bad Request", b"Invalid review request.")
+            }
+            Err(_) => return respond(out, "500 Internal Server Error", b"Review unavailable."),
+        }
+    } else {
+        None
+    };
+    dispatch(admission, path, actor, query.to_str(), form, false, out)
+}
+
+fn dispatch(
+    admission: &(impl Reservations + Sync),
+    path: &Path,
+    actor: &str,
+    query: Option<&str>,
+    form: Option<&str>,
+    paired: bool,
+    out: impl Write,
+) -> Result<(), Failure> {
+    let post = form.is_some();
     let mut page = Page {
         admission,
         body: Vec::new(),
         tip: "",
     };
     let mut requested = Target::Queue;
-    let result = query.to_str().ok_or(Failure::Usage).and_then(|query| {
+    let result = query.ok_or(Failure::Usage).and_then(|query| {
         page.text(include_str!("review.html"))?;
         page.escape(actor.as_bytes(), false)?;
-        page.text("</span></header><main>")?;
-        if post {
+        page.text("</span>")?;
+        if paired {
+            page.text(r#"<form method="post" action="/"><button name="pair" value="logout">Sign out</button></form>"#)?;
+        }
+        page.text("</header><main>")?;
+        if let Some(body) = form {
             if !query.is_empty() {
                 return Err(Failure::Usage);
             }
-            actions::submit(&mut page, path, actor, &mut requested)?;
+            actions::submit(&mut page, path, actor, &mut requested,body,paired)?;
             if let Target::Ticket(key) = requested {
                 history::link(&mut page, key)?;
             }
         } else if query == "builders" {
-            capacity::show(&mut page, path)?;
+            capacity::show(&mut page, path,paired)?;
         } else if let Some(id) = query.strip_prefix("report=") {
             let job = checks::digest(id)?;
             let data = match ready::read_report(admission, path, &job) {

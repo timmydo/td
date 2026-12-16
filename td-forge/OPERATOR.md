@@ -764,12 +764,42 @@ remains available for a later push.
 
 ### Review in a browser
 
-Use a dedicated private HTTPS origin. A trusted CGI gateway on Linux
-can run the release binary directly. There is no built-in web server
-or session manager. Keep the public CGI on a separate origin, process
-account and store. The review process needs the operator's private
+Use a dedicated private HTTPS origin. Keep public browsing on a
+separate origin, process account and store. The review process needs the operator's private
 repository and td-db socket. Keep publisher credentials and worker
 access separate.
+
+#### Pair a browser over SSH
+
+Run the persistent handler under the forge identity with a fixed
+`TD_FORGE_RUN`. Use a separate private runtime directory for the
+gateway socket. See the [private protocol](DESIGN.md#paired-private-review)
+for the matching SCGI fields and directory permissions.
+
+```sh
+td-forge review-scgi /srv/forge/private review.example.org alex /run/td-review
+```
+
+On your own browser check the private HTTPS address, then choose
+**Get pairing code**. From your trusted SSH client run the command
+shown on that device. Never approve someone else's code. On the td
+appliance the fixed operator role accepts the following commands.
+
+```sh
+ssh operator pair-review "$code"
+ssh operator revoke-review
+```
+
+Use the first command to pair. Within five minutes choose **Continue
+to reviews** on the same device. Access lasts one hour. **Sign out**
+ends access on that device. Use the second command to revoke every
+device and pending request. On other Linux hosts run
+`td-forge pair-review /run/td-review "$code"` or
+`td-forge revoke-review /run/td-review` as the trusted handler user.
+Only the SSH operator changes builder priority and capacity in this
+deployment.
+
+#### Existing authenticated CGI gateway
 
 For example, mount this fixed command at
 `https://review.example.org/` with a fixed `TD_FORGE_RUN`. Do not
@@ -796,6 +826,8 @@ and byte count in `CONTENT_TYPE` and `CONTENT_LENGTH` and the POST
 body on stdin. Limit it to 1024 bytes. Forward CGI status, headers
 and body. Set time, concurrency and memory limits. Test the gateway's
 login, expiry and isolation with a disposable repository first.
+
+#### Make a decision
 
 1. Open the queue. Choose a prepared revision and check whether the
    selection covers the entire branch or just a prefix. Preparation

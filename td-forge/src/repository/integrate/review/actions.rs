@@ -139,7 +139,7 @@ pub(super) fn same_origin(host: &str) -> bool {
         && env::var_os("HTTP_SEC_FETCH_SITE").is_none_or(|site| site == "same-origin")
 }
 
-fn read(buf: &mut [u8; 1024]) -> Result<&str, Failure> {
+pub(super) fn read(buf: &mut [u8; 1024]) -> Result<&str, Failure> {
     if !env::var("CONTENT_TYPE")
         .is_ok_and(|s| s.eq_ignore_ascii_case("application/x-www-form-urlencoded"))
         || env::var_os("HTTP_TRANSFER_ENCODING").is_some()
@@ -222,10 +222,13 @@ pub(super) fn submit(
     path: &Path,
     actor: &str,
     requested: &mut Target,
+    body: &str,
+    paired: bool,
 ) -> Result<(), Failure> {
-    let mut buf = [0; 1024];
-    let body = read(&mut buf)?;
     if let Some(value) = body.strip_prefix("builder=") {
+        if paired {
+            return Err(Failure::Usage);
+        }
         *requested = Target::Builders;
         return capacity::edit(page, path, actor, value);
     }

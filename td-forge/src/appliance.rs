@@ -176,6 +176,10 @@ fn operator(request: &str) -> io::Result<()> {
     let op = words.next().ok_or_else(invalid)?;
     match op {
         "keys" if words.next().is_none() => keys(),
+        "pair-review" | "revoke-review" => Err(Command::new(BIN)
+            .args([op, "/run/td-review"])
+            .args(words)
+            .exec()),
         "import" if words.next().is_none() => import(),
         "publish-key" => match (words.next(), words.next()) {
             (Some(name), None) => transport::public_key(name),
