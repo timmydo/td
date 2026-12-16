@@ -15,6 +15,64 @@ use crate::format::{
     LEAF_DATA, MAX_LEVEL, NODESIZE, NODE_PTRS,
 };
 
+/// One verified tree block.
+#[derive(Clone, Debug)]
+pub struct Block {
+    pub bytes: Vec<u8>,
+    pub generation: u64,
+    pub owner: u64,
+    pub level: u8,
+    pub nritems: usize,
+    pub chunk_tree_uuid: [u8; 16],
+}
+
+impl Block {
+    /// Check every copy before interpreting the first. A zero chunk tree
+    /// UUID is the bootstrap case, before the volume has learned it.
+    pub fn verify(
+        logical: u64,
+        fsid: [u8; 16],
+        expected_tree: [u8; 16],
+        copies: impl IntoIterator<Item = Vec<u8>>,
+    ) -> Result<Self> {
+        use crate::format::{bytes, get32, get64, get8};
+        let mut first: Option<Vec<u8>> = None;
+        for (index, copy) in copies.into_iter().enumerate() {
+            if copy.len() != NODESIZE as usize {
+                return Err(Error::Block(logical, " has the wrong size"));
+            }
+            let body = copy.get(32..).ok_or_else(|| invalid("short block"))?;
+            if get32(&copy, 0)? != crc32c::checksum(body) {
+                return Err(Error::BlockChecksum(logical, index));
+            }
+            match &first {
+                Some(raw) if *raw != copy => return Err(Error::Block(logical, "'s copies differ")),
+                Some(_) => {}
+                None => first = Some(copy),
+            }
+        }
+        let raw = first.ok_or_else(|| invalid("no copy read"))?;
+        if get64(&raw, 48)? != logical {
+            return Err(Error::Block(logical, " records another address"));
+        }
+        if bytes::<16>(&raw, 32)? != fsid {
+            return Err(Error::Block(logical, " belongs to another filesystem"));
+        }
+        let chunk_tree_uuid = bytes::<16>(&raw, 64)?;
+        if expected_tree != [0; 16] && expected_tree != chunk_tree_uuid {
+            return Err(Error::Block(logical, " names another chunk tree"));
+        }
+        Ok(Self {
+            generation: get64(&raw, 80)?,
+            owner: get64(&raw, 88)?,
+            level: get8(&raw, 100)?,
+            nritems: get32(&raw, 96)? as usize,
+            chunk_tree_uuid,
+            bytes: raw,
+        })
+    }
+}
+
 /// Which items each leaf holds, and which children each node above holds.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Shape {
@@ -200,6 +258,40 @@ mod tests {
         (0..count)
             .map(|n| Item::new(Key::new(n as u64, 1, 0), vec![n as u8; size]))
             .collect()
+    }
+
+    #[test]
+    fn copies_must_agree_even_when_individually_valid() {
+        let h = Header {
+            fsid: [1; 16],
+            chunk_tree_uuid: [2; 16],
+            generation: 3,
+            owner: 5,
+        };
+        let original = leaf_block(&[], 4096, &h).unwrap();
+        let verify = |copies| Block::verify(4096, h.fsid, h.chunk_tree_uuid, copies);
+        let good = verify(vec![original.clone(), original.clone()]).unwrap();
+        assert_eq!(
+            (good.level, good.nritems, good.owner, good.generation),
+            (0, 0, 5, 3)
+        );
+        let mut other = original.clone();
+        other[80] ^= 1;
+        assert_eq!(
+            verify(vec![original.clone(), other.clone()]).unwrap_err(),
+            Error::BlockChecksum(4096, 1)
+        );
+        seal(&mut other).unwrap();
+        assert_eq!(
+            verify(vec![original.clone(), other]).unwrap_err(),
+            Error::Block(4096, "'s copies differ")
+        );
+        assert!(Block::verify(0, h.fsid, [0; 16], [original.clone()]).is_err());
+        assert!(Block::verify(4096, [9; 16], [0; 16], [original.clone()]).is_err());
+        assert!(Block::verify(4096, h.fsid, [9; 16], [original.clone()]).is_err());
+        assert!(Block::verify(4096, h.fsid, [0; 16], [original]).is_ok());
+        assert!(verify(vec![Vec::new()]).is_err());
+        assert!(verify(Vec::new()).is_err());
     }
 
     #[test]

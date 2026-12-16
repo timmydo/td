@@ -7,22 +7,12 @@ use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
-use crate::crc32c;
 use crate::format::*;
 
 pub use crate::fstree::ReadItem;
 pub use td_btrfs_format::superblock::{Super, TREE_LOG, TREE_LOG_FIXUP};
 
-/// One verified tree block.
-#[derive(Clone, Debug)]
-pub struct Block {
-    pub bytes: Vec<u8>,
-    pub generation: u64,
-    pub owner: u64,
-    pub level: u8,
-    pub nritems: usize,
-    pub chunk_tree_uuid: [u8; 16],
-}
+pub use crate::tree::Block;
 
 /// A tree block visited by a walk.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -210,51 +200,7 @@ impl Volume {
             )));
         }
         let copies = self.read_copies(logical, NODESIZE as usize)?;
-        let mut first: Option<Vec<u8>> = None;
-        for (index, copy) in copies.into_iter().enumerate() {
-            let sum = get32(&copy, 0).map_err(format_error)?;
-            if sum
-                != crc32c::checksum(slice(&copy, 32, NODESIZE as usize - 32).map_err(format_error)?)
-            {
-                return Err(invalid(format!(
-                    "tree block {logical} copy {index} fails its checksum"
-                )));
-            }
-            match &first {
-                Some(bytes) if *bytes != copy => {
-                    return Err(invalid(format!("tree block {logical}'s copies differ")))
-                }
-                Some(_) => {}
-                None => first = Some(copy),
-            }
-        }
-        let raw = first.ok_or_else(|| invalid("no copy read"))?;
-        if get64(&raw, 48).map_err(format_error)? != logical {
-            return Err(invalid(format!(
-                "tree block {logical} records another address"
-            )));
-        }
-        if bytes::<16>(&raw, 32).map_err(format_error)? != self.sb.fsid {
-            return Err(invalid(format!(
-                "tree block {logical} belongs to another filesystem"
-            )));
-        }
-        let chunk_tree_uuid = bytes::<16>(&raw, 64).map_err(format_error)?;
-        if self.chunk_tree_uuid != [0; 16] && chunk_tree_uuid != self.chunk_tree_uuid {
-            return Err(invalid(format!(
-                "tree block {logical} names another chunk tree"
-            )));
-        }
-        let level = get8(&raw, 100).map_err(format_error)?;
-        let nritems = get32(&raw, 96).map_err(format_error)? as usize;
-        Ok(Block {
-            generation: get64(&raw, 80).map_err(format_error)?,
-            owner: get64(&raw, 88).map_err(format_error)?,
-            level,
-            nritems,
-            chunk_tree_uuid,
-            bytes: raw,
-        })
+        Block::verify(logical, self.sb.fsid, self.chunk_tree_uuid, copies).map_err(format_error)
     }
 
     /// Every item of the tree rooted at `root`, in key order, verifying each

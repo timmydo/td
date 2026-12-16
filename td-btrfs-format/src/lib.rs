@@ -32,6 +32,8 @@ pub enum Error {
     Magic(u64),
     ChecksumType(u16),
     Checksum(u64),
+    BlockChecksum(u64, usize),
+    Block(u64, &'static str),
     Address(u64, u64),
     Geometry(u32, u32),
     Features(u64, u64),
@@ -59,6 +61,10 @@ impl fmt::Display for Error {
             Self::DirectoryIndex(key) => write!(f, "item {key:?}: a DIR_INDEX holds one entry"),
             Self::Magic(offset) => write!(f, "no Btrfs superblock at byte {offset}"),
             Self::ChecksumType(kind) => write!(f, "checksum type {kind} is not crc32c"),
+            Self::BlockChecksum(at, index) => {
+                write!(f, "tree block {at} copy {index} fails its checksum")
+            }
+            Self::Block(at, why) => write!(f, "tree block {at}{why}"),
             Self::Checksum(offset) => write!(f, "superblock at byte {offset} fails its checksum"),
             Self::Address(offset, actual) => {
                 write!(f, "superblock at byte {offset} records byte {actual}")
