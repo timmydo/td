@@ -826,13 +826,14 @@ fn control_worker_keeps_bounded_nonblocking_transport_separate_from_consumer_sta
         "self.live.at(now)",
         "mpsc::sync_channel(CONNECTIONS)",
         "mpsc::sync_channel(1)",
-        "connections.turn(",
+        "drive(",
+        "respond_copy_in(",
         "requests.try_send(job)",
         "self.requests.try_recv()",
         "next_live(",
         "respond_in(",
         "reply.try_send(response)",
-        "thread::park_timeout(poll_interval(connections.is_empty()))",
+        "thread::park_timeout",
         "self.live.cancel()",
         ".join()",
     ] {
@@ -843,6 +844,9 @@ fn control_worker_keeps_bounded_nonblocking_transport_separate_from_consumer_sta
         .next()
         .unwrap();
     for pin in [
+        "connections.turn(",
+        "park(poll_interval(connections.is_empty()))",
+        "while !stop.load(Ordering::Relaxed)",
         "for _ in 0..CONNECTIONS",
         "Duration::from_secs(5)",
         "Duration::from_millis(10)",

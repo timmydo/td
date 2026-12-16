@@ -1441,8 +1441,10 @@ acceptance deadline and connection lifetime. The no_std
 `td_widgets::control_worker` owns the per-poll receive bound and the
 liveness checks around dispatch. Its `Live` token compares caller
 timestamps with the original deadline and records cancellation. It
-also supplies the busy and idle poll intervals. The host supplies
-the queue, clock and consumer callbacks. `try_request` never waits
+also drives the connection turns with caller scratch, choosing the
+busy or idle interval after each pass. It drops clients on shutdown
+or listener failure and admits borrowed replies before queuing them.
+The host supplies the queue, clock and consumer callbacks. `try_request` never waits
 and makes at most eight receives per call, returning the first live job.
 After eight expired entries it returns no job; remaining arrivals or
 worker disconnection are observed on a later poll. A disconnected worker

@@ -2,7 +2,10 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use td_alloc::Reservations;
-use td_encoding::control::{worker::CONNECTIONS, OwnedFrame, Result};
+use td_encoding::control::{
+    worker::{Connections, CONNECTIONS, IO_BYTES},
+    OwnedFrame, Result,
+};
 use td_std::string::String;
 
 pub const DEADLINE: Duration = Duration::from_secs(5);
@@ -38,6 +41,36 @@ pub fn poll_interval(idle: bool) -> Duration {
     } else {
         Duration::from_millis(10)
     }
+}
+
+/// Advance every admitted client once per turn. Drop all remaining
+/// connections before returning, including on a fatal listener error.
+pub fn drive<C, E>(
+    stop: &AtomicBool,
+    scratch: &mut [u8; IO_BYTES],
+    mut accept: impl FnMut() -> core::result::Result<Option<C>, E>,
+    mut step: impl FnMut(&mut C, &mut [u8; IO_BYTES]) -> bool,
+    mut park: impl FnMut(Duration),
+) -> core::result::Result<(), E> {
+    let mut connections = Connections::default();
+    while !stop.load(Ordering::Relaxed) {
+        connections.turn(&mut accept, |client| step(client, scratch))?;
+        park(poll_interval(connections.is_empty()));
+    }
+    Ok(())
+}
+
+/// Expired jobs never consume storage, even for invalid payloads.
+pub fn respond_copy_in(
+    admission: &dyn Reservations,
+    live: bool,
+    payload: &[u8],
+    queue: impl FnOnce(OwnedFrame) -> bool,
+) -> Result<bool> {
+    if !live {
+        return Ok(false);
+    }
+    Ok(queue(OwnedFrame::copy_in(admission, payload)?))
 }
 
 /// Discard at most one queue's worth of expired jobs per poll. Never
@@ -78,6 +111,78 @@ mod tests {
     use super::*;
     use td_alloc::Alloc;
     use td_encoding::control::{Error, MAX_FRAME};
+    use td_std::vec::Vec;
+
+    #[test]
+    fn admission_retains_order_and_parks_after_servicing_clients() {
+        let stop = AtomicBool::new(false);
+        let mut incoming = [Some(1), Some(2), None, Some(3), None].into_iter();
+        let mut seen = Vec::new();
+        let mut waits = Vec::new();
+        let result = drive(
+            &stop,
+            &mut [0; IO_BYTES],
+            || Ok::<_, ()>(incoming.next().flatten()),
+            |client, scratch| {
+                seen.push(*client);
+                let old = scratch[0];
+                scratch[0] = *client;
+                *client == 2 && old == 1
+            },
+            |wait| {
+                waits.push(wait);
+                if waits.len() == 2 {
+                    stop.store(true, Ordering::Relaxed);
+                }
+            },
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(seen, [1, 2, 2, 3]);
+        assert_eq!(waits, [poll_interval(false), poll_interval(true)]);
+    }
+
+    #[test]
+    #[allow(clippy::panic)]
+    fn fatal_accept_drops_waiting_clients_before_return() {
+        let stop = AtomicBool::new(false);
+        let live = Live::new(42);
+        struct Client<'a>(&'a Live<i32>);
+        impl Drop for Client<'_> {
+            fn drop(&mut self) {
+                self.0.cancel();
+            }
+        }
+        let mut first = Some(Client(&live));
+        let result = drive(
+            &stop,
+            &mut [0; IO_BYTES],
+            || first.take().map(Some).ok_or("fatal"),
+            |_, _| panic!(),
+            |_| panic!(),
+        );
+        assert_eq!(result, Err("fatal"));
+        assert!(!live.at(0));
+    }
+
+    #[test]
+    #[allow(clippy::panic)]
+    fn borrowed_replies_admit_before_queueing() {
+        assert_eq!(
+            respond_copy_in(&Alloc::new(0), false, b"", |_| panic!()),
+            Ok(false)
+        );
+        assert_eq!(
+            respond_copy_in(&Alloc::new(0), true, b"", |_| panic!()),
+            Err(Error::Protocol)
+        );
+        let send = |policy: &dyn Reservations| {
+            respond_copy_in(policy, true, b"ok", |f| f.payload() == b"ok")
+        };
+        assert_eq!(send(&Alloc::new(0)), Err(Error::Limit));
+        assert_eq!(send(&Alloc::new(1)), Ok(true));
+        let unrestricted = Alloc::UNLIMITED;
+        assert_eq!(send(&unrestricted), Ok(true));
+    }
 
     #[test]
     fn cancellation_and_the_absolute_deadline_both_stop_dispatch() {

@@ -11,9 +11,9 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::Instant;
 use td_alloc::{Budget, BudgetShared};
-use td_encoding::control::worker::{Attempt, Connections, Response, Session, IO_BYTES};
+use td_encoding::control::worker::{Attempt, Response, Session, IO_BYTES};
 use td_encoding::control::OwnedFrame;
-use td_widgets::control_worker::{next_live, poll_interval, respond_in, Live, DEADLINE};
+use td_widgets::control_worker::{drive, next_live, respond_copy_in, respond_in, Live, DEADLINE};
 
 pub use td_encoding::control::worker::CONNECTIONS;
 
@@ -51,11 +51,10 @@ impl<R> Job<R> {
 
     /// Copies only a valid bounded payload. Success means queued, not delivered.
     pub fn respond(self, payload: &[u8]) -> crate::control::Result<bool> {
-        if !self.is_live() {
-            return Ok(false);
-        }
         let admission = td_alloc::Alloc::UNLIMITED;
-        Ok(self.queue(OwnedFrame::copy_in(&admission, payload)?))
+        respond_copy_in(&admission, self.is_live(), payload, |reply| {
+            self.queue(reply)
+        })
     }
 
     fn queue(&self, response: OwnedFrame) -> bool {
@@ -260,22 +259,20 @@ fn run<R: Parse>(
     stop: &BudgetShared<AtomicBool>,
     mut provide: impl FnMut(usize) -> Option<Vec<u8>>,
 ) -> io::Result<()> {
-    let mut connections = Connections::default();
     let mut scratch = [0; IO_BYTES];
-    while !stop.load(Ordering::Relaxed) {
-        connections.turn(
-            || match socket.accept() {
-                Ok(stream) => Connection::accept_in(stop.budget(), stream, Instant::now()),
-                Err(error) if retry_accept(&error) => Ok(None),
-                Err(error) => Err(error),
-            },
-            |connection| {
-                connection.step_with(Instant::now(), &mut scratch, &requests, &mut provide)
-            },
-        )?;
-        thread::park_timeout(poll_interval(connections.is_empty()));
-    }
-    drop(connections);
+    drive(
+        stop,
+        &mut scratch,
+        || match socket.accept() {
+            Ok(stream) => Connection::accept_in(stop.budget(), stream, Instant::now()),
+            Err(error) if retry_accept(&error) => Ok(None),
+            Err(error) => Err(error),
+        },
+        |connection, scratch| {
+            connection.step_with(Instant::now(), scratch, &requests, &mut provide)
+        },
+        thread::park_timeout,
+    )?;
     socket.close()
 }
 
@@ -292,6 +289,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
     use td_encoding::control::worker::{Output, REFUSAL_BYTES};
+    use td_widgets::control_worker::poll_interval;
 
     /// A consumer's request in miniature: three verbs, `insert` carrying one
     /// decoded field, every other verb taking none.
