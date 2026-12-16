@@ -56,7 +56,51 @@ impl<'a> LayoutSource<'a> {
     }
 }
 
+/// Optional used dimensions in CSS pixels. Sides use TRBL order.
+/// Size follows box-sizing. All supplied values must be finite
+/// with magnitude at most u32::MAX.
+pub struct ResolvedStyle<'a> {
+    pub style: &'a td_css::ComputedStyle,
+    pub size: Option<(f64, f64)>,
+    pub padding: Option<[f64; 4]>,
+    pub margin: Option<[f64; 4]>,
+}
+
+impl ResolvedStyle<'_> {
+    pub(crate) fn length(&self, property: td_css::Property) -> Option<f64> {
+        use td_css::Property::*;
+        match property {
+            Width => Some(self.size?.0),
+            Height => Some(self.size?.1),
+            PaddingTop => self.padding?.first().copied(),
+            PaddingRight => self.padding?.get(1).copied(),
+            PaddingBottom => self.padding?.get(2).copied(),
+            PaddingLeft => self.padding?.last().copied(),
+            MarginTop => self.margin?.first().copied(),
+            MarginRight => self.margin?.get(1).copied(),
+            MarginBottom => self.margin?.get(2).copied(),
+            MarginLeft => self.margin?.last().copied(),
+            _ => None,
+        }
+    }
+}
+
 pub trait PageHost: Host {
+    /// A stable decision made when the realm is created.
+    fn has_computed_style(&self) -> bool {
+        false
+    }
+    /// Lend the current style if retained. Charge scans to the binding
+    /// and observe cancellation.
+    fn computed_style(
+        &mut self,
+        _view: LayoutSource<'_>,
+        _node: NodeId,
+        _call: &mut Binding<'_>,
+    ) -> Result<Option<ResolvedStyle<'_>>, Termination> {
+        Ok(None)
+    }
+
     /// A stable decision made when the realm is created.
     fn has_geometry(&self) -> bool {
         false

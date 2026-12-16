@@ -1284,7 +1284,8 @@ Parsing and output use the syntax input and nesting limits above.
 A list write counts tokens again because separators can add tokens.
 Callers discard partial output on refusal.
 
-A caller reading the cascade can supply a BudgetString to
+`Property::longhand` resolves longhands and their legacy grid gap
+aliases case-insensitively. A caller reading the cascade can supply a BudgetString to
 `ComputedStyle::write_property` for one longhand. The caller can
 supply an already resolved length in CSS px where layout determines
 the used value. This length must be finite with magnitude at most

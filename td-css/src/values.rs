@@ -328,6 +328,15 @@ impl Property {
         }
     }
 
+    /// Resolve an ASCII case-insensitive longhand or its grid gap alias.
+    pub fn longhand(name: &str) -> Option<Self> {
+        let key = canonical(name);
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|p| p.name().eq_ignore_ascii_case(key))
+    }
+
     pub fn inherited(self) -> bool {
         matches!(
             self,

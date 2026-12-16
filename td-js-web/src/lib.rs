@@ -9,7 +9,7 @@ mod fetch;
 mod geometry;
 pub use dom::controls::{Control, KeyEvent, KeyKind};
 pub use fetch::{FetchCredentials, FetchMethod, FetchReply, FetchRequest, FetchTicket};
-pub use geometry::{Geometry, LayoutSource, LayoutVersion, PageHost};
+pub use geometry::{Geometry, LayoutSource, LayoutVersion, PageHost, ResolvedStyle};
 pub mod script;
 mod session;
 mod storage;

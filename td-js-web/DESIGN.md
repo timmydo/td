@@ -493,6 +493,7 @@ A text hit goes to its nearest element, a stale or detached hit to
 the document. The binding exposes window, document, body, lookup
 by id, parentElement, textContent, className and a live classList
 with value, contains, add, remove and toggle.
+Document.documentElement follows the first element child of the root.
 
 Element also exposes getAttribute, getAttributeNames, hasAttribute,
 setAttribute, removeAttribute and toggleAttribute. HTML elements
@@ -524,7 +525,7 @@ the last property leaves an empty attribute. Unknown declarations
 and malformed values drop out of cssText. Setting an invalid property
 or priority leaves the attribute unchanged. td-css/DESIGN.md §6
 defines specified value serialization, duplicate handling and the
-named shorthand limitation. There is no computed style access.
+named shorthand limitation. See also “Computed style” below.
 Style reads cannot see the contents of other attributes or live
 control values. URLs have the embedded CSS restrictions below.
 
@@ -840,6 +841,22 @@ the viewport, scroll, fonts, pictures and sheets. The version tracks
 record count, resets and control writes. Overflow or counter exhaustion
 disables reuse. A completed task exposes its version before publication
 so a host can reuse its private layout for display.
+
+### Computed style
+
+An opted-in PageHost can also lend a computed style and its used
+dimensions from the current layout. `getComputedStyle(element)` gives
+a fresh read-only CSSStyleDeclaration that reads it again on each
+query. Nonempty pseudo-element arguments are unsupported. A node
+without a retained style, including an unlaid or detached node,
+gives an empty declaration. The binding reads no visited state.
+
+Indices enumerate td-css longhands in roster order. Custom properties
+can be read by exact name. The other property names fold ASCII case.
+See td-css/DESIGN.md §6 for serialization and omissions. A supplied
+width and height follow box-sizing. Used padding and margin are in
+CSS pixels. Priorities, shorthands and cssText return empty strings.
+Mutation attempts through setters and mutating methods throw TypeError.
 
 ## Publication
 

@@ -416,6 +416,17 @@ impl StoredSession {
 }
 
 impl crate::PageHost for Access<'_> {
+    fn has_computed_style(&self) -> bool {
+        self.host.has_computed_style()
+    }
+    fn computed_style(
+        &mut self,
+        view: crate::LayoutSource<'_>,
+        node: NodeId,
+        call: &mut Binding<'_>,
+    ) -> Result<Option<crate::ResolvedStyle<'_>>, Termination> {
+        self.host.computed_style(view, node, call)
+    }
     fn has_geometry(&self) -> bool {
         self.host.has_geometry()
     }

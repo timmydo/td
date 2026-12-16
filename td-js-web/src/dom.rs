@@ -547,6 +547,13 @@ impl Host for Environment<'_> {
         if is(b"storage") || (dom.document_cookie && is(b"cookie")) {
             return self.host.binding(call);
         }
+        if is(b"hasComputedStyle") {
+            return Ok(Reply::Bool(self.host.has_computed_style()));
+        }
+        if is(b"computed") {
+            let id = dom.resolve(call.number(1)?)?;
+            return dom.computed(self.host, call, id);
+        }
         if is(b"styleKey") {
             return dom.style_key(call);
         }

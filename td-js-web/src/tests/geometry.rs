@@ -2,6 +2,7 @@ use super::*;
 
 #[derive(Default)]
 struct Layout {
+    style: Option<td_css::ComputedStyle>,
     versions: Vec<LayoutVersion>,
     fail: bool,
 }
@@ -27,6 +28,47 @@ impl Host for Layout {
     }
 }
 impl PageHost for Layout {
+    fn has_computed_style(&self) -> bool {
+        true
+    }
+    fn computed_style(
+        &mut self,
+        view: LayoutSource<'_>,
+        node: NodeId,
+        call: &mut td_js::Binding<'_>,
+    ) -> Result<Option<ResolvedStyle<'_>>, Termination> {
+        if self.fail {
+            return Err(Termination::Deadline);
+        }
+        call.charge(10);
+        let doc = view
+            .snapshot_over(&Budget::new(2 << 20).unwrap(), None)
+            .unwrap();
+        let tree = td_dom::HtmlTree::new(&doc).unwrap();
+        let Some(element) = tree.element(node) else {
+            return Ok(None);
+        };
+        let set = td_css::StyleSet::new(&[(
+            td_css::Origin::Author,
+            "#x { color: red; --Key: 5px; gap: 7px 9px; } .big {font-size:20px}",
+        )])
+        .unwrap();
+        let inline = doc
+            .node(node)
+            .unwrap()
+            .element()
+            .unwrap()
+            .attribute("style")
+            .unwrap_or("");
+        let computed = set.compute(&element, None, 16.0, inline).unwrap();
+        Ok(Some(ResolvedStyle {
+            style: self.style.insert(computed),
+            size: Some((12.5, 7.5)),
+            padding: Some([0., 1., 2., 3.]),
+            margin: Some([-1., 0., 4., 7.]),
+        }))
+    }
+
     fn has_geometry(&self) -> bool {
         true
     }
@@ -123,7 +165,7 @@ fn measurement_requires_host_opt_in_and_propagates_stop() {
     let mut p = page("<p></p>", false);
     run(
         &mut p,
-        "if('getBoundingClientRect' in document.body || 'DOMRect' in globalThis) throw 1",
+        "if('getComputedStyle' in globalThis || 'getBoundingClientRect' in document.body || 'DOMRect' in globalThis) throw 1",
     );
     let mut h = Layout {
         fail: true,
@@ -132,10 +174,102 @@ fn measurement_requires_host_opt_in_and_propagates_stop() {
     assert!(matches!(
         start(
             &mut h,
+            "<body><script>try{getComputedStyle(document.body).color}catch(e){}</script>"
+        ),
+        Err(Termination::Deadline)
+    ));
+    assert!(matches!(
+        start(
+            &mut h,
             "<body><script>try{document.body.offsetWidth}catch(e){}</script>"
         ),
         Err(Termination::Deadline)
     ));
+}
+
+#[test]
+fn computed_styles_are_live_read_only_and_use_resolved_lengths() {
+    let mut h = Layout::default();
+    let s=start(&mut h,r#"<html><body><p id=x>text</p><script>
+        if(document.documentElement!==document.body.parentNode ||
+            !Object.prototype.propertyIsEnumerable.call(window,"getComputedStyle")) throw 1;
+        const x=document.getElementById("x"), c=getComputedStyle(x);
+        if(c===getComputedStyle(x) || !(c instanceof CSSStyleDeclaration) ||
+            c.color!=="rgb(255, 0, 0)" || c.width!=="12.5px" || c.paddingLeft!=="3px" ||
+            c.getPropertyValue("--Key")!=="5px" || c.getPropertyValue("--key")!=="") throw 2;
+        if(c.gridRowGap!=="7px" || c.getPropertyValue("GRID-COLUMN-GAP")!=="9px" ||
+           c.gridColumnGap!==c.columnGap || c.marginTop!=="-1px" || c.marginLeft!=="7px" ||
+           c.getPropertyValue("margin")!=="" || c.getPropertyValue("unknown")!=="" ||
+           c[999]!==undefined || c.item(999)!=="") throw 9;
+        if(getComputedStyle(x,"").width!==c.width || getComputedStyle(x,null).color!==c.color)throw 10;
+        if(c.cssText!=="" || c.length<20 || c[1]!==c.item(1) ||
+            !Object.keys(c).includes("0") || c.getPropertyPriority("color")!=="") throw 3;
+        x.setAttribute("class","big");
+        x.style.color="blue";
+        if(c.fontSize!=="20px" || c.getPropertyValue("COLOR")!=="rgb(0, 0, 255)") throw 4;
+        for(const f of [()=>c.color="red",()=>c.setProperty("display","none"),
+             ()=>getComputedStyle(x,"::before"),()=>Reflect.set(x.style,"color","red",c),
+            ()=>CSSStyleDeclaration.prototype.setProperty.call(c,"color","red"),
+            ()=>c.removeProperty("color"),()=>c.cssText="",()=>Object.defineProperty(c,"width",{value:"1px"})]){
+            try{f();throw 5}catch(e){if(!(e instanceof TypeError))throw e}
+        }
+        if(x.style.color!=="blue") throw 6;
+        try{getComputedStyle({});throw 7}catch(e){if(!(e instanceof TypeError))throw e}
+        x.remove();
+        if(c.length!==0 || c.color!=="") throw 8;
+    </script>"#).unwrap();
+    assert_eq!(s.errors(), 0);
+}
+
+#[test]
+fn computed_view_keeps_just_its_detached_element_alive() {
+    let budget = Budget::new(32 << 20).unwrap();
+    let limits = ParseLimits::default();
+    let (doc, _) = parse_with_options(
+        "<main></main>",
+        limits,
+        &budget,
+        ParseOptions { scripting: true },
+    );
+    let mut h = Layout::default();
+    let mut page = Page::new(
+        doc.unwrap(),
+        limits,
+        EngineOptions {
+            hash_key: [1, 3],
+            stress: false,
+            verify: true,
+            print: false,
+        },
+        &mut h,
+    )
+    .unwrap();
+    let initial = page.dom.tree.live_nodes();
+    for (script, count) in [
+        (
+            r#"
+        let held;
+        function turn(){
+            for(let i=0;i<96;i++){
+                let x=document.createElement('p');
+                document.body.append(x);
+                if(!held) held=getComputedStyle(x);
+                x.remove();
+            }
+        }
+        turn();
+    "#,
+            1,
+        ),
+        ("if(held.color!=='')throw 1;turn();held=null;", 0),
+    ] {
+        let mut out = page.run_script(&mut h, script.as_bytes(), 50000).unwrap();
+        while out == Outcome::Suspended {
+            out = page.resume(&mut h, 50000).unwrap();
+        }
+        assert_eq!(out, Outcome::Normal);
+        assert_eq!(page.dom.tree.live_nodes(), initial + count);
+    }
 }
 
 #[test]

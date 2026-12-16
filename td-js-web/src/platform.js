@@ -868,7 +868,13 @@
         }
     }
     const lower = String.prototype.toLowerCase;
-    const styles=new WeakMap(), styleOwners=new WeakMap();
+    const styles=new WeakMap(), styleOwners=new WeakMap(), resolved=new WeakMap();
+    function styleRead(object) {return apply(weakGet,resolved,[object])?"computed":"style";}
+    function mutableStyle(object,supplied=0,required=0) {
+        const id=styleId(object,supplied,required);
+        if(apply(weakGet,resolved,[object])) throw new BadReceiver("Read-only style");
+        return id;
+    }
     function styleId(object, supplied=0, required=0) {
         const id=receiver(apply(weakGet,styleOwners,[object]));
         if(supplied<required) throw new BadReceiver("Missing argument");
@@ -884,23 +890,23 @@
     class CSSStyleDeclaration {
         constructor() {throw new BadReceiver("Illegal constructor");}
         get parentRule() {styleId(this);return null;}
-        get length() {return native("style",styleId(this),"length");}
-        get cssText() {return native("style",styleId(this),"text");}
-        set cssText(value) {edit("style",styleId(this),"replace",cssString(value));}
+        get length() {return native(styleRead(this),styleId(this),"length");}
+        get cssText() {return native(styleRead(this),styleId(this),"text");}
+        set cssText(value) {edit("style",mutableStyle(this),"replace",cssString(value));}
         item(index) {
-            return native("style",styleId(this,arguments.length,1),"item",+index>>>0) ?? "";
+            return native(styleRead(this),styleId(this,arguments.length,1),"item",+index>>>0) ?? "";
         }
         getPropertyValue(key) {
-            return native("style",styleId(this,arguments.length,1),"get",string(key));
+            return native(styleRead(this),styleId(this,arguments.length,1),"get",string(key));
         }
         getPropertyPriority(key) {
-            return native("style",styleId(this,arguments.length,1),"priority",string(key));
+            return native(styleRead(this),styleId(this,arguments.length,1),"priority",string(key));
         }
         setProperty(key,value,priority=undefined) {
-            setStyle(styleId(this,arguments.length,2),string(key),value,priority);
+            setStyle(mutableStyle(this,arguments.length,2),string(key),value,priority);
         }
         removeProperty(key) {
-            return edit("style",styleId(this,arguments.length,1),"remove",string(key));
+            return edit("style",mutableStyle(this,arguments.length,1),"remove",string(key));
         }
     }
     define(CSSStyleDeclaration.prototype,Symbol.toStringTag,{value:"CSSStyleDeclaration",configurable:true});
@@ -910,8 +916,9 @@
         const i=(+key)>>>0;
         return i!==4294967295 && stringify(i)===key ? i : -1;
     }
-    function style(owner) {
-        const id=receiver(owner), known=apply(weakGet,styles,[owner]);
+    function style(owner,computed=false) {
+        const op=computed?"computed":"style";
+        const id=receiver(owner), known=!computed && apply(weakGet,styles,[owner]);
         if(known) return known;
         function key(t,k) {
             return typeof k==="string" && !readOwn(t,k) ? native("styleKey",k) : null;
@@ -920,45 +927,59 @@
             __proto__:null,
             get(t,k,r) {
                 const i=styleIndex(k);
-                if(i>=0) return native("style",id,"item",i);
+                if(i>=0) return native(op,id,"item",i);
                 const name=key(t,k);
-                if(name!==null) return native("style",styleId(r),"get",name);
+                if(name!==null) return native(styleRead(r),styleId(r),"get",name);
                 return readProp(t,k,r);
             },
             has(t,k) {
                 const i=styleIndex(k);
-                return i>=0 ? i<native("style",id,"length") : hasProp(t,k) || key(t,k)!==null;
+                return i>=0 ? i<native(op,id,"length") : hasProp(t,k) || key(t,k)!==null;
             },
             set(t,k,v,r) {
                 if(styleIndex(k)>=0) return false;
                 const name=key(t,k);
                 if(name===null) return writeProp(t,k,v,r);
-                setStyle(styleId(r),name,v);
+                if(computed) throw new BadReceiver("Read-only style");
+                setStyle(mutableStyle(r),name,v);
                 return true;
             },
-            defineProperty(t,k,d) {return styleIndex(k)<0 && defineProp(t,k,d);},
+            defineProperty(t,k,d) {
+                return styleIndex(k)<0 && (!computed || key(t,k)===null) && defineProp(t,k,d);
+            },
             deleteProperty(t,k) {
                 const i=styleIndex(k);
-                return i<0 ? dropProp(t,k) : i>=native("style",id,"length");
+                return i<0 ? dropProp(t,k) : i>=native(op,id,"length");
             },
             getOwnPropertyDescriptor(t,k) {
                 const i=styleIndex(k);
                 if(i<0) return readOwn(t,k);
-                const value=native("style",id,"item",i);
+                const value=native(op,id,"item",i);
                 return value===undefined ? undefined :
                     {__proto__:null,value,enumerable:true,writable:false,configurable:true};
             },
             ownKeys(t) {
-                const keys=nullArray([],null), count=native("style",id,"length"), other=propertyKeys(t);
+                const keys=nullArray([],null), count=native(op,id,"length"), other=propertyKeys(t);
                 for(let i=0;i<count;i++) keys[i]=stringify(i);
                 for(let i=0;i<other.length;i++) keys[keys.length]=other[i];
                 return keys;
             },
             preventExtensions() {return false;}
         });
-        apply(weakSet,styles,[owner,result]);
+        if(computed) apply(weakSet,resolved,[result,true]);
+        else apply(weakSet,styles,[owner,result]);
         apply(weakSet,styleOwners,[result,owner]);
         return result;
+    }
+    if(native("hasComputedStyle")) {
+        const methods={
+            getComputedStyle(element,pseudo=undefined) {
+                receiver(element);
+                if(pseudo!=null && string(pseudo)!=="") throw new BadReceiver("Unsupported pseudo-element");
+                return style(element,true);
+            }
+        };
+        define(window,"getComputedStyle",{value:methods.getComputedStyle,enumerable:true,writable:true,configurable:true});
     }
     class Element extends ParentNode {
         get style() {return style(this);}
@@ -1105,6 +1126,7 @@
         querySelector(selector) {return select("first",state(this,Document).id,arguments);}
         querySelectorAll(selector) {return select("all",state(this,Document).id,arguments);}
         getElementById(id) {state(this,Document);return wrap(native("id",string(id)));}
+        get documentElement() {return wrap(native("firstChild",state(this,Document).id,1));}
         get body() {state(this,Document);return wrap(native("body"));}
     }
     if(native("cookieEnabled")) {

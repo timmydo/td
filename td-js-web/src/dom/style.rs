@@ -3,7 +3,7 @@
 use super::*;
 use td_css::{syntax::InlineStyle, Error, MAX_INPUT_BYTES, MAX_TOKEN_BYTES};
 
-const LIMIT: BindingError = BindingError::Range("Inline style exceeds limit");
+const LIMIT: BindingError = BindingError::Range("Style exceeds limit");
 const BAD: Termination = Termination::Fault(Fault::Corrupt);
 fn css_error(e: Error) -> BindingError {
     match e {
@@ -226,6 +226,102 @@ impl Dom {
                 }
             }
         }
+        Ok(None)
+    }
+}
+
+impl Dom {
+    pub(super) fn computed(
+        &mut self,
+        host: &mut dyn crate::PageHost,
+        call: &mut Binding<'_>,
+        id: NodeId,
+    ) -> Result<Reply<'_>, BindingError> {
+        let result = self.computed_reply(host, call, id);
+        if !matches!(result, Ok(None)) {
+            self.trim();
+        }
+        Ok(result?.unwrap_or(Reply::Text(&self.scratch)))
+    }
+
+    fn computed_reply(
+        &mut self,
+        host: &mut dyn crate::PageHost,
+        call: &mut Binding<'_>,
+        id: NodeId,
+    ) -> Result<Option<Reply<'static>>, BindingError> {
+        use td_css::Property;
+        if !host.has_computed_style() {
+            return Err(BindingError::Type("Computed style unavailable"));
+        }
+        let action = call.text(2)?;
+        let is = |s: &[u8]| action.same(StrView::Latin1(s));
+        if is(b"priority") || is(b"text") {
+            return Ok(Some(Reply::Text("")));
+        }
+        let (get, length, item) = (is(b"get"), is(b"length"), is(b"item"));
+        let indexed = if item {
+            let Some(p) = Property::ALL.get(call.number(3)? as usize) else {
+                return Ok(Some(Reply::Undefined));
+            };
+            Some(p)
+        } else if get || length {
+            None
+        } else {
+            return Err(BAD.into());
+        };
+        let mut property = None;
+        if get {
+            let name = call.text(3)?;
+            let units = name.len().min(MAX_TOKEN_BYTES);
+            self.attribute_name.clear();
+            let fits = bounded_string(host, &mut self.attribute_name, name, MAX_TOKEN_BYTES)?;
+            call.charge(units as u32);
+            if !fits || self.attribute_name.as_str() == "--" {
+                return Ok(Some(Reply::Text("")));
+            }
+            if !self.attribute_name.starts_with("--") {
+                call.charge(Property::ALL.len() as u32);
+                property = Property::longhand(&self.attribute_name);
+                if property.is_none() {
+                    return Ok(Some(Reply::Text("")));
+                }
+            }
+        }
+        check(host)?;
+        let resolved = host.computed_style(crate::LayoutSource(self), id, call)?;
+        if length || indexed.is_some() || resolved.is_none() {
+            let present = resolved.is_some();
+            check(host)?;
+            if length {
+                return Ok(Some(Reply::Number(if present {
+                    Property::ALL.len() as f64
+                } else {
+                    0.0
+                })));
+            }
+            if let Some(p) = indexed {
+                return Ok(Some(if present {
+                    Reply::Text(p.name())
+                } else {
+                    Reply::Undefined
+                }));
+            }
+            return Ok(Some(Reply::Text("")));
+        }
+        let value = resolved.ok_or(BAD)?;
+        let result = if let Some(p) = property {
+            value
+                .style
+                .write_property(p, value.length(p), &mut self.scratch)
+        } else {
+            value
+                .style
+                .write_custom_property(&self.attribute_name, &mut self.scratch)
+        };
+        call.charge(self.scratch.len() as u32);
+        check(host)?;
+        result.map_err(css_error)?;
         Ok(None)
     }
 }
