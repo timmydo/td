@@ -1072,8 +1072,11 @@ report directory between workers. Keep it private and back it up.
 ### Desktop worker
 
 Run a single foreground `td-forge worker serve` per builder account.
-The td desktop starts it as the primary user. Any Linux supervisor
-can start the same command. Enrollment is local and opt-in, independent
+The td desktop checks once at boot as the primary user and restarts
+on failure. A missing enrollment or a completed drain exits successfully.
+An idle disabled worker has no process or polling timer. Other Linux
+supervisors can start the same command at boot and on enable.
+Enrollment is local and opt-in, independent
 of server-side authorization, priority and capacity. Keep the validated
 profile in a private `$HOME/.td-forge-worker/configured` file with one
 literal command argument per line. Enabling validates the saved profile
@@ -1081,6 +1084,15 @@ and atomically publishes a copy as `enabled`. Disable removes just the
 active copy. The supervisor only reads that active copy. Only the
 trusted account configures tools or transport. Never accept these
 from the scheduler.
+
+When the desktop activation socket is present, the installed
+`/bin/td-forge` requests `td-svc activate forge-worker` under the
+exclusive enrollment lock before publishing `enabled`. A refused
+activation leaves the worker disabled. Acknowledgment means the
+supervisor accepted a wake, not that the worker connected. The
+worker takes the same lock before inspecting the active file. A wake
+during the previous invocation schedules another check on clean exit.
+Portable builds and test binaries never wake an installed worker.
 
 `worker setup` prepares a disabled profile under the enrollment lock.
 A second directory lock distinguishes `preparing` from `draining`.
@@ -2230,7 +2242,8 @@ A deployment must work with every developer workstation powered off.
 The optional [persistent disk](OPERATOR.md#build-a-td-forge-disk)
 serves one repository at `td.git`. The general Linux CLI, SSH and
 CGI entry points keep their existing paths and protocols. Only the
-appliance service roles and the SSH login shell use td's fixed paths.
+appliance service roles, SSH login shell and installed desktop worker
+activation use td's fixed paths.
 
 * The root-owned operator key is independent of primary and administrator
   enrollment. The td-git account (980) has the forge as its login shell.
@@ -2266,7 +2279,10 @@ appliance service roles and the SSH login shell use td's fixed paths.
 * Optional public and review origins have distinct lowercase DNS names.
   Each has a separate `td-https` account, certificate checkpoint,
   HTTP-01 and TLS listeners, and persistent SCGI handler. Omit either
-  enrollment to leave that pair sleeping. The image has no default CA,
+  enrollment to skip that pair at boot. The supervisor checks for
+  the corresponding provisioned file before starting either process.
+  An absent enrollment also makes a direct invocation exit cleanly.
+  The image has no default CA,
   terms acceptance or network listener for these roles. All daemons
   run unprivileged. The runtime directories are setgid mode 2710.
   Each handler owns its directory and grants its gateway group 0660

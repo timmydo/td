@@ -182,22 +182,77 @@ fn supervise() -> Result<(), Failure> {
 }
 
 fn serve(home: &Path) -> Result<(), Failure> {
-    loop {
-        std::env::set_current_dir(home)?;
-        let state = Path::new(STATE);
-        match td_fs::check_private_dir(state) {
-            Ok(()) => {
-                std::env::set_current_dir(state)?;
-                td_fs::check_private_dir(Path::new("."))?;
-                if Path::new(PROFILE).try_exists()? {
-                    supervise()?;
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e.into()),
-        }
-        thread::sleep(TICK);
+    std::env::set_current_dir(home)?;
+    let state = Path::new(STATE);
+    match td_fs::check_private_dir(state) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        other => other?,
     }
+    std::env::set_current_dir(state)?;
+    td_fs::check_private_dir(Path::new("."))?;
+    // Check enrollment under the lock even if activation beat the rename.
+    supervise()
+}
+
+fn installed_worker(home: &Path, owner: u32, installed: &Path, socket: &Path) -> io::Result<bool> {
+    if owner != 1000
+        || !matches!(
+            home.parent().and_then(Path::to_str),
+            Some("/home" | "/var/home")
+        )
+    {
+        return Ok(false);
+    }
+    let installed = match fs::metadata(installed) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        other => other?,
+    };
+    let this = fs::metadata("/proc/self/exe")?;
+    Ok(installed.dev() == this.dev() && installed.ino() == this.ino() && socket.try_exists()?)
+}
+
+fn activate(home: &Path) -> io::Result<()> {
+    // Only the installed binary enrolling the desktop account wakes td-svc.
+    if !installed_worker(
+        home,
+        fs::metadata(".")?.uid(),
+        Path::new("/bin/td-forge"),
+        Path::new("/run/td-svc-activate/socket"),
+    )? || fs::metadata("/proc/self")?.uid() != 1000
+        || fs::metadata("..")?.uid() != 1000
+    {
+        return Ok(());
+    }
+    let status = std::process::Command::new("/bin/td-svc")
+        .args(["activate", "forge-worker"])
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other("worker activation refused"));
+    }
+    Ok(())
+}
+
+fn publish_profile(
+    saved: &Path,
+    enabled: &Path,
+    profile: &[u8],
+    save: bool,
+    wake: Option<impl FnOnce() -> io::Result<()>>,
+) -> io::Result<()> {
+    let enroll = wake.is_some();
+    if let Some(wake) = wake {
+        wake()?;
+    }
+    if save {
+        td_fs::replace(saved, profile, 0o600)?;
+    }
+    if enroll {
+        td_fs::replace(enabled, profile, 0o600)?;
+    }
+    Ok(())
 }
 
 fn active(dir: &File) -> io::Result<bool> {
@@ -279,17 +334,22 @@ pub(crate) fn run(op: &str, mut args: impl Iterator<Item = OsString>) -> Result<
             data
         };
         let saved = Path::new(SAVED);
-        if data.is_empty() {
-            let bytes = td_fs::read_bounded_real_file(saved, "worker configuration", MAX as u64)?;
+        let bytes;
+        let profile = if data.is_empty() {
+            bytes = td_fs::read_bounded_real_file(saved, "worker configuration", MAX as u64)?;
             let (_, profile) = parse(&bytes)?;
             work(profile, Mode::Validate)?;
-            td_fs::replace(enabled, &bytes, 0o600)?;
+            bytes.as_slice()
         } else {
-            td_fs::replace(saved, data, 0o600)?;
-            if op == "enable" {
-                td_fs::replace(enabled, data, 0o600)?;
-            }
-        }
+            data
+        };
+        publish_profile(
+            saved,
+            enabled,
+            profile,
+            !data.is_empty(),
+            (op == "enable").then_some(|| activate(Path::new(&home))),
+        )?;
         return Ok(());
     }
     let request = (op, args.next(), args.next(), args.next());
@@ -372,5 +432,48 @@ pub(crate) fn run(op: &str, mut args: impl Iterator<Item = OsString>) -> Result<
             Ok(())
         }
         _ => Err(Failure::Usage),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_installed_desktop_worker_activates() {
+        let dir = td_fs::TempDir::new("forge-wake").unwrap();
+        let socket = dir.join("socket");
+        let exe = Path::new("/proc/self/exe");
+        let home = Path::new("/var/home/alice");
+        assert!(!installed_worker(home, 1000, exe, &socket).unwrap());
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        assert!(installed_worker(home, 1000, exe, &socket).unwrap());
+        assert!(!installed_worker(home, 1000, &socket, &socket).unwrap());
+        assert!(!installed_worker(home, 0, exe, &socket).unwrap());
+        assert!(!installed_worker(home, 1001, exe, &socket).unwrap());
+        assert!(!installed_worker(Path::new("/var/home/alice/test"), 1000, exe, &socket).unwrap());
+    }
+
+    #[test]
+    fn activation_refusal_preserves_configuration() {
+        let dir = td_fs::TempDir::new("forge-enroll").unwrap();
+        let saved = dir.join("configured");
+        let enabled = dir.join("enabled");
+        publish_profile(
+            &saved,
+            &enabled,
+            b"first",
+            true,
+            None::<fn() -> io::Result<()>>,
+        )
+        .unwrap();
+        assert!(!enabled.exists());
+        assert!(publish_profile(&saved, &enabled, b"next", true, Some(|| Err(invalid()))).is_err());
+        assert_eq!(fs::read(&saved).unwrap(), b"first");
+        assert!(!enabled.exists());
+        publish_profile(&saved, &enabled, b"next", true, Some(|| Ok(()))).unwrap();
+        assert_eq!(fs::read(&enabled).unwrap(), b"next");
+        assert_eq!(fs::read(&saved).unwrap(), b"next");
     }
 }

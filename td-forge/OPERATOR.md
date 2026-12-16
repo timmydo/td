@@ -121,7 +121,8 @@ replacing a disk.
 
 ### Enable HTTPS on the forge disk
 
-By default the appliance serves SSH only. Before building the disk,
+By default the appliance serves SSH only. The supervisor skips both
+the gateway and handler for each absent enrollment. Before building the disk,
 optionally create `profile/public`, `profile/review` or both. Each
 file has one line, with one ASCII space between fields.
 
@@ -567,11 +568,13 @@ both identities without a login session. Use the authorized builder
 alias for `laptop`. Never put secrets in transport arguments.
 
 Set 1–16 local slots. Match the server's capacity and choose priority
-with `set-builder`. The primary user's service reads the private
-`~/.td-forge-worker` enrollment within a few seconds and on reboot.
-It offers slots on battery too. On other Linux systems supervise
-`td-forge worker serve` under the same unprivileged account with a
-trusted HOME and PATH. Monitor `builder-status` on the forge for
+with `set-builder`. On the td desktop use the installed `/bin/td-forge`
+to enable immediate startup. The worker checks its private enrollment
+in `~/.td-forge-worker` once on reboot. Disabled workers exit. Enabled
+workers offer slots on battery too. On other Linux systems start
+`td-forge worker serve` at boot and after each enable under the same
+unprivileged account with a trusted HOME and PATH. Restart only on
+failure. Monitor `builder-status` on the forge for
 connected slots. Local `running` only indicates supervision. On a
 fatal slot error inspect the service log and reconcile work before
 disabling and re-enabling. If an assignment marker could not be saved,

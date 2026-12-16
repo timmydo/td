@@ -86,11 +86,12 @@ fn plan(admission: &Alloc) -> Result<(Vec<Step>, Vec<RecipeCheck>), allocation::
         .env("SOURCE_DATE_EPOCH", "1"),
         crate::shared::split_target_debug("{out}"),
         Step::assert_static(&["{out}/bin/probe"]),
+        Step::run("{root}", &["{out}/bin/probe", "disabled", FORGE]),
         Step::run("{root}", &["{out}/bin/probe", "gateway", HTTPS]),
         Step::WriteFile {
             path: "{out}/result".into(),
             content:
-                "PASS: static forge opened a public store, td-db verified the private schema and td-https required explicit CA terms\n"
+                "PASS: disabled workers and web services exited, the forge opened a public store, td-db verified the private schema and td-https required explicit CA terms\n"
                     .into(),
             exec: false,
         },
@@ -131,6 +132,7 @@ mod tests {
         for expected in [
             &[FORGE, "public-status", "{root}/public"][..],
             &[DATABASE, "verify", "--store", "{root}/store"],
+            &["{out}/bin/probe", "disabled", FORGE],
             &["{out}/bin/probe", "gateway", HTTPS],
         ] {
             assert!(steps

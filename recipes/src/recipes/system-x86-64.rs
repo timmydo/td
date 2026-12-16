@@ -2037,37 +2037,41 @@ log=/var/log/svc/receive-backup.log
 
 [public-scgi]
 type=daemon
+condition-path=/var/lib/td/forge-public
 exec=/bin/td-login exec-service-as td-public -- /bin/td-forge appliance public-scgi
 after=hostname,td-firstboot,rootcheck,netup
 requires=td-firstboot
-restart=always
+restart=on-failure
 stop=leaf
 log=/var/log/svc/public-scgi.log
 
 [public-https]
 type=daemon
+condition-path=/var/lib/td/forge-public
 exec=/bin/td-login exec-service-as td-https -- /bin/td-forge appliance public-https
 after=hostname,td-firstboot,rootcheck,netup
 requires=td-firstboot
-restart=always
+restart=on-failure
 stop=leaf
 log=/var/log/svc/public-https.log
 
 [review-scgi]
 type=daemon
+condition-path=/var/lib/td/forge-review
 exec=/bin/td-login exec-as td-git -- /bin/td-forge appliance review-scgi
 after=hostname,td-firstboot,rootcheck,netup,forge-db
 requires=forge-db
-restart=always
+restart=on-failure
 stop=leaf
 log=/var/log/svc/review-scgi.log
 
 [review-https]
 type=daemon
+condition-path=/var/lib/td/forge-review
 exec=/bin/td-login exec-service-as td-review-https -- /bin/td-forge appliance review-https
 after=hostname,td-firstboot,rootcheck,netup
 requires=td-firstboot
-restart=always
+restart=on-failure
 stop=leaf
 log=/var/log/svc/review-https.log
 ";
@@ -2497,7 +2501,8 @@ fn build_desktop_td_svc_conf() -> String {
          exec=/bin/td-login exec-primary -- /bin/td-forge worker serve\n\
          after=seat,netup\n\
          requires=seat,td-firstboot\n\
-         restart=always\n\
+         activate=primary\n\
+         restart=on-failure\n\
          log=/var/log/svc/forge-worker.log\n\
          \n\
          # The service-only audio identity owns the playback PCMs and daemon\n\
@@ -11047,8 +11052,12 @@ mod tests {
             Some("session")
         );
         assert_eq!(
+            unit_key("forge-worker", "activate").as_deref(),
+            Some("primary")
+        );
+        assert_eq!(
             unit_key("forge-worker", "restart").as_deref(),
-            Some("always")
+            Some("on-failure")
         );
         assert!(ordered_before("netup", "forge-worker"));
         assert!(ordered_before("seat", "forge-worker"));
@@ -20081,13 +20090,21 @@ mod server_tests {
         assert!(table.starts_with(&build_td_svc_conf(&SERVER)));
         assert_eq!(table.matches("exec-service-as td-publish").count(), 2);
         assert_eq!(table.matches("exec-as td-git -- /bin/td-forge").count(), 5);
-        for (identity, role) in [
-            ("exec-service-as td-public", "public-scgi"),
-            ("exec-service-as td-https", "public-https"),
-            ("exec-as td-git", "review-scgi"),
-            ("exec-service-as td-review-https", "review-https"),
+        assert_eq!(
+            table.matches("condition-path=/var/lib/td/forge-").count(),
+            4
+        );
+        for (identity, role, origin) in [
+            ("exec-service-as td-public", "public-scgi", "public"),
+            ("exec-service-as td-https", "public-https", "public"),
+            ("exec-as td-git", "review-scgi", "review"),
+            ("exec-service-as td-review-https", "review-https", "review"),
         ] {
-            assert!(table.contains(&format!(
+            let unit = table.split_once(&format!("[{role}]\n")).unwrap().1;
+            let unit = unit.split("\n\n").next().unwrap();
+            assert!(unit.contains(&format!("condition-path=/var/lib/td/forge-{origin}\n")));
+            assert!(unit.contains("restart=on-failure\n"));
+            assert!(unit.contains(&format!(
                 "exec=/bin/td-login {identity} -- /bin/td-forge appliance {role}\n"
             )));
         }

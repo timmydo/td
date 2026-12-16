@@ -1829,9 +1829,11 @@ the login tree without touching the boot path at all.
 The system recipe generates a desktop or server table. The
 desktop (`system-x86-64`) is everything above. Its `forge-worker`
 daemon runs `td-forge worker serve` via `td-login exec-primary` in
-the session cgroup after seat and netup. It starts on every boot,
-requires seat and td-firstboot and restarts on exit. Only explicit
-enrollment in the primary user's home enables outbound check work
+the session cgroup after seat and netup. It requires seat and
+td-firstboot and uses `activate=primary`. It checks enrollment at boot
+and exits successfully when disabled. Enabling requests activation,
+and disabling lets jobs drain before exit. Only explicit enrollment
+in the primary user's home enables outbound check work
 ([worker lifecycle](../td-forge/DESIGN.md#desktop-worker)).
 The server
 (`server-x86-64`) runs the same supervisor and boot path, and the same
@@ -1858,9 +1860,13 @@ sysinit. `forge-db` runs as td-git and checks the admin socket with
 `td-db-server stats`. The queue preparer and two independent publication
 loops require the database. Two receive-pack transports run as the
 service-only td-publish user. A pair of HTTPS gateways and a pair
-of persistent SCGI handlers wait for explicit enrollment. The review
-handler also requires the database. Public reads use a separate
-snapshot. All ten use leaf shutdown and automatic restart.
+of persistent SCGI handlers each require an enrollment file via
+`condition-path=` after td-firstboot. The public pair checks
+`/var/lib/td/forge-public` and the review pair checks
+`/var/lib/td/forge-review`. These four use `restart=on-failure`.
+The review handler also requires the database. Public reads use a
+separate snapshot. The six core units stay supervised independently of
+web enrollment. All ten use leaf shutdown.
 Boot health still depends on the server services, so an
 uninitialized repository or unreachable remote leaves SSH available.
 See [the account and storage contract](../td-forge/DESIGN.md#td-server-profile).

@@ -128,10 +128,7 @@ pub(super) fn service(role: &str) -> io::Result<()> {
         _ => return Err(invalid()),
     };
     let Some(origin) = selected else {
-        // Enrollment is fixed at image provisioning. Never listen by default.
-        loop {
-            std::thread::park();
-        }
+        return Ok(());
     };
     let required = match role {
         "public-scgi" => Some("/var/lib/td/forge-snapshots/main/current"),

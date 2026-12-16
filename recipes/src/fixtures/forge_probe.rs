@@ -394,10 +394,43 @@ fn verify() -> io::Result<()> {
     writeln!(io::stdout(), "TD-FORGE-CURRENT")
 }
 
+// This probe runs only inside the recipe's empty, offline root.
+fn disabled(forge: &str) -> io::Result<()> {
+    for args in [
+        ["worker", "serve"],
+        ["appliance", "public-https"],
+        ["appliance", "public-scgi"],
+        ["appliance", "review-https"],
+        ["appliance", "review-scgi"],
+    ] {
+        let mut child = Worker(
+            Command::new(forge)
+                .env_clear()
+                .env("HOME", std::env::current_dir()?)
+                .args(args)
+                .spawn()?,
+        );
+        let start = Instant::now();
+        while child.0.try_wait()?.is_none() {
+            if start.elapsed() > Duration::from_secs(10) {
+                writeln!(
+                    io::stderr(),
+                    "forge-probe: disabled service {args:?} still running"
+                )?;
+                return Err(invalid());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        check(child.0.wait()?.success())?;
+    }
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("check") => return verify_bundle(&args.next().ok_or_else(invalid)?),
+        Some("disabled") => return disabled(&args.next().ok_or_else(invalid)?),
         Some("gateway") => {
             let gateway = args.next().ok_or_else(invalid)?;
             let host = "forge.example.invalid";

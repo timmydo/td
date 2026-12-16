@@ -932,6 +932,18 @@ fn managed(f: &Fixture, op: &str) -> Command {
     cmd
 }
 
+fn expect_off(mut service: schedule::Service) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while service.0.try_wait().unwrap().is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "idle worker still running"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(service.0.wait().unwrap().success());
+}
+
 fn enable(f: &Fixture, paths: &[String; 6], slots: &str) -> std::process::Output {
     let repo = f.scratch.join("repo");
     managed(f, "enable")
@@ -964,6 +976,8 @@ fn managed_worker_enrollment_drain_and_interrupted_restart() {
     };
     assert_eq!(status(), "disabled\n");
     let state = f.scratch.join(".td-forge-worker");
+    let serve = || schedule::Service(cmd("serve").spawn().unwrap());
+    expect_off(serve());
     assert_eq!(cmd("summary").output().unwrap().stdout, b"disabled 0\n");
     assert!(!cmd("enable").output().unwrap().status.success());
     for op in [
@@ -1026,18 +1040,38 @@ fn managed_worker_enrollment_drain_and_interrupted_restart() {
     assert!(!enroll(&paths).status.success());
     assert_eq!(status(), "enabled\n");
     f.run(&["set-builder", "repo", "laptop", "0", "10", "2"]);
-    let serve = || schedule::Service(cmd("serve").spawn().unwrap());
     let worker = serve();
     wait_for(|| f.run(&["builder-status", "repo"]).contains("laptop 2 0"));
     assert_eq!(status(), "running\n");
     assert!(cmd("disable").status().unwrap().success());
     wait_for(|| status() == "disabled\n");
     assert_eq!(cmd("summary").output().unwrap().stdout, b"disabled 2\n");
+    expect_off(worker);
+    expect_off(serve());
     assert!(cmd("enable").status().unwrap().success());
+    let worker = serve();
     wait_for(|| f.run(&["builder-status", "repo"]).contains("laptop 2 0"));
     assert!(cmd("disable").status().unwrap().success());
     wait_for(|| status() == "disabled\n");
-    drop(worker);
+    expect_off(worker);
+    // An accepted wake can reach the worker before enable publishes
+    // the profile. The worker must wait for the enrollment lock.
+    let guard = File::open(&state).unwrap();
+    guard.lock().unwrap();
+    let mut worker = serve();
+    let cwd = format!("/proc/{}/cwd", worker.0.id());
+    let target = state.canonicalize().unwrap();
+    wait_for(|| {
+        assert!(worker.0.try_wait().unwrap().is_none());
+        fs::read_link(&cwd).is_ok_and(|path| path == target)
+    });
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(worker.0.try_wait().unwrap().is_none());
+    fs::copy(state.join("configured"), state.join("enabled")).unwrap();
+    drop(guard);
+    wait_for(|| f.run(&["builder-status", "repo"]).contains("laptop 2 0"));
+    assert!(cmd("disable").status().unwrap().success());
+    expect_off(worker);
     fs::remove_file(state.join("configured")).unwrap();
     fs::remove_dir(&state).unwrap();
     assert!(enable(&f, &paths, "1").status.success());
@@ -1046,6 +1080,7 @@ fn managed_worker_enrollment_drain_and_interrupted_restart() {
     wait_for(|| status() == "running\nslot 1 unknown\n");
     assert!(cmd("disable").status().unwrap().success());
     wait_for(|| status() == "disabled\nslot 1 unknown\n");
+    expect_off(worker);
     assert!(cmd("acknowledge")
         .args(["1", "unknown"])
         .status()
@@ -1055,6 +1090,7 @@ fn managed_worker_enrollment_drain_and_interrupted_restart() {
     fs::remove_dir(&state).unwrap();
     docs(&f, true);
     assert!(enroll(&paths).status.success());
+    let worker = serve();
     wait_for(|| status().split_whitespace().last().unwrap().len() == 64);
     let before = status();
     drop(worker);
