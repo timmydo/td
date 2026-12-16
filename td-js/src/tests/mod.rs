@@ -26,6 +26,7 @@ use unicode_inputs::sha256;
 mod test262;
 mod tree;
 mod value;
+mod weak_collections;
 
 use crate::{parse_script, Ast, Kind, NodeId, ParseError, ParseErrorKind, ParseOptions, Scratch};
 use td_alloc::Budget;

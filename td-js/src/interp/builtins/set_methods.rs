@@ -2,6 +2,8 @@
 use super::super::natives::{Args, Native as N};
 use super::{fault, Engine, ErrorKind, Host, ObjRef, Piece, Value, I, X};
 
+use crate::heap::collection::Kind;
+
 struct SetRecord {
     object: Value,
     size: f64,
@@ -46,7 +48,7 @@ impl Engine {
 
     pub(crate) fn set_method(&mut self, h: &mut dyn Host, n: N, a: &Args) -> X<Value> {
         self.rooted(|e| {
-            let set = e.collection_receiver(a.this, false)?;
+            let set = e.collection_receiver(a.this, Kind::Set)?;
             let other = e.set_record(h, e.arg(a, 0)?)?;
             let size = e.collection_size(set)? as f64;
             let result = match n {
@@ -54,7 +56,7 @@ impl Engine {
                 N::SetIsSupersetOf if size < other.size => return Ok(Value::FALSE),
                 N::SetIsSubsetOf | N::SetIsSupersetOf | N::SetIsDisjointFrom => None,
                 N::SetDifference | N::SetIntersection | N::SetSymmetricDifference | N::SetUnion => {
-                    let out = e.new_collection(false, e.intr_obj(I::SetProto)?)?;
+                    let out = e.new_collection(Kind::Set, e.intr_obj(I::SetProto)?)?;
                     e.tpush(out.into())?;
                     // Difference snapshots before obtaining the iterator.
                     if n == N::SetDifference {

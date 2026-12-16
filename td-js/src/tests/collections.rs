@@ -69,10 +69,10 @@ fn collection_churn() {
 
 #[test]
 fn refused_growth_preserves_entries() {
-    use crate::heap::collection::Collection;
+    use crate::heap::collection::{Collection, Kind};
     use crate::Value;
     let budget = td_alloc::Budget::new(1024).unwrap();
-    let mut m = Collection::new(&budget, true).unwrap();
+    let mut m = Collection::new(&budget, Kind::Map).unwrap();
     let empty = budget.used();
     let hash = super::KEY;
     let mut count = 0;

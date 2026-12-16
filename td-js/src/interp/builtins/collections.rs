@@ -1,10 +1,14 @@
-//! Map and Set (§24.1–2). Keys in the table have canonical SameValueZero
+//! Keyed collections (§24). Keys in the table have canonical SameValueZero
 //! bits, including atoms for string contents and positive zero for -0.
 //! Callers of collection_get, collection_delete and collection_put root
 //! the collection and arguments across key normalization, which may GC.
 use super::super::natives::{Args, Native as N};
 use super::{fault, Class, Engine, Host, Key, ObjRef, Value, I, X};
-use crate::heap::{collection::Collection, object::Iteration, Edge};
+use crate::heap::{
+    collection::{Collection, Kind},
+    object::Iteration,
+    Edge, PropertyKey,
+};
 
 fn canonical(value: Value) -> Value {
     if value.as_number() == Some(0.0) {
@@ -15,18 +19,18 @@ fn canonical(value: Value) -> Value {
 }
 
 impl Engine {
-    pub(super) fn new_collection(&mut self, map: bool, proto: ObjRef) -> X<ObjRef> {
+    pub(super) fn new_collection(&mut self, kind: Kind, proto: ObjRef) -> X<ObjRef> {
         let data = self.heap.pinned(&[Edge::Value(proto.into())], |heap| {
-            heap.retry(|heap| Collection::new(heap.budget(), map))
+            heap.retry(|heap| Collection::new(heap.budget(), kind))
         })?;
         Ok(self
             .heap
             .alloc_class(Some(proto), Class::Collection(data))?)
     }
 
-    pub(super) fn collection_receiver(&mut self, this: Value, map: bool) -> X<ObjRef> {
+    pub(super) fn collection_receiver(&mut self, this: Value, kind: Kind) -> X<ObjRef> {
         if let Some(o) = this.object() {
-            if matches!(self.heap.class(o)?, Class::Collection(t) if t.map == map) {
+            if matches!(self.heap.class(o)?, Class::Collection(t) if t.kind == kind) {
                 return Ok(o);
             }
         }
@@ -143,13 +147,33 @@ impl Engine {
         self.rooted(|e| e.collection_method(h, n, a))
     }
 
+    /// CanBeHeldWeakly (§7.2.4). Well-known symbols have no registry key.
+    fn can_be_held_weakly(&self, value: Value) -> X<bool> {
+        if let Some(s) = value.symbol() {
+            let keys = self.intr_obj(I::SymbolKeys)?;
+            Ok(self.heap.get_own(keys, PropertyKey::Symbol(s))?.is_none())
+        } else {
+            Ok(value.object().is_some())
+        }
+    }
+
     fn collection_method(&mut self, h: &mut dyn Host, n: N, a: &Args) -> X<Value> {
         let key = self.arg(a, 0)?;
         let value = self.arg(a, 1)?;
-        let map = match n {
-            N::MapCtor | N::SetCtor => {
-                return self.collection_ctor(h, a.new_target, key, n == N::MapCtor)
-            }
+        let (kind, n) = match n {
+            N::MapCtor => return self.collection_ctor(h, a.new_target, key, Kind::Map),
+            N::SetCtor => return self.collection_ctor(h, a.new_target, key, Kind::Set),
+            N::WeakMapCtor => return self.collection_ctor(h, a.new_target, key, Kind::WeakMap),
+            N::WeakSetCtor => return self.collection_ctor(h, a.new_target, key, Kind::WeakSet),
+            N::WeakMapDelete => (Kind::WeakMap, N::MapDelete),
+            N::WeakMapGet => (Kind::WeakMap, N::MapGet),
+            N::WeakMapGetOrInsert => (Kind::WeakMap, N::MapGetOrInsert),
+            N::WeakMapGetOrInsertComputed => (Kind::WeakMap, N::MapGetOrInsertComputed),
+            N::WeakMapHas => (Kind::WeakMap, N::MapHas),
+            N::WeakMapSet => (Kind::WeakMap, N::MapSet),
+            N::WeakSetAdd => (Kind::WeakSet, N::SetAdd),
+            N::WeakSetDelete => (Kind::WeakSet, N::SetDelete),
+            N::WeakSetHas => (Kind::WeakSet, N::SetHas),
             N::MapGroupBy => return self.map_group_by(h, key, value),
             N::MapNext | N::SetNext => return self.collection_step(h, a.this, n == N::MapNext),
             N::SetAdd
@@ -159,10 +183,18 @@ impl Engine {
             | N::SetForEach
             | N::SetHas
             | N::SetSize
-            | N::SetValues => false,
-            _ => true,
+            | N::SetValues => (Kind::Set, n),
+            _ => (Kind::Map, n),
         };
-        let o = self.collection_receiver(a.this, map)?;
+        let o = self.collection_receiver(a.this, kind)?;
+        if kind.weak() && !self.can_be_held_weakly(key)? {
+            return match n {
+                N::MapGet => Ok(Value::UNDEFINED),
+                N::MapHas | N::SetHas | N::MapDelete | N::SetDelete => Ok(Value::bool(false)),
+                _ => Err(self.type_error("Invalid weak collection key")),
+            };
+        }
+        let map = kind.map();
         match n {
             N::MapSize | N::SetSize => Ok(Value::number(self.collection_size(o)? as f64)),
             N::MapClear | N::SetClear => {
@@ -235,13 +267,20 @@ impl Engine {
         h: &mut dyn Host,
         target: Value,
         src: Value,
-        map: bool,
+        kind: Kind,
     ) -> X<Value> {
         if target.is_undefined() {
             return Err(self.type_error("Collection constructor requires new"));
         }
-        let proto = self.proto_from_ctor(h, target, if map { I::MapProto } else { I::SetProto })?;
-        let out = self.new_collection(map, proto)?;
+        let map = kind.map();
+        let default = match kind {
+            Kind::Map => I::MapProto,
+            Kind::Set => I::SetProto,
+            Kind::WeakMap => I::WeakMapProto,
+            Kind::WeakSet => I::WeakSetProto,
+        };
+        let proto = self.proto_from_ctor(h, target, default)?;
+        let out = self.new_collection(kind, proto)?;
         if src.is_null() || src.is_undefined() {
             return Ok(out.into());
         }
@@ -278,7 +317,7 @@ impl Engine {
         if src.is_null() || src.is_undefined() || !self.callable(f)? {
             return Err(self.type_error("Expected an iterable and a callback"));
         }
-        let out = self.new_collection(true, self.intr_obj(I::MapProto)?)?;
+        let out = self.new_collection(Kind::Map, self.intr_obj(I::MapProto)?)?;
         self.tpush(out.into())?;
         let method = self.iterator_method(h, src)?;
         self.tpush(method)?;

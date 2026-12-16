@@ -131,6 +131,13 @@ impl<T> Arena<T> {
         }
     }
 
+    pub(crate) fn live_at_mut(&mut self, index: u32) -> Option<&mut T> {
+        match &mut self.slots.get_mut(index as usize)?.state {
+            State::Live(value) => Some(value),
+            _ => None,
+        }
+    }
+
     pub(crate) fn is_marked(&self, index: u32) -> bool {
         self.slots.get(index as usize).is_some_and(|s| s.mark)
     }

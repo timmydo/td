@@ -197,6 +197,8 @@ pub(crate) enum I {
     StringIteratorProto,
     MapProto,
     SetProto,
+    WeakMapProto,
+    WeakSetProto,
     MapIteratorProto,
     SetIteratorProto,
     ErrorProto,

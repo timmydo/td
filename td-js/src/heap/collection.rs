@@ -1,14 +1,34 @@
-//! Ordered Map and Set data (§24). Each slot stores an entry in insertion
+//! Map, Set and weak collection data (§24). Each slot stores an entry in insertion
 //! order and, independently, the head of one hash bucket. Links are
 //! one-based indices, newest first. Only growth and compaction move entries.
 use super::{Fault, Heap, Termination};
 use crate::value::Value;
 use td_alloc::{Budget, BudgetVec};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Map,
+    Set,
+    WeakMap,
+    WeakSet,
+}
+
+impl Kind {
+    pub(crate) fn map(self) -> bool {
+        matches!(self, Self::Map | Self::WeakMap)
+    }
+
+    pub(crate) fn weak(self) -> bool {
+        matches!(self, Self::WeakMap | Self::WeakSet)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Slot {
     pub(super) key: Value,
     pub(super) value: Value,
+    // Weak tables cannot be iterated. The collector borrows their
+    // serial word to link entries waiting on the same key.
     pub(super) serial: u64,
     head: u32,
     link: u32,
@@ -23,17 +43,19 @@ const EMPTY: Slot = Slot {
 };
 
 pub(crate) struct Collection {
-    pub(crate) map: bool,
+    pub(crate) kind: Kind,
+    pub(super) scanned: bool,
     slots: BudgetVec<Slot>,
-    used: u32,
+    pub(super) used: u32,
     live: u32,
     serial: u64,
 }
 
 impl Collection {
-    pub(crate) fn new(budget: &Budget, map: bool) -> Result<Self, Termination> {
+    pub(crate) fn new(budget: &Budget, kind: Kind) -> Result<Self, Termination> {
         Ok(Self {
-            map,
+            kind,
+            scanned: false,
             slots: BudgetVec::new(budget)?,
             used: 0,
             live: 0,
@@ -47,6 +69,12 @@ impl Collection {
 
     pub(super) fn entries(&self) -> impl Iterator<Item = &Slot> {
         self.slots.iter().take(self.used as usize)
+    }
+
+    pub(super) fn entry_mut(&mut self, index: u32) -> Option<&mut Slot> {
+        self.slots
+            .get_mut(index as usize)
+            .filter(|_| index < self.used)
     }
 
     pub(super) fn edge(&self, i: usize) -> Option<Value> {
@@ -189,6 +217,32 @@ impl Collection {
         for s in self.slots.iter_mut() {
             s.head = 0;
         }
+        self.compact(hash)
+    }
+
+    pub(super) fn finish_pruning(&mut self, hash: [u64; 2]) -> Result<(), Termination> {
+        self.scanned = false;
+        if self.used == 0 || self.live > self.used / 2 {
+            return Ok(());
+        }
+        if self.live == 0 {
+            self.clear();
+            return Ok(());
+        }
+        // Buckets did not move. Clear only the occupied heads so
+        // compaction costs the entries scanned, even after a peak.
+        for i in 0..self.used {
+            let key = self.slots.get(i as usize).ok_or(Fault::Corrupt)?.key;
+            if key != Value::HOLE {
+                let bucket = self.bucket(hash, key);
+                self.slots.get_mut(bucket).ok_or(Fault::Corrupt)?.head = 0;
+            }
+        }
+        self.compact(hash)
+    }
+
+    fn compact(&mut self, hash: [u64; 2]) -> Result<(), Termination> {
+        let old = self.used;
         self.used = 0;
         for i in 0..old {
             let slot = self.slots.get_mut(i as usize).ok_or(Fault::Corrupt)?;
@@ -208,12 +262,16 @@ impl Collection {
         key: Value,
         value: Value,
     ) -> Result<(), Termination> {
-        let value = if self.map { value } else { key };
+        let value = if self.kind.map() { value } else { key };
         if let Some((i, _)) = self.find(hash, key) {
             self.slots.get_mut(i).ok_or(Fault::Corrupt)?.value = value;
             return Ok(());
         }
-        let serial = self.serial.checked_add(1).ok_or(Fault::CounterOverflow)?;
+        let serial = if self.kind.weak() {
+            0
+        } else {
+            self.serial.checked_add(1).ok_or(Fault::CounterOverflow)?
+        };
         if self.used as usize == self.slots.len() {
             self.rebuild(hash)?;
         }
@@ -227,10 +285,18 @@ impl Collection {
         let mut count = 0;
         let mut previous = None;
         for (i, entry) in self.entries().enumerate() {
-            if previous.is_some_and(|p| p >= entry.serial)
-                || entry.serial >= self.serial
-                || entry.link as usize > i
-            {
+            if self.kind.weak() {
+                if entry.serial != 0
+                    || (entry.key != Value::HOLE
+                        && entry.key.object().is_none()
+                        && entry.key.symbol().is_none())
+                {
+                    return false;
+                }
+            } else if previous.is_some_and(|p| p >= entry.serial) || entry.serial >= self.serial {
+                return false;
+            }
+            if entry.link as usize > i {
                 return false;
             }
             previous = Some(entry.serial);
@@ -241,14 +307,16 @@ impl Collection {
             } else {
                 if entry.key == Value::number(-0.0)
                     || self.find(hash, entry.key).map(|p| p.0) != Some(i)
-                    || (!self.map && entry.key != entry.value)
+                    || (!self.kind.map() && entry.key != entry.value)
                 {
                     return false;
                 }
                 count += 1;
             }
         }
-        if count != self.live
+        if self.scanned
+            || (self.kind.weak() && self.serial != 0)
+            || count != self.live
             || self.used as usize > self.slots.len()
             || (!self.slots.is_empty() && !self.slots.len().is_power_of_two())
         {

@@ -77,6 +77,9 @@ impl Heap {
     }
 
     pub fn verify(&self) -> Result<(), Corrupt> {
+        if !self.ready.empty() {
+            return fail("pending ephemerons", 0);
+        }
         check_arena(&self.objects, "object arena")?;
         check_arena(&self.strings, "string arena")?;
         check_arena(&self.symbols, "symbol arena")?;
@@ -88,8 +91,13 @@ impl Heap {
         self.verify_shapes()?;
         self.verify_strings()?;
         for index in 0..self.symbols.len() {
-            if let Some(d) = self.symbols.live_at(index).and_then(|s| s.description) {
-                self.live_value(d.into(), "symbol description", index)?;
+            if let Some(s) = self.symbols.live_at(index) {
+                if !s.waiting.empty() {
+                    return fail("pending symbol ephemeron", index);
+                }
+                if let Some(d) = s.description {
+                    self.live_value(d.into(), "symbol description", index)?;
+                }
             }
         }
         for index in 0..self.envs.len() {
@@ -184,6 +192,9 @@ impl Heap {
             let Some(object) = self.objects.live_at(index) else {
                 continue;
             };
+            if !object.waiting.empty() {
+                return fail("pending object ephemeron", index);
+            }
             let over = object.overflow.as_ref().map_or(0, |v| v.len());
             if over != (object.len as usize).saturating_sub(INLINE_SLOTS) {
                 return fail("overflow length", index);
@@ -525,7 +536,7 @@ impl Heap {
                     return fail("collection iterator kind", index);
                 }
                 if !target.is_undefined()
-                    && !matches!(target.object().and_then(|o| self.objects.get(o.0)).map(|obj| &obj.class), Some(Class::Collection(t)) if t.map == *map)
+                    && !matches!(target.object().and_then(|o| self.objects.get(o.0)).map(|obj| &obj.class), Some(Class::Collection(t)) if !t.kind.weak() && t.kind.map() == *map)
                 {
                     return fail("collection iterator source", index);
                 }

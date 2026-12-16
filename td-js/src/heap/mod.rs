@@ -10,6 +10,7 @@
 
 pub(crate) mod arena;
 pub(crate) mod collection;
+mod ephemeron;
 mod gc;
 pub(crate) mod iterator;
 pub(crate) mod object;
@@ -224,6 +225,7 @@ pub struct Heap {
     pub(crate) atom_count: u32,
     pub(crate) root_shape: ShapeRef,
     pub(crate) mark_stack: BudgetVec<Edge>,
+    ready: ephemeron::Link,
     pub(crate) overflowed: bool,
     /// Set by a collection that faulted part way or failed its
     /// verification: the heap then refuses every allocation.
@@ -268,6 +270,7 @@ impl Heap {
             atom_count: 0,
             root_shape,
             mark_stack: BudgetVec::new(&budget)?,
+            ready: Default::default(),
             overflowed: false,
             faulted: false,
             #[cfg(test)]

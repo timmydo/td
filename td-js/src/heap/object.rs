@@ -193,6 +193,7 @@ pub(crate) enum Props {
 }
 
 pub struct Object {
+    pub(super) waiting: super::ephemeron::Link,
     pub(crate) props: Props,
     pub(crate) proto: Option<ObjRef>,
     pub(crate) private: Option<ObjRef>,
@@ -238,6 +239,7 @@ impl Shape {
 }
 
 pub struct Symbol {
+    pub(super) waiting: super::ephemeron::Link,
     pub(crate) description: Option<StrRef>,
 }
 
@@ -400,6 +402,7 @@ impl Heap {
 
     fn new_object(&self, proto: Option<ObjRef>, class: Class) -> Object {
         Object {
+            waiting: Default::default(),
             private: None,
             props: Props::Shaped(self.root_shape),
             proto,
@@ -1030,7 +1033,10 @@ impl Heap {
             h.retry(|h| Ok(h.symbols.reserve()?))?;
             let r = h
                 .symbols
-                .insert(Symbol { description })
+                .insert(Symbol {
+                    description,
+                    waiting: Default::default(),
+                })
                 .map_err(|_| Fault::Corrupt)?;
             Ok(SymRef(r))
         })

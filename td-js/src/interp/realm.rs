@@ -35,6 +35,8 @@ const CONSTRUCTORS: &[(Native, I, &str)] = &[
     ),
     (Native::MapCtor, I::MapProto, "Map"),
     (Native::SetCtor, I::SetProto, "Set"),
+    (Native::WeakMapCtor, I::WeakMapProto, "WeakMap"),
+    (Native::WeakSetCtor, I::WeakSetProto, "WeakSet"),
     (Native::ArrayCtor, I::ArrayProto, "Array"),
     (Native::ObjectCtor, I::ObjectProto, "Object"),
     (Native::FunctionCtor, I::FunctionProto, "Function"),
@@ -155,6 +157,23 @@ const PROTO_METHODS: &[(I, K, Native)] = &[
         K::Str("toWellFormed"),
         Native::StringToWellFormed,
     ),
+    (I::WeakMapProto, K::Str("delete"), Native::WeakMapDelete),
+    (I::WeakMapProto, K::Atom(I::Get), Native::WeakMapGet),
+    (
+        I::WeakMapProto,
+        K::Str("getOrInsert"),
+        Native::WeakMapGetOrInsert,
+    ),
+    (
+        I::WeakMapProto,
+        K::Str("getOrInsertComputed"),
+        Native::WeakMapGetOrInsertComputed,
+    ),
+    (I::WeakMapProto, K::Atom(I::Has), Native::WeakMapHas),
+    (I::WeakMapProto, K::Atom(I::Set), Native::WeakMapSet),
+    (I::WeakSetProto, K::Atom(I::Add), Native::WeakSetAdd),
+    (I::WeakSetProto, K::Str("delete"), Native::WeakSetDelete),
+    (I::WeakSetProto, K::Atom(I::Has), Native::WeakSetHas),
     (I::MapProto, K::Str("clear"), Native::MapClear),
     (I::MapProto, K::Str("delete"), Native::MapDelete),
     (I::MapProto, K::Str("entries"), Native::MapEntries),
@@ -415,6 +434,8 @@ impl Engine {
             (I::StringProto, Class::Primitive(empty)),
             (I::MapProto, Class::Ordinary),
             (I::SetProto, Class::Ordinary),
+            (I::WeakMapProto, Class::Ordinary),
+            (I::WeakSetProto, Class::Ordinary),
             (I::SymbolProto, Class::Ordinary),
             (I::PromiseProto, Class::Ordinary),
         ] {
@@ -865,9 +886,9 @@ impl Engine {
     }
 
     fn make_collection_prototypes(&mut self) -> X<()> {
-        for (slot, name, default, size) in [
-            (I::MapProto, "Map", "entries", Native::MapSize),
-            (I::SetProto, "Set", "values", Native::SetSize),
+        for (slot, default, size) in [
+            (I::MapProto, "entries", Native::MapSize),
+            (I::SetProto, "values", Native::SetSize),
         ] {
             let proto = self.intr_obj(slot)?;
             let ctor = self
@@ -889,6 +910,14 @@ impl Engine {
                 self.heap
                     .define_own(proto, keys, method, Attrs::new(METHOD))?;
             }
+        }
+        for (slot, name) in [
+            (I::MapProto, "Map"),
+            (I::SetProto, "Set"),
+            (I::WeakMapProto, "WeakMap"),
+            (I::WeakSetProto, "WeakSet"),
+        ] {
+            let proto = self.intr_obj(slot)?;
             let tag = self.key(K::Sym(I::SymToStringTag))?;
             let value = self.heap.intern_str(name)?;
             self.heap

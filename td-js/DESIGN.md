@@ -411,10 +411,11 @@ are atoms, negative zero becomes positive zero and all NaNs share a
 representation. This gives SameValueZero without coercing objects.
 Deletion unlinks the entry and releases its edges immediately. A full
 table compacts before the next insertion, doubling only if more than
-half the slots are live. Each insertion has a monotonically increasing
-serial number, preserved through compaction and never reused on clear.
-An iterator or `forEach` resumes at the next serial, by direct offset
-where contiguous and binary search otherwise.
+half the slots are live. In a Map or Set each insertion has a unique,
+increasing serial number, preserved through compaction and never reused
+on clear. An iterator or `forEach` resumes at the next serial, by direct
+offset where contiguous and binary search otherwise. WeakMap and
+WeakSet share this table with the serial word available for marking.
 
 A page's heap is held to a script child of the page's td-alloc budget
 (td-web/DESIGN.md §10, "Memory"; below, "Memory"): every arena, string,
@@ -437,8 +438,8 @@ As built, the roots are the root table (the realm's intrinsics among
 its entries), the open handle scopes, the register stack, the frame
 stack, the exception in flight, the current operation's pins and the
 root shape. The realm roots its promise job queue. The timer queues
-and the DOM join with the stages that make them, as do the weak
-collections. A string or a symbol is
+and the DOM join with the stages that make them, as do WeakRef and
+FinalizationRegistry. A string or a symbol is
 marked where it is reached, a rope's pieces over a stack as deep as a
 rope may be, a symbol's description with it; objects, shapes and
 environments go through the stack. Every object,
@@ -456,6 +457,18 @@ collects when the heap is in stress mode, or once the budget's use has
 grown past twice what the last collection left, and at least
 `MIN_HEADROOM` (256 KiB) past it.
 
+A reachable WeakMap marks values only for marked keys. Its other
+entries wait on their object or symbol key in a list linked through
+the unused serial words. The first mark of a key moves its list to
+a work list drained alongside the mark stack. Even a reverse chain
+of symbol keys needs no recursion, additional allocation or repeated
+table scans. A rescan skips weak tables already visited. WeakSet
+entries never mark their keys. Before sweeping, both kinds of weak
+collection unlink entries with unmarked keys. They release an empty
+table's storage when possible and compact in place when at least half
+of the used slots have become holes. A nonempty table keeps its
+capacity for reuse, so pruning needs no new backing store.
+
 The heap's verifier checks, after a collection, that every reference a
 live referent or a root holds names a live referent of its kind at its
 generation, that each arena's live, free and retired counts match a
@@ -465,8 +478,9 @@ that every handle-scope local carries the serial of its scope, and that
 shapes, transitions (at most `MAX_TRANSITIONS` counted) and dictionaries
 keep their counts and indices (every index cell empty or naming an
 entry, each live entry named once and found by its probe, a cell left
-empty). It checks each collection's live count, insertion order, hash
-links, lookup of each live key and the brand of each iterator's source.
+empty). It checks each collection's live count, hash links and lookup
+of each live key, iterable tables' insertion order, the brand of each
+iterator's source and that no pending ephemeron links remain.
 It allocates nothing and never recurses.
 A heap made with `verify` runs it after every collection, a failure
 being an engine fault; with `stress`, every safepoint collects. The
@@ -932,6 +946,12 @@ As built:
   pinned suite's `getOrInsert` and `getOrInsertComputed` are supported
   beyond ES2024. The computed form checks callability even on a hit
   and looks up the slot again after the callback.
+- **WeakMap and WeakSet** (§24.3–4). The constructors follow the same
+  iterable protocol as Map and Set. Weak keys may be objects or symbols
+  outside the global symbol registry, including well-known symbols.
+  Both support insertion, membership and deletion. WeakMap also has
+  `get` and the pinned suite's two upsert methods. Invalid keys miss
+  on lookup or deletion and throw on insertion.
 - **Set operations** (ES2025 §24.2.4). `union`, `intersection`,
   `difference`, `symmetricDifference`, `isSubsetOf`, `isSupersetOf` and
   `isDisjointFrom` require a Set receiver. They read the other object's

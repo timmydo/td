@@ -22,6 +22,7 @@ impl Heap {
             self.rescan()?;
             self.drain()?;
         }
+        self.prune_weak()?;
         self.prune_transitions()?;
         self.objects.sweep(|_| {});
         self.envs.sweep(|_| {});
@@ -115,7 +116,10 @@ impl Heap {
                 if self.symbols.mark(r.0).map_err(|_| Fault::Corrupt)? {
                     // A symbol's one edge is to a string, a rope's pieces
                     // marked with it.
-                    let description = self.symbols.get(r.0).and_then(|s| s.description);
+                    let symbol = self.symbols.get_mut(r.0).ok_or(Fault::Corrupt)?;
+                    let description = symbol.description;
+                    let waiting = core::mem::take(&mut symbol.waiting);
+                    self.wake(waiting)?;
                     if let Some(d) = description {
                         if self.strings.mark(d.0).map_err(|_| Fault::Corrupt)? {
                             self.mark_rope(d)?;
@@ -126,6 +130,9 @@ impl Heap {
             ValueKind::Object => {
                 let r = value.object().ok_or(Fault::Corrupt)?;
                 if self.objects.mark(r.0).map_err(|_| Fault::Corrupt)? {
+                    let object = self.objects.get_mut(r.0).ok_or(Fault::Corrupt)?;
+                    let waiting = core::mem::take(&mut object.waiting);
+                    self.wake(waiting)?;
                     self.gray(Edge::Value(value));
                 }
             }
@@ -171,10 +178,15 @@ impl Heap {
     }
 
     fn drain(&mut self) -> Result<(), Termination> {
-        while let Some(edge) = self.mark_stack.pop() {
-            self.trace(edge)?;
+        loop {
+            if let Some(value) = self.ready_value()? {
+                self.mark_value(value)?;
+            } else if let Some(edge) = self.mark_stack.pop() {
+                self.trace(edge)?;
+            } else {
+                return Ok(());
+            }
         }
-        Ok(())
     }
 
     /// Marks what a marked referent refers to.
@@ -284,6 +296,7 @@ impl Heap {
             | Class::AsyncFromSync { iterator, next } => ([(*iterator).into(), *next], 0),
             Class::Primitive(v) | Class::Iterator { target: v, .. } => ([*v, Value::UNDEFINED], 0),
             Class::CollectionIterator { target, .. } => ([*target, Value::UNDEFINED], 0),
+            Class::Collection(table) if table.kind.weak() => return self.trace_weak(index),
             Class::Collection(table) => ([Value::UNDEFINED; 2], table.edges()),
             Class::Bound { target, this, args } => ([*target, *this], args.len()),
             Class::Closure {

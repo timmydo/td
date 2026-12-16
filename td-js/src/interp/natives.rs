@@ -127,6 +127,17 @@ natives! {
     ArrayFrom = "from", 1, false;
     ArrayIsArray = "isArray", 1, false;
     ArrayOf = "of", 0, false;
+    WeakMapCtor = "WeakMap", 0, true;
+    WeakMapDelete = "delete", 1, false;
+    WeakMapGet = "get", 1, false;
+    WeakMapGetOrInsert = "getOrInsert", 2, false;
+    WeakMapGetOrInsertComputed = "getOrInsertComputed", 2, false;
+    WeakMapHas = "has", 1, false;
+    WeakMapSet = "set", 2, false;
+    WeakSetCtor = "WeakSet", 0, true;
+    WeakSetAdd = "add", 1, false;
+    WeakSetDelete = "delete", 1, false;
+    WeakSetHas = "has", 1, false;
     MapCtor = "Map", 0, true;
     MapNext = "next", 0, false;
     MapSize = "get size", 0, false;
@@ -379,7 +390,18 @@ impl Engine {
             | N::SetIsSupersetOf
             | N::SetSymmetricDifference
             | N::SetUnion => self.set_method(host, n, &a),
-            N::MapCtor
+            N::WeakMapCtor
+            | N::WeakMapDelete
+            | N::WeakMapGet
+            | N::WeakMapGetOrInsert
+            | N::WeakMapGetOrInsertComputed
+            | N::WeakMapHas
+            | N::WeakMapSet
+            | N::WeakSetCtor
+            | N::WeakSetAdd
+            | N::WeakSetDelete
+            | N::WeakSetHas
+            | N::MapCtor
             | N::MapNext
             | N::MapSize
             | N::MapClear
