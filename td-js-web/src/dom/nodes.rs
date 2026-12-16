@@ -542,7 +542,7 @@ impl Dom {
             // If only fresh text moved, the fragment was private and
             // its records need not force a rendering update.
             if !moved && clean {
-                self.tree.clear_records();
+                self.clear_records();
             }
             for &(id, fresh) in &items {
                 if fresh && (!moved || self.tree.node(id).is_some_and(|n| n.parent().is_none())) {

@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used)]
 use super::*;
 use td_html::document::{parse_with_options, ParseOptions};
-use td_js::{StrView, Termination};
+use td_js::{Host, StrView, Termination};
 
 #[derive(Default)]
 struct Clock {
@@ -9,6 +9,7 @@ struct Clock {
     ms: u64,
     strings: bool,
 }
+impl PageHost for Clock {}
 impl Host for Clock {
     fn allow_dynamic_import(&self) -> bool {
         true
@@ -985,6 +986,7 @@ fn query_limits_and_large_node_ids() {
 #[test]
 fn a_query_hits_its_deadline_between_candidates() {
     struct Ticks(u64);
+    impl PageHost for Ticks {}
     impl Host for Ticks {
         fn now(&mut self) -> u64 {
             self.0 += 1;
@@ -1571,6 +1573,7 @@ fn reset_controls_restores_only_selected_attached_values() {
 #[test]
 fn reset_scan_observes_its_deadline_and_stops_the_session() {
     struct Tick(u64);
+    impl PageHost for Tick {}
     impl Host for Tick {
         fn now(&mut self) -> u64 {
             self.0 += 1;
@@ -1733,3 +1736,5 @@ fn publication_checks_the_last_connected_parent_and_control_changes() {
     run(&mut p, "document.createElement('i').className='detached'");
     assert!(p.dirty());
 }
+
+mod geometry;

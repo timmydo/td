@@ -87,7 +87,7 @@ impl ImportRequest {
 impl Session {
     pub(super) fn run_element(
         &mut self,
-        host: &mut dyn Host,
+        host: &mut dyn crate::PageHost,
         request: &mut ImportRequest,
         element: ElementTask,
     ) -> Result<(), Termination> {

@@ -11,9 +11,9 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 use td_charset::Encoding;
-use td_js::Host;
 use td_js_web::{
-    FetchCredentials, FetchMethod, FetchReply, FetchRequest, ImportRequest, Storage, StoredSession,
+    FetchCredentials, FetchMethod, FetchReply, FetchRequest, ImportRequest, PageHost, Storage,
+    StoredSession,
 };
 
 const WAIT: Duration = Duration::from_secs(30);
@@ -305,7 +305,7 @@ impl Request {
         &self,
         session: &mut StoredSession,
         storage: &mut Storage,
-        host: &mut dyn Host,
+        host: &mut dyn PageHost,
     ) -> Option<bool> {
         let stopped = self.exchange.stopped.load(Ordering::SeqCst);
         let answer = self.exchange.answer.get();

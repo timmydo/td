@@ -50,6 +50,7 @@ impl<'a> Clock<'a> {
         }
     }
 }
+impl td_js_web::PageHost for Clock<'_> {}
 impl Host for Clock<'_> {
     fn allow_compile_strings(&self) -> bool {
         false

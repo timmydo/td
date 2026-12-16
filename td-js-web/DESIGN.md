@@ -774,6 +774,28 @@ borrow gives the current edit state. A suspended or terminated page
 returns no control state. The unified tree state for painting and
 submission remains planned (td-js/DESIGN.md, "Form state").
 
+## Synchronous measurements
+
+A PageHost can opt in at setup to Element.getBoundingClientRect,
+offsetWidth, offsetHeight, clientWidth and clientHeight. The binding
+requests one viewport-relative box per read, in CSS pixels. The
+rectangle is an independent mutable DOMRect. The four dimensions
+round to integers. Both offset properties currently live on Element.
+A host without measurements installs none of these APIs.
+
+The host receives a LayoutSource with read-only access to live control
+state and a private snapshot for layout. It cannot publish a partial
+task or consume pending mutation records. The caller charges work,
+observes cancellation and enforces its tree and layout budgets. A
+termination propagates through the task, including through Web Storage.
+
+The host can reuse a measurement within one session only for equal
+present layout versions with unchanged external inputs. Those include
+the viewport, scroll, fonts, pictures and sheets. The version tracks
+record count, resets and control writes. Overflow or counter exhaustion
+disables reuse. A completed task exposes its version before publication
+so a host can reuse its private layout for display.
+
 ## Publication
 
 Only a completed task can supply a snapshot. The caller gives a

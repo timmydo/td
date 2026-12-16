@@ -8,7 +8,7 @@ mod elements;
 use crate::script::{Kind, ModuleSource};
 use elements::{ElementTask, Pending};
 use td_alloc::BudgetShared;
-use td_js::{Ast, Host, ModuleLoader, ParseErrorKind, ParseOptions, Scratch};
+use td_js::{Ast, ModuleLoader, ParseErrorKind, ParseOptions, Scratch};
 
 const MAX_UNITS: usize = 1024;
 const MAX_EXTERNAL: usize = 128;
@@ -560,7 +560,7 @@ impl Session {
     /// settle this session's promise or replace its module map.
     pub fn deliver_import(
         &mut self,
-        host: &mut dyn Host,
+        host: &mut dyn crate::PageHost,
         mut request: ImportRequest,
     ) -> Result<bool, Termination> {
         if let Some(t) = self.page.stopped {

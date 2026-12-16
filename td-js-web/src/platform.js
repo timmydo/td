@@ -1016,6 +1016,72 @@
             return s.tokens;
         }
     }
+    if(native("hasGeometry")) {
+        const boxes=new WeakTable(), round=Math.round, min=Math.min, max=Math.max;
+        function box(target,mutable=false) {
+            const b=apply(weakGet,boxes,[target]);
+            if(!b || (mutable && !b.mutable)) throw new BadReceiver("Illegal invocation");
+            return b;
+        }
+        function initRect(self,mutable,x,y,width,height) {
+            apply(weakSet,boxes,[self,{mutable,x:+x,y:+y,width:+width,height:+height}]);
+        }
+        function fromRect(type,r) {
+            if(r==null) return new type();
+            if(typeof r!=="object" && typeof r!=="function") throw new BadReceiver("Expected a rect");
+            return new type(r.x,r.y,r.width,r.height);
+        }
+        class DOMRectReadOnly {
+            constructor(x=0,y=0,width=0,height=0) {
+                initRect(this,false,x,y,width,height);
+            }
+            static fromRect(r=undefined) {return fromRect(DOMRectReadOnly,r);}
+            get top() {const b=box(this);return min(b.y,b.y+b.height);}
+            get bottom() {const b=box(this);return max(b.y,b.y+b.height);}
+            get left() {const b=box(this);return min(b.x,b.x+b.width);}
+            get right() {const b=box(this);return max(b.x,b.x+b.width);}
+            toJSON() {
+                const {x,y,width,height}=box(this);
+                return {x,y,width,height,top:min(y,y+height),bottom:max(y,y+height),
+                    left:min(x,x+width),right:max(x,x+width)};
+            }
+        }
+        class DOMRect {
+            constructor(x=0,y=0,width=0,height=0) {initRect(this,true,x,y,width,height);}
+            static fromRect(r=undefined) {return fromRect(DOMRect,r);}
+        }
+        setPrototype(DOMRect.prototype,DOMRectReadOnly.prototype);
+        setPrototype(DOMRect,DOMRectReadOnly);
+        for(const key of ["top","bottom","left","right","toJSON"]) {
+            define(DOMRectReadOnly.prototype,key,{enumerable:true});
+        }
+        for(const key of ["x","y","width","height"]) {
+            const get=function(){return box(this)[key];};
+            define(DOMRectReadOnly.prototype,key,{enumerable:true,configurable:true,get});
+            define(DOMRect.prototype,key,{enumerable:true,configurable:true,
+                get(){return box(this,true)[key];},
+                set(value){box(this,true)[key]=+value;}});
+        }
+        define(window,"DOMRectReadOnly",{value:DOMRectReadOnly,writable:true,configurable:true});
+        define(window,"DOMRect",{value:DOMRect,writable:true,configurable:true});
+
+        // Read all primitive fields before any page code can run.
+        const field=i=>native("geometryField",i);
+        const methods={
+            getBoundingClientRect(){
+                const x=native("geometry",receiver(this));
+                return new DOMRect(x,field(1),field(2),field(3));
+            }
+        };
+        define(Element.prototype,"getBoundingClientRect",{enumerable:true,configurable:true,
+            writable:true,value:methods.getBoundingClientRect});
+        for(const [name,index] of [["offsetWidth",2],["offsetHeight",3],["clientWidth",4],["clientHeight",5]]) {
+            define(Element.prototype,name,{configurable:true,enumerable:true,get(){
+                native("geometry",receiver(this));
+                return round(field(index))+0;
+            }});
+        }
+    }
     class HTMLInputElement extends Element {
         get value() {return native("value",inputId(this));}
         set value(value) {edit("setValue",inputId(this),value===null?"":string(value));}

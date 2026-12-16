@@ -532,6 +532,7 @@ fn cookie_grant_forwards_only_checked_reads_and_writes() {
         reads: u32,
         writes: u32,
     }
+    impl PageHost for Cookies {}
     impl Host for Cookies {
         fn allow_compile_strings(&self) -> bool {
             false

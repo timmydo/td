@@ -58,6 +58,7 @@ enum Value {
 pub(crate) struct Controls {
     fields: BudgetMap<usize, (NodeId, Value)>,
     pub dirty: bool,
+    pub writes: u64,
     pub(super) bytes: usize,
 }
 
@@ -82,6 +83,7 @@ impl Controls {
         Ok(Self {
             fields: BudgetMap::new(memory)?,
             dirty: false,
+            writes: 0,
             bytes: 0,
         })
     }
@@ -140,6 +142,7 @@ impl Controls {
             _ => return Ok(false),
         }
         self.dirty = true;
+        self.writes = self.writes.saturating_add(1);
         Ok(true)
     }
     pub(super) fn retain_live(

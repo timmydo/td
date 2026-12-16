@@ -3,14 +3,14 @@
 use super::{
     dom,
     script::{classify, trim, Kind, Policy},
-    Control, KeyEvent, Page, Task,
+    Control, KeyEvent, Page, PageHost, Task,
 };
 use td_alloc::{Budget, BudgetString, BudgetVec};
 use td_html::{
     document::{parse_with_options, Document, Namespace, NodeId, ParseOptions},
     html5::{ParseError, ParseLimits},
 };
-use td_js::{EngineOptions, Fault, Host, Outcome, Termination};
+use td_js::{EngineOptions, Fault, Outcome, Termination};
 
 mod modules;
 use modules::Graph;
@@ -127,7 +127,7 @@ impl Prepared {
     pub fn start(
         self,
         options: EngineOptions,
-        host: &mut dyn Host,
+        host: &mut dyn PageHost,
     ) -> Result<Session, Termination> {
         Session::start(self, options, host, false, None)
     }
@@ -149,7 +149,7 @@ impl Session {
         markup: &str,
         script: &Budget,
         options: EngineOptions,
-        host: &mut dyn Host,
+        host: &mut dyn PageHost,
     ) -> Result<Option<Self>, Termination> {
         Self::prepare(markup, script, host)?
             .map(|page| Self::start(page, options, host, false, None))
@@ -162,7 +162,7 @@ impl Session {
         markup: &str,
         script: &Budget,
         options: EngineOptions,
-        host: &mut dyn Host,
+        host: &mut dyn PageHost,
         queue: &Budget,
     ) -> Result<Option<Self>, Termination> {
         Self::prepare(markup, script, host)?
@@ -180,7 +180,7 @@ impl Session {
     /// ticket is ignored. The caller supplies only policy-filtered replies.
     pub fn deliver_reply(
         &mut self,
-        host: &mut dyn Host,
+        host: &mut dyn PageHost,
         ticket: &super::FetchTicket,
         reply: super::FetchReply<'_>,
     ) -> Result<bool, Termination> {
@@ -204,7 +204,7 @@ impl Session {
     pub(super) fn prepare(
         markup: &str,
         script: &Budget,
-        host: &mut dyn Host,
+        host: &mut dyn PageHost,
     ) -> Result<Option<Prepared>, Termination> {
         Self::prepare_classics(markup, script, host, false)
     }
@@ -214,7 +214,7 @@ impl Session {
     pub fn prepare_classics(
         markup: &str,
         script: &Budget,
-        host: &mut dyn Host,
+        host: &mut dyn PageHost,
         external: bool,
     ) -> Result<Option<Prepared>, Termination> {
         Self::collect(markup, script, host, external, None, Admission::Inline)
@@ -226,7 +226,7 @@ impl Session {
     pub fn prepare_scripts(
         markup: &str,
         script: &Budget,
-        host: &mut dyn Host,
+        host: &mut dyn PageHost,
         external: bool,
         document_url: &str,
     ) -> Result<Option<Prepared>, Termination> {
@@ -247,7 +247,7 @@ impl Session {
     pub fn prepare_module_graph(
         markup: &str,
         script: &Budget,
-        host: &mut dyn Host,
+        host: &mut dyn PageHost,
         external: bool,
         document_url: &str,
     ) -> Result<Option<Prepared>, Termination> {
@@ -266,7 +266,7 @@ impl Session {
     pub fn prepare_async_scripts(
         markup: &str,
         script: &Budget,
-        host: &mut dyn Host,
+        host: &mut dyn PageHost,
         external: bool,
         document_url: &str,
     ) -> Result<Option<Prepared>, Termination> {
@@ -287,7 +287,7 @@ impl Session {
     pub fn prepare_with_policy(
         markup: &str,
         script: &Budget,
-        host: &mut dyn Host,
+        host: &mut dyn PageHost,
         external: bool,
         document_url: &str,
         policy: Option<&Policy>,
@@ -306,7 +306,7 @@ impl Session {
     fn collect(
         markup: &str,
         script: &Budget,
-        host: &mut dyn Host,
+        host: &mut dyn PageHost,
         external: bool,
         url: Option<&str>,
         admission: Admission<'_>,
@@ -476,7 +476,7 @@ impl Session {
     pub(super) fn start(
         mut page: Prepared,
         options: EngineOptions,
-        host: &mut dyn Host,
+        host: &mut dyn PageHost,
         storage: bool,
         fetch: Option<&Budget>,
     ) -> Result<Self, Termination> {
@@ -565,7 +565,7 @@ impl Session {
 
     // The parse is complete before the first script. Only admitted
     // parser-inserted async elements can still delay the load event.
-    fn complete_document(&mut self, host: &mut dyn Host) -> Result<(), Termination> {
+    fn complete_document(&mut self, host: &mut dyn PageHost) -> Result<(), Termination> {
         let root = self.page.document().root();
         for name in ["readystatechange", "windowLoad"] {
             let out = self.page.step(host, Task::Dispatch(name, root), SLICE)?;
@@ -579,7 +579,11 @@ impl Session {
         *self.page.stopped.get_or_insert(reason)
     }
 
-    fn finish(&mut self, host: &mut dyn Host, mut result: Outcome) -> Result<Outcome, Termination> {
+    fn finish(
+        &mut self,
+        host: &mut dyn PageHost,
+        mut result: Outcome,
+    ) -> Result<Outcome, Termination> {
         while result == Outcome::Suspended {
             result = self.page.resume(host, SLICE)?;
         }
@@ -608,11 +612,11 @@ impl Session {
                 at = dom.tree.node(id).and_then(|node| node.parent());
             }
         }
-        dom.tree.clear_records();
+        dom.clear_records();
     }
 
     /// Returns whether the dispatch cancelled the default action.
-    pub fn click(&mut self, host: &mut dyn Host, target: NodeId) -> Result<bool, Termination> {
+    pub fn click(&mut self, host: &mut dyn PageHost, target: NodeId) -> Result<bool, Termination> {
         let out = self.page.click(host, target, SLICE)?;
         self.dispatched(host, out)
     }
@@ -622,7 +626,7 @@ impl Session {
         self.page.control(target)
     }
 
-    fn attached(&mut self, host: &mut dyn Host, target: NodeId) -> Result<bool, Termination> {
+    fn attached(&mut self, host: &mut dyn PageHost, target: NodeId) -> Result<bool, Termination> {
         if let Some(t) = self.page.stopped {
             return Err(t);
         }
@@ -634,7 +638,7 @@ impl Session {
     /// A native reset emits neither input nor change.
     pub fn reset_controls(
         &mut self,
-        host: &mut dyn Host,
+        host: &mut dyn PageHost,
         mut selected: impl FnMut(NodeId) -> bool,
     ) -> Result<(), Termination> {
         if let Some(t) = self.page.stopped {
@@ -668,7 +672,7 @@ impl Session {
     /// Dispatch an admitted public page key. True cancels the default action.
     pub fn keyboard(
         &mut self,
-        host: &mut dyn Host,
+        host: &mut dyn PageHost,
         target: NodeId,
         key: KeyEvent<'_>,
     ) -> Result<bool, Termination> {
@@ -691,7 +695,7 @@ impl Session {
     /// supplies inserted data separately and never forwards private edits.
     pub fn input(
         &mut self,
-        host: &mut dyn Host,
+        host: &mut dyn PageHost,
         target: NodeId,
         value: Control<'_>,
         data: Option<&str>,
@@ -720,7 +724,7 @@ impl Session {
     }
 
     /// Commit the current edit, after any input events for that control.
-    pub fn change(&mut self, host: &mut dyn Host, target: NodeId) -> Result<bool, Termination> {
+    pub fn change(&mut self, host: &mut dyn PageHost, target: NodeId) -> Result<bool, Termination> {
         if !self.attached(host, target)? || self.control(target).is_none() {
             return Ok(false);
         }
@@ -730,7 +734,7 @@ impl Session {
         self.dispatched(host, out)
     }
 
-    fn dispatched(&mut self, host: &mut dyn Host, out: Outcome) -> Result<bool, Termination> {
+    fn dispatched(&mut self, host: &mut dyn PageHost, out: Outcome) -> Result<bool, Termination> {
         if self.finish(host, out)? != Outcome::Normal {
             return Err(self.stop(Fault::Corrupt.into()));
         }
@@ -749,7 +753,7 @@ impl Session {
     }
 
     /// Run at most one due callback and drain its microtasks.
-    pub fn run_due_timer(&mut self, host: &mut dyn Host) -> Result<bool, Termination> {
+    pub fn run_due_timer(&mut self, host: &mut dyn PageHost) -> Result<bool, Termination> {
         if let Some(stop) = self.page.stopped {
             return Err(stop);
         }
@@ -772,6 +776,10 @@ impl Session {
 
     pub fn errors(&self) -> u32 {
         self.exceptions.saturating_add(self.page.listener_errors())
+    }
+
+    pub fn layout_version(&self) -> Option<crate::LayoutVersion> {
+        self.page.layout_version()
     }
 
     pub fn dirty(&self) -> bool {

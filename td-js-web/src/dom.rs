@@ -18,6 +18,8 @@ use td_js::{Binding, BindingError, Fault, Host, Reply, StrView, Termination};
 
 pub(super) struct Dom {
     pub tree: MutableDocument,
+    pub epoch: u64,
+    geometry: crate::Geometry,
     collect_at: usize,
     collect_bytes: usize,
     sweep: Option<sweep::Sweep>,
@@ -39,7 +41,7 @@ pub(super) struct Dom {
 
 pub(super) struct Environment<'a> {
     pub dom: &'a mut Dom,
-    pub host: &'a mut dyn Host,
+    pub host: &'a mut dyn crate::PageHost,
 }
 
 pub(super) fn refusal(e: MutationError) -> Termination {
@@ -149,6 +151,8 @@ impl Dom {
         let pending_scripts = BudgetVec::new(doc.budget())?;
         let tree = MutableDocument::new(doc, limits).map_err(refusal)?;
         Ok(Self {
+            epoch: 0,
+            geometry: crate::Geometry::default(),
             collect_at: sweep::threshold(&tree),
             collect_bytes: sweep::byte_threshold(&tree, &controls),
             sweep: None,
@@ -168,6 +172,11 @@ impl Dom {
             document_cookie: false,
             address: None,
         })
+    }
+
+    pub fn clear_records(&mut self) {
+        self.epoch = self.epoch.saturating_add(1);
+        self.tree.clear_records();
     }
 
     fn resolve(&self, value: f64) -> Result<NodeId, BindingError> {
@@ -479,6 +488,30 @@ impl Host for Environment<'_> {
         dom.trim();
         let op = call.text(0)?;
         let is = |name: &[u8]| op.same(StrView::Latin1(name));
+        if is(b"hasGeometry") {
+            return Ok(Reply::Bool(self.host.has_geometry()));
+        }
+        if is(b"geometry") {
+            if !self.host.has_geometry() {
+                return Err(BindingError::Type("Geometry unavailable"));
+            }
+            let id = dom.resolve(call.number(1)?)?;
+            check(self.host)?;
+            dom.geometry = self.host.geometry(crate::LayoutSource(dom), id, call)?;
+            check(self.host)?;
+            return Ok(Reply::Number(dom.geometry.x));
+        }
+        if is(b"geometryField") {
+            let g = dom.geometry;
+            return Ok(Reply::Number(match call.number(1)? {
+                1.0 => g.y,
+                2.0 => g.width,
+                3.0 => g.height,
+                4.0 => g.client_width,
+                5.0 => g.client_height,
+                _ => return Err(Termination::Fault(Fault::Corrupt).into()),
+            }));
+        }
         if is(b"sweep") {
             return dom.sweep_call(self.host, call);
         }

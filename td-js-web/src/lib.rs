@@ -5,8 +5,10 @@
 
 mod dom;
 mod fetch;
+mod geometry;
 pub use dom::controls::{Control, KeyEvent, KeyKind};
 pub use fetch::{FetchCredentials, FetchMethod, FetchReply, FetchRequest, FetchTicket};
+pub use geometry::{Geometry, LayoutSource, LayoutVersion, PageHost};
 pub mod script;
 mod session;
 mod storage;
@@ -20,7 +22,7 @@ use dom::{Dom, Environment};
 use td_alloc::Budget;
 use td_html::document::{mutable::MutationError, Document, NodeId};
 use td_html::html5::ParseLimits;
-use td_js::{Argument, Callback, Engine, EngineOptions, Fault, Host, Outcome, Termination};
+use td_js::{Argument, Callback, Engine, EngineOptions, Fault, Outcome, Termination};
 
 #[derive(Default)]
 struct Grants<'a> {
@@ -79,7 +81,7 @@ impl Page {
         doc: Document,
         limits: ParseLimits,
         options: EngineOptions,
-        host: &mut dyn Host,
+        host: &mut dyn PageHost,
     ) -> Result<Self, Termination> {
         Self::new_inner(doc, limits, options, host, Grants::default())
     }
@@ -88,7 +90,7 @@ impl Page {
         doc: Document,
         limits: ParseLimits,
         options: EngineOptions,
-        host: &mut dyn Host,
+        host: &mut dyn PageHost,
         grants: Grants<'_>,
     ) -> Result<Self, Termination> {
         dom::check(host)?;
@@ -133,7 +135,7 @@ impl Page {
     /// Evaluate a classic script admitted by the caller's policy.
     pub fn run_script(
         &mut self,
-        host: &mut dyn Host,
+        host: &mut dyn PageHost,
         source: &[u8],
         fuel: u64,
     ) -> Result<Outcome, Termination> {
@@ -143,7 +145,7 @@ impl Page {
     /// Link a closed, host-admitted module graph. Resume as for a script.
     pub fn run_module(
         &mut self,
-        host: &mut dyn Host,
+        host: &mut dyn PageHost,
         loader: &dyn td_js::ModuleLoader,
         entry: usize,
         fuel: u64,
@@ -155,7 +157,7 @@ impl Page {
     /// target falls back to the document.
     pub fn click(
         &mut self,
-        host: &mut dyn Host,
+        host: &mut dyn PageHost,
         target: NodeId,
         fuel: u64,
     ) -> Result<Outcome, Termination> {
@@ -163,13 +165,13 @@ impl Page {
         self.step(host, Task::Dispatch("click", id), fuel)
     }
 
-    pub fn resume(&mut self, host: &mut dyn Host, fuel: u64) -> Result<Outcome, Termination> {
+    pub fn resume(&mut self, host: &mut dyn PageHost, fuel: u64) -> Result<Outcome, Termination> {
         self.step(host, Task::Resume, fuel)
     }
 
     fn step(
         &mut self,
-        host: &mut dyn Host,
+        host: &mut dyn PageHost,
         task: Task<'_>,
         fuel: u64,
     ) -> Result<Outcome, Termination> {
@@ -290,6 +292,13 @@ impl Page {
         self.dom.errors
     }
 
+    pub fn layout_version(&self) -> Option<LayoutVersion> {
+        if self.stopped.is_some() || self.engine.suspended() {
+            return None;
+        }
+        LayoutSource(&self.dom).version()
+    }
+
     pub fn dirty(&self) -> bool {
         self.dom.controls.dirty
             || self.dom.tree.dropped_records() != 0
@@ -321,7 +330,7 @@ impl Page {
             return Err(MutationError::State);
         }
         let doc = copy(&self.dom.tree)?;
-        self.dom.tree.clear_records();
+        self.dom.clear_records();
         self.dom.controls.dirty = false;
         Ok(doc)
     }

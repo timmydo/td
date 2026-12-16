@@ -1,5 +1,5 @@
 //! Host-owned Web Storage. One backend per ordinary run or private window.
-use super::{dom::check, session::Prepared, Session};
+use super::{dom::check, session::Prepared, PageHost, Session};
 use td_alloc::{Budget, BudgetShared, BudgetString, BudgetVec};
 use td_html::document::{Document, NodeId};
 use td_js::{Binding, BindingError, EngineOptions, Fault, Host, Reply, StrView, Termination};
@@ -41,7 +41,7 @@ pub struct StoredSession {
 }
 
 struct Access<'a> {
-    host: &'a mut dyn Host,
+    host: &'a mut dyn PageHost,
     local: &'a mut Area,
     session: &'a mut Area,
     units: &'a mut usize,
@@ -89,7 +89,7 @@ impl Storage {
         markup: &str,
         script: &Budget,
         options: EngineOptions,
-        host: &mut dyn Host,
+        host: &mut dyn PageHost,
     ) -> Result<Option<StoredSession>, Termination> {
         check(host)?;
         if !valid_origin(origin) {
@@ -109,7 +109,7 @@ impl Storage {
         tab: u64,
         page: Prepared,
         options: EngineOptions,
-        host: &mut dyn Host,
+        host: &mut dyn PageHost,
     ) -> Result<Option<StoredSession>, Termination> {
         self.start_inner(origin, tab, page, options, host, None)
     }
@@ -122,7 +122,7 @@ impl Storage {
         tab: u64,
         page: Prepared,
         options: EngineOptions,
-        host: &mut dyn Host,
+        host: &mut dyn PageHost,
         queue: &Budget,
     ) -> Result<Option<StoredSession>, Termination> {
         self.start_inner(origin, tab, page, options, host, Some(queue))
@@ -134,7 +134,7 @@ impl Storage {
         tab: u64,
         page: Prepared,
         options: EngineOptions,
-        host: &mut dyn Host,
+        host: &mut dyn PageHost,
         queue: Option<&Budget>,
     ) -> Result<Option<StoredSession>, Termination> {
         check(host)?;
@@ -219,7 +219,7 @@ impl Storage {
     fn access<'a>(
         &'a mut self,
         grant: &BudgetShared<()>,
-        host: &'a mut dyn Host,
+        host: &'a mut dyn PageHost,
     ) -> Result<Access<'a>, Termination> {
         for o in self.origins.iter_mut() {
             check(host)?;
@@ -245,7 +245,7 @@ impl Origin {
         tab: u64,
         page: Prepared,
         options: EngineOptions,
-        host: &mut dyn Host,
+        host: &mut dyn PageHost,
         queue: Option<&Budget>,
     ) -> Result<StoredSession, Termination> {
         let mut index = self.tabs.len();
@@ -281,7 +281,7 @@ impl StoredSession {
     fn access<'a>(
         &mut self,
         storage: &'a mut Storage,
-        host: &'a mut dyn Host,
+        host: &'a mut dyn PageHost,
     ) -> Result<Access<'a>, Termination> {
         storage
             .access(&self.grant, host)
@@ -291,7 +291,7 @@ impl StoredSession {
     pub fn click(
         &mut self,
         storage: &mut Storage,
-        host: &mut dyn Host,
+        host: &mut dyn PageHost,
         target: NodeId,
     ) -> Result<bool, Termination> {
         let mut access = self.access(storage, host)?;
@@ -307,7 +307,7 @@ impl StoredSession {
     pub fn reset_controls(
         &mut self,
         storage: &mut Storage,
-        host: &mut dyn Host,
+        host: &mut dyn PageHost,
         selected: impl FnMut(NodeId) -> bool,
     ) -> Result<(), Termination> {
         let mut access = self.access(storage, host)?;
@@ -318,7 +318,7 @@ impl StoredSession {
     pub fn keyboard(
         &mut self,
         storage: &mut Storage,
-        host: &mut dyn Host,
+        host: &mut dyn PageHost,
         target: NodeId,
         key: super::KeyEvent<'_>,
     ) -> Result<bool, Termination> {
@@ -329,7 +329,7 @@ impl StoredSession {
     pub fn input(
         &mut self,
         storage: &mut Storage,
-        host: &mut dyn Host,
+        host: &mut dyn PageHost,
         target: NodeId,
         value: super::Control<'_>,
         data: Option<&str>,
@@ -341,7 +341,7 @@ impl StoredSession {
     pub fn change(
         &mut self,
         storage: &mut Storage,
-        host: &mut dyn Host,
+        host: &mut dyn PageHost,
         target: NodeId,
     ) -> Result<bool, Termination> {
         let mut access = self.access(storage, host)?;
@@ -351,7 +351,7 @@ impl StoredSession {
     pub fn run_due_timer(
         &mut self,
         storage: &mut Storage,
-        host: &mut dyn Host,
+        host: &mut dyn PageHost,
     ) -> Result<bool, Termination> {
         let mut access = self.access(storage, host)?;
         self.inner.run_due_timer(&mut access)
@@ -365,7 +365,7 @@ impl StoredSession {
     pub fn deliver_import(
         &mut self,
         storage: &mut Storage,
-        host: &mut dyn Host,
+        host: &mut dyn PageHost,
         request: super::ImportRequest,
     ) -> Result<bool, Termination> {
         let mut access = self.access(storage, host)?;
@@ -381,7 +381,7 @@ impl StoredSession {
     pub fn deliver_reply(
         &mut self,
         storage: &mut Storage,
-        host: &mut dyn Host,
+        host: &mut dyn PageHost,
         ticket: &super::FetchTicket,
         reply: super::FetchReply<'_>,
     ) -> Result<bool, Termination> {
@@ -395,6 +395,10 @@ impl StoredSession {
     pub fn errors(&self) -> u32 {
         self.inner.errors()
     }
+    pub fn layout_version(&self) -> Option<crate::LayoutVersion> {
+        self.inner.layout_version()
+    }
+
     pub fn dirty(&self) -> bool {
         self.inner.dirty()
     }
@@ -408,6 +412,20 @@ impl StoredSession {
         previous: Option<&Document>,
     ) -> Result<Document, Termination> {
         self.inner.snapshot_over(tree, previous)
+    }
+}
+
+impl crate::PageHost for Access<'_> {
+    fn has_geometry(&self) -> bool {
+        self.host.has_geometry()
+    }
+    fn geometry(
+        &mut self,
+        view: crate::LayoutSource<'_>,
+        node: NodeId,
+        call: &mut Binding<'_>,
+    ) -> Result<crate::Geometry, Termination> {
+        self.host.geometry(view, node, call)
     }
 }
 
