@@ -47,11 +47,11 @@ fn same_document_steps_do_not_fetch_or_rewrite_network_identity() {
         app.base().unwrap().join("b").unwrap().text(),
         "https://example.org/folder/b"
     );
-    app.step(Motion::Back);
+    app.click_at((20, 10), 100);
     idle(&mut app);
     assert_eq!(app.address.text(), "https://example.org/article?first");
     assert_eq!(page_text(&app).trim(), "old");
-    app.step(Motion::Forward);
+    app.click_at((80, 10), 200);
     idle(&mut app);
     assert_eq!(app.address.text(), "https://example.org/folder/a?q#last");
     assert_eq!(page_text(&app).trim(), "new");
@@ -222,6 +222,24 @@ fn a_url_change_without_a_layout_cannot_retarget_a_link() {
     app.click_at(point(&app, 0, 1), 5000);
     idle(&mut app);
     assert_eq!(app.address.text(), "https://example.org/other/dir");
+    assert_eq!(table.sent().len(), 1);
+}
+
+#[test]
+fn toolbar_back_preserves_pending_history() {
+    let (mut app, table) = visit(
+        r#"<a href="/next">click</a><script>
+        history.pushState(null,'','?two');
+        </script>"#,
+    );
+    app.click_at(point(&app, 0, 1), 5000);
+    assert!(app.current.task.is_some());
+    app.mouse(PointerPhase::Press, (20, 10), false);
+    idle(&mut app);
+    assert_eq!(table.sent().len(), 1);
+    app.mouse(PointerPhase::Release, (20, 10), false);
+    idle(&mut app);
+    assert_eq!(app.address.text(), DOC);
     assert_eq!(table.sent().len(), 1);
 }
 

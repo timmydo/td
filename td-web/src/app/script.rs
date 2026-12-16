@@ -71,7 +71,7 @@ impl super::Field {
 }
 
 enum Origin {
-    Click(Hit),
+    Click(Option<Hit>),
     Reset(NodeId),
     // A timer, worker reply or keydown can finish after more input.
     Background(Follow),
@@ -230,7 +230,7 @@ impl App {
         }
         self.current.task = Some(PageTask {
             task,
-            origin: Origin::Click(click),
+            origin: Origin::Click(Some(click)),
         });
     }
 
@@ -265,6 +265,14 @@ impl App {
         }) = self.current.task.as_mut()
         {
             follow.keys = Keys::default();
+        }
+    }
+
+    /// Drop the default action now, keeping the renderer for traversal.
+    pub(super) fn suppress_click(&mut self) {
+        match self.current.task.as_mut().map(|task| &mut task.origin) {
+            Some(Origin::Click(click)) => *click = None,
+            _ => self.supersede_click(),
         }
     }
 
@@ -329,6 +337,7 @@ impl App {
             || self.blocked_by_prompt()
             || self.loading.is_some()
             || self.gesture.held()
+            || self.pressed.is_some()
             || self.current.laid().is_none()
         {
             return None;
@@ -484,7 +493,7 @@ impl App {
                     };
                     (start.as_str() != value).then_some(f.node)
                 });
-                (blur.is_none().then_some(c), None, blur)
+                (c.filter(|_| blur.is_none()), None, blur)
             }
             Origin::Background(queued) => (queued.click, Some(queued.keys), queued.commit),
         };

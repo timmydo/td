@@ -1,0 +1,230 @@
+//! Geometry shared by the browser toolbar and its input handling.
+use super::*;
+use td_ui::chrome::{Button, Panel, Row};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Hit {
+    Back,
+    Forward,
+    Reload,
+    Stop,
+    Suggestion(usize),
+    Disabled,
+}
+
+impl App {
+    fn controls(&self) -> impl Iterator<Item = (Button, Hit, &'static str)> {
+        let surface = self.surface;
+        let scale = surface.scale.value();
+        let wide = surface.width >= 400 * scale;
+        let stop = self.loading.is_some();
+        let widths = if wide { [56, 80, 72] } else { [28, 28, 32] };
+        let show = surface.width >= 176 * scale && surface.height >= 2 * ROW * scale;
+        let mut x = 0;
+        [
+            (Hit::Back, if wide { "Back" } else { "<" }),
+            (Hit::Forward, if wide { "Forward" } else { ">" }),
+            if stop {
+                (Hit::Stop, if wide { "Stop" } else { "X" })
+            } else {
+                (Hit::Reload, if wide { "Reload" } else { "R" })
+            },
+        ]
+        .into_iter()
+        .zip(widths)
+        .filter_map(move |((action, label), cells)| {
+            if !show {
+                return None;
+            }
+            let rect = Rect {
+                x,
+                y: 0,
+                width: (cells * scale) as u32,
+                height: (ROW * scale) as u32,
+            };
+            x += i64::from(rect.width);
+            Some((Button::new(surface, rect)?, action, label))
+        })
+    }
+
+    pub(super) fn address_rect(&self) -> Rect {
+        let width = self
+            .controls()
+            .map(|(button, _, _)| button.rect().width)
+            .sum::<u32>();
+        Rect {
+            x: i64::from(width),
+            y: 0,
+            width: (self.surface.width as u32).saturating_sub(width),
+            height: (ROW * self.surface.scale.value()) as u32,
+        }
+    }
+
+    fn enabled(&self, action: Hit) -> bool {
+        match action {
+            Hit::Back => !self.back.is_empty() || self.script_delta(Motion::Back).is_some(),
+            Hit::Forward => {
+                !self.forward.is_empty() || self.script_delta(Motion::Forward).is_some()
+            }
+            Hit::Reload => self.current.visible_url().is_some() || self.current.held.is_some(),
+            Hit::Stop => self.loading.is_some(),
+            Hit::Suggestion(_) => true,
+            Hit::Disabled => false,
+        }
+    }
+
+    fn menu(&self) -> Option<(Panel, usize)> {
+        if self.private || self.focus != Focus::Address {
+            return None;
+        }
+        let found = self.suggestions.as_ref()?;
+        let count = found.len();
+        let address = self.address_rect();
+        let columns = address.width as usize / (CELL_WIDTH * self.surface.scale.value());
+        let label = columns.checked_sub(5)?;
+        // Keep keyboard completion when the menu would hide the host
+        // or truncate two choices to the same visible text.
+        for (i, choice) in found.iter().enumerate() {
+            let url = choice.url.as_str();
+            let origin_len = url.split_once("://").map_or(url.len(), |(scheme, rest)| {
+                scheme.len() + 3 + rest.find('/').unwrap_or(rest.len())
+            });
+            if origin_len > label
+                || found.iter().take(i).any(|other| {
+                    other
+                        .url
+                        .as_str()
+                        .bytes()
+                        .take(label)
+                        .eq(url.bytes().take(label))
+                })
+            {
+                return None;
+            }
+        }
+        let height = address.height as usize;
+        let bottom = self.status().rect().y.max(0) as usize;
+        let rows = count.min(bottom.checked_div(height)?.saturating_sub(1));
+        let panel = Panel::within(
+            self.surface,
+            Rect {
+                y: height as i64,
+                height: (rows * height) as u32,
+                ..address
+            },
+        )?;
+        let first = self
+            .suggested
+            .map_or(0, |at| at.saturating_add(1).saturating_sub(rows));
+        Some((panel, first))
+    }
+
+    pub(super) fn navigation_hit(&self, x: i64, y: i64) -> Option<Hit> {
+        if let Some((panel, first)) = self.menu() {
+            if let Some(at) = panel.hit(x, y) {
+                return Some(Hit::Suggestion(first + at));
+            }
+        }
+        self.controls()
+            .find(|(b, _, _)| b.hit(x, y))
+            .map(|(_, hit, _)| hit)
+    }
+
+    pub(super) fn pointed(&self) -> Option<Hit> {
+        self.pointer.and_then(|(x, y)| self.navigation_hit(x, y))
+    }
+
+    pub(super) fn navigation_paint(&self, canvas: &mut dyn Canvas) {
+        let damage = self.surface.bounds();
+        let hovered = self.pointed();
+        for (button, action, label) in self.controls() {
+            let enabled = self.enabled(action);
+            button.emit(
+                label,
+                enabled && self.pressed.or(hovered) == Some(action),
+                enabled,
+                damage,
+                &mut |draw| canvas.draw(draw),
+            );
+        }
+        let (Some((panel, first)), Some(found)) = (self.menu(), self.suggestions.as_ref()) else {
+            return;
+        };
+        let selected = match self.pressed {
+            Some(Hit::Suggestion(at)) => Some(at),
+            _ => self.suggested.or(match hovered {
+                Some(Hit::Suggestion(at)) => Some(at),
+                _ => None,
+            }),
+        };
+        let columns = panel.rect().width as usize / (self.surface.scale.value() * CELL_WIDTH);
+        let rows = found.iter().skip(first).map(|s| {
+            let title = if s.title.len().saturating_add(s.url.len()).saturating_add(7) <= columns {
+                s.title.as_str()
+            } else {
+                ""
+            };
+            Row {
+                label: s.url.as_str(),
+                shortcut: title,
+                enabled: true,
+                checked: false,
+            }
+        });
+        panel.emit(
+            rows,
+            selected
+                .and_then(|at| at.checked_sub(first))
+                .unwrap_or(usize::MAX),
+            damage,
+            &mut |draw| canvas.draw(draw),
+        );
+    }
+
+    pub(super) fn navigation_press(&mut self, x: i64, y: i64) -> bool {
+        let Some(hit) = self.navigation_hit(x, y) else {
+            return false;
+        };
+        self.pressed = Some(if self.enabled(hit) {
+            hit
+        } else {
+            Hit::Disabled
+        });
+        true
+    }
+
+    pub(super) fn navigation_release(&mut self, hit: Hit, x: i64, y: i64) {
+        if self.navigation_hit(x, y) != Some(hit) || !self.enabled(hit) {
+            return;
+        }
+        let local = match hit {
+            Hit::Back => self.script_delta(Motion::Back).is_some(),
+            Hit::Forward => self.script_delta(Motion::Forward).is_some(),
+            _ => false,
+        };
+        if !local {
+            self.supersede_click();
+        }
+        if let Hit::Suggestion(at) = hit {
+            if let Some(found) = self.suggestions.take() {
+                self.let_suggestions_go();
+                if let Some(item) = found.get(at) {
+                    self.go(item.url.as_str());
+                }
+            }
+            return;
+        }
+        self.let_suggestions_go();
+        self.focus = Focus::Page;
+        self.show_address();
+        match hit {
+            Hit::Back => self.step(Motion::Back),
+            Hit::Forward => self.step(Motion::Forward),
+            Hit::Reload => self.reload(),
+            Hit::Stop => {
+                self.stop();
+            }
+            Hit::Suggestion(_) | Hit::Disabled => {}
+        }
+    }
+}

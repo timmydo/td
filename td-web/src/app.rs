@@ -70,6 +70,7 @@ use td_page::{
 use td_ui::prose::PageFaces;
 
 pub mod control;
+mod navigation;
 mod script;
 mod script_sites;
 
@@ -997,6 +998,8 @@ pub struct App {
     /// typed, given back by `Up` from the first.
     suggestions: Option<td_alloc::BudgetVec<suggest::Suggestion>>,
     suggested: Option<usize>,
+    suggestion_hint: Option<Cow<'static, str>>,
+    pressed: Option<navigation::Hit>,
     typed: Option<td_alloc::BudgetString>,
     /// The folder row's text, and the bookmark it files (DESIGN.md §6,
     /// "Bookmarks").
@@ -1503,6 +1506,8 @@ impl App {
             private_terms,
             suggestions: None,
             suggested: None,
+            suggestion_hint: None,
+            pressed: None,
             typed: None,
             folders: entry(bookmarks::MAX_FOLDER)?,
             filing: None,
@@ -1592,15 +1597,6 @@ impl App {
 
     fn scale(&self) -> i64 {
         self.surface.scale.value() as i64
-    }
-
-    fn address_rect(&self) -> Rect {
-        Rect {
-            x: 0,
-            y: 0,
-            width: self.surface.width as u32,
-            height: (ROW as i64 * self.scale()) as u32,
-        }
     }
 
     fn status(&self) -> Status {
@@ -3856,6 +3852,7 @@ impl App {
 
     /// The address row says where the page is, or where it is going.
     fn show_address(&mut self) {
+        self.let_suggestions_go();
         // The page loading, else the one shown, else the one held on the
         // paper while room was made for a picture.
         let (url, fragment) = match (&self.loading, &self.current.held) {
@@ -4403,6 +4400,11 @@ impl App {
         // A control shows nothing hovered: only a link is held, so the
         // focused link keeps its mark and a control's motion redraws
         // nothing.
+        if self.pointed().is_some() {
+            self.hover = None;
+            self.hover_image = None;
+            return;
+        }
         let at = self.pointer.and_then(|(x, y)| {
             self.link_at(x, y)
                 .filter(|at| self.current.doc.script.is_none() || self.link_on_path(*at, x, y))
@@ -5578,7 +5580,7 @@ impl App {
         };
         if self.message.is_none() {
             let more = found.len().saturating_sub(1);
-            self.message = Some(status_message(
+            self.suggestion_hint = Some(status_message(
                 &admission,
                 format_args!(
                     "Down: {}{}",
@@ -5592,7 +5594,9 @@ impl App {
             ));
         }
         self.typed = td_alloc::BudgetString::copy(&self.window_budget, self.address.text()).ok();
+        self.gesture.cancel();
         self.suggestions = Some(found);
+        self.refresh_hover();
     }
 
     /// Puts the next suggestion, or the one before, in the address row,
@@ -5633,14 +5637,18 @@ impl App {
             _ if shown => Cow::Borrowed("what was typed"),
             _ => Cow::Borrowed("the suggestion does not fit the address row"),
         };
-        self.message = Some(message);
+        self.suggestion_hint = Some(message);
         self.suggested = at;
         true
     }
 
     /// Lets the suggestions go, the address row left as it is.
     fn let_suggestions_go(&mut self) {
-        self.suggestions = None;
+        let visible = self.suggestions.take().is_some();
+        self.suggestion_hint = None;
+        if visible {
+            self.refresh_hover();
+        }
         self.suggested = None;
         self.typed = None;
     }
@@ -5982,6 +5990,7 @@ impl App {
     /// Forgets the whole history (`Ctrl+Shift+Backspace`), and says how
     /// many pages went.
     fn forget_history(&mut self, admission: td_alloc::Alloc) {
+        self.let_suggestions_go();
         let Ok(profile) = &self.profile else {
             self.message = Some(Cow::Borrowed("no history is kept"));
             return;
@@ -6276,6 +6285,7 @@ impl App {
                 self.refind();
             }
             Focus::Address => {
+                self.let_suggestions_go();
                 let _ = self.address.paste(line);
             }
             Focus::Encoding => {
@@ -6285,6 +6295,7 @@ impl App {
                 let _ = self.folders.paste(line);
             }
             Focus::Page => {
+                self.let_suggestions_go();
                 self.focus = Focus::Address;
                 let _ = self.address.act(Action::SelectAll);
                 let _ = self.address.paste(line);
@@ -6306,6 +6317,9 @@ impl App {
     /// anchor, Control (`behind`) opening a link clicked in a tab behind.
     fn press(&mut self, x: i64, y: i64, extend: bool, behind: bool) {
         let mut gesture = std::mem::replace(&mut self.gesture, Pointer::new(MULTI_CLICK_MS));
+        if self.navigation_press(x, y) {
+            return;
+        }
         let address = self.address_rect();
         if address.contains(x, y) {
             self.focus = Focus::Address;
@@ -6314,6 +6328,7 @@ impl App {
             }
             return;
         }
+        self.let_suggestions_go();
         if let Some(strip) = self.strip().filter(|strip| strip.rect().contains(x, y)) {
             match strip.hit(x, y) {
                 Some(TabHit::Select(at)) => self.show_tab(at),
@@ -6362,6 +6377,10 @@ impl App {
     }
 
     fn release(&mut self, x: i64, y: i64) {
+        if let Some(hit) = self.pressed.take() {
+            self.navigation_release(hit, x, y);
+            return;
+        }
         self.drag(x, y);
         let Some(click) = self.gesture.release((x, y), self.clock.now()) else {
             return;
@@ -6470,7 +6489,7 @@ impl App {
         if self.slow && self.warn_script() {
             return Ok(Cow::Borrowed("Slow page script. Escape stops it."));
         }
-        if let Some(message) = &self.message {
+        if let Some(message) = self.message.as_ref().or(self.suggestion_hint.as_ref()) {
             return Ok(Cow::Borrowed(message));
         }
         if let Some(loading) = &self.loading {
@@ -6781,6 +6800,17 @@ impl Handler for App {
                 && self.focus == Focus::Page
                 && !self.prompted()
                 && self.current.picking.is_none();
+        match input {
+            Input::CancelPointer
+            | Input::Pointer {
+                phase: PointerPhase::Press,
+                ..
+            } => self.pressed = None,
+            Input::Pointer { .. } => {}
+            // Intervening input cancels activation, not the physical hold.
+            _ if self.pressed.is_some() => self.pressed = Some(navigation::Hit::Disabled),
+            _ => {}
+        }
         if self.pending_field_input(&input) {
             self.message = Some(Cow::Borrowed("wait for the field to take focus"));
             self.redraw = true;
@@ -6792,7 +6822,13 @@ impl Handler for App {
                 return self.flow();
             }
         }
-        if acts || !page_escape && matches!(input, Input::Key { .. } | Input::CancelPointer) {
+        // A toolbar gesture acts only on release. A same-document
+        // traversal must preserve the session running the click.
+        let toolbar = matches!(input,Input::Pointer{phase:PointerPhase::Press,x,y,..} if self.navigation_hit(x,y).is_some());
+        if acts && toolbar {
+            self.suppress_click();
+        } else if acts || !page_escape && matches!(input, Input::Key { .. } | Input::CancelPointer)
+        {
             self.supersede_click();
         }
         let unsent = acts && self.let_unsent();
@@ -6973,12 +7009,15 @@ impl Handler for App {
     /// closes that tab; elsewhere it does nothing, pasting no primary
     /// selection (DESIGN.md, "Tabs").
     fn middle(&mut self, x: i64, y: i64) -> Flow {
+        self.pressed = self.pressed.map(|_| navigation::Hit::Disabled);
         self.track_field();
         self.supersede_click();
         // A press, as `input` takes one: a waiting submission goes unsent.
         let unsent = self.let_unsent();
         self.message = None;
-        if let Some(strip) = self.strip().filter(|strip| strip.rect().contains(x, y)) {
+        if self.navigation_hit(x, y).is_some() {
+            // Consume the press before testing an obscured tab or link.
+        } else if let Some(strip) = self.strip().filter(|strip| strip.rect().contains(x, y)) {
             if let Some(TabHit::Select(at) | TabHit::Close(at)) = strip.hit(x, y) {
                 self.close_tab_at(at);
             }
@@ -7005,10 +7044,11 @@ impl Handler for App {
     }
 
     fn motion(&mut self, at: Option<(i64, i64)>) {
+        let before = self.pointed();
         self.pointer = at;
         let hover = (self.hover, self.hover_image);
         self.refresh_hover();
-        if hover != (self.hover, self.hover_image) {
+        if before != self.pointed() || hover != (self.hover, self.hover_image) {
             self.redraw = true;
         }
     }
@@ -7177,6 +7217,7 @@ impl App {
         if !given {
             canvas.set_page(&PageFaces::default());
         }
+        self.navigation_paint(canvas);
         let status = self.status();
         if self.focus == Focus::Find && self.message.is_none() {
             if let Some(entry) = TextEntry::new(surface, status.rect()) {
@@ -7383,6 +7424,7 @@ mod tests {
     mod imports;
     mod keys;
     mod modules;
+    mod navigation;
     mod requests;
     mod script_sites;
     mod scripts;

@@ -558,6 +558,29 @@ fn escape_stops_a_future_callback() {
 }
 
 #[test]
+fn a_timer_waits_for_a_toolbar_release() {
+    let mut app = timer_page("setTimeout(()=>{},60000)");
+    for x in [160, 80] {
+        assert!(app.timer_wait().is_some());
+        app.mouse(PointerPhase::Press, (x, 10), false);
+        drained(&app.renderer);
+        app.poll(0);
+        assert!(app.current.task.is_none() && app.timer_wait().is_none());
+        app.input(
+            Input::Wheel {
+                rows: 1,
+                columns: 0,
+            },
+            &mut Board::default(),
+        );
+        assert!(app.timer_wait().is_none());
+        app.mouse(PointerPhase::Release, (260, 10), false);
+        assert!(app.timer_wait().is_some());
+    }
+    key(&mut app, "Escape");
+}
+
+#[test]
 fn a_timer_waits_while_a_pointer_is_down() {
     let mut app = timer_page("setInterval(()=>{},0)");
     let point = point(&app, 0, 1);

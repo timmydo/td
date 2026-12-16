@@ -21,24 +21,27 @@ impl App {
         true
     }
 
-    pub(in crate::app) fn script_step(&mut self, motion: Motion) -> bool {
+    pub(in crate::app) fn script_delta(&self, motion: Motion) -> Option<i32> {
         let shown = self
             .reading
             .as_ref()
             .map_or(&self.current, |(page, _)| page);
-        let Some(history) = shown
+        let history = shown
             .doc
             .script
             .as_ref()
             .filter(|s| s.running())
-            .and_then(|s| s.history.as_ref())
-        else {
+            .and_then(|s| s.history.as_ref())?;
+        match motion {
+            Motion::Back if history.position.current.back != 0 => Some(-1),
+            Motion::Forward if history.position.current.forward != 0 => Some(1),
+            _ => None,
+        }
+    }
+
+    pub(in crate::app) fn script_step(&mut self, motion: Motion) -> bool {
+        let Some(delta) = self.script_delta(motion) else {
             return false;
-        };
-        let delta = match motion {
-            Motion::Back if history.position.current.back != 0 => -1,
-            Motion::Forward if history.position.current.forward != 0 => 1,
-            _ => return false,
         };
         if self.current.picking.is_some() || self.importing.is_some() {
             return true;

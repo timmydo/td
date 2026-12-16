@@ -1,0 +1,122 @@
+use super::*;
+use crate::app::navigation::Hit;
+
+#[test]
+fn toolbar_uses_history_and_requires_release_over_the_same_control() {
+    let table = Arc::new(cookie_sites());
+    let mut a = app_over(table.clone());
+    typed(&mut a, "example.org/");
+    typed(&mut a, "example.org/next");
+    a.drag_from((20, 10), (80, 10));
+    assert!(a.loading.is_none());
+    a.click_at((20, 10), 100);
+    settle(&mut a);
+    assert_eq!(a.address.text(), "https://example.org/");
+    a.click_at((80, 10), 200);
+    settle(&mut a);
+    assert_eq!(a.address.text(), "https://example.org/next");
+    a.click_at((160, 10), 300);
+    assert_eq!(a.navigation_hit(160, 10), Some(Hit::Stop));
+    settle(&mut a);
+    assert_eq!(table.urls().len(), 5);
+    assert_eq!(a.navigation_hit(160, 10), Some(Hit::Reload));
+    assert_eq!(a.back.len(), 1);
+}
+
+#[test]
+fn menu_mouse_selection_honours_privacy_and_keeps_history_out_of_the_tab_strip() {
+    let dir = td_fs::TempDir::new("td-web-menu").unwrap();
+    let table = Arc::new(cookie_sites());
+    let mut a = app_with_profile(table.clone(), &dir);
+    typed(&mut a, "example.org/");
+    typed(&mut a, "example.org/next");
+    typed(&mut a, "example.org/next");
+    key(&mut a, "C-t");
+    key(&mut a, "C-l");
+    for c in ["e", "x", "a"] {
+        key(&mut a, c);
+    }
+    assert_eq!(a.navigation_hit(250, 34), Some(Hit::Suggestion(0)));
+    assert_eq!(a.navigation_hit(250, 58), Some(Hit::Suggestion(1)));
+    let active = a.tabs.active();
+    a.middle(250, 34);
+    assert_eq!(a.tabs.len(), 2);
+    a.drag_from((250, 34), (250, 58));
+    assert_eq!(a.tabs.active(), active);
+    assert!(a.loading.is_none());
+    a.click_at((250, 58), 300);
+    settle(&mut a);
+    assert_eq!(a.address.text(), "https://example.org/");
+    assert_eq!(a.tabs.active(), active);
+    assert!(a.suggestions.is_none());
+    key(&mut a, "C-l");
+    for c in ["e", "x", "a"] {
+        key(&mut a, c);
+    }
+    assert!(a.suggestions.is_some());
+    let surface = a.surface;
+    for label in [5, "https://example.or".len(), "https://example.org/".len()] {
+        let width = (label + 5) * CELL_WIDTH;
+        let total = if width < 176 { width } else { width + 88 };
+        a.surface = Surface::new(total, 400, Scale::new(1).unwrap()).unwrap();
+        assert_eq!(a.navigation_hit(a.address_rect().x + 5, 34), None);
+    }
+    a.surface = surface;
+    assert!(a.status_text().starts_with("Down:"));
+    a.show_address();
+    assert!(a.suggestions.is_none());
+    assert!(!a.status_text().starts_with("Down:"));
+    key(&mut a, "C-l");
+    for c in ["e", "x", "a"] {
+        key(&mut a, c);
+    }
+    a.paste("m");
+    assert!(a.suggestions.is_none());
+    key(&mut a, "p");
+    assert!(a.suggestions.is_some());
+    key(&mut a, "C-S-Backspace");
+    assert!(a.suggestions.is_none());
+    key(&mut a, "C-S-p");
+    key(&mut a, "C-l");
+    for c in ["e", "x", "a"] {
+        key(&mut a, c);
+    }
+    assert!(a.navigation_hit(250, 34).is_none());
+}
+
+#[test]
+fn starting_completion_cancels_a_held_page_link_and_hides_a_clipped_host() {
+    let dir = td_fs::TempDir::new("td-web-held-link").unwrap();
+    let mut a = app_with_profile(Arc::new(site()), &dir);
+    typed(&mut a, "example.org/");
+    let link = point(&a, 0, 1);
+    a.mouse(PointerPhase::Press, link, false);
+    key(&mut a, "C-l");
+    for c in ["e", "x", "a"] {
+        key(&mut a, c);
+    }
+    assert_eq!(a.suggestions.as_ref().unwrap().len(), 1);
+    a.mouse(PointerPhase::Release, link, false);
+    assert!(a.loading.is_none());
+    let width = ("https://example.or".len() + 5) * CELL_WIDTH;
+    let total = if width < 176 { width } else { width + 88 };
+    a.surface = Surface::new(total, 400, Scale::new(1).unwrap()).unwrap();
+    assert_eq!(a.navigation_hit(a.address_rect().x + 5, 34), None);
+}
+
+#[test]
+fn narrow_and_scaled_windows_keep_room_for_editing() {
+    let mut a = app(cookie_sites());
+    a.surface = Surface::new(500, 47, Scale::new(1).unwrap()).unwrap();
+    assert_eq!(a.navigation_hit(160, 10), None);
+    for (width, scale, left) in [(150, 1, 0), (350, 1, 88), (700, 2, 176), (900, 2, 416)] {
+        a.surface = Surface::new(width, 400, Scale::new(scale).unwrap()).unwrap();
+        let address = a.address_rect();
+        assert_eq!(address.x, left);
+        assert_eq!(address.width as i64 + left, width as i64);
+        assert_eq!(a.navigation_hit(left, 10), None);
+        if left > 0 {
+            assert_eq!(a.navigation_hit(left - 1, 10), Some(Hit::Reload));
+        }
+    }
+}

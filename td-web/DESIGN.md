@@ -1461,13 +1461,24 @@ nothing moved to or selected. A relayout that steps down to another
 rung's tree (§10, "Cuts") lets the selection, the marks and the focused
 link go, places of the old tree naming nothing in the new.
 
+**Navigation controls.** Back and Forward to the left of the address
+field include the live document's History API entries. The third button
+reloads the page or stops a pending navigation. A release activates only
+the same enabled action pressed. Below 400 logical pixels the controls
+use shorter labels. Below 176 the address field takes the whole row.
+The keyboard commands remain available at all widths.
+
 **Suggestions.** Each edit of the address row's text asks the history
 (§6, "History") for the pages whose URL or title holds what is typed,
 its spaces about it trimmed and ASCII letters in either case alike,
 once at least `MIN_TYPED` (2) bytes are typed (`suggest.rs`): at most
-`MAX_SUGGESTIONS` (5), the most visited first, then the most recently
+`MAX_SUGGESTIONS` (5). Address prefixes come first, including prefixes
+after the scheme or a leading www. Within each group rank the most
+visited first, then the most recently
 visited, read in one snapshot of the profile and copied into the
-window's budget. The status row names the first (`Down: URL and
+window's budget. A clickable list under the field shows the URLs,
+with titles beside them when they fit. The list covers the strip and
+page without passing a click through. The status row names the first (`Down: URL and
 more`) unless the edit said something of its own. `Down` puts the
 next suggestion's URL in the address row and `Up` the one before,
 the status row saying which (`2 of 3: its title`); `Up` from the first

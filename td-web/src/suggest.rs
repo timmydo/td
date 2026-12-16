@@ -1,6 +1,6 @@
 //! Address-row suggestions (DESIGN.md §8, "Suggestions"): the pages of
-//! the history whose URL or title holds what is typed, the most visited
-//! first, then the most recent.
+//! the history whose URL or title holds what is typed. Rank address
+//! prefixes first, then visits and recency.
 
 use td_alloc::{Budget, BudgetError, BudgetString, BudgetVec};
 
@@ -29,7 +29,19 @@ fn holds(hay: &str, needle: &str) -> bool {
 }
 
 /// A history row taken: its rank, its URL and its title.
-type Ranked<'a> = ((u32, u64), &'a str, &'a str);
+type Ranked<'a> = ((bool, u32, u64), &'a str, &'a str);
+
+fn prefix(url: &str, typed: &str) -> bool {
+    let starts = |text: &str| {
+        text.get(..typed.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(typed))
+    };
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    starts(url) || starts(rest) || rest.strip_prefix("www.").is_some_and(starts)
+}
 
 /// The suggestions for `typed`, its spaces about it trimmed, copied into
 /// `budget`: none for fewer than `MIN_TYPED` bytes.
@@ -57,7 +69,7 @@ pub fn suggest(
                 continue;
             }
             // Into its place among the best, the least of them let go.
-            let mut moving = Some(((visits, last), url, title));
+            let mut moving = Some(((prefix(url, typed), visits, last), url, title));
             for slot in best.iter_mut() {
                 match (moving, *slot) {
                     (Some(this), None) => {
@@ -117,6 +129,14 @@ mod tests {
         );
         history::record(&profile, &at("https://example.org/a"), Some("Alpha"), 5);
         history::record(&profile, &at("https://unrelated.test/"), None, 40);
+        for stamp in 41..45 {
+            history::record(
+                &profile,
+                &at("https://other.example/"),
+                Some("EXAMPLE news"),
+                stamp,
+            );
+        }
         let found = suggest(&profile, " Example ", &budget).unwrap();
         assert_eq!(
             urls(&found),

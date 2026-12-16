@@ -141,7 +141,7 @@ impl App {
         };
         let click = match &task.origin {
             Origin::Reset(_) => None,
-            Origin::Click(c) => Some(c),
+            Origin::Click(c) => c.as_ref(),
             Origin::Background(next) => next.click.as_ref(),
         };
         let Some(click) = click else {
