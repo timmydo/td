@@ -21,7 +21,7 @@ what a replacement would need.
 td-web shows documents: HTML, plain text and images reached by
 `http` and `https`. Script is off by default. The developer switch
 `td-web --script` enables inline classic and module JavaScript and
-same-origin HTTPS sources, including static module dependencies,
+same-origin HTTPS sources, including static and dynamic imports,
 in this window (§10, "Page scripts"). It also
 grants in-memory Web Storage and a same-origin HTTPS subset of Fetch.
 The application entry never passes it. Script runs
@@ -1950,7 +1950,7 @@ the original source. A failure after admission uses embedded styles.
 
 Modules without `async` run in the same queue as classics, in
 document order and with distinct module scopes. Top-level await can
-resume in another task, including a Fetch reply. The queue moves on
+resume in another task, including a Fetch or import reply. The queue moves on
 after the current job checkpoint. All grants including Fetch and
 Web Storage follow the same rules as for classics.
 
@@ -1970,9 +1970,14 @@ An external module is identified by its resolved request URL, shared
 across the page. Inline modules remain distinct. `import.meta.url`
 gives the final URL of the module or, for an inline module, the
 document. It includes the query and excludes the fragment. A module
-reference naming a fragment is unsupported. Bare specifiers, import
-maps and dynamic imports supply no new sources. Dynamic imports
-reject. On HTTP only self-contained inline modules can run.
+reference naming a fragment, bare specifiers and import maps are
+unsupported. On HTTP only self-contained inline modules can run.
+
+An admitted HTTPS page can request more modules with `import()`.
+An inline script resolves against the original document base. An
+external classic or module resolves against its final response URL.
+Imports extend the same module map and use the same source checks
+as the static queue. An unavailable module rejects the promise.
 
 Only a complete 200 with a single JavaScript MIME type qualifies.
 The strict response check in td-js-web/DESIGN.md applies. The only
@@ -2008,8 +2013,12 @@ stripping a leading BOM. HTTP error statuses resolve normally. Denied,
 late or malformed responses reject with a network error. See
 td-js-web/DESIGN.md, "Asynchronous Fetch", for the JS surface.
 
-The renderer hands the window one request at a time from the bounded
-outbox. The window starts a subresource worker when a slot is free.
+The renderer hands the window one request at a time, alternating
+between Fetch and imports when both queues have work. The window
+starts a subresource worker when a slot is free. An import lends the
+worker the module map. One slot covers gathering the entire new
+subgraph, including all static dependencies. Only the renderer
+evaluates the result and resumes the promise.
 Queue storage and the copy waiting for delivery share the script
 budget. The raw response goes before its slot is released. Waiting
 for a slot and all redirects share a 30-second deadline. A pending
@@ -2020,9 +2029,17 @@ stopping a script cancel the current handoff immediately, even if
 the render lane is busy. The worker checks cancellation and script abort
 before each hop and on return. An outstanding service call keeps its
 slot until it returns. A cancelled handoff on a resumed page fails.
+An import returns its map even on failure. Delivery waits for the
+worker to release the map, with no lock taken by the window.
+Cancellation discards additions and retains spent attempts.
+The live session keeps a share of the transfer until delivery so a
+cancelled window task cannot free the graph. The worker hands its
+own share back to the render lane, including when it outlives the
+session. An invalid specifier refused before dispatch needs no
+worker or slot.
 
-The script queue and each click, keydown, edit, timer and Fetch task have a two-second
-deadline apiece. A pointer click posts the hit node's identity
+The script queue and each click, keydown, edit, timer, Fetch or import
+task have a two-second deadline apiece. A pointer click posts the hit node's identity
 and generation to the render thread on the same lane
 as relayout. Only one task runs on a page at once. The window polls
 for its answer. A changed document gets a fresh snapshot and layout.
@@ -2037,7 +2054,7 @@ A superseding key or press, wheel, paste, context action, cancelled
 gesture, navigation or tab switch cancels an outstanding click.
 Cancellation, termination or refusal to publish leaves the last
 layout in place and stops that session. The person can stop the
-load, click, keydown, timers or Fetch with Escape.
+load, click, keydown, timers, Fetch or import with Escape.
 
 On a scripted page, the document or a focused link can receive
 `keydown` for printable characters, arrows, PageUp, PageDown, Home,
@@ -2049,7 +2066,7 @@ there is no `keyup`. Only an explicit Shift chord sets `shiftKey`.
 The keyboard can send either Space chord as a literal space, which
 has the ordinary Space default.
 
-Up to 32 presses can wait on a running key, timer or Fetch reply,
+Up to 32 presses can wait on a running key, timer, Fetch or import reply,
 charged to the window. Overflow drops the newest key with a notice.
 The window checks the original target and focus before dispatching
 each waiting press or doing the default scroll. A cancelled key
@@ -2943,8 +2960,9 @@ Script sources count with pictures and fonts toward `PICTURE_SLOTS`.
 Each navigation worker asks for one at a time, at most four across
 the window. Each request has at most 4 MiB of response body. The
 window attempts at most 32 same-origin sources on a page, counting
-classics, module entries and static dependencies together, within a
-single 30-second deadline including slot waits and redirects. The graph
+classics, module entries and all imports together. The initial queue
+has one 30-second deadline and each later import has its own 30-second
+deadline, including slot waits and redirects. The graph
 also has td-js-web's own bounds on external text and edges. Stopping
 a navigation discards outstanding work and prevents execution.
 Script Fetch requests share those four slots with sources

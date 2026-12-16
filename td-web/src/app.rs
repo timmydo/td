@@ -7212,6 +7212,7 @@ fn run_window(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
     mod document_cookie;
+    mod imports;
     mod keys;
     mod modules;
     mod requests;

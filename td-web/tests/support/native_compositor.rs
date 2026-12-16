@@ -585,6 +585,7 @@ fn shopping_basket_shares_a_model_across_external_modules() {
     const MAIN: &str = "https://example.org/basket/main.js";
     const MODEL: &str = "https://example.org/basket/model.js";
     const TOTAL: &str = "https://example.org/basket/components/total.js";
+    const REWARDS: &str = "https://example.org/basket/components/rewards.js";
     let server = TempDir::new_in(Path::new("/dev/shm"), "td-basket-seat").unwrap();
     let mut compositor = Compositor::start(server.path(), Controls::default());
     let runtime = TempDir::new_in(Path::new("/dev/shm"), "td-basket").unwrap();
@@ -611,14 +612,26 @@ fn shopping_basket_shares_a_model_across_external_modules() {
                 "text/javascript",
                 include_bytes!("../fixtures/basket/components/total.js").to_vec(),
             ),
+            (
+                REWARDS,
+                "text/javascript",
+                include_bytes!("../fixtures/basket/components/rewards.js").to_vec(),
+            ),
         ],
     );
     let web = Web::launch(runtime.path(), &compositor.display(), HOME, true);
     let place = web.placement(&compositor);
     web.until(&[("loading", "none"), ("title", "0 pears / $0.00 - td-web")]);
-    for total in ["1 pear / $0.65", "2 pears / $1.30"] {
+    for total in [
+        "1 pear / $0.65",
+        "2 pears / $1.30 (10 points)",
+        "3 pears / $1.95 (20 points)",
+    ] {
         compositor.click(place.x + place.width / 2, place.y + 85);
         web.until(&[("title", &format!("{total} - td-web"))]);
+        if total.starts_with("1 pear") {
+            assert!(!service.asked().iter().any(|url| url == REWARDS));
+        }
         let text = web.text();
         assert!(
             text.contains(total) && text.contains("Add one pear"),
@@ -627,7 +640,7 @@ fn shopping_basket_shares_a_model_across_external_modules() {
     }
     let mut urls = service.asked();
     urls.sort();
-    assert_eq!(urls, [HOME, TOTAL, MAIN, MODEL]);
+    assert_eq!(urls, [HOME, REWARDS, TOTAL, MAIN, MODEL]);
     web.request(&["action", "close"]);
     assert!(web.finish(), "td-web did not close well");
     compositor.stop();

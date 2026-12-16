@@ -1826,14 +1826,14 @@ per-site processes' landing, and requires it.
 
 The developer-only integration (td-web/DESIGN.md, "Page scripts")
 runs the script queue, pointer clicks, public key presses and edits,
-timer tasks and Fetch replies with a provisional two-second deadline
+timer tasks, Fetch and import replies with a provisional two-second deadline
 each. Sessions use 50,000 fuel per slice. Until the slow-task UI and
 full scheduler land, the host stops the whole session on deadline or
 cancellation. It uses UTC and disables string compilation. Scripted
 pages run inline classics and modules. On HTTPS the navigation thread
 also gathers same-origin external scripts and static module dependencies
-before code runs. Dynamic imports reject. Browser Fetch admits
-same-origin public HTTPS GET.
+before code runs. Dynamic imports share its page-wide limit and
+module map. Browser Fetch admits same-origin public HTTPS GET.
 Kept pages freeze immediately while parked, pending the measured
 background throttle. The browser declines CSP before running code.
 

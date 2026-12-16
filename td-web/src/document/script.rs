@@ -5,7 +5,7 @@ use super::{
     Want,
 };
 use crate::cookies::script as cookie;
-use crate::subresource::request::Request;
+use crate::subresource::request::{Exchange, Request};
 use std::hash::{BuildHasher, RandomState};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -90,6 +90,8 @@ impl Host for Clock<'_> {
 pub type Live = BudgetShared<Mutex<Running>>;
 
 pub struct Running {
+    // The window must not free a module graph when it drops a request.
+    transfer: Option<BudgetShared<Exchange>>,
     grant: Grant,
     session: StoredSession,
     cookies: cookie::Document,
@@ -129,8 +131,11 @@ pub(super) fn prepare(
     let budget = page.child(SCRIPT).ok()?;
     let mut host = Clock::new(Instant::now(), stopped);
     let document = crate::blocking::page_text(url, &budget).ok()?;
-    let prepared =
+    let mut prepared =
         Session::prepare_module_graph(markup, &budget, &mut host, url.https, &document).ok()??;
+    if url.https && !prepared.has_external() {
+        prepared.enable_dynamic_import(crate::subresource::MAX_SOURCES);
+    }
     Some((prepared, grant.try_clone()?))
 }
 
@@ -165,10 +170,11 @@ pub(super) fn start(
     drop(host);
     let tree = snapshot(&mut session, page)?;
     let next = session.next_timer_ms();
-    let request = Request::take(&mut session)?;
+    let request = Request::take(&mut session, false)?;
     let live = BudgetShared::new(
         &budget,
         Mutex::new(Running {
+            transfer: request.as_ref().map(Request::retain).transpose().ok()?,
             grant,
             session,
             cookies,
@@ -227,7 +233,7 @@ pub enum Event {
     Change(NodeId),
     Reset(NodeId, BudgetShared<Tree>),
     Timer,
-    Fetch(Request),
+    Request(Request),
 }
 
 /// A task updates the window's copy of the next deadline even if
@@ -339,6 +345,7 @@ impl Task {
     fn execute(&self) -> Option<Update> {
         let mut live = self.live.lock().ok()?;
         let Running {
+            transfer,
             grant,
             session,
             cookies,
@@ -389,7 +396,7 @@ impl Task {
                     .ok()?;
                 Some(false)
             }
-            Event::Fetch(request) => request.deliver(session, storage, &mut host),
+            Event::Request(request) => request.deliver(session, storage, &mut host),
             Event::Timer => session
                 .run_due_timer(storage, &mut host)
                 .ok()
@@ -398,7 +405,10 @@ impl Task {
         drop(host);
         let next = session.next_timer_ms();
         let request = if self.take_request {
-            Request::take(session)?
+            let import_first = matches!(&self.event, Event::Request(r) if r.was_fetch());
+            let request = Request::take(session, import_first)?;
+            *transfer = request.as_ref().map(Request::retain).transpose().ok()?;
+            request
         } else {
             None
         };

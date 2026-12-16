@@ -997,6 +997,7 @@ pub enum Lane {
 pub enum Dropped {
     Document(Document),
     Session(script::Live),
+    Exchange(BudgetShared<crate::subresource::request::Exchange>),
     Storage(BudgetShared<script::storage::Backend>),
     Page(Page),
     /// A navigation's answer, with whatever it holds or is yet sent it.
@@ -1030,6 +1031,7 @@ fn lane(item: Lane, _: &Budget) {
     match item {
         Lane::Script(task) => task.run(),
         Lane::Drop(Dropped::Session(session)) => drop(session),
+        Lane::Drop(Dropped::Exchange(exchange)) => drop(exchange),
         Lane::Drop(Dropped::Storage(backend)) => backend.sweep(),
         Lane::Drop(Dropped::Document(document)) => drop(document),
         Lane::Drop(Dropped::Page(page)) => drop(page),

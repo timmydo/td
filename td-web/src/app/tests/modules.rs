@@ -63,6 +63,15 @@ fn missing_static_dependencies_and_dynamic_imports_do_not_execute() {
     app.script = true;
     app.open(PAGE);
     settle(&mut app);
+    wait(&mut app, |app| {
+        app.current.task.is_none()
+            && app
+                .current
+                .doc
+                .script
+                .as_ref()
+                .is_none_or(|s| s.request.is_none())
+    });
     let mut urls = table.urls();
     urls.sort();
     assert_eq!(
@@ -70,10 +79,11 @@ fn missing_static_dependencies_and_dynamic_imports_do_not_execute() {
         [
             PAGE,
             "https://example.org/external.js",
-            "https://example.org/missing.js"
+            "https://example.org/missing.js",
+            "https://example.org/other.js",
         ]
     );
-    assert_eq!(page_text(&app).trim(), ".ie!");
+    assert_eq!(page_text(&app).trim(), ".!ie");
 }
 
 #[test]
@@ -110,14 +120,16 @@ fn inline_module_on_http_has_no_fetch_grant() {
         <script type=module src='/main.js'></script>
         <script type=module>import 'https://example.org/lib.js';</script>
         <script type=module>
-        document.getElementById('x').textContent=typeof fetch;
+        const x=document.getElementById('x');
+        x.textContent=typeof fetch;
+        try {await import('https://example.org/lib.js')} catch {x.textContent+='-denied'}
     </script>"#;
     let table = Arc::new(Table::default().page(url, "text/html", markup));
     let mut app = app_over(table.clone());
     app.script = true;
     app.open(url);
     settle(&mut app);
-    assert_eq!(page_text(&app).trim(), "undefined");
+    assert_eq!(page_text(&app).trim(), "undefined-denied");
     assert_eq!(table.urls(), [url]);
 }
 

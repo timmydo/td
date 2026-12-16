@@ -1,13 +1,15 @@
-import { add } from "./model.js";
+import { add, pears } from "./model.js";
 import { describe } from "./components/total.js";
 
 const title = document.querySelector("title");
 const total = document.querySelector("#total");
-function render() {
-  title.textContent = total.textContent = describe();
+function render(rewards = "") {
+  title.textContent = total.textContent = describe() + rewards;
 }
-document.querySelector("button").addEventListener("click", () => {
+document.querySelector("button").addEventListener("click", async () => {
   add();
-  render();
+  if (pears < 2) return render();
+  const { points } = await import("./components/rewards.js");
+  render(" (" + points() + " points)");
 });
 render();

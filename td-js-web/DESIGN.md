@@ -87,6 +87,8 @@ The embedding takes the oldest pending import from the idle session
 and returns it in a later task. One opaque `ImportRequest` at a time
 owns the page's module map. The worker can extend it through the same
 `ModuleSource` checks, without access to the realm or live document.
+Before gathering, `ImportRequest::is_rejected` lets the embedding
+skip the worker for an already refused reference.
 Only new modules require parsing here. New and cached imports count
 against the same page request limit as static imports. Only misses
 can spend a fetch. A skipped or refused request rejects the promise.

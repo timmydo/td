@@ -1,4 +1,4 @@
-//! Gather parser-inserted scripts and their static imports on the navigation thread.
+//! Gather scripts on the navigation thread or a dynamic import worker.
 use super::{
     blocking, cookies, fetch, Ask, Blocking, Kind, Reference, Screen, Site, Slots, Tally, Url, TICK,
 };
@@ -8,11 +8,11 @@ use td_alloc::BudgetString;
 use td_charset::Encoding;
 use td_js_web::{
     script::{check_strict_response, ModuleSource},
-    Prepared,
+    ImportRequest, Prepared,
 };
 
 const WAIT: Duration = Duration::from_secs(30);
-const MAX_SOURCES: usize = 32;
+pub(crate) const MAX_SOURCES: usize = 32;
 const MAX_SOURCE: u64 = 4 << 20;
 // Each navigation has at most one script request in flight.
 const _: () = assert!(crate::app::MAX_WORKERS <= 4);
@@ -73,7 +73,8 @@ struct Loader<'a> {
     fetcher: &'a dyn fetch::Fetcher,
     cookies: &'a cookies::Cookies,
     site: &'a Site,
-    slots: &'a Slots,
+    // A dynamic import worker already holds one slot for its graph.
+    slots: Option<&'a Slots>,
     origin: &'a str,
     base: Option<&'a Url>,
     deadline: Instant,
@@ -96,8 +97,11 @@ impl Loader<'_> {
             if self.cancelled() {
                 return None;
             }
-            if let Some(slot) = self.slots.take_script() {
-                break slot;
+            let Some(slots) = self.slots else {
+                break None;
+            };
+            if let Some(slot) = slots.take_script() {
+                break Some(slot);
             }
             std::thread::sleep(TICK);
         };
@@ -221,7 +225,7 @@ pub(super) fn gather(
         fetcher: fetcher.as_ref(),
         cookies,
         site: &site,
-        slots,
+        slots: Some(slots),
         origin: page.origin(),
         base,
         deadline,
@@ -236,7 +240,11 @@ pub(super) fn gather(
             let Some(url) = resolve(base, reference) else {
                 continue;
             };
-            if loader.load(url, encoding, |_, body| prepared.supply(node, body)) == Some(false) {
+            if loader.load(url, encoding, |at, body| {
+                blocking::page_text(at, prepared.budget())
+                    .is_ok_and(|text| prepared.supply_at(node, body, &text))
+            }) == Some(false)
+            {
                 break;
             }
         }
@@ -244,4 +252,46 @@ pub(super) fn gather(
     // Prepared retains any termination. Session startup checks it before
     // execution so the renderer can still fall back to the original markup.
     let _ = prepared.gather_modules(&mut loader);
+    prepared.enable_dynamic_import(MAX_SOURCES.saturating_sub(loader.attempts));
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn import(
+    request: &mut ImportRequest,
+    page: &Url,
+    text: &str,
+    blocking: &Blocking,
+    tally: &Tally,
+    fetcher: &fetch::Shared,
+    cookies: &cookies::Shared,
+    deadline: Instant,
+    stopped: &AtomicBool,
+) -> Option<()> {
+    if !page.https {
+        return None;
+    }
+    let site = Site::of(page, request.budget()).ok()?;
+    let screen = Screen::subresource(blocking, Some(tally), Kind::Script, text, site.host());
+    let resolved;
+    let base = match request.base() {
+        None => Some(page),
+        Some(reference) => {
+            resolved = resolve(page, reference);
+            resolved.as_ref()
+        }
+    };
+    request
+        .gather(&mut Loader {
+            screen,
+            fetcher: fetcher.as_ref(),
+            cookies,
+            site: &site,
+            slots: None,
+            origin: page.origin(),
+            base,
+            deadline,
+            stopped,
+            attempts: 0,
+        })
+        .ok()
 }

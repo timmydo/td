@@ -56,7 +56,7 @@ impl super::Field {
 enum Origin {
     Click(Hit),
     Reset(NodeId),
-    // A timer, Fetch reply or keydown can finish after more input.
+    // A timer, worker reply or keydown can finish after more input.
     Background(Follow),
 }
 
@@ -311,6 +311,7 @@ impl App {
         };
         let event = if script.request.as_mut().is_some_and(|request| {
             request.ready(
+                &self.renderer,
                 doc.url.as_ref(),
                 &self.slots,
                 &self.fetcher,
@@ -321,7 +322,7 @@ impl App {
         }) {
             script.request.take().map(|request| {
                 self.redraw |= request.tally_changed(self.current.tally.as_ref());
-                Event::Fetch(request)
+                Event::Request(request)
             })
         } else {
             (wait == 0).then_some(Event::Timer)

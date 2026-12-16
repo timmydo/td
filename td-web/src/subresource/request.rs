@@ -1,33 +1,52 @@
-//! One Fetch handoff per displayed script session. Only the window
+//! One Fetch or import handoff per displayed script session. Only the window
 //! starts a worker. Only the render lane can deliver its answer.
 use super::{
-    blocking, cookies, fetch, fetch_thread, Ask, Blocking, BudgetShared, BudgetString, Kind,
-    Reference, Screen, Site, Slot, Slots, Tally, Url,
+    blocking, cookies, fetch, fetch_thread, scripts, Ask, Blocking, BudgetShared, BudgetString,
+    Kind, Reference, Screen, Site, Slot, Slots, Tally, Url,
 };
+use crate::document::{Dropped, Renderer};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, OnceLock,
+    Arc, Mutex, OnceLock,
 };
 use std::time::{Duration, Instant};
 use td_js::Host;
-use td_js_web::{FetchCredentials, FetchMethod, FetchReply, FetchRequest, Storage, StoredSession};
+use td_js_web::{
+    FetchCredentials, FetchMethod, FetchReply, FetchRequest, ImportRequest, Storage, StoredSession,
+};
 
 const WAIT: Duration = Duration::from_secs(30);
 const MAX_BODY: u64 = 4 << 20;
 
 pub struct Request {
     exchange: BudgetShared<Exchange>,
+    started: bool,
+    refused: bool,
     blocked_before_start: Option<usize>,
 }
 
-struct Exchange {
-    request: FetchRequest,
+pub(crate) struct Exchange {
+    request: Job,
     stopped: AtomicBool,
     deadline: Instant,
     answer: OnceLock<Option<Response>>,
 }
 
-struct Response {
+// One job per session, already behind the budgeted Exchange pointer.
+#[allow(clippy::large_enum_variant)]
+enum Job {
+    Fetch(FetchRequest),
+    // The worker borrows the module map. The render lane takes it back
+    // only after the worker has answered, including on cancellation.
+    Import(Mutex<Option<ImportRequest>>),
+}
+
+enum Response {
+    Import,
+    Fetch(Fetched),
+}
+
+struct Fetched {
     url: BudgetString,
     status: u16,
     body: BudgetString,
@@ -35,18 +54,27 @@ struct Response {
 }
 
 // Also answer a refused spawn or unwinding worker.
-struct Work(BudgetShared<Exchange>);
+struct Work {
+    exchange: Option<BudgetShared<Exchange>>,
+    renderer: Option<Renderer>,
+}
 
 impl Drop for Work {
     fn drop(&mut self) {
-        let _ = self.0.answer.set(None);
+        if let Some(exchange) = self.exchange.take() {
+            let _ = exchange.answer.set(None);
+            // A cancelled import can outlive the displayed session.
+            if let Some(renderer) = &self.renderer {
+                renderer.let_go(Dropped::Exchange(exchange));
+            }
+        }
     }
 }
 
 impl Exchange {
     fn gone(&self) -> bool {
         self.stopped.load(Ordering::SeqCst)
-            || self.request.ticket.cancelled()
+            || matches!(&self.request, Job::Fetch(r) if r.ticket.cancelled())
             || Instant::now() >= self.deadline
     }
 
@@ -59,7 +87,24 @@ impl Exchange {
         cookies: &cookies::Shared,
     ) -> Option<Response> {
         let doc = Url::parse(page).ok()?;
-        let req = &self.request;
+        let req = match &self.request {
+            Job::Import(request) => {
+                let mut request = request.try_lock().ok()?;
+                scripts::import(
+                    request.as_mut()?,
+                    &doc,
+                    page,
+                    blocking,
+                    tally,
+                    fetcher,
+                    cookies,
+                    self.deadline,
+                    &self.stopped,
+                )?;
+                return Some(Response::Import);
+            }
+            Job::Fetch(req) => req,
+        };
         let Reference::Fetch { url, .. } = td_url::resolve(&doc, req.reference.as_str()).ok()?
         else {
             return None;
@@ -99,21 +144,47 @@ impl Exchange {
             return None;
         }
         let text = std::str::from_utf8(&loaded.reply.body).ok()?;
-        Some(Response {
+        Some(Response::Fetch(Fetched {
             url: blocking::page_text(&loaded.url, budget).ok()?,
             status: loaded.reply.status,
             body: BudgetString::copy(budget, text.strip_prefix('\u{feff}').unwrap_or(text)).ok()?,
             redirected,
-        })
+        }))
     }
 }
 
 impl Request {
-    pub fn take(session: &mut StoredSession) -> Option<Option<Self>> {
-        let Some(request) = session.take_fetch() else {
+    // Keep a renderer-owned reference until delivery or session drop,
+    // even if the window cancels or fails to post the delivery task.
+    pub fn retain(&self) -> Result<BudgetShared<Exchange>, td_alloc::BudgetError> {
+        self.exchange.try_clone()
+    }
+
+    pub fn was_fetch(&self) -> bool {
+        matches!(self.exchange.request, Job::Fetch(_))
+    }
+
+    // Alternate when both queues are ready so neither can starve the other.
+    pub fn take(session: &mut StoredSession, import_first: bool) -> Option<Option<Self>> {
+        let mut request = None;
+        let mut refused = false;
+        for import in [import_first, !import_first] {
+            if import {
+                if let Some(r) = session.take_import().ok()? {
+                    refused = r.is_rejected();
+                    let budget = r.budget().try_clone().ok()?;
+                    request = Some((budget, Job::Import(Mutex::new(Some(r)))));
+                    break;
+                }
+            } else if let Some(r) = session.take_fetch() {
+                refused = r.method != FetchMethod::Get || r.body.is_some();
+                request = Some((r.reference.budget().try_clone().ok()?, Job::Fetch(r)));
+                break;
+            }
+        }
+        let Some((budget, request)) = request else {
             return Some(None);
         };
-        let budget = request.reference.budget().try_clone().ok()?;
         let exchange = BudgetShared::new(
             &budget,
             Exchange {
@@ -126,6 +197,8 @@ impl Request {
         .ok()?;
         Some(Some(Self {
             exchange,
+            started: false,
+            refused,
             blocked_before_start: None,
         }))
     }
@@ -140,8 +213,10 @@ impl Request {
             .is_some_and(|(before, now)| before != now.count())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn ready(
         &mut self,
+        renderer: &Renderer,
         page: Option<&Url>,
         slots: &Slots,
         fetcher: &fetch::Shared,
@@ -149,12 +224,14 @@ impl Request {
         tally: Option<&Tally>,
         cookies: &cookies::Shared,
     ) -> bool {
-        if self.exchange.answer.get().is_some() || self.exchange.gone() {
+        if self.exchange.answer.get().is_some() {
             return true;
         }
-        if self.blocked_before_start.is_none() {
-            let req = &self.exchange.request;
-            if req.method != FetchMethod::Get || req.body.is_some() {
+        if self.exchange.gone() {
+            return self.was_fetch() || !self.started;
+        }
+        if !self.started {
+            if self.refused {
                 // Let a ready timer run before another immediate failure.
                 let _ = self.exchange.answer.set(None);
                 return false;
@@ -163,8 +240,9 @@ impl Request {
                 return false;
             };
             self.blocked_before_start = tally.map(Tally::count);
+            self.started = true;
             if self
-                .spawn(page, slot, fetcher, blocking, tally, cookies)
+                .spawn(renderer, page, slot, fetcher, blocking, tally, cookies)
                 .is_none()
             {
                 let _ = self.exchange.answer.set(None);
@@ -173,8 +251,10 @@ impl Request {
         false
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn(
         &self,
+        renderer: &Renderer,
         page: Option<&Url>,
         slot: Slot,
         fetcher: &fetch::Shared,
@@ -182,21 +262,34 @@ impl Request {
         tally: Option<&Tally>,
         cookies: &cookies::Shared,
     ) -> Option<()> {
-        let budget = self.exchange.request.reference.budget();
+        let budget = self.exchange.budget();
         let page = blocking::page_text(page?, budget).ok()?;
         let fetcher = Arc::clone(fetcher);
         let blocking = blocking.try_clone().ok()?;
         let tally = tally?.try_clone().ok()?;
         let cookies = cookies.try_clone().ok()?;
-        let work = Work(self.exchange.try_clone().ok()?);
-        fetch_thread(budget, "td-web script fetch")
+        let work = Work {
+            exchange: Some(self.exchange.try_clone().ok()?),
+            renderer: if self.was_fetch() {
+                None
+            } else {
+                Some(renderer.try_clone().ok()?)
+            },
+        };
+        let name = if self.was_fetch() {
+            "td-web script fetch"
+        } else {
+            "td-web import"
+        };
+        fetch_thread(budget, name)
             .spawn(move || {
-                let response = work
-                    .0
-                    .fetch(page.as_str(), &fetcher, &blocking, &tally, &cookies);
+                let Some(exchange) = work.exchange.as_ref() else {
+                    return;
+                };
+                let response = exchange.fetch(page.as_str(), &fetcher, &blocking, &tally, &cookies);
                 // The raw body has gone. Only a budgeted copy can wait.
                 drop(slot);
-                let _ = work.0.answer.set(response.filter(|_| !work.0.gone()));
+                let _ = exchange.answer.set(response.filter(|_| !exchange.gone()));
             })
             .ok()?;
         Some(())
@@ -208,19 +301,32 @@ impl Request {
         storage: &mut Storage,
         host: &mut dyn Host,
     ) -> Option<bool> {
-        let reply = match self.exchange.answer.get() {
-            Some(Some(r)) if !self.exchange.stopped.load(Ordering::SeqCst) => {
-                FetchReply::Response {
-                    url: r.url.as_str(),
-                    status: r.status,
-                    body: r.body.as_str(),
-                    redirected: r.redirected,
+        let stopped = self.exchange.stopped.load(Ordering::SeqCst);
+        let answer = self.exchange.answer.get();
+        let req = match &self.exchange.request {
+            Job::Import(request) => {
+                let mut request = request.try_lock().ok()?.take()?;
+                if stopped || !matches!(answer, Some(Some(Response::Import))) {
+                    request.reject();
                 }
+                return session
+                    .deliver_import(storage, host, request)
+                    .ok()
+                    .map(|_| false);
             }
+            Job::Fetch(req) => req,
+        };
+        let reply = match answer {
+            Some(Some(Response::Fetch(r))) if !stopped => FetchReply::Response {
+                url: r.url.as_str(),
+                status: r.status,
+                body: r.body.as_str(),
+                redirected: r.redirected,
+            },
             _ => FetchReply::NetworkError,
         };
         session
-            .deliver_reply(storage, host, &self.exchange.request.ticket, reply)
+            .deliver_reply(storage, host, &req.ticket, reply)
             .ok()
             .map(|_| false)
     }
