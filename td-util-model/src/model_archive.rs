@@ -119,6 +119,50 @@ pub fn tar_options<'a>(
     result
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum NameError<'a> {
+    Empty,
+    Invalid(&'a str),
+    Memory,
+}
+/// Normalize Linux create operands before the caller opens the destination.
+/// The empty member represents the base directory itself.
+pub fn create_names<'a>(
+    admission: &impl Reservations,
+    paths: &[&'a str],
+    names: &mut Vec<Vec<u8>>,
+) -> Result<(), NameError<'a>> {
+    let start = names.len();
+    for &path in paths {
+        let result = if path.is_empty() {
+            Err(NameError::Empty)
+        } else if path.starts_with('/') || path.split('/').any(|p| p == "..") {
+            Err(NameError::Invalid(path))
+        } else {
+            append_name(admission, path, names).map_err(|_| NameError::Memory)
+        };
+        if let Err(e) = result {
+            names.truncate(start);
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+fn append_name(
+    a: &impl Reservations,
+    path: &str,
+    names: &mut Vec<Vec<u8>>,
+) -> Result<(), crate::allocation::Error> {
+    let mut name = Vec::new();
+    for part in path.split('/').filter(|p| !matches!(*p, "" | ".")) {
+        if !name.is_empty() {
+            push_in(a, &mut name, b'/')?;
+        }
+        crate::allocation::extend_from_slice_in(a, &mut name, part.as_bytes())?;
+    }
+    push_in(a, names, name)
+}
+
 const TRAILER: &[u8] = b"TRAILER!!!";
 /// One member as the archive describes it.
 pub struct Member<'a> {
@@ -238,6 +282,32 @@ pub fn target(name: &[u8]) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn create_operands_normalize_only_relative_components() {
+        use crate::allocation::Alloc;
+        let run = |a: &Alloc| {
+            let mut names = vec![b"keep".to_vec()];
+            let r = create_names(a, &["./", "a//./b/", ".../.x"], &mut names);
+            if r.is_err() {
+                assert_eq!(r, Err(NameError::Memory));
+                assert_eq!(names, [b"keep".to_vec()]);
+            } else {
+                assert_eq!(names, [b"keep".as_slice(), b"", b"a/b", b".../.x"]);
+            }
+            r
+        };
+        assert!(matches!(
+            (0..32).position(|n| run(&Alloc::new(n)).is_ok()),
+            Some(1..)
+        ));
+        let a = Alloc::UNLIMITED;
+        assert_eq!(run(&a), Ok(()));
+        for bad in ["/a", "a/../b", "..", "//", ""] {
+            let mut names = vec![b"prefix".to_vec()];
+            assert!(create_names(&a, &["ok", bad], &mut names).is_err());
+            assert_eq!(names, [b"prefix".to_vec()]);
+        }
+    }
     #[test]
     fn tar_flags_end_at_a_value_and_fail_atomically() {
         let run = |a: &crate::allocation::Alloc| {

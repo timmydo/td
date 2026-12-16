@@ -7,7 +7,7 @@ use std::io::{self, BufReader, BufWriter, Cursor, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 const MAX_ENTRY_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_GZIP_BYTES: usize = 1024 * 1024 * 1024;
@@ -193,10 +193,24 @@ fn create(
     if paths.is_empty() {
         return Err("refusing to create an empty archive: name a PATH; see tar --help".to_string());
     }
-    let names = paths
-        .iter()
-        .map(|path| member_name(path))
-        .collect::<Result<Vec<_>, _>>()?;
+    use crate::model_archive::{create_names, NameError};
+    let admission = crate::allocation::Alloc::UNLIMITED;
+    let mut names = Vec::new();
+    match create_names(&admission, paths, &mut names) {
+        Ok(()) => {}
+        Err(NameError::Empty) => {
+            return Err("an empty PATH names nothing; use . for the directory".to_string())
+        }
+        Err(NameError::Invalid(path)) => {
+            return Err(format!(
+                "{path}: a PATH must be relative and may not hold .."
+            ))
+        }
+        Err(NameError::Memory) => {
+            crate::emit_err("tar: out of memory\n");
+            return Ok(2);
+        }
+    }
     let base = Path::new(directory.unwrap_or("."));
     if !base.is_dir() {
         return Err(format!("not a directory: {}", base.display()));
@@ -210,7 +224,7 @@ fn create(
             .as_fd()
             .try_clone_to_owned()
             .map_err(io_error)?;
-        return pack_archive(&File::from(fd), None, gzip, base, &names);
+        return pack_archive(&File::from(fd), None, gzip, base, names);
     }
 
     // Open without truncation: this both checks write access and pins the
@@ -228,7 +242,7 @@ fn create(
         .map_err(io_error)?;
     if let (Some(file), Some(meta)) = (old.as_ref(), previous.as_ref()) {
         if !meta.is_file() {
-            return pack_archive(file, None, gzip, base, &names);
+            return pack_archive(file, None, gzip, base, names);
         }
         if meta.nlink() != 1 || td_fs::has_attributes(file).map_err(io_error)? {
             return Err(
@@ -275,7 +289,7 @@ fn create(
         name,
         if previous.is_some() { 0o600 } else { 0o666 },
         |staged| {
-            status = pack_archive(staged, previous.as_ref(), gzip, base, &names)
+            status = pack_archive(staged, previous.as_ref(), gzip, base, names)
                 .map_err(io::Error::other)?;
             if let Some(meta) = &previous {
                 let new = staged.metadata()?;
@@ -316,7 +330,7 @@ fn pack_archive(
     previous: Option<&Metadata>,
     gzip: bool,
     base: &Path,
-    names: &[Vec<u8>],
+    names: Vec<Vec<u8>>,
 ) -> Result<u8, String> {
     let written = |e: io::Error| format!("write archive: {e}");
     let meta = output.metadata().map_err(written)?;
@@ -350,32 +364,6 @@ fn pack_archive(
         output.flush().map_err(written)?;
     }
     Ok(u8::from(packer.changed))
-}
-
-/// The member name an operand stands for: its parts joined by `/`, with `.`
-/// parts dropped, so `.` itself is the empty name of `-C`'s directory.
-fn member_name(path: &str) -> Result<Vec<u8>, String> {
-    if path.is_empty() {
-        return Err("an empty PATH names nothing; use . for the directory".to_string());
-    }
-    let mut name = Vec::new();
-    for part in Path::new(path).components() {
-        match part {
-            Component::Normal(part) => {
-                if !name.is_empty() {
-                    name.push(b'/');
-                }
-                name.extend_from_slice(part.as_bytes());
-            }
-            Component::CurDir => {}
-            _ => {
-                return Err(format!(
-                    "{path}: a PATH must be relative and may not hold .."
-                ))
-            }
-        }
-    }
-    Ok(name)
 }
 
 /// Refuses a PATH whose directories, below `-C`'s, include a symlink: the
@@ -412,15 +400,15 @@ impl Packer {
         &mut self,
         out: &mut W,
         base: &Path,
-        names: &[Vec<u8>],
+        names: Vec<Vec<u8>>,
     ) -> Result<(), String> {
         for name in names {
             let path = if name.is_empty() {
                 base.to_path_buf()
             } else {
-                base.join(OsStr::from_bytes(name))
+                base.join(OsStr::from_bytes(&name))
             };
-            self.walk(out, path, name.clone())?;
+            self.walk(out, path, name)?;
         }
         tar_write::finish(out).map_err(|e| format!("write archive: {e}"))
     }

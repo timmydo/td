@@ -4085,9 +4085,9 @@ td-util/src/sleep.rs	allocating-conversion	1
 td-util/src/sleep.rs	allocation-macro	3
 td-util/src/sleep.rs	unchecked-growth-or-clone	1
 td-util/src/tar.rs	allocating-constructor	1
-td-util/src/tar.rs	allocating-conversion	13
+td-util/src/tar.rs	allocating-conversion	12
 td-util/src/tar.rs	allocation-macro	29
-td-util/src/tar.rs	unchecked-growth-or-clone	12
+td-util/src/tar.rs	unchecked-growth-or-clone	9
 td-util/src/uname.rs	allocating-conversion	5
 td-util/src/uname.rs	allocation-macro	7
 td-util/src/uname.rs	unchecked-growth-or-clone	2
