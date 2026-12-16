@@ -1,6 +1,6 @@
 //! Optional services for the current desktop account.
 mod setup;
-use crate::worker::{Action, State, Summary};
+use crate::worker::{Action, Link, State, Summary};
 use crate::Section;
 use std::process::Command;
 use std::sync::OnceLock;
@@ -244,7 +244,15 @@ impl Services {
             None => ("Unavailable", WARNING),
             Some(s) => match s.state {
                 State::Enabled => ("Enabled", SELECTED),
-                State::Running => ("Running", SUCCESS),
+                State::Running => match s.health.map(|h| h.link) {
+                    Some(Link::Busy) => ("Busy", SUCCESS),
+                    Some(Link::Idle) => ("Idle", SUCCESS),
+                    Some(Link::Connecting) => ("Connecting", SELECTED),
+                    Some(Link::Stale) => ("Stale", WARNING),
+                    Some(Link::Offline) => ("Offline", WARNING),
+                    Some(Link::Unavailable) => ("Running", WARNING),
+                    None => ("Running", SUCCESS),
+                },
                 State::Preparing => ("Preparing", SELECTED),
                 State::Draining => ("Draining", WARNING),
                 State::Disabled if s.count() != 0 => ("Interrupted", WARNING),
@@ -276,6 +284,9 @@ impl Services {
                     "Waiting for assigned jobs to finish.",
                     "No new slots will be offered.",
                 ),
+                State::Running if s.health.is_some_and(|h| h.link == Link::Unavailable) => {
+                    ("Diagnostics unavailable.", "Check local worker status.")
+                }
                 State::Running => (
                     "Starts at boot. Works on battery.",
                     "Disabling lets assigned jobs finish.",
@@ -530,10 +541,57 @@ impl Section for Services {
             badge,
             GlyphStyle::medium(if bg == CHROME { INK } else { PAPER }, bg),
         );
-        line(0, 3, "Run forge checks on this computer.", body);
-        let (first, second) = self.detail();
-        line(0, 6, first, body);
-        line(0, 7, second, accent);
+        let stats = self
+            .summary
+            .filter(|s| matches!(s.state, State::Running | State::Draining) && self.form.is_none())
+            .and_then(|s| s.health.map(|h| (s.slots, h)))
+            .filter(|(_, h)| h.link != Link::Unavailable);
+        if let Some((slots, h)) = stats {
+            let mut buf = [0; 96];
+            let mut info = |row, args: std::fmt::Arguments<'_>, style| {
+                if let Ok(text) = td_alloc::format_into(&mut buf, args) {
+                    line(0, row, text, style);
+                }
+            };
+            match h.contact {
+                Some(age) => info(3, format_args!("Last scheduler contact {age} ago"), body),
+                None => info(3, format_args!("No scheduler contact yet"), body),
+            }
+            let unit = if slots == 1 { "slot" } else { "slots" };
+            info(
+                4,
+                format_args!(
+                    "{slots} {unit}   {} busy   {} idle   {} blocked",
+                    h.active, h.idle, h.blocked
+                ),
+                accent,
+            );
+            info(
+                6,
+                format_args!("{} done, {} failed in {}", h.completed, h.failed, h.uptime),
+                body,
+            );
+            if let Some((reason, age)) = h.issue {
+                info(
+                    7,
+                    format_args!("Last issue was {reason}, {age} ago"),
+                    GlyphStyle::medium(WARNING, PAPER),
+                );
+            } else if self.summary.is_some_and(|s| s.state == State::Draining) {
+                line(0, 7, "Waiting for assigned jobs to finish.", accent);
+            } else {
+                info(
+                    7,
+                    format_args!("Disabling lets assigned jobs finish."),
+                    accent,
+                );
+            }
+        } else {
+            line(0, 3, "Run forge checks on this computer.", body);
+            let (first, second) = self.detail();
+            line(0, 6, first, body);
+            line(0, 7, second, accent);
+        }
         if self.failure_visible() {
             line(
                 0,
@@ -545,7 +603,7 @@ impl Section for Services {
         let mut buf = [0; 80];
         if let Some(s) = self.summary {
             let count = s.count();
-            if s.slots > 0 {
+            if stats.is_none() && s.slots > 0 {
                 let slots = if s.slots == 1 { "slot" } else { "slots" };
                 if let Ok(text) = td_alloc::format_into(
                     &mut buf,
@@ -790,6 +848,106 @@ mod tests {
         finish(&mut page);
         assert_eq!(page.caption().0, "Draining");
         assert!(page.action().is_none());
+    }
+
+    #[test]
+    fn running_builder_reports_health_and_keeps_disable_available() {
+        for surface in [surface(368, 312, 1), surface(1600, 1200, 2)] {
+            let mut app = Settings {
+                surface,
+                page: Services::new(fixture),
+                dirty: true,
+            };
+            app.input(Input::Focus(true), &mut Selection);
+            for (record, expected) in [
+                (
+                    "busy 4 1 1 0 12 2 90 check 32",
+                    &[
+                        "Busy",
+                        "Last scheduler contact 4s ago",
+                        "2 slots   1 busy   1 idle   0 blocked",
+                        "12 done, 2 failed in 1m",
+                        "Last issue was check, 32s ago",
+                    ][..],
+                ),
+                (
+                    "stale 75 0 0 0 1 0 85 none -",
+                    &["Stale", "Last scheduler contact 1m ago"],
+                ),
+                (
+                    "offline - 0 0 1 0 0 5 transport 4",
+                    &[
+                        "Offline",
+                        "No scheduler contact yet",
+                        "1 blocked",
+                        "connection, 4s ago",
+                    ],
+                ),
+                (
+                    "unavailable - 0 0 0 0 0 0 none -",
+                    &["Running", "Diagnostics unavailable"],
+                ),
+            ] {
+                let s = Summary::diagnostics(&format!("running 2\nhealth {record}\n")).unwrap();
+                app.page.receive(Some((s, true)), 0);
+                let drawn = frame(&mut app);
+                for field in expected {
+                    assert!(drawn.contains(field), "{field} in {drawn}");
+                }
+                assert!(drawn.contains("Disable builder"));
+            }
+        }
+    }
+
+    #[test]
+    fn draining_builder_keeps_live_job_diagnostics() {
+        let mut app = Settings {
+            surface: surface(368, 312, 1),
+            page: Services::new(fixture),
+            dirty: true,
+        };
+        app.input(Input::Focus(true), &mut Selection);
+        let s = Summary::diagnostics(
+            "draining 2\nslot 1 unknown\nhealth busy 20 1 0 0 5 1 90 check 44\n",
+        )
+        .unwrap();
+        app.page.receive(Some((s, true)), 0);
+        let drawn = frame(&mut app);
+        for field in [
+            "Draining",
+            "Last scheduler contact 20s ago",
+            "2 slots   1 busy   0 idle   0 blocked",
+            "5 done, 1 failed in 1m",
+            "Last issue was check, 44s ago",
+        ] {
+            assert!(drawn.contains(field), "{field} in {drawn}");
+        }
+        assert!(app.page.action().is_none());
+    }
+
+    #[test]
+    fn malformed_worker_health_cannot_arm_an_action() {
+        for record in [
+            "idle - 0 2 0 0 0 0 none -",
+            "idle 60 0 1 0 0 0 90 none -",
+            "busy 16 1 1 0 0 0 90 none -",
+            "busy 9 1 0 0 0 0 5 none -",
+            "busy 0 1 2 0 0 0 6 none -",
+            "busy 0 1 0 0 1 3 6 none -",
+            "offline 2 0 0 0 0 0 6 arbitrary 0",
+            "offline 0 0 0 0 0 0 6 none - extra",
+        ] {
+            assert!(
+                Summary::diagnostics(&format!("running 2\nhealth {record}\n")).is_none(),
+                "{record}"
+            );
+        }
+        assert!(
+            Summary::diagnostics("disabled 2\nhealth offline - 0 0 0 0 0 0 none -\n")
+                .unwrap()
+                .action()
+                == Some(Action::Enable)
+        );
     }
 
     #[test]

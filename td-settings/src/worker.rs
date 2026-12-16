@@ -1,4 +1,6 @@
 //! The worker owns its settings. This adapter never handles profile contents.
+mod health;
+pub(crate) use health::{Health, Link};
 use std::io::{self, Read};
 use std::process::{Command, Stdio};
 
@@ -14,6 +16,7 @@ pub(super) enum State {
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub(super) struct Summary {
     pub state: State,
+    pub health: Option<Health>,
     pub slots: usize,
     pub jobs: [Option<[u8; 12]>; 16],
 }
@@ -58,7 +61,12 @@ impl Summary {
             }
             *item = Some(short);
         }
-        Some(Self { state, slots, jobs })
+        Some(Self {
+            state,
+            slots,
+            jobs,
+            health: None,
+        })
     }
 
     pub fn unconfigured(&self) -> bool {
@@ -80,7 +88,7 @@ impl Summary {
 
 fn command(action: Option<Action>) -> Command {
     let op = match action {
-        None => "summary",
+        None => "diagnostics",
         Some(Action::Enable) => "enable",
         Some(Action::Disable) => "disable",
     };
@@ -109,7 +117,7 @@ pub(super) fn update(action: Option<Action>) -> Option<(Summary, bool)> {
         .ok()
         .filter(|n| *n < buf.len())?;
     let text = std::str::from_utf8(buf.get(..n)?).ok()?;
-    Some((Summary::parse(text)?, ok))
+    Some((Summary::diagnostics(text)?, ok))
 }
 
 // Only the preconfigured SSH aliases may select transport identities.
@@ -218,7 +226,7 @@ mod tests {
     #[test]
     fn fixed_path_and_operations_only() {
         for (op, literal) in [
-            (None, "summary"),
+            (None, "diagnostics"),
             (Some(Action::Enable), "enable"),
             (Some(Action::Disable), "disable"),
         ] {

@@ -1152,6 +1152,47 @@ slot and job locally. Other slots stay available. A disconnect before
 an offer reaches the worker can still leave an outstanding attempt on
 the forge. The job log remains authoritative.
 
+### Local worker diagnostics
+
+`worker summary` reports the enrollment state, configured capacity and
+assignment markers. `worker diagnostics` prints that same response with
+one extra line. Use only complete, successful responses. The combined
+ASCII output is under 2048 bytes, LF terminated, with decimal counts.
+
+```text
+health STATE AGE ACTIVE IDLE BLOCKED COMPLETED FAILED UPTIME ERROR ERROR_AGE
+```
+
+Each `worker serve` starts with empty in-memory counters. `AGE` measures
+whole monotonic seconds since any slot last answered an idle heartbeat,
+validated a job header or received a matching receipt. A dash means no
+contact yet. The supervisor counts slots with an offer in progress as
+active. Idle slots must have answered a heartbeat in the last 15 seconds.
+Fatal and previously interrupted slots are blocked. Other slots can be
+starting, reconnecting, stale or drained. All counts are local. The
+forge owns admission and scheduling.
+
+Choose `busy` if any slot has an offer, then `idle` if any slot is
+fresh, then `stale` if an idle heartbeat aged out, then `connecting`
+if a slot awaits initial contact, otherwise `offline`. A slow job can
+be busy without a recent heartbeat. `COMPLETED` counts both verdicts
+after a matching receipt, successful transport exit and marker removal.
+`FAILED` counts the subset with a failing verdict. `UPTIME` is the
+number of whole monotonic seconds in this run. `ERROR` is the latest
+issue in any slot, with age in seconds. Use `none -` for no issue.
+See [the operator guide](OPERATOR.md#local-worker-diagnostics) for the
+fixed categories.
+
+While supervising, answer one bounded, read-only response per accepted
+Unix stream at `health.sock` inside the private enrollment directory.
+Send only the health line. Block on accept and never wait on a client.
+Hold the supervisor lock while binding and retiring the name. A killed
+worker can leave an unconnected socket entry, never historical counters.
+When the local endpoint fails validation or misses the 750 ms deadline,
+report `unavailable` and keep assignments and enrollment visible. Outside
+supervision use `offline` without a query. Neither case reports counters
+from a previous run. Diagnostics failure leaves job handling independent.
+
 ### Shared ready reports
 
 Use a uniform pool for a ready suite. Bind each authenticated

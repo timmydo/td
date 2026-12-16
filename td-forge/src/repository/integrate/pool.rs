@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime};
 use td_db_client::wire::Ready;
 
 const SLOTS: u64 = 16;
-const FRESH: Duration = Duration::from_secs(15);
+pub(super) const FRESH: Duration = Duration::from_secs(15);
 
 fn marker(
     root: &File,

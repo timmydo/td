@@ -1,6 +1,8 @@
 //! Optional per-user supervisor for the existing outbound ready protocol.
 use super::*;
+pub(super) mod health;
 mod setup;
+use health::Event;
 const SAVED: &str = "./configured";
 use std::fs::{self, TryLockError};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -50,6 +52,7 @@ fn enabled() -> io::Result<bool> {
 impl Mode {
     pub(super) fn started(self) -> io::Result<()> {
         if let Self::Slot(slot) = self {
+            self.event(Event::Offer);
             if let Err(error) = td_fs::replace(marker(slot, &mut [0; 32])?, b"unknown", 0o600) {
                 // Without a durable fence, withdraw the entire enrollment.
                 let _ = remove(Path::new(PROFILE));
@@ -65,6 +68,7 @@ impl Mode {
 
     pub(super) fn assigned(self, id: Id) -> io::Result<()> {
         if let Self::Slot(slot) = self {
+            self.event(Event::Contact);
             let mut buf = [0; 64];
             let id = format_into(&mut buf, format_args!("{id}")).map_err(|_| invalid())?;
             td_fs::replace(marker(slot, &mut [0; 32])?, id.as_bytes(), 0o600)?;
@@ -72,9 +76,10 @@ impl Mode {
         Ok(())
     }
 
-    pub(super) fn confirmed(self) -> io::Result<()> {
+    pub(super) fn confirmed(self, failed: bool) -> io::Result<()> {
         if let Self::Slot(slot) = self {
             remove(marker(slot, &mut [0; 32])?)?;
+            self.event(Event::Confirmed(failed));
         }
         Ok(())
     }
@@ -101,6 +106,14 @@ fn parse(data: &[u8]) -> Result<(u8, &str), Failure> {
         .split_once('\n')
         .ok_or(Failure::Usage)?;
     Ok((slot_number(count)?, profile))
+}
+
+fn configured_slots() -> Result<u8, Failure> {
+    match td_fs::read_bounded_real_file(Path::new(SAVED), "worker configuration", MAX as u64) {
+        Ok(data) => Ok(parse(&data)?.0),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn work(profile: &str, mode: Mode) -> Result<(), Failure> {
@@ -150,15 +163,27 @@ fn supervise() -> Result<(), Failure> {
             other => other?,
         };
     let (count, profile) = parse(&bytes)?;
+    // An unavailable diagnostics socket must never withdraw capacity.
+    let _health = health::start(count).ok();
     thread::scope(|scope| -> io::Result<()> {
         for slot in 1..=count {
             thread::Builder::new().spawn_scoped(scope, move || {
+                let mode = Mode::Slot(slot);
                 let result = match pending(slot) {
-                    Ok(None) => work(profile, Mode::Slot(slot)),
-                    Ok(Some(_)) => return,
+                    Ok(None) => work(profile, mode),
+                    Ok(Some(_)) => {
+                        mode.event(Event::Blocked("interrupted"));
+                        return;
+                    }
                     Err(e) => Err(e.into()),
                 };
                 if let Err(error) = result {
+                    let issue = match &error {
+                        Failure::CheckTransport(_) | Failure::CheckDelivered(_, _) => "assignment",
+                        Failure::Io(e) if e.kind() == io::ErrorKind::InvalidData => "protocol",
+                        _ => "local",
+                    };
+                    mode.event(Event::Blocked(issue));
                     let reason = match error {
                         Failure::Io(e) => e.kind(),
                         Failure::Usage => io::ErrorKind::InvalidInput,
@@ -168,6 +193,8 @@ fn supervise() -> Result<(), Failure> {
                         io::stderr().lock(),
                         "td-forge: slot {slot} stopped ({reason}), inspect assignments"
                     );
+                } else {
+                    mode.event(Event::Exit);
                 }
             })?;
         }
@@ -362,13 +389,17 @@ pub(crate) fn run(op: &str, mut args: impl Iterator<Item = OsString>) -> Result<
     }
     let request = (op, args.next(), args.next(), args.next());
     match &request {
-        ("status" | "summary" | "disable", None, None, None) => {
+        ("status" | "summary" | "diagnostics" | "disable", None, None, None) => {
             match td_fs::check_private_dir(state) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     if op == "status" {
                         writeln!(io::stdout().lock(), "disabled")?;
-                    } else if op == "summary" {
-                        writeln!(io::stdout().lock(), "disabled 0")?;
+                    } else if matches!(op, "summary" | "diagnostics") {
+                        let mut out = io::stdout().lock();
+                        writeln!(out, "disabled 0")?;
+                        if op == "diagnostics" {
+                            health::print(&mut out, "disabled", 0, true)?;
+                        }
                     }
                     return Ok(());
                 }
@@ -388,7 +419,7 @@ pub(crate) fn run(op: &str, mut args: impl Iterator<Item = OsString>) -> Result<
             }
             Ok(())
         }
-        ("status" | "summary", None, None, None) => {
+        ("status" | "summary" | "diagnostics", None, None, None) => {
             let busy = active(&dir)?;
             let mut out = io::stdout().lock();
             let state = match (enabled.try_exists()?, busy) {
@@ -403,16 +434,9 @@ pub(crate) fn run(op: &str, mut args: impl Iterator<Item = OsString>) -> Result<
                 (false, true) => "draining",
                 (false, false) => "disabled",
             };
-            if op == "summary" {
-                let slots = match td_fs::read_bounded_real_file(
-                    Path::new(SAVED),
-                    "worker configuration",
-                    MAX as u64,
-                ) {
-                    Ok(data) => parse(&data)?.0,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
-                    Err(e) => return Err(e.into()),
-                };
+            let mut slots = 0;
+            if op != "status" {
+                slots = configured_slots()?;
                 writeln!(out, "{state} {slots}")?;
             } else {
                 writeln!(out, "{state}")?;
@@ -424,6 +448,15 @@ pub(crate) fn run(op: &str, mut args: impl Iterator<Item = OsString>) -> Result<
                         "slot {slot} {}",
                         std::str::from_utf8(&id).map_err(|_| invalid())?
                     )?;
+                }
+            }
+            if op == "diagnostics" {
+                health::print(&mut out, state, slots, true)?;
+            } else if op == "status" && matches!(state, "running" | "draining") {
+                // The operator still needs interrupted IDs if the saved profile broke.
+                match configured_slots() {
+                    Ok(count) => health::print(&mut out, state, count, false)?,
+                    Err(_) => writeln!(out, "worker diagnostics unavailable")?,
                 }
             }
             Ok(())

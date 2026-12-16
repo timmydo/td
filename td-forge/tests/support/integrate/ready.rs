@@ -932,6 +932,19 @@ fn managed(f: &Fixture, op: &str) -> Command {
     cmd
 }
 
+fn health(f: &Fixture) -> String {
+    let out = managed(f, "diagnostics").output().unwrap();
+    assert!(out.status.success() && out.stdout.len() < 2048);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.ends_with('\n'));
+    text.lines()
+        .last()
+        .unwrap()
+        .strip_prefix("health ")
+        .unwrap()
+        .to_owned()
+}
+
 fn expect_off(mut service: schedule::Service) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while service.0.try_wait().unwrap().is_none() {
@@ -979,10 +992,12 @@ fn managed_worker_enrollment_drain_and_interrupted_restart() {
     let serve = || schedule::Service(cmd("serve").spawn().unwrap());
     expect_off(serve());
     assert_eq!(cmd("summary").output().unwrap().stdout, b"disabled 0\n");
+    assert_eq!(health(&f), "offline - 0 0 0 0 0 0 none -");
     assert!(!cmd("enable").output().unwrap().status.success());
     for op in [
         "setup",
         "summary",
+        "diagnostics",
         "enable",
         "status",
         "disable",
@@ -1042,15 +1057,28 @@ fn managed_worker_enrollment_drain_and_interrupted_restart() {
     f.run(&["set-builder", "repo", "laptop", "0", "10", "2"]);
     let worker = serve();
     wait_for(|| f.run(&["builder-status", "repo"]).contains("laptop 2 0"));
-    assert_eq!(status(), "running\n");
+    wait_for(|| {
+        let line = health(&f);
+        line.starts_with("idle ") && line.contains(" 0 2 0 0 0 ")
+    });
+    assert!(status().starts_with(
+        "running\nworker idle, 0 active, 2 idle, 0 blocked, 2 configured\nlast scheduler contact "
+    ));
+    assert_eq!(cmd("summary").output().unwrap().stdout, b"running 2\n");
     assert!(cmd("disable").status().unwrap().success());
     wait_for(|| status() == "disabled\n");
     assert_eq!(cmd("summary").output().unwrap().stdout, b"disabled 2\n");
+    assert_eq!(health(&f), "offline - 0 0 0 0 0 0 none -");
     expect_off(worker);
     expect_off(serve());
+    // A diagnostics setup failure must not withdraw any slots.
+    fs::write(state.join("health.sock"), b"occupied").unwrap();
     assert!(cmd("enable").status().unwrap().success());
     let worker = serve();
     wait_for(|| f.run(&["builder-status", "repo"]).contains("laptop 2 0"));
+    assert_eq!(health(&f), "unavailable - 0 0 0 0 0 0 none -");
+    assert_eq!(fs::read(state.join("health.sock")).unwrap(), b"occupied");
+    fs::remove_file(state.join("health.sock")).unwrap();
     assert!(cmd("disable").status().unwrap().success());
     wait_for(|| status() == "disabled\n");
     expect_off(worker);
@@ -1077,7 +1105,10 @@ fn managed_worker_enrollment_drain_and_interrupted_restart() {
     assert!(enable(&f, &paths, "1").status.success());
     fs::write(state.join("slot-1"), b"unknown").unwrap();
     let worker = serve();
-    wait_for(|| status() == "running\nslot 1 unknown\n");
+    wait_for(|| health(&f).contains(" interrupted "));
+    assert!(status().starts_with(
+        "running\nslot 1 unknown\nworker offline, 0 active, 0 idle, 1 blocked, 1 configured\n"
+    ));
     assert!(cmd("disable").status().unwrap().success());
     wait_for(|| status() == "disabled\nslot 1 unknown\n");
     expect_off(worker);
@@ -1091,15 +1122,17 @@ fn managed_worker_enrollment_drain_and_interrupted_restart() {
     docs(&f, true);
     assert!(enroll(&paths).status.success());
     let worker = serve();
-    wait_for(|| status().split_whitespace().last().unwrap().len() == 64);
-    let before = status();
+    let summary = || String::from_utf8(cmd("summary").output().unwrap().stdout).unwrap();
+    wait_for(|| summary().split_whitespace().last().unwrap().len() == 64);
+    let before = summary();
     drop(worker);
     let _worker = serve();
     wait_for(|| f.run(&["builder-status", "repo"]).contains("laptop 1 0"));
-    assert_eq!(status(), before);
+    wait_for(|| health(&f).contains(" interrupted "));
+    assert_eq!(summary(), before);
     assert!(cmd("disable").status().unwrap().success());
     wait_for(|| status().starts_with("disabled\n"));
-    let mut fields = before.split_whitespace().skip(2);
+    let mut fields = before.split_whitespace().skip(3);
     let slot = fields.next().unwrap();
     let job = fields.next().unwrap();
     assert_eq!(job.len(), 64);
@@ -1118,33 +1151,67 @@ fn managed_worker_enrollment_drain_and_interrupted_restart() {
     assert_eq!(status(), "disabled\n");
 }
 
+fn enrolled() -> (Fixture, TempDir) {
+    use std::os::unix::fs::PermissionsExt;
+    let (f, _) = start("sha1", "candidate");
+    let (guard, mut paths) = inputs(&f);
+    for path in [&paths[4], &paths[5]] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    mirror::bare(&f, "trusted", "sha1");
+    f.git(&[
+        "-C",
+        "trusted",
+        "remote",
+        "add",
+        "origin",
+        f.scratch.path().to_str().unwrap(),
+    ]);
+    paths[1] = f
+        .scratch
+        .join("trusted/objects")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    f.run(&["set-builder", "repo", "laptop", "0", "10", "1"]);
+    assert!(enable(&f, &paths, "1").status.success());
+
+    (f, guard)
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn managed_worker_counts_confirmed_jobs_only_in_this_session() {
+    let (f, _guard) = enrolled();
+    let worker = schedule::Service(managed(&f, "serve").spawn().unwrap());
+    let failed = docs(&f, false);
+    wait_for(|| {
+        let line = health(&f);
+        line.starts_with("idle ") && line.contains(" 0 1 0 1 1 ") && line.contains(" check ")
+    });
+    assert!(schedule::latest(&f, &format!("3:{failed}"))
+        .status(&f)
+        .starts_with("fail "));
+    let out = managed(&f, "status").output().unwrap();
+    assert!(String::from_utf8(out.stdout)
+        .unwrap()
+        .contains("1 completed, 1 failed in "));
+    drop(worker);
+    assert_eq!(health(&f), "offline - 0 0 0 0 0 0 none -");
+    let worker = schedule::Service(managed(&f, "serve").spawn().unwrap());
+    wait_for(|| {
+        let line = health(&f);
+        line.starts_with("idle ") && line.contains(" 0 1 0 0 0 ") && line.ends_with(" none -")
+    });
+    assert!(managed(&f, "disable").status().unwrap().success());
+    expect_off(worker);
+}
+
 #[test]
 #[ignore = "requires host Git"]
 fn managed_worker_drain_and_persistence_failure() {
-    use std::os::unix::fs::PermissionsExt;
     for fail in [false, true] {
-        let (f, _) = start("sha1", "candidate");
-        let (_guard, mut paths) = inputs(&f);
-        for path in [&paths[4], &paths[5]] {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        mirror::bare(&f, "trusted", "sha1");
-        f.git(&[
-            "-C",
-            "trusted",
-            "remote",
-            "add",
-            "origin",
-            f.scratch.path().to_str().unwrap(),
-        ]);
-        paths[1] = f
-            .scratch
-            .join("trusted/objects")
-            .to_str()
-            .unwrap()
-            .to_owned();
-        f.run(&["set-builder", "repo", "laptop", "0", "10", "1"]);
-        assert!(enable(&f, &paths, "1").status.success());
+        let (f, _guard) = enrolled();
         let _worker = schedule::Service(managed(&f, "serve").spawn().unwrap());
         wait_for(|| f.run(&["builder-status", "repo"]).contains("laptop 1 0"));
         let state = f.scratch.join(".td-forge-worker");
@@ -1161,8 +1228,10 @@ fn managed_worker_drain_and_persistence_failure() {
             fs::remove_dir(&slot).unwrap();
         } else {
             wait_for(|| fs::metadata(&slot).is_ok_and(|m| m.len() == 64));
+            assert!(health(&f).starts_with("busy "));
             assert!(managed(&f, "disable").status().unwrap().success());
             assert!(status().starts_with(b"draining\nslot 1 "));
+            assert!(health(&f).starts_with("busy "));
         }
         drop(lock);
         wait_for(|| status() == b"disabled\n");

@@ -1,5 +1,6 @@
 //! A trusted host offers one slot over an operator-authenticated stream.
 use super::*;
+use managed::health::Event;
 use std::process::{Command, Stdio};
 
 pub(super) const MAGIC: &[u8] = b"td-forge check 1\n";
@@ -183,6 +184,7 @@ fn exchange(
         }
         output.write_all(b"+")?;
         output.flush()?;
+        connection.mode.event(Event::Heartbeat);
     };
     let mut buf = [0; HEADER];
     let line = buf.get_mut(..n).ok_or_else(invalid)?;
@@ -231,6 +233,7 @@ fn exchange(
     if receipt != report {
         return Err(Failure::CheckTransport(id));
     }
+    connection.mode.event(Event::Contact);
     Ok(Some((id, report)))
 }
 
@@ -277,7 +280,7 @@ fn poll(
         });
     }
     if let Some((id, report)) = response {
-        connection.mode.confirmed()?;
+        connection.mode.confirmed(report.verdict == "fail")?;
         report
             .send(id, out)
             .map_err(|e| Failure::CheckDelivered(id, e))?;
@@ -414,6 +417,7 @@ pub(crate) fn worker(
             }
             match result {
                 Err(Failure::Io(e)) if connection.reconnect(&e) => {
+                    control.event(Event::Retry);
                     let backoff = connection.backoff;
                     writeln!(
                         io::stderr().lock(),

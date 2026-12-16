@@ -664,6 +664,32 @@ while disabled. If the header broke before giving a job ID, inspect
 all assignments to this machine and use the displayed `unknown`.
 Acknowledgment only clears the local marker. Re-enable explicitly.
 
+### Local worker diagnostics
+
+Open **Settings → Optional services** on a desktop builder or run
+`td-forge worker status` on the builder. While the worker runs,
+both show the last scheduler contact, active, idle and blocked slots,
+completed checks and failing verdicts over the current uptime. Counters
+reset on restart. A long check can go quiet until the receipt arrives.
+Idle slots with no heartbeat for over 15 seconds drop out of the idle
+count. If all idle slots are stale, check the connection and confirm
+capacity on the forge with `builder-status`.
+
+| Latest issue | What to check |
+| --- | --- |
+| `transport` | Idle connection lost. The slot retries with backoff. Check the SSH route and timeouts. |
+| `protocol` | The idle exchange failed validation. Check the SSH alias, service and suite. |
+| `local` | Check tools, directories, permissions and local service logs. |
+| `assignment` | The worker stopped during an offer. Reconcile the forge job log and local slot markers. |
+| `interrupted` | A marker from a previous run blocks this slot until reconciliation. |
+| `check` | The forge acknowledged a failing verdict. Inspect the check report. |
+
+The latest issue and its age stay visible after recovery. `unavailable`
+means the local diagnostics endpoint did not answer correctly. Checks
+can continue. Use [`worker diagnostics`](DESIGN.md#local-worker-diagnostics)
+for a bounded machine-readable snapshot. Reading local status never
+connects to the forge.
+
 ### Run an individual worker manually
 
 Start a worker from the prepared inputs.

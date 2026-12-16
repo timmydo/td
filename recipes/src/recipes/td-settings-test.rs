@@ -21,13 +21,13 @@ fn plan(admission: &Alloc) -> Result<(Vec<Step>, Vec<RecipeCheck>), allocation::
     for step in [
         Step::assert_static(&[SETTINGS, FORGE]),
         Step::run("{root}", &[SETTINGS, "--help"]),
-        Step::run("{root}", &[FORGE, "worker", "summary"]).env("HOME", "{root}"),
+        Step::run("{root}", &[FORGE, "worker", "diagnostics"]).env("HOME", "{root}"),
         Step::MkDir {
             path: "{out}".into(),
         },
         Step::WriteFile {
             path: "{out}/result".into(),
-            content: "PASS: static Settings and unconfigured worker summary\n".into(),
+            content: "PASS: static Settings and unconfigured worker diagnostics\n".into(),
             exec: false,
         },
     ] {
@@ -60,7 +60,7 @@ mod tests {
             matches!(steps.get(1), Some(Step::Run { argv, .. }) if argv == &[SETTINGS, "--help"])
         );
         assert!(
-            matches!(steps.get(2), Some(Step::Run { argv, .. }) if argv == &[FORGE, "worker", "summary"])
+            matches!(steps.get(2), Some(Step::Run { argv, .. }) if argv == &[FORGE, "worker", "diagnostics"])
         );
         assert!(matches!(
             steps.last(), Some(Step::WriteFile { path, .. }) if path == "{out}/result"

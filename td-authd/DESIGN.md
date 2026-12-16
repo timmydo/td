@@ -1505,7 +1505,7 @@ needs an agent fails from the card where a terminal's may not.
 
 Request `34` opens `/bin/td-settings` in the verified account home.
 Its [Optional services](../td-settings/DESIGN.md) section runs
-`/bin/td-forge worker summary` as the human. A local action requests
+`/bin/td-forge worker diagnostics` as the human. A local action requests
 `worker enable` or `worker disable` using the human's existing profile.
 After explicit review and trust confirmation, Settings can run
 `worker setup-new` for initial local enrollment. The resulting profile

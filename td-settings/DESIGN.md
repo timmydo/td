@@ -27,8 +27,14 @@ connection. Use `td-forge worker status` for complete job IDs and
 interrupted work.
 
 Settings invokes only fixed operations of `/bin/td-forge worker`.
-The bounded `summary` response supplies state, capacity and assignment
-IDs. `enable` and `disable` write through the worker's normal interface.
+The bounded [diagnostics response](../td-forge/DESIGN.md#local-worker-diagnostics)
+supplies state, capacity, assignment IDs and current session counters.
+Display the last scheduler contact, busy, idle and blocked slots,
+completed and failed jobs over the current uptime and the latest issue.
+Idle reflects a recent heartbeat. A long check may remain busy with
+an old contact time. A running process with unavailable diagnostics can
+still be disabled. Diagnostics never open a connection to the scheduler.
+`enable` and `disable` write through the worker's normal interface.
 Settings never reads credentials or parses a launch command. A refused
 activation leaves the saved and enabled files untouched. Settings reads
 back the summary after every change attempt, including failures, to
