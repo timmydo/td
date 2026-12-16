@@ -229,6 +229,27 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
 
+    // A child forked by another test can keep the previous writer's
+    // lock until exec. This refusal comes before any append.
+    fn reopen(
+        record: &[u8; RECORD],
+        mut attempt: impl FnMut(&[u8; RECORD]) -> Result<Row, String>,
+    ) -> Result<Row, String> {
+        assert_eq!(record[0] & 1, 0);
+        let deadline = Instant::now() + store::LOCK_WAIT;
+        loop {
+            match attempt(record) {
+                Err(why)
+                    if why.ends_with(": the conversation already has its writer")
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                result => return result,
+            }
+        }
+    }
+
     #[test]
     fn desktop_turns_are_visible_and_reopen_without_replaying_failures() {
         let tmp = td_fs::TempDir::new("desktop-history").unwrap();
@@ -246,11 +267,21 @@ mod tests {
         assert_eq!(state.list().0.len(), 1);
         record[0] = 0;
         record[545..550].copy_from_slice(b"Error");
-        save(&state, &record).unwrap();
+        // Force the first refusal even when no other test forks.
+        let (writer, _) = Conversation::open(&state, &row.id, None, store::LOCK_WAIT).unwrap();
+        let mut held = Some(writer);
+        reopen(&record, |bytes| {
+            let result = save(&state, bytes);
+            if held.take().is_some() {
+                assert!(result.is_err());
+            }
+            result
+        })
+        .unwrap();
         record[0] = 2;
         record[33..545].fill(b'x');
         record[545..550].copy_from_slice(b"Again");
-        save(&state, &record).unwrap();
+        reopen(&record, |bytes| save(&state, bytes)).unwrap();
         let events = store::read_log(&state, &row.id).unwrap();
         assert_eq!(events.len(), 12);
         assert!(
@@ -258,7 +289,7 @@ mod tests {
         );
         let prior = history(&events);
         record[545..].fill(b' ');
-        save(&state, &record).unwrap();
+        reopen(&record, |bytes| save(&state, bytes)).unwrap();
         assert_eq!(history(&store::read_log(&state, &row.id).unwrap()), prior);
         assert_eq!(prior[0], [0; 768]);
         assert_eq!(&prior[1][..5], b"Hello");
