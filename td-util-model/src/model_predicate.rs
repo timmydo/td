@@ -1,4 +1,4 @@
-//! File age, byte counts and permission predicates for find.
+//! File age, byte counts and permission predicates for find, plus test expressions.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Cmp {
     Less,
@@ -89,9 +89,95 @@ impl Cmp {
         }
     }
 }
+
+/// The boot script scan reads the permitted operators from the applet.
+pub struct Operators<'a> {
+    pub unary: &'a [&'a str],
+    pub binary: &'a [&'a str],
+    pub refused: &'a [&'a str],
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum TestError<'a> {
+    Expression,
+    Unknown(&'a str),
+    Refused(&'a str),
+    Integer(&'a str),
+}
+
+impl Operators<'_> {
+    /// POSIX test uses argument count first. A binary comparison wins
+    /// over a leading bang when the left operand itself is "!".
+    pub fn evaluate<'a>(
+        &self,
+        argv: &[&'a str],
+        file: impl FnOnce(&str, &str) -> Option<bool>,
+    ) -> Result<bool, TestError<'a>> {
+        let unary = |op: &'a str, arg: &str| {
+            if self.refused.contains(&op) {
+                return Err(TestError::Refused(op));
+            }
+            if !self.unary.contains(&op) {
+                return Err(TestError::Unknown(op));
+            }
+            match op {
+                "-n" => Ok(!arg.is_empty()),
+                "-z" => Ok(arg.is_empty()),
+                _ => file(op, arg).ok_or(TestError::Unknown(op)),
+            }
+        };
+        match argv {
+            [] => Ok(false),
+            [a] => Ok(!a.is_empty()),
+            ["!", a] => Ok(a.is_empty()),
+            [op, a] => unary(op, a),
+            [a, op, b] if self.binary.contains(op) => binary(a, op, b),
+            ["!", op, a] => unary(op, a).map(|answer| !answer),
+            ["!", a, op, b] if self.binary.contains(op) => binary(a, op, b).map(|answer| !answer),
+            _ => Err(TestError::Expression),
+        }
+    }
+}
+
+fn binary<'a>(a: &'a str, op: &'a str, b: &'a str) -> Result<bool, TestError<'a>> {
+    if op == "=" {
+        return Ok(a == b);
+    }
+    if op == "!=" {
+        return Ok(a != b);
+    }
+    // Both dash and busybox accept surrounding blanks.
+    let number = |s: &'a str| s.trim().parse::<i64>().map_err(|_| TestError::Integer(s));
+    let (x, y) = (number(a)?, number(b)?);
+    Ok(match op {
+        "-eq" => x == y,
+        "-ne" => x != y,
+        "-lt" => x < y,
+        "-le" => x <= y,
+        "-gt" => x > y,
+        "-ge" => x >= y,
+        _ => return Err(TestError::Unknown(op)),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn comparisons_and_errors_precede_negation() {
+        let ops = Operators {
+            unary: &["-f", "-n"],
+            binary: &["=", "-gt"],
+            refused: &["-r"],
+        };
+        let eval = |args| ops.evaluate(args, |op, arg| Some(op == "-f" && arg == "file"));
+        assert_eq!(eval(&["!", "=", "!"]), Ok(true));
+        assert_eq!(eval(&["!", "-f", "file"]), Ok(false));
+        assert_eq!(eval(&["!", "-r", "file"]), Err(TestError::Refused("-r")));
+        assert_eq!(eval(&["!", "x", "-gt", "1"]), Err(TestError::Integer("x")));
+        assert_eq!(eval(&[" 2 ", "-gt", "1"]), Ok(true));
+        assert_eq!(eval(&["-n"]), Ok(true));
+    }
     #[test]
     fn minute_boundaries_include_future_files() {
         let minute = 60_000_000_000;

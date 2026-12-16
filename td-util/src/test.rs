@@ -5,9 +5,11 @@
 //! is a `while`/`if`/`&&` in a boot script, so a wrong answer here is a boot that
 //! takes the other branch and says nothing.
 //!
-//! `-r`, `-w` and `-x` are refused rather than answered (see `unary`). Refusing `-w`
+//! `-r`, `-w` and `-x` are refused rather than answered (see `eval`). Refusing `-w`
 //! is why this applet needed no access(2) amendment: /etc/rootcheck writes and checks
 //! the outcome instead of asking.
+use crate::model_predicate::{Operators, TestError};
+use std::io::Write;
 use std::path::Path;
 
 /// Errors become exit 2 here rather than propagating as `Err` for the dispatcher to
@@ -15,79 +17,62 @@ use std::path::Path;
 /// FALSE, so `test -w /var` handed back as `Err` would reach the shell as a confident
 /// "not writable" and PASS the check the refusal exists to stop.
 pub fn run(args: &[String]) -> Result<u8, String> {
-    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-    match eval(&argv) {
+    let mut words = [""; 4];
+    let result = if let Some(argv) = words.get_mut(..args.len()) {
+        for (word, arg) in argv.iter_mut().zip(args) {
+            *word = arg;
+        }
+        eval(argv)
+    } else {
+        Err(TestError::Expression)
+    };
+    match result {
         Ok(status) => Ok(status),
         Err(msg) => {
-            crate::emit_err(&format!("test: {msg}\n"));
+            let _ = writeln!(std::io::stderr().lock(), "test: {}", Diagnostic(msg));
             Ok(2)
         }
     }
 }
 
-/// POSIX `test`, by ARGUMENT COUNT — the shape the standard specifies, because
-/// operator-first parsing mis-reads operands that look like operators
-/// (`test = = =` is a true string comparison).
-fn eval(argv: &[&str]) -> Result<u8, String> {
-    match argv {
-        [] => Ok(1),
-        // One operand: true when non-empty. `test -n` alone lands here, and "-n" is
-        // non-empty, which is what POSIX says.
-        [a] => Ok(truth(!a.is_empty())),
-        ["!", a] => Ok(truth(a.is_empty())),
-        [op, a] => unary(op, a),
-        // Three operands: a binary operator in the middle WINS over a leading `!`,
-        // so `test ! = x` compares rather than negating.
-        [a, op, b] if is_binary(op) => binary(a, op, b),
-        ["!", op, a] => unary(op, a).map(flip),
-        ["!", a, op, b] if is_binary(op) => binary(a, op, b).map(flip),
-        // `-a`/`-o` are deliberately not served: POSIX itself deprecates them as
-        // ambiguous, and every caller here chains with the shell's own `&&`/`||`,
-        // which cannot be misparsed.
-        _ => Err(format!("unknown expression\n{}", usage())),
-    }
-}
-
-/// LOAD-BEARING, not documentation: `unary` gates on these and `is_binary` is nothing
-/// but a lookup, so an operator deleted here stops working. The recipe scan reads the
-/// three lists out of this file rather than restating them, so a call site using an
-/// operator this applet dropped reds at build time.
+/// The recipe scan reads these same rosters to check boot scripts.
 const UNARY: &[&str] = &["-b", "-d", "-e", "-f", "-s", "-n", "-z"];
 const BINARY: &[&str] = &["=", "!=", "-eq", "-ne", "-lt", "-le", "-gt", "-ge"];
 const REFUSED: &[&str] = &["-r", "-w", "-x"];
 
-fn usage() -> String {
-    "usage: test EXPRESSION  (-b -d -e -f -n -s -z, = != -eq -ne -lt -le -gt -ge, !)".to_string()
+fn usage() -> &'static str {
+    "usage: test EXPRESSION  (-b -d -e -f -n -s -z, = != -eq -ne -lt -le -gt -ge, !)"
 }
 
-fn truth(b: bool) -> u8 {
-    u8::from(!b)
+fn eval<'a>(argv: &[&'a str]) -> Result<u8, TestError<'a>> {
+    let ops = Operators {
+        unary: UNARY,
+        binary: BINARY,
+        refused: REFUSED,
+    };
+    ops.evaluate(argv, file_test)
+        .map(|answer| u8::from(!answer))
 }
 
-fn flip(status: u8) -> u8 {
-    truth(status != 0)
-}
-
-fn is_binary(op: &str) -> bool {
-    BINARY.contains(&op)
-}
-
-fn unary(op: &str, arg: &str) -> Result<u8, String> {
-    // The credential-dependent trio, refused as one. All three are access(2), and a
-    // mode-bits stand-in is wrong in the direction that matters: an unprivileged
-    // caller reads root-owned 0755 `/var` as writable and a root-owned 0400 file as
-    // readable, because the owner bit is set and the caller is not the owner.
-    if REFUSED.contains(&op) {
-        return Err(format!(
-            "'{op}' is not served: it is access(2), which this multicall cannot reach, \
+struct Diagnostic<'a>(TestError<'a>);
+impl std::fmt::Display for Diagnostic<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            TestError::Expression => write!(f, "unknown expression\n{}", usage()),
+            TestError::Unknown(op) => write!(f, "unknown operator '{op}'\n{}", usage()),
+            TestError::Integer(s) => write!(f, "'{s}' is not an integer\n{}", usage()),
+            TestError::Refused(op) => write!(
+                f,
+                "'{op}' is not served: it is access(2), which this multicall cannot reach, \
              and a mode-bits answer would be wrong for any caller that does not own the \
              path — do the operation and check the outcome, as /etc/rootcheck's write \
              probes do"
-        ));
+            ),
+        }
     }
-    if !UNARY.contains(&op) {
-        return Err(format!("unknown operator '{op}'\n{}", usage()));
-    }
+}
+
+fn file_test(op: &str, arg: &str) -> Option<bool> {
     let path = Path::new(arg);
     // symlink_metadata for -e only would diverge from POSIX, which FOLLOWS links
     // for every one of these; a dangling link is `! -e`.
@@ -98,52 +83,14 @@ fn unary(op: &str, arg: &str) -> Result<u8, String> {
         "-d" => meta.as_ref().is_ok_and(std::fs::Metadata::is_dir),
         "-s" => meta.as_ref().is_ok_and(|m| m.len() > 0),
         "-b" => meta.as_ref().is_ok_and(is_block_device),
-        "-n" => !arg.is_empty(),
-        "-z" => arg.is_empty(),
-        // Unreachable: UNARY gated above. Kept as the exhaustiveness arm rather than
-        // an `unreachable!`, which the no-panic rule forbids.
-        other => return Err(format!("unknown operator '{other}'\n{}", usage())),
+        _ => return None,
     };
-    Ok(truth(answer))
+    Some(answer)
 }
 
 fn is_block_device(m: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::FileTypeExt;
     m.file_type().is_block_device()
-}
-
-fn binary(a: &str, op: &str, b: &str) -> Result<u8, String> {
-    if op == "=" {
-        return Ok(truth(a == b));
-    }
-    if op == "!=" {
-        return Ok(truth(a != b));
-    }
-    // Integer comparison. A non-numeric operand is an ERROR, not false: `test
-    // "$n" -lt 5` with an unset `n` must not read as "0 < 5" and let a retry loop
-    // run forever.
-    let x = number(a)?;
-    let y = number(b)?;
-    let answer = match op {
-        "-eq" => x == y,
-        "-ne" => x != y,
-        "-lt" => x < y,
-        "-le" => x <= y,
-        "-gt" => x > y,
-        "-ge" => x >= y,
-        other => return Err(format!("unknown operator '{other}'\n{}", usage())),
-    };
-    Ok(truth(answer))
-}
-
-/// `trim()` because busybox and dash both accept ` 1 `, and this landing SWAPS the
-/// implementation under every live boot conditional — a divergence that turns a
-/// previously-true comparison into exit 2 is a boot regression, not a strictness win.
-/// An operand that is not an integer at all is still an error.
-fn number(s: &str) -> Result<i64, String> {
-    s.trim()
-        .parse()
-        .map_err(|_| format!("'{s}' is not an integer\n{}", usage()))
 }
 
 #[cfg(test)]
@@ -152,7 +99,7 @@ mod tests {
     use super::*;
 
     fn t(list: &[&str]) -> Result<u8, String> {
-        eval(list)
+        eval(list).map_err(|e| Diagnostic(e).to_string())
     }
 
     fn scratch(tag: &str) -> std::path::PathBuf {

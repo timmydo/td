@@ -4092,8 +4092,6 @@ td-util/src/tar.rs	allocating-constructor	1
 td-util/src/tar.rs	allocating-conversion	16
 td-util/src/tar.rs	allocation-macro	32
 td-util/src/tar.rs	unchecked-growth-or-clone	13
-td-util/src/test.rs	allocating-conversion	2
-td-util/src/test.rs	allocation-macro	7
 td-util/src/uname.rs	allocating-conversion	5
 td-util/src/uname.rs	allocation-macro	7
 td-util/src/uname.rs	unchecked-growth-or-clone	2
