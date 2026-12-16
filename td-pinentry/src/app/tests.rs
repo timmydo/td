@@ -440,8 +440,21 @@ fn td_ui_still_begins_every_keyboard_notice_with_the_prefix() {
     assert_eq!(view.matches("KeyboardEvent::Keymap(Err(").count(), 1);
     assert!(window.contains(
         r#"fn event(&mut self, message: Message) -> Result<()> {
-        let event = self.client.handle(&message, self.clock)?;
-        self.session().event(event, &message)
+        self.session.dispatch(&message, Client::handle)
+    }"#
+    ));
+    assert!(session.contains(
+        r#"pub fn dispatch(
+        &mut self,
+        message: &Message,
+        decode: impl FnOnce(
+            &mut C,
+            &Message,
+            u64,
+        ) -> Result<Handled<<C::Outgoing as Destination>::Right>>,
+    ) -> Result<()> {
+        let event = decode(&mut self.client, message, self.clock)?;
+        self.event(event, message)
     }"#
     ));
     assert!(session.contains("Handled::Keyboard(event) => self.keyboard(event)?,"));

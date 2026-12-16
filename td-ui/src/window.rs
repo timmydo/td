@@ -28,9 +28,9 @@ use crate::wire::Message;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
-use td_widgets::clipboard::{Access, Device, Transfers};
+use td_widgets::clipboard::{Access, Device};
 use td_widgets::session::{Destination, Host, Reader, Session, Themes};
-use td_widgets::window::{Presenter, Submission, Turn, View};
+use td_widgets::window::{Presenter, Submission};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -81,8 +81,6 @@ impl Device for Client<Object> {
         Client::receive_image(self, peer)
     }
 }
-
-type Board = Transfers<Incoming, Outgoing>;
 
 /// Optional client requests have no events.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -154,6 +152,9 @@ impl Themes for Kept {
 }
 
 impl Host for Client<Object> {
+    fn enable_pool_retry(&mut self) {
+        self.retry_live_pool_writes();
+    }
     fn acknowledge(&mut self, serial: u32) -> Result<()> {
         Client::acknowledge(self, serial)
     }
@@ -221,43 +222,28 @@ impl Presenter for Client<Object> {
 }
 
 pub struct Window<'h, H: Handler> {
-    client: Client<Object>,
-    handler: &'h mut H,
-    view: View,
-    /// The theme every frame is painted in, and the file it is kept in
-    /// when the window was given one.
-    theme: Kept,
-    clock: u64,
-    board: Board,
+    session: Session<'h, H, Client<Object>, Kept>,
 }
 
 impl<'h, H: Handler> Window<'h, H> {
     pub fn new(handler: &'h mut H, stream: UnixStream, temporary: PathBuf) -> Result<Self> {
-        let mut client = Client::new(stream, temporary)?;
-        if handler.retry_live_pool_writes() {
-            client.retry_live_pool_writes();
-        }
+        let client = Client::new(stream, temporary)?;
         Ok(Self {
-            client,
-            handler,
-            view: View::new_in(&WINDOW_STORAGE)?,
-            theme: Kept::default(),
-            clock: 0,
-            board: Board::default(),
+            session: Session::new_in(&WINDOW_STORAGE, handler, client, Kept::default())?,
         })
     }
 
     /// Draws the window's text in `typeface`'s outline face, fitted to the
     /// grid at the surface's scale, instead of the bitmap face.
     pub fn with_typeface(mut self, typeface: Typeface) -> Self {
-        self.view.painter.typeface = Some(typeface);
+        self.session.view.painter.typeface = Some(typeface);
         self
     }
 
     /// Draws the window's prose glyphs (`raster::TextFamily`) from
     /// `faces`, sized at the surface's scale, instead of as cells.
     pub fn with_prose(mut self, faces: Faces) -> Self {
-        self.view.painter.prose = Some(faces);
+        self.session.view.painter.prose = Some(faces);
         self
     }
 
@@ -268,41 +254,29 @@ impl<'h, H: Handler> Window<'h, H> {
     pub fn with_theme_file(mut self, path: PathBuf) -> Self {
         let (theme, notice) = Kept::load(path);
         if let Some(notice) = notice {
-            self.handler.notice(&notice);
+            self.session.handler.notice(&notice);
         }
-        self.theme = theme;
+        self.session.theme = theme;
         self
     }
 
     pub fn theme(&self) -> &'static Theme {
-        self.theme.theme()
+        self.session.theme.theme()
     }
 
     /// The key list's state: whether it is shown, and from which line.
     pub fn help(&self) -> Help {
-        self.view.help()
+        self.session.view.help()
     }
 
     pub fn handler(&self) -> &H {
-        self.handler
+        self.session.handler
     }
     pub fn handler_mut(&mut self) -> &mut H {
-        self.handler
+        self.session.handler
     }
     pub fn surface(&self) -> Surface {
-        self.view.frame.surface()
-    }
-
-    fn session(&mut self) -> Session<'_, H, Client<Object>> {
-        Session {
-            client: &mut self.client,
-            handler: self.handler,
-            view: &mut self.view,
-            board: &mut self.board,
-            theme: &mut self.theme,
-            clock: self.clock,
-            storage: &WINDOW_STORAGE,
-        }
+        self.session.view.frame.surface()
     }
 }
 
@@ -310,7 +284,7 @@ impl<H: Handler> App for Window<'_, H> {
     type Tag = Object;
 
     fn client(&mut self) -> &mut Client<Object> {
-        &mut self.client
+        &mut self.session.client
     }
 
     fn needs_descriptor(&self, _: &Message) -> Result<bool> {
@@ -320,23 +294,20 @@ impl<H: Handler> App for Window<'_, H> {
     fn descriptor_wait(&mut self) {}
 
     fn tick(&mut self, now: u64) -> Result<()> {
-        self.clock = now;
+        self.session.tick(now);
         Ok(())
     }
 
     fn event(&mut self, message: Message) -> Result<()> {
-        let event = self.client.handle(&message, self.clock)?;
-        self.session().event(event, &message)
+        self.session.dispatch(&message, Client::handle)
     }
 
     fn end_turn(&mut self, now: u64, idle: bool) -> Result<()> {
-        self.clock = now;
-        let turn = if idle { Turn::Idle } else { Turn::Busy };
-        turn.finish(&mut self.session(), now)
+        self.session.end_turn(now, idle)
     }
 
     fn draw(&mut self) -> Result<()> {
-        self.session().draw()
+        self.session.draw()
     }
 }
 

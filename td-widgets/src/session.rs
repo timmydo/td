@@ -1,4 +1,4 @@
-//! A widget window borrowed for one event, turn or draw.
+//! A widget window over a caller-owned handler and a host display.
 use crate::client::{Handled, KeyboardEvent};
 use crate::clipboard::{Cancel, ClipboardEvent, Device, Transfers, WindowClipboard};
 use crate::transfer::Source;
@@ -42,6 +42,7 @@ pub trait Reader<E> {
 pub trait Host:
     Device<Outgoing: Destination, Incoming: Reader<<Self as Device>::Error>> + Control + Presenter
 {
+    fn enable_pool_retry(&mut self);
     fn acknowledge(&mut self, serial: u32) -> Result<()>;
     fn wait_ms(&self, now: u64) -> u64;
     fn set_wait(&mut self, millis: u64);
@@ -55,18 +56,61 @@ pub trait Host:
     fn pointer_state(&self) -> (bool, Held);
 }
 
-/// All callbacks in one operation share the same clock sample.
-pub struct Session<'a, H, C: Host> {
-    pub client: &'a mut C,
+/// All callbacks in an operation share the same clock sample.
+pub struct Session<'a, H, C: Host, T: Themes> {
+    pub client: C,
     pub handler: &'a mut H,
-    pub view: &'a mut View,
-    pub board: &'a mut Transfers<C::Incoming, C::Outgoing>,
-    pub theme: &'a mut dyn Themes,
-    pub clock: u64,
-    pub storage: &'a dyn td_alloc::Reservations,
+    pub view: View,
+    pub theme: T,
+    clock: u64,
+    board: Transfers<C::Incoming, C::Outgoing>,
+    storage: &'a (dyn td_alloc::Reservations + Sync),
 }
 
-impl<H: Handler, C: Host> Session<'_, H, C> {
+impl<'a, H: Handler, C: Host, T: Themes> Session<'a, H, C, T> {
+    pub fn new_in(
+        storage: &'a (dyn td_alloc::Reservations + Sync),
+        handler: &'a mut H,
+        mut client: C,
+        theme: T,
+    ) -> Result<Self> {
+        if handler.retry_live_pool_writes() {
+            client.enable_pool_retry();
+        }
+        Ok(Self {
+            client,
+            handler,
+            view: View::new_in(storage)?,
+            theme,
+            clock: 0,
+            board: Transfers::default(),
+            storage,
+        })
+    }
+
+    pub fn tick(&mut self, now: u64) {
+        self.clock = now;
+    }
+
+    pub fn dispatch(
+        &mut self,
+        message: &Message,
+        decode: impl FnOnce(
+            &mut C,
+            &Message,
+            u64,
+        ) -> Result<Handled<<C::Outgoing as Destination>::Right>>,
+    ) -> Result<()> {
+        let event = decode(&mut self.client, message, self.clock)?;
+        self.event(event, message)
+    }
+
+    pub fn end_turn(&mut self, now: u64, idle: bool) -> Result<()> {
+        self.tick(now);
+        let turn = if idle { Turn::Idle } else { Turn::Busy };
+        turn.finish(self, now)
+    }
+
     pub fn event(
         &mut self,
         event: Handled<<C::Outgoing as Destination>::Right>,
@@ -116,7 +160,7 @@ impl<H: Handler, C: Host> Session<'_, H, C> {
         }
         if self.view.draw_in(
             self.storage,
-            self.client,
+            &mut self.client,
             self.handler,
             self.theme.current(),
         )? {
@@ -131,7 +175,9 @@ impl<H: Handler, C: Host> Session<'_, H, C> {
     }
 
     fn bind(&mut self) -> Result<()> {
-        let resize = self.view.bind_in(self.storage, self.client, self.handler)?;
+        let resize = self
+            .view
+            .bind_in(self.storage, &mut self.client, self.handler)?;
         self.deliver(resize)
     }
 
@@ -165,8 +211,13 @@ impl<H: Handler, C: Host> Session<'_, H, C> {
         if self.client.closed() {
             return Ok(());
         }
-        let mut clipboard =
-            WindowClipboard::new_in(self.storage, self.client, self.board, serial, self.clock);
+        let mut clipboard = WindowClipboard::new_in(
+            self.storage,
+            &mut self.client,
+            &mut self.board,
+            serial,
+            self.clock,
+        );
         let flow = tell(self.handler, &mut clipboard);
         let result = clipboard.finish(|message| self.handler.notice(message));
         self.after_handler(flow, result)
@@ -175,9 +226,9 @@ impl<H: Handler, C: Host> Session<'_, H, C> {
     /// Take the same requests after input and after polling.
     fn after_handler(&mut self, flow: Flow, result: Result<()>) -> Result<()> {
         if finish_callback(
-            self.client,
+            &mut self.client,
             self.handler,
-            self.board,
+            &mut self.board,
             C::Outgoing::cancel,
             flow,
             result,
@@ -332,7 +383,7 @@ impl<H: Handler, C: Host> Session<'_, H, C> {
     }
 }
 
-impl<H: Handler, C: Host> TurnTarget for Session<'_, H, C> {
+impl<H: Handler, C: Host, T: Themes> TurnTarget for Session<'_, H, C, T> {
     fn closed(&self) -> bool {
         self.client.closed()
     }
@@ -394,6 +445,7 @@ mod tests {
 
     #[derive(Default)]
     struct Display {
+        retry: bool,
         closed: bool,
         serials: Vec<u32>,
         armed: Option<(u32, u64)>,
@@ -527,6 +579,9 @@ mod tests {
         }
     }
     impl Host for Display {
+        fn enable_pool_retry(&mut self) {
+            self.retry = true;
+        }
         fn acknowledge(&mut self, serial: u32) -> Result<()> {
             self.acknowledged.push(serial);
             Ok(())
@@ -567,11 +622,15 @@ mod tests {
 
     #[derive(Default)]
     struct App {
+        retry: bool,
         calls: Vec<&'static str>,
         help: bool,
         quit: bool,
     }
     impl Handler for App {
+        fn retry_live_pool_writes(&self) -> bool {
+            self.retry
+        }
         fn app_id(&self) -> &str {
             "test"
         }
@@ -653,20 +712,47 @@ mod tests {
         }
     }
 
-    fn run(check: impl FnOnce(&mut Session<'_, App, Display>) -> Result<()>) -> Result<()> {
+    fn run(check: impl FnOnce(&mut Session<'_, App, Display, ()>) -> Result<()>) -> Result<()> {
         let storage = td_alloc::Alloc::UNLIMITED;
-        check(&mut Session {
-            client: &mut Display::default(),
-            handler: &mut App::default(),
-            view: &mut View::new_in(&storage)?,
-            board: &mut Transfers::default(),
-            clock: 27,
-            storage: &storage,
-            theme: &mut (),
-        })
+        let mut app = App::default();
+        let mut session = Session::new_in(&storage, &mut app, Display::default(), ())?;
+        session.tick(27);
+        check(&mut session)
     }
 
-    fn drag(window: &mut Session<'_, App, Display>) -> Result<()> {
+    #[test]
+    fn session_retains_the_clock_and_retry_choice_across_callbacks() -> Result<()> {
+        let storage = td_alloc::Alloc::UNLIMITED;
+        for retry in [false, true] {
+            let mut app = App {
+                retry,
+                ..App::default()
+            };
+            let mut session = Session::new_in(&storage, &mut app, Display::default(), ())?;
+            assert_eq!(session.client.retry, retry);
+            let message = Message {
+                object: 1,
+                opcode: 0,
+                payload: Vec::new(),
+            };
+            session.tick(3);
+            session.dispatch(&message, |_, _, now| {
+                assert_eq!(now, 3);
+                Ok(Handled::Done)
+            })?;
+            session.end_turn(7, false)?;
+            assert_eq!(session.client.repeats, 0);
+            session.dispatch(&message, |_, _, now| {
+                assert_eq!(now, 7);
+                Ok(Handled::Done)
+            })?;
+            session.end_turn(8, true)?;
+            assert_eq!(session.client.repeats, 1);
+        }
+        Ok(())
+    }
+
+    fn drag(window: &mut Session<'_, App, Display, ()>) -> Result<()> {
         window.pointer(crate::pointer::Event::Button {
             serial: 3,
             button: 0x110,
@@ -846,11 +932,10 @@ mod tests {
                 assert_eq!(clipboard.paste(), Ok(()));
                 Flow::Continue
             })?;
-            Turn::Busy.finish(window, 27)?;
+            window.end_turn(27, false)?;
             assert_eq!(window.client.waits, [10]);
             assert_eq!(window.client.repeats, 0);
-            window.clock = 29;
-            Turn::Idle.finish(window, 29)?;
+            window.end_turn(29, true)?;
             assert_eq!(window.handler.calls, ["input", "paste", "repeat"]);
             assert_eq!(window.client.repeats, 1);
             assert_eq!(window.client.waits, [10, 55]);

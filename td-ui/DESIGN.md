@@ -2914,8 +2914,10 @@ input events and default dimensions from `td-widgets::window`.
 Its pointer state translates decoded events into handler input and key
 list actions. It remembers motion and Control hover separately across
 gesture resets, including the change to no position for each.
-The no_std `td_widgets::session::Session` borrows the window for one
-operation. It dispatches the client's decoded outcomes, applies the
+The no_std `td_widgets::session::Session` holds the view, clipboard
+transfers, client and theme for the window's lifetime. It borrows the
+handler and takes one clock sample per event or turn from the host.
+It dispatches the client's decoded outcomes, applies the
 view's actions, delivers callbacks and updates motion before hover.
 It asks the host to advance the theme or control repeat, arming a
 delivered press only after its callback completes. The client supplies
