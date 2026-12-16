@@ -3981,10 +3981,10 @@ td-tpm/src/session.rs	allocation-macro	3
 td-tpm/src/session.rs	heap-owner	3
 td-tpm/src/session.rs	unchecked-growth-or-clone	18
 td-txt/src/grep.rs	allocating-constructor	3
-td-txt/src/grep.rs	allocating-conversion	34
+td-txt/src/grep.rs	allocating-conversion	31
 td-txt/src/grep.rs	allocation-macro	15
 td-txt/src/grep.rs	direct-reservation	3
-td-txt/src/grep.rs	unchecked-growth-or-clone	37
+td-txt/src/grep.rs	unchecked-growth-or-clone	35
 td-txt/src/lib.rs	allocating-constructor	2
 td-txt/src/lib.rs	allocating-conversion	63
 td-txt/src/lib.rs	allocation-macro	34

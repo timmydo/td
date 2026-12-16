@@ -981,14 +981,20 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
         }
         if arg.starts_with(b"--") {
             let (name, inline) = split_long(arg);
-            let (name, arity) = match resolve_long(&name, arg) {
+            let (name, arity) = match resolve_long(name) {
                 Ok(pair) => pair,
-                Err(msg) if msg.is_empty() => {
+                Err(NoMatch::Invalid) => {
                     errb(&name_in("unrecognized option '", arg, "'"));
                     usage();
                     return 2;
                 }
-                Err(msg) => {
+                Err(NoMatch::Ambiguous) => {
+                    let mut msg = name_in("option '", arg, "' is ambiguous; possibilities:");
+                    for (n, _) in candidates(name) {
+                        msg.extend_from_slice(b" '--");
+                        msg.extend_from_slice(n);
+                        msg.push(b'\'');
+                    }
                     errb(&msg);
                     usage();
                     return 2;
@@ -1010,7 +1016,7 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
                 (Arg::Required, None) => match args.get(i) {
                     Some(v) => {
                         i += 1;
-                        Some(v.clone())
+                        Some(v.as_slice())
                     }
                     None => {
                         errb(&name_in("option '--", name, "' requires an argument"));
@@ -1033,7 +1039,7 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
             match parse_long(
                 &mut conf,
                 name,
-                value.as_deref(),
+                value,
                 &mut patterns,
                 &mut pattern_seen,
                 &mut syntax_chosen,
@@ -1589,160 +1595,7 @@ enum LongErr {
     HandledWith(i32),
 }
 
-fn split_long(arg: &[u8]) -> (Vec<u8>, Option<Vec<u8>>) {
-    let body = arg.get(2..).unwrap_or_default();
-    match body.iter().position(|b| *b == b'=') {
-        Some(eq) => (
-            body.get(..eq).unwrap_or_default().to_vec(),
-            Some(body.get(eq + 1..).unwrap_or_default().to_vec()),
-        ),
-        None => (body.to_vec(), None),
-    }
-}
-
-/// A long option's argument policy, so `--max-count 1` works and `--count=1`
-/// is refused the way GNU's `getopt_long` refuses it.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Arg {
-    None,
-    Required,
-    /// GNU's `optional_argument`, which `--color` is grep's only user of. It
-    /// takes `=VALUE` and NEVER the next argv element, so `grep --color always
-    /// f` searches for `always` -- measured against GNU 3.11, where a
-    /// `Required` reading would have eaten the pattern.
-    Optional,
-}
-
-/// Names GNU declares TWICE for one option. `getopt_long` drops a later prefix
-/// match that matches the FIRST one in both option and arity (getopt.c:230),
-/// which is a comparison against the first rather than a global dedup -- so
-/// this is only the "same option" half, and the caller tests the arity.
-///
-/// Two of the four can never fire, and are here because what makes two names
-/// one option is the option rather than the letters: collapsing needs a prefix
-/// matching BOTH with one of them matched first, and the only string prefixing
-/// `quiet` and `silent` -- or `group-separator` and `no-group-separator` -- is
-/// the empty one, whose first match is `--basic-regexp`. Measured: removing
-/// either pair changes no spelling, `--=` included. The separator pair has a
-/// SECOND, independent reason, which is the arity half below: GNU gives them
-/// the same `val` but different arities, so the caller would refuse the
-/// collapse even if a shared prefix existed. It is the only pair for which
-/// that test could ever be the deciding one.
-const SYNONYMS: &[&[&[u8]]] = &[
-    &[b"fixed-regexp", b"fixed-strings"],
-    &[b"color", b"colour"],
-    &[b"group-separator", b"no-group-separator"],
-    &[b"quiet", b"silent"],
-];
-
-/// Whether two long names are the same option under two spellings.
-fn synonymous(a: &[u8], b: &[u8]) -> bool {
-    SYNONYMS.iter().any(|g| g.contains(&a) && g.contains(&b))
-}
-
-/// Every long option this applet knows, so an unambiguous PREFIX resolves the
-/// way GNU's `getopt_long` accepts one (`grep --ignore-c`), an exact name
-/// always winning over being a prefix of a longer one.
-///
-/// GNU grep's long option names, in the order its getopt reports them. A
-/// name is here to be RESOLVED, which is not the same as being served: most
-/// of these are refused by the dispatch. Every GNU long name is here but
-/// `--unix-byte-offsets`, whose divergence is a status rather than a
-/// diagnostic, so tabling it would change the wording and leave the
-/// difference.
-/// This is the order an ambiguity lists its possibilities in, so the table is
-/// OUTPUT rather than housekeeping: sorted by name it answers `--d` with
-/// `--dereference-recursive` first, which GNU never prints.
-const LONG_OPTIONS: &[(&[u8], Arg)] = &[
-    (b"basic-regexp", Arg::None),
-    (b"extended-regexp", Arg::None),
-    (b"fixed-regexp", Arg::None),
-    (b"fixed-strings", Arg::None),
-    (b"perl-regexp", Arg::None),
-    (b"after-context", Arg::Required),
-    (b"before-context", Arg::Required),
-    (b"binary-files", Arg::Required),
-    (b"byte-offset", Arg::None),
-    (b"context", Arg::Required),
-    (b"color", Arg::Optional),
-    (b"colour", Arg::Optional),
-    (b"count", Arg::None),
-    (b"devices", Arg::Required),
-    (b"directories", Arg::Required),
-    (b"exclude", Arg::Required),
-    (b"exclude-from", Arg::Required),
-    (b"exclude-dir", Arg::Required),
-    (b"file", Arg::Required),
-    (b"files-with-matches", Arg::None),
-    (b"files-without-match", Arg::None),
-    (b"group-separator", Arg::Required),
-    (b"help", Arg::None),
-    (b"include", Arg::Required),
-    (b"ignore-case", Arg::None),
-    (b"no-ignore-case", Arg::None),
-    (b"initial-tab", Arg::None),
-    (b"label", Arg::Required),
-    (b"line-buffered", Arg::None),
-    (b"line-number", Arg::None),
-    (b"line-regexp", Arg::None),
-    (b"max-count", Arg::Required),
-    (b"no-filename", Arg::None),
-    (b"no-group-separator", Arg::None),
-    (b"no-messages", Arg::None),
-    (b"null", Arg::None),
-    (b"null-data", Arg::None),
-    (b"only-matching", Arg::None),
-    (b"quiet", Arg::None),
-    (b"recursive", Arg::None),
-    (b"dereference-recursive", Arg::None),
-    (b"regexp", Arg::Required),
-    (b"invert-match", Arg::None),
-    (b"silent", Arg::None),
-    (b"text", Arg::None),
-    // Resolved, not served: leaving it out makes it a silent prefix of
-    // `--binary-files`. Its arm refuses.
-    (b"binary", Arg::None),
-    (b"version", Arg::None),
-    (b"with-filename", Arg::None),
-    (b"word-regexp", Arg::None),
-];
-
-/// `arg` is the whole argv element and `name` the part of it between the `--`
-/// and any `=`. glibc names the ELEMENT in both diagnostics -- `--i` and `--i=1`
-/// are the same ambiguity and it reports each as given -- so resolving on one
-/// and reporting the other is the point of the two arguments.
-fn resolve_long(name: &[u8], arg: &[u8]) -> Result<(&'static [u8], Arg), Vec<u8>> {
-    let mut hits: Vec<(&'static [u8], Arg)> = Vec::new();
-    for (cand, arity) in LONG_OPTIONS {
-        if *cand == name {
-            return Ok((cand, *arity));
-        }
-        if !cand.starts_with(name) {
-            continue;
-        }
-        // A second spelling of the first match is neither an ambiguity nor a
-        // possibility to report, which is glibc's rule and not a tidy-up.
-        if let Some((first, first_arity)) = hits.first() {
-            if first_arity == arity && synonymous(first, cand) {
-                continue;
-            }
-        }
-        hits.push((cand, *arity));
-    }
-    match hits.as_slice() {
-        [one] => Ok(*one),
-        [] => Err(Vec::new()),
-        many => {
-            let mut msg = name_in("option '", arg, "' is ambiguous; possibilities:");
-            for (n, _) in many {
-                msg.extend_from_slice(b" '--");
-                msg.extend_from_slice(n);
-                msg.push(b'\'');
-            }
-            Err(msg)
-        }
-    }
-}
+use crate::options::{candidates, resolve_long, split_long, Arg};
 
 use crate::options::{argmatch, parse_count, parse_max_count, NoMatch};
 
@@ -1810,12 +1663,12 @@ fn binary_files_arg(value: &[u8]) -> Option<bool> {
 /// message is the same either way -- and it exits 1, not the 2 every other usage
 /// error uses.
 fn dirs_arg(value: &[u8]) -> Option<Dirs> {
-    const NAMES: [(&[u8], Dirs); 3] = [
+    const NAMES: &[(&[u8], Dirs)] = &[
         (b"read", Dirs::Read),
         (b"recurse", Dirs::Recurse),
         (b"skip", Dirs::Skip),
     ];
-    match argmatch(value, &NAMES) {
+    match argmatch(value, NAMES) {
         Ok(action) => Some(action),
         Err(no) => complain_dirs(value, matches!(no, NoMatch::Ambiguous)),
     }
@@ -2801,44 +2654,6 @@ fn search_file(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// glibc dedupes by comparing the option STRUCT -- same `has_arg`, `flag`
-    /// and `val` -- so an accidentally duplicated entry collapses there for
-    /// free. td-txt names its pairs instead, which is narrower on purpose but
-    /// leaves two things the compiler will not check: a repeated name would be
-    /// reported as ambiguous with ITSELF, and a typo in the roster silently
-    /// stops a real pair collapsing.
-    #[test]
-    fn the_option_table_and_its_synonym_roster_agree() {
-        let names: Vec<&[u8]> = LONG_OPTIONS.iter().map(|(n, _)| *n).collect();
-        for (i, n) in names.iter().enumerate() {
-            assert!(
-                !names.get(i + 1..).unwrap_or_default().contains(n),
-                "{} is declared twice, and would be ambiguous with itself",
-                String::from_utf8_lossy(n)
-            );
-        }
-        for group in SYNONYMS {
-            assert!(group.len() >= 2, "a synonym group needs two names");
-            for n in *group {
-                assert!(
-                    names.contains(n),
-                    "{} is in the synonym roster but not the table",
-                    String::from_utf8_lossy(n)
-                );
-            }
-            // Deliberately NOT asserted: that a group agrees about its
-            // argument policy. glibc collapses on `val` AND `has_arg`, so the
-            // roster is the first half and the arity test at the call site is
-            // the second. Enumerating GNU's four same-option groups, nothing
-            // reaches that second half: `fixed-*` and `color`/`colour` agree
-            // about arity, and the one pair that does NOT --
-            // `--group-separator` against `--no-group-separator`, both
-            // GROUP_SEPARATOR_OPTION -- shares no prefix but the empty one,
-            // where neither can be the first match. It is kept because the
-            // rule belongs to getopt_long rather than to this table.
-        }
-    }
 
     fn conf() -> Conf {
         Conf::default()
