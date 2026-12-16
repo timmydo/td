@@ -242,26 +242,10 @@ impl super::Dom {
         checkbox: bool,
     ) -> Result<(), BindingError> {
         let input = call.text(2)?;
-        if input.len() > MAX_ATTRIBUTE_BYTES {
+        if !super::bounded_string(host, &mut self.scratch, input, MAX_ATTRIBUTE_BYTES)? {
             return Err(BindingError::Range("Input value limit"));
         }
-        // Validate the UTF-8 limit before requesting any conversion space.
-        let mut bytes = 0;
-        for (i, ch) in char::decode_utf16(input.units()).enumerate() {
-            if i % 1024 == 0 {
-                super::check(host)?;
-            }
-            bytes += ch.unwrap_or(char::REPLACEMENT_CHARACTER).len_utf8();
-            if bytes > MAX_ATTRIBUTE_BYTES {
-                return Err(BindingError::Range("Input value limit"));
-            }
-        }
-        if bytes > self.scratch.capacity() {
-            self.scratch = td_alloc::BudgetString::with_capacity(self.scratch.budget(), bytes)
-                .map_err(Termination::from)?;
-        }
-        super::string(host, &mut self.scratch, input)?;
-        call.charge(3 * bytes as u32);
+        call.charge(3 * self.scratch.len() as u32);
         if checkbox {
             let mut fuel = super::Fuel::new(super::MAX_WORK);
             let result = self

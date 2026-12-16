@@ -21,6 +21,7 @@ pub(super) struct Dom {
     sweep: Option<sweep::Sweep>,
     ids: BudgetVec<Option<NodeId>>,
     scratch: BudgetString,
+    attribute_name: BudgetString,
     pub controls: Controls,
     pub errors: u32,
     timer_origin: Option<u64>,
@@ -56,6 +57,34 @@ fn edit(e: MutationError) -> BindingError {
         | MutationError::Attributes => BindingError::Range("Document limit exceeded"),
         _ => refusal(e).into(),
     }
+}
+
+// Refuse a conversion over the field limit before reserving its bytes.
+fn bounded_string(
+    host: &mut dyn Host,
+    out: &mut BudgetString,
+    input: StrView<'_>,
+    limit: usize,
+) -> Result<bool, BindingError> {
+    if input.len() > limit {
+        return Ok(false);
+    }
+    let mut bytes = 0usize;
+    for (i, ch) in char::decode_utf16(input.units()).enumerate() {
+        if i % 1024 == 0 {
+            check(host)?;
+        }
+        bytes = bytes.saturating_add(ch.unwrap_or(char::REPLACEMENT_CHARACTER).len_utf8());
+        if bytes > limit {
+            return Ok(false);
+        }
+    }
+    if bytes > out.capacity() {
+        *out = td_alloc::BudgetString::with_capacity(out.budget(), bytes)
+            .map_err(Termination::from)?;
+    }
+    string(host, out, input)?;
+    Ok(true)
 }
 
 fn string(host: &mut dyn Host, out: &mut BudgetString, v: StrView<'_>) -> Result<(), BindingError> {
@@ -109,6 +138,7 @@ impl Dom {
             }
         }
         let scratch = BudgetString::new(doc.budget())?;
+        let attribute_name = BudgetString::new(doc.budget())?;
         let tree = MutableDocument::new(doc, limits).map_err(refusal)?;
         Ok(Self {
             collect_at: sweep::threshold(&tree),
@@ -118,6 +148,7 @@ impl Dom {
             controls,
             ids,
             scratch,
+            attribute_name,
             errors: 0,
             timer_origin: None,
             next_timer: None,

@@ -365,7 +365,7 @@
             args[i]=token;
             if (op==="remove") remove[token]=true;
         }
-        const original=native("class",id), value=original ?? "";
+        const original=native("getAttribute",id,"class"), value=original ?? "";
         let result="", found=false;
         function append(word) {
             if (add[word] || remove[word]) return;
@@ -389,7 +389,7 @@
             if (!found) append(token);
         }
         if (op==="add") for (let i=0; i<args.length; i++) append(args[i]);
-        if (original!==null || result) native("setClass",id,result);
+        if (original!==null || result) native("setAttribute",id,"class",result);
         if (op==="toggle") return !found;
     }
     class TokenList {
@@ -398,8 +398,8 @@
         add(...words) {tokens(this,"add",words);}
         remove(...words) {tokens(this,"remove",words);}
         toggle(word,force) {return tokens(this,"toggle",[word],force);}
-        get value() {return native("class",state(this,TokenList).id) ?? "";}
-        set value(v) {native("setClass",state(this,TokenList).id,string(v));}
+        get value() {return native("getAttribute",state(this,TokenList).id,"class") ?? "";}
+        set value(v) {native("setAttribute",state(this,TokenList).id,"class",string(v));}
         toString() {return this.value;}
     }
     const listLengths=new WeakMap();
@@ -560,7 +560,135 @@
         replaceChildren(...items) {insertItems("replace",this,items);}
     }
     class DocumentFragment extends ParentNode {}
+    function attributeId(object,count,required) {
+        const id=receiver(object);
+        if(count<required) throw new BadReceiver("Missing attribute argument");
+        return id;
+    }
+    const nullArray=Object.setPrototypeOf, proto=Array.prototype;
+    function attributeNames(id,data) {
+        const names=nullArray([],null);
+        for(let i=0;;i++) {
+            const name=native("attributeAt",id,i);
+            if(name===null) break;
+            if(name==="") continue;
+            const key=data ? dataKey(name) : name;
+            if(key!==null) names[names.length]=key;
+        }
+        return names;
+    }
+
+    // HTML §3.2.6.6. Map ASCII capitals only. Avoid page conversions
+    // or inherited setters while enumerating the live attribute list.
+    const codeAt=String.prototype.charCodeAt, characterOf=String.fromCharCode;
+    function dataKey(name) {
+        if(apply(slice,name,[0,5])!=="data-") return null;
+        let key="";
+        for(let i=5;i<name.length;i++) {
+            const c=apply(codeAt,name,[i]);
+            if(c>=65 && c<=90) return null;
+            if(c===45) {
+                const next=apply(codeAt,name,[i+1]);
+                if(next>=97 && next<=122) {
+                    key+=characterOf(next-32);
+                    i++;
+                    continue;
+                }
+            }
+            key+=name[i];
+        }
+        return key;
+    }
+    function dataName(key) {
+        let name="data-";
+        for(let i=0;i<key.length;i++) {
+            const c=apply(codeAt,key,[i]);
+            if(c===45) {
+                const next=apply(codeAt,key,[i+1]);
+                if(next>=97 && next<=122) return null;
+            }
+            name+=c>=65 && c<=90 ? "-"+characterOf(c+32) : key[i];
+        }
+        return name;
+    }
+    const datasets=new WeakMap(), ProxyType=Proxy;
+    const readOwn=Reflect.getOwnPropertyDescriptor, propertyKeys=Reflect.ownKeys;
+    const readProp=Reflect.get, writeProp=Reflect.set, dropProp=Reflect.deleteProperty;
+    const hasProp=Reflect.has, defineProp=Reflect.defineProperty;
+    class DOMStringMap {
+        constructor() {throw new BadReceiver("Illegal constructor");}
+    }
+    define(DOMStringMap.prototype,Symbol.toStringTag,{value:"DOMStringMap",configurable:true});
+    define(window,"DOMStringMap",{value:DOMStringMap,writable:true,configurable:true});
+    function dataset(owner) {
+        const id=receiver(owner), known=apply(weakGet,datasets,[owner]);
+        if(known) return known;
+        function read(key) {
+            if(typeof key!=="string") return null;
+            const name=dataName(key);
+            return name===null ? null : native("getAttribute",receiver(owner),name);
+        }
+        function set(key,value) {
+            value=string(value);
+            const name=dataName(key);
+            if(name===null) throw new Invalid("Invalid dataset key");
+            native("setAttribute",id,name,value);
+            return true;
+        }
+        const result=new ProxyType(create(DOMStringMap.prototype),{
+            __proto__:null,
+            get(t,k,r) {return read(k) ?? readProp(t,k,r);},
+            has(t,k) {return read(k)!==null || hasProp(t,k);},
+            set(t,k,v,r) {
+                if(r!==result || typeof k!=="string") return writeProp(t,k,v,r);
+                return set(k,v);
+            },
+            deleteProperty(t,k) {
+                if(typeof k!=="string") return dropProp(t,k);
+                const name=dataName(k);
+                if(name!==null) native("removeAttribute",id,name);
+                return true;
+            },
+            defineProperty(t,k,d) {
+                if(typeof k!=="string") return defineProp(t,k,d);
+                const value=readOwn(d,"value"), configurable=readOwn(d,"configurable");
+                if((!value && !readOwn(d,"writable")) || (configurable && !configurable.value)) return false;
+                return set(k,value ? value.value : undefined);
+            },
+            getOwnPropertyDescriptor(t,k) {
+                const value=read(k);
+                return value===null ? readOwn(t,k)
+                    : {__proto__:null,value,enumerable:true,writable:true,configurable:true};
+            },
+            ownKeys(t) {
+                const keys=attributeNames(id,true), symbols=propertyKeys(t);
+                for(let i=0;i<symbols.length;i++) keys[keys.length]=symbols[i];
+                return keys;
+            },
+            preventExtensions() {return false;}
+        });
+        apply(weakSet,datasets,[owner,result]);
+        return result;
+    }
     class Element extends ParentNode {
+        get dataset() {return dataset(this);}
+        getAttributeNames() {return nullArray(attributeNames(receiver(this),false),proto);}
+        getAttribute(name) {
+            return native("getAttribute",attributeId(this,arguments.length,1),string(name));
+        }
+        hasAttribute(name) {
+            return native("getAttribute",attributeId(this,arguments.length,1),string(name))!==null;
+        }
+        setAttribute(name,value) {
+            native("setAttribute",attributeId(this,arguments.length,2),string(name),string(value));
+        }
+        removeAttribute(name) {
+            native("removeAttribute",attributeId(this,arguments.length,1),string(name));
+        }
+        toggleAttribute(name,force=undefined) {
+            return native("toggleAttribute",attributeId(this,arguments.length,1),
+                string(name),force===undefined ? -1 : force ? 1 : 0);
+        }
         constructor() {throw new BadReceiver("Illegal constructor");}
         remove() {detach(receiver(this));}
         matches(selector) {return select("matches",receiver(this),arguments);}
@@ -571,10 +699,10 @@
         get nextElementSibling() {return wrap(native("next",receiver(this),1));}
         get localName() {return native("localName",receiver(this));}
         get tagName() {return native("name",receiver(this));}
-        get id() {return native("getId",receiver(this)) ?? "";}
-        set id(value) {native("setId",receiver(this),string(value));}
-        get className() {return native("class",receiver(this)) ?? "";}
-        set className(value) {native("setClass",receiver(this),string(value));}
+        get id() {return native("getAttribute",receiver(this),"id") ?? "";}
+        set id(value) {native("setAttribute",receiver(this),"id",string(value));}
+        get className() {return native("getAttribute",receiver(this),"class") ?? "";}
+        set className(value) {native("setAttribute",receiver(this),"class",string(value));}
         get classList() {
             const s=state(this,Element);
             if(!s.tokens) {

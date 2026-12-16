@@ -13,8 +13,11 @@ pub(super) enum Action {
     Last,
     Previous,
     Next,
-    Read(&'static str),
-    Write(&'static str),
+    Read,
+    AttributeAt,
+    Write,
+    Toggle,
+    RemoveAttribute,
     Text,
     SetText,
     CreateElement,
@@ -44,10 +47,11 @@ impl Action {
             (b"lastChild", Last),
             (b"previous", Previous),
             (b"next", Next),
-            (b"class", Read("class")),
-            (b"setClass", Write("class")),
-            (b"getId", Read("id")),
-            (b"setId", Write("id")),
+            (b"getAttribute", Read),
+            (b"attributeAt", AttributeAt),
+            (b"setAttribute", Write),
+            (b"toggleAttribute", Toggle),
+            (b"removeAttribute", RemoveAttribute),
             (b"text", Text),
             (b"setText", SetText),
             (b"element", CreateElement),
@@ -79,7 +83,47 @@ fn valid_name(name: &str) -> bool {
     }
 }
 
+// Names are folded only on HTML elements (DOM §4.9).
+fn valid_attribute(name: &str) -> bool {
+    !name.is_empty()
+        && !name.bytes().any(|c| {
+            matches!(
+                c,
+                0 | b'\t' | b'\n' | b'\r' | 12 | b' ' | b'/' | b'=' | b'>'
+            )
+        })
+}
+
+fn writable(name: &str) -> bool {
+    matches!(
+        name,
+        "class" | "id" | "title" | "hidden" | "lang" | "dir" | "role"
+    ) || name.starts_with("data-")
+        || name.starts_with("aria-")
+}
+
+fn lookup<'a>(
+    e: &'a td_html::document::Element,
+    name: &str,
+    call: &mut Binding<'_>,
+) -> Option<&'a str> {
+    for a in e.attributes.iter() {
+        call.charge((a.name.len().min(name.len()) as u32).saturating_add(1));
+        if a.namespace == td_html::document::AttributeNamespace::None && a.name == name {
+            return Some(a.value.as_str());
+        }
+    }
+    None
+}
+
 impl Dom {
+    fn visible(&self, id: NodeId, e: &td_html::document::Element, name: &str) -> bool {
+        name != "nonce"
+            && (name != "value"
+                || e.namespace != Namespace::Html
+                || e.name.as_str() != "input"
+                || self.controls.read(id).is_some())
+    }
     fn expose(&mut self, id: NodeId) -> Result<Reply<'static>, BindingError> {
         while self.ids.len() <= id.index() {
             self.ids.try_push(None).map_err(Termination::from)?;
@@ -103,9 +147,40 @@ impl Dom {
     ) -> Result<Reply<'_>, BindingError> {
         use Action::*;
         let id = self.resolve(call.number(1)?)?;
+        if matches!(action, Read | Write | Toggle | RemoveAttribute) {
+            let e = self
+                .tree
+                .node(id)
+                .and_then(Node::element)
+                .ok_or(BindingError::Type("Expected an element"))?;
+            if !bounded_string(
+                host,
+                &mut self.attribute_name,
+                call.text(2)?,
+                self.tree.limits().name_bytes,
+            )? {
+                return match action {
+                    Read => Ok(Reply::Null),
+                    RemoveAttribute => Ok(Reply::Undefined),
+                    _ => Err(BindingError::Range("Document limit exceeded")),
+                };
+            }
+            call.charge((self.attribute_name.len() as u32).saturating_mul(3));
+            if e.namespace == Namespace::Html {
+                self.attribute_name.make_ascii_lowercase();
+            }
+        }
         if matches!(
             action,
-            Write(_) | SetText | CreateElement | CreateText | Insert | Remove | Contents(_)
+            Write
+                | Toggle
+                | RemoveAttribute
+                | SetText
+                | CreateElement
+                | CreateText
+                | Insert
+                | Remove
+                | Contents(_)
         ) {
             let mut fuel = Fuel::new(MAX_WORK);
             let result = self.change(host, call, action, id, &mut fuel);
@@ -186,12 +261,31 @@ impl Dom {
                 NodeKind::Doctype(d) => d.name.as_str(),
                 NodeKind::DocumentFragment => "#document-fragment",
             })),
-            Read(name) => {
+            Read | AttributeAt => {
                 let e = node
                     .element()
                     .ok_or(BindingError::Type("Expected an element"))?;
-                call.charge(e.attributes.len() as u32);
-                Ok(e.attribute(name).map_or(Reply::Null, Reply::Text))
+                if matches!(action, AttributeAt) {
+                    let Some(a) = e.attributes.get(call.number(2)? as usize) else {
+                        return Ok(Reply::Null);
+                    };
+                    let name = a.name.as_str();
+                    return Ok(Reply::Text(
+                        if a.namespace == td_html::document::AttributeNamespace::None
+                            && self.visible(id, e, name)
+                        {
+                            name
+                        } else {
+                            ""
+                        },
+                    ));
+                }
+                let name = self.attribute_name.as_str();
+                if !self.visible(id, e, name) {
+                    return Ok(Reply::Null);
+                }
+                let value = lookup(e, name, call);
+                Ok(value.map_or(Reply::Null, Reply::Text))
             }
             Text => {
                 match node.kind() {
@@ -222,7 +316,7 @@ impl Dom {
         fuel: &mut Fuel,
     ) -> Result<Reply<'static>, BindingError> {
         use Action::*;
-        if matches!(action, Write(_) | SetText | CreateElement | CreateText) {
+        if matches!(action, SetText | CreateElement | CreateText) {
             string(host, &mut self.scratch, call.text(2)?)?;
         }
         match action {
@@ -251,9 +345,46 @@ impl Dom {
                 }
                 return self.expose(fresh);
             }
-            Write(name) => self
-                .tree
-                .set_attribute(id, name, self.scratch.as_str(), fuel),
+            Write | Toggle | RemoveAttribute => {
+                let name = self.attribute_name.as_str();
+                if !matches!(action, RemoveAttribute) && !valid_attribute(name) {
+                    return Err(BindingError::Type("InvalidCharacterError"));
+                }
+                if !writable(name) {
+                    return Err(BindingError::Type("Unsupported attribute mutation"));
+                }
+                if matches!(action, RemoveAttribute) {
+                    self.tree.remove_attribute(id, name, fuel).map(|_| ())
+                } else if matches!(action, Toggle) {
+                    let e = self
+                        .tree
+                        .node(id)
+                        .and_then(Node::element)
+                        .ok_or(BindingError::Type("Expected an element"))?;
+                    let had = lookup(e, name, call).is_some();
+                    let force = call.number(3)?;
+                    let want = if force < 0.0 { !had } else { force != 0.0 };
+                    if !had && want {
+                        self.tree.set_attribute(id, name, "", fuel).map_err(edit)?;
+                    }
+                    if had && !want {
+                        self.tree.remove_attribute(id, name, fuel).map_err(edit)?;
+                    }
+                    return Ok(Reply::Bool(want));
+                } else {
+                    if !bounded_string(
+                        host,
+                        &mut self.scratch,
+                        call.text(3)?,
+                        self.tree.limits().attribute_bytes,
+                    )? {
+                        return Err(BindingError::Range("Document limit exceeded"));
+                    }
+                    call.charge(self.scratch.len() as u32);
+                    self.tree
+                        .set_attribute(id, name, self.scratch.as_str(), fuel)
+                }
+            }
             SetText => match self.tree.node(id).map(Node::kind) {
                 Some(NodeKind::Document | NodeKind::Doctype(_)) => Ok(()),
                 Some(NodeKind::Text(_) | NodeKind::Comment(_)) => {

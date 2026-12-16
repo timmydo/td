@@ -257,6 +257,31 @@ the document. The binding exposes window, document, body, lookup
 by id, parentElement, textContent, className and a live classList
 with value, contains, add, remove and toggle.
 
+Element also exposes getAttribute, getAttributeNames, hasAttribute,
+setAttribute, removeAttribute and toggleAttribute. HTML elements
+fold ASCII name case. Reads cover non-namespaced attributes except
+nonces and value on inputs outside the public control set below.
+An overlong name cannot be stored, so reads report absence and
+removal is a no-op. Setting or toggling it throws RangeError.
+Mutations admit id, class, title, hidden, lang, dir, role, data-*
+and aria-*. Other mutations throw TypeError. In particular, the
+binding keeps input type and autocomplete fixed and cannot set
+handlers or change resource and navigation targets this way.
+Writes and toggles check the DOM Standard's
+[attribute name syntax](https://dom.spec.whatwg.org/#valid-attribute-local-name).
+
+Each Element has one live dataset. Its proxy maps ASCII capitals to
+dash sequences and back following the
+[HTML dataset algorithms](https://html.spec.whatwg.org/multipage/dom.html#domstringmap).
+The map retains the element and exposes names in attribute order,
+including names that shadow the prototype. Symbol properties stay
+on the map. Invalid keys with a dash before a lowercase letter
+raise SyntaxError on assignment. The [Web IDL named setter](https://webidl.spec.whatwg.org/#legacy-platform-object-defineownproperty)
+takes the data value and does not persist descriptor flags.
+The proxy rejects an explicit non-configurable definition because
+the live attributes can be removed. The binding uses the same tree
+and mutation limits as classList and id.
+
 Document creates HTML elements and text nodes with createElement and
 createTextNode. Element names follow the DOM Standard's
 [valid element local name](https://dom.spec.whatwg.org/#valid-element-local-name)

@@ -1148,6 +1148,7 @@ fn character_data_and_element_names() {
     );
 }
 
+mod attributes;
 mod events;
 mod storage;
 mod sweep;

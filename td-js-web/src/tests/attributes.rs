@@ -1,0 +1,154 @@
+use super::*;
+
+#[test]
+fn live_attributes() {
+    let mut p = page(
+        "<p id=x class=old data-here=yes></p><input id=i type=password value=private><input id=j value=ok>",
+        false,
+    );
+    run(
+        &mut p,
+        r#"
+        const e=document.getElementById("x");
+        if(!e.hasAttribute("DaTa-HeRe") || e.getAttribute("new")!==null)throw 1;
+        e.setAttribute("CLASS","new");
+        if(!e.classList.contains("new") || !e.matches("[data-here=yes].new"))throw 2;
+        const log=[];
+        e.setAttribute({toString(){log.push(1);return "data-A"}},{toString(){log.push(2);return "b"}});
+        if(log+""!=="1,2" || document.querySelector("[data-a=b]")!==e)throw 3;
+        if(!e.toggleAttribute("hidden") || !e.toggleAttribute("hidden",true)
+           || e.getAttribute("HIDDEN")!=="" || e.toggleAttribute("hidden",false))throw 4;
+        e.removeAttribute("class");e.removeAttribute("class");
+        if(e.className!=="" || e.getAttributeNames()+""!=="id,data-here,data-a")throw 5;
+        for (const args of [[],["bad name","value"],["a=b",1],["",1],["onclick","alert(1)"]]) {
+            try{e.setAttribute(...args);throw 6}catch(err){if(!(err instanceof TypeError))throw err}
+        }
+        if(document.getElementById("j").getAttribute("value")!=="ok")throw 10;
+        const input=document.getElementById("i");
+        if(input.hasAttribute("value")||input.getAttribute("value")!==null
+           ||input.getAttributeNames().includes("value"))throw 7;
+        try{input.setAttribute("type","text");throw 8}catch(err){if(!(err instanceof TypeError))throw err}
+        if(input.getAttribute("type")!=="password")throw 9;
+    "#,
+    );
+}
+
+#[test]
+fn dataset_round_trip() {
+    let mut p = page(
+        "<p id=x data-foo-bar=a data--long=2 data-__proto__=item></p>",
+        false,
+    );
+    run(
+        &mut p,
+        r#"
+        const e=document.getElementById('x'),d=e.dataset;
+        if(e.dataset!==d || d.fooBar!=="a" || d.Long!=="2" || d.__proto__!=="item")throw 1;
+        if(Object.keys(d)+""!=="fooBar,Long,__proto__")throw 2;
+        d.someURL=42;
+        if(e.getAttribute("data-some-u-r-l")!=="42" || !("someURL" in d))throw 3;
+        e.removeAttribute('data-foo-bar');
+        if("fooBar" in d || d.fooBar!==undefined)throw 4;
+        delete d.Long;
+        if(e.hasAttribute('data--long'))throw 5;
+        try {d['wrong-name']=1;throw 6}catch(e){if(!(e instanceof SyntaxError))throw e}
+        const sym=Symbol(); d[sym]=5;
+        if(d[sym]!==5 || Reflect.preventExtensions(d) || Reflect.ownKeys(d).at(-1)!==sym)throw 7;
+        d.toString=null;
+        if(d.toString!=='null' || d['some-u-r-l']!==undefined)throw 8;
+        Object.defineProperty(d,"x",{value:12,configurable:true});
+        if(d.x!=="12" || !Object.hasOwn(d,"x"))throw 9;
+    "#,
+    );
+}
+
+#[test]
+fn retained_dataset_after_detach() {
+    let mut p = page("<p id=x data-name=visible></p>", true);
+    run(
+        &mut p,
+        "let d; {let e=document.getElementById('x'); d=e.dataset; e.remove()}",
+    );
+    run(
+        &mut p,
+        r#"
+        if(d.name!=="visible")throw 1;
+        Object.defineProperty(Array.prototype,"0",{set(){throw 3}});
+        String.prototype.charCodeAt=String.fromCharCode=Reflect.ownKeys=()=>{throw 2};
+        d.nextName=4;
+        if(Object.keys(d)+""!=="name,nextName" || d.nextName!=="4")throw 4
+    "#,
+    );
+}
+
+#[test]
+fn attribute_limits_and_descriptors() {
+    let budget = Budget::new(32 << 20).unwrap();
+    let limits = ParseLimits {
+        name_bytes: 16,
+        attribute_bytes: 9,
+        ..ParseLimits::default()
+    };
+    let (doc, _) = parse_with_options(
+        "<p id=x title=ok></p>",
+        limits,
+        &budget,
+        ParseOptions { scripting: true },
+    );
+    let mut p = Page::new(
+        doc.unwrap(),
+        limits,
+        EngineOptions {
+            hash_key: [13, 14],
+            stress: false,
+            verify: true,
+            print: false,
+        },
+        &mut Clock::default(),
+    )
+    .unwrap();
+    run(
+        &mut p,
+        r#"
+        const e=document.getElementById('x'), d=e.dataset;
+        const name='data-'+'ü'.repeat(6);
+        e.removeAttribute(name);
+        if(e.hasAttribute(name)||e.getAttribute(name)!==null)throw 1;
+        for(const call of [()=>e.setAttribute(name,1),()=>e.toggleAttribute(name),
+                            ()=>e.id='ü'.repeat(5),()=>d.key='x'.repeat(2000)]){
+          try{call();throw 2}catch(err){if(!(err instanceof RangeError))throw err}
+        }
+        if(e.id!=='x'||d.key!==undefined||!e.toggleAttribute('title',true)||e.getAttribute('title')!=='ok')throw 3;
+        for(const call of [()=>e.removeAttribute('onclick'),()=>e.toggleAttribute('onclick'),
+            ()=>e.getAttribute(),()=>e.hasAttribute(),()=>e.removeAttribute(),()=>e.toggleAttribute(),
+            ()=>new DOMStringMap(),()=>d['a b']=1]){
+          try{call();throw 4}catch(err){if(!(err instanceof TypeError))throw err}
+        }
+        if(Reflect.defineProperty(d,'x',{get(){return 4}}) ||
+           Reflect.defineProperty(d,'x',{value:1,configurable:false}))throw 5;
+        if(Reflect.defineProperty(d,'x',{}) || !Reflect.defineProperty(d,'x',{writable:true})
+           || d.x!=='undefined')throw 7;
+        if(!Reflect.defineProperty(d,'x',{value:42,enumerable:false,writable:false,configurable:true})
+           || d.x!=='42' || !Object.getOwnPropertyDescriptor(d,'x').enumerable)throw 6;
+    "#,
+    );
+}
+
+#[test]
+fn svg_attribute_case_and_namespaces() {
+    let mut p = page(
+        "<svg id=x viewBox='0 0 1 1' xlink:href='url' xml:lang=en nonce=private><input id=y value=public /></svg>",
+        false,
+    );
+    run(
+        &mut p,
+        r#"
+        const e=document.getElementById('x');
+        if(document.getElementById('y').getAttribute('value')!=='public')throw 4;
+        if(e.getAttribute('viewBox')!=='0 0 1 1'||e.hasAttribute('viewbox'))throw 1;
+        if(e.getAttributeNames()+''!=='id,viewBox'||e.hasAttribute('nonce')||e.hasAttribute('xlink:href'))throw 2;
+        e.setAttribute('data-Large','x');
+        if(e.getAttribute('data-Large')!=='x'||Object.keys(e.dataset).length)throw 3;
+    "#,
+    );
+}
