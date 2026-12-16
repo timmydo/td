@@ -1602,3 +1602,122 @@ fn reset_scan_observes_its_deadline_and_stops_the_session() {
         Err(Termination::Deadline)
     );
 }
+
+#[test]
+fn detached_session_edits_do_not_invalidate_the_display() {
+    let mut h = Clock::default();
+    let mut s = load(r#"<main id=m>start</main><script>
+        const m=document.getElementById('m');
+        const div=document.createElement('div');
+        const item=document.createElement('i');
+        let count=0;
+        new MutationObserver(list=>count+=list.length).observe(div,{subtree:true,childList:true,attributes:true});
+        setTimeout(()=>{div.append(item);item.className='a'},10);
+        setTimeout(()=>{item.textContent='detached'},20);
+        setTimeout(()=>{if(count===3)m.replaceChildren(div)},30);
+        setTimeout(()=>{item.textContent='gone';div.remove();item.className='b'},40);
+        setTimeout(()=>{item.textContent='again'},50);
+        setTimeout(()=>{m.append(div)},60);
+    </script>"#, &mut h).unwrap().unwrap();
+    let memory = Budget::new(4 << 20).unwrap();
+    let original = s.snapshot(&memory).unwrap();
+    let main = by_id(&original, "m");
+    let mut copies = 0;
+    for (ms, dirty) in [
+        (10, false),
+        (20, false),
+        (30, true),
+        (40, true),
+        (50, false),
+        (60, true),
+    ] {
+        h.ms = ms;
+        assert!(s.run_due_timer(&mut h).unwrap());
+        assert_eq!(s.dirty(), dirty, "at {ms}");
+        if dirty {
+            let doc = s.snapshot(&memory).unwrap();
+            copies += 1;
+            if ms == 40 {
+                assert!(doc.node(main).unwrap().first_child().is_none());
+            } else {
+                let div = doc.node(main).unwrap().first_child().unwrap();
+                let item = doc.node(div).unwrap().first_child().unwrap();
+                assert_eq!(
+                    first(&doc, item),
+                    if ms == 30 { "detached" } else { "again" }
+                );
+            }
+        }
+    }
+    assert_eq!(copies, 3);
+    assert_eq!(s.errors(), 0);
+    assert_eq!(first(&original, main), "start");
+}
+
+#[test]
+fn detached_scan_has_a_work_ceiling() {
+    let mut h = Clock::default();
+    let mut s = load(
+        r#"<script>
+            const d=document.createElement("div");
+            setTimeout(()=>{for(let i=0;i<4097;i++)d.className=String(i)},1);
+        </script>"#,
+        &mut h,
+    )
+    .unwrap()
+    .unwrap();
+    let memory = Budget::new(4 << 20).unwrap();
+    s.snapshot(&memory).unwrap();
+    h.ms = 1;
+    assert!(s.run_due_timer(&mut h).unwrap());
+    assert_eq!(s.errors(), 0);
+    assert!(s.dirty());
+    s.snapshot(&memory).unwrap();
+    assert!(!s.dirty());
+}
+
+#[test]
+fn publication_checks_the_last_connected_parent_and_control_changes() {
+    let mut h = Clock::default();
+    let mut s = load(
+        r#"<main id=m><b id=b><i id=i></i></b></main><script>
+            const m=document.getElementById('m'), b=m.firstChild, i=b.firstChild;
+            const d=document.createElement('div');
+            setTimeout(()=>{d.append(i);b.remove()},1);
+            setTimeout(()=>{
+                for(let j=0;j<80;j++)document.createElement('i').className='gone';
+            },2);
+            setTimeout(()=>{document.createElement('input').value='a'},3);
+            setTimeout(()=>{
+                let n=d;
+                for(let j=0;j<16;j++){
+                    const child=document.createElement('div');
+                    n.appendChild(child);
+                    n=child;
+                }
+                for(let j=0;j<256;j++)n.className='nested';
+            },4);
+        </script>"#,
+        &mut h,
+    )
+    .unwrap()
+    .unwrap();
+    let memory = Budget::new(4 << 20).unwrap();
+    let main = by_id(&s.snapshot(&memory).unwrap(), "m");
+    for (ms, dirty) in [(1, true), (2, false), (3, true), (4, true)] {
+        h.ms = ms;
+        assert!(s.run_due_timer(&mut h).unwrap());
+        assert_eq!(s.errors(), 0);
+        assert_eq!(s.dirty(), dirty, "at {ms}");
+        assert!(s
+            .snapshot(&memory)
+            .unwrap()
+            .node(main)
+            .unwrap()
+            .first_child()
+            .is_none());
+    }
+    let mut p = page("", false);
+    run(&mut p, "document.createElement('i').className='detached'");
+    assert!(p.dirty());
+}

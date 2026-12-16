@@ -507,7 +507,14 @@ submission remains planned (td-js/DESIGN.md, "Form state").
 Only a completed task can supply a snapshot. The caller gives a
 separate tree budget. Node ids and their generations survive the
 copy. A successful snapshot consumes mutation records, a refused
-copy leaves them pending. Any change, including an overflow of the
-record queue, calls for a full new layout. The live document stays
+copy leaves them pending. After a session task and its observer
+callbacks, a batch wholly outside the document needs no publication.
+Walk from each record target to its root, ignoring freed identities.
+Removing a visible subtree records its former parent. Even after
+further removals the last such parent remains connected. Reattaching
+a subtree likewise records the receiving parent. Keep the full update
+for a connected target, a control edit, a record overflow or a walk
+past 4096 nodes. This optimization does not change explicit snapshots
+or the lower-level Page interface. The live document stays
 with its session. The browser owns input, any default actions, and
 the timing and adoption of layouts.

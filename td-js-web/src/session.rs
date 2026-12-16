@@ -365,7 +365,29 @@ impl Session {
         if result == Outcome::Threw {
             self.exceptions = self.exceptions.saturating_add(1);
         }
+        self.discard_detached_edits();
         Ok(result)
+    }
+
+    fn discard_detached_edits(&mut self) {
+        let dom = &mut self.page.dom;
+        if dom.controls.dirty || dom.tree.dropped_records() != 0 || dom.tree.record_count() == 0 {
+            return;
+        }
+        // A later removal of a connected target leaves a record at
+        // its parent. The last such removal still has a connected target.
+        let mut remaining = 4096usize;
+        for record in dom.tree.records() {
+            let mut at = Some(record.target);
+            while let Some(id) = at {
+                if id == dom.tree.root() || remaining == 0 {
+                    return;
+                }
+                remaining -= 1;
+                at = dom.tree.node(id).and_then(|node| node.parent());
+            }
+        }
+        dom.tree.clear_records();
     }
 
     /// Returns whether the dispatch cancelled the default action.
