@@ -110,6 +110,9 @@ On an installed td viewer, focus the viewer and press Super+A. Check
 that the card says remote desktop. The viewer microphone starts and
 the viewer's td-agent sends audio to its configured provider for live
 captions before Enter. Type to discard the recording and use text.
+Ctrl+M toggles direct audio and speech to text. In speech-to-text
+mode, the viewer transcribes the full clip at Enter and forwards only
+the resulting text. For another recording use Super+A on the viewer.
 Enter sends only the chosen request over SSH. Escape discards the
 prompt. Already sent caption audio cannot be recalled. The host's
 td-agent handles the request and can ask for the host screen.

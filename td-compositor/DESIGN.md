@@ -733,7 +733,7 @@ lock and secure attention lifetime. It takes up to 256 printable US ASCII
 bytes, Backspace edits and Escape closes. Enter submits nonblank input without a screenshot or window details.
 Only the model's get_screen call captures the public scene described below, at the current desktop geometry up to
 4096 × 2160 pixels in area. The prompt and any previous answer are
-excluded. The card shows the scope of sharing. At most one question is
+excluded. The card marks remote desktops. At most one question is
 outstanding. Its pixels expire after 90 seconds or leave on first collection.
 The prompt stays open after a reply. Show the submitted text alongside
 the answer or failure until the next edit. Start the next input empty.
@@ -745,7 +745,15 @@ Escape ends the session, including its last three successful text
 exchanges. A viewer attaching clears a paused local session.
 
 Super+A starts a microphone clip on opening an empty local prompt.
-The card identifies the destination. Enter submits the original audio.
+Label a remote destination and center the TD-AGENT heading. Show the
+recent two seconds of microphone peaks, eight bars per 200 ms block,
+and flag very quiet input. Speech to text is the default. Refresh the waveform every 200 ms
+while recording, on the status sampler's thread.
+After a reply, Enter with no typed text starts a new recording on the
+physical seat. In a viewer use Super+A again on the viewer machine.
+Ctrl+M while recording or holding a clip changes between direct audio
+and speech to text. Keep that choice for this compositor session.
+Reject a clip with no sample reaching magnitude 64 before submission.
 Typing cancels it and switches to text. Escape, a pointer
 press, Backspace or pausing discards it. The worker stops just before
 12 seconds and holds the clip for Enter for up to another minute.
@@ -761,7 +769,11 @@ the length and PCM. Keep captions in the recording card alone. Dropping
 the recording or submitting revokes the caption serial. Check the result on status ticks.
 The worker uses the separate
 compositor connection in applications/audio.md, “Desktop voice prompts”.
-The model receives the original audio again at each step. A spoken
+In speech-to-text mode, submit the complete clip for one more caption
+with its own serial and a 45 second deadline. Only a successful final
+transcript that fits a typed question can start a task. Recheck the
+destination. Send text through the usual local or viewer path.
+In direct mode the model receives the original audio at each step. A spoken
 question leaves only a generic voice marker and answer in history.
 
 When the focused tile identifies as td-desktop, require a viewer

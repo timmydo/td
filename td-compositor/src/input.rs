@@ -3646,6 +3646,7 @@ pub(crate) fn prompt_action(code: u16, shift: bool, control: bool) -> Option<Scr
         return match code {
             KEY_C => Some(ScreenshotAction::CopyAnswer),
             KEY_T => Some(ScreenshotAction::Review),
+            KEY_M => Some(ScreenshotAction::VoiceMode),
             _ => None,
         };
     }
@@ -9809,6 +9810,7 @@ mod tests {
         assert!(bindings.feed(key(KEY_P, KEY_RELEASE)).forward.is_none());
         for (code, action) in [
             (KEY_T, ScreenshotAction::Review),
+            (KEY_M, ScreenshotAction::VoiceMode),
             (KEY_C, ScreenshotAction::CopyAnswer),
         ] {
             let decision = bindings.feed(key(code, KEY_PRESS));

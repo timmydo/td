@@ -870,7 +870,11 @@ supplies the picture, model, key, provider policy and spending account.
 
 On td, Super+A starts recording on the physical seat. Focus td-desktop
 to direct the prompt to the remote machine. Speak for up to 11.5 seconds.
-Enter submits the recording. Typing switches to text and drops
+Enter submits the recording. After a reply, press Enter on the empty
+input to record another turn, then Enter to send it. Over SSH use
+Super+A again on the viewer. The waveform shows recent mic levels.
+Speech to text is the default. Ctrl+M switches to direct audio while recording.
+Typing switches to text and drops
 the clip. Escape cancels. Recording failures leave text available.
 
 The viewer's td-agent sends successive audio segments to its configured provider
@@ -880,7 +884,11 @@ blocks. Transcribe new speech in up to eight requests, preferring
 breaks between words. Provider latency and segment boundaries can
 delay updates or cut words. An all-zero question on collection marks a caption. Its
 only payload is a length-prefixed clip. No tools, desktop context or
-history accompany it. The transcript stays on the viewer as display text.
+history accompany it. Live captions stay on the viewer. In speech-to-text mode, Enter sends
+the whole clip for a final transcription on the viewer, which can cost
+another request. Send the final transcript as a normal text question
+(up to 256 printable ASCII bytes). A failed transcription stops the turn.
+The desktop model receives only text in this mode.
 
 In td-agent, use **Conversation → Desktop model…** on each machine.
 A text-only default cannot handle even a typed desktop question because
@@ -915,7 +923,7 @@ window. Selecting instructions for a new task or resuming the old task
 clears this wait. Cancellation or a request refused before selection
 can leave the broker idle for the remainder of that interval.
 
-The submitted audio travels
+In direct mode the submitted audio travels
 directly as base64 WAV in an `input_audio` part. Each follow-up model
 call receives the same clip. Audio stays in memory for the task and
 only a generic voice marker takes its place in the text history.

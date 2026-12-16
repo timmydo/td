@@ -44,6 +44,7 @@ pub enum ScreenshotAction {
     Right,
     Delete,
     CopyAnswer,
+    VoiceMode,
     Type(u8),
     Backspace,
     Submit,
@@ -475,7 +476,28 @@ pub(crate) struct Caption {
     pub pcm: Option<Vec<u8>>,
 }
 
+const WAVE_POINTS: usize = 8;
+const WAVE_LENGTH: usize = 80;
+
+fn peak(pcm: &[u8]) -> u16 {
+    pcm.as_chunks::<2>()
+        .0
+        .iter()
+        .map(|sample| i16::from_le_bytes(*sample).unsigned_abs())
+        .max()
+        .unwrap_or(0)
+}
+
+pub(crate) fn quiet_clip(pcm: &[u8]) -> bool {
+    peak(pcm) < 64
+}
+
 pub(crate) struct Recording {
+    pub as_text: bool,
+    pub transcribing: bool,
+    meter: Receiver<[u16; WAVE_POINTS]>,
+    wave: [u16; WAVE_LENGTH],
+    received: bool,
     pub viewer: Option<crate::commit::Target>,
     pub submitting: bool,
     pub held: Option<Vec<u8>>,
@@ -527,17 +549,24 @@ impl Recording {
         )
         .ok()?;
         let (samples, snapshots) = mpsc::sync_channel(BLOCKS);
+        let (levels, meter) = mpsc::sync_channel(BLOCKS);
         let (stop, commands) = mpsc::sync_channel(1);
         let (send, result) = mpsc::sync_channel(1);
         let until = Instant::now() + Duration::from_secs(12);
         thread::Builder::new()
             .spawn(move || {
-                let pcm = Self::capture(connect()?, commands, until, clip, blocks, samples)?;
+                let pcm =
+                    Self::capture(connect()?, commands, until, clip, blocks, samples, levels)?;
                 send.send(pcm).ok()
             })
             .ok()?;
         Some(Self {
             viewer,
+            as_text: true,
+            transcribing: false,
+            meter,
+            wave: [0; WAVE_LENGTH],
+            received: false,
             submitting: false,
             held: None,
             snapshots,
@@ -564,6 +593,7 @@ impl Recording {
         mut clip: Vec<u8>,
         blocks: [Vec<u8>; BLOCKS],
         samples: SyncSender<Vec<u8>>,
+        levels: SyncSender<[u16; WAVE_POINTS]>,
     ) -> Option<Vec<u8>> {
         use std::io::{ErrorKind, Read};
         if Instant::now() >= until
@@ -619,6 +649,14 @@ impl Recording {
             received = end;
             if !stopping {
                 stream.set_nonblocking(true).ok()?;
+                let mut peaks = [0; WAVE_POINTS];
+                for (value, pcm) in peaks
+                    .iter_mut()
+                    .zip(block.chunks_exact(BLOCK_BYTES / WAVE_POINTS))
+                {
+                    *value = peak(pcm);
+                }
+                let _ = levels.try_send(peaks);
                 samples.try_send(block).ok()?;
             }
         }
@@ -631,6 +669,19 @@ impl Recording {
         clip.truncate(len);
         stream.read_exact(clip.get_mut(received..)?).ok()?;
         Some(clip)
+    }
+
+    pub fn update_wave(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(block) = self.meter.try_recv() {
+            self.wave.rotate_left(WAVE_POINTS);
+            if let Some(tail) = self.wave.last_chunk_mut::<WAVE_POINTS>() {
+                *tail = block;
+            }
+            self.received = true;
+            changed = true;
+        }
+        changed
     }
 
     pub fn latest(
@@ -707,7 +758,7 @@ impl Recording {
     }
 
     pub fn stop(&mut self) {
-        if self.submitting {
+        if self.submitting || self.transcribing {
             return;
         }
         self.submitting = true;
@@ -717,6 +768,9 @@ impl Recording {
     }
 
     pub fn poll(&mut self) -> Result<Option<Vec<u8>>, ()> {
+        if self.transcribing {
+            return Ok(None);
+        }
         if Instant::now() >= self.until {
             return Err(());
         }
@@ -740,6 +794,7 @@ impl Recording {
 
 /// The prompt owns one submission. The pixels leave it at most once.
 pub(crate) struct Prompt {
+    pub local_mic: bool,
     pub recording: Option<Recording>,
     pub viewer: Result<Option<crate::commit::Target>, ()>,
     pub audio: Vec<u8>,
@@ -765,6 +820,7 @@ impl Prompt {
         Self {
             question: [0; 256],
             recording: None,
+            local_mic: false,
             viewer: Ok(None),
             audio: Vec::new(),
             pending: None,
@@ -890,15 +946,15 @@ impl Prompt {
 
     fn idle_heading(&self) -> &'static str {
         if matches!(self.viewer, Ok(Some(_))) {
-            "TD-AGENT   Can view and control the remote desktop"
+            "TD-AGENT   Remote desktop"
         } else if self.question == [0; 256] && !self.answer().is_empty() && self.page.is_none() {
             if self.success {
-                "TD-AGENT   Answer   This desktop   Type a follow-up"
+                "TD-AGENT   Answer"
             } else {
-                "TD-AGENT   Status   This desktop   Type to ask"
+                "TD-AGENT   Status"
             }
         } else {
-            "TD-AGENT   Can view and control this desktop"
+            "TD-AGENT"
         }
     }
 
@@ -964,7 +1020,7 @@ impl Prompt {
         let rows = self.draft.as_ref().map_or_else(
             || {
                 if self.recording.is_some() {
-                    2 + words.len().div_ceil(columns)
+                    4 + words.len().div_ceil(columns)
                 } else {
                     question.len().div_ceil(columns).max(1) + answer.len().div_ceil(columns)
                 }
@@ -1014,7 +1070,14 @@ impl Prompt {
                 width,
                 height,
                 stride,
-                (x + 12, y + 10 + row * 19),
+                (
+                    if row == 0 {
+                        x + w.saturating_sub(Text::width(label)) / 2
+                    } else {
+                        x + 12
+                    },
+                    y + 10 + row * 19,
+                ),
                 label,
                 (ink, CARD),
                 card,
@@ -1029,37 +1092,88 @@ impl Prompt {
         if let Some(recording) = &self.recording {
             line(
                 0,
-                if recording.submitting {
-                    "TD-AGENT   Preparing voice prompt..."
-                } else if recording.held.is_some() {
-                    if recording.viewer.is_some() {
-                        "MIC OFF   Recording ready for remote desktop"
-                    } else {
-                        "MIC OFF   Recording ready for local desktop"
-                    }
-                } else if recording.viewer.is_some() {
-                    "MIC ON   Voice to remote desktop   Up to 11.5s"
+                if recording.viewer.is_some() {
+                    "TD-AGENT   Remote desktop"
                 } else {
-                    "MIC ON   Voice to local desktop   Up to 11.5s"
+                    "TD-AGENT"
                 },
                 accent,
             );
             line(
                 1,
-                if recording.failed {
-                    "Captions unavailable   Enter sends audio   Type for text"
+                if recording.transcribing {
+                    "MIC OFF   Transcribing full recording..."
+                } else if recording.submitting && recording.held.is_some() {
+                    "MIC OFF   Preparing request..."
+                } else if recording.submitting {
+                    "Stopping microphone..."
+                } else if recording.held.is_some() {
+                    "MIC OFF   Recording ready"
+                } else if !recording.received {
+                    "MIC ON   Waiting for sound..."
+                } else if recording.wave.iter().all(|p| *p < 64) {
+                    "MIC ON   Very quiet   Check microphone"
                 } else {
-                    "Provider captions on   Enter sends audio   Type for text"
+                    "MIC ON   Listening   Up to 11.5s"
                 },
                 accent,
             );
-            line(2, "Esc discard   Desktop tools enabled", accent);
+            if !recording.submitting {
+                line(
+                    3,
+                    if recording.as_text {
+                        "Speech to text   Enter sends text   Ctrl+M switch"
+                    } else {
+                        "Direct audio   Enter sends audio   Ctrl+M switch"
+                    },
+                    [255, 255, 255, 0],
+                );
+            }
+            line(
+                4,
+                if recording.submitting {
+                    "Esc discard"
+                } else if recording.failed {
+                    "Captions unavailable   Type for text   Esc discard"
+                } else {
+                    "Provider captions   Type for text   Esc discard"
+                },
+                accent,
+            );
             for (row, chunk) in words.chunks(columns).enumerate() {
                 line(
-                    row + 3,
+                    row + 5,
                     std::str::from_utf8(chunk).unwrap_or_default(),
                     accent,
                 );
+            }
+            let span = w.saturating_sub(24);
+            let middle = y + 10 + 2 * 19 + 8;
+            if middle + 8 < y + h && span >= WAVE_LENGTH {
+                for (i, &level) in recording.wave.iter().enumerate() {
+                    let half =
+                        level.saturating_div(64).checked_ilog2().unwrap_or(0).min(7) as usize;
+                    let color = if level >= 32000 {
+                        [100, 140, 255, 0]
+                    } else if level < 64 {
+                        [120, 104, 90, 0]
+                    } else {
+                        [194, 214, 96, 0]
+                    };
+                    ui::fill(
+                        frame,
+                        width,
+                        height,
+                        stride,
+                        (
+                            x + 12 + i * span / WAVE_LENGTH,
+                            middle - half,
+                            (span / WAVE_LENGTH).saturating_sub(2).max(1),
+                            half * 2 + 1,
+                        ),
+                        color,
+                    );
+                }
             }
             return;
         }
@@ -1147,6 +1261,11 @@ impl Prompt {
                 None if changed == Some(true) => "Window pixels changed   Tab pause   Esc end",
                 None if changed == Some(false) => "No visual change detected   Tab pause   Esc end",
                 None if self.question != [0; 256] => "Enter send   Tab pause   Esc end",
+                None if self.page.is_some() => "Tab pause   Esc end",
+                None if self.local_mic && self.success => {
+                    "Enter voice   Ctrl+T review   Ctrl+C copy   Esc end"
+                }
+                None if self.local_mic => "Enter voice   Tab pause   Esc end",
                 None if self.success => "Ctrl+T review   Ctrl+C copy   Tab pause   Esc end",
                 None => "Tab pause   Esc end",
             },
@@ -1526,10 +1645,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn desktop_wave_measures_signed_pcm_and_quiet_clips() {
+        assert_eq!(peak(&i16::MIN.to_le_bytes()), 32768);
+        assert!(quiet_clip(&[0; 3200]));
+        assert!(!quiet_clip(&[0, 2, 0, 0]));
+    }
+
+    #[test]
     fn desktop_prompt_identifies_the_remote_destination_even_without_a_microphone() {
         let mut p = Prompt::new();
         p.finish(b"Microphone unavailable.");
-        assert!(p.idle_heading().contains("This desktop"));
+        assert!(p.idle_heading().contains("Status"));
         p.viewer = Ok(Some(crate::commit::Target {
             key: crate::scene::SurfaceKey {
                 client: 1,
@@ -1537,9 +1663,9 @@ mod tests {
             },
             generation: 1,
         }));
-        assert!(p.idle_heading().contains("remote desktop"));
+        assert!(p.idle_heading().contains("Remote desktop"));
         p.edit(ScreenshotAction::Type(b'h'));
-        assert!(p.idle_heading().contains("remote desktop"));
+        assert!(p.idle_heading().contains("Remote desktop"));
     }
 
     #[test]

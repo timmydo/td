@@ -8,7 +8,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Tall enough for one line of text cells with a little air. The tiling area
 /// is the output minus this, so the number is layout, not decoration.
@@ -1064,7 +1064,15 @@ pub fn start(
                         return;
                     }
                 }
-                thread::sleep(TICK);
+                // Keep the one-second sampler cadence. Only an open microphone
+                // needs intermediate paints for the arriving 200 ms blocks.
+                let next = Instant::now() + TICK;
+                while runtime.lock().is_ok_and(|mut rt| rt.voice_tick())
+                    && next.saturating_duration_since(Instant::now()) > Duration::from_millis(200)
+                {
+                    thread::sleep(Duration::from_millis(200));
+                }
+                thread::sleep(next.saturating_duration_since(Instant::now()));
             }
         })
         .map(|_| ())
