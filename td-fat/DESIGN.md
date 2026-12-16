@@ -9,8 +9,9 @@ directory's first sector. AGENTS.md principle 2 puts code two crates
 need in one sibling crate. The allocation-free `no_std` crate
 `td-fat-format` owns the volume geometry, FSInfo and directory validation,
 FAT entry encoding, chain checks, cluster run planning, allocation
-accounting across both copies, slot selection
-and sector edits. It works on borrowed bytes and fixed-size records. Both crates forbid
+accounting across both copies, slot selection and complete pair edits.
+It renders each edited directory sector in caller storage, confining
+changes to the first 512 bytes. Both crates forbid
 `unsafe`. The adapter retains traversal buffers and write ordering. Its I/O is
 std's positioned reads and writes and `fsync` on a file the caller
 holds. It formats nothing; td-install formats the ESP with the engine's

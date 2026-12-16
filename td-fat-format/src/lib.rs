@@ -469,9 +469,78 @@ pub fn staging_slots(sector: &[u8], staged: Option<Pair>) -> Result<(usize, usiz
     ))
 }
 
+/// Largest sector admitted by the BPB and directory parsers.
+pub const MAX_SECTOR: usize = 4096;
+
+/// One change to an admitted directory. The caller publishes the full
+/// logical sector only after both files have been updated in scratch.
+pub enum BootEdit {
+    Stage {
+        slots: (usize, usize),
+        kernel: (u32, u32),
+        initrd: (u32, u32),
+    },
+    Direct {
+        live: Pair,
+        kernel: (u32, u32),
+        initrd: (u32, u32),
+    },
+    Commit {
+        live: Pair,
+        staged: Pair,
+    },
+    Discard(Pair),
+}
+
+impl BootEdit {
+    pub fn render<'a>(self, current: &[u8], out: &'a mut [u8]) -> Result<&'a [u8]> {
+        if !matches!(current.len(), 512 | 1024 | 2048 | MAX_SECTOR) {
+            return Err(Error::Foreign("invalid directory sector size"));
+        }
+        let sector = out
+            .get_mut(..current.len())
+            .ok_or(Error::Input("short directory buffer"))?;
+        sector.copy_from_slice(current);
+        let entries = sector
+            .first_chunk_mut::<512>()
+            .ok_or(Error::Foreign("short directory sector"))?;
+        let target = |entry: FileEntry| (entry.first_cluster, entry.size);
+        match self {
+            Self::Stage {
+                slots: (k, i),
+                kernel,
+                initrd,
+            } => {
+                put_entry(entries, k, &STAGED_KERNEL, kernel)?;
+                put_entry(entries, i, &STAGED_INITRD, initrd)?;
+            }
+            Self::Direct {
+                live,
+                kernel,
+                initrd,
+            } => {
+                set_target(entries, live.kernel.index, kernel)?;
+                set_target(entries, live.initrd.index, initrd)?;
+            }
+            Self::Commit { live, staged } => {
+                set_target(entries, live.kernel.index, target(staged.kernel))?;
+                set_target(entries, live.initrd.index, target(staged.initrd))?;
+                discard(entries, staged)?;
+            }
+            Self::Discard(staged) => discard(entries, staged)?,
+        }
+        Ok(sector)
+    }
+}
+
+fn discard(entries: &mut [u8], staged: Pair) -> Result<()> {
+    delete_entry(entries, staged.kernel.index)?;
+    delete_entry(entries, staged.initrd.index)
+}
+
 /// A new regular file's entry, as td's layout writes one: the archive
 /// attribute, no creation or access stamp and FAT's epoch as its write date.
-pub fn put_entry(
+fn put_entry(
     sector: &mut [u8],
     index: usize,
     name: &[u8; 11],
@@ -490,7 +559,7 @@ pub fn put_entry(
 }
 
 /// Point the entry at `index` at a first cluster and a size.
-pub fn set_target(sector: &mut [u8], index: usize, (cluster, size): (u32, u32)) -> Result<()> {
+fn set_target(sector: &mut [u8], index: usize, (cluster, size): (u32, u32)) -> Result<()> {
     let at = index.saturating_mul(ENTRY);
     let e = sector
         .get_mut(at..at.saturating_add(ENTRY))
@@ -500,7 +569,7 @@ pub fn set_target(sector: &mut [u8], index: usize, (cluster, size): (u32, u32)) 
     put(e, 28, &size.to_le_bytes())
 }
 
-pub fn delete_entry(sector: &mut [u8], index: usize) -> Result<()> {
+fn delete_entry(sector: &mut [u8], index: usize) -> Result<()> {
     let slot = sector
         .get_mut(index.saturating_mul(ENTRY))
         .ok_or(Error::Foreign("an entry lies outside its sector"))?;
@@ -670,6 +739,45 @@ mod tests {
         assert_eq!(geo.next([&first, &second], 2, 0), Ok(None));
         assert!(geo.next([&first, &second], 2, 1).is_err());
         assert!(set_entry(&mut second, usize::MAX, 0).is_err());
+    }
+
+    #[test]
+    fn commit_changes_only_the_pair_in_the_atomic_region() -> Result<()> {
+        let entry = |index, first_cluster| FileEntry {
+            index,
+            first_cluster,
+            size: first_cluster + 10,
+        };
+        let live = Pair {
+            kernel: entry(2, 4),
+            initrd: entry(3, 5),
+        };
+        let staged = Pair {
+            kernel: entry(6, 42),
+            initrd: entry(5, 43),
+        };
+        let mut src = [0; MAX_SECTOR];
+        src[513] = 0xa5;
+        put_entry(&mut src, 2, &KERNEL, (4, 14))?;
+        put_entry(&mut src, 3, &INITRD, (5, 15))?;
+        let mut out = [1; MAX_SECTOR];
+        let result = BootEdit::Commit { live, staged }.render(&src, &mut out)?;
+        let kernel = DirEntry::parse(&result[2 * ENTRY..3 * ENTRY])?;
+        let initrd = DirEntry::parse(&result[3 * ENTRY..4 * ENTRY])?;
+        assert_eq!((kernel.first_cluster, kernel.size), (42, 52));
+        assert_eq!((initrd.first_cluster, initrd.size), (43, 53));
+        assert_eq!(result[5 * ENTRY], DELETED);
+        assert_eq!(result[6 * ENTRY], DELETED);
+        assert_eq!(result[512..], src[512..]);
+        assert!(BootEdit::Discard(staged)
+            .render(&src, &mut [0; 512])
+            .is_err());
+        let invalid = Pair {
+            initrd: entry(16, 7),
+            ..staged
+        };
+        assert!(BootEdit::Discard(invalid).render(&src, &mut out).is_err());
+        Ok(())
     }
 
     #[test]

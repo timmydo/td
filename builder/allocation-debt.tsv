@@ -1749,9 +1749,9 @@ td-editor/src/wayland.rs	unchecked-growth-or-clone	21
 td-encoding/src/encoding.rs	allocating-constructor	3
 td-encoding/src/encoding.rs	allocating-conversion	1
 td-encoding/src/encoding.rs	unchecked-growth-or-clone	3
-td-fat/src/lib.rs	allocating-conversion	4
-td-fat/src/lib.rs	allocation-macro	9
-td-fat/src/lib.rs	unchecked-growth-or-clone	10
+td-fat/src/lib.rs	allocating-conversion	3
+td-fat/src/lib.rs	allocation-macro	8
+td-fat/src/lib.rs	unchecked-growth-or-clone	5
 td-fetch-client/src/lib.rs	allocating-constructor	1
 td-fetch-client/src/lib.rs	allocating-conversion	12
 td-fetch-client/src/lib.rs	allocation-macro	28

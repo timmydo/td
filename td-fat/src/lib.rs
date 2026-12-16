@@ -19,9 +19,9 @@ use std::fmt;
 use std::io::{self, Read};
 
 use td_fat_format::{
-    self as format, delete_entry, put, put_entry, set_target, BootSector, DirEntry, Geometry, Kind,
-    BACKUP_BOOT_SECTOR, BOOT_DIR, DELETED, DOT, DOTDOT, EFI_DIR, END, ENTRY, EOC, FSINFO_SECTOR,
-    FSINFO_UNKNOWN,
+    self as format, put, BootEdit, BootSector, DirEntry, Geometry, Kind, BACKUP_BOOT_SECTOR,
+    BOOT_DIR, DELETED, DOT, DOTDOT, EFI_DIR, END, ENTRY, EOC, FSINFO_SECTOR, FSINFO_UNKNOWN,
+    MAX_SECTOR,
 };
 pub use td_fat_format::{
     FileEntry, Pair, INITRD, KERNEL, MAX_CLUSTERS, MAX_CLUSTER_BYTES, MAX_DEPTH, MAX_ENTRIES,
@@ -268,10 +268,11 @@ impl<D: Device> Esp<D> {
     pub fn stage(&mut self, kernel: Input<'_>, initrd: Input<'_>) -> Result<()> {
         let (kslot, islot) = self.staging_slots()?;
         let (k, i) = self.prepare(kernel, initrd)?;
-        let mut sector = self.boot.sector.clone();
-        put_entry(&mut sector, kslot, &STAGED_KERNEL, k)?;
-        put_entry(&mut sector, islot, &STAGED_INITRD, i)?;
-        self.write_sector(&sector)?;
+        self.edit_sector(BootEdit::Stage {
+            slots: (kslot, islot),
+            kernel: k,
+            initrd: i,
+        })?;
         self.finish()
     }
 
@@ -306,10 +307,11 @@ impl<D: Device> Esp<D> {
     pub fn write_direct(&mut self, kernel: Input<'_>, initrd: Input<'_>) -> Result<()> {
         let (k, i) = self.prepare(kernel, initrd)?;
         let old = self.boot.pair;
-        let mut sector = self.boot.sector.clone();
-        set_target(&mut sector, old.kernel.index, k)?;
-        set_target(&mut sector, old.initrd.index, i)?;
-        self.write_sector(&sector)?;
+        self.edit_sector(BootEdit::Direct {
+            live: old,
+            kernel: k,
+            initrd: i,
+        })?;
         self.free_chains(&[old.kernel.first_cluster, old.initrd.first_cluster])?;
         self.finish()
     }
@@ -321,8 +323,11 @@ impl<D: Device> Esp<D> {
     /// hold exactly that sector. A failure says whether it came before,
     /// at or after that write.
     pub fn commit_staged(&mut self, read: &BootDir) -> std::result::Result<(), CommitError> {
-        let sector = self.staged_sector(read).map_err(CommitError::Before)?;
-        self.write_sector(&sector).map_err(CommitError::Uncertain)?;
+        let mut scratch = [0; MAX_SECTOR];
+        let sector = self
+            .staged_sector(read, &mut scratch)
+            .map_err(CommitError::Before)?;
+        self.write_sector(sector).map_err(CommitError::Uncertain)?;
         let old = read.pair;
         self.free_chains(&[old.kernel.first_cluster, old.initrd.first_cluster])
             .and_then(|()| self.finish())
@@ -331,26 +336,16 @@ impl<D: Device> Esp<D> {
 
     /// The directory sector a staged commit writes, from `read` once it is
     /// unchanged.
-    fn staged_sector(&self, read: &BootDir) -> Result<Vec<u8>> {
+    fn staged_sector<'a>(&self, read: &BootDir, scratch: &'a mut [u8]) -> Result<&'a [u8]> {
         self.require_unchanged(read)?;
         let Some(staged) = read.staged else {
             return Err(Error::Foreign("it holds no staged pair"));
         };
-        let old = read.pair;
-        let mut sector = read.sector.clone();
-        set_target(
-            &mut sector,
-            old.kernel.index,
-            (staged.kernel.first_cluster, staged.kernel.size),
-        )?;
-        set_target(
-            &mut sector,
-            old.initrd.index,
-            (staged.initrd.first_cluster, staged.initrd.size),
-        )?;
-        delete_entry(&mut sector, staged.kernel.index)?;
-        delete_entry(&mut sector, staged.initrd.index)?;
-        Ok(sector)
+        Ok(BootEdit::Commit {
+            live: read.pair,
+            staged,
+        }
+        .render(&read.sector, scratch)?)
     }
 
     /// Delete the staged entries `read` names in one sector write, then free
@@ -360,10 +355,7 @@ impl<D: Device> Esp<D> {
         let Some(staged) = read.staged else {
             return Err(Error::Foreign("it holds no staged pair"));
         };
-        let mut sector = read.sector.clone();
-        delete_entry(&mut sector, staged.kernel.index)?;
-        delete_entry(&mut sector, staged.initrd.index)?;
-        self.write_sector(&sector)?;
+        self.edit_sector(BootEdit::Discard(staged))?;
         self.free_chains(&[staged.kernel.first_cluster, staged.initrd.first_cluster])?;
         self.finish()
     }
@@ -374,9 +366,12 @@ impl<D: Device> Esp<D> {
         if *read != self.boot {
             return Err(Error::Changed);
         }
-        let mut now = vec![0u8; self.boot.sector.len()];
-        self.dev.read_at(self.boot.offset, &mut now)?;
-        if now != read.sector {
+        let mut scratch = [0; MAX_SECTOR];
+        let now = scratch
+            .get_mut(..self.boot.sector.len())
+            .ok_or(Error::Changed)?;
+        self.dev.read_at(self.boot.offset, now)?;
+        if now != read.sector.as_slice() {
             return Err(Error::Changed);
         }
         Ok(())
@@ -393,10 +388,7 @@ impl<D: Device> Esp<D> {
     ) -> Result<((u32, u32), (u32, u32))> {
         let ((klen, kc), (ilen, ic)) = self.clusters_needed(kernel.len, initrd.len)?;
         if let Some(staged) = self.boot.staged {
-            let mut sector = self.boot.sector.clone();
-            delete_entry(&mut sector, staged.kernel.index)?;
-            delete_entry(&mut sector, staged.initrd.index)?;
-            self.write_sector(&sector)?;
+            self.edit_sector(BootEdit::Discard(staged))?;
             self.boot.staged = None;
             for r in &mut self.reach {
                 if *r == 2 {
@@ -475,10 +467,18 @@ impl<D: Device> Esp<D> {
         self.walk()
     }
 
+    fn edit_sector(&mut self, edit: BootEdit) -> Result<()> {
+        let mut scratch = [0; MAX_SECTOR];
+        let sector = edit.render(&self.boot.sector, &mut scratch)?;
+        self.write_sector(sector)
+    }
     fn write_sector(&mut self, sector: &[u8]) -> Result<()> {
+        if sector.len() != self.boot.sector.len() {
+            return Err(Error::Changed);
+        }
         self.dev.write_at(self.boot.offset, sector)?;
         self.dev.sync()?;
-        self.boot.sector = sector.to_vec();
+        self.boot.sector.copy_from_slice(sector);
         Ok(())
     }
 
