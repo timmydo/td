@@ -1,0 +1,38 @@
+[package]
+name = "td-web-site"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Bounded script, layout and painting tasks in a site process"
+
+[package.metadata.td-gate]
+clippy-all-targets = true
+
+[workspace]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"
+
+[[test]]
+name = "session"
+harness = false
+
+[dependencies]
+td-alloc = { path = "../td-alloc" }
+td-draw = { path = "../td-draw" }
+td-js = { path = "../td-js" }
+td-js-web = { path = "../td-js-web" }
+td-page = { path = "../td-page" }
+td-url = { path = "../td-url" }
+
+[dev-dependencies]
+td-web-content = { path = "../td-web-content" }
