@@ -1467,3 +1467,108 @@ fn atom_retry_keeps_table_small() {
     assert_eq!(h.strings.slots.capacity(), capacity);
     h.verify().unwrap();
 }
+
+#[test]
+fn incremental_writes_and_root_changes() {
+    let b = budget();
+    let mut heap = heap_with(&b, false);
+    heap.next_gc_at = usize::MAX;
+    let mut tail = None;
+    for _ in 0..4096 {
+        tail = Some(heap.alloc_object(tail).unwrap());
+    }
+    let chain = heap.root(tail.unwrap().into()).unwrap();
+    let env = heap.alloc_env(None, 1).unwrap();
+    let function = heap.alloc_closure(None, env).unwrap();
+    let closure = heap.root(function.into()).unwrap();
+    let parent = heap.alloc_object(None).unwrap();
+    let guard = heap.root(parent.into()).unwrap();
+    let slot = key(&mut heap, "child");
+    heap.define_own(parent, slot, Value::NULL, Attrs::DEFAULT)
+        .unwrap();
+    let before = heap.stats().collections;
+    heap.next_gc_at = 0;
+    heap.safepoint().unwrap();
+    assert_eq!(heap.stats().collections, before);
+    heap.verify().unwrap();
+    assert!(heap.objects.is_marked(parent.0.index));
+    assert!(heap.envs.is_marked(env.0.index));
+    let captured = heap.alloc_object(None).unwrap();
+    heap.env_set(env, 0, captured.into()).unwrap();
+    let fresh = heap.alloc_object(None).unwrap();
+    heap.define_own(parent, slot, fresh.into(), Attrs::DEFAULT)
+        .unwrap();
+    assert!(!heap.objects.is_marked(fresh.0.index));
+    assert!(heap.objects.revisit(parent.0.index));
+    assert!(heap.envs.revisit(env.0.index));
+    let new_root = heap.alloc_object(None).unwrap();
+    let late = heap.root(new_root.into()).unwrap();
+    heap.unroot(chain).unwrap();
+    for _ in 0..4096 {
+        if heap.stats().collections != before {
+            break;
+        }
+        heap.safepoint().unwrap();
+    }
+    assert_eq!(heap.stats().collections, before + 1);
+    assert_eq!(heap.proto(captured), Ok(None));
+    heap.unroot(closure).unwrap();
+    assert_eq!(heap.proto(fresh), Ok(None));
+    assert_eq!(heap.proto(new_root), Ok(None));
+    heap.unroot(guard).unwrap();
+    heap.unroot(late).unwrap();
+    assert_exact(&mut heap);
+}
+
+#[test]
+fn explicit_collection_restarts_partial_mark() {
+    let b = budget();
+    let mut heap = heap_with(&b, false);
+    heap.next_gc_at = usize::MAX;
+    let mut tail = None;
+    for _ in 0..500 {
+        tail = Some(heap.alloc_object(tail).unwrap());
+    }
+    let chain = heap.root(tail.unwrap().into()).unwrap();
+    heap.next_gc_at = 0;
+    heap.safepoint().unwrap();
+    assert!(!heap.mark_stack.is_empty());
+    heap.unroot(chain).unwrap();
+    assert_exact(&mut heap);
+    assert_eq!(heap.counts().objects, 0);
+}
+
+#[test]
+fn incremental_retry_and_overflow() {
+    for overflow in [true, false] {
+        let b = budget();
+        let mut heap = heap_with(&b, false);
+        heap.next_gc_at = usize::MAX;
+        let mut tail = None;
+        for _ in 0..512 {
+            tail = Some(heap.alloc_object(tail).unwrap());
+        }
+        let chain = heap.root(tail.unwrap().into()).unwrap();
+        let text = heap.alloc_str(&"x".repeat(8192)).unwrap();
+        let string = heap.root(text.into()).unwrap();
+        heap.next_gc_at = 0;
+        heap.safepoint().unwrap();
+        assert!(heap.marking);
+        heap.unroot(string).unwrap();
+        if overflow {
+            heap.mark_stack_limit = Some(1);
+            heap.safepoint().unwrap();
+            assert!(heap.stats().rescans > 0);
+            assert_eq!(heap.counts().objects, 512);
+        } else {
+            let available = b.limit() - b.used();
+            let _pressure = b.charge(available).unwrap();
+            let _recovered = heap.retry(|_| Ok(b.charge(4096)?)).unwrap();
+            assert_eq!(heap.stats().refusals, 1);
+            assert!(heap.check(text.into()).is_err());
+        }
+        assert!(!heap.marking);
+        heap.verify().unwrap();
+        heap.unroot(chain).unwrap();
+    }
+}

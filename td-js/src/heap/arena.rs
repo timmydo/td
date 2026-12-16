@@ -18,6 +18,7 @@ pub(crate) enum State<T> {
 pub(crate) struct Slot<T> {
     pub(crate) gen: u16,
     pub(crate) mark: bool,
+    pub(crate) revisit: bool,
     pub(crate) state: State<T>,
 }
 
@@ -84,6 +85,7 @@ impl<T> Arena<T> {
         let placeholder = Slot {
             gen: 0,
             mark: false,
+            revisit: false,
             state: State::Retired,
         };
         if self.slots.push_within_capacity(placeholder).is_err() {
@@ -109,14 +111,28 @@ impl<T> Arena<T> {
     }
 
     pub(crate) fn get_mut(&mut self, r: Ref) -> Option<&mut T> {
-        match self.slots.get_mut(r.index as usize) {
-            Some(Slot {
-                gen,
-                state: State::Live(value),
-                ..
-            }) if *gen == r.gen => Some(value),
-            _ => None,
+        let slot = self.slots.get_mut(r.index as usize)?;
+        let State::Live(value) = &mut slot.state else {
+            return None;
+        };
+        if slot.gen != r.gen {
+            return None;
         }
+        // Keep a marked parent gray until the last pause. Coalesce
+        // repeated writes without reserving a second work list.
+        slot.revisit = slot.mark;
+        Some(value)
+    }
+
+    pub(super) fn clear_marks(&mut self) {
+        for slot in self.slots.iter_mut() {
+            slot.mark = false;
+            slot.revisit = false;
+        }
+    }
+
+    pub(crate) fn revisit(&self, index: u32) -> bool {
+        self.slots.get(index as usize).is_some_and(|s| s.revisit)
     }
 
     /// The live value at an index, whatever its generation: for the
@@ -165,6 +181,7 @@ impl<T> Arena<T> {
             return None;
         }
         slot.mark = false;
+        slot.revisit = false;
         let next = match slot.gen.checked_add(1) {
             Some(gen) => {
                 slot.gen = gen;
@@ -199,6 +216,7 @@ impl<T> Arena<T> {
             }
             if slot.mark {
                 slot.mark = false;
+                slot.revisit = false;
                 continue;
             }
             if let Some(value) = self.release(index) {

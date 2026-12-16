@@ -226,6 +226,7 @@ pub struct Heap {
     pub(crate) atoms: BudgetVec<Option<StrRef>>,
     pub(crate) atom_count: u32,
     pub(crate) root_shape: ShapeRef,
+    pub(crate) marking: bool,
     pub(crate) mark_stack: BudgetVec<Edge>,
     ready: ephemeron::Link,
     pub(crate) overflowed: bool,
@@ -271,6 +272,7 @@ impl Heap {
             atoms: BudgetVec::new(&budget)?,
             atom_count: 0,
             root_shape,
+            marking: false,
             mark_stack: BudgetVec::new(&budget)?,
             ready: Default::default(),
             overflowed: false,
@@ -325,21 +327,28 @@ impl Heap {
         if self.faulted {
             return Err(Fault::Corrupt.into());
         }
-        if self.stress || self.budget.used() >= self.next_gc_at {
-            self.collect()?;
+        if self.marking || self.stress || self.budget.used() >= self.next_gc_at {
+            self.collect_step(self.stress)?;
         }
         Ok(())
     }
 
     /// A full collection, at a safepoint the caller chose.
     pub fn collect(&mut self) -> Result<(), Termination> {
+        self.collect_step(true)
+    }
+
+    fn collect_step(&mut self, whole: bool) -> Result<(), Termination> {
         if self.faulted {
             return Err(Fault::Corrupt.into());
         }
-        if let Err(e) = self.collect_inner() {
+        if let Err(e) = self.collect_inner(whole) {
             // Marks may be left set: the heap is only good to drop.
             self.faulted = true;
             return Err(e);
+        }
+        if self.marking {
+            return Ok(());
         }
         let used = self.budget.used();
         self.next_gc_at = used

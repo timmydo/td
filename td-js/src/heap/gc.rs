@@ -1,5 +1,5 @@
 //! The collector (td-js/DESIGN.md, "Collection"): precise, non-moving,
-//! stop-the-world mark and sweep. Marking runs over an explicit stack,
+//! incremental mark and synchronous sweep. Marking runs over an explicit stack,
 //! never Rust recursion; a stack that cannot grow leaves what it could not
 //! hold marked but untraced, and the arenas are rescanned for marked
 //! referents until a pass pushes nothing it could not hold.
@@ -10,11 +10,51 @@ use super::{Edge, Fault, Heap, Termination};
 use crate::value::{EnvRef, Ref, ShapeRef, StrRef, Value, ValueKind};
 
 impl Heap {
-    pub(crate) fn collect_inner(&mut self) -> Result<(), Termination> {
+    pub(crate) fn collect_inner(&mut self, whole: bool) -> Result<(), Termination> {
+        if whole && self.marking {
+            // Allocation retry must reclaim even objects that died
+            // after this cycle began. Weak lists have not been linked.
+            self.objects.clear_marks();
+            self.envs.clear_marks();
+            self.shapes.clear_marks();
+            self.symbols.clear_marks();
+            self.strings.clear_marks();
+            self.marking = false;
+        }
+        if !self.marking {
+            self.mark_stack.clear();
+            self.overflowed = false;
+            self.mark_roots()?;
+        }
+        if !whole {
+            self.marking = true;
+            for _ in 0..64 {
+                let Some(edge) = self.mark_stack.pop() else {
+                    break;
+                };
+                self.trace(edge)?;
+            }
+            if !self.mark_stack.is_empty() && !self.overflowed {
+                return Ok(());
+            }
+            self.marking = false;
+            self.mark_roots()?;
+            for i in 0..self.objects.len() {
+                if self.objects.revisit(i) {
+                    self.trace_object(i)?;
+                } else if self.objects.is_marked(i)
+                    && matches!(self.objects.live_at(i).map(|o| &o.class), Some(Class::Collection(t)) if t.kind == super::collection::Kind::WeakMap)
+                {
+                    self.trace_weak(i)?;
+                }
+            }
+            for i in 0..self.envs.len() {
+                if self.envs.revisit(i) {
+                    self.trace_env(i)?;
+                }
+            }
+        }
         self.stats.collections = self.stats.collections.saturating_add(1);
-        self.mark_stack.clear();
-        self.overflowed = false;
-        self.mark_roots()?;
         self.drain()?;
         while self.overflowed {
             self.overflowed = false;
@@ -119,7 +159,7 @@ impl Heap {
                 if self.symbols.mark(r.0).map_err(|_| Fault::Corrupt)? {
                     // A symbol's one edge is to a string, a rope's pieces
                     // marked with it.
-                    let symbol = self.symbols.get_mut(r.0).ok_or(Fault::Corrupt)?;
+                    let symbol = self.symbols.live_at_mut(r.0.index).ok_or(Fault::Corrupt)?;
                     let description = symbol.description;
                     let waiting = core::mem::take(&mut symbol.waiting);
                     self.wake(waiting)?;
@@ -133,7 +173,7 @@ impl Heap {
             ValueKind::Object => {
                 let r = value.object().ok_or(Fault::Corrupt)?;
                 if self.objects.mark(r.0).map_err(|_| Fault::Corrupt)? {
-                    let object = self.objects.get_mut(r.0).ok_or(Fault::Corrupt)?;
+                    let object = self.objects.live_at_mut(r.0.index).ok_or(Fault::Corrupt)?;
                     let waiting = core::mem::take(&mut object.waiting);
                     self.wake(waiting)?;
                     self.gray(Edge::Value(value));
@@ -330,7 +370,15 @@ impl Heap {
             | Class::AsyncFromSync { iterator, next } => ([(*iterator).into(), *next], 0),
             Class::Primitive(v) | Class::Iterator { target: v, .. } => ([*v, Value::UNDEFINED], 0),
             Class::CollectionIterator { target, .. } => ([*target, Value::UNDEFINED], 0),
-            Class::Collection(table) if table.kind.weak() => return self.trace_weak(index),
+            Class::Collection(table) if table.kind.weak() => {
+                // Mutating a table can move its entries. Do not link
+                // ephemerons until script can no longer run.
+                return if self.marking {
+                    Ok(())
+                } else {
+                    self.trace_weak(index)
+                };
+            }
             Class::Collection(table) => ([Value::UNDEFINED; 2], table.edges()),
             Class::Bound { target, this, args } => ([*target, *this], args.len()),
             Class::Closure {

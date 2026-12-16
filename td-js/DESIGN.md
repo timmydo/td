@@ -505,11 +505,11 @@ overflow vector, table and the mark stack are charged to it.
 
 ## Collection
 
-The collector is non-moving, precise and stop-the-world: mark from the
+The collector is non-moving and precise. It marks from the
 roots (the realm, the interpreter's frames and registers, the job and
 timer queues, the host's rooted handles, and the DOM nodes script can
 reach, "The mutable tree") with an explicit mark stack, never by Rust
-recursion, then sweep each arena, freeing unmarked slots and advancing
+recursion, then sweeps each arena, freeing unmarked slots and advancing
 their generations. A mark stack that cannot grow falls back to
 rescanning the arenas for marked objects with unmarked children, slower
 and bounded by the heap's size. `WeakMap` and `WeakSet` mark as
@@ -594,9 +594,22 @@ saying why. A limit the language itself names (an array's length past
 (2²⁰, initial), an `ArrayBuffer` past `MAX_BUFFER` (64 MiB, initial))
 is the language's `RangeError`, which script may catch.
 
-Incremental marking, under a Dijkstra insertion barrier, is a later
-part of "Performance and hardening" ("Stages"); the collector stays
-non-moving.
+Automatic collection advances the mark stack by up to 64 referents
+at each allocation safepoint. A referent is traced whole, so this
+limits the number of pops and gives no time bound. A backward
+write barrier keeps a marked object or environment gray on mutable
+access. A slot bit coalesces repeated writes until the final pause.
+Shape transitions are weak. The strong links of a shape, string or
+symbol cannot acquire new targets after creation.
+
+The final pause scans the roots again and traces changed parents.
+Weak tables first link their ephemerons there, so entries can move
+freely between pauses. The collector finishes the resulting work,
+including any overflow rescans, and sweeps before returning. An
+object that became unreachable during marking can survive that
+cycle. Explicit collection, allocation retry and stress mode start
+a fresh full mark, dropping any partial marks so the retry can use
+all reclaimable space.
 
 The DOM and the heap are traced together: a node script holds keeps its
 tree reachable as the tree requires, and an event listener, an expando

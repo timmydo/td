@@ -442,7 +442,12 @@ fn run(seed: u64, steps: usize, stress: bool, mark_stack_limit: Option<usize>) {
     };
     let mut rng = Rng(seed);
     let (mut wide, mut fanned) = (false, false);
-    for _ in 0..steps {
+    let mut partial = false;
+    for i in 0..steps {
+        if !stress && mark_stack_limit.is_none() && i % 32 == 0 {
+            heap.next_gc_at = 0;
+        }
+        partial |= heap.marking;
         step(&mut heap, &mut model, &mut rng).unwrap();
         fanned |= (0..heap.shapes.len())
             .filter_map(|i| heap.shapes.live_at(i))
@@ -450,6 +455,9 @@ fn run(seed: u64, steps: usize, stress: bool, mark_stack_limit: Option<usize>) {
         wide |= model.nodes.iter().flatten().any(|(n, _)| {
             matches!(n, Node::Obj { props, .. } if props.len() as u32 > MAX_SHAPE_PROPERTIES)
         });
+    }
+    if !stress && mark_stack_limit.is_none() {
+        assert!(partial);
     }
     assert!(wide || steps < 2000, "no object passed the shape bound");
     assert!(

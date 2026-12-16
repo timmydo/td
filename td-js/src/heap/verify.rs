@@ -22,11 +22,13 @@ fn fail<T>(what: &'static str, index: u32) -> Result<T, Corrupt> {
     Err(Corrupt { what, index })
 }
 
-fn check_arena<T>(arena: &Arena<T>, what: &'static str) -> Result<(), Corrupt> {
+fn check_arena<T>(arena: &Arena<T>, what: &'static str, marking: bool) -> Result<(), Corrupt> {
     let (mut live, mut free, mut retired) = (0u32, 0u32, 0u32);
     for (i, slot) in arena.slots.iter().enumerate() {
         let index = u32::try_from(i).unwrap_or(NONE);
-        if slot.mark {
+        if (slot.revisit && !slot.mark)
+            || (slot.mark && (!marking || !matches!(slot.state, State::Live(_))))
+        {
             return fail(what, index);
         }
         match slot.state {
@@ -80,12 +82,12 @@ impl Heap {
         if !self.ready.empty() {
             return fail("pending ephemerons", 0);
         }
-        check_arena(&self.objects, "object arena")?;
-        check_arena(&self.strings, "string arena")?;
-        check_arena(&self.symbols, "symbol arena")?;
-        check_arena(&self.shapes, "shape arena")?;
-        check_arena(&self.envs, "environment arena")?;
-        check_arena(&self.roots, "root table")?;
+        check_arena(&self.objects, "object arena", self.marking)?;
+        check_arena(&self.strings, "string arena", self.marking)?;
+        check_arena(&self.symbols, "symbol arena", self.marking)?;
+        check_arena(&self.shapes, "shape arena", self.marking)?;
+        check_arena(&self.envs, "environment arena", self.marking)?;
+        check_arena(&self.roots, "root table", false)?;
         self.verify_roots()?;
         self.verify_objects()?;
         self.verify_shapes()?;
@@ -127,8 +129,21 @@ impl Heap {
                 return fail("pin left after its operation", index);
             }
         }
-        if !self.mark_stack.is_empty() {
-            return fail("mark stack left full", 0);
+        if self.marking == self.mark_stack.is_empty() || self.overflowed {
+            return fail("invalid collection phase", 0);
+        }
+        for &edge in self.mark_stack.iter() {
+            self.live_edge(edge, "mark stack", 0)?;
+            let marked = match edge {
+                Edge::Env(r) => self.envs.is_marked(r.0.index),
+                Edge::Shape(r) => self.shapes.is_marked(r.0.index),
+                Edge::Value(v) => v
+                    .object()
+                    .is_some_and(|o| self.objects.is_marked(o.0.index)),
+            };
+            if !marked {
+                return fail("stack entry unmarked", 0);
+            }
         }
         // Room for every referent marking pushes, so it never grows.
         if self.mark_stack.capacity() < self.gray_room() {

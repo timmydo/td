@@ -169,3 +169,67 @@ fn prune_weak_storage() {
         assert!(compact);
     }
 }
+
+#[test]
+fn incremental_weak_table_edits() {
+    use super::heap::{budget, heap_with, KEY};
+    use crate::heap::{
+        collection::{Collection, Kind},
+        object::Class,
+    };
+    let b = budget();
+    let mut heap = heap_with(&b, false);
+    heap.next_gc_at = usize::MAX;
+    let mut chain = None;
+    for _ in 0..2048 {
+        chain = Some(heap.alloc_object(chain).unwrap());
+    }
+    heap.push_register(chain.unwrap().into()).unwrap();
+    let table = Collection::new(&b, Kind::WeakMap).unwrap();
+    let map = heap.alloc_class(None, Class::Collection(table)).unwrap();
+    heap.push_register(map.into()).unwrap();
+    let other = Collection::new(&b, Kind::WeakMap).unwrap();
+    let unchanged = heap.alloc_class(None, Class::Collection(other)).unwrap();
+    heap.push_register(unchanged.into()).unwrap();
+    let k = heap.alloc_symbol(None).unwrap();
+    let linked = heap.alloc_object(None).unwrap();
+    let Class::Collection(t) = heap.class_mut(unchanged).unwrap() else {
+        panic!()
+    };
+    t.put(KEY, k.into(), linked.into()).unwrap();
+    let dead = heap.alloc_object(None).unwrap();
+    let Class::Collection(t) = heap.class_mut(map).unwrap() else {
+        panic!()
+    };
+    t.put(KEY, dead.into(), dead.into()).unwrap();
+    heap.next_gc_at = 0;
+    heap.safepoint().unwrap();
+    assert!(heap.marking);
+    assert!(!heap.objects.revisit(unchanged.0.index));
+    assert!(!heap.symbols.is_marked(k.0.index));
+    heap.push_register(k.into()).unwrap();
+    for _ in 0..12 {
+        let fresh = heap.alloc_symbol(None).unwrap();
+        let Class::Collection(t) = heap.class_mut(map).unwrap() else {
+            panic!()
+        };
+        t.put(KEY, fresh.into(), fresh.into()).unwrap();
+    }
+    assert!(heap.marking);
+    let value = heap.alloc_object(None).unwrap();
+    let Class::Collection(t) = heap.class_mut(map).unwrap() else {
+        panic!()
+    };
+    t.put(KEY, k.into(), value.into()).unwrap();
+    for _ in 0..4096 {
+        if !heap.marking {
+            break;
+        }
+        heap.safepoint().unwrap();
+    }
+    assert!(!heap.marking);
+    heap.verify().unwrap();
+    assert_eq!(heap.proto(value), Ok(None));
+    assert_eq!(heap.proto(linked), Ok(None));
+    assert!(heap.proto(dead).is_err());
+}
