@@ -28,6 +28,10 @@ const SOURCES: &[(&str, &str)] = &[
         include_str!("../../../td-btrfs-format/src/layout.rs"),
     ),
     (
+        "{src}/td-btrfs-format/src/ranges.rs",
+        include_str!("../../../td-btrfs-format/src/ranges.rs"),
+    ),
+    (
         "{src}/td-btrfs-format/src/superblock.rs",
         include_str!("../../../td-btrfs-format/src/superblock.rs"),
     ),

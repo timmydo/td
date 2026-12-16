@@ -40,57 +40,7 @@ impl Report {
     }
 }
 
-/// Ranges as sorted, merged `[start, end)` pairs.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-struct Ranges(Vec<(u64, u64)>);
-
-impl Ranges {
-    fn from(mut ranges: Vec<(u64, u64)>) -> Self {
-        ranges.retain(|(start, end)| start < end);
-        ranges.sort();
-        let mut out: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
-        for (start, end) in ranges {
-            match out.last_mut() {
-                Some(last) if start <= last.1 => last.1 = last.1.max(end),
-                _ => out.push((start, end)),
-            }
-        }
-        Self(out)
-    }
-
-    fn minus(&self, other: &Ranges) -> Ranges {
-        let mut out = Vec::new();
-        let mut cut = other.0.iter().peekable();
-        for &(start, end) in &self.0 {
-            let mut at = start;
-            while let Some(&&(cut_start, cut_end)) = cut.peek() {
-                if cut_end <= at {
-                    cut.next();
-                    continue;
-                }
-                if cut_start >= end {
-                    break;
-                }
-                if cut_start > at {
-                    out.push((at, cut_start));
-                }
-                at = at.max(cut_end);
-                if cut_end >= end {
-                    break;
-                }
-                cut.next();
-            }
-            if at < end {
-                out.push((at, end));
-            }
-        }
-        Ranges(out)
-    }
-
-    fn covers(&self, start: u64, end: u64) -> bool {
-        Ranges(vec![(start, end)]).minus(self).0.is_empty()
-    }
-}
+use td_btrfs_format::ranges::Ranges;
 
 /// Data references by (root, inode, offset), with their counts.
 type DataRefs = BTreeMap<(u64, u64, u64), u64>;
@@ -497,14 +447,7 @@ pub fn check(path: &Path) -> io::Result<Report> {
             Some(chunk) if chunk.length == len && chunk.flags == flags => {}
             _ => report.error(format!("block group {start} does not match a chunk")),
         }
-        let actual: u64 = allocated
-            .0
-            .iter()
-            .map(|(a, b)| {
-                b.min(&start.saturating_add(len))
-                    .saturating_sub(*a.max(&start))
-            })
-            .fold(0u64, u64::saturating_add);
+        let actual = allocated.used(start, len);
         if actual != used {
             report.error(format!(
                 "block group {start} records {used} bytes used, its extents hold {actual}"
@@ -531,7 +474,7 @@ pub fn check(path: &Path) -> io::Result<Report> {
                 .iter()
                 .map(|block| (block.address, block.address + u64::from(NODESIZE)))
                 .chain(super_stripes(&volume))
-                .collect(),
+                .collect::<Vec<_>>(),
         );
         check_free_space(&items, &groups, &allocated, &excused, &mut report)?;
     }
@@ -542,7 +485,7 @@ pub fn check(path: &Path) -> io::Result<Report> {
         data_extents
             .iter()
             .map(|(s, (l, _))| (*s, s.saturating_add(*l)))
-            .collect(),
+            .collect::<Vec<_>>(),
     );
     let mut buffer = vec![0u8; VERIFY_BUFFER];
     let mut csummed = Vec::new();
@@ -572,7 +515,7 @@ pub fn check(path: &Path) -> io::Result<Report> {
         verify_data(&volume, start, &item.data, &mut buffer, &mut report)?;
     }
     let csummed = Ranges::from(csummed);
-    for (start, end) in Ranges::from(needs_csum).0 {
+    for (start, end) in Ranges::from(needs_csum).spans() {
         if !csummed.covers(start, end) {
             report.error(format!("data {start}..{end} has no checksums"));
         }
@@ -808,15 +751,13 @@ fn check_free_space(
         groups
             .iter()
             .map(|(s, l, _)| (*s, s.saturating_add(*l)))
-            .collect(),
+            .collect::<Vec<_>>(),
     );
-    let expected = whole.minus(allocated);
-    let missing = expected.minus(&free).minus(excused);
-    let extra = free.minus(&expected).minus(excused);
-    if let Some((start, end)) = missing.0.first() {
+    let (missing, extra) = whole.check_free(allocated, &free, excused);
+    if let Some((start, end)) = missing {
         report.error(format!("free space {start}..{end} is not recorded free"));
     }
-    if let Some((start, end)) = extra.0.first() {
+    if let Some((start, end)) = extra {
         report.error(format!("{start}..{end} is recorded free but is allocated"));
     }
     Ok(())
