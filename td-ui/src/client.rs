@@ -11,7 +11,9 @@
 use crate::data::{Board, Offer};
 use crate::keyboard::{Keymap, Stroke};
 use crate::repeat::Input;
-use crate::wayland::{try_backing_file, Connection, PoolError, Result, IDLE_WAIT, WRITE_DEADLINE};
+use crate::wayland::{
+    same_pool, try_backing_file, Connection, PoolError, Result, IDLE_WAIT, WRITE_DEADLINE,
+};
 use crate::window::FrameText;
 use crate::wire::{Builder, Message};
 use std::fs::File;
@@ -199,16 +201,6 @@ struct PoolRetry {
     named: td_widgets::endpoint::Residual<PathBuf, File>,
 }
 
-fn same_pool(path: &std::path::Path, file: &File) -> std::io::Result<bool> {
-    use std::os::unix::fs::MetadataExt;
-    let opened = file.metadata()?;
-    match std::fs::symlink_metadata(path) {
-        Ok(named) => Ok((opened.dev(), opened.ino()) == (named.dev(), named.ino())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
 impl Drop for PoolRetry {
     fn drop(&mut self) {
         self.cleanup();
@@ -228,11 +220,7 @@ impl PoolRetry {
         directory: &std::path::Path,
         size: usize,
     ) -> std::result::Result<File, PoolError> {
-        match self.named.take_matching(|path, file| same_pool(path, file)) {
-            Ok(Some((path, file))) => crate::wayland::unlink_and_size(path, file, size),
-            Ok(None) => try_backing_file(&EVENT_STORAGE, directory, size),
-            Err((path, file, error)) => Err(PoolError::Unlink(path, file, error)),
-        }
+        try_backing_file(&EVENT_STORAGE, directory, size, &mut self.named)
     }
 
     fn failed(

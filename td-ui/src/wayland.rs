@@ -395,55 +395,68 @@ pub fn backing_file_in(
     directory: &Path,
     size: usize,
 ) -> Result<File> {
-    try_backing_file(&STORAGE, directory, size).map_err(|e| e.into_message(admission, directory))
+    try_backing_file(&STORAGE, directory, size, &mut Default::default())
+        .map_err(|e| e.into_message(admission, directory))
+}
+
+pub(crate) fn same_pool(path: &std::path::Path, file: &File) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let opened = file.metadata()?;
+    match std::fs::symlink_metadata(path) {
+        Ok(named) => Ok((opened.dev(), opened.ino()) == (named.dev(), named.ino())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 pub(crate) fn try_backing_file(
     storage: &dyn td_alloc::Reservations,
     directory: &Path,
     size: usize,
+    residual: &mut td_widgets::endpoint::Residual<PathBuf, File>,
 ) -> std::result::Result<File, PoolError> {
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    use td_widgets::endpoint::BackingError;
     use td_widgets::endpoint::{create_pool_in, CreateError};
-    let (bytes, file) = create_pool_in(
-        storage,
-        directory.as_os_str().as_bytes(),
-        std::process::id(),
-        || {
-            NEXT_FILE
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-                .ok()
-        },
-        |path| match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(std::ffi::OsStr::from_bytes(path))
-        {
-            Ok(file) => Ok(Some(file)),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(None),
-            Err(e) => Err(e),
-        },
-    )
-    .map_err(|error| match error {
-        CreateError::Open(e) => PoolError::Io("create Wayland pool", size, e),
-        CreateError::Other(reason) => PoolError::Other(reason),
-    })?;
-    unlink_and_size(PathBuf::from(OsString::from_vec(bytes)), file, size)
-}
-
-pub(crate) fn unlink_and_size(
-    path: PathBuf,
-    file: File,
-    size: usize,
-) -> std::result::Result<File, PoolError> {
-    if let Err(error) = std::fs::remove_file(&path) {
-        return Err(PoolError::Unlink(path, file, error));
-    }
-    file.set_len(size as u64)
-        .map_err(|e| PoolError::Io("size Wayland pool", size, e))?;
-    Ok(file)
+    residual
+        .backing(
+            size as u64,
+            |path, file| same_pool(path, file),
+            || {
+                let (bytes, file) = create_pool_in(
+                    storage,
+                    directory.as_os_str().as_bytes(),
+                    std::process::id(),
+                    || {
+                        NEXT_FILE
+                            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                            .ok()
+                    },
+                    |path| match OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(std::ffi::OsStr::from_bytes(path))
+                    {
+                        Ok(file) => Ok(Some(file)),
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(None),
+                        Err(e) => Err(e),
+                    },
+                )?;
+                Ok((PathBuf::from(OsString::from_vec(bytes)), file))
+            },
+            |path| std::fs::remove_file(path),
+            File::set_len,
+        )
+        .map_err(|error| match error {
+            BackingError::Create(CreateError::Open(e)) => {
+                PoolError::Io("create Wayland pool", size, e)
+            }
+            BackingError::Create(CreateError::Other(reason)) => PoolError::Other(reason),
+            BackingError::Unlink(path, file, error) => PoolError::Unlink(path, file, error),
+            BackingError::Size(error) => PoolError::Io("size Wayland pool", size, error),
+        })
 }
 
 pub use td_widgets::pointer::{cursor_pixels, CURSOR_HEIGHT, CURSOR_WIDTH};

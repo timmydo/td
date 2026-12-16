@@ -1817,9 +1817,9 @@ and the packed RGB body from the original XRGB storage.
   process-local serial. The no_std `endpoint::create_pool_in` limits
   exclusive opens to 64 attempts. It retries only name collisions and
   reuses one pathname allocation sized for the largest serial.
-  The host unlinks the file at once and
-  hands back the owned `File` through which alone it is sized and written;
-  an unlink failure reports the residual name. The live client and scripted
+  The no_std residual owner selects the verified file or requests a
+  new one and requires a successful unlink before asking the host to
+  size the file. An unlink failure returns the residual name and file. The live client and scripted
   peer share the no_std `td-widgets::inbox` queue. It admits the bytes and
   rights of a read together after checking the count against the receive
   buffer. EOF queues nothing and drops any rights that came with it.

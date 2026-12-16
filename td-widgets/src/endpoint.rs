@@ -119,6 +119,13 @@ pub fn create_pool_in<F, E>(
 /// name may no longer refer to that file by the next attempt.
 pub struct Residual<P, F>(Option<(P, F)>);
 
+#[derive(Debug, Eq, PartialEq)]
+pub enum BackingError<P, F, E> {
+    Create(CreateError<E>),
+    Unlink(P, F, E),
+    Size(E),
+}
+
 impl<P, F> Default for Residual<P, F> {
     fn default() -> Self {
         Self(None)
@@ -146,6 +153,29 @@ impl<P, F> Residual<P, F> {
         }
     }
 
+    /// Reuse a verified residual or open a fresh empty pool. Only the
+    /// unlinked handle may be sized. An inspection or unlink failure
+    /// preserves both owners for the caller's retry policy.
+    pub fn backing<E>(
+        &mut self,
+        size: u64,
+        same: impl FnOnce(&P, &F) -> Result<bool, E>,
+        create: impl FnOnce() -> Result<(P, F), CreateError<E>>,
+        unlink: impl FnOnce(&P) -> Result<(), E>,
+        resize: impl FnOnce(&F, u64) -> Result<(), E>,
+    ) -> Result<F, BackingError<P, F, E>> {
+        let (path, file) = match self.take_matching(same) {
+            Ok(Some(pair)) => pair,
+            Ok(None) => create().map_err(BackingError::Create)?,
+            Err((path, file, error)) => return Err(BackingError::Unlink(path, file, error)),
+        };
+        if let Err(error) = unlink(&path) {
+            return Err(BackingError::Unlink(path, file, error));
+        }
+        resize(&file, size).map_err(BackingError::Size)?;
+        Ok(file)
+    }
+
     /// Best effort. Keep both owners for another try on either failure.
     pub fn cleanup<E>(
         &mut self,
@@ -166,6 +196,64 @@ impl<P, F> Residual<P, F> {
 mod tests {
     use super::*;
     use td_alloc::Alloc;
+
+    #[test]
+    fn pool_sizing_requires_a_successful_unlink_of_the_selected_file() {
+        use core::cell::Cell;
+        for (matched, expected) in [(true, 1), (false, 2)] {
+            let mut pool = Residual::default();
+            pool.retain(1, 1);
+            let unlinked = Cell::new(false);
+            let result = pool.backing(
+                8192,
+                |_, _| Ok::<_, ()>(matched),
+                || Ok((2, 2)),
+                |name| {
+                    assert_eq!(*name, expected);
+                    unlinked.set(true);
+                    Ok(())
+                },
+                |file, size| {
+                    assert!(unlinked.get());
+                    assert_eq!((*file, size), (expected, 8192));
+                    Ok(())
+                },
+            );
+            assert_eq!(result, Ok(expected));
+        }
+    }
+
+    #[test]
+    fn failure_preserves_only_a_still_named_pool() {
+        let mut pool = Residual::default();
+        let mut sized = 0;
+        let mut resize = |_: &u32, _| {
+            sized += 1;
+            Err(4)
+        };
+        let create = || Err(CreateError::Open(1));
+        assert_eq!(
+            pool.backing(1, |_, _| Ok(true), create, |_| Ok(()), &mut resize),
+            Err(BackingError::Create(CreateError::Open(1)))
+        );
+        pool.retain(1, 1);
+        assert_eq!(
+            pool.backing(1, |_, _| Err(2), create, |_| Ok(()), &mut resize),
+            Err(BackingError::Unlink(1, 1, 2))
+        );
+        pool.retain(1, 1);
+        assert_eq!(
+            pool.backing(1, |_, _| Ok(true), create, |_| Err(3), &mut resize),
+            Err(BackingError::Unlink(1, 1, 3))
+        );
+        pool.retain(1, 1);
+        assert_eq!(
+            pool.backing(1, |_, _| Ok(true), create, |_| Ok(()), &mut resize),
+            Err(BackingError::Size(4))
+        );
+        assert_eq!(sized, 1);
+        assert!(pool.0.is_none());
+    }
 
     #[test]
     fn residual_rechecks_identity_before_reuse_and_cleanup() {

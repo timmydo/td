@@ -735,10 +735,17 @@ fn complete_raw_layer_and_its_sole_caller_are_pinned() {
         "pub const CONNECT_DEADLINE: Duration = Duration::from_secs(5);",
         ".create_new(true)",
         ".mode(0o600)",
-        "std::fs::remove_file(&path)",
+        "|path| std::fs::remove_file(path)",
+        "File::set_len,",
     ] {
         assert!(transport.contains(pin), "{pin}");
     }
+    assert!(tight.contains("residual.backing(sizeasu64,|path,file|same_pool(path,file),"));
+    let policy = include_str!("../../td-widgets/src/endpoint.rs")
+        .split("#[cfg(test)]")
+        .next()
+        .unwrap();
+    assert!(compact(policy).contains("ifletErr(error)=unlink(&path){returnErr(BackingError::Unlink(path,file,error));}resize(&file,size).map_err(BackingError::Size)?;"));
 }
 
 #[test]
