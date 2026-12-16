@@ -158,9 +158,92 @@ pub fn stat_held(text: &str) -> Option<u64> {
     Some(field("anon")?.saturating_add(field("shmem").unwrap_or(0)))
 }
 
+/// Anonymous and shared resident memory plus swap, in bytes, and the
+/// name, from `/proc/PID/status`. A kernel thread has none of them.
+pub fn parse_status(text: &str) -> Option<(u64, &str)> {
+    let kib = |name: &str| {
+        text.lines()
+            .find_map(|line| line.strip_prefix(name))
+            .and_then(|rest| rest.trim().strip_suffix("kB"))
+            .and_then(|value| value.trim().parse::<u64>().ok())
+    };
+    let name = text
+        .lines()
+        .find_map(|line| line.strip_prefix("Name:"))?
+        .trim();
+    let anon = kib("RssAnon:")?;
+    let shmem = kib("RssShmem:").unwrap_or(0);
+    let swapped = kib("VmSwap:").unwrap_or(0);
+    Some((
+        anon.saturating_add(shmem)
+            .saturating_add(swapped)
+            .saturating_mul(1024),
+        name,
+    ))
+}
+
+/// `/proc/PID/cgroup` names exactly this cgroup-v2 leaf.
+pub fn in_leaf(cgroup: &str, membership: &str) -> bool {
+    cgroup.lines().any(|line| line == membership)
+}
+
+pub fn populated_leaf(events: &str) -> bool {
+    events.lines().any(|line| line.trim() == "populated 1")
+}
+
+/// Exclude init and values that do not identify an individual process.
+pub fn candidate_pid(line: &str) -> Option<i32> {
+    line.trim().parse().ok().filter(|&pid| pid > 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn membership_is_the_cgroup_v2_line_exactly() {
+        let leaf = "0::/td-user-1000/session";
+        assert!(in_leaf("0::/td-user-1000/session\n", leaf));
+        assert!(!in_leaf("0::/system/wayland\n", leaf));
+        assert!(!in_leaf("0::/td-user-1000/session/x\n", leaf));
+        assert!(!in_leaf("", leaf));
+    }
+
+    #[test]
+    fn status_gives_anonymous_shared_and_swapped() {
+        let text = "Name:\tcargo test\nVmRSS:\t   9999 kB\nRssAnon:\t 1024 kB\n\
+                    RssFile:\t 5000 kB\nRssShmem:\t 1024 kB\nVmSwap:\t  2048 kB\n";
+        assert_eq!(parse_status(text), Some((4 * 1024 * 1024, "cargo test")));
+        assert_eq!(
+            parse_status("Name:\tsh\nRssAnon:\t4 kB\n"),
+            Some((4096, "sh"))
+        );
+        assert_eq!(parse_status("Name:\tkthreadd\n"), None);
+    }
+
+    #[test]
+    fn malformed_and_extreme_status_fields() {
+        assert_eq!(parse_status("RssAnon: 1 kB"), None);
+        assert_eq!(parse_status("Name: x\nRssAnon: 1 MB"), None);
+        assert_eq!(
+            parse_status("Name: x\nRssAnon: 1 kB\nVmSwap: junk"),
+            Some((1024, "x"))
+        );
+        assert_eq!(
+            parse_status("Name: x\nRssAnon: 18446744073709551615 kB\nVmSwap: 1 kB"),
+            Some((u64::MAX, "x"))
+        );
+    }
+
+    #[test]
+    fn require_exact_population_and_positive_non_init_pid() {
+        assert!(populated_leaf("frozen 0\n populated 1\n"));
+        assert!(!populated_leaf("populated 10\npopulated 0\n"));
+        for invalid in ["", "1", "0", "-7", "2 3", "2147483648"] {
+            assert_eq!(candidate_pid(invalid), None);
+        }
+        assert_eq!(candidate_pid(" 2\n"), Some(2));
+    }
+
     fn memory(total: u64, available: u64, swap_total: u64, swap_free: u64) -> Memory {
         Memory {
             total,

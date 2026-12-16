@@ -38,8 +38,9 @@ use std::time::{Duration, Instant};
 use crate::cgroup;
 use crate::procfs;
 use td_svc_model::pressure::{
-    full_avg10, futile_after, min_victim, parse_meminfo, settle, stat_held, Memory, Reason, Seen,
-    Trigger, FLOOR_PERCENT, FUTILE, PRESSURE_FOR, PRESSURE_PERCENT, SCARCE_PERCENT,
+    candidate_pid, full_avg10, futile_after, in_leaf, min_victim, parse_meminfo, parse_status,
+    populated_leaf, settle, stat_held, Memory, Reason, Seen, Trigger, FLOOR_PERCENT, FUTILE,
+    PRESSURE_FOR, PRESSURE_PERCENT, SCARCE_PERCENT,
 };
 
 pub(crate) const VERB: &str = "oom-watch";
@@ -100,31 +101,6 @@ impl Victim {
 /// Largest first; equal holdings keep the order found.
 fn rank(victims: &mut [Victim]) {
     victims.sort_by_key(|victim| std::cmp::Reverse(victim.bytes()));
-}
-
-/// Anonymous and shared resident memory plus swap, in bytes, and the
-/// name, from `/proc/PID/status`. A kernel thread has none of them.
-fn parse_status(text: &str) -> Option<(u64, String)> {
-    let kib = |name: &str| {
-        text.lines()
-            .find_map(|line| line.strip_prefix(name))
-            .and_then(|rest| rest.trim().strip_suffix("kB"))
-            .and_then(|value| value.trim().parse::<u64>().ok())
-    };
-    let name = text
-        .lines()
-        .find_map(|line| line.strip_prefix("Name:"))?
-        .trim()
-        .to_string();
-    let anon = kib("RssAnon:")?;
-    let shmem = kib("RssShmem:").unwrap_or(0);
-    let swapped = kib("VmSwap:").unwrap_or(0);
-    Some((
-        anon.saturating_add(shmem)
-            .saturating_add(swapped)
-            .saturating_mul(1024),
-        name,
-    ))
 }
 
 /// What the watcher has said and must not repeat every second.
@@ -387,7 +363,7 @@ fn leaf(dir: &Path, depth: usize, out: &mut Vec<Leaf>, skipped: &mut u32) -> io:
 /// number of processes makes long.
 fn populated(dir: &Path) -> io::Result<bool> {
     let events = cgroup::read_bounded(&dir.join("cgroup.events"), CONTROL_BYTES)?;
-    Ok(events.lines().any(|line| line.trim() == "populated 1"))
+    Ok(populated_leaf(&events))
 }
 
 /// The largest process of a session leaf, streaming its pid list so no
@@ -407,12 +383,9 @@ fn largest_process(leaf: &Path, unread: &mut u32) -> io::Result<Option<Process>>
         if reader.by_ref().take(32).read_line(&mut line)? == 0 {
             break;
         }
-        let Ok(pid) = line.trim().parse::<i32>() else {
+        let Some(pid) = candidate_pid(&line) else {
             continue;
         };
-        if pid <= 1 {
-            continue;
-        }
         match process(pid, &membership) {
             Ok(Some(found)) => {
                 if largest.as_ref().is_none_or(|held| found.bytes > held.bytes) {
@@ -461,7 +434,7 @@ fn process(pid: i32, membership: &str) -> io::Result<Option<Process>> {
     Ok(Some(Process {
         pid,
         starttime: before.starttime,
-        name,
+        name: name.to_string(),
         bytes,
     }))
 }
@@ -469,11 +442,6 @@ fn process(pid: i32, membership: &str) -> io::Result<Option<Process>> {
 /// ENOENT from the open or ESRCH from the read: the process exited.
 fn gone(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(3)
-}
-
-/// `/proc/PID/cgroup` names exactly this cgroup-v2 leaf.
-fn in_leaf(cgroup: &str, membership: &str) -> bool {
-    cgroup.lines().any(|line| line == membership)
 }
 
 /// A `/proc/PID` file as text; a name the kernel gives in other bytes than
@@ -506,15 +474,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn membership_is_the_cgroup_v2_line_exactly() {
-        let leaf = "0::/td-user-1000/session";
-        assert!(in_leaf("0::/td-user-1000/session\n", leaf));
-        assert!(!in_leaf("0::/system/wayland\n", leaf));
-        assert!(!in_leaf("0::/td-user-1000/session/x\n", leaf));
-        assert!(!in_leaf("", leaf));
-    }
-
-    #[test]
     fn victims_rank_by_what_their_kill_frees() {
         let leaf = |path: &str, bytes| Leaf {
             path: PathBuf::from(path),
@@ -540,21 +499,6 @@ mod tests {
         assert!(leaf("/c/td-user-1000/session", 1).is_session());
         assert!(leaf("/c/td-app-65536/session", 1).is_session());
         assert!(!leaf("/c/td-app-65536/sessions", 1).is_session());
-    }
-
-    #[test]
-    fn status_gives_anonymous_shared_and_swapped() {
-        let text = "Name:\tcargo test\nVmRSS:\t   9999 kB\nRssAnon:\t 1024 kB\n\
-                    RssFile:\t 5000 kB\nRssShmem:\t 1024 kB\nVmSwap:\t  2048 kB\n";
-        assert_eq!(
-            parse_status(text),
-            Some((4 * 1024 * 1024, "cargo test".to_string()))
-        );
-        assert_eq!(
-            parse_status("Name:\tsh\nRssAnon:\t4 kB\n"),
-            Some((4096, "sh".to_string()))
-        );
-        assert_eq!(parse_status("Name:\tkthreadd\n"), None);
     }
 
     #[test]

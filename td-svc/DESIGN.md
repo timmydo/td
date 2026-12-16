@@ -2447,6 +2447,8 @@ kill; a session process counts only the shared memory it maps, so tmpfs
 a session filled and unmapped is counted by no candidate.
 
 `td-svc-model/src/pressure.rs` fixes the thresholds for every desktop.
+It parses leaf population and membership, candidate process IDs and
+per-process resident and swapped memory, borrowing the process name.
 `oom.rs` supplies elapsed monotonic time and the sampled readings, then
 performs the selected action and waits for the requested interval.
 
