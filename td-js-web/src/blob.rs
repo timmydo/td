@@ -22,6 +22,12 @@ pub(super) fn call<'a>(
             .buffer_source(2)?
             .map_or(Reply::Null, |bytes| Reply::Number(bytes.len() as f64)));
     }
+    if is(b"prefix") {
+        let left = (call.number(3)? as usize).min(MAX_BLOB);
+        let read = prefix(host, call.text(2)?, left)?;
+        call.charge(read);
+        return Ok(Reply::Number(f64::from(read)));
+    }
     if is(b"encode") {
         let native = call.number(3)? == 1.0;
         let bound = (call.number(4)? as usize).min(MAX_BLOB);
@@ -68,17 +74,17 @@ pub(super) fn call<'a>(
         }
         let size = reader_size(host, source, base64)?;
         call.charge((len + size) as u32);
-        out.clear();
-        if out.capacity() < size {
-            *out = call.text_storage(size)?;
-        }
+        prepare(call, out, size)?;
         let bytes = call
             .buffer_source(2)?
             .ok_or(Termination::Fault(td_js::Fault::Corrupt))?;
         reader_write(host, bytes, base64, out)?;
         return Ok(Reply::Text(out));
     }
-    if is(b"text") {
+    let decoder = is(b"utf8");
+    if decoder || is(b"text") {
+        let fatal = decoder && call.number(3)? == 1.0;
+        let strip = !decoder || call.number(4)? == 1.0;
         let bytes = call
             .buffer_source(2)?
             .ok_or(BindingError::Type("Expected bytes"))?;
@@ -89,19 +95,17 @@ pub(super) fn call<'a>(
         // Malformed input can expand threefold. Size the conversion
         // before admitting it to avoid a second charge during growth.
         let mut size = 0;
-        decode(host, bytes, |text| {
+        let measured = decode(host, bytes, strip, fatal, |text| {
             size += text.len();
             Ok(())
-        })?;
+        });
         call.charge((2 * len) as u32);
-        out.clear();
-        if out.capacity() < size {
-            *out = call.text_storage(size)?;
-        }
+        measured?;
+        prepare(call, out, size)?;
         let source = call
             .buffer_source(2)?
             .ok_or(Termination::Fault(td_js::Fault::Corrupt))?;
-        decode(host, source, |text| {
+        decode(host, source, strip, fatal, |text| {
             out.push_str_within_capacity(text)?;
             Ok(())
         })?;
@@ -151,6 +155,38 @@ fn reader_write(
     Ok(())
 }
 
+// The GC cannot reclaim scratch still owned by the host.
+fn prepare(
+    call: &mut Binding<'_>,
+    out: &mut BudgetString,
+    size: usize,
+) -> Result<(), BindingError> {
+    if out.capacity() < size {
+        *out = BudgetString::new(out.budget()).map_err(Termination::from)?;
+        *out = call.text_storage(size)?;
+    } else {
+        out.clear();
+    }
+    Ok(())
+}
+
+// Count UTF-16 units through the last scalar that fits as UTF-8.
+fn prefix(host: &mut dyn Host, input: StrView<'_>, mut left: usize) -> Result<u32, Termination> {
+    let mut read = 0u32;
+    for (i, scalar) in char::decode_utf16(input.units()).enumerate() {
+        if i % 1024 == 0 {
+            check(host)?
+        }
+        let scalar = scalar.unwrap_or(char::REPLACEMENT_CHARACTER);
+        let Some(remaining) = left.checked_sub(scalar.len_utf8()) else {
+            break;
+        };
+        left = remaining;
+        read += scalar.len_utf16() as u32;
+    }
+    Ok(read)
+}
+
 fn copy(
     host: &mut dyn Host,
     input: &[u8],
@@ -196,9 +232,15 @@ fn encode(
 fn decode(
     host: &mut dyn Host,
     bytes: &[u8],
+    strip: bool,
+    fatal: bool,
     mut append: impl FnMut(&str) -> Result<(), Termination>,
-) -> Result<(), Termination> {
-    let mut rest = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+) -> Result<(), BindingError> {
+    let mut rest = if strip {
+        bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)
+    } else {
+        bytes
+    };
     while !rest.is_empty() {
         check(host)?;
         let mut n = rest.len().min(4096);
@@ -208,10 +250,15 @@ fn decode(
                 break;
             }
         }
-        let (window, tail) = rest.split_at_checked(n).ok_or(td_js::Fault::Bound)?;
+        let (window, tail) = rest
+            .split_at_checked(n)
+            .ok_or(Termination::Fault(td_js::Fault::Bound))?;
         for chunk in window.utf8_chunks() {
             append(chunk.valid())?;
             if !chunk.invalid().is_empty() {
+                if fatal {
+                    return Err(BindingError::Type("Invalid UTF-8"));
+                }
                 append("\u{fffd}")?;
             }
         }
@@ -264,7 +311,6 @@ mod tests {
             let mut out = td_alloc::BudgetVec::with_capacity(&budget, buf.len())?;
             assert_eq!(copy(&mut start(), &buf, &mut out), Err(error));
             assert_eq!(out.len(), 4096);
-            assert_eq!(decode(&mut start(), &buf, |_| Ok(())), Err(error));
             assert_eq!(reader_size(&mut start(), &buf, false), Err(error));
             for base64 in [false, true] {
                 let mut text = td_alloc::BudgetString::with_capacity(&budget, 8192)?;
@@ -274,6 +320,14 @@ mod tests {
                 );
                 assert_eq!(text.len(), 4096);
             }
+            assert_eq!(
+                prefix(&mut start(), StrView::Latin1(&buf), buf.len()),
+                Err(error)
+            );
+            assert!(matches!(
+                decode(&mut start(), &buf, true, false, |_| Ok(())),
+                Err(BindingError::Terminate(e)) if e == error
+            ));
             assert!(matches!(
                 encode(&mut start(), StrView::Latin1(&buf), false, |_| Ok(())),
                 Err(BindingError::Terminate(e)) if e == error

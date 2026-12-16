@@ -382,6 +382,28 @@ from timer handles. The current scheduler drains microtasks after
 the batch and has no display refresh signal. Ordinary timer and
 event tasks can still publish independently between frames.
 
+## UTF-8 text
+
+Pages and dedicated workers expose TextEncoder and TextDecoder
+without a network or storage grant. Only UTF-8 labels are accepted.
+TextEncoder replaces unpaired surrogates and produces a fresh
+Uint8Array. encodeInto writes whole scalars to a Uint8Array's visible
+range, reporting UTF-16 units read and bytes written. It rejects
+immutable or resizable destinations, even after transfer. A detached
+fixed buffer has no room and both counts are zero. Each call accepts up to 2^22
+UTF-16 units and writes at most 4 MiB, stopping at the smaller of
+this limit and the destination size for encodeInto.
+
+TextDecoder accepts fixed ArrayBuffers and views, rejecting detached
+or resizable inputs. Each call accepts up to 4 MiB including any
+pending bytes. The stream option retains at most three bytes from a
+potentially valid incomplete scalar. A non-streaming call flushes
+that prefix. By default decoding replaces malformed sequences and
+strips one initial BOM per stream. The fatal option throws TypeError
+and resets the decoder on malformed input. The ignoreBOM option keeps
+the initial BOM. The host measures UTF-8 output before reserving it
+and polls for interruption during conversion.
+
 ## In-memory Blob and File
 
 The page can construct Blob and File objects from an iterable of
@@ -810,8 +832,9 @@ Only the classic type is accepted. The page may start four workers
 over its lifetime. Each runs in a fresh td-js engine with an 8 MiB
 child budget of the script budget, and its own hash key, globals,
 heap, GC, jobs and fuel. Catalog and queues share the page budget.
-The worker receives self, onmessage, postMessage and close on top
-of ECMAScript with string compilation disabled. It has no DOM, fetch,
+The worker receives self, onmessage, postMessage, close, TextEncoder and
+TextDecoder on top of ECMAScript with string compilation disabled.
+It has no DOM, fetch,
 storage, imports, timer or nested worker bindings. It sees the host
 clocks and random bits with the usual clock resolution and UTC dates.
 

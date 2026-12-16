@@ -232,6 +232,7 @@ impl Page {
             env.dom.fetch = Some(fetch::Queue::new(budget)?);
         }
         install(&mut engine, &mut env, include_bytes!("url.js"))?;
+        install(&mut engine, &mut env, include_bytes!("text.js"))?;
         platform(&mut engine, &mut env, grants.storage)?;
         let dispatch = engine.retain_callback()?.ok_or(Fault::Corrupt)?;
         Ok(Self {

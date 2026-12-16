@@ -356,3 +356,20 @@ fn source_grants_are_single_use_and_bound_to_a_session() {
     drain(&mut refused);
     result(&mut refused, "error");
 }
+
+#[test]
+fn worker_text_codecs_do_not_require_network_or_document_grants() {
+    let mut page = session(
+        r#"<p id=out>start</p><script>
+        const w=new Worker("work.js");
+        w.onmessage=e=>document.querySelector("p").textContent=e.data;
+    </script>"#,
+        r#"
+        const u=new TextEncoder().encode("a😀");
+        const d=new TextDecoder("utf8",{fatal:true});
+        postMessage(d.decode(u.subarray(0,2),{stream:true})+d.decode(u.subarray(2)));
+    "#,
+    );
+    drain(&mut page);
+    result(&mut page, "a😀");
+}

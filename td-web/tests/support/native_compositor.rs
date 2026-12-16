@@ -923,9 +923,10 @@ fn a_public_script_post_uses_cors_without_cookies() {
     <script>
     fetch("https://example.org:444/submit",{method:"POST",credentials:"include",body:"save"})
       .then(async r=>{
+        const decoder=new TextDecoder("utf-8",{fatal:true});
         let text="";
-        for await(const chunk of r.body) text+=String.fromCharCode(...chunk);
-        document.title=text;
+        for await(const chunk of r.body) text+=decoder.decode(chunk,{stream:true});
+        document.title=text+decoder.decode();
       }).catch(()=>document.title="Failed");
     </script>"#;
     let server = TempDir::new_in(Path::new("/dev/shm"), "td-post-seat").unwrap();

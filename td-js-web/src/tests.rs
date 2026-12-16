@@ -1257,6 +1257,7 @@ mod storage;
 mod style;
 mod sweep;
 mod tasks;
+mod text;
 mod url;
 mod workers;
 

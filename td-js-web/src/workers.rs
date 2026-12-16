@@ -118,6 +118,7 @@ struct Realm {
 
 struct Environment<'a> {
     host: &'a mut dyn PageHost,
+    scratch: BudgetString,
     outbound: &'a mut Queue,
     closed: bool,
 }
@@ -403,6 +404,7 @@ impl Slot {
         dom::check(host)?;
         let mut env = Environment {
             host,
+            scratch: BudgetString::new(self.inbound.budget())?,
             outbound: &mut self.outbound,
             closed: false,
         };
@@ -416,6 +418,12 @@ impl Slot {
                 };
                 let budget = self.inbound.budget().child(REALM_BYTES)?;
                 let mut engine = Engine::new(&budget, options, site)?;
+                bootstrap(
+                    &mut engine,
+                    &mut env,
+                    include_bytes!("text.js"),
+                    Argument::Number(0.0),
+                )?;
                 bootstrap(&mut engine, &mut env, SETUP, Argument::Number(0.0))?;
                 let receive = engine.retain_callback()?.ok_or(Fault::Corrupt)?;
                 let source = scripts.get(index).ok_or(Fault::Corrupt)?;
@@ -487,7 +495,20 @@ impl Host for Environment<'_> {
         self.closed || self.host.cancelled()
     }
     fn binding(&mut self, call: &mut Binding<'_>) -> Result<Reply<'_>, BindingError> {
+        // Reply::Text borrows through the end of one binding call.
+        if self.scratch.capacity() > 4096 {
+            self.scratch = BudgetString::new(self.scratch.budget()).map_err(Termination::from)?;
+        }
         let op = call.text(0)?;
+        if op.same(StrView::Latin1(b"blob")) {
+            // The worker only installs the UTF-8 binding.
+            let action = call.text(1)?;
+            const TEXT: &[&[u8]] = &[b"limit", b"prefix", b"encode", b"utf8"];
+            if !TEXT.iter().any(|name| action.same(StrView::Latin1(name))) {
+                return Err(BindingError::Type("Invalid text operation"));
+            }
+            return super::blob::call(self.host, call, &mut self.scratch);
+        }
         if op.same(StrView::Latin1(b"dataKind")) {
             return Ok(call.data_kind(1)?.map_or(Reply::Null, Reply::Text));
         }
