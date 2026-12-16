@@ -39,23 +39,20 @@ fn compare(args: &[String]) -> Result<u8, String> {
     let ba = read_all(a)?;
     let bb = read_all(b)?;
 
-    let mut line = 1u64;
     let mut differ = false;
-    for (i, (x, y)) in ba.iter().zip(bb.iter()).enumerate() {
-        if x != y {
-            differ = true;
-            if silent {
-                return Ok(1);
-            }
-            if list {
-                crate::emit(&format!("{} {:o} {:o}\n", i + 1, x, y))?;
-            } else {
-                crate::emit(&format!("{a} {b} differ: char {}, line {line}\n", i + 1))?;
-                return Ok(1);
-            }
+    for d in crate::model_bytes::differences(&ba, &bb) {
+        differ = true;
+        if silent {
+            return Ok(1);
         }
-        if *x == b'\n' {
-            line += 1;
+        if list {
+            crate::emit(&format!("{} {:o} {:o}\n", d.offset, d.left, d.right))?;
+        } else {
+            crate::emit(&format!(
+                "{a} {b} differ: char {}, line {}\n",
+                d.offset, d.line
+            ))?;
+            return Ok(1);
         }
     }
     if ba.len() != bb.len() {

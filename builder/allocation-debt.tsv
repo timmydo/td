@@ -4077,7 +4077,7 @@ td-util/src/main.rs	allocation-macro	5
 td-util/src/od.rs	allocating-constructor	3
 td-util/src/od.rs	allocating-conversion	4
 td-util/src/od.rs	allocation-macro	11
-td-util/src/od.rs	unchecked-growth-or-clone	6
+td-util/src/od.rs	unchecked-growth-or-clone	4
 td-util/src/printf.rs	allocating-conversion	4
 td-util/src/printf.rs	allocation-macro	1
 td-util/src/printf.rs	unchecked-growth-or-clone	11

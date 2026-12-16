@@ -15,21 +15,7 @@ const LINE: usize = 16;
 /// per 16 bytes.
 const CHUNK: usize = 64 * 1024;
 
-#[derive(Clone, Copy)]
-enum Radix {
-    None,
-    Oct,
-    Dec,
-    Hex,
-}
-
-#[derive(Clone, Copy)]
-enum Type {
-    Hex,
-    Oct,
-    Unsigned,
-    Signed,
-}
+use crate::model_bytes::{dump_row, Radix, Type};
 
 struct Opts {
     radix: Radix,
@@ -333,7 +319,8 @@ fn dump(opts: &Opts, input: &mut Input, out: &mut impl Write) -> std::io::Result
     let mut prev: Option<[u8; LINE]> = None;
     let mut folded = false;
     let mut buf = [0u8; LINE];
-    let mut text = String::new();
+    // 22 octal digits, up to five characters per field and a newline.
+    let mut text = [0; 22 + 5 * LINE + 1];
     loop {
         let want = left.map_or(LINE, |l| LINE.min(usize::try_from(l).unwrap_or(LINE)));
         let Some(line) = buf.get_mut(..want) else {
@@ -353,13 +340,9 @@ fn dump(opts: &Opts, input: &mut Input, out: &mut impl Write) -> std::io::Result
             }
         } else {
             folded = false;
-            text.clear();
-            address(&mut text, opts.radix, addr);
-            for b in bytes {
-                field(&mut text, opts.ty, *b);
-            }
-            text.push('\n');
-            out.write_all(text.as_bytes())?;
+            let line = dump_row(&mut text, opts.radix, addr, opts.ty, bytes)
+                .map_err(|_| std::io::ErrorKind::InvalidData)?;
+            out.write_all(line.as_bytes())?;
         }
         prev = (n == LINE).then_some(buf);
         addr = addr.saturating_add(n as u64);
@@ -371,30 +354,9 @@ fn dump(opts: &Opts, input: &mut Input, out: &mut impl Write) -> std::io::Result
         }
     }
     if !matches!(opts.radix, Radix::None) {
-        text.clear();
-        address(&mut text, opts.radix, addr);
-        text.push('\n');
-        out.write_all(text.as_bytes())?;
+        let line = dump_row(&mut text, opts.radix, addr, opts.ty, &[])
+            .map_err(|_| std::io::ErrorKind::InvalidData)?;
+        out.write_all(line.as_bytes())?;
     }
     Ok(())
-}
-
-fn address(text: &mut String, radix: Radix, addr: u64) {
-    use std::fmt::Write;
-    let _ = match radix {
-        Radix::None => Ok(()),
-        Radix::Oct => write!(text, "{addr:07o}"),
-        Radix::Dec => write!(text, "{addr:07}"),
-        Radix::Hex => write!(text, "{addr:06x}"),
-    };
-}
-
-fn field(text: &mut String, ty: Type, b: u8) {
-    use std::fmt::Write;
-    let _ = match ty {
-        Type::Hex => write!(text, " {b:02x}"),
-        Type::Oct => write!(text, " {b:03o}"),
-        Type::Unsigned => write!(text, " {b:3}"),
-        Type::Signed => write!(text, " {:4}", i8::from_ne_bytes([b])),
-    };
 }

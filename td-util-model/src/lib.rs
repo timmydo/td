@@ -13,3 +13,5 @@ pub mod model_diff;
 pub mod model_glob;
 
 pub mod model_predicate;
+
+pub mod model_bytes;
