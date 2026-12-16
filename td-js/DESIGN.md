@@ -552,10 +552,24 @@ for a stack held short. Weak shape transitions are pruned between
 marking and sweeping; the atom table, weak too, is rebuilt after the
 sweep. A reference found stale while marking, or a failed verification
 after a collection, is an engine fault, after which the heap refuses
-every operation that allocates: it is only good to drop. A safepoint
-collects when the heap is in stress mode, or once the budget's use has
-grown past twice what the last collection left, and at least
-`MIN_HEADROOM` (256 KiB) past it.
+every operation that allocates and is only good to drop.
+
+Automatic marking starts at a safepoint after the budget grows by
+`MIN_HEADROOM` (256 KiB) on a fresh heap. After each collection it
+starts when either of two measures has grown by its headroom.
+
+- The budget's use must grow by at least the previous use or
+  `MIN_HEADROOM`, whichever is larger.
+- Occupied arena bytes must grow by at least the largest of their
+  previous count, `MIN_HEADROOM` and a quarter of the previous
+  budget use.
+  The five traced arenas count each live slot at its storage size.
+  Reusing a free slot changes this count without a new budget charge.
+  The quarter floor spaces out sweeps after a large burst and when
+  payloads outside slots account for most of the heap.
+
+Both measures use the state after the last sweep. The thresholds
+only schedule marking. Every arena allocation remains fully charged.
 
 A reachable WeakMap marks values only for marked keys. Its other
 entries wait on their object or symbol key in a list linked through
@@ -619,7 +633,7 @@ constant, child code reference or other vector entry costs one slot.
 Strong table keys and values count separately. An object property
 includes its dictionary key if present. Fixed fields are traced
 on each visit. Only the top of the stack may be partial. A single
-offset records how many slots the step finished in that referent.
+offset records the total slots scanned so far in that referent.
 No pointer into movable storage survives a pause.
 
 A backward write barrier keeps a marked object or environment gray

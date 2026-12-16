@@ -132,7 +132,8 @@ impl Heap {
                 partial: false,
             };
             self.trace(edge, &mut scan)?;
-            if scan.skip != 0 {
+            // A partial offset must leave at least one slot to visit.
+            if scan.skip != 0 || (skip != 0 && scan.left == left) {
                 return Err(Fault::Corrupt.into());
             }
             if scan.partial {

@@ -748,6 +748,50 @@ fn growth_triggers_collection() {
     assert!(heap.counts().strings < 20_000);
 }
 
+/// Reoccupying freed slots spends no more budget. This must still
+/// collect before a new reservation becomes necessary ("Collection").
+#[test]
+fn recycled_slots_advance_collection() {
+    let b = budget();
+    let mut h = heap_with(&b, false);
+    let keep = h.alloc_object(None).unwrap();
+    h.push_register(keep.into()).unwrap();
+    let mut last = None;
+    for _ in 0..8192 {
+        last = Some(h.alloc_object(last).unwrap());
+    }
+    h.collect().unwrap();
+    assert_eq!(h.counts().objects, 1);
+    let before = h.stats();
+    let used = b.used();
+    // Headroom is at least one quarter of the previous footprint.
+    for _ in 0..2048 {
+        h.alloc_object(None).unwrap();
+    }
+    assert_eq!(h.stats().collections, before.collections);
+    for _ in 2048..8192 {
+        h.alloc_object(None).unwrap();
+    }
+    assert_eq!(b.used(), used);
+    assert_eq!(h.stats().refusals, before.refusals);
+    assert!(h.stats().collections > before.collections);
+    assert!(h.counts().objects < 8192);
+    assert_eq!(h.proto(keep), Ok(None));
+    h.verify().unwrap();
+}
+
+#[test]
+fn sustained_object_churn_avoids_forced_retries() {
+    let b = Budget::new(4 << 20).unwrap();
+    let mut h = heap_with(&b, false);
+    for _ in 0..100_000 {
+        h.alloc_object(None).unwrap();
+    }
+    assert!(h.stats().collections > 1);
+    assert_eq!(h.stats().refusals, 0);
+    h.verify().unwrap();
+}
+
 /// A mark stack that cannot grow falls back to rescanning the arenas for
 /// marked referents, and still marks everything reachable.
 #[test]
@@ -864,7 +908,7 @@ fn refusal_collects_and_retries() {
     let r = heap.root(kept.into()).unwrap();
     for i in 0..50_000 {
         // No safepoint collects on growth: only refusals do.
-        heap.next_gc_at = usize::MAX;
+        heap.set_gc_threshold(usize::MAX);
         heap.alloc_str("garbage that fills the budget").unwrap();
         let o = heap.alloc_object(None).unwrap();
         if i % 7 == 0 {
@@ -1058,7 +1102,7 @@ fn interning_an_existing_atom_allocates_nothing() {
     let size = heap.atoms.len();
     let strings = heap.counts().strings;
     let used = b.used();
-    heap.next_gc_at = usize::MAX;
+    heap.set_gc_threshold(usize::MAX);
     assert_eq!(heap.intern(copy), Ok(first));
     assert_eq!(heap.intern_str("first"), Ok(first));
     assert_eq!(heap.intern_str(&long), Ok(l));
@@ -1080,7 +1124,7 @@ fn one_refusal_one_collection() {
         let b = Budget::new(4 << 20).unwrap();
         let mut heap = heap_with(&b, false);
         heap.verify_each = false;
-        heap.next_gc_at = usize::MAX;
+        heap.set_gc_threshold(usize::MAX);
         // The arena under test with no free slot and no spare capacity:
         // its next slot needs it to grow, by more than the garbage frees.
         let mut held = Vec::new();
@@ -1262,7 +1306,7 @@ fn interning_units_is_a_safepoint_on_every_path() {
 fn freed_slots_are_reused_on_a_full_budget() {
     let b = Budget::new(4 << 20).unwrap();
     let mut heap = heap_with(&b, false);
-    heap.next_gc_at = usize::MAX;
+    heap.set_gc_threshold(usize::MAX);
     let mut held = Vec::new();
     for _ in 0..5000 {
         let o = heap.alloc_object(None).unwrap();
@@ -1273,7 +1317,7 @@ fn freed_slots_are_reused_on_a_full_budget() {
     }
     heap.collect().unwrap();
     assert_eq!(heap.counts().objects, 0);
-    heap.next_gc_at = usize::MAX;
+    heap.set_gc_threshold(usize::MAX);
     // A mark stack as small as one per arena slot, all the budget held.
     let slots = (heap.objects.len() + heap.shapes.len() + heap.envs.len()) as usize;
     heap.mark_stack = BudgetVec::with_capacity(&b, slots).unwrap();
@@ -1297,7 +1341,7 @@ fn freed_slots_are_reused_on_a_full_budget() {
 fn a_known_transition_needs_no_room() {
     let b = Budget::new(4 << 20).unwrap();
     let mut heap = heap_with(&b, false);
-    heap.next_gc_at = usize::MAX;
+    heap.set_gc_threshold(usize::MAX);
     let x = key(&mut heap, "x");
     let a = heap.alloc_object(None).unwrap();
     let ra = heap.root(a.into()).unwrap();
@@ -1349,7 +1393,7 @@ fn a_new_atom_is_one_step() {
     let b = Budget::new(4 << 20).unwrap();
     let mut heap = heap_with(&b, false);
     heap.verify_each = false;
-    heap.next_gc_at = usize::MAX;
+    heap.set_gc_threshold(usize::MAX);
     let mut held = Vec::new();
     let mut i = 0;
     while held.len() < 100 || (heap.atom_count as usize + 1) * 2 <= heap.atoms.len() {
@@ -1360,7 +1404,7 @@ fn a_new_atom_is_one_step() {
     // A free string slot, so only the table's growth needs the budget.
     heap.alloc_str("garbage").unwrap();
     heap.collect().unwrap();
-    heap.next_gc_at = usize::MAX;
+    heap.set_gc_threshold(usize::MAX);
     let size = heap.atoms.len();
     let strings = heap.counts().strings;
     let room = size * core::mem::size_of::<Option<crate::value::StrRef>>();
@@ -1472,7 +1516,7 @@ fn atom_retry_keeps_table_small() {
 fn incremental_writes_and_root_changes() {
     let b = budget();
     let mut heap = heap_with(&b, false);
-    heap.next_gc_at = usize::MAX;
+    heap.set_gc_threshold(usize::MAX);
     let mut tail = None;
     for _ in 0..4096 {
         tail = Some(heap.alloc_object(tail).unwrap());
@@ -1487,7 +1531,7 @@ fn incremental_writes_and_root_changes() {
     heap.define_own(parent, slot, Value::NULL, Attrs::DEFAULT)
         .unwrap();
     let before = heap.stats().collections;
-    heap.next_gc_at = 0;
+    heap.set_gc_threshold(0);
     heap.safepoint().unwrap();
     assert_eq!(heap.stats().collections, before);
     heap.verify().unwrap();
@@ -1524,13 +1568,13 @@ fn incremental_writes_and_root_changes() {
 fn explicit_collection_restarts_partial_mark() {
     let b = budget();
     let mut heap = heap_with(&b, false);
-    heap.next_gc_at = usize::MAX;
+    heap.set_gc_threshold(usize::MAX);
     let mut tail = None;
     for _ in 0..500 {
         tail = Some(heap.alloc_object(tail).unwrap());
     }
     let chain = heap.root(tail.unwrap().into()).unwrap();
-    heap.next_gc_at = 0;
+    heap.set_gc_threshold(0);
     heap.safepoint().unwrap();
     assert!(!heap.mark_stack.is_empty());
     heap.unroot(chain).unwrap();
@@ -1543,7 +1587,7 @@ fn incremental_retry_and_overflow() {
     for overflow in [true, false] {
         let b = budget();
         let mut heap = heap_with(&b, false);
-        heap.next_gc_at = usize::MAX;
+        heap.set_gc_threshold(usize::MAX);
         let mut tail = None;
         for _ in 0..512 {
             tail = Some(heap.alloc_object(tail).unwrap());
@@ -1551,7 +1595,7 @@ fn incremental_retry_and_overflow() {
         let chain = heap.root(tail.unwrap().into()).unwrap();
         let text = heap.alloc_str(&"x".repeat(8192)).unwrap();
         let string = heap.root(text.into()).unwrap();
-        heap.next_gc_at = 0;
+        heap.set_gc_threshold(0);
         heap.safepoint().unwrap();
         assert!(heap.marking);
         heap.unroot(string).unwrap();
@@ -1588,7 +1632,7 @@ fn wide_array(h: &mut Heap, len: usize) -> ObjRef {
 #[test]
 fn incremental_mark_yields_inside_an_array() {
     let mut h = heap_with(&budget(), false);
-    h.next_gc_at = usize::MAX;
+    h.set_gc_threshold(usize::MAX);
     let a = wide_array(&mut h, 4097);
     let root = h.root(a.into()).unwrap();
     let first = h.alloc_str("first").unwrap();
@@ -1599,7 +1643,7 @@ fn incremental_mark_yields_inside_an_array() {
         elements[1024] = next.into();
         elements[4096] = last.into();
     }
-    h.next_gc_at = 0;
+    h.set_gc_threshold(0);
     h.safepoint().unwrap();
     assert!(h.marking);
     assert!(h.strings.is_marked(first.0.index));
@@ -1624,7 +1668,7 @@ fn incremental_mark_shares_one_limit_across_tables_arrays_and_properties() {
     use crate::heap::collection::{Collection, Kind};
     let b = budget();
     let mut h = heap_with(&b, false);
-    h.next_gc_at = usize::MAX;
+    h.set_gc_threshold(usize::MAX);
     let a = wide_array(&mut h, 511);
     h.push_register(a.into()).unwrap();
     let first = h.alloc_str("first").unwrap();
@@ -1642,7 +1686,7 @@ fn incremental_mark_shares_one_limit_across_tables_arrays_and_properties() {
     let map = h.alloc_class(None, Class::Collection(table)).unwrap();
     h.push_register(map.into()).unwrap();
     // LIFO. 512 map slots and 511 elements leave one property.
-    h.next_gc_at = 0;
+    h.set_gc_threshold(0);
     h.safepoint().unwrap();
     assert!(h.marking);
     assert!(h.strings.is_marked(first.0.index));
@@ -1655,7 +1699,7 @@ fn incremental_mark_shares_one_limit_across_tables_arrays_and_properties() {
 #[test]
 fn incremental_mark_revisits_changed_partial_parents() {
     let mut h = heap_with(&budget(), false);
-    h.next_gc_at = usize::MAX;
+    h.set_gc_threshold(usize::MAX);
     let env = h.alloc_env(None, 2049).unwrap();
     let function = h.alloc_closure(None, env).unwrap();
     h.push_register(function.into()).unwrap();
@@ -1665,7 +1709,7 @@ fn incremental_mark_revisits_changed_partial_parents() {
     let captured = h.alloc_object(None).unwrap();
     let late = h.alloc_object(None).unwrap();
     h.env_set(env, 2048, late.into()).unwrap();
-    h.next_gc_at = 0;
+    h.set_gc_threshold(0);
     h.safepoint().unwrap();
     assert!(h.marking);
     assert!(!h.envs.is_marked(env.0.index));
@@ -1689,26 +1733,31 @@ fn incremental_mark_revisits_changed_partial_parents() {
 
 #[test]
 fn incremental_mark_discards_cursor_on_retry_and_overflow() {
-    for overflow in [true, false] {
+    // Overflow either on requeue or on pushing a child mid-scan.
+    for (overflow, child) in [(true, false), (true, true), (false, false)] {
         let b = budget();
         let mut h = heap_with(&b, false);
-        h.next_gc_at = usize::MAX;
+        h.set_gc_threshold(usize::MAX);
         let a = wide_array(&mut h, 4096);
         let root = h.root(a.into()).unwrap();
         let tail = h.alloc_object(None).unwrap();
+        let midway = h.alloc_object(None).unwrap();
         if let Class::Array { elements, .. } = h.class_mut(a).unwrap() {
+            if child {
+                elements[1024] = midway.into();
+            }
             elements[4095] = tail.into();
         }
-        h.next_gc_at = 0;
+        h.set_gc_threshold(0);
         h.safepoint().unwrap();
         assert!(h.marking);
         assert!(!h.objects.is_marked(tail.0.index));
         if overflow {
-            // Fail the next push of the partially traced array.
             h.mark_stack_limit = Some(0);
             h.safepoint().unwrap();
             assert!(h.stats().rescans > 0);
             assert_eq!(h.proto(tail), Ok(None));
+            assert_eq!(h.proto(midway).is_ok(), child);
             h.unroot(root).unwrap();
         } else {
             h.unroot(root).unwrap();
@@ -1722,6 +1771,46 @@ fn incremental_mark_discards_cursor_on_retry_and_overflow() {
     }
 }
 
+#[test]
+fn incremental_mark_reaches_child_code_after_slicing_constants() {
+    use super::run::{engine, Opts, TestHost};
+    let (b, mut e) = engine(Opts::default());
+    let mut src = td_alloc::BudgetString::with_capacity(&b, 8192).unwrap();
+    src.try_push_str("(function(){return [").unwrap();
+    for n in 0..1025 {
+        src.try_push_str("'").unwrap();
+        src.try_push(char::from_u32(0x4e00 + n).unwrap()).unwrap();
+        src.try_push_str("',").unwrap();
+    }
+    src.try_push_str("()=>1]})").unwrap();
+    e.heap.set_gc_threshold(usize::MAX);
+    assert_eq!(
+        e.run_script(&mut TestHost::default(), src.as_bytes(), u64::MAX),
+        Ok(crate::Outcome::Normal)
+    );
+    let f = e.result().unwrap().object().unwrap();
+    let h = &mut e.heap;
+    let Class::Closure {
+        code: Some(code), ..
+    } = *h.class(f).unwrap()
+    else {
+        panic!("expected function");
+    };
+    let Class::Code(body) = h.class(code).unwrap() else {
+        panic!("expected code");
+    };
+    assert!((1025..2048).contains(&body.consts.len()));
+    let child = body.children[0];
+    h.push_register(code.into()).unwrap();
+    h.set_gc_threshold(0);
+    h.safepoint().unwrap();
+    assert!(h.objects.is_marked(code.0.index));
+    assert!(!h.objects.is_marked(child.0.index));
+    h.safepoint().unwrap();
+    assert!(h.objects.is_marked(child.0.index));
+    h.verify().unwrap();
+}
+
 /// In release with --ignored --nocapture, time the longest safepoint
 /// in each collection. The arena sweep is tiny and verification off.
 #[test]
@@ -1730,13 +1819,13 @@ fn measure_wide_mark() {
     use std::time::{Duration, Instant};
     let mut h = heap_with(&budget(), false);
     h.verify_each = false;
-    h.next_gc_at = usize::MAX;
+    h.set_gc_threshold(usize::MAX);
     let array = wide_array(&mut h, 1 << 20);
     let root = h.root(array.into()).unwrap();
     let mut peaks = [Duration::ZERO; 9];
     let mut steps = 0;
     for peak in &mut peaks {
-        h.next_gc_at = 0;
+        h.set_gc_threshold(0);
         steps = 0;
         loop {
             let start = Instant::now();

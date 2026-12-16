@@ -110,12 +110,12 @@ fn buffer_transfer_storage() {
         Ok(Outcome::Normal)
     );
     assert_eq!(h.out, "1 42\n");
-    e.heap.next_gc_at = usize::MAX;
+    e.heap.set_gc_threshold(usize::MAX);
     assert_eq!(
         e.run_script(&mut h, b"void new ArrayBuffer(2<<20)", u64::MAX),
         Ok(Outcome::Normal)
     );
-    e.heap.next_gc_at = usize::MAX;
+    e.heap.set_gc_threshold(usize::MAX);
     let before = e.heap.stats().refusals;
     assert_eq!(
         e.run_script(&mut h, b"void new ArrayBuffer(2<<20)", u64::MAX),

@@ -445,7 +445,7 @@ fn run(seed: u64, steps: usize, stress: bool, mark_stack_limit: Option<usize>) {
     let mut partial = false;
     for i in 0..steps {
         if !stress && mark_stack_limit.is_none() && i % 32 == 0 {
-            heap.next_gc_at = 0;
+            heap.set_gc_threshold(0);
         }
         partial |= heap.marking;
         step(&mut heap, &mut model, &mut rng).unwrap();

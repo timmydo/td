@@ -41,6 +41,10 @@ impl<T> Arena<T> {
         })
     }
 
+    pub(super) fn live_bytes(&self) -> usize {
+        (self.live as usize).saturating_mul(core::mem::size_of::<Slot<T>>())
+    }
+
     /// Makes sure the next `insert` needs no storage: a free slot, or room
     /// for one more. A collection after this only adds free slots.
     pub(crate) fn reserve(&mut self) -> Result<(), BudgetError> {

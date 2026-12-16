@@ -179,7 +179,7 @@ fn incremental_weak_table_edits() {
     };
     let b = budget();
     let mut heap = heap_with(&b, false);
-    heap.next_gc_at = usize::MAX;
+    heap.set_gc_threshold(usize::MAX);
     let mut chain = None;
     for _ in 0..2048 {
         chain = Some(heap.alloc_object(chain).unwrap());
@@ -202,7 +202,7 @@ fn incremental_weak_table_edits() {
         panic!()
     };
     t.put(KEY, dead.into(), dead.into()).unwrap();
-    heap.next_gc_at = 0;
+    heap.set_gc_threshold(0);
     heap.safepoint().unwrap();
     assert!(heap.marking);
     assert!(!heap.objects.revisit(unchanged.0.index));
@@ -310,7 +310,7 @@ fn incremental_registry_write_and_cleanup_links() {
     use crate::Value;
     let b = budget();
     let mut h = heap_with(&b, false);
-    h.next_gc_at = usize::MAX;
+    h.set_gc_threshold(usize::MAX);
     let mut chain = None;
     for _ in 0..2048 {
         chain = Some(h.alloc_object(chain).unwrap());
@@ -331,7 +331,7 @@ fn incremental_registry_write_and_cleanup_links() {
     h.push_register(reg.into()).unwrap();
     let held = h.alloc_object(None).unwrap();
     let key = h.alloc_symbol(None).unwrap();
-    h.next_gc_at = 0;
+    h.set_gc_threshold(0);
     h.safepoint().unwrap();
     assert!(h.marking);
     let Class::Registry { cells, .. } = h.class_mut(reg).unwrap() else {
@@ -380,7 +380,7 @@ fn cleanup_moves_an_unscanned_cell_before_the_resume_offset() {
     use crate::Value;
     let b = budget();
     let mut h = heap_with(&b, false);
-    h.next_gc_at = usize::MAX;
+    h.set_gc_threshold(usize::MAX);
     let callback = h.alloc_object(None).unwrap();
     let dead = h.alloc_object(None).unwrap();
     let held = h.alloc_object(None).unwrap();
@@ -409,7 +409,7 @@ fn cleanup_moves_an_unscanned_cell_before_the_resume_offset() {
         .unwrap();
     h.push_register(registry.into()).unwrap();
     h.collect().unwrap();
-    h.next_gc_at = 0;
+    h.set_gc_threshold(0);
     h.safepoint().unwrap();
     assert!(h.marking);
     assert!(!h.objects.is_marked(held.0.index));

@@ -32,8 +32,7 @@ pub use verify::Corrupt;
 pub(crate) use object::{Env, Object, Shape, Symbol};
 pub(crate) use string::Str;
 
-/// Bytes the budget may grow past what the last collection left before
-/// the next safepoint collects.
+/// Minimum growth in charged or occupied bytes for automatic marking.
 pub const MIN_HEADROOM: usize = 256 << 10;
 
 /// How many references one operation pins at most.
@@ -238,7 +237,8 @@ pub struct Heap {
     pub(crate) faulted: bool,
     #[cfg(test)]
     pub(crate) mark_stack_limit: Option<usize>,
-    pub(crate) next_gc_at: usize,
+    next_gc_at: usize,
+    next_gc_slots: usize,
     pub(crate) stats: Stats,
 }
 
@@ -285,6 +285,7 @@ impl Heap {
             #[cfg(test)]
             mark_stack_limit: None,
             next_gc_at: 0,
+            next_gc_slots: usize::MAX,
             stats: Stats::default(),
             budget,
         };
@@ -326,13 +327,33 @@ impl Heap {
         &self.budget
     }
 
-    /// Collects when stress asks it at every safepoint, or when the budget
-    /// has grown past the headroom the last collection set.
+    // A free slot remains charged, including on reuse. Count occupied
+    // slots separately to pace churn in arenas that have stopped growing.
+    fn occupied(&self) -> usize {
+        self.objects
+            .live_bytes()
+            .saturating_add(self.strings.live_bytes())
+            .saturating_add(self.symbols.live_bytes())
+            .saturating_add(self.shapes.live_bytes())
+            .saturating_add(self.envs.live_bytes())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_gc_threshold(&mut self, bytes: usize) {
+        self.next_gc_at = bytes;
+        self.next_gc_slots = bytes;
+    }
+
+    /// Collect on stress, a mark in progress or either growth threshold.
     pub(crate) fn safepoint(&mut self) -> Result<(), Termination> {
         if self.faulted {
             return Err(Fault::Corrupt.into());
         }
-        if self.marking || self.stress || self.budget.used() >= self.next_gc_at {
+        if self.marking
+            || self.stress
+            || self.budget.used() >= self.next_gc_at
+            || self.occupied() >= self.next_gc_slots
+        {
             self.collect_step(self.stress)?;
         }
         Ok(())
@@ -359,6 +380,10 @@ impl Heap {
         self.next_gc_at = used
             .saturating_mul(2)
             .max(used.saturating_add(MIN_HEADROOM));
+        let live = self.occupied();
+        // After a large burst we still sweep all arenas and can have
+        // wide payloads. Keep headroom proportional to that cost too.
+        self.next_gc_slots = live.saturating_add(live.max(MIN_HEADROOM).max(used / 4));
         if self.verify_each && self.verify().is_err() {
             self.faulted = true;
             return Err(Fault::Corrupt.into());
