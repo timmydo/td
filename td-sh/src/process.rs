@@ -2897,6 +2897,31 @@ mod tests {
     }
 
     #[test]
+    fn printf_refuses_before_writing_a_partial_format() {
+        use crate::process::{CaptureBuffer, Fd};
+        use std::sync::{Arc, Mutex};
+        let args = ["printf", "prefix%b", "x"].map(String::from);
+        for attempts in 0..32 {
+            let mut sh = crate::exec::Shell::new_for_test();
+            let out = Arc::new(Mutex::new(CaptureBuffer::default()));
+            sh.fds.set(1, Fd::WriteBuf(out.clone()));
+            sh.allowance = crate::exec::ShellAllowance(Some(Arc::new(
+                crate::allocation::Alloc::new(attempts),
+            )));
+            match crate::builtin::run(&mut sh, crate::builtin::Builtin::Printf, &args) {
+                Err(crate::exec::Sig::Allocation) => assert!(out.lock().unwrap().bytes.is_empty()),
+                Ok(()) => {
+                    assert!(attempts > 0);
+                    assert_eq!(out.lock().unwrap().bytes, b"prefixx");
+                    return;
+                }
+                _ => panic!("unexpected signal"),
+            }
+        }
+        panic!("printf never completed")
+    }
+
+    #[test]
     fn external_capture_refusal_never_publishes_partial_output() {
         let tools = externals();
         for script in [

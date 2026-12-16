@@ -1067,7 +1067,7 @@ pub mod printf {
     /// Anything else, and `\x` with no hex digit after it, is a literal
     /// backslash, and the next character is read again as text. Returns the
     /// byte and the index to resume at.
-    pub fn echo_escape(chars: &[char], i: usize) -> (u8, usize) {
+    fn echo_escape(chars: &[char], i: usize) -> (u8, usize) {
         let (radix, most, first) = if chars.get(i) == Some(&'x') {
             (16, 2, i + 1)
         } else {
@@ -1110,7 +1110,7 @@ pub mod printf {
     /// Run one `echo -e` operand or `printf %b` argument into `out`. One function
     /// because busybox has one: echo.c's loop and printf.c's `print_esc_string` are
     /// the same code down to the `\0` marker. True when `\c` cut the output short.
-    pub fn process_escapes(
+    fn process_escapes(
         admission: &dyn Reservations,
         raw: &str,
         out: &mut Vec<u8>,
@@ -1147,31 +1147,32 @@ pub mod printf {
         use super::*;
         #[test]
         fn refuses_and_retries_raw_echo() {
-            let args = ["echo", "-e", "-E", "é\\0377", "a\\c", "ignored"].map(String::from);
+            let args =
+                ["echo", "-e", "-E", "é\\0377", "abcdefghijk\\c", "ignored"].map(String::from);
             let run = |a: &allocation::Alloc| {
                 let mut line = vec![b'!'];
                 let r = echo(a, &args, &mut line);
                 if r.is_err() {
                     assert_eq!(line, b"!");
                 } else {
-                    assert_eq!(line, b"!\xc3\xa9\xff a");
+                    assert_eq!(line, b"!\xc3\xa9\xff abcdefghijk");
                 }
                 r
             };
             assert!(matches!(
                 (0..16).position(|n| run(&allocation::Alloc::new(n)).is_ok()),
-                Some(1..)
+                Some(2..)
             ));
             let a = allocation::Alloc::UNLIMITED;
             assert_eq!(run(&a), Ok(()));
         }
     }
 
-    pub const MAX_FIELD: usize = 65535;
+    const MAX_FIELD: usize = 65535;
 
     /// Append the unsigned magnitude. The exponent and fixed forms share
     /// the same rounded decimal digits for %g.
-    pub fn float_in(
+    fn float_in(
         a: &dyn Reservations,
         out: &mut String,
         scratch: &mut String,
@@ -1301,6 +1302,429 @@ pub mod printf {
                 let a = allocation::Alloc::UNLIMITED;
                 assert_eq!(run(&a), Ok(()));
             }
+        }
+    }
+
+    type Render<T> = Result<T, allocation::Error>;
+    struct Pf<'a> {
+        admission: &'a dyn Reservations,
+        ai: usize,
+        stop: bool,
+        errors: &'a mut Vec<String>,
+        body: Vec<u8>,
+        float: String,
+        digits: String,
+    }
+    impl Pf<'_> {
+        fn note(&mut self, msg: core::fmt::Arguments<'_>) -> Render<()> {
+            let text = allocation::format_in(self.admission, msg).map_err(|_| allocation::Error)?;
+            allocation::push_in(self.admission, self.errors, text)
+        }
+    }
+
+    /// Append output and diagnostics together. A bad directive keeps its
+    /// output prefix, while storage refusal restores both destinations.
+    pub fn render(
+        a: &dyn Reservations,
+        format: &str,
+        args: &[String],
+        out: &mut Vec<u8>,
+        errors: &mut Vec<String>,
+    ) -> Render<()> {
+        let mut chars = Vec::new();
+        for c in format.chars() {
+            allocation::push_in(a, &mut chars, c)?;
+        }
+        let before = (out.len(), errors.len());
+        let mut st = Pf {
+            admission: a,
+            ai: 0,
+            stop: false,
+            errors,
+            body: Vec::new(),
+            float: String::new(),
+            digits: String::new(),
+        };
+        loop {
+            let ai = st.ai;
+            if let Err(e) = format_once(&chars, args, out, &mut st) {
+                out.truncate(before.0);
+                st.errors.truncate(before.1);
+                return Err(e);
+            }
+            if st.stop || st.ai >= args.len() || st.ai == ai {
+                return Ok(());
+            }
+        }
+    }
+
+    #[derive(Default, Clone, Copy)]
+    struct Flags {
+        minus: bool,
+        plus: bool,
+        space: bool,
+        hash: bool,
+        zero: bool,
+    }
+
+    // Parsed field spec of one directive; `left` folds in a negative `*` width.
+    struct Spec {
+        flags: Flags,
+        width: usize,
+        left: bool,
+        prec: Option<i64>,
+    }
+
+    fn format_once(chars: &[char], args: &[String], out: &mut Vec<u8>, st: &mut Pf) -> Render<()> {
+        let mut i = 0usize;
+        while let Some(&c) = chars.get(i) {
+            match c {
+                '\\' => {
+                    // The format string handles `\c` itself, BEFORE the converter,
+                    // and abandons the whole run rather than just this cycle
+                    // (printf.c:391). It also has no `\0` marker, unlike `%b`.
+                    if chars.get(i + 1) == Some(&'c') {
+                        st.stop = true;
+                        return Ok(());
+                    }
+                    let (byte, next) = echo_escape(chars, i + 1);
+                    allocation::push_in(st.admission, out, byte)?;
+                    i = next;
+                }
+                '%' => {
+                    i = conversion(chars, i + 1, args, out, st)?;
+                    if st.stop {
+                        return Ok(());
+                    }
+                }
+                other => {
+                    push_char(st.admission, out, other)?;
+                    i += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn conversion(
+        chars: &[char],
+        start: usize,
+        args: &[String],
+        out: &mut Vec<u8>,
+        st: &mut Pf,
+    ) -> Render<usize> {
+        let mut i = start;
+        if chars.get(i) == Some(&'%') {
+            allocation::push_in(st.admission, out, b'%')?;
+            return Ok(i + 1);
+        }
+        let mut flags = Flags::default();
+        loop {
+            match chars.get(i) {
+                Some('-') => flags.minus = true,
+                Some('+') => flags.plus = true,
+                Some(' ') => flags.space = true,
+                Some('#') => flags.hash = true,
+                Some('0') => flags.zero = true,
+                _ => break,
+            }
+            i += 1;
+        }
+        let mut left = flags.minus;
+        // Width: a decimal literal, or `*` taken from an argument (a negative `*`
+        // width means left-justify with its magnitude).
+        let width: usize;
+        if chars.get(i) == Some(&'*') {
+            let w = take_int(args, st)?;
+            if w < 0 {
+                left = true;
+                width = w.unsigned_abs() as usize;
+            } else {
+                width = w as usize;
+            }
+            i += 1;
+        } else {
+            let (w, ni) = read_dec(chars, i);
+            width = w as usize;
+            i = ni;
+        }
+        // Precision: `.` then a decimal (bare `.` is 0) or `*` (a negative `.*` is
+        // taken as omitted).
+        let mut prec: Option<i64> = None;
+        if chars.get(i) == Some(&'.') {
+            i += 1;
+            if chars.get(i) == Some(&'*') {
+                let p = take_int(args, st)?;
+                prec = if p < 0 { None } else { Some(p) };
+                i += 1;
+            } else {
+                let (p, ni) = read_dec(chars, i);
+                prec = Some(p);
+                i = ni;
+            }
+        }
+        let conv = match chars.get(i) {
+            Some(&c) => c,
+            None => {
+                // Format ended mid-directive: emit the literal `%` and the modifiers
+                // already consumed rather than swallowing them.
+                allocation::push_in(st.admission, out, b'%')?;
+                for &c in chars.get(start..i).unwrap_or(&[]) {
+                    push_char(st.admission, out, c)?;
+                }
+                return Ok(i);
+            }
+        };
+        i += 1;
+        let width = width.min(MAX_FIELD);
+        let prec = prec.map(|p| if p < 0 { p } else { p.min(MAX_FIELD as i64) });
+        let spec = Spec {
+            flags,
+            width,
+            left,
+            prec,
+        };
+
+        let operand = take_arg(args, &mut st.ai);
+        let raw = operand.unwrap_or("");
+        let a = st.admission;
+        let precision = spec.prec.and_then(|n| usize::try_from(n).ok());
+        let limited = |bytes: &[u8]| precision.unwrap_or(bytes.len()).min(bytes.len());
+        match conv {
+            's' | 'c' | 'b' => {
+                let bytes: &[u8] = match conv {
+                    'c' => raw.as_bytes().get(..1).unwrap_or(b"\0"),
+                    'b' => {
+                        st.body.clear();
+                        st.stop = process_escapes(a, raw, &mut st.body)?;
+                        &st.body
+                    }
+                    _ => raw.as_bytes(),
+                };
+                let body = if conv == 'c' {
+                    bytes
+                } else {
+                    bytes.get(..limited(bytes)).unwrap_or(bytes)
+                };
+                spec.write(a, out, b"", body, 0, false)?;
+            }
+            'd' | 'i' | 'u' | 'x' | 'X' | 'o' => {
+                let value = match operand {
+                    None => 0,
+                    Some(s) => match parse_int_arg(s).filter(|v| range_ok(*v, conv)) {
+                        Some(n) => n,
+                        None => {
+                            st.note(format_args!("{raw}: expected a numeric value"))?;
+                            0
+                        }
+                    },
+                };
+                let mut buf = [0; 48];
+                let unsigned = as_u64(value);
+                let mut digits = match conv {
+                    'd' | 'i' => {
+                        allocation::format_into(&mut buf, format_args!("{}", value.unsigned_abs()))
+                    }
+                    'o' => allocation::format_into(&mut buf, format_args!("{unsigned:o}")),
+                    'x' => allocation::format_into(&mut buf, format_args!("{unsigned:x}")),
+                    'X' => allocation::format_into(&mut buf, format_args!("{unsigned:X}")),
+                    _ => allocation::format_into(&mut buf, format_args!("{unsigned}")),
+                }
+                .map_err(|_| allocation::Error)?;
+                if value == 0 && precision == Some(0) {
+                    digits = "";
+                }
+                let mut zeroes = precision.unwrap_or(0).saturating_sub(digits.len());
+                let prefix: &[u8] = match conv {
+                    'd' | 'i' => spec.sign(value < 0),
+                    'x' if flags.hash && value != 0 => b"0x",
+                    'X' if flags.hash && value != 0 => b"0X",
+                    'o' if flags.hash && !digits.starts_with('0') => {
+                        zeroes = zeroes.max(1);
+                        b""
+                    }
+                    _ => b"",
+                };
+                spec.write(
+                    a,
+                    out,
+                    prefix,
+                    digits.as_bytes(),
+                    zeroes,
+                    precision.is_none(),
+                )?;
+            }
+            'f' | 'F' | 'e' | 'E' | 'g' | 'G' => {
+                let num = strtod(raw);
+                if num.consumed < raw.len() {
+                    let why = if num.consumed == 0 {
+                        "expected a numeric value"
+                    } else {
+                        "not completely converted"
+                    };
+                    st.note(format_args!("{raw}: {why}"))?;
+                } else if num.erange {
+                    st.note(format_args!("{raw}: Numerical result out of range"))?;
+                }
+                st.float.clear();
+                float_in(
+                    a,
+                    &mut st.float,
+                    &mut st.digits,
+                    num.value,
+                    conv,
+                    precision.unwrap_or(6),
+                    flags.hash,
+                )?;
+                spec.write(
+                    a,
+                    out,
+                    spec.sign(num.value.is_sign_negative()),
+                    st.float.as_bytes(),
+                    0,
+                    num.value.is_finite(),
+                )?;
+            }
+            _ => {
+                st.note(format_args!("%{conv}: invalid directive"))?;
+                st.stop = true;
+            }
+        }
+        Ok(i)
+    }
+    impl Spec {
+        fn sign(&self, negative: bool) -> &'static [u8] {
+            if negative {
+                b"-"
+            } else if self.flags.plus {
+                b"+"
+            } else if self.flags.space {
+                b" "
+            } else {
+                b""
+            }
+        }
+
+        fn write(
+            &self,
+            a: &dyn Reservations,
+            out: &mut Vec<u8>,
+            prefix: &[u8],
+            body: &[u8],
+            zeroes: usize,
+            numeric: bool,
+        ) -> Render<()> {
+            let padding = self
+                .width
+                .saturating_sub(prefix.len())
+                .saturating_sub(body.len())
+                .saturating_sub(zeroes);
+            let zero = numeric && self.flags.zero && !self.left;
+            if !self.left && !zero {
+                repeat(a, out, b' ', padding)?;
+            }
+            allocation::extend_from_slice_in(a, out, prefix)?;
+            repeat(a, out, b'0', if zero { padding + zeroes } else { zeroes })?;
+            allocation::extend_from_slice_in(a, out, body)?;
+            if self.left {
+                repeat(a, out, b' ', padding)?;
+            }
+            Ok(())
+        }
+    }
+    fn repeat(a: &dyn Reservations, out: &mut Vec<u8>, byte: u8, n: usize) -> Render<()> {
+        let len = out.len().checked_add(n).ok_or(allocation::Error)?;
+        allocation::resize_in(a, out, len, byte)
+    }
+    fn push_char(a: &dyn Reservations, out: &mut Vec<u8>, c: char) -> Render<()> {
+        allocation::extend_from_slice_in(a, out, c.encode_utf8(&mut [0; 4]).as_bytes())
+    }
+
+    fn take_arg<'a>(args: &'a [String], ai: &mut usize) -> Option<&'a str> {
+        let a = args.get(*ai).map(String::as_str);
+        if a.is_some() {
+            *ai += 1;
+        }
+        a
+    }
+
+    fn take_int(args: &[String], st: &mut Pf) -> Render<i64> {
+        Ok(match take_arg(args, &mut st.ai) {
+            None => 0,
+            Some(raw) => match parse_int_arg(raw) {
+                Some(v) if v >= i64::MIN as i128 && v <= i64::MAX as i128 => v as i64,
+                _ => {
+                    st.note(format_args!("{raw}: expected a numeric value"))?;
+
+                    0
+                }
+            },
+        })
+    }
+
+    fn read_dec(chars: &[char], start: usize) -> (i64, usize) {
+        let mut v: i64 = 0;
+        let mut j = start;
+        while let Some(&c) = chars.get(j) {
+            if c.is_ascii_digit() {
+                v = v
+                    .saturating_mul(10)
+                    .saturating_add((c as i64) - ('0' as i64));
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        (v, j)
+    }
+
+    #[cfg(test)]
+    mod format_tests {
+        use super::*;
+        #[test]
+        fn octal_prefix_counts_toward_zero_padding() {
+            let a = allocation::Alloc::UNLIMITED;
+            let mut out = Vec::new();
+            render(
+                &a,
+                "%#05o|%#05.3o|%#.0o",
+                &["8", "8", "0"].map(String::from),
+                &mut out,
+                &mut Vec::new(),
+            )
+            .unwrap();
+            assert_eq!(out, b"00010|  010|0");
+        }
+
+        #[test]
+        fn render_preserves_both_prefixes_on_every_refusal() {
+            let args = ["7", "15", "bad", "x\\n", "0.00001"].map(String::from);
+            let run = |a: &allocation::Alloc| {
+                let mut out = vec![b'!'];
+                let mut errors = vec![String::from("prior")];
+                let r = render(a, "%#*x:%d:%b:%.2g:%q", &args, &mut out, &mut errors);
+                if r.is_err() {
+                    assert_eq!(out, b"!");
+                    assert_eq!(errors, ["prior"]);
+                } else {
+                    assert_eq!(out, b"!    0xf:0:x\n:1e-05:");
+                    assert_eq!(
+                        errors,
+                        [
+                            "prior",
+                            "bad: expected a numeric value",
+                            "%q: invalid directive"
+                        ]
+                    );
+                }
+                r
+            };
+            assert!(matches!(
+                (0..128).position(|n| run(&allocation::Alloc::new(n)).is_ok()),
+                Some(1..)
+            ));
+            let a = allocation::Alloc::UNLIMITED;
+            assert_eq!(run(&a), Ok(()));
         }
     }
     // The result of C's `strtod` — the conversion dash's `getdouble` and busybox-ash's

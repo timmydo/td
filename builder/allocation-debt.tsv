@@ -3690,10 +3690,9 @@ td-sh/src/bin/spec_helpers.rs	allocating-conversion	32
 td-sh/src/bin/spec_helpers.rs	allocation-macro	26
 td-sh/src/bin/spec_helpers.rs	heap-owner	5
 td-sh/src/bin/spec_helpers.rs	unchecked-growth-or-clone	116
-td-sh/src/builtin.rs	allocating-conversion	46
-td-sh/src/builtin.rs	allocation-macro	67
-td-sh/src/builtin.rs	heap-owner	1
-td-sh/src/builtin.rs	unchecked-growth-or-clone	85
+td-sh/src/builtin.rs	allocating-conversion	41
+td-sh/src/builtin.rs	allocation-macro	59
+td-sh/src/builtin.rs	unchecked-growth-or-clone	57
 td-sh/src/complete.rs	allocating-conversion	5
 td-sh/src/complete.rs	allocation-macro	1
 td-sh/src/complete.rs	unchecked-growth-or-clone	5
