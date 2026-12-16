@@ -778,3 +778,35 @@ fn see_other_drops_the_upload_and_head_stays_head() {
     );
     assert!(table.preflights.lock().unwrap().is_empty());
 }
+
+#[test]
+fn url_search_params_use_the_simple_form_type_across_origins() {
+    let (mut app, table) = start(
+        site()
+            .page(
+                DOC,
+                "text/html",
+                r#"<p>before</p><script>
+        const params=new URLSearchParams();
+        params.append("word","one two");
+        params.append("word","\u00e9+");
+        fetch("https://example.org:444/api",{method:"POST",body:params})
+           .then(r=>r.text()).then(value=>document.querySelector("p").textContent=value)
+           .catch(()=>document.querySelector("p").textContent="denied");
+        params.delete("word");
+    </script>"#,
+            )
+            .reply(OTHER, 200, &[("access-control-allow-origin", "*")], b"ok"),
+    );
+    wait(&mut app, "ok");
+    assert_eq!(table.urls(), [DOC, OTHER]);
+    assert!(table.preflights.lock().unwrap().is_empty());
+    assert_eq!(
+        table.posts.lock().unwrap().as_slice(),
+        [(OTHER.into(), b"word=one+two&word=%C3%A9%2B".to_vec())]
+    );
+    assert_eq!(
+        table.posted_types.lock().unwrap().as_slice(),
+        ["application/x-www-form-urlencoded;charset=UTF-8"]
+    );
+}

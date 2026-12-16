@@ -47,11 +47,13 @@
         }
         return list;
     }
-    function serialize(list) {
+    function serialize(list,limit) {
         let text="";
         for(let i=0;i<list.length;i++) {
             const pair=list[i];
-            text+=(i?"&":"")+native("url","encode",pair[0])+"="+native("url","encode",pair[1]);
+            const field=(i?"&":"")+native("url","encode",pair[0])+"="+native("url","encode",pair[1]);
+            if(limit!==undefined && text.length+field.length>limit) throw new Bad("Invalid body");
+            text+=field;
         }
         return text;
     }
@@ -351,4 +353,5 @@
             return location;
         }});
     }
+    return (body,limit)=>serialize(state(params,body).list,limit);
 })

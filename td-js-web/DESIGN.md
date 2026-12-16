@@ -641,8 +641,14 @@ an upload, a status from 200 to 599 and status text. Status 204,
 An author body preserves its type for blob(), while network replies
 expose neither a type nor status text.
 
-An upload can be a UTF-8 string, a fixed buffer source, a Blob or
-a File. The queue copies the bytes before returning to page code.
+An upload can be a UTF-8 string, a fixed buffer source, a Blob,
+a File or URLSearchParams. The queue copies the bytes before
+returning to page code. Fetch, XMLHttpRequest and the two author
+constructors serialize URLSearchParams from its private pair list
+in order, preserving duplicates, with the media label
+application/x-www-form-urlencoded;charset=UTF-8. The body limit
+applies to the encoded bytes. The private URL serializer checks it
+as each encoded pair is added, before concatenating it.
 A view contributes only its visible bytes, with the same detached
 and resizable rules as Blob. Strings carry text/plain;charset=UTF-8,
 buffers have no type and a Blob supplies its nonempty type label

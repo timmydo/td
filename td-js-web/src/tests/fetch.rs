@@ -1039,3 +1039,64 @@ fn request_option_getters_can_clone_before_transfer() {
     assert_eq!(req.body.unwrap().as_bytes(), b"data");
     assert_timer_text(&mut s, "ok");
 }
+
+#[test]
+fn url_search_params_uploads_snapshot_private_pairs_for_fetch_and_xhr() {
+    let mut s = session(
+        r#"<p id=x>.</p><script>
+        const params=new URLSearchParams("a=one+two&a=%C3%BC");
+        const req=new Request("https://example.org/path",{method:"POST",body:params});
+        params.append("q","+=*");
+        params.toString=URLSearchParams.prototype.toString=()=>{throw 1};
+        fetch(req);
+        fetch("/direct",{method:"PUT",body:params});
+        const xhr=new XMLHttpRequest();
+        xhr.open("POST","/xhr");xhr.send(params);
+        new Response(params).text().then(t=>document.getElementById("x").textContent=t);
+        params.delete("a");
+    </script>"#,
+    );
+    for expected in [
+        "a=one+two&a=%C3%BC",
+        "a=one+two&a=%C3%BC&q=%2B%3D*",
+        "a=one+two&a=%C3%BC&q=%2B%3D*",
+    ] {
+        let req = s.take_fetch().unwrap();
+        let body = req.body.unwrap();
+        assert_eq!(body.as_bytes(), expected.as_bytes());
+        assert_eq!(
+            body.content_type(),
+            Some("application/x-www-form-urlencoded;charset=UTF-8")
+        );
+    }
+    assert_timer_text(&mut s, "a=one+two&a=%C3%BC&q=%2B%3D*");
+}
+
+#[test]
+fn form_upload_limit_counts_encoded_bytes_and_empty_params_keep_a_type() {
+    let mut s = session(
+        r#"<p id=x>.</p><script>
+        const p=new URLSearchParams();
+        fetch("/empty",{method:"POST",body:p});
+        const repeated="+".repeat(60000);
+        for(let i=0;i<6;i++) p.append("k",repeated);
+        let caught=false;
+        try{new Request("https://example.org/encoded",{method:"POST",body:p});}
+        catch(e){caught=e instanceof TypeError;}
+        if(!caught)throw 1;
+        for(let i=6;i<300;i++) p.append("k",repeated);
+        fetch("/large",{method:"POST",body:p}).catch(e=>{
+            if(e instanceof TypeError)document.getElementById("x").textContent="denied";
+        });
+    </script>"#,
+    );
+    let req = s.take_fetch().unwrap();
+    let body = req.body.unwrap();
+    assert!(body.as_bytes().is_empty());
+    assert_eq!(
+        body.content_type(),
+        Some("application/x-www-form-urlencoded;charset=UTF-8")
+    );
+    assert!(s.take_fetch().is_none());
+    assert_timer_text(&mut s, "denied");
+}

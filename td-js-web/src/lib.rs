@@ -128,7 +128,7 @@ const FETCH: &[u8] = concat!(
     include_str!("xhr.js"),
     "),socket,(",
     include_str!("live.js"),
-    "))"
+    "),serializeForm)"
 )
 .as_bytes();
 
@@ -141,7 +141,9 @@ fn platform(
     // Combine only trusted installers, without retaining a separate
     // copy of platform.js in the binary for every grant combination.
     let parts: &[&[u8]] = &[
-        b"((native,root)=>(",
+        b"((native,root)=>{const serializeForm=(",
+        include_bytes!("url.js"),
+        b")(native);return (",
         SETUP,
         b")(native,root,",
         CODEC,
@@ -159,7 +161,7 @@ fn platform(
         } else {
             b"undefined"
         },
-        b"))",
+        b")})",
     ];
     let len = parts.iter().map(|s| s.len()).sum();
     let mut program = td_alloc::BudgetVec::with_capacity(env.dom.tree.budget(), len)?;
@@ -237,7 +239,6 @@ impl Page {
             env.dom.sockets = grants.sockets;
             env.dom.fetch = Some(fetch::Queue::new(budget)?);
         }
-        install(&mut engine, &mut env, include_bytes!("url.js"))?;
         install(&mut engine, &mut env, include_bytes!("text.js"))?;
         platform(&mut engine, &mut env, grants.storage)?;
         let dispatch = engine.retain_callback()?.ok_or(Fault::Corrupt)?;

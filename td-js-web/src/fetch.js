@@ -1,5 +1,5 @@
 // Only an explicitly granted session installs this closure.
-((native,blobs,events,installXHR,socket,installLive) => {
+((native,blobs,events,installXHR,socket,installLive,serializeForm) => {
     "use strict";
     const create=Object.create, define=Object.defineProperty, apply=Reflect.apply, keys=Object.keys;
     const Bad=TypeError, Failure=Error, make=Promise, parse=JSON.parse;
@@ -243,6 +243,11 @@
         }
         return other;
     }
+    function form(body,limit) {
+        const text=serializeForm(body,limit);
+        const bytes=native("blob","encode",text,0,limit);
+        return {bytes,size:apply(length,bytes,[]),type:"application/x-www-form-urlencoded;charset=UTF-8"};
+    }
     function snapshot(body,limit) {
         if(body==null) return {bytes:new Buffer(0),size:0,type:""};
         if(typeof body==="string") {
@@ -256,7 +261,8 @@
             return blob;
         }
         const size=native("blob","size",body);
-        if(size===null || size>limit) throw new Bad("Invalid body");
+        if(size===null) return form(body,limit);
+        if(size>limit) throw new Bad("Invalid body");
         return {bytes:native("blob","copy",body,0,size),size,type:""};
     }
     function optionsOf(init) {
@@ -393,7 +399,12 @@
         // final visible range before honoring a prior abort.
         if(kind>=2) {
             const size=native("blob","size",body);
-            if(size===null || size>1048576) throw new Bad("Invalid body");
+            if(size===null && kind===2) {
+                const value=form(body,1048576);
+                body=value.bytes;
+                type=value.type;
+                kind=3;
+            } else if(size===null || size>1048576) throw new Bad("Invalid body");
         }
         if(transfer) transferBody(source);
         if(abort && abort.aborted) throw abort.reason;

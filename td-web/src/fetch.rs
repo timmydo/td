@@ -668,7 +668,9 @@ impl<'a> RequestPolicy<'a> {
                 || p.media.eq_ignore_ascii_case("text/plain")
                 || p.media.eq_ignore_ascii_case("text/plain;charset=UTF-8")
                 || p.media
-                    .eq_ignore_ascii_case("application/x-www-form-urlencoded"))
+                    .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+                || p.media
+                    .eq_ignore_ascii_case("application/x-www-form-urlencoded;charset=UTF-8"))
         })
     }
 

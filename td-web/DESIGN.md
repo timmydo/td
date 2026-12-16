@@ -2312,8 +2312,8 @@ Fetch and asynchronous XMLHttpRequest admit GET, HEAD, POST, PUT,
 PATCH, DELETE and OPTIONS. Every hop
 requires public HTTPS reach and passes the blocking check (§4).
 Userinfo and unsupported schemes fail. The host supplies Origin on
-all but same-origin GET. A UTF-8 text, byte or Blob upload
-of up to 1 MiB reduces the 4 MiB reply limit by its length.
+all but same-origin GET. A UTF-8 text, byte, Blob or URLSearchParams
+upload of up to 1 MiB reduces the 4 MiB reply limit by its length.
 The browser checks media labels for printable ASCII and refuses
 leading or trailing spaces. A 301, 302 or 303 converts POST to GET
 without a body or media type. A 303 also converts PUT, PATCH, DELETE
@@ -2321,8 +2321,8 @@ and OPTIONS. Other redirects preserve the method, body and type.
 
 Same-origin mode and any enforced CSP require the document's exact
 origin at every hop. Cross-origin GET, HEAD and POST are simple with
-no media type or exactly text/plain, text/plain;charset=UTF-8 or
-application/x-www-form-urlencoded, compared case-insensitively.
+no media type or a label of text/plain or application/x-www-form-urlencoded.
+Either label can end in `;charset=UTF-8`. Compare ignoring ASCII case.
 For each other cross-origin hop, first send an OPTIONS preflight
 without cookies or upload. Keep the same slot and deadline and cap
 its body at 64 KiB. Refuse redirects and non-2xx statuses. Require
