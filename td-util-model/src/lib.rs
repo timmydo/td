@@ -15,3 +15,5 @@ pub mod model_glob;
 pub mod model_predicate;
 
 pub mod model_bytes;
+
+pub mod model_printf;

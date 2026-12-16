@@ -98,6 +98,8 @@ mod model_glob;
 mod model_memory;
 #[path = "../../td-util-model/src/model_predicate.rs"]
 mod model_predicate;
+#[path = "../../td-util-model/src/model_printf.rs"]
+mod model_printf;
 #[path = "../../td-util-model/src/model_process.rs"]
 mod model_process;
 mod od;
@@ -415,6 +417,10 @@ mod confinement {
     /// The sibling files this crate compiles by `#[path]`, and the squeezed
     /// attribute that reaches each. Nothing else may leave `src/`.
     const ENGINE: &[(&str, &str)] = &[
+        (
+            "model_printf.rs",
+            concat!("#[", "path=\"../../td-util-model/src/model_printf.rs\"]"),
+        ),
         (
             "model_bytes.rs",
             concat!("#[", "path=\"../../td-util-model/src/model_bytes.rs\"]"),

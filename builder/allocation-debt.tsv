@@ -4080,7 +4080,6 @@ td-util/src/od.rs	allocation-macro	11
 td-util/src/od.rs	unchecked-growth-or-clone	4
 td-util/src/printf.rs	allocating-conversion	4
 td-util/src/printf.rs	allocation-macro	1
-td-util/src/printf.rs	unchecked-growth-or-clone	11
 td-util/src/procfs.rs	allocation-macro	1
 td-util/src/ps.rs	allocating-conversion	10
 td-util/src/ps.rs	allocation-macro	13

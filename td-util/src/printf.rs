@@ -11,7 +11,22 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     let Some((format, operands)) = args.split_first() else {
         return Err(usage.to_string());
     };
-    let text = render(format, operands)?;
+    use crate::model_printf::Error;
+    let mut text = String::new();
+    let a = crate::allocation::Alloc::UNLIMITED;
+    match crate::model_printf::render(&a, format, operands, &mut text) {
+        Ok(()) => {}
+        Err(Error::Trailing) => return Err("trailing '%' in format".to_string()),
+        Err(Error::Unsupported(other)) => {
+            return Err(format!(
+                "unsupported conversion '%{other}' (only %s and %% are served)"
+            ))
+        }
+        Err(Error::Memory) => {
+            crate::emit_err("printf: out of memory\n");
+            return Ok(1);
+        }
+    }
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     out.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
@@ -19,71 +34,17 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     Ok(0)
 }
 
-/// POSIX reuses the format until the operands run out; with none it runs once
-/// and `%s` is empty. Both matter: `printf '%s\n' a b` is two lines.
-fn render(format: &str, operands: &[String]) -> Result<String, String> {
-    let mut out = String::new();
-    let mut next = 0usize;
-    loop {
-        let consumed = pass(format, operands, &mut next, &mut out)?;
-        if next >= operands.len() || consumed == 0 {
-            return Ok(out);
-        }
-    }
-}
-
-/// One pass over the format. Returns how many operands it consumed, so a format
-/// with no conversions terminates instead of looping on the same operand.
-fn pass(
-    format: &str,
-    operands: &[String],
-    next: &mut usize,
-    out: &mut String,
-) -> Result<usize, String> {
-    let mut consumed = 0usize;
-    let mut chars = format.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('t') => out.push('\t'),
-                Some('r') => out.push('\r'),
-                Some('0') => out.push('\0'),
-                Some('\\') => out.push('\\'),
-                // An unknown escape stays literal, as dash's printf does.
-                Some(other) => {
-                    out.push('\\');
-                    out.push(other);
-                }
-                None => out.push('\\'),
-            },
-            '%' => match chars.next() {
-                Some('s') => {
-                    if let Some(a) = operands.get(*next) {
-                        out.push_str(a);
-                    }
-                    *next = next.saturating_add(1);
-                    consumed = consumed.saturating_add(1);
-                }
-                Some('%') => out.push('%'),
-                Some(other) => {
-                    return Err(format!(
-                        "unsupported conversion '%{other}' (only %s and %% are served)"
-                    ))
-                }
-                None => return Err("trailing '%' in format".to_string()),
-            },
-            other => out.push(other),
-        }
-    }
-    Ok(consumed)
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
 
+    fn render(format: &str, operands: &[String]) -> Result<String, crate::model_printf::Error> {
+        let a = crate::allocation::Alloc::UNLIMITED;
+        let mut out = String::new();
+        crate::model_printf::render(&a, format, operands, &mut out)?;
+        Ok(out)
+    }
     fn s(list: &[&str]) -> Vec<String> {
         list.iter().map(|a| (*a).to_string()).collect()
     }

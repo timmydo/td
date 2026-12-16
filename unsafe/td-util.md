@@ -74,6 +74,7 @@ digest interface keeps SHA-256's CPU dispatch within the existing
 `main.rs` reaches the td-util-model applet algorithms, td-alloc, the
 engine's CRC, tar extractor, tar writer and bounded gzip file
 read, and td-inflate's decoder by
+`#[path = "../../td-util-model/src/model_printf.rs"]`,
 `#[path = "../../td-util-model/src/model_bytes.rs"]`,
 `#[path = "../../td-util-model/src/model_predicate.rs"]`,
 `#[path = "../../td-util-model/src/model_glob.rs"]`,
