@@ -194,6 +194,38 @@ fn words(
     }
     Ok(())
 }
+/// The command occupies all operands before ';' or the final '{} +'.
+pub fn exec_operands<'a>(words: impl Iterator<Item = &'a [u8]>) -> Option<(usize, bool)> {
+    let mut placeholder = false;
+    for (i, word) in words.enumerate() {
+        if word == b";" {
+            return Some((i, false));
+        }
+        if placeholder && word == b"+" {
+            return Some((i.checked_sub(1)?, true));
+        }
+        placeholder = word == b"{}";
+    }
+    None
+}
+
+/// Find charges only paths. An oversized path runs alone.
+#[derive(Default)]
+pub struct PathBatch(usize);
+impl PathBatch {
+    pub fn admit(&mut self, len: usize) -> bool {
+        const LIMIT: usize = 128 * 1024;
+        let cost = len.saturating_add(1);
+        let flush = self.0 != 0 && self.0.saturating_add(cost) > LIMIT;
+        self.0 = if flush {
+            cost
+        } else {
+            self.0.saturating_add(cost)
+        };
+        flush
+    }
+}
+
 /// Byte budget includes one terminating NUL per argument, including
 /// the command and its fixed operands.
 pub struct Batch {
@@ -648,6 +680,21 @@ mod argument_tests {
         assert_eq!(replace_in(&a, b"xy", b"", b"q", &mut out), Ok(()));
         assert_eq!(out, b"bbxy");
     }
+    #[test]
+    fn exec_stops_at_a_semicolon_or_placeholder_plus() {
+        let parse = |a: &[&str]| exec_operands(a.iter().map(|s| s.as_bytes()));
+        assert_eq!(parse(&["echo", "+", "{}", ";", "-print"]), Some((3, false)));
+        assert_eq!(parse(&["echo", "{}", "+", ";"]), Some((1, true)));
+        assert_eq!(parse(&["{}", "+"]), Some((0, true)));
+        assert_eq!(parse(&["echo", "{}"]), None);
+        let mut batch = PathBatch::default();
+        assert!(!batch.admit(128 * 1024 - 1));
+        assert!(batch.admit(0));
+        assert!(batch.admit(usize::MAX));
+        assert!(batch.admit(2));
+        assert!(!batch.admit(5));
+    }
+
     fn s(v: &[&str]) -> Vec<Vec<u8>> {
         v.iter().map(|x| x.as_bytes().to_vec()).collect()
     }

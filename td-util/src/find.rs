@@ -15,10 +15,7 @@ use std::time::SystemTime;
 
 use crate::{allocation, glob};
 
-/// `-exec ... +` batches up to this many argument bytes per invocation, well
-/// under any kernel's ARG_MAX.
-const EXEC_BATCH_BYTES: usize = 128 * 1024;
-
+use crate::model_bytes::{exec_operands, PathBatch};
 use crate::model_predicate::{self, Cmp, Perm};
 
 #[derive(Debug)]
@@ -54,7 +51,7 @@ enum Node<'a> {
     Delete,
     Quit,
     Exec {
-        argv: Vec<OsString>,
+        argv: &'a [OsString],
         batch: Option<usize>,
     },
 }
@@ -237,20 +234,16 @@ impl<'a> Parser<'a> {
             }
             "-exec" => {
                 self.has_action = true;
-                let mut argv = Vec::new();
-                let batch = loop {
-                    let a = self.bytes("-exec")?;
-                    if a == ";" {
-                        break None;
-                    }
-                    if a == "+" && argv.last().is_some_and(|l: &OsString| l == "{}") {
-                        argv.pop();
-                        let id = self.batches;
-                        self.batches += 1;
-                        break Some(id);
-                    }
-                    argv.push(OsString::from(a));
-                };
+                let rest = self.args.get(self.pos..).unwrap_or_default();
+                let (count, grouped) = exec_operands(rest.iter().map(|arg| arg.as_bytes()))
+                    .ok_or("missing argument to '-exec'")?;
+                let argv = rest.get(..count).unwrap_or_default();
+                self.pos += count + if grouped { 2 } else { 1 };
+                let batch = grouped.then(|| {
+                    let id = self.batches;
+                    self.batches += 1;
+                    id
+                });
                 if argv.is_empty() {
                     return Err("missing command for '-exec'".to_string());
                 }
@@ -320,7 +313,12 @@ impl Identity {
     }
 }
 
-type Batch = (Vec<(OsString, Identity)>, usize);
+#[derive(Default)]
+struct Batch<'a> {
+    argv: &'a [OsString],
+    paths: Vec<(OsString, Identity)>,
+    bytes: PathBatch,
+}
 
 struct Walk<'a> {
     admission: &'a allocation::Alloc,
@@ -332,8 +330,7 @@ struct Walk<'a> {
     quit: bool,
     pruned: bool,
     /// Pending `-exec ... +` argument lists, by batch id, with their byte sizes.
-    pending: Vec<Batch>,
-    batch_argv: Vec<Vec<OsString>>,
+    pending: Vec<Batch<'a>>,
     /// The directories being walked, outermost first, by (dev, ino): a
     /// followed link back to one of them is a loop, not more tree.
     ancestors: Vec<(u64, u64, PathBuf)>,
@@ -346,7 +343,7 @@ struct Entry<'p> {
     identity: Identity,
 }
 
-impl Walk<'_> {
+impl<'a> Walk<'a> {
     fn complain(&mut self, what: &Path, e: &dyn std::fmt::Display) {
         let _ = self.out.flush();
         crate::emit_err(&format!("find: {}: {e}\n", what.display()));
@@ -377,7 +374,7 @@ impl Walk<'_> {
         }
     }
 
-    fn eval(&mut self, node: &Node, e: &Entry) -> bool {
+    fn eval(&mut self, node: &Node<'a>, e: &Entry) -> bool {
         match node {
             Node::And(a, b) => self.eval(a, e) && !self.quit && self.eval(b, e),
             Node::Or(a, b) => self.eval(a, e) || (!self.quit && self.eval(b, e)),
@@ -461,31 +458,30 @@ impl Walk<'_> {
                 };
                 // An external command receives the displayed name. An
                 // earlier action may have moved it away from our open tree.
-                (!uses_path || self.unchanged(e.path, e.identity)) && self.run(&args) == Some(0)
+                (!uses_path || self.unchanged(e.path, e.identity))
+                    && self.run(&args, &[]) == Some(0)
             }
             Node::Exec {
                 argv,
                 batch: Some(id),
             } => {
                 let id = *id;
-                if self.batch_argv.len() <= id {
-                    self.batch_argv.resize(id + 1, Vec::new());
-                    self.pending.resize(id + 1, (Vec::new(), 0));
-                }
-                if let Some(slot) = self.batch_argv.get_mut(id) {
-                    if slot.is_empty() {
-                        slot.clone_from(argv);
+                while self.pending.len() <= id {
+                    if allocation::push_in(self.admission, &mut self.pending, Batch::default())
+                        .is_err()
+                    {
+                        self.memory();
+                        return false;
                     }
                 }
-                let size = e.path.as_os_str().len() + 1;
-                let full = self
-                    .pending
-                    .get(id)
-                    .is_some_and(|(_, n)| n + size > EXEC_BATCH_BYTES);
-                if full {
+                let Some(batch) = self.pending.get_mut(id) else {
+                    return false;
+                };
+                batch.argv = argv;
+                if batch.bytes.admit(e.path.as_os_str().len()) {
                     self.flush_batch(id);
                 }
-                if let Some((paths, n)) = self.pending.get_mut(id) {
+                if let Some(Batch { paths, .. }) = self.pending.get_mut(id) {
                     let saved = allocation::copy_vec(self.admission, e.path.as_os_str().as_bytes())
                         .and_then(|v| {
                             allocation::push_in(
@@ -498,7 +494,6 @@ impl Walk<'_> {
                         self.memory();
                         return false;
                     }
-                    *n += size;
                 }
                 true
             }
@@ -506,32 +501,35 @@ impl Walk<'_> {
     }
 
     fn flush_batch(&mut self, id: usize) {
-        let paths = match self.pending.get_mut(id) {
-            Some((paths, n)) if !paths.is_empty() => {
-                *n = 0;
-                std::mem::take(paths)
-            }
-            _ => return,
+        let Some(batch) = self.pending.get_mut(id) else {
+            return;
         };
-        let mut args = self.batch_argv.get(id).cloned().unwrap_or_default();
-        for (name, identity) in paths {
-            if !self.unchanged(Path::new(&name), identity) {
-                return;
-            }
-            if allocation::push_in(self.admission, &mut args, name).is_err() {
-                self.memory();
-                return;
-            }
+        if batch.paths.is_empty() {
+            return;
         }
-        if self.run(&args) != Some(0) {
+        let argv = batch.argv;
+        let mut paths = std::mem::take(&mut batch.paths);
+        if paths
+            .iter()
+            .all(|(name, identity)| self.unchanged(Path::new(name), *identity))
+            && self.run(argv, &paths) != Some(0)
+        {
             self.status = 1;
+        }
+        paths.clear();
+        if let Some(batch) = self.pending.get_mut(id) {
+            batch.paths = paths;
         }
     }
 
-    fn run(&mut self, args: &[OsString]) -> Option<i32> {
+    fn run(&mut self, args: &[OsString], paths: &[(OsString, Identity)]) -> Option<i32> {
         let (prog, rest) = args.split_first()?;
         let _ = self.out.flush();
-        match Command::new(prog).args(rest).status() {
+        match Command::new(prog)
+            .args(rest)
+            .args(paths.iter().map(|(name, _)| name))
+            .status()
+        {
             Ok(s) => s.code(),
             Err(err) => {
                 crate::emit_err(&format!("find: {}: {err}\n", prog.to_string_lossy()));
@@ -826,7 +824,6 @@ pub fn run(admission: &allocation::Alloc, args: &[OsString]) -> Result<u8, Strin
         quit: false,
         pruned: false,
         pending: Vec::new(),
-        batch_argv: Vec::new(),
         ancestors: Vec::new(),
     };
     let default = roots.is_empty().then_some(Path::new("."));
@@ -867,6 +864,17 @@ pub fn run(admission: &allocation::Alloc, args: &[OsString]) -> Result<u8, Strin
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn grouped_exec_refuses_each_reservation_before_running() {
+        let args = [".", "-maxdepth", "0", "-exec", "true", "{}", "+"].map(OsString::from);
+        for n in 0..3 {
+            assert_eq!(run(&allocation::Alloc::new(n), &args), Ok(1));
+        }
+        assert_eq!(run(&allocation::Alloc::new(3), &args), Ok(0));
+        let a = allocation::Alloc::UNLIMITED;
+        assert_eq!(run(&a, &args), Ok(0));
+    }
 
     #[test]
     fn child_path_refuses_storage_without_losing_bytes() {
