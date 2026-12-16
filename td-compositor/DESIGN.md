@@ -994,6 +994,9 @@ and up to 20480 bytes of UTF-8 window context, a u32 clip length (zero
 for text), the mono PCM bytes, then u32 width and height and packed
 RGB. Width and height are both zero before a requested capture.
 Opcode 11 takes the number and a 512-byte zero-padded tool command.
+`MORE CONTINUE` spends one round for a tool the broker ran locally.
+Consume the old choices and return a fresh prompt without pixels or
+window details. The broker retains the tool result.
 Keep that socket for a deferred result. Opcode 16 connects a separate
 channel for one local hands-free session. Return EOF unless a channel
 is needed. Acknowledge with byte 1, or 2 if a provider submission is

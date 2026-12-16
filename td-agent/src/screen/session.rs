@@ -160,6 +160,7 @@ pub(super) struct Progress {
     command: String,
     log: String,
     evidence: String,
+    record_lengths: Vec<usize>,
     pub(super) final_round: bool,
 }
 
@@ -172,6 +173,21 @@ impl Progress {
             command.strip_prefix("MORE ").unwrap_or(command),
         )
         .ok()
+    }
+
+    pub(super) fn remember(&mut self, admission: &td_alloc::Alloc, new: &str) -> Option<()> {
+        if !new.is_empty() {
+            // Reserve both before eviction. Keep each result with its provenance.
+            td_alloc::reserve_string_in(admission, &mut self.evidence, new.len()).ok()?;
+            td_alloc::push_in(admission, &mut self.record_lengths, new.len()).ok()?;
+            while self.evidence.len() > 7800 {
+                let length = *self.record_lengths.first()?;
+                self.evidence.drain(..length);
+                self.record_lengths.drain(..1);
+            }
+            td_alloc::push_str_in(admission, &mut self.evidence, new).ok()?;
+        }
+        Some(())
     }
 
     // Only the compositor's fixed header can mark a step as performed.
@@ -228,13 +244,7 @@ impl Progress {
             )
             .ok()?;
         }
-        if !new.is_empty() {
-            while self.evidence.len() > 7800 {
-                self.evidence
-                    .drain(..self.evidence.ceil_char_boundary(4096));
-            }
-            td_alloc::push_str_in(admission, &mut self.evidence, new).ok()?;
-        }
+        self.remember(admission, new)?;
         let title = if result == "summary" {
             "Codex summary only"
         } else {
@@ -331,6 +341,23 @@ mod tests {
             let mut wire = format!("Navigation choices\nRound {bad}");
             assert!(progress.context(&admission, 1, &mut wire).is_none());
         }
+    }
+
+    #[test]
+    fn desktop_source_history_evicts_only_whole_pages() {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let mut progress = Progress::default();
+        for limit in 0..2 {
+            assert!(progress
+                .remember(&td_alloc::Alloc::new(limit), "first")
+                .is_none());
+            assert!(progress.record_lengths.is_empty() && progress.evidence.is_empty());
+        }
+        let page = |n| format!("query {n}\nrevision {n}\nfile {n}\n{}\n", "é".repeat(1960));
+        for n in 1..=3 {
+            progress.remember(&admission, &page(n)).unwrap();
+        }
+        assert_eq!(progress.evidence, format!("{}{}", page(2), page(3)));
     }
 
     #[test]

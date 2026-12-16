@@ -9078,6 +9078,9 @@ impl Runtime {
         {
             task.steps += 1;
             self.inspect_window(choices, operation)
+        } else if command == b"MORE CONTINUE" && task.can_continue() {
+            task.steps += 1;
+            self.submit_prompt(false)
         } else if command == b"LOOK" && !task.observed && task.can_continue() {
             task.steps += 1;
             self.submit_prompt(true)
@@ -13678,6 +13681,32 @@ mod tests {
             (r.width, r.height, r.width * r.height * 4)
         );
         assert!(!ctx.contains("private mail"));
+    }
+
+    #[test]
+    fn desktop_broker_tools_continue_without_observing_or_acting() {
+        use ScreenshotAction::*;
+        let (mut rt, _) = recorded(false);
+        let queue = app_launcher(&mut rt);
+        app_window(&mut rt, 1, "td-mail");
+        for action in [Ask, Type(b'x'), Submit] {
+            rt.screenshot(action).unwrap();
+        }
+        assert!(queue.program().is_some());
+        assert_eq!(rt.agent_launch(), 1);
+        let (first, ..) = rt.take_agent_capture().unwrap();
+        rt.tool_agent(first, b"MORE CONTINUE").unwrap();
+        assert!(queue.program().is_some());
+        assert_eq!(rt.agent_launch(), 1);
+        let (next, _, frame, _, context) = rt.take_agent_capture().unwrap();
+        assert!(frame.pixels.is_empty());
+        assert_eq!(context, "Navigation choices\nRound 2/48\nResult ok 0\n");
+        rt.tool_agent(first, b"MORE CONTINUE").unwrap();
+        assert!(rt.agent_live(next));
+        rt.prompt_mut().unwrap().task.as_mut().unwrap().limit = 2;
+        rt.tool_agent(next, b"MORE CONTINUE").unwrap();
+        assert!(!rt.agent_waiting());
+        assert!(queue.program().is_none());
     }
 
     #[test]

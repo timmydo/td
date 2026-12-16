@@ -939,7 +939,16 @@ impl Worker {
     /// none); refused past `MAX_FILE` bytes. Its entry is looked up once,
     /// the path literal, and the blob read by its id.
     pub fn read(&self, store: &Path, id: &str, path: &str) -> Result<Option<Vec<u8>>, String> {
-        self.read_as(store, id, path, false)
+        let admission = td_alloc::Alloc::UNLIMITED;
+        Self::read_blob(
+            &admission,
+            || self.command(store),
+            id,
+            path,
+            false,
+            MAX_FILE,
+            LOCAL_TIME,
+        )
     }
 
     /// As `read`, but a path there that is not a regular file is an
@@ -951,20 +960,47 @@ impl Worker {
         id: &str,
         path: &str,
     ) -> Result<Option<Vec<u8>>, String> {
-        self.read_as(store, id, path, true)
+        let admission = td_alloc::Alloc::UNLIMITED;
+        Self::read_blob(
+            &admission,
+            || self.command(store),
+            id,
+            path,
+            true,
+            MAX_FILE,
+            LOCAL_TIME,
+        )
     }
 
-    fn read_as(
-        &self,
-        store: &Path,
+    pub(crate) fn read_blob(
+        admission: &td_alloc::Alloc,
+        command: impl Fn() -> Command,
         id: &str,
         path: &str,
         regular: bool,
+        limit: u64,
+        time: Duration,
     ) -> Result<Option<Vec<u8>>, String> {
+        // An empty error signals a refused reservation, including for diagnostics.
+        let error = |args: std::fmt::Arguments<'_>| {
+            td_alloc::format_in(admission, args).unwrap_or_default()
+        };
+        let capture = |cmd: &mut Command, cap| {
+            let mut out = Vec::new();
+            run_into(cmd, None, cap, time, &mut |bytes| {
+                td_alloc::extend_from_slice_in(admission, &mut out, bytes)
+                    .map_err(|_| String::new())
+            })
+            .map_err(|e| match e {
+                Failure::Sink(reason) => reason,
+                _ => error(format_args!("{path}: {e}")),
+            })?;
+            Ok::<_, String>(out)
+        };
         if !object_id(id) {
-            return Err(format!("{id:?} is not a commit id"));
+            return Err(error(format_args!("{id:?} is not a commit id")));
         }
-        let mut list = self.command(store);
+        let mut list = command();
         list.env("GIT_LITERAL_PATHSPECS", "1").args([
             "ls-tree",
             "-z",
@@ -975,7 +1011,7 @@ impl Worker {
             "--",
             path,
         ]);
-        let listed = run(&mut list, 64 * 1024, LOCAL_TIME).map_err(|e| format!("{path}: {e}"))?;
+        let listed = capture(&mut list, 64 * 1024)?;
         for entry in listed.split(|b| *b == 0) {
             let Some((meta, name)) = entry
                 .iter()
@@ -987,33 +1023,39 @@ impl Worker {
             if name != path.as_bytes() {
                 continue;
             }
-            let meta = String::from_utf8_lossy(meta);
-            let fields: Vec<&str> = meta.split_whitespace().collect();
-            let [mode, kind, blob, size] = fields.as_slice() else {
-                return Err(format!("{path}: git listed it oddly"));
+            let odd = || error(format_args!("{path}: git listed it oddly"));
+            let mut fields = std::str::from_utf8(meta)
+                .map_err(|_| odd())?
+                .split_whitespace();
+            let (Some(mode), Some(kind), Some(blob), Some(size), None) = (
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+            ) else {
+                return Err(odd());
             };
-            if *kind != "blob" || !matches!(*mode, "100644" | "100755") {
+            if kind != "blob" || !matches!(mode, "100644" | "100755") {
                 if regular {
-                    return Err(format!("{path} is not a regular file"));
+                    return Err(error(format_args!("{path} is not a regular file")));
                 }
                 return Ok(None);
             }
             let size: u64 = size
                 .parse()
-                .map_err(|_| format!("{path}: git gave no size"))?;
-            if size > MAX_FILE {
-                return Err(format!(
-                    "{path} is {size} bytes, more than the {MAX_FILE} read"
-                ));
+                .map_err(|_| error(format_args!("{path}: git gave no size")))?;
+            if size > limit {
+                return Err(error(format_args!(
+                    "{path} is {size} bytes, more than the {limit} read"
+                )));
             }
             if !object_id(blob) {
-                return Err(format!("{path}: git listed it oddly"));
+                return Err(odd());
             }
-            let mut read = self.command(store);
+            let mut read = command();
             read.args(["cat-file", "blob", "--end-of-options", blob]);
-            return run(&mut read, MAX_FILE, LOCAL_TIME)
-                .map(Some)
-                .map_err(|e| format!("{path}: {e}"));
+            return capture(&mut read, limit).map(Some);
         }
         Ok(None)
     }

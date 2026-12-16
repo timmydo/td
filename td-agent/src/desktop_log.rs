@@ -320,7 +320,8 @@ mod tests {
         sender.write_all(&[3]).unwrap();
         assert!(Receipt::poll(&mut slot, &state).is_none());
         assert_eq!(slot.as_ref().unwrap().used, 1);
-        drop(sender);
+        // A concurrent Git child can briefly inherit the sender before exec.
+        sender.shutdown(std::net::Shutdown::Write).unwrap();
         assert!(Receipt::poll(&mut slot, &state).is_none());
         assert!(slot.is_none());
         assert!(state.list().0.is_empty());

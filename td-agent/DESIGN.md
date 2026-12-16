@@ -1103,7 +1103,33 @@ model workers, so waits consume no model requests.
 Quiet PCM with a peak between 64 and 4095 gets up to 8× gain before
 encoding. The recording card warns of peaks at or above 32000.
 
-Each round is a fresh Chat Completions request. Offer `list_windows`, `read_window`, `search_history`, `get_window`,
+For td usage and implementation questions such as “How do I adjust
+the mic volume?”, the model can search documentation and code with
+`search_td_source` and request numbered lines with `read_td_source`.
+Use a literal case-insensitive query and optionally a relative file
+or directory name to narrow a search. Reads take a relative file and
+an optional one-based starting line. A line that fills a page gives
+the next one-based byte within that line for the `byte` argument.
+Keep the query and selected revision with each result, including
+an empty search or failed read. Cite the path and line in the
+answer. An explanation request alone does not ask for desktop changes.
+
+The desktop broker uses the machine running the task, including over
+a viewer connection. On the first lookup it tries the booted commit
+from `/etc/os-release` (`BUILD_ID`) in td-admin's local bare repository.
+If it cannot resolve a clean commit there, use the latest local
+`refs/heads/main` and tell the user that the running revision could
+not be verified. Pin the selected commit for the task. A machine
+without either source reports it unavailable. The tools never fetch,
+clone or require a development checkout. The configured provider sees
+the requested excerpts as untrusted context. Limit each result to
+4000 bytes, reading regular UTF-8 files up to 4 MiB, and offer the next
+line for longer reads. Each call consumes a normal task round. No
+screenshot, window listing or source text is sent to the compositor
+by these tools.
+
+Each round is a fresh Chat Completions request. Offer `search_td_source`,
+`read_td_source`, `list_windows`, `read_window`, `search_history`, `get_window`,
 `list_apps`, `tile_windows`, `switch_workspace`, `save_layout`, `load_layout`,
 `watch_codex`, `submit_codex`, `get_screen`, `move_mouse`, `click` and `desktop_action` as function tools. Accept
 one complete call per step. A screen call supplies the next round's
@@ -5219,7 +5245,8 @@ deletion, whose conversation has no process left, by the window.
   and fetching the store, importing into and pushing from the publish
   repository, computing a push's evidence there, and importing a
   `/review`'s pack into the repository it stages, which `td-agent
-  review` then reads. On a development host
+  review` then reads. The desktop source tools also read td-admin's
+  root-owned repository (below). On a development host
   it runs the host's `git`; on td, the image's.
 - **Inside a maintenance instance**, a `workspace` jail instance with no
   network that runs only the git worker's fixed commands, every git
@@ -5433,7 +5460,17 @@ answering for a minute. A fetch is killed after an hour and any other
 git after two minutes; git's standard error is read to its end, so a
 chatty helper never ends a good fetch on a closed pipe, and once git has
 exited its answer is what its pipes gave within a second, though a
-helper it left behind still holds them. Every outside git, the
+helper it left behind still holds them. Desktop source lookups use a
+separate read-only command shape. Run the image's `/bin/git` at `/`
+with a cleared environment and fixed `GIT_DIR` and safe directory
+`/var/lib/td-admin/repository.git` (td-update/ADMIN.md). Ignore
+system and user configuration, hooks, replacement objects, filesystem
+monitors and external attributes. Disable protocols, lazy fetch,
+submodule recursion, text conversion and optional locks. Only inspect
+commit type, resolve local main, search literal text or list and read
+a regular blob by object ID. Stop metadata checks at two seconds
+and each lookup command at eight. The broker uses the git worker’s
+bounded process runner. Every other outside git, the
 configuration copy and `init` included, runs in td-agent's worker
 directory with discovery stopped there. `HOME` is kept, so the human's
 `~/.ssh/config` and `~/.netrc` apply to the fetch as they do to the
@@ -8434,7 +8471,8 @@ the crate, in a target directory of its own, its library tests and its
 strict Clippy.
 
 **Tests the ordinary run leaves out.** The git units run where a `git`
-is on PATH, as in the host preflight; the in-sandbox gate's toolchain
+is on PATH, as in the host preflight. Desktop source lookup also
+needs a `/bin/git` with `--no-lazy-fetch`. The in-sandbox gate's toolchain
 has none, and there they say they are skipped. Ignored by default, and
 run with `--ignored`: `grep_and_sed_run_td_txt` in `tests/tool_host.rs`,
 which needs a td-txt named by `TD_AGENT_TXT`, since the gate builds none

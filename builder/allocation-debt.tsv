@@ -885,8 +885,8 @@ td-agent/src/files.rs	allocating-conversion	18
 td-agent/src/files.rs	allocation-macro	27
 td-agent/src/files.rs	heap-owner	2
 td-agent/src/files.rs	unchecked-growth-or-clone	23
-td-agent/src/git.rs	allocating-conversion	68
-td-agent/src/git.rs	allocation-macro	107
+td-agent/src/git.rs	allocating-conversion	67
+td-agent/src/git.rs	allocation-macro	99
 td-agent/src/git.rs	unchecked-growth-or-clone	41
 td-agent/src/history.rs	allocating-constructor	2
 td-agent/src/history.rs	allocating-conversion	12
