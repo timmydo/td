@@ -242,6 +242,27 @@ fn members(proc: &Path, group: i64, shell: u32) -> io::Result<Members> {
     Ok(found)
 }
 
+pub fn codex_foreground(proc: &Path, child: u32) -> bool {
+    let Some(leader) = read_stat(proc, child).ok().flatten() else {
+        return false;
+    };
+    let Ok(group) = u32::try_from(leader.tpgid) else {
+        return false;
+    };
+    if group == 0 || leader.gone() || leader.session != i64::from(child) {
+        return false;
+    }
+    read_stat(proc, group).ok().flatten().is_some_and(|job| {
+        job.pid == group
+            && job.session == leader.session
+            && job.pgrp == leader.tpgid
+            && job.tpgid == job.pgrp
+            && !job.gone()
+            && matches!(job.state, 'S' | 'R')
+            && job.name == "codex"
+    })
+}
+
 /// What a close would end, for the terminal whose child is `child`.
 /// `shell` is the kernel's name for the shell td-term started
 /// (`kernel_name`), or `None` when the child is a program its invocation
@@ -371,9 +392,28 @@ mod tests {
         assert_eq!(read_stat(Path::new("/nonexistent-proc"), 1).unwrap(), None);
     }
 
-    /// An idle shell holds the foreground alone; a job-control shell's
-    /// job is another group, named by its leader; td's shell, without job
-    /// control, runs its command in its own group, named as its child.
+    /// Interactive external jobs lead a separate foreground group.
+    /// A shared-group pipeline cannot identify an input recipient.
+    #[test]
+    fn desktop_codex_requires_a_live_foreground_group_in_this_session() {
+        let inherited = table(&[
+            (100, "sh", 'S', 1, 100, 99, 200),
+            (200, "codex", 'S', 100, 200, 99, 200),
+        ]);
+        assert!(!codex_foreground(&path(&inherited), 100));
+        for (name, session, state, ok) in [
+            ("codex", 100, 'S', true),
+            ("codex", 101, 'S', false),
+            ("codex", 100, 'T', false),
+            ("bash", 100, 'S', false),
+        ] {
+            let proc = table(&[
+                (100, "sh", 'S', 1, 100, 100, 200),
+                (200, name, state, 100, 200, session, 200),
+            ]);
+            assert_eq!(codex_foreground(&path(&proc), 100), ok);
+        }
+    }
     #[test]
     fn a_job_is_another_process_in_the_foreground() {
         let idle = table(&[

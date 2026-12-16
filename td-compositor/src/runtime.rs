@@ -449,6 +449,7 @@ pub enum KeyboardDelivery {
         object: u32,
         serial: u64,
         query: String,
+        submit: bool,
     },
     Event(RoutedKeyboardEvent),
     /// Keep the press and release together even at queue capacity.
@@ -6906,11 +6907,88 @@ impl Runtime {
         }
     }
 
+    fn check_codex(
+        &mut self,
+        now: Instant,
+        mut tile: crate::screenshot::PromptTile,
+        since: Instant,
+        last: [u8; 32],
+    ) -> bool {
+        let key = tile.surface.key;
+        if !self.agent_capture_allowed()
+            || self.surface_generation(key) != tile.surface.generation
+            || !self.scene.is_mapped(key)
+            || self.prompt_label(key) != Some("td-term")
+        {
+            if let Some(p) = self.prompt_mut() {
+                p.finish(b"Stopped watching. Terminal or desktop unavailable.");
+            }
+            return true;
+        }
+        let size = self.desktop_dimensions();
+        if let Some(now) = self
+            .scene
+            .views(size.width, size.height)
+            .into_iter()
+            .find(|p| p.key == key)
+        {
+            tile.rect = now.rect;
+        }
+        let Some(text) = self
+            .scene
+            .surface(key)
+            .and_then(|s| self.scene.eligible_description(key, tile.rect, s))
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return false;
+        };
+        let mut hash = crate::sha256::Sha256::new();
+        hash.update(text.as_bytes());
+        let next = hash.finalize();
+        if last != next {
+            if let Some(task) = self.prompt_mut().and_then(|p| p.task.as_mut()) {
+                task.monitor = Some((tile, now, next));
+            }
+            return false;
+        }
+        let has = |needle: &str| {
+            text.as_bytes()
+                .windows(needle.len())
+                .any(|v| v.eq_ignore_ascii_case(needle.as_bytes()))
+        };
+        let question = has("would you like") || has("press enter") || has("awaiting input");
+        if has("esc to interrupt") || has("esc to cancel") || has("working (") {
+            return false;
+        }
+        if now.saturating_duration_since(since) < Duration::from_secs(if question { 1 } else { 6 })
+            || !self.agent_scene_available()
+        {
+            return false;
+        }
+        let result = crate::allocation::string_in(&self.admission, text)
+            .map_err(|_| String::new())
+            .and_then(|text| self.keep_result("watched terminal", &text));
+        if let Some(task) = self.prompt_mut().and_then(|p| p.task.as_mut()) {
+            task.monitor = None;
+            task.summarizing = true;
+            task.feedback="Terminal settled or may need input. Give a text summary and suggest the next prompt. No more tools.\n";
+        }
+        if result.is_err() || self.submit_prompt(false).is_err() {
+            if let Some(p) = self.prompt_mut() {
+                p.finish(b"Could not summarize Codex.");
+            }
+        }
+        true
+    }
+
     fn advance_desktop_task(&mut self, now: Instant) -> bool {
         let Some(task) = self.prompt_mut().and_then(|p| p.task.as_ref()) else {
             return false;
         };
         let expired = now >= task.until;
+        if let Some((tile, since, last)) = task.monitor.filter(|_| !expired) {
+            return self.check_codex(now, tile, since, last);
+        }
         let ready = task.ready;
         if !expired && ready.is_none_or(|(at, _)| at > now) {
             return false;
@@ -6956,12 +7034,12 @@ impl Runtime {
         let list = p
             .task
             .as_ref()
-            .is_some_and(|t| t.listed && (t.query.is_some() || t.feedback == "Search complete.\n"));
+            .is_some_and(|t| t.listed && (t.query.is_some() || t.feedback == "App replied.\n"));
         if let Some(task) = &mut p.task {
             task.ready = None;
             task.watch = None;
             task.feedback = if task.query.take().is_some() {
-                "Search timed out.\n"
+                "App reply timed out. Check the result before continuing.\n"
             } else {
                 feedback
             };
@@ -7844,9 +7922,14 @@ impl Runtime {
                 &self.admission,
                 &mut header,
                 format_args!(
-                    "Round {}/{}\n{}{}{}",
+                    "Round {}/{}\n{}{}{}{}",
                     task.steps + 1,
                     task.limit,
+                    if task.summarizing {
+                        "Codex summary only\n"
+                    } else {
+                        "Desktop task\n"
+                    },
                     task.log,
                     std::mem::take(&mut task.feedback),
                     task.evidence
@@ -8249,7 +8332,7 @@ impl Runtime {
                 p.finish(answer);
             }
         }
-        if self.asking() {
+        if self.scene.screenshot.prompt.is_some() {
             self.repaint()?;
         }
         Ok(())
@@ -8312,10 +8395,10 @@ impl Runtime {
             .is_ok();
         if let Some(p) = self.prompt_mut() {
             if !ok {
-                p.finish(b"Could not prepare search results.");
+                p.finish(b"Could not prepare the app reply.");
             } else if let Some(task) = &mut p.task {
                 task.query = None;
-                task.feedback = "Search complete.\n";
+                task.feedback = "App replied.\n";
                 task.ready = Some((Instant::now(), workspace));
             }
         }
@@ -8337,9 +8420,9 @@ impl Runtime {
             && self.prompt_mut().is_some_and(|p| {
                 !p.paused
                     && p.choices.is_some_and(|c| c.workspace == ws)
-                    && p.task
-                        .as_ref()
-                        .is_some_and(|t| t.can_continue() && Instant::now() < t.until)
+                    && p.task.as_ref().is_some_and(|t| {
+                        !t.summarizing && t.can_continue() && Instant::now() < t.until
+                    })
             })
     }
 
@@ -8479,8 +8562,18 @@ impl Runtime {
         if op == b"LIST" {
             return self.request_view(false, None, true);
         }
-        if !matches!(op,[b'R',b'E',b'A',b'D',b' ',b'1'..=b'8'] | [b'C',b'R',b'O',b'P',b' ',b'1'..=b'8'])
-            && !op.strip_prefix(b"SEARCH ").is_some_and(|rest|matches!(rest,[b'1'..=b'8',b' ',query @ ..] if (1..=128).contains(&query.len()) && query.iter().any(u8::is_ascii_graphic) && query.iter().all(|b|(32..=126).contains(b)))){
+        let valid_text = |rest: &[u8], max| matches!(rest,[b'1'..=b'8',b' ',query @ ..] if (1..=max).contains(&query.len()) && query.iter().any(u8::is_ascii_graphic) && query.iter().all(|b|(32..=126).contains(b)));
+        let single = [b"READ ".as_slice(), b"CROP ", b"WATCH "]
+            .iter()
+            .any(|verb| matches!(op.strip_prefix(*verb), Some([b'1'..=b'8'])));
+        if !single
+            && !op
+                .strip_prefix(b"SEARCH ")
+                .is_some_and(|q| valid_text(q, 128))
+            && !op
+                .strip_prefix(b"CODEX ")
+                .is_some_and(|q| valid_text(q, 240))
+        {
             return Err(String::new());
         }
         let target = op
@@ -8497,12 +8590,50 @@ impl Runtime {
                     .flatten()
             })
             .filter(|t| listed && self.prompt_tiles().any(|now| now == *t));
+        if target.is_none() && (op.starts_with(b"WATCH ") || op.starts_with(b"CODEX ")) {
+            return Err(String::new());
+        }
         if let Some(tile) = target {
+            if op.starts_with(b"WATCH ") && tile.app != "td-term" {
+                return Err(String::new());
+            }
+            if op.starts_with(b"WATCH ") && tile.app == "td-term" {
+                if let Some(p) = self.prompt_mut() {
+                    if let Some(task) = p.task.as_mut() {
+                        task.monitor = Some((tile, Instant::now(), [0; 32]));
+                        p.preview(b"Watching Codex.");
+                        p.paused = true;
+                    }
+                }
+                if self.desktop.prompt.is_none() {
+                    self.refresh_focus()?;
+                }
+                return Ok(());
+            }
+            let submit = op.starts_with(b"CODEX ");
+            if submit
+                && !(tile.app == "td-term"
+                    && self.prompt_mut().is_some_and(|p| {
+                        p.codex_requested() && p.task.as_ref().is_some_and(|t| !t.sent_codex)
+                    }))
+            {
+                if let Some(p) = self.prompt_mut() {
+                    p.finish(b"To submit a prompt, start with Ask Codex and select a terminal.");
+                }
+                return Ok(());
+            }
             if let Some(query) = op
-                .strip_prefix(b"SEARCH ")
+                .strip_prefix(if submit {
+                    b"CODEX ".as_slice()
+                } else {
+                    b"SEARCH "
+                })
                 .and_then(|arg| arg.get(2..))
                 .and_then(|q| std::str::from_utf8(q).ok())
-                .filter(|q| (1..=128).contains(&q.len()) && !q.chars().any(char::is_control))
+                .filter(|q| {
+                    (1..=if submit { 240 } else { 128 }).contains(&q.len())
+                        && !q.chars().any(char::is_control)
+                })
             {
                 let serial = self.agent_serial;
                 let query = crate::allocation::string_in(&self.admission, query)
@@ -8516,6 +8647,7 @@ impl Runtime {
                                 sender.try_send_transient(KeyboardDelivery::Search {
                                     object,
                                     serial,
+                                    submit,
                                     query
                                 }),
                                 KeyboardQueueResult::Sent
@@ -8525,6 +8657,7 @@ impl Runtime {
                 {
                     if let Some(task) = self.prompt_mut().and_then(|p| p.task.as_mut()) {
                         task.query = Some((tile, serial));
+                        task.sent_codex |= submit;
                         task.ready =
                             Some((Instant::now() + Duration::from_secs(8), choices.workspace));
                     }
@@ -8532,7 +8665,11 @@ impl Runtime {
                 }
                 self.keep_window_result(
                     tile,
-                    "Search unavailable. Check that the app supports search.",
+                    if submit {
+                        "Could not deliver the prompt to the terminal."
+                    } else {
+                        "Search unavailable. Check that the app supports search."
+                    },
                 )?;
                 return self.request_view(false, None, true);
             }
@@ -8579,7 +8716,10 @@ impl Runtime {
         let Some(task) = &mut p.task else {
             return Ok(());
         };
-        let result = if p.paused || choices.workspace != workspace || Instant::now() >= task.until {
+        let result = if task.summarizing {
+            p.finish(b"Codex status changed. Ask again for details.");
+            Ok(())
+        } else if p.paused || choices.workspace != workspace || Instant::now() >= task.until {
             p.finish(b"Desktop changed or task expired.");
             Ok(())
         } else if task.can_continue()
@@ -8588,6 +8728,8 @@ impl Runtime {
                 || operation.starts_with(b"TILE ")
                 || operation.starts_with(b"SWITCH ")
                 || operation == b"LIST"
+                || operation.starts_with(b"WATCH ")
+                || operation.starts_with(b"CODEX ")
                 || operation.starts_with(b"SEARCH ")
                 || operation.starts_with(b"READ ")
                 || operation.starts_with(b"CROP "))
@@ -13118,7 +13260,7 @@ mod tests {
                 && !ctx.contains("private mail")
         );
         rt.tool_agent(id, b"MORE SEARCH 2 build").unwrap();
-        assert!(events.try_iter().any(|ev|matches!(ev,KeyboardDelivery::Search{object:17,serial,query} if serial==id && query=="build")));
+        assert!(events.try_iter().any(|ev|matches!(ev,KeyboardDelivery::Search{object:17,serial,query,submit:false} if serial==id && query=="build")));
         rt.search_reply(1, id, "wrong client");
         rt.search_reply(2, id - 1, "wrong serial");
         rt.search_reply(2, id, "build successful");
@@ -13677,7 +13819,7 @@ mod tests {
             assert_eq!(rt.agent_launch(), 1);
             let (second, _, image, _, shown) = rt.take_agent_capture().unwrap();
             assert!(!image.pixels.is_empty() && shown.contains("td-news"));
-            assert!(context.contains("Round 2/48\nRan OPEN news\n"));
+            assert!(context.contains("Round 2/48\nDesktop task\nRan OPEN news\n"));
             assert_eq!(history, [[0; 768]; 3]);
             rt.tool_agent(first, b"OPEN mail").unwrap();
             assert!(rt.agent_live(second));
@@ -13735,6 +13877,44 @@ mod tests {
         let (_, _, _, _, ctx) = rt.take_agent_capture().unwrap();
         assert!(!ctx.contains("No input sent."));
     }
+    #[test]
+    fn desktop_watch_summarizes_once_without_stealing_focus() {
+        use ScreenshotAction::*;
+        let (mut rt, _) = recorded(false);
+        let queue = app_launcher(&mut rt);
+        let term = app_window(&mut rt, 1, "td-term");
+        rt.set_description(term, Some("Codex working (esc to interrupt)".into()));
+        for action in [Ask, Type(b'x'), Submit] {
+            rt.screenshot(action).unwrap();
+        }
+        for command in [b"MORE LIST".as_slice(), b"MORE WATCH 1"] {
+            assert!(queue.program().is_some());
+            assert_eq!(rt.agent_launch(), 1);
+            let (id, ..) = rt.take_agent_capture().unwrap();
+            rt.tool_agent(id, command).unwrap();
+        }
+        assert!(!rt.asking());
+        assert_eq!(rt.pointer.snapshot().focus, rt.routed_pointer_targets().0);
+        rt.switch_workspace(2).unwrap();
+        // Simulate a stale pre-resize tile from the other workspace.
+        let task = rt.prompt_mut().unwrap().task.as_mut().unwrap();
+        task.monitor.as_mut().unwrap().0.rect.width = 1;
+        let start = Instant::now();
+        assert!(!rt.advance_desktop_task(start));
+        assert!(!rt.advance_desktop_task(start + Duration::from_secs(10)));
+        rt.set_description(term, Some("Tests passed.".into()));
+        assert!(!rt.advance_desktop_task(start + Duration::from_secs(11)));
+        assert!(rt.advance_desktop_task(start + Duration::from_secs(18)));
+        let (id, _, frame, _, ctx) = rt.take_agent_capture().unwrap();
+        assert!(frame.pixels.is_empty() && ctx.contains("Tests passed."));
+        assert_eq!(ctx.lines().nth(2), Some("Codex summary only"));
+        assert!(!rt.layout_live(id));
+        rt.answer_agent(id, b"Done", true).unwrap();
+        assert!(!rt.asking());
+        rt.screenshot(Ask).unwrap();
+        assert_eq!(rt.prompt_mut().unwrap().answer(), b"Done");
+    }
+
     #[test]
     fn desktop_wait_requires_another_round_and_wakes_on_update() {
         use ScreenshotAction::*;

@@ -796,8 +796,12 @@ impl Window {
 
     /// Queue bytes for the child whole, or ring: a queue that cannot take a
     /// whole sequence means the child is not draining.
+    fn enqueue(&mut self, bytes: &[u8]) -> Result<bool> {
+        self.input.push(bytes)
+    }
+
     fn send(&mut self, bytes: &[u8]) -> Result<()> {
-        if !self.input.push(bytes)? {
+        if !self.enqueue(bytes)? {
             self.ring();
         }
         Ok(())
@@ -2620,6 +2624,42 @@ impl App for Window {
                 return Err("the compositor withdrew a global while it was in use".into())
             }
             Handled::Unhandled => match self.client.kind(message.object)? {
+                td_ui::client::Kind::App(Object::VisibleText) if message.opcode == 1 => {
+                    let mut args = td_ui::wire::Cursor::new(&message.payload);
+                    let mut reply = td_ui::wire::Builder::new();
+                    reply.u32(args.u32()?);
+                    reply.u32(args.u32()?);
+                    let prompt = args.string_ref()?;
+                    args.finish()?;
+                    let mut bytes = [0u8; 241];
+                    let mut output = bytes.as_mut_slice();
+                    let allowed = (1..=240).contains(&prompt.len())
+                        && prompt.bytes().all(|b| (32..=126).contains(&b))
+                        && !prompt.trim_start().starts_with('/')
+                        && !prompt.trim().is_empty()
+                        && self
+                            .model
+                            .as_ref()
+                            .is_some_and(|term| self.viewport.offset(term.scrollback()) == 0)
+                        && self.search.is_none()
+                        && self.closing.is_none()
+                        && self.child.as_ref().is_some_and(|c| {
+                            c.status.is_none() && job::codex_foreground(&self.procfs, c.pid)
+                        });
+                    let sent = allowed
+                        && std::io::Write::write_all(&mut output, prompt.as_bytes()).is_ok()
+                        && std::io::Write::write_all(&mut output, b"\r").is_ok()
+                        && self.enqueue(bytes.get(..prompt.len() + 1).unwrap_or_default())?;
+                    if sent {
+                        self.typed = true;
+                    }
+                    reply.string(if sent {
+                        "Prompt queued for foreground Codex."
+                    } else {
+                        "Not sent. Check foreground Codex and prompt text."
+                    })?;
+                    self.client.send(message.object, 1, reply, None)?;
+                }
                 td_ui::client::Kind::App(Object::VisibleText) => {
                     let model = self.model.as_ref();
                     self.client.answer_search(&message, |q, out| {
@@ -3565,6 +3605,35 @@ mod tests {
             _ready: None,
         });
         (window, peer)
+    }
+
+    #[test]
+    fn desktop_codex_event_requires_the_selected_foreground_job() {
+        for (name, group, text, expected) in [
+            ("codex", 200, "continue", b"continue\r".as_slice()),
+            ("codex", 200, " /exit", b""),
+            ("codex", 100, "continue", b""),
+            ("vim", 200, "continue", b""),
+        ] {
+            let proc = procfs(&[
+                &format!("100 (sh) S 1 100 100 34816 {group} 0"),
+                &format!("200 ({name}) S 100 {group} 100 34816 {group} 0"),
+            ]);
+            let (mut window, _peer) = running(Profile::Desktop, &proc);
+            let id = window.client.allocate(Object::VisibleText).unwrap();
+            let mut payload = Builder::new();
+            payload.u32(7);
+            payload.u32(8);
+            payload.string(text).unwrap();
+            window
+                .event(
+                    wire::take(&mut payload.message(id, 1).unwrap())
+                        .unwrap()
+                        .unwrap(),
+                )
+                .unwrap();
+            assert_eq!(window.input.take_for_test(), expected);
+        }
     }
 
     fn close_request(window: &mut Window) -> Result<()> {

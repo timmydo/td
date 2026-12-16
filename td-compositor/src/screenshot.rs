@@ -267,6 +267,9 @@ pub(crate) struct Task {
     pub observed: bool,
     pub listed: bool,
     pub query: Option<(PromptTile, u64)>,
+    pub monitor: Option<(PromptTile, Instant, [u8; 32])>,
+    pub summarizing: bool,
+    pub sent_codex: bool,
     pub evidence: String,
     seen: Vec<[u8; 32]>,
     pub started: Instant,
@@ -292,6 +295,9 @@ impl Task {
             observed: false,
             listed: false,
             query: None,
+            monitor: None,
+            summarizing: false,
+            sent_codex: false,
             evidence: String::new(),
             seen: Vec::new(),
         }
@@ -940,7 +946,24 @@ impl Prompt {
         }
     }
 
+    pub fn codex_requested(&self) -> bool {
+        let question = self.log_question();
+        let text = question
+            .split(|b| *b == 0)
+            .next()
+            .unwrap_or_default()
+            .trim_ascii();
+        [
+            b"ask codex".as_slice(),b"tell codex",b"send codex",b"send to codex",b"submit to codex",
+ ].iter().any(|prefix|{
+ text.get(..prefix.len()).is_some_and(|s|s.eq_ignore_ascii_case(prefix)) && matches!(text.get(prefix.len()..),Some([b' '|b':'|b',',rest @ ..]) if rest.iter().any(u8::is_ascii_alphanumeric))
+        })
+    }
+
     pub fn resume(&mut self) {
+        if self.task.as_ref().is_some_and(|t| t.monitor.is_some()) {
+            self.finish(b"Stopped watching Codex.");
+        }
         self.paused = false;
         self.handed_off = false;
         self.copied = None;
@@ -1121,7 +1144,11 @@ impl Prompt {
 
     pub fn paint(&self, frame: &mut [u8], width: usize, height: usize, stride: usize, text: &Text) {
         if self.paused {
-            let label = if self.handed_off {
+            let label = if self.task.as_ref().is_some_and(|t| t.monitor.is_some()) {
+                "TD-AGENT   Watching Codex   Resume to stop"
+            } else if self.task.as_ref().is_some_and(|t| t.summarizing) {
+                "TD-AGENT   Summarizing Codex"
+            } else if self.handed_off {
                 "TD-AGENT   Draft copied   Check Codex before pasting"
             } else if self.success {
                 "TD-AGENT   Answer ready"
@@ -1843,6 +1870,20 @@ mod tests {
         assert!(!quiet_clip(&[0, 2, 0, 0]));
     }
 
+    #[test]
+    fn desktop_codex_submission_requires_direct_request() {
+        for (s, allowed) in [
+            ("Ask Codex: continue", true),
+            ("tell Codex, continue", true),
+            ("ask codex", false),
+            ("please ask codex", false),
+            ("ask codexes", false),
+        ] {
+            let mut p = Prompt::new();
+            p.question[..s.len()].copy_from_slice(s.as_bytes());
+            assert_eq!(p.codex_requested(), allowed);
+        }
+    }
     #[test]
     fn desktop_prompt_identifies_the_remote_destination_even_without_a_microphone() {
         let mut p = Prompt::new();

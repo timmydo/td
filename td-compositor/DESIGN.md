@@ -792,6 +792,19 @@ and receive requests directed there. The remote seat accepts
 the bounded request on its ordinary desktop connection and never opens a
 microphone (REMOTE-DESKTOP.md).
 
+WATCH N starts one text-only follow-up on the selected td-term. Pause
+the prompt so other work can continue. Keep the surface generation
+and a digest of its latest description. After six quiet seconds, or
+one at a question, request a summary unless a working indicator
+persists. This is a heuristic. Reopening stops a pending watch.
+A summary has no further actions. The paused badge shows readiness.
+
+CODEX N text takes an explicit instruction beginning with Ask Codex,
+Tell Codex, Send Codex, Send to Codex or Submit to Codex. It uses
+event 1 on the search object with at most 240 printable bytes.
+At most one such dispatch per task. The terminal checks the foreground
+process again before queuing input. Process names are claims.
+
 Ctrl+T after a successful answer opens
 a separate editable copy of its displayed bytes. Left, Right,
 Backspace, Delete and printable input edit that copy within 512 bytes.

@@ -1029,7 +1029,7 @@ encoding. The recording card warns of peaks at or above 32000.
 
 Each round is a fresh Chat Completions request. Offer `list_windows`, `read_window`, `search_history`, `get_window`,
 `list_apps`, `tile_windows`, `switch_workspace`, `save_layout`, `load_layout`,
-`get_screen`, `move_mouse`, `click` and `desktop_action` as function tools. Accept
+`watch_codex`, `submit_codex`, `get_screen`, `move_mouse`, `click` and `desktop_action` as function tools. Accept
 one complete call per step. A screen call supplies the next round's
 image and numbered windows. Pointer and key tools require that view.
 Opening and arranging apps by name needs no screen. A tool requesting
@@ -1043,7 +1043,15 @@ are bounded excerpts. HTML search reads up to 8 KiB per part. News
 scans for up to 350 ms and Mail waits that long for account results.
 A busy or large cache may yield partial results. Server-only mail and evicted history may be
 absent. Firefox uses key gestures and pixels. There is no browser DOM,
-PTY input or automatic Codex submission. The model gets
+general terminal input or unattended Codex submission. Ask to watch
+one listed terminal for a one-shot summary and suggested prompt.
+Activity detection is approximate. Start a separate request with
+“Ask Codex”, “Tell Codex”, “Send Codex”, “Send to Codex” or
+“Submit to Codex” to allow a single prompt submission. A watch
+summary has no tools.
+Only the selected terminal can accept it and it checks that Codex
+is in the foreground. The prompt goes at the current caret and Enter
+follows, so leave the input line clear. The model gets
 a separate instruction and the request, with no general agent tools,
 other chats, workspace, classifier or automatic retry.
 
