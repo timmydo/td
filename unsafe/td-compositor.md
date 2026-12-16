@@ -330,25 +330,57 @@ The three `AmdgpuCtx` variants set op 1 (allocate), 3 (query state) or
 4 (query flags), flags and priority zero, and word 2 the context id
 for queries, zero for allocation. Allocation returns word 0, including
 a valid id of zero. The first query reads reset status in word 3 and
-the second reads the low flags in word 0. No work is submitted. The
-one context belongs to this DRM file until last close
+the second reads the low flags in word 0. One context monitors resets.
+The live renderer allocates a separate submission context. Both
+belong to this DRM file until last close
 (`amdgpu_kms.c`, `amdgpu_ctx_mgr_fini`). Tests pin the driver check,
 request number, storage, input words, result fields and call sites.
 
-The offscreen diagnostic worker alone may allocate compute output
-objects on that same card, after reset context admission. It issues
+The offscreen worker and live renderer allocate private compute
+objects on that same card after reset context admission. Each issues
 `DRM_IOCTL_AMDGPU_GEM_CREATE` (0xc020_6440) with the 32-byte union
 from that header. Four initialized u64 words give the page-rounded
 size (one page through 64 MiB), 4096 alignment, domain GTT (2) and
 CPU access required plus GTT USWC (1 | 4). Linux 7.3.1's
 `amdgpu_display_supported_domains` requires USWC for GTT scanout.
-The handle is the first u32 on x86-64. No mapping or GPU access is
-requested for these two objects. Each guard owns a fresh handle,
+The handle is the first u32 on x86-64. The worker's test objects
+remain unmapped. Each guard owns a fresh handle,
 attempts `MODE_RMFB` if registered, then `DRM_IOCTL_GEM_CLOSE`
 (0x4008_6409, `drm.h`, two u32 words for the handle and zero pad).
 Both handle operations use `ioctl_checked` directly, once each, so an
 ambiguous result cannot replay a mutation on the shared descriptor.
 Failed cleanup can leave a resource until the card's last close.
+
+Five further amdgpu requests use `compute_ioctl` on this card only.
+It checks the encoded operand size against the initialized u64 array
+and issues exactly once. The same Linux UAPI header defines each.
+
+- `INFO` (0x4020_6445) takes 32 bytes for hardware IP info query 2,
+  compute instance zero. Only a 40-byte local output array receives
+  the answer. Require GC 11.0.1, compute ring zero and start and length
+  alignments dividing 256.
+- `GEM_MMAP` (0xc008_6441) exchanges one 8-byte handle and zero pad
+  for a nonzero page-aligned offset. Use the allocation's own length.
+- `GEM_VA` (0x4040_6448) maps only, without replacement. The 64-byte
+  operand names one handle, operation 1 and the fixed permissions,
+  address, offset and length with all extension fields zero. At 8 GiB
+  map two pages read/execute for the fixed shaders and IB. Immediately
+  above, map the rest of the same object read-only for up to 32 MiB of
+  copied input. Map two separate objects of up to 16 MiB each at 64 and
+  96 MiB above the base, read/write. No pixel mapping is executable.
+  The diagnostic at 4 GiB cannot replace these mappings.
+- `CS` (0xc018_6444) has a 24-byte operand naming two stack-resident
+  chunks. BO_HANDLES has a 24-byte list of two 8-byte entries, staging
+  and the selected output at priority zero. IB has one 32-byte
+  descriptor for the second page at compute instance and ring zero,
+  EMIT_MEM_SYNC and a nonempty 256-byte multiple up to 4096 bytes.
+  The headers, pointer array, entries and descriptors remain live
+  for the call. Only `td_gpu` encodes the programs and dispatches.
+- `WAIT_CS` (0xc020_6449) takes 32 bytes with the exact sequence,
+  zero timeout, compute ring and instance zero and the live context.
+  A healthy QUERY_STATE2 and a zero completion status are required
+  before CPU access or display. Ambiguous work retains its objects
+  and mappings through teardown. No client descriptors are submitted.
 
 `MODE_SETPLANE`, and the legacy `MODE_SETCRTC`, `MODE_PAGE_FLIP`,
 `MODE_CURSOR` and `MODE_CURSOR2`, hold the ABSENT role: a request named
@@ -390,7 +422,7 @@ rather than believed, since the kernel copies a connector's mode and encoder
 arrays all-or-nothing.
 
 The request roster is enforced in code, not only in a test — one
-allow-list refuses anything outside the twenty-nine before any entry
+allow-list refuses anything outside the thirty-four before any entry
 point issues the syscall. Received Wayland descriptors preserve the
 exact open-file description installed by SCM_RIGHTS. Reopening a regular
 file checks inode permissions again and can fail across the
@@ -419,7 +451,7 @@ tablet's recovery frame publishes it, which is a cursor move that came
 through this surface rather than through a file; a touchpad's recovery
 publishes nothing, and its `resolution` scales how far a finger moves
 the cursor), Unix socket setup and byte I/O (`std`), mmap beyond the
-scanout mapping below (wl_shm pixels are copied with `FileExt`), device
+owned GEM mappings below (wl_shm pixels are copied with `FileExt`), device
 ownership (safe `td-seatd`), or any terminal control: the compositor
 starts processes only through `Command`. Nor, on the evdev side:
 `EVIOCGABS` for any axis but X and Y (a pressure or tilt axis is not a
@@ -486,15 +518,15 @@ boundary and stay valid while the frame is drawn. Neither "one
 instruction" nor "nothing escapes the module" covers a lifetime-carrying
 mapping, and a class nobody named is a class somebody adds quietly.
 
-- `mmap(2)` and `munmap(2)` are on this surface. `mmap` is issued once,
-  from `drm_map_dumb`, as a `PROT_READ | PROT_WRITE`, `MAP_SHARED`
+- `mmap(2)` and `munmap(2)` are on this surface. `mmap` is issued
+  from `map_owned` as a `PROT_READ | PROT_WRITE`, `MAP_SHARED`
   mapping of one owned card descriptor at the offset
   `DRM_IOCTL_MODE_MAP_DUMB` reported for a buffer this crate created
-  with `DRM_IOCTL_MODE_CREATE_DUMB`. `munmap` receives only the owned
+  with `DRM_IOCTL_MODE_CREATE_DUMB`, or the private amdgpu GEM offset
+  described above. `munmap` receives only the owned
   pair, from `Drop`. That is td-profiler's pinning, for td-profiler's
   reason. The protection and visibility are constants, not parameters,
-  so this maps scanout buffers rather than being a general mapping
-  facility.
+  so this maps only private display and staging storage.
 - `MappedRegion` owns the pair. Its `length` is the length `mmap` was
   called with, held in the type rather than recomputed at each use; both
   come from the single construction site, so there is no second path on
@@ -509,7 +541,11 @@ mapping, and a class nobody named is a class somebody adds quietly.
   cannot outlive the guard — the `ReceivedFd` and `BorrowedFd` guard
   style this section uses for descriptors, applied to bytes instead. It
   is the crate's ONE `core::slice::from_raw_parts_mut`, and the
-  confinement test pins that count.
+  confinement test pins that count. The single `from_raw_parts` in
+  `bytes` lends completed scanout for the same lifetime. The runtime
+  owns all access. No CPU borrow survives submission, and none starts
+  on a submitted object until the job retires. Sequentially consistent
+  fences order WC writes before GPU submission and KMS presentation.
 - Confinement tests pin the allow count, both syscall numbers, the
   single owning module, the single construction site, and the length.
   `drm.rs` is pinned as naming neither `SYS_MMAP`, `SYS_MUNMAP` nor
@@ -519,7 +555,7 @@ mapping, and a class nobody named is a class somebody adds quietly.
   `DMA_BUF_IOCTL_SYNC` without a bound. The copy helper that
   `applications/hardware-rendering.md` specifies therefore maps it, and
   owns that unsafe shape in its own roster entry. This crate's other
-  dmabuf requests (`PRIME_FD_TO_HANDLE`, `GEM_CLOSE`) will be
+  dmabuf imports (`PRIME_FD_TO_HANDLE`) will be
   value-pinned `ioctl` requests,
   not a widening of the entry point. They are listed there so the count
   is right when they arrive rather than discovered in a diff.
@@ -530,14 +566,10 @@ runtime, which crosses threads behind its lock, and a raw pointer field
 makes the region `!Send` by default. It is sound for the reasons the
 region type already holds. It is the sole owner of one process-wide
 mapping that is not tied to a thread. Its bytes are reached only through
-`bytes_mut(&mut self)`, so moving the owner moves the only way in. And
-`munmap` from any thread unmaps the same pair. `Sync` is deliberately
-NOT implemented: a shared reference lends nothing, and nothing needs
-one. The confinement test pins the impl by its exact text, the allowance
-count at five, and the absence of `Sync`. It adds no syscall, no request
-and no second construction site; the backend maps its two scanout
-buffers, and the cursor plane's two images when it has one, through
-the same `drm_map_dumb`, each owned by its own region.
+borrows of the guard, so moving the owner moves the only way in.
+`munmap` from any thread unmaps the same pair. The confinement test
+pins the impl by its exact text, the allowance count at six and the
+absence of `Sync`. Each buffer has its own guard.
 
 `mmap(2)` takes six arguments and the `syscall5` body five, so
 `syscall6` is a second `core::arch::asm!` body rather than a widened

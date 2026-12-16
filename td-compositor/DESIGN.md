@@ -5437,9 +5437,9 @@ trusted boundary and return immediately: once a record boundary is invalid,
 the parser cannot identify later installed descriptors itself and relies on
 the kernel's conforming ancillary framing.
 
-`td-compositor/src/sys.rs` has four scoped unsafe blocks: the five- and
-six-argument syscall bodies, descriptor adoption, and mapped-region access.
-A fifth scoped allowance is not a block: `unsafe impl Send for
+`td-compositor/src/sys.rs` has five scoped unsafe blocks for the five-
+and six-argument syscall bodies, descriptor adoption and both forms of
+mapped-region access. A sixth scoped allowance covers `unsafe impl Send for
 MappedRegion`, which lets the KMS backend live in the lock-shared runtime.
 The `syscall5` body carries:
 
@@ -5478,17 +5478,17 @@ The `syscall5` body carries:
   unknown driver's ioctl could not promise;
 - ioctl(2), for the two pinned `EVIOCGABS` requests that read an absolute
   pointer's declared axis range and resolution, EVIOCSCLOCKID fixed to
-  CLOCK_MONOTONIC, the twenty-five DRM requests below, and
+  CLOCK_MONOTONIC, the thirty DRM requests below, and
   `DMA_BUF_IOCTL_EXPORT_SYNC_FILE`, which the server issues on a client's
   dmabuf for the commit fence waiter and pre-submission recheck;
 - poll(2), from `fence.rs` alone — the waiter's wait over held sync
   files and its wake pipe, and a zero-timeout check of a sync file when a
   commit is submitted or delivered or before compute reads a buffer;
 - clock_gettime(2), fixed to CLOCK_MONOTONIC for the attention cutoff; and
-- munmap(2), for an owned dumb-buffer mapping. The six-argument body carries
+- munmap(2), for an owned dumb or amdgpu GEM mapping. The six-argument body carries
   only mmap(2), pinned to that buffer's shared read/write mapping.
 
-The DRM twenty-five are reached only from `drm.rs`.
+The thirty DRM requests are reached only from `drm.rs`.
 
 - **Four read the card**: `DRM_IOCTL_VERSION`, `MODE_GETRESOURCES`,
   `MODE_GETCONNECTOR` and `MODE_GETENCODER`.
@@ -5513,9 +5513,14 @@ The DRM twenty-five are reached only from `drm.rs`.
 - **One monitors resets** on amdgpu only. `DRM_IOCTL_AMDGPU_CTX`
   allocates an idle context on the card and queries it through that
   quiet loop. The context ends with the open file description.
-- **Two manage private compute outputs** in the amdgpu diagnostic.
+- **Two manage private GEM objects** in the amdgpu diagnostic and live renderer.
   `AMDGPU_GEM_CREATE` and `GEM_CLOSE` use `ioctl_checked` directly
   without retry.
+- **Five support live compute** on amdgpu. `AMDGPU_INFO` checks IP and ring,
+  `AMDGPU_GEM_MMAP` and `AMDGPU_GEM_VA` map owned objects, `AMDGPU_CS`
+  submits one batch and `AMDGPU_WAIT_CS` polls one fence with zero timeout.
+  These use the same allow-list without retry. A separate normal-priority
+  context created with `AMDGPU_CTX` owns the submissions.
 
 The confinement test names `MODE_SETPLANE`, and the legacy `MODE_SETCRTC`,
 `MODE_PAGE_FLIP`, `MODE_CURSOR` and `MODE_CURSOR2`, as absent.
@@ -5568,7 +5573,7 @@ pitch, since one frame is rendered at it and copied into either.
   the primary or cursor plane. Pure functions build each property list,
   and host tests pin them object by object.
 
-- **Rendering and copying.** The scene renders into an ordinary CPU frame,
+- **CPU rendering and copying.** The scene renders into an ordinary CPU frame,
   which is `composed()`. `present` copies into the BACK buffer only the rows
   that differ from what that buffer holds, and queues a flip to it tagged with
   the next `FrameId`. The back buffer is two frames old, so each buffer keeps
@@ -5605,8 +5610,9 @@ pitch, since one frame is rendered at it and copied into either.
   many stalls delivers. On completion the latest paint's `Queued(frame)` becomes
   `Presented`, and the owed paint is taken. That paint failing is a failed
   paint, not a failed completion: it is logged and stays owed.
-- **`completed()`** is the front buffer's shadow, and only while nothing is
-  queued. Once a flip is queued, the glass shows the front buffer until a
+- **`completed()`** lends the CPU front's shadow or the signalled compute
+  front's mapping only while nothing is queued. Once a flip is queued,
+  the glass shows the front buffer until a
   vblank and the back buffer after it, and which of the two is not known
   until the completion arrives.
 - **The watchdog.** A second thread looks at the frame in flight once a
@@ -6077,7 +6083,7 @@ matrix also rejects a wrong-family call from an otherwise admitted module,
 and aliases cannot bypass it. The extracted connection is crate-visible,
 so its naming roster is separately pinned to `client.rs` and `conn.rs`.
 
-`ioctl(2)` carries twenty-nine value-pinned requests. One allow-list refuses
+`ioctl(2)` carries thirty-four value-pinned requests. One allow-list refuses
 any other value before issuing the syscall. Tests pin each value, the
 shared guard, the entry points, and each wrapper's operand shape.
 Two values also pin a length: the
@@ -6087,15 +6093,13 @@ size. A test holds them together because shortening the buffer without
 changing the request number permits an out-of-bounds kernel write.
 
 Client wl_shm pixels are copied with `FileExt::read_exact_at`, and the file
-framebuffer is written with `seek` and `write_all`. The DRM dumb-buffer path
-owns a shared read/write mapping of one card descriptor at the offset the
-kernel returned for a buffer this crate created. `MappedRegion` retains the
-construction length, lends a mutable slice whose lifetime is tied to its
-borrow, and unmaps on drop; no pointer escapes. The four scoped unsafe
-bodies cover the two syscall instructions, received-descriptor adoption,
-and the borrowed mapped slice. The region is also `Send`, and not `Sync`.
-It is the sole owner of a process-wide mapping, and its bytes are reached
-only through `&mut self`, so moving the owner moves the only way in.
+framebuffer is written with `seek` and `write_all`. Each dumb buffer
+or private compute object uses a shared read/write mapping at the
+offset the kernel returned for that object. `MappedRegion` retains the
+construction length and unmaps on drop. The renderer borrows a mutable
+slice only outside GPU access. A completed GPU front can also lend an
+immutable slice for capture. No pointer escapes. The region is `Send`
+and lacks `Sync`. Both borrows are tied to the sole owning guard.
 Confinement tests pin these bodies, the `Send`, the mapping construction and
 length, and the backend `ScanoutBuffer`'s unmap-before-handle-release
 order.
@@ -6796,8 +6800,8 @@ Trusted drawing must be repaired before the slot is used again.
 Bind a fixed pair of disjoint output mappings. The compute path
 plans the selected slot's repair into caller scratch and encodes one
 complete command buffer before invoking the sender. Only that sender
-may upload commands and submit. Host tests supply it. Live presentation
-stays on the CPU.
+may upload commands and submit. The host model exercises client
+leases. Live composition uses only stable copies.
 
 The test-only compute submission path uses a fresh read fence from the server
 for each leased linear input. A zero-timeout poll must report only
@@ -6836,7 +6840,48 @@ properties. It retains the front slot for watchdog recovery. Only a
 matching cookie and still-valid front allow completion or a blocking
 restore of that same framebuffer and cursor. A reset requires fresh CPU
 displacement instead. Cursor motion never retires a compute slot.
-Compute framebuffer registration and submission stay out of the live display path.
+
+### Live composition
+
+Admission is per GC IP. On an amdgpu card with a reset context,
+require validated gfx1103, compute ring zero and compatible IB
+alignment. The active mode must fit a 16 MiB page-rounded buffer.
+Register a private pair as in the diagnostic, require both primary
+tests, then map both and a shared staging object. Retain the separate
+CPU swap chain. Setup failure leaves CPU rendering available.
+
+Only a scene that allows clipped painting can split its paint.
+Use the CPU painter's placement, coverage, clip expansion and layer
+order. Draw the background and frames into the idle output, staging
+each visible crop from the compositor's packed, stable client snapshot.
+The upload budget is two page-rounded frames and at most 24 layers.
+Clipped subsurfaces and popups participate in the same walk.
+One ordered batch copies opaque layers and blends premultiplied ARGB.
+There is no client BO, fence, shader, address or command in the job.
+An unreadable layer, exhausted budget, unsupported scene or empty
+batch falls back to CPU. A CPU paint invalidates both compute repairs.
+
+The paint polls only this private submission, using zero-timeout fence
+queries and short sleeps for up to 4 ms after submission. This costs
+runtime lock time. The budget cannot bound kernel execution or
+scheduling delays. A late job retains the upload and its output. A later paint
+can retire its fence but can never present it. After a timely signal
+and clean context query, draw the bar and software pointer where
+needed. Queue that framebuffer and any staged cursor together. A
+matching flip establishes the completed front. Cursor motion alone
+keeps the same primary. A stalled commit restores the signalled
+framebuffer and cursor by modeset. A reset invalidates evidence and
+requires CPU repaint, using a black replacement for a stalled stale
+compute commit. Ambiguous failures disable compute through teardown.
+If the kernel may have taken a flip, reserve its cookie and cursor,
+paint an independent CPU replacement and invoke recovery immediately.
+Only a confirmed modeset retires that replacement. A failed readback
+keeps the exact replacement immutable across retries. An event for
+the original flip cannot release it. Only an actual compute flip
+completion can log `TD-GPU-LIVE Gfx1103 flip=ok`.
+The first CPU paint after GPU display rebuilds the whole CPU target.
+An asleep CRTC wakes on CPU storage. Private screens always use CPU
+storage.
 
 ### Offscreen GPU diagnostic
 

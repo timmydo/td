@@ -134,6 +134,21 @@ struct SurfaceLayer {
     crop: Crop,
 }
 
+/// One visible unscaled rectangle, clipped before it reaches the renderer.
+pub(crate) struct ClientRect<'a> {
+    pub surface: &'a Surface,
+    pub source: (usize, usize),
+    pub destination: (usize, usize),
+    pub size: (usize, usize),
+}
+
+type Stage<'a> = dyn FnMut(ClientRect<'_>) -> bool + 'a;
+
+pub(crate) struct Foreground {
+    bar: bool,
+    pointer: bool,
+}
+
 /// A window's own bounds inside its surface, as `xdg_surface.set_window_geometry`
 /// gave them: surface-local, so the origin is where the client's invisible
 /// margin ends and the window a person sees begins. Signed and unclipped,
@@ -4330,13 +4345,66 @@ impl Scene {
     ) {
         let placements = self.tiled_placements(width, height);
         let target = (width, height, stride);
-        self.paint_scene_within(frame, target, &placements, omitted, furniture, None);
+        self.paint_scene_within(frame, target, &placements, omitted, furniture, None, None);
+    }
+
+    /// The same base, placement and stacking walk as CPU rendering. Only
+    /// ordinary desktops may split at the client and foreground boundaries.
+    pub(crate) fn stage_clients(
+        &self,
+        frame: &mut [u8],
+        target: (usize, usize, usize),
+        damage: td_gpu::scene::Rect,
+        stage: &mut Stage<'_>,
+    ) -> Option<Foreground> {
+        if !self.clip_allowed() {
+            return None;
+        }
+        let (width, height, _) = target;
+        let placements = self.tiled_placements(width, height);
+        let area = Rect {
+            x: usize::try_from(damage.x).ok()?,
+            y: usize::try_from(damage.y).ok()?,
+            width: usize::from(damage.width),
+            height: usize::from(damage.height),
+        };
+        let clip = self.clip_area(area, &placements, width, height);
+        let ok = self.paint_scene_within(
+            frame,
+            target,
+            &placements,
+            None,
+            Furniture::Drawn,
+            Some(clip),
+            Some(stage),
+        );
+        ok.then(|| Foreground {
+            bar: bar_strip(width, height).is_some_and(|part| shares_pixel(clip, part)),
+            pointer: self
+                .pointer_area(width, height)
+                .is_some_and(|part| shares_pixel(clip, part)),
+        })
+    }
+
+    pub(crate) fn finish_clients(
+        &self,
+        frame: &mut [u8],
+        (width, height, stride): (usize, usize, usize),
+        foreground: Foreground,
+    ) {
+        if foreground.bar {
+            self.paint_bar(frame, width, height, stride, Furniture::Drawn);
+        }
+        if foreground.pointer {
+            self.paint_pointer(frame, width, height, stride);
+        }
     }
 
     /// `paint_scene`, or with `clip` only the pixels inside it. A clip
     /// must already hold whole every band, border strip, bar and pointer it
     /// touches (`clip_area`), which are drawn whole; client layers and the
     /// background are cut to it.
+    #[allow(clippy::too_many_arguments)]
     fn paint_scene_within(
         &self,
         frame: &mut [u8],
@@ -4345,7 +4413,8 @@ impl Scene {
         omitted: Option<SurfaceKey>,
         furniture: Furniture,
         clip: Option<Rect>,
-    ) {
+        mut stage: Option<&mut Stage<'_>>,
+    ) -> bool {
         let modal = self.portal_modal();
         let touches = |part: Option<Rect>| match clip {
             None => true,
@@ -4456,6 +4525,31 @@ impl Scene {
                 placement.focused,
             );
         }
+        let mut client = |layer: SurfaceLayer, surface: &Surface| {
+            let Some(stage) = stage.as_deref_mut() else {
+                draw_surface(
+                    frame, width, height, stride, layer.rect, surface, layer.crop,
+                );
+                return true;
+            };
+            let Some(visible) = clip_surface_layer(
+                layer,
+                ImageRect {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                },
+            ) else {
+                return true;
+            };
+            stage(ClientRect {
+                surface,
+                source: (visible.crop.x, visible.crop.y),
+                destination: (visible.rect.x as usize, visible.rect.y as usize),
+                size: (visible.crop.width, visible.crop.height),
+            })
+        };
         for placement in placements {
             if modal == Some(placement.key) {
                 continue;
@@ -4476,9 +4570,9 @@ impl Scene {
                 let Some(layer) = cut(layer) else {
                     continue;
                 };
-                draw_surface(
-                    frame, width, height, stride, layer.rect, surface, layer.crop,
-                );
+                if !client(layer, surface) {
+                    return false;
+                }
             }
         }
         // Popups go over every window and under everything that is not one.
@@ -4507,10 +4601,13 @@ impl Scene {
                 let Some(layer) = cut(layer) else {
                     continue;
                 };
-                draw_surface(
-                    frame, width, height, stride, layer.rect, surface, layer.crop,
-                );
+                if !client(layer, surface) {
+                    return false;
+                }
             }
+        }
+        if stage.is_some() {
+            return true;
         }
         // Over the windows and under everything that is not one: the block
         // says where a release would land, and a bar or an overlay it hid
@@ -4590,7 +4687,7 @@ impl Scene {
             }
         }
         if furniture == Furniture::Omitted {
-            return;
+            return true;
         }
         self.launcher
             .paint(frame, width, height, stride, &self.text);
@@ -4604,6 +4701,7 @@ impl Scene {
         if touches(self.pointer_area(width, height)) {
             self.paint_pointer(frame, width, height, stride);
         }
+        true
     }
 
     /// Whether a paint may redraw only damaged areas of the retained
@@ -4646,6 +4744,7 @@ impl Scene {
                 None,
                 Furniture::Drawn,
                 Some(clip),
+                None,
             );
         }
         Ok(())
@@ -10636,6 +10735,86 @@ mod tests {
 
     const MENU: [u8; 4] = [0x0b, 0x0c, 0x0d, 0];
     const SUBMENU: [u8; 4] = [0x1b, 0x1c, 0x1d, 0];
+
+    #[test]
+    fn staged_windows_and_popup_match_cpu_before_and_after_partial_damage() {
+        let (mut scene, mut frame, width, height, stride, key, rect) = popup_output();
+        let (_, mut expected, ..) = popup_output();
+        let menu = popup_key(20);
+        let target = (width, height, stride);
+        for (x, y, w, h, color) in [
+            (0, 0, width, height, [5, 6, 7, 128]),
+            (rect.x + 5, rect.y + 7, 10, 10, [13, 2, 8, 90]),
+        ] {
+            let popup = Surface::from_shm_pixels(10, 10, color.repeat(100), SHM_ARGB8888).unwrap();
+            scene
+                .commit_popup(menu, popup, placed(key, 5, 7, 10))
+                .unwrap();
+            scene.render(&mut expected, width, height, stride);
+            let damage = td_gpu::scene::Rect {
+                x: x as i32,
+                y: y as i32,
+                width: w as u16,
+                height: h as u16,
+            };
+            let mut layers = [(0, 0, 0, 0, 0, 0); 2];
+            let mut count = 0;
+            let fg = scene
+                .stage_clients(&mut frame, target, damage, &mut |layer| {
+                    let (x, y) = layer.destination;
+                    let (sx, sy) = layer.source;
+                    let (w, h) = layer.size;
+                    *layers.get_mut(count).unwrap() = (x, y, sx, sy, w, h);
+                    count += 1;
+                    true
+                })
+                .unwrap();
+            assert_eq!(count, 2);
+            for ((x, y, sx, sy, w, h), key) in layers.into_iter().zip([key, menu]) {
+                let surface = scene.surfaces.get(&key).unwrap();
+                draw_surface(
+                    &mut frame,
+                    width,
+                    height,
+                    stride,
+                    ImageRect {
+                        x: x as i64,
+                        y: y as i64,
+                        width: w,
+                        height: h,
+                    },
+                    surface,
+                    Crop {
+                        x: sx,
+                        y: sy,
+                        width: w,
+                        height: h,
+                    },
+                );
+            }
+            scene.finish_clients(&mut frame, target, fg);
+            assert_eq!(
+                frame.iter().zip(&expected).position(|(a, b)| a != b),
+                None,
+                "damage {damage:?}"
+            );
+            // A refused stage may have painted the base. Do not use
+            // that abandoned slot as the next damage test's front.
+            assert!(scene
+                .stage_clients(&mut expected, target, damage, &mut |_| false)
+                .is_none());
+        }
+        scene.set_attention(true);
+        let damage = td_gpu::scene::Rect {
+            x: 0,
+            y: 0,
+            width: 32,
+            height: 32,
+        };
+        assert!(scene
+            .stage_clients(&mut frame, target, damage, &mut |_| true)
+            .is_none());
+    }
 
     fn popup_key(object: u32) -> SurfaceKey {
         SurfaceKey { client: 4, object }

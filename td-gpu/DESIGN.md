@@ -1,8 +1,9 @@
 # GFX11 compute encoding
 
 `td-gpu` contains a core-only, allocation-free encoder and a separate
-Linux offscreen diagnostic. The library forbids unsafe code. Only
-the diagnostic submits work on a card inherited from the compositor. The
+Linux offscreen diagnostic. The library forbids unsafe code. The
+diagnostic submits work on a card inherited from the compositor.
+The compositor submits its own client layers on validated GPUs. The
 integration contract lives in
 [Hardware rendering](../applications/hardware-rendering.md#td-gpu-the-compositors-gpu-backend).
 
@@ -104,9 +105,12 @@ The model requires a drain and cache invalidation between dispatches.
 The fake device uses the interpreter to produce its readback. Execution is
 serial and cannot establish cache coherence, scheduling or timing.
 
-Before enabling live composition, compare against recorded hardware
-packets and run the fixed-scene selftest on both targets. A word
-comparison or a CPU model of the lane addresses cannot certify execution.
+Qualify each chip independently before enabling live composition.
+Run the fixed-scene selftest on that chip, compare all submitted IBs
+with the verified hardware readback and require acceptance of both
+private KMS framebuffers. Only gfx1103 has passed. Keep gfx1151 on
+CPU composition until its own validation. A word comparison or a CPU
+model of the lane addresses cannot certify execution.
 
 ## Linear scene planning
 
@@ -172,8 +176,9 @@ token to confirm retirement and CPU displacement via `retired_onto_cpu`,
 then confirm context and resource recreation via `rebuilt`. A guilty
 reset or ambiguous submission, wait or flip disables GPU use for the
 session. Disable on failed recovery too. Retain uncertain resources on
-the device file. This policy is exercised on the host. The diagnostic
-uses a single offscreen object and the display still uses CPU buffers.
+the device file. This recovery sequence is exercised on the host.
+The live path conservatively disables compute for the session after
+any reset. The diagnostic uses a separate offscreen object.
 
 ## Offscreen diagnostic
 

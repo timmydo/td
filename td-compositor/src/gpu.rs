@@ -1,11 +1,17 @@
 //! Per-output compute bookkeeping. No GPU device or KMS access.
-use crate::buffer::{DamageRect, DamageRegion, DmabufBuffer, LeaseToken, Opacity, Surface};
+use crate::buffer::DamageRegion;
+#[cfg(test)]
+use crate::buffer::{DamageRect, DmabufBuffer, LeaseToken, Opacity, Surface};
 use crate::output::Damage;
+#[cfg(test)]
 use std::sync::Arc;
 use td_gpu::frames::Slot;
+#[cfg(test)]
 use td_gpu::frames::{Action, Failure, Flip, Frames, Job, Poll, Recovery, Reset};
 use td_gpu::scene::Rect;
+#[cfg(test)]
 use td_gpu::scene::{Layer, Scene, Step};
+#[cfg(test)]
 use td_gpu::{Blit, Target};
 
 /// Keep one per pair of private slots. Recreate on a mode change.
@@ -94,6 +100,7 @@ impl Repairs {
     }
 
     /// Trusted CPU drawing dirties only the slot it lands on.
+    #[cfg(test)]
     pub fn drawn(&mut self, slot: Slot, region: &DamageRegion) {
         let region = region.clipped(self.width.into(), self.height.into());
         DamageRegion::accrue(self.owed(slot), Some(&region));
@@ -103,6 +110,7 @@ impl Repairs {
 /// Trusted placements in stacking order. Resident addresses belong to
 /// the compositor's mapping of this surface's entire linear dmabuf.
 /// Stable storage is a private copy or placeholder of the same geometry.
+#[cfg(test)]
 pub struct Client<'a> {
     pub surface: &'a Surface,
     pub x: i32,
@@ -111,6 +119,7 @@ pub struct Client<'a> {
     pub stable: Option<(Target, Blit)>,
 }
 
+#[cfg(test)]
 struct Read {
     _buffer: Arc<DmabufBuffer>,
     _token: Arc<LeaseToken>,
@@ -118,12 +127,14 @@ struct Read {
 
 /// One per output. The owner keeps the mappings and command storage
 /// until the corresponding job retires, including on shutdown.
+#[cfg(test)]
 pub struct Composition<const N: usize> {
     frames: Frames,
     repairs: Repairs,
     reads: [Option<Read>; N],
 }
 
+#[cfg(test)]
 impl<const N: usize> Composition<N> {
     pub fn new(width: u16, height: u16) -> Self {
         Self {
@@ -307,16 +318,19 @@ impl<const N: usize> Composition<N> {
 
 /// Bind the same pair of disjoint, private allocations for the lifetime
 /// of this output. The command and program allocations are separate.
+#[cfg(test)]
 pub struct Output<const N: usize> {
     composition: Composition<N>,
     first: Scene,
     second: Target,
 }
+#[cfg(test)]
 pub struct Scratch<'a> {
     pub layers: &'a mut [Layer],
     pub steps: &'a mut [Step],
     pub commands: &'a mut [u32],
 }
+#[cfg(test)]
 impl<const N: usize> Output<N> {
     pub fn new(first: Scene, second: Target) -> Option<Self> {
         let a = first.output;
@@ -414,12 +428,226 @@ impl<const N: usize> Output<N> {
     }
 }
 
+pub const COMPUTE_CODE: u64 = 8 << 30;
+
+/// The only GPU-readable pixels are copies of committed CPU snapshots.
+/// Pack each visible crop tightly into the input object after code and IB.
+pub(crate) struct Batch<'a> {
+    arena: &'a mut [u8],
+    used: usize,
+    output: td_gpu::Target,
+    steps: [td_gpu::scene::Step; 24],
+    count: usize,
+}
+
+impl<'a> Batch<'a> {
+    pub fn new(arena: &'a mut [u8], output: td_gpu::Target) -> Self {
+        Self {
+            arena,
+            used: 8192,
+            output,
+            steps: std::array::from_fn(|_| td_gpu::scene::Step::Unused),
+            count: 0,
+        }
+    }
+
+    pub fn stage(&mut self, layer: crate::scene::ClientRect<'_>) -> Option<()> {
+        use crate::buffer::Opacity;
+        use td_gpu::{scene::Step, Blit, Chip, Target};
+        let (x, y) = layer.destination;
+        let (w, h) = layer.size;
+        let (sx, sy) = layer.source;
+        let surface = layer.surface;
+        if w == 0
+            || h == 0
+            || x.checked_add(w)? > usize::from(self.output.width)
+            || y.checked_add(h)? > usize::from(self.output.height)
+            || sx.checked_add(w)? > surface.width()
+            || sy.checked_add(h)? > surface.height()
+        {
+            return None;
+        }
+        let step = self.steps.get_mut(self.count)?;
+        let row = w.checked_mul(4)?;
+        let size = row.checked_mul(h)?;
+        let end = self.used.checked_add(size)?;
+        let first = sy
+            .checked_mul(surface.width())?
+            .checked_add(sx)?
+            .checked_mul(4)?;
+        let pixels = surface.linear_bytes()?.get(first..)?;
+        let staged = self.arena.get_mut(self.used..end)?;
+        let src_stride = surface.width().checked_mul(4)?;
+        if src_stride == row {
+            staged.copy_from_slice(pixels.get(..size)?);
+        } else {
+            for (i, dst) in staged.chunks_exact_mut(row).enumerate() {
+                let start = i.checked_mul(src_stride)?;
+                dst.copy_from_slice(pixels.get(start..start.checked_add(row)?)?);
+            }
+        }
+        let width = u16::try_from(w).ok()?;
+        let height = u16::try_from(h).ok()?;
+        let src = Target {
+            base: COMPUTE_CODE.checked_add(self.used as u64)?,
+            bytes: size as u64,
+            pitch: row as u32,
+            width,
+            height,
+        };
+        let offset = (y as u64)
+            .checked_mul(u64::from(self.output.pitch))?
+            .checked_add((x as u64).checked_mul(4)?)?;
+        let dst = Target {
+            base: self.output.base.checked_add(offset)?,
+            bytes: self.output.bytes.checked_sub(offset)?,
+            width,
+            height,
+            pitch: self.output.pitch,
+        };
+        let (mode, slot) = match surface.opacity() {
+            Opacity::Opaque => (Blit::Copy, 256),
+            Opacity::Alpha => (Blit::Over, 512),
+        };
+        let job = Chip::Gfx1103
+            .blit(COMPUTE_CODE + slot, src, dst, mode)
+            .ok()?;
+        let start = slot as usize;
+        let code = self.arena.get_mut(start..start + 256)?;
+        let mut words = job.program.iter().copied();
+        for out in code.as_chunks_mut::<4>().0 {
+            *out = words.next().unwrap_or(0xbf9f_0000).to_le_bytes();
+        }
+        if words.next().is_some() {
+            return None;
+        }
+        *step = match mode {
+            Blit::Copy => Step::Copy(job),
+            Blit::Over => Step::Over(job),
+        };
+        self.used = end;
+        self.count += 1;
+        Some(())
+    }
+
+    pub fn encode(self) -> Option<u32> {
+        let mut commands = [0; 1024];
+        let words = td_gpu::batch::encode(self.steps.get(..self.count)?, &mut commands).ok()?;
+        if words.is_empty() {
+            return None;
+        }
+        let dst = self.arena.get_mut(4096..8192)?;
+        for (out, word) in dst.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+            *out = word.to_le_bytes();
+        }
+        Some(std::mem::size_of_val(words) as u32)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
 
     use Slot::{First, Second};
+
+    #[test]
+    fn live_batch_packs_clipped_pixels_and_encodes_only_private_addresses() {
+        use crate::scene::ClientRect;
+        let input = COMPUTE_CODE + 8192;
+        let first = COMPUTE_CODE + (64 << 20);
+        let output = Target {
+            base: first,
+            bytes: 4096,
+            pitch: 64,
+            width: 12,
+            height: 9,
+        };
+        let mut arena = [0xa5; 8192 + 32];
+        let pixels: [u8; 48] = std::array::from_fn(|i| i as u8);
+        let opaque =
+            Surface::from_shm_pixels(4, 3, pixels.into(), crate::buffer::SHM_XRGB8888).unwrap();
+        let alpha =
+            Surface::from_shm_pixels(4, 3, pixels.into(), crate::buffer::SHM_ARGB8888).unwrap();
+        let layer = |surface| ClientRect {
+            surface,
+            source: (1, 1),
+            destination: (4, 5),
+            size: (2, 2),
+        };
+        let mut batch = Batch::new(&mut arena, output);
+        assert!(batch
+            .stage(ClientRect {
+                source: (usize::MAX, 0),
+                ..layer(&opaque)
+            })
+            .is_none());
+        assert!(batch
+            .stage(ClientRect {
+                destination: (11, 1),
+                ..layer(&opaque)
+            })
+            .is_none());
+        batch.stage(layer(&opaque)).unwrap();
+        batch.stage(layer(&alpha)).unwrap();
+        assert!(batch.stage(layer(&alpha)).is_none());
+        let bytes = batch.encode().unwrap() as usize;
+        let dst = Target {
+            base: first + 336,
+            bytes: 4096 - 336,
+            width: 2,
+            height: 2,
+            ..output
+        };
+        let src = Target {
+            base: input,
+            bytes: 16,
+            pitch: 8,
+            width: 2,
+            height: 2,
+        };
+        let chip = td_gpu::Chip::Gfx1103;
+        let copy = chip.blit(COMPUTE_CODE + 256, src, dst, Blit::Copy).unwrap();
+        let over = chip
+            .blit(
+                COMPUTE_CODE + 512,
+                Target {
+                    base: input + 16,
+                    ..src
+                },
+                dst,
+                Blit::Over,
+            )
+            .unwrap();
+        for (slot, code) in [(256, copy.program), (512, over.program)] {
+            for (i, word) in code.iter().enumerate() {
+                assert_eq!(
+                    arena.get(slot + i * 4..slot + i * 4 + 4).unwrap(),
+                    word.to_le_bytes()
+                );
+            }
+        }
+        let mut commands = [0; 1024];
+        let expected =
+            td_gpu::batch::encode(&[Step::Copy(copy), Step::Over(over)], &mut commands).unwrap();
+        assert_eq!(bytes, std::mem::size_of_val(expected));
+        for (i, word) in expected.iter().enumerate() {
+            assert_eq!(
+                arena.get(4096 + i * 4..4100 + i * 4).unwrap(),
+                word.to_le_bytes()
+            );
+        }
+        for offset in [8192, 8208] {
+            assert_eq!(
+                arena.get(offset..offset + 8).unwrap(),
+                pixels.get(20..28).unwrap()
+            );
+            assert_eq!(
+                arena.get(offset + 8..offset + 16).unwrap(),
+                pixels.get(36..44).unwrap()
+            );
+        }
+    }
 
     fn paint(x: i32, y: i32) -> DamageRegion {
         let mut r = DamageRegion::default();

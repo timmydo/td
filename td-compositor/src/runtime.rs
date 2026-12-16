@@ -3237,6 +3237,9 @@ impl Runtime {
         }
         self.owed_damage = Damage::Unknown;
         self.pending_paint = false;
+        if self.backend.replacing_primary() {
+            return self.output_watchdog(Instant::now());
+        }
         if submission == Submission::Presented {
             // The blocking wake may have crossed a reset.
             if self.display.waking && self.poll_reset()? != ResetState::Clear {
@@ -3475,6 +3478,9 @@ impl Runtime {
                 frame.cookie()
             ));
         };
+        if self.backend.replacing_primary() {
+            return Ok(false);
+        }
         self.backend.frame_presented(in_flight.frame)?;
         self.in_flight = None;
         self.failed_recoveries = 0;
@@ -3522,7 +3528,7 @@ impl Runtime {
             return Ok(());
         };
         let waited = now.saturating_duration_since(in_flight.since);
-        if waited < FLIP_DEADLINE {
+        if waited < FLIP_DEADLINE && !self.backend.replacing_primary() {
             return Ok(());
         }
         eprintln!(
@@ -17097,6 +17103,42 @@ mod tests {
         runtime.detach_desktop().unwrap();
         runtime.display_idle_tick(now);
         assert!(!runtime.display_asleep(), "a dropped D outlived the viewer");
+    }
+
+    #[test]
+    fn live_flip_error_reserves_the_cookie_until_cpu_displacement() {
+        for failed_readback in [false, true] {
+            let (chain, log) = crate::drm::testing::live_chain();
+            let mut runtime = Runtime::new(chain);
+            log.lock().unwrap().fail_next_flip = true;
+            log.lock().unwrap().fail_next_set = failed_readback;
+            runtime
+                .commit(
+                    SurfaceKey {
+                        client: 1,
+                        object: 1,
+                    },
+                    surface([1, 2, 3, 0]),
+                )
+                .unwrap();
+            let first = crate::drm::FIRST_FLIP;
+            if failed_readback {
+                assert_eq!(runtime.frame_in_flight(), Some(first));
+                assert!(runtime.backend.replacing_primary());
+                assert!(runtime.backend.completed().is_none());
+                runtime.output_event(OutputEvent::Presented(first)).unwrap();
+                assert_eq!(runtime.frame_in_flight(), Some(first));
+                runtime.output_watchdog(Instant::now()).unwrap();
+            }
+            assert_eq!(runtime.frame_in_flight(), None);
+            assert!(runtime.backend.completed().is_some());
+            if !failed_readback {
+                runtime.output_event(OutputEvent::Presented(first)).unwrap();
+            }
+            assert!(runtime
+                .output_event(OutputEvent::Presented(first.next()))
+                .is_err());
+        }
     }
 
     /// A completion the runtime never queued is refused, and one that

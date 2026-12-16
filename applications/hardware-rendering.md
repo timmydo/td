@@ -370,7 +370,9 @@ elsewhere.
 3. The compositor holds the commit as pending, exports the buffer's
    fence as a sync file, and polls it.
 4. Once the fence signals, the buffer becomes the surface's current
-   buffer. Only CPU composition is active. The placement options are:
+   buffer. The copy helper supplies stable snapshots for both current
+   renderers. Direct plane placement and direct GPU imports remain
+   future work. The placement options are:
    - **plane**: registered with `ADDFB2` and its modifier, and committed
      atomically with the signalled sync file as its in-fence;
    - **`td-gpu`**: sampled by a compute kernel into the compositor's
@@ -932,11 +934,23 @@ the helper, not the compositor.
 **Scope.** [`td-gpu`](../td-gpu/DESIGN.md) encodes solid fills, linear
 copies and source-over dispatches. A separate offscreen test submits
 them on the compositor's card through the [recorded Linux boundary](../unsafe/td-gpu.md).
-CPU composition remains active. The backend design below
-describes the intended integration. It composites the
-scene on GFX11 (gfx1103) and GFX11.5 (gfx1151) using compute dispatches
-only, which avoids the graphics pipeline's state. Every other GPU, and
-any failure, uses the CPU path.
+Each chip requires its own selftest, verified packet comparison and
+primary-plane checks. Only gfx1103 is enabled for live compute. The
+Framework's gfx1151 stays on CPU composition pending those checks.
+
+The live compositor stages visible linear client snapshots, copies
+opaque layers and blends premultiplied layers on the GPU. It retains
+CPU background, decoration, bar and cursor painting, the hardware
+cursor plane and a separate CPU swap chain. Attention, lock, modal
+and unsupported scenes use the CPU. A first confirmed primary flip
+logs `TD-GPU-LIVE Gfx1103 flip=ok`. Check this separately from the
+offscreen benchmark. A session reset or ambiguous device result
+disables compute. See [live composition](../td-compositor/DESIGN.md#live-composition)
+for the bounds and fallback.
+
+The remaining backend design describes the target integration,
+including direct client imports and recovery after an innocent reset.
+The kernels use compute dispatches only.
 
 **Kernel interface.** It drives amdgpu through the card descriptor the
 compositor already holds as DRM master. That gives it two things the

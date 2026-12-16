@@ -552,6 +552,12 @@ pub trait OutputBackend {
     /// A backend that queues nothing refuses every call.
     fn frame_presented(&mut self, frame: FrameId) -> Result<(), String>;
 
+    /// A superseded flip can still report its cookie, but only the
+    /// replacement modeset can establish the new front.
+    fn replacing_primary(&self) -> bool {
+        false
+    }
+
     /// The frame queued as `frame` never completed. Put it on glass some
     /// other way, so the output stops waiting on an event that did not
     /// come; the completion that may still arrive afterwards is stale.
@@ -637,6 +643,10 @@ pub trait OutputBackend {
     /// and returning `Submission` because submit is all it can honestly
     /// promise.
     fn paint(&mut self, scene: &Scene, damage: Damage) -> Result<Submission, String> {
+        self.paint_cpu(scene, damage)
+    }
+
+    fn paint_cpu(&mut self, scene: &Scene, damage: Damage) -> Result<Submission, String> {
         let target = self.begin_frame(damage)?;
         if damage == Damage::StatusBar {
             scene.render_status(target.pixels, target.width, target.height, target.stride)?;
@@ -656,8 +666,16 @@ pub trait OutputBackend {
         scene: &Scene,
         damage: &DamageRegion,
     ) -> Result<Submission, String> {
+        self.paint_clipped_cpu(scene, damage)
+    }
+
+    fn paint_clipped_cpu(
+        &mut self,
+        scene: &Scene,
+        damage: &DamageRegion,
+    ) -> Result<Submission, String> {
         if !scene.clip_allowed() {
-            return self.paint(scene, Damage::Unknown);
+            return self.paint_cpu(scene, Damage::Unknown);
         }
         let target = self.begin_frame(Damage::Region(*damage))?;
         scene.render_clipped(

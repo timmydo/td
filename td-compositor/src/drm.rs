@@ -26,6 +26,7 @@ use crate::output::{
     ResetState, StagedCursor, Submission, DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888,
 };
 use crate::sys;
+use td_gpu::frames::{Job as ComputeJob, Slot as ComputeSlot};
 
 /// `O_CLOEXEC`. The x86-64 value, as `sys.rs` says of its own flag words: a
 /// card descriptor must not survive into a client or a jailed application,
@@ -1480,8 +1481,8 @@ impl Registration {
     }
 }
 
-/// One scanout buffer the backend owns outright: a dumb buffer, its mapping,
-/// and its framebuffer registration, XRGB for a frame and ARGB for a cursor
+/// An owned dumb or amdgpu object, its mapping,
+/// and any framebuffer registration, XRGB for a frame and ARGB for a cursor
 /// image.
 ///
 /// Released in the reverse of acquisition, by field order: `region` is
@@ -1541,14 +1542,57 @@ impl Registered for Registration {
     }
 }
 
-/// The CPU swap chain also needs writable pixels.
+/// Private display storage. Only the live renderer uses the staging
+/// object's submission methods, always with a distinct output object.
 pub trait ScanoutMemory: Registered {
     fn bytes_mut(&mut self) -> &mut [u8];
+    fn completed_bytes(&self) -> &[u8];
+    fn submit_to(
+        &self,
+        ctx: u32,
+        output: &Self,
+        bytes: u32,
+    ) -> Result<u64, td_gpu::frames::Failure>;
+    fn poll_job(&self, ctx: u32, job: ComputeJob) -> td_gpu::frames::Poll;
 }
 
 impl ScanoutMemory for ScanoutBuffer {
     fn bytes_mut(&mut self) -> &mut [u8] {
         self.region.bytes_mut()
+    }
+
+    fn completed_bytes(&self) -> &[u8] {
+        self.region.bytes()
+    }
+
+    fn submit_to(
+        &self,
+        ctx: u32,
+        output: &Self,
+        bytes: u32,
+    ) -> Result<u64, td_gpu::frames::Failure> {
+        use td_gpu::frames::Failure;
+        let input = &self.registration;
+        let card = &*input.card;
+        if sys::drm_amdgpu_ctx(card, sys::AmdgpuCtx::Query2(ctx)) != Ok(0) {
+            return Err(Failure::Uncertain);
+        }
+        sys::drm_compute_submit(card, ctx, input.handle, output.registration.handle, bytes)
+            .map_err(|_| Failure::Uncertain)
+    }
+
+    fn poll_job(&self, ctx: u32, job: ComputeJob) -> td_gpu::frames::Poll {
+        use td_gpu::frames::Poll;
+        let card = &*self.registration.card;
+        let done = sys::drm_compute_done(card, ctx, job.fence());
+        if sys::drm_amdgpu_ctx(card, sys::AmdgpuCtx::Query2(ctx)) != Ok(0) {
+            return Poll::Failed;
+        }
+        match done {
+            Ok(false) => Poll::Busy,
+            Ok(true) => Poll::Signalled,
+            Err(_) => Poll::Failed,
+        }
     }
 }
 
@@ -1566,7 +1610,6 @@ struct ComputePair<M> {
 }
 
 impl<M: Registered> ComputePair<M> {
-    #[cfg(test)]
     fn fb_id(&self, slot: td_gpu::frames::Slot) -> u32 {
         match slot {
             td_gpu::frames::Slot::First => self.first.fb_id(),
@@ -2049,6 +2092,7 @@ fn cursor_fault(failure: sys::DrmFailure) -> CursorFault {
 pub struct SwapChain<C, M> {
     /// Declared first so its teardown runs first: see `CardCrtc`.
     crtc: C,
+    live: Option<Live<M>>,
     buffers: [Slot<M>; 2],
     /// The cursor plane's images, when the CRTC has a plane that took the
     /// probe. After `crtc`, whose restore clears the plane before they are
@@ -2096,11 +2140,8 @@ struct Queued {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Primary {
     Cpu(usize),
-    #[cfg(test)]
     Compute(td_gpu::frames::Job),
-    #[cfg(test)]
     ComputeCursor(td_gpu::frames::Slot),
-    #[cfg(test)]
     Replacing(usize),
 }
 
@@ -2108,8 +2149,8 @@ impl Primary {
     fn cpu(self) -> Result<usize, String> {
         match self {
             Self::Cpu(index) => Ok(index),
-            #[cfg(test)]
-            Self::Compute(_) | Self::ComputeCursor(_) | Self::Replacing(_) => {
+            Self::Replacing(_) => Err("compute replacement requires its owning output".into()),
+            Self::Compute(_) | Self::ComputeCursor(_) => {
                 Err("compute flip requires its owning output".into())
             }
         }
@@ -2175,10 +2216,10 @@ impl Diagnostic {
         Ok((pitch, bytes))
     }
 
-    pub fn test_primary(&self) -> Result<(), String> {
+    fn register_pair(&self) -> Result<ComputePair<Registration>, String> {
         let (width, height) = (u32::from(self.width), u32::from(self.height));
         let (pitch, bytes) = self.layout()?;
-        let pair = ComputePair::register(
+        ComputePair::register(
             || {
                 let handle = sys::drm_amdgpu_output(&*self.card, bytes)
                     .map_err(|error| refused("allocate compute output", error))?;
@@ -2195,7 +2236,12 @@ impl Diagnostic {
                 let mut request = self.request(fb)?;
                 sys::drm_atomic_commit(&*self.card, &mut request, sys::AtomicMode::Test)
             },
-        )?;
+        )
+    }
+
+    pub fn test_primary(&self) -> Result<(), String> {
+        let (width, height, pitch) = (self.width, self.height, self.stride);
+        let pair = self.register_pair()?;
         let (first, second) = (pair.first.fb_id(), pair.second.fb_id());
         drop(pair);
         eprintln!(
@@ -2214,6 +2260,226 @@ impl Diagnostic {
             stride: 256,
             plane: 32,
             property: 100,
+        }
+    }
+}
+
+/// All three objects are private to the compositor. The two outputs
+/// alternate. No display request or GPU address names a client buffer.
+struct Live<M> {
+    pair: ComputePair<M>,
+    arena: M,
+    ctx: u32,
+    frames: td_gpu::frames::Frames,
+    repairs: crate::gpu::Repairs,
+    late: Option<td_gpu::frames::Job>,
+    target: (usize, usize, usize),
+    started: bool,
+    disabled: bool,
+}
+
+impl<M: ScanoutMemory> Live<M> {
+    fn complete(&mut self, buffer: Primary, event: bool) -> Result<(), String> {
+        if self.disabled {
+            return Ok(());
+        }
+        match buffer {
+            Primary::Compute(job) if self.frames.flipped(job) => {
+                if event && !self.started {
+                    self.started = true;
+                    eprintln!(
+                        "TD-GPU-LIVE Gfx1103 flip=ok fb={} fence={}",
+                        self.pair.fb_id(job.slot()),
+                        job.fence()
+                    );
+                }
+                Ok(())
+            }
+            Primary::ComputeCursor(slot) if self.frames.idle_front() == Some(slot) => Ok(()),
+            _ => Err("stale compute completion".into()),
+        }
+    }
+}
+
+impl Live<ScanoutBuffer> {
+    fn open(display: &Diagnostic) -> Result<Option<Self>, String> {
+        let card = &*display.card;
+        let (_, bytes) = display.layout()?;
+        if bytes > 16 << 20 || !sys::drm_compute_supported(card) {
+            return Ok(None);
+        }
+        let ComputePair { first, second } = display.register_pair()?;
+        let map = |registration: Registration, base| {
+            let region = sys::drm_map_compute(card, registration.handle, bytes)?;
+            sys::drm_compute_bind(card, registration.handle, base, bytes)
+                .map_err(|err| refused("bind output", err))?;
+            Ok::<_, String>(ScanoutBuffer {
+                region,
+                registration,
+            })
+        };
+        let pair = ComputePair {
+            first: map(first, sys::COMPUTE_FIRST)?,
+            second: map(second, sys::COMPUTE_SECOND)?,
+        };
+        let size = bytes * 2 + 8192;
+        let handle =
+            sys::drm_amdgpu_output(card, size).map_err(|err| refused("allocate staging", err))?;
+        let registration = Registration {
+            card: Arc::clone(&display.card),
+            handle,
+            release: Release::Gem,
+            fb_id: 0,
+        };
+        let region = sys::drm_map_compute(card, handle, size)?;
+        for (base, length) in [(sys::COMPUTE_CODE, 8192), (sys::COMPUTE_INPUT, bytes * 2)] {
+            sys::drm_compute_bind(card, handle, base, length)
+                .map_err(|err| refused("bind staging", err))?;
+        }
+        let ctx = sys::drm_amdgpu_ctx(card, sys::AmdgpuCtx::Allocate)
+            .map_err(|err| refused("allocate compute context", err))?;
+        Ok(Some(Self {
+            pair,
+            arena: ScanoutBuffer {
+                region,
+                registration,
+            },
+            ctx,
+            frames: td_gpu::frames::Frames::default(),
+            repairs: crate::gpu::Repairs::new(display.width, display.height),
+            late: None,
+            target: (
+                usize::from(display.width),
+                usize::from(display.height),
+                display.stride,
+            ),
+            started: false,
+            disabled: false,
+        }))
+    }
+}
+
+impl<M: ScanoutMemory> Live<M> {
+    fn disable(&mut self, reason: &str) {
+        if !self.disabled {
+            eprintln!("TD-GPU-LIVE disabled {reason}");
+            self.disabled = true;
+        }
+        let _ = self.frames.disable();
+        self.repairs.invalidate_all();
+    }
+
+    fn completed(&self) -> Option<&[u8]> {
+        let slot = self.frames.idle_front()?;
+        let region = match slot {
+            ComputeSlot::First => &self.pair.first,
+            ComputeSlot::Second => &self.pair.second,
+        };
+        region
+            .completed_bytes()
+            .get(..self.target.1.checked_mul(self.target.2)?)
+    }
+
+    fn render(
+        &mut self,
+        scene: &crate::scene::Scene,
+        damage: Damage,
+        mut queue: impl FnMut(u32, ComputeJob) -> Option<FrameId>,
+    ) -> Option<FrameId> {
+        use td_gpu::frames::{Action, Failure, Flip, Poll};
+        self.repairs.record(damage);
+        if self.disabled {
+            return None;
+        }
+        if let Some(job) = self.late {
+            let poll = self.arena.poll_job(self.ctx, job);
+            match self.frames.poll(job, poll, true, |_| Err(Failure::Refused)) {
+                Action::Retired => self.late = None,
+                Action::Late => return None,
+                _ => {
+                    self.disable("late fence");
+                    return None;
+                }
+            }
+        }
+        if !scene.clip_allowed() {
+            return None;
+        }
+        let target = self.target;
+        let ctx = self.ctx;
+        let mut foreground = None;
+        let job = self.frames.submit(|slot| {
+            let (output, base) = match slot {
+                ComputeSlot::First => (&mut self.pair.first, sys::COMPUTE_FIRST),
+                ComputeSlot::Second => (&mut self.pair.second, sys::COMPUTE_SECOND),
+            };
+            let draw = |area| {
+                let (width, height, stride) = target;
+                let dst = td_gpu::Target {
+                    base,
+                    bytes: (height * stride) as u64,
+                    pitch: stride as u32,
+                    width: width as u16,
+                    height: height as u16,
+                };
+                let mut batch = crate::gpu::Batch::new(self.arena.bytes_mut(), dst);
+                foreground = scene.stage_clients(output.bytes_mut(), target, area, &mut |layer| {
+                    batch.stage(layer).is_some()
+                });
+                if foreground.is_none() {
+                    return Err(Failure::Refused);
+                }
+                let bytes = batch.encode().ok_or(Failure::Refused)?;
+                self.arena.submit_to(ctx, output, bytes)
+            };
+            self.repairs
+                .submit(slot, draw)
+                .unwrap_or(Err(Failure::Refused))
+        });
+        let job = match job {
+            Ok(job) => job,
+            Err(Action::Disabled) => {
+                self.disable("submission");
+                return None;
+            }
+            Err(_) => return None,
+        };
+        // Poll only our own private work. A late job can never flip, and
+        // neither its output nor the upload area is touched until retirement.
+        let start = Instant::now();
+        let mut queued = None;
+        loop {
+            let poll = self.arena.poll_job(self.ctx, job);
+            let missed = start.elapsed() >= Duration::from_millis(4);
+            let action = self.frames.poll(job, poll, missed, |slot| {
+                let output = match slot {
+                    ComputeSlot::First => &mut self.pair.first,
+                    ComputeSlot::Second => &mut self.pair.second,
+                };
+                scene.finish_clients(
+                    output.bytes_mut(),
+                    target,
+                    foreground.take().ok_or(Failure::Refused)?,
+                );
+                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                queued = queue(output.fb_id(), job);
+                queued.map(|_| Flip::Queued).ok_or(Failure::Uncertain)
+            });
+            match action {
+                Action::Wait if poll == Poll::Busy => {
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+                Action::Display(Flip::Queued) => return queued,
+                _ => {
+                    self.repairs.invalidate(job.slot());
+                    if action == Action::Late {
+                        self.late = Some(job);
+                    } else if action != Action::Cpu {
+                        self.disable("fence or flip");
+                    }
+                    return None;
+                }
+            }
         }
     }
 }
@@ -2255,6 +2521,7 @@ impl<C: ScanoutCrtc, M: ScanoutMemory> SwapChain<C, M> {
             .fill(0);
         let mut chain = SwapChain {
             crtc,
+            live: None,
             buffers: [
                 Slot {
                     memory: first,
@@ -2505,9 +2772,33 @@ fn refuses_the_plane(failure: sys::DrmFailure) -> bool {
 }
 
 impl<C: ScanoutCrtc + 'static, M: ScanoutMemory + 'static> OutputBackend for SwapChain<C, M> {
+    fn paint(&mut self, scene: &crate::scene::Scene, damage: Damage) -> Result<Submission, String> {
+        if let Some(id) = self.try_live(scene, damage)? {
+            return Ok(Submission::Queued(id));
+        }
+        self.paint_cpu(scene, if self.shown { damage } else { Damage::Whole })
+    }
+
+    fn paint_clipped(
+        &mut self,
+        scene: &crate::scene::Scene,
+        damage: &DamageRegion,
+    ) -> Result<Submission, String> {
+        if let Some(id) = self.try_live(scene, Damage::Region(*damage))? {
+            return Ok(Submission::Queued(id));
+        }
+        if !self.shown {
+            return self.paint_cpu(scene, Damage::Whole);
+        }
+        self.paint_clipped_cpu(scene, damage)
+    }
+
     fn poll_reset(&mut self, recovering: bool) -> Result<ResetState, String> {
         let state = self.crtc.poll_reset(recovering);
         if !matches!(state, Ok(ResetState::Clear)) {
+            if let Some(live) = self.live.as_mut() {
+                live.disable("reset");
+            }
             self.shown = false;
             self.force = true;
             for slot in &mut self.buffers {
@@ -2537,12 +2828,16 @@ impl<C: ScanoutCrtc + 'static, M: ScanoutMemory + 'static> OutputBackend for Swa
     /// one after it, and which of the two is not known until the completion
     /// says so. Nothing while the CRTC is dark.
     fn completed(&self) -> Option<FrameView<'_>> {
-        if !self.shown || self.dark || self.queued.is_some() {
+        if self.dark || self.queued.is_some() {
             return None;
         }
-        let front = self.buffers.get(self.front)?;
+        let pixels = if self.shown {
+            self.buffers.get(self.front)?.shadow.as_slice()
+        } else {
+            self.live.as_ref()?.completed()?
+        };
         Some(FrameView {
-            pixels: &front.shadow,
+            pixels,
             width: self.output.dimensions.width,
             height: self.output.dimensions.height,
             stride: self.stride,
@@ -2560,6 +2855,9 @@ impl<C: ScanoutCrtc + 'static, M: ScanoutMemory + 'static> OutputBackend for Swa
     /// whole copy, each made when that buffer is next written, and by
     /// flipping even when nothing changed.
     fn begin_frame(&mut self, damage: Damage) -> Result<FrameTarget<'_>, String> {
+        if let Some(live) = self.live.as_mut() {
+            live.repairs.invalidate_all();
+        }
         if matches!(damage, Damage::Whole) {
             self.force = true;
             for slot in &mut self.buffers {
@@ -2649,6 +2947,7 @@ impl<C: ScanoutCrtc + 'static, M: ScanoutMemory + 'static> OutputBackend for Swa
             self.force = false;
             self.front = target;
             self.shown = true;
+            self.cpu_visible();
             return Ok(Submission::Presented);
         }
         // A frame identical to the one on glass names no primary
@@ -2682,11 +2981,26 @@ impl<C: ScanoutCrtc + 'static, M: ScanoutMemory + 'static> OutputBackend for Swa
         Ok(true)
     }
 
+    fn replacing_primary(&self) -> bool {
+        self.queued
+            .is_some_and(|q| matches!(q.buffer, Primary::Replacing(_)))
+    }
+
     fn frame_presented(&mut self, frame: FrameId) -> Result<(), String> {
         let queued = self.queued_for(frame)?;
-        self.front = queued.buffer.cpu()?;
+        match queued.buffer {
+            Primary::Compute(_) | Primary::ComputeCursor(_) => {
+                let live = self.live.as_mut().ok_or("missing compute owner")?;
+                live.complete(queued.buffer, true)?;
+                self.shown = false;
+            }
+            _ => {
+                self.front = queued.buffer.cpu()?;
+                self.shown = self.buffers.get(self.front).is_some_and(|slot| !slot.stale);
+                self.cpu_visible();
+            }
+        }
         self.queued = None;
-        self.shown = self.buffers.get(self.front).is_some_and(|slot| !slot.stale);
         if let Some(images) = self.cursor.as_mut() {
             images.glass = queued.cursor;
         }
@@ -2699,6 +3013,48 @@ impl<C: ScanoutCrtc + 'static, M: ScanoutMemory + 'static> OutputBackend for Swa
     /// the caller to try again or give up on.
     fn recover_stalled_frame(&mut self, frame: FrameId) -> Result<(), String> {
         let queued = self.queued_for(frame)?;
+        if let Primary::Replacing(index) = queued.buffer {
+            return self.displace(index);
+        }
+        if matches!(
+            queued.buffer,
+            Primary::Compute(_) | Primary::ComputeCursor(_)
+        ) {
+            let live = self.live.as_ref().ok_or("missing compute recovery owner")?;
+            if live.disabled {
+                // A reset invalidated the queued output. Displace it with
+                // black, then require fresh pixels before acknowledging it.
+                let back = self
+                    .buffers
+                    .get_mut(self.front ^ 1)
+                    .ok_or("missing CPU replacement")?;
+                back.memory.bytes_mut().fill(0);
+                back.stale = true;
+                let index = self.front ^ 1;
+                self.queued = Some(Queued {
+                    buffer: Primary::Replacing(index),
+                    ..queued
+                });
+                return self.displace(index);
+            }
+            let slot = match queued.buffer {
+                Primary::Compute(job) => job.slot(),
+                Primary::ComputeCursor(slot) => slot,
+                _ => return Err("missing compute slot".into()),
+            };
+            let fb = live.pair.fb_id(slot);
+            let cursor = self.set_with_cursor(fb, queued.cursor)?;
+            self.live
+                .as_mut()
+                .ok_or("missing compute owner")?
+                .complete(queued.buffer, false)?;
+            self.shown = false;
+            self.queued = None;
+            if let Some(images) = self.cursor.as_mut() {
+                images.glass = cursor;
+            }
+            return Ok(());
+        }
         let buffer = queued.buffer.cpu()?;
         let fb_id = self.fb_id(buffer)?;
         self.shown = false;
@@ -2714,6 +3070,7 @@ impl<C: ScanoutCrtc + 'static, M: ScanoutMemory + 'static> OutputBackend for Swa
         self.queued = None;
         self.front = buffer;
         self.shown = valid;
+        self.cpu_visible();
         if let Some(images) = self.cursor.as_mut() {
             images.glass = cursor;
         }
@@ -2795,11 +3152,16 @@ impl<C: ScanoutCrtc + 'static, M: ScanoutMemory + 'static> OutputBackend for Swa
     /// only with nothing in flight and the CRTC lit, since a dark CRTC's
     /// plane shows what its wake commits. A refusal is `queue`'s.
     fn commit_cursor(&mut self) -> Option<FrameId> {
-        if self.queued.is_some() || self.dark || !self.shown {
+        if self.queued.is_some() || self.dark {
             return None;
         }
         self.cursor_change()?;
-        self.enqueue(None, Primary::Cpu(self.front)).ok()?
+        let buffer = if self.shown {
+            Primary::Cpu(self.front)
+        } else {
+            Primary::ComputeCursor(self.live.as_ref()?.frames.idle_front()?)
+        };
+        self.enqueue(None, buffer).ok()?
     }
 
     fn take_cursor_fault(&mut self) -> Option<CursorFault> {
@@ -2832,6 +3194,72 @@ impl<C: ScanoutCrtc + 'static, M: ScanoutMemory + 'static> OutputBackend for Swa
 }
 
 impl<C: ScanoutCrtc, M: ScanoutMemory> SwapChain<C, M> {
+    fn cpu_visible(&mut self) {
+        if let Some(live) = self.live.as_mut() {
+            live.frames.cpu_presented();
+        }
+    }
+
+    // A readback error can follow a successful modeset. Keep the same
+    // replacement immutable and the old cursor reserved across retries.
+    fn displace(&mut self, index: usize) -> Result<(), String> {
+        self.set_with_cursor(self.fb_id(index)?, CursorState::Hidden)?;
+        self.front = index;
+        self.shown = self.buffers.get(index).is_some_and(|slot| !slot.stale);
+        self.force = !self.shown;
+        self.cpu_visible();
+        self.queued = None;
+        if let Some(images) = self.cursor.as_mut() {
+            images.glass = CursorState::Hidden;
+        }
+        Ok(())
+    }
+
+    fn try_live(
+        &mut self,
+        scene: &crate::scene::Scene,
+        damage: Damage,
+    ) -> Result<Option<FrameId>, String> {
+        if self.dark || self.unfolded || self.queued.is_some() {
+            return Ok(None);
+        }
+        let Some(mut live) = self.live.take() else {
+            return Ok(None);
+        };
+        let mut uncertain = None;
+        let result = live.render(scene, damage, |fb, job| {
+            let cursor = self.cursor_change().unwrap_or_else(|| self.cursor_glass());
+            match self.enqueue(Some(fb), Primary::Compute(job)) {
+                Ok(frame) => frame,
+                Err(_) => {
+                    // Never recycle an ambiguous cookie or its GPU storage.
+                    uncertain = Some((self.next, cursor));
+                    self.next = self.next.next();
+                    self.shown = false;
+                    None
+                }
+            }
+        });
+        self.live = Some(live);
+        if let Some((frame, cursor)) = uncertain {
+            // Only a public scene could have submitted. Reserve its CPU
+            // replacement for immediate recovery, including a late event.
+            let OutputDimensions { width, height } = self.output.dimensions;
+            scene.render(&mut self.frame, width, height, self.stride);
+            for buffer in &mut self.buffers {
+                buffer.stale = true;
+            }
+            let index = self.copy_to_back()?;
+            self.queued = Some(Queued {
+                frame,
+                buffer: Primary::Replacing(index),
+                cursor,
+            });
+            return Ok(Some(frame));
+        }
+        Ok(result)
+    }
+
     /// Copy the rows the back buffer lacks from the frame, answering its
     /// index.
     fn copy_to_back(&mut self) -> Result<usize, String> {
@@ -3218,6 +3646,12 @@ pub fn open_kms(path: &Path) -> Result<(Kms, FlipEvents, String), String> {
         ),
         _ => OverlayProbe::None,
     };
+    if let Some(display) = chain.diagnostic_card() {
+        match Live::open(&display) {
+            Ok(live) => chain.live = live,
+            Err(error) => eprintln!("TD-GPU-LIVE setup failed {error}"),
+        }
+    }
     let described = format!(
         "{} fb={},{} modeset=ok atomic=1 primary={} cursor={cursor} cursor-plane={} overlay-test={overlay}",
         discovery.describe(),
@@ -3502,6 +3936,26 @@ pub(crate) mod testing {
         fn bytes_mut(&mut self) -> &mut [u8] {
             &mut self.view
         }
+        fn completed_bytes(&self) -> &[u8] {
+            &self.view
+        }
+        fn submit_to(
+            &self,
+            _ctx: u32,
+            output: &Self,
+            bytes: u32,
+        ) -> Result<u64, td_gpu::frames::Failure> {
+            assert_eq!(self.fb_id, 0);
+            assert!(bytes > 0 && bytes <= 4096 && bytes.is_multiple_of(256));
+            Ok(u64::from(output.fb_id))
+        }
+        fn poll_job(&self, ctx: u32, _job: super::ComputeJob) -> td_gpu::frames::Poll {
+            match ctx {
+                0 => td_gpu::frames::Poll::Signalled,
+                1 => td_gpu::frames::Poll::Busy,
+                _ => td_gpu::frames::Poll::Failed,
+            }
+        }
     }
 
     impl Registered for TestMemory {
@@ -3511,6 +3965,26 @@ pub(crate) mod testing {
     }
 
     pub type TestChain = SwapChain<RecordingCrtc, TestMemory>;
+
+    pub fn live_chain() -> (TestChain, Arc<Mutex<CrtcLog>>) {
+        let (mut chain, log) = chain_with_cursor(160, 160, 4);
+        let bytes = 160 * 160 * 4;
+        chain.live = Some(super::Live {
+            pair: super::ComputePair {
+                first: memory(61, bytes),
+                second: memory(62, bytes),
+            },
+            arena: memory(0, 8192 + 2 * bytes),
+            ctx: 0,
+            frames: td_gpu::frames::Frames::default(),
+            repairs: crate::gpu::Repairs::new(160, 160),
+            late: None,
+            target: (160, 160, 640),
+            started: false,
+            disabled: false,
+        });
+        (chain, log)
+    }
 
     /// `bytes` of `0xee`, registered as `fb_id`: a cursor image's buffer.
     pub fn memory(fb_id: u32, bytes: usize) -> TestMemory {
@@ -5182,6 +5656,110 @@ mod tests {
     /// Cursor requests are staged and committed: alone onto the front
     /// buffer when no frame is made, or with the next frame. Each image
     /// goes into a buffer the plane is not showing, and a move keeps it.
+    fn client_scene() -> crate::scene::Scene {
+        let mut scene = crate::scene::Scene::new();
+        let surface = crate::buffer::Surface::from_shm_pixels(
+            100,
+            100,
+            [1, 2, 3, 0].repeat(10_000),
+            crate::buffer::SHM_XRGB8888,
+        )
+        .unwrap();
+        scene
+            .commit(
+                crate::scene::SurfaceKey {
+                    client: 1,
+                    object: 1,
+                },
+                surface,
+            )
+            .unwrap();
+        scene
+    }
+
+    #[test]
+    fn live_recovery_and_cursor_motion_keep_the_signalled_primary() {
+        let (mut chain, log) = testing::live_chain();
+        let scene = client_scene();
+        let first = FIRST_FLIP;
+        assert_eq!(
+            chain.paint(&scene, Damage::Whole).unwrap(),
+            Submission::Queued(first)
+        );
+        assert!(matches!(chain.queued.unwrap().buffer, Primary::Compute(_)));
+        assert!(chain.completed().is_none());
+        chain.recover_stalled_frame(first).unwrap();
+        assert!(!chain.live.as_ref().unwrap().started);
+        assert!(chain.completed().is_some());
+        let image = cursor(&[1; 16], 2, false, (0, 0));
+        chain.show_cursor(image, (9, 8)).unwrap();
+        let motion = chain.commit_cursor().unwrap();
+        assert_eq!(
+            chain.queued.unwrap().buffer,
+            Primary::ComputeCursor(ComputeSlot::First)
+        );
+        chain.recover_stalled_frame(motion).unwrap();
+        assert!(matches!(
+            log.lock().unwrap().calls.last(),
+            Some(CrtcCall::Set { fb_id: 61, .. })
+        ));
+        let next = motion.next();
+        assert_eq!(
+            chain.paint(&scene, Damage::Whole).unwrap(),
+            Submission::Queued(next)
+        );
+        assert!(chain.frame_presented(motion).is_err());
+        chain.frame_presented(next).unwrap();
+        assert!(chain.live.as_ref().unwrap().started);
+        assert_eq!(
+            chain.live.as_ref().unwrap().frames.idle_front(),
+            Some(ComputeSlot::Second)
+        );
+        assert!(chain.sleep_display().unwrap());
+        assert!(chain.completed().is_none());
+        assert_eq!(
+            chain.paint(&scene, Damage::Whole).unwrap(),
+            Submission::Presented
+        );
+        assert!(chain.shown);
+        assert_eq!(chain.live.as_ref().unwrap().frames.idle_front(), None);
+    }
+
+    #[test]
+    fn live_late_work_falls_back_and_reset_pins_the_black_replacement() {
+        let (mut chain, log) = testing::live_chain();
+        let scene = client_scene();
+        chain.live.as_mut().unwrap().ctx = 1;
+        assert_eq!(
+            chain.paint(&scene, Damage::Whole).unwrap(),
+            Submission::Queued(FIRST_FLIP)
+        );
+        assert!(matches!(chain.queued.unwrap().buffer, Primary::Cpu(_)));
+        assert!(chain.live.as_ref().unwrap().late.is_some());
+        chain.frame_presented(FIRST_FLIP).unwrap();
+        chain.live.as_mut().unwrap().ctx = 0;
+        let id = FIRST_FLIP.next();
+        assert_eq!(
+            chain.paint(&scene, Damage::Whole).unwrap(),
+            Submission::Queued(id)
+        );
+        assert!(chain.live.as_ref().unwrap().late.is_none());
+        assert!(matches!(chain.queued.unwrap().buffer, Primary::Compute(_)));
+        log.lock().unwrap().reset = ResetState::Repaint;
+        assert_eq!(chain.poll_reset(false).unwrap(), ResetState::Repaint);
+        log.lock().unwrap().fail_next_set = true;
+        assert!(chain.recover_stalled_frame(id).is_err());
+        assert!(chain.replacing_primary());
+        assert!(chain.frame_presented(id).is_err());
+        assert!(chain.completed().is_none());
+        let back = chain.front ^ 1;
+        assert!(chain.buffer(back).iter().all(|&b| b == 0));
+        chain.recover_stalled_frame(id).unwrap();
+        assert_eq!(chain.front, back);
+        assert!(chain.completed().is_none());
+        assert!(chain.live.as_ref().unwrap().disabled);
+    }
+
     #[test]
     fn staged_cursor_changes_ride_the_next_commit() {
         let (mut chain, log) = testing::chain_with_cursor(100, 50, 4);

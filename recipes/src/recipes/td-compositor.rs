@@ -552,6 +552,32 @@ pub fn recipe() -> Recipe {
             "{src}",
             rustc,
             &[
+                "--edition",
+                "2021",
+                "--crate-type",
+                "rlib",
+                "--crate-name",
+                "td_gpu",
+                "--target",
+                "x86_64-unknown-linux-gnu",
+                "-C",
+                "opt-level=s",
+                "-C",
+                "target-feature=+crt-static",
+                "-C",
+                "relocation-model=static",
+                "-o",
+                "{src}/libtd_gpu.rlib",
+                "{src}/td-gpu/src/lib.rs",
+            ],
+        )
+        .env("SOURCE_DATE_EPOCH", "1"),
+        target_rustc(
+            "{src}",
+            rustc,
+            &[
+                "--extern",
+                "td_gpu={src}/libtd_gpu.rlib",
                 "--extern",
                 "td_backlight={src}/libtd_backlight.rlib",
                 "--extern",
@@ -577,30 +603,6 @@ pub fn recipe() -> Recipe {
                 "-o",
                 "{out}/bin/td-compositor",
                 "{src}/main.rs",
-            ],
-        )
-        .env("SOURCE_DATE_EPOCH", "1"),
-        target_rustc(
-            "{src}",
-            rustc,
-            &[
-                "--edition",
-                "2021",
-                "--crate-type",
-                "rlib",
-                "--crate-name",
-                "td_gpu",
-                "--target",
-                "x86_64-unknown-linux-gnu",
-                "-C",
-                "opt-level=s",
-                "-C",
-                "target-feature=+crt-static",
-                "-C",
-                "relocation-model=static",
-                "-o",
-                "{src}/libtd_gpu.rlib",
-                "{src}/td-gpu/src/lib.rs",
             ],
         )
         .env("SOURCE_DATE_EPOCH", "1"),
@@ -987,7 +989,7 @@ mod tests {
                     let gpu = argv
                         .windows(2)
                         .any(|pair| pair == ["--extern", "td_gpu={src}/libtd_gpu.rlib"]);
-                    assert_eq!(gpu, argv.iter().any(|arg| arg == "--test"));
+                    assert!(gpu);
                     if gpu {
                         assert!(index > library);
                         linked += 1;
@@ -995,7 +997,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(linked, 1);
+        assert_eq!(linked, 2);
         let path = "{out}/bin/td-gpu-selftest";
         for (name, body) in GPU {
             if name.ends_with("/main.rs") || name.ends_with("/lib.rs") {

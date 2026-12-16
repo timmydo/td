@@ -2,7 +2,7 @@
 name = "td-compositor"
 version = "0.1.0"
 edition = "2021"
-description = "Software-rendered minimal Wayland compositor for td"
+description = "Wayland compositor for td"
 license = "MIT"
 
 # How builder/src/affected.rs gates this crate; absent keys take the defaults.
@@ -25,14 +25,12 @@ target-recipe = []
 
 [dependencies]
 td-backlight = { path = "../td-backlight" }
+td-gpu = { path = "../td-gpu" }
 td-pulse = { path = "../td-pulse" }
 # The heap facade the mounted td-util DEFLATE encoder, td-png PNG encoder,
 # td-font sfnt reader, td-coverage rasterizer, atlas, face, Unifont reader, wire codec and (in tests) td-inflate
 # inflater name their types through.
 td-std = { path = "../td-std" }
-
-[dev-dependencies]
-td-gpu = { path = "../td-gpu" }
 
 [workspace]
 

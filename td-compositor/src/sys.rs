@@ -196,6 +196,11 @@ const DRM_IOCTL_GET_CAP: usize = 0xc010_640c;
 const DRM_IOCTL_AMDGPU_CTX: usize = 0xc010_6442;
 const DRM_IOCTL_AMDGPU_GEM_CREATE: usize = 0xc020_6440;
 const DRM_IOCTL_GEM_CLOSE: usize = 0x4008_6409;
+const DRM_IOCTL_AMDGPU_INFO: usize = 0x4020_6445;
+const DRM_IOCTL_AMDGPU_GEM_MMAP: usize = 0xc008_6441;
+const DRM_IOCTL_AMDGPU_GEM_VA: usize = 0x4040_6448;
+const DRM_IOCTL_AMDGPU_CS: usize = 0xc018_6444;
+const DRM_IOCTL_AMDGPU_WAIT_CS: usize = 0xc020_6449;
 
 /// `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` (0xc008_6202, 8-byte
 /// `dma_buf_export_sync_file`): the fences a client's dmabuf carries when
@@ -496,7 +501,7 @@ pub fn sealed_table(contents: &[u8]) -> Result<File, String> {
 ///
 /// Evdev failures propagate to their caller, including interrupted
 /// clock selection. Most DRM operations use a bounded retry loop.
-/// Diagnostic GEM handle creation and close each issue once.
+/// Compute handle creation, close and command submission each issue once.
 fn ioctl_checked(
     fd: RawFd,
     request: usize,
@@ -533,6 +538,11 @@ fn ioctl_checked(
             | DRM_IOCTL_AMDGPU_CTX
             | DRM_IOCTL_AMDGPU_GEM_CREATE
             | DRM_IOCTL_GEM_CLOSE
+            | DRM_IOCTL_AMDGPU_INFO
+            | DRM_IOCTL_AMDGPU_GEM_MMAP
+            | DRM_IOCTL_AMDGPU_GEM_VA
+            | DRM_IOCTL_AMDGPU_CS
+            | DRM_IOCTL_AMDGPU_WAIT_CS
             | DMA_BUF_IOCTL_EXPORT_SYNC_FILE
     ) {
         return Err(format!(
@@ -1160,7 +1170,7 @@ pub struct DrmDumbBuffer {
     pub size: u64,
 }
 
-/// One mapping of one dumb buffer, owned as a value.
+/// One mapping of one private dumb or amdgpu GEM buffer.
 ///
 /// NOT `Clone` and not `Copy`. `Copy` the compiler refuses on its own for a
 /// type with `Drop`; `Clone` it would accept, because `*mut u8` is `Copy` and a
@@ -1193,10 +1203,17 @@ pub struct MappedRegion {
 }
 
 impl MappedRegion {
+    #[allow(unsafe_code)]
+    pub fn bytes(&self) -> &[u8] {
+        // SAFETY: the guard owns this entire mapping. Only completed
+        // scanout is borrowed, and the borrow prevents resubmission.
+        unsafe { core::slice::from_raw_parts(self.address, self.length) }
+    }
+
     /// The pixels, borrowed for no longer than the mapping that holds them.
     #[allow(unsafe_code)]
     pub fn bytes_mut(&mut self) -> &mut [u8] {
-        // SAFETY: `drm_map_dumb` is the sole constructor and returns only after
+        // SAFETY: `map_owned` is the sole constructor and returns only after
         // `mmap` answered a live mapping of exactly `length` bytes at
         // `address`. `Drop` is the only unmap and cannot have run while this
         // `&mut self` exists, and the returned borrow cannot outlive it.
@@ -1213,9 +1230,9 @@ impl Drop for MappedRegion {
 
 // SAFETY: the region is the sole owner of one process-wide mapping; nothing
 // about it is tied to the thread that created it. Its bytes are reached only
-// through `bytes_mut(&mut self)`, so moving the owner between threads moves
+// through borrows of the guard, so moving the owner between threads moves
 // the only way in, and `munmap` from any thread unmaps the same pair. Not
-// `Sync`: a shared reference lends nothing, and none is needed.
+// `Sync`: no shared access across threads is needed.
 #[allow(unsafe_code)]
 unsafe impl Send for MappedRegion {}
 
@@ -1263,9 +1280,6 @@ pub fn drm_create_dumb(
 
 /// Map one dumb buffer this crate created, at the offset the kernel reports.
 ///
-/// The ONE construction site for `MappedRegion`, which is what makes the length
-/// in that type the length of its mapping: both come from here, and there is no
-/// second path on which they could disagree.
 pub fn drm_map_dumb(card: &impl AsRawFd, buffer: &DrmDumbBuffer) -> Result<MappedRegion, String> {
     let length = mappable_length(buffer.size)?;
     let fd = card.as_raw_fd();
@@ -1285,8 +1299,11 @@ pub fn drm_map_dumb(card: &impl AsRawFd, buffer: &DrmDumbBuffer) -> Result<Mappe
     )?;
     let offset = usize::try_from(request.offset).map_err(|_| {
         "DRM_IOCTL_MODE_MAP_DUMB: the kernel reported an offset outside this address space"
-            .to_string()
     })?;
+    map_owned(fd, offset, length)
+}
+
+fn map_owned(fd: RawFd, offset: usize, length: usize) -> Result<MappedRegion, String> {
     let address = errno_result(
         syscall6(
             SYS_MMAP,
@@ -2434,7 +2451,7 @@ pub fn drm_cursor_cap(card: &impl AsRawFd, cap: CursorCap) -> Result<u64, DrmFai
     Ok(request.value)
 }
 
-/// The CPU compositor holds one idle context until the card closes.
+/// One idle reset monitor and, on validated GPUs, a separate compute context.
 #[derive(Clone, Copy)]
 pub enum AmdgpuCtx {
     Allocate,
@@ -2513,6 +2530,160 @@ pub fn drm_gem_close(card: &impl AsRawFd, handle: u32) {
         request.as_mut_ptr() as usize,
         "GEM_CLOSE",
     );
+}
+
+// Only the compositor's private GEM handles enter the live compute queue.
+// Keep mutations single-shot. Never replay a submission after an error.
+fn compute_ioctl<const N: usize>(
+    card: &impl AsRawFd,
+    request: usize,
+    mut words: [u64; N],
+    op: &'static str,
+) -> Result<u64, DrmFailure> {
+    let refused = DrmFailure::Refused { operation: op };
+    if (request >> 16) & 0x3fff != std::mem::size_of_val(&words) {
+        return Err(refused);
+    }
+    let rc = ioctl_checked(card.as_raw_fd(), request, words.as_mut_ptr() as usize, op)
+        .map_err(|_| refused)?;
+    if rc != 0 {
+        return Err(DrmFailure::Errno {
+            operation: op,
+            errno: i32::try_from(rc.saturating_neg()).unwrap_or(i32::MAX),
+        });
+    }
+    words.first().copied().ok_or(refused)
+}
+
+fn compute_supported(info: [u32; 10]) -> bool {
+    let [_, _, _, _, start, size, rings, ip, _, _] = info;
+    rings & 1 != 0
+        && start != 0
+        && size != 0
+        && 256u32.is_multiple_of(start)
+        && 256u32.is_multiple_of(size)
+        && td_gpu::Chip::from_gc(ip >> 16, (ip >> 8) & 255, ip & 255) == Some(td_gpu::Chip::Gfx1103)
+}
+
+pub fn drm_compute_supported(card: &impl AsRawFd) -> bool {
+    let mut info = [0u32; 10];
+    compute_ioctl(
+        card,
+        DRM_IOCTL_AMDGPU_INFO,
+        [info.as_mut_ptr() as u64, (2u64 << 32) | 40, 1, 0],
+        "AMDGPU_INFO",
+    )
+    .is_ok()
+        && compute_supported(info)
+}
+
+pub fn drm_map_compute(
+    card: &impl AsRawFd,
+    handle: u32,
+    size: u64,
+) -> Result<MappedRegion, String> {
+    let length = mappable_length(size)?;
+    let offset = compute_ioctl(
+        card,
+        DRM_IOCTL_AMDGPU_GEM_MMAP,
+        [u64::from(handle)],
+        "AMDGPU_GEM_MMAP",
+    )
+    .map_err(|err| err.to_string())?;
+    if offset == 0 || !offset.is_multiple_of(4096) {
+        return Err("invalid GEM offset".into());
+    }
+    map_owned(card.as_raw_fd(), offset as usize, length)
+}
+
+// Disjoint from the helper's 4 GiB diagnostic range on the same DRM file.
+pub const COMPUTE_CODE: u64 = crate::gpu::COMPUTE_CODE;
+pub const COMPUTE_IB: u64 = COMPUTE_CODE + 4096;
+pub const COMPUTE_INPUT: u64 = COMPUTE_IB + 4096;
+pub const COMPUTE_FIRST: u64 = COMPUTE_CODE + (64 << 20);
+pub const COMPUTE_SECOND: u64 = COMPUTE_CODE + (96 << 20);
+
+pub fn drm_compute_bind(
+    card: &impl AsRawFd,
+    handle: u32,
+    base: u64,
+    bytes: u64,
+) -> Result<(), DrmFailure> {
+    let invalid = DrmFailure::Refused {
+        operation: "AMDGPU_GEM_VA",
+    };
+    if bytes == 0 || !bytes.is_multiple_of(4096) {
+        return Err(invalid);
+    }
+    let (offset, flags) = match base {
+        COMPUTE_CODE if bytes == 8192 => (0, 2 | 8),
+        COMPUTE_INPUT if bytes <= 32 << 20 => (8192, 2),
+        COMPUTE_FIRST | COMPUTE_SECOND if bytes <= 16 << 20 => (0, 2 | 4),
+        _ => return Err(invalid),
+    };
+    compute_ioctl(
+        card,
+        DRM_IOCTL_AMDGPU_GEM_VA,
+        [
+            u64::from(handle),
+            1 | (flags << 32),
+            base,
+            offset,
+            bytes,
+            0,
+            0,
+            0,
+        ],
+        "AMDGPU_GEM_VA",
+    )?;
+    Ok(())
+}
+
+pub fn drm_compute_submit(
+    card: &impl AsRawFd,
+    ctx: u32,
+    input: u32,
+    output: u32,
+    bytes: u32,
+) -> Result<u64, DrmFailure> {
+    let invalid = DrmFailure::Refused {
+        operation: "AMDGPU_CS",
+    };
+    if bytes == 0 || bytes > 4096 || !bytes.is_multiple_of(256) || input == output {
+        return Err(invalid);
+    }
+    let entries = [u64::from(input), u64::from(output)];
+    let list = [0, (8u64 << 32) | 2, entries.as_ptr() as u64];
+    let ib = [1u64 << 38, COMPUTE_IB, (1u64 << 32) | u64::from(bytes), 0];
+    let handles = [(6u64 << 32) | 6, list.as_ptr() as u64];
+    let commands = [(8u64 << 32) | 1, ib.as_ptr() as u64];
+    let chunks = [handles.as_ptr() as u64, commands.as_ptr() as u64];
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    let seq = compute_ioctl(
+        card,
+        DRM_IOCTL_AMDGPU_CS,
+        [u64::from(ctx), 2, chunks.as_ptr() as u64],
+        "AMDGPU_CS",
+    )?;
+    if matches!(seq, 0 | u64::MAX) {
+        return Err(invalid);
+    }
+    Ok(seq)
+}
+
+pub fn drm_compute_done(card: &impl AsRawFd, ctx: u32, seq: u64) -> Result<bool, DrmFailure> {
+    match compute_ioctl(
+        card,
+        DRM_IOCTL_AMDGPU_WAIT_CS,
+        [seq, 0, 1, u64::from(ctx) << 32],
+        "AMDGPU_WAIT_CS",
+    )? {
+        0 => Ok(true),
+        1 => Ok(false),
+        _ => Err(DrmFailure::Refused {
+            operation: "AMDGPU_WAIT_CS",
+        }),
+    }
 }
 
 pub fn write_peer_disconnected(error: &io::Error) -> bool {
@@ -2904,6 +3075,11 @@ mod tests {
             DRM_IOCTL_AMDGPU_CTX,
             DRM_IOCTL_AMDGPU_GEM_CREATE,
             DRM_IOCTL_GEM_CLOSE,
+            DRM_IOCTL_AMDGPU_INFO,
+            DRM_IOCTL_AMDGPU_GEM_MMAP,
+            DRM_IOCTL_AMDGPU_GEM_VA,
+            DRM_IOCTL_AMDGPU_CS,
+            DRM_IOCTL_AMDGPU_WAIT_CS,
         ] {
             let error = drm_ioctl(-1, request, 0, "pinned").unwrap_err();
             assert!(error.contains("invalid descriptor -1"), "{error}");
@@ -3021,6 +3197,11 @@ mod tests {
             (DRM_IOCTL_AMDGPU_CTX, std::mem::size_of::<DrmAmdgpuCtx>()),
             (DRM_IOCTL_AMDGPU_GEM_CREATE, std::mem::size_of::<[u64; 4]>()),
             (DRM_IOCTL_GEM_CLOSE, std::mem::size_of::<[u32; 2]>()),
+            (DRM_IOCTL_AMDGPU_INFO, std::mem::size_of::<[u64; 4]>()),
+            (DRM_IOCTL_AMDGPU_GEM_MMAP, std::mem::size_of::<[u64; 1]>()),
+            (DRM_IOCTL_AMDGPU_GEM_VA, std::mem::size_of::<[u64; 8]>()),
+            (DRM_IOCTL_AMDGPU_CS, std::mem::size_of::<[u64; 3]>()),
+            (DRM_IOCTL_AMDGPU_WAIT_CS, std::mem::size_of::<[u64; 4]>()),
         ] {
             assert_eq!(argument_size(request), size, "{request:#x}");
         }
@@ -3075,6 +3256,40 @@ mod tests {
         assert_eq!(std::mem::size_of::<DrmModeDestroyBlob>(), 4);
         // `GET_CAP`: two `__u64`.
         assert_eq!(std::mem::size_of::<DrmGetCap>(), 16);
+    }
+
+    #[test]
+    fn live_compute_requires_the_validated_ip_ring_and_alignment() {
+        let info = |ip, rings, start, size| [0, 0, 0, 0, start, size, rings, ip, 0, 0];
+        assert!(compute_supported(info(0x0b0001, 1, 256, 32)));
+        assert!(!compute_supported(info(0x0b0501, 1, 256, 32)));
+        assert!(!compute_supported(info(0x0b0000, 1, 256, 32)));
+        assert!(!compute_supported(info(0x0b0001, 2, 256, 32)));
+        assert!(!compute_supported(info(0x0b0001, 1, 0, 32)));
+        assert!(!compute_supported(info(0x0b0001, 1, 256, 512)));
+        let null = File::open("/dev/null").unwrap();
+        assert!(!drm_compute_supported(&null));
+        for bytes in [0, 255, 257, 4352] {
+            assert!(matches!(
+                drm_compute_submit(&null, 1, 2, 3, bytes),
+                Err(DrmFailure::Refused { .. })
+            ));
+        }
+        for (base, size) in [
+            (COMPUTE_IB, 4096),
+            (COMPUTE_CODE, 4096),
+            (COMPUTE_FIRST, 32 << 20),
+            (COMPUTE_INPUT, 33 << 20),
+        ] {
+            assert!(matches!(
+                drm_compute_bind(&null, 1, base, size),
+                Err(DrmFailure::Refused { .. })
+            ));
+        }
+        assert!(matches!(
+            compute_ioctl(&null, DRM_IOCTL_AMDGPU_CS, [0; 2], "bad size"),
+            Err(DrmFailure::Refused { .. })
+        ));
     }
 
     #[test]
