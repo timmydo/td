@@ -1,19 +1,17 @@
 # td-js
 
-**Status: normative design; of it, the lexer ("Lexer"), the parser
-for the core subset ("Parser"), the values, heap and collector
-("Values and the heap", "Collection", "Strings"), and the compiler,
-validator and interpreter for the core subset ("Compiler",
-"Interpreter", "Bounded work", "The host") and the core built-ins
-("Built-ins"), classes, generators, promises, async functions,
-async generators, async iteration, BigInt, regular expressions and the test262 runner ("Testing") are
-built, each passage saying what is still to come.**
-Every other passage states the target contract of td's own JavaScript
-engine and the web bindings td-web runs it through; "Stages" gives the
-order the parts land in and how large each is. A document that cites a
-passage here marks it "To come" until the stage that builds it lands,
-and each stage's landing amends this design where building it taught
-otherwise.
+**Status.** The engine runs scripts and module graphs. The browser
+integration is opt-in with `td-web --script`. The shipped application
+runs with script off. This document describes the target design.
+"Process model", under "Staging", describes what a page can run now.
+td-js-web/DESIGN.md owns the binding surface and td-web/DESIGN.md
+§10, "Page scripts", owns browser admission and scheduling.
+
+The interpreter includes classes, generators, async iteration, promises
+and modules with top-level await. The library includes Date, RegExp,
+BigInt, typed arrays, DataView, weak references and finalizers. See
+"Testing" and the pinned test262 expectations for compatibility
+limits. "Stages" describes the longer plan.
 
 td-js is an interpreter for the scripted web, written by td in safe
 Rust, so that td-web (td-web/DESIGN.md) can run a page's script without
@@ -1820,15 +1818,46 @@ the shipped td-web runs no script. Turning script on by default is the
 per-site processes' landing, and requires it.
 
 The developer-only integration (td-web/DESIGN.md, "Page scripts")
-runs the script queue, pointer clicks, timers and Fetch replies with
-a provisional two-second deadline each. Until the slow-task UI and
+runs the script queue, pointer clicks, public key presses and edits,
+timer tasks and Fetch replies with a provisional two-second deadline
+each. Sessions use 50,000 fuel per slice. Until the slow-task UI and
 full scheduler land, the host stops the whole session on deadline or
 cancellation. It uses UTC and disables string compilation. Scripted
-pages load only same-origin HTTPS classic sources gathered before
-code runs and the restricted Fetch requests described below. Kept pages freeze
-immediately while parked, pending the measured background throttle.
-The browser declines every policy before running code pending CSP
-support.
+pages run inline classics, admitted same-origin HTTPS classic sources
+gathered before code runs and self-contained inline modules. Module
+dependencies and dynamic imports need a host loader that the browser
+does not supply. Browser Fetch admits same-origin public HTTPS GET.
+Kept pages freeze immediately while parked, pending the measured
+background throttle. The browser declines CSP before running code.
+
+After a task and its microtasks, a session can skip publication for
+edits confined to detached nodes (td-js-web/DESIGN.md, "Publication").
+Published changes still copy the tree and run a full style and layout
+pass. Synchronous geometry queries, incremental layout and site
+isolation remain ahead.
+
+### Measuring the process boundary
+
+Run the ignored `td-page` test `pipeline::tests::measure_pages` in
+release mode with `TD_WEB_CORPUS` set to `td-web/tests/fixtures`.
+This measures static markup with cell metrics. It counts calls to
+the paint sink on a 1920 by 1200 pane. It does not run the scripts.
+
+| Input | Draws | In-memory draw bytes |
+| --- | ---: | ---: |
+| Reading queue | 101 | 6,464 |
+| Study cards | 84 | 5,376 |
+| 2 MiB of paragraphs | 593 | 37,952 |
+| 5,000 universal rules and 5,000 paragraphs | 149 | 9,536 |
+
+The last case fell back to the user-agent sheet. The paragraph case
+held 79.1 MiB in its page budget when first laid. At 64 bytes per
+`td_draw::Draw` on x86-64, retaining a maximum paint of 262,144
+draws would cost 16 MiB. A full four-byte pixel surface for that
+pane takes 9,216,000 bytes. Neither figure measures wire traffic.
+The paint sink streams commands today. A process comparison also
+needs font and image transfers, partial damage, scrolling, hit tests
+and the cost of validating what the window accepts.
 
 ## Security contract
 
