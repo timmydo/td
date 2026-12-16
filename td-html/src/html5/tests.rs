@@ -39,6 +39,7 @@ fn tag(name: &str, attrs: &[(&str, &str)], end: bool, close: bool) -> Token {
         name: owned(name),
         attributes,
         end,
+        duplicate_attributes: false,
         self_closing: close,
     })
 }
@@ -47,6 +48,10 @@ fn tag(name: &str, attrs: &[(&str, &str)], end: bool, close: bool) -> Token {
 // "Tokenization": data/tag open, attribute states, comment states.
 #[test]
 fn html5lib_data_tag_and_comment_examples() {
+    let mut duplicate = tag("h", &[("a", "b")], false, false);
+    if let Token::Tag(t) = &mut duplicate {
+        t.duplicate_attributes = true;
+    }
     let cases = vec![
         ("<h>", vec![tag("h", &[], false, false)]),
         ("</>", vec![]),
@@ -54,13 +59,14 @@ fn html5lib_data_tag_and_comment_examples() {
         ("<h a='b'>", vec![tag("h", &[("a", "b")], false, false)]),
         ("<h a=b>", vec![tag("h", &[("a", "b")], false, false)]),
         (
-            "<h></h a='b'>",
-            vec![tag("h", &[], false, false), tag("h", &[], true, false)],
+            "<h></h a='b'></h a='b' A='c'>",
+            vec![
+                tag("h", &[], false, false),
+                tag("h", &[], true, false),
+                tag("h", &[], true, false),
+            ],
         ),
-        (
-            "<H A='b' a='d'>",
-            vec![tag("h", &[("a", "b")], false, false)],
-        ),
+        ("<H A='b' a='d'>", vec![duplicate]),
         (
             "<h a='b'c='d'>",
             vec![tag("h", &[("a", "b"), ("c", "d")], false, false)],

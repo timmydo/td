@@ -847,3 +847,96 @@ fn a_clone_costs_its_attributes_and_their_bytes() {
         );
     }
 }
+
+// CSP3 "Is element nonceable?" uses the tokenizer's duplicate bit
+// even though the tree keeps only the first attribute with a name.
+#[test]
+fn script_nonce_requires_a_clean_html_script_start_tag() {
+    let doc = parse(
+        r#"<script nonce='one' NONCE='two'></script>
+        <body><script nonce='v' x=1 X=2></script>
+        <script nonce='ok&#43;1'></script>
+        <script nonce='v' data-x='before&lt;ScRIpTafter'></script>
+        <script nonce='v' before<STYLEafter></script>
+        <script nonce='v' x='&#60;Style'></script>
+        <script nonce='v' <script></script>
+        <script nonce></script><script></script>
+        <script nonce='before&lt;sCRipt'></script>
+        <script nonce=' raw ' x='&lt;scrip'></script>
+        <svg><script nonce='svg'></script></svg>
+        <p nonce='para'></p>"#,
+    )
+    .unwrap();
+    let check = |tree: &Document| {
+        let mut elements = tree
+            .nodes()
+            .filter_map(|(_, n)| n.element())
+            .filter(|e| e.name == "script" || e.name == "p");
+        let first = elements.next().unwrap();
+        let second = elements.next().unwrap();
+        assert_eq!(first.attribute("nonce"), Some("one"));
+        assert_eq!(second.attribute("x"), Some("1"));
+        assert_eq!(first.script_nonce(), None);
+        assert_eq!(second.script_nonce(), None);
+        assert!(elements.map(Element::script_nonce).eq([
+            Some("ok+1"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(" raw "),
+            None,
+            None,
+        ]));
+    };
+    check(&doc);
+    let live = mutable::MutableDocument::new(doc, ParseLimits::default()).unwrap();
+    check(
+        &live
+            .snapshot(&td_alloc::Budget::new(1 << 20).unwrap())
+            .unwrap(),
+    );
+}
+
+// HTML "Nonce attributes": hide values before exposing the page and
+// preserve the presence of the attribute, including template contents.
+#[test]
+fn hide_nonce_values_across_html_svg_and_detached_contents() {
+    let mut doc = parse(
+        r#"<html nonce='html'><head><script NONCE='code'></script>
+        <style nonce='style'></style><template><p nonce='detached'></p></template>
+        <body nonce='body'><svg nonce='svg'><g nonce='g'/></svg>
+        <math nonce='math'></math><div data-nonce='visible'></div>"#,
+    )
+    .unwrap();
+    let charged = doc.charged_bytes();
+    let work = doc.work();
+    let retained = doc.budget().used();
+    doc.hide_nonces();
+    doc.hide_nonces();
+    assert_eq!(doc.charged_bytes(), charged);
+    assert_eq!(doc.work(), work);
+    assert_eq!(doc.budget().used(), retained);
+    let mut hidden = 0;
+    let mut visible = 0;
+    for e in doc.nodes().filter_map(|(_, n)| n.element()) {
+        assert_eq!(e.script_nonce(), None);
+        if let Some(value) = e.attribute("nonce") {
+            if e.namespace == Namespace::MathMl {
+                assert_eq!(value, "math");
+                visible += 1;
+            } else {
+                assert_eq!(value, "");
+                hidden += 1;
+            }
+        }
+        if let Some(value) = e.attribute("data-nonce") {
+            assert_eq!(value, "visible");
+            visible += 1;
+        }
+    }
+    assert_eq!((hidden, visible), (7, 2));
+}

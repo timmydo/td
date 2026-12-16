@@ -786,6 +786,7 @@ impl Builder<'_> {
             name,
             attributes,
             end: t.end,
+            duplicate_attributes: t.duplicate_attributes,
             self_closing: t.self_closing,
         })
     }

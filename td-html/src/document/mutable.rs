@@ -275,6 +275,7 @@ fn copy_kind(kind: &NodeKind, memory: &Budget) -> Result<NodeKind, BudgetError> 
                 attributes,
                 template_contents: e.template_contents,
                 html_integration: e.html_integration,
+                duplicate_attributes: e.duplicate_attributes,
             })
         }
         NodeKind::Text(s) => NodeKind::Text(BudgetString::copy(memory, s)?),
@@ -503,6 +504,7 @@ impl MutableDocument {
             namespace,
             attributes: BudgetVec::new(budget)?,
             template_contents: None,
+            duplicate_attributes: false,
             html_integration: namespace == Namespace::Svg
                 && matches!(name, "foreignObject" | "desc" | "title"),
         };

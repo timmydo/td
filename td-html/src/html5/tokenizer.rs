@@ -10,6 +10,8 @@ pub struct Attribute {
 pub struct Tag {
     pub name: BudgetString,
     pub attributes: BudgetVec<Attribute>,
+    /// On start tags, the tokenizer discarded a duplicate attribute.
+    pub duplicate_attributes: bool,
     pub self_closing: bool,
     pub end: bool,
 }
@@ -557,11 +559,13 @@ impl<'a> Tokenizer<'a> {
             None => Tag {
                 name: BudgetString::new(&self.budget.memory)?,
                 attributes: BudgetVec::new(&self.budget.memory)?,
+                duplicate_attributes: false,
                 self_closing: false,
                 end,
             },
         };
         tag.end = end;
+        tag.duplicate_attributes = false;
         tag.self_closing = false;
         while let Some(c) = self.peek() {
             if self.ascii_run(&mut tag.name, true, None)? {
@@ -641,6 +645,7 @@ impl<'a> Tokenizer<'a> {
                         }
                     }
                     if duplicate {
+                        tag.duplicate_attributes = true;
                         self.error();
                     }
                     while self.peek().is_some_and(ws) {
@@ -704,6 +709,7 @@ impl<'a> Tokenizer<'a> {
                 self.error();
             }
             tag.attributes.clear();
+            tag.duplicate_attributes = false;
             tag.self_closing = false;
         } else {
             self.last_start.clear();

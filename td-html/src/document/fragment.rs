@@ -141,6 +141,7 @@ impl MutableDocument {
             attributes: BudgetVec::new(budget)?,
             template_contents: None,
             html_integration: e.html_integration,
+            duplicate_attributes: e.duplicate_attributes,
         };
         let form = self.form_ancestor(context, fuel)?;
         // The parse spends at most the fuel left, and charges it all.

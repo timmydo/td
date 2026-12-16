@@ -327,9 +327,9 @@ or XML well-formedness check. Unknown HTML elements remain elements.
 `Result<Document, ParseError>`; `parse_with_options` is `parse_spent`
 (below) with `ParseOptions`, the scripting flag. A refusal returns no
 partial tree. Nodes are arena-indexed by opaque `NodeId`; no Rc or
-recursive node ownership escapes parsing, and a `Document` has no
-mutation API: a mutable document edits one under its own type
-("Mutable document", below).
+recursive node ownership escapes parsing. The only write on Document
+is nonce hiding before exposure. A mutable document edits a tree under
+its own type ("Mutable document", below).
 `Document::node` validates an id, its generation included, and returns
 an immutable node. IDs are local to their document, not global identity.
 The document owns all names, attributes and text and does not borrow the
@@ -376,6 +376,22 @@ identifiers and force-quirks; the document reports its quirks mode.
 Nodes expose parent, first/last child and previous/next sibling ids;
 children are iterated without copying a vector. Invalid ids return None.
 Text nodes coalesce with the adjacent text at the insertion location.
+
+The tokenizer remembers whether it discarded any duplicate attribute
+on a start tag. The element keeps this bit through repair and snapshots.
+`Element::script_nonce` implements the HTML script check from CSP3,
+"Is element nonceable?". It returns a nonempty nonce only on an HTML
+script without duplicate attributes or an ASCII case-insensitive
+`<script` or `<style` substring in any attribute name or decoded
+value. The caller checks the nonce against its policy and separately
+decides which scripts to admit.
+
+After these checks and before exposing a tree to page code, the caller
+can use `Document::hide_nonces`. It clears unqualified nonce attribute
+values on every HTML and SVG element, including in detached template
+contents. The attribute stays present. The pass visits each arena
+slot and attribute at most once, allocates nothing and keeps existing
+string capacities and charges. Neither operation runs during parsing.
 
 `html5::Tokenizer` is an incremental token iterator over a bounded `&str`,
 with explicit text-mode and foreign-CDATA controls for the tree builder.

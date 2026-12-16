@@ -89,8 +89,34 @@ pub struct Element {
     pub attributes: BudgetVec<Attribute>,
     pub template_contents: Option<NodeId>,
     html_integration: bool,
+    duplicate_attributes: bool,
 }
 impl Element {
+    /// CSP3 "Is element nonceable?" for an HTML script. Read before
+    /// hiding nonces. The caller still checks the policy and script type.
+    pub fn script_nonce(&self) -> Option<&str> {
+        if self.namespace != Namespace::Html || self.name != "script" || self.duplicate_attributes {
+            return None;
+        }
+        let nonce = self.attribute("nonce").filter(|s| !s.is_empty())?;
+        let suspicious = |s: &str| {
+            s.contains('<')
+                && [b"<script".as_slice(), b"<style"].iter().any(|needle| {
+                    s.as_bytes()
+                        .windows(needle.len())
+                        .any(|part| part.eq_ignore_ascii_case(needle))
+                })
+        };
+        if self
+            .attributes
+            .iter()
+            .any(|a| suspicious(&a.name) || suspicious(&a.value))
+        {
+            return None;
+        }
+        Some(nonce)
+    }
+
     pub fn attribute(&self, name: &str) -> Option<&str> {
         self.attributes
             .iter()
@@ -173,6 +199,23 @@ pub struct Document {
     charged_bytes: usize,
 }
 impl Document {
+    /// Blank HTML and SVG nonce values before giving the tree to page
+    /// code. Walk the arena so detached template contents are covered.
+    pub fn hide_nonces(&mut self) {
+        for node in &mut self.nodes {
+            let NodeKind::Element(e) = &mut node.kind else {
+                continue;
+            };
+            if matches!(e.namespace, Namespace::Html | Namespace::Svg) {
+                for attr in &mut e.attributes {
+                    if attr.namespace == AttributeNamespace::None && attr.name == "nonce" {
+                        attr.value.clear();
+                    }
+                }
+            }
+        }
+    }
+
     pub fn budget(&self) -> &td_alloc::Budget {
         self.nodes.budget()
     }

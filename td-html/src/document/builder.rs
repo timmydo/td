@@ -568,6 +568,7 @@ impl<'a> Builder<'a> {
             attributes,
             template_contents: None,
             html_integration,
+            duplicate_attributes: tag.duplicate_attributes,
         }))
     }
     pub fn insert_element(
@@ -592,6 +593,7 @@ impl<'a> Builder<'a> {
         Ok(Tag {
             name: self.owned(name)?,
             attributes: BudgetVec::new(&self.tok.budget.memory)?,
+            duplicate_attributes: false,
             self_closing: false,
             end,
         })
