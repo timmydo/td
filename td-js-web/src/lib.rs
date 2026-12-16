@@ -7,6 +7,17 @@ mod blob;
 mod dom;
 mod fetch;
 mod geometry;
+mod history;
+#[derive(Debug, Clone, Copy)]
+pub struct HistoryState<'a> {
+    pub url: &'a str,
+    pub revision: u64,
+    pub entry: u64,
+    pub pushes: u64,
+    pub back: usize,
+    pub forward: usize,
+    pub fragment_entry: bool,
+}
 pub use dom::controls::{Control, KeyEvent, KeyKind};
 pub use fetch::{FetchBody, FetchCredentials, FetchMethod, FetchReply, FetchRequest, FetchTicket};
 pub use geometry::{Geometry, LayoutSource, LayoutVersion, PageHost, ResolvedStyle};
@@ -61,6 +72,7 @@ enum Task<'a> {
     Import(&'a dyn td_js::ModuleLoader, Option<usize>),
     Module(&'a dyn td_js::ModuleLoader, usize),
     Dispatch(&'static str, NodeId),
+    History(&'static str, &'a str),
     Key(NodeId, KeyEvent<'a>),
     Input(NodeId, Option<&'a str>),
     Timer,
@@ -121,6 +133,9 @@ impl Page {
         let mut dom = Dom::new(doc, limits)?;
         dom.document_cookie = grants.document_cookie;
         dom.address = grants.address;
+        if let Some(url) = dom.address.as_ref().filter(|_| host.has_history()) {
+            dom.history = Some(history::History::new(host, url)?);
+        }
         let mut env = Environment {
             dom: &mut dom,
             host,
@@ -218,6 +233,12 @@ impl Page {
                 }
                 Task::Script(source, id) => self.engine.run_script_at(&mut env, source, id, fuel),
                 Task::Import(loader, id) => self.engine.run_import(&mut env, loader, id, fuel),
+                Task::History(name, old) => self.engine.run_callback(
+                    &mut env,
+                    &self.dispatch,
+                    &[Argument::Text(name), Argument::Text(old)],
+                    fuel,
+                ),
                 Task::Dispatch(name, id) => self.engine.run_callback(
                     &mut env,
                     &self.dispatch,

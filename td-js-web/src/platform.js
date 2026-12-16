@@ -1151,7 +1151,7 @@
         for(const name of ["URL","documentURI","referrer"]) {
             define(Document.prototype,name,{enumerable:true,configurable:true,get(){
                 state(this,Document);
-                return name==="referrer"?"":address;
+                return name==="referrer"?"":native("documentURL");
             }});
         }
         define(Node.prototype,"baseURI",{enumerable:true,configurable:true,get(){
@@ -1326,6 +1326,82 @@
     }
     handlerProperty(Document.prototype,Document,"readystatechange");
 
+    let moveHistory;
+    if(native("hasHistory")) {
+        const entries=nullArray([null],null), locate=String.prototype.indexOf;
+        let at=0, current=null;
+        function checkHistory(receiver) {
+            if(receiver!==history) throw new BadReceiver("Illegal invocation");
+        }
+        function remember(push,value) {
+            if(push) {
+                entries.length=at+1;
+                if(entries.length===64) {
+                    for(let i=1;i<64;i++) entries[i-1]=entries[i];
+                } else at++;
+            }
+            entries[at]=value;
+            current=cloneData(value);
+        }
+        function write(receiver,args,push) {
+            checkHistory(receiver);
+            if(args.length<2) throw new BadReceiver("Expected state and title");
+            string(args[1]);
+            const url=args.length>2 && args[2]!=null?string(args[2]):"";
+            const saved=cloneData(args[0]);
+            const next=url.length>2048?null:url===""?native("documentURL"):native("url","join",url,native("baseURI"));
+            if(next===null || !native("history",push?"push":"replace",next)) {
+                const error=new Failure("Invalid history URL");
+                define(error,"name",{__proto__:null,value:"SecurityError",configurable:true});
+                throw error;
+            }
+            remember(push,saved);
+        }
+        class History {
+            constructor(){throw new BadReceiver("Illegal constructor");}
+            get length(){checkHistory(this);return native("history","length");}
+            get state(){checkHistory(this);return current;}
+            pushState(data,title){write(this,arguments,true);}
+            replaceState(data,title){write(this,arguments,false);}
+            go(delta=0){checkHistory(this);native("history","go",delta|0);}
+            back(){checkHistory(this);native("history","go",-1);}
+            forward(){checkHistory(this);native("history","go",1);}
+        }
+        for(const name of ["length","state","pushState","replaceState","go","back","forward"])
+            define(History.prototype,name,{enumerable:true});
+        const history=create(History.prototype);
+        define(History.prototype,Symbol.toStringTag,{value:"History",configurable:true});
+        define(window,"History",{value:History,configurable:true,writable:true});
+        define(window,"history",{enumerable:true,configurable:true,get(){
+            if(this!==window) throw new BadReceiver("Illegal invocation");
+            return history;
+        }});
+        handlerProperty(window,EventTarget,"popstate");
+        handlerProperty(window,EventTarget,"hashchange");
+        function hash(url) {
+            const pos=apply(locate,url,["#"]);
+            return pos<0?null:apply(slice,url,[pos]);
+        }
+        moveHistory=(type,oldURL)=>{
+            const next=native("documentURL");
+            if(type==="fragment") remember(true,null);
+            else {
+                at=native("history","index");
+                current=cloneData(entries[at]);
+                const event=new Event("popstate");
+                constant(event,"state",current);
+                dispatch(window,event,true);
+            }
+            if(hash(oldURL)!==hash(next)) {
+                const event=new Event("hashchange");
+                constant(event,"oldURL",oldURL);
+                constant(event,"newURL",next);
+                dispatch(window,event,true);
+            }
+            return false;
+        };
+    }
+
     function dispatch(target,event,trusted,override=target) {
         const t=state(target);
         if(t.kind===TokenList) throw new BadReceiver("Expected an event target");
@@ -1387,6 +1463,7 @@
     }
 
     return (type,id,payload,code,flags)=>{
+        if(type==="fragment" || type==="traverse") return moveHistory(type,id);
         if(type==="timer") return fireTimer();
         if(type==="sweep") return collect();
         if(type==="readystatechange") {

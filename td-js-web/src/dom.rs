@@ -35,6 +35,7 @@ pub(super) struct Dom {
     pub strings: bool,
     pub dynamic_import: bool,
     pub document_cookie: bool,
+    pub history: Option<super::history::History>,
     pub address: Option<BudgetString>,
     pub fetch: Option<super::fetch::Queue>,
 }
@@ -170,6 +171,7 @@ impl Dom {
             dynamic_import: false,
             fetch: None,
             document_cookie: false,
+            history: None,
             address: None,
         })
     }
@@ -518,11 +520,27 @@ impl Host for Environment<'_> {
         if is(b"sweep") {
             return dom.sweep_call(self.host, call);
         }
-        if is(b"documentURL") {
-            return Ok(dom.address.as_deref().map_or(Reply::Null, Reply::Text));
+        if is(b"hasHistory") {
+            return Ok(Reply::Bool(dom.history.is_some()));
         }
-        if is(b"baseURI") {
-            let Some(address) = dom.address.as_deref() else {
+        if is(b"history") {
+            return dom
+                .history
+                .as_mut()
+                .ok_or(BindingError::Type("History unavailable"))?
+                .call(self.host, call);
+        }
+        if is(b"documentURL") || is(b"baseURI") {
+            let address = dom
+                .history
+                .as_ref()
+                .and_then(|h| h.state())
+                .map(|s| s.url)
+                .or(dom.address.as_deref());
+            if is(b"documentURL") {
+                return Ok(address.map_or(Reply::Null, Reply::Text));
+            }
+            let Some(address) = address else {
                 return Ok(Reply::Null);
             };
             if let Some((_, href)) = page_base(dom.tree.document(), self.host, |n| call.charge(n))?

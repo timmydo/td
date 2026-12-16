@@ -168,6 +168,55 @@ pub struct Session {
 const SLICE: u64 = 50_000;
 
 impl Session {
+    /// The visible entry of this live document, if enabled.
+    pub fn history(&self) -> Option<crate::HistoryState<'_>> {
+        if self.page.stopped.is_some() || self.page.engine.suspended() {
+            return None;
+        }
+        self.page.dom.history.as_ref()?.state()
+    }
+
+    /// Traverse only entries owned by this session.
+    pub fn traverse(&mut self, host: &mut dyn PageHost, delta: i32) -> Result<bool, Termination> {
+        self.move_history(host, None, delta)
+    }
+    /// Follow a same-document fragment, excluding the leading '#'.
+    pub fn fragment(
+        &mut self,
+        host: &mut dyn PageHost,
+        fragment: &str,
+    ) -> Result<bool, Termination> {
+        self.move_history(host, Some(fragment), 0)
+    }
+
+    fn move_history(
+        &mut self,
+        host: &mut dyn PageHost,
+        fragment: Option<&str>,
+        delta: i32,
+    ) -> Result<bool, Termination> {
+        if let Some(stop) = self.page.stopped {
+            return Err(stop);
+        }
+        dom::check(host).map_err(|e| self.stop(e))?;
+        let Some(history) = self.page.dom.history.as_mut() else {
+            return Ok(false);
+        };
+        let (event, previous) = if let Some(fragment) = fragment {
+            ("fragment", history.fragment(host, fragment))
+        } else {
+            ("traverse", history.traverse(delta))
+        };
+        let Some(previous) = previous.map_err(|e| self.stop(e))? else {
+            return Ok(false);
+        };
+        let out = self
+            .page
+            .step(host, Task::History(event, &previous), SLICE)?;
+        self.dispatched(host, out)?;
+        Ok(true)
+    }
+
     /// The browser admits only eligible HTML replies without header CSP.
     /// None asks the caller to use the ordinary script-off parse.
     pub fn load(
@@ -774,7 +823,9 @@ impl Session {
     pub fn next_timer_ms(&self) -> Option<u64> {
         if self.page.stopped.is_some() {
             None
-        } else if self.page.engine.cleanup_pending() {
+        } else if self.page.engine.cleanup_pending()
+            || self.page.dom.history.as_ref().is_some_and(|h| h.due())
+        {
             Some(0)
         } else {
             self.page.dom.next_timer
@@ -785,6 +836,13 @@ impl Session {
     pub fn run_due_timer(&mut self, host: &mut dyn PageHost) -> Result<bool, Termination> {
         if let Some(stop) = self.page.stopped {
             return Err(stop);
+        }
+        if let Some(motion) = self.page.dom.history.as_mut().and_then(|h| h.take()) {
+            match motion {
+                super::history::Motion::Traverse(delta) => self.traverse(host, delta)?,
+                super::history::Motion::Fragment(hash) => self.fragment(host, &hash)?,
+            };
+            return Ok(true);
         }
         if self
             .page

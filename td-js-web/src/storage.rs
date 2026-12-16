@@ -288,6 +288,30 @@ impl StoredSession {
             .map_err(|t| self.inner.stop(t))
     }
 
+    pub fn history(&self) -> Option<crate::HistoryState<'_>> {
+        self.inner.history()
+    }
+
+    pub fn traverse(
+        &mut self,
+        storage: &mut Storage,
+        host: &mut dyn PageHost,
+        delta: i32,
+    ) -> Result<bool, Termination> {
+        let mut access = self.access(storage, host)?;
+        self.inner.traverse(&mut access, delta)
+    }
+
+    pub fn fragment(
+        &mut self,
+        storage: &mut Storage,
+        host: &mut dyn PageHost,
+        fragment: &str,
+    ) -> Result<bool, Termination> {
+        let mut access = self.access(storage, host)?;
+        self.inner.fragment(&mut access, fragment)
+    }
+
     pub fn click(
         &mut self,
         storage: &mut Storage,
@@ -440,6 +464,12 @@ impl crate::PageHost for Access<'_> {
         call: &mut Binding<'_>,
     ) -> Result<crate::Geometry, Termination> {
         self.host.geometry(view, node, call)
+    }
+    fn has_history(&self) -> bool {
+        self.host.has_history()
+    }
+    fn initial_fragment(&self) -> Option<&str> {
+        self.host.initial_fragment()
     }
 }
 

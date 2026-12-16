@@ -322,22 +322,26 @@
             constructor(){throw new Bad("Illegal constructor");}
         }
         define(Location.prototype,Symbol.toStringTag,{value:"Location",configurable:true});
-        const location=create(Location.prototype), u=parts(address);
-        const components={
-            href:address, origin:u.origin, protocol:u.protocol, host:u.host,
-            hostname:u.hostname, port:u.port, pathname:u.path,
-            search:u.query.length>1?u.query:"", hash:""
-        };
-        for(const name of ownKeys(components)) {
-            define(location,name,{enumerable:true,get(){
+        const location=create(Location.prototype), history=native("hasHistory");
+        for(const name of ["href","origin","protocol","host","hostname","port","pathname","search","hash"]) {
+            const d={__proto__:null,enumerable:true,get(){
                 if(this!==location) throw new Bad("Illegal invocation");
-                return components[name];
-            }});
+                const u=parts(native("documentURL"));
+                if(name==="hash") return u.hash.length>1?u.hash:"";
+                if(name==="search") return u.query.length>1?u.query:"";
+                return name==="pathname"?u.path:u[name];
+            }};
+            if(history && name==="hash") d.set={set(value) {
+                if(this!==location) throw new Bad("Illegal invocation");
+                const text=rawString(value);
+                if(text.length<=2048) native("history","fragment",part(text,0,1)==="#"?part(text,1):text);
+            }}.set;
+            define(location,name,d);
         }
         define(location,"toString",{enumerable:true,value:{
             toString() {
                 if(this!==location) throw new Bad("Illegal invocation");
-                return address;
+                return native("documentURL");
             }
         }.toString});
         define(globalThis,"Location",{value:Location,writable:true,configurable:true});

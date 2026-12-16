@@ -347,22 +347,57 @@ session before script collection. The script budget owns the address.
 Without a supplied address the following bindings are absent.
 
 Classic scripts and modules see the same address on document.URL,
-document.documentURI and the read-only Location shared by window and
-document. Location exposes the string, origin, protocol, host,
-hostname, port, pathname, query and an empty hash. It cannot navigate,
-replace or reload. The document referrer is empty.
+document.documentURI and the Location shared by window and document.
+Location exposes the string, origin, protocol, host, hostname,
+port, pathname, query and hash. Without the history grant it is
+read-only with an empty hash. The document referrer is empty.
 
 Node.baseURI, including on the document and detached nodes, uses
 the current document tree. As for td-web links, take the first HTML
 base with href outside foreign subtrees, ignoring detached template
 contents. Both the original script queue and the live base getter use
 this selection rule. For baseURI, join the reference against the
-fetched address with td-url's Url::join. A missing or invalid
+current address without its fragment with td-url's Url::join. A missing or invalid
 reference, or either input or serialization over 2048 bytes,
 gives the document address.
 The walk charges the engine and checks host cancellation. The base
 does not change the fetched address, the fixed script queue, or any
 authority over storage, cookies and network requests.
+
+## Same-document history
+
+PageHost can grant history at startup on a GET document with a
+canonical address and supply an optional initial fragment without
+the leading #. The raw fragment and the final serialization including the escaped
+fragment must fit 2048 UTF-8 bytes or the initial fragment is
+ignored. The opt-in survives with the live session only. No entry
+grants an ability to navigate to a different document or reveals a
+previous visit.
+
+A live session holds up to 64 entries and their private state
+graphs. Push drops forward entries and evicts the oldest at capacity.
+Replacement keeps the current entry number. The host can inspect
+the current URL, back and forward counts, revision (all changes),
+entry number, push count and whether the entry is a fragment
+navigation. The entry number starts at zero and each push takes
+the next number. The initial module graph keeps its original URLs.
+
+`pushState` and `replaceState` copy the supplied data as in “Cloning
+data” and expose a separate copy as history.state. Omitted, null
+and empty URLs retain the current address. Other URLs resolve
+against baseURI and must serialize to the same origin. Violations
+throw an Error named SecurityError. Successful writes update
+Location and document.URL immediately without dispatching events.
+
+`back`, `forward`, nonzero `go` and setting location.hash enqueue
+up to 64 requests. A due timer turn services one, even if its
+destination no longer exists. The host may also call traverse or
+fragment directly between turns. Traversals restore a fresh copy of
+the entry state and dispatch a trusted popstate on window. A fragment
+navigation creates a null-state entry. A changed fragment in either
+operation dispatches hashchange with oldURL and newURL. Both events
+use Event with read-only data fields. There is no reload, automatic
+cross-document traversal, persistent state or scrollRestoration API.
 
 ## URLs and query parameters
 

@@ -27,7 +27,9 @@ pub(super) fn base<'a>(
         return Ok(Reply::Text(address));
     }
     call.charge((address.len() + href.len()) as u32);
-    let Ok(url) = Url::parse(address).and_then(|doc| Url::join(&doc, href)) else {
+    let Ok(url) = Url::parse(address.split_once('#').map_or(address, |(url, _)| url))
+        .and_then(|doc| Url::join(&doc, href))
+    else {
         return Ok(Reply::Text(address));
     };
     // Normalization can add a slash before a query.
@@ -139,7 +141,7 @@ fn absolute(text: &str) -> bool {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Part {
+pub(super) enum Part {
     Path,
     Query,
     Fragment,
@@ -147,7 +149,7 @@ enum Part {
 
 // Protect delimiters and trailing spaces in component setters before
 // resolving the whole URL. The fragment bypasses td-url's encoder.
-fn escape(
+pub(super) fn escape(
     host: &mut dyn Host,
     out: &mut BudgetString,
     text: &str,

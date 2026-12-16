@@ -120,4 +120,13 @@ pub trait PageHost: Host {
     ) -> Result<Geometry, Termination> {
         Err(Termination::Fault(td_js::Fault::Corrupt))
     }
+    /// Opt in at realm creation for a live GET document.
+    fn has_history(&self) -> bool {
+        false
+    }
+
+    /// Initial fragment without '#', supplied only at realm creation.
+    fn initial_fragment(&self) -> Option<&str> {
+        None
+    }
 }
