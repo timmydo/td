@@ -152,7 +152,72 @@ fn decimal(text: &str) -> Option<u64> {
     text.parse().ok()
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub enum OptionError<'a> {
+    Missing(&'static str),
+    Utf8(&'static str),
+    Format(&'a str),
+    Quality(&'a str),
+    LongEdge(&'a str),
+}
+impl fmt::Display for OptionError<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing(name) => write!(f, "{name} needs a value"),
+            Self::Utf8(name) => write!(f, "{name} value is not UTF-8"),
+            Self::Format(text) => {
+                write!(f, "--format {text:?} is not ")?;
+                for (i, format) in Format::ALL.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(" or ")?;
+                    }
+                    f.write_str(format.name())?;
+                }
+                Ok(())
+            }
+            Self::Quality(text) => write!(f, "--quality {text:?} is not 1..=100"),
+            Self::LongEdge(text) => {
+                write!(f, "--long-edge {text:?} is not full or 1..={MAX_LONG_EDGE}")
+            }
+        }
+    }
+}
+
 impl Settings {
+    /// Read the first occurrence of each option after the host checks the
+    /// verb's flags. Preserve format, quality, size diagnostic priority.
+    pub fn export_options<'a, I: Iterator<Item = &'a [u8]>>(
+        args: impl Fn() -> I,
+    ) -> Result<Self, OptionError<'a>> {
+        let value = |name: &'static str| {
+            let mut words = args();
+            if words.any(|arg| arg == name.as_bytes()) {
+                let bytes = words.next().ok_or(OptionError::Missing(name))?;
+                return core::str::from_utf8(bytes)
+                    .map(Some)
+                    .map_err(|_| OptionError::Utf8(name));
+            }
+            Ok(None)
+        };
+        let mut settings = Self::default();
+        if let Some(text) = value("--format")? {
+            settings.format = parse_format(text).ok_or(OptionError::Format(text))?;
+        }
+        if let Some(text) = value("--quality")? {
+            settings.quality = parse_quality(text).ok_or(OptionError::Quality(text))?;
+        }
+        if let Some(text) = value("--long-edge")? {
+            settings.long_edge = parse_long_edge(text).ok_or(OptionError::LongEdge(text))?;
+        }
+        Ok(settings)
+    }
+
+    pub fn output_size(self, width: usize, height: usize) -> (usize, usize) {
+        match self.long_edge {
+            Some(edge) => crate::image::shrunk(width, height, edge as usize),
+            None => (width, height),
+        }
+    }
     /// A settings file's bytes, refused as a whole at the first fault: the
     /// header, then `format jpeg|avif`, `quality N` and `long-edge
     /// N|full`, each at most once, a key left out at its default. An
@@ -213,6 +278,46 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn export_options_borrow_bytes_and_keep_the_first_value() {
+        fn parse<'a>(words: &[&'a [u8]]) -> Result<Settings, OptionError<'a>> {
+            Settings::export_options(|| words.iter().copied())
+        }
+        assert_eq!(parse(&[]), Ok(Settings::default()));
+        let s = parse(&[
+            b"--quality",
+            b"92",
+            b"--quality",
+            b"42",
+            b"--format",
+            b"avif",
+            b"--long-edge",
+            b"600",
+        ])
+        .unwrap();
+        assert_eq!(
+            s,
+            Settings {
+                quality: 92,
+                format: Format::Avif,
+                long_edge: Some(600)
+            }
+        );
+        assert_eq!(s.output_size(900, 1200), (450, 600));
+        assert_eq!(s.output_size(90, 120), (90, 120));
+        assert_eq!(
+            parse(&[b"--quality", b"0", b"--format", b"?"]),
+            Err(OptionError::Format("?"))
+        );
+        assert_eq!(
+            parse(&[b"--quality", &[255]]),
+            Err(OptionError::Utf8("--quality"))
+        );
+        assert_eq!(
+            parse(&[b"--long-edge"]),
+            Err(OptionError::Missing("--long-edge"))
+        );
+    }
 
     #[test]
     fn the_text_reads_back_and_a_key_left_out_is_its_default() {

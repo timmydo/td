@@ -340,6 +340,18 @@ pub struct Export {
     pub orientation: u16,
 }
 
+impl Export {
+    /// A multiple of the encoder block row, bounded independently of
+    /// the height of the oriented source. Only the tail can be shorter.
+    pub fn bands(&self) -> impl Iterator<Item = (usize, usize)> {
+        const ROWS: usize = 64;
+        let height = self.height;
+        (0..height)
+            .step_by(ROWS)
+            .map(move |first| (first, ROWS.min(height - first)))
+    }
+}
+
 /// Plans an export of `source` at full resolution: the user crop's
 /// fractions of the oriented frame mapped back through the orientation to
 /// the sensor crop by the mapping `level2` applies to level 1 (the same

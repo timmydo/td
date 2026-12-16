@@ -100,7 +100,8 @@ dependencies and which files name which of td-ui's modules.
 The `no_std` td-photo-core owns the decoders, sidecar and look formats,
 colour, development, thumbnail selection, histogram, metering, shrinker,
 Exif, AVIF container, the window’s action vocabulary, grid navigation,
-slider steps, zoom and crop geometry. Its dependencies are td-alloc, td-av1, td-civil
+slider steps, zoom and crop geometry. It parses borrowed export options
+and plans output dimensions and source row bands. Its dependencies are td-alloc, td-av1, td-civil
 (for calendar validation), td-jpeg, td-math, td-pixels (the shared
 canvas rectangle) and td-std. The host supplies
 the scoped queue and single-precision lighting and exposure operations
@@ -1706,15 +1707,15 @@ the inverse of `orient`'s per-pixel map applied to a band) through
 `develop::bilinear`, turned, then `level3` at the sidecar's exposure and
 look. The bands concatenate to the same bytes whatever their size, and an
 uncropped export turned by `orient` is the turned export; the tests pin
-both. `main` feeds `EXPORT_BAND_ROWS` (64) rows a band, a multiple of the
-encoder's block row and enough of them that a band's transform spreads
-over the pool.
+both. `develop::Export::bands()` yields 64 rows per band with a shorter
+final band when needed. Full bands cover a whole number of encoder
+block rows and let the pool share the transform.
 
 A long edge under the export's shrinks it: `image::shrunk` sizes the
 output (the longer axis to the edge, the other to the nearest pixel of
 the same ratio, one at least; the source's own size when the edge covers
 it, since an export is never enlarged), and `image::Shrink` is the area
-resample fed the same source bands of `EXPORT_BAND_ROWS` rows, giving
+resample fed the same source bands from `develop::Export::bands()`, giving
 back the output rows each band completes for the encoder, so the peak
 stays level 0, one source band and the rows in progress whatever the
 ratio (a source row lies in at most two output rows; `main::Output` is

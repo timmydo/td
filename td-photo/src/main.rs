@@ -1094,10 +1094,6 @@ fn develop_preview(
 
 // ----------------------------------------------------------------- export
 
-/// Rows per export band: a multiple of the encoder's block row, and a few
-/// of them, so a band's transform spreads over the pool while the band
-/// stays small beside the frame.
-const EXPORT_BAND_ROWS: usize = 64;
 /// Numbered names tried for one export before it gives up.
 const MAX_EXPORT_NAMES: u32 = 1000;
 
@@ -1401,26 +1397,7 @@ pub(crate) fn export_request(
 /// The export settings `--format jpeg|avif`, `--quality N` and
 /// `--long-edge N|full` spell, each at its default when absent.
 fn export_settings(rest: &[OsString]) -> Result<Settings, String> {
-    let mut settings = Settings::default();
-    if let Some(text) = option(rest, "--format")? {
-        settings.format = settings::parse_format(&text).ok_or_else(|| {
-            let names: Vec<&str> = Format::ALL.iter().map(|f| f.name()).collect();
-            format!("--format {text:?} is not {}", names.join(" or "))
-        })?;
-    }
-    if let Some(text) = option(rest, "--quality")? {
-        settings.quality = settings::parse_quality(&text)
-            .ok_or_else(|| format!("--quality {text:?} is not 1..=100"))?;
-    }
-    if let Some(text) = option(rest, "--long-edge")? {
-        settings.long_edge = settings::parse_long_edge(&text).ok_or_else(|| {
-            format!(
-                "--long-edge {text:?} is not full or 1..={}",
-                settings::MAX_LONG_EDGE
-            )
-        })?;
-    }
-    Ok(settings)
+    Settings::export_options(|| rest.iter().map(|arg| arg.as_bytes())).map_err(|e| e.to_string())
 }
 
 /// The export's encoder by the settings' format: fed the output rows in
@@ -1545,13 +1522,9 @@ pub(crate) fn export_file(
     let meta = frame.meta();
     let geometry = develop::export_geometry(&source, crop, meta.orientation)
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    let (out_w, out_h) = match request.settings.long_edge {
-        Some(edge) => image::shrunk(geometry.width, geometry.height, edge as usize),
-        None => (geometry.width, geometry.height),
-    };
-    // Shrunk, each source band feeds the shrink and the output rows it
-    // completes go to the encoder, so the peak stays a source band and
-    // the rows in progress whatever the ratio.
+    let (out_w, out_h) = request
+        .settings
+        .output_size(geometry.width, geometry.height);
     let mut shrink = if (out_w, out_h) != (geometry.width, geometry.height) {
         Some(
             image::Shrink::new(geometry.width, geometry.height, out_w, out_h)
@@ -1615,20 +1588,18 @@ pub(crate) fn export_file(
     let mut write = |file: fs::File| -> Result<(), String> {
         let mut writer = BufWriter::new(file);
         let mut encoder = Output::open(request.settings, out_w, out_h, threads, &exif)?;
-        let mut first = 0;
-        while first < geometry.height {
+        for (first, rows) in geometry.bands() {
             let band = develop::export_band(
                 &source,
                 &geometry,
                 first,
-                EXPORT_BAND_ROWS,
+                rows,
                 meta.wb,
                 &meta.color,
                 &transfer,
                 &params,
             )
             .map_err(|e| e.to_string())?;
-            first += band.height;
             let rows = match shrink.as_mut() {
                 Some(shrink) => match shrink.push(&band) {
                     Some(Ok(rows)) => rows,

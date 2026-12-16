@@ -482,7 +482,19 @@ fn budgets_are_the_documented_values() {
     assert!(main.contains("avif::file("));
     let av1 = read("src/av1.rs");
     assert!(av1.contains("crate::develop::bands("));
-    assert!(main.contains("const EXPORT_BAND_ROWS: usize = 64;"));
+    let export = td_photo::develop::Export {
+        region: td_photo::develop::Region {
+            left: 0,
+            top: 0,
+            width: 10,
+            height: 129,
+        },
+        width: 10,
+        height: 129,
+        orientation: 1,
+    };
+    assert!(export.bands().eq([(0, 64), (64, 64), (128, 1)]));
+    assert!(main.contains("for (first, rows) in geometry.bands()"));
     assert!(main.contains("const MAX_EXPORT_NAMES: u32 = 1000;"));
     let jpeg = read("src/jpeg.rs");
     assert!(jpeg.contains("crate::develop::bands("));
