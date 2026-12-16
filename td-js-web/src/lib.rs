@@ -31,6 +31,7 @@ pub struct Page {
 
 enum Task<'a> {
     Script(&'a [u8]),
+    Module(&'a dyn td_js::ModuleLoader, usize),
     Dispatch(&'static str, NodeId),
     Key(NodeId, KeyEvent<'a>),
     Input(NodeId, Option<&'a str>),
@@ -120,6 +121,17 @@ impl Page {
         self.step(host, Task::Script(source), fuel)
     }
 
+    /// Link a closed, host-admitted module graph. Resume as for a script.
+    pub fn run_module(
+        &mut self,
+        host: &mut dyn Host,
+        loader: &dyn td_js::ModuleLoader,
+        entry: usize,
+        fuel: u64,
+    ) -> Result<Outcome, Termination> {
+        self.step(host, Task::Module(loader, entry), fuel)
+    }
+
     /// Dispatch an input hit against the current tree. A detached
     /// target falls back to the document.
     pub fn click(
@@ -151,6 +163,9 @@ impl Page {
                 host,
             };
             match task {
+                Task::Module(loader, entry) => {
+                    self.engine.run_module(&mut env, loader, entry, fuel)
+                }
                 Task::Script(source) => self.engine.run_script(&mut env, source, fuel),
                 Task::Dispatch(name, id) => self.engine.run_callback(
                     &mut env,

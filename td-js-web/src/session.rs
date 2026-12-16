@@ -1,4 +1,4 @@
-//! The content thread's classic script queue. Capture source before the
+//! The content thread's script queue. Capture source before the
 //! first task so DOM changes cannot add code to this queue.
 use super::{
     dom,
@@ -14,14 +14,32 @@ use td_js::{EngineOptions, Fault, Host, Outcome, Termination};
 
 enum Source {
     Ready(BudgetString),
+    Module(BudgetString),
     Missing(NodeId),
 }
 
-/// A parsed tree and its fixed list of classic scripts. No code has run.
+struct Inline<'a> {
+    source: &'a str,
+    url: &'a str,
+}
+impl td_js::ModuleLoader for Inline<'_> {
+    fn source(&self, id: usize) -> Option<&[u8]> {
+        (id == 0).then_some(self.source.as_bytes())
+    }
+    fn url(&self, id: usize) -> Option<&str> {
+        (id == 0).then_some(self.url)
+    }
+    fn resolve(&self, _: usize, _: &[u16]) -> Option<usize> {
+        None
+    }
+}
+
+/// A parsed tree and its fixed list of scripts. No code has run.
 pub struct Prepared {
     doc: Document,
     limits: ParseLimits,
     sources: BudgetVec<Source>,
+    module_url: Option<BudgetString>,
     base: Option<NodeId>,
     cursor: usize,
     requested: Option<usize>,
@@ -167,7 +185,30 @@ impl Session {
         host: &mut dyn Host,
         external: bool,
     ) -> Result<Option<Prepared>, Termination> {
+        Self::collect(markup, script, host, external, None)
+    }
+
+    /// Also queue non-async inline modules. The host supplies
+    /// the document URL for import.meta. No dependency fetch is granted.
+    pub fn prepare_scripts(
+        markup: &str,
+        script: &Budget,
+        host: &mut dyn Host,
+        external: bool,
+        document_url: &str,
+    ) -> Result<Option<Prepared>, Termination> {
+        Self::collect(markup, script, host, external, Some(document_url))
+    }
+
+    fn collect(
+        markup: &str,
+        script: &Budget,
+        host: &mut dyn Host,
+        external: bool,
+        url: Option<&str>,
+    ) -> Result<Option<Prepared>, Termination> {
         dom::check(host)?;
+        let mut module_url = None;
         let limits = ParseLimits::default();
         let (parsed, _) =
             parse_with_options(markup, limits, script, ParseOptions { scripting: true });
@@ -195,9 +236,14 @@ impl Session {
             if base.is_none() && e.name.as_str() == "base" && e.attribute("href").is_some() {
                 base = Some(id);
             }
-            let Some(candidate) = classify(e).filter(|s| s.kind == Kind::Classic) else {
+            let Some(candidate) = classify(e) else {
                 continue;
             };
+            if candidate.kind == Kind::Module
+                && (url.is_none() || candidate.asynchronous || candidate.src.is_some())
+            {
+                continue;
+            }
             if candidate.src.is_some() {
                 if external
                     && !candidate.asynchronous
@@ -216,7 +262,14 @@ impl Session {
                 }
             }
             if !body.is_empty() {
-                sources.try_push(Source::Ready(body))?;
+                if candidate.kind == Kind::Module {
+                    if module_url.is_none() {
+                        module_url = Some(BudgetString::copy(script, url.ok_or(Fault::Corrupt)?)?);
+                    }
+                    sources.try_push(Source::Module(body))?;
+                } else {
+                    sources.try_push(Source::Ready(body))?;
+                }
             }
         }
         if sources.is_empty() {
@@ -226,6 +279,7 @@ impl Session {
             doc,
             limits,
             sources,
+            module_url,
             base,
             cursor: 0,
             requested: None,
@@ -244,6 +298,7 @@ impl Session {
             doc,
             limits,
             sources,
+            module_url,
             ..
         } = page;
         let mut session = Session {
@@ -256,6 +311,15 @@ impl Session {
                     let out = session
                         .page
                         .run_script(host, body.as_str().as_bytes(), SLICE)?;
+                    drop(body);
+                    session.finish(host, out)?;
+                }
+                Source::Module(body) => {
+                    let loader = Inline {
+                        source: body.as_str(),
+                        url: module_url.as_ref().ok_or(Fault::Corrupt)?.as_str(),
+                    };
+                    let out = session.page.run_module(host, &loader, 0, SLICE)?;
                     drop(body);
                     session.finish(host, out)?;
                 }

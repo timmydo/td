@@ -275,3 +275,128 @@ fn resource_errors_use_capture_and_target_only() {
     assert_eq!(session.errors(), 0);
     assert_timer_text(&mut session, ".cab");
 }
+
+#[test]
+fn inline_modules_and_classics_share_a_document() {
+    let mut host = Clock::default();
+    let memory = Budget::new(32 << 20).unwrap();
+    let html = r#"<p id=x></p>
+      <script>const output=document.getElementById('x');output.textContent='a'</script>
+      <script type=module>
+        if(this!==undefined || import.meta.url!=='https://app.test/path') throw 1;
+        const hidden=await Promise.resolve('b');
+        export function add(){output.textContent+=hidden}
+        add();
+        document.addEventListener('DOMContentLoaded',add);
+      </script>
+      <script type=module>import './refused';output.textContent+='no'</script>
+      <script type=module>await 0;throw 1</script>
+      <script type=module>const hidden='c';output.textContent+=hidden</script>
+      <script>if(typeof hidden==='undefined')output.textContent+='d'</script>"#;
+    let prepared =
+        Session::prepare_scripts(html, &memory, &mut host, true, "https://app.test/path")
+            .unwrap()
+            .unwrap();
+    assert!(!prepared.has_external());
+    let mut session = prepared
+        .start(
+            EngineOptions {
+                hash_key: [7, 8],
+                stress: false,
+                verify: true,
+                print: false,
+            },
+            &mut host,
+        )
+        .unwrap();
+    assert_eq!(session.errors(), 2);
+    assert_timer_text(&mut session, "abcdb");
+}
+
+#[test]
+fn pending_module_does_not_hold_load_or_own_later_errors() {
+    let mut host = Clock::default();
+    assert!(host.allow_dynamic_import());
+    let memory = Budget::new(32 << 20).unwrap();
+    let html = r#"<p id=x></p>
+        <script type=module>
+          const x=document.getElementById('x');
+          import('./later').catch(()=>x.textContent+='a');
+          document.addEventListener('DOMContentLoaded',()=>x.textContent+='c');
+          await new Promise((_,reject)=>setTimeout(()=>reject(1),0))
+            .finally(()=>x.textContent+='d')
+        </script>
+        <script>document.getElementById('x').textContent+='b'</script>"#;
+    let mut session =
+        Session::prepare_scripts(html, &memory, &mut host, false, "https://app.test/")
+            .unwrap()
+            .unwrap()
+            .start(
+                EngineOptions {
+                    hash_key: [7, 8],
+                    stress: false,
+                    verify: true,
+                    print: false,
+                },
+                &mut host,
+            )
+            .unwrap();
+    assert_eq!(session.errors(), 0);
+    assert_timer_text(&mut session, "abc");
+    host.ms = 100;
+    assert!(session.run_due_timer(&mut host).unwrap());
+    assert_timer_text(&mut session, "abcd");
+    assert_eq!(session.errors(), 0);
+}
+
+#[test]
+fn module_queue_requires_explicit_admission() {
+    let mut h = Clock::default();
+    let memory = Budget::new(32 << 20).unwrap();
+    for html in [
+        "<script type=module src=x>throw 1</script>",
+        "<script type=module async>throw 1</script>",
+        "<template><script type=module>throw 1</script></template>",
+        "<script type=module>throw 1</script><meta http-equiv=content-security-policy>",
+    ] {
+        assert!(
+            Session::prepare_scripts(html, &memory, &mut h, true, "https://app.test/")
+                .unwrap()
+                .is_none()
+        );
+    }
+    let html = "<script type=module>throw 1</script>";
+    assert!(Session::prepare_classics(html, &memory, &mut h, true)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn page_module_graph_survives_loader_drop() {
+    struct Graph([std::string::String; 2]);
+    impl td_js::ModuleLoader for Graph {
+        fn url(&self, _: usize) -> Option<&str> {
+            None
+        }
+        fn source(&self, id: usize) -> Option<&[u8]> {
+            self.0.get(id).map(|s| s.as_bytes())
+        }
+        fn resolve(&self, id: usize, request: &[u16]) -> Option<usize> {
+            (id == 0 && request.iter().copied().eq("row".encode_utf16())).then_some(1)
+        }
+    }
+    let mut p = page("<p id=x>before</p>", true);
+    let mut h = Clock::default();
+    let graph = Graph([
+        "import {label} from 'row';document.getElementById('x').textContent=label".into(),
+        "export const label=await new Promise(r=>globalThis.done=r)".into(),
+    ]);
+    let out = p.run_module(&mut h, &graph, 0, 1).unwrap();
+    drop(graph);
+    assert_eq!(out, Outcome::Suspended);
+    assert_eq!(finish(&mut p, &mut h, out), Outcome::Normal);
+    let id = by_id(p.document(), "x");
+    assert_eq!(first(p.document(), id), "before");
+    run(&mut p, "done('after')");
+    assert_eq!(first(p.document(), id), "after");
+}

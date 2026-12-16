@@ -10,6 +10,9 @@ struct Clock {
     strings: bool,
 }
 impl Host for Clock {
+    fn allow_dynamic_import(&self) -> bool {
+        true
+    }
     fn allow_compile_strings(&self) -> bool {
         self.strings
     }

@@ -373,6 +373,10 @@ impl Host for Environment<'_> {
     fn print(&mut self, s: StrView<'_>) {
         self.host.print(s)
     }
+    // Each inline graph has its own module IDs and no loader after linking.
+    fn allow_dynamic_import(&self) -> bool {
+        false
+    }
     fn allow_compile_strings(&self) -> bool {
         self.host.allow_compile_strings()
     }

@@ -31,6 +31,19 @@ Termination permanently closes the page to execution and snapshots.
 The browser drops the session and keeps the last published page.
 The lower-level `Page` interface accepts already
 admitted source and lets the caller choose when to resume.
+`Page::run_module` borrows a closed, host-admitted module graph
+during linking. A suspended task needs only the page to resume.
+The environment refuses dynamic imports.
+
+A host can opt into inline modules with `Session::prepare_scripts`
+and supply the document URL for `import.meta.url`. The fixed queue
+interleaves these modules and classics in tree order, using the
+same page and distinct module environments. An immediate rejection
+counts as a script error. A top-level await still pending at its
+job checkpoint does not hold up later tasks. The host gets no
+notification for a later unhandled rejection. This queue admits
+self-contained modules only. Static dependencies fail resolution.
+External and async modules stay outside the queue.
 
 ## Script elements and response types
 
