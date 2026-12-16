@@ -1720,11 +1720,12 @@ the shipped td-web runs no script. Turning script on by default is the
 per-site processes' landing, and requires it.
 
 The first developer-only integration (td-web/DESIGN.md, "Inline
-script") runs the inline queue and individual pointer clicks with
+script") runs the inline queue, pointer clicks and timer tasks with
 a provisional two-second deadline each. Until the slow-task UI and
 full scheduler land, the host stops the whole session on deadline or
 cancellation. It uses UTC and disables string compilation. Scripted
-pages load no subresources. The browser declines every policy before
+pages load no subresources. Kept pages freeze immediately while parked,
+pending the measured background throttle. The browser declines every policy before
 running code pending CSP support.
 
 ## Security contract

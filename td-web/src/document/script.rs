@@ -21,9 +21,23 @@ use td_page::{
 const SCRIPT: usize = 32 << 20;
 const DEADLINE_MS: u64 = 2_000;
 
+fn elapsed(epoch: Instant) -> u64 {
+    u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
 struct Clock<'a> {
-    start: Instant,
+    epoch: Instant,
+    deadline: u64,
     stopped: &'a AtomicBool,
+}
+impl<'a> Clock<'a> {
+    fn new(epoch: Instant, stopped: &'a AtomicBool) -> Self {
+        Self {
+            epoch,
+            deadline: elapsed(epoch).saturating_add(DEADLINE_MS),
+            stopped,
+        }
+    }
 }
 impl Host for Clock<'_> {
     fn allow_compile_strings(&self) -> bool {
@@ -40,10 +54,10 @@ impl Host for Clock<'_> {
         }
     }
     fn now(&mut self) -> u64 {
-        u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
+        elapsed(self.epoch)
     }
     fn deadline(&self) -> Option<u64> {
-        Some(DEADLINE_MS)
+        Some(self.deadline)
     }
     fn cancelled(&self) -> bool {
         self.stopped.load(Ordering::SeqCst)
@@ -64,6 +78,8 @@ pub struct Script {
     // A stopped document keeps its restrictions, even after giving up
     // the engine. Its snapshots can no longer be used to post a task.
     live: Option<Live>,
+    epoch: Instant,
+    next: Option<u64>,
 }
 
 pub(super) fn load(
@@ -78,19 +94,35 @@ pub(super) fn load(
         verify: false,
         print: false,
     };
-    let mut host = Clock {
-        start: Instant::now(),
-        stopped,
-    };
+    let epoch = Instant::now();
+    let mut host = Clock::new(epoch, stopped);
     let mut session = Session::load(markup, &budget, options, &mut host).ok()??;
     let tree = snapshot(&mut session, page)?;
+    let next = session.next_timer_ms();
     let live = BudgetShared::new(&budget, Mutex::new(session)).ok()?;
-    Some((Script { live: Some(live) }, tree))
+    Some((
+        Script {
+            live: Some(live),
+            epoch,
+            next,
+        },
+        tree,
+    ))
 }
 
-/// A completed click's fresh layout, if it changed the tree, and
-/// whether the event cancelled its default action.
-pub type Outcome = Result<(Option<Page>, bool), ()>;
+pub enum Event {
+    Click(NodeId),
+    Timer,
+}
+
+/// A task updates the window's copy of the next deadline even if
+/// nothing in the document changed.
+pub struct Update {
+    pub page: Option<Page>,
+    pub prevented: bool,
+    pub next: Option<u64>,
+}
+pub type Outcome = Result<Update, ()>;
 type Answer = BudgetShared<Mutex<Option<Outcome>>>;
 
 pub struct Pending {
@@ -112,7 +144,10 @@ impl Pending {
             self.cancel.store(true, Ordering::SeqCst);
             slot.take()
         };
-        if let Some(Ok((Some(page), _))) = made {
+        if let Some(Ok(Update {
+            page: Some(page), ..
+        })) = made
+        {
             renderer.let_go(super::Dropped::Page(page));
         }
     }
@@ -120,7 +155,8 @@ impl Pending {
 
 pub struct Task {
     live: Live,
-    target: NodeId,
+    event: Event,
+    epoch: Instant,
     want: Want,
     markup: BudgetShared<BudgetString>,
     page: Budget,
@@ -131,11 +167,21 @@ pub struct Task {
 }
 
 impl Script {
+    pub fn timer_wait(&self) -> Option<u64> {
+        self.next
+            .map(|deadline| deadline.saturating_sub(elapsed(self.epoch)))
+    }
+
+    pub fn schedule(&mut self, next: Option<u64>) {
+        self.next = next;
+    }
+
     pub fn running(&self) -> bool {
         self.live.is_some()
     }
 
     pub fn stop(&mut self, renderer: &Renderer) {
+        self.next = None;
         if let Some(live) = self.live.take() {
             renderer.let_go(super::Dropped::Session(live))
         }
@@ -146,13 +192,14 @@ impl Script {
         renderer: &Renderer,
         page: &Page,
         want: Want,
-        target: NodeId,
+        event: Event,
     ) -> Option<Pending> {
         let cancel = BudgetShared::new(&page.budget, AtomicBool::new(false)).ok()?;
         let answer = BudgetShared::new(&page.budget, Mutex::new(None)).ok()?;
         let task = Task {
             live: self.live.as_ref()?.try_clone().ok()?,
-            target,
+            event,
+            epoch: self.epoch,
             want,
             markup: page.markup.as_ref()?.try_clone().ok()?,
             page: page.budget.try_clone().ok()?,
@@ -164,25 +211,33 @@ impl Script {
                 cancel: cancel.try_clone().ok()?,
             },
         };
-        renderer.post(Lane::Click(task)).ok()?;
+        renderer.post(Lane::Script(task)).ok()?;
         Some(Pending { answer, cancel })
     }
 }
 
 impl Task {
-    fn execute(&self) -> Option<(Option<Page>, bool)> {
+    fn execute(&self) -> Option<Update> {
         let mut session = self.live.lock().ok()?;
         let stopped = &self.pending.cancel;
-        let mut host = Clock {
-            start: Instant::now(),
-            stopped,
-        };
+        let mut host = Clock::new(self.epoch, stopped);
         if host.cancelled() {
             return None;
         }
-        let prevented = session.click(&mut host, self.target).ok()?;
+        let prevented = match self.event {
+            Event::Click(target) => session.click(&mut host, target).ok()?,
+            Event::Timer => {
+                session.run_due_timer(&mut host).ok()?;
+                false
+            }
+        };
+        let next = session.next_timer_ms();
         if !session.dirty() {
-            return Some((None, prevented));
+            return Some(Update {
+                page: None,
+                prevented,
+                next,
+            });
         }
         let tree = snapshot(&mut session, &self.page)?;
         drop(session);
@@ -205,7 +260,11 @@ impl Task {
         {
             page.rung = self.rung;
         }
-        (page.tree.source() == Source::Markup).then_some((Some(page), prevented))
+        (page.tree.source() == Source::Markup).then_some(Update {
+            page: Some(page),
+            prevented,
+            next,
+        })
     }
 
     pub(super) fn run(mut self) {

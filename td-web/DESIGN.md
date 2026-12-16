@@ -1889,21 +1889,41 @@ storage, network, navigation, windows or clipboard. On a scripted
 page only embedded styles apply. Even after stopping script, the page
 requests no sheets, fonts or pictures.
 
-The inline queue and each later click have a two-second deadline
-apiece in this first integration. A pointer click posts the hit
-node's identity and generation to the render thread on the same lane
-as relayout. Only one click runs on a page at once. The window polls
+The inline queue, each click and each timer task have a two-second
+deadline apiece. A pointer click posts the hit node's identity
+and generation to the render thread on the same lane
+as relayout. Only one task runs on a page at once. The window polls
 for its answer. A changed document gets a fresh snapshot and layout.
 The window drops stale focus, selection and find positions and keeps
 form edits by node identity. A link or control must lie on the hit
-path at both dispatch and activation. A changed base, a changed tree
-for a control, or `preventDefault` cancels the action. There is no
-image activation on this path. Keyboard actions stay with the window.
+path at both dispatch and activation. A changed link target or base,
+a changed tree for a control, or `preventDefault` cancels the action. There is no
+image activation or image preview on this path. A link under an
+overlay has no hover preview and its unprevented click blurs focus
+as a click on plain text does. Keyboard actions stay with the window.
 A superseding key or press, wheel, paste, context action, cancelled
 gesture, navigation or tab switch cancels an outstanding click.
 Cancellation, termination or refusal to publish leaves the last
 layout in place and stops that session. The person can stop the
-load or click with Escape.
+load, click or timers with Escape.
+
+The window keeps the next timer deadline returned with each completed
+task, on the session's monotonic millisecond clock. It waits at most
+until that deadline when idle and asks for at most one callback per
+poll. While a task runs the usual loading poll applies (50 ms).
+td-js-web/DESIGN.md, "Timers and microtasks", defines rearming,
+clearing and microtask order. Timer layouts retain a focused control
+that is still in the ring. A changed text area's editor follows its
+markup until the person edits it. A pointer release during a timer queues one
+click behind it. The window rechecks that node under the pointer
+before dispatching the click.
+
+Only the shown page runs timers. Posting waits while the pointer is
+down, a navigation or relayout is out, or a prompt or file chooser
+is pending. Both the form and bookmark choosers hold off clicks too.
+A task still out on navigation, parking or a pending
+prompt or chooser is cancelled and its session stopped. Otherwise
+a kept page's timers resume on return. A late interval fires once.
 
 **Handover.** The render thread sends a finished layout, or page, to
 the window thread, which installs it on its next turn and sends the one

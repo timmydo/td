@@ -920,7 +920,7 @@ pub enum Lane {
     /// A page or layout let go, dropped here so its last drop is the
     /// render thread's.
     Drop(Dropped),
-    Click(script::Task),
+    Script(script::Task),
     /// A page laid out again, answered through `answer`.
     Again {
         again: Again,
@@ -973,7 +973,7 @@ impl Drop for Unanswered<'_> {
 
 fn lane(item: Lane, _: &Budget) {
     match item {
-        Lane::Click(task) => task.run(),
+        Lane::Script(task) => task.run(),
         Lane::Drop(Dropped::Session(session)) => drop(session),
         Lane::Drop(Dropped::Document(document)) => drop(document),
         Lane::Drop(Dropped::Page(page)) => drop(page),

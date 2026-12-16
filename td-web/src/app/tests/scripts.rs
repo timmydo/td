@@ -17,9 +17,9 @@ fn visit(script: bool, status: u16, headers: &[(&str, &str)], body: &str) -> (Ap
 
 fn dispatch(app: &mut App) {
     app.click_at(point(app, 0, 1), 5000);
-    assert!(app.current.click.is_some());
+    assert!(app.current.task.is_some());
     let deadline = Instant::now() + WAIT;
-    while app.current.click.is_some() {
+    while app.current.task.is_some() {
         assert!(Instant::now() < deadline, "click not answered");
         app.poll(0);
         std::thread::sleep(Duration::from_millis(2));
@@ -140,7 +140,7 @@ fn link_default_requires_a_live_target_and_an_uncancelled_click() {
 fn stopping_a_click_keeps_the_last_snapshot_and_discards_its_action() {
     let (mut app,table)=visit(true,200,HTML,"<a href=/a>link</a><script>document.addEventListener('click',()=>{document.body.textContent='gone';while(true){}})</script>");
     app.click_at(point(&app, 0, 1), 5000);
-    assert!(app.current.click.is_some());
+    assert!(app.current.task.is_some());
     key(&mut app, "Escape");
     assert_eq!(app.status_text(), "script stopped");
     drained(&app.renderer);
@@ -266,7 +266,7 @@ fn a_middle_press_or_fragment_navigation_supersedes_a_click() {
             "<a href=/a id=t>link</a><script>1</script>",
         );
         app.click_at(point(&app, 0, 1), 5000);
-        assert!(app.current.click.is_some());
+        assert!(app.current.task.is_some());
         if middle {
             app.middle(0, 0);
         } else {
@@ -305,5 +305,280 @@ fn a_relayout_to_text_or_the_resource_notice_releases_the_session() {
         });
         app.poll(0);
         assert!(!app.current.doc.script.as_ref().is_some_and(|s| s.running()));
+    }
+}
+
+#[test]
+fn a_ready_timer_reaches_the_window() {
+    let (mut app,_)=visit(true,200,HTML,"<p id=t>before</p><script>setTimeout(()=>document.querySelector('#t').textContent='after',0)</script>");
+    for _ in 0..3 {
+        drained(&app.renderer);
+        app.poll(0);
+    }
+    assert_eq!(page_text(&app).trim(), "after");
+}
+
+#[test]
+fn an_occluded_link_neither_previews_nor_keeps_password_focus() {
+    use td_page::controls::State;
+    let (mut app, _) = visit(true,200,HTML,"<div style='position:relative;height:60px'><a href=/a>link</a><div id=top style='position:absolute;inset:0;z-index:1'></div></div><input id=p type=password value=pw><script>1</script>");
+    let at = point(&app, 0, 1);
+    let field = by_id(&app, "p");
+    key(&mut app, "Tab");
+    key(&mut app, "Tab");
+    key(&mut app, "C-S-h");
+    assert!(app.current.forms.editing(field).is_some());
+    app.motion(Some(at));
+    let hover = app.hover;
+    dispatch(&mut app);
+    assert!(app.current.forms.editing(field).is_none());
+    assert!(hover.is_none());
+}
+
+fn timer_page(source: &str) -> App {
+    let (app, _) = visit(
+        true,
+        200,
+        HTML,
+        &format!("<p id=t>start</p><script>const t=document.getElementById('t');{source}</script>"),
+    );
+    app
+}
+
+fn await_text(app: &mut App, expected: &str) {
+    let deadline = Instant::now() + WAIT;
+    while page_text(app).trim() != expected {
+        assert!(
+            Instant::now() < deadline,
+            "wanted {expected}, got {}",
+            page_text(app)
+        );
+        app.poll(0);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn timers_publish_their_mutations_and_microtasks() {
+    let mut app = timer_page(
+        "
+        const handle=setTimeout(()=>{t.textContent='cancelled'},0);
+        clearTimeout(handle);
+        let calls=0;
+        setTimeout(()=>{
+            const id=setInterval(()=>{
+                calls++;
+                if(calls===2){
+                    clearInterval(id);
+                    queueMicrotask(()=>{t.textContent+=' done'});
+                }
+            },5);
+        },20);
+    ",
+    );
+    await_text(&mut app, "start done");
+    assert!(app.current.task.is_none() && app.timer_wait().is_none());
+}
+
+#[test]
+fn escape_stops_a_future_callback() {
+    let mut app = timer_page("setTimeout(()=>{t.textContent='later'},60000)");
+    assert!(app.timer_wait().is_some());
+    key(&mut app, "Escape");
+    assert_eq!(app.status_text(), "script stopped");
+    assert!(app.timer_wait().is_none());
+    assert!(!app.current.doc.script.as_ref().unwrap().running());
+}
+
+#[test]
+fn a_timer_waits_while_a_pointer_is_down() {
+    let mut app = timer_page("setInterval(()=>{},0)");
+    let point = point(&app, 0, 1);
+    app.mouse(PointerPhase::Press, point, false);
+    drained(&app.renderer);
+    app.poll(0);
+    assert!(app.current.task.is_none() && app.timer_wait().is_none());
+    app.mouse(PointerPhase::Release, point, false);
+    drained(&app.renderer);
+    app.poll(0);
+    assert!(app.current.task.is_some());
+    key(&mut app, "Escape");
+    assert!(app.current.task.is_none());
+}
+
+#[test]
+fn a_click_arriving_during_a_timer_runs_after_it() {
+    let mut app=timer_page("let timer=setInterval(()=>{},0);t.addEventListener('click',()=>{clearInterval(timer);setTimeout(()=>{t.textContent='clicked'},0)})");
+    assert!(app.current.task.is_some());
+    app.click_at(point(&app, 0, 1), 4000);
+    await_text(&mut app, "clicked");
+    assert!(app.current.task.is_none() && app.timer_wait().is_none());
+}
+
+#[test]
+fn a_timer_losing_its_page_cannot_replace_the_next_one() {
+    let mut app = timer_page("setTimeout(()=>{t.textContent='old';while(true){}},0)");
+    assert!(app.current.task.is_some());
+    app.open("https://example.org/");
+    settle(&mut app);
+    drained(&app.renderer);
+    app.poll(0);
+    assert_eq!(app.current.doc.title.as_deref(), Some("Home"));
+    assert!(app.current.task.is_none() && app.timer_wait().is_none());
+}
+
+#[test]
+fn prompts_cancel_in_flight_tasks_before_the_next_poll() {
+    let mut app = timer_page("setInterval(()=>{},0)");
+    assert!(app.current.task.is_some());
+    app.ask_resend(Motion::Reload);
+    app.let_pending_go();
+    assert!(app.current.task.is_none());
+    assert!(!app.current.doc.script.as_ref().unwrap().running());
+
+    let (mut app, _) = visit(
+        true,
+        200,
+        HTML,
+        "<form action='http://example.org/plain' id=f><input name=x></form>\
+         <script>setInterval(()=>{},0)</script>",
+    );
+    assert!(app.current.task.is_some());
+    app.submit_form(by_id(&app, "f"), None);
+    assert!(app.current.pending.is_some());
+    assert!(app.current.task.is_none());
+}
+
+#[test]
+fn choosers_do_not_admit_new_clicks_or_timers() {
+    for delay in [0, 60000] {
+        let (mut app, _) = visit(
+            true,
+            200,
+            HTML,
+            &format!(
+                "<p>Click</p><input id=f type=file><script>setInterval(()=>{{}},{delay})</script>"
+            ),
+        );
+        app.picker = Chooser::answering(vec![Answer::WaitGone]);
+        let active = delay == 0;
+        assert_eq!(app.current.task.is_some(), active);
+        app.choose_files(by_id(&app, "f"));
+        assert!(app.current.picking.is_some());
+        assert!(app.current.task.is_none() && app.timer_wait().is_none());
+        app.click_at(point(&app, 0, 1), 4000);
+        assert!(app.current.task.is_none());
+        assert_eq!(app.current.doc.script.as_ref().unwrap().running(), !active);
+        key(&mut app, "Escape");
+        assert_eq!(app.timer_wait().is_some(), !active);
+    }
+}
+
+#[test]
+fn importing_bookmarks_pauses_the_page_too() {
+    for delay in [0, 60000] {
+        let dir = td_fs::TempDir::new("td-web-script-import").unwrap();
+        let table = Arc::new(site().page(
+            HERE,
+            "text/html",
+            &format!("<p>Click</p><script>setInterval(()=>{{}},{delay})</script>"),
+        ));
+        let mut app = app_with_profile(table, &dir);
+        app.script = true;
+        app.open(HERE);
+        settle(&mut app);
+        app.picker = Chooser::answering(vec![Answer::WaitGone]);
+        assert_eq!(app.current.task.is_some(), delay == 0);
+        app.import_bookmarks();
+        assert!(app.importing.is_some());
+        assert!(app.current.task.is_none() && app.timer_wait().is_none());
+        app.click_at(point(&app, 0, 1), 4000);
+        assert!(app.current.task.is_none());
+        app.importing = None;
+        assert_eq!(app.timer_wait().is_some(), delay != 0);
+    }
+}
+
+#[test]
+fn an_unrelated_timer_preserves_a_filtered_areas_selection() {
+    let (mut app, _) = visit(
+        true,
+        200,
+        HTML,
+        "<textarea>A&#13;B</textarea>\
+        <script>setTimeout(()=>{document.body.className='x'},0)</script>",
+    );
+    assert!(app.current.task.is_some());
+    key(&mut app, "Tab");
+    key(&mut app, "Left");
+    let caret = app.current.field.as_ref().unwrap().entry.caret();
+    drained(&app.renderer);
+    app.poll(0);
+    assert_eq!(app.current.field.as_ref().unwrap().entry.caret(), caret);
+}
+
+#[test]
+fn a_timer_updates_a_focused_area_without_overwriting_edits() {
+    for edited in [false, true] {
+        let (mut app, _) = visit(
+            true,
+            200,
+            HTML,
+            "<textarea id=f>old</textarea><script>\
+            setTimeout(()=>{document.querySelector('textarea').textContent='new'},0)</script>",
+        );
+        let field = by_id(&app, "f");
+        assert!(app.current.task.is_some());
+        key(&mut app, "Tab");
+        if edited {
+            key(&mut app, "x");
+        }
+        drained(&app.renderer);
+        app.poll(0);
+        assert_eq!(app.focused(), Some(field));
+        assert_eq!(
+            app.current.field.as_ref().unwrap().entry.text(),
+            if edited { "oldx" } else { "new" }
+        );
+    }
+}
+
+#[test]
+fn a_changed_timer_hit_drops_a_queued_click_and_hidden_focus() {
+    let (mut app,_) = visit(true,200,HTML,"<p id=t>before</p><input id=f><p>after</p><script>\
+        document.addEventListener('click',()=>{document.querySelector('p').textContent='clicked'});\
+        setTimeout(()=>{document.querySelector('p').textContent='';document.querySelector('input').className='off'},0)\
+        </script><style>.off { display:none }</style>");
+    assert!(app.current.task.is_some());
+    key(&mut app, "Tab");
+    assert!(app.current.field.is_some());
+    app.click_at(point(&app, 0, 1), 4000);
+    drained(&app.renderer);
+    app.poll(0);
+    assert!(app.current.task.is_none());
+    assert!(app.current.field.is_none());
+    assert_eq!(page_text(&app).trim(), "after");
+}
+
+#[test]
+fn timers_wake_the_window_only_on_the_shown_tab() {
+    for delay in [0, 60000] {
+        let mut app = timer_page(&format!("setInterval(()=>{{}},{delay})"));
+        if delay != 0 {
+            app.current.doc.script.as_mut().unwrap().schedule(Some(100));
+            assert!(app.wait_ms(0) <= 100);
+            app.current
+                .doc
+                .script
+                .as_mut()
+                .unwrap()
+                .schedule(Some(60000));
+        }
+        key(&mut app, "C-t");
+        assert!(app.timer_wait().is_none());
+        key(&mut app, "C-1");
+        relaid(&mut app);
+        assert!(app.current.task.is_none());
+        assert_eq!(app.timer_wait().is_some(), delay != 0);
     }
 }

@@ -708,7 +708,7 @@ fn refill(entry: &mut EntryModel, value: &str, area: bool) {
 
 struct Current {
     doc: Document,
-    click: Option<script::ClickTask>,
+    task: Option<script::PageTask>,
     fragment: Option<String>,
     view: View,
     /// The measure the shown layout was laid with: its faces, scale and
@@ -768,7 +768,7 @@ impl Current {
     fn new(doc: Document, fragment: Option<String>) -> Self {
         Self {
             doc,
-            click: None,
+            task: None,
             fragment,
             view: View {
                 controls: true,
@@ -1071,10 +1071,8 @@ impl Drop for App {
     /// joins it, so closing does not wait for a page no one will see.
     fn drop(&mut self) {
         self.end_loading();
-        self.stop_click();
-        if let Some(script) = self.current.doc.script.as_mut() {
-            script.stop(&self.renderer);
-        }
+        self.stop_task();
+        self.stop_script();
         // Parked tabs' pages go on the render thread, as does a page
         // kept beside its reader view.
         self.evict_kept(usize::MAX);
@@ -1662,7 +1660,7 @@ impl App {
                 let shown = self.current.doc.url.as_ref();
                 let same = shown == Some(&url);
                 if same && fragment.is_some() && self.loading.is_none() {
-                    self.stop_click();
+                    self.stop_task();
                     // A navigation too, if within the page: what waited
                     // on the person goes.
                     self.let_pending_go();
@@ -1768,7 +1766,7 @@ impl App {
             Some((false, entry)) => Some(entry),
             None => shown,
         };
-        self.stop_click();
+        self.stop_task();
         let mut old = std::mem::replace(&mut self.current, Current::new(Document::blank(), None));
         let page = if keep {
             // The render thread lays no parked page; shown again, it is
@@ -2448,7 +2446,7 @@ impl App {
         held: Option<(Vec<u8>, u16)>,
     ) {
         // The page it makes may want the room a parked tab's page holds.
-        self.stop_click();
+        self.stop_task();
         self.evict_kept(self.keep_reserve);
         // A navigation leaves a reader view for its page, so its entry is
         // the page's.
@@ -3240,6 +3238,7 @@ impl App {
     /// is put back to the page shown (or held), which stays if the person
     /// says no.
     fn ask_resend(&mut self, motion: Motion) {
+        self.stop_task();
         self.show_address();
         self.focus = Focus::Page;
         self.current.pending = Some((Pending::Resend(motion), RESEND_PROMPT));
@@ -3338,14 +3337,14 @@ impl App {
     fn let_go_current(&self, old: Current) {
         let Current {
             doc,
-            click,
+            task,
             relayout,
             pictures,
             fonts,
             ..
         } = old;
-        if let Some(click) = click {
-            click.cancel(&self.renderer);
+        if let Some(task) = task {
+            task.cancel(&self.renderer);
         }
         if let Some(fonts) = fonts {
             fonts.leave();
@@ -3380,7 +3379,7 @@ impl App {
     }
 
     fn stop(&mut self) -> bool {
-        if self.stop_click() {
+        if self.stop_task() {
             self.message = Some(Cow::Borrowed("script stopped"));
             return true;
         }
@@ -3394,6 +3393,17 @@ impl App {
             }
             self.message = Some("stopped".into());
             self.show_address();
+            return true;
+        }
+        if self
+            .current
+            .doc
+            .script
+            .as_ref()
+            .is_some_and(|script| script.timer_wait().is_some())
+        {
+            self.stop_script();
+            self.message = Some(Cow::Borrowed("script stopped"));
             return true;
         }
         // Then the page's pictures still to come; those come stay.
@@ -3713,7 +3723,7 @@ impl App {
     /// `relayout` keeping `top` at the top: the top's place shown, or the
     /// one a relayout that let the layout go took with it.
     fn relayout_from(&mut self, top: Option<Anchor>) {
-        if self.current.click.is_some() {
+        if self.current.task.is_some() {
             self.current.again = true;
             return;
         }
@@ -3947,9 +3957,7 @@ impl App {
                 // Stepped down to another tree, rung 3's: no picture of
                 // the old one is in it, nor a change to its controls.
                 if !same {
-                    if let Some(script) = self.current.doc.script.as_mut() {
-                        script.stop(&self.renderer);
-                    }
+                    self.stop_script();
                     self.let_go_pictures();
                     self.let_go_fonts();
                     self.current.forms.clear();
@@ -3976,9 +3984,7 @@ impl App {
             }
             Err(Refusal::Limit(_)) if !running.let_go => self.current.kept = true,
             Err(Refusal::Limit(_)) => {
-                if let Some(script) = self.current.doc.script.as_mut() {
-                    script.stop(&self.renderer);
-                }
+                self.stop_script();
                 let old = std::mem::replace(&mut self.current.doc.body, Body::Resources);
                 if let Body::Page(page) = old {
                     self.renderer.let_go(Dropped::Page(page));
@@ -4211,7 +4217,10 @@ impl App {
         // A control shows nothing hovered: only a link is held, so the
         // focused link keeps its mark and a control's motion redraws
         // nothing.
-        let at = self.pointer.and_then(|(x, y)| self.link_at(x, y));
+        let at = self.pointer.and_then(|(x, y)| {
+            self.link_at(x, y)
+                .filter(|at| self.current.doc.script.is_none() || self.link_on_path(*at, x, y))
+        });
         self.hover = at.filter(|&at| {
             self.current.laid().is_some_and(|laid| {
                 self.current
@@ -4222,7 +4231,7 @@ impl App {
             })
         });
         self.hover_image = match (at, self.pointer) {
-            (None, Some((x, y))) => self.image_at(x, y),
+            (None, Some((x, y))) if self.current.doc.script.is_none() => self.image_at(x, y),
             _ => None,
         };
     }
@@ -4384,6 +4393,7 @@ impl App {
         });
         match spawned {
             Ok(_) => {
+                self.stop_task();
                 self.current.picking = Some(Picking { node, answer, gone });
                 self.message = Some(Cow::Borrowed(CHOOSING));
             }
@@ -4856,6 +4866,7 @@ impl App {
                 } else {
                     PASSWORD_PROMPT
                 };
+                self.stop_task();
                 self.current.pending = Some((waits, prompt));
                 self.message = Some(Cow::Borrowed(prompt));
             }
@@ -5652,6 +5663,7 @@ impl App {
         });
         match spawned {
             Ok(_) => {
+                self.stop_task();
                 self.importing = Some(Importing { answer, gone });
                 self.message = Some(Cow::Borrowed(CHOOSING));
             }
@@ -6520,7 +6532,7 @@ impl Handler for App {
             && !self.prompted()
             && self.current.picking.is_none();
         if acts || !page_escape && matches!(input, Input::Key { .. } | Input::CancelPointer) {
-            self.stop_click();
+            self.supersede_click();
         }
         let unsent = acts && self.let_unsent();
         match input {
@@ -6607,7 +6619,7 @@ impl Handler for App {
         // the room a parked tab's page holds.
         self.evict_kept(self.keep_reserve);
         self.renderer.release();
-        self.settle_click();
+        self.settle_task();
         if self.loading.is_some() {
             self.settle();
             self.redraw = true;
@@ -6647,6 +6659,7 @@ impl Handler for App {
         self.take_links();
         self.settle_pick();
         self.settle_import();
+        self.schedule_timer();
         // A poll may have moved the focus or given the page the keys
         // (a relayout, a link from outside, the control seam): the
         // editor follows.
@@ -6655,10 +6668,10 @@ impl Handler for App {
     }
 
     fn wait_ms(&self, now: u64) -> u64 {
-        if self.gesture.drag_past(&self.pane()).is_some() {
+        let wait = if self.gesture.drag_past(&self.pane()).is_some() {
             DRAG_SCROLL_MS
         } else if self.loading.is_some()
-            || self.current.click.is_some()
+            || self.current.task.is_some()
             || self.saving.is_some()
             || self.current.relayout.is_some()
             || self.current.again
@@ -6671,7 +6684,9 @@ impl Handler for App {
             LINKS_WAIT_MS
         } else {
             IDLE_WAIT_MS
-        }
+        };
+        self.timer_wait()
+            .map_or(wait, |timer| wait.min(timer.max(1)))
     }
 
     fn needs_redraw(&self) -> bool {
@@ -6690,7 +6705,7 @@ impl Handler for App {
     /// selection (DESIGN.md, "Tabs").
     fn middle(&mut self, x: i64, y: i64) -> Flow {
         self.track_field();
-        self.stop_click();
+        self.supersede_click();
         // A press, as `input` takes one: a waiting submission goes unsent.
         let unsent = self.let_unsent();
         self.message = None;

@@ -1,7 +1,10 @@
 //! Only a direct navigation with one explicit HTML media type can run
 //! script. Held markup, reader pages and pages of our own bypass this path.
 use super::{measure_of, App, Click, Cow, Dropped, NodeId, Renderer, Target};
-use crate::{document::script::Pending, fetch::Reply};
+use crate::{
+    document::script::{Event, Pending, Update},
+    fetch::Reply,
+};
 use td_page::{page::Laid, pipeline::Page};
 
 pub(super) fn admit(reply: &Reply) -> bool {
@@ -28,14 +31,25 @@ pub(super) fn admit(reply: &Reply) -> bool {
     html
 }
 
-pub(super) struct ClickTask {
+pub(super) struct PageTask {
     task: Pending,
+    origin: Origin,
+}
+
+enum Origin {
+    Click(Hit),
+    // One pointer release can arrive while the timer is on the worker.
+    Timer(Option<Hit>),
+}
+
+struct Hit {
+    target: NodeId,
     action: Action,
     x: i64,
     y: i64,
 }
 
-impl ClickTask {
+impl PageTask {
     pub(super) fn cancel(self, renderer: &Renderer) {
         self.task.cancel(renderer);
     }
@@ -44,7 +58,6 @@ impl ClickTask {
 enum Action {
     Link(NodeId, bool),
     Plain,
-    None,
 }
 
 // A link or control under an overlay is never the default action of
@@ -91,9 +104,6 @@ impl App {
     }
 
     pub(super) fn script_click(&mut self, click: Click<Target>, x: i64, y: i64) {
-        if self.current.click.is_some() {
-            return;
-        }
         let Some(hit) = self.script_hit(x, y) else {
             return;
         };
@@ -108,14 +118,33 @@ impl App {
                 .ring(laid)
                 .get(at)
                 .filter(|(node, _)| on_path(laid, hit, *node))
-                .map_or(Action::None, |(node, _)| Action::Link(*node, behind)),
-            Click::Activate(Target::Image(..)) => Action::None,
+                .map_or(Action::Plain, |(node, _)| Action::Link(*node, behind)),
+            Click::Activate(Target::Image(..)) => Action::Plain,
         };
+        let click = Hit {
+            target: hit,
+            action,
+            x,
+            y,
+        };
+        if let Some(running) = self.current.task.as_mut() {
+            if let Origin::Timer(queued) = &mut running.origin {
+                *queued = Some(click);
+            }
+            return;
+        }
+        self.post_click(click)
+    }
+
+    fn post_click(&mut self, click: Hit) {
+        if self.blocked_by_prompt() {
+            return;
+        }
         let Some(script) = self.current.doc.script.as_ref() else {
             return;
         };
         if !script.running() {
-            self.script_default(action, x, y);
+            self.script_default(click.action, click.x, click.y);
             return;
         }
         if self.loading.is_some() {
@@ -124,7 +153,13 @@ impl App {
         let Some(page) = self.current.doc.page() else {
             return;
         };
-        let Some(task) = script.dispatch(&self.renderer, page, self.want(), hit) else {
+        let Some(task) = script.dispatch(
+            &self.renderer,
+            page,
+            self.want(),
+            Event::Click(click.target),
+        ) else {
+            self.redraw = true;
             self.message = Some(Cow::Borrowed("script busy or out of memory"));
             return;
         };
@@ -132,13 +167,15 @@ impl App {
             self.cancel_relayout(relayout);
             self.current.again = true;
         }
-        self.current.click = Some(ClickTask { task, action, x, y });
+        self.current.task = Some(PageTask {
+            task,
+            origin: Origin::Click(click),
+        });
     }
 
     fn script_default(&mut self, action: Action, x: i64, y: i64) {
         let click = match action {
             Action::Plain => Click::Plain,
-            Action::None => return,
             Action::Link(node, behind) => {
                 let Some(hit) = self.script_hit(x, y) else {
                     return;
@@ -158,46 +195,136 @@ impl App {
         self.activate(click, x, y);
     }
 
-    pub(super) fn stop_click(&mut self) -> bool {
-        let Some(click) = self.current.click.take() else {
+    // Ordinary input overtakes an old click. Let a running timer
+    // complete, discarding only any obsolete action queued behind it.
+    pub(super) fn supersede_click(&mut self) {
+        if let Some(PageTask {
+            origin: Origin::Timer(queued),
+            ..
+        }) = self.current.task.as_mut()
+        {
+            *queued = None;
+        } else {
+            self.stop_task();
+        }
+    }
+
+    pub(super) fn stop_task(&mut self) -> bool {
+        let Some(task) = self.current.task.take() else {
             return false;
         };
-        click.cancel(&self.renderer);
-        if let Some(script) = self.current.doc.script.as_mut() {
-            script.stop(&self.renderer)
-        }
+        task.cancel(&self.renderer);
+        self.stop_script();
         true
     }
 
-    pub(super) fn settle_click(&mut self) {
-        let Some(made) = self
-            .current
-            .click
-            .as_ref()
-            .and_then(|click| click.task.take())
-        else {
-            return;
-        };
-        self.redraw = true;
-        let Ok((page, prevented)) = made else {
-            self.stop_click();
-            self.message = Some(Cow::Borrowed("script stopped"));
-            return;
-        };
-        let Some(ClickTask { action, x, y, .. }) = self.current.click.take() else {
-            return;
-        };
-        let safe = match page {
-            Some(page) => self.publish(page, &action),
-            None => true,
-        };
-        if safe && !prevented {
-            self.script_default(action, x, y)
+    pub(super) fn stop_script(&mut self) {
+        if let Some(script) = self.current.doc.script.as_mut() {
+            script.stop(&self.renderer)
         }
     }
 
-    fn publish(&mut self, page: Page, action: &Action) -> bool {
+    fn blocked_by_prompt(&self) -> bool {
+        self.current.pending.is_some() || self.current.picking.is_some() || self.importing.is_some()
+    }
+
+    pub(super) fn timer_wait(&self) -> Option<u64> {
+        let script = self.current.doc.script.as_ref()?;
+        if self.current.task.is_some()
+            || self.current.relayout.is_some()
+            || self.current.again
+            || self.blocked_by_prompt()
+            || self.loading.is_some()
+            || self.gesture.held()
+            || self.current.laid().is_none()
+        {
+            return None;
+        }
+        script.timer_wait()
+    }
+
+    pub(super) fn schedule_timer(&mut self) {
+        if self.timer_wait() != Some(0) {
+            return;
+        }
+        let Some(script) = self.current.doc.script.as_ref() else {
+            return;
+        };
+        let Some(page) = self.current.doc.page() else {
+            return;
+        };
+        if let Some(task) = script.dispatch(&self.renderer, page, self.want(), Event::Timer) {
+            self.current.task = Some(PageTask {
+                task,
+                origin: Origin::Timer(None),
+            });
+        } else {
+            self.stop_script();
+            self.message = Some(Cow::Borrowed("script stopped: render queue or memory full"));
+            self.redraw = true;
+        }
+    }
+
+    pub(super) fn settle_task(&mut self) {
+        if self.current.task.is_some() && self.blocked_by_prompt() {
+            self.stop_task();
+            return;
+        }
+        let Some(made) = self
+            .current
+            .task
+            .as_ref()
+            .and_then(|running| running.task.take())
+        else {
+            return;
+        };
+        let Ok(Update {
+            page,
+            prevented,
+            next,
+        }) = made
+        else {
+            self.stop_task();
+            self.redraw = true;
+            self.message = Some(Cow::Borrowed("script stopped"));
+            return;
+        };
+        let Some(PageTask { origin, .. }) = self.current.task.take() else {
+            return;
+        };
+        if let Some(script) = self.current.doc.script.as_mut() {
+            script.schedule(next);
+        }
+        let timer = matches!(origin, Origin::Timer(_));
+        self.redraw |= page.is_some() || !timer;
+        let click = match origin {
+            Origin::Click(c) => Some(c),
+            Origin::Timer(queued) => queued,
+        };
+        let safe = page.is_none_or(|page| {
+            self.publish(
+                page,
+                click.as_ref().map_or(&Action::Plain, |c| &c.action),
+                timer,
+            )
+        });
+        if let Some(mut click) = click {
+            if timer {
+                if self.script_hit(click.x, click.y) == Some(click.target) {
+                    if !safe {
+                        click.action = Action::Plain;
+                    }
+                    self.post_click(click);
+                }
+            } else if safe && !prevented {
+                self.script_default(click.action, click.x, click.y)
+            }
+        }
+    }
+
+    fn publish(&mut self, page: Page, action: &Action, timer: bool) -> bool {
         let pane = self.pane();
+        let focused = self.focused().filter(|_| timer);
         let Some(old) = self.current.doc.page_mut() else {
             self.renderer.let_go(Dropped::Page(page));
             return false;
@@ -206,9 +333,24 @@ impl App {
         // A control press on a changed tree requires a new gesture.
         let safe = old.tree.base() == page.tree.base()
             && match action {
-                Action::Link(node, _) => old.tree.href(*node).is_some(),
+                Action::Link(node, _) => {
+                    old.tree.href(*node).is_some() && old.tree.href(*node) == page.tree.href(*node)
+                }
                 _ => true,
             };
+        // Compare markup to markup. The editor can filter or truncate it.
+        let refresh_area = self.current.field.as_ref().is_some_and(|field| {
+            use td_page::controls::{control, Control, State};
+            if !field.area || self.current.forms.typed(field.node).is_some() {
+                return false;
+            }
+            let before = control(old.tree.document(), field.node);
+            let after = control(page.tree.document(), field.node);
+            matches!(
+                (before, after),
+                (Some(Control::Area { text: a, .. }), Some(Control::Area { text: b, .. })) if a != b
+            )
+        });
         let title = page.tree.title();
         let title = (!title.is_empty())
             .then(|| td_alloc::string_in(&page.budget, title).ok())
@@ -218,9 +360,11 @@ impl App {
         self.current.doc.title = title;
         self.current.kept = false;
         self.current.measure = None;
-        self.current.field = None;
-        self.current.forms.edit(None);
-        self.current.picking = None;
+        if !timer || refresh_area {
+            self.current.field = None;
+            self.current.forms.edit(None);
+            self.current.picking = None;
+        }
         self.current.find_refused = false;
         self.gesture.cancel();
         let view = &mut self.current.view;
@@ -229,6 +373,7 @@ impl App {
         view.hits = None;
         view.at = 0;
         if let Some(laid) = self.current.doc.page().and_then(|page| page.laid.as_ref()) {
+            view.focus = focused.and_then(|node| view.index_of(laid, node));
             view.clamp(laid, &pane);
         }
         self.show_title();
