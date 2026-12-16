@@ -31,10 +31,8 @@ use crate::{
     config::{load, materialize, stanza, storage, stream, text},
     generations::GenerationSet,
     ports::{Clock, Tick, Time},
-    tls_io::{
-        tests::{certificate, pem},
-        TLS_WIRE_BYTES,
-    },
+    tls_io::TLS_WIRE_BYTES,
+    tls_test::{certificate, pem},
 };
 use std::{
     io::{self, Cursor},
@@ -155,7 +153,9 @@ impl Material {
         let chain = [
             pem(
                 "CERTIFICATE",
-                &crate::tls_io::tests::certificate_with_names(&leaf_key, &root_key, names),
+                &crate::tls_test::certificate_fixture::certificate_names(
+                    &leaf_key, &root_key, false, 2, names, false,
+                ),
             ),
             ca.clone(),
         ]

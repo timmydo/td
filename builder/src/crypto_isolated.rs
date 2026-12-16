@@ -15,6 +15,7 @@ const BINARIES: &[&str] = &[
     "td-mta-config-smoke",
     "td-mta-format-smoke",
     "td-mta-transport-smoke",
+    "td-transport-smoke",
     "td-mta-rust-allocation-probe",
     "td-mta-rss-probe",
     "td-primitives-smoke",
@@ -27,6 +28,7 @@ const ARM_BINARIES: &[&str] = &[
     "td-mta-config-smoke",
     "td-mta-format-smoke",
     "td-mta-transport-smoke",
+    "td-transport-smoke",
     "td-primitives-smoke",
     "td-primitives-vectors",
     "td-primitives-ssh-vectors",
@@ -885,7 +887,7 @@ pub(crate) fn build_inner() -> Result<()> {
     fs::create_dir_all("/tmp/home").map_err(|e| format!("portable Cargo home: {e}"))?;
     let architecture = Architecture::X86_64;
     let mut receipt = String::from("cargo-environment cleared\n");
-    for package in ["td-crypto", "td-mta"] {
+    for package in ["td-crypto", "td-transport", "td-mta"] {
         let mut command = cargo("tree", package, architecture);
         command.args([
             "--edges",
@@ -923,16 +925,19 @@ pub(crate) fn build_inner() -> Result<()> {
     command_record(&command, "mail-cli-build", &mut receipt)?;
     let output = bounded_output(&mut command, "mail-cli-build", 8 * 1024 * 1024, 1200)?;
     let cli = executable(&output, "operator_cli", ArtifactKind::IntegrationTest)?;
-    let mut command = cargo("test", "td-crypto", architecture);
-    command.args([
-        "--release",
-        "--lib",
-        "--no-run",
-        "--message-format=json-render-diagnostics",
-    ]);
-    command_record(&command, "crypto-build", &mut receipt)?;
-    let output = bounded_output(&mut command, "crypto-build", 8 * 1024 * 1024, 1200)?;
-    let crypto = executable(&output, "td_crypto", ArtifactKind::LibraryTest)?;
+    let library_test = |package, target, label, receipt: &mut String| {
+        let mut command = cargo("test", package, architecture);
+        command.args([
+            "--release",
+            "--lib",
+            "--no-run",
+            "--message-format=json-render-diagnostics",
+        ]);
+        command_record(&command, label, receipt)?;
+        let output = bounded_output(&mut command, label, 8 * 1024 * 1024, 1200)?;
+        executable(&output, target, ArtifactKind::LibraryTest)
+    };
+    let crypto = library_test("td-crypto", "td_crypto", "crypto-build", &mut receipt)?;
     let mut command = cargo("test", "td-mta", architecture);
     command.args([
         "--release",
@@ -955,16 +960,13 @@ pub(crate) fn build_inner() -> Result<()> {
     command_record(&command, "format-digest-build", &mut receipt)?;
     let output = bounded_output(&mut command, "format-digest-build", 8 * 1024 * 1024, 1200)?;
     let format = executable(&output, "format_rows", ArtifactKind::IntegrationTest)?;
-    let mut command = cargo("test", "td-mta", architecture);
-    command.args([
-        "--release",
-        "--lib",
-        "--no-run",
-        "--message-format=json-render-diagnostics",
-    ]);
-    command_record(&command, "mail-transport-build", &mut receipt)?;
-    let output = bounded_output(&mut command, "mail-transport-build", 8 * 1024 * 1024, 1200)?;
-    let transport = executable(&output, "td_mta", ArtifactKind::LibraryTest)?;
+    let policy = library_test("td-mta", "td_mta", "mail-transport-build", &mut receipt)?;
+    let transport = library_test(
+        "td-transport",
+        "td_transport",
+        "transport-build",
+        &mut receipt,
+    )?;
     let mut command = cargo("test", "td-mta", architecture);
     command.args([
         "--release",
@@ -1000,6 +1002,7 @@ pub(crate) fn build_inner() -> Result<()> {
         (&crypto, false),
         (&config, false),
         (&format, false),
+        (&policy, false),
         (&transport, false),
         (&allocation, true),
         (&rss, false),
@@ -1029,8 +1032,12 @@ pub(crate) fn build_inner() -> Result<()> {
     copy_binary(&config, Path::new("/output/artifacts/td-mta-config-smoke"))?;
     copy_binary(&format, Path::new("/output/artifacts/td-mta-format-smoke"))?;
     copy_binary(
-        &transport,
+        &policy,
         Path::new("/output/artifacts/td-mta-transport-smoke"),
+    )?;
+    copy_binary(
+        &transport,
+        Path::new("/output/artifacts/td-transport-smoke"),
     )?;
     copy_binary(
         &allocation,
@@ -1063,7 +1070,7 @@ pub(crate) fn cross_build_inner() -> Result<()> {
     ])?;
     fs::create_dir_all("/tmp/home").map_err(|e| format!("portable Cargo home: {e}"))?;
     let mut receipt = String::from("cargo-environment cleared\nruntime not-run cross-compiled\n");
-    for package in ["td-crypto", "td-mta"] {
+    for package in ["td-crypto", "td-transport", "td-mta"] {
         let manifest = format!("/source/{package}/Cargo.toml");
         let mut command = cargo_manifest_architecture("tree", Path::new(&manifest), architecture);
         command.args([
@@ -1102,6 +1109,13 @@ pub(crate) fn cross_build_inner() -> Result<()> {
             &["--lib"][..],
             ArtifactKind::LibraryTest,
             "td-mta-transport-smoke",
+        ),
+        (
+            "td-transport",
+            "td_transport",
+            &["--lib"][..],
+            ArtifactKind::LibraryTest,
+            "td-transport-smoke",
         ),
         (
             "td-mta",
@@ -1911,7 +1925,7 @@ fn source_tree(source: &Path, destination: &Path, depth: usize) -> Result<()> {
 
 fn stage_sources(root: &Path, destination: &Path) -> Result<()> {
     fs::create_dir(destination).map_err(|e| format!("create portable source root: {e}"))?;
-    for package in crate::crypto_policy::LOCAL_SOURCES {
+    for package in crate::crypto_policy::sources("td-mta") {
         let source = root.join(package);
         let staged = destination.join(package);
         fs::create_dir(&staged).map_err(|e| format!("create portable crate directory: {e}"))?;
@@ -2169,7 +2183,7 @@ const FORMAT_SMOKE_CASES: &[&str] = &[
 const CONFIG_SMOKE_CASES: &[&str] = &["host_loader_scenarios", "host_materialized_scenarios"];
 
 /// `td-mta-transport-smoke`'s named functional cases, each run in its own process.
-const TRANSPORT_SMOKE_CASES: &[&str] = &[
+const MAIL_SMOKE_CASES: &[&str] = &[
     "generations::tests::current_retired_and_candidate_share_two_slots_before_construction",
     "generations::tests::failed_stale_and_foreign_candidates_preserve_active_state_and_owners",
     "generations::tests::final_worker_release_destroys_payload_before_returning_capacity",
@@ -2218,6 +2232,9 @@ const TRANSPORT_SMOKE_CASES: &[&str] = &[
     "tls_admission::tests::concurrent_reservations_and_worker_returns_preserve_the_global_cap",
     "tls_admission::tests::overlapping_release_and_reservation_never_over_admit_or_leak_capacity",
     "tls_admission::tests::refusal_and_pool_drop_preserve_linear_cleanup",
+];
+
+const TRANSPORT_SMOKE_CASES: &[&str] = &[
     "clock::tests::runtime_clock_keeps_utc_and_monotonic_domains_separate",
     "clock::tests::tls_clock_conversion_never_falls_back_after_refusal",
     "transport::tests::tcp_bounded_io_actual_peer_and_unbuffered_flush",
@@ -2253,7 +2270,8 @@ const FUNCTIONAL_CASES: &[(&str, &[&str])] = &[
     ("td-crypto-smoke", CRYPTO_SMOKE_CASES),
     ("td-mta-format-smoke", FORMAT_SMOKE_CASES),
     ("td-mta-config-smoke", CONFIG_SMOKE_CASES),
-    ("td-mta-transport-smoke", TRANSPORT_SMOKE_CASES),
+    ("td-mta-transport-smoke", MAIL_SMOKE_CASES),
+    ("td-transport-smoke", TRANSPORT_SMOKE_CASES),
 ];
 
 /// The clean x86-64 runtime's cases: every functional case, then the stack
@@ -2277,6 +2295,7 @@ pub(crate) fn runtime_inner() -> Result<()> {
         "/artifacts/td-mta-config-smoke",
         "/artifacts/td-mta-format-smoke",
         "/artifacts/td-mta-transport-smoke",
+        "/artifacts/td-transport-smoke",
         "/artifacts/td-mta-rust-allocation-probe",
         "/artifacts/td-mta-rss-probe",
         "/artifacts/td-primitives-smoke",
@@ -2492,7 +2511,7 @@ pub(crate) fn runtime_inner() -> Result<()> {
     }
 
     println!("portable runtime: version, SHA-256 facade/failure and mail-format probes, PEM/identity/trust, entropy and P-256/oracle probes, explicit algorithm policy, owned TLS signing, inbound/outbound configuration/clock and eighteen backend TLS cases, both configuration host scenarios and both bounded configuration stacks passed without toolchain mounts");
-    println!("portable runtime: sixty-five mail SMTP/policy/generation/gateway/admission/clock/TCP/TLS cases passed without toolchain mounts");
+    println!("portable runtime: mail SMTP/policy/generation/gateway/admission and shared clock/TCP/TLS cases passed without toolchain mounts");
     Ok(())
 }
 
@@ -2613,13 +2632,13 @@ fn build_architecture(
     if std::env::consts::ARCH != "x86_64" || std::env::consts::OS != "linux" {
         return Err("portable build host qualification currently covers x86-64 Linux only".into());
     }
-    crate::crypto_build::validate(root)?;
+    crate::crypto_build::validate(root, "td-mta")?;
     let inputs = crate::crypto_portable::inputs_architecture(root, archives, architecture)?;
-    let vendor = crate::host_bin::prepare_mail_vendor(root)?;
+    let vendor = crate::host_bin::prepare_crypto_vendor(root)?;
     let scratch = Scratch::new(root)?;
     let source = scratch.0.join("source");
     stage_sources(root, &source)?;
-    crate::crypto_build::validate_sources(&source)?;
+    crate::crypto_build::validate_sources(&source, "td-mta")?;
     let source_digest =
         crate::sandbox::nar_hash_of(&source).map_err(|e| format!("hash portable source: {e}"))?;
     let vendor_digest =
@@ -3871,7 +3890,9 @@ Disassembly of section .text:\n\n\
             fs::remove_file(&source).unwrap();
             fs::rename(&retained, &source).unwrap();
         }
-        for package in crate::crypto_policy::LOCAL_SOURCES {
+        assert!(!destination.join("td-https").exists());
+        assert!(destination.join("td-transport").exists());
+        for package in crate::crypto_policy::sources("td-mta") {
             assert_eq!(
                 fs::read(destination.join(package).join("src/lib.rs")).unwrap(),
                 b"source"
@@ -3901,10 +3922,10 @@ Disassembly of section .text:\n\n\
         let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let staged = scratch.0.join("source");
         stage_sources(checkout, &staged).unwrap();
-        crate::crypto_build::validate_sources(&staged).unwrap();
-        assert!(crate::crypto_build::validate(&staged).is_err());
+        crate::crypto_build::validate_sources(&staged, "td-mta").unwrap();
+        assert!(crate::crypto_build::validate(&staged, "td-mta").is_err());
         fs::write(staged.join("td-mta/Cargo.toml"), "changed").unwrap();
-        assert!(crate::crypto_build::validate_sources(&staged).is_err());
+        assert!(crate::crypto_build::validate_sources(&staged, "td-mta").is_err());
     }
 
     #[test]

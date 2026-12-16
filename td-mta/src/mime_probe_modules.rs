@@ -17,8 +17,7 @@ pub mod body_lists;
 #[allow(unused)]
 #[path = "../../td-mime/src/charset.rs"]
 pub mod charset;
-#[allow(unused)]
-pub mod clock;
+pub use td_transport::clock;
 #[allow(unused)]
 #[path = "../../td-mime/src/content_id.rs"]
 pub mod content_id;

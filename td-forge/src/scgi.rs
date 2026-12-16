@@ -9,6 +9,8 @@ use std::path::Path;
 use std::time::Duration;
 use td_alloc::format_into;
 
+pub(crate) const REVIEW_COOKIE: &str = "__Host-td-review";
+
 pub(crate) fn frame<'a>(input: &mut impl Read, buf: &'a mut [u8]) -> io::Result<&'a str> {
     let mut size = 0;
     for i in 0..=5 {

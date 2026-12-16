@@ -3,7 +3,7 @@ name = "td-calendar"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Core-only Gregorian date and weekday arithmetic"
+description = "Core-only Gregorian date and monotonic deadline arithmetic"
 
 [workspace]
 

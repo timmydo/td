@@ -482,35 +482,35 @@ fn host_net_applet(root: &Path, applet: &str, deadline: Option<Instant>) -> Opti
 }
 
 /// Prepare the admitted crypto closure before offline host Cargo.
-pub(crate) fn warm_mail_sources(root: &Path) -> Result<(), String> {
-    crate::crypto_build::validate(root)?;
-    if vendor_is_complete(root, "td-mta", Some("td-mta/Cargo.lock")) {
+pub(crate) fn warm_crypto_sources(root: &Path) -> Result<(), String> {
+    crate::crypto_build::validate(root, "td-crypto")?;
+    if vendor_is_complete(root, "td-crypto", Some("td-crypto/Cargo.lock")) {
         return Ok(());
     }
     let deadline = warm_timeout_secs().map(|n| Instant::now() + Duration::from_secs(n));
     let feed = newstore_bin(root, ".td-build-cache/td-feed/sd/newstore", "td-feed")
         .or_else(|| host_net_applet(root, "td-feed", deadline))
-        .ok_or("cannot prepare native mail sources: td-feed unavailable")?;
+        .ok_or("cannot prepare native crypto sources: td-feed unavailable")?;
     let mut command = Command::new(feed);
     command
-        .args(["warm", "crate-local", "td-mta", "td-mta"])
+        .args(["warm", "crate-local", "td-crypto", "td-crypto"])
         .stdin(Stdio::null())
         .current_dir(root);
     arm_check_child(&mut command);
     let mut child = command
         .spawn()
-        .map_err(|e| format!("prepare native mail sources: {e}"))?;
+        .map_err(|e| format!("prepare native crypto sources: {e}"))?;
     if !wait_with_deadline(&mut child, deadline)
-        || !vendor_is_complete(root, "td-mta", Some("td-mta/Cargo.lock"))
+        || !vendor_is_complete(root, "td-crypto", Some("td-crypto/Cargo.lock"))
     {
-        return Err("native mail source preparation incomplete".into());
+        return Err("native crypto source preparation incomplete".into());
     }
     Ok(())
 }
 
 /// Native mail tests alone need the real fetch fixture's locked sources.
 pub(crate) fn warm_mail_client_sources(root: &Path) -> Result<(), String> {
-    warm_mail_sources(root)?;
+    warm_crypto_sources(root)?;
     warm_td_crate_closure(root);
     if !vendor_is_complete(root, "td-net", Some("net/Cargo.lock")) {
         return Err("native mail fetch fixture source preparation incomplete".into());

@@ -81,13 +81,13 @@ private and never re-exports them.
 
 The crate depends on exactly two things: rustls 0.23.46 with `custom-provider`,
 `std` and `tls12` and no built-in backend, and local td-primitives. It is
-admitted beside td-crypto and td-mta in `builder/src/crypto_policy.rs`, which
+admitted beside td-crypto and its consumers in `builder/src/crypto_policy.rs`, which
 pins its manifest, lock, rustls line and selected graph (td-crypto's rustls
 line is the same, and its graph contains this crate's), and its legs run
 offline through `td-builder gate-crates crypto-cargo`. ring sits in the lock
 through rustls-webpki's weak feature edge and is never selected. No roster
-crate outside the admission (td-crypto and, through it, td-mta) may depend
-on it. The crate has no `unsafe` and no
+crate outside the admission may depend on it, even through td-crypto.
+The crate has no `unsafe` and no
 build script.
 
 ## Tests
@@ -118,4 +118,4 @@ td-net's tests read both: its fetch tests the CA, including `expired.pem`,
 which only they use, and its OpenPGP tests a row of
 `tests/signature_answers.txt`; td-crypto's tests read the signature rows.
 Changing either file therefore runs td-net's tests too, and any change here
-runs td-crypto's and td-mta's legs, since td-crypto depends on this crate.
+runs td-crypto's legs and all its consumers' legs.

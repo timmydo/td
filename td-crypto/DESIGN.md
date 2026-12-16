@@ -27,38 +27,34 @@ not cryptographic conformance evidence. In this document "native" names the
 backend's own objects and calls (Rustls, td-tls-provider and td-primitives),
 as distinct from the facade's.
 
-The target dependency graph is:
+The two services share the crypto boundary and the network libraries.
+Their network dependency graph is shown below. Each consumer may call
+the facade directly. No network library depends on either service.
 
 ```text
-td-mta (library and packaging executable)
-  -> td-alloc (fallible storage with shared request budgets)
-  -> td-civil (no_std civil time and timestamp parsing over td-calendar and td-std)
-  -> td-header (no_std bounded header lexical cursors over core)
-  -> td-html (no_std bounded HTML text extraction over td-std)
-  -> td-json (no_std bounded JSON framing and td-alloc owned parser backing)
-  -> td-mime (no_std MIME/header/charset over td-calendar and td-unicode)
-  -> td-nfc (no_std bounded canonical composition over core)
-  -> td-postgres (std-only synchronous PostgreSQL client)
-  -> td-crypto (td-owned API and private backend)
-       -> rustls (no built-in backend) + reviewed root data
-       -> td-tls-provider (rustls CryptoProvider over td-primitives)
-       -> td-primitives (std-only primitives)
+td-mta and td-https -> td-acme, td-http, td-transport, td-crypto
+td-acme             -> td-http, td-transport, td-crypto
+td-http             -> td-transport, td-crypto
+td-transport        -> td-crypto
+td-crypto           -> rustls (no built-in backend), reviewed root data,
+                       td-tls-provider and td-primitives
+td-tls-provider     -> rustls and td-primitives
 ```
 
-td-mta/DESIGN.md section 3 owns the direct mail dependency rule. After backend
-admission, td-mta is this crate's only permitted roster consumer. The common
-gate must reject other direct or transitive consumers; the engine workspace
-and other std-only roster crates cannot inherit its external closure.
+The gate admits only these seven roster crates to the external closure.
+The engine workspace and all other roster crates must stay outside it,
+including through indirect dependencies. The static td-https target
+stages its own lock and local sources. td-mta/DESIGN.md section 3 owns
+the direct mail dependency rule.
 
 td-mta's PostgreSQL client is the local `td-postgres`, whose SCRAM uses
 td-primitives. It reaches the database only over a Unix socket, carries
 no TLS and uses nothing from this crate.
-No other roster consumer is admitted.
 
-The common offline vendor uses the mail lock, checking every archive
-checksum. Crypto's selected graph is eight registry packages,
-td-tls-provider's seven and webpki-roots; mail selects the same eight and
-local crates only. Exact manifests, locks and active features are pinned in the
+The shared host vendor checks each archive against td-crypto's lock.
+Crypto and all its consumers select the same eight registry packages,
+td-tls-provider's seven and webpki-roots. They differ only in local
+crates. Exact manifests, locks and active features are pinned in the
 shared policy. Mail's POSTGRES.md owns SQL and database resource semantics;
 STORAGE.md owns local runtime and response scratch. Native mail qualification
 requires independently installed PostgreSQL binaries; these host test tools
@@ -77,20 +73,18 @@ checkout's root `.cargo/config.toml` is required. Ancestor
 `.cargo/config.toml` files are accepted only when each matches that same
 compiled pin, allowing nested worktrees to use their own runner. Legacy
 `.cargo/config` files remain refused at every level. Automatic build.rs
-files are refused for all eighteen local source packages
-(`crypto_policy::LOCAL_SOURCES`): td-alloc, td-calendar, td-civil, td-crypto,
-td-encoding, td-fs, td-header, td-html, td-json, td-mime, td-mta, td-nfc,
-td-postgres, td-primitives, td-source-scan, td-std, td-tls-provider and
-td-unicode.
-Their exact manifests and locks are pinned; td-alloc, td-calendar, td-civil,
+files are refused for all pinned local source packages in
+`crypto_policy::LOCAL_SOURCES`. Besides the seven admitted roots,
+td-alloc, td-calendar, td-civil,
 td-encoding, td-fs, td-header, td-html, td-json, td-mime, td-nfc,
-td-postgres, td-primitives, td-source-scan, td-std and td-unicode use only td and
-toolchain crates. td-source-scan is td-primitives' dev-dependency. It is pinned
+td-postgres, td-primitives, td-source-scan, td-std and td-unicode are
+pinned and use only td and toolchain crates.
+td-source-scan is td-primitives' dev-dependency. It is pinned
 because the portable builds compile td-primitives' test executables
 (PORTABLE.md), for which Cargo compiles it, and it is in no admitted
 crate's selected graph and linked into no published executable.
-td-crypto depends on td-tls-provider and td-primitives by path; td-crypto's
-and td-mta's selected graphs contain both. td-tls-provider (its DESIGN.md) is
+td-crypto depends on td-tls-provider and td-primitives by path. Every
+admitted graph contains both. td-tls-provider (its DESIGN.md) is
 admitted with its own pinned Rustls line, which td-crypto's matches, and
 active graph, which select no backend. The Cargo config pin contains only target runner settings, for
 which Cargo selects the deepest definition. Any future pin change must
@@ -108,8 +102,11 @@ before compiling. The loop attempts preparation after provisioning its userland 
 entering its networkless sandbox, respecting disabled gates. Preparation there
 is best-effort: a provisioned Cargo gate enforces presence, while a missing
 toolchain retains the existing Unprovisioned result. The host preflight fails
-if its required source preparation cannot complete. Both command lists use `td-builder gate-crates crypto-cargo` for
-td-crypto, td-mta and td-tls-provider. This wrapper verifies private archive copies, reconstructs
+if its required source preparation cannot complete. Both command lists use
+`td-builder gate-crates crypto-cargo` for all admitted crates. For direct
+test, clippy or build calls, first warm the shared archives with
+`td-feed warm crate-local td-crypto td-crypto`.
+The wrapper verifies private archive copies, reconstructs
 and rehashes extracted sources before cache reuse, uses a fresh Cargo home,
 forces offline/frozen source replacement, and checks Cargo's selected graph.
 A missing, stale or tampered vendor fails; Cargo never fetches a substitute.
@@ -125,7 +122,7 @@ provisioned `cc` (td-link on a td host) as its linker driver only: no
 admitted crate compiles C, and the wrapper sets no C compiler or archiver
 for build scripts. Host invocations
 share `.td-build-cache/crypto-target` unless CARGO_TARGET_DIR is supplied.
-Every build into it uses td-mta's locked vendor directory: the same registry
+Every build into it uses td-crypto's locked vendor directory. The same registry
 crate from another vendor directory has the same artifact name and would be
 rebuilt in place under a concurrent leg reading it, so td-mta's td-net fetch
 fixture, built from td-net's vendor directory, builds in its `net-fixture`

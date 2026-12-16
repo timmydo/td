@@ -1,6 +1,6 @@
 //! Pair a browser with the fixed integrator via a separate owner-only socket.
 use super::*;
-use crate::scgi::{self, Runtime};
+use crate::scgi::{self, Runtime, REVIEW_COOKIE as COOKIE};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::sync::Mutex;
@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 
 const PENDING: Duration = Duration::from_secs(300);
 const LIFETIME: Duration = Duration::from_secs(3600);
-const COOKIE: &str = "__Host-td-review";
 type Digest32 = [u8; 32];
 
 #[derive(Clone, Copy)]

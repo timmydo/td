@@ -1,7 +1,7 @@
 //! One local TLS 1.3 pair; observations are not worst-case admission bounds.
 #![cfg(test)]
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
-#[path = "tls_certificate_fixture.rs"]
+#[path = "../../../td-transport/tests/support/tls_certificate_fixture.rs"]
 mod certificate_fixture;
 use certificate_fixture::{certificate_names, certificate_with, pem, Certificate};
 use std::{

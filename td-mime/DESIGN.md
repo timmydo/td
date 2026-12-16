@@ -15,7 +15,9 @@ bytes remain authoritative. Malformed content reports parser diagnostics;
 resource refusal is distinct from malformed content and never publishes
 a partial successful property.
 
-Callers supply monotonic ticks, the original live work Meter and, where
+The `time` module re-exports the pure deadline arithmetic in
+`td_calendar::monotonic`. Callers supply monotonic ticks, the original
+live work Meter and, where
 needed, a shared aggregate HeaderBudget. Copying a source checkpoint never
 copies admission authority. Every replay, interpretation and generated
 output spends those original budgets; terminal refusal stays terminal.

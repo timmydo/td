@@ -23,7 +23,7 @@ on protected main, publishing to independent Git destinations, and
 switching the public snapshot. The native publisher speaks receive-pack
 over an operator-supplied transport. A persistent SCGI handler or
 one-shot CGI adapter serves the public browser and Git protocol v2.
-The [td-https gateway](../td-mta/HTTPS.md) supports automatic
+The [td-https gateway](../td-https/DESIGN.md) supports automatic
 certificate management for public reads and, on a separate origin,
 [paired private review](#paired-private-review). A persistent handler
 or private CGI adapter shows the queue, checks and proposed changes.
@@ -2348,7 +2348,10 @@ activation use td's fixed paths.
   and offer no protection from disk loss.
 * Optional public and review origins have distinct lowercase DNS names.
   Each has a separate `td-https` account, certificate checkpoint,
-  HTTP-01 and TLS listeners, and persistent SCGI handler. Omit either
+  HTTP-01 and TLS listeners, and persistent SCGI handler.
+  The appliance fixes the gateway profile by role, using
+  `--git-protocol` for the public snapshot and
+  `--session-cookie __Host-td-review` for private review. Omit either
   enrollment to skip that pair at boot. The supervisor checks for
   the corresponding provisioned file before starting either process.
   An absent enrollment also makes a direct invocation exit cleanly.
@@ -2359,7 +2362,7 @@ activation use td's fixed paths.
   on the application socket.
 * A single enrolled gateway listens directly on its assigned ports.
   With both names enrolled, td-route (977) runs the
-  [shared address router](../td-mta/HTTPS.md#shared-address) on
+  [shared address router](../td-https/DESIGN.md#shared-address) on
   TCP 8080 and 8443. Each gateway listens on local `http.sock` and
   `tls.sock` in its own 2710 directory, `/run/td-public-ingress` or
   `/run/td-review-ingress`. Group td-route can connect to those 0660
@@ -2769,7 +2772,7 @@ TD_TEST_DB_SERVER="$PWD/td-db-server/target/release/td-db-server" \
 TD_TEST_FORGE_SCHEMA="$PWD/td-forge/forge.tdb" \
 TD_TEST_TRUSTED_ROOT=private TD_FORGE_BENCH_REPO="$PWD" \
 TD_FORGE_BENCH_CLIENTS=2 TD_FORGE_BENCH_ROUNDS=3 \
-    cargo test --release --locked --offline --manifest-path td-mta/Cargo.toml \
+    cargo test --release --locked --offline --manifest-path td-https/Cargo.toml \
     --test acme_protocol -- --ignored compare_https --nocapture
 ```
 

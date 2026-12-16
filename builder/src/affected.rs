@@ -1578,15 +1578,19 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
         sel.add_target("recipe-checks");
         return;
     }
-    if pattern_matches("td-mta-schema/*|td-mta-pg2db/*", p) && !p.contains("..") {
+    // Mail and its private readers have no target recipe.
+    if pattern_matches(
+        "td-mta/*|td-mta-schema/*|td-mta-pg2db/*|td-header/*|td-mime/*|td-postgres/*",
+        p,
+    ) && !p.contains("..")
+    {
         sel.add_preflight("cargo-test");
         return;
     }
 
-    // The gateway ships from the admitted mail crate. Its local source
-    // stages the same path dependencies as the host crypto policy.
+    // The gateway and its transport stack are also built for the server image.
     if pattern_matches(
-        "td-mta/*|td-crypto/*|td-header/*|td-mime/*|td-postgres/*",
+        "td-acme/*|td-crypto/*|td-http/*|td-https/*|td-transport/*",
         p,
     ) && !p.contains("..")
     {
@@ -3810,7 +3814,7 @@ pub(crate) fn gate_crates_cli(
                 }
             }
             if action == "perf" && manifest == "td-mta/Cargo.toml" {
-                if let Err(e) = crate::check_loop::warm_mail_sources(&root) {
+                if let Err(e) = crate::check_loop::warm_crypto_sources(&root) {
                     return fail(&e);
                 }
             }
@@ -3873,8 +3877,8 @@ pub(crate) fn gate_crates_cli(
             }
         }
         [op, flag, archives] if op == "crypto-portable-cross-build" && flag == "--archives" => {
-            if let Err(e) = crate::crypto_build::validate(&root)
-                .and_then(|()| crate::check_loop::warm_mail_sources(&root))
+            if let Err(e) = crate::crypto_build::validate(&root, "td-mta")
+                .and_then(|()| crate::check_loop::warm_crypto_sources(&root))
             {
                 return fail(&e);
             }
@@ -3887,8 +3891,8 @@ pub(crate) fn gate_crates_cli(
             }
         }
         [op, flag, archives] if op == "crypto-portable-build" && flag == "--archives" => {
-            if let Err(e) = crate::crypto_build::validate(&root)
-                .and_then(|()| crate::check_loop::warm_mail_sources(&root))
+            if let Err(e) = crate::crypto_build::validate(&root, "td-mta")
+                .and_then(|()| crate::check_loop::warm_crypto_sources(&root))
             {
                 return fail(&e);
             }
@@ -6648,9 +6652,9 @@ impl ReaderGraphMemo {
 /// `host_only_sources_are_not_reachable_from_the_engine`.
 const HOST_ONLY_ENGINE_SOURCES: &[&str] = &["builder/src/ready.rs"];
 
-// Keep the mail graph pin even though the gateway recipe now requires
-// workspace checks. A graph change still restores the full Cargo pass.
+// Mail-only changes keep workspace checks. A graph change restores the full Cargo pass.
 const MAIL_EDGES: &[&str] = &[
+    "td-acme",
     "td-alloc",
     "td-calendar",
     "td-civil",
@@ -6658,13 +6662,14 @@ const MAIL_EDGES: &[&str] = &[
     "td-fs",
     "td-header",
     "td-html",
-    "td-inflate",
+    "td-http",
     "td-json",
     "td-mail",
     "td-mime",
     "td-mta-schema",
     "td-nfc",
     "td-postgres",
+    "td-transport",
 ];
 
 // The forge reads td-git. Keep both sides pinned even when the
@@ -6679,6 +6684,7 @@ const FORGE_EDGES: &[(&str, &[&str])] = &[
             "td-db-types",
             "td-fs",
             "td-git",
+            "td-https", // The conservative scan sees /var/home/td-https/account.
             "td-inflate",
             "td-primitives",
         ],
@@ -7556,7 +7562,7 @@ pub(crate) fn run_preflight(
                 .iter()
                 .any(|cmd| cmd.contains(" gate-crates crypto-cargo "))
             {
-                if let Err(e) = crate::check_loop::warm_mail_sources(root) {
+                if let Err(e) = crate::check_loop::warm_crypto_sources(root) {
                     eprintln!("affected-checks: {e}");
                     return 1;
                 }
@@ -11092,7 +11098,7 @@ mod tests {
         let root = repo_root();
         {
             let commands = cargo_test_cmds_all(&root).unwrap();
-            for name in ["td-crypto", "td-mta", "td-tls-provider"] {
+            for &name in crate::crypto_policy::ADMITTED {
                 for action in ["test", "clippy"] {
                     let selected: Vec<_> = commands
                         .iter()
@@ -12215,7 +12221,7 @@ mod tests {
     }
 
     /// A td-crypto change selects the cargo-test preflight over td-crypto
-    /// and its consumer td-mta, both through `crypto-cargo`, and the target
+    /// and all of its consumers through `crypto-cargo`, and the target
     /// gate; a document there selects nothing, as any other; a path that
     /// only looks like td-crypto's, or leaves it by `..`, keeps the full
     /// check.
@@ -12236,14 +12242,15 @@ mod tests {
             "td-crypto/Cargo.lock",
         ] {
             let output = path_output(&root, path);
-            for krate in ["td-crypto", "td-mta"] {
+            let commands = cargo_test_cmds(&root, &[path.to_string()]).unwrap();
+            for &krate in crate::crypto_policy::ADMITTED
+                .iter()
+                .filter(|name| **name != "td-tls-provider")
+            {
                 assert!(
                     output.contains(&format!("--manifest-path {krate}/Cargo.toml")),
                     "{path} selects no preflight over {krate}: {output}"
                 );
-            }
-            let commands = cargo_test_cmds(&root, &[path.to_string()]).unwrap();
-            for krate in ["td-crypto", "td-mta"] {
                 for action in ["test", "clippy"] {
                     let leg = format!(" gate-crates crypto-cargo {action} --manifest-path {krate}");
                     assert!(commands.iter().any(|c| c.contains(&leg)), "{path}: {leg}");
@@ -12258,15 +12265,6 @@ mod tests {
         }
         let docs = path_output(&root, "td-crypto/TLS.md");
         assert!(docs.contains("Selected checks: none"), "{docs}");
-        // td-crypto builds on the shared provider and td-mta on td-crypto:
-        // a provider change takes both crates' legs.
-        let provider = cargo_test_cmds(&root, &["td-tls-provider/src/lib.rs".to_string()]).unwrap();
-        for krate in ["td-crypto", "td-mta"] {
-            for action in ["test", "clippy"] {
-                let leg = format!(" gate-crates crypto-cargo {action} --manifest-path {krate}");
-                assert!(provider.iter().any(|c| c.contains(&leg)), "{krate}: {leg}");
-            }
-        }
         for path in ["td-crypto-x/src/lib.rs", "td-crypto/../td-sh/src/main.rs"] {
             assert!(
                 path_output(&root, path).contains("td-builder check"),
@@ -12276,7 +12274,7 @@ mod tests {
     }
 
     /// A td-tls-provider change, and a change to the td-primitives it reads,
-    /// selects the provider's, td-crypto's and td-mta's `crypto-cargo` legs,
+    /// selects all the `crypto-cargo` legs,
     /// td-net's suite and the target gates that build td-net; its design
     /// document selects nothing.
     #[test]
@@ -12297,8 +12295,7 @@ mod tests {
             "td-primitives/src/ec.rs",
         ] {
             let commands = cargo_test_cmds(&root, &[path.to_string()]).unwrap();
-            // td-crypto depends on both, and td-mta on td-crypto.
-            for krate in ["td-tls-provider", "td-crypto", "td-mta"] {
+            for &krate in crate::crypto_policy::ADMITTED {
                 for action in ["test", "clippy"] {
                     let leg = format!(
                         " gate-crates crypto-cargo {action} --manifest-path {krate}/Cargo.toml"
@@ -12431,9 +12428,15 @@ mod tests {
             for spelling in [
                 "td-pinentry",
                 "td_pinentry",
-                "td-mta-schema",
+                "td-mta",
+                "td_mta::",
+                "td-header",
+                "td_header",
+                "td-mime",
+                "td_mime",
+                "td-postgres",
+                "td_postgres",
                 "td_mta_schema",
-                "td-mta-pg2db",
                 "td_mta_pg2db",
             ] {
                 assert!(
@@ -12444,7 +12447,13 @@ mod tests {
             }
         }
         let staged = std::fs::read_to_string(root.join("seed/local-source-roster.txt")).unwrap();
-        for name in ["td-pinentry", "td-mta-schema", "td-mta-pg2db"] {
+        for name in [
+            "td-pinentry",
+            "td-mta",
+            "td-header",
+            "td-mime",
+            "td-postgres",
+        ] {
             assert!(!staged.contains(name), "{name} now enters a recipe closure");
         }
     }
@@ -12519,7 +12528,7 @@ mod tests {
     }
 
     #[test]
-    fn header_lexical_changes_run_shared_crate_and_mail_and_the_https_recipe() {
+    fn header_lexical_changes_run_shared_crate_and_mail_only() {
         let root = repo_root();
         let Ok(roster) = discover_gate_crates(&root) else {
             return;
@@ -12555,11 +12564,8 @@ mod tests {
                     .any(|command| command.contains("--workspace")),
                 "{path}"
             );
-            assert!(
-                output.contains("td-builder check check recipe-checks"),
-                "{path}: {output}"
-            );
-            assert!(output.contains("recipe-checks scope"), "{path}: {output}");
+            assert!(!output.contains("td-builder check"), "{path}: {output}");
+            assert!(!output.contains("recipe-checks scope"), "{path}: {output}");
         }
         assert!(path_output(&root, "td-header/DESIGN.md").contains("Selected checks: none"));
         for path in ["td-header-x/src/lib.rs", "td-header/../td-sh/src/main.rs"] {
@@ -12773,7 +12779,7 @@ mod tests {
     }
 
     #[test]
-    fn mime_paths_run_shared_and_mail_consumers_and_the_https_recipe() {
+    fn mime_paths_run_shared_and_mail_consumers_only() {
         let root = repo_root();
         if !root.join("td-mime/Cargo.toml").is_file() {
             return;
@@ -12793,11 +12799,8 @@ mod tests {
                 ))));
             }
             let output = path_output(&root, path);
-            assert!(
-                output.contains("td-builder check check recipe-checks"),
-                "{output}"
-            );
-            assert!(output.contains("recipe-checks scope"), "{output}");
+            assert!(!output.contains("td-builder check"), "{output}");
+            assert!(!output.contains("recipe-checks scope"), "{output}");
         }
         assert!(path_output(&root, "td-mime/DESIGN.md").contains("Selected checks: none"));
         for path in ["td-mime-extra/src/lib.rs", "td-mime/../td-sh/src/main.rs"] {
@@ -12829,7 +12832,7 @@ mod tests {
     }
 
     #[test]
-    fn mail_only_changes_run_own_tests_and_lints_and_the_https_recipe() {
+    fn mail_only_changes_run_host_tests_and_lints() {
         let root = repo_root();
         let Ok(roster) = discover_gate_crates(&root) else {
             eprintln!("SKIP: no roster crates (builder-only sandbox)");
@@ -12840,9 +12843,9 @@ mod tests {
         }
         // td-mta-schema reads only the migrations it names, so a source or
         // integration-test change elsewhere still selects just its crate
-        // alongside the workspace and static checks.
+        // alongside the workspace checks.
         for path in [
-            "td-mta/src/bin/td-https.rs",
+            "td-mta/src/main.rs",
             "td-mta/src/format/mod.rs",
             "td-mta/src/lib.rs",
             "td-mta/tests/rust_alloc_probe.rs",
@@ -12865,10 +12868,7 @@ mod tests {
             let output = path_output(&root, path);
             assert!(output.contains("--manifest-path td-mta/Cargo.toml"));
             assert!(output.contains("--workspace"), "{output}");
-            assert!(
-                output.contains("td-builder check check recipe-checks"),
-                "{output}"
-            );
+            assert!(!output.contains("td-builder check"), "{output}");
             assert!(!output.contains("discovered crate"), "{output}");
         }
         // The deployment test reads both parts of the live schema.
@@ -12904,10 +12904,7 @@ mod tests {
             assert!(commands.iter().any(|c| is_workspace_cmd(c)), "{path}");
             assert_ne!(commands, gate_cmds(), "{path}");
             let output = path_output(&root, path);
-            assert!(
-                output.contains("td-builder check check recipe-checks"),
-                "{output}"
-            );
+            assert!(!output.contains("td-builder check"), "{output}");
             assert!(!output.contains("discovered crate"), "{output}");
         }
         for path in ["td-mta-extra/src/main.rs", "td-mta/../td-sh/src/main.rs"] {
@@ -12938,24 +12935,7 @@ mod tests {
         let _root_cleanup = crate::test_temp::TempDir::new("td-mail-graph").unwrap();
         let root = _root_cleanup.join("fixture");
         std::fs::remove_dir_all(&root).ok();
-        for name in [
-            "td-mta",
-            "td-alloc",
-            "td-calendar",
-            "td-civil",
-            "td-crypto",
-            "td-fs",
-            "td-header",
-            "td-html",
-            "td-inflate",
-            "td-json",
-            "td-mail",
-            "td-mime",
-            "td-mta-schema",
-            "td-nfc",
-            "td-postgres",
-            "td-authd",
-        ] {
+        for name in MAIL_EDGES.iter().copied().chain(["td-mta", "td-authd"]) {
             let base = root.join(name);
             std::fs::create_dir_all(base.join("src")).unwrap();
             let manifest = if crate::crypto_policy::admitted(name) {
@@ -12969,12 +12949,6 @@ mod tests {
         std::fs::write(
             root.join("td-mta/src/schema_test.rs"),
             "const SCHEMA: &str = include_str!(\"../../td-mta-schema/mail.tdb\");\n",
-        )
-        .unwrap();
-        std::fs::create_dir(root.join("td-mta/tests")).unwrap();
-        std::fs::write(
-            root.join("td-mta/tests/acme_protocol.rs"),
-            "#[path = \"../../td-inflate/src/gzip.rs\"]\nmod gzip;\n",
         )
         .unwrap();
         std::fs::write(
@@ -13078,7 +13052,7 @@ mod tests {
     }
 
     #[test]
-    fn postgres_paths_reach_the_mail_consumers_and_gateway() {
+    fn postgres_paths_reach_the_mail_consumers_only() {
         let root = repo_root();
         if !root.join("td-postgres/Cargo.toml").is_file() {
             return;
@@ -13096,10 +13070,7 @@ mod tests {
                 );
             }
             let output = path_output(&root, path);
-            assert!(
-                output.contains("td-builder check check recipe-checks"),
-                "{output}"
-            );
+            assert!(!output.contains("td-builder check"), "{output}");
         }
         assert!(path_output(&root, "td-postgres/DESIGN.md").contains("Selected checks: none"));
         for path in [
@@ -13111,14 +13082,52 @@ mod tests {
     }
 
     #[test]
+    fn shared_network_sources_reach_both_services_and_gateway_fixtures_stay_separate() {
+        let root = repo_root();
+        if !root.join("td-https/Cargo.toml").is_file() {
+            return;
+        }
+        // gzip also reaches mail indirectly. Only the gateway has the
+        // direct source mount in its ACME fixture.
+        let roster = discover_gate_crates(&root).unwrap();
+        let readers = crate_readers(&root, &roster).unwrap();
+        let (_, gzip) = readers
+            .iter()
+            .find(|(name, _)| name == "td-inflate")
+            .unwrap();
+        assert!(gzip.iter().any(|reader| reader == "td-https"));
+        assert!(!gzip.iter().any(|reader| reader == "td-mta"));
+        for path in [
+            "td-transport/src/lib.rs",
+            "td-http/src/lib.rs",
+            "td-acme/src/lib.rs",
+            "td-https/src/main.rs",
+            "td-https/tests/acme_protocol.rs",
+        ] {
+            let commands = cargo_test_cmds(&root, &[path.into()]).unwrap();
+            let shared = !path.starts_with("td-https/");
+            for action in ["test", "clippy"] {
+                let selects = |name: &str| {
+                    let leg = format!(
+                        " gate-crates crypto-cargo {action} --manifest-path {name}/Cargo.toml"
+                    );
+                    commands.iter().any(|command| command.contains(&leg))
+                };
+                assert!(selects("td-https"), "{path}: {action}");
+                assert_eq!(selects("td-mta"), shared, "{path}: {action}");
+            }
+        }
+    }
+
+    #[test]
     fn gateway_source_inputs_reach_the_static_check() {
         let root = repo_root();
         let roster = std::fs::read_to_string(root.join("seed/local-source-roster.txt")).unwrap();
         let trees = roster
             .lines()
-            .find_map(|line| line.strip_prefix("td-https-source td-mta "))
-            .expect("the gateway must use the admitted mail tree");
-        for tree in trees.split(',').chain(["td-mta"]) {
+            .find_map(|line| line.strip_prefix("td-https-source td-https "))
+            .expect("the gateway must have its own source tree");
+        for tree in trees.split(',').chain(["td-https"]) {
             let path = format!("{tree}/Cargo.toml");
             let selection = compute_selection(&root, &[path.clone()]);
             assert!(selection.targets.iter().any(|t| t == "check"), "{path}");
@@ -15019,12 +15028,11 @@ mod tests {
         }
         assert!(copied.iter().any(|name| name == "td-source-scan"));
         assert!(dependency_free_locks(&temp).is_ok());
-        for (name, dep) in [
-            ("td-reader", "td-crypto"),
-            ("td-reader", "td-mta"),
-            ("td-reader", "td-tls-provider"),
-            ("td-indirect", "td-reader"),
-        ] {
+        for (name, dep) in crate::crypto_policy::ADMITTED
+            .iter()
+            .map(|dep| ("td-reader", *dep))
+            .chain([("td-indirect", "td-reader")])
+        {
             std::fs::create_dir_all(temp.join(name)).unwrap();
             std::fs::write(temp.join(name).join("Cargo.toml"), format!(
                 "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n[dependencies]\n{dep} = {{ path = \"../{dep}\" }}\n"

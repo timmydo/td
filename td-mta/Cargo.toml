@@ -13,16 +13,19 @@ description = "Bounded personal mail service using the local td-crypto boundary"
 clippy-all-targets = true
 
 [dependencies]
+td-acme = { path = "../td-acme" }
 td-alloc = { path = "../td-alloc" }
 td-civil = { path = "../td-civil" }
 td-crypto = { path = "../td-crypto" }
 td-header = { path = "../td-header" }
 td-html = { path = "../td-html" }
+td-http = { path = "../td-http" }
 td-json = { path = "../td-json" }
 td-mime = { path = "../td-mime" }
 td-nfc = { path = "../td-nfc" }
 td-postgres = { path = "../td-postgres" }
 td-fs = { path = "../td-fs" }
+td-transport = { path = "../td-transport" }
 
 [dev-dependencies]
 td-calendar = { path = "../td-calendar" }

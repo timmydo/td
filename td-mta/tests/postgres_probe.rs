@@ -17,7 +17,7 @@ use td_mta::postgres_probe::{probe, Error, Request};
 #[path = "support/dkim_vectors.rs"]
 mod dkim_vectors;
 
-#[path = "support/tls_certificate_fixture.rs"]
+#[path = "../../td-transport/tests/support/tls_certificate_fixture.rs"]
 mod certificate;
 
 #[path = "support/termination_sender.rs"]

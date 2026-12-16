@@ -1,0 +1,34 @@
+[package]
+name = "td-https"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Single-origin HTTPS to SCGI gateway and name router"
+
+[workspace]
+
+[package.metadata.td-gate]
+clippy-all-targets = true
+
+[dependencies]
+td-acme = { path = "../td-acme" }
+td-alloc = { path = "../td-alloc" }
+td-crypto = { path = "../td-crypto" }
+td-fs = { path = "../td-fs" }
+td-http = { path = "../td-http" }
+td-transport = { path = "../td-transport" }
+
+[dev-dependencies]
+td-json = { path = "../td-json" }
+
+[lints.rust]
+unexpected_cfgs = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"

@@ -7,10 +7,7 @@ use crate::{
 };
 use std::{
     net::TcpListener,
-    os::unix::fs::DirBuilderExt,
-    path::PathBuf,
     process::{Child, Command, Stdio},
-    sync::atomic::AtomicUsize,
     time::{Duration, Instant},
 };
 use td_crypto::Digest;
@@ -22,12 +19,6 @@ impl Drop for Peer {
             let _ = self.0.kill();
         }
         let _ = self.0.wait();
-    }
-}
-struct Directory(PathBuf);
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 fn material() -> (Material, Vec<u8>, Vec<u8>, [u8; 32]) {
@@ -46,7 +37,14 @@ fn material() -> (Material, Vec<u8>, Vec<u8>, [u8; 32]) {
         ca.clone(),
     ]
     .concat();
-    let leaf = crate::tls_io::tests::client_certificate(&client_key, &root_key);
+    let leaf = crate::tls_test::certificate_fixture::certificate_names(
+        &client_key,
+        &root_key,
+        false,
+        3,
+        &["localhost"],
+        true,
+    );
     let mut hash = td_crypto::Sha256::try_new().unwrap();
     hash.update(&leaf).unwrap();
     let pin = hash.finish().unwrap();
@@ -67,7 +65,6 @@ fn material() -> (Material, Vec<u8>, Vec<u8>, [u8; 32]) {
 }
 
 fn exercise(version: &str, next: bool, bad_pin: bool, bad_peer: bool, starttls: bool) {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
     let _serial = serial();
     let (material, client_chain, client_key, pin) = material();
     let hex: String = pin.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -91,21 +88,13 @@ fn exercise(version: &str, next: bool, bad_pin: bool, bad_peer: bool, starttls: 
         .unwrap()
         .construct()
         .unwrap();
-    let directory = Directory(std::env::temp_dir().join(format!(
-        "td-mta-gateway-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    )));
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&directory.0)
-        .unwrap();
+    let directory = td_fs::TempDir::new("td-mta-gateway").unwrap();
     for (name, bytes) in [
         ("root.pem", &material.ca),
         ("client.pem", &client_chain),
         ("client-key.pem", &client_key),
     ] {
-        std::fs::write(directory.0.join(name), bytes).unwrap();
+        std::fs::write(directory.join(name), bytes).unwrap();
     }
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -124,7 +113,7 @@ fn exercise(version: &str, next: bool, bad_pin: bool, bad_peer: bool, starttls: 
                 "TD_MTA_TEST_PEER_ADDRESS",
                 listener.local_addr().unwrap().to_string(),
             )
-            .env("TD_MTA_TEST_PEER_MATERIAL", &directory.0)
+            .env("TD_MTA_TEST_PEER_MATERIAL", &directory)
             .env("TD_MTA_TEST_PEER_VERSION", version)
             .env(
                 "TD_MTA_TEST_PEER_TRANSPORT",

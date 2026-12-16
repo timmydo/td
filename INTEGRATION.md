@@ -245,7 +245,7 @@ TD_TEST_FORGE="$PWD/td-forge/target/release/td-forge" \
 TD_TEST_DB_SERVER="$PWD/td-db-server/target/release/td-db-server" \
 TD_TEST_FORGE_SCHEMA="$PWD/td-forge/forge.tdb" \
 TD_TEST_TRUSTED_ROOT=private TD_FORGE_HTTPS_QUALIFY=1 \
-    cargo test --locked --offline --manifest-path td-mta/Cargo.toml \
+    cargo test --locked --offline --manifest-path td-https/Cargo.toml \
     --test acme_protocol -- --ignored qualify_forge_https
 ```
 

@@ -1,5 +1,12 @@
 //! Service foundations and direct SMTP receiving; no automatic listener activation.
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
+
+pub use td_transport::{clock, resolver, tls_io, transport, unix_transport};
+pub(crate) use td_transport::{network_wake, readiness_sys};
+
+const _: () = assert!(
+    1 + config::listener::MAX_LISTENERS + limits::MAX_HTTPS_SLOTS <= readiness_sys::MAX_FDS
+);
 
 pub mod admission;
 pub use td_mime::body_charset;
@@ -23,7 +30,6 @@ pub mod body_property;
 pub mod body_value;
 pub mod body_value_options;
 pub mod bounded;
-pub mod clock;
 pub mod compose_text;
 pub mod config;
 pub mod dkim;
@@ -71,13 +77,12 @@ pub use td_mime::header_value;
 pub mod html_text;
 pub mod http_auth;
 mod http_date;
-pub mod http_request;
+pub use td_http::http_request;
 pub mod https;
 pub mod https_api;
 pub mod https_api_storage;
 pub mod https_download;
 mod https_exchange;
-pub mod https_gateway;
 pub mod https_upload;
 pub mod identity_catalog;
 pub mod ids;
@@ -124,7 +129,6 @@ pub mod mime_response;
 pub use td_mime::nfc;
 pub use td_mime::parameter_value as mime_value;
 pub use td_mime::unfold as mime_unfold;
-mod network_wake;
 pub mod observability;
 pub mod operator_files;
 pub mod outbound_dial;
@@ -193,11 +197,9 @@ mod postgres_summaries;
 pub mod postgres_summary_backfill;
 pub mod preview_json;
 pub mod property_selection;
-mod readiness_sys;
 pub mod recipient_sweep;
 pub mod reference_sweep;
 pub mod replica_source;
-pub mod resolver;
 pub mod root_headers;
 pub mod row_references;
 pub mod sender_authentication;
@@ -216,13 +218,10 @@ pub mod store_fs;
 pub mod store_paths;
 pub mod sync;
 pub mod tls_admission;
-pub mod tls_io;
 pub mod tls_policy;
 pub mod transmitted_copy;
 pub mod transmitted_headers;
-pub mod transport;
 pub mod unix_listener;
-pub mod unix_transport;
 pub use td_mime::unicode;
 pub mod wire;
 
@@ -259,6 +258,12 @@ impl std::error::Error for UnsupportedConfigVersion {}
 
 #[cfg(test)]
 mod tls_memory_process_tests;
+#[cfg(test)]
+#[path = "../../td-transport/tests/support/tls_pair.rs"]
+mod tls_pair;
+#[cfg(test)]
+#[path = "../../td-transport/tests/support/tls_test.rs"]
+mod tls_test;
 
 #[cfg(test)]
 mod tests {
@@ -314,7 +319,7 @@ pub mod smtp_relay_ehlo;
 pub mod application_log;
 pub mod postgres_logs;
 
-pub mod acme;
+pub use td_acme as acme;
 
 pub mod postgres_acme;
 
@@ -322,7 +327,7 @@ pub mod account_configuration;
 pub mod postgres_account_admin;
 
 pub mod outbound_credentials;
-pub mod outbound_http;
+pub use td_http::outbound_http;
 
 pub mod migration;
 

@@ -234,8 +234,11 @@ fn configure_sources(
     Ok(())
 }
 
-pub(crate) fn prepare_mail_vendor(root: &Path) -> Result<PathBuf, String> {
-    prepare_vendor(root, extract_vendor(root, "td-mta", "td-mta/Cargo.lock")?)
+pub(crate) fn prepare_crypto_vendor(root: &Path) -> Result<PathBuf, String> {
+    prepare_vendor(
+        root,
+        extract_vendor(root, "td-crypto", "td-crypto/Cargo.lock")?,
+    )
 }
 
 fn prepare_vendor(root: &Path, prepared: NativeVendor) -> Result<PathBuf, String> {
@@ -719,27 +722,27 @@ mod native_vendor_tests {
     }
 
     #[test]
-    fn native_mail_vendor_uses_its_own_lock_and_rejects_tampering() {
+    fn native_crypto_vendor_uses_its_own_lock_and_rejects_tampering() {
         let fixture = fixture("crypto");
-        assert!(prepare_mail_vendor(&fixture).is_err());
-        fs::rename(fixture.join("net"), fixture.join("td-mta")).unwrap();
+        assert!(prepare_crypto_vendor(&fixture).is_err());
+        fs::rename(fixture.join("net"), fixture.join("td-crypto")).unwrap();
         fs::rename(
             fixture.join(".td-build-cache/crate-vendor/td-net"),
-            fixture.join(".td-build-cache/crate-vendor/td-mta"),
+            fixture.join(".td-build-cache/crate-vendor/td-crypto"),
         )
         .unwrap();
-        let prepared = prepare_mail_vendor(&fixture).unwrap();
+        let prepared = prepare_crypto_vendor(&fixture).unwrap();
         assert!(prepared.join("tinydep-0.1.0/src/lib.rs").is_file());
         assert!(prepare_native_vendor(&fixture).is_err());
         fs::write(prepared.join("tinydep-0.1.0/src/lib.rs"), "changed").unwrap();
-        assert!(prepare_mail_vendor(&fixture).is_err());
+        assert!(prepare_crypto_vendor(&fixture).is_err());
         fs::remove_dir_all(prepared).unwrap();
         let archive =
-            fixture.join(".td-build-cache/crate-vendor/td-mta/vendor/tinydep-0.1.0.crate");
+            fixture.join(".td-build-cache/crate-vendor/td-crypto/vendor/tinydep-0.1.0.crate");
         fs::write(&archive, "corrupt").unwrap();
-        assert!(prepare_mail_vendor(&fixture).is_err());
+        assert!(prepare_crypto_vendor(&fixture).is_err());
         fs::remove_file(archive).unwrap();
-        assert!(prepare_mail_vendor(&fixture).is_err());
+        assert!(prepare_crypto_vendor(&fixture).is_err());
     }
 
     #[test]

@@ -306,8 +306,14 @@ reserve reusable storage. Other owning surfaces need their own audit under
 UNSAFE.md. The stable global allocator API does not
 currently provide a safe fallible replacement for every collection.
 
+The mail service and standalone HTTPS gateway share the existing
+resolver and TLS adapter in `td-transport`, HTTP framing and client in
+`td-http` and certificate orders in `td-acme`. The inventory follows
+the moved sources. The identity fixture shared across test crates
+lives under `td-transport/tests` outside production accounting.
+
 The standalone HTTPS gateway records four fixed shared ownership
-sites in `td-mta/src/https_gateway/tls.rs`. The existing TLS adapter
+sites in `td-https/src/tls.rs`. The existing TLS adapter
 requires `Arc` for the runtime clock, TLS clock handle, server identity
 and server configuration. The first two are created once at startup
 and the others once per admitted certificate generation. Workers

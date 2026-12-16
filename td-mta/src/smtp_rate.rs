@@ -8,25 +8,8 @@ use crate::limits::{
     SMTP_RATE_MESSAGE_MS, SMTP_RATE_PEERS,
 };
 use crate::ports::Tick;
-use std::net::IpAddr;
 
-/// The exact IPv4 address, or the IPv6 /64 one host can hold entirely.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PeerKey {
-    V4(u32),
-    V6(u64),
-}
-impl From<IpAddr> for PeerKey {
-    fn from(address: IpAddr) -> Self {
-        match address {
-            IpAddr::V4(v4) => Self::V4(u32::from(v4)),
-            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-                Some(v4) => Self::V4(u32::from(v4)),
-                None => Self::V6((u128::from(v6) >> 64) as u64),
-            },
-        }
-    }
-}
+pub use td_transport::listen::PeerKey;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Bucket {

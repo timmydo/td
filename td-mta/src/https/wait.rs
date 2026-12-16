@@ -1,7 +1,8 @@
 //! The network owner borrows sockets only while their client slot is locked.
 use super::{BoundListener, Client, Connection, Deadline, Error, ListenerSocket, Phase, Tick};
 use crate::network_wake::Receiver;
-use crate::readiness_sys::{Connected, Interest, PollSet};
+use crate::readiness_sys::{Connected, Interest};
+use crate::transport::Socket;
 use std::{
     sync::{
         atomic::{AtomicU8, Ordering},
@@ -140,13 +141,13 @@ pub(super) fn wait(
             }
         }
     }
-    let mut poll = PollSet::new(&receiver.socket);
+    let mut poll = receiver.poll_set();
     for client in guards.iter().flatten().filter_map(|guard| guard.as_ref()) {
         if let Wait::Socket { read, write } = client.wait {
             let socket = match (&client.connection, &client.pending) {
-                (Some(Connection::Local(c)), None) => Connected::Unix(c.connected()?),
-                (Some(Connection::Tls(c)), None) => Connected::Tcp(c.socket()?),
-                (None, Some(socket)) if client.phase == Phase::Hello => Connected::Tcp(socket),
+                (Some(Connection::Local(c)), None) => c.connected()?,
+                (Some(Connection::Tls(c)), None) => c.socket()?,
+                (None, Some(socket)) if client.phase == Phase::Hello => Connected::tcp(socket),
                 _ => return Err(Error::Invalid),
             };
             poll.add_connected(socket, Interest { read, write })?;

@@ -830,7 +830,9 @@ fn measured_mime_catalog_keeps_live_library_module_visibility() {
             shared_paths += 1;
         }
     }
-    let linked = ["pub mod buffer;", "pub mod time;", "pub mod work;"];
+    assert!(shared.contains("pub use td_calendar::monotonic as time;"));
+    assert!(catalog.contains("pub use td_transport::clock;"));
+    let linked = ["pub mod buffer;", "pub mod work;"];
     assert!(linked
         .iter()
         .all(|line| declarations(&shared).contains(*line)));

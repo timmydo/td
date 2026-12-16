@@ -607,7 +607,8 @@ M04b2c3a2 implements `config::endpoint`. These are bounded, allocation-free
 value helpers, not a resolver, listener, TLS verifier or complete schema loader.
 They use the common DNS grammar above and SCHEMA.md's HTTPS authority profile.
 They do not normalize arbitrary URLs or interpret them through another URL
-library. Fixed error codes are `config_endpoint_origin`, `config_endpoint_uri`,
+library. Mail maps the shared `td-http` URI syntax error into the endpoint
+diagnostic vocabulary of `config_endpoint_origin`, `config_endpoint_uri`,
 `config_endpoint_address` and `config_endpoint_prefix`. The whole loader adds
 static field/role context and physical locations; this mapping remains
 unimplemented until M04b2c3d. Errors have no source chain.
@@ -627,17 +628,17 @@ authority or permission to follow an endpoint.
 
 `Origin::parse` further allows only an absent path or one terminal `/`, with
 no query. Its canonical writer emits lowercase host, omits port 443 and omits
-the terminal slash. `HttpsUri::origin` exposes its origin, and both types
-share `Origin::same_origin` for comparisons. The host accessor still returns the original borrowed case.
+the terminal slash. `Origin::from(uri)` exposes the HTTPS origin.
+The host accessor still returns the original borrowed case.
 For a `local_jmap` listener only, `Origin::parse_jmap` also accepts the exact
 logical origin `http://localhost` (with an optional terminal slash). It has
 port 80, no aliases and a distinct scheme in origin comparisons. This is
 HTTP carried by a private pathname socket, not permission for plaintext TCP.
 `Origin::parse` and `HttpsUri` remain HTTPS-only, including replication sources
 and ACME URLs.
-Both writers append to `bounded::TextBuffer` atomically: a capacity failure
-restores visible length, not overwritten tail bytes. Their private formatting
-implementations do bounded work and allocate nothing.
+The origin writer restores the visible `bounded::TextBuffer` length on
+capacity failure. The request target writer checks capacity before
+writing to the supplied byte slice. Both allocate nothing.
 
 `numeric_endpoint` parses at most 53 bytes into a std `SocketAddr`, rejects
 zero/noncanonical ports, mapped IPv6 and every zone spelling (including `%0`).

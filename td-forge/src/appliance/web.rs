@@ -104,7 +104,7 @@ fn command(role: &str, origin: &Origin<'_>, shared: bool) -> io::Result<Command>
             } else {
                 cmd.args(["0.0.0.0:8080", "0.0.0.0:8443"]);
             }
-            cmd.arg("--accept-terms");
+            cmd.args(["--accept-terms", "--git-protocol"]);
         }
         "review-https" => {
             cmd.args([
@@ -116,7 +116,11 @@ fn command(role: &str, origin: &Origin<'_>, shared: bool) -> io::Result<Command>
             } else {
                 cmd.args(["0.0.0.0:8081", "0.0.0.0:8444"]);
             }
-            cmd.args(["--accept-terms", "--review"]);
+            cmd.args([
+                "--accept-terms",
+                "--session-cookie",
+                crate::scgi::REVIEW_COOKIE,
+            ]);
         }
         "public-scgi" => {
             cmd = Command::new(BIN);
@@ -226,7 +230,8 @@ mod tests {
                 "--routed",
                 "/run/td-public-ingress",
                 "443",
-                "--accept-terms"
+                "--accept-terms",
+                "--git-protocol",
             ]
         );
         assert_eq!(
@@ -241,7 +246,8 @@ mod tests {
                 "/run/td-review-ingress",
                 "443",
                 "--accept-terms",
-                "--review"
+                "--session-cookie",
+                "__Host-td-review"
             ]
         );
     }
@@ -250,7 +256,7 @@ mod tests {
         let ok = "forge.test ops@example.org https://ca.invalid/directory --accept-terms\n";
         for bad in [
             ok.replace(" --accept-terms", ""),
-            ok.replace("--accept-terms", "--accept-terms --review"),
+            ok.replace("--accept-terms", "--accept-terms --git-protocol"),
             ok.replace("https://", "http://"),
             ok.replace("forge.test", "--internal-resolve"),
             ok.replace("ops@", "ops\n@"),
@@ -288,6 +294,7 @@ mod tests {
                 "0.0.0.0:8080",
                 "0.0.0.0:8443",
                 "--accept-terms",
+                "--git-protocol",
             ]
         );
         assert_eq!(
@@ -301,7 +308,8 @@ mod tests {
                 "0.0.0.0:8081",
                 "0.0.0.0:8444",
                 "--accept-terms",
-                "--review",
+                "--session-cookie",
+                "__Host-td-review",
             ]
         );
     }

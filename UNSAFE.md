@@ -67,9 +67,10 @@ Per crate:
   instruction for two value-pinned loop-device requests, which reach a
   freshly formatted volume through the disk claim the installer already
   holds.
-- [`td-mta`](unsafe/td-mta.md) confines descriptor readiness to one
-  library function and termination signals and IPv6 listener setup to
-  the binary, for x86-64 and aarch64 Linux. The listener also adopts its
+- [`td-transport`](unsafe/td-transport.md) confines borrowed descriptor
+  readiness to one function for x86-64 and aarch64 Linux.
+- [`td-mta`](unsafe/td-mta.md) confines termination signals and IPv6 listener
+  setup to the binary for x86-64 and aarch64 Linux. The listener adopts its
   newly created socket. Safe std owns local scratch-path and lock
   operations; its record also covers the PostgreSQL client boundary. The
   crypto admission is specified in
@@ -250,7 +251,8 @@ one.
 | [`td-ui`](unsafe/td-ui.md) | `recvmsg(2)` for the shared Wayland client transport and its safe descriptor receipt (`rights::receive`), `sendmsg(2)`, `fcntl(2)` pinned to `F_DUPFD_CLOEXEC` for the transport and to `F_GETFL` and `F_SETFL` for the clipboard destination owner, `poll(2)` over exactly the connection's stream and its waker; plus one scoped descriptor adoption |
 | [`td-taskmgr`](unsafe/td-taskmgr.md) | `pidfd_send_signal(2)`, retained procfs process directories, named signals or a fixed signal-zero self probe |
 | [`td-install`](unsafe/td-install.md) | `ioctl(2)` with two value-pinned loop requests, `LOOP_CTL_GET_FREE` and `LOOP_CONFIGURE` |
-| [`td-mta`](unsafe/td-mta.md) | library `ppoll(2)` on bounded sets of borrowed connected sockets, listeners and wake receivers; binary-only `rt_sigprocmask(2)` with SIG_BLOCK and `rt_sigtimedwait(2)` with zero timeout, both pinned to SIGINT/SIGTERM; IPv6-only `socket(2)`, `setsockopt(2)` with fixed SO_REUSEADDR/IPV6_V6ONLY, `bind(2)`, `listen(2)` and one fresh descriptor adoption |
+| [`td-transport`](unsafe/td-transport.md) | `ppoll(2)` on bounded sets of borrowed connected sockets, listeners and wake receivers |
+| [`td-mta`](unsafe/td-mta.md) | binary-only `rt_sigprocmask(2)` with SIG_BLOCK and `rt_sigtimedwait(2)` with zero timeout, both pinned to SIGINT/SIGTERM; IPv6-only `socket(2)`, `setsockopt(2)` with fixed SO_REUSEADDR/IPV6_V6ONLY, `bind(2)`, `listen(2)` and one fresh descriptor adoption |
 | [`td-open`](unsafe/td-open.md) | the shared `recvmsg(2)`, `sendmsg(2)`, `close(2)` module of td-portal, called only to send one descriptor; no adoption or disposal call |
 | [`td-luks`](unsafe/td-luks.md) | device-mapper ioctl requests |
 | [`td-time`](unsafe/td-time.md) | CLOCK_REALTIME clock_settime and RTC_SET_TIME ioctl |

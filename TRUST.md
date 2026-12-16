@@ -443,6 +443,13 @@ td-built tools, the pinned Rust toolchain and, for C and assembly, the
 Debian build root's compiler and archiver. New td-owned shipped userland
 should be Rust built with that toolchain.
 
+The static `td-https` recipe stages its own source and the local crates
+in its standalone lock. Its server, HTTP, ACME and transport code uses
+the Rustls closure admitted for `td-crypto`. Only td-crypto and
+td-tls-provider declare registry dependencies in that graph. The
+gateway target has no mail service or database client input.
+`td-crypto/DESIGN.md` specifies the host and portable checks.
+
 The final image uses uutils for its core userland and carries no GNU
 userland. glibc and libgcc, the kernel, boot/firmware components, and
 explicitly reviewed non-Rust packages are the exceptions; it ships no C

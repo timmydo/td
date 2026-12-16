@@ -1,7 +1,7 @@
 # Native certificate issuance and renewal
 
-[td-https](HTTPS.md) uses the same protocol engine and HTTP-01
-responder with a local checkpoint for a single public SCGI origin.
+[td-https](../td-https/DESIGN.md) uses the same protocol engine and
+HTTP-01 responder with a local checkpoint for each SCGI origin.
 The database and deployment commands below apply to the mail service.
 
 The `td-mta acme` command is a dedicated native worker in the td-mta executable.

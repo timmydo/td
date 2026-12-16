@@ -6,13 +6,11 @@ and response scratch. PostgreSQL is the sole mail and configuration store.
 
 ## 1. Status and scope
 
-The separate [td-https executable](HTTPS.md) reuses the service
-library for one SCGI origin per process. The public and paired review
-profiles use separate listeners, sockets and accounts. Each has a private
-ACME checkpoint and no access to the mail configuration or database.
-A separate optional router shares one public address across two gateways.
-It forwards HTTP-01 by Host and intact TLS records by SNI to protected
-local sockets. The gateways own all certificate and application state.
+The [standalone HTTPS gateway](../td-https/DESIGN.md) and mail service
+share [socket and TLS adapters](../td-transport/DESIGN.md),
+[HTTP framing](../td-http/DESIGN.md) and [ACME](../td-acme/DESIGN.md).
+Mail owns JMAP policy, mail configuration and PostgreSQL checkpoints.
+Each gateway owns its own listener, SCGI policy and certificate state.
 
 The foreground service receives SMTP and serves the implemented td-mail JMAP
 flows from named database profiles. It retains fixed transport workers,
@@ -109,9 +107,10 @@ PRODUCTION.md describes. There is no separate runtime package or td-net
 helper executable.
 
 The allocation probe also links td-calendar to compile the shared mail
-date parser in its measured process. The direct production dependencies are the local `td-alloc`, `td-civil`, `td-crypto`,
-`td-header`, `td-html`, `td-json`, `td-mime`, `td-nfc`, `td-postgres` and
-`td-fs` crates; td-mta has no direct external dependency. `td-postgres` is
+date parser in its measured process. The direct production dependencies
+are the local `td-acme`, `td-alloc`, `td-civil`, `td-crypto`, `td-fs`,
+`td-header`, `td-html`, `td-http`, `td-json`, `td-mime`, `td-nfc`,
+`td-postgres` and `td-transport` crates. `td-postgres` is
 the synchronous PostgreSQL client (td-postgres/DESIGN.md). Std-only `td-fs` owns
 bounded private Unix socket dialing and checks, real-file opening, bounded
 reads, file replacement and disposable fixture directories. POSTGRES.md, [8. Connection, bootstrap and serving startup](POSTGRES.md#8-connection-bootstrap-and-serving-startup), owns the Unix socket transport, SCRAM
@@ -883,8 +882,8 @@ allowlist authorization belong to td-mta. API section 1.1 owns that
 integration.
 
 The backend admission and gate contract lives in td-crypto/DESIGN.md. The
-three packages admitted to an external closure, td-crypto, td-tls-provider and
-td-mta (`builder/src/crypto_policy.rs`), stay in the test roster. The user
+packages admitted to the shared TLS closure by
+`builder/src/crypto_policy.rs` stay in the test roster. The user
 approved Rustls as the TLS engine; td-crypto/DEPENDENCIES.md records exact
 transitive pins, features, licenses, roots and rationale, and
 td-crypto/PORTABLE.md the portable inputs and the static musl linking and
@@ -923,21 +922,11 @@ workers cannot bypass the store's commit API.
 
 ### 3.13 Unsafe surfaces
 
-The library denies `unsafe_code` with one function-scoped exception for
-Linux descriptor readiness. The x86-64 and aarch64 `ppoll` wrapper in
-`readiness_sys.rs` borrows connected sockets, listeners and wake receivers
+The library forbids `unsafe_code`. The x86-64 and aarch64 `ppoll` wrapper
+in `td-transport` borrows connected sockets, listeners and wake receivers
 through each deadline-bounded wait. HTTPS and direct SMTP each wait on a
 fixed set sized for a private wake receiver, 16 listeners and 96 client slots.
-Single-connection transport waits use one entry. The dedicated
-HTTP-01 responder waits on its private stop receiver, one listener and
-up to eight connected sockets. Each td-https accept worker waits
-on a private receiver and one listener. Direct listeners use TCP and
-routed gateways use Unix sockets. A router relay waits on its private
-receiver and at most one connected socket of each kind.
-When blocked on TLS I/O,
-it waits on that connection for at most 250 ms before checking the
-stop flag and deadline again. The shared ABI is recorded
-in [unsafe/td-mta.md](../unsafe/td-mta.md).
+The [transport contract](../td-transport/DESIGN.md) owns readiness.
 The binary denies unsafe code
 with function-scoped termination and listener exceptions recorded in
 `unsafe/td-mta.md`. The signal boundary stays in `signal_sys.rs`. On
@@ -2205,12 +2194,8 @@ targets and unambiguous framing. Duplicate security/framing fields,
 obs-fold, Content-Length with Transfer-Encoding, request content coding,
 upgrades and declared trailers refuse. Only chunked transfer coding is
 supported. Host is passive syntax, never configured-origin authority.
-The separate SCGI gateway parses single Content-Encoding, Git-Protocol,
-Cookie and Sec-Fetch-Site fields. Only the public profile forwards
-coding and Git protocol. Only the review profile passes Origin, Fetch
-Metadata and the dedicated host cookie to its handler.
-Mail listeners retain the default
-parser and continue to refuse request content coding.
+Mail listeners select the default `td-http` parser. The optional gateway
+fields and forwarding policies belong to [td-https](../td-https/DESIGN.md).
 Authorization, optional Origin and Last-Event-ID are borrowed without Debug
 output; duplicate security/event fields refuse. Other unrecognized fields
 are discarded; future endpoints needing additional fields must add explicit

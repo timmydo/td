@@ -3,7 +3,8 @@ use super::{BoundListener, Connection, Phase, Slot, Storage, Work};
 use crate::{
     network_wake::Receiver,
     ports::{Clock, Deadline, Error, Tick},
-    readiness_sys::{Connected, Interest, PollSet},
+    readiness_sys::Interest,
+    transport::Socket,
 };
 use std::{
     sync::{
@@ -92,7 +93,7 @@ pub(super) fn wait<B: Storage>(
             _ => (),
         }
     }
-    let mut poll = PollSet::new(&receiver.socket);
+    let mut poll = receiver.poll_set();
     for slot in guards.iter().flatten() {
         let socket = match slot.connection.as_ref() {
             Some(Connection::Plain(_, tcp)) => tcp.connected()?,
@@ -100,7 +101,7 @@ pub(super) fn wait<B: Storage>(
             _ => return Err(Error::Conflict),
         };
         poll.add_connected(
-            Connected::Tcp(socket),
+            socket,
             Interest {
                 read: slot.blocked.read,
                 write: slot.blocked.write,

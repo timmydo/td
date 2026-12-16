@@ -24,7 +24,7 @@ will separate a bump's red from one already there.
 | fd, ripgrep and uutils' crate closures | `recipes/locks/*/Cargo.lock` | with their crate pin ([Crate pins](#crate-pins)) |
 | The Debian build root: every C build tool, and the glibc and gcc-runtime td imports from it | `recipes/src/debian-root.lock` | [Debian build root](#debian-build-root) |
 | td-net's crates | `net/Cargo.lock` | [Rust dependency closures](#rust-dependency-closures) |
-| td-crypto's and td-mta's private closures | their manifests and locks, pinned by `builder/src/crypto_policy.rs` | [Rust dependency closures](#rust-dependency-closures) |
+| td-crypto, its provider and consumers | their manifests and locks, pinned by `builder/src/crypto_policy.rs` | [Rust dependency closures](#rust-dependency-closures) |
 | EasyList and EasyPrivacy, the filter lists td-adblock pins | committed in `td-adblock/data`, pinned by its README and `td-adblock/tests/pinned.rs` | [Filter lists](#filter-lists) |
 
 glibc and GCC are not source pins: td imports Debian stable's packages
@@ -367,24 +367,25 @@ waiver, so that commit has to touch a document.
   editing `net/Cargo.toml` and adapting the code. The host preparation
   warms the vendored closure from the committed lock, and `net-test` runs
   td-net's suite.
-- td-crypto, td-mta and td-tls-provider pin their direct dependencies
-  exactly (`=0.23.46`) in their manifests and in
-  `crypto_policy::DEPENDENCIES` (td-crypto's), `POSTGRES_DEPENDENCIES`
-  (td-mta's) and `TLS_PROVIDER_DEPENDENCIES` (td-tls-provider's), so
+- td-crypto and td-tls-provider pin their registry dependencies
+  exactly in their manifests and in `crypto_policy::DEPENDENCIES`
+  and `TLS_PROVIDER_DEPENDENCIES` respectively, so
   `cargo update` alone moves only what those exact pins leave free. Edit
   each manifest and its list together, then update the lock. td-crypto's
   `rustls` line is td-tls-provider's exactly, so the two move together.
   td-net's caret `rustls` line in `net/Cargo.toml` unifies with
   td-tls-provider's exact one into a single rustls in `net/Cargo.lock`, so
-  bump it alongside and update td-net's lock with them. After that,
+  bump it alongside and update td-net's lock with them. Refresh the
+  locks of all consumers in `crypto_policy::ADMITTED`, keeping their
+  registry packages, versions and checksums identical to td-crypto's. Then
   update what `builder/src/crypto_policy.rs` pins: the manifest and lock
   digests, and the active-graph strings (`ACTIVE`,
   `TLS_PROVIDER_ACTIVE`).
   Also update the inventory tables in `td-crypto/DEPENDENCIES.md`. Check
   each crate with
   `td-builder gate-crates crypto-cargo test --manifest-path
-  td-crypto/Cargo.toml` (and `td-mta/Cargo.toml`,
-  `td-tls-provider/Cargo.toml`). `td-crypto/DESIGN.md`
+  CRATE/Cargo.toml` after `td-feed warm crate-local td-crypto td-crypto`.
+  `td-crypto/DESIGN.md`
   owns the admission rules.
 
 # Filter lists

@@ -1,10 +1,8 @@
 //! Unwrapped controller; instrumented children never create a process.
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
-use crate::tls_io::tests::certificate_fixture::{certificate_with, pem, Certificate};
+use crate::tls_test::certificate_fixture::{certificate_with, pem, Certificate};
 use std::{
     io::Read,
-    os::unix::fs::DirBuilderExt,
-    path::PathBuf,
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
@@ -19,20 +17,14 @@ impl Drop for Peer {
         let _ = self.0.wait();
     }
 }
-struct Directory(PathBuf);
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-fn material(directory: &Directory) {
+fn material(directory: &std::path::Path) {
     let mut keys = Vec::new();
     for i in 0..4 {
         let mut raw = [0; P256_PKCS8_CAPACITY];
         let n = Provider.generate_p256(&mut raw).unwrap();
         keys.push(Provider.load_p256(&raw[..n]).unwrap());
         if i == 0 {
-            std::fs::write(directory.0.join("server-key.der"), &raw[..n]).unwrap();
+            std::fs::write(directory.join("server-key.der"), &raw[..n]).unwrap();
         }
     }
     let names: [&[u8]; 4] = [
@@ -59,9 +51,9 @@ fn material(directory: &Directory) {
         );
         assert!(der.len() <= 16 * 1024);
         total += der.len();
-        std::fs::write(directory.0.join(format!("cert{i}.der")), &der).unwrap();
+        std::fs::write(directory.join(format!("cert{i}.der")), &der).unwrap();
         if i == 3 {
-            std::fs::write(directory.0.join("root.pem"), pem("CERTIFICATE", &der)).unwrap();
+            std::fs::write(directory.join("root.pem"), pem("CERTIFICATE", &der)).unwrap();
         }
     }
     assert!(total > 63 * 1024 && total <= 65_000);
@@ -119,17 +111,9 @@ fn observe(large_ticket: bool) {
         _ => panic!("invalid fixture protocol/ticket combination"),
     };
     let ticket_mode = if large_ticket { "1" } else { "0" };
-    let path = std::env::temp_dir().join(format!(
-        "td-mta-remote-chain-{}-{domain}-{scenario}",
-        std::process::id()
-    ));
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&path)
-        .unwrap();
-    let directory = Directory(path);
+    let directory = td_fs::TempDir::new("td-mta-remote-chain").unwrap();
     material(&directory);
-    let peer_log = std::fs::File::create(directory.0.join("peer.log")).unwrap();
+    let peer_log = std::fs::File::create(directory.join("peer.log")).unwrap();
     let mut peer = Peer(
         Command::new(std::env::var_os("TD_MTA_TEST_TLS_PEER").unwrap())
             .args([
@@ -139,7 +123,7 @@ fn observe(large_ticket: bool) {
                 "--test-threads=1",
             ])
             .env_clear()
-            .env("TD_MTA_TEST_PEER_MATERIAL", &directory.0)
+            .env("TD_MTA_TEST_PEER_MATERIAL", &directory)
             .env("TD_MTA_TEST_PEER_VERSION", &version)
             .env("TD_MTA_TEST_PEER_LARGE_TICKET", ticket_mode)
             .stdin(Stdio::null())
@@ -153,12 +137,12 @@ fn observe(large_ticket: bool) {
         assert!(
             start.elapsed() < Duration::from_secs(10),
             "peer never became ready\n{}",
-            child_log(&directory.0.join("peer.log"))
+            child_log(&directory.join("peer.log"))
         );
         if let Some(status) = peer.0.try_wait().unwrap() {
-            child_failure(status, &directory.0.join("peer.log"));
+            child_failure(status, &directory.join("peer.log"));
         }
-        match std::fs::read_to_string(directory.0.join("address")) {
+        match std::fs::read_to_string(directory.join("address")) {
             Ok(address) if address.parse::<std::net::SocketAddr>().is_ok() => break address,
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -166,14 +150,14 @@ fn observe(large_ticket: bool) {
         }
         std::thread::sleep(Duration::from_millis(1));
     };
-    let output = directory.0.join("observer.log");
+    let output = directory.join("observer.log");
     let output_file = std::fs::File::create(&output).unwrap();
     let mut observer = Peer(
         Command::new(std::env::var_os("TD_MTA_TEST_MEMORY_PROBE").unwrap())
             .arg("--tls-remote-chain")
             .env_clear()
             .env("TD_MTA_TEST_PEER_ADDRESS", address)
-            .env("TD_MTA_TEST_PEER_MATERIAL", &directory.0)
+            .env("TD_MTA_TEST_PEER_MATERIAL", &directory)
             .env("TD_MTA_TEST_PEER_VERSION", &version)
             .env("TD_MTA_TEST_PEER_LARGE_TICKET", ticket_mode)
             .stdin(Stdio::null())
@@ -183,7 +167,7 @@ fn observe(large_ticket: bool) {
             .unwrap(),
     );
     wait(&mut observer, start, &output);
-    wait(&mut peer, start, &directory.0.join("peer.log"));
+    wait(&mut peer, start, &directory.join("peer.log"));
     let mut text = String::new();
     std::fs::File::open(&output)
         .unwrap()

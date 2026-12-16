@@ -83,13 +83,13 @@ Callers supply any tighter input, output and concurrency budgets.
 `src/gzip.rs` owns the sole inflater. The dependency-free control-plane
 workspace, td-png and direct-rustc target recipes mount that same source,
 with the engine's shared CRC/Adler module, preserving their existing build
-shape. The compositor session tests and the td-mta host test that
+shape. The compositor session tests and the td-https host test that
 compares HTTPS Git servers mount it too. The file names its heap
 types as `td_std::format`, `td_std::string` and `td_std::vec`, so each
 mounter supplies `td_std`: td-util, td-png and td-compositor (which
 mounts `gzip.rs` in its tests alone) depend on td-std, td-util's and
 td-compositor's recipes build its rlib, and the engine, whose workspace
-takes no crate beyond its own, names `alloc` as `td_std`. The td-mta
+takes no crate beyond its own, names `alloc` as `td_std`. The td-https
 host test uses the same alias. `src/lib.rs`,
 the crate root, carries the `no_std` attribute a mounted file cannot,
 and its test holds `gzip.rs` to those three names and to no `std` path.

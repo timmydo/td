@@ -273,6 +273,10 @@ const CALENDAR: &[(&str, &str)] = &[
         "gregorian.rs",
         include_str!("../../../td-calendar/src/gregorian.rs"),
     ),
+    (
+        "monotonic.rs",
+        include_str!("../../../td-calendar/src/monotonic.rs"),
+    ),
 ];
 
 const CIVIL_STD: &[(&str, &str)] = &[("lib.rs", include_str!("../../../td-civil-std/src/lib.rs"))];

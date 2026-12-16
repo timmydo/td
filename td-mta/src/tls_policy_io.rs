@@ -89,7 +89,7 @@ impl<B: TlsWireStorage> SessionReservation<B> {
 }
 
 impl<B: TlsWireStorage> TlsConnection<B> {
-    pub(crate) fn socket(&self) -> Result<&std::net::TcpStream, Error> {
+    pub(crate) fn socket(&self) -> Result<crate::readiness_sys::Connected<'_>, Error> {
         self.io.socket()
     }
     pub(crate) fn begin_turn(&mut self) -> crate::tls_io::BufferedState {

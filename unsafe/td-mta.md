@@ -3,34 +3,9 @@
 One surface record of `UNSAFE.md`, which holds the rule and the
 roster; read it first.
 
-The library denies `unsafe_code`. Its single function-scoped exception,
-`readiness_sys::ppoll`, invokes Linux `ppoll` (271 on x86-64, 73 on
-aarch64). Each eight-byte C-layout pollfd holds a transparent
-`BorrowedFd` and two 16-bit event fields. HTTPS and direct SMTP each admit
-at most 113 entries: one private Unix wake receiver, up to 16 listeners
-and up to 96 connected sockets, 64 ordinary HTTPS connections and 32 event
-streams; SMTP uses at most 64 of them. SMTP borrows TCP sockets. HTTPS also
-admits Unix sockets. The ACME HTTP-01 responder borrows a private stop
-receiver, at most one listener and up to eight connected sockets.
-Each td-https accept worker borrows one private Unix receiver and the
-shared listener with a one-second timeout. Both use TCP for direct
-traffic and Unix sockets behind the router. Each router accept worker
-borrows a private receiver and a TCP listener. During relay its wait
-set has a private receiver, at most one TCP stream and at most one
-Unix stream. TLS and router prefix I/O use the existing single-socket
-transport wait for read or write
-readiness in slices of at most 250 ms.
-Only connected sockets can request writable
-readiness. The single-socket transport wait passes one connected TCP
-or Unix socket and no wake receiver. A PostgreSQL connection does not use
-`ppoll`.
-All descriptors remain borrowed through the call. The syscall receives
-the length of the initialized slice and a mutable two-i64 timespec. Its
-signal mask is null and the mask size argument is eight. The kernel
-sets revents and may update the timeout before returning. The caller
-recomputes the remaining monotonic deadline after EINTR, treats a
-hangup or error as readiness and rejects POLLNVAL. Confinement checks
-pin the boundary, its callers and the private wake sources.
+The library forbids `unsafe_code`. Mail uses the bounded borrowed-socket
+waits recorded in [td-transport](td-transport.md). PostgreSQL connections
+do not use this readiness path.
 
 The binary denies unsafe code, with one
 function-scoped allowance in `signal_sys.rs` and two in `listener_sys.rs`.

@@ -1,0 +1,28 @@
+[package]
+name = "td-http"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Bounded HTTP/1.1 framing and single-origin streaming HTTPS client"
+
+[workspace]
+
+[package.metadata.td-gate]
+clippy-all-targets = true
+
+[dependencies]
+td-alloc = { path = "../td-alloc" }
+td-crypto = { path = "../td-crypto" }
+td-transport = { path = "../td-transport" }
+
+[lints.rust]
+unexpected_cfgs = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"

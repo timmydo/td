@@ -107,6 +107,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
+name = "td-acme"
+version = "0.1.0"
+dependencies = [
+ "td-civil",
+ "td-crypto",
+ "td-http",
+ "td-json",
+ "td-transport",
+]
+
+[[package]]
 name = "td-alloc"
 version = "0.1.0"
 dependencies = [
@@ -160,6 +171,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "td-http"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
+ "td-crypto",
+ "td-transport",
+]
+
+[[package]]
 name = "td-json"
 version = "0.1.0"
 dependencies = [
@@ -182,6 +202,7 @@ dependencies = [
 name = "td-mta"
 version = "0.1.0"
 dependencies = [
+ "td-acme",
  "td-alloc",
  "td-calendar",
  "td-civil",
@@ -189,10 +210,12 @@ dependencies = [
  "td-fs",
  "td-header",
  "td-html",
+ "td-http",
  "td-json",
  "td-mime",
  "td-nfc",
  "td-postgres",
+ "td-transport",
 ]
 
 [[package]]
@@ -223,6 +246,14 @@ version = "0.1.0"
 dependencies = [
  "rustls",
  "td-primitives",
+]
+
+[[package]]
+name = "td-transport"
+version = "0.1.0"
+dependencies = [
+ "td-calendar",
+ "td-crypto",
 ]
 
 [[package]]

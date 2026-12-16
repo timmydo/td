@@ -4,7 +4,9 @@ use crate::{
     clock::TlsClockSource,
     config::{gateway, syntax::Location, text},
     ports::{Deadline, Tick},
-    tls_io::{tests::*, TlsIo, TLS_WIRE_BYTES},
+    tls_io::{TlsIo, TLS_WIRE_BYTES},
+    tls_pair::{handshakes, TestClock},
+    tls_test::{certificate, certificate_with_serial, identity_material, pem},
     transport::TcpTransport,
 };
 use std::net::{TcpListener, TcpStream};

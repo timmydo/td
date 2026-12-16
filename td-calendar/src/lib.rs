@@ -1,8 +1,9 @@
-//! Gregorian calendar arithmetic for callers that supply their own dates.
+//! Time arithmetic for callers that supply their own dates and monotonic ticks.
 #![no_std]
 #![forbid(unsafe_code)]
 
 mod gregorian;
+pub mod monotonic;
 pub use gregorian::{civil_from_days, days_from_civil, leap, month_days, weekday_from_days};
 
 #[cfg(test)]

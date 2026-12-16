@@ -6,114 +6,12 @@ use crate::{
     format::{key::Key, row::Row, ObjectType, Sequence, Table},
     ids::{AccountId, BlobId, DeviceId, EmailId, StoreEpoch, ThreadId},
 };
-use std::{io::ErrorKind, net::IpAddr};
+use std::net::IpAddr;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Error {
-    Capacity,
-    Quota,
-    Busy,
-    Deadline,
-    NotFound,
-    Forbidden,
-    Invalid,
-    Corrupt,
-    Conflict,
-    HistoryLost,
-    WriterStopped,
-    Entropy,
-    Crypto,
-    Tls,
-    Dns,
-    Io {
-        kind: ErrorKind,
-        os_code: Option<i32>,
-    },
-}
-impl From<td_crypto::Error> for Error {
-    fn from(error: td_crypto::Error) -> Self {
-        match error {
-            td_crypto::Error::Capacity => Self::Capacity,
-            td_crypto::Error::Invalid => Self::Invalid,
-            td_crypto::Error::Entropy => Self::Entropy,
-            td_crypto::Error::Crypto => Self::Crypto,
-        }
-    }
-}
-impl From<std::io::Error> for Error {
-    fn from(error: std::io::Error) -> Self {
-        Self::Io {
-            kind: error.kind(),
-            os_code: error.raw_os_error(),
-        }
-    }
-}
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "adapter failure: {self:?}")
-    }
-}
-impl std::error::Error for Error {}
+pub use td_transport::ports::{
+    Clock, Deadline, Error, FlushProgress, IoProgress, Tick, Time, Transport,
+};
 
-/// Monotonic milliseconds within one boot; never a persisted UTC timestamp.
-pub use td_mime::time::Tick;
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct Deadline(Tick);
-impl Deadline {
-    pub fn after(now: Tick, milliseconds: u64) -> Result<Self, Error> {
-        now.0
-            .checked_add(milliseconds)
-            .map(|v| Self(Tick(v)))
-            .ok_or(Error::Invalid)
-    }
-    pub const fn tick(self) -> Tick {
-        self.0
-    }
-    pub fn expired(self, now: Tick) -> bool {
-        now >= self.0
-    }
-}
-impl From<Deadline> for td_mime::time::Deadline {
-    fn from(deadline: Deadline) -> Self {
-        Self::at(deadline.tick())
-    }
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Time {
-    pub utc_ms: i64,
-    pub monotonic: Tick,
-}
-pub trait Clock: Send + Sync {
-    fn sample(&self) -> Result<Time, Error>;
-    /// Fresh tick in the same domain as sample; UTC is unnecessary for deadlines.
-    fn monotonic(&self) -> Result<Tick, Error> {
-        self.sample().map(|time| time.monotonic)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum IoProgress {
-    Bytes(usize),
-    Pending,
-    Closed,
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FlushProgress {
-    Pending,
-    Complete,
-}
-/// Nonblocking operation. Bytes(n) has 1 <= n <= slice.len(); empty input
-/// returns Pending. Closed is EOF on read; write failure is an Error.
-pub trait Transport: Send {
-    fn read(&mut self, output: &mut [u8]) -> Result<IoProgress, Error>;
-    fn write(&mut self, input: &[u8]) -> Result<IoProgress, Error>;
-    /// Drain adapter-owned output (including TLS records), not peer receipt.
-    fn flush(&mut self) -> Result<FlushProgress, Error>;
-    /// Send orderly closure, including close_notify; may need more progress.
-    fn close(&mut self) -> Result<FlushProgress, Error>;
-    /// Immediately fence I/O and drop buffered output; cancellation uses this.
-    fn abort(&mut self);
-}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TlsVersion {
     V12,
@@ -597,16 +495,19 @@ mod crypto_boundary_tests {
         assert_eq!(
             dependencies,
             [
+                r#"td-acme = { path = "../td-acme" }"#,
                 r#"td-alloc = { path = "../td-alloc" }"#,
                 r#"td-civil = { path = "../td-civil" }"#,
                 r#"td-crypto = { path = "../td-crypto" }"#,
                 r#"td-header = { path = "../td-header" }"#,
                 r#"td-html = { path = "../td-html" }"#,
+                r#"td-http = { path = "../td-http" }"#,
                 r#"td-json = { path = "../td-json" }"#,
                 r#"td-mime = { path = "../td-mime" }"#,
                 r#"td-nfc = { path = "../td-nfc" }"#,
                 r#"td-postgres = { path = "../td-postgres" }"#,
-                r#"td-fs = { path = "../td-fs" }"#
+                r#"td-fs = { path = "../td-fs" }"#,
+                r#"td-transport = { path = "../td-transport" }"#
             ]
         );
     }

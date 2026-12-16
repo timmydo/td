@@ -687,7 +687,7 @@ mod tests {
         let lines = vendor_warm_args_for(None).unwrap();
         assert!(lines
             .iter()
-            .any(|line| line == "warm\tcrate-local\ttd-mta\ttd-https\ttd-mta/Cargo.lock"));
+            .any(|line| line == "warm\tcrate-local\ttd-https\ttd-https\ttd-https/Cargo.lock"));
         assert!(
             lines
                 .iter()

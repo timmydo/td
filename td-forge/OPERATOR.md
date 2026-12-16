@@ -147,7 +147,7 @@ only. Rehearse against staging using a separate disposable disk.
 
 Point both names at the same public address for a dual enrollment.
 Forward those two ports to the VM over IPv4. Preserve HTTP Host and
-TLS SNI. The [router](../td-mta/HTTPS.md#shared-address) forwards
+TLS SNI. The [router](../td-https/DESIGN.md#shared-address) forwards
 challenges and encrypted traffic to the respective gateways.
 Keep both persistent checkpoints, `/var/home/td-https/account` and
 `/var/home/td-review-https/account`, private to their own gateways.
@@ -183,7 +183,7 @@ Only the first release uses `-`. For each later release, pass the
 current public commit ID from `public-status` as the last argument.
 Confirm the reported tip via HTTPS. Automatic mirror publication
 remains independent. Until initialization the public handler waits
-for the snapshot store. For more details see [td-https](../td-mta/HTTPS.md).
+for the snapshot store. For more details see [td-https](../td-https/DESIGN.md).
 
 ## Deploy and replace a cloud VM
 
@@ -957,7 +957,9 @@ access separate.
 Run the persistent handler under the forge identity with a fixed
 `TD_FORGE_RUN`. Use a separate private runtime directory for the
 gateway socket. See the [private protocol](DESIGN.md#paired-private-review)
-for the matching SCGI fields and directory permissions.
+for the matching SCGI fields and directory permissions. Select
+`--session-cookie __Host-td-review` on the
+[private gateway](../td-https/DESIGN.md#private-review-deployment).
 
 ```sh
 td-forge review-scgi /srv/forge/private review.example.org alex /run/td-review
@@ -1288,12 +1290,13 @@ expose the other slot directly.
 ### Serve the browser and Git over HTTPS
 
 For a dedicated public hostname follow the
-[td-https deployment guide](../td-mta/HTTPS.md). It runs
+[td-https deployment guide](../td-https/DESIGN.md). It runs
 `td-forge public-scgi DIR RUN` continuously with automatic HTTP-01
-issuance and renewal at the gateway. The clone URL is the root of that
+issuance and renewal at the gateway. Use `--git-protocol` on that
+gateway to preserve Git protocol negotiation. The clone URL is the root of that
 hostname. Each enabled HTTPS origin needs DNS and inbound ports 80
 and 443. Paired review needs a separate hostname and can share the
-[public address](../td-mta/HTTPS.md#shared-address). Submissions and
+[public address](../td-https/DESIGN.md#shared-address). Submissions and
 builders use SSH. Builders can connect outbound without public names.
 
 #### Using an existing CGI host

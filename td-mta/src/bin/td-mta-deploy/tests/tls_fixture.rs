@@ -2,7 +2,7 @@
 use crate::R;
 use td_crypto::{Crypto, Provider, P256_PKCS8_CAPACITY};
 
-#[path = "../../../../tests/support/tls_certificate_fixture.rs"]
+#[path = "../../../../../td-transport/tests/support/tls_certificate_fixture.rs"]
 mod cert;
 
 pub(crate) struct ServerPems {

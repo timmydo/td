@@ -1,0 +1,41 @@
+# HTTP/1.1 framing and client
+
+`td-http` is a library. It owns byte framing, endpoint syntax and
+single-origin HTTPS exchanges. Listeners, credentials, routing and
+decisions about which headers to forward belong to callers.
+
+## Inbound messages
+
+`http_request::HeadReader` consumes fragments in caller storage. Honor
+the consumed count, including when a read crosses a message boundary.
+The head is limited to 32 KiB, 100 headers and 8 KiB per line. Reject
+ambiguous framing. The default parser refuses request content coding.
+`HeadReader::gateway` admits additional fields for a gateway to validate
+against its selected [application profile](../td-https/DESIGN.md).
+Parsing Host, Origin, cookies or an absolute URI grants no authority.
+Keep borrowed request fields out of diagnostics.
+
+The body decoder advances within caller storage and the declared size
+limit. Framing errors, capacity refusal or premature EOF invalidate
+the exchange. Applications commit effects only after complete framing.
+
+## Outbound messages
+
+`config::endpoint::HttpsUri` borrows up to 4096 ASCII bytes. The DNS
+profile caps configured names at 243 bytes, leaving space for derived
+certificate names up to 253 bytes. Preserve URL spelling when signing.
+Compare origins by DNS case folding and effective port. Supply a slash
+for an empty path and preserve the query and escapes verbatim.
+
+The caller supplies the trusted origin, trust store, absolute deadline,
+resolver helper executable and response sink. The helper must implement
+[the transport resolver protocol](../td-transport/DESIGN.md).
+Streamed output remains provisional until success. The success-only API
+rejects non-200 status before invoking the sink. Connection reuse is
+explicit and sequential with a single retained connection, at most
+32 requests, four seconds idle and 60 seconds total per connection.
+An error discards the connection. Callers decide whether a request is
+safe to repeat.
+
+Tests cover fragmented requests, strict framing, URI and buffer bounds,
+status handling and reuse against a local TLS peer.

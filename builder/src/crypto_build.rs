@@ -6,13 +6,13 @@ use td_engine::allocation;
 
 type Result<T> = std::result::Result<T, String>;
 
-pub(crate) fn validate(root: &Path) -> Result<()> {
+pub(crate) fn validate(root: &Path, name: &str) -> Result<()> {
     crate::crypto_policy::cargo_config(root)?;
-    validate_sources(root)
+    validate_sources(root, name)
 }
 
-pub(crate) fn validate_sources(root: &Path) -> Result<()> {
-    for name in crate::crypto_policy::LOCAL_SOURCES {
+pub(crate) fn validate_sources(root: &Path, name: &str) -> Result<()> {
+    for name in crate::crypto_policy::sources(name) {
         crate::crypto_policy::no_build_script(root, name)?;
         for file in ["Cargo.toml", "Cargo.lock"] {
             let text = std::fs::read_to_string(root.join(name).join(file))
@@ -90,16 +90,14 @@ fn run_inner(
             "crypto-cargo accepts only test, clippy, build, perf or postgres-integration".into(),
         );
     }
-    let name = match manifest {
-        "td-crypto/Cargo.toml" => "td-crypto",
-        "td-mta/Cargo.toml" => "td-mta",
-        "td-tls-provider/Cargo.toml" => "td-tls-provider",
-        _ => return Err("manifest has no crypto admission".into()),
-    };
+    let name = manifest
+        .strip_suffix("/Cargo.toml")
+        .filter(|name| crate::crypto_policy::admitted(name))
+        .ok_or("manifest has no crypto admission")?;
     if action == "perf" && !matches!(name, "td-mta" | "td-crypto") {
         return Err("crypto-cargo perf measures only td-mta and td-crypto".into());
     }
-    validate(root)?;
+    validate(root, name)?;
     let home = Scratch::create(root)?;
     let penv = crate::stage0::ProvisionEnv::from_env(root);
     let rustpath = crate::stage0::provision_rust(&penv).map_err(|e| e.to_string())?;
@@ -142,13 +140,13 @@ fn run_inner(
         }
         postgres_bin(&path, extra)?;
     }
-    let vendor = crate::host_bin::prepare_mail_vendor(root)?;
+    let vendor = crate::host_bin::prepare_crypto_vendor(root)?;
     let vendor = vendor
         .canonicalize()
         .map_err(|e| format!("crypto vendor path: {e}"))?;
     let vendor = vendor.to_str().ok_or("crypto vendor path must be UTF-8")?;
     let quoted = td_engine::json::Json::Str(vendor.into()).to_json_string();
-    // Concurrent legs share this directory: every build into it uses the mail
+    // Concurrent legs share this directory: every build into it uses the crypto
     // vendor directory, and a build from another vendor takes a subdirectory.
     let target_dir = std::env::var_os("CARGO_TARGET_DIR")
         .unwrap_or_else(|| root.join(".td-build-cache/crypto-target").into_os_string());
@@ -234,7 +232,7 @@ fn run_inner(
         },
         manifest,
     );
-    if action == "build" {
+    if action == "build" && name == "td-mta" {
         std::fs::create_dir_all(&target_dir).map_err(|e| format!("release target: {e}"))?;
         let target = Path::new(&target_dir)
             .canonicalize()
@@ -370,6 +368,9 @@ fn run_inner(
             ])
             .stdout(Stdio::piped());
         return crate::native_tests::run_cases(cmd).map(|()| None);
+    }
+    if action == "build" {
+        cmd.arg("--release");
     }
     if action == "clippy" {
         cmd.args(["--all-targets", "--", "-D", "warnings"]);

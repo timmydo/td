@@ -448,10 +448,12 @@ check and says so.
 The forge and database targets stage `td-forge`, `td-git`, `td-db`,
 `td-db-types`, `td-db-client`, `td-db-plan` and `td-db-server`. Edits
 select check and recipe-checks alongside host Cargo and affected readers.
-The static `td-https` target stages the mail tree and local dependencies
-in its lock. These paths also select check and recipe-checks. The
-host still tests the admitted crypto graph through its checked wrapper.
-Mail source changes keep the workspace checks. If a selection confined
+The static `td-https` target stages its own tree and local dependencies
+in its lock. These paths also select check and recipe-checks. Changes to
+`td-transport`, `td-http` or `td-acme` reach both services through the
+host crypto wrapper. The ACME gateway fixture reads td-inflate directly.
+Mail-only paths (`td-mta`, `td-header`, `td-mime` and `td-postgres`)
+select host Cargo with workspace checks. If a selection confined
 to the mail crate has drifted from the pinned dependencies, the entire
 Cargo preflight runs. The builder and feed derive their default vendor
 plan from every recipe lock, including those outside the desktop graph.

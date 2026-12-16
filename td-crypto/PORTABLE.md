@@ -211,9 +211,9 @@ compiler and archiver selection points to the refusal decoy.
 
 The output name is `crypto-artifact-aarch64-cross-<NAR-sha256>`, distinct
 from the x86-64 runtime-qualified artifact. It contains `td-mta`, its
-matching `td-mta.debug`, and seven test executables:
+matching `td-mta.debug`, and eight test executables:
 `td-crypto-smoke`, `td-mta-config-smoke`, `td-mta-format-smoke`,
-`td-mta-transport-smoke`, `td-primitives-smoke`, `td-primitives-vectors`
+`td-mta-transport-smoke`, `td-transport-smoke`, `td-primitives-smoke`, `td-primitives-vectors`
 and `td-primitives-ssh-vectors`. Every executable must be an aarch64 static
 PIE;
 x86-64 objects fail validation. The test executables are compiled and
@@ -245,9 +245,10 @@ The ordinary Cargo preflight still qualifies the host build; it does not
 silently claim to have run this separately provisioned portable command.
 
 The driver stages manifests, locks, `src/` and optional `tests/` for
-every pinned local source package (listed in DESIGN.md), plus the
-three test-only
-oracle files listed below. It refuses symlinks and special files. It
+the pinned mail closure, including td-transport, td-http, td-acme
+and td-source-scan, plus the three test-only oracle files listed
+below. The gateway crate stays outside this build. The driver
+refuses symlinks and special files. It
 rechecks staged manifest/lock pins, reconstructs the verified vendor tree,
 and mounts these inputs read-only. It uses the existing
 source-fingerprinted static td-builder helper for namespace entry, host
@@ -300,7 +301,7 @@ x86-64 static PIEs with an executable entry point and no ELF interpreter,
 DT_NEEDED or runtime search path. A second fresh namespace mounts only the
 result and static test supervisor, then runs the installed name's version command
 and each SHA-256, mail-format, PEM/identity/trust, entropy, provider-construction,
-TLS, mail clock/TCP/TLS transport and configuration-stack smoke case in its own
+TLS, shared clock/TCP/TLS transport and configuration-stack smoke case in its own
 process.
 Before those component probes, a separate namespace mounts only `td-mta`
 and the `td-mta-cli-smoke` test executable. The latter is the `operator_cli`
@@ -406,8 +407,8 @@ Success prints `.td-build-cache/crypto-artifact-<NAR-sha256>`, containing:
   test-target/profile, static ELF and isolated-runtime checks as the other
   qualification binaries; it is not an installed service dependency.
 - `td-mta-transport-smoke`: the `--lib --no-run` td-mta test executable,
-  selected by its `td_mta` library target and test profile. Sixty-five
-  exact SMTP/policy/generation/gateway/admission/clock/TCP/TLS cases execute
+  selected by its `td_mta` library target and test profile. Forty-eight
+  exact SMTP/policy/generation/gateway/admission cases execute
   individually under the existing deadline and positive-one-test verdict
   requirement. Six inbound STARTTLS cases cover reserved-session ownership,
   framed bare commands and tails, short writes/complete flush, deadlines and
@@ -456,7 +457,10 @@ Success prints `.td-build-cache/crypto-artifact-<NAR-sha256>`, containing:
   canonical gateway policy equivalence/change, pin/CIDR and material
   refusals, mandatory client authentication against a positive
   no-client-auth control, handshake count limits, concurrent reservation and
-  release, worker returns and refusal cleanup, clock conversion, bounded
+  release, worker returns and refusal cleanup.
+- `td-transport-smoke` builds the `td_transport` library test executable.
+  Sixteen exact cases run individually with the same deadline and
+  positive-one-test verdict. They cover clock conversion, bounded
   TCP/half-close/failure, TLS 1.3 duplex progress and framing, backpressure,
   publication deadlines, closure and truncation, and buffer recovery after
   success or constructor refusal, with both borrowed and owned reservations,

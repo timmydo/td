@@ -1,23 +1,25 @@
 # Private backend source inventory
 
-This is the complete private crypto and mail-backend lock inventory. Cargo.lock records exact
+This is the complete registry inventory for td-crypto and its consumers.
+Cargo.lock records exact
 registry archive SHA-256 checksums. `builder/src/crypto_policy.rs` pins the
 complete lock bytes, exact direct manifests and root Cargo config, and selected
 normal/build features
 for the x86-64 Linux GNU/musl host targets. PORTABLE.md owns the portable
 musl artifact's pins.
 
-The mail lock additionally includes local td-alloc, td-calendar, td-civil, td-encoding,
-td-fs, td-header, td-html, td-json, td-mime, td-nfc, td-postgres, td-std and
-td-unicode. They add no registry source or private backend input. Their exact
-manifests, locks and source staging are admitted alongside td-crypto and
-td-mta.
+The td-transport, td-http, td-acme, td-https and td-mta locks have exactly
+the same registry packages as td-crypto. Their local sources differ.
+Both services use td-transport, td-http and td-acme alongside td-alloc,
+td-calendar, td-civil, td-fs, td-json and td-std. The mail lock also
+includes td-encoding, td-header, td-html, td-mime, td-nfc, td-postgres
+and td-unicode.
 
 td-tls-provider's lock holds Rustls 0.23.46 with no backend feature (custom
 provider, std, TLS 1.2) and local std-only td-primitives. Its selected graph
 is once_cell, rustls, rustls-pki-types, rustls-webpki, subtle, untrusted and
 zeroize. ring and its build tools are locked through rustls-webpki's weak
-feature edge but never selected. Every locked package is also in the mail
+feature edge but never selected. Every locked registry package is also in the td-crypto
 lock at the same version and checksum, so the common offline vendor serves
 it; a policy test holds that.
 

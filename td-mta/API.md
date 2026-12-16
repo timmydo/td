@@ -124,13 +124,12 @@ bounded TLS behavior or resource limits.
 
 ### 1.2 Implemented socket and clock foundations
 
-M07d1 supplies `transport::TcpTransport`, consuming one already connected,
+Mail re-exports `td-transport`'s `transport::TcpTransport`, consuming one already connected,
 exclusively owned standard TCP stream. It sets nonblocking mode and TCP_NODELAY,
 clears socket timeouts and captures the actual socket peer before publication. Its caller
 must supply an ordinary socket without positive linger or another live handle;
 the adapter exposes no cloning, raw descriptor or stream extraction. Slot
 admission, listeners, DNS, dialing and protocol deadlines remain runtime work.
-No service entry point constructs it yet.
 
 Each read/write attempts at most one data I/O call over at most 16 KiB;
 terminal errors additionally shut down and close the stream. TCP_NODELAY
@@ -244,7 +243,7 @@ simultaneous full chunks, flush backpressure, close/EOF, invalid counts,
 deadline/time refusal, repeated borrowed/owned buffer reuse, owned connection
 handoff through an ordinary worker thread, and a TCP loopback exchange.
 The portable harness also selects these eleven TLS cases and the five
-clock/TCP cases from td-mta's library test executable under isolated musl.
+clock/TCP cases from td-transport's library test executable under isolated musl.
 Each must report one passing test; missing or renamed cases refuse artifact
 publication. This adds target behavioral coverage, not resource admission.
 Shared td-crypto fixtures qualify TLS 1.2 as well. The gateway process

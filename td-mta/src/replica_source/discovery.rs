@@ -116,7 +116,7 @@ fn limit(value: &Json, name: &str, local: usize) -> Result<usize, Error> {
 }
 fn endpoint(origin: Origin<'_>, value: &str) -> Result<(), Error> {
     let uri = HttpsUri::parse(value).map_err(|_| Error::Invalid)?;
-    if !origin.same_origin(uri.origin()) {
+    if !origin.same_origin(uri.into()) {
         return Err(Error::SourceChanged);
     }
     Ok(())

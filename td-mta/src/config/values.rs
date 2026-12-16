@@ -5,9 +5,8 @@ use std::fmt;
 
 pub const MAX_PROFILE_BYTES: usize = 64;
 pub const MAX_PATH_BYTES: usize = 4095;
-pub const MAX_DOMAIN_BYTES: usize = 243;
-pub const MAX_CERTIFICATE_NAME_BYTES: usize = 253;
-pub const MAX_LOCAL_BYTES: usize = 64;
+pub use td_acme::contact::MAX_LOCAL_BYTES;
+pub use td_http::config::values::{MAX_CERTIFICATE_NAME_BYTES, MAX_DOMAIN_BYTES};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Code {
@@ -102,72 +101,10 @@ pub fn paths_overlap(first: &str, second: &str) -> Result<bool, Code> {
 }
 /// Validate a configured endpoint/routing name without DNS lookup or folding.
 pub fn dns_name(input: &str) -> Result<(), Code> {
-    if dns_valid(input, MAX_DOMAIN_BYTES) {
-        Ok(())
-    } else {
-        Err(Code::DnsName)
-    }
+    td_http::config::values::dns_name(input).map_err(|_| Code::DnsName)
 }
-/// Validate a derived certificate name using its separate 253-byte ceiling.
 pub fn certificate_name(input: &str) -> Result<(), Code> {
-    if dns_valid(input, MAX_CERTIFICATE_NAME_BYTES) {
-        Ok(())
-    } else {
-        Err(Code::DnsName)
-    }
-}
-fn dns_valid(input: &str, maximum: usize) -> bool {
-    !input.is_empty()
-        && input.len() <= maximum
-        && input.is_ascii()
-        && input
-            .rsplit('.')
-            .next()
-            .is_some_and(|label| !label.bytes().all(|b| b.is_ascii_digit()))
-        && input.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && label
-                    .as_bytes()
-                    .first()
-                    .is_some_and(u8::is_ascii_alphanumeric)
-                && label
-                    .as_bytes()
-                    .last()
-                    .is_some_and(u8::is_ascii_alphanumeric)
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        })
-}
-fn atext(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || matches!(
-            b,
-            b'!' | b'#'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'\''
-                | b'*'
-                | b'+'
-                | b'-'
-                | b'/'
-                | b'='
-                | b'?'
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'{'
-                | b'|'
-                | b'}'
-                | b'~'
-        )
-}
-fn put(output: &mut [u8], length: &mut usize, byte: u8) -> Result<(), Code> {
-    *output.get_mut(*length).ok_or(Code::Mailbox)? = byte;
-    *length = length.checked_add(1).ok_or(Code::Mailbox)?;
-    Ok(())
+    td_http::config::values::certificate_name(input).map_err(|_| Code::DnsName)
 }
 /// Internal canonical key: decoded local part, NUL separator, folded domain.
 /// This is not a message-header or complete SMTP path parser. Local case is
@@ -175,51 +112,7 @@ fn put(output: &mut [u8], length: &mut usize, byte: u8) -> Result<(), Code> {
 /// Only the returned prefix is valid. Error may leave partial source bytes in
 /// output; neither error nor success scrubs caller storage. No allocation.
 pub fn mailbox_key<'a>(input: &str, output: &'a mut [u8; MAX_ADDRESS]) -> Result<&'a [u8], Code> {
-    if input.len() > MAX_ADDRESS || !input.is_ascii() {
-        return Err(Code::Mailbox);
-    }
-    let (local, domain) = input.rsplit_once('@').ok_or(Code::Mailbox)?;
-    if !dns_valid(domain, MAX_DOMAIN_BYTES) || local.is_empty() || local.len() > MAX_LOCAL_BYTES {
-        return Err(Code::Mailbox);
-    }
-    let mut length = 0;
-    if let Some(body) = local.strip_prefix('"') {
-        let body = body.strip_suffix('"').ok_or(Code::Mailbox)?;
-        let mut bytes = body.bytes();
-        while let Some(byte) = bytes.next() {
-            let byte = if byte == b'\\' {
-                let escaped = bytes.next().ok_or(Code::Mailbox)?;
-                if !(32..=126).contains(&escaped) {
-                    return Err(Code::Mailbox);
-                }
-                escaped
-            } else {
-                if !(32..=126).contains(&byte) || byte == b'"' {
-                    return Err(Code::Mailbox);
-                }
-                byte
-            };
-            put(output, &mut length, byte)?;
-        }
-        if length == 0 {
-            return Err(Code::Mailbox);
-        }
-    } else {
-        if !local
-            .split('.')
-            .all(|atom| !atom.is_empty() && atom.bytes().all(atext))
-        {
-            return Err(Code::Mailbox);
-        }
-        for byte in local.bytes() {
-            put(output, &mut length, byte)?;
-        }
-    }
-    put(output, &mut length, 0)?;
-    for byte in domain.bytes() {
-        put(output, &mut length, byte.to_ascii_lowercase())?;
-    }
-    output.get(..length).ok_or(Code::Mailbox)
+    td_acme::contact::mailbox_key(input, output).map_err(|_| Code::Mailbox)
 }
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]

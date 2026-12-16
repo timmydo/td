@@ -51,7 +51,7 @@ pub mod parameter_value;
 pub mod part_headers;
 pub mod quoted_printable;
 pub mod structure;
-pub mod time;
+pub use td_calendar::monotonic as time;
 pub mod unfold;
 pub use td_unicode as unicode;
 pub mod work;

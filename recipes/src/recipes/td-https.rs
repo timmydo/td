@@ -1,31 +1,27 @@
 use crate::types::Recipe;
 
-// Install only the gateway from td-mta's already admitted Rustls closure.
+// Only the gateway and its own locked dependency closure enter the target.
 pub fn recipe() -> Recipe {
     Recipe::rust("td-https", "0.1.0")
-        .local_source("td-mta")
+        .local_source("td-https")
         .local_source_trees(&[
+            "td-acme",
             "td-alloc",
             "td-calendar",
             "td-civil",
             "td-crypto",
-            "td-encoding",
             "td-fs",
-            "td-header",
-            "td-html",
+            "td-http",
             "td-json",
-            "td-mime",
-            "td-nfc",
-            "td-postgres",
             "td-primitives",
             "td-std",
             "td-tls-provider",
-            "td-unicode",
+            "td-transport",
         ])
         .build_root()
         .native_inputs(&["rust-toolchain", "td-link", "glibc-x86-64"])
-        .cargo_subdir("td-mta")
-        .cargo_lock("td-mta/Cargo.lock")
+        .cargo_subdir("td-https")
+        .cargo_lock("td-https/Cargo.lock")
         .static_link()
         .bins(&["td-https"])
 }
@@ -33,9 +29,9 @@ pub fn recipe() -> Recipe {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn the_gateway_uses_the_mail_lock_without_shipping_mail() {
+    fn the_gateway_stages_its_own_locked_sources() {
         let r = super::recipe();
-        let names: Vec<_> = include_str!("../../../td-mta/Cargo.lock")
+        let names: Vec<_> = include_str!("../../../td-https/Cargo.lock")
             .split("[[package]]")
             .skip(1)
             .filter(|block| !block.lines().any(|s| s.starts_with("source = ")))
@@ -45,11 +41,11 @@ mod tests {
                     .find_map(|line| line.strip_prefix("name = \"")?.strip_suffix('"'))
                     .unwrap()
             })
-            .filter(|name| *name != "td-mta")
+            .filter(|name| *name != "td-https")
             .collect();
-        assert_eq!(r.local_source.as_deref(), Some("td-mta"));
+        assert_eq!(r.local_source.as_deref(), Some("td-https"));
         assert_eq!(r.local_source_trees.unwrap(), names);
-        assert_eq!(r.cargo_lock.as_deref(), Some("td-mta/Cargo.lock"));
+        assert_eq!(r.cargo_lock.as_deref(), Some("td-https/Cargo.lock"));
         assert_eq!(r.static_link, Some(true));
         assert_eq!(r.bins.unwrap(), ["td-https"]);
     }
