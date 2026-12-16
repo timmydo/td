@@ -3,6 +3,72 @@ use crate::{Job, Level, Snapshot, Target};
 use td_alloc::Reservations;
 use td_pulse_protocol::client::MAX_PERCENT;
 
+use crate::rows::Row;
+
+/// One step of a level, in whole percent.
+pub const STEP: u32 = 5;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum Action {
+    Step(bool),
+    Toggle,
+    Activate,
+}
+
+impl Row<'_> {
+    /// The pending switch still shows the old master's level. A step from
+    /// that level would apply to the newly chosen output.
+    pub fn adjustable(
+        &self,
+        admission: &impl Reservations,
+        choosing: bool,
+    ) -> Result<Option<(Target, Level)>, td_alloc::Error> {
+        if choosing && matches!(self, Self::Master(_)) {
+            return Ok(None);
+        }
+        let Some(level) = self.level() else {
+            return Ok(None);
+        };
+        Ok(Some((
+            self.target(admission).ok_or(td_alloc::Error)?,
+            level,
+        )))
+    }
+
+    /// Prepare every job before showing any part of the gesture.
+    pub fn prepare(
+        &self,
+        admission: &impl Reservations,
+        choosing: bool,
+        action: Action,
+    ) -> Result<Option<(Job, Option<Job>)>, td_alloc::Error> {
+        match self {
+            Self::Output(output) if action == Action::Activate && !output.playing => {
+                let name = td_alloc::string_in(admission, &output.name)?;
+                return Ok(Some((Job::Choose(name), None)));
+            }
+            Self::Microphone(muted) if !matches!(action, Action::Step(_)) => {
+                return Ok(Some((Job::Mute(Target::Microphone, !muted), None)));
+            }
+            _ => {}
+        }
+        let Some((target, level)) = self.adjustable(admission, choosing)? else {
+            return Ok(None);
+        };
+        let jobs = match action {
+            Action::Step(up) => set_level(
+                admission,
+                target,
+                crate::step(level.percent, up, STEP),
+                level.muted,
+            )
+            .ok_or(td_alloc::Error)?,
+            Action::Toggle | Action::Activate => (Job::Mute(target, !level.muted), None),
+        };
+        Ok(Some(jobs))
+    }
+}
+
 impl Job {
     pub fn copy_in(&self, admission: &impl Reservations) -> Option<Self> {
         Some(match self {
@@ -81,6 +147,63 @@ fn level_of<'a>(snapshot: &'a mut Snapshot, target: &Target) -> Option<&'a mut L
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_switch_blocks_only_the_master() {
+        let a = &td_alloc::Alloc::new(0);
+        let master = Row::Master(Level {
+            percent: 25,
+            muted: false,
+        });
+        for action in [Action::Step(true), Action::Toggle, Action::Activate] {
+            assert_eq!(master.prepare(a, true, action), Ok(None));
+        }
+        assert_eq!(
+            Row::Microphone(true).prepare(a, true, Action::Activate),
+            Ok(Some((Job::Mute(Target::Microphone, false), None)))
+        );
+        let output = crate::Output {
+            name: "usb".into(),
+            label: "".into(),
+            playing: false,
+        };
+        let row = Row::Output(&output);
+        assert_eq!(row.prepare(a, true, Action::Toggle), Ok(None));
+        assert_eq!(row.prepare(a, true, Action::Activate), Err(td_alloc::Error));
+        for allowance in [1, usize::MAX] {
+            assert_eq!(
+                row.prepare(&td_alloc::Alloc::new(allowance), true, Action::Activate),
+                Ok(Some((Job::Choose("usb".into()), None)))
+            );
+        }
+    }
+
+    #[test]
+    fn muted_app_step_needs_both_targets() {
+        let app = crate::AppLevel {
+            name: "radio".into(),
+            label: "".into(),
+            level: Level {
+                percent: 10,
+                muted: true,
+            },
+        };
+        for allowance in [0, 1, 2, usize::MAX] {
+            let jobs =
+                Row::App(&app).prepare(&td_alloc::Alloc::new(allowance), true, Action::Step(true));
+            if allowance < 2 {
+                assert_eq!(jobs, Err(td_alloc::Error));
+            } else {
+                assert_eq!(
+                    jobs,
+                    Ok(Some((
+                        Job::Level(Target::App("radio".into()), 15),
+                        Some(Job::Mute(Target::App("radio".into()), false))
+                    )))
+                );
+            }
+        }
+    }
 
     #[test]
     fn microphone_has_no_level_gesture() {

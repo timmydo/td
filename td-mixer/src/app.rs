@@ -6,11 +6,12 @@
 //! also brings changes made elsewhere, is what the panel then shows, with
 //! the actions it has not yet answered shown over it.
 
-use crate::model::gesture;
+pub use crate::model::gesture::STEP;
+use crate::model::gesture::{self, Action};
 use crate::model::pending::{FlushError, Pending};
 pub use crate::model::rows::Key;
 use crate::model::rows::{LevelText, Row};
-use crate::model::{self, Job, Level, Snapshot, Target};
+use crate::model::{self, Job, Snapshot};
 use crate::worker::Reply;
 use std::borrow::Cow;
 use td_alloc::Reservations;
@@ -22,9 +23,6 @@ use td_ui::raster::{
 };
 use td_ui::window::{Input, PointerPhase};
 use td_ui::CELL_WIDTH;
-
-/// One step of a level, in whole percent: the volume keys' step.
-pub const STEP: u32 = 5;
 
 /// The window's title.
 pub const TITLE: &str = "Sound";
@@ -295,46 +293,20 @@ impl<A: Reservations> App<A> {
             Some(KeyAction::Select(at)) => {
                 self.select(at);
             }
-            Some(KeyAction::Step(up)) => self.step(up),
-            Some(KeyAction::Toggle) => self.toggle_mute(),
-            Some(KeyAction::Activate) => self.activate(),
+            Some(KeyAction::Step(up)) => self.act(Action::Step(up)),
+            Some(KeyAction::Toggle) => self.act(Action::Toggle),
+            Some(KeyAction::Activate) => self.act(Action::Activate),
             None => {}
         }
     }
 
-    /// Step the focused level, unmuting it, as a volume key does.
-    fn step(&mut self, up: bool) {
-        let Some((target, level)) = self.adjustable() else {
-            return;
-        };
-        let to = model::step(level.percent, up, STEP);
-        self.set_level(target, to, level.muted);
-    }
-
-    /// The level first, then the unmute, as the volume keys write them, so
-    /// a muted level is never heard at its old level.
-    fn set_level(&mut self, target: Target, percent: u32, was_muted: bool) {
-        match gesture::set_level(&self.admission, target, percent, was_muted) {
-            Some((level, unmute)) => self.send(level, unmute),
-            None => self.no_memory(),
+    fn act(&mut self, action: Action) {
+        let Some(row) = self.focused() else { return };
+        match row.prepare(&self.admission, self.jobs.choosing(), action) {
+            Ok(Some((job, next))) => self.send(job, next),
+            Ok(None) => {}
+            Err(_) => self.no_memory(),
         }
-    }
-
-    /// The focused row's target and level, unless it is the playing
-    /// output's while a choice of output is unanswered: the level shown is
-    /// still the output's being left, and a step from it would land on the
-    /// one chosen.
-    fn adjustable(&mut self) -> Option<(Target, Level)> {
-        let row = self.focused()?;
-        if matches!(row, Row::Master(_)) && self.jobs.choosing() {
-            return None;
-        }
-        let level = row.level()?;
-        let target = row.target(&self.admission);
-        if target.is_none() {
-            self.no_memory();
-        }
-        target.map(|target| (target, level))
     }
 
     /// Show `job` at once and queue it; a new action clears what the
@@ -360,37 +332,6 @@ impl<A: Reservations> App<A> {
         }
     }
 
-    fn toggle_mute(&mut self) {
-        if let Some(Row::Microphone(muted)) = self.focused() {
-            self.send(Job::Mute(Target::Microphone, !muted), None);
-            return;
-        }
-        let Some((target, level)) = self.adjustable() else {
-            return;
-        };
-        self.send(Job::Mute(target, !level.muted), None);
-    }
-
-    fn activate(&mut self) {
-        let chosen = match self.focused() {
-            Some(Row::Output(output)) if !output.playing => {
-                let Ok(name) = td_alloc::string_in(&self.admission, &output.name) else {
-                    self.no_memory();
-                    return;
-                };
-                Some(name)
-            }
-            Some(Row::Master(_) | Row::Microphone(_) | Row::App(_)) => {
-                self.toggle_mute();
-                return;
-            }
-            _ => None,
-        };
-        if let Some(name) = chosen {
-            self.send(Job::Choose(name), None);
-        }
-    }
-
     fn pointer(&mut self, phase: PointerPhase, x: i64, y: i64) {
         let layout = self.layout();
         match phase {
@@ -406,7 +347,7 @@ impl<A: Reservations> App<A> {
                         && self.select(index)
                         && matches!(self.focused(), Some(Row::Output(_)))
                     {
-                        self.activate();
+                        self.act(Action::Activate);
                     }
                     return;
                 }
@@ -442,17 +383,26 @@ impl<A: Reservations> App<A> {
         let Some(dragged) = self.dragging.as_ref() else {
             return;
         };
-        if !self.focused().is_some_and(|row| row.is(dragged)) {
-            self.dragging = None;
-            return;
-        }
-        let Some((target, level)) = self.adjustable() else {
+        let Some(row) = self.focused().filter(|row| row.is(dragged)) else {
             self.dragging = None;
             return;
         };
+        let (target, level) = match row.adjustable(&self.admission, self.jobs.choosing()) {
+            Ok(Some(pair)) => pair,
+            result => {
+                self.dragging = None;
+                if result.is_err() {
+                    self.no_memory();
+                }
+                return;
+            }
+        };
         let to = u32::try_from(slider.value_at(x, MAX_PERCENT as usize)).unwrap_or(MAX_PERCENT);
         if to != level.percent || level.muted {
-            self.set_level(target, to, level.muted);
+            match gesture::set_level(&self.admission, target, to, level.muted) {
+                Some((job, next)) => self.send(job, next),
+                None => self.no_memory(),
+            }
         }
     }
 
