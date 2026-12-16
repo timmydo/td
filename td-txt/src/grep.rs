@@ -157,49 +157,9 @@ struct Selection {
     dirs: Globs,
 }
 
-/// What `--color` paints with, under the names `GREP_COLORS` gives them. An
-/// empty capability means the element prints with NO escape around it at all,
-/// which is not the same as an escape carrying no attributes -- `fn=` drops the
-/// wrapper rather than emitting a bare `ESC[m`.
-struct Colors {
-    /// A match on a SELECTED line, and one on a CONTEXT line. Distinct because
-    /// `-v` puts the matching lines in the context, which is the only place a
-    /// context match exists to paint.
-    ms: Vec<u8>,
-    mc: Vec<u8>,
-    /// The whole selected/context line under the match. Empty by default, so
-    /// the common case emits nothing for them.
-    sl: Vec<u8>,
-    cx: Vec<u8>,
-    fname: Vec<u8>,
-    ln: Vec<u8>,
-    bn: Vec<u8>,
-    se: Vec<u8>,
-    /// Suppress the `ESC[K` that otherwise follows every escape. Presence
-    /// alone sets it: GNU never reads the value, so `ne=0` suppresses too.
-    ne: bool,
-    /// Swap `sl` and `cx`, and only when `-v` is in effect.
-    rv: bool,
-}
+use crate::options::{color_when, colors, ColorWhen, Colors};
 
-impl Default for Colors {
-    fn default() -> Self {
-        Self {
-            ms: b"01;31".to_vec(),
-            mc: b"01;31".to_vec(),
-            sl: Vec::new(),
-            cx: Vec::new(),
-            fname: b"35".to_vec(),
-            ln: b"32".to_vec(),
-            bn: b"32".to_vec(),
-            se: b"36".to_vec(),
-            ne: false,
-            rv: false,
-        }
-    }
-}
-
-impl Colors {
+impl Colors<'_> {
     /// Open an SGR run. `ESC[K` erases to end of line so a background colour
     /// reaches the margin; `ne` is how a terminal that scrolls wrongly on it
     /// asks for it to be left out.
@@ -234,100 +194,6 @@ impl Colors {
     }
 }
 
-/// A capability VALUE is `[0-9;]` and nothing else -- not even a surrounding
-/// space, which is why `ms= 31` is malformed rather than trimmed.
-fn sgr_value(v: &[u8]) -> bool {
-    v.iter().all(|b| b.is_ascii_digit() || *b == b';')
-}
-
-/// `GREP_COLORS`, whose two failure modes differ and both matter: an unknown
-/// NAME is skipped and parsing continues, but a malformed VALUE abandons the
-/// rest of the string while keeping every item already read. So `fn=33:ms=zz`
-/// still recolours the file name and `ms=zz:fn=33` does not.
-/// Which match capabilities `GREP_COLORS` ASSIGNED, which decides whether the
-/// legacy variable is still in effect. Assignment, not value: `mt=32:ms=01;36`
-/// leaves `ms` holding the legacy string and still counts as overridden.
-#[derive(Default)]
-struct Assigned {
-    ms: bool,
-    mc: bool,
-}
-
-fn parse_grep_colors(spec: &[u8], c: &mut Colors, set: &mut Assigned) {
-    for item in spec.split(|b| *b == b':') {
-        let (name, value) = match item.iter().position(|b| *b == b'=') {
-            Some(eq) => (item.get(..eq).unwrap_or_default(), item.get(eq + 1..)),
-            None => (item, None),
-        };
-        // An `=` with nothing before it abandons the rest: GNU refuses to start a
-        // value it has no name for. An EMPTY ITEM is different and harmless --
-        // `:::` carries no `=` and simply names nothing.
-        if value.is_some() && name.is_empty() {
-            return;
-        }
-        // A value present is judged BEFORE the name is looked at, so a malformed
-        // one abandons the rest whatever it was written against -- `ne=zz` and
-        // `bogus=zz` abort exactly as `ms=zz` does, and `ne` is not set on the
-        // way past.
-        if let Some(v) = value {
-            if !sgr_value(v) {
-                return;
-            }
-        }
-        // The booleans are then read by PRESENCE rather than by value, which is
-        // why `ne=0` suppresses and why a bare `ne` needs no `=` at all.
-        match name {
-            b"ne" => {
-                c.ne = true;
-                continue;
-            }
-            b"rv" => {
-                c.rv = true;
-                continue;
-            }
-            // `mt` is the one COLOUR capability that does something without a
-            // value: GNU gives it a function re-pointing `mc` at whatever `ms`
-            // holds at that moment, and that counts as ASSIGNING `mc` for the
-            // legacy warning. So `ms=32:mt` recolours context matches too, and
-            // `mc=33:mt` throws the explicit `mc` away again.
-            b"mt" if value.is_none() => {
-                c.mc = c.ms.clone();
-                set.mc = set.ms;
-                continue;
-            }
-            _ => {}
-        }
-        // Every other capability is inert without a value -- measured, not
-        // assumed: bare `sl`, `cx`, `se`, `bn`, `ln`, `ms`, `mc` and `fn` all do
-        // nothing at all.
-        let Some(value) = value else { continue };
-        let v = value.to_vec();
-        match name {
-            b"mt" => {
-                c.ms = v.clone();
-                c.mc = v;
-                set.ms = true;
-                set.mc = true;
-            }
-            b"ms" => {
-                c.ms = v;
-                set.ms = true;
-            }
-            b"mc" => {
-                c.mc = v;
-                set.mc = true;
-            }
-            b"sl" => c.sl = v,
-            b"cx" => c.cx = v,
-            b"fn" => c.fname = v,
-            b"ln" => c.ln = v,
-            b"bn" => c.bn = v,
-            b"se" => c.se = v,
-            _ => {}
-        }
-    }
-}
-
 /// Whether `auto` paints. A terminal is necessary and not sufficient: GNU also
 /// wants `TERM` to be SET and to be something other than `dumb`. Set-but-EMPTY
 /// counts as set and does paint, so this is presence and one exact name, not a
@@ -342,43 +208,7 @@ fn auto_colors() -> bool {
     }
 }
 
-/// The colours a run paints with, or `None` when it does not paint. `GREP_COLOR`
-/// is the superseded spelling of `mt` and is diagnosed rather than silently
-/// honoured, because a caller still exporting it is carrying a setting the
-/// documented variable would express differently.
-fn colors_from_env() -> Colors {
-    let mut c = Colors::default();
-    // Only a value that would be HONOURED counts: an empty or malformed one
-    // sets nothing, and naming it would be advice about a setting not in effect.
-    let legacy = std::env::var_os("GREP_COLOR")
-        .map(|v| std::os::unix::ffi::OsStrExt::as_bytes(v.as_os_str()).to_vec())
-        .filter(|b| !b.is_empty() && sgr_value(b));
-    if let Some(v) = &legacy {
-        c.ms = v.clone();
-        c.mc = v.clone();
-    }
-    let mut set = Assigned::default();
-    if let Some(v) = std::env::var_os("GREP_COLORS") {
-        let spec = std::os::unix::ffi::OsStrExt::as_bytes(v.as_os_str()).to_vec();
-        parse_grep_colors(&spec, &mut c, &mut set);
-    }
-    // The warning is about a setting still IN EFFECT, so a `GREP_COLORS` that
-    // assigned both match capabilities silences it -- the legacy value reached
-    // nothing. Assigning only one leaves the other holding it, and still warns.
-    if let Some(v) = &legacy {
-        if !(set.ms && set.mc) {
-            let mut msg = b"warning: GREP_COLOR='".to_vec();
-            msg.extend_from_slice(v);
-            msg.extend_from_slice(b"' is deprecated; use GREP_COLORS='mt=");
-            msg.extend_from_slice(v);
-            msg.extend_from_slice(b"'");
-            errb(&msg);
-        }
-    }
-    c
-}
-
-struct Conf {
+struct Conf<'a> {
     syntax: Syntax,
     icase: bool,
     invert: bool,
@@ -435,10 +265,10 @@ struct Conf {
     color_when: Option<ColorWhen>,
     /// `--color`, already resolved: `auto` has been decided against the
     /// terminal by the time a search runs, so nothing downstream asks again.
-    colors: Option<Colors>,
+    colors: Option<Colors<'a>>,
 }
 
-impl Default for Conf {
+impl Default for Conf<'_> {
     fn default() -> Self {
         Self {
             syntax: Syntax::Basic,
@@ -481,7 +311,7 @@ enum Patterns {
     Regex(Vec<Regex>),
 }
 
-impl Grep {
+impl Grep<'_> {
     /// Whether NO line of any file can be selected, so the file need not be
     /// read: `-m 0`, a list of NO patterns, or a list of nothing but empty
     /// patterns under `-v`.
@@ -492,7 +322,7 @@ impl Grep {
     }
 }
 
-impl Conf {
+impl Conf<'_> {
     /// Which lines `-o` prints spans for: GNU asks whether the line is a
     /// MATCHING one, which is the selected line without `-v` and the CONTEXT
     /// line with it. Not "does it match" -- past `-m` a context line can match
@@ -529,8 +359,8 @@ impl Patterns {
     }
 }
 
-struct Grep {
-    conf: Conf,
+struct Grep<'a> {
+    conf: Conf<'a>,
     pats: Patterns,
     /// Every pattern is empty, and there is one -- narrower than "every line
     /// matches", which `-e '' -e a` does too without GNU taking the short cut.
@@ -696,7 +526,7 @@ enum Want {
     Span,
 }
 
-impl Grep {
+impl Grep<'_> {
     /// The leftmost-then-longest match in `line` at or after `from`, honoring `-w`/`-x`
     /// — EXCEPT under `OnBudget::Existence`, where the span is only valid as a boolean:
     /// that mode stops at the first acceptable end, so `x\|xy` on `xy` reports `(0,1)`.
@@ -1312,11 +1142,27 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
     // deprecated GREP_COLOR and THEN reports the bad pattern, while
     // `grep --color=always -v '' f` -- which the short cut answers -- warns
     // about nothing at all. `-m0 -L`, the short cut's own exception, warns.
-    conf.colors = match conf.color_when {
-        Some(ColorWhen::Always) => Some(colors_from_env()),
-        Some(ColorWhen::Auto) if auto_colors() => Some(colors_from_env()),
-        _ => None,
-    };
+    let legacy;
+    let spec;
+    if conf.color_when == Some(ColorWhen::Always)
+        || (conf.color_when == Some(ColorWhen::Auto) && auto_colors())
+    {
+        use std::os::unix::ffi::OsStrExt;
+        legacy = std::env::var_os("GREP_COLOR");
+        spec = std::env::var_os("GREP_COLORS");
+        let (palette, warn) = colors(
+            legacy.as_deref().map(OsStrExt::as_bytes),
+            spec.as_deref().map(OsStrExt::as_bytes),
+        );
+        if let Some(value) = warn.and_then(|v| std::str::from_utf8(v).ok()) {
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "grep: warning: GREP_COLOR='{value}' is deprecated; use GREP_COLORS='mt={value}'"
+            );
+        }
+        conf.colors = Some(palette);
+    }
 
     let pats = match compile(&conf, &patterns) {
         Ok(p) => p,
@@ -1610,27 +1456,6 @@ use crate::options::{argmatch, parse_count, parse_max_count, NoMatch};
 /// Returned rather than reported, unlike `dirs_arg`: both callers say the same
 /// thing and differ only in how they leave, which is the shape `dirs_arg` cannot
 /// use because its message is built from the value.
-/// `--color=WHEN`. Kept as the three ANSWERS rather than the nine spellings,
-/// since `auto` is the only one that still has a question to ask.
-#[derive(Clone, Copy, PartialEq)]
-enum ColorWhen {
-    Never,
-    Always,
-    Auto,
-}
-
-/// WHEN is matched WHOLE and case-insensitively -- there is no abbreviation
-/// here, so `--color=alw` is not `always`. Three spellings answer each way.
-fn color_when(value: &[u8]) -> Option<ColorWhen> {
-    let v = value.to_ascii_lowercase();
-    match v.as_slice() {
-        b"always" | b"yes" | b"force" => Some(ColorWhen::Always),
-        b"never" | b"no" | b"none" => Some(ColorWhen::Never),
-        b"auto" | b"tty" | b"if-tty" => Some(ColorWhen::Auto),
-        _ => None,
-    }
-}
-
 fn devices_arg(value: &[u8]) -> Option<Devices> {
     match value {
         b"read" => Some(Devices::Read),
@@ -2024,13 +1849,13 @@ fn prefix(
     // bytes that consumer never asked to parse.
     fn written_sep(out: &mut Out, c: Option<&Colors>, sep: u8) -> std::io::Result<()> {
         match c {
-            Some(c) => c.wrap(out, &c.se, &[sep]),
+            Some(c) => c.wrap(out, c.se, &[sep]),
             None => out.write(&[sep]),
         }
     }
     if show_name {
         match c {
-            Some(c) => c.wrap(out, &c.fname, path)?,
+            Some(c) => c.wrap(out, c.fname, path)?,
             None => out.write(path)?,
         }
         // -Z replaces only the byte after the NAME; a following line number
@@ -2044,7 +1869,7 @@ fn prefix(
     if grep.conf.line_number {
         if let Some(n) = at.no {
             match c {
-                Some(c) => c.wrap(out, &c.ln, &number(n))?,
+                Some(c) => c.wrap(out, c.ln, &number(n))?,
                 None => out.write(&number(n))?,
             }
             written_sep(out, c, sep)?;
@@ -2055,7 +1880,7 @@ fn prefix(
     if grep.conf.byte_offset {
         if let Some(n) = at.byte {
             match c {
-                Some(c) => c.wrap(out, &c.bn, &number(n))?,
+                Some(c) => c.wrap(out, c.bn, &number(n))?,
                 None => out.write(&number(n))?,
             }
             written_sep(out, c, sep)?;
@@ -2109,7 +1934,7 @@ fn write_spans(
         // span, so `sl`/`cx` have nothing to apply to.
         match grep.conf.colors.as_ref() {
             Some(c) => {
-                let cap = if sep == b':' { &c.ms } else { &c.mc };
+                let cap = if sep == b':' { c.ms } else { c.mc };
                 io(c.start(out, cap))?;
                 io(out.write(text))?;
                 if past {
@@ -2161,8 +1986,8 @@ fn write_body(
     // matching lines are the context ones, which is the only place `mc` exists
     // to be seen at all.
     let swapped = c.rv && grep.conf.invert;
-    let line_color = if selected != swapped { &c.sl } else { &c.cx };
-    let match_color = if selected { &c.ms } else { &c.mc };
+    let line_color = if selected != swapped { c.sl } else { c.cx };
+    let match_color = if selected { c.ms } else { c.mc };
     let mut scan = 0usize;
     let mut cur = 0usize;
     let mut consumed = false;
@@ -2392,7 +2217,7 @@ fn search_file(
         }
         if grep.conf.files_without && !grep.conf.quiet {
             match grep.conf.colors.as_ref() {
-                Some(c) => io(c.wrap(out, &c.fname, display))?,
+                Some(c) => io(c.wrap(out, c.fname, display))?,
                 None => io(out.write(display))?,
             }
             io(out.write(&[if grep.conf.null_name { 0 } else { b'\n' }]))?;
@@ -2516,7 +2341,7 @@ fn search_file(
                         // this scope, and the contrast is the whole point.
                         if let Some(group_sep) = grep.conf.group_separator.as_deref() {
                             match grep.conf.colors.as_ref() {
-                                Some(c) => io(c.wrap(out, &c.se, group_sep))?,
+                                Some(c) => io(c.wrap(out, c.se, group_sep))?,
                                 None => io(out.write(group_sep))?,
                             }
                             io(out.write(b"\n"))?;
@@ -2643,7 +2468,7 @@ fn search_file(
     }
     if (grep.conf.files_with && any) || (grep.conf.files_without && !any) {
         match grep.conf.colors.as_ref() {
-            Some(c) => io(c.wrap(out, &c.fname, display))?,
+            Some(c) => io(c.wrap(out, c.fname, display))?,
             None => io(out.write(display))?,
         }
         io(out.write(&[if grep.conf.null_name { 0 } else { b'\n' }]))?;
@@ -2655,11 +2480,11 @@ fn search_file(
 mod tests {
     use super::*;
 
-    fn conf() -> Conf {
+    fn conf() -> Conf<'static> {
         Conf::default()
     }
 
-    fn grep_with(conf: Conf, exprs: &[&str]) -> Grep {
+    fn grep_with(conf: Conf<'static>, exprs: &[&str]) -> Grep<'static> {
         let mut patterns: Vec<Vec<u8>> = Vec::new();
         for e in exprs {
             push_expr(&mut patterns, e.as_bytes());

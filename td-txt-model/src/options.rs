@@ -238,9 +238,207 @@ pub fn resolve_long(name: &[u8]) -> Result<(&'static [u8], Arg), NoMatch> {
     }
 }
 
+/// What `--color` paints with, under the names `GREP_COLORS` gives them. An
+/// empty capability means the element prints with NO escape around it at all,
+/// which is not the same as an escape carrying no attributes -- `fn=` drops the
+/// wrapper rather than emitting a bare `ESC[m`.
+pub struct Colors<'a> {
+    /// A match on a SELECTED line, and one on a CONTEXT line. Distinct because
+    /// `-v` puts the matching lines in the context, which is the only place a
+    /// context match exists to paint.
+    pub ms: &'a [u8],
+    pub mc: &'a [u8],
+    /// The whole selected/context line under the match. Empty by default, so
+    /// the common case emits nothing for them.
+    pub sl: &'a [u8],
+    pub cx: &'a [u8],
+    pub fname: &'a [u8],
+    pub ln: &'a [u8],
+    pub bn: &'a [u8],
+    pub se: &'a [u8],
+    /// Suppress the `ESC[K` that otherwise follows every escape. Presence
+    /// alone sets it: GNU never reads the value, so `ne=0` suppresses too.
+    pub ne: bool,
+    /// Swap `sl` and `cx`, and only when `-v` is in effect.
+    pub rv: bool,
+}
+
+impl Default for Colors<'_> {
+    fn default() -> Self {
+        Self {
+            ms: b"01;31",
+            mc: b"01;31",
+            sl: b"",
+            cx: b"",
+            fname: b"35",
+            ln: b"32",
+            bn: b"32",
+            se: b"36",
+            ne: false,
+            rv: false,
+        }
+    }
+}
+
+/// A capability VALUE is `[0-9;]` and nothing else -- not even a surrounding
+/// space, which is why `ms= 31` is malformed rather than trimmed.
+fn sgr_value(v: &[u8]) -> bool {
+    v.iter().all(|b| b.is_ascii_digit() || *b == b';')
+}
+
+/// `GREP_COLORS`, whose two failure modes differ and both matter: an unknown
+/// NAME is skipped and parsing continues, but a malformed VALUE abandons the
+/// rest of the string while keeping every item already read. So `fn=33:ms=zz`
+/// still recolours the file name and `ms=zz:fn=33` does not.
+/// Which match capabilities `GREP_COLORS` ASSIGNED, which decides whether the
+/// legacy variable is still in effect. Assignment, not value: `mt=32:ms=01;36`
+/// leaves `ms` holding the legacy string and still counts as overridden.
+#[derive(Default)]
+struct Assigned {
+    ms: bool,
+    mc: bool,
+}
+
+fn parse_grep_colors<'a>(spec: &'a [u8], c: &mut Colors<'a>, set: &mut Assigned) {
+    for item in spec.split(|b| *b == b':') {
+        let (name, value) = match item.iter().position(|b| *b == b'=') {
+            Some(eq) => (item.get(..eq).unwrap_or_default(), item.get(eq + 1..)),
+            None => (item, None),
+        };
+        // An `=` with nothing before it abandons the rest: GNU refuses to start a
+        // value it has no name for. An EMPTY ITEM is different and harmless --
+        // `:::` carries no `=` and simply names nothing.
+        if value.is_some() && name.is_empty() {
+            return;
+        }
+        // A value present is judged BEFORE the name is looked at, so a malformed
+        // one abandons the rest whatever it was written against -- `ne=zz` and
+        // `bogus=zz` abort exactly as `ms=zz` does, and `ne` is not set on the
+        // way past.
+        if let Some(v) = value {
+            if !sgr_value(v) {
+                return;
+            }
+        }
+        // The booleans are then read by PRESENCE rather than by value, which is
+        // why `ne=0` suppresses and why a bare `ne` needs no `=` at all.
+        match name {
+            b"ne" => {
+                c.ne = true;
+                continue;
+            }
+            b"rv" => {
+                c.rv = true;
+                continue;
+            }
+            // `mt` is the one COLOUR capability that does something without a
+            // value: GNU gives it a function re-pointing `mc` at whatever `ms`
+            // holds at that moment, and that counts as ASSIGNING `mc` for the
+            // legacy warning. So `ms=32:mt` recolours context matches too, and
+            // `mc=33:mt` throws the explicit `mc` away again.
+            b"mt" if value.is_none() => {
+                c.mc = c.ms;
+                set.mc = set.ms;
+                continue;
+            }
+            _ => {}
+        }
+        // Every other capability is inert without a value -- measured, not
+        // assumed: bare `sl`, `cx`, `se`, `bn`, `ln`, `ms`, `mc` and `fn` all do
+        // nothing at all.
+        let Some(value) = value else { continue };
+        let v = value;
+        match name {
+            b"mt" => {
+                c.ms = v;
+                c.mc = v;
+                set.ms = true;
+                set.mc = true;
+            }
+            b"ms" => {
+                c.ms = v;
+                set.ms = true;
+            }
+            b"mc" => {
+                c.mc = v;
+                set.mc = true;
+            }
+            b"sl" => c.sl = v,
+            b"cx" => c.cx = v,
+            b"fn" => c.fname = v,
+            b"ln" => c.ln = v,
+            b"bn" => c.bn = v,
+            b"se" => c.se = v,
+            _ => {}
+        }
+    }
+}
+
+/// The legacy warning is due only when at least one match style still
+/// derives from GREP_COLOR after the new assignments.
+pub fn colors<'a>(
+    legacy: Option<&'a [u8]>,
+    spec: Option<&'a [u8]>,
+) -> (Colors<'a>, Option<&'a [u8]>) {
+    let legacy = legacy.filter(|b| !b.is_empty() && sgr_value(b));
+    let mut c = Colors::default();
+    if let Some(v) = legacy {
+        c.ms = v;
+        c.mc = v;
+    }
+    let mut set = Assigned::default();
+    if let Some(spec) = spec {
+        parse_grep_colors(spec, &mut c, &mut set);
+    }
+    (c, legacy.filter(|_| !(set.ms && set.mc)))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ColorWhen {
+    Never,
+    Always,
+    Auto,
+}
+
+pub fn color_when(value: &[u8]) -> Option<ColorWhen> {
+    use ColorWhen::*;
+    const NAMES: &[(&[u8], ColorWhen)] = &[
+        (b"always", Always),
+        (b"yes", Always),
+        (b"force", Always),
+        (b"never", Never),
+        (b"no", Never),
+        (b"none", Never),
+        (b"auto", Auto),
+        (b"tty", Auto),
+        (b"if-tty", Auto),
+    ];
+    NAMES
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(value))
+        .map(|(_, mode)| *mode)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_colors_follow_assignment_history() {
+        let legacy = Some(b"31".as_slice());
+        let (c, warn) = colors(legacy, Some(b"fn=33:ne=0:ms=32:mt:mc=34:bad=x:fn=35"));
+        assert_eq!(c.fname, b"33");
+        assert!(c.ne);
+        assert_eq!(c.ms, b"32");
+        assert_eq!(c.mc, b"34");
+        assert_eq!(warn, None);
+        let (c, warn) = colors(legacy, Some(b"mc=34:mt:ms=:rv"));
+        assert_eq!(warn, legacy);
+        assert_eq!(c.ms, b"");
+        assert_eq!(c.mc, b"31");
+        assert!(c.rv);
+        assert_eq!(color_when(b"iF-Tty"), Some(ColorWhen::Auto));
+        assert_eq!(color_when(b"alw"), None);
+    }
     /// glibc dedupes by comparing the option STRUCT -- same `has_arg`, `flag`
     /// and `val` -- so an accidentally duplicated entry collapses there for
     /// free. td-txt names its pairs instead, which is narrower on purpose but
