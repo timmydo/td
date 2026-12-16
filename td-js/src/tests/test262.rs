@@ -397,9 +397,9 @@ fn host_and_modes() {
     let case = |src: &str| run("test/sample.js", src.as_bytes(), &files);
     assert_eq!(
         case("/*---\nnegative: {phase: parse, type: SyntaxError}\n---*/\n/(/"),
-        "UU"
+        "PP"
     );
-    assert_eq!(case("/*---\n---*/\n/re/"), "UU");
+    assert_eq!(case("/*---\n---*/\n/re/"), "PP");
     assert_eq!(
         case("/*---\nnegative: {phase: runtime, type: SyntaxError}\n---*/\n1n"),
         "UU"

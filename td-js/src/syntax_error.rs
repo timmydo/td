@@ -20,6 +20,7 @@ pub enum ParseErrorKind {
     Unexpected,
     /// The source ended inside a construct.
     UnexpectedEnd,
+    InvalidRegExp,
     /// Syntax td-js does not parse yet ("To come" in the design).
     NotSupported(Feature),
     /// Nesting past `MAX_NESTING` (td-js/DESIGN.md, "Bounded work").
@@ -144,6 +145,7 @@ impl ParseErrorKind {
         match self {
             ParseErrorKind::Lex(kind) => kind.message(),
             ParseErrorKind::Unexpected => "unexpected token",
+            ParseErrorKind::InvalidRegExp => "invalid regular expression",
             ParseErrorKind::UnexpectedEnd => "unexpected end of input",
             ParseErrorKind::NotSupported(feature) => feature.message(),
             ParseErrorKind::TooDeep => "nesting is deeper than the engine takes",

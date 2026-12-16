@@ -251,6 +251,11 @@ pub(crate) enum I {
     BooleanProto,
     NumberProto,
     StringProto,
+    RegExpProto,
+    RegExpCtor,
+    ApplyIntrinsic,
+    RegExpIteratorProto,
+    LastIndex,
     SymbolProto,
     /// %ThrowTypeError% (§10.2.4.1).
     ThrowTypeError,
@@ -322,6 +327,7 @@ pub(crate) enum I {
 }
 
 const ATOMS: &[(I, &str)] = &[
+    (I::LastIndex, "lastIndex"),
     (I::Then, "then"),
     (I::Resolve, "resolve"),
     (I::Reject, "reject"),
@@ -578,6 +584,20 @@ impl Engine {
         eval: crate::parser::EvalContext,
         constructor: bool,
     ) -> Result<Prepared, Termination> {
+        let result = self.compile_source(source, strict, lone, eval, constructor);
+        // A Program owns the live references even when an eval is never installed.
+        self.ast.regexes.clear();
+        result
+    }
+
+    fn compile_source(
+        &mut self,
+        source: &[u8],
+        strict: bool,
+        lone: &[(usize, u16)],
+        eval: crate::parser::EvalContext,
+        constructor: bool,
+    ) -> Result<Prepared, Termination> {
         let options = ParseOptions {
             strict,
             hash_key: self.options.hash_key,
@@ -792,6 +812,15 @@ impl Engine {
                 .retry(|h| Ok(BudgetVec::with_capacity(&h.budget, unit.consts.len())?))?;
             for &c in unit.consts.iter() {
                 let v: Value = match c {
+                    Const::RegExp(index) => {
+                        let re = program
+                            .regexes
+                            .get(index as usize)
+                            .ok_or_else(fault)?
+                            .try_clone()
+                            .map_err(oom)?;
+                        self.heap.alloc_class(None, Class::RegExp(re))?.into()
+                    }
                     Const::Template(list) => self.template_object(list)?,
                     Const::Number(x) => Value::number(x),
                     Const::Atom(a) => self.intern_ast(AstText::Atom(a))?.into(),
@@ -1123,6 +1152,9 @@ impl Engine {
     }
 
     pub(crate) fn check_host(&mut self, host: &mut dyn Host) -> X<()> {
+        Self::check_limits(host)
+    }
+    fn check_limits(host: &mut dyn Host) -> X<()> {
         if host.cancelled() {
             return Err(Termination::Cancelled.into());
         }
@@ -2015,6 +2047,7 @@ impl Engine {
             Op::Class
             | Op::PrivateName
             | Op::NewObject
+            | Op::NewRegExp
             | Op::NewArray
             | Op::MakeClosure
             | Op::PushEnv
@@ -2245,6 +2278,19 @@ impl Engine {
                 if self.reg(base, a(0)?)?.as_int() == Some(a(1)? as i32) {
                     self.frame_mut()?.pc = a(2)?;
                 }
+            }
+            Op::NewRegExp => {
+                let template = code
+                    .consts
+                    .get(a(1)? as usize)
+                    .and_then(|v| v.object())
+                    .ok_or_else(fault)?;
+                let Class::RegExp(re) = self.heap.class(template)? else {
+                    return Err(fault());
+                };
+                let re = re.try_clone().map_err(oom)?;
+                let v = self.new_regexp(self.intr_obj(I::RegExpProto)?, re)?;
+                self.set_reg(base, a(0)?, v)?;
             }
             Op::NewObject => {
                 let proto = self.intr_obj(I::ObjectProto)?;

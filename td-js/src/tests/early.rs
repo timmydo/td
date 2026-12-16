@@ -863,6 +863,7 @@ fn every_error_has_a_message() {
         ContinueOutside,
         ReturnOutside,
         NewTargetOutside,
+        InvalidRegExp,
         TryWithoutHandler,
     ];
     for (i, kind) in all.iter().enumerate() {
@@ -909,6 +910,7 @@ fn every_error_has_a_message() {
             | ContinueOutside
             | ReturnOutside
             | NewTargetOutside
+            | InvalidRegExp
             | TryWithoutHandler => {}
         }
         assert!(!kind.message().is_empty());

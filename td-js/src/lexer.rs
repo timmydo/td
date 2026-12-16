@@ -136,6 +136,21 @@ impl<'s> Lexer<'s> {
             .unwrap_or("")
     }
 
+    /// The uncooked UTF-16 of a literal body, including lone surrogates
+    /// represented by replacement characters in a dynamic source.
+    pub(crate) fn pattern_units(&self, span: Span) -> impl Iterator<Item = u16> + '_ {
+        self.text(span).char_indices().flat_map(move |(i, c)| {
+            let mut units = [0u16; 2];
+            let n = if let Some(unit) = lone_at(self.lone, span.start as usize + i, c) {
+                units[0] = unit;
+                1
+            } else {
+                c.encode_utf16(&mut units).len()
+            };
+            units.into_iter().take(n)
+        })
+    }
+
     /// Whether a line terminator stands in the white space and comments
     /// from byte `at` to the next token, as a token there would report.
     #[must_use]
@@ -359,18 +374,19 @@ struct Cursor<'s> {
     pos: usize,
 }
 
+fn lone_at(lone: &[(usize, u16)], at: usize, c: char) -> Option<u16> {
+    if c != '\u{fffd}' {
+        return None;
+    }
+    let i = lone.binary_search_by_key(&at, |p| p.0).ok()?;
+    Some(lone.get(i)?.1)
+}
+
 impl Cursor<'_> {
     // Dynamic sources use a three-byte replacement at a lone surrogate.
     // Only literal text can observe its original code unit.
     fn literal(&self, at: usize, c: char) -> u32 {
-        if c == '\u{fffd}' {
-            if let Ok(i) = self.lone.binary_search_by_key(&at, |p| p.0) {
-                if let Some(&(_, unit)) = self.lone.get(i) {
-                    return u32::from(unit);
-                }
-            }
-        }
-        single_escape(c)
+        lone_at(self.lone, at, c).map_or_else(|| single_escape(c), u32::from)
     }
     fn peek(&self) -> Option<char> {
         self.text.get(self.pos..)?.chars().next()

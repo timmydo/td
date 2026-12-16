@@ -166,6 +166,7 @@ pub enum Kind {
     },
     /// A regular expression literal: its body's span and its flags.
     RegExp {
+        index: u32,
         body: Span,
         flags: Flags,
     },
@@ -490,16 +491,24 @@ impl AssignOp {
 /// clears it and fills it again, its growth charged to the budget it was
 /// made from.
 pub struct Ast {
+    pub(crate) regexes: BudgetVec<td_alloc::BudgetShared<RegExp>>,
     pub(crate) nodes: BudgetVec<Node>,
     pub(crate) lists: BudgetVec<NodeId>,
     pub(crate) units: BudgetVec<u16>,
     pub(crate) atoms: BudgetVec<Text>,
 }
 
+/// Immutable compiled literal or constructor result. No heap handles.
+pub(crate) struct RegExp {
+    pub source: BudgetVec<u16>,
+    pub pattern: td_ecma_regex::Program,
+}
+
 impl Ast {
     /// Empty storage charged to `budget`.
     pub fn new(budget: &Budget) -> Result<Ast, BudgetError> {
         Ok(Ast {
+            regexes: BudgetVec::new(budget)?,
             nodes: BudgetVec::new(budget)?,
             lists: BudgetVec::new(budget)?,
             units: BudgetVec::new(budget)?,
@@ -508,6 +517,7 @@ impl Ast {
     }
 
     pub(crate) fn clear(&mut self) {
+        self.regexes.clear();
         self.nodes.clear();
         self.lists.clear();
         self.units.clear();

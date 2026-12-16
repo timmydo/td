@@ -20,6 +20,7 @@ mod object;
 mod primitive;
 mod promise;
 mod reflect;
+mod regexp;
 mod set_methods;
 mod string;
 mod text;

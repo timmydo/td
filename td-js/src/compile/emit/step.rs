@@ -71,7 +71,6 @@ fn logical_jump(op: AssignOp) -> Option<Op> {
     }
 }
 
-const UNSUPPORTED_REGEXP: &str = "regular expressions are not supported yet";
 const UNSUPPORTED_BIGINT: &str = "BigInt is not supported yet";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1601,7 +1600,10 @@ impl Emitter<'_> {
                 self.add_op(Op::LoadUndef, &[dst])?;
                 self.add(W::Bind(end))?;
             }
-            Kind::RegExp { .. } => return Err(CompileError::Unsupported(UNSUPPORTED_REGEXP)),
+            Kind::RegExp { index, .. } => {
+                let c = self.constant(Const::RegExp(index))?;
+                self.op(Op::NewRegExp, &[dst, c])?;
+            }
             Kind::BigInt { .. } => return Err(CompileError::Unsupported(UNSUPPORTED_BIGINT)),
             _ => return Err(CompileError::Internal),
         }

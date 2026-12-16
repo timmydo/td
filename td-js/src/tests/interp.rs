@@ -948,10 +948,8 @@ fn strict_assignments() {
     );
     prints("print(delete globalThis.NaN, typeof NaN)", "false number\n");
     throws("BigInt; 1n", "SyntaxError: BigInt is not supported yet");
-    throws(
-        "/re/",
-        "SyntaxError: regular expressions are not supported yet",
-    );
+    prints("print(/re/.test('here'))", "true\n");
+    throws("if (false) /(/", "SyntaxError: invalid regular expression");
 }
 
 /// §14.7.5.6 and §14.7.5.9: `for`-`in` over a primitive enumerates its

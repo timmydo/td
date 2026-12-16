@@ -150,6 +150,11 @@ fn validate(program: &Program, index: usize, budget: &Budget) -> V<()> {
             return Err(Invalid::Bounds("source span"));
         }
     }
+    for c in unit.consts.iter() {
+        if matches!(c, Const::RegExp(index) if *index as usize >= program.regexes.len()) {
+            return Err(Invalid::Bounds("regexp template"));
+        }
+    }
     let c = Checker { program, unit };
     let ops: &[u8] = &unit.ops;
     let len = ops.len();
@@ -246,7 +251,10 @@ fn validate(program: &Program, index: usize, budget: &Budget) -> V<()> {
             let v = operand(ops, pc, i).ok_or(Invalid::Truncated(pc32))?;
             let ok = match kind {
                 Operand::Reg => v < nregs,
-                Operand::Const => (v as usize) < unit.consts.len(),
+                Operand::Const => unit
+                    .consts
+                    .get(v as usize)
+                    .is_some_and(|c| matches!(c, Const::RegExp(_)) == (op == Op::NewRegExp)),
                 Operand::Name => is_string(unit.consts.get(v as usize)),
                 Operand::Child => (v as usize) < unit.children.len(),
                 Operand::Scope => (v as usize) < unit.scopes.len(),

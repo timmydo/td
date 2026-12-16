@@ -1271,3 +1271,101 @@ fn unicode_string_methods() {
         ),
     ]);
 }
+
+// §22.2.3, §22.2.6, §22.2.7 and the corresponding String symbol hooks.
+#[test]
+fn regexp_objects_and_string_dispatch() {
+    cases(&[
+        (
+            r"function f(){return /a/ydg;} var a=f();print(a!==f(),a.flags,a.source,RegExp(a)===a,new RegExp(a)!==a,Object.prototype.toString.call(a));",
+            "true dgy a true true [object RegExp]\n",
+        ),
+        (
+            r"var r=/(?<word>[a-z]+)(\d)?/igd, m=r.exec('~Uk!');print(m,m.index,m.input,m.groups.word,m.indices.groups.word===m.indices[1],m.indices[1],m.indices[2],r.lastIndex,r.test('~Uk!'),r.lastIndex);",
+            "Uk,Uk, 1 ~Uk! Uk true 1,3 undefined 3 false 0\n",
+        ),
+        (
+            r"var r=/a/y;r.lastIndex=1;print('ba'.search(r),r.lastIndex,r.test('ba'),r.lastIndex);",
+            "-1 1 true 2\n",
+        ),
+        (
+            r"print('abcd'.match(/(?<=[a-b])./g),'a😀'.match(/(?:)/gu).length, 'abc'.search('b'), 'ABC'.match('A.'));",
+            "b,c 3 1 AB\n",
+        ),
+        (
+            r"var r=/./gu;r.lastIndex=1;var it='a😀b'.matchAll(r);print(it.next().value[0],it.next().value[0],it.next().done,r.lastIndex,Object.prototype.toString.call(it));",
+            "😀 b true 1 [object RegExp String Iterator]\n",
+        ),
+        (
+            r"print('a,b;c'.split(/([,;])/),'😀b'.split(/(?:)/u),'abc'.split(/x*/,2));",
+            "a,,,b,;,c 😀,b a,b\n",
+        ),
+        (
+            r"print('ab!c'.replace(/(?<first>\w)(\w)?/g,'($2$<first>.$01)'),'ca!'.replace(/(a)/,(m,a,i,s)=>s+i+a));",
+            "(ba.a)!(c.c) cca!1a!\n",
+        ),
+        (
+            r"print(RegExp.escape('ab 😀+\n-'),new RegExp('a/b\n').source,RegExp.prototype.source);",
+            "\\x61b\\x20😀\\+\\n\\x2d a\\/b\\n (?:)\n",
+        ),
+        (
+            r"var r=/a/g;r.compile('(x)','ig'); print(r.test('X'),r.lastIndex,r.source);",
+            "true 1 (x)\n",
+        ),
+        (
+            r"print('a'.match({[Symbol.match](s){return s+s}}), RegExp.prototype.test.call({exec(){return {}}},'x'));",
+            "aa true\n",
+        ),
+        (
+            r"var r=/x/g;var log='';r.exec=function(){log+='e';return log.length>2?null:{0:'x',index:log.length-1,length:1}};print('xx'.replace(r,()=>{log+='r';return 'z'}),log);",
+            "zz eeerr\n",
+        ),
+    ]);
+    throws(&[
+        ("new RegExp('(')", "SyntaxError: Invalid regular expression"),
+        (
+            "new RegExp('', 'uv')",
+            "SyntaxError: Invalid regular expression flags",
+        ),
+        (
+            "'x'.matchAll(/x/)",
+            "TypeError: matchAll requires a global pattern",
+        ),
+    ]);
+}
+
+#[test]
+fn regexp_hooks_skip_primitives() {
+    cases(&[(
+        r"for (var key of [Symbol.match,Symbol.matchAll,Symbol.replace,Symbol.search,Symbol.split]) {
+            Object.defineProperty(Number.prototype,key,{get(){throw 'unexpected'}});
+        }
+        print('a1b'.match(1),'a1b'.matchAll(1).next().value[0],'a1b'.search(1),
+            'a1b'.replace(1,''),'a1b'.replaceAll(1,'x'),'a1b'.split(1))",
+        "1 1 1 ab axb a,b\n",
+    )]);
+}
+
+#[test]
+fn regexp_utf16_dynamic_sources_and_limits() {
+    let result = run("/^(a+)+$/.test('aaaaaaaaaaaaaaaaaaaaaaaa!')");
+    assert_eq!(result.outcome, Outcome::Threw);
+    assert_eq!(
+        result.result,
+        "RangeError: Regular expression limit exceeded"
+    );
+    cases(&[
+        (
+            r"var r=eval('/β\ud800\ufffd/u');print(r.source.charCodeAt(1),r.test('β\ud800\ufffd'),r.test('β\ufffd\ufffd'))",
+            "55296 true false\n",
+        ),
+        (
+            r"print(Function('return /\udc00/.source.charCodeAt(0)')()); try{eval('/[\udc00-\ud800]/')}catch(e){print(e.name)}",
+            "56320\nSyntaxError\n",
+        ),
+    ]);
+    throws(&[(
+        "new RegExp('a'.repeat(65537))",
+        "RangeError: Regular expression limit exceeded",
+    )]);
+}

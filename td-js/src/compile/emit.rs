@@ -33,6 +33,7 @@ pub(crate) enum Const {
     /// A numeric property key: its canonical string, interned.
     NumKey(f64),
     Template(crate::ast::List),
+    RegExp(u32),
 }
 
 /// Where a function's name comes from.
@@ -73,6 +74,7 @@ pub(crate) struct Unit {
 
 /// A script's units, the script first.
 pub(crate) struct Program {
+    pub regexes: BudgetVec<td_alloc::BudgetShared<crate::ast::RegExp>>,
     pub source: Option<td_alloc::BudgetShared<BudgetVec<u8>>>,
     pub units: BudgetVec<Unit>,
 }
@@ -343,7 +345,14 @@ pub(crate) fn compile(ast: &Ast, root: NodeId, budget: &Budget) -> R<Program> {
         e.function(next)?;
         next += 1;
     }
+    let mut regexes = BudgetVec::with_capacity(budget, ast.regexes.len()).map_err(oom)?;
+    for re in ast.regexes.iter() {
+        regexes
+            .try_push(re.try_clone().map_err(oom)?)
+            .map_err(oom)?;
+    }
     Ok(Program {
+        regexes,
         units: e.units,
         source: None,
     })

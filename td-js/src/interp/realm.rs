@@ -30,6 +30,7 @@ enum K {
 /// Each constructor: its built-in, its prototype in the table (made
 /// before), and its global name.
 const CONSTRUCTORS: &[(Native, I, &str)] = &[
+    (Native::RegExpCtor, I::RegExpProto, "RegExp"),
     (Native::PromiseCtor, I::PromiseProto, "Promise"),
     (
         Native::AggregateErrorCtor,
@@ -90,6 +91,22 @@ const PROTO_METHODS: &[(I, K, Native)] = &[
         K::Str("toExponential"),
         Native::NumberToExponential,
     ),
+    (I::RegExpProto, K::Str("exec"), Native::RegExpExec),
+    (I::RegExpProto, K::Str("test"), Native::RegExpTest),
+    (I::RegExpProto, K::Str("compile"), Native::RegExpCompile),
+    (I::RegExpProto, K::Str("toString"), Native::RegExpToString),
+    (I::RegExpProto, K::Sym(I::SymMatch), Native::RegExpMatch),
+    (
+        I::RegExpProto,
+        K::Sym(I::SymMatchAll),
+        Native::RegExpMatchAll,
+    ),
+    (I::RegExpProto, K::Sym(I::SymSearch), Native::RegExpSearch),
+    (I::RegExpProto, K::Sym(I::SymReplace), Native::RegExpReplace),
+    (I::RegExpProto, K::Sym(I::SymSplit), Native::RegExpSplit),
+    (I::StringProto, K::Str("match"), Native::StringMatch),
+    (I::StringProto, K::Str("matchAll"), Native::StringMatchAll),
+    (I::StringProto, K::Str("search"), Native::StringSearch),
     (I::StringProto, K::Str("at"), Native::StringAt),
     (I::StringProto, K::Str("charAt"), Native::StringCharAt),
     (
@@ -552,6 +569,7 @@ impl Engine {
             (I::DateProto, Class::Ordinary),
             (I::BooleanProto, Class::Primitive(Value::FALSE)),
             (I::NumberProto, Class::Primitive(Value::int(0))),
+            (I::RegExpProto, Class::Ordinary),
             (I::StringProto, Class::Primitive(empty)),
             (I::MapProto, Class::Ordinary),
             (I::SetProto, Class::Ordinary),
@@ -640,6 +658,9 @@ impl Engine {
             if native == Native::ArrayBufferCtor {
                 self.set_intr(I::ArrayBufferCtor, f.into())?;
             }
+            if native == Native::RegExpCtor {
+                self.set_intr(I::RegExpCtor, f.into())?;
+            }
             if native == Native::PromiseCtor {
                 self.set_intr(I::PromiseCtor, f.into())?;
             }
@@ -678,8 +699,32 @@ impl Engine {
         for &(target, key, native) in PROTO_METHODS {
             let target = self.intr_obj(target)?;
             let key = self.key(key)?;
-            self.put_native(target, key, native, METHOD)?;
+            let method = self.put_native(target, key, native, METHOD)?;
+            if native == Native::FunctionApply {
+                self.set_intr(I::ApplyIntrinsic, method.into())?;
+            }
         }
+        let re = self.intr_obj(I::RegExpProto)?;
+        for (name, getter) in [
+            ("hasIndices", Native::RegExpHasIndices),
+            ("global", Native::RegExpGlobal),
+            ("ignoreCase", Native::RegExpIgnoreCase),
+            ("multiline", Native::RegExpMultiline),
+            ("dotAll", Native::RegExpDotAll),
+            ("unicode", Native::RegExpUnicode),
+            ("unicodeSets", Native::RegExpUnicodeSets),
+            ("sticky", Native::RegExpSticky),
+            ("flags", Native::RegExpFlags),
+            ("source", Native::RegExpSource),
+        ] {
+            let key = self.key(K::Str(name))?;
+            self.put_accessor(re, key, Some(getter), None)?;
+        }
+        let ctor = self.intr_obj(I::RegExpCtor)?;
+        let species = self.key(K::Sym(I::SymSpecies))?;
+        self.put_accessor(ctor, species, Some(Native::ArraySpecies), None)?;
+        let escape = self.key(K::Str("escape"))?;
+        self.put_native(ctor, escape, Native::RegExpEscape, METHOD)?;
         let strings = self.intr_obj(I::StringProto)?;
         let date = self.intr_obj(I::DateProto)?;
         let key = self.key(K::Sym(I::SymToPrimitive))?;
@@ -949,6 +994,11 @@ impl Engine {
         }
         let tag = self.key(K::Sym(I::SymToStringTag))?;
         for (slot, name, next) in [
+            (
+                I::RegExpIteratorProto,
+                "RegExp String Iterator",
+                Native::RegExpNext,
+            ),
             (I::MapIteratorProto, "Map Iterator", Native::MapNext),
             (I::SetIteratorProto, "Set Iterator", Native::SetNext),
             (I::ArrayIteratorProto, "Array Iterator", Native::ArrayNext),

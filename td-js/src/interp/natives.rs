@@ -35,6 +35,31 @@ macro_rules! natives {
 }
 
 natives! {
+    RegExpCtor = "RegExp", 2, true;
+    RegExpEscape = "escape", 1, false;
+    RegExpExec = "exec", 1, false;
+    RegExpTest = "test", 1, false;
+    RegExpCompile = "compile", 2, false;
+    RegExpToString = "toString", 0, false;
+    RegExpNext = "next", 0, false;
+    RegExpHasIndices = "get hasIndices", 0, false;
+    RegExpGlobal = "get global", 0, false;
+    RegExpIgnoreCase = "get ignoreCase", 0, false;
+    RegExpMultiline = "get multiline", 0, false;
+    RegExpDotAll = "get dotAll", 0, false;
+    RegExpUnicode = "get unicode", 0, false;
+    RegExpUnicodeSets = "get unicodeSets", 0, false;
+    RegExpSticky = "get sticky", 0, false;
+    RegExpFlags = "get flags", 0, false;
+    RegExpSource = "get source", 0, false;
+    RegExpMatch = "[Symbol.match]", 1, false;
+    RegExpMatchAll = "[Symbol.matchAll]", 1, false;
+    RegExpSearch = "[Symbol.search]", 1, false;
+    RegExpReplace = "[Symbol.replace]", 2, false;
+    RegExpSplit = "[Symbol.split]", 2, false;
+    StringMatch = "match", 1, false;
+    StringMatchAll = "matchAll", 1, false;
+    StringSearch = "search", 1, false;
     AggregateErrorCtor = "AggregateError", 2, true;
     PromiseCtor = "Promise", 1, true;
     PromiseThen = "then", 2, false;
@@ -616,6 +641,31 @@ impl Engine {
             | N::ViewSetFloat32
             | N::ViewGetFloat64
             | N::ViewSetFloat64 => self.binary_builtin(host, n, &a),
+            N::RegExpCtor
+            | N::RegExpEscape
+            | N::RegExpExec
+            | N::RegExpTest
+            | N::RegExpCompile
+            | N::RegExpToString
+            | N::RegExpNext
+            | N::RegExpHasIndices
+            | N::RegExpGlobal
+            | N::RegExpIgnoreCase
+            | N::RegExpMultiline
+            | N::RegExpDotAll
+            | N::RegExpUnicode
+            | N::RegExpUnicodeSets
+            | N::RegExpSticky
+            | N::RegExpFlags
+            | N::RegExpSource
+            | N::RegExpMatch
+            | N::RegExpMatchAll
+            | N::RegExpSearch
+            | N::RegExpReplace
+            | N::RegExpSplit
+            | N::StringMatch
+            | N::StringMatchAll
+            | N::StringSearch => self.regexp_builtin(host, n, &a),
             N::SetDifference
             | N::SetIntersection
             | N::SetIsDisjointFrom

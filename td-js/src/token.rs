@@ -130,39 +130,7 @@ pub enum Cooked {
     Invalid(Span),
 }
 
-/// A regular expression's flags (§22.2.3.1), one bit each.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct Flags(pub u8);
-
-impl Flags {
-    pub const HAS_INDICES: u8 = 1 << 0; // d
-    pub const GLOBAL: u8 = 1 << 1; // g
-    pub const IGNORE_CASE: u8 = 1 << 2; // i
-    pub const MULTILINE: u8 = 1 << 3; // m
-    pub const DOT_ALL: u8 = 1 << 4; // s
-    pub const UNICODE: u8 = 1 << 5; // u
-    pub const UNICODE_SETS: u8 = 1 << 6; // v
-    pub const STICKY: u8 = 1 << 7; // y
-
-    pub(crate) fn bit(c: char) -> Option<u8> {
-        Some(match c {
-            'd' => Flags::HAS_INDICES,
-            'g' => Flags::GLOBAL,
-            'i' => Flags::IGNORE_CASE,
-            'm' => Flags::MULTILINE,
-            's' => Flags::DOT_ALL,
-            'u' => Flags::UNICODE,
-            'v' => Flags::UNICODE_SETS,
-            'y' => Flags::STICKY,
-            _ => return None,
-        })
-    }
-
-    #[must_use]
-    pub fn has(self, bit: u8) -> bool {
-        self.0 & bit != 0
-    }
-}
+pub use td_ecma_regex::Flags;
 
 /// Punctuators (§12.8), DivPunctuator and RightBracePunctuator included.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

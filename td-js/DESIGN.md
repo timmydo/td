@@ -6,7 +6,7 @@ for the core subset ("Parser"), the values, heap and collector
 validator and interpreter for the core subset ("Compiler",
 "Interpreter", "Bounded work", "The host") and the core built-ins
 ("Built-ins"), classes, generators, promises, async functions,
-async generators, async iteration and the test262 runner ("Testing") are
+async generators, async iteration, regular expressions and the test262 runner ("Testing") are
 built, each passage saying what is still to come.**
 Every other passage states the target contract of td's own JavaScript
 engine and the web bindings td-web runs it through; "Stages" gives the
@@ -171,12 +171,11 @@ with holes, spread in arrays and argument lists, object literals with
 spread and identifier, string, numeric, BigInt
 and computed keys and shorthand properties; every operator of §13 at
 its precedence, optional chains and `new.target` among them; and the
-directive prologues that make code strict. Regular expression and
-BigInt literals are parsed as tokens with their spans; the stages that
-build `RegExp` and `BigInt` give them values. A regular expression's
-flags are the lexer's to check; its pattern's early errors (§13.2.7.2)
-are td-ecma-regex's, refused when the library stage compiles the
-literal, so until then a script with an invalid pattern parses.
+directive prologues that make code strict. BigInt literals retain their token spans.
+The lexer checks each regular expression's flags. Parsing compiles
+the pattern with td-ecma-regex for §13.2.7.2 early errors, even inside
+unreachable code. A literal has a compilation work allowance of
+64 steps per UTF-16 unit plus 64 steps.
 
 The tree is one flat array of nodes, each a kind and a byte span, the
 span covering the node's whole source text for error messages and
@@ -693,8 +692,10 @@ registers (normal, throw, return, or one of the jumps leaving through
 it) and dispatches on them when it ends; a `break`, `continue` or
 `return` leaving through several is routed through each in turn.
 
-To come, refused until then as a SyntaxError "not supported yet":
-regular expression and BigInt literals with the library stage.
+BigInt literals still await the library stage.
+Each regular expression literal owns a hidden constant sharing a
+compiled program and UTF-16 source. Only `NewRegExp` may name that
+constant. It creates a fresh instance with its own `lastIndex`.
 Each tagged template site has one constant holding its frozen
 cooked array with a frozen `raw` array. Closures share a budgeted
 copy of the source, with each function's span for `toString`. One
@@ -1052,7 +1053,8 @@ As built:
   trimming, slicing (including Annex B's `substr`), literal searches,
   split and replacement with substitutions, callbacks and symbol hooks.
   Literal matching uses a budgeted prefix table. Case mapping and
-  normalization use td-unicode. Pattern matching awaits RegExp.
+  normalization use td-unicode. Pattern methods dispatch through
+  well-known symbols and the realm's RegExp intrinsics.
   `localeCompare` compares code points, and `trimLeft` and `trimRight`
   alias `trimStart` and `trimEnd`. The Annex B HTML methods remain
   with the rest of Annex B.
@@ -1212,10 +1214,12 @@ that queues itself forever is a slow task like any. Promise handlers
 run as built-in callbacks. A slice may end between jobs or inside a
 resumed async function or async generator, with the script completion
 still rooted. The next job waits for this one to finish or suspend.
-A regular expression's
-match keeps its backtracking state explicitly, so one out of fuel
-returns to the interpreter, which suspends at that instruction and
-resumes the match. Between slices the content thread answers the window
+Regular expression compilation and execution in a built-in charge
+each step and poll cancellation and deadlines as other native calls
+do. They complete within a native call and yield at the next bytecode
+boundary. Each compilation or search has a limit of 2²⁵ steps,
+including retries. Reaching it throws RangeError. Suspending within
+a match remains future work. Between slices the content thread answers the window
 ("Threads"): a stop, a freeze, a relayout of the last laid page. A task
 still running past `SLOW_TASK` (10 s, as Firefox's slow-script
 warning) has the status row say the page's script is slow and name the
@@ -1300,13 +1304,24 @@ td-ecma-regex compiles and matches ECMAScript patterns with the `d`,
 `g`, `i`, `m`, `s`, `u`, `v` and `y` flags, named groups, lookbehind,
 the `v` flag's set notation and string alternatives, and legacy
 syntax outside `u` and `v`. The shared compiler's Unicode property
-subset and remaining tables are in td-ecma-regex/DESIGN.md. Case-insensitive matching canonicalizes as
+subset and remaining tables are in td-ecma-regex/DESIGN.md.
+Case-insensitive matching canonicalizes as
 the specification says, by simple case folding under `u` and `v` and by
 upper-casing otherwise. A pattern is compiled into a program bounded by
 `MAX_PATTERN` (65,536 UTF-16 units) and its capture count; matching
 backtracks over an explicit stack, every step charged to the caller's
 fuel, so a pathological pattern costs its caller time it measures,
 never a stack overflow or an unbounded wait.
+
+RegExp construction, exec, test, compile, source and flag accessors,
+toString, escape, and the five symbol hooks are installed per realm.
+Exec materializes capture arrays with UTF-16 offsets, unmatched entries
+set to undefined, named groups on null-prototype objects and optional
+indices. String search, match, matchAll, split and replacement honor
+custom exec methods. MatchAll iterators trace the cloned matcher and
+input until exhaustion. Replacement snapshots match results before
+invoking callbacks and shares GetSubstitution with literal replacement.
+Legacy RegExp static match accessors remain unimplemented.
 
 td-page checks a control's `pattern` with the `v` flag, anchored as
 HTML anchors it, under a fixed step budget: a pattern that does not

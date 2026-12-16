@@ -728,6 +728,28 @@ fn validator_checks_spread() {
     }
 }
 
+#[test]
+fn validator_separates_regexp_templates() {
+    for (src, from, to) in [
+        ("/re/", Op::NewRegExp, Op::LoadConst),
+        ("'abc'", Op::LoadConst, Op::NewRegExp),
+    ] {
+        let (_b, _e, mut p) = fresh(src);
+        assert_eq!(validate(&p), Ok(()));
+        let unit = &mut p.units[0];
+        let pc = starts(&unit.ops)
+            .into_iter()
+            .find(|&(_, op)| op == from)
+            .unwrap()
+            .0;
+        unit.ops[pc] = to as u8;
+        assert!(matches!(validate(&p), Err(Invalid::Constant(_))));
+    }
+    let (_b, _e, mut p) = fresh("/re/");
+    p.regexes.clear();
+    assert_eq!(validate(&p), Err(Invalid::Bounds("regexp template")));
+}
+
 /// Each rule of "Validation" refuses its breach.
 #[test]
 fn validator_refuses_each_breach() {

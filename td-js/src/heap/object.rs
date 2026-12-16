@@ -89,6 +89,13 @@ pub enum Class {
     Ordinary,
     /// [[DateValue]] in clipped Unix milliseconds or NaN.
     Date(Option<i64>),
+    RegExp(BudgetShared<crate::ast::RegExp>),
+    RegExpIterator {
+        matcher: Value,
+        subject: Value,
+        global: bool,
+        unicode: bool,
+    },
     Proxy {
         target: Option<ObjRef>,
         handler: Option<ObjRef>,
@@ -537,7 +544,12 @@ impl Heap {
                 *first = Edge::Value((*iterator).into());
                 *second = Edge::Value(*next);
             }
-            Class::Accessor { get, set } => {
+            Class::RegExpIterator {
+                matcher: get,
+                subject: set,
+                ..
+            }
+            | Class::Accessor { get, set } => {
                 *first = Edge::Value(*get);
                 *second = Edge::Value(*set);
             }

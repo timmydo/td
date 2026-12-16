@@ -14,11 +14,20 @@ name = "td-calendar"
 version = "0.1.0"
 
 [[package]]
+name = "td-ecma-regex"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
+ "td-unicode",
+]
+
+[[package]]
 name = "td-js"
 version = "0.1.0"
 dependencies = [
  "td-alloc",
  "td-calendar",
+ "td-ecma-regex",
  "td-math",
  "td-nfc",
  "td-unicode",

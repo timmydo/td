@@ -1659,6 +1659,37 @@ impl Parser<'_, '_> {
         })
     }
 
+    fn regexp(&mut self, body: Span, flags: crate::Flags) -> R<u32> {
+        use td_ecma_regex::{Error, Program, MAX_PATTERN};
+        let budget = self.ast.regexes.budget();
+        let mut source = BudgetVec::new(budget)?;
+        for unit in self.lexer.pattern_units(body) {
+            if source.len() == MAX_PATTERN {
+                return Self::fail(K::TooLarge, body);
+            }
+            source.try_push(unit)?;
+        }
+        // Compile literals once. Limit the work spent resolving group names.
+        let mut left = (source.len() + 1) * 64;
+        let pattern = Program::compile(&source, flags, budget, &mut || {
+            left = left.saturating_sub(1);
+            left != 0
+        })
+        .map_err(|e| ParseError {
+            span: body,
+            kind: match e {
+                Error::Storage(_) => K::OutOfMemory,
+                Error::Syntax => K::InvalidRegExp,
+                Error::TooLong | Error::Fuel => K::TooLarge,
+                Error::InvalidState => K::Internal,
+            },
+        })?;
+        let re = td_alloc::BudgetShared::new(budget, crate::ast::RegExp { source, pattern })?;
+        let index = u32::try_from(self.ast.regexes.len()).map_err(|_| self.too_large())?;
+        self.ast.regexes.try_push(re)?;
+        Ok(index)
+    }
+
     /// Interns a Name token's StringValue.
     fn intern(&mut self, token: &Token) -> R<Atom> {
         let (word, len) = match token.kind {
@@ -2267,7 +2298,8 @@ impl Parser<'_, '_> {
             }
             TokenKind::RegExp { body, flags } => {
                 self.bump();
-                Kind::RegExp { body, flags }
+                let index = self.regexp(body, flags)?;
+                Kind::RegExp { index, body, flags }
             }
             TokenKind::Template { .. } => return self.start_template(&t, false),
             TokenKind::Punct(Punct::LParen) => return self.start_paren(&t),

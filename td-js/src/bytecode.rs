@@ -184,6 +184,7 @@ opcodes! {
     JumpIfNotNullish = [Reg, Jump],
     /// Jumps when the register holds exactly this integer.
     JumpIfInt = [Reg, Int, Jump],
+    NewRegExp = [Reg, Const],
     NewObject = [Reg],
     NewArray = [Reg],
     ArrayPush = [Reg, Reg],

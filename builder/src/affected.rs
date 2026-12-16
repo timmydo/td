@@ -12598,19 +12598,22 @@ mod tests {
             .iter()
             .find(|(name, _)| name == "td-ecma-regex")
             .unwrap();
-        assert!(
-            consumers.1.is_empty(),
+        assert_eq!(
+            consumers.1,
+            ["td-js"],
             "td-ecma-regex gained a reader, revisit its routing"
         );
         let regex_path = "td-ecma-regex/src/lib.rs";
         let commands = cargo_test_cmds(&root, &[regex_path.to_string()]).unwrap();
         for action in ["test", "clippy"] {
-            assert!(
-                commands.iter().any(|command| command.contains(&format!(
-                    "cargo {action} --frozen --manifest-path td-ecma-regex/Cargo.toml"
-                ))),
-                "{commands:?}"
-            );
+            for krate in ["td-ecma-regex", "td-js"] {
+                assert!(
+                    commands.iter().any(|command| command.contains(&format!(
+                        "cargo {action} --frozen --manifest-path {krate}/Cargo.toml"
+                    ))),
+                    "{commands:?}"
+                );
+            }
         }
         assert!(!path_output(&root, regex_path).contains("td-builder check"));
         for name in ["td-nfc", "td-unicode"] {

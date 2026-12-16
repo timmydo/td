@@ -246,8 +246,12 @@ impl Heap {
             Class::ArrayBuffer(_)
             | Class::Ordinary
             | Class::Native(_)
+            | Class::RegExp(_)
             | Class::Date(_)
             | Class::Error => return Ok(()),
+            Class::RegExpIterator {
+                matcher, subject, ..
+            } => ([*matcher, *subject], 0),
             Class::Proxy {
                 target, handler, ..
             } => (

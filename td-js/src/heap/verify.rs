@@ -369,7 +369,22 @@ impl Heap {
                     return fail("data view", index);
                 }
             }
-            Class::Ordinary | Class::Native(_) | Class::Date(_) | Class::Error => {}
+            Class::Ordinary
+            | Class::Native(_)
+            | Class::RegExp(_)
+            | Class::Date(_)
+            | Class::Error => {}
+            Class::RegExpIterator {
+                matcher, subject, ..
+            } => {
+                self.live_value(*matcher, "RegExp iterator matcher", index)?;
+                self.live_value(*subject, "RegExp iterator subject", index)?;
+                if !(matcher.object().is_some() && subject.string().is_some()
+                    || matcher.is_undefined() && subject.is_undefined())
+                {
+                    return fail("RegExp iterator slots", index);
+                }
+            }
             Class::Proxy {
                 target, handler, ..
             } => {

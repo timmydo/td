@@ -33,6 +33,7 @@ indexing_slicing = "deny"
 [dependencies]
 td-alloc = { path = "../td-alloc" }
 td-calendar = { path = "../td-calendar" }
+td-ecma-regex = { path = "../td-ecma-regex" }
 td-math = { path = "../td-math" }
 td-nfc = { path = "../td-nfc" }
 td-unicode = { path = "../td-unicode" }

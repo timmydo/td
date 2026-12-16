@@ -45,7 +45,7 @@ impl Engine {
         }
         Ok(())
     }
-    fn substring_value(
+    pub(super) fn substring_value(
         &mut self,
         h: &mut dyn Host,
         s: StrRef,
@@ -117,11 +117,17 @@ impl Engine {
         self.text_room(t, 1)?;
         t.push_within_capacity(u).map_err(|_| fault())
     }
-    fn like_regexp(&mut self, h: &mut dyn Host, v: Value) -> X<bool> {
+    pub(super) fn like_regexp(&mut self, h: &mut dyn Host, v: Value) -> X<bool> {
         if v.object().is_none() {
             return Ok(false);
         }
         let flag = self.get(h, v, self.sym_key(I::SymMatch)?)?;
+        if flag.is_undefined() {
+            return Ok(matches!(
+                self.heap.class(v.object().ok_or_else(fault)?)?,
+                crate::heap::object::Class::RegExp(_)
+            ));
+        }
         self.truthy(flag)
     }
     pub(crate) fn string_builtin(&mut self, h: &mut dyn Host, n: N, a: &Args) -> X<Value> {
@@ -137,10 +143,7 @@ impl Engine {
         }
         let x = self.arg(a, 0)?;
         let y = self.arg(a, 1)?;
-        if matches!(n, StringSplit | StringReplace | StringReplaceAll)
-            && !x.is_null()
-            && !x.is_undefined()
-        {
+        if matches!(n, StringSplit | StringReplace | StringReplaceAll) && x.object().is_some() {
             if n == StringReplaceAll && self.like_regexp(h, x)? {
                 let key = Key::Prop(PropertyKey::String(self.heap.intern_str("flags")?));
                 let flags = self.get(h, x, key)?;
@@ -498,7 +501,7 @@ impl Engine {
                 StringReplace | StringReplaceAll => {
                     self.append_range(h, &mut text, s, copied, at)?;
                     if let Some(r) = repl {
-                        self.substitute(h, &mut text, r, s, at, i)?;
+                        self.substitute(h, &mut text, r, s, at..i, None)?;
                     } else {
                         let v = self.call(
                             h,
@@ -539,7 +542,7 @@ impl Engine {
         }
         Ok(result)
     }
-    fn append_part(&mut self, arr: crate::ObjRef, v: Value) -> X<()> {
+    pub(super) fn append_part(&mut self, arr: crate::ObjRef, v: Value) -> X<()> {
         self.rooted(|e| {
             e.tpush(v)?;
             e.array_append(arr, v)
@@ -564,16 +567,17 @@ impl Engine {
             k = *links.get(k - 1).ok_or_else(fault)? as usize;
         }
     }
-    /// GetSubstitution (§22.1.3.19.1) for the literal, capture-free path.
-    fn substitute(
+    /// GetSubstitution (§22.1.3.19.1). The captures array includes the full match in slot zero.
+    pub(super) fn substitute(
         &mut self,
         h: &mut dyn Host,
         out: &mut Text,
         r: StrRef,
         s: StrRef,
-        at: usize,
-        end: usize,
+        span: core::ops::Range<usize>,
+        captures: Option<(crate::ObjRef, Option<crate::ObjRef>)>,
     ) -> X<()> {
+        let (at, end) = (span.start, span.end);
         let mut i = 0;
         let len = self.heap.string_len(r)?;
         while i < len {
@@ -583,7 +587,63 @@ impl Engine {
             if u == 36 && i < len {
                 match self.unit_at(r, i)? {
                     36 => self.push_unit(out, 36)?,
-                    38 => self.append_range(h, out, s, at, end)?,
+                    38 => {
+                        if let Some((arr, _)) = captures {
+                            let full = self.element(arr, 0)?.string().ok_or_else(fault)?;
+                            self.append_string(h, out, full)?;
+                        } else {
+                            self.append_range(h, out, s, at, end)?;
+                        }
+                    }
+                    d @ 48..=57 if captures.is_some() => {
+                        let (arr, _) = captures.ok_or_else(fault)?;
+                        let size = self.elements_len(arr)?;
+                        let mut slot = u32::from(d - 48);
+                        if i + 1 < len {
+                            let second = self.unit_at(r, i + 1)?;
+                            if (48..=57).contains(&second) {
+                                let candidate = slot * 10 + u32::from(second - 48);
+                                if candidate > 0 && candidate < size {
+                                    slot = candidate;
+                                    i += 1;
+                                }
+                            }
+                        }
+                        if slot == 0 || slot >= size {
+                            self.push_unit(out, u)?;
+                            continue;
+                        }
+                        let cap = self.element(arr, slot)?;
+                        if let Some(text) = cap.string() {
+                            self.append_string(h, out, text)?;
+                        }
+                    }
+                    60 if matches!(captures, Some((_, Some(_)))) => {
+                        let Some((_, Some(groups))) = captures else {
+                            return Err(fault());
+                        };
+                        let mut j = i + 1;
+                        while j < len && self.unit_at(r, j)? != 62 {
+                            self.charge(h, 1)?;
+                            j += 1;
+                        }
+                        if j == len {
+                            self.push_unit(out, u)?;
+                            continue;
+                        }
+                        self.rooted(|e| {
+                            let name = e.substring_value(h, r, i + 1, j)?;
+                            e.tpush(name)?;
+                            let key = e.key_of(h, name, true)?;
+                            e.tpush(Self::key_value(key))?;
+                            let cap = e.get(h, groups.into(), key)?;
+                            if !cap.is_undefined() {
+                                e.add_converted(h, out, cap)?;
+                            }
+                            Ok(())
+                        })?;
+                        i = j;
+                    }
                     96 => self.append_range(h, out, s, 0, at)?,
                     39 => self.append_range(h, out, s, end, self.heap.string_len(s)?)?,
                     _ => {
