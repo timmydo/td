@@ -464,8 +464,17 @@ dense, a hole for each one missing, and its `length`, at least as many:
 a write at most `DENSE_GAP` (1,024) past the dense ones extends them
 with holes, one further, or below a length already past them, is an
 ordinary property keyed by the index's atom, so `a[4294967294] = x`
-costs one property, not four billion slots. The inline caches that
-read shapes come with "Performance and hardening".
+costs one property, not four billion slots.
+
+A per-engine direct-mapped cache holds 64 named-property sites,
+selected by the bytecode offset and atom index. Only an ordinary
+object with a shaped own data property qualifies. Each entry guards
+both the shape and name by full identity including generation.
+The offset selects a candidate and need not be unique. Guards are
+weak and never dereferenced. Reads fetch the current slot, and writes
+require its writable bit. Attribute changes or deletion switch to a
+dictionary and bypass the cache. A miss on accessors, inherited
+names or exotic receivers takes the ordinary interpreter path.
 
 Maps and sets share an insertion-ordered table. Each slot holds an
 entry and the head of an independent hash bucket. Keys use the same
@@ -2075,7 +2084,8 @@ do (td-html/DESIGN.md, "Test contract and work order").
 - **Self-differential**: the same programs give the same output with
   inline caches on and off, with a collection at every safepoint, and
   compiled lazily and eagerly. As built, seeded random programs of the
-  core subset run whole, in slices of a few fuel resumed to the end,
+  core subset run whole with caching on and off, in slices
+  of a few fuel resumed to the end,
   and collecting at every safepoint with the heap verified, to one
   output; and corrupted bytecode (random bytes and table entries) is
   refused by the validator or, accepted, runs to some end under a fuel

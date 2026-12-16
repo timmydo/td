@@ -450,6 +450,7 @@ pub struct Engine {
     module_result: Option<Rooted>,
     module_gates: BudgetVec<(usize, Rooted)>,
     imports: imports::Imports,
+    property_cache: crate::heap::object::PropertyCache,
     ast: Ast,
     scratch: Scratch,
     options: EngineOptions,
@@ -499,6 +500,7 @@ impl Engine {
             module_result: None,
             module_gates: BudgetVec::new(budget).map_err(oom)?,
             imports: imports::Imports::new(budget)?,
+            property_cache: crate::heap::object::PropertyCache::new(),
             ast,
             scratch,
             options,
@@ -736,6 +738,16 @@ impl Engine {
     fn slice(&mut self, host: &mut dyn Host, fuel: u64) -> Result<Outcome, Termination> {
         self.begin_slice(fuel);
         self.run_slice(host)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn disable_property_cache(&mut self) {
+        self.property_cache.disabled = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cache_hits(&self) -> (usize, usize) {
+        self.property_cache.hits
     }
 
     fn begin_slice(&mut self, fuel: u64) {
@@ -2421,16 +2433,30 @@ impl Engine {
             Op::GetProp => {
                 let o = self.reg(base, a(1)?)?;
                 let key = code.consts.get(a(2)? as usize).copied().ok_or_else(fault)?;
-                let key = self.key_of(host, key, false)?;
-                let v = self.get(host, o, key)?;
+                let v = match self
+                    .heap
+                    .named_data(&mut self.property_cache, pc, o, key, None)?
+                {
+                    Some(v) => v,
+                    None => {
+                        let key = self.key_of(host, key, false)?;
+                        self.get(host, o, key)?
+                    }
+                };
                 self.set_reg(base, a(0)?, v)?;
             }
             Op::SetProp => {
                 let o = self.reg(base, a(0)?)?;
                 let key = code.consts.get(a(1)? as usize).copied().ok_or_else(fault)?;
-                let key = self.key_of(host, key, true)?;
                 let v = self.reg(base, a(2)?)?;
-                self.set(host, o, key, v, self.strict()?)?;
+                if self
+                    .heap
+                    .named_data(&mut self.property_cache, pc, o, key, Some(v))?
+                    .is_none()
+                {
+                    let key = self.key_of(host, key, true)?;
+                    self.set(host, o, key, v, self.strict()?)?;
+                }
             }
             Op::GetElem => {
                 let o = self.reg(base, a(1)?)?;

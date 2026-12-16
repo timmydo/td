@@ -244,6 +244,36 @@ pub struct Object {
     pub(crate) fixed_length: bool,
 }
 
+/// Weak guards, never followed. A live receiver supplies the shape
+/// and the current instruction supplies the atom, generations included.
+#[derive(Clone, Copy)]
+struct CachedSlot {
+    shape: ShapeRef,
+    name: StrRef,
+    slot: u32,
+    writable: bool,
+}
+
+pub(crate) struct PropertyCache {
+    slots: [Option<CachedSlot>; 64],
+    #[cfg(test)]
+    pub(crate) disabled: bool,
+    #[cfg(test)]
+    pub(crate) hits: (usize, usize),
+}
+
+impl PropertyCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            slots: [None; 64],
+            #[cfg(test)]
+            disabled: false,
+            #[cfg(test)]
+            hits: (0, 0),
+        }
+    }
+}
+
 pub struct Shape {
     pub(crate) parent: Option<ShapeRef>,
     /// `None` only for the root shape.
@@ -684,6 +714,71 @@ impl Heap {
             Props::Dict(dict) => Ok(dict
                 .find(key, Self::key_hash(self.hash_key, key))
                 .and_then(|e| Some((e, dict.entries.get(e as usize)?.attrs)))),
+        }
+    }
+
+    /// Direct data properties only. Accessors, inherited names and all
+    /// exotic objects follow the full internal methods.
+    pub(crate) fn named_data(
+        &mut self,
+        cache: &mut PropertyCache,
+        pc: u32,
+        base: Value,
+        key: Value,
+        write: Option<Value>,
+    ) -> Result<Option<Value>, Termination> {
+        #[cfg(test)]
+        if cache.disabled {
+            return Ok(None);
+        }
+        let (Some(r), Some(name)) = (base.object(), key.string()) else {
+            return Ok(None);
+        };
+        let object = self.obj(r)?;
+        let (Class::Ordinary, Props::Shaped(shape)) = (&object.class, &object.props) else {
+            return Ok(None);
+        };
+        let index = (pc ^ name.raw().index()) as usize % cache.slots.len();
+        let entry = cache.slots.get_mut(index).ok_or(Fault::Corrupt)?;
+        let site = match *entry {
+            Some(site) if site.shape == *shape && site.name == name => {
+                #[cfg(test)]
+                if write.is_none() {
+                    cache.hits.0 += 1;
+                } else if site.writable {
+                    cache.hits.1 += 1;
+                }
+                site
+            }
+            _ => {
+                let Some((slot, attrs)) = self.lookup(object, PropertyKey::String(name))? else {
+                    return Ok(None);
+                };
+                if attrs.has(Attrs::ACCESSOR) {
+                    return Ok(None);
+                }
+                let site = CachedSlot {
+                    shape: *shape,
+                    name,
+                    slot,
+                    writable: attrs.has(Attrs::WRITABLE),
+                };
+                if write.is_some() && !site.writable {
+                    return Ok(None);
+                }
+                *entry = Some(site);
+                site
+            }
+        };
+        if let Some(value) = write {
+            if !site.writable {
+                return Ok(None);
+            }
+            self.check(value)?;
+            *self.obj_mut(r)?.slot_mut(site.slot).ok_or(Fault::Corrupt)? = value;
+            Ok(Some(value))
+        } else {
+            Ok(Some(object.slot(site.slot).ok_or(Fault::Corrupt)?))
         }
     }
 

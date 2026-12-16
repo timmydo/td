@@ -508,6 +508,19 @@ fn random_programs_self_differential() {
     for seed in 0..120u64 {
         let src = random_program(seed, 12);
         let whole = run(&src);
+        let (_, mut baseline) = engine(Opts::default());
+        baseline.disable_property_cache();
+        let mut host = TestHost::default();
+        let outcome = baseline
+            .run_script(&mut host, src.as_bytes(), ALL_FUEL)
+            .unwrap();
+        assert_eq!(outcome, whole.outcome, "seed {seed} without caches");
+        assert_eq!(host.out, whole.out, "seed {seed} without caches");
+        assert_eq!(
+            display(&baseline, baseline.result().unwrap()),
+            whole.result,
+            "seed {seed} without caches"
+        );
         if whole.outcome == Outcome::Threw {
             threw += 1;
         }
@@ -1330,4 +1343,53 @@ fn iterator_skip_ignores_value() {
     let mut host = TestHost::default();
     assert_eq!(e.run_program(&mut host, p, 10_000), Ok(Outcome::Normal));
     assert_eq!(host.out, "closed\n");
+}
+
+#[test]
+fn inline_property_guards() {
+    let script = r#"
+        function read(o) { return o.field; }
+        function write(o, v) { 'use strict'; o.field = v; }
+        let a={field:1,second:2},b={field:3,second:4};
+        for(let i=0;i<8;i++) { write(a,i); print(read(a)+read(b)); }
+        Object.freeze(a);
+        try { write(a,77) } catch(e) { print(e instanceof TypeError); }
+        print(read(a)); delete b.field;
+        let proto={field:20};Object.setPrototypeOf(b,proto);
+        print(read(b)); write(b,21); print(read(b)); print(proto.field);
+        Object.defineProperty(b,'field',{get(){return 30},set(v){print(v)}});
+        print(read(b)); write(b,31);
+        let p=new Proxy(a,{get(t,k){print(k);return Reflect.get(t,k)}});
+        print(read(p));
+        let c={get field(){return 40},second:2};print(read(c));
+        for (let i=0;i<40;i++) read({field:i,second:i});
+        print(read({second:3,field:42}));
+        let fixed=Object.defineProperty({},'field',{value:9,writable:false});
+        print(read(fixed));print(read(fixed));
+        try { write(fixed,11) } catch(e) { print(e instanceof TypeError); }
+        fixed.field=12; print(read(fixed));
+        let wide={a:1,b:2,c:3,d:4,e:5,field:6};
+        for(let i=0;i<8;i++){ write(wide,i);print(read(wide)); }
+        print(wide.e);
+    "#;
+    let (_, mut e) = engine(STRESS);
+    let mut h = TestHost::default();
+    assert_eq!(
+        e.run_script(&mut h, script.as_bytes(), ALL_FUEL),
+        Ok(Outcome::Normal)
+    );
+    assert_eq!(
+        h.out,
+        "3\n4\n5\n6\n7\n8\n9\n10\ntrue\n7\n20\n21\n20\n30\n31\nfield\n7\n40\n42\n9\n9\ntrue\n9\n0\n1\n2\n3\n4\n5\n6\n7\n5\n"
+    );
+    let (reads, writes) = e.cache_hits();
+    assert!(reads >= 8 && writes >= 6, "{reads} {writes}");
+    e.disable_property_cache();
+    let mut h = TestHost::default();
+    assert_eq!(
+        e.run_script(&mut h, b"write({field:1},42);print(read(a))", ALL_FUEL),
+        Ok(Outcome::Normal)
+    );
+    assert_eq!(h.out, "7\n");
+    assert_eq!(e.cache_hits(), (reads, writes));
 }
