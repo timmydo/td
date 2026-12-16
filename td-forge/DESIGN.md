@@ -1830,7 +1830,11 @@ handler trusts these server assertions. It issues no cookies and
 does not implement login or session expiry itself.
 
 Pass empty PATH_INFO or `/`. GET with no query lists the queue,
-grouping passing and approved tickets separately. GET with
+grouping approved, passing, failed, blocked, checking, preparing and
+previously decided submissions in that order. Jump links count each
+group. Show both check stages and attempts for eligible tickets,
+including prefixes. Displaced or decided tickets link to history only.
+Actions always require opening a current ticket. GET with
 `ticket=TICKET` reads the current preparation, policy and checks
 from one database snapshot. A displaced preparation returns 409.
 Show evidence digests and link retained ready reports by job from
@@ -1857,6 +1861,12 @@ slots are the lesser of idle sessions and remaining capacity. A zero
 limit shows draining until the last busy session ends. Refresh to read
 again. A pool job's original builder name, configuration version and
 turn also appear with its inputs on the ticket and in approval history.
+Below live status, show the latest 32 pool assignments by descending
+turn with their original configuration, stage, attempt, job ID, current
+verdict, ticket history and any retained report. An open attempt can
+survive a disconnected worker. Use the live slot counts for capacity.
+This view reports local state without polling machines or contacting
+any provider.
 
 Only POST without a query can change state. Require an exact Origin
 of `https://HOST` and same-origin Fetch Metadata when Sec-Fetch-Site

@@ -554,6 +554,16 @@ command assign_builder(job bytes(32), name text(64), version u64, turn u64) for 
     insert builder_jobs (job, name, version, turn) values ($job, $name, $version, $turn);
 }
 
+query recent_assignments() for forge {
+    select b.turn, b.name, b.version, j.job, j.ticket, j.stage, j.revision, j.attempt, a.state, c.topic,
+        exists(select job from check_reports where job = j.job)
+    from builder_jobs as b using by_turn
+        join check_jobs as j using by_job on j.job = b.job
+        join attempts as a on a.revision = j.revision and a.context = j.context and a.attempt = j.attempt
+        join candidates as c using by_ticket on c.ticket = j.ticket
+    order by key desc limit 32
+}
+
 query job_builder(job bytes(32)) for forge {
     select name, version, turn from builder_jobs where job = $job
 }

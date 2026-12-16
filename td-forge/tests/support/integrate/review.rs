@@ -113,15 +113,18 @@ fn displaced_approval_is_unlinked() {
     let pin = format!("4:{tip}");
     let p = prepare(&f, &pin, &base, &first, "0");
     let key = format!("ticket={}", p.ticket);
-    assert!(get(&mut request(&f, ""), 200).contains("Waiting or blocked"));
+    assert!(get(&mut request(&f, ""), 200).contains("Waiting for checks"));
     p.pass(&f, &pin, 0);
     p.approve(&f, "1");
     let page = get(&mut request(&f, ""), 200);
-    for value in ["Needs your decision", "Approved", "Prefix", &key] {
+    for value in ["Ready to land", "Approved", "Prefix", &key] {
         assert!(page.contains(value));
     }
     f.run(&["start-check", "repo", TOPIC, &pin, &p.context, "1"]);
     get(&mut request(&f, &key), 409);
+    let displaced = get(&mut request(&f, ""), 200);
+    assert!(displaced.contains("Waiting for preparation"));
+    assert!(displaced.contains(&format!("?history={}", p.ticket)));
     for (n, state) in ["changes", "rejected", "deferred"].into_iter().enumerate() {
         let page = get(&mut request(&f, ""), 200);
         assert!(!page.contains("Prefix") && !page.contains(&key));
@@ -139,6 +142,7 @@ fn review_queue_and_ticket() {
         let pin = format!("3:{tip}");
         let queue = get(&mut request(&f, ""), 200);
         assert!(queue.contains(TOPIC) && queue.contains("Unprepared"));
+        assert!(queue.contains(r##"href="#prepare"><b>1</b>"##));
         let p = prepare(&f, &pin, &base, &tip, "0");
         let key = format!("ticket={}", p.ticket);
         let queue = get(&mut request(&f, ""), 200);
@@ -159,6 +163,8 @@ fn review_queue_and_ticket() {
         p.pass(&f, &pin, 0);
         let detail = get(&mut request(&f, &key), 200);
         assert!(detail.contains(EVIDENCE) && detail.contains("Awaiting result check"));
+        let queue = get(&mut request(&f, ""), 200);
+        assert!(queue.contains("Full Passed #1") && queue.contains("Result Unchecked"));
         assert!(!detail.contains("?report="));
         p.records().pass(&f, &pin, 0);
         assert!(get(&mut request(&f, ""), 200).contains("Ready to approve"));
@@ -519,7 +525,11 @@ fn web_dispositions_are_bound_to_the_review() {
             format!("{history}3 {action} alex\n")
         );
         assert_eq!(f.run(&["ref-log", "repo"]), before);
-        assert!(!get(&mut request(&f, ""), 200).contains(&key));
+        let page = get(&mut request(&f, ""), 200);
+        assert!(!page.contains(&key));
+        assert!(
+            page.contains("Prior decisions") && page.contains(&format!("?history={}", p.ticket))
+        );
         f.reject(&p.land());
         f.run(&["mark-review", "repo", TOPIC, &pin, "1", "pending"]);
         post(&f, &body, 409);
@@ -628,6 +638,7 @@ fn private_builder_controls() {
     for expected in [
         name,
         "Offline",
+        "No live slots",
         "name=\"priority\"",
         "name=\"capacity\"",
         "operator",

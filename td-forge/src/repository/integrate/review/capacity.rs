@@ -31,12 +31,67 @@ pub(super) fn show(
             pool::visit(db, root, |row, activity| {
                 any = true;
                 machine(page, (!paired).then_some(&ready), row, activity)
-            })
+            })?;
+            recent(page, db)
         })
     })?;
     if !any {
         page.text("<p>No builders enrolled. Use <code>set-builder</code> on the forge.</p>")?;
     }
+    Ok(())
+}
+
+fn recent(page: &mut Page<'_, impl Reservations>, db: &mut Db<'_>) -> Result<(), Failure> {
+    let mut shown = false;
+    db.query("recent_assignments", &[], |r| {
+        if !shown {
+            page.text(
+                "<h2>Recent assignments</h2>
+            <p>The latest 32 assignments appear newest first.
+            An open attempt can outlive a connection.
+            Check live slots above before retrying.</p>",
+            )?;
+            shown = true;
+        }
+        assignment(page, r)
+    })
+}
+
+fn assignment(page: &mut Page<'_, impl Reservations>, r: Row<'_>) -> Result<(), Failure> {
+    let turn = number(&r, 0)?;
+    let name = text(&r, 1)?;
+    mirror::check_name(name).map_err(|_| invalid())?;
+    let version = number(&r, 2)?;
+    let job = Id::Sha256(bytes(&r, 3)?);
+    let ticket = Id::Sha256(bytes(&r, 4)?);
+    let stage = match text(&r, 5)? {
+        "full" => "Full check",
+        "record" => "Result check",
+        _ => return Err(invalid().into()),
+    };
+    let revision = number(&r, 6)?;
+    let attempt = number(&r, 7)?;
+    let (style, state) = match text(&r, 8)? {
+        "pass" => ("badge good", "Passed"),
+        "fail" => ("badge del", "Failed"),
+        "running" => ("badge", "Open attempt"),
+        "superseded" => ("badge", "Superseded"),
+        _ => return Err(invalid().into()),
+    };
+    let Some(Value::Bool(report)) = r.get(10) else {
+        return Err(invalid().into());
+    };
+    page.markup(format_args!(r#"<article><div><strong>{name}</strong> &middot; Turn {turn} &middot; Version {version}<br><a href="?history={ticket}">"#))?;
+    page.review_text(text(&r, 9)?.as_bytes(), false)?;
+    page.markup(format_args!("</a><br><small>Revision {revision} &middot; {stage} &middot; Attempt {attempt}</small><br><code>{job}</code>"))?;
+    if report {
+        page.markup(format_args!(
+            r#"<br><a href="?report={job}">Ready report</a>"#
+        ))?;
+    }
+    page.markup(format_args!(
+        r#"</div><span class="{style}">{state}</span></article>"#
+    ))?;
     Ok(())
 }
 
@@ -68,6 +123,13 @@ fn machine(
 <span class="{style}">{state}</span></div>
 <p>{free} available &middot; {busy} busy &middot; {idle} idle</p>"#
     ))?;
+    if capacity > 0 && idle == 0 && busy == 0 {
+        page.text(
+            "<p>No live slots. Check that the worker is enabled and can reach the forge.</p>",
+        )?;
+    } else if idle > free && capacity > 0 {
+        page.text("<p>The slot limit keeps some idle slots from taking work.</p>")?;
+    }
     if let Some(ready) = ready {
         let token = Id::Sha256(binding(ready, name, version));
         page.markup(format_args!(r#"<form method="post" action="?">

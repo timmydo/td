@@ -234,6 +234,11 @@ fn actionable(state: &str) -> bool {
 fn badge(page: &mut Page<'_, impl Reservations>, state: &str) -> Render {
     let style = if actionable(state) {
         "badge good"
+    } else if matches!(
+        state,
+        "fail" | "conflict" | "headers" | "nonlinear" | "empty"
+    ) {
+        "badge del"
     } else {
         "badge"
     };
@@ -243,13 +248,63 @@ fn badge(page: &mut Page<'_, impl Reservations>, state: &str) -> Render {
     ))
 }
 
+const GROUPS: &[(&str, &str)] = &[
+    ("land", "Ready to land"),
+    ("approve", "Ready to approve"),
+    ("failed", "Failed checks"),
+    ("blocked", "Preparation blocked"),
+    ("checks", "Waiting for checks"),
+    ("prepare", "Waiting for preparation"),
+    ("held", "Prior decisions"),
+];
+
+fn status_of(item: &queue::Item) -> (&'static str, &'static str) {
+    let state = if item.disposition != "pending" {
+        item.disposition
+    } else {
+        item.blocked
+            .unwrap_or_else(|| item.prepared.as_ref().map_or("unprepared", |p| p.state))
+    };
+    let group = match state {
+        "approved" => "land",
+        "pass" => "approve",
+        "fail" => "failed",
+        "conflict" | "nonlinear" | "headers" | "empty" => "blocked",
+        "running" | "await-record" | "unchecked" => "checks",
+        "changes" | "deferred" | "rejected" => "held",
+        _ => "prepare",
+    };
+    (group, state)
+}
+
+fn steps(page: &mut Page<'_, impl Reservations>, checks: &Checks) -> Render {
+    for (stage, check) in [
+        ("Full", Some(&checks.full)),
+        ("Result", checks.record.as_ref()),
+    ] {
+        if let Some(check) = check {
+            let state = match check.state {
+                "pass" => "Passed",
+                "fail" => "Failed",
+                "running" => "Running",
+                _ => "Unchecked",
+            };
+            page.markup(format_args!(" &middot; {stage} {state}"))?;
+            if check.attempt != 0 {
+                page.markup(format_args!(" #{}", check.attempt))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path) -> Result<(), Failure> {
     let queue =
         queue::select(page.admission, path, queue::View::Blockers).map_err(|err| match err {
             Failure::Refs(refs::Error::Stale) => Failure::Io(invalid()),
             other => other,
         })?;
-    page.text("<h1>Review queue</h1><p><a href=\"?mirrors=\">Publication status</a> &middot; <a href=\"?builders\">Builders</a></p>")?;
+    page.text("<div class=\"row\"><h1>Review queue</h1><a href=\"?\">Refresh</a></div><p><a href=\"?mirrors=\">Publication status</a> &middot; <a href=\"?builders\">Builders</a></p>")?;
     page.markup(format_args!(
         "<p>Main &middot; <code>{}</code></p>",
         queue.main
@@ -257,24 +312,34 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path) -> Result<(), Fail
     policy_info(page, &queue.policy)?;
     if queue.items.is_empty() {
         page.text("<p>No submissions.</p>")?;
+        return Ok(());
     }
-    for (ready, heading) in [(true, "Needs your decision"), (false, "Waiting or blocked")] {
+    page.text(r#"<nav class="groups" aria-label="Submissions by status">"#)?;
+    for &(group, heading) in GROUPS {
+        let count = queue
+            .items
+            .iter()
+            .filter(|item| status_of(item).0 == group)
+            .count();
+        if count != 0 {
+            page.markup(format_args!(
+                r##"<a href="#{group}"><b>{count}</b> {heading}</a>"##
+            ))?;
+        }
+    }
+    page.text("</nav>")?;
+    for &(group, heading) in GROUPS {
         let mut shown = false;
         for item in &queue.items {
-            let prepared = item.prepared.as_ref();
-            let state = if item.disposition != "pending" {
-                item.disposition
-            } else {
-                item.blocked
-                    .unwrap_or_else(|| prepared.map_or("unprepared", |p| p.state))
-            };
-            if actionable(state) != ready {
+            let (section, state) = status_of(item);
+            if group != section {
                 continue;
             }
             if !shown {
-                page.markup(format_args!("<h2>{heading}</h2>"))?;
+                page.markup(format_args!(r#"<h2 id="{group}">{heading}</h2>"#))?;
                 shown = true;
             }
+            let prepared = item.prepared.as_ref();
             page.text("<article><div>")?;
             let link = prepared.filter(|_| {
                 item.blocked.is_none()
@@ -297,9 +362,18 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path) -> Result<(), Fail
                 ""
             };
             page.markup(format_args!(
-                "<br><small>Revision {}{partial} &middot; <code>{}</code></small></div>",
-                item.revision, item.tip
+                "<br><small>Revision {}{partial}",
+                item.revision
             ))?;
+            if let Some(p) = link {
+                steps(page, &p.checks)?;
+            } else if let Some(p) = prepared {
+                page.markup(format_args!(
+                    r#" &middot; <a href="?history={}">Decision history</a>"#,
+                    Id::Sha256(p.ticket)
+                ))?;
+            }
+            page.markup(format_args!("</small><br><code>{}</code></div>", item.tip))?;
             badge(page, state)?;
             page.text("</article>")?;
         }

@@ -65,6 +65,9 @@ fn priority_draining_rotation_and_disconnect() {
     let plan = latest(&f, &format!("3:{tip}"));
     let builder = "Builder <strong>z</strong> &middot; Version 1 &middot; Turn 1";
     assert!(review::view(&f, &format!("ticket={}", plan.ticket)).contains(builder));
+    let page = review::view(&f, "builders");
+    assert!(page.contains(&format!("?history={}", plan.ticket)) && page.contains("Passed"));
+    assert!(!page.contains("?report="));
     plan.approve(&f, "1");
     assert!(review::view(&f, &format!("history={}", plan.ticket)).contains(builder));
     f.run(&["set-builder", "repo", "a", "1", "2", "1"]);
@@ -103,11 +106,15 @@ fn saturated_machine_yields_without_preemption() {
     status(&f, "a 1 0\nz 1 1\n");
     let page = review::view(&f, "builders");
     assert!(page.contains("Busy") && page.contains("Available"));
+    assert!(page.contains("slot limit keeps"));
     also_submit(&f, &base);
     assigned(&f, "low", "a 1 2\n");
     f.run(&["set-builder", "repo", "z", "1", "0", "0"]);
     status(&f, "a 1 0\nz 1 1\n");
-    assert!(review::view(&f, "builders").contains("Draining"));
+    let status_page = review::view(&f, "builders");
+    assert!(status_page.contains("Draining") && status_page.contains("Open attempt"));
+    assert!(status_page.find("Turn 2").unwrap() < status_page.find("Turn 1").unwrap());
+    assert!(status_page.contains("Full check"));
     std::fs::write(f.scratch.path().join("high/release"), "").unwrap();
     status(&f, "a 1 0\nz 2 0\n");
     assert!(!f.scratch.path().join("more/bridge.job").exists());
@@ -270,4 +277,29 @@ fn live_limits_and_unassigned_jobs() {
     let result = peer.wait_with_output().unwrap();
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("builder connection limit"));
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn past_attempts_do_not_imply_live_work() {
+    let (f, _) = start("sha1", "topic");
+    let bin = bridge(f.scratch.path());
+    f.run(&["set-builder", "repo", "desk", "0", "1", "1"]);
+    let failed = live(&f, &bin, "desk", "failed", "fail");
+    f.submit("first");
+    assigned(&f, "failed", "desk 1 1\n");
+    status(&f, "desk 1 0\n");
+    drop(failed);
+    status(&f, "desk 0 0\n");
+    let _waiting = live(&f, &bin, "desk", "waiting", "wait");
+    let tip = f.submit("second");
+    let path = f.scratch.join("waiting/bridge.job");
+    wait_for(|| path.metadata().is_ok_and(|m| m.len() > 0));
+    let job = std::fs::read_to_string(&path).unwrap();
+    let job = job.split_whitespace().next().unwrap();
+    let ticket = latest(&f, &format!("4:{tip}")).ticket;
+    f.run(&["retry-check", "repo", SUITE, &ticket, job, "running"]);
+    let html = review::view(&f, "builders");
+    std::fs::write(f.scratch.join("waiting/release"), "").unwrap();
+    assert!(html.contains("Failed") && html.contains("Superseded"));
 }

@@ -508,6 +508,11 @@ fn record_on_another_machine_after_main_moves() {
     assert!(replay.status(&f).contains(&proof));
     f.reject(&replay.land());
     use review::{get, request};
+    let recent = get(&mut request(&f, "builders"), 200);
+    for report in [&job, &id] {
+        assert!(recent.contains(&format!("?report={report}")));
+    }
+    assert!(recent.contains("Result check") && recent.contains("Full check"));
     let ticket = get(&mut request(&f, &format!("ticket={}", replay.ticket)), 200);
     for value in [
         &format!("?report={job}"),

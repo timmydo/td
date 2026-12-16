@@ -201,6 +201,10 @@ fn conflict_does_not_displace_a_ticket() {
     advance_main(&f, &base, 5);
     assert_eq!(f.run(PREPARE), format!("conflict {TOPIC} {pin}\n"));
     assert_eq!(p.ticket, latest(&f, &pin).ticket);
+    let page = review::view(&f, "");
+    assert!(page.contains("Preparation blocked") && page.contains("Merge conflict"));
+    assert!(!page.contains(&format!("?ticket={}", p.ticket)));
+    assert!(page.contains(&format!("?history={}", p.ticket)));
     let onto = f.git(&["rev-parse", "other"]);
     f.git(&["checkout", "-b", "later", &onto]);
     f.git(&["commit", "--allow-empty", "-m", "another"]);
@@ -214,6 +218,12 @@ fn conflict_does_not_displace_a_ticket() {
     let q = plan_on(&f, LATER, &later_pin, &onto, &later, "1");
     q.pass_on(&f, LATER, &later_pin, 0);
     q.approve(&f, "1");
+    let both = review::view(&f, "");
+    assert!(
+        both.find(r##"href="#land"><b>1</b>"##).unwrap()
+            < both.find(r##"href="#blocked"><b>1</b>"##).unwrap()
+    );
+    assert!(both.find("id=\"land\"").unwrap() < both.find("id=\"blocked\"").unwrap());
     f.run(&q.land());
     assert!(!review::view(&f, "").contains("Merge conflict"));
     assert_eq!(
@@ -485,6 +495,7 @@ fn failed_and_manually_started_checks_are_not_retried() {
     ]);
     let job = claim(&f, &p, "record");
     f.run(&["complete-check", "repo", &job, "fail", EVIDENCE]);
+    assert!(review::view(&f, "").contains("Failed checks"));
     assert!(p.status(&f).starts_with("fail "));
     assert_eq!(f.run(CLAIM), "");
     assert_eq!(f.run(PREPARE), "");
@@ -975,7 +986,13 @@ fn polling_retains_only_current_blockers() {
     assert_eq!(f.run(&run), conflict);
     let page = review::view(&f, "");
     assert!(f.run(&["queue", "repo"]).contains(" stale "));
-    assert!(page.contains("Merge conflict") && !page.contains(&p.ticket));
+    let ticket = format!("ticket={}", p.ticket);
+    let history = format!("history={}", p.ticket);
+    assert!(page.contains("Merge conflict") && page.contains(r##"href="#blocked"><b>1</b>"##));
+    assert!(page.contains(&format!("?{history}")) && !page.contains(&ticket));
+    review::get(&mut review::request(&f, &ticket), 409);
+    let past = review::view(&f, &history);
+    assert!(past.contains("No longer eligible") && !past.contains("<form"));
     f.db.restart();
     assert_eq!(f.run(&run), "");
     assert_eq!(f.run(PREPARE), conflict);
