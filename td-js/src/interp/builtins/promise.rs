@@ -592,9 +592,37 @@ impl Engine {
                 }
                 Ok(obj.into())
             }
-            N::PromiseAll | N::PromiseAllSettled | N::PromiseAny | N::PromiseRace => {
-                self.combine(h, n, this, x)
+            N::PromiseTry => {
+                if this.object().is_none() {
+                    return Err(self.type_error("Expected an object"));
+                }
+                let args = self.new_array()?;
+                self.tpush(args.into())?;
+                for i in 1..a.argc {
+                    self.charge(h, 1)?;
+                    self.array_append(args, self.arg(a, i)?)?;
+                }
+                let result = self.call(h, self.intr(I::ApplyIntrinsic)?, x, &[U, args.into()]);
+                match result {
+                    Ok(v) => {
+                        self.tpush(v)?;
+                        self.promise_resolve(h, this, v)
+                    }
+                    Err(Abrupt::Throw) => {
+                        let reason = self.take_exception()?;
+                        let cap = self.capability(h, this)?;
+                        self.call(h, cap.reject, U, &[reason])?;
+                        Ok(cap.promise)
+                    }
+                    Err(err) => Err(err),
+                }
             }
+            N::PromiseAllKeyed
+            | N::PromiseAllSettledKeyed
+            | N::PromiseAll
+            | N::PromiseAllSettled
+            | N::PromiseAny
+            | N::PromiseRace => self.combine(h, n, this, x),
             N::PromiseThen => {
                 let Some(p) = self.promise_object(this)? else {
                     return Err(self.type_error("Expected a Promise"));

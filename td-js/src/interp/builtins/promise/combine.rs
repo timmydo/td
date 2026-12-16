@@ -3,6 +3,7 @@ use super::{
     fault, Abrupt, Attrs, Capability, Capture, Class, Engine, Host, ObjRef, PropertyKey, Record,
     Value, I, N, U, X,
 };
+use crate::interp::props::{Keys, Own};
 
 impl Engine {
     pub(super) fn combine(&mut self, h: &mut dyn Host, n: N, c: Value, src: Value) -> X<Value> {
@@ -30,8 +31,14 @@ impl Engine {
             return Err(self.type_error("Promise resolve must be callable"));
         }
         self.tpush(resolve)?;
-        let method = self.iterator_method(h, src)?;
-        self.tpush(method)?;
+        let keyed = matches!(n, N::PromiseAllKeyed | N::PromiseAllSettledKeyed);
+        let method = if keyed {
+            U
+        } else {
+            let method = self.iterator_method(h, src)?;
+            self.tpush(method)?;
+            method
+        };
         if n == N::PromiseRace {
             self.consume_iterable(h, src, method, |e, h, v, _| {
                 let item = e.call(h, resolve, c, &[v])?;
@@ -60,7 +67,7 @@ impl Engine {
             }),
         )?;
         self.tpush(group.into())?;
-        self.consume_iterable(h, src, method, |e, h, v, _| {
+        let visit = |e: &mut Self, h: &mut dyn Host, v, _| {
             let index = e.elements_len(values)?;
             e.array_append(values, Value::HOLE)?;
             let item = e.call(h, resolve, c, &[v])?;
@@ -71,7 +78,7 @@ impl Engine {
             } else {
                 e.promise_function(N::PromiseOnValue, capture)?
             };
-            let no = if n == N::PromiseAll {
+            let no = if matches!(n, N::PromiseAll | N::PromiseAllKeyed) {
                 cap.reject
             } else {
                 e.promise_function(N::PromiseOnReason, capture)?
@@ -82,7 +89,34 @@ impl Engine {
             *remaining = remaining.checked_add(1).ok_or_else(fault)?;
             e.invoke_then(h, item, &[yes, no])?;
             Ok(())
-        })?;
+        };
+        if keyed {
+            let Some(obj) = src.object() else {
+                return Err(self.type_error("Expected an object"));
+            };
+            let keys = self.own_keys_list(h, obj, Keys::All)?;
+            self.tpush(keys.into())?;
+            for i in 0..self.elements_len(keys)? {
+                self.charge(h, 1)?;
+                let name = self.element(keys, i)?;
+                let key = Self::key_from_list(name)?;
+                match self.get_own_property(h, obj, key)? {
+                    Own::Data(_, attrs) | Own::Accessor(_, _, attrs)
+                        if attrs.has(Attrs::ENUMERABLE) => {}
+                    _ => continue,
+                }
+                self.rooted(|e| {
+                    // Keys precede their result slots so settlement order
+                    // cannot affect property order or expose pending entries.
+                    e.array_append(values, name)?;
+                    let v = e.get(h, src, key)?;
+                    e.tpush(v)?;
+                    visit(e, h, v, u64::from(i))
+                })?;
+            }
+        } else {
+            self.consume_iterable(h, src, method, visit)?;
+        }
         self.finish_element(h, group, true)?;
         Ok(())
     }
@@ -108,7 +142,7 @@ impl Engine {
         if remaining == 0 || self.element(values, index)? != Value::HOLE {
             return Ok(U);
         }
-        let value = if kind == N::PromiseAllSettled {
+        let value = if matches!(kind, N::PromiseAllSettled | N::PromiseAllSettledKeyed) {
             let obj = self
                 .heap
                 .alloc_object(Some(self.intr_obj(I::ObjectProto)?))?;
@@ -154,7 +188,19 @@ impl Engine {
             return Ok(U);
         }
         let (kind, values, finish) = (*kind, *values, *finish);
-        let arg = if kind == N::PromiseAny {
+        let arg = if matches!(kind, N::PromiseAllKeyed | N::PromiseAllSettledKeyed) {
+            let result = self.heap.alloc_object(None)?;
+            self.tpush(result.into())?;
+            for i in (0..self.elements_len(values)?).step_by(2) {
+                self.charge(h, 1)?;
+                let key = Self::key_from_list(self.element(values, i)?)?;
+                let v = self.element(values, i + 1)?;
+                if !self.define_data(h, result.into(), key, v)? {
+                    return Err(fault());
+                }
+            }
+            result.into()
+        } else if kind == N::PromiseAny {
             let proto = self.intr_obj(I::AggregateErrorProto)?;
             let error = self.heap.alloc_class(Some(proto), Class::Error)?;
             self.tpush(error.into())?;

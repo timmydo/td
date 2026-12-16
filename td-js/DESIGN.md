@@ -1224,10 +1224,13 @@ As built:
   appends the whole list to the realm's FIFO queue. Later reactions go
   directly to the queue. Chaining through `then`, `catch` and `finally`
   supports species constructors. The statics are `resolve`, `reject`,
-  `withResolvers`, `all`, `allSettled`, `any` and `race`. Combinators
+  `withResolvers`, `try`, `all`, `allSettled`, `any`, `race`,
+  `allKeyed` and `allSettledKeyed`. Combinators
   read the constructor's `resolve` once and close the iterator on a
   failure processing an item. Until delivery, holes in a private array
-  mark which per-item callbacks can still contribute a result.
+  mark which per-item callbacks can still contribute a result. Keyed
+  groups retain each enumerable own key before its slot and create
+  the null-prototype result in input key order.
 - **JSON** (§25.5): `parse` builds realm objects directly, including
   own `__proto__` data properties and UTF-16 code units. `stringify`
   supports property lists, space, replacers and `toJSON`. Parsing and

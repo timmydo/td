@@ -186,3 +186,17 @@ fn job_termination() {
     );
     assert!(!e.suspended());
 }
+
+#[test]
+fn keyed_combinations_and_try() {
+    super::run::cases(&[
+        ("let k=Symbol();let d=Promise.withResolvers();let src={a:d.promise,get b(){delete this.c;return 2},c:3,[k]:4};Promise.allKeyed(src).then(o=>print(Object.getPrototypeOf(o)===null,Object.keys(o),o.a,o.b,o[k])); d.resolve(1)",
+         "true a,b 1 2 4\n"),
+        ("let again;function C(exec){exec(o=>print(o.a.value,o.b.reason),print)} C.resolve=x=>({then(y,n){again=y;if(x===1)y(x);n(2);y(8)}});Promise.allSettledKeyed.call(C,{a:1,b:2});again(9)",
+         "1 2\n"),
+        ("class P extends Promise{} let p=P.resolve(42);print(P.try(()=>p)===p,Promise.try(()=>p)===p)",
+         "true false\n"),
+        ("Promise.try(function(...args){print(args);throw 42},1,2,3,4,5).catch(print);Promise.try(()=>7).then(print);print('sync')",
+         "1,2,3,4,5\nsync\n42\n7\n"),
+    ]);
+}

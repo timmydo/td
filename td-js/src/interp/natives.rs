@@ -68,6 +68,9 @@ natives! {
     PromiseResolve = "resolve", 1, false;
     PromiseReject = "reject", 1, false;
     PromiseRace = "race", 1, false;
+    PromiseAllKeyed = "allKeyed", 1, false;
+    PromiseAllSettledKeyed = "allSettledKeyed", 1, false;
+    PromiseTry = "try", 1, false;
     PromiseAll = "all", 1, false;
     PromiseAllSettled = "allSettled", 1, false;
     PromiseAny = "any", 1, false;
@@ -760,6 +763,9 @@ impl Engine {
             | N::PromiseResolve
             | N::PromiseReject
             | N::PromiseRace
+            | N::PromiseAllKeyed
+            | N::PromiseAllSettledKeyed
+            | N::PromiseTry
             | N::PromiseAll
             | N::PromiseAllSettled
             | N::PromiseAny
