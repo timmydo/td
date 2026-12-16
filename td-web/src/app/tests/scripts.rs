@@ -1,4 +1,5 @@
 use super::*;
+mod computed;
 mod geometry;
 mod sheets;
 
@@ -24,7 +25,9 @@ fn dispatch(app: &mut App) {
     while app.current.task.is_some() {
         assert!(Instant::now() < deadline, "click not answered");
         app.poll(0);
-        std::thread::sleep(Duration::from_millis(2));
+        if app.current.task.is_some() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
     settle(app);
     relaid(app);

@@ -2073,6 +2073,25 @@ also checks the deadline. A refused measurement terminates the
 task without trying fallbacks. It cannot consume pending edits or change the
 window. It drops before the task publishes its completed snapshot.
 
+`getComputedStyle` reads that same private layout. The host lends
+the first box's computed declaration when td-page retains one.
+For a node with block geometry it also gives the used padding and
+margin on every side and the content or border dimensions according
+to box-sizing. Non-applicable table margins and padding retain
+their computed values. Other elements with boxes, including ordinary inline
+text containers, have computed values alone. Hidden elements without
+a box and detached elements have no declaration. See td-js-web/DESIGN.md
+for supported properties and live reads.
+
+The ignored release test `measure_script_application` exercises
+script-enabled navigation with local replies for a page, two modules
+and one stylesheet. It measures through layout and then times a click
+that changes a class, reads computed width and geometry and updates
+text. It reports the median and 95th percentile of 20 samples each
+at 32 and 1024 rows. The times include polling the browser worker
+with a thread yield between polls and no artificial sleep.
+They exclude window construction, real network service and painting.
+
 Scripts can read the final fetched address after redirects through
 document.URL, document.documentURI and the shared window and document
 location. The address includes the query and omits the fragment.

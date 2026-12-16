@@ -169,6 +169,68 @@ fn viewport(
 }
 
 impl PageHost for Clock<'_> {
+    fn has_computed_style(&self) -> bool {
+        self.has_geometry()
+    }
+
+    fn computed_style(
+        &mut self,
+        view: LayoutSource<'_>,
+        node: NodeId,
+        call: &mut Binding<'_>,
+    ) -> Result<Option<td_js_web::ResolvedStyle<'_>>, Termination> {
+        use td_css::{ComputedValue, Property};
+        let laid = self.measure(view, call)?;
+        let styled = laid.styled();
+        let Some(at) = styled.box_of(node) else {
+            return Ok(None);
+        };
+        let Some(style) = styled
+            .node_of(at)
+            .filter(|b| b.pseudo.is_none())
+            .and_then(|b| styled.style(b.style))
+        else {
+            return Ok(None);
+        };
+        let mut resolved = td_js_web::ResolvedStyle {
+            style,
+            size: None,
+            padding: None,
+            margin: None,
+        };
+        if let Some(boxes) = laid.geometry_of(node).and_then(|at| laid.geometry(at)) {
+            let size = match style.get(Property::BoxSizing) {
+                Some(ComputedValue::Keyword("border-box")) => boxes.border,
+                _ => boxes.content,
+            };
+            let p = boxes.padding;
+            let m = boxes.margin;
+            resolved.size = Some((size.width, size.height));
+            use td_layout::TableRole;
+            // Tables lay out inapplicable edges as zero.
+            // Leave their declarations at their computed values.
+            let role = styled.table_role(at);
+            match role {
+                None | Some(TableRole::Table | TableRole::Caption) => {
+                    resolved.margin = Some([m.top, m.right, m.bottom, m.left]);
+                    if role != Some(TableRole::Table)
+                        || !matches!(
+                            style.get(Property::BorderCollapse),
+                            Some(ComputedValue::Keyword("collapse"))
+                        )
+                    {
+                        resolved.padding = Some([p.top, p.right, p.bottom, p.left]);
+                    }
+                }
+                Some(TableRole::Cell) => {
+                    resolved.padding = Some([p.top, p.right, p.bottom, p.left])
+                }
+                Some(_) => {}
+            }
+        }
+        Ok(Some(resolved))
+    }
+
     fn has_geometry(&self) -> bool {
         self.layout.is_some()
     }
