@@ -1193,10 +1193,42 @@ Clamp the exposed size to 4096 on either axis. Width and height
 attribute writes are admitted on these elements. A dimension write
 resets the pixels and context state even at the same size.
 
-The 2d context supports solid CSS fill colours, globalAlpha,
-save and restore (64 states), axis scaling, translation,
-resetTransform, fillRect and clearRect. Edges round to device
-pixels. There are no paths, gradients, fonts or external sources.
+The 2d context supports solid CSS fill and stroke colours, globalAlpha,
+save and restore (64 states), translation, scaling, rotation,
+transform, setTransform and resetTransform. getTransform returns a
+detached record with a through f. setTransform accepts this form or
+six numbers. There is no DOMMatrix. Axis-aligned fillRect and
+clearRect round edges to device pixels. Rotated and sheared rectangles
+and strokeRect use the same rasterizer as paths.
+
+beginPath clears the current path. moveTo, lineTo, closePath, rect,
+quadraticCurveTo, bezierCurveTo, arc and ellipse build it using the
+transform active at each call. An arc uses up to eight cubic pieces.
+The path survives save, restore, fill and stroke. A dimension write
+clears it. fill accepts nonzero and evenodd. stroke uses the current
+lineWidth, lineCap, lineJoin, miterLimit, dash list and lineDashOffset.
+setLineDash doubles an odd pattern, allowing up to 64 entries after
+doubling. getLineDash returns a copy. The transform active at stroke
+time maps the pen, so a singular pen paints nothing. strokeRect with
+two zero dimensions draws nothing. An explicit zero-length line in
+a path follows td-coverage's cap rules, including round dots.
+
+One path has at most 16,384 numbers including one tag per segment.
+The host checks the private Float64Array commands and pen again,
+accepting finite coordinates and pen parameters up to 10¹² in
+magnitude, including coordinates mapped back to pen space. td-coverage
+uses binary32 points and dash lengths and at least 1 for the miter
+limit. It draws into a private one-byte mask per pixel, with scratch
+charged in advance, a 16,384 edge bound and at most 2²⁴ work units
+per call. As with the bitmap, allocating the mask can retry after
+script collection. Only a successful raster is composited into the
+bitmap.
+Excess complexity or range raises RangeError. The host polls before
+and after rasterization and during decoding and compositing. It
+charges work for commands, rasterization and bitmap passes.
+There are no clipping paths, Path2D objects, gradients, fonts or
+external sources.
+
 ImageData holds a fixed-buffer Uint8ClampedArray. createImageData, getImageData
 and the three-argument putImageData use straight RGBA and ignore
 the transform. Reads outside the bitmap return transparent black.

@@ -135,6 +135,7 @@ name = "td-js-web"
 version = "0.1.0"
 dependencies = [
  "td-alloc",
+ "td-coverage",
  "td-css",
  "td-dom",
  "td-h1",

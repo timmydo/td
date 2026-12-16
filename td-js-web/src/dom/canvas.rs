@@ -1,4 +1,5 @@
 //! Straight RGBA backing for opted-in HTML canvas elements.
+mod path;
 use super::*;
 use td_alloc::Budget;
 use td_css::values::{color_value, ColorValue};
@@ -57,6 +58,23 @@ pub(super) fn dimensions(doc: &Document, id: NodeId) -> Option<(usize, usize)> {
     ))
 }
 
+fn cleared(
+    host: &mut dyn Host,
+    call: &mut Binding<'_>,
+    size: usize,
+) -> Result<BudgetVec<u8>, BindingError> {
+    let mut pixels = call.byte_storage(size)?;
+    let zeros = [0; 4096];
+    while pixels.len() < size {
+        check(host)?;
+        let len = (size - pixels.len()).min(zeros.len());
+        pixels
+            .try_extend_from_slice(zeros.get(..len).ok_or(BAD)?)
+            .map_err(Termination::from)?;
+    }
+    Ok(pixels)
+}
+
 impl Bitmaps {
     pub fn new(b: &Budget) -> Result<Self, Termination> {
         Ok(Self {
@@ -113,15 +131,7 @@ impl Bitmaps {
             return Ok(0);
         }
         call.charge(count as u32);
-        let mut pixels = call.byte_storage(count * 4)?;
-        let zeros = [0; 4096];
-        while pixels.len() < count * 4 {
-            check(host)?;
-            let len = (count * 4 - pixels.len()).min(zeros.len());
-            pixels
-                .try_extend_from_slice(zeros.get(..len).ok_or(BAD)?)
-                .map_err(Termination::from)?;
-        }
+        let pixels = cleared(host, call, count * 4)?;
         self.serial = self
             .serial
             .checked_add(1)
@@ -229,77 +239,85 @@ impl Dom {
         let put = is(b"put");
         let fill = is(b"fill");
         let clear = is(b"clear");
-        if !read && !put && !fill && !clear {
+        let path = is(b"path");
+        if !read && !put && !fill && !clear && !path {
             return Err(BAD.into());
         }
         let Some(dst) = maps.items.iter_mut().find(|b| b.id == id) else {
             return Err(LIMIT);
         };
-        let num = |i| call.number(i).map(|n| i64::from(n as i32));
-        let (x, y, w, h) = (num(3)?, num(4)?, num(5)?, num(6)?);
-        if read || put {
-            if w <= 0 || h <= 0 || w > AXIS as i64 || h > AXIS as i64 || w * h > PIXELS as i64 {
+        if path {
+            if !path::paint(host, call, dst, width, height)? {
+                return Ok(Reply::Undefined);
+            }
+        } else {
+            let num = |i| call.number(i).map(|n| i64::from(n as i32));
+            let (x, y, w, h) = (num(3)?, num(4)?, num(5)?, num(6)?);
+            if (read || put)
+                && (w <= 0 || h <= 0 || w > AXIS as i64 || h > AXIS as i64 || w * h > PIXELS as i64)
+            {
                 return Err(LIMIT);
             }
-        }
-        if read {
-            let n = (w * h) as usize;
-            call.charge(n as u32);
-            let mut pixels = call.byte_storage(n * 4)?;
-            for row in y..y + h {
-                check(host)?;
-                for col in x..x + w {
-                    let pixel =
-                        if (0..width as i64).contains(&col) && (0..height as i64).contains(&row) {
+            if read {
+                let n = (w * h) as usize;
+                call.charge(n as u32);
+                let mut pixels = call.byte_storage(n * 4)?;
+                for row in y..y + h {
+                    check(host)?;
+                    for col in x..x + w {
+                        let pixel = if (0..width as i64).contains(&col)
+                            && (0..height as i64).contains(&row)
+                        {
                             let i = (row as usize * width + col as usize) * 4;
                             dst.pixels.get(i..i + 4).ok_or(BAD)?
                         } else {
                             &[0; 4]
                         };
-                    pixels
-                        .try_extend_from_slice(pixel)
-                        .map_err(Termination::from)?;
+                        pixels
+                            .try_extend_from_slice(pixel)
+                            .map_err(Termination::from)?;
+                    }
                 }
+                return Ok(Reply::ArrayBuffer(pixels));
             }
-            return Ok(Reply::ArrayBuffer(pixels));
-        }
-        let bound = |a: i64, b: i64, max: usize| {
-            a.min(b).clamp(0, max as i64) as usize..a.max(b).clamp(0, max as i64) as usize
-        };
-        // Rectangles pass both edges so large coordinates saturate
-        // independently. Pixel uploads pass a bounded size.
-        let xs = bound(x, if put { x + w } else { w }, width);
-        let ys = bound(y, if put { y + h } else { h }, height);
-        call.charge((xs.len() * ys.len()) as u32);
-        let rgba = if fill {
-            (call.number(7)? as u32).to_be_bytes()
-        } else {
-            [0; 4]
-        };
-        let source = if put {
-            Some(
-                call.buffer_source(7)?
-                    .filter(|data| data.len() == (w * h * 4) as usize)
-                    .ok_or(BindingError::Type("Invalid ImageData"))?,
-            )
-        } else {
-            None
-        };
-        if xs.is_empty() || ys.is_empty() {
-            return Ok(Reply::Undefined);
-        }
-        for row in ys {
-            check(host)?;
-            for col in xs.start..xs.end {
-                let i = (row * width + col) * 4;
-                let pixel = dst.pixels.get_mut(i..i + 4).ok_or(BAD)?;
-                if let Some(data) = source {
-                    let from = (((row as i64 - y) * w + col as i64 - x) * 4) as usize;
-                    pixel.copy_from_slice(data.get(from..from + 4).ok_or(BAD)?);
-                } else if clear {
-                    pixel.fill(0)
-                } else {
-                    blend(pixel, rgba)?
+            let bound = |a: i64, b: i64, max: usize| {
+                a.min(b).clamp(0, max as i64) as usize..a.max(b).clamp(0, max as i64) as usize
+            };
+            // Rectangles pass both edges so large coordinates saturate
+            // independently. Pixel uploads pass a bounded size.
+            let xs = bound(x, if put { x + w } else { w }, width);
+            let ys = bound(y, if put { y + h } else { h }, height);
+            call.charge((xs.len() * ys.len()) as u32);
+            let rgba = if fill {
+                (call.number(7)? as u32).to_be_bytes()
+            } else {
+                [0; 4]
+            };
+            let source = if put {
+                Some(
+                    call.buffer_source(7)?
+                        .filter(|data| data.len() == (w * h * 4) as usize)
+                        .ok_or(BindingError::Type("Invalid ImageData"))?,
+                )
+            } else {
+                None
+            };
+            if xs.is_empty() || ys.is_empty() {
+                return Ok(Reply::Undefined);
+            }
+            for row in ys {
+                check(host)?;
+                for col in xs.start..xs.end {
+                    let i = (row * width + col) * 4;
+                    let pixel = dst.pixels.get_mut(i..i + 4).ok_or(BAD)?;
+                    if let Some(data) = source {
+                        let from = (((row as i64 - y) * w + col as i64 - x) * 4) as usize;
+                        pixel.copy_from_slice(data.get(from..from + 4).ok_or(BAD)?);
+                    } else if clear {
+                        pixel.fill(0)
+                    } else {
+                        blend(pixel, rgba)?
+                    }
                 }
             }
         }

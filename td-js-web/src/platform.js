@@ -1161,6 +1161,8 @@
             if(!s) throw new BadReceiver("Expected a context");
             return s;
         }
+        const Doubles=Float64Array, sin=Math.sin, cos=Math.cos, tan=Math.tan;
+        const abs=Math.abs, ceil=Math.ceil, turn=2*Math.PI;
         function context(object) {
             const s=drawing(object);
             const serial=call(s.id,"context");
@@ -1168,63 +1170,279 @@
             if(serial!==s.serial) {
                 s.serial=serial;
                 s.saved=nullArray([],null);
-                s.paint={fill:255,alpha:1,x:0,y:0,sx:1,sy:1};
+                s.path=nullArray([],null);
+                s.paint={fill:255,stroke:255,alpha:1,width:1,cap:"butt",join:"miter",limit:10,
+                         dash:nullArray([],null),offset:0,a:1,b:0,c:0,d:1,e:0,f:0};
             }
             return s;
         }
-        function rectangle(object,clear,args) {
-            if(args.length<4) throw new BadReceiver("Missing coordinates");
-            const x=+args[0], y=+args[1], w=+args[2], h=+args[3];
+        function colorText(rgba) {
+            const alpha=rgba&255;
+            if(alpha===255) return "#"+apply(hex,apply(asText,rgba>>>8,[16]),[6,"0"]);
+            return "rgba("+(rgba>>>24)+", "+((rgba>>>16)&255)+", "+((rgba>>>8)&255)+", "+round(alpha*1000/255)/1000+")";
+        }
+        function style(object,name,value) {
+            drawing(object);
+            const text=string(value), s=context(object);
+            if(text.length>256) return;
+            const c=call(s.id,"color",text);
+            if(c!==null) s.paint[name]=c;
+        }
+        function color(p,stroke) {
+            const rgba=stroke?p.stroke:p.fill;
+            return (rgba>>>8)*256+round((rgba&255)*p.alpha);
+        }
+        function matrix(p,a,b,c,d,e,f) {
+            if(finite(a)&&finite(b)&&finite(c)&&finite(d)&&finite(e)&&finite(f)) {
+                p.a=a;p.b=b;p.c=c;p.d=d;p.e=e;p.f=f;
+            }
+        }
+        function multiply(object,a,b,c,d,e,f) {
+            const p=context(object).paint;
+            matrix(p,p.a*a+p.c*b,p.b*a+p.d*b,p.a*c+p.c*d,p.b*c+p.d*d,
+                p.a*e+p.c*f+p.e,p.b*e+p.d*f+p.f);
+        }
+        function numbers(args,n) {
+            if(args.length<n) throw new BadReceiver("Missing coordinates");
+            let ok=true;
+            for(let i=0;i<n;i++) {
+                args[i]=+args[i];
+                if(!finite(args[i])) ok=false;
+            }
+            return ok;
+        }
+
+        // Packed numeric commands use device coordinates at insertion.
+        function room(path,words) {
+            if(path.length+words>16384) throw new range("Canvas path too long");
+        }
+        function point(path,p,x,y) {
+            path[path.length]=p.a*x+p.c*y+p.e;
+            path[path.length]=p.b*x+p.d*y+p.f;
+        }
+        function segment(object,op,args) {
+            drawing(object);
+            const n=op<2?2:2*op;
+            if(!numbers(args,n)) return;
+            const s=context(object), path=s.path;
+            if(!path.length && op===1) op=0;
+            room(path,n+1+(!path.length && op>1?3:0));
+            if(!path.length && op>1) {
+                path[0]=0;
+                point(path,s.paint,args[0],args[1]);
+            }
+            path.closable=op!==0;
+            path[path.length]=op;
+            for(let i=0;i<n;i+=2) point(path,s.paint,args[i],args[i+1]);
+        }
+        function ellipse(object,x,y,rx,ry,angle,start,end,reverse) {
+            if(!finite(x)||!finite(y)||!finite(rx)||!finite(ry)||!finite(angle)||!finite(start)||!finite(end)) return;
+            if(rx<0 || ry<0) throw new range("Negative radius");
+            const s=context(object), path=s.path, p=s.paint;
+            const dir=reverse?-1:1;
+            let sweep=dir*(end-start);
+            start%=turn;
+            if(sweep>=turn) sweep=turn;
+            else if(sweep<0) {
+                sweep=dir*(end%turn-start)%turn;
+                if(sweep<0) sweep+=turn;
+            }
+            const parts=ceil(8*sweep/turn);
+            room(path,3+7*parts);
+            const a=rx*cos(angle), b=rx*sin(angle), c=-ry*sin(angle), d=ry*cos(angle);
+            function add(u,v) {point(path,p,x+a*u+c*v,y+b*u+d*v);}
+            let u=cos(start), v=sin(start);
+            path.closable=!!path.length || parts>0;
+            path[path.length]=path.length?1:0;
+            add(u,v);
+            if(!parts) return;
+            const step=dir*sweep/parts, k=4/3*tan(step/4);
+            for(let i=1;i<=parts;i++) {
+                path[path.length]=3;
+                add(u-k*v,v+k*u);
+                const t=i===parts && sweep===turn?start:start+i*step;
+                u=cos(t);v=sin(t);
+                add(u+k*v,v-k*u);
+                add(u,v);
+            }
+        }
+        function draw(s,path,mode) {
+            if(!path.length) return;
+            const p=s.paint;
+            let pen;
+            if(mode===2) {
+                const data=nullArray([p.a,p.b,p.c,p.d,p.width,p.cap==="round"?1:p.cap==="square"?2:0,
+                    p.join==="round"?1:p.join==="bevel"?2:0,p.limit,p.offset],null);
+                for(let i=0;i<p.dash.length;i++) data[data.length]=p.dash[i];
+                pen=new Doubles(data);
+            }
+            call(s.id,"path",mode,color(p,mode===2),new Doubles(path),pen);
+        }
+        function rectangle(object,mode,args) {
+            drawing(object);
+            if(!numbers(args,4)) return;
+            const x=args[0], y=args[1], w=args[2], h=args[3];
             const s=context(object), p=s.paint;
-            const left=x*p.sx+p.x,top=y*p.sy+p.y,right=left+w*p.sx,bottom=top+h*p.sy;
-            if(!finite(left) || !finite(top) || !finite(right) || !finite(bottom)) return;
-            const color=(p.fill>>>8)*256+round((p.fill&255)*p.alpha);
-            call(s.id,clear?"clear":"fill",round(left),round(top),round(right),round(bottom),color);
+            if(mode===2 && !w && !h) return;
+            if((mode===0 || mode===3) && !p.b && !p.c) {
+                const left=x*p.a+p.e,top=y*p.d+p.f,right=left+w*p.a,bottom=top+h*p.d;
+                if(finite(left) && finite(top) && finite(right) && finite(bottom))
+                    call(s.id,mode===3?"clear":"fill",round(left),round(top),round(right),round(bottom),color(p,false));
+                return;
+            }
+            const path=mode===-1?s.path:nullArray([],null);
+            room(path,13);
+            path[path.length]=0;point(path,p,x,y);
+            path[path.length]=1;point(path,p,x+w,y);
+            path[path.length]=1;point(path,p,x+w,y+h);
+            path[path.length]=1;point(path,p,x,y+h);
+            path[path.length]=4;
+            path.closable=false;
+            if(mode!==-1) draw(s,path,mode);
         }
         class CanvasRenderingContext2D {
             constructor(){throw new BadReceiver("Illegal constructor");}
             get canvas(){return drawing(this).owner;}
-            get fillStyle(){
-                const rgba=context(this).paint.fill, alpha=rgba&255;
-                if(alpha===255) return "#"+apply(hex,apply(asText,rgba>>>8,[16]),[6,"0"]);
-                return "rgba("+(rgba>>>24)+", "+((rgba>>>16)&255)+", "+((rgba>>>8)&255)+", "+round(alpha*1000/255)/1000+")";
-            }
-            set fillStyle(value) {
-                const text=string(value), s=context(this);
-                if(text.length>256) return;
-                const c=call(s.id,"color",text);
-                if(c!==null) s.paint.fill=c;
-            }
+            get fillStyle(){return colorText(context(this).paint.fill);}
+            set fillStyle(value){style(this,"fill",value);}
+            get strokeStyle(){return colorText(context(this).paint.stroke);}
+            set strokeStyle(value){style(this,"stroke",value);}
             get globalAlpha(){return context(this).paint.alpha;}
             set globalAlpha(value) {
+                drawing(this);
                 const n=+value, s=context(this);
                 if(n>=0 && n<=1) s.paint.alpha=n;
             }
+            get lineWidth(){return context(this).paint.width;}
+            set lineWidth(value) {
+                drawing(this);
+                const n=+value, p=context(this).paint;
+                if(n>0 && finite(n)) p.width=n;
+            }
+            get miterLimit(){return context(this).paint.limit;}
+            set miterLimit(value) {
+                drawing(this);
+                const n=+value, p=context(this).paint;
+                if(n>0 && finite(n)) p.limit=n;
+            }
+            get lineJoin(){return context(this).paint.join;}
+            set lineJoin(value) {
+                drawing(this);
+                const v=string(value), p=context(this).paint;
+                if(v==="miter" || v==="round" || v==="bevel") p.join=v;
+            }
+            get lineCap(){return context(this).paint.cap;}
+            set lineCap(value) {
+                drawing(this);
+                const v=string(value), p=context(this).paint;
+                if(v==="butt" || v==="round" || v==="square") p.cap=v;
+            }
+            get lineDashOffset(){return context(this).paint.offset;}
+            set lineDashOffset(value) {
+                drawing(this);
+                const n=+value, p=context(this).paint;
+                if(finite(n)) p.offset=n;
+            }
+            setLineDash(values) {
+                drawing(this);
+                const a=nullArray([],null);
+                for(const v of values) {
+                    if(a.length>=64) throw new range("Canvas dash pattern too long");
+                    const n=+v;
+                    if(n<0 || !finite(n)) return;
+                    a[a.length]=n;
+                }
+                const len=a.length;
+                if(len%2) {
+                    if(len>32) throw new range("Canvas dash pattern too long");
+                    for(let i=0;i<len;i++) a[a.length]=a[i];
+                }
+                context(this).paint.dash=a;
+            }
+            getLineDash(){
+                const d=context(this).paint.dash, a=nullArray([],null);
+                for(let i=0;i<d.length;i++) a[i]=d[i];
+                return nullArray(a,proto);
+            }
             save(){
-                const s=context(this), p=s.paint;
+                const s=context(this);
                 if(s.saved.length>=64) throw new range("Too many canvas states");
-                s.saved[s.saved.length]={fill:p.fill,alpha:p.alpha,x:p.x,y:p.y,sx:p.sx,sy:p.sy};
+                s.saved[s.saved.length]={...s.paint};
             }
             restore(){
                 const s=context(this), a=s.saved;
                 if(a.length){s.paint=a[a.length-1];a.length--;}
             }
-            scale(x,y) {
-                x=+x;y=+y;
-                const p=context(this).paint;
-                if(finite(x) && finite(y)){p.sx*=x;p.sy*=y;}
+            scale(x,y){
+                drawing(this);
+                if(numbers(arguments,2)) multiply(this,arguments[0],0,0,arguments[1],0,0);
             }
-            translate(x,y) {
-                x=+x;y=+y;
-                const p=context(this).paint;
-                if(finite(x) && finite(y)){p.x+=p.sx*x;p.y+=p.sy*y;}
+            translate(x,y){
+                drawing(this);
+                if(numbers(arguments,2)) multiply(this,1,0,0,1,arguments[0],arguments[1]);
             }
-            resetTransform(){
-                const p=context(this).paint;
-                p.x=0;p.y=0;p.sx=1;p.sy=1;
+            rotate(angle){
+                drawing(this);
+                if(!numbers(arguments,1)) return;
+                angle=arguments[0];
+                const u=cos(angle),v=sin(angle);
+                multiply(this,u,v,-v,u,0,0);
             }
-            fillRect(x,y,w,h){rectangle(this,false,arguments);}
-            clearRect(x,y,w,h){rectangle(this,true,arguments);}
+            transform(a,b,c,d,e,f) {
+                drawing(this);
+                if(numbers(arguments,6)) multiply(this,arguments[0],arguments[1],arguments[2],arguments[3],arguments[4],arguments[5]);
+            }
+            getTransform(){
+                const p=context(this).paint;
+                return {a:p.a,b:p.b,c:p.c,d:p.d,e:p.e,f:p.f};
+            }
+            setTransform(a,b,c,d,e,f) {
+                drawing(this);
+                if(arguments.length<=1) {
+                    if(a==null) {matrix(context(this).paint,1,0,0,1,0,0);return;}
+                    if(typeof a!=="object" && typeof a!=="function") throw new BadReceiver("Expected matrix");
+                    const {a:x=1,b:y=0,c:u=0,d:v=1,e:i=0,f:j=0}=a;
+                    const values=[+x,+y,+u,+v,+i,+j];
+                    matrix(context(this).paint,values[0],values[1],values[2],values[3],values[4],values[5]);
+                } else if(numbers(arguments,6)) {
+                    matrix(context(this).paint,arguments[0],arguments[1],arguments[2],arguments[3],arguments[4],arguments[5]);
+                }
+            }
+            resetTransform(){matrix(context(this).paint,1,0,0,1,0,0);}
+            fillRect(x,y,w,h){rectangle(this,0,arguments);}
+            clearRect(x,y,w,h){rectangle(this,3,arguments);}
+            strokeRect(x,y,w,h){rectangle(this,2,arguments);}
+            beginPath(){context(this).path=nullArray([],null);}
+            moveTo(x,y){segment(this,0,arguments);}
+            lineTo(x,y){segment(this,1,arguments);}
+            quadraticCurveTo(a,b,x,y){segment(this,2,arguments);}
+            bezierCurveTo(a,b,c,d,x,y){segment(this,3,arguments);}
+            closePath(){
+                const path=context(this).path;
+                if(path.closable){room(path,1);path[path.length]=4;path.closable=false;}
+            }
+            rect(x,y,w,h){rectangle(this,-1,arguments);}
+            arc(x,y,r,start,end,reverse=false){
+                drawing(this);
+                if(!numbers(arguments,5)) return;
+                ellipse(this,arguments[0],arguments[1],arguments[2],arguments[2],0,arguments[3],arguments[4],reverse);
+            }
+            ellipse(x,y,rx,ry,angle,start,end,reverse=false){
+                drawing(this);
+                if(!numbers(arguments,7)) return;
+                ellipse(this,arguments[0],arguments[1],arguments[2],arguments[3],arguments[4],arguments[5],arguments[6],reverse);
+            }
+            fill(rule="nonzero"){
+                drawing(this);
+                rule=string(rule);
+                if(rule!=="evenodd" && rule!=="nonzero") throw new BadReceiver("Invalid fill rule");
+                const s=context(this);
+                draw(s,s.path,rule==="evenodd"?1:0);
+            }
+            stroke(){
+                const s=context(this);
+                draw(s,s.path,2);
+            }
             createImageData(w,h){
                 context(this);
                 if(arguments.length===1) {
@@ -1234,6 +1452,7 @@
                 return new ImageData(w>>>0,h>>>0);
             }
             getImageData(x,y,w,h){
+                drawing(this);
                 x=x|0;y=y|0;w=w|0;h=h|0;
                 if(w<0){x+=w;w=-w;}
                 if(h<0){y+=h;h=-h;}
@@ -1242,6 +1461,7 @@
                 return new ImageData(new clamped(bytes),w,h);
             }
             putImageData(value,x,y){
+                drawing(this);
                 if(arguments.length!==3) throw new BadReceiver("Expected image and position");
                 const a=image(value);
                 x=x|0;y=y|0;
