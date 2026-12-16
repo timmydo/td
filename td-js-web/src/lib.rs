@@ -39,6 +39,7 @@ enum Task<'a> {
     Key(NodeId, KeyEvent<'a>),
     Input(NodeId, Option<&'a str>),
     Timer,
+    Cleanup,
     Reply(&'a [Argument<'a>]),
     Resume,
 }
@@ -203,6 +204,10 @@ impl Page {
                     ],
                     fuel,
                 ),
+                Task::Cleanup => Ok(self
+                    .engine
+                    .run_cleanup(&mut env, fuel)?
+                    .unwrap_or(Outcome::Normal)),
                 Task::Timer => self.engine.run_callback(
                     &mut env,
                     &self.dispatch,

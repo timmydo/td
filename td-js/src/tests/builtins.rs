@@ -1532,6 +1532,35 @@ fn weak_reference_turns() {
 }
 
 #[test]
+fn empty_cleanup_after_unregister() {
+    let (_, mut e) = engine(Opts::default());
+    let mut h = TestHost::default();
+    assert_eq!(
+        e.run_script(
+            &mut h,
+            br#"
+        let t={}, r=new FinalizationRegistry(print);
+        r.register({},'gone',t);
+    "#,
+            10000
+        )
+        .unwrap(),
+        Outcome::Normal
+    );
+    e.heap.collect().unwrap();
+    assert!(e.cleanup_pending());
+    assert_eq!(
+        e.run_script(&mut h, b"if(!r.unregister(t))throw 1", 10000)
+            .unwrap(),
+        Outcome::Normal
+    );
+    assert!(e.cleanup_pending());
+    assert_eq!(e.run_cleanup(&mut h, 1000).unwrap(), None);
+    assert!(!e.cleanup_pending());
+    assert!(h.out.is_empty());
+}
+
+#[test]
 fn weak_registry_cleanup_tasks() {
     for stress in [false, true] {
         let (_, mut e) = engine(Opts {
@@ -1563,6 +1592,7 @@ fn weak_registry_cleanup_tasks() {
         assert_eq!(out, Outcome::Normal);
         e.heap.collect().unwrap();
         assert!(h.out.is_empty());
+        assert!(e.cleanup_pending());
         assert_eq!(
             e.run_script(
                 &mut h,
@@ -1583,6 +1613,7 @@ fn weak_registry_cleanup_tasks() {
         let mut normal = 0;
         while let Some(mut result) = e.run_cleanup(&mut h, 1).unwrap() {
             while result == Outcome::Suspended {
+                assert!(!e.cleanup_pending());
                 e.heap.collect().unwrap();
                 result = e.resume(&mut h, 5).unwrap();
             }
@@ -1593,6 +1624,7 @@ fn weak_registry_cleanup_tasks() {
             }
         }
         assert_eq!((thrown, normal), (1, 1));
+        assert!(!e.cleanup_pending());
         assert!(
             h.out.contains("native\n") && h.out.contains("job\n"),
             "{}",

@@ -140,6 +140,12 @@ impl Engine {
         }
     }
 
+    /// Between turns the host can schedule cleanup without inspecting
+    /// the heap. Unregistering the last cell can leave an empty wakeup.
+    pub fn cleanup_pending(&self) -> bool {
+        !self.running && self.dead.is_none() && self.heap.cleanup_pending()
+    }
+
     /// Start one optional cleanup task between turns. Resume a suspended
     /// callback normally. Collection never invokes user code.
     pub fn run_cleanup(

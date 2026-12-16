@@ -142,6 +142,10 @@ impl Heap {
         Ok(())
     }
 
+    pub(crate) fn cleanup_pending(&self) -> bool {
+        self.cleanup.is_some()
+    }
+
     /// Consume one cleared cell. Pin both returned values before any safepoint.
     pub(crate) fn take_cleanup(&mut self) -> Result<Option<(Value, Value)>, Termination> {
         while let Some(index) = self.cleanup {

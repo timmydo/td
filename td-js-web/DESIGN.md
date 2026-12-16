@@ -100,6 +100,14 @@ cancellation and publication rules as a click. A late interval fires
 once and rearms from the new time. The caller controls background
 throttling and freezing.
 
+FinalizationRegistry cleanup shares the wakeup path. A session
+reports an immediate deadline while the engine has a cleanup queue.
+Due timers take priority. Otherwise one cleared cell can run as a
+separate page task, with the usual host grants, cancellation, error
+counting, checkpoint and snapshot rules. Unregistering the last cell
+can leave one empty wakeup. A busy or frozen page can delay cleanup
+indefinitely.
+
 The private dispatcher owns a binary heap ordered by deadline and
 insertion order, and a map from positive timer ids to heap entries.
 They live in the traced script heap. A cleared timer releases its

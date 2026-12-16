@@ -593,6 +593,90 @@ fn animation_frame_clock_starts_at_platform_setup() {
 }
 
 #[test]
+fn cleanup_wakes_a_session_without_running_inside_gc() {
+    let mut h = Clock {
+        ms: 50,
+        ..Clock::default()
+    };
+    let mut s = Session::load(
+        r#"<p id=x>.</p><script>
+        const x=document.getElementById('x');
+        let registry=new FinalizationRegistry(value=>{
+          x.textContent+=value;
+          queueMicrotask(()=>x.textContent+='job');
+          throw 1;
+        });
+        registry.register({},'done');
+        setTimeout(()=>x.textContent+='timer',10);
+    </script><script>const later={};</script>"#,
+        &Budget::new(32 << 20).unwrap(),
+        EngineOptions {
+            hash_key: [7, 8],
+            verify: true,
+            stress: true,
+            print: false,
+        },
+        &mut h,
+    )
+    .unwrap()
+    .unwrap();
+    assert_timer_text(&mut s, ".");
+    assert_eq!(s.errors(), 0);
+    assert!(s.next_timer_ms().is_some_and(|d| d <= h.ms));
+    assert!(s.run_due_timer(&mut h).unwrap());
+    assert_timer_text(&mut s, ".donejob");
+    assert_eq!(s.errors(), 1);
+    assert_eq!(s.next_timer_ms(), Some(60));
+    h.ms = 60;
+    assert!(s.run_due_timer(&mut h).unwrap());
+    assert_timer_text(&mut s, ".donejobtimer");
+    assert_eq!(s.next_timer_ms(), None);
+}
+
+#[test]
+fn cleanup_timer_priority_and_cancellation() {
+    for stop in [false, true] {
+        let mut h = Clock::default();
+        let mut s = Session::load(
+            r#"<p id=x>.</p><script>
+                const x=document.getElementById('x'), token={};
+                const r=new FinalizationRegistry(v=>x.textContent+=v);
+                r.register({},'a');
+                r.register({},'a');
+                r.register({},'bad',token);
+                setTimeout(()=>{if(r.unregister(token))x.textContent+='timer'},5);
+            </script><script>const other={};</script>"#,
+            &Budget::new(32 << 20).unwrap(),
+            EngineOptions {
+                hash_key: [7, 8],
+                verify: true,
+                stress: true,
+                print: false,
+            },
+            &mut h,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(s.next_timer_ms(), Some(0));
+        h.ms = 5;
+        assert!(s.run_due_timer(&mut h).unwrap());
+        assert_timer_text(&mut s, ".timer");
+        assert_eq!(s.next_timer_ms(), Some(0));
+        if stop {
+            h.stop = true;
+            assert_eq!(s.run_due_timer(&mut h), Err(Termination::Cancelled));
+        } else {
+            for text in [".timera", ".timeraa"] {
+                assert!(s.run_due_timer(&mut h).unwrap());
+                assert_timer_text(&mut s, text);
+            }
+            assert!(!s.run_due_timer(&mut h).unwrap());
+        }
+        assert_eq!(s.next_timer_ms(), None);
+    }
+}
+
+#[test]
 fn timer_registration() {
     let mut p = page("<p id=x>start</p>", true);
     run(

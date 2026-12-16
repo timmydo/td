@@ -498,6 +498,8 @@ impl Session {
     pub fn next_timer_ms(&self) -> Option<u64> {
         if self.page.stopped.is_some() {
             None
+        } else if self.page.engine.cleanup_pending() {
+            Some(0)
         } else {
             self.page.dom.next_timer
         }
@@ -508,11 +510,20 @@ impl Session {
         if let Some(stop) = self.page.stopped {
             return Err(stop);
         }
-        if self.next_timer_ms().is_none_or(|due| host.now() < due) {
+        if self
+            .page
+            .dom
+            .next_timer
+            .is_some_and(|due| host.now() >= due)
+        {
+            let out = self.page.step(host, Task::Timer, SLICE)?;
+            self.dispatched(host, out)?;
+        } else if self.page.engine.cleanup_pending() {
+            let out = self.page.step(host, Task::Cleanup, SLICE)?;
+            self.finish(host, out)?;
+        } else {
             return Ok(false);
         }
-        let out = self.page.step(host, Task::Timer, SLICE)?;
-        self.dispatched(host, out)?;
         Ok(true)
     }
 
