@@ -66,7 +66,12 @@ impl Engine {
                 let x = if a.argc == 0 {
                     0.0
                 } else {
-                    self.number_of(host, a0)?
+                    let number = self.numeric_of(host, a0)?;
+                    if let Some(n) = number.as_number() {
+                        n
+                    } else {
+                        self.big_number(number)?
+                    }
                 };
                 if a.new_target.is_undefined() {
                     return Ok(Value::number(x));

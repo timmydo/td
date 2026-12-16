@@ -147,6 +147,7 @@ opcodes! {
     BitNot = [Reg, Reg],
     Not = [Reg, Reg],
     Typeof = [Reg, Reg],
+    BigLiteral = [Reg, Reg],
     ToNumeric = [Reg, Reg],
     Inc = [Reg, Reg],
     Dec = [Reg, Reg],

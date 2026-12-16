@@ -497,6 +497,12 @@ natives! {
     BooleanValueOf = "valueOf", 0, false;
     // Number (§21.1) and String (§22.1): the constructors and the
     // wrappers' own conversions.
+    BigIntCtor = "BigInt", 1, true;
+    BigAsInt = "asIntN", 2, false;
+    BigAsUint = "asUintN", 2, false;
+    BigToString = "toString", 0, false;
+    BigValueOf = "valueOf", 0, false;
+    BigLocale = "toLocaleString", 0, false;
     NumberCtor = "Number", 1, true;
     NumberToString = "toString", 1, false;
     NumberValueOf = "valueOf", 0, false;
@@ -1015,6 +1021,12 @@ impl Engine {
             | N::DateSetMilliseconds
             | N::DateGetUTCMilliseconds
             | N::DateSetUTCMilliseconds => self.date_builtin(host, n, &a),
+            N::BigIntCtor
+            | N::BigAsInt
+            | N::BigAsUint
+            | N::BigToString
+            | N::BigValueOf
+            | N::BigLocale => self.big_builtin(host, n, &a),
             N::BooleanCtor
             | N::BooleanToString
             | N::BooleanValueOf

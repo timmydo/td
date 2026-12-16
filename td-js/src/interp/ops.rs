@@ -28,6 +28,7 @@ impl Engine {
     pub(crate) fn truthy(&self, v: Value) -> X<bool> {
         Ok(match v.kind() {
             ValueKind::Undefined | ValueKind::Null => false,
+            ValueKind::BigInt => !self.heap.big(v)?.mag.is_empty(),
             ValueKind::Boolean => v == Value::TRUE,
             ValueKind::Number => {
                 let n = v.as_number().ok_or_else(fault)?;
@@ -91,6 +92,19 @@ impl Engine {
         ))
     }
 
+    /// ToNumeric (§7.1.3).
+    pub(crate) fn numeric_of(&mut self, h: &mut dyn Host, v: Value) -> X<Value> {
+        if v.is_number() {
+            return Ok(v);
+        }
+        let p = self.primitive_of(h, v, Hint::Number)?;
+        if p.bigint().is_some() {
+            Ok(p)
+        } else {
+            Ok(Value::number(self.number_of(h, p)?))
+        }
+    }
+
     /// ToNumber (§7.1.4).
     pub(crate) fn number_of(&mut self, host: &mut dyn Host, v: Value) -> X<f64> {
         if let Some(n) = v.as_number() {
@@ -98,6 +112,7 @@ impl Engine {
         }
         let v = self.primitive_of(host, v, Hint::Number)?;
         Ok(match v.kind() {
+            ValueKind::BigInt => return Err(self.type_error("Cannot convert a BigInt to a number")),
             ValueKind::Undefined => f64::NAN,
             ValueKind::Null => 0.0,
             ValueKind::Boolean => {
@@ -150,6 +165,7 @@ impl Engine {
     pub(crate) fn string_of(&mut self, host: &mut dyn Host, v: Value) -> X<StrRef> {
         let v = self.primitive_of(host, v, Hint::String)?;
         Ok(match v.kind() {
+            ValueKind::BigInt => self.big_string(host, v, 10, false)?,
             ValueKind::String => v.string().ok_or_else(fault)?,
             ValueKind::Number => self.number_string(v.as_number().ok_or_else(fault)?)?,
             ValueKind::Undefined => self.intr_atom(I::Undefined)?,
@@ -226,6 +242,10 @@ impl Engine {
                 return Ok(true);
             }
             match (kx, ky) {
+                (ValueKind::BigInt, ValueKind::Number | ValueKind::String)
+                | (ValueKind::Number | ValueKind::String, ValueKind::BigInt) => {
+                    return Ok(self.compare_big(host, x, y)?.is_some_and(|o| o.is_eq()))
+                }
                 (ValueKind::Number, ValueKind::String) => {
                     let n = self.number_of(host, y)?;
                     return Ok(x.as_number() == Some(n));
@@ -236,11 +256,17 @@ impl Engine {
                 }
                 (ValueKind::Boolean, _) => x = Value::int(i32::from(x == Value::TRUE)),
                 (_, ValueKind::Boolean) => y = Value::int(i32::from(y == Value::TRUE)),
-                (ValueKind::Object, ValueKind::Number | ValueKind::String | ValueKind::Symbol) => {
+                (
+                    ValueKind::Object,
+                    ValueKind::BigInt | ValueKind::Number | ValueKind::String | ValueKind::Symbol,
+                ) => {
                     x = self.primitive_of(host, x, Hint::Default)?;
                     self.tpush(x)?;
                 }
-                (ValueKind::Number | ValueKind::String | ValueKind::Symbol, ValueKind::Object) => {
+                (
+                    ValueKind::BigInt | ValueKind::Number | ValueKind::String | ValueKind::Symbol,
+                    ValueKind::Object,
+                ) => {
                     y = self.primitive_of(host, y, Hint::Default)?;
                     self.tpush(y)?;
                 }
@@ -276,6 +302,9 @@ impl Engine {
             if let (Some(x), Some(y)) = (pa.string(), pb.string()) {
                 return Ok(Some(self.str_less(x, y)?));
             }
+            if pa.bigint().is_some() || pb.bigint().is_some() {
+                return Ok(self.compare_big(host, pa, pb)?.map(|ord| ord.is_lt()));
+            }
             let x = self.number_of(host, pa)?;
             let y = self.number_of(host, pb)?;
             if x.is_nan() || y.is_nan() {
@@ -294,6 +323,7 @@ impl Engine {
             ValueKind::Null => I::Object,
             ValueKind::Boolean => I::Boolean,
             ValueKind::Number => I::Number,
+            ValueKind::BigInt => I::BigInt,
             ValueKind::String => I::String,
             ValueKind::Symbol => I::Symbol,
             ValueKind::Object => {
@@ -321,9 +351,22 @@ impl Engine {
     }
 
     pub(crate) fn unary(&mut self, host: &mut dyn Host, op: Op, v: Value) -> X<Value> {
+        let v = if matches!(op, Op::Neg | Op::Inc | Op::Dec | Op::BitNot | Op::ToNumeric) {
+            let x = self.numeric_of(host, v)?;
+            if op == Op::ToNumeric {
+                return Ok(x);
+            }
+            if x.bigint().is_some() {
+                return self.big_unary(host, op, x);
+            }
+            x
+        } else {
+            v
+        };
         Ok(match op {
+            Op::BigLiteral => self.big_of(host, v, false)?,
             Op::Neg => Value::number(-self.number_of(host, v)?),
-            Op::Pos | Op::ToNumeric => Value::number(self.number_of(host, v)?),
+            Op::Pos => Value::number(self.number_of(host, v)?),
             Op::BitNot => Value::int(!to_int32(self.number_of(host, v)?)),
             Op::Not => Value::bool(!self.truthy(v)?),
             Op::Typeof => self.type_of(v)?,
@@ -375,30 +418,17 @@ impl Engine {
         }
         Ok(match op {
             Op::Add => return self.add(host, l, r),
-            Op::Sub | Op::Mul | Op::Div | Op::Rem | Op::Exp => {
-                let x = self.number_of(host, l)?;
-                let y = self.number_of(host, r)?;
-                Value::number(match op {
-                    Op::Sub => x - y,
-                    Op::Mul => x * y,
-                    Op::Div => x / y,
-                    Op::Rem => x % y,
-                    _ => exponentiate(x, y),
-                })
-            }
-            Op::Shl | Op::Shr | Op::UShr | Op::BitAnd | Op::BitOr | Op::BitXor => {
-                let x = self.number_of(host, l)?;
-                let y = self.number_of(host, r)?;
-                let shift = to_uint32(y) & 31;
-                match op {
-                    Op::Shl => Value::int(to_int32(x).wrapping_shl(shift)),
-                    Op::Shr => Value::int(to_int32(x) >> shift),
-                    Op::UShr => Value::number(f64::from(to_uint32(x) >> shift)),
-                    Op::BitAnd => Value::int(to_int32(x) & to_int32(y)),
-                    Op::BitOr => Value::int(to_int32(x) | to_int32(y)),
-                    _ => Value::int(to_int32(x) ^ to_int32(y)),
-                }
-            }
+            Op::Sub
+            | Op::Mul
+            | Op::Div
+            | Op::Rem
+            | Op::Exp
+            | Op::Shl
+            | Op::Shr
+            | Op::UShr
+            | Op::BitAnd
+            | Op::BitOr
+            | Op::BitXor => return self.numeric_binary(host, op, l, r),
             Op::StrictEq => Value::bool(self.strict_equals(l, r)?),
             Op::StrictNe => Value::bool(!self.strict_equals(l, r)?),
             Op::Eq => Value::bool(self.loose_equals(host, l, r)?),
@@ -427,6 +457,41 @@ impl Engine {
         })
     }
 
+    fn numeric_binary(&mut self, h: &mut dyn Host, op: Op, l: Value, r: Value) -> X<Value> {
+        if let (Some(x), Some(y)) = (l.as_number(), r.as_number()) {
+            return Self::number_binary(op, x, y);
+        }
+        self.rooted(|e| {
+            let a = e.numeric_of(h, l)?;
+            e.tpush(a)?;
+            let b = e.numeric_of(h, r)?;
+            if let (Some(x), Some(y)) = (a.as_number(), b.as_number()) {
+                Self::number_binary(op, x, y)
+            } else {
+                e.tpush(b)?;
+                e.big_binary(h, op, a, b)
+            }
+        })
+    }
+
+    fn number_binary(op: Op, x: f64, y: f64) -> X<Value> {
+        Ok(match op {
+            Op::Add => Value::number(x + y),
+            Op::Sub => Value::number(x - y),
+            Op::Mul => Value::number(x * y),
+            Op::Div => Value::number(x / y),
+            Op::Rem => Value::number(x % y),
+            Op::Exp => Value::number(exponentiate(x, y)),
+            Op::Shl => Value::int(to_int32(x).wrapping_shl(to_uint32(y) & 31)),
+            Op::Shr => Value::int(to_int32(x) >> (to_uint32(y) & 31)),
+            Op::UShr => Value::number(f64::from(to_uint32(x) >> (to_uint32(y) & 31))),
+            Op::BitAnd => Value::int(to_int32(x) & to_int32(y)),
+            Op::BitOr => Value::int(to_int32(x) | to_int32(y)),
+            Op::BitXor => Value::int(to_int32(x) ^ to_int32(y)),
+            _ => return Err(fault()),
+        })
+    }
+
     /// The addition operator (§13.15.3): a concatenation if either
     /// primitive is a string, else a sum.
     fn add(&mut self, host: &mut dyn Host, l: Value, r: Value) -> X<Value> {
@@ -449,9 +514,7 @@ impl Engine {
                 self.set_abs(rat, rs.into())?;
                 return Ok(self.concat(ls, rs)?.into());
             }
-            let x = self.number_of(host, lp)?;
-            let y = self.number_of(host, rp)?;
-            Ok(Value::number(x + y))
+            self.numeric_binary(host, Op::Add, lp, rp)
         })();
         self.trunc(mark);
         result

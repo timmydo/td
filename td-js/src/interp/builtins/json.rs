@@ -271,7 +271,7 @@ impl Engine {
                 match p.kind() {
                     ValueKind::String => return Ok(self.string_of(h, v)?.into()),
                     ValueKind::Number => return Ok(Value::number(self.number_of(h, v)?)),
-                    ValueKind::Boolean if boolean => return Ok(*p),
+                    ValueKind::BigInt | ValueKind::Boolean if boolean => return Ok(*p),
                     _ => {}
                 }
             }
@@ -346,7 +346,7 @@ impl Engine {
         if opt.revive {
             return Ok(v);
         }
-        if v.object().is_some() {
+        if v.object().is_some() || v.bigint().is_some() {
             let k = self.intr_key(I::ToJSON)?;
             let method = self.get(h, v, k)?;
             if self.callable(method)? {
@@ -359,6 +359,9 @@ impl Engine {
             self.tpush(v)?;
         }
         v = self.unbox_json(h, v, true)?;
+        if v.bigint().is_some() {
+            return Err(self.type_error("Cannot serialize a BigInt"));
+        }
         self.tpush(v)?;
         Ok(v)
     }

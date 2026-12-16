@@ -1695,6 +1695,20 @@ impl Parser<'_, '_> {
         self.finish_list(base)
     }
 
+    fn big_literal(&mut self, t: &Token, radix: u8) -> R<Kind> {
+        let start = self.ast.units.len();
+        let raw = self.lexer.text(t.span);
+        self.ast.units.try_reserve(raw.len())?;
+        for byte in raw.bytes().filter(|b| !matches!(b, b'_' | b'n')) {
+            self.ast.units.try_push(u16::from(byte))?;
+        }
+        let digits = Text {
+            start: u32::try_from(start).map_err(|_| self.too_large())?,
+            len: u32::try_from(self.ast.units.len() - start).map_err(|_| self.too_large())?,
+        };
+        Ok(Kind::BigInt { radix, digits })
+    }
+
     /// Writes a token's cooked value (or its raw one) into the pool.
     fn cook(&mut self, token: &Token, len: u32, raw: bool) -> R<Text> {
         let start = self.ast.units.len();
@@ -2376,7 +2390,7 @@ impl Parser<'_, '_> {
             }
             TokenKind::BigInt { radix } => {
                 self.bump();
-                Kind::BigInt { radix }
+                self.big_literal(&t, radix)?
             }
             TokenKind::RegExp { body, flags } => {
                 self.bump();
@@ -2549,7 +2563,7 @@ impl Parser<'_, '_> {
             }
             TokenKind::Str { len, .. } => Kind::String(self.cook(&t, len, false)?),
             TokenKind::Number { value, .. } => Kind::Number(value),
-            TokenKind::BigInt { radix } => Kind::BigInt { radix },
+            TokenKind::BigInt { radix } => self.big_literal(&t, radix)?,
             TokenKind::Punct(Punct::LBracket) => {
                 self.bump();
                 self.push_frame(Frame::PropKey { o, start, kind })?;

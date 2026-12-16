@@ -271,6 +271,7 @@ impl Engine {
     pub(crate) fn proto_of_primitive(&self, v: Value) -> X<ObjRef> {
         self.intr_obj(match v.kind() {
             ValueKind::Boolean => I::BooleanProto,
+            ValueKind::BigInt => I::BigIntProto,
             ValueKind::Number => I::NumberProto,
             ValueKind::String => I::StringProto,
             ValueKind::Symbol => I::SymbolProto,

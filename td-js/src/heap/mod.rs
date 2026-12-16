@@ -9,6 +9,7 @@
 //! root table, a handle scope or the register stack.
 
 pub(crate) mod arena;
+pub(crate) mod bigint;
 pub(crate) mod binary;
 pub(crate) mod collection;
 mod ephemeron;
@@ -419,6 +420,7 @@ impl Heap {
     /// Whether a value names a live referent of its kind.
     pub fn check(&self, value: Value) -> Result<(), Termination> {
         let live = match value.kind() {
+            ValueKind::BigInt => self.big(value).is_ok(),
             ValueKind::String => value
                 .string()
                 .is_some_and(|r| self.strings.get(r.0).is_some()),

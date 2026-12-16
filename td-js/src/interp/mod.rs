@@ -13,6 +13,7 @@
 //! only ends with no such loop below it.
 
 mod async_generators;
+mod bigint;
 mod bindings;
 pub use bindings::{Argument, Binding, BindingError, Callback, Reply};
 mod builtins;
@@ -256,6 +257,7 @@ pub(crate) enum I {
     DateProto,
     BooleanProto,
     NumberProto,
+    BigIntProto,
     StringProto,
     RegExpProto,
     RegExpCtor,
@@ -298,6 +300,7 @@ pub(crate) enum I {
     Object,
     Boolean,
     Number,
+    BigInt,
     String,
     Symbol,
     Function,
@@ -358,6 +361,7 @@ const ATOMS: &[(I, &str)] = &[
     (I::Object, "object"),
     (I::Boolean, "boolean"),
     (I::Number, "number"),
+    (I::BigInt, "bigint"),
     (I::String, "string"),
     (I::Symbol, "symbol"),
     (I::Function, "function"),
@@ -1932,6 +1936,7 @@ impl Engine {
             }
         };
         match v.kind() {
+            crate::ValueKind::BigInt => put(&mut "a BigInt".encode_utf16()),
             crate::ValueKind::String => {
                 let s = v.string().ok_or_else(fault)?;
                 match self.heap.str_ref(s)?.view() {
@@ -2228,6 +2233,7 @@ impl Engine {
             | Op::BitNot
             | Op::Not
             | Op::Typeof
+            | Op::BigLiteral
             | Op::ToNumeric
             | Op::Inc
             | Op::Dec

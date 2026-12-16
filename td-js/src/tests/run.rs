@@ -175,6 +175,7 @@ pub(crate) fn display(e: &Engine, v: Value) -> String {
         ValueKind::Null => "null".into(),
         ValueKind::Boolean => (v == Value::TRUE).to_string(),
         ValueKind::Number => number_text(v.as_number().unwrap()),
+        ValueKind::BigInt => "<bigint>".into(),
         ValueKind::String => units_of(e, v).unwrap_or_else(|| "<rope>".into()),
         ValueKind::Symbol => "Symbol()".into(),
         ValueKind::Object => {

@@ -5,6 +5,7 @@
 mod async_fn;
 mod async_generators;
 mod async_iterator;
+mod bigint;
 mod binary;
 mod bindings;
 mod builtins;

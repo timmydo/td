@@ -71,8 +71,6 @@ fn logical_jump(op: AssignOp) -> Option<Op> {
     }
 }
 
-const UNSUPPORTED_BIGINT: &str = "BigInt is not supported yet";
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Iteration {
     In,
@@ -1604,7 +1602,11 @@ impl Emitter<'_> {
                 let c = self.constant(Const::RegExp(index))?;
                 self.op(Op::NewRegExp, &[dst, c])?;
             }
-            Kind::BigInt { .. } => return Err(CompileError::Unsupported(UNSUPPORTED_BIGINT)),
+            Kind::BigInt { digits, .. } => {
+                let c = self.constant(Const::Text(digits))?;
+                self.op(Op::LoadConst, &[dst, c])?;
+                self.op(Op::BigLiteral, &[dst, dst])?;
+            }
             _ => return Err(CompileError::Internal),
         }
         Ok(())
@@ -1929,6 +1931,7 @@ impl Emitter<'_> {
             return Err(CompileError::Internal);
         };
         let base = self.next_reg;
+        let computed = computed || matches!(kind(ast, key)?, Kind::BigInt { .. });
         let (key_const, src) = if computed {
             (None, NameSrc::None)
         } else {
@@ -1936,7 +1939,6 @@ impl Emitter<'_> {
                 Kind::Name(a) => (Some(Const::Atom(a.0)), NameSrc::Atom(a.0)),
                 Kind::String(t) => (Some(Const::Text(t)), NameSrc::Text(t)),
                 Kind::Number(n) => (Some(Const::NumKey(n)), NameSrc::Number(n)),
-                Kind::BigInt { .. } => return Err(CompileError::Unsupported(UNSUPPORTED_BIGINT)),
                 _ => return Err(CompileError::Internal),
             }
         };

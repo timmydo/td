@@ -105,8 +105,11 @@ impl Heap {
 
     pub(crate) fn mark_value(&mut self, value: Value) -> Result<(), Termination> {
         match value.kind() {
-            ValueKind::String => {
-                let r = value.string().ok_or(Fault::Corrupt)?;
+            ValueKind::String | ValueKind::BigInt => {
+                let r = value
+                    .string()
+                    .or_else(|| value.bigint())
+                    .ok_or(Fault::Corrupt)?;
                 if self.strings.mark(r.0).map_err(|_| Fault::Corrupt)? {
                     self.mark_rope(r)?;
                 }

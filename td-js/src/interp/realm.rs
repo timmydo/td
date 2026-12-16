@@ -48,6 +48,7 @@ const CONSTRUCTORS: &[(Native, I, &str)] = &[
     (Native::FunctionCtor, I::FunctionProto, "Function"),
     (Native::DateCtor, I::DateProto, "Date"),
     (Native::BooleanCtor, I::BooleanProto, "Boolean"),
+    (Native::BigIntCtor, I::BigIntProto, "BigInt"),
     (Native::NumberCtor, I::NumberProto, "Number"),
     (Native::StringCtor, I::StringProto, "String"),
     (Native::SymbolCtor, I::SymbolProto, "Symbol"),
@@ -449,6 +450,9 @@ const PROTO_METHODS: &[(I, K, Native)] = &[
     (I::BooleanProto, K::Str("toString"), Native::BooleanToString),
     (I::BooleanProto, K::Str("valueOf"), Native::BooleanValueOf),
     (I::NumberProto, K::Str("toString"), Native::NumberToString),
+    (I::BigIntProto, K::Str("toString"), Native::BigToString),
+    (I::BigIntProto, K::Str("valueOf"), Native::BigValueOf),
+    (I::BigIntProto, K::Str("toLocaleString"), Native::BigLocale),
     (I::NumberProto, K::Str("valueOf"), Native::NumberValueOf),
     (I::StringProto, K::Str("toString"), Native::StringToString),
     (I::StringProto, K::Str("valueOf"), Native::StringValueOf),
@@ -469,6 +473,8 @@ const STATIC_METHODS: &[(&str, &str, Native)] = &[
     ("Promise", "allSettled", Native::PromiseAllSettled),
     ("Promise", "any", Native::PromiseAny),
     ("Promise", "withResolvers", Native::PromiseWithResolvers),
+    ("BigInt", "asIntN", Native::BigAsInt),
+    ("BigInt", "asUintN", Native::BigAsUint),
     ("Number", "isFinite", Native::NumberIsFinite),
     ("Number", "isInteger", Native::NumberIsInteger),
     ("Number", "isNaN", Native::NumberIsNaN),
@@ -575,6 +581,7 @@ impl Engine {
             (I::SetProto, Class::Ordinary),
             (I::WeakMapProto, Class::Ordinary),
             (I::WeakSetProto, Class::Ordinary),
+            (I::BigIntProto, Class::Ordinary),
             (I::SymbolProto, Class::Ordinary),
             (I::PromiseProto, Class::Ordinary),
         ] {
@@ -854,6 +861,14 @@ impl Engine {
             key,
             Some(Native::ObjectProtoGet),
             Some(Native::ObjectProtoSet),
+        )?;
+        let key = self.key(K::Sym(I::SymToStringTag))?;
+        let tag = self.heap.intern_str("BigInt")?;
+        self.heap.define_own(
+            self.intr_obj(I::BigIntProto)?,
+            key,
+            tag.into(),
+            Attrs::new(Attrs::CONFIGURABLE),
         )?;
         let symbol_proto = self.intr_obj(I::SymbolProto)?;
         let key = self.key(K::Str("description"))?;

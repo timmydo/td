@@ -16,6 +16,7 @@ const TAG_INT: u64 = 1;
 const TAG_STRING: u64 = 2;
 const TAG_SYMBOL: u64 = 3;
 const TAG_OBJECT: u64 = 4;
+const TAG_BIGINT: u64 = 5;
 
 const UNDEFINED: u64 = 0;
 const NULL: u64 = 1;
@@ -95,6 +96,7 @@ pub enum ValueKind {
     Null,
     Boolean,
     Number,
+    BigInt,
     String,
     Symbol,
     Object,
@@ -161,11 +163,12 @@ impl Value {
     pub fn kind(self) -> ValueKind {
         match self.tag() {
             None | Some(TAG_INT) => ValueKind::Number,
+            Some(TAG_BIGINT) => ValueKind::BigInt,
             Some(TAG_STRING) => ValueKind::String,
             Some(TAG_SYMBOL) => ValueKind::Symbol,
             Some(TAG_OBJECT) => ValueKind::Object,
             // Only the four specials are ever constructed with this tag,
-            // and no constructor makes tags 5 to 7.
+            // and no constructor makes tags 6 to 7.
             _ => match self.0 & PAYLOAD {
                 NULL => ValueKind::Null,
                 FALSE | TRUE => ValueKind::Boolean,
@@ -206,6 +209,12 @@ impl Value {
     }
     pub fn object(self) -> Option<ObjRef> {
         self.ref_with(TAG_OBJECT).map(ObjRef)
+    }
+    pub(crate) fn bigint(self) -> Option<StrRef> {
+        self.ref_with(TAG_BIGINT).map(StrRef)
+    }
+    pub(crate) fn from_bigint(atom: StrRef) -> Self {
+        Self::from_ref(TAG_BIGINT, atom.0)
     }
     pub fn string(self) -> Option<StrRef> {
         self.ref_with(TAG_STRING).map(StrRef)
@@ -252,6 +261,7 @@ impl core::fmt::Debug for Value {
                 Some(i) => write!(f, "{i}"),
                 None => write!(f, "{:?}", f64::from_bits(self.0)),
             },
+            ValueKind::BigInt => write!(f, "bigint#{:?}", self.ref_with(TAG_BIGINT)),
             ValueKind::String => write!(f, "string#{:?}", self.ref_with(TAG_STRING)),
             ValueKind::Symbol => write!(f, "symbol#{:?}", self.ref_with(TAG_SYMBOL)),
             ValueKind::Object => write!(f, "object#{:?}", self.ref_with(TAG_OBJECT)),

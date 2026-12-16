@@ -6,7 +6,7 @@ for the core subset ("Parser"), the values, heap and collector
 validator and interpreter for the core subset ("Compiler",
 "Interpreter", "Bounded work", "The host") and the core built-ins
 ("Built-ins"), classes, generators, promises, async functions,
-async generators, async iteration, regular expressions and the test262 runner ("Testing") are
+async generators, async iteration, BigInt, regular expressions and the test262 runner ("Testing") are
 built, each passage saying what is still to come.**
 Every other passage states the target contract of td's own JavaScript
 engine and the web bindings td-web runs it through; "Stages" gives the
@@ -133,8 +133,7 @@ A numeric literal's value comes with its token: a decimal one from
 significant digits and one sticky digit for the rest, which rounds as
 the whole literal would since no halfway point between two doubles has
 more than 768; one in radix 2, 8 or 16 rounded from its leading bits,
-ties to even. A BigInt literal is its radix and span, for the BigInt
-stage to convert. A template piece with an escape that has no cooked
+ties to even. A BigInt token records its radix and span. A template piece with an escape that has no cooked
 value reports that escape, for the parser to refuse unless the template
 is tagged. Strict code's refusals come from the lexer once the parser
 has said the code is strict, and a string token keeps its first legacy
@@ -171,7 +170,7 @@ with holes, spread in arrays and argument lists, object literals with
 spread and identifier, string, numeric, BigInt
 and computed keys and shorthand properties; every operator of §13 at
 its precedence, optional chains and `new.target` among them; and the
-directive prologues that make code strict. BigInt literals retain their token spans.
+directive prologues that make code strict. BigInt literals keep the radix prefix and digits without separators.
 The lexer checks each regular expression's flags. Parsing compiles
 the pattern with td-ecma-regex for §13.2.7.2 early errors, even inside
 unreachable code. A literal has a compilation work allowance of
@@ -317,7 +316,8 @@ object that reuses the slot: it fails its check. A failed check is an
 engine fault ("Bounded work"), which ends the page's script, never a
 read of another object. The arenas are typed, so a reference names
 its kind and is checked against it: objects, strings, symbols, shapes
-and environments; `BigInt` digits join with the stage that makes them.
+and environments. BigInt values refer to canonical atoms in the string
+arena under their own tag.
 The object arena holds ordinary objects, functions (a closure holding
 its environment and its code; a built-in, its number), arrays, array
 and string iterators, maps and sets and their iterators, ArrayBuffers,
@@ -338,7 +338,7 @@ with `f64::from_bits`, every NaN, quiet or signalling, of either sign
 and any payload, canonicalized to `0x7FF8_0000_0000_0000` so no payload
 crosses; anything else lies in the payload of a negative quiet NaN,
 which no stored double is, as a 3-bit tag over 48 bits: an arena index
-and generation (strings, symbols, objects), or an immediate
+and generation (strings, BigInts, symbols, objects), or an immediate
 (`undefined`, `null`, a boolean, an `i32`, and the engine's own hole:
 the marker of a lexical binding in its TDZ and of an array's missing
 element, which the interpreter never lets a script hold). A number
@@ -587,11 +587,21 @@ by `core`'s correctly rounded `str::parse`; td-js lays the digits out
 as ECMAScript's `Number::toString` does (exponent form below 10⁻⁶ and
 from 10²¹), and writes radix conversion, `toFixed`, `toPrecision` and
 `toExponential` itself, from the exact decimal value of the double, so
-their ties fall where the specification puts them. `BigInt` is td-js's
-own variable-time arithmetic, not td-primitives' constant-time
-integers, which exist for secrets: a page's numbers are no secret, and
-time proportional to their size is what script expects; each limb
-operation is charged fuel ("Bounded work").
+their ties fall where the specification puts them.
+
+BigInt magnitudes have little-endian 16-bit limbs with no leading
+zero. A final code unit 256 or 257 records the sign and forces
+contiguous 16-bit storage. Zero has only a positive sign marker.
+Weak interning gives equal BigInts equal value bits. Marking retains
+their atoms, and no ordinary string compares equal across tags.
+
+Arithmetic uses budgeted scratch, two's complement streams for signed
+operations, schoolbook multiplication, long division and repeated
+squaring. Size is limited to 2²⁰ magnitude bits. Each inner loop
+charges fuel and polls the host. Mixed comparison uses the exact
+binary64 significand and exponent. Conversion back to Number rounds
+ties to even. Radix conversion packs bits for powers of two and
+otherwise uses chunks fitting a 32-bit word.
 
 `Date` stores an invalid value or an integral Unix millisecond within
 100 million days of the epoch. td-calendar converts between signed
@@ -701,7 +711,8 @@ registers (normal, throw, return, or one of the jumps leaving through
 it) and dispatches on them when it ends; a `break`, `continue` or
 `return` leaving through several is routed through each in turn.
 
-BigInt literals still await the library stage.
+A BigInt literal loads its digit string and converts it with
+`BigLiteral` at evaluation, including in literal property names.
 Each regular expression literal owns a hidden constant sharing a
 compiled program and UTF-16 source. Only `NewRegExp` may name that
 constant. It creates a fresh instance with its own `lastIndex`.
@@ -962,6 +973,10 @@ As built:
   by repeated division and its fraction to the double's precision,
   rounded half to even, as the major engines lay it out (the
   specification leaves the form to the implementation).
+- **BigInt** (§21.2). Callable conversion, primitive wrappers,
+  `asUintN`, `asIntN`, `valueOf`, radix `toString` and en-US
+  `toLocaleString`. JSON serialization consults `toJSON` even on a
+  primitive BigInt and rejects any BigInt remaining after replacement.
 - **Array** (§23.1): the constructor, `isArray`, `of`, `from`, the
   species accessor, unscopables and all
   prototype methods. Generic operations take lengths up to 2⁵³ − 1.
@@ -1017,7 +1032,7 @@ As built:
   `set` preserves the original elements across overlapping views.
   `slice` copies forwards even when the species result overlaps.
   Sorting is stable, with negative zero before positive zero and NaNs
-  last by default. BigInt element kinds join with BigInt.
+  last by default. BigInt element kinds remain to come.
 - **ArrayBuffer and DataView** (§25). Fixed and resizable buffers
   support `isView`, slicing with species construction, resizing and
   transfer. DataView reads and writes the Number element types in
@@ -1025,7 +1040,7 @@ As built:
   include immutable buffers, the detached getter, half precision
   (also `Math.f16round`) and zero byte offset and length for an
   out-of-bounds view. Element access on such a view throws TypeError.
-  BigInt accessors join with BigInt.
+  BigInt accessors remain to come.
 - **Map and Set** (§24.1–2). Their constructors cache the receiver's
   adder before obtaining the iterator and close on entry or adder
   errors. Both provide size, insertion, membership, deletion, clearing,

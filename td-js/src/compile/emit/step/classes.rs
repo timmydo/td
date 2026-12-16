@@ -137,6 +137,7 @@ impl Emitter<'_> {
         let mark = self.next_reg;
         let (k, v) = (self.temp()?, self.temp()?);
         let private = matches!(kind(self.ast, key)?, Kind::Private(_));
+        let computed = computed || matches!(kind(self.ast, key)?, Kind::BigInt { .. });
         if computed || private {
             self.add(W::Expr(key, k))?;
             if computed {
@@ -149,7 +150,6 @@ impl Emitter<'_> {
                 Kind::Name(a) => Const::Atom(a.0),
                 Kind::String(t) => Const::Text(t),
                 Kind::Number(n) => Const::NumKey(n),
-                Kind::BigInt { .. } => return Err(CompileError::Unsupported(UNSUPPORTED_BIGINT)),
                 _ => return Err(CompileError::Internal),
             };
             let c = self.constant(c)?;

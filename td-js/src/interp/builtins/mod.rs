@@ -51,13 +51,23 @@ impl Engine {
     /// fuel, and the deadline and cancel flag read at least every
     /// `CHECK_EVERY` of them (td-js/DESIGN.md, "Bounded work").
     pub(crate) fn charge(&mut self, host: &mut dyn Host, units: u32) -> X<()> {
-        self.fuel = self.fuel.saturating_sub(i64::from(units));
-        let left = self.countdown.saturating_sub(units);
+        Self::charge_work(host, &mut self.fuel, &mut self.countdown, units)
+    }
+
+    // Arithmetic holds immutable slices of the heap across the poll.
+    pub(super) fn charge_work(
+        host: &mut dyn Host,
+        fuel: &mut i64,
+        countdown: &mut u32,
+        units: u32,
+    ) -> X<()> {
+        *fuel = fuel.saturating_sub(i64::from(units));
+        let left = countdown.saturating_sub(units);
         if left == 0 {
-            self.countdown = CHECK_EVERY;
-            self.check_host(host)?;
+            *countdown = CHECK_EVERY;
+            Self::check_limits(host)?;
         } else {
-            self.countdown = left;
+            *countdown = left
         }
         Ok(())
     }

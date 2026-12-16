@@ -3,7 +3,7 @@
 //! iterator. A nested pattern instead evaluates after that read.
 use super::{
     bare, kind, len32, push, CompileError, Const, Ctl, CtlKind, Emitter, Kind, NameSrc, NodeId, Op,
-    FIN_NORMAL, R, UNSUPPORTED_BIGINT, W,
+    FIN_NORMAL, R, W,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -126,7 +126,7 @@ impl Emitter<'_> {
                     return Err(CompileError::Internal);
                 };
                 let key = self.temp()?;
-                if computed {
+                if computed || matches!(kind(self.ast, k)?, Kind::BigInt { .. }) {
                     self.add(W::Expr(k, key))?;
                     self.add_op(Op::ToKey, &[key, key])?;
                 } else {
@@ -134,9 +134,6 @@ impl Emitter<'_> {
                         Kind::Name(a) => Const::Atom(a.0),
                         Kind::Number(n) => Const::NumKey(n),
                         Kind::String(s) => Const::Text(s),
-                        Kind::BigInt { .. } => {
-                            return Err(CompileError::Unsupported(UNSUPPORTED_BIGINT))
-                        }
                         _ => return Err(CompileError::Internal),
                     };
                     let c = self.constant(c)?;

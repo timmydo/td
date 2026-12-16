@@ -240,7 +240,6 @@ fn execute(src: &str, meta: &Meta, strict: bool, files: &Files) -> Result<char, 
             Ok(root) => match crate::compile::compile(&ast, root, &budget) {
                 Ok(_) if meta.phase == "parse" => return Ok('F'),
                 Ok(_) => {}
-                Err(crate::CompileError::Unsupported(_)) => return Ok('U'),
                 Err(crate::CompileError::Internal) => panic!("compiler internal error"),
                 Err(_) => return Ok('L'),
             },
@@ -419,7 +418,7 @@ fn host_and_modes() {
     assert_eq!(case("/*---\n---*/\n/re/"), "PP");
     assert_eq!(
         case("/*---\nnegative: {phase: runtime, type: SyntaxError}\n---*/\n1n"),
-        "UU"
+        "FF"
     );
     assert_eq!(case("/*---\nnegative: {phase: runtime, type: 'TypeError'} # test\n---*/\n$262.detachArrayBuffer({})"),"PP");
     assert_eq!(case("/*---\nnegative:\n  phase: runtime\n  type: Test262Error\n---*/\nthrow new Test262Error()"),"PP");

@@ -153,6 +153,10 @@ fn references_round_trip_and_keep_their_kind() {
         let r = Ref { index, gen };
         let o = Value::from(ObjRef(r));
         let s = Value::from(StrRef(r));
+        let b = Value::from_bigint(StrRef(r));
+        assert_eq!(b.kind(), ValueKind::BigInt);
+        assert_eq!(b.bigint(), Some(StrRef(r)));
+        assert!(s.bigint().is_none() && b.string().is_none() && s != b);
         let y = Value::from(SymRef(r));
         assert_eq!(o.object(), Some(ObjRef(r)));
         assert_eq!(s.string(), Some(StrRef(r)));

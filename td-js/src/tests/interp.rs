@@ -947,7 +947,6 @@ fn strict_assignments() {
         "TypeError: Cannot delete property 'NaN' of object",
     );
     prints("print(delete globalThis.NaN, typeof NaN)", "false number\n");
-    throws("BigInt; 1n", "SyntaxError: BigInt is not supported yet");
     prints("print(/re/.test('here'))", "true\n");
     throws("if (false) /(/", "SyntaxError: invalid regular expression");
 }

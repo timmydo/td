@@ -304,7 +304,7 @@ impl Parser<'_, '_> {
                         TokenKind::Name { .. } => Kind::Name(self.intern(&t)?),
                         TokenKind::Str { len, .. } => Kind::String(self.cook(&t, len, false)?),
                         TokenKind::Number { value, .. } => Kind::Number(value),
-                        TokenKind::BigInt { radix } => Kind::BigInt { radix },
+                        TokenKind::BigInt { radix } => self.big_literal(&t, radix)?,
                         _ => return Err(self.unexpected(&t)),
                     };
                     if !taken {

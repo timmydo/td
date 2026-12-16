@@ -160,9 +160,10 @@ pub enum Kind {
     Boolean(bool),
     Number(f64),
     String(Text),
-    /// A BigInt literal: its digits are its span, read in `radix`.
+    /// Prefix and digits without separators or the trailing n.
     BigInt {
         radix: u8,
+        digits: Text,
     },
     /// A regular expression literal: its body's span and its flags.
     RegExp {

@@ -209,7 +209,7 @@ pub(crate) fn string_to_number(view: StrView<'_>) -> f64 {
     }
 }
 
-fn unit_at(view: StrView<'_>, i: usize) -> Option<u16> {
+pub(super) fn unit_at(view: StrView<'_>, i: usize) -> Option<u16> {
     match view {
         StrView::Latin1(b) => b.get(i).map(|&b| u16::from(b)),
         StrView::Utf16(u) => u.get(i).copied(),
