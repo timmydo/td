@@ -1537,15 +1537,13 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
         return;
     }
 
-    // No recipe stages the mail server, its converter or the database
-    // crates they share with Forge. Cargo still follows their readers.
+    // The forge target stages its database dependencies.
     if !p.contains("..")
         && p.split_once('/').is_some_and(|(name, _)| {
             matches!(
                 name,
-                "td-mta"
-                    | "td-mta-schema"
-                    | "td-mta-pg2db"
+                "td-forge"
+                    | "td-git"
                     | "td-db"
                     | "td-db-types"
                     | "td-db-client"
@@ -1554,6 +1552,12 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
             )
         })
     {
+        sel.add_preflight("cargo-test");
+        sel.add_target("check");
+        sel.add_target("recipe-checks");
+        return;
+    }
+    if pattern_matches("td-mta/*|td-mta-schema/*|td-mta-pg2db/*", p) && !p.contains("..") {
         sel.add_preflight("cargo-test");
         return;
     }
@@ -1712,9 +1716,7 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
         return;
     }
 
-    // No recipe stages these host tools or the forge's Git library.
-    // The host preflight also runs the real Git client against td-forge.
-    if pattern_matches("td-pinentry/*|td-forge/*|td-git/*", p) && !p.contains("..") {
+    if pattern_matches("td-pinentry/*", p) && !p.contains("..") {
         sel.add_preflight("cargo-test");
         return;
     }
@@ -3505,7 +3507,6 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
         assert_no_target!(path, "recipe-checks");
         assert_no_target!(path, "check");
     }
-    // Host programs no recipe builds, routed as td-vm is.
     for path in [
         "td-forge/src/main.rs",
         "td-forge/tests/client.rs",
@@ -3514,6 +3515,12 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
         "td-git/src/lib.rs",
         "td-git/Cargo.toml",
         "td-git/Cargo.lock",
+    ] {
+        assert_preflight!(path, "cargo-test");
+        assert_target!(path, "recipe-checks");
+        assert_target!(path, "check");
+    }
+    for path in [
         "td-pinentry/src/main.rs",
         "td-pinentry/src/assuan.rs",
         "td-pinentry/tests/control_process.rs",
@@ -6592,7 +6599,7 @@ const WORKSPACE_EXEMPT: &[(&str, &[&str])] = &[(
     ],
 )];
 
-// The host forge reads td-git. Keep both sides pinned even when the
+// The forge reads td-git. Keep both sides pinned even when the
 // change only selects the consumer.
 const FORGE_EDGES: &[(&str, &[&str])] = &[
     (
@@ -6625,7 +6632,7 @@ fn forge_only(root: &Path, changed: &[String], selected: &[String]) -> bool {
                     && (file.starts_with("src/") || file.starts_with("tests/"))
                     && file.ends_with(".rs")
             });
-            (source || path == "td-forge/forge.tdb")
+            source
                 && root.to_str().is_some_and(|root| {
                     let mut file = [0; 4096];
                     allocation::format_into(&mut file, format_args!("{root}/{path}"))
@@ -6679,7 +6686,7 @@ fn cargo_test_cmds(
 /// invalidate.
 ///
 /// The workspace commands run unless reader closure leaves an exempt
-/// crate or the host forge group with exactly the pinned dependencies.
+/// crate or the forge group with exactly the pinned dependencies.
 /// A source change that alters that graph must still reach the
 /// workspace's exact graph assertions, which name the crate once it reads
 /// another. Otherwise `recipes` embeds target crate sources and can be redded,
@@ -12282,12 +12289,6 @@ mod tests {
             for spelling in [
                 "td-pinentry",
                 "td_pinentry",
-                "td-forge",
-                "td_forge",
-                "td-git/",
-                "td_git",
-                "td-db",
-                "td_db",
                 "td-mta-schema",
                 "td_mta_schema",
                 "td-mta-pg2db",
@@ -12301,14 +12302,7 @@ mod tests {
             }
         }
         let staged = std::fs::read_to_string(root.join("seed/local-source-roster.txt")).unwrap();
-        for name in [
-            "td-pinentry",
-            "td-forge",
-            "td-git",
-            "td-db",
-            "td-mta-schema",
-            "td-mta-pg2db",
-        ] {
+        for name in ["td-pinentry", "td-mta-schema", "td-mta-pg2db"] {
             assert!(!staged.contains(name), "{name} now enters a recipe closure");
         }
     }
@@ -12325,6 +12319,16 @@ mod tests {
             "td-db-plan/Cargo.lock",
             "td-db-client/src/lib.rs",
             "td-db-server/src/lib.rs",
+        ] {
+            let selection = compute_selection(&root, &[path.into()]);
+            assert_eq!(selection.preflights, ["cargo-test"], "{path}");
+            assert!(selection.targets.iter().any(|t| t == "check"), "{path}");
+            assert!(
+                selection.targets.iter().any(|t| t == "recipe-checks"),
+                "{path}"
+            );
+        }
+        for path in [
             "td-mta-schema/statements.tdb",
             "td-mta-pg2db/tests/postgres.rs",
         ] {
@@ -12360,11 +12364,14 @@ mod tests {
         assert!(commands.iter().any(|c| c.contains("--workspace")));
         assert!(commands.iter().any(|c| is_format_check(c)));
         for other in [
-            "td-db-extra/src/lib.rs",
-            "td-db/../td-web/src/lib.rs",
+            "td-mta-extra/src/lib.rs",
+            "td-mta/../td-web/src/lib.rs",
             "td-web/src/lib.rs",
         ] {
-            let mixed = compute_selection(&root, &["td-db/src/lib.rs".into(), other.into()]);
+            let mixed = compute_selection(
+                &root,
+                &["td-mta-schema/statements.tdb".into(), other.into()],
+            );
             assert!(mixed.targets.iter().any(|t| t == "check"), "{other}");
         }
     }
@@ -12829,11 +12836,7 @@ mod tests {
                 .any(|c| c.contains("no-std --manifest-path td-git/Cargo.toml")));
             assert!(!commands.iter().any(|c| c.contains("--workspace")));
         }
-        for path in [
-            "td-forge/src/main.rs",
-            "td-forge/tests/client.rs",
-            "td-forge/forge.tdb",
-        ] {
+        for path in ["td-forge/src/main.rs", "td-forge/tests/client.rs"] {
             let single = cargo_test_cmds(&root, &[path.into()]).unwrap();
             assert_eq!(single.len(), 4, "{path}");
             assert!(single.iter().any(|c| c.ends_with(" --bins")));
@@ -12842,6 +12845,7 @@ mod tests {
         for path in [
             "td-git/Cargo.toml",
             "td-forge/Cargo.lock",
+            "td-forge/forge.tdb",
             "td-forge/src/gone.rs",
             "td-forge/schema/v3.tdb",
             "builder/src/main.rs",

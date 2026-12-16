@@ -422,12 +422,12 @@ readers also include test-only and prose readers, and readers no recipe
 builds at all. A scope none of whose crates any recipe reads runs every
 check and says so.
 
-No distribution recipe reads `td-db`, `td-db-types`, `td-db-client`,
-`td-db-plan`, `td-db-server`, `td-mta-schema` or `td-mta-pg2db`.
-Changes confined to these crates select the host Cargo preflight with
-workspace checks and the affected readers, including Forge when it
-reads the changed database code. Other paths in the same change still
-select their usual gates. The PostgreSQL conversion oracle runs on main.
+The forge and database targets stage `td-forge`, `td-git`, `td-db`,
+`td-db-types`, `td-db-client`, `td-db-plan` and `td-db-server`. Edits
+select check and recipe-checks alongside host Cargo and affected readers.
+Changes confined to `td-mta-schema` and `td-mta-pg2db` select
+host Cargo with workspace checks. Other paths retain their usual gates.
+The PostgreSQL conversion oracle runs on main.
 
 A file under `builder/src/`, or `builder/Cargo.toml`, runs the
 builder/recipes/engine workspace legs, not every crate's, unless it is
@@ -484,8 +484,8 @@ Paths the mapping ignores, including documentation, do not broaden a
 mixed code diff. Thus a private SSH-policy edit in firstboot does not
 run consumers of its shared hostname parser.
 
-A change confined to the host forge's existing Rust sources and tests
-(`td-forge` and `td-git`) or the schema at `td-forge/forge.tdb`
+A change confined to the forge's existing Rust sources and tests
+(`td-forge` and `td-git`)
 runs repository formatting and the selected crates' checks without
 the builder, recipes and engine workspace legs. A Git library change
 still runs the forge consumer including its real Git tests. The
@@ -493,7 +493,8 @@ exemption requires the exact dependency sets in `FORGE_EDGES`, no
 recipe or evaluator reads by the pair, unchanged no-std coverage,
 no other selected consumer and no other mapped change. A changed edge
 on this path restores the entire Cargo list. Manifests, locks and
-deletions retain the workspace legs.
+deletions retain the workspace legs, as does `td-forge/forge.tdb`,
+which the target check embeds.
 
 A flat recipe definition at `recipes/src/recipes/<stem>.rs`, or the
 resolved config lock `<stem>.config` beside it, also runs
