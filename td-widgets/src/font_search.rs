@@ -122,7 +122,7 @@ pub struct FileInfo {
 }
 
 impl FileInfo {
-    fn checked<E>(self, limit: usize) -> Result<usize, ReadError<E>> {
+    pub(crate) fn checked<E>(self, limit: usize) -> Result<usize, ReadError<E>> {
         if !self.regular {
             return Err(ReadError::NotRegular);
         }

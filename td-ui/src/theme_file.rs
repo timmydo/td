@@ -80,48 +80,47 @@ pub fn host_path(app_id: &str) -> Option<PathBuf> {
 pub fn read(path: &Path) -> Result<Option<&'static Theme>, String> {
     let named = |why: &dyn std::fmt::Display| message(format_args!("{}: {why}", path.display()));
     let io = |why| crate::io_error_in(&STORAGE, path.display(), why);
-    let check = |metadata: fs::Metadata| {
-        if !metadata.is_file() {
-            return Err(named(&"not a regular file"));
+    use theme::{FileInfo, LoadError, ReadError};
+    let info = |metadata: fs::Metadata| FileInfo {
+        regular: metadata.is_file(),
+        length: metadata.len(),
+    };
+    let metadata = match fs::metadata(path) {
+        Err(why) if why.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(why) => return Err(io(why)),
+        Ok(metadata) => metadata,
+    };
+    theme::load_file(
+        info(metadata),
+        || {
+            let file = match OpenOptions::new()
+                .read(true)
+                .custom_flags(O_NONBLOCK)
+                .open(path)
+            {
+                Err(why) if why.kind() == ErrorKind::NotFound => return Ok(None),
+                other => other?,
+            };
+            let opened = info(file.metadata()?);
+            Ok(Some((file.take(MAX_FILE_BYTES as u64 + 1), opened)))
+        },
+        |source, out| loop {
+            match source.read(out) {
+                Err(why) if why.kind() == ErrorKind::Interrupted => continue,
+                result => break result,
+            }
+        },
+    )
+    .map_err(|error| match error {
+        LoadError::Name => named(&"names no theme"),
+        LoadError::File(ReadError::Input(e)) => io(e),
+        LoadError::File(ReadError::NotRegular) => named(&"not a regular file"),
+        LoadError::File(ReadError::Limit) => {
+            named(&format_args!("larger than {MAX_FILE_BYTES} bytes"))
         }
-        if metadata.len() > MAX_FILE_BYTES as u64 {
-            return Err(named(&format_args!("larger than {MAX_FILE_BYTES} bytes")));
-        }
-        Ok(())
-    };
-    // A file removed between the two looks is no file either.
-    let absent = |why: std::io::Error| match why.kind() {
-        ErrorKind::NotFound => Ok(None),
-        _ => Err(io(why)),
-    };
-    match fs::metadata(path) {
-        Err(why) => return absent(why),
-        Ok(metadata) => check(metadata)?,
-    }
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NONBLOCK)
-        .open(path)
-    {
-        Err(why) => return absent(why),
-        Ok(file) => file,
-    };
-    check(file.metadata().map_err(io)?)?;
-    read_name(file)
-        .map_err(io)?
-        .map(Some)
-        .ok_or_else(|| named(&"names no theme"))
-}
-
-fn read_name(file: impl Read) -> std::io::Result<Option<&'static Theme>> {
-    // A file that grew after the metadata check must fail even when
-    // its first MAX_FILE_BYTES are a valid name.
-    let mut bytes = [0; MAX_FILE_BYTES + 1];
-    let count = std::io::copy(
-        &mut file.take(MAX_FILE_BYTES as u64 + 1),
-        &mut bytes.as_mut_slice(),
-    )?;
-    Ok(bytes.get(..count as usize).and_then(theme::parse))
+        LoadError::File(ReadError::InvalidCount) => named(&"invalid theme read count"),
+        LoadError::File(ReadError::Storage) => String::new(),
+    })
 }
 
 fn sibling_in(
@@ -183,18 +182,6 @@ mod tests {
     use super::*;
     use std::ffi::OsStr;
     use td_alloc::Alloc;
-
-    #[test]
-    #[allow(clippy::indexing_slicing)]
-    fn growth_past_a_valid_prefix_is_detected_in_fixed_storage() -> std::io::Result<()> {
-        let mut bytes = [b' '; MAX_FILE_BYTES + 2];
-        bytes[..4].copy_from_slice(b"moss");
-        assert_eq!(read_name(&bytes[..MAX_FILE_BYTES])?, Some(&theme::MOSS));
-        let mut longer = bytes.as_slice();
-        assert_eq!(read_name(&mut longer)?, None);
-        assert_eq!(longer.len(), 1);
-        Ok(())
-    }
 
     #[test]
     fn sibling_storage_is_admitted_before_replacement() -> Result<(), td_alloc::Error> {

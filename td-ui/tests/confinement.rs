@@ -228,6 +228,9 @@ fn source_inventory_and_shared_mounts_are_closed() {
                 "OpenOptions::new().write(true).create_new(true).mode(0o600).open(&sibling)"
             ));
             assert!(compact.contains("DirBuilder::new().recursive(true).mode(0o700).create(dir)"));
+            assert!(compact.contains("theme::load_file(info(metadata),||{"));
+            assert!(compact.contains("letopened=info(file.metadata()?);"));
+            assert!(compact.contains("FileInfo{regular:metadata.is_file(),length:metadata.len()"));
             // The read, the sibling, and the directory locked around the
             // replacement.
             assert_eq!(compact.matches(".open(").count(), 3);

@@ -1,6 +1,7 @@
 //! Fixed palettes, role mapping and bounded theme name parsing.
 //! The caller owns persistence and supplies the file bytes.
 
+pub use crate::font_search::{FileInfo, ReadError};
 pub use td_draw::palette::{KEYS, ROLES};
 use td_draw::{GlyphStyle, Primitive};
 use td_std::{string::String, vec::Vec};
@@ -191,6 +192,46 @@ pub fn parse(bytes: &[u8]) -> Option<&'static Theme> {
     named(core::str::from_utf8(bytes).ok()?.trim_ascii())
 }
 
+/// A removed configuration file selects the default. A present file
+/// must name a theme, even if its length changed after the open.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LoadError<E> {
+    File(ReadError<E>),
+    Name,
+}
+
+pub fn load_file<F, E>(
+    named: FileInfo,
+    open: impl FnOnce() -> Result<Option<(F, FileInfo)>, E>,
+    mut read: impl FnMut(&mut F, &mut [u8]) -> Result<usize, E>,
+) -> Result<Option<&'static Theme>, LoadError<E>> {
+    use LoadError::File;
+    use ReadError::{Input, InvalidCount};
+    named.checked(MAX_FILE_BYTES).map_err(File)?;
+    let Some((mut file, opened)) = open().map_err(|e| File(Input(e)))? else {
+        return Ok(None);
+    };
+    opened.checked(MAX_FILE_BYTES).map_err(File)?;
+    let mut bytes = [0; MAX_FILE_BYTES + 1];
+    let mut used = 0;
+    while used < bytes.len() {
+        let out = bytes.get_mut(used..).ok_or(File(InvalidCount))?;
+        let count = read(&mut file, out).map_err(|e| File(Input(e)))?;
+        if count == 0 {
+            break;
+        }
+        if count > out.len() {
+            return Err(File(InvalidCount));
+        }
+        used += count;
+    }
+    bytes
+        .get(..used)
+        .and_then(parse)
+        .map(Some)
+        .ok_or(LoadError::Name)
+}
+
 fn notice_in(admission: &dyn td_alloc::Reservations, context: &str, why: String) -> String {
     if why.is_empty() {
         return why;
@@ -272,6 +313,49 @@ pub fn sibling_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_file_read_distinguishes_missing_replaced_and_grown_files() {
+        let good = FileInfo {
+            regular: true,
+            length: 4,
+        };
+        let pipe = FileInfo {
+            regular: false,
+            ..good
+        };
+        let read = |_: &mut (), _: &mut [u8]| Err::<usize, _>(());
+        assert_eq!(load_file(good, || Ok(None), read), Ok(None));
+        assert_eq!(
+            load_file(pipe, || Err(()), read),
+            Err(LoadError::File(ReadError::NotRegular))
+        );
+        assert_eq!(
+            load_file(good, || Ok(Some(((), pipe))), read),
+            Err(LoadError::File(ReadError::NotRegular))
+        );
+        let run = |len| {
+            let mut input = b"moss"
+                .iter()
+                .copied()
+                .chain(core::iter::repeat(b' '))
+                .take(len);
+            let result = load_file(
+                good,
+                || Ok::<_, ()>(Some(((), good))),
+                |_, out| match (out.first_mut(), input.next()) {
+                    (Some(first), Some(b)) => {
+                        *first = b;
+                        Ok(1)
+                    }
+                    _ => Ok(0),
+                },
+            );
+            (result, input.count())
+        };
+        assert_eq!(run(MAX_FILE_BYTES), (Ok(Some(&MOSS)), 0));
+        assert_eq!(run(MAX_FILE_BYTES + 2), (Err(LoadError::Name), 1));
+    }
     use td_alloc::Alloc;
 
     #[test]
