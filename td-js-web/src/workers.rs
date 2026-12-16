@@ -1,11 +1,12 @@
 //! Host-admitted, cooperative dedicated workers. The content thread
 //! runs exactly one realm at a time. Queues carry private wire text.
 use super::{bootstrap, dom, url, PageHost, TaskPhase};
+use crate::isolate::{Callback, Engine, Link};
 use core::sync::atomic::{AtomicBool, Ordering};
 use td_alloc::{Budget, BudgetShared, BudgetString, BudgetVec};
 use td_js::{
-    Argument, Binding, BindingError, Callback, Engine, EngineOptions, Fault, Host, Outcome, Reply,
-    StrView, Termination,
+    Argument, Binding, BindingError, EngineOptions, Fault, Host, Outcome, Reply, StrView,
+    Termination,
 };
 use td_url::{Url, MAX_URL};
 
@@ -74,6 +75,7 @@ struct Source {
 }
 
 pub(super) struct Pool {
+    site: Option<Link>,
     scripts: BudgetVec<Source>,
     origin: Option<BudgetString>,
     slots: BudgetVec<Slot>,
@@ -153,6 +155,7 @@ impl Pool {
             scripts: BudgetVec::new(b)?,
             slots: BudgetVec::new(b)?,
             cursor: 0,
+            site: None,
             stress: false,
             verify: false,
         }))
@@ -228,12 +231,14 @@ impl Pool {
             origin: None,
             slots: BudgetVec::new(b)?,
             cursor: 0,
+            site: None,
             stress: false,
             verify: false,
         }))
     }
 
-    pub fn configure(&mut self, options: EngineOptions) {
+    pub fn configure(&mut self, options: EngineOptions, site: Option<Link>) {
+        self.site = site;
         self.stress = options.stress;
         self.verify = options.verify;
     }
@@ -339,7 +344,14 @@ impl Pool {
             }
             // A slice is one interval on the shared content thread.
             host.task_phase(TaskPhase::Started);
-            let result = slot.slice(host, &self.scripts, self.stress, self.verify, fuel);
+            let result = slot.slice(
+                host,
+                &self.scripts,
+                self.stress,
+                self.verify,
+                fuel,
+                self.site.map(|link| (link, id as u8 + 1)),
+            );
             host.task_phase(TaskPhase::Finished);
             result?;
             return Ok(None);
@@ -386,6 +398,7 @@ impl Slot {
         stress: bool,
         verify: bool,
         fuel: u64,
+        site: Option<(Link, u8)>,
     ) -> Result<(), Termination> {
         dom::check(host)?;
         let mut env = Environment {
@@ -402,7 +415,7 @@ impl Slot {
                     print: false,
                 };
                 let budget = self.inbound.budget().child(REALM_BYTES)?;
-                let mut engine = Engine::new(&budget, options)?;
+                let mut engine = Engine::new(&budget, options, site)?;
                 bootstrap(&mut engine, &mut env, SETUP, Argument::Number(0.0))?;
                 let receive = engine.retain_callback()?.ok_or(Fault::Corrupt)?;
                 let source = scripts.get(index).ok_or(Fault::Corrupt)?;

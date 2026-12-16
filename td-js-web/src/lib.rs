@@ -9,6 +9,8 @@ mod dom;
 mod fetch;
 mod geometry;
 mod history;
+pub mod isolate;
+use isolate::{Callback, Engine};
 #[derive(Debug, Clone, Copy)]
 pub struct HistoryState<'a> {
     pub url: &'a str,
@@ -48,7 +50,7 @@ use dom::{Dom, Environment};
 use td_alloc::Budget;
 use td_html::document::{mutable::MutationError, Document, NodeId};
 use td_html::html5::ParseLimits;
-use td_js::{Argument, Callback, Engine, EngineOptions, Fault, Outcome, Termination};
+use td_js::{Argument, EngineOptions, Fault, Outcome, Termination};
 
 /// The host's suggested slow-script warning interval. It is not a
 /// deadline. A stop arrives through the host's cancellation check.
@@ -64,6 +66,7 @@ pub enum TaskPhase {
 
 #[derive(Default)]
 struct Grants<'a> {
+    site: Option<isolate::Link>,
     storage: bool,
     workers: Option<workers::Pool>,
     sockets: Option<socket::Queue>,
@@ -84,7 +87,7 @@ pub struct Page {
 
 enum Task<'a> {
     Script(&'a [u8], Option<usize>),
-    Import(&'a dyn td_js::ModuleLoader, Option<usize>),
+    Graph(&'a session::modules::Graph, Option<usize>, bool),
     Module(&'a dyn td_js::ModuleLoader, usize),
     Dispatch(&'static str, NodeId),
     History(&'static str, &'a str),
@@ -200,7 +203,7 @@ impl Page {
         grants: Grants<'_>,
     ) -> Result<Self, Termination> {
         dom::check(host)?;
-        let mut engine = Engine::new(doc.budget(), options)?;
+        let mut engine = Engine::new(doc.budget(), options, grants.site.map(|l| (l, 0)))?;
         let mut dom = Dom::new(doc, limits)?;
         if host.has_canvas() {
             dom.canvases = Some(dom::canvas::Bitmaps::new(dom.tree.budget())?);
@@ -304,7 +307,7 @@ impl Page {
                     self.engine.run_module(&mut env, loader, entry, fuel)
                 }
                 Task::Script(source, id) => self.engine.run_script_at(&mut env, source, id, fuel),
-                Task::Import(loader, id) => self.engine.run_import(&mut env, loader, id, fuel),
+                Task::Graph(g, id, import) => self.engine.graph(&mut env, g, id, import, fuel),
                 Task::History(name, old) => self.engine.run_callback(
                     &mut env,
                     &self.dispatch,
@@ -368,7 +371,7 @@ impl Page {
                 return Ok(outcome);
             }
             if self.collecting.is_none() {
-                self.prevented = self.engine.result().ok().and_then(|v| v.as_bool()) == Some(true);
+                self.prevented = self.engine.prevented();
                 self.engine.clear_result()?;
                 if self.defer_collection || !env.dom.due() {
                     return Ok(outcome);
@@ -376,6 +379,7 @@ impl Page {
                 // The page's jobs have drained. Preserve its outcome while
                 // the private wrapper pass runs in the same sliced task.
                 self.collecting = Some(outcome);
+                env.dom.sweeping = true;
                 outcome = self.engine.run_callback(
                     &mut env,
                     &self.dispatch,
@@ -386,9 +390,10 @@ impl Page {
                     return Ok(outcome);
                 }
             }
-            if outcome != Outcome::Normal {
+            if outcome != Outcome::Normal || !env.dom.swept {
                 return Err(Fault::Corrupt.into());
             }
+            env.dom.discard_sweep();
             self.collecting.take().ok_or(Fault::Corrupt.into())
         });
         // The task includes its entire microtask checkpoint.

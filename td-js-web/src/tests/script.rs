@@ -700,6 +700,11 @@ fn static_admission_bounds() {
 
 #[test]
 fn dynamic_import_reuses_static_namespace_and_tracks_referrers() {
+    for isolate in [false, true] {
+        check_dynamic_namespace(isolate);
+    }
+}
+fn check_dynamic_namespace(isolate: bool) {
     let mut queue = module_queue(
         r#"<base href=/base/><p id=x></p>
         <script>let output=document.getElementById('x')</script>
@@ -721,6 +726,12 @@ fn dynamic_import_reuses_static_namespace_and_tracks_referrers() {
     let mut source = Modules::default();
     queue.gather_modules(&mut source).unwrap();
     queue.enable_dynamic_import(1);
+    if isolate {
+        queue.isolate(crate::isolate::Link {
+            key: 3,
+            call: super::isolate::relay,
+        });
+    }
     let mut session = start_graph(queue).unwrap();
     assert_timer_text(&mut session, "lm");
     let mut host = Clock::default();
@@ -736,8 +747,32 @@ fn dynamic_import_reuses_static_namespace_and_tracks_referrers() {
     assert!(session.take_import().unwrap().is_none());
     assert_eq!(session.errors(), 0);
     assert_timer_text(&mut session, "lm2");
+    if isolate {
+        super::isolate::release(3);
+    }
 }
 
+#[test]
+fn isolated_oversized_import_rejects_without_a_fetch() {
+    let mut queue = module_queue(
+        r#"<p id=x></p><script>
+      import('/'+'a'.repeat(9000000)).catch(e=>document.getElementById('x').textContent=e.name)
+    </script>"#,
+    );
+    queue.enable_dynamic_import(2);
+    queue.isolate(crate::isolate::Link {
+        key: 4,
+        call: super::isolate::relay,
+    });
+    let mut s = start_graph(queue).unwrap();
+    let mut req = s.take_import().unwrap().unwrap();
+    let mut source = Modules::default();
+    req.gather(&mut source).unwrap();
+    assert!(source.requests.is_empty());
+    s.deliver_import(&mut Clock::default(), req).unwrap();
+    assert_timer_text(&mut s, "TypeError");
+    super::isolate::release(4);
+}
 #[test]
 fn dynamic_import_cancellation_does_not_refund_attempts() {
     let mut queue = module_queue(

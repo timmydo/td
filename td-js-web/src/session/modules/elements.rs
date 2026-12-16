@@ -100,7 +100,10 @@ impl Session {
                     .step(host, Task::Script(body.as_bytes(), Some(id)), SLICE)?,
             )
         } else if let Some(id) = request.target {
-            Some(self.page.run_module(host, graph, id, SLICE)?)
+            Some(
+                self.page
+                    .step(host, Task::Graph(graph, Some(id), false), SLICE)?,
+            )
         } else {
             None
         };

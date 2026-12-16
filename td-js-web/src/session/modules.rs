@@ -10,14 +10,14 @@ use elements::{ElementTask, Pending};
 use td_alloc::BudgetShared;
 use td_js::{Ast, ModuleLoader, ParseErrorKind, ParseOptions, Scratch};
 
-const MAX_UNITS: usize = 1024;
+pub(crate) const MAX_UNITS: usize = 1024;
 const MAX_EXTERNAL: usize = 128;
 const MAX_REQUESTS: usize = 4096;
-const MAX_PER_UNIT: usize = 256;
-const MAX_URL: usize = 2048;
+pub(crate) const MAX_PER_UNIT: usize = 256;
+pub(crate) const MAX_URL: usize = 2048;
 const MAX_BYTES: usize = 4 << 20;
 
-pub(super) struct Graph {
+pub(crate) struct Graph {
     document: BudgetString,
     key: [u64; 2],
     units: BudgetVec<Unit>,
@@ -586,13 +586,36 @@ impl Session {
             self.run_element(host, &mut request, element)
                 .map_err(|t| self.stop(t))?;
         } else {
-            let out = self
-                .page
-                .step(host, Task::Import(&request.graph, request.target), SLICE)?;
+            let out = self.page.step(
+                host,
+                Task::Graph(&request.graph, request.target, true),
+                SLICE,
+            )?;
             self.finish(host, out)?;
         }
         self.page.dom.dynamic_import = request.graph.dynamic();
         self.graph = Some(request.graph);
         Ok(true)
+    }
+}
+
+impl Graph {
+    pub(crate) fn transfer(&self, out: &mut BudgetVec<u8>) -> Result<(), Termination> {
+        use crate::isolate::{put, string, units, word};
+        put(out, &[self.shared as u8])?;
+        word(out, self.units.len())?;
+        for (i, unit) in self.units.iter().enumerate() {
+            string(out, self.url(i).ok_or(Fault::Corrupt)?.as_bytes())?;
+            put(out, &[(!unit.failed) as u8])?;
+            if !unit.failed {
+                string(out, unit.body.as_bytes())?;
+            }
+            word(out, unit.edges.len())?;
+            for edge in unit.edges.iter() {
+                units(out, td_js::StrView::Utf16(&edge.name))?;
+                word(out, edge.target)?;
+            }
+        }
+        Ok(())
     }
 }

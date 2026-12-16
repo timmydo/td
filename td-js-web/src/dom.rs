@@ -23,6 +23,8 @@ pub(super) struct Dom {
     geometry: crate::Geometry,
     collect_at: usize,
     collect_bytes: usize,
+    pub(crate) sweeping: bool,
+    pub(crate) swept: bool,
     sweep: Option<sweep::Sweep>,
     ids: BudgetVec<Option<NodeId>>,
     scratch: BudgetString,
@@ -160,6 +162,8 @@ impl Dom {
             geometry: crate::Geometry::default(),
             collect_at: sweep::threshold(&tree),
             collect_bytes: sweep::byte_threshold(&tree, &controls, 0),
+            sweeping: false,
+            swept: false,
             sweep: None,
             tree,
             controls,
@@ -591,6 +595,9 @@ impl Host for Environment<'_> {
         dom.trim();
         let op = call.text(0)?;
         let is = |name: &[u8]| op.same(StrView::Latin1(name));
+        if dom.swept || dom.sweeping != is(b"sweep") {
+            return Err(Termination::Fault(Fault::Corrupt).into());
+        }
         if is(b"hasWorkers") {
             return Ok(Reply::Bool(dom.workers.is_some()));
         }

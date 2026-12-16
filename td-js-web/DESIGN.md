@@ -5,6 +5,41 @@ This crate implements the first page bindings of td-js/DESIGN.md,
 on the caller's content thread. It has no system, network, profile
 or window access.
 
+## Isolated realms
+
+Prepared::isolate routes the entire execution of a prepared document
+to its site. The caller supplies a fresh document key and a synchronous
+transport valid only for that document on the rendering lane. Site code
+never falls back to a local engine. Embedders without a route keep
+in-process execution.
+
+The browser owns the DOM, scheduling, storage, geometry, timers,
+resource policy, URL resolution and request tickets. Site children own
+all script heaps, including platform setup and dedicated workers. No
+site callback selects the host document or a grant. Each call borrows
+only the environment for the current task. Requests and results cross
+through the [binding protocol](../td-js/BINDING.md). Data brands and
+the weak-key collection step stay with the heap. The host grants wrapper
+collection only during its own sweep callback and requires the pass
+to finish before resuming unrelated bindings. A host termination
+ends service even when the child reports success. Overlong import
+specifiers travel as empty strings, which the loader also rejects.
+
+One site child holds at most 160 realms with an aggregate caller budget.
+A document has one 32 MiB page realm and up to four 8 MiB worker
+realms numbered in creation order. The child discards its realms
+together on document release. Workers cannot inherit the page binding.
+The caller supplies independent randomness and clocks inside the child.
+String compilation stays off. The normal VM slice and job rules apply.
+
+Each command has one realm index, operation, dynamic-import permission
+and 64-bit fuel count. The parent supplies admitted module graphs with
+their resolved edges. Imports return a referrer and UTF-16 specifier
+for the ordinary host checks. Callback registration keeps a single
+private root per realm. No heap reference crosses the channel. Each
+message fits 16 MiB. The child reports the outcome, cleanup flag and
+boolean result. Failed exchanges terminate the task.
+
 ## Content channel
 
 `content` defines window-owned routing and a bounded protocol for

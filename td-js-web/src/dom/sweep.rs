@@ -163,6 +163,8 @@ impl Sweep {
 
 impl Dom {
     pub(crate) fn discard_sweep(&mut self) {
+        self.sweeping = false;
+        self.swept = false;
         self.sweep = None;
     }
 
@@ -207,6 +209,7 @@ impl Dom {
             self.sweep.as_mut().ok_or(bad)?.keep(id)?;
         } else if op == 3.0 {
             self.sweep.take().ok_or(bad)?.finish(self, host, call)?;
+            self.swept = true;
         } else {
             return Err(bad.into());
         }

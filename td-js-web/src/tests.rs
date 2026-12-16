@@ -1822,3 +1822,5 @@ fn document_titles_distinguish_html_from_svg() {
     "#,
     );
 }
+
+mod isolate;

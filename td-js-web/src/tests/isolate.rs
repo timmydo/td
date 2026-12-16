@@ -1,0 +1,189 @@
+use super::*;
+use crate::isolate::{Child, Link, Peer, Service};
+use std::cell::RefCell;
+use td_alloc::{BudgetVec, Buffer};
+
+struct Window<'a> {
+    buf: BudgetVec<u8>,
+    callback: &'a mut Service<'a>,
+}
+impl Host for Window<'_> {
+    fn allow_compile_strings(&self) -> bool {
+        false
+    }
+    fn print(&mut self, _: StrView<'_>) {}
+    fn now(&mut self) -> u64 {
+        0
+    }
+    fn wall_time_ms(&mut self) -> i64 {
+        0
+    }
+    fn random_u64(&mut self) -> u64 {
+        42
+    }
+    fn deadline(&self) -> Option<u64> {
+        None
+    }
+    fn cancelled(&self) -> bool {
+        false
+    }
+}
+impl Peer for Window<'_> {
+    fn exchange(&mut self, msg: &[u8]) -> Result<&[u8], Termination> {
+        (self.callback)(msg, &mut self.buf).ok_or(Termination::Cancelled)?;
+        Ok(&self.buf)
+    }
+}
+thread_local! {
+    static SITE:RefCell<Child>=RefCell::new(Child::new(&Budget::new(128<<20).unwrap()).unwrap());
+}
+pub(super) fn relay(key: u64, req: &[u8], service: &mut Service<'_>) -> Option<Buffer<u8>> {
+    let b = Budget::new(32 << 20).ok()?;
+    let mut peer = Window {
+        buf: BudgetVec::new(&b).ok()?,
+        callback: service,
+    };
+    let mut answer = BudgetVec::new(&b).ok()?;
+    SITE.with(|site| site.borrow_mut().handle(key, req, &mut peer, &mut answer))
+        .ok()?;
+    Some(answer.freeze())
+}
+
+fn begin(key: u64, body: &str) -> Session {
+    let b = Budget::new(48 << 20).unwrap();
+    let mut host = Clock {
+        canvas: true,
+        ..Clock::default()
+    };
+    let mut prepared = Session::prepare_scripts(body, &b, &mut host, false, "https://a.example/")
+        .unwrap()
+        .unwrap();
+    prepared.isolate(Link { key, call: relay });
+    assert!(prepared
+        .enable_workers(&[WorkerScript {
+            url: "https://a.example/w",
+            source: "onmessage=e=>postMessage(e.data+1)"
+        }])
+        .unwrap());
+    let mut session = prepared.start(options(), &mut host).unwrap();
+    for _ in 0..50 {
+        if !session.worker_pending() {
+            break;
+        }
+        session.run_worker_slice(&mut host).unwrap();
+    }
+    assert!(!session.worker_pending());
+    assert_eq!(session.errors(), 0);
+    session
+}
+fn options() -> EngineOptions {
+    EngineOptions {
+        hash_key: [12, 13],
+        stress: false,
+        verify: false,
+        print: false,
+    }
+}
+
+#[test]
+fn site_slots_cover_workers_callbacks_and_collection() {
+    let mut s = begin(
+        1,
+        r#"<button id=out>wait</button><canvas id=c width=2 height=2></canvas>
+    <script type=module>
+    const el=document.getElementById('out'),w=new Worker('/w');
+    const ctx=document.getElementById('c').getContext('2d');
+    ctx.fillStyle='#123456';ctx.fillRect(0,0,2,2);
+    if(ctx.getImageData(0,0,1,1).data[1]!==52)throw 1;
+    const spare=document.createElement('p');
+    spare.textContent=':alive';
+    for(let i=0;i<128;i++)document.createElement('div');
+    let n=0;
+    for(let i=0;i<100000;i++)n++;
+    w.onmessage=e=>el.textContent=e.data+spare.textContent;
+    w.postMessage(n);
+    el.onclick=e=>{e.preventDefault();el.textContent='clicked'};
+    </script>"#,
+    );
+    let mut other = begin(
+        2,
+        "<p id=out></p><script>document.getElementById('out').textContent='other'</script>",
+    );
+    let memory = Budget::new(8 << 20).unwrap();
+    let doc = s.snapshot(&memory).unwrap();
+    let button = by_id(&doc, "out");
+    assert_eq!(first(&doc, button), "100001:alive");
+    assert!(s.click(&mut Clock::default(), button).unwrap());
+    assert_eq!(first(&s.snapshot(&memory).unwrap(), button), "clicked");
+    SITE.with(|site| site.borrow_mut().release(1));
+    assert!(s.click(&mut Clock::default(), button).is_err());
+    let doc = other.snapshot(&memory).unwrap();
+    assert_eq!(first(&doc, by_id(&doc, "out")), "other");
+    SITE.with(|site| site.borrow_mut().release(2));
+}
+
+#[test]
+fn an_invalid_route_or_result_never_falls_back_to_local_code() {
+    for invalid in [false, true] {
+        let b = Budget::new(16 << 20).unwrap();
+        let mut h = Clock::default();
+        let mut prepared = Session::prepare_classics(
+            "<script>document.title='unsafe'</script>",
+            &b,
+            &mut h,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        prepared.isolate(Link {
+            key: invalid as u64,
+            call: |key, _, _| {
+                if key == 0 {
+                    return None;
+                }
+                Buffer::copy(&Budget::new(2048).ok()?, &[0, 0, 0, 1]).ok()
+            },
+        });
+        assert!(prepared.start(options(), &mut h).is_err());
+    }
+}
+pub(super) fn release(key: u64) {
+    SITE.with(|site| site.borrow_mut().release(key));
+}
+
+#[test]
+fn site_cannot_override_a_host_stop_or_sweep_during_setup() {
+    for (key, stop) in [
+        (0, Termination::Deadline),
+        (1, Termination::Fault(Fault::Corrupt)),
+        (2, Termination::Fault(Fault::Corrupt)),
+    ] {
+        let b = Budget::new(16 << 20).unwrap();
+        let mut h = Clock::default();
+        let mut prepared = Session::prepare_classics("<script>1</script>", &b, &mut h, false)
+            .unwrap()
+            .unwrap();
+        prepared.isolate(Link {
+            key,
+            call: |key, msg, service| {
+                let b = Budget::new(4096).ok()?;
+                let mut out = BudgetVec::new(&b).ok()?;
+                let setup = msg.get(1) == Some(&0);
+                if key == 2 || !setup && key == 1 {
+                    let req = b"B\x01\x02\x02\x05\0\0\0sweep\x01\0\0\0\0\0\0\0\0";
+                    assert_eq!(service(req, &mut out).is_some(), key == 1);
+                    assert!(service(req, &mut out).is_none());
+                }
+                let status: &[u8] = if setup {
+                    &[0, 0, 0]
+                } else if key == 0 {
+                    &[6]
+                } else {
+                    &[1, 0, 0]
+                };
+                Buffer::copy(&b, status).ok()
+            },
+        });
+        assert_eq!(prepared.start(options(), &mut h).err(), Some(stop));
+    }
+}

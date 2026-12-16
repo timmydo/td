@@ -12,7 +12,7 @@ use td_html::{
 };
 use td_js::{EngineOptions, Fault, Outcome, Termination};
 
-mod modules;
+pub(crate) mod modules;
 use modules::Graph;
 pub use modules::ImportRequest;
 
@@ -35,6 +35,7 @@ enum Source {
 
 /// A parsed tree and its fixed list of scripts. No code has run.
 pub struct Prepared {
+    site: Option<crate::isolate::Link>,
     doc: Document,
     limits: ParseLimits,
     sources: BudgetVec<Source>,
@@ -57,6 +58,12 @@ pub struct Prepared {
 }
 
 impl Prepared {
+    /// Route every script and dedicated worker to the same document
+    /// for its entire lifetime. Failure never retries in this process.
+    pub fn isolate(&mut self, link: crate::isolate::Link) {
+        self.site = Some(link);
+    }
+
     /// Allow the WebSocket outbox alongside an explicit Fetch grant.
     /// The host must enforce network and page policy independently.
     pub fn enable_sockets(&mut self) -> Result<bool, Termination> {
@@ -644,6 +651,7 @@ impl Session {
             cursor: 0,
             requested: None,
             external: has_external,
+            site: None,
             document_cookie: false,
         }))
     }
@@ -661,6 +669,7 @@ impl Session {
             loader.set_base(page.base())?;
         }
         let Prepared {
+            site,
             doc,
             limits,
             sources,
@@ -673,7 +682,7 @@ impl Session {
             ..
         } = page;
         if let Some(pool) = &mut workers {
-            pool.configure(options);
+            pool.configure(options, site);
         }
         let fetch = fetch.filter(|_| connect);
         let mut session = Session {
@@ -683,6 +692,7 @@ impl Session {
                 options,
                 host,
                 super::Grants {
+                    site,
                     storage,
                     sockets,
                     workers,
@@ -718,7 +728,10 @@ impl Session {
                 }
                 Source::Module(_, id) => {
                     let loader = graph.as_ref().ok_or(Fault::Corrupt)?;
-                    let out = session.page.run_module(host, loader, id, SLICE)?;
+                    let out =
+                        session
+                            .page
+                            .step(host, Task::Graph(loader, Some(id), false), SLICE)?;
                     session.finish(host, out)?;
                 }
                 Source::Missing(node) | Source::RemoteModule(node) => {
