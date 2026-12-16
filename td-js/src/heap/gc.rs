@@ -272,7 +272,16 @@ impl Heap {
                 }
                 return Ok(());
             }
-            Class::AsyncFromSync { iterator, next } => ([(*iterator).into(), *next], 0),
+            Class::IteratorHelper(helper) => {
+                if let Some(helper) = *helper {
+                    for value in helper.edges() {
+                        self.mark_value(value)?;
+                    }
+                }
+                return Ok(());
+            }
+            Class::IteratorWrapper(super::iterator::Record { iterator, next })
+            | Class::AsyncFromSync { iterator, next } => ([(*iterator).into(), *next], 0),
             Class::Primitive(v) | Class::Iterator { target: v, .. } => ([*v, Value::UNDEFINED], 0),
             Class::Bound { target, this, args } => ([*target, *this], args.len()),
             Class::Closure {

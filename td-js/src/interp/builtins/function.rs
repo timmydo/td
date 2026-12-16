@@ -201,7 +201,12 @@ impl Engine {
     }
 
     /// OrdinaryHasInstance (§7.3.21).
-    fn ordinary_has_instance(&mut self, host: &mut dyn Host, c: Value, v: Value) -> X<bool> {
+    pub(super) fn ordinary_has_instance(
+        &mut self,
+        host: &mut dyn Host,
+        c: Value,
+        v: Value,
+    ) -> X<bool> {
         if !self.callable(c)? {
             return Ok(false);
         }

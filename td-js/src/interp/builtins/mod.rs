@@ -10,6 +10,7 @@ mod dynamic;
 mod error;
 mod function;
 mod iterator;
+mod iterator_helpers;
 mod json;
 mod numeric;
 mod object;

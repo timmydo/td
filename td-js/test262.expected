@@ -291,31 +291,31 @@ test/built-ins/GeneratorPrototype/next PP PP PP PP PP PP PP PP PP PP PP PP PP PP
 test/built-ins/GeneratorPrototype/return PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP
 test/built-ins/GeneratorPrototype/throw PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP
 test/built-ins/Infinity PP PP P P PP PP
-test/built-ins/Iterator FF FF FF FF FF FF FF FF
-test/built-ins/Iterator/concat FF FF FF FF FF FF FF FF UU FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF UU UU UU FF FF
-test/built-ins/Iterator/from FF FF FF HH FF FF FF FF FF FF UU FF FF FF HH FF HH FF FF
-test/built-ins/Iterator/prototype FF
+test/built-ins/Iterator PP PP PP PP PP FF PP PP
+test/built-ins/Iterator/concat FF FF FF FF FF FF FF FF UU FF FF FF FF FF FF FF FF FF FF PP FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF UU UU UU FF FF
+test/built-ins/Iterator/from PP PP PP HH PP PP PP PP PP PP UU PP PP PP HH PP HH PP PP
+test/built-ins/Iterator/prototype PP
 test/built-ins/Iterator/prototype/Symbol.dispose FF FF FF FF FF FF
 test/built-ins/Iterator/prototype/Symbol.iterator PP PP PP PP UU
-test/built-ins/Iterator/prototype/Symbol.toStringTag FF FF
-test/built-ins/Iterator/prototype/chunks FF FF FF FF PP PP FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF
-test/built-ins/Iterator/prototype/constructor FF FF
-test/built-ins/Iterator/prototype/drop FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF
-test/built-ins/Iterator/prototype/every FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF PP FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF
-test/built-ins/Iterator/prototype/filter FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF PP FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF
-test/built-ins/Iterator/prototype/find FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF PP FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF
-test/built-ins/Iterator/prototype/flatMap FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF PP FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF
-test/built-ins/Iterator/prototype/forEach FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF PP FF FF FF FF FF FF FF FF
-test/built-ins/Iterator/prototype/includes FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF UU FF FF FF FF FF FF FF FF
-test/built-ins/Iterator/prototype/join FF FF FF FF FF FF FF FF FF FF FF FF FF UU FF FF FF FF
-test/built-ins/Iterator/prototype/map FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF PP FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF
-test/built-ins/Iterator/prototype/reduce FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF UU FF FF FF FF FF FF FF
-test/built-ins/Iterator/prototype/some FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF PP FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF
-test/built-ins/Iterator/prototype/take FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF
-test/built-ins/Iterator/prototype/toArray FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF
-test/built-ins/Iterator/prototype/windows FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF PP PP PP FF FF FF FF FF FF
-test/built-ins/Iterator/zip FF FF FF FF FF FF FF FF UU UU FF FF FF FF FF FF FF FF FF FF FF FF FF UU UU UU FF FF FF FF FF FF FF FF FF FF FF FF
-test/built-ins/Iterator/zipKeyed FF FF FF FF FF FF FF FF FF FF FF FF FF FF UU UU FF FF FF FF FF FF FF FF FF FF FF FF UU UU UU FF FF FF FF FF FF FF FF FF FF FF FF FF
+test/built-ins/Iterator/prototype/Symbol.toStringTag PP PP
+test/built-ins/Iterator/prototype/chunks FF FF FF FF PP PP FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF PP FF FF FF FF FF FF PP FF FF FF FF FF FF
+test/built-ins/Iterator/prototype/constructor PP PP
+test/built-ins/Iterator/prototype/drop PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP
+test/built-ins/Iterator/prototype/every PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP
+test/built-ins/Iterator/prototype/filter PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP
+test/built-ins/Iterator/prototype/find PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP
+test/built-ins/Iterator/prototype/flatMap PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP
+test/built-ins/Iterator/prototype/forEach PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP
+test/built-ins/Iterator/prototype/includes FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF PP FF FF FF FF PP FF FF FF FF FF FF FF FF FF FF FF FF FF UU FF FF FF FF FF PP PP FF
+test/built-ins/Iterator/prototype/join FF FF FF FF FF FF FF PP FF FF FF FF FF UU FF FF FF FF
+test/built-ins/Iterator/prototype/map PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP
+test/built-ins/Iterator/prototype/reduce PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP UU PP PP PP PP PP PP PP
+test/built-ins/Iterator/prototype/some PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP
+test/built-ins/Iterator/prototype/take PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP
+test/built-ins/Iterator/prototype/toArray PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP
+test/built-ins/Iterator/prototype/windows FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF PP FF FF FF FF FF FF PP FF FF FF FF FF FF PP PP PP FF FF FF FF FF FF
+test/built-ins/Iterator/zip FF FF FF FF FF FF FF FF UU UU PP FF FF FF FF FF FF FF FF FF FF FF PP UU UU UU FF FF FF FF FF FF FF FF FF FF FF FF
+test/built-ins/Iterator/zipKeyed FF FF FF FF FF FF FF FF FF FF FF FF FF FF UU UU FF FF FF FF FF FF FF FF FF FF FF PP UU UU UU FF FF FF FF FF FF FF FF FF FF FF FF FF
 test/built-ins/JSON PP PP PP PP PP PP
 test/built-ins/JSON/isRawJSON FF FF FF FF FF FF
 test/built-ins/JSON/parse PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP FF FF FF FF PP FF FF PP PP FF PP PP FF FF FF FF PP FF FF PP PP PP FF PP PP PP PP PP
@@ -451,7 +451,7 @@ test/built-ins/Object/prototype/hasOwnProperty PP PP PP PP PP PP PP PP PP PP PP 
 test/built-ins/Object/prototype/isPrototypeOf FF PP PP PP PP PP PP PP PP PP
 test/built-ins/Object/prototype/propertyIsEnumerable PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP
 test/built-ins/Object/prototype/toLocaleString PP PP PP PP PP PP PP PP PP PP P P
-test/built-ins/Object/prototype/toString PP PP UU PP FF PP PP PP PP PP UU PP PP PP PP PP PP PP PP PP FF FF FF FF FF FF PP FF FF PP FF PP FF UU PP PP FF PP FF FF FF
+test/built-ins/Object/prototype/toString PP PP UU PP FF PP PP PP PP PP UU PP PP PP PP PP PP PP PP PP FF FF FF FF FF PP PP FF FF PP FF PP FF UU PP PP FF PP PP FF FF
 test/built-ins/Object/prototype/valueOf PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP
 test/built-ins/Object/seal FF PP PP PP PP PP PP PP PP PP PP PP PP PP FF PP PP FF PP PP PP PP PP PP PP PP PP PP PP PP PP FF PP PP FF PP PP PP PP PP PP FF FF PP FF PP PP PP PP FF FF PP PP FF FF PP PP FF FF FF PP PP PP FF FF FF FF PP PP PP PP PP FF PP PP FF FF PP PP PP PP FF FF FF FF PP PP FF FF FF P P FF
 test/built-ins/Object/setPrototypeOf UU PP PP PP PP PP PP PP FF PP PP PP

@@ -471,7 +471,21 @@ impl Heap {
                 self.live_value(*get, "getter", index)?;
                 self.live_value(*set, "setter", index)?;
             }
-            Class::AsyncFromSync { iterator, next } => {
+            Class::IteratorHelper(helper) => {
+                if let Some(helper) = helper {
+                    if helper.inner.is_some()
+                        && (!matches!(helper.transform, super::iterator::Transform::FlatMap(_))
+                            || helper.state == super::iterator::State::Start)
+                    {
+                        return fail("unexpected inner iterator", index);
+                    }
+                    for value in helper.edges() {
+                        self.live_value(value, "iterator helper", index)?;
+                    }
+                }
+            }
+            Class::IteratorWrapper(super::iterator::Record { iterator, next })
+            | Class::AsyncFromSync { iterator, next } => {
                 self.live_value((*iterator).into(), "synchronous iterator", index)?;
                 self.live_value(*next, "synchronous next", index)?;
             }

@@ -748,6 +748,73 @@ impl Engine {
             .define_own(array, iterator, values, Attrs::new(METHOD))?;
         let string = self.intr_obj(I::StringProto)?;
         self.put_native(string, iterator, Native::StringIterator, METHOD)?;
+        self.make_iterator_helpers(proto)
+    }
+
+    fn make_iterator_helpers(&mut self, proto: ObjRef) -> X<()> {
+        let global = self.intr_obj(I::Global)?;
+        let key = self.key(K::Str("Iterator"))?;
+        let ctor = self.put_native(global, key, Native::IteratorCtor, METHOD)?;
+        self.set_intr(I::IteratorCtor, ctor.into())?;
+        let key = PropertyKey::String(self.intr_atom(I::Prototype)?);
+        self.heap
+            .define_own(ctor, key, proto.into(), Attrs::new(0))?;
+        let key = self.key(K::Str("from"))?;
+        self.put_native(ctor, key, Native::IteratorFrom, METHOD)?;
+
+        let key = PropertyKey::String(self.intr_atom(I::Constructor)?);
+        self.put_accessor(
+            proto,
+            key,
+            Some(Native::IteratorGetConstructor),
+            Some(Native::IteratorSetConstructor),
+        )?;
+        for (name, native) in [
+            ("drop", Native::IteratorDrop),
+            ("every", Native::IteratorEvery),
+            ("filter", Native::IteratorFilter),
+            ("find", Native::IteratorFind),
+            ("flatMap", Native::IteratorFlatMap),
+            ("forEach", Native::IteratorForEach),
+            ("map", Native::IteratorMap),
+            ("reduce", Native::IteratorReduce),
+            ("some", Native::IteratorSome),
+            ("take", Native::IteratorTake),
+            ("toArray", Native::IteratorToArray),
+        ] {
+            let key = self.key(K::Str(name))?;
+            self.put_native(proto, key, native, METHOD)?;
+        }
+        let tag = self.key(K::Sym(I::SymToStringTag))?;
+        self.put_accessor(
+            proto,
+            tag,
+            Some(Native::IteratorGetTag),
+            Some(Native::IteratorSetTag),
+        )?;
+        for (slot, next, ret) in [
+            (
+                I::IteratorHelperProto,
+                Native::IteratorHelperNext,
+                Native::IteratorHelperReturn,
+            ),
+            (
+                I::IteratorWrapperProto,
+                Native::IteratorWrapperNext,
+                Native::IteratorWrapperReturn,
+            ),
+        ] {
+            let p = self.heap.alloc_object(Some(proto))?;
+            self.set_intr(slot, p.into())?;
+            let key = PropertyKey::String(self.intr_atom(I::Next)?);
+            self.put_native(p, key, next, METHOD)?;
+            let key = PropertyKey::String(self.intr_atom(I::Return)?);
+            self.put_native(p, key, ret, METHOD)?;
+        }
+        let p = self.intr_obj(I::IteratorHelperProto)?;
+        let name = self.heap.intern_str("Iterator Helper")?;
+        self.heap
+            .define_own(p, tag, name.into(), Attrs::new(Attrs::CONFIGURABLE))?;
         Ok(())
     }
 

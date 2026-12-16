@@ -129,6 +129,11 @@ pub enum Class {
         iterator: ObjRef,
         next: Value,
     },
+    /// Iterator.from wraps iterators outside the intrinsic prototype chain
+    /// (ECMA-262 2025 §27.1.3.2.1).
+    IteratorWrapper(super::iterator::Record),
+    /// Completion releases every edge retained by the helper.
+    IteratorHelper(Option<super::iterator::Helper>),
     /// Iterator closure (§23.1.5.1, §22.1.5). A completed iterator
     /// releases its source by resetting it to undefined.
     Iterator {
@@ -491,7 +496,16 @@ impl Heap {
                 }
             }
             Class::Arguments { env: Some(e), .. } => *first = Edge::Env(*e),
-            Class::AsyncFromSync { iterator, next } => {
+            Class::IteratorHelper(Some(helper)) => {
+                let [source, next, f, inner, inner_next] = helper.edges();
+                *first = Edge::Value(source);
+                *second = Edge::Value(next);
+                *home_pin = Edge::Value(f);
+                *fields_pin = Edge::Value(inner);
+                *key_pin = Edge::Value(inner_next);
+            }
+            Class::IteratorWrapper(super::iterator::Record { iterator, next })
+            | Class::AsyncFromSync { iterator, next } => {
                 *first = Edge::Value((*iterator).into());
                 *second = Edge::Value(*next);
             }

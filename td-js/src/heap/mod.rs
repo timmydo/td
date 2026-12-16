@@ -10,6 +10,7 @@
 
 pub(crate) mod arena;
 mod gc;
+pub(crate) mod iterator;
 pub(crate) mod object;
 pub(crate) mod promise;
 pub(crate) mod string;

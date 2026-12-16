@@ -14,6 +14,7 @@ mod generators;
 mod grammar;
 mod heap;
 mod interp;
+mod iterator_helpers;
 mod mutator;
 mod promises;
 pub(crate) mod run;

@@ -885,6 +885,21 @@ As built:
   `Array.from`, `Object.fromEntries` and `Object.groupBy` cache `next`,
   closing the iterator if processing an item throws. The original
   exception takes precedence over any thrown by `return`.
+- **Iterator** (ECMAScript 2025 §27.1) is an abstract base class. Its
+  prototype's `constructor` and `@@toStringTag` accessors let a derived
+  object shadow the property. `Iterator.from` accepts strings, iterables
+  and direct iterators. It wraps iterators outside this prototype chain,
+  forwarding `next` through the cached method and looking up `return`
+  each time. The lazy helpers `map`, `filter`, `flatMap`, `take` and
+  `drop` keep a traced source record and callback or count. They reject
+  re-entry while stepping and release all records on completion.
+  `flatMap` also traces the current inner record and closes it before
+  the outer on early return. The consumers `every`, `some`, `find`,
+  `forEach`, `reduce` and `toArray` advance directly, closing on early
+  success or failure of a callback. A failed source step propagates
+  without closing. Argument errors close even before reading `next`.
+  Following the pinned suite, `take` and `drop` reject finite limits
+  above 2⁵³ − 1 while accepting positive infinity.
 - **Asynchronous iteration** (§7.4, §27.1.3–4) first tries
   `@@asyncIterator`. If absent or null, an adapter holds the synchronous
   iterator and its cached `next`. Its `next`, `throw` and `return` methods

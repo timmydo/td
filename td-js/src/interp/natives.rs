@@ -60,6 +60,27 @@ natives! {
     AsyncFromSyncNext = "next", 0, false;
     AsyncFromSyncReturn = "return", 0, false;
     AsyncFromSyncThrow = "throw", 0, false;
+    IteratorCtor = "Iterator", 0, true;
+    IteratorFrom = "from", 1, false;
+    IteratorGetConstructor = "get constructor", 0, false;
+    IteratorSetConstructor = "set constructor", 1, false;
+    IteratorGetTag = "get [Symbol.toStringTag]", 0, false;
+    IteratorSetTag = "set [Symbol.toStringTag]", 1, false;
+    IteratorHelperNext = "next", 0, false;
+    IteratorHelperReturn = "return", 0, false;
+    IteratorWrapperNext = "next", 0, false;
+    IteratorWrapperReturn = "return", 0, false;
+    IteratorDrop = "drop", 1, false;
+    IteratorEvery = "every", 1, false;
+    IteratorFilter = "filter", 1, false;
+    IteratorFind = "find", 1, false;
+    IteratorFlatMap = "flatMap", 1, false;
+    IteratorForEach = "forEach", 1, false;
+    IteratorMap = "map", 1, false;
+    IteratorReduce = "reduce", 1, false;
+    IteratorSome = "some", 1, false;
+    IteratorTake = "take", 1, false;
+    IteratorToArray = "toArray", 0, false;
     IteratorIdentity = "[Symbol.iterator]", 0, false;
     ArrayKeys = "keys", 0, false;
     ArrayValues = "values", 0, false;
@@ -339,6 +360,27 @@ impl Engine {
             | N::PromiseThrower
             | N::PromiseOnValue
             | N::PromiseOnReason => self.promise_builtin(host, n, &a),
+            N::IteratorCtor
+            | N::IteratorFrom
+            | N::IteratorGetConstructor
+            | N::IteratorSetConstructor
+            | N::IteratorGetTag
+            | N::IteratorSetTag
+            | N::IteratorHelperNext
+            | N::IteratorHelperReturn
+            | N::IteratorWrapperNext
+            | N::IteratorWrapperReturn
+            | N::IteratorDrop
+            | N::IteratorEvery
+            | N::IteratorFilter
+            | N::IteratorFind
+            | N::IteratorFlatMap
+            | N::IteratorForEach
+            | N::IteratorMap
+            | N::IteratorReduce
+            | N::IteratorSome
+            | N::IteratorTake
+            | N::IteratorToArray => self.iterator_helper_builtin(host, n, &a),
             N::IteratorIdentity | N::AsyncIteratorIdentity => Ok(a.this),
             N::AsyncFromSyncNext | N::AsyncFromSyncReturn | N::AsyncFromSyncThrow => {
                 self.async_from_sync(host, n, &a)
