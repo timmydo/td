@@ -19,29 +19,7 @@ use crate::{allocation, glob};
 /// under any kernel's ARG_MAX.
 const EXEC_BATCH_BYTES: usize = 128 * 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Cmp {
-    Less,
-    Exactly,
-    More,
-}
-
-impl Cmp {
-    fn holds(self, have: u64, want: u64) -> bool {
-        match self {
-            Cmp::Less => have < want,
-            Cmp::Exactly => have == want,
-            Cmp::More => have > want,
-        }
-    }
-}
-
-#[derive(Debug)]
-enum Perm {
-    Exact(u32),
-    All(u32),
-    Any(u32),
-}
+use crate::model_predicate::{self, Cmp, Perm};
 
 #[derive(Debug)]
 enum Node<'a> {
@@ -222,37 +200,16 @@ impl<'a> Parser<'a> {
             }
             "-size" => {
                 let spec = self.operand(tok)?;
-                const UNITS: &[(char, u64)] = &[
-                    ('c', 1),
-                    ('w', 2),
-                    ('b', 512),
-                    ('k', 1024),
-                    ('M', 1024 * 1024),
-                    ('G', 1024 * 1024 * 1024),
-                ];
-                let (num, unit) = UNITS
-                    .iter()
-                    .find_map(|(suffix, unit)| spec.strip_suffix(*suffix).map(|n| (n, *unit)))
-                    .unwrap_or((spec, 512));
+                let (num, unit) = model_predicate::size_unit(spec);
                 let (cmp, n) = numeric(num)?;
                 Node::Size { cmp, n, unit }
             }
             "-perm" => {
                 let spec = self.operand(tok)?;
-                let (kind, digits) = match spec.as_bytes().first() {
-                    Some(b'-') => ('-', spec.get(1..).unwrap_or("")),
-                    Some(b'/') => ('/', spec.get(1..).unwrap_or("")),
-                    _ => ('=', spec),
-                };
-                let mode = u32::from_str_radix(digits, 8)
-                    .ok()
-                    .filter(|m| *m <= 0o7777)
-                    .ok_or_else(|| format!("invalid mode '{spec}' (octal only)"))?;
-                Node::Perm(match kind {
-                    '-' => Perm::All(mode),
-                    '/' => Perm::Any(mode),
-                    _ => Perm::Exact(mode),
-                })
+                Node::Perm(
+                    Perm::parse(spec)
+                        .ok_or_else(|| format!("invalid mode '{spec}' (octal only)"))?,
+                )
             }
             "-links" => {
                 let (cmp, n) = numeric(self.operand(tok)?)?;
@@ -324,20 +281,11 @@ impl<'a> Parser<'a> {
     }
 }
 
-/// `+N`, `-N` or `N`.
 fn numeric(spec: &str) -> Result<(Cmp, u64), String> {
-    let (cmp, digits) = match spec.as_bytes().first() {
-        Some(b'+') => (Cmp::More, spec.get(1..).unwrap_or("")),
-        Some(b'-') => (Cmp::Less, spec.get(1..).unwrap_or("")),
-        _ => (Cmp::Exactly, spec),
-    };
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!("invalid number '{spec}'"));
-    }
-    digits
-        .parse()
-        .map(|n| (cmp, n))
-        .map_err(|e| format!("invalid number '{spec}': {e}"))
+    model_predicate::numeric(spec).map_err(|err| match err {
+        None => format!("invalid number '{spec}'"),
+        Some(e) => format!("invalid number '{spec}': {e}"),
+    })
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -447,13 +395,7 @@ impl Walk<'_> {
                     Ok(d) => i128::try_from(d.as_nanos()).unwrap_or(i128::MAX),
                     Err(err) => -i128::try_from(err.duration().as_nanos()).unwrap_or(i128::MAX),
                 };
-                let unit = 60_000_000_000i128;
-                let n = i128::from(*n);
-                match cmp {
-                    Cmp::Less => age < n * unit,
-                    Cmp::More => age > n * unit,
-                    Cmp::Exactly => age > (n - 1) * unit && age <= n * unit,
-                }
+                cmp.minutes(age, *n)
             }
             Node::Age { cmp, n, unit_secs } => {
                 let m = e.meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
@@ -464,14 +406,7 @@ impl Walk<'_> {
                 let units = e.meta.len().div_ceil(*unit);
                 cmp.holds(units, *n)
             }
-            Node::Perm(p) => {
-                let mode = e.meta.permissions().mode() & 0o7777;
-                match p {
-                    Perm::Exact(m) => mode == *m,
-                    Perm::All(m) => mode & m == *m,
-                    Perm::Any(m) => *m == 0 || mode & m != 0,
-                }
-            }
+            Node::Perm(p) => p.holds(e.meta.permissions().mode()),
             Node::Links(cmp, n) => cmp.holds(e.meta.nlink(), *n),
             Node::Empty => {
                 if e.meta.is_dir() {

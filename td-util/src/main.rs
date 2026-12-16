@@ -67,7 +67,7 @@ mod find;
 mod flock;
 mod free;
 mod gen_init_cpio;
-mod glob;
+use model_glob as glob;
 mod gz;
 #[path = "../../td-inflate/src/gzip.rs"]
 #[allow(dead_code)]
@@ -90,8 +90,12 @@ mod hwcheck;
 mod less;
 #[path = "../../td-util-model/src/model_diff.rs"]
 mod model_diff;
+#[path = "../../td-util-model/src/model_glob.rs"]
+mod model_glob;
 #[path = "../../td-util-model/src/model_memory.rs"]
 mod model_memory;
+#[path = "../../td-util-model/src/model_predicate.rs"]
+mod model_predicate;
 #[path = "../../td-util-model/src/model_process.rs"]
 mod model_process;
 mod od;
@@ -410,6 +414,14 @@ mod confinement {
     /// attribute that reaches each. Nothing else may leave `src/`.
     const ENGINE: &[(&str, &str)] = &[
         (
+            "model_predicate.rs",
+            concat!("#[", "path=\"../../td-util-model/src/model_predicate.rs\"]"),
+        ),
+        (
+            "model_glob.rs",
+            concat!("#[", "path=\"../../td-util-model/src/model_glob.rs\"]"),
+        ),
+        (
             "model_diff.rs",
             concat!("#[", "path=\"../../td-util-model/src/model_diff.rs\"]"),
         ),
@@ -517,8 +529,8 @@ mod confinement {
         }
         assert_eq!(
             declared.len(),
-            29,
-            "expected twenty-nine modules in src/ beside the crate root"
+            28,
+            "expected twenty-eight modules in src/ beside the crate root"
         );
         // ...and nothing scanned is orphaned: a file present but declared by no
         // `mod` line is either dead or reached a way this scan does not model.
@@ -559,7 +571,6 @@ mod confinement {
                 "flock.rs",
                 "free.rs",
                 "gen_init_cpio.rs",
-                "glob.rs",
                 "gz.rs",
                 "hwcheck.rs",
                 "less.rs",

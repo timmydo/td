@@ -87,7 +87,6 @@ const MODULES: &[(&str, &str)] = &[
         "gen_init_cpio",
         include_str!("../../../td-util/src/gen_init_cpio.rs"),
     ),
-    ("glob", include_str!("../../../td-util/src/glob.rs")),
     ("gz", include_str!("../../../td-util/src/gz.rs")),
     ("hwcheck", include_str!("../../../td-util/src/hwcheck.rs")),
     ("less", include_str!("../../../td-util/src/less.rs")),
@@ -113,6 +112,16 @@ const MODULES: &[(&str, &str)] = &[
 // Each with its staged path spelled out: builder/src/affected.rs reads this
 // text for the destination of every `#[path]` include it routes here.
 const ENGINE: &[(&str, &str, &str)] = &[
+    (
+        "model_predicate",
+        "{src}/td-util-model/src/model_predicate.rs",
+        include_str!("../../../td-util-model/src/model_predicate.rs"),
+    ),
+    (
+        "model_glob",
+        "{src}/td-util-model/src/model_glob.rs",
+        include_str!("../../../td-util-model/src/model_glob.rs"),
+    ),
     (
         "model_diff",
         "{src}/td-util-model/src/model_diff.rs",
