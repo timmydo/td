@@ -965,8 +965,8 @@ fold ASCII name case. Reads cover non-namespaced attributes except
 nonces and value on inputs outside the public control set below.
 An overlong name cannot be stored, so reads report absence and
 removal is a no-op. Setting or toggling it throws RangeError.
-Mutations admit id, class, style, title, hidden, lang, dir, role, data-*
-and aria-*. Other mutations throw TypeError. In particular, the
+Mutations admit id, class, style, title, hidden, lang, dir, role, v-cloak,
+data-* and aria-*. Other mutations throw TypeError. In particular, the
 binding keeps input type and autocomplete fixed and cannot set
 handlers or change resource and navigation targets this way.
 Writes and toggles check the DOM Standard's
@@ -1010,8 +1010,13 @@ The proxy rejects an explicit non-configurable definition because
 the live attributes can be removed. The binding uses the same tree
 and mutation limits as classList and id.
 
-Document creates HTML elements and text nodes with createElement and
-createTextNode. Element names follow the DOM Standard's
+The window exposes self and the node interface constructors for
+instance checks, including HTMLElement, HTMLInputElement and the
+inert HTMLIFrameElement. No child browsing context is created.
+Node.ownerDocument and Document.defaultView refer to this realm.
+getRootNode follows the live parent chain. Document creates HTML
+elements, text, comments and fragments with createElement,
+createTextNode, createComment and createDocumentFragment. Element names follow the DOM Standard's
 [valid element local name](https://dom.spec.whatwg.org/#valid-element-local-name)
 check and ASCII lowercasing. There is no custom element registry.
 The SVG subset of createElementNS accepts the SVG namespace URI
@@ -1053,8 +1058,8 @@ changes made while converting the selector to a string.
 
 querySelectorAll returns a static NodeList with read-only indexed
 entries, length, item, forEach, keys, values, entries and iteration.
-It uses ordinary objects with a shared prototype and no global
-constructor. The binding copies the ordered slots to the setup
+Its instances share NodeList.prototype. Direct construction throws.
+The binding copies the ordered slots to the setup
 closure in pairs of nine-bit units, preserving td-html's full
 18-bit slot range. Only that closure unpacks them and retrieves the
 corresponding wrappers.

@@ -28,7 +28,7 @@
         if(!s.input) throw new BadReceiver("Expected an input");
         return s.id;
     }
-    const svgURI="http://www.w3.org/2000/svg";
+    const svgURI="http://www.w3.org/2000/svg", htmlURI="http://www.w3.org/1999/xhtml";
     function wrap(id) {
         if (id === null) return null;
         let node=apply(get,wrappers,[id]);
@@ -39,8 +39,13 @@
             const input=kind===Element && native("isInput",id);
             const canvas=canvasEnabled && type===1 && native("canvas",id,"is");
             let proto=canvas ? CanvasElement.prototype : input ? HTMLInputElement.prototype : kind.prototype;
-            if(type===1 && !canvas && !input && native("namespaceURI",id)===svgURI)
-                proto=native("localName",id)==="svg"?SVGSVGElement.prototype:SVGElement.prototype;
+            if(type===1 && !canvas && !input) {
+                const ns=native("namespaceURI",id);
+                if(ns===svgURI)
+                    proto=native("localName",id)==="svg"?SVGSVGElement.prototype:SVGElement.prototype;
+                else if(ns===htmlURI)
+                    proto=native("localName",id)==="iframe"?HTMLIFrameElement.prototype:HTMLElement.prototype;
+            }
             node=create(proto);
             register(node, id, kind, input);
             apply(put,wrappers,[id,node]);
@@ -491,7 +496,18 @@
     }
     class Node extends EventTarget {
         constructor() {throw new BadReceiver("Illegal constructor");}
+        get ownerDocument() {return nodeId(this)===root?null:document;}
         get nodeType() {return native("kind",nodeId(this));}
+        getRootNode(options=undefined) {
+            let id=nodeId(this), parent;
+            if(options!=null) {
+                if(typeof options!=="object" && typeof options!=="function")
+                    throw new BadReceiver("Expected root options");
+                void options.composed;
+            }
+            while((parent=native("parent",id))!==null) id=parent;
+            return wrap(id);
+        }
         get nodeName() {return native("name",nodeId(this));}
         get nodeValue() {
             const s=nodeState(this);
@@ -1126,7 +1142,9 @@
         define(type.prototype,Symbol.toStringTag,{value:type.name,configurable:true});
         define(window,type.name,{value:type,configurable:true,writable:true});
     }
-    class HTMLInputElement extends Element {
+    class HTMLElement extends Element {}
+    class HTMLIFrameElement extends HTMLElement {}
+    class HTMLInputElement extends HTMLElement {
         get value() {return native("value",inputId(this));}
         set value(value) {edit("setValue",inputId(this),value===null?"":string(value));}
         get checked() {return native("checked",inputId(this));}
@@ -1490,7 +1508,7 @@
                 call(context(this).id,"put",x,y,a.w,a.h,a.bytes);
             }
         }
-        class HTMLCanvasElement extends Element {
+        class HTMLCanvasElement extends HTMLElement {
             constructor(){throw new BadReceiver("Illegal constructor");}
             get width(){return call(canvasId(this),"width");}
             get height(){return call(canvasId(this),"height");}
@@ -1517,7 +1535,16 @@
     }
     let readyState="interactive";
     class Document extends ParentNode {
+        get defaultView() {state(this,Document);return window;}
         get readyState() {state(this,Document);return readyState;}
+        createComment(data) {
+            const id=state(this,Document).id;
+            if(!arguments.length) throw new BadReceiver("Expected comment text");
+            return wrap(native("newComment",id,string(data)));
+        }
+        createDocumentFragment() {
+            return wrap(native("newFragment",state(this,Document).id));
+        }
         constructor() {throw new BadReceiver("Illegal constructor");}
         createElement(name) {
             const id=state(this,Document).id;
@@ -1591,7 +1618,19 @@
             return native("baseURI");
         }});
     }
+    window.self=window;
     window.window=window;
+    for(const type of [Node,Element,HTMLElement,HTMLIFrameElement,HTMLInputElement,
+                       Document,DocumentFragment,CharacterData,Text,Comment,DocumentType,NodeList])
+        define(window,type.name,{value:type,configurable:true,writable:true});
+    for(const target of [Node,Node.prototype]) {
+        constant(target,"ELEMENT_NODE",1);
+        constant(target,"TEXT_NODE",3);
+        constant(target,"COMMENT_NODE",8);
+        constant(target,"DOCUMENT_NODE",9);
+        constant(target,"DOCUMENT_TYPE_NODE",10);
+        constant(target,"DOCUMENT_FRAGMENT_NODE",11);
+    }
     window.document=document;
     Object.setPrototypeOf(window,EventTarget.prototype);
     for(const [name,value] of [["MutationObserver",MutationObserver],["MutationRecord",MutationRecord],["EventTarget",EventTarget],["Event",Event],["CustomEvent",CustomEvent]]) {

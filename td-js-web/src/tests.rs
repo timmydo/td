@@ -1260,6 +1260,34 @@ fn scripted_svg_preserves_namespace_case_and_wrapper_identity() {
 }
 
 #[test]
+fn framework_mount_through_real_node_interfaces() {
+    let mut p = page("<div id=app v-cloak></div>", false);
+    run(
+        &mut p,
+        r#"
+        const app=document.getElementById("app"), fragment=document.createDocumentFragment();
+        const button=document.createElement("button"), mark=document.createComment("end");
+        if(self!==window || app.ownerDocument!==document || document.ownerDocument!==null ||
+           document.defaultView!==window || !(app instanceof HTMLElement) ||
+           !(app instanceof Element) || !(mark instanceof Comment) ||
+           !(document instanceof Document) || !(fragment instanceof DocumentFragment) ||
+           !(document.createElement("input") instanceof HTMLInputElement) ||
+           !(document.createElement("iframe") instanceof HTMLIFrameElement) ||
+           document.createElement("iframe").contentWindow!==undefined)throw 1;
+        button.textContent="rendered";
+        fragment.append(button,mark);
+        if(mark.getRootNode()!==fragment || mark.nodeType!==Node.COMMENT_NODE)throw 2;
+        const options={get composed(){app.insertBefore(fragment,null);return false;}};
+        if(mark.getRootNode(options)!==document || !(document.querySelectorAll("button") instanceof NodeList)) throw 4;
+        try{mark.getRootNode(1);throw 5}catch(e){if(!(e instanceof TypeError))throw e}
+        app.removeAttribute("v-cloak");
+        if(app.firstChild!==button || app.lastChild!==mark || fragment.firstChild!==null ||
+           app.hasAttribute("v-cloak") || mark.getRootNode()!==document)throw 3;
+    "#,
+    );
+}
+
+#[test]
 fn character_data_and_element_names() {
     let mut p = page("<!doctype html><svg></svg>", false);
     run(

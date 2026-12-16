@@ -24,6 +24,8 @@ pub(super) enum Action {
     CreateElement,
     CreateSvg,
     CreateText,
+    CreateComment,
+    CreateFragment,
     Insert,
     Remove,
     Contents(Position),
@@ -60,6 +62,8 @@ impl Action {
             (b"element", CreateElement),
             (b"svgElement", CreateSvg),
             (b"newText", CreateText),
+            (b"newComment", CreateComment),
+            (b"newFragment", CreateFragment),
             (b"insert", Insert),
             (b"remove", Remove),
             (b"prepend", Contents(Position::Start)),
@@ -101,7 +105,7 @@ fn valid_attribute(name: &str) -> bool {
 fn writable(name: &str) -> bool {
     matches!(
         name,
-        "class" | "id" | "title" | "hidden" | "lang" | "dir" | "role" | "style"
+        "class" | "id" | "title" | "hidden" | "lang" | "dir" | "role" | "style" | "v-cloak"
     ) || name.starts_with("data-")
         || name.starts_with("aria-")
 }
@@ -235,6 +239,8 @@ impl Dom {
                 | CreateElement
                 | CreateSvg
                 | CreateText
+                | CreateComment
+                | CreateFragment
                 | Insert
                 | Remove
                 | Contents(_)
@@ -379,11 +385,18 @@ impl Dom {
         fuel: &mut Fuel,
     ) -> Result<Reply<'static>, BindingError> {
         use Action::*;
-        if matches!(action, SetText | CreateElement | CreateSvg | CreateText) {
+        if matches!(
+            action,
+            SetText | CreateElement | CreateSvg | CreateText | CreateComment
+        ) {
             string(host, &mut self.scratch, call.text(2)?)?;
         }
         match action {
-            CreateSvg | CreateElement | CreateText => {
+            CreateFragment => {
+                let fresh = self.tree.create_fragment(fuel).map_err(edit)?;
+                return self.expose(fresh);
+            }
+            CreateSvg | CreateElement | CreateText | CreateComment => {
                 let fresh = if matches!(action, CreateSvg) {
                     let name = self.scratch.as_str();
                     call.charge(name.len() as u32);
@@ -407,6 +420,8 @@ impl Dom {
                     self.scratch.make_ascii_lowercase();
                     self.tree
                         .create_element(self.scratch.as_str(), Namespace::Html, fuel)
+                } else if matches!(action, CreateComment) {
+                    self.tree.create_comment(self.scratch.as_str(), fuel)
                 } else {
                     self.tree.create_text(self.scratch.as_str(), fuel)
                 };
