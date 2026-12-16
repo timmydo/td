@@ -829,6 +829,7 @@ fn control_worker_keeps_bounded_nonblocking_transport_separate_from_consumer_sta
     for pin in [
         "pub use td_encoding::control::worker::CONNECTIONS;",
         "self.session.step(",
+        "Turn::Shutdown => Attempt::Failed",
         "let mut scratch = [0; IO_BYTES];",
         "td_alloc::string_in(&budget, \"td-ui-control\")",
         ".name(name)",
@@ -858,7 +859,7 @@ fn control_worker_keeps_bounded_nonblocking_transport_separate_from_consumer_sta
     for pin in [
         "connections.turn(",
         "park(poll_interval(connections.is_empty()))",
-        "while !stop.load(Ordering::Relaxed)",
+        "while !stop.load(Ordering::Acquire)",
         "for _ in 0..CONNECTIONS",
         "Duration::from_secs(5)",
         "Duration::from_millis(10)",

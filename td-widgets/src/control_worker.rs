@@ -43,21 +43,35 @@ pub fn poll_interval(idle: bool) -> Duration {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Turn {
+    Service,
+    /// Only attempt pending output. Never accept, read or dispatch.
+    Shutdown,
+}
+
 /// Advance every admitted client once per turn. Drop all remaining
 /// connections before returning, including on a fatal listener error.
 pub fn drive<C, E>(
     stop: &AtomicBool,
     scratch: &mut [u8; IO_BYTES],
     mut accept: impl FnMut() -> core::result::Result<Option<C>, E>,
-    mut step: impl FnMut(&mut C, &mut [u8; IO_BYTES]) -> bool,
+    mut step: impl FnMut(&mut C, &mut [u8; IO_BYTES], Turn) -> bool,
     mut park: impl FnMut(Duration),
 ) -> core::result::Result<(), E> {
     let mut connections = Connections::default();
-    while !stop.load(Ordering::Relaxed) {
-        connections.turn(&mut accept, |client| step(client, scratch))?;
+    while !stop.load(Ordering::Acquire) {
+        connections.turn(&mut accept, |client| step(client, scratch, Turn::Service))?;
         park(poll_interval(connections.is_empty()));
     }
-    Ok(())
+    // The reply that closed the window may have woken us for the last time.
+    connections.turn(
+        || Ok(None),
+        |client| {
+            step(client, scratch, Turn::Shutdown);
+            false
+        },
+    )
 }
 
 /// Expired jobs never consume storage, even for invalid payloads.
@@ -123,7 +137,8 @@ mod tests {
             &stop,
             &mut [0; IO_BYTES],
             || Ok::<_, ()>(incoming.next().flatten()),
-            |client, scratch| {
+            |client, scratch, turn| {
+                assert_eq!(turn, Turn::Service);
                 seen.push(*client);
                 let old = scratch[0];
                 scratch[0] = *client;
@@ -142,6 +157,32 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_steps_survivors_once_and_never_accepts_or_parks_again() {
+        let stop = AtomicBool::new(false);
+        let mut accepted = 0;
+        let mut steps = Vec::new();
+        let result = drive(
+            &stop,
+            &mut [0; IO_BYTES],
+            || {
+                assert!(!stop.load(Ordering::Relaxed));
+                accepted += 1;
+                Ok::<_, ()>(Some(accepted))
+            },
+            |client, _, turn| {
+                if turn == Turn::Shutdown {
+                    steps.push(*client);
+                }
+                *client % 2 == 0
+            },
+            |_| assert!(!stop.swap(true, Ordering::Release)),
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(accepted, CONNECTIONS);
+        assert_eq!(steps, [2, 4, 6, 8]);
+    }
+
+    #[test]
     #[allow(clippy::panic)]
     fn fatal_accept_drops_waiting_clients_before_return() {
         let stop = AtomicBool::new(false);
@@ -157,7 +198,7 @@ mod tests {
             &stop,
             &mut [0; IO_BYTES],
             || first.take().map(Some).ok_or("fatal"),
-            |_, _| panic!(),
+            |_, _, _| panic!(),
             |_| panic!(),
         );
         assert_eq!(result, Err("fatal"));

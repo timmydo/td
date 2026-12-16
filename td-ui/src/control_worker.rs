@@ -13,7 +13,9 @@ use std::time::Instant;
 use td_alloc::{Budget, BudgetShared};
 use td_encoding::control::worker::{Attempt, Response, Session, IO_BYTES};
 use td_encoding::control::OwnedFrame;
-use td_widgets::control_worker::{drive, next_live, respond_copy_in, respond_in, Live, DEADLINE};
+use td_widgets::control_worker::{
+    drive, next_live, respond_copy_in, respond_in, Live, Turn, DEADLINE,
+};
 
 pub use td_encoding::control::worker::CONNECTIONS;
 
@@ -142,7 +144,7 @@ impl<R> Worker<R> {
     }
 
     fn shutdown(&mut self) -> io::Result<()> {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         let Some(thread) = self.thread.take() else {
             return Ok(());
         };
@@ -183,6 +185,7 @@ impl Connection {
 
     fn step_with<R: Parse>(
         &mut self,
+        turn: Turn,
         now: Instant,
         scratch: &mut [u8; IO_BYTES],
         requests: &SyncSender<Job<R>>,
@@ -195,7 +198,10 @@ impl Connection {
         let mut writer = &self.stream;
         self.session.step(
             scratch,
-            |buf| attempt(reader.read(buf)),
+            |buf| match turn {
+                Turn::Service => attempt(reader.read(buf)),
+                Turn::Shutdown => Attempt::Failed,
+            },
             provide,
             |request| {
                 let live = self.live.try_clone().ok()?;
@@ -268,8 +274,8 @@ fn run<R: Parse>(
             Err(error) if retry_accept(&error) => Ok(None),
             Err(error) => Err(error),
         },
-        |connection, scratch| {
-            connection.step_with(Instant::now(), scratch, &requests, &mut provide)
+        |connection, scratch, turn| {
+            connection.step_with(turn, Instant::now(), scratch, &requests, &mut provide)
         },
         thread::park_timeout,
     )?;
@@ -332,7 +338,9 @@ mod tests {
             scratch: &mut [u8; IO_BYTES],
             requests: &SyncSender<Job<R>>,
         ) -> bool {
-            self.step_with(now, scratch, requests, &mut |size| Some(vec![0; size]))
+            self.step_with(Turn::Service, now, scratch, requests, &mut |size| {
+                Some(vec![0; size])
+            })
         }
     }
 
@@ -415,6 +423,37 @@ mod tests {
         assert_eq!(output, expected);
         drop(connection);
         // Later input was never dispatched, regardless of unread peer bytes.
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn shutdown_sends_a_queued_reply_without_reading_new_input() {
+        let now = Instant::now();
+        let (reply, mut client) = connection(now);
+        let (unread, mut late) = connection(now);
+        let mut incoming = [reply, unread].into_iter();
+        let stop = AtomicBool::new(false);
+        let (tx, rx) = mpsc::sync_channel::<Job<Toy>>(CONNECTIONS);
+        client.write_all(&frame(b"1\t42\tstate").unwrap()).unwrap();
+        let answer = b"1\t42\tok\tquit";
+        drive(
+            &stop,
+            &mut [0; IO_BYTES],
+            || Ok::<_, ()>(incoming.next()),
+            |client, scratch, turn| {
+                client.step_with(turn, now, scratch, &tx, &mut |size| Some(vec![0; size]))
+            },
+            |_| {
+                let job = rx.try_recv().unwrap();
+                assert!(job.respond(answer).unwrap());
+                late.write_all(&frame(b"1\t43\tstate").unwrap()).unwrap();
+                stop.store(true, Ordering::Release);
+            },
+        )
+        .unwrap();
+        let mut output = Vec::new();
+        client.read_to_end(&mut output).unwrap();
+        assert_eq!(output, frame(answer).unwrap());
         assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
     }
 
@@ -653,7 +692,7 @@ mod tests {
             bytes.resize(size, 0);
             Some(bytes)
         };
-        assert!(connection.step_with(now, &mut [0; IO_BYTES], &tx, &mut provide));
+        assert!(connection.step_with(Turn::Service, now, &mut [0; IO_BYTES], &tx, &mut provide));
         assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
         assert!(!connection.step(now, &mut [0; IO_BYTES], &tx));
         let expected = frame(

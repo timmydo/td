@@ -1495,7 +1495,12 @@ no unbounded worker byte queue. A job's debug output is its request's;
 a consumer whose requests carry text redacts it there.
 
 Explicit `close` and Drop set the stop flag, unpark and join the worker.
-It invalidates all live jobs, closes clients, and uses the socket's
+When the worker observes the stop flag, it makes one last nonblocking
+output attempt per live connection under the same deadline and 16 KiB
+limit. This lets a queued quit reply leave with the window. It accepts
+no more clients, reads no requests and never waits for an answer or a
+writable socket on this turn. Delivery remains best-effort.
+It then invalidates all live jobs, closes clients, and uses the socket's
 checked cleanup. Explicit close reports worker/cleanup failure; Drop is
 best-effort. No detached thread survives a completed join. Interrupted or
 aborted accepts and temporary descriptor/memory/buffer exhaustion retry
