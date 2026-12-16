@@ -68,7 +68,7 @@ fn redirect_json_cookie_and_status() {
 }
 
 #[test]
-fn only_same_origin_public_https_get() {
+fn same_origin_mode_and_preflight_refusals_never_send() {
     let (mut app, table) = start(
         site()
             .page(
@@ -77,11 +77,12 @@ fn only_same_origin_public_https_get() {
                 r#"<p id=x>before</p><script>
           const x=document.getElementById('x');
           const failed=p=>p.then(()=>0,e=>e instanceof TypeError?1:0);
-          Promise.all([failed(fetch('https://example.org:444/api')),
+          const cross='https://example.org:444/api';
+          Promise.all([failed(fetch(cross,{mode:'same-origin'})),
              failed(fetch('http://example.org/api')),
-             failed(fetch('api',{method:'POST',body:'no'})).then(a=>
-                failed(fetch('api',{method:'POST',body:new Blob(['no'])})).then(b=>a+b)),
-             failed(fetch('api'))]).then(a=>x.textContent=a.join(''));
+             failed(fetch(cross,{method:'POST',body:new Blob(['no'],{type:'application/json'})})).then(a=>
+                failed(fetch(cross,{method:'POST',body:new Blob(['no'],{type:'text/plain;name=x'})})).then(b=>a+b)),
+             failed(fetch('api',{mode:'same-origin'}))]).then(a=>x.textContent=a.join(''));
           </script>"#,
             )
             .redirect(API, OTHER)
@@ -377,7 +378,7 @@ fn awaiting_a_fetch_in_an_inline_module_uses_the_page_policy() {
                 "text/html",
                 r#"<p id=x>before</p><script type=module>
             const x=document.getElementById('x');
-            try {await fetch('https://example.org:444/api')}
+            try {await fetch('https://example.org:444/api',{mode:'same-origin'})}
             catch(e){x.textContent=e.name}
             const response=await fetch('api');
             export const seen=await response.text();
@@ -389,4 +390,246 @@ fn awaiting_a_fetch_in_an_inline_module_uses_the_page_policy() {
     );
     wait(&mut app, "TypeError:answer");
     assert_eq!(table.urls(), [DOC, API]);
+}
+
+#[test]
+fn script_post_resends_on_307_then_gets_on_303() {
+    let (mut app, table) = start(
+        site()
+            .page(
+                DOC,
+                "text/html",
+                r#"<p id=x>before</p><script>
+    const payload=new Uint8Array([1,0,255,2]);
+    fetch('api',{method:'post',body:payload.subarray(1,3)}).then(async r=>{
+      document.querySelector('p').textContent=(await r.text())+r.redirected;
+    }).catch(()=>document.querySelector('p').textContent='failed');
+    payload[1]=99;
+    </script>"#,
+            )
+            .reply(
+                API,
+                307,
+                &[("location", ALT), ("set-cookie", "a=1; Secure; Path=/")],
+                b"",
+            )
+            .reply(ALT, 303, &[("location", "/done")], b"")
+            .page("https://example.org/done", "text/plain", "ok"),
+    );
+    wait(&mut app, "oktrue");
+    assert_eq!(
+        table.posts.lock().unwrap().as_slice(),
+        [(API.into(), vec![0, 255]), (ALT.into(), vec![0, 255])]
+    );
+    assert_eq!(table.posted_types.lock().unwrap().as_slice(), ["", ""]);
+    assert_eq!(
+        table.sent(),
+        [
+            (DOC.into(), "".into()),
+            (API.into(), "".into()),
+            (ALT.into(), "a=1".into()),
+            ("https://example.org/done".into(), "a=1".into())
+        ]
+    );
+    for (_, ask) in table.asked.lock().unwrap().iter().skip(1) {
+        assert!(ask.public && ask.deadline.is_some());
+        assert_eq!(ask.limit, (4 << 20) - 2);
+    }
+}
+
+#[test]
+fn cors_even_across_ports_never_sends_or_keeps_cookies() {
+    let (mut app, table) = start(
+        site()
+            .reply(
+                DOC,
+                200,
+                &[
+                    ("content-type", "text/html"),
+                    ("set-cookie", "v=1; Secure; Path=/"),
+                ],
+                br#"<p>before</p><script>
+    fetch("https://example.org:444/api",{method:"POST",body:"abc",credentials:"include"})
+      .then(async r=>{const text=await r.text();return text+' '+await (await fetch("api")).text()})
+      .then(t=>document.querySelector("p").textContent=t);
+    </script>"#,
+            )
+            .reply(
+                OTHER,
+                200,
+                &[
+                    ("access-control-allow-origin", "https://example.org"),
+                    ("set-cookie", "leak=yes; Secure; Path=/"),
+                ],
+                b"ok",
+            )
+            .page(API, "text/plain", "done"),
+    );
+    wait(&mut app, "ok done");
+    assert_eq!(
+        table.sent(),
+        [
+            (DOC.into(), "".into()),
+            (OTHER.into(), "".into()),
+            (API.into(), "v=1".into())
+        ]
+    );
+    assert_eq!(
+        table.origins.lock().unwrap().as_slice(),
+        ["https://example.org"]
+    );
+    assert_eq!(
+        table.posts.lock().unwrap().as_slice(),
+        [(OTHER.into(), b"abc".to_vec())]
+    );
+    assert_eq!(
+        table.posted_types.lock().unwrap().as_slice(),
+        ["text/plain;charset=UTF-8"]
+    );
+}
+
+#[test]
+fn cors_checks_each_response_and_never_recovers_credentials() {
+    let (mut app,table)=start(site().reply(DOC,200,&[("content-type","text/html"),("set-cookie","v=1; Secure; Path=/")],
+    br#"<p>before</p><script>
+    fetch("api").then(async r=>{document.querySelector("p").textContent=(await r.text())+r.redirected});
+    </script>"#)
+        .redirect(API,OTHER)
+        .reply(OTHER,302,&[("access-control-allow-origin","*"),("location",ALT)],b"")
+        .reply(ALT,200,&[("access-control-allow-origin","null")],b"ok"));
+    wait(&mut app, "oktrue");
+    assert_eq!(
+        table.sent(),
+        [
+            (DOC.into(), "".into()),
+            (API.into(), "v=1".into()),
+            (OTHER.into(), "".into()),
+            (ALT.into(), "".into())
+        ]
+    );
+    assert_eq!(
+        table.origins.lock().unwrap().as_slice(),
+        ["https://example.org", "null"]
+    );
+}
+
+#[test]
+fn cors_refuses_missing_mismatched_or_ambiguous_access() {
+    let (mut app, table) = start(
+        site()
+            .page(
+                DOC,
+                "text/html",
+                r#"<p>before</p><script>
+    const foreign="https://example.org:444/";
+    const fails=path=>fetch(foreign+path).then(()=>0,e=>e instanceof TypeError?1:0);
+    Promise.all([fails("api"),fails("wrong"),fails("two"),fails("list")])
+        .then(a=>document.querySelector("p").textContent=a.join(''));
+    </script>"#,
+            )
+            .redirect(OTHER, ALT)
+            .reply(
+                "https://example.org:444/wrong",
+                200,
+                &[("access-control-allow-origin", "https://example.org/")],
+                b"x",
+            )
+            .reply(
+                "https://example.org:444/two",
+                200,
+                &[
+                    ("access-control-allow-origin", "*"),
+                    ("access-control-allow-origin", "*"),
+                ],
+                b"x",
+            )
+            .reply(
+                "https://example.org:444/list",
+                200,
+                &[("access-control-allow-origin", "https://example.org, *")],
+                b"x",
+            )
+            .page(ALT, "text/plain", "wrong"),
+    );
+    wait(&mut app, "1111");
+    assert_eq!(table.sent().len(), 5);
+    assert!(!table.urls().iter().any(|u| u == ALT));
+}
+
+#[test]
+fn csp_forces_same_origin_before_fetch_or_xhr_handoff() {
+    for meta in [false, true] {
+        let js = r#"<p>before</p><script>
+        const target="https://example.org:444/api";
+        let count=0;
+        function denied(){document.querySelector("p").textContent=++count}
+        fetch(target).catch(denied);
+        fetch("api").catch(denied);
+        const xhr=new XMLHttpRequest();
+        xhr.open("POST",target);xhr.onerror=denied;xhr.send("x");
+        </script>"#;
+        let policy = "connect-src 'self'";
+        let table = if meta {
+            let prefix =
+                r#"<meta http-equiv="Content-Security-Policy" content="connect-src 'self'">"#;
+            site().page(DOC, "text/html", &format!("{prefix}{js}"))
+        } else {
+            site().reply(
+                DOC,
+                200,
+                &[
+                    ("content-type", "text/html"),
+                    ("content-security-policy", policy),
+                ],
+                js.as_bytes(),
+            )
+        };
+        let (mut app, table) = start(table.redirect(API, OTHER).reply(
+            OTHER,
+            200,
+            &[("access-control-allow-origin", "*")],
+            b"wrong",
+        ));
+        wait(&mut app, "3");
+        assert_eq!(table.urls(), [DOC, API]);
+    }
+}
+
+#[test]
+fn post_redirects_recheck_mixed_content_preflight_and_error_mode() {
+    let (mut app,table)=start(site().page(DOC,"text/html",r#"<p>before</p><script>
+    const send=(path,mode)=>fetch(path,{method:"POST",redirect:mode,body:path==="/status"?"ok":new Blob(["{}"],{type:"application/json"})})
+        .then(()=>0,e=>e instanceof TypeError?1:0);
+    Promise.all([send("api"),send("/status"),send("/fail","error")])
+        .then(a=>document.querySelector("p").textContent=a.join(''));
+    </script>"#)
+        .reply(API,307,&[("location",OTHER)],b"")
+        .reply(ALT,308,&[("location","http://example.org/insecure")],b"")
+        .reply("https://example.org/fail",302,&[],b"")
+        .page(OTHER,"text/plain","wrong"));
+    wait(&mut app, "111");
+    assert_eq!(table.sent().len(), 4);
+    assert_eq!(
+        table.origins.lock().unwrap().as_slice(),
+        ["https://example.org"; 3]
+    );
+    assert_eq!(
+        table.posted_types.lock().unwrap().as_slice(),
+        [
+            "application/json",
+            "text/plain;charset=UTF-8",
+            "application/json"
+        ]
+    );
+}
+
+#[test]
+fn post_refuses_padded_media_labels_even_before_same_origin_requests() {
+    let (mut app,table)=start(site().page(DOC,"text/html",r#"<p>before</p><script>
+    const send=type=>fetch("api",{method:"POST",body:new Blob(["x"],{type})})
+        .then(()=>0,e=>e instanceof TypeError?1:0);
+    Promise.all([send(" text/plain"),send("text/plain ")]).then(result=>document.querySelector("p").textContent=result.join(''));
+    </script>"#).page(API,"text/plain","wrong"));
+    wait(&mut app, "11");
+    assert_eq!(table.urls(), [DOC]);
 }

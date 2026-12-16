@@ -107,7 +107,7 @@ impl Exchange {
                     limit: MAX_WORKER_SOURCE as u64,
                     deadline: Some(self.deadline),
                 };
-                let (loaded, redirected) = fetch::subresource_get(
+                let (loaded, redirected) = fetch::subresource_request(
                     &screen,
                     fetcher.as_ref(),
                     cookies,
@@ -116,8 +116,7 @@ impl Exchange {
                     url,
                     ask,
                     &|| self.gone(),
-                    Some(doc.origin()),
-                    true,
+                    Some(fetch::RequestPolicy::local(doc.origin(), true)),
                 )
                 .ok()?;
                 if self.gone()
@@ -156,9 +155,11 @@ impl Exchange {
         else {
             return None;
         };
-        if !doc.https || url.origin() != doc.origin() {
+        if !doc.https || !url.https {
             return None;
         }
+        let bound = fetch::RequestPolicy::script(doc.origin(), req)?;
+        let sent = req.body.as_ref().map_or(0, |b| b.as_bytes().len() as u64);
         let budget = req.reference.budget();
         let site = Site::of(&doc, budget).ok()?;
         let screen = Screen::subresource(
@@ -171,10 +172,10 @@ impl Exchange {
         let ask = Ask {
             public: true,
             accept: "*/*",
-            limit: MAX_BODY,
+            limit: MAX_BODY.checked_sub(sent)?,
             deadline: Some(self.deadline),
         };
-        let (loaded, redirected) = fetch::subresource_get(
+        let (loaded, redirected) = fetch::subresource_request(
             &screen,
             fetcher.as_ref(),
             cookies,
@@ -183,11 +184,10 @@ impl Exchange {
             url,
             ask,
             &|| self.gone(),
-            Some(doc.origin()),
-            req.reject_redirects,
+            Some(bound),
         )
         .ok()?;
-        if self.gone() || loaded.reply.body.len() as u64 > MAX_BODY {
+        if self.gone() || loaded.reply.body.len() as u64 > ask.limit {
             return None;
         }
         Some(Response::Fetch(Fetched {
@@ -235,7 +235,7 @@ impl Request {
                     break;
                 }
             } else if let Some(r) = session.take_fetch() {
-                refused = r.method != FetchMethod::Get || r.body.is_some();
+                refused = !matches!(r.method, FetchMethod::Get | FetchMethod::Post);
                 request = Some((r.reference.budget().try_clone().ok()?, Job::Fetch(r)));
                 break;
             }

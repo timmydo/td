@@ -176,7 +176,8 @@ fn echo(reader: &mut impl Read, writer: &mut impl Write, asked: &Asked) -> std::
 }
 
 /// The request's URL and the `name: value` of each header it sent, its
-/// head and body read whole; only GET is served.
+/// head and body read whole. The script submission fixture additionally
+/// requires a public, deadline-bound POST without service redirects.
 fn request_of(reader: &mut impl BufRead) -> Result<(String, Vec<String>), String> {
     let mut line = String::new();
     let mut next = |line: &mut String| -> Result<(), String> {
@@ -191,6 +192,8 @@ fn request_of(reader: &mut impl BufRead) -> Result<(String, Vec<String>), String
         }
     };
     let (mut url, mut get, mut body, mut sent) = (None, false, 0usize, Vec::new());
+    let (mut post, mut public, mut deadline, mut direct, mut bounded) =
+        (false, false, false, false, false);
     loop {
         next(&mut line)?;
         if line.is_empty() {
@@ -198,11 +201,17 @@ fn request_of(reader: &mut impl BufRead) -> Result<(String, Vec<String>), String
         }
         let (key, value) = line.split_once(' ').unwrap_or((line.as_str(), ""));
         match key {
-            "method" => get = value == "GET",
+            "method" => {
+                get = value == "GET";
+                post = value == "POST"
+            }
             "url" => url = Some(value.to_string()),
             "body" => body = value.parse().map_err(|_| format!("body {value:?}"))?,
             "header" => sent.push(value.to_string()),
-            "limit" | "redirects" | "public" | "deadline" => {}
+            "limit" => bounded = value == "4194300",
+            "redirects" => direct = value == "0",
+            "public" => public = true,
+            "deadline" => deadline = matches!(value.parse::<u64>(), Ok(1..=30000)),
             other => return Err(format!("head key {other:?}")),
         }
     }
@@ -210,9 +219,26 @@ fn request_of(reader: &mut impl BufRead) -> Result<(String, Vec<String>), String
     reader
         .read_exact(&mut rest)
         .map_err(|error| format!("body: {error}"))?;
-    if !get {
+    let url = url.ok_or("no url")?;
+    if url == "https://example.org:444/submit" {
+        if !(post
+            && public
+            && direct
+            && bounded
+            && deadline
+            && rest == b"save"
+            && sent.iter().any(|h| h == "origin: https://example.org")
+            && sent
+                .iter()
+                .any(|h| h == "content-type: text/plain;charset=UTF-8")
+            && !sent
+                .iter()
+                .any(|h| h.starts_with("cookie:") || h.starts_with("referer:")))
+        {
+            return Err("unexpected script submission".into());
+        }
+    } else if !get {
         return Err("only GET is served".into());
     }
-    let url = url.ok_or("no url")?;
     Ok((url, sent))
 }

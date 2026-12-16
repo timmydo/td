@@ -24,8 +24,8 @@ td-web shows documents: HTML, plain text and images reached by
 same-origin HTTPS sources, including static and dynamic imports
 and parser-inserted async scripts and dedicated worker sources,
 in this window (§10, "Page scripts"). It also
-grants Web Storage, IndexedDB, a same-origin HTTPS
-subset of Fetch and same-origin secure WebSockets.
+grants Web Storage, IndexedDB, public HTTPS Fetch with
+simple CORS and same-origin secure WebSockets.
 The application entry never passes it. Page scripts and workers run
 in separate site processes through td-js, td's own interpreter
 (td-js/DESIGN.md, "Process model"). The sections below describe ordinary browsing unless
@@ -418,12 +418,12 @@ service (`td-fetch-client`), which holds TLS, name resolution, the
 timeouts and the body ceilings. td-web holds a Unix socket. Secure
 WebSockets for admitted scripts (§10, "Page scripts") require the
 service's `td-websocket 1` protocol. For `http` and `https` td-web
-asks for GET but for a form's POST, its
-body in its form's encoding and its `content-type` that encoding's
-("Form controls"), through the client's `post`, or `post_public`
-for a hop asked `public`. To come: a page's script also asks `HEAD`,
-`PUT`, `DELETE`, `PATCH` and `OPTIONS`, under CORS as td-web enforces
-it (td-js/DESIGN.md, "Fetch").
+asks for GET or POST. Form submissions use the body and content type
+of their form encoding ("Form controls") through the client's `post`,
+or `post_public` for a hop asked `public`. Script POST uses
+`post_public_within` with the remaining exchange deadline. Support for
+`HEAD`, `PUT`, `DELETE`, `PATCH` and `OPTIONS` with CORS preflight
+remains to come (td-js/DESIGN.md, "Fetch").
 
 **Redirects are td-web's.** Every request asks the service to follow
 none (`redirects 0`), and td-web follows a `3xx` with a `location`
@@ -461,8 +461,8 @@ by who chose them:
   (§10, "Page scripts") stays on the HTTPS origin of the final
   document at every hop. It always
   uses `public` reach, even on a local page.
-- A **script's request** uses the same HTTPS origin and `public`
-  restriction at every hop. Only GET is admitted. The broader reach
+- A **script's request** uses HTTPS and `public` reach at every hop.
+  GET and POST can use CORS as described in §10. The broader reach
   below requires service support that is still to come. A
   `fetch` or `XMLHttpRequest` and a navigation a
   script starts are sent `public`, but a page the fetch service reports
@@ -2247,9 +2247,27 @@ use the original fetched document. A local traversal makes no visit.
 Only an admitted HTTPS page whose policy permits same-origin
 connections gets `fetch`. Its references resolve
 against the final document URL, independently of the element base.
-Each GET stays on that scheme, host and port, uses public reach and
-passes the blocking check (§4). Userinfo and unsupported schemes fail.
-Credentials default to same-origin. Omit sends and keeps no cookies.
+Fetch and asynchronous XMLHttpRequest admit GET and POST. Every hop
+requires public HTTPS reach and passes the blocking check (§4).
+Userinfo and unsupported schemes fail. The host supplies Origin on
+POST and cross-origin requests. A UTF-8 text, byte or Blob upload
+of up to 1 MiB reduces the 4 MiB reply limit by its length.
+The browser checks media labels for printable ASCII and refuses
+leading or trailing spaces. A 301, 302 or 303 converts POST to GET
+without a body or media type. A 307 or 308 preserves both.
+
+Same-origin mode and any enforced CSP require the document's exact
+origin at every hop. Otherwise a simple request may cross origins.
+A cross-origin POST must have no media type or exactly text/plain,
+text/plain;charset=UTF-8 or application/x-www-form-urlencoded,
+compared case-insensitively. Requests needing preflight fail before
+transmission. Every cross-origin response, including a redirect,
+must have one Access-Control-Allow-Origin field matching the sent
+origin exactly or a wildcard. After a cross-origin hop the remaining
+requests send Origin null and continue to require a CORS grant.
+Credentials default to same-origin, and include has that same ceiling.
+Omit sends and keeps no cookies. Neither does the first cross-origin
+hop, even on another port, or any hop thereafter.
 The host follows at most five redirects and rejects a redirect with
 multiple locations. In error mode it rejects any redirect status,
 even without a Location (Fetch §4.4). It sends no referrer.

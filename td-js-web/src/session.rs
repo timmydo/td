@@ -706,6 +706,9 @@ impl Session {
             exceptions: 0,
         };
         session.page.dom.strings = strings;
+        if let Some(queue) = &mut session.page.dom.fetch {
+            queue.same_origin_only = page.has_policy;
+        }
         session.page.dom.dynamic_import = graph.as_ref().is_some_and(Graph::dynamic);
         if let Some(loader) = graph.as_ref().filter(|g| g.active()) {
             loader.retain_targets(&mut session.page.dom.pending_scripts)?;

@@ -94,6 +94,8 @@ pub enum FetchReply<'a> {
 
 pub(super) struct Queue {
     pending: BudgetVec<Pending>,
+    // Policies only describe same-origin connect permission.
+    pub(super) same_origin_only: bool,
 }
 
 struct Pending {
@@ -115,6 +117,7 @@ impl Queue {
     pub fn new(budget: &Budget) -> Result<Self, Termination> {
         Ok(Self {
             pending: td_alloc::BudgetVec::with_capacity(budget, SLOTS)?,
+            same_origin_only: false,
         })
     }
 
@@ -195,7 +198,7 @@ impl Queue {
         } else {
             FetchCredentials::Omit
         };
-        let same_origin_only = flags & 2 != 0;
+        let same_origin_only = self.same_origin_only || flags & 2 != 0;
         let reject_redirects = flags & 4 != 0;
         let b = self.pending.budget();
         let reference = text(b, host, call.text(4)?, MAX_URL)?;

@@ -1,5 +1,4 @@
-//! The network, as td-web uses it (DESIGN.md §4): one GET, or a form's
-//! POST, at a time
+//! The network, as td-web uses it (DESIGN.md §4): one GET or POST at a time
 //! through the fetch service, which follows no redirect, and the
 //! redirects td-web follows itself, so it knows the URL a document came
 //! from and keeps a navigation's reach to the local network only on its
@@ -107,6 +106,19 @@ pub trait Fetcher: Send + Sync {
 
     fn socket(&self, _link: &crate::subresource::socket::Connection, _origin: &str) {}
 
+    /// An origin-bearing script hop. Never fall back to an ordinary
+    /// GET or form POST that would omit the Origin header.
+    fn script(
+        &self,
+        _url: &str,
+        _ask: Ask,
+        _cookie: &str,
+        _origin: &str,
+        _post: Option<Body<'_>>,
+    ) -> Result<Reply, String> {
+        Err("script request unavailable".into())
+    }
+
     /// `body` POSTed as `media`, its content type, following no
     /// redirect, as `get` asks.
     fn post(&self, url: &str, ask: Ask, cookie: &str, body: Body<'_>) -> Result<Reply, String> {
@@ -121,9 +133,66 @@ pub type Shared = Arc<dyn Fetcher>;
 /// The fetch service at `$XDG_RUNTIME_DIR/td-fetch/socket`.
 pub struct Service;
 
+fn script_headers<'a>(
+    accept: &'a str,
+    origin: &'a str,
+    media: &'a str,
+    cookie: &'a str,
+) -> ([(&'a str, &'a str); 5], usize) {
+    let content = ("content-type", media);
+    let credentials = ("cookie", cookie);
+    let (fourth, fifth) = if media.is_empty() {
+        (credentials, content)
+    } else {
+        (content, credentials)
+    };
+    (
+        [
+            ("accept", accept),
+            ("user-agent", USER_AGENT),
+            ("origin", origin),
+            fourth,
+            fifth,
+        ],
+        3 + usize::from(!media.is_empty()) + usize::from(!cookie.is_empty()),
+    )
+}
+
 impl Fetcher for Service {
     fn socket(&self, link: &crate::subresource::socket::Connection, origin: &str) {
         link.connect(origin);
+    }
+
+    fn script(
+        &self,
+        url: &str,
+        ask: Ask,
+        cookie: &str,
+        origin: &str,
+        post: Option<Body<'_>>,
+    ) -> Result<Reply, String> {
+        let media = post.map_or("", |p| p.media);
+        let (headers, count) = script_headers(ask.accept, origin, media, cookie);
+        let Some(headers) = headers.get(..count) else {
+            return Err("script request headers".into());
+        };
+        let Some(left) = ask
+            .deadline
+            .and_then(|d| d.checked_duration_since(Instant::now()))
+            .filter(|t| !t.is_zero())
+        else {
+            return Err(LATE.into());
+        };
+        reply_of(match post {
+            Some(body) => td_fetch_client::post_public_within(
+                url,
+                headers,
+                body.bytes,
+                Some(ask.limit),
+                Some(left),
+            ),
+            None => td_fetch_client::get_public_within(url, headers, Some(ask.limit), Some(left)),
+        })
     }
 
     fn get(&self, url: &str, ask: Ask, cookie: &str) -> Result<Reply, String> {
@@ -410,15 +479,95 @@ pub fn subresource_bound(
     stopped: &dyn Fn() -> bool,
     origin: Option<&str>,
 ) -> Result<Loaded, Failure> {
-    subresource_get(
-        screen, fetcher, cookies, site, foreign, url, ask, stopped, origin, false,
+    subresource_request(
+        screen,
+        fetcher,
+        cookies,
+        site,
+        foreign,
+        url,
+        ask,
+        stopped,
+        origin.map(|o| RequestPolicy::local(o, false)),
     )
     .map(|(reply, _)| reply)
 }
 
+#[derive(Clone, Copy)]
+pub struct RequestPolicy<'a> {
+    origin: &'a str,
+    cors: bool,
+    reject_redirects: bool,
+    post: Option<Body<'a>>,
+}
+
+impl<'a> RequestPolicy<'a> {
+    pub fn local(origin: &'a str, reject_redirects: bool) -> Self {
+        Self {
+            origin,
+            cors: false,
+            reject_redirects,
+            post: None,
+        }
+    }
+
+    pub fn script(origin: &'a str, request: &'a td_js_web::FetchRequest) -> Option<Self> {
+        use td_js_web::FetchMethod;
+        let post = match request.method {
+            FetchMethod::Get if request.body.is_none() => None,
+            FetchMethod::Post => {
+                let bytes = request.body.as_ref().map_or(&[][..], |b| b.as_bytes());
+                let media = request
+                    .body
+                    .as_ref()
+                    .and_then(|b| b.content_type())
+                    .unwrap_or("");
+                if bytes.len() > crate::submit::MAX_FORM_BODY
+                    || media.len() > 2048
+                    || !media.bytes().all(|b| (0x20..=0x7e).contains(&b))
+                    || media.trim_matches(' ') != media
+                {
+                    return None;
+                }
+                Some(Body { bytes, media })
+            }
+            _ => return None,
+        };
+        Some(Self {
+            origin,
+            cors: !request.same_origin_only,
+            reject_redirects: request.reject_redirects,
+            post,
+        })
+    }
+
+    fn simple(&self) -> bool {
+        // Only fixed safelisted types. Never synthesize a preflight.
+        self.post.is_none_or(|p| {
+            p.media.is_empty()
+                || p.media.eq_ignore_ascii_case("text/plain")
+                || p.media.eq_ignore_ascii_case("text/plain;charset=UTF-8")
+                || p.media
+                    .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+        })
+    }
+}
+
+fn grants_origin(reply: &Reply, origin: &str) -> bool {
+    let mut fields = reply
+        .headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("access-control-allow-origin"));
+    let Some((_, value)) = fields.next() else {
+        return false;
+    };
+    let value = value.trim_matches([' ', '\t']);
+    fields.next().is_none() && (value == "*" || value == origin)
+}
+
 /// A subresource and whether reaching it followed any redirect.
 #[allow(clippy::too_many_arguments)]
-pub fn subresource_get(
+pub fn subresource_request(
     screen: &Screen<'_>,
     fetcher: &dyn Fetcher,
     cookies: &Cookies,
@@ -427,15 +576,16 @@ pub fn subresource_get(
     url: Url,
     ask: Ask,
     stopped: &dyn Fn() -> bool,
-    origin: Option<&str>,
-    reject_redirects: bool,
+    mut bound: Option<RequestPolicy<'_>>,
 ) -> Result<(Loaded, bool), Failure> {
     let ask = Ask {
         public: true,
         ..ask
     };
     let mut url = url;
-    let mut on_site = !foreign && site.holds(&url);
+    let mut on_site =
+        !foreign && site.holds(&url) && bound.is_none_or(|b| url.origin() == b.origin);
+    let mut crossed = false;
     // Taken only for a request of the page's site; refused past
     // `cookies::FETCHES` at once, no cookie is sent.
     let mut header = on_site.then(|| cookies.header_buffer().ok()).flatten();
@@ -446,7 +596,8 @@ pub fn subresource_get(
         if late || stopped() {
             return Err(Failure::Stopped);
         }
-        if origin.is_some_and(|expected| url.origin() != expected) {
+        let cross = crossed || bound.is_some_and(|b| url.origin() != b.origin);
+        if cross && bound.is_none_or(|b| !b.cors || !b.simple()) {
             return Err(Failure::Redirect);
         }
         if site.https() && !url.https {
@@ -455,7 +606,7 @@ pub fn subresource_get(
         if screen.blocks(&url).is_some() {
             return Err(Failure::Blocked);
         }
-        on_site = on_site && site.holds(&url);
+        on_site = on_site && !cross && site.holds(&url);
         let cookie = match header.as_mut().filter(|_| on_site) {
             Some(out) => {
                 cookies.header(&url, Context::SameSite, out);
@@ -463,17 +614,27 @@ pub fn subresource_get(
             }
             None => "",
         };
-        if origin.is_some() && stopped() {
+        if bound.is_some() && stopped() {
             return Err(Failure::Stopped);
         }
-        let reply = fetcher
-            .get(&url.text(), ask, cookie)
-            .map_err(|_| Failure::Fetch)?;
-        if origin.is_some() && (stopped() || ask.deadline.is_some_and(|end| Instant::now() >= end))
-        {
+        let origin = if crossed {
+            "null"
+        } else {
+            bound.map_or("", |b| b.origin)
+        };
+        let reply = if let Some(b) = bound.filter(|b| cross || b.post.is_some()) {
+            fetcher.script(&url.text(), ask, cookie, origin, b.post)
+        } else {
+            fetcher.get(&url.text(), ask, cookie)
+        }
+        .map_err(|_| Failure::Fetch)?;
+        if bound.is_some() && (stopped() || ask.deadline.is_some_and(|end| Instant::now() >= end)) {
             return Err(Failure::Stopped);
         }
-        if origin.is_some()
+        if cross && !grants_origin(&reply, origin) {
+            return Err(Failure::Fetch);
+        }
+        if bound.is_some()
             && REDIRECTS.contains(&reply.status)
             && reply
                 .headers
@@ -489,7 +650,7 @@ pub fn subresource_get(
         }
         // Fetch §4.4 checks error mode by status. Only follow mode
         // reaches the missing-Location rule of HTTP-redirect fetch.
-        if reject_redirects && REDIRECTS.contains(&reply.status) {
+        if bound.is_some_and(|b| b.reject_redirects) && REDIRECTS.contains(&reply.status) {
             return Err(Failure::Redirect);
         }
         let location = match reply.header("location") {
@@ -508,6 +669,12 @@ pub fn subresource_get(
                 ))
             }
         };
+        crossed = cross;
+        if let Some(b) = &mut bound {
+            if matches!(reply.status, 301..=303) {
+                b.post = None
+            }
+        }
         url = match td_url::resolve(&url, location) {
             Ok(Reference::Fetch { url, .. }) => url,
             Ok(Reference::Other { .. }) | Err(_) => return Err(Failure::Redirect),
@@ -535,8 +702,32 @@ pub mod tests {
         pub posts: Mutex<Vec<(String, Vec<u8>)>>,
         /// Each POST's content type, in order.
         pub posted_types: Mutex<Vec<String>>,
+        pub origins: Mutex<Vec<String>>,
     }
 
+    #[test]
+    fn origin_bearing_get_and_post_send_only_present_fields() {
+        for media in ["", "text/plain"] {
+            for cookie in ["", "x=y"] {
+                let (all, n) = script_headers("*/*", "https://example.org", media, cookie);
+                let headers = &all[..n];
+                assert_eq!(
+                    &headers[..3],
+                    &[
+                        ("accept", "*/*"),
+                        ("user-agent", USER_AGENT),
+                        ("origin", "https://example.org")
+                    ]
+                );
+                assert_eq!(
+                    headers.contains(&("content-type", media)),
+                    !media.is_empty()
+                );
+                assert_eq!(headers.contains(&("cookie", cookie)), !cookie.is_empty());
+                assert!(headers.iter().all(|(_, v)| !v.is_empty()));
+            }
+        }
+    }
     /// Runs one fetch and observes its thread. The last sender drops when
     /// the detached worker releases the fetcher after posting its answer.
     pub fn observe_worker(status: u16, launch: impl FnOnce(&Shared)) -> std::thread::Thread {
@@ -711,6 +902,20 @@ pub mod tests {
     }
 
     impl Fetcher for Table {
+        fn script(
+            &self,
+            url: &str,
+            ask: Ask,
+            cookie: &str,
+            origin: &str,
+            post: Option<Body<'_>>,
+        ) -> Result<Reply, String> {
+            self.origins.lock().unwrap().push(origin.into());
+            match post {
+                Some(body) => self.post(url, ask, cookie, body),
+                None => self.get(url, ask, cookie),
+            }
+        }
         fn get(&self, url: &str, ask: Ask, cookie: &str) -> Result<Reply, String> {
             self.asked.lock().unwrap().push((url.into(), ask));
             self.cookies

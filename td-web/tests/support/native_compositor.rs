@@ -893,3 +893,37 @@ fn site_eviction_reloads_only_the_lost_tab_and_private_state_is_separate() {
     assert!(web.finish(), "td-web did not close well");
     compositor.stop();
 }
+
+#[test]
+#[ignore = "ready supplies the disposable native compositor"]
+fn a_public_script_post_uses_cors_without_cookies() {
+    use td_fs::TempDir;
+    const HOME: &str = "https://example.org/editor";
+    const SAVE: &str = "https://example.org:444/submit";
+    const PAGE: &[u8] = br#"<title>Draft</title><p>Editor</p>
+    <script>
+    fetch("https://example.org:444/submit",{method:"POST",credentials:"include",body:"save"})
+      .then(r=>r.text()).then(text=>document.title=text).catch(()=>document.title="Failed");
+    </script>"#;
+    let server = TempDir::new_in(Path::new("/dev/shm"), "td-post-seat").unwrap();
+    let mut compositor = Compositor::start(server.path(), Controls::default());
+    let runtime = TempDir::new_in(Path::new("/dev/shm"), "td-post").unwrap();
+    let service = MockFetch::start_with(
+        runtime.path(),
+        vec![
+            (HOME, "text/html", PAGE.to_vec()),
+            (SAVE, "text/plain", b"Saved".to_vec()),
+        ],
+        vec![
+            (HOME, "set-cookie: private=1; Path=/; Secure"),
+            (SAVE, "access-control-allow-origin: https://example.org"),
+        ],
+    );
+    let web = Web::launch(runtime.path(), &compositor.display(), HOME, true);
+    web.placement(&compositor);
+    web.until(&[("loading", "none"), ("title", "Saved - td-web")]);
+    assert_eq!(service.asked(), [HOME, SAVE]);
+    web.request(&["action", "close"]);
+    assert!(web.finish(), "td-web did not close well");
+    compositor.stop();
+}

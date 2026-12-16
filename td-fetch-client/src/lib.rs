@@ -309,6 +309,17 @@ pub fn post_public(
     body: &[u8],
     limit: Option<u64>,
 ) -> Result<Response, Error> {
+    post_public_within(url, headers, body, limit, None)
+}
+
+/// A public POST with the same per-exchange deadline as `get_public_within`.
+pub fn post_public_within(
+    url: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+    limit: Option<u64>,
+    deadline: Option<Duration>,
+) -> Result<Response, Error> {
     let limit = limit.unwrap_or(DEFAULT_LIMIT);
     let (mut reader, written) = send(
         "POST",
@@ -323,7 +334,7 @@ pub fn post_public(
             connect: None,
             stream: false,
             public: true,
-            deadline: None,
+            deadline,
         },
     )?;
     settle(read_reply(&mut reader, limit), written)
