@@ -1918,6 +1918,12 @@ enforcing:
   that does not load, its text in the next source, so script measures
   no glyph of a font its origin withheld.
 
+td-js-web's opt-in fetch queue implements the asynchronous handoff
+and response task (td-js-web/DESIGN.md, "Asynchronous Fetch"). The
+host applies policy, deadlines and the shared slot limits. The
+current td-web host grants no fetch queue. The bridge subtracts the
+request upload from the maximum reply size.
+
 ### Timing
 
 `Date.now` and `performance.now` are coarsened to 1 ms. There is no

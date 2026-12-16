@@ -71,8 +71,53 @@ impl Session {
         host: &mut dyn Host,
     ) -> Result<Option<Self>, Termination> {
         Self::prepare(markup, script, host)?
-            .map(|page| Self::start(page, options, host, false))
+            .map(|page| Self::start(page, options, host, false, None))
             .transpose()
+    }
+
+    /// Explicitly grant a queue. Only a host enforcing the Fetch policy
+    /// in td-js/DESIGN.md may translate its requests to network traffic.
+    pub fn load_with_fetch(
+        markup: &str,
+        script: &Budget,
+        options: EngineOptions,
+        host: &mut dyn Host,
+        queue: &Budget,
+    ) -> Result<Option<Self>, Termination> {
+        Self::prepare(markup, script, host)?
+            .map(|page| Self::start(page, options, host, false, Some(queue)))
+            .transpose()
+    }
+
+    /// Take one untrusted request. Resolve the reference against this
+    /// page's URL, then apply policy to each hop before sending anything.
+    pub fn take_fetch(&mut self) -> Option<super::FetchRequest> {
+        self.page.dom.fetch.as_mut()?.take()
+    }
+
+    /// Run one completion task. An unknown, aborted or already answered
+    /// ticket is ignored. The caller supplies only policy-filtered replies.
+    pub fn deliver_reply(
+        &mut self,
+        host: &mut dyn Host,
+        ticket: &super::FetchTicket,
+        reply: super::FetchReply<'_>,
+    ) -> Result<bool, Termination> {
+        if let Some(t) = self.page.stopped {
+            return Err(t);
+        }
+        let Some(args) = self
+            .page
+            .dom
+            .fetch
+            .as_mut()
+            .and_then(|q| q.answer(ticket, reply))
+        else {
+            return Ok(false);
+        };
+        let out = self.page.step(host, Task::Reply(&args), SLICE)?;
+        self.dispatched(host, out)?;
+        Ok(true)
     }
 
     pub(super) fn prepare(
@@ -131,6 +176,7 @@ impl Session {
         options: EngineOptions,
         host: &mut dyn Host,
         storage: bool,
+        fetch: Option<&Budget>,
     ) -> Result<Self, Termination> {
         let Prepared {
             doc,
@@ -138,7 +184,7 @@ impl Session {
             sources,
         } = page;
         let mut session = Session {
-            page: Page::new_inner(doc, limits, options, host, storage)?,
+            page: Page::new_inner(doc, limits, options, host, storage, fetch)?,
             exceptions: 0,
         };
         for src in sources.iter() {
@@ -156,6 +202,7 @@ impl Session {
     }
 
     pub(super) fn stop(&mut self, reason: Termination) -> Termination {
+        self.page.dom.fetch = None;
         *self.page.stopped.get_or_insert(reason)
     }
 

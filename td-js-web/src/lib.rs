@@ -4,6 +4,8 @@
 #![forbid(unsafe_code)]
 
 mod dom;
+mod fetch;
+pub use fetch::{FetchCredentials, FetchMethod, FetchReply, FetchRequest, FetchTicket};
 mod session;
 mod storage;
 pub use session::Session;
@@ -20,6 +22,7 @@ use td_js::{Argument, Callback, Engine, EngineOptions, Fault, Host, Outcome, Ter
 pub struct Page {
     engine: Engine,
     dispatch: Callback,
+    reply: Option<Callback>,
     dom: Dom,
     stopped: Option<Termination>,
 }
@@ -28,6 +31,7 @@ enum Task<'a> {
     Script(&'a [u8]),
     Dispatch(&'static str, NodeId),
     Timer,
+    Reply(&'a [Argument<'a>]),
     Resume,
 }
 
@@ -58,7 +62,7 @@ impl Page {
         options: EngineOptions,
         host: &mut dyn Host,
     ) -> Result<Self, Termination> {
-        Self::new_inner(doc, limits, options, host, false)
+        Self::new_inner(doc, limits, options, host, false, None)
     }
 
     fn new_inner(
@@ -67,6 +71,7 @@ impl Page {
         options: EngineOptions,
         host: &mut dyn Host,
         storage: bool,
+        fetch: Option<&Budget>,
     ) -> Result<Self, Termination> {
         dom::check(host)?;
         let mut engine = Engine::new(doc.budget(), options)?;
@@ -79,11 +84,19 @@ impl Page {
         if storage {
             install(&mut engine, &mut env, include_bytes!("storage.js"))?;
         }
+        let reply = if let Some(budget) = fetch {
+            env.dom.fetch = Some(fetch::Queue::new(budget)?);
+            install(&mut engine, &mut env, include_bytes!("fetch.js"))?;
+            Some(engine.retain_callback()?.ok_or(Fault::Corrupt)?)
+        } else {
+            None
+        };
         install(&mut engine, &mut env, SETUP)?;
         let dispatch = engine.retain_callback()?.ok_or(Fault::Corrupt)?;
         Ok(Self {
             engine,
             dispatch,
+            reply,
             dom,
             stopped: None,
         })
@@ -147,6 +160,12 @@ impl Page {
                     &[Argument::Text("timer")],
                     fuel,
                 ),
+                Task::Reply(args) => self.engine.run_callback(
+                    &mut env,
+                    self.reply.as_ref().ok_or(Fault::Corrupt)?,
+                    args,
+                    fuel,
+                ),
                 Task::Resume => self.engine.resume(&mut env, fuel),
             }
         });
@@ -156,6 +175,9 @@ impl Page {
         }
         self.dom.trim();
         self.stopped = result.err();
+        if self.stopped.is_some() {
+            self.dom.fetch = None;
+        }
         result
     }
 

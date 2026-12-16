@@ -61,6 +61,53 @@ the original reaction method and a private fulfilled promise with
 an own undefined constructor to bypass page species hooks. Callback
 errors count with listener errors and leave subsequent tasks runnable.
 
+## Asynchronous Fetch
+
+Only `Session::load_with_fetch` installs `fetch`. It grants a queue
+on a separate caller-supplied budget, with at most four pending
+requests including handed-off requests. The storage and fetch grants
+are separate entry points. There is no socket, network client or
+authority to apply credentials in this crate.
+
+`take_fetch` hands the caller one owned request. Its URL reference
+is untrusted, possibly relative. The host resolves it against the
+document's URL, rejects invalid URLs, userinfo and non-HTTP(S) schemes,
+and enforces td-js/DESIGN.md "Fetch" before every hop. This includes
+CSP and mixed content, CORS, preflight, redirects, network reach,
+cookie restrictions, no referrer, request blocking, the window-wide
+slot limit and the 30-second hop deadline. A same-origin-only request
+must fail on leaving the origin. A request with redirect mode error
+must fail before following any redirect. The host returns network
+error for denial or timeout. This bridge has no browser grant.
+
+Request inputs support a URL string, the seven script methods,
+UTF-8 string uploads as text/plain;charset=UTF-8, credentials capped
+at same-origin, cors or same-origin mode, follow or error redirects
+and AbortSignal. Unsupported methods, request headers and integrity
+options reject. The reference is bounded to 2048 bytes and the upload
+to 1 MiB. A full queue or a refused request allocation rejects too.
+Only uppercase PATCH is supported for that method.
+
+The host checks `ticket.cancelled()` to stop work on abort, page
+termination or session destruction. It returns one policy-filtered
+answer per live ticket via `deliver_reply`. Tickets match by allocation
+identity. Aborted, stale, duplicate and foreign answers cannot settle
+a promise. A completion is its own sliced task and drains microtasks.
+Script abort rejects with the signal reason, host abort with an error
+named AbortError. Abort event listeners remain to come.
+
+The host supplies the final URL (at most 2048 bytes), HTTP status,
+redirect flag and UTF-8 text body. No raw headers cross the boundary.
+A reply and the request's retained upload together have at most 4 MiB.
+A script sees a Response with url, status, ok, redirected, clone,
+bodyUsed, text and json. Clones share the immutable text. A read
+releases that response's reference to the text, including on invalid
+JSON. An HTTP error status resolves normally. Network errors reject
+with TypeError. The host owns decoding and must apply the
+wire and decoded body bounds before delivery. Binary and streaming
+bodies, Request objects and author-constructed Responses remain to
+come.
+
 ## Web Storage
 
 Ordinary pages and sessions have no storage globals. For a storage

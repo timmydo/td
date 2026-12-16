@@ -19,6 +19,7 @@ pub(super) struct Dom {
     timer_origin: Option<u64>,
     pub next_timer: Option<u64>,
     pub timer_level: u32,
+    pub fetch: Option<super::fetch::Queue>,
 }
 
 pub(super) struct Environment<'a> {
@@ -105,6 +106,7 @@ impl Dom {
             timer_origin: None,
             next_timer: None,
             timer_level: 0,
+            fetch: None,
         })
     }
 
@@ -372,6 +374,13 @@ impl Host for Environment<'_> {
         dom.trim();
         let op = call.text(0)?;
         let is = |name: &[u8]| op.same(StrView::Latin1(name));
+        if is(b"fetch") {
+            let queue = dom
+                .fetch
+                .as_mut()
+                .ok_or(BindingError::Type("Fetch unavailable"))?;
+            return queue.call(self.host, call);
+        }
         if is(b"storage") {
             return self.host.binding(call);
         }

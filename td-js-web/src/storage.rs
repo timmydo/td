@@ -225,7 +225,7 @@ impl Origin {
             session: &mut t.session,
             units: &mut self.units,
         };
-        let inner = Session::start(page, options, &mut access, true)?;
+        let inner = Session::start(page, options, &mut access, true, None)?;
         Ok(StoredSession { inner, grant })
     }
 }
