@@ -534,12 +534,12 @@ fn initialize_official_release() -> Result<()> {
     let _lease = enrollment_lease(state)?;
     recovery::finish(state)?;
     if !crate::present(Path::new(RELEASE_POLICY))? {
-        initialize_release(
-            state,
-            OFFICIAL_ENDPOINT,
-            OFFICIAL_ROOT,
-            crate::installed_profile()?,
-        )?;
+        let profile = crate::installed_profile()?;
+        // The forge is a source-only profile. No signed stream exists for it.
+        if profile == "forge-server-x86-64" {
+            return Ok(());
+        }
+        initialize_release(state, OFFICIAL_ENDPOINT, OFFICIAL_ROOT, profile)?;
         eprintln!("td-admin: initialized bundled publisher policy for {OFFICIAL_ENDPOINT}");
     }
     Ok(())

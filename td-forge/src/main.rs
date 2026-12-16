@@ -11,6 +11,7 @@ use td_git::pack::{self, Id};
 use td_git::{request_length, Fetch, Format, Reply, Tip, MAX_PAYLOAD};
 use td_primitives::sha::{sha1, Digest, Sha256};
 
+mod appliance;
 mod html;
 mod repository;
 mod snapshot;
@@ -286,6 +287,18 @@ fn run() -> Result<(), Failure> {
     let (Some(command), Some(path)) = (args.next(), args.next()) else {
         return Err(Failure::Usage);
     };
+    if command == "-c" || command == "appliance" {
+        if args.next().is_some() {
+            return Err(Failure::Usage);
+        }
+        let role = path.to_str().ok_or(Failure::Usage)?;
+        if command == "-c" {
+            appliance::session(role)?
+        } else {
+            appliance::service(role)?
+        }
+        return Ok(());
+    }
     let admission = Alloc::UNLIMITED;
     let out = io::stdout().lock();
     if let Some(op @ ("ssh" | "set-agent" | "agents" | "agent-pushes")) = command.to_str() {

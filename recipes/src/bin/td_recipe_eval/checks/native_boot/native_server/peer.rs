@@ -76,6 +76,15 @@ set -- $(/bin/td-ssh-keygen -l -f /run/server.pub)
 echo "TD-PEER-HOSTKEY $2"
 refused /run/stranger "$account"
 echo TD-PEER-STRANGER-REFUSED
+if [ -f /root/probe ]; then
+    primary() { client -i "$identity" "$account@192.0.2.2" "$@"; }
+    refused "$identity" td-git
+    refused /root/operator "$account"
+    primary 'umask 077 && /bin/cat > operator' < /root/operator
+    primary 'umask 077 && /bin/cat > probe && /bin/chmod 0700 probe' < /root/probe
+    primary './probe' </dev/null
+    echo TD-FORGE-OK
+fi
 if [ -f /root/session-payload ]; then
     session() { client -i "$identity" -l "$account" "$@"; }
     status=$(session 192.0.2.2 '/bin/td-svc status sshd && /bin/cat /var/log/svc/sshd.log >/dev/null')
@@ -175,6 +184,7 @@ pub(super) struct Peer {
     initrd: PathBuf,
     session_marker: Option<&'static str>,
     admin_marker: Option<&'static str>,
+    forge: bool,
 }
 
 pub(in super::super) use super::super::fixture_path as child;
@@ -318,6 +328,7 @@ impl Peer {
             initrd,
             session_marker: None,
             admin_marker: None,
+            forge: false,
         })
     }
 
@@ -374,6 +385,36 @@ impl Peer {
             peer.session_marker = Some("TD-PEER-OPENSSH-REKEY-COPY-OK");
         }
         Ok(peer)
+    }
+
+    pub(super) fn provision_forge(
+        &mut self,
+        runner: &RecipeCheckRunner,
+        root: &Path,
+    ) -> Result<String, String> {
+        let admission = runner.admission;
+        let private = child(admission, root, "operator")?;
+        let keygen = child(admission, &output(runner, "td-ssh")?, "bin/td-ssh-keygen")?;
+        let key = keypair(admission, &keygen, &private)?;
+        let secret = fs::read(private).map_err(|e| error(admission, "read fixture key", e))?;
+        let probe = fs::read(child(
+            admission,
+            &output(runner, "td-forge-test")?,
+            "bin/probe",
+        )?)
+        .map_err(|e| error(admission, "read forge probe", e))?;
+        self.append_archive(
+            admission,
+            &super::super::fixture_archive(
+                admission,
+                &[
+                    file("root/operator", 0o600, &secret),
+                    file("root/probe", 0o400, &probe),
+                ],
+            )?,
+        )?;
+        self.forge = true;
+        Ok(key)
     }
 
     pub(super) fn provision_admin(
@@ -502,6 +543,7 @@ impl Peer {
         vmm: &Path,
         link: UnixDatagram,
         key: &Fingerprint,
+        stable: bool,
     ) -> Result<(), String> {
         let key =
             std::str::from_utf8(key).map_err(|e| error(admission, "server fingerprint", e))?;
@@ -519,6 +561,19 @@ impl Peer {
         let timeout = super::super::boot_timeout();
         let basic = ["TD-PEER-LOGIN-OK", expected, "TD-PEER-STRANGER-REFUSED"];
         let [login, key, refusal] = basic;
+        let stage = if stable {
+            "TD-FORGE-RECOVERED"
+        } else {
+            "TD-FORGE-LANDED"
+        };
+        let forge = [
+            login,
+            key,
+            refusal,
+            stage,
+            "TD-FORGE-CURRENT",
+            "TD-FORGE-OK",
+        ];
         let published = [
             login,
             key,
@@ -532,7 +587,9 @@ impl Peer {
         observe(
             admission,
             &mut serial,
-            if self.admin_marker.is_some() {
+            if self.forge {
+                &forge
+            } else if self.admin_marker.is_some() {
                 &published
             } else if self.session_marker.is_some() {
                 published

@@ -2240,6 +2240,13 @@ mod tests {
         ("server-x86-64", "{root}/real-root/etc/netup"),
         ("server-x86-64", "{root}/real-root/etc/bootsuccess"),
         ("server-x86-64", "{root}/real-root/etc/healthwatch"),
+        ("forge-server-x86-64", "{root}/selector-init"),
+        ("forge-server-x86-64", "{root}/deployment-init"),
+        ("forge-server-x86-64", "{root}/real-root/etc/shutdown"),
+        ("forge-server-x86-64", "{root}/real-root/etc/rootcheck"),
+        ("forge-server-x86-64", "{root}/real-root/etc/netup"),
+        ("forge-server-x86-64", "{root}/real-root/etc/bootsuccess"),
+        ("forge-server-x86-64", "{root}/real-root/etc/healthwatch"),
     ];
 
     /// True if `cmd` appears in `s` as a whole command word. Every
@@ -2849,7 +2856,10 @@ mod tests {
                 let guest = (stem.to_string(), path.clone());
                 let initramfs = matches!(
                     stem,
-                    "system-x86-64" | "system-secret-vm-test" | "server-x86-64"
+                    "system-x86-64"
+                        | "system-secret-vm-test"
+                        | "server-x86-64"
+                        | "forge-server-x86-64"
                 ) && matches!(
                     path.as_str(),
                     "{root}/selector-init" | "{root}/deployment-init"
@@ -2900,6 +2910,7 @@ mod tests {
             ("kexec-spike-x86-64", 1, 1),
             ("system-x86-64", 0, 1),
             ("server-x86-64", 0, 1),
+            ("forge-server-x86-64", 0, 1),
         ] {
             let recipe = recipes
                 .iter()

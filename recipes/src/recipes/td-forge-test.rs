@@ -9,7 +9,14 @@ pub fn recipe() -> Recipe {
     let definition = Recipe::mesboot("td-forge-test", "1.0");
     match plan(&Alloc::UNLIMITED) {
         Ok((steps, checks)) => definition
-            .native_inputs(&["td-forge", "td-db-server"])
+            .build_root()
+            .native_inputs(&[
+                "td-forge",
+                "td-db-server",
+                "rust-toolchain",
+                "td-link",
+                "glibc-x86-64",
+            ])
             .steps(steps)
             .checks(checks),
         // The infallible registry must never accept an incomplete check.
@@ -43,8 +50,40 @@ fn plan(admission: &Alloc) -> Result<(Vec<Step>, Vec<RecipeCheck>), allocation::
         ),
         Step::run("{root}", &[DATABASE, "verify", "--store", "{root}/store"]),
         Step::MkDir {
-            path: "{out}".into(),
+            path: "{out}/bin".into(),
         },
+        Step::MkDir {
+            path: "{src}".into(),
+        },
+        Step::WriteFile {
+            path: "{src}/probe.rs".into(),
+            content: include_str!("../fixtures/forge_probe.rs").into(),
+            exec: false,
+        },
+        crate::shared::target_rustc(
+            "{src}",
+            "{in:rust-toolchain}/bin/rustc",
+            &[
+                "--edition",
+                "2021",
+                "-C",
+                "opt-level=s",
+                "--target",
+                "x86_64-unknown-linux-gnu",
+                "-C",
+                "target-feature=+crt-static",
+                "-C",
+                "relocation-model=static",
+                "-C",
+                "panic=abort",
+                "-o",
+                "{out}/bin/probe",
+                "{src}/probe.rs",
+            ],
+        )
+        .env("SOURCE_DATE_EPOCH", "1"),
+        crate::shared::split_target_debug("{out}"),
+        Step::assert_static(&["{out}/bin/probe"]),
         Step::WriteFile {
             path: "{out}/result".into(),
             content:

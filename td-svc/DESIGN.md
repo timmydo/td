@@ -1746,7 +1746,7 @@ the login tree without touching the boot path at all.
 
 ### Profiles
 
-The system recipe generates the table for one of two profiles. The
+The system recipe generates a desktop or server table. The
 desktop (`system-x86-64`) is everything above. The server
 (`server-x86-64`) runs the same supervisor and boot path, and the same
 inittab but for `run`'s Ctrl-Alt-Del option, which it leaves at the
@@ -1767,6 +1767,15 @@ healthwatch. The desktop's `zram` oneshot, which turns on compressed swap
 in RAM (`unsafe/td-init.md`, `swapon(2)`), is not among them: a server has no
 swap. It shares the kernel, which has zram built in, and `/bin/zram-swap`,
 which nothing there runs, so its `zram0` stays an uninitialized device.
+The optional `forge-server-x86-64` variant adds six daemons after
+sysinit. `forge-db` runs as td-git and checks the admin socket with
+`td-db-server stats`. The queue preparer and two independent publication
+loops require the database. Two receive-pack transports run as the
+service-only td-publish user. All six use leaf shutdown and automatic
+restart. Boot health still depends on the server services, so an
+uninitialized repository or unreachable remote leaves SSH available.
+See [the account and storage contract](../td-forge/DESIGN.md#td-server-profile).
+
 Each shared unit is the desktop's stanza key for key, which a recipe test
 holds, except three. hostname is ordered after
 metadata, which may save the name it applies ("Instance metadata"

@@ -424,7 +424,7 @@ fn main() {
                 die_runner(&error);
             }
         }
-        Some(command @ ("native-remote-desktop" | "native-login-system" | "native-secret" | "native-secret-system" | "native-boot-system" | "native-install-system" | "native-boot-audio-hotplug" | "native-boot-audio" | "native-boot-dmabuf" | "native-boot-live" | "native-admin-update" | "native-deploy-rollback" | "native-boot-kernel" | "native-boot-erofs" | "native-boot-kexec" | "native-boot-server" | "native-install" | "native-install-encrypted" | "native-boot-encrypted" | "native-boot-media" | "native-boot-uefi" | "native-boot-net")) => {
+        Some(command @ ("native-remote-desktop" | "native-login-system" | "native-secret" | "native-secret-system" | "native-boot-system" | "native-install-system" | "native-boot-audio-hotplug" | "native-boot-audio" | "native-boot-dmabuf" | "native-boot-live" | "native-admin-update" | "native-deploy-rollback" | "native-boot-kernel" | "native-boot-erofs" | "native-boot-kexec" | "native-boot-forge" | "native-boot-server" | "native-install" | "native-install-encrypted" | "native-boot-encrypted" | "native-boot-media" | "native-boot-uefi" | "native-boot-net")) => {
             if let Err(e) = check_runner::native_boot_cli(&admission, command, args.get(2..).unwrap_or(&[])) {
                 die_runner(&e);
             }

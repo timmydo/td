@@ -3762,7 +3762,7 @@ td-source-scan/src/lib.rs	allocating-conversion	3
 td-source-scan/src/lib.rs	allocation-macro	2
 td-source-scan/src/lib.rs	unchecked-growth-or-clone	21
 td-ssh-interop/src/main.rs	allocating-constructor	1
-td-ssh-interop/src/main.rs	allocating-conversion	133
+td-ssh-interop/src/main.rs	allocating-conversion	131
 td-ssh-interop/src/main.rs	allocation-macro	100
 td-ssh-interop/src/main.rs	heap-owner	2
 td-ssh-interop/src/main.rs	unchecked-growth-or-clone	31

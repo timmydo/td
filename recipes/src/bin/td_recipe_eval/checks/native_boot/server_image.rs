@@ -29,6 +29,7 @@ use crate::checks::provisioned_account::{check_keys, ProvisionedAccount, KEY_TYP
 use td_engine::{fat, gpt};
 use td_recipe::td_boot_protocol as protocol;
 
+pub(crate) const FORGE: &str = "forge-server-x86-64";
 pub(crate) const STEM: &str = super::server::STEM;
 pub(crate) const DEFAULT_RAW_OUT: &str = "dist/td-server-x86-64.img";
 pub(crate) const DEFAULT_VHD_OUT: &str = "dist/td-server-x86-64.vhd";
@@ -55,16 +56,29 @@ pub(crate) struct ServerImageOptions {
     pub(crate) user: Option<String>,
     /// Public key files; the Ed25519 `~/.ssh/*.pub` when none are given.
     pub(crate) keys: Vec<PathBuf>,
+    pub(crate) forge: Option<PathBuf>,
     pub(crate) admin_key: Option<PathBuf>,
     /// The disk's size; an ISO has none of its own.
     pub(crate) disk_gib: u64,
     pub(crate) format: Format,
 }
 
+impl ServerImageOptions {
+    pub(crate) fn stem(&self) -> &'static str {
+        if self.forge.is_some() {
+            FORGE
+        } else {
+            STEM
+        }
+    }
+}
+
 pub(crate) fn usage() -> String {
     format!(
         "usage: server-image [--out FILE] [--user NAME] [--authorized-keys FILE]... \
-         [--admin-key FILE] [--size GIB] [--vhd | --iso]\n       \
+         [--admin-key FILE] [--forge DIR] [--size GIB] [--vhd | --iso]\n       \
+         --forge DIR             build the persistent forge with operator.pub, primary,\n       \
+         \x20                       backup and known_hosts (see td-forge/OPERATOR.md)\n       \
          --admin-key FILE        enroll one Ed25519 public key on the installed disk\n       \
          --out FILE              where to write the image (default {DEFAULT_RAW_OUT},\n       \
          \x20                       {DEFAULT_VHD_OUT} with --vhd or {DEFAULT_ISO_OUT}\n       \
@@ -82,6 +96,7 @@ pub(crate) fn usage() -> String {
 }
 
 pub(crate) fn parse_args(args: &[String]) -> Result<ServerImageOptions, String> {
+    let mut forge = None;
     let mut out = None;
     let mut user = None;
     let mut admin_key = None;
@@ -121,6 +136,12 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServerImageOptions, String> 
                 }
             }
             "--authorized-keys" => keys.push(PathBuf::from(value("a file")?)),
+            "--forge" => {
+                if forge.is_some() {
+                    return Err(twice());
+                }
+                forge = Some(PathBuf::from(value("a directory")?));
+            }
             "--admin-key" => {
                 if admin_key.is_some() {
                     return Err(twice());
@@ -144,6 +165,9 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServerImageOptions, String> 
         }
     }
     let format = format.unwrap_or(Format::Raw);
+    if forge.is_some() && format == Format::Iso {
+        return Err("--forge requires a persistent disk".into());
+    }
     if format == Format::Iso && disk_gib.is_some() {
         return Err("--size sizes a disk; an ISO is sized by what it carries".into());
     }
@@ -163,6 +187,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServerImageOptions, String> 
         user,
         keys,
         admin_key,
+        forge,
         disk_gib,
         format,
     })
@@ -212,13 +237,23 @@ pub(crate) fn account(options: &ServerImageOptions) -> Result<ProvisionedAccount
         .as_deref()
         .map(read_key_file)
         .transpose()?;
-    ProvisionedAccount::with_admin(
-        STEM,
+    let mut account = ProvisionedAccount::with_admin(
+        options.stem(),
         &name,
         &keys,
         admin.as_deref(),
         options.keys.is_empty(),
-    )
+    )?;
+    if let Some(dir) = &options.forge {
+        let read = |name| read_key_file(&super::fixture_path(&Alloc::UNLIMITED, dir, name)?);
+        account.enroll_forge(
+            &read("operator.pub")?,
+            read("primary")?,
+            read("backup")?,
+            read("known_hosts")?,
+        )?;
+    }
+    Ok(account)
 }
 
 struct DefaultKeys {
@@ -326,11 +361,12 @@ pub(crate) fn run(
     options: &ServerImageOptions,
     account: &ProvisionedAccount,
 ) -> Result<(), String> {
+    let stem = options.stem();
     println!(
-        "   [server-image] building the td server ({STEM}). An unchanged tree is\n            \
+        "   [server-image] building the td server ({stem}). An unchanged tree is\n            \
          reused whole; a cold tree builds every recipe.\n"
     );
-    let inputs = ImageInputs::build(runner)?;
+    let inputs = ImageInputs::build_for(runner, stem)?;
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let scratch = Scratch {
         dir: create_scratch_dir(runner.scratch_dir(), &SEQ)?,
@@ -389,7 +425,10 @@ pub(crate) struct ImageInputs {
 
 impl ImageInputs {
     pub(crate) fn build(runner: &RecipeCheckRunner) -> Result<Self, String> {
-        let (kernel, selector, deployment) = build_system_stem(runner, STEM)?;
+        Self::build_for(runner, STEM)
+    }
+    pub(super) fn build_for(runner: &RecipeCheckRunner, stem: &str) -> Result<Self, String> {
+        let (kernel, selector, deployment) = build_system_stem(runner, stem)?;
         let (mkfs, btrfs) = build_btrfs_tools(runner)?;
         Ok(Self {
             kernel,
@@ -888,6 +927,7 @@ mod tests {
                 out: PathBuf::from(DEFAULT_RAW_OUT),
                 user: None,
                 keys: Vec::new(),
+                forge: None,
                 admin_key: None,
                 disk_gib: DEFAULT_DISK_GIB,
                 format: Format::Raw,
@@ -912,6 +952,7 @@ mod tests {
                 out: PathBuf::from(DEFAULT_VHD_OUT),
                 user: Some("ada".into()),
                 keys: vec![PathBuf::from("a.pub"), PathBuf::from("b.pub")],
+                forge: None,
                 admin_key: Some(PathBuf::from("admin.pub")),
                 disk_gib: 16,
                 format: Format::Vhd,
@@ -921,7 +962,13 @@ mod tests {
             parse_args(&args(&["--iso"])).unwrap().out,
             PathBuf::from(DEFAULT_ISO_OUT)
         );
+        assert_eq!(
+            parse_args(&args(&["--forge", "config"])).unwrap().stem(),
+            FORGE
+        );
         for bad in [
+            vec!["--forge", "dir", "--iso"],
+            vec!["--forge", "a", "--forge", "b"],
             vec!["--out"],
             vec!["--out", "a", "--out", "b"],
             vec!["--user", "a", "--user", "b"],

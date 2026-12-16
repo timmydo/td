@@ -112,6 +112,17 @@ The host checks that both disks retain every byte. Run this case with
 steps run before desktop image warming. To
 run just the native server oracle from a checkout, invoke
 `td-recipe-eval native-boot-server /absolute/path/to/td-vmm`.
+Run the forge variant with `td-recipe-eval native-boot-forge
+/absolute/path/to/td-vmm`. It boots a persistent disk and a private SSH
+peer. The peer transfers a disposable client to the primary account.
+That client imports main, clones and pushes with stock Git, offers two
+outbound slots and verifies the higher priority slot checks the candidate
+bundle. It tests refusal before approval, approval and landing, then
+waits for readback from two real local Git receivers. After a power cut
+it checks the host key, main and both acknowledgements. The small
+fixture exercises the generic check protocol. The td-ready sandbox and
+report checks run in the forge host crate tests.
+
 The `native-deploy-rollback` step boots a private two-deployment desktop
 disk three times with td-vmm. It uses the AT keyboard, captured display
 and ttyS0 to check physical approval and refusal, rollback, hostname

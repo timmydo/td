@@ -1995,6 +1995,49 @@ builder, agent, cloud provider, remote mirror or specific repository is
 required to run the forge. Select optional integrations per repository.
 A deployment must work with every developer workstation powered off.
 
+### td server profile
+
+The optional [persistent disk](OPERATOR.md#build-a-td-forge-disk)
+serves one repository at `td.git`. The general Linux CLI, SSH and
+CGI entry points keep their existing paths and protocols. Only the
+appliance service roles and the SSH login shell use td's fixed paths.
+
+* The root-owned operator key is independent of primary and administrator
+  enrollment. The td-git account (980) has the forge as its login shell.
+  It dispatches the literal per-key role with `-c` and requires a separate
+  SSH original request. Client text never selects a role or executable.
+  The operator can change policy, delegate keys, review, approve and
+  land. Delegated agents require the current store grant on each push.
+  Builders use either the ready protocol or the generic check protocol.
+  A ready retry binds the ticket, job and observed state in the
+  operator-installed role. The connecting worker cannot select them.
+  A reader can fetch main. Every delegated session has one channel.
+* `/var/home/td-git` holds the database, repository and delegated keys.
+  The database uses the packaged schema, a 64 MiB initial store, a
+  256 MiB growth limit and a private run directory at `/run/td-forge`.
+  Database startup refuses to recreate a missing store beneath an
+  existing repository. Preparation and workers read the active policy
+  and use the same committer. They cannot approve. Publication starts
+  only after explicit registration for a completed landing.
+  The watcher waits for its receiver socket and an automatic mirror
+  state. Recovery uses the same fixed transport as registration.
+* Each destination has a dedicated receive-pack service as td-publish
+  (981). This account owns `/var/home/td-publish`, including generated
+  keys and any local bare repositories. Only its transports can read the
+  private keys. The setgid directory `/run/td-publish` admits group
+  td-git to the two sockets. Treat compromise of td-git as authority
+  to write both destinations. Give each key access only to its intended
+  repository. The transport forwards Git protocol bytes to one fixed
+  receiver and frames the response with an explicit successful end.
+  A missing success record fails the attempt. Remote publication uses
+  pinned SSH hosts. Local Git receivers provide a rehearsal on one disk
+  and offer no protection from disk loss.
+* Preserve the provisioned files, both homes and the server host identity
+  together across deployment changes. Keep peer names, configuration and
+  object formats fixed for the lifetime of a mirror binding. Stop writers
+  before replacing the image or restoring state. There is no migration
+  step. Use the existing recovery procedure for a restored database.
+
 ## Repository and transfer contract
 
 A repository fixes its object format at creation. Names resolve to a

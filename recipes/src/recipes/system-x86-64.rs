@@ -855,7 +855,42 @@ const SERVER: SystemDef = SystemDef {
     ..SYSTEM
 };
 
+const FORGE: SystemDef = SystemDef {
+    stem: "forge-server-x86-64",
+    users: &[
+        ROOT_ACCOUNT,
+        ADMIN_ACCOUNT,
+        ADMIN_BUILD_ACCOUNT,
+        PROFILER_ACCOUNT,
+        NETD_ACCOUNT,
+        INSTALLER_ACCOUNT,
+        PRIMARY_ACCOUNT,
+        User {
+            name: "td-git",
+            uid: 980,
+            gid: 980,
+            gecos: "Git Forge",
+            home: "/home/td-git",
+            shell: "/bin/td-forge",
+            ..ADMIN_ACCOUNT
+        },
+        User {
+            name: "td-publish",
+            uid: 981,
+            gid: 981,
+            gecos: "Forge Publisher",
+            home: "/home/td-publish",
+            ..ADMIN_BUILD_ACCOUNT
+        },
+    ],
+    ..SERVER
+};
+
 impl SystemDef {
+    fn forge(&self) -> bool {
+        self.stem == FORGE.stem
+    }
+
     fn desktop(&self) -> bool {
         self.profile == Profile::Desktop
     }
@@ -1482,8 +1517,10 @@ fn build_group(sys: &SystemDef) -> String {
 }
 
 fn gets_generic_persistent_home_setup(user: &User) -> bool {
-    // Root is handled explicitly; supervised service homes are volatile.
-    user.uid != 0 && user.uid != ADMIN_ACCOUNT.uid && !user.service_only
+    // The publisher retains its outgoing keys across deployments.
+    user.uid != 0
+        && user.uid != ADMIN_ACCOUNT.uid
+        && (!user.service_only || user.name == "td-publish")
 }
 
 /// Root's generated record, which the autotest health leg requires whole.
@@ -1515,6 +1552,8 @@ fn netd_credentials() -> String {
 fn password_field(u: &User) -> &'static str {
     if u.uid == ADMIN_ACCOUNT.uid {
         "td-admin-key-only"
+    } else if u.name == "td-git" {
+        "td-git-key-only"
     } else if u.service_only {
         "!td-service"
     } else if u.passwordless {
@@ -1756,6 +1795,28 @@ const SERVER_TD_SVC_UNITS: &[&str] = &[
 fn td_svc_units(sys: &SystemDef) -> &'static [&'static str] {
     match sys.profile {
         Profile::Desktop => TD_SVC_UNITS,
+        Profile::Server if sys.forge() => &[
+            "forge-db",
+            "forge-prepare",
+            "forge-primary",
+            "forge-backup",
+            "receive-primary",
+            "receive-backup",
+            "server-setup",
+            "metadata",
+            "hostname",
+            "profiler",
+            "profiler-evidence",
+            "network",
+            "cloud-metadata",
+            "bootsuccess",
+            "healthwatch",
+            "sshd",
+            "td-admin",
+            "td-firstboot",
+            "rootcheck",
+            "netup",
+        ],
         Profile::Server => SERVER_TD_SVC_UNITS,
     }
 }
@@ -1885,6 +1946,63 @@ fn firefox_input_give_up() -> String {
     format!("{{ /bin/td-util printf \"%s\\n\" {TD_FIREFOX_INPUT_FAILED_MARKER}; exit 1; }}")
 }
 
+const FORGE_UNITS: &str = "
+[forge-db]
+type=daemon
+exec=/bin/td-login exec-as td-git -- /bin/td-forge appliance database
+after=hostname,td-firstboot,rootcheck,netup
+requires=td-firstboot
+ready=/bin/td-login exec-as td-git -- /bin/td-db-server stats --run /run/td-forge
+restart=always
+stop=leaf
+log=/var/log/svc/forge-db.log
+
+[forge-prepare]
+type=daemon
+exec=/bin/td-login exec-as td-git -- /bin/td-forge appliance prepare
+after=hostname,td-firstboot,rootcheck,netup,forge-db
+requires=forge-db
+restart=always
+stop=leaf
+log=/var/log/svc/forge-prepare.log
+
+[forge-primary]
+type=daemon
+exec=/bin/td-login exec-as td-git -- /bin/td-forge appliance watch-primary
+after=hostname,td-firstboot,rootcheck,netup,forge-db
+requires=forge-db
+restart=always
+stop=leaf
+log=/var/log/svc/forge-primary.log
+
+[forge-backup]
+type=daemon
+exec=/bin/td-login exec-as td-git -- /bin/td-forge appliance watch-backup
+after=hostname,td-firstboot,rootcheck,netup,forge-db
+requires=forge-db
+restart=always
+stop=leaf
+log=/var/log/svc/forge-backup.log
+
+[receive-primary]
+type=daemon
+exec=/bin/td-login exec-service-as td-publish -- /bin/td-forge appliance serve-primary
+after=hostname,td-firstboot,rootcheck,netup
+requires=td-firstboot
+restart=always
+stop=leaf
+log=/var/log/svc/receive-primary.log
+
+[receive-backup]
+type=daemon
+exec=/bin/td-login exec-service-as td-publish -- /bin/td-forge appliance serve-backup
+after=hostname,td-firstboot,rootcheck,netup
+requires=td-firstboot
+restart=always
+stop=leaf
+log=/var/log/svc/receive-backup.log
+";
+
 /// `/etc/td-svc.conf` — the boot's ordering contract, as a graph rather than as line
 /// order in the inittab.
 ///
@@ -1923,7 +2041,7 @@ fn firefox_input_give_up() -> String {
 fn build_td_svc_conf(sys: &SystemDef) -> String {
     match sys.profile {
         Profile::Desktop => build_desktop_td_svc_conf(),
-        Profile::Server => build_server_td_svc_conf(),
+        Profile::Server => build_server_td_svc_conf(sys),
     }
 }
 
@@ -1948,7 +2066,8 @@ fn build_td_svc_conf(sys: &SystemDef) -> String {
 /// bootsuccess requires sshd's readiness (its loopback bind) and the
 /// hostname, so a candidate whose only way in does not listen is not marked
 /// healthy.
-fn build_server_td_svc_conf() -> String {
+fn build_server_td_svc_conf(sys: &SystemDef) -> String {
+    let forge = if sys.forge() { FORGE_UNITS } else { "" };
     let sysinit = "hostname,td-firstboot,rootcheck,netup";
     format!(
         "# Generated by the server-x86-64 recipe. Edit build_server_td_svc_conf, not this file.\n\
@@ -2058,7 +2177,7 @@ fn build_server_td_svc_conf() -> String {
          restart=always\n\
          log=/var/log/svc/sshd.log\n\
          console=yes\n\
-         stop=leaf\n",
+         stop=leaf\n{forge}",
         metadata = svc_timeouts::METADATA,
         hostname = svc_timeouts::HOSTNAME,
         firstboot = svc_timeouts::FIRSTBOOT,
@@ -3279,6 +3398,8 @@ const ADMIT_STEP: &str = "/bin/td-boot admit /sysroot/run || :";
 fn sshd_render_step(sys: &SystemDef) -> &'static str {
     if sys.desktop() {
         "/bin/td-firstboot render-primary-sshd /sysroot || exit 1"
+    } else if sys.forge() {
+        "/bin/td-firstboot render-primary-sshd --forge /sysroot || exit 1"
     } else {
         "/bin/td-firstboot render-primary-sshd --provisioned-keys /sysroot || exit 1"
     }
@@ -3444,6 +3565,20 @@ fn build_deployment_init(sys: &SystemDef) -> String {
          /bin/td-util chmod 0755 /sysroot/var/log\n\
          /bin/td-util chmod 0700 /sysroot/var/root\n",
     );
+    if sys.forge()
+        && allocation::push_str_in(
+            &allocation::Alloc::UNLIMITED,
+            &mut init,
+            "/bin/td-util mkdir /sysroot/run/td-forge /sysroot/run/td-publish\n\
+         /bin/td-util chown 980:980 /sysroot/run/td-forge\n\
+         /bin/td-util chmod 0700 /sysroot/run/td-forge\n\
+         /bin/td-util chown 981:980 /sysroot/run/td-publish\n\
+         /bin/td-util chmod 2750 /sysroot/run/td-publish\n",
+        )
+        .is_err()
+    {
+        return String::new();
+    }
     // Each persistent home is its user's from the moment it exists: td-firstboot
     // provisions the applications' configuration into it at sysinit,
     // before rootcheck, and refuses a home the user does not own.
@@ -5961,6 +6096,47 @@ fn collect_root_steps(
         from: "{in:td-update}".into(),
         dest: "{root}/real-root{in:td-update}".into(),
     })?;
+    if sys.forge() {
+        for (from, dest, target, link) in [
+            (
+                "{in:td-forge}",
+                "{root}/real-root{in:td-forge}",
+                "{in:td-forge}/bin/td-forge",
+                "{root}/real-root/bin/td-forge",
+            ),
+            (
+                "{in:td-db-server}",
+                "{root}/real-root{in:td-db-server}",
+                "{in:td-db-server}/bin/td-db-server",
+                "{root}/real-root/bin/td-db-server",
+            ),
+        ] {
+            add(Step::CopyTree {
+                from: from.into(),
+                dest: dest.into(),
+            })?;
+            add(Step::Symlink {
+                target: target.into(),
+                link: link.into(),
+            })?;
+        }
+        for (path, content) in [
+            (
+                "{root}/real-root/etc/forge-db.conf",
+                "connections 16\ncache-frames 2048\nmax-size 256M\nrole forge group 980 quota 16\n",
+            ),
+            (
+                "{root}/real-root/etc/forge.tdb",
+                include_str!("../../../td-forge/forge.tdb"),
+            ),
+        ] {
+            add(Step::WriteFile {
+                path: path.into(),
+                content: content.into(),
+                exec: false,
+            })?;
+        }
+    }
     for link in [
         "{root}/real-root/bin/td-update",
         "{root}/real-root/bin/td-admin",
@@ -7099,6 +7275,10 @@ pub(super) fn server_recipe() -> Recipe {
     system_recipe(&allocation::Alloc::UNLIMITED, &SERVER)
 }
 
+pub(super) fn forge_recipe() -> Recipe {
+    system_recipe(&allocation::Alloc::UNLIMITED, &FORGE)
+}
+
 /// The packages only the desktop packs: the session substrate, the td-ui
 /// programs, in-guest update and installation, the development VM bridge,
 /// the session authority and td-ui's faces.
@@ -7134,6 +7314,11 @@ fn profile_inputs(sys: &SystemDef, inputs: &[&'static str]) -> Vec<&'static str>
         .iter()
         .copied()
         .filter(|input| sys.desktop() || !DESKTOP_INPUTS.contains(input))
+        .chain(
+            ["td-forge", "td-db-server"]
+                .into_iter()
+                .filter(|_| sys.forge()),
+        )
         .collect()
 }
 
@@ -18439,7 +18624,7 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
             "[oom-watch]\ntype=daemon\nexec=/bin/td-svc oom-watch\nafter=td-firstboot\n\
              restart=always\nlog=/var/log/svc/oom-watch.log\nconsole=yes\n\n"
         ));
-        assert!(!build_server_td_svc_conf().contains("oom-watch"));
+        assert!(!build_server_td_svc_conf(&SERVER).contains("oom-watch"));
     }
 
     /// Every script that decides to end the boot must go through td-svc.
@@ -19659,54 +19844,88 @@ mod server_tests {
     /// desktop that do not depend on a seat or a console login.
     #[test]
     fn the_servers_accounts_are_self_consistent() {
-        let users = SERVER.users;
-        for user in users {
-            for (what, same) in [
-                ("name", users.iter().filter(|u| u.name == user.name).count()),
-                ("uid", users.iter().filter(|u| u.uid == user.uid).count()),
-                ("gid", users.iter().filter(|u| u.gid == user.gid).count()),
-            ] {
-                assert_eq!(same, 1, "{} has a shared {what}", user.name);
+        for sys in [&SERVER, &FORGE] {
+            let users = sys.users;
+            for user in users {
+                for (what, same) in [
+                    ("name", users.iter().filter(|u| u.name == user.name).count()),
+                    ("uid", users.iter().filter(|u| u.uid == user.uid).count()),
+                    ("gid", users.iter().filter(|u| u.gid == user.gid).count()),
+                ] {
+                    assert_eq!(same, 1, "{} has a shared {what}", user.name);
+                }
+                assert!(!(user.passwordless && user.service_only), "{}", user.name);
+                assert!(
+                    !(user.uid == 0 && (user.passwordless || user.service_only)),
+                    "root must stay locked"
+                );
+                if user.service_only {
+                    assert_eq!(user.shell, "/bin/false", "{}", user.name);
+                }
+                assert_ne!(user.uid, SSHD_PRIVSEP_UID, "{}", user.name);
+                assert_ne!(user.gid, SSHD_PRIVSEP_GID, "{}", user.name);
+                assert!(valid_account_name(user.name), "{}", user.name);
+                assert!(valid_home(user.uid, user.home), "{}", user.name);
+                assert!(
+                    (user.uid == ADMIN_ACCOUNT.uid && user.shell == "/bin/td-admin")
+                        || (sys.forge() && user.name == "td-git" && user.shell == "/bin/td-forge")
+                        || user
+                            .shell
+                            .strip_prefix("/bin/")
+                            .is_some_and(
+                                |a| TD_SH_APPLETS.contains(&a) || UUTILS_APPLETS.contains(&a)
+                            ),
+                    "{}",
+                    user.name
+                );
             }
-            assert!(!(user.passwordless && user.service_only), "{}", user.name);
-            assert!(
-                !(user.uid == 0 && (user.passwordless || user.service_only)),
-                "root must stay locked"
-            );
-            if user.service_only {
-                assert_eq!(user.shell, "/bin/false", "{}", user.name);
+            // `exec-primary`, which every health probe runs through, resolves
+            // the primary from passwd and refuses a locked account.
+            let primary = crate::primary_account::parse(&build_passwd(sys)).unwrap();
+            assert_eq!(primary.name(), sys.autologin);
+            assert!(users
+                .iter()
+                .any(|user| user.name == sys.autologin && user.passwordless && user.uid != 0));
+            let groups = build_group(sys);
+            let gids: Vec<&str> = groups
+                .lines()
+                .filter_map(|line| line.split(':').nth(2))
+                .collect();
+            for gid in &gids {
+                assert_eq!(
+                    gids.iter().filter(|other| other == &gid).count(),
+                    1,
+                    "{gid}"
+                );
             }
-            assert_ne!(user.uid, SSHD_PRIVSEP_UID, "{}", user.name);
-            assert_ne!(user.gid, SSHD_PRIVSEP_GID, "{}", user.name);
-            assert!(valid_account_name(user.name), "{}", user.name);
-            assert!(valid_home(user.uid, user.home), "{}", user.name);
-            assert!(
-                (user.uid == ADMIN_ACCOUNT.uid && user.shell == "/bin/td-admin")
-                    || user
-                        .shell
-                        .strip_prefix("/bin/")
-                        .is_some_and(|a| TD_SH_APPLETS.contains(&a) || UUTILS_APPLETS.contains(&a)),
-                "{}",
-                user.name
-            );
         }
-        // `exec-primary`, which every health probe runs through, resolves
-        // the primary from passwd and refuses a locked account.
-        let primary = crate::primary_account::parse(&build_passwd(&SERVER)).unwrap();
-        assert_eq!(primary.name(), SERVER.autologin);
-        assert!(users
-            .iter()
-            .any(|user| user.name == SERVER.autologin && user.passwordless && user.uid != 0));
-        let groups = build_group(&SERVER);
-        let gids: Vec<&str> = groups
-            .lines()
-            .filter_map(|line| line.split(':').nth(2))
-            .collect();
-        for gid in &gids {
-            assert_eq!(
-                gids.iter().filter(|other| other == &gid).count(),
-                1,
-                "{gid}"
+    }
+
+    #[test]
+    fn only_the_forge_profile_delegates_ssh_and_runs_publishers() {
+        let init = build_deployment_init(&FORGE);
+        assert!(init.contains("render-primary-sshd --forge /sysroot"));
+        assert!(init.contains("chown 981:980 /sysroot/run/td-publish"));
+        assert!(init.contains("chmod 2750 /sysroot/run/td-publish"));
+        let passwd = build_passwd(&FORGE);
+        assert!(passwd.contains("td-git:td-git-key-only:980:980:"));
+        assert!(passwd.contains("td-publish:!td-service:981:981:"));
+        for sys in [&SERVER, &SYSTEM] {
+            assert!(!build_passwd(sys).contains("td-git:"));
+            assert!(!build_td_svc_conf(sys).contains("td-forge"));
+            assert!(!build_deployment_init(sys).contains("--forge"));
+        }
+        let table = build_td_svc_conf(&FORGE);
+        assert!(table.starts_with(&build_td_svc_conf(&SERVER)));
+        assert_eq!(table.matches("exec-service-as td-publish").count(), 2);
+        assert_eq!(table.matches("exec-as td-git -- /bin/td-forge").count(), 4);
+        for form in [ssh_policy::Form::Ordinary, ssh_policy::Form::Enforced] {
+            let policy = ssh_policy::config("ada", form, ssh_policy::Provisioned::Forge);
+            assert!(policy.contains("AllowUsers ada td-admin td-git\n"));
+            assert!(policy.contains("Match User td-git\n\tAuthorizedKeysFile /var/lib/td/forge-key .ssh/authorized_keys\n\tPermitTTY no\n\tMaxSessions 1\n"));
+            assert!(
+                !ssh_policy::config("ada", form, ssh_policy::Provisioned::Server)
+                    .contains("td-git")
             );
         }
     }

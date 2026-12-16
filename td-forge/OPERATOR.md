@@ -1,5 +1,125 @@
 # Review and land a private submission
 
+## Build a td forge disk
+
+Skip this section for the portable Linux commands below. On td use
+the persistent server image. Keep the primary login key separate from
+the forge operator and any td-admin key. Prepare a private directory
+of **public** inputs named `profile`.
+
+| File | Contents |
+| --- | --- |
+| `operator.pub` | One Ed25519 public key for forge administration |
+| `primary` | One line such as `git@github.com owner/project.git` |
+| `backup` | One line such as `git@claw1 /srv/git/project.git` |
+| `known_hosts` | One verified `host ssh-ed25519 BASE64` line per SSH host |
+
+Use host names resolvable by the VM and port 22. For a local rehearsal
+put `local sha1` or `local sha256` in each destination file, matching the
+project. With two local receivers put `local` in `known_hosts`. These
+receivers share the VM disk. Use independent off-machine backups.
+
+```sh
+./build-server-image --forge profile --user ada --authorized-keys login.pub --out dist/forge.img
+```
+
+For remote source updates include a separate `--admin-key admin.pub`.
+This profile supports `td-admin update-from-source` and has no signed
+release stream. Size the disk for source builds if enabling that path.
+Boot the disk under UEFI with virtio. Verify the SSH host key. In these
+examples the client host alias `operator` selects user `td-git`, the
+operator identity and this VM. Use a different identity per alias with
+`IdentitiesOnly yes`. Run `ssh operator publish-key primary` and
+`ssh operator publish-key backup` for any external destinations.
+Authorize each generated public key only on its assigned repository.
+Local destinations have no outgoing key.
+
+Initialize once from a trusted checkout. Check the imported tip and
+choose the suite digest as described below. This example uses SHA-256
+for the project. Use `init sha1` and `trusted-sha1` for trusted SHA-1
+projects. The import accepts only a full main bundle with an absent
+prior main.
+
+```sh
+git bundle create main.bundle refs/heads/main
+ssh operator init sha256
+ssh operator import < main.bundle
+ssh operator show-ref
+ssh operator protect-main "$base" 0 topic "$suite"
+ssh operator set-agent alpha 0 refs/heads/work/topic write
+ssh operator agents
+ssh operator set-builder laptop 0 20 1
+```
+
+Install the complete delegation file with `ssh operator keys < keys`.
+Omit comments, substitute the grant printed by `agents`, and use one
+distinct key per role. Replacement is atomic. Empty input revokes all
+delegated keys for new sessions and leaves the operator key intact.
+Suspend an agent or drain a builder in the database too.
+
+```text
+restrict,command="agent alpha GRANT" ssh-ed25519 BASE64
+restrict,command="builder laptop" ssh-ed25519 BASE64
+restrict,command="reader" ssh-ed25519 BASE64
+```
+
+Agents clone and push `agent:td.git`. Readers clone main. A ready
+builder uses `--connect /usr/bin/ssh laptop ready` in the work-ready
+command below. For a generic suite use `worker laptop` instead of
+`builder laptop` and `--connect /usr/bin/ssh laptop checks` with
+work-checks. Trust builders to attest to their assigned checks. Keep
+each suite on a uniform protocol.
+
+For a ready retry, stop the old worker and inspect the job log. Replace
+its forced role with `retry laptop TICKET JOB STATE` using the exact
+ticket, job and observed state (`running` or `fail`). Reconnect with
+`work-ready` in `one` mode, then restore the original binding. For a
+generic digest-only suite, `ssh operator retry-check SUITE TICKET JOB STATE`
+starts a replacement attempt. Transfer the matching candidate bundle
+privately and use `ssh operator complete-check JOB VERDICT DIGEST` only
+after verifying that attempt's report.
+
+The operator sends space-separated CLI words with the repository
+argument omitted. No quoting or shell expansion runs on the VM.
+Read the queue and inspect the exact ticket before approving.
+
+```sh
+ssh operator queue
+ssh operator candidate-series "$ticket"
+ssh operator candidate-diff "$ticket" > changes.raw
+ssh operator candidate-status "$ticket"
+ssh operator approve "$ticket" "$result" "$attempt" "$digest"
+ssh operator land "$ticket" "$result"
+ssh operator landing-log
+```
+
+For split policy include the extra attempt and digest described below.
+Register each peer once, after the first landing you intend to send.
+Use the exact previous main ID for a populated destination or `-`
+for an empty one. Registration authorizes publication of this and all
+later landings. Check the remote binding before registration.
+
+```sh
+ssh operator add-mirror primary "$ticket" "$result" "$old"
+ssh operator add-mirror backup "$ticket" "$result" -
+ssh operator mirrors
+```
+
+The supervisor restarts preparation and publication on boot. Inspect
+`mirror-status` and `mirror-log` before intervening in a stalled send.
+For an interrupted send or a resolved divergence, use
+`ssh operator publish NAME TICKET RESULT ATTEMPT` with the next ticket
+and latest attempt. After a restore, check the remote against the log
+before running `ssh operator resume-mirror NAME TOKEN`. The watcher
+waits for recovery. These commands use the same fixed receiver as
+automatic publication.
+Keep the image's public configuration fixed across reboots. Retain
+both service homes and use the [backup procedure](DESIGN.md) before
+replacing a disk. The image provides SSH access. Deploy the optional
+public site and authenticated review CGI separately.
+
+## Portable setup
+
 This walkthrough starts with an imported `refs/heads/main`, the private
 td-db server running, and one agent topic. See
 [repository setup](DESIGN.md#local-branch-transactions)

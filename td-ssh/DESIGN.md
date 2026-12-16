@@ -389,7 +389,8 @@ foreground, logging to stderr for td-svc's capture.
 **Admission**, in the monitor, is: account exists in `/etc/passwd`; uid nonzero;
 its password field classifies as `NoPassword` or `Hashed` under td-login's
 `db::classify`, so `*`, `x` and any `!`-prefixed marker including `!td-service` are
-refused and `td-admin-key-only` is not; `AllowUsers` names it if present; shell
+refused and the unsupported hashes `td-admin-key-only` and
+`td-git-key-only` admit key authentication. `AllowUsers` names it if present. The shell
 exists and is executable; key found in one of the account's files. `td-login/src/db.rs`
 is mounted by `#[path]`, so accounts parse fail-closed exactly as td-login reads
 them, including its refusal of any passwd or group entry that speaks for a
@@ -889,7 +890,8 @@ user authentication, host-key pinning, algorithm restrictions and rekeying.
   image's root-tree check holds `/bin/sshd`, OpenSSH's helpers and any OpenSSH store
   item absent. Every form of the image's rendered policy (`td-firstboot`'s
   `ssh_policy.rs`, which the driver mounts) goes to the real `td-sshd`: `-T` over the
-  file as it is, for the primary, another account, root and `td-admin`, and `-t` with
+  file as it is, for the primary, another account, root, `td-admin` and
+  `td-git`, and `-t` with
   the test's host key standing for the machine's. `-T` runs no admission, so it says
   only what the file selects for each name. With the desktop configuration the
   account's own key logs in before and after enrollment. The loopback

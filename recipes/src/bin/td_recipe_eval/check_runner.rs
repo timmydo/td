@@ -784,6 +784,15 @@ pub fn native_boot_cli(
                 &["kexec-spike-x86-64"],
                 crate::checks::native_boot::run_kexec,
             ),
+            "native-boot-forge" => (
+                &[
+                    "forge-server-x86-64",
+                    "td-forge-test",
+                    "ovmf-test-firmware",
+                    "td-btrfs",
+                ],
+                crate::checks::native_boot::native_server::forge,
+            ),
             "native-boot-server" => (
                 &[
                     crate::checks::native_boot::server::STEM,
@@ -1094,10 +1103,10 @@ pub fn server_image_cli(admission: &allocation::Alloc, args: &[String]) -> Resul
     let options = server_image::parse_args(args)?;
     // The account is settled first: a refused name or key costs nothing yet.
     let account = server_image::account(&options)?;
-    let targets = [server_image::STEM, "td-btrfs"];
+    let targets = [options.stem(), "td-btrfs"];
     ensure_targets_provenance(&targets)?;
     let root = env::current_dir().map_err(|e| format!("current dir: {e}"))?;
-    let scratch_name = scratch_name("server-image", &[server_image::STEM]);
+    let scratch_name = scratch_name("server-image", &[options.stem()]);
     let runner = RecipeCheckRunner::new(admission, root, &scratch_name)?.with_streamed_progress();
     // Before `check_out` creates the parent directory, and again after, when
     // a `..` beneath a new directory resolves, as `build_iso_cli` does.

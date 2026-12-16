@@ -1,10 +1,10 @@
 //! Post-landing PostgreSQL and hardware-accelerated system checks.
 
 use crate::native_tests::{
-    NATIVE_ADMIN, NATIVE_AUDIO, NATIVE_BOOTS, NATIVE_BOOT_ENCRYPTED, NATIVE_DMABUF, NATIVE_HOTPLUG,
-    NATIVE_INSTALL, NATIVE_INSTALL_ENCRYPTED, NATIVE_INSTALL_SYSTEM, NATIVE_LIVE, NATIVE_LOGIN,
-    NATIVE_MEDIA, NATIVE_REMOTE, NATIVE_ROLLBACK, NATIVE_SECRET, NATIVE_SECRET_SYSTEM,
-    NATIVE_SERVER, NATIVE_SYSTEM, NATIVE_UEFI,
+    NATIVE_ADMIN, NATIVE_AUDIO, NATIVE_BOOTS, NATIVE_BOOT_ENCRYPTED, NATIVE_DMABUF, NATIVE_FORGE,
+    NATIVE_HOTPLUG, NATIVE_INSTALL, NATIVE_INSTALL_ENCRYPTED, NATIVE_INSTALL_SYSTEM, NATIVE_LIVE,
+    NATIVE_LOGIN, NATIVE_MEDIA, NATIVE_REMOTE, NATIVE_ROLLBACK, NATIVE_SECRET,
+    NATIVE_SECRET_SYSTEM, NATIVE_SERVER, NATIVE_SYSTEM, NATIVE_UEFI,
 };
 use std::path::Path;
 use std::process::Command;
@@ -58,6 +58,11 @@ const STEPS: &[Step] = &[
         name: NATIVE_SERVER,
         argv: &[],
         proves: "OVMF cold-boots the published server disk and optical live ISO on KVM and a peer logs in with each baked key and stock OpenSSH exercises the seeded published disk; the KVM server provisions a NoCloud seed, obtains an isolated DHCP lease and DNS answer, provisions Azure and EC2 against private metadata peers and verifies provisioned and metadata keys over guest-to-guest SSH, retains Btrfs state after power loss, keeps a healthy candidate across reboot and rolls a failed candidate back",
+    },
+    Step {
+        name: NATIVE_FORGE,
+        argv: &[],
+        proves: "the persistent forge accepts private Git pushes, checks by builder priority, requires approval and retains both publication receipts across power loss",
     },
     Step {
         name: NATIVE_UEFI,

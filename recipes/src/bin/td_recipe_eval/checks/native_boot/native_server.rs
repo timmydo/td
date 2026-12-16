@@ -31,6 +31,85 @@ use td_recipe::{
 
 use super::native_console::error;
 
+pub(crate) fn forge(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> {
+    use super::server_image::{compose, Format, DEFAULT_DISK_GIB, FORGE};
+    use crate::checks::provisioned_account::ProvisionedAccount;
+    let inputs = ImageInputs::build_for(runner, FORGE)?;
+    let temp = TempDir::new_in(runner.scratch_dir(), "forge")
+        .map_err(|e| error(runner.admission, "forge fixture", e))?;
+    let root = temp.path();
+    let (code, vars) = firmware(runner, root)?;
+    let identity = root_owned_identity(runner)?;
+    let mut peer = peer::Peer::prepare(runner, root, "grace", None)?;
+    let mut account = ProvisionedAccount::new(FORGE, "grace", &peer.public_key)?;
+    let local = || message(runner.admission, "local sha1");
+    account.enroll_forge(
+        &peer.provision_forge(runner, root)?,
+        local(),
+        local(),
+        message(runner.admission, "local"),
+    )?;
+    let disk = child(runner.admission, root, "server.img")?;
+    let id = compose(
+        runner.admission,
+        &inputs,
+        &identity,
+        &account,
+        DEFAULT_DISK_GIB << 30,
+        Format::Raw,
+        root,
+        &disk,
+    )?;
+    let selected = line(
+        runner.admission,
+        format_args!("{} {id}", protocol::SELECTED_CURRENT_MARKER),
+    )?;
+    let partition = line(
+        runner.admission,
+        format_args!("TD-BOOT-VOLUME {} /dev/vda2", identity.uuid),
+    )?;
+    let machine = Machine {
+        runner,
+        vmm,
+        source: Source::Ovmf {
+            code: &code,
+            vars: &vars,
+            optical: false,
+        },
+        volume: &disk,
+        seed: None,
+        metadata: None,
+        peer: Some(&peer),
+    };
+    let mut fingerprint = None;
+    for marker in [TD_FIRSTBOOT_NEW_MARKER, TD_FIRSTBOOT_STABLE_MARKER] {
+        let key = machine.boot(
+            "",
+            &[
+                "efi: EFI v2.7 by EDK II",
+                &partition,
+                &selected,
+                KEXEC,
+                "TD-PRIMARY-PROFILE-READY grace",
+                marker,
+                SYSTEM_ROOT_RO_MARKER,
+                SYSTEM_STATE_WRITABLE_MARKER,
+                SYSTEM_BOOT_SUCCESS_MARKER,
+                SERVER_HEALTH_STEADY_MARKER,
+            ],
+            End::Cut,
+        )?;
+        if fingerprint.is_some_and(|first| first != key) {
+            return Err(message(
+                runner.admission,
+                "forge host key changed after power loss",
+            ));
+        }
+        fingerprint = Some(key);
+    }
+    Ok(())
+}
+
 pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> {
     let inputs = ImageInputs::build(runner)?;
     let scratch = TempDir::new_in(runner.scratch_dir(), "native-server")
@@ -923,7 +1002,13 @@ impl Machine<'_> {
                         if let Some(service) = service.as_mut() {
                             service.finish(admission)?;
                         }
-                        peer.login(admission, self.vmm, link, fingerprint)
+                        peer.login(
+                            admission,
+                            self.vmm,
+                            link,
+                            fingerprint,
+                            markers.contains(&TD_FIRSTBOOT_STABLE_MARKER),
+                        )
                     })();
                     let cut = child.stop();
                     // Also release the reader if a failed power cut left the writer open.
@@ -1156,6 +1241,11 @@ impl Records<'_> {
             .strip_suffix(b"\n")
             .ok_or("unterminated boot record")?;
         let record = record.strip_suffix(b"\r").unwrap_or(record);
+        if record.starts_with(b"forge-probe: ") && record.iter().all(|b| matches!(b, b' '..=b'~')) {
+            if let Ok(line) = std::str::from_utf8(record) {
+                eprintln!("{line}");
+            }
+        }
         super::latch_console_evidence_from(
             &mut self.evidence,
             terminated,

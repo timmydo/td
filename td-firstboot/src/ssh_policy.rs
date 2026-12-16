@@ -34,6 +34,8 @@ pub enum Provisioned {
     /// them, not the account, so the enforced form's withdrawal of
     /// owner-managed keys does not reach them.
     Server,
+    /// The server plus a Git-only account with per-key forced commands.
+    Forge,
 }
 
 /// `td-sshd -f`'s file, in exactly td-ssh/DESIGN.md §5's subset: td-sshd refuses
@@ -43,21 +45,28 @@ pub enum Provisioned {
 pub fn config(primary_name: &str, form: Form, provisioned: Provisioned) -> String {
     let provisioned_keys = match provisioned {
         Provisioned::No => String::new(),
-        Provisioned::Server => {
+        Provisioned::Server | Provisioned::Forge => {
             format!(" {SSHD_PROVISIONED_AUTHORIZED_KEYS} {SSHD_METADATA_AUTHORIZED_KEYS}")
         }
     };
     let allow = match (provisioned, form) {
-        (Provisioned::No, _) => format!("AllowUsers {primary_name} td-admin\n"),
+        (Provisioned::Forge, _) => format!("AllowUsers {primary_name} td-admin td-git\n"),
+        (Provisioned::No, _) | (Provisioned::Server, Form::Enforced) => {
+            format!("AllowUsers {primary_name} td-admin\n")
+        }
         (Provisioned::Server, Form::Ordinary) => String::new(),
-        (Provisioned::Server, Form::Enforced) => format!("AllowUsers {primary_name} td-admin\n"),
+    };
+    let git = if provisioned == Provisioned::Forge {
+        "Match User td-git\n\tAuthorizedKeysFile /var/lib/td/forge-key .ssh/authorized_keys\n\tPermitTTY no\n\tMaxSessions 1\n"
+    } else {
+        ""
     };
     let admin = "Match User td-admin\n\tAuthorizedKeysFile /var/lib/td-admin/authorized_keys\n\tForceCommand /bin/td-admin ssh\n\tPermitTTY no\n\tMaxSessions 1\n";
     let remote_keys = match (provisioned, form) {
-        (Provisioned::No, _) | (Provisioned::Server, Form::Ordinary) => {
+        (Provisioned::No, _) | (Provisioned::Server | Provisioned::Forge, Form::Ordinary) => {
             format!(" {SSHD_USER_AUTHORIZED_KEYS}")
         }
-        (Provisioned::Server, Form::Enforced) => String::new(),
+        (Provisioned::Server | Provisioned::Forge, Form::Enforced) => String::new(),
     };
     format!(
         "Port 22\n\
@@ -69,7 +78,7 @@ pub fn config(primary_name: &str, form: Form, provisioned: Provisioned) -> Strin
          LoginGraceTime 30\n\
          MaxAuthTries 3\n\
          MaxSessions 4\n\
-         {admin}\
+         {admin}{git}\
          Match User {primary_name}\n\
          \tAuthorizedKeysFile {SSHD_SELFTEST_AUTHORIZED_KEYS}{provisioned_keys}{remote_keys}\n"
     )

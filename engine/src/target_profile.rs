@@ -113,6 +113,7 @@ pub const RUST_PROFILED_RECIPES: &[&str] = &[
     "td-editor",
     "td-firstboot",
     "td-forge",
+    "td-forge-test",
     "td-init",
     "td-install",
     "td-install-vm-test",

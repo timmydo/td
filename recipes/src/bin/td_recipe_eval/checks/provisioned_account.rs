@@ -50,6 +50,14 @@ pub(crate) struct ProvisionedAccount {
     name: String,
     keys: Vec<String>,
     admin_key: Option<String>,
+    forge: Option<Forge>,
+}
+
+struct Forge {
+    operator: String,
+    primary: String,
+    backup: String,
+    hosts: String,
 }
 
 impl ProvisionedAccount {
@@ -89,6 +97,7 @@ impl ProvisionedAccount {
             name: name.to_owned(),
             keys,
             admin_key: None,
+            forge: None,
         };
         if let Some(admin) = admin {
             account.enroll_admin(admin, discovered)?;
@@ -118,6 +127,87 @@ impl ProvisionedAccount {
             self.keys.retain(|login| !is_login_key(login));
         }
         self.admin_key = Some(key);
+        Ok(())
+    }
+
+    pub(crate) fn enroll_forge(
+        &mut self,
+        key: &str,
+        primary: String,
+        backup: String,
+        hosts: String,
+    ) -> Result<(), String> {
+        let mut lines = key.lines();
+        let key = parse_key(lines.next().ok_or("empty forge key")?)?;
+        if lines.next().is_some()
+            || self
+                .keys
+                .iter()
+                .chain(self.admin_key.iter())
+                .any(|k| k.split(' ').nth(1) == key.split(' ').nth(1))
+        {
+            return Err("supply a single separate forge operator public key".into());
+        }
+        let safe = |b: u8| b.is_ascii_alphanumeric() || b"._-".contains(&b);
+        let valid = |name: &str| {
+            name.starts_with(|c: char| c.is_ascii_alphanumeric()) && name.bytes().all(safe)
+        };
+        for peer in [&primary, &backup] {
+            if peer.trim_end().len() >= 1024
+                || peer.lines().count() != 1
+                || !peer.trim_end().is_ascii()
+            {
+                return Err("expected one forge destination per file".into());
+            }
+            if matches!(peer.trim_end(), "local sha1" | "local sha256") {
+                continue;
+            }
+            let (remote, repo) = peer
+                .trim_end()
+                .split_once(' ')
+                .ok_or("expected HOST REPOSITORY")?;
+            let host = match remote.split_once('@') {
+                Some((user, host)) if valid(user) => host,
+                Some(_) => return Err("invalid SSH user".into()),
+                None => remote,
+            };
+            if !valid(host)
+                || repo.is_empty()
+                || repo.starts_with('-')
+                || !repo.bytes().all(|b| safe(b) || b == b'/')
+                || !hosts.lines().any(|line| {
+                    line.split_once(' ')
+                        .is_some_and(|(name, key)| name == host && parse_key(key).is_ok())
+                })
+            {
+                return Err("expected a pinned SSH peer and a literal repository path".into());
+            }
+        }
+        if hosts.is_empty() {
+            return Err("missing forge host pins".into());
+        }
+        if hosts.trim_end() != "local" {
+            for line in hosts.lines() {
+                let (host, key) = line
+                    .split_once(' ')
+                    .ok_or("expected HOST ssh-ed25519 KEY")?;
+                if !valid(host) {
+                    return Err("invalid pinned hostname".into());
+                }
+                parse_key(key)?;
+            }
+        }
+        let operator = td_engine::allocation::format_in(
+            &td_engine::allocation::Alloc::UNLIMITED,
+            format_args!("restrict,command=\"operator\" {key}"),
+        )
+        .map_err(|_| String::new())?;
+        self.forge = Some(Forge {
+            operator,
+            primary,
+            backup,
+            hosts,
+        });
         Ok(())
     }
 
@@ -174,6 +264,12 @@ impl ProvisionedAccount {
                 })
                 .map_err(|error| format!("write {}: {error}", path.display()))
         };
+        if let Some(forge) = &self.forge {
+            write_line("@var/lib/td/forge-key", &forge.operator)?;
+            write_line("@var/lib/td/forge-primary", forge.primary.trim_end())?;
+            write_line("@var/lib/td/forge-backup", forge.backup.trim_end())?;
+            write_line("@var/lib/td/forge-hosts", forge.hosts.trim_end())?;
+        }
         write_line(USERNAME, &self.name)?;
         write_line(AUTHORIZED_KEYS, &self.keys.join("\n"))?;
         if let Some(key) = &self.admin_key {
@@ -466,6 +562,69 @@ mod tests {
         }
         // A second stage would overwrite what an earlier writer left: refused.
         assert!(account.stage(seed.path()).is_err());
+    }
+
+    #[test]
+    fn forge_enrollment_separates_authority_and_requires_pinned_destinations() {
+        let stem = "forge-server-x86-64";
+        let key = |v| format!("{KEY_TYPE} {}", blob(KEY_TYPE, &[v; 32]));
+        for user in ["td-git", "td-publish"] {
+            assert!(ProvisionedAccount::new(stem, user, &key(1)).is_err());
+        }
+        let mut account = ProvisionedAccount::new(stem, "ada", &key(1)).unwrap();
+        account.enroll_admin(&key(2), false).unwrap();
+        let pins = format!("example {}", key(4));
+        for operator in [key(1), key(2), format!("{}\n{}", key(3), key(4))] {
+            assert!(account
+                .enroll_forge(
+                    &operator,
+                    "git@example owner/project".into(),
+                    "local sha1".into(),
+                    pins.clone()
+                )
+                .is_err());
+        }
+        for peer in [
+            "git@other owner/project",
+            "git@@example owner/project",
+            "git@ owner/project",
+            &format!("git@example {}", "a".repeat(1012)),
+            "-option path",
+            "git@example foo;id",
+            "local sha1\nextra",
+        ] {
+            assert!(account
+                .enroll_forge(&key(3), peer.into(), "local sha1".into(), pins.clone())
+                .is_err());
+        }
+        for bad in [
+            String::new(),
+            format!("* {}", key(4)),
+            format!(" {}", key(4)),
+        ] {
+            assert!(account
+                .enroll_forge(&key(3), "local sha1".into(), "local sha1".into(), bad)
+                .is_err());
+        }
+        account
+            .enroll_forge(
+                &key(3),
+                "git@example owner/project".into(),
+                "local sha1".into(),
+                pins,
+            )
+            .unwrap();
+        let seed = crate::test_temp::TempDir::new("forge-seed").unwrap();
+        fs::create_dir(seed.path().join("@var")).unwrap();
+        account.stage(seed.path()).unwrap();
+        assert_eq!(
+            fs::read_to_string(seed.path().join("@var/lib/td/forge-key")).unwrap(),
+            format!("restrict,command=\"operator\" {}\n", key(3))
+        );
+        assert_eq!(
+            fs::read_to_string(seed.path().join(AUTHORIZED_KEYS)).unwrap(),
+            format!("{}\n", key(1))
+        );
     }
 
     #[test]

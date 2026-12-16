@@ -143,7 +143,7 @@ emulation too, because td-jail-test runs that probe there (TESTING.md,
 
 The installed updater reads the recipe stem from the running image's
 read-only `/etc/os-release`. It requires one `VARIANT_ID` naming
-`system-x86-64` or `server-x86-64`. The new evaluator warms that
+`system-x86-64`, `server-x86-64` or `forge-server-x86-64`. The new evaluator warms that
 profile's declared fixed-output inputs,
 then invokes `build-run` through the existing sandbox and recipe
 graph. It receives the exact builder just compiled through

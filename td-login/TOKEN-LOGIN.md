@@ -817,8 +817,8 @@ and `-t` as well.
 
 The persistent root-owned `/etc/ssh/authorized_keys`, empty on a fresh
 install, admits no account on a td image: root is refused, every
-account but the primary is locked, and the primary's `Match` block names
-its own file. It remains as the carrier of the td-vmm root-refusal
+login account has a separate `Match` block with explicit files.
+It remains as the carrier of the td-vmm root-refusal
 fixture's key, and the enforced form's `AllowUsers` is defence in depth
 over it. A deployment that does not lock root reads it as root's
 (`applications/privilege-separation.md#administration-today-and-retiring-the-escape-hatch`,
@@ -832,6 +832,12 @@ Stage 1 publishes the
 validated profile's SSH configuration atomically before starting sshd.
 The console cutover record written alongside it identifies local login
 state and is independent of the desktop SSH configuration.
+
+The optional forge variant explicitly lists the primary, td-admin
+and td-git in both forms. Only td-git reads `/var/lib/td/forge-key`
+and its own delegated `.ssh/authorized_keys`. It accepts one channel
+without a PTY. The forge shell requires per-key forced commands. No
+provisioned primary or metadata key grants a forge role by default.
 
 ## Cutover
 

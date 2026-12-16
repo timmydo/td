@@ -23,6 +23,7 @@ pub(crate) const NATIVE_INSTALL: &str = "native-install";
 pub(crate) const NATIVE_INSTALL_ENCRYPTED: &str = "native-install-encrypted";
 pub(crate) const NATIVE_BOOT_ENCRYPTED: &str = "native-boot-encrypted";
 pub(crate) const NATIVE_SERVER: &str = "native-boot-server";
+pub(crate) const NATIVE_FORGE: &str = "native-boot-forge";
 pub(crate) const NATIVE_ADMIN: &str = "native-admin-update";
 pub(crate) const NATIVE_ROLLBACK: &str = "native-deploy-rollback";
 pub(crate) const NATIVE_LOGIN: &str = "native-login-system";
@@ -30,6 +31,7 @@ pub(crate) const NATIVE_SECRET: &str = "native-secret";
 pub(crate) const NATIVE_SECRET_SYSTEM: &str = "native-secret-system";
 pub(crate) const NATIVE_BOOTS: &[&str] = &[
     NATIVE_SERVER,
+    NATIVE_FORGE,
     NATIVE_MEDIA,
     NATIVE_UEFI,
     NATIVE_INSTALL,

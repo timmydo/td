@@ -26,6 +26,15 @@ cannot authenticate that marker. The build/download account UID/GID 985
 uses the `!td-service` path and cannot log in. Neither account belongs to
 another account's supplementary groups.
 
+The opt-in forge server also uses an unsupported hash marker
+`td-git-key-only` for UID/GID 980. Only a per-key forced command
+with an SSH original request can enter the forge dispatcher. This
+identity owns private submissions, checks, decisions and the database.
+The primary account has no implicit forge authority. UID/GID 981 is
+service-only and owns the outbound SSH keys. The Git account can
+request publication to the fixed peers and must be trusted with that
+authority. See [forge deployment](../td-forge/DESIGN.md#td-server-profile).
+
 The native desktop connection extends primary-account SSH authority to
 ordinary application pixels, input and text selections while the session
 runs. Full-credential processes of that account can reach the same local

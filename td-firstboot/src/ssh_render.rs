@@ -55,8 +55,11 @@ pub(crate) fn boot_render(
     provisioned: ssh_policy::Provisioned,
 ) -> Result<ssh_policy::Form, String> {
     let boot = BootId::read(boot_id)?;
-    if provisioned == ssh_policy::Provisioned::Server {
-        check_provisioned_keys(root, owner)?;
+    if provisioned != ssh_policy::Provisioned::No {
+        check_provisioned_keys(root, owner, ssh_policy::SSHD_PROVISIONED_AUTHORIZED_KEYS)?;
+    }
+    if provisioned == ssh_policy::Provisioned::Forge {
+        check_provisioned_keys(root, owner, "/var/lib/td/forge-key")?;
     }
     let form = publish_policy(root, primary, owner, provisioned)?;
     cutover::publish(
@@ -76,9 +79,13 @@ const PROVISIONED_KEYS_LIMIT: u64 = 64 * 1024;
 /// owns, under directories `owner` owns that no group or other may write.
 /// td-sshd's strict modes would also accept a file the account owned, which would let
 /// the account rewrite the keys only the volume's builder may set.
-fn check_provisioned_keys(root: &Path, owner: login_state::Owner) -> Result<(), String> {
+fn check_provisioned_keys(
+    root: &Path,
+    owner: login_state::Owner,
+    keys: &str,
+) -> Result<(), String> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let relative = ssh_policy::SSHD_PROVISIONED_AUTHORIZED_KEYS.trim_start_matches('/');
+    let relative = keys.trim_start_matches('/');
     let path = root.join(relative);
     let mut directory = root.to_path_buf();
     let parents: Vec<_> = Path::new(relative)
@@ -261,6 +268,18 @@ mod tests {
         std::fs::write(root.keys(), b"ssh-ed25519 AAAA k\n").unwrap();
         std::fs::set_permissions(root.keys(), std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(root.server_boot(), Ok(ssh_policy::Form::Ordinary));
+        let forge_key = root.root.join("var/lib/td/forge-key");
+        std::fs::rename(root.keys(), &forge_key).unwrap();
+        std::fs::set_permissions(&forge_key, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(boot_render(
+            &root.root,
+            "alice",
+            &root.root.join("boot_id"),
+            root.owner,
+            ssh_policy::Provisioned::Forge
+        )
+        .is_err());
+        std::fs::rename(forge_key, root.keys()).unwrap();
         // The desktop never looks at the file.
         std::fs::set_permissions(root.keys(), std::fs::Permissions::from_mode(0o666)).unwrap();
         assert_eq!(root.boot(), Ok(ssh_policy::Form::Ordinary));
@@ -279,7 +298,14 @@ mod tests {
         // Owned by anyone but the render's owner, file or directory alike.
         let root = Root::new();
         write(&root, 0o644);
-        assert_eq!(check_provisioned_keys(&root.root, root.owner), Ok(()));
+        assert_eq!(
+            check_provisioned_keys(
+                &root.root,
+                root.owner,
+                ssh_policy::SSHD_PROVISIONED_AUTHORIZED_KEYS
+            ),
+            Ok(())
+        );
         for foreign in [
             login_state::Owner {
                 uid: root.owner.uid.wrapping_add(1),
@@ -290,7 +316,12 @@ mod tests {
                 gid: root.owner.gid.wrapping_add(1),
             },
         ] {
-            assert!(check_provisioned_keys(&root.root, foreign).is_err());
+            assert!(check_provisioned_keys(
+                &root.root,
+                foreign,
+                ssh_policy::SSHD_PROVISIONED_AUTHORIZED_KEYS
+            )
+            .is_err());
         }
         std::fs::remove_file(root.keys()).unwrap();
         let foreign_uid = login_state::Owner {
@@ -298,7 +329,12 @@ mod tests {
             gid: root.owner.gid,
         };
         // An absent file under directories another uid owns is still refused.
-        assert!(check_provisioned_keys(&root.root, foreign_uid).is_err());
+        assert!(check_provisioned_keys(
+            &root.root,
+            foreign_uid,
+            ssh_policy::SSHD_PROVISIONED_AUTHORIZED_KEYS
+        )
+        .is_err());
         refused(&|root| write(root, 0o664));
         refused(&|root| write(root, 0o600));
         refused(&|root| {
