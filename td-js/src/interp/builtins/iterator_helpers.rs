@@ -17,6 +17,7 @@ impl Engine {
                         .into(),
                 )
             }
+            N::IteratorConcat => e.iterator_concat(h, a),
             N::IteratorFrom => e.iterator_from(h, e.arg(a, 0)?),
             N::IteratorWrapperNext | N::IteratorWrapperReturn => {
                 e.wrapper_resume(h, a.this, n == N::IteratorWrapperReturn)
@@ -137,15 +138,77 @@ impl Engine {
         Ok(0)
     }
 
+    fn iterator_count(&mut self, n: N, arg: Value) -> X<u64> {
+        let skip = n == N::IteratorIncludes;
+        if skip && arg.is_undefined() {
+            return Ok(0);
+        }
+        let Some(x) = arg.as_number() else {
+            return Err(self.type_error("Expected an integer"));
+        };
+        if x % 1.0 != 0.0 && !(skip && x.is_infinite()) {
+            return Err(self.type_error("Expected an integer"));
+        }
+        let valid = if skip {
+            (0.0..=9_007_199_254_740_991.0).contains(&x) || x == f64::INFINITY
+        } else {
+            (1.0..=f64::from(u32::MAX)).contains(&x)
+        };
+        if !valid {
+            return Err(self.throw(ErrorKind::Range, &[Piece::S("Invalid iterator count")]));
+        }
+        Ok(x as u64)
+    }
+
+    fn window_partial(&mut self, option: Value) -> X<bool> {
+        if option.is_undefined() {
+            return Ok(false);
+        }
+        if let Some(s) = option.string() {
+            if self.heap.string_len(s)? > "allow-partial".len() {
+                return Err(self.type_error("Invalid undersized option"));
+            }
+            self.heap.flatten(s)?;
+            let text = self.heap.string(s)?;
+            if text.units().eq("allow-partial".encode_utf16()) {
+                return Ok(true);
+            }
+            if text.units().eq("only-full".encode_utf16()) {
+                return Ok(false);
+            }
+        }
+        Err(self.type_error("Invalid undersized option"))
+    }
+
     fn iterator_operation(&mut self, h: &mut dyn Host, n: N, a: &Args) -> X<Value> {
         let Some(o) = a.this.object() else {
             return Err(self.type_error("Iterator method requires an object"));
         };
         let arg = self.arg(a, 0)?;
-        let result = self.iterator_argument(h, n, arg);
+        if n == N::IteratorJoin {
+            return self.iterator_join(h, o, arg);
+        }
+        let result = match n {
+            N::IteratorIncludes => self.iterator_count(n, self.arg(a, 1)?),
+            N::IteratorChunks | N::IteratorWindows => self.iterator_count(n, arg),
+            _ => self.iterator_argument(h, n, arg),
+        };
         let count = self.close_on_throw(h, a.this, result)?;
+        let partial = if n == N::IteratorWindows {
+            let result = self.window_partial(self.arg(a, 1)?);
+            self.close_on_throw(h, a.this, result)?
+        } else {
+            false
+        };
         let source = self.direct_record(h, o)?;
         let transform = match n {
+            N::IteratorIncludes => return self.iterator_includes(h, source, arg, count),
+            N::IteratorWindows => {
+                let buffer = self.new_array()?;
+                self.tpush(buffer.into())?;
+                Transform::Windows { buffer, partial }
+            }
+            N::IteratorChunks => Transform::Chunks,
             N::IteratorMap => Transform::Map(arg),
             N::IteratorFilter => Transform::Filter(arg),
             N::IteratorFlatMap => Transform::FlatMap(arg),
@@ -153,6 +216,15 @@ impl Engine {
             N::IteratorTake => Transform::Take,
             _ => return self.iterator_consume(h, n, a, source.next, arg),
         };
+        self.new_iterator_helper(source, transform, count)
+    }
+
+    fn new_iterator_helper(
+        &mut self,
+        source: Record,
+        transform: Transform,
+        count: u64,
+    ) -> X<Value> {
         let helper = Helper {
             source,
             transform,
@@ -165,6 +237,117 @@ impl Engine {
             .heap
             .alloc_class(Some(p), Class::IteratorHelper(Some(helper)))?
             .into())
+    }
+
+    fn iterator_concat(&mut self, h: &mut dyn Host, a: &Args) -> X<Value> {
+        // Capture all methods before opening any iterator. The alternating
+        // pairs stay private and are traced via the helper's source record.
+        let list = self.new_array()?;
+        self.tpush(list.into())?;
+        for i in 0..a.argc {
+            self.charge(h, 1)?;
+            let src = self.arg(a, i)?;
+            if src.object().is_none() {
+                return Err(self.type_error("Expected an iterable object"));
+            }
+            let method = self.iterator_method(h, src)?;
+            let mark = self.tpush(method)?;
+            self.array_append(list, src)?;
+            self.array_append(list, method)?;
+            self.trunc(mark);
+        }
+        self.new_iterator_helper(
+            Record {
+                iterator: list,
+                next: U,
+            },
+            Transform::Concat,
+            0,
+        )
+    }
+
+    fn iterator_includes(
+        &mut self,
+        h: &mut dyn Host,
+        source: Record,
+        arg: Value,
+        mut skip: u64,
+    ) -> X<Value> {
+        let it = source.iterator.into();
+        while let Some(v) = self.iterator_step(h, it, source.next, true)? {
+            if skip != 0 {
+                skip = skip.saturating_sub(1);
+                continue;
+            }
+            let mark = self.tpush(v)?;
+            let found = self.includes_match(h, v, arg)?;
+            self.trunc(mark);
+            if found {
+                self.iterator_close(h, it, false)?;
+                return Ok(Value::bool(true));
+            }
+        }
+        Ok(Value::bool(false))
+    }
+
+    fn includes_match(&mut self, h: &mut dyn Host, v: Value, arg: Value) -> X<bool> {
+        let (Some(a), Some(b)) = (v.string(), arg.string()) else {
+            return Ok((v.as_number() == Some(0.0) && arg.as_number() == Some(0.0))
+                || self.same_value(v, arg)?);
+        };
+        if a == b {
+            return Ok(true);
+        }
+        if self.heap.string_len(a)? != self.heap.string_len(b)?
+            || (self.heap.is_atom(a)? && self.heap.is_atom(b)?)
+        {
+            return Ok(false);
+        }
+        let len = self.heap.string_len(a)?;
+        let mut i = 0;
+        while i < len {
+            let left = self.heap.string_chunk(a, i)?;
+            let right = self.heap.string_chunk(b, i)?;
+            for (x, y) in left.units().zip(right.units()) {
+                Self::charge_work(h, &mut self.fuel, &mut self.countdown, 1)?;
+                if x != y {
+                    return Ok(false);
+                }
+                i += 1;
+            }
+        }
+        Ok(true)
+    }
+
+    fn iterator_join(&mut self, h: &mut dyn Host, o: ObjRef, arg: Value) -> X<Value> {
+        let it = o.into();
+        let sep = if arg.is_undefined() {
+            self.heap.intern_str(",")?
+        } else {
+            let result = self.string_of(h, arg);
+            self.close_on_throw(h, it, result)?
+        };
+        self.tpush(sep.into())?;
+        let source = self.direct_record(h, o)?;
+        let mut text = self.text_buffer()?;
+        let mut first = true;
+        while let Some(v) = self.iterator_step(h, it, source.next, true)? {
+            let result = self.rooted(|e| {
+                e.tpush(v)?;
+                if !first {
+                    e.append_string(h, &mut text, sep)?;
+                }
+                if !v.is_null() && !v.is_undefined() {
+                    let s = e.string_of(h, v)?;
+                    e.tpush(s.into())?;
+                    e.append_string(h, &mut text, s)?;
+                }
+                Ok(())
+            });
+            self.close_on_throw(h, it, result)?;
+            first = false;
+        }
+        Ok(self.heap.alloc_string(crate::StrView::Utf16(&text))?.into())
     }
 
     fn iterator_consume(
@@ -266,7 +449,9 @@ impl Engine {
             let it = data.source.iterator.into();
             self.tpush(it)?;
             self.store_helper(obj, None)?;
-            self.iterator_close(h, it, false)?;
+            if !matches!(data.transform, Transform::Concat) {
+                self.iterator_close(h, it, false)?;
+            }
             return self.iterator_result(h, U, true);
         }
         data.state = State::Executing;
@@ -277,7 +462,15 @@ impl Engine {
             self.helper_advance(h, obj, &mut data)
         };
         data.state = State::Suspended;
-        self.store_helper(obj, matches!(result, Ok(Some(_))).then_some(data))?;
+        let exhausted = data.count == 0
+            && matches!(
+                data.transform,
+                Transform::Chunks | Transform::Windows { .. }
+            );
+        self.store_helper(
+            obj,
+            (matches!(result, Ok(Some(_))) && !exhausted).then_some(data),
+        )?;
         match result? {
             Some(v) => self.iterator_result(h, v, false),
             None => self.iterator_result(h, U, true),
@@ -285,12 +478,103 @@ impl Engine {
     }
 
     fn helper_close(&mut self, h: &mut dyn Host, data: &Helper) -> X<()> {
+        if matches!(data.transform, Transform::Concat) {
+            if let Some(inner) = data.inner {
+                self.iterator_close(h, inner.iterator.into(), false)?;
+            }
+            return Ok(());
+        }
         let outer = data.source.iterator.into();
         if let Some(inner) = data.inner {
             let result = self.iterator_close(h, inner.iterator.into(), false);
             self.close_on_throw(h, outer, result)?;
         }
         self.iterator_close(h, outer, false)
+    }
+
+    fn concat_step(
+        &mut self,
+        h: &mut dyn Host,
+        obj: ObjRef,
+        data: &mut Helper,
+    ) -> X<Option<Value>> {
+        let list = data.source.iterator;
+        loop {
+            if let Some(inner) = data.inner {
+                if let Some(v) = self.iterator_step(h, inner.iterator.into(), inner.next, true)? {
+                    return Ok(Some(v));
+                }
+                data.inner = None;
+                self.store_helper(obj, Some(*data))?;
+            }
+            if data.count >= u64::from(self.elements_len(list)?) {
+                return Ok(None);
+            }
+            let index = data.count as u32;
+            let src = self.element(list, index)?;
+            let method = self.element(list, index + 1)?;
+            data.count += 2;
+            self.rooted(|e| {
+                let (it, next) = e.iterator_record(h, src, method)?;
+                data.inner = Some(Record {
+                    iterator: it.object().ok_or_else(fault)?,
+                    next,
+                });
+                e.store_helper(obj, Some(*data))?;
+                e.array_put(list, index, U)?;
+                e.array_put(list, index + 1, U)?;
+                Ok(())
+            })?;
+        }
+    }
+
+    fn grouped_step(&mut self, h: &mut dyn Host, data: &mut Helper) -> X<Option<Value>> {
+        let it = data.source.iterator.into();
+        let size = data.count as u32;
+        let (buffer, partial) = match data.transform {
+            Transform::Windows { buffer, partial } => (buffer, partial),
+            Transform::Chunks => {
+                let arr = self.new_array()?;
+                self.tpush(arr.into())?;
+                (arr, true)
+            }
+            _ => return Err(fault()),
+        };
+        let mut len = self.elements_len(buffer)?;
+        loop {
+            let Some(v) = self.iterator_step(h, it, data.source.next, true)? else {
+                data.count = 0;
+                // At exhaustion the helper drops its private record. The
+                // final short buffer can be transferred to the caller.
+                return Ok((partial && len != 0 && len < size).then_some(buffer.into()));
+            };
+            let mark = self.tpush(v)?;
+            if len == size {
+                for i in 1..len {
+                    self.charge(h, 1)?;
+                    self.array_put(buffer, i - 1, self.element(buffer, i)?)?;
+                }
+                self.array_put(buffer, len - 1, v)?;
+            } else {
+                self.array_append(buffer, v)?;
+                len += 1;
+            }
+            self.trunc(mark);
+            if len == size {
+                break;
+            }
+        }
+        if matches!(data.transform, Transform::Chunks) {
+            return Ok(Some(buffer.into()));
+        }
+        // Yield a copy, so writes to one window cannot affect the next.
+        let out = self.new_array()?;
+        self.tpush(out.into())?;
+        for i in 0..len {
+            self.charge(h, 1)?;
+            self.array_append(out, self.element(buffer, i)?)?;
+        }
+        Ok(Some(out.into()))
     }
 
     fn helper_advance(
@@ -302,6 +586,8 @@ impl Engine {
         let outer = data.source.iterator.into();
         let next = data.source.next;
         let f = match data.transform {
+            Transform::Concat => return self.concat_step(h, obj, data),
+            Transform::Windows { .. } | Transform::Chunks => return self.grouped_step(h, data),
             Transform::Take => {
                 if data.count == 0 {
                     self.iterator_close(h, outer, false)?;

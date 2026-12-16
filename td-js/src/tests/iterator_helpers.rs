@@ -44,3 +44,39 @@ fn iterator_consumers() {
          "7\n5\n"),
     ]);
 }
+
+#[test]
+fn iterator_join_checks_length_before_copy() {
+    use super::run::{run_opts, Opts};
+    let r = run_opts(
+        "let s='x';for(let i=0;i<26;i++)s+=s;try{['a',s].values().join('')}catch(e){print(e.name)}",
+        Opts {
+            budget: 8 << 20,
+            ..Opts::default()
+        },
+    );
+    assert_eq!(r.outcome, crate::Outcome::Normal);
+    assert_eq!(r.out, "RangeError\n");
+}
+
+#[test]
+fn iterator_buffering_and_short_circuits() {
+    cases(&[
+        ("let h=[1,2,3,4,5].values().chunks(2);print(JSON.stringify(h.toArray()));let w=[1,2,3,4].values().windows(2);let first=w.next().value;first[1]=42;print(JSON.stringify(w.toArray()))",
+         "[[1,2],[3,4],[5]]\n[[2,3],[3,4]]\n"),
+        ("let a='y'.repeat(50),b='x'.repeat(40);print([b+(a+'Ω')].values().includes((b+a)+'Ω'))",
+         "true\n"),
+        ("let prefix='x'.repeat(40),s=prefix+'y';try{Iterator.prototype.windows.call({return(){print('close');return {}}},2,s)}catch(e){print(e.name)} print([s].values().includes(prefix+'y'),[s].values().includes(prefix+'z'))",
+         "close\nTypeError\ntrue false\n"),
+        ("let it=Iterator.from([17]);print(it.windows(2,'allow-partial').next().value.join());print([1].values().windows(2,'only-full').next().done);let c=Iterator.prototype.chunks.call({i:0,next(){return {value:this.i++,done:this.i>1}},return(){print('close')}},3);print(c.next().value.length,c.return().done)",
+         "17\ntrue\n1 true\n"),
+        ("for (let [name,arg] of [['chunks',1.1],['chunks',0],['windows','1'],['windows',4294967296]]){let it={get next(){throw 1},return(){print('closed');throw 2}};try {Iterator.prototype[name].call(it,arg)} catch(e){print(e.name)}}",
+         "closed\nTypeError\nclosed\nRangeError\nclosed\nTypeError\nclosed\nRangeError\n"),
+        ("function *gen(){try{yield -0;yield NaN;yield 9}finally{print('close')}}print(gen().includes(+0),gen().includes(NaN,1),gen().includes(9,Infinity));print([1,null,undefined,'end'].values().join('-'))",
+         "close\nclose\nclose\ntrue true false\n1---end\n"),
+        ("let it={get next(){print('get');return ()=>({value:{toString(){throw 7}}})},return(){print('close');throw 8}};try{Iterator.prototype.join.call(it,{toString(){print('sep');return ','}})}catch(e){print(e)}",
+         "sep\nget\nclose\n7\n"),
+        ("let stream={get [Symbol.iterator](){print('get');return function *(){try{print('run');yield {n:9}}finally{print('done')}}}};let c=Iterator.concat([],stream,stream);print('start');print(c.next().value.n,c.return().done,c.next().done)",
+         "get\nget\nstart\nrun\ndone\n9 true true\n"),
+    ]);
+}

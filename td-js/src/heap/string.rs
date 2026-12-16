@@ -177,6 +177,34 @@ impl Heap {
         Ok(self.str_ref(r)?.len())
     }
 
+    /// A nonempty flat run starting at a valid index, without copying the rope.
+    pub(crate) fn string_chunk(
+        &self,
+        mut r: StrRef,
+        mut i: usize,
+    ) -> Result<StrView<'_>, Termination> {
+        for _ in 0..=MAX_ROPE_DEPTH {
+            let s = self.str_ref(r)?;
+            if i >= s.len() {
+                break;
+            }
+            match &s.units {
+                Units::Latin1(b) => return Ok(StrView::Latin1(b.get(i..).ok_or(Fault::Corrupt)?)),
+                Units::Utf16(u) => return Ok(StrView::Utf16(u.get(i..).ok_or(Fault::Corrupt)?)),
+                Units::Rope(rope) => {
+                    let left = self.string_len(rope.left)?;
+                    if i < left {
+                        r = rope.left;
+                    } else {
+                        i -= left;
+                        r = rope.right;
+                    }
+                }
+            }
+        }
+        Err(Fault::Corrupt.into())
+    }
+
     /// The concatenation of `a` and `b` (§13.15.3 ApplyStringOrNumericBinaryOperator):
     /// a rope unless short; at most `MAX_STRING` units, which the caller
     /// checks first, since past it is the language's `RangeError`.

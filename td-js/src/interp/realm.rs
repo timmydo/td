@@ -1075,6 +1075,8 @@ impl Engine {
             .define_own(ctor, key, proto.into(), Attrs::new(0))?;
         let key = self.key(K::Str("from"))?;
         self.put_native(ctor, key, Native::IteratorFrom, METHOD)?;
+        let key = self.key(K::Str("concat"))?;
+        self.put_native(ctor, key, Native::IteratorConcat, METHOD)?;
 
         let key = PropertyKey::String(self.intr_atom(I::Constructor)?);
         self.put_accessor(
@@ -1084,6 +1086,10 @@ impl Engine {
             Some(Native::IteratorSetConstructor),
         )?;
         for (name, native) in [
+            ("includes", Native::IteratorIncludes),
+            ("chunks", Native::IteratorChunks),
+            ("windows", Native::IteratorWindows),
+            ("join", Native::IteratorJoin),
             ("drop", Native::IteratorDrop),
             ("every", Native::IteratorEvery),
             ("filter", Native::IteratorFilter),

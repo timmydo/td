@@ -16,6 +16,9 @@ pub(crate) enum State {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Transform {
+    Concat,
+    Chunks,
+    Windows { buffer: ObjRef, partial: bool },
     Drop,
     Take,
     Map(Value),
@@ -28,7 +31,7 @@ pub(crate) struct Helper {
     pub source: Record,
     pub transform: Transform,
     pub state: State,
-    /// Callback index, or remaining count for take and drop.
+    /// Callback index, remaining count, group size or concat cursor.
     pub count: u64,
     pub inner: Option<Record>,
 }
@@ -38,6 +41,7 @@ impl Helper {
         let u = Value::UNDEFINED;
         let f = match self.transform {
             Transform::Map(f) | Transform::Filter(f) | Transform::FlatMap(f) => f,
+            Transform::Windows { buffer, .. } => buffer.into(),
             _ => u,
         };
         let (inner, next) = self.inner.map_or((u, u), |r| (r.iterator.into(), r.next));

@@ -684,9 +684,12 @@ rebuilt in place at its size.
 A concatenation shorter than `ROPE_MIN` (32 units) is copied flat; a
 longer one is a rope of its two pieces, at most `MAX_ROPE_DEPTH` (64)
 deep: one that would go deeper flattens its deeper piece first. A rope
-is flattened in place, over an explicit stack of that depth, before
-anything reads its units (an index, a comparison, a number's parse, an
-atom), and its flat form is Latin-1 exactly when both pieces were. A
+is normally flattened in place over an explicit stack of that depth
+before reading units (an index, a comparison, a number's parse, an
+atom). Iterator inclusion tests and built-ins appending strings to
+UTF-16 buffers instead read flat runs directly, walking down at most
+`MAX_ROPE_DEPTH` levels per run and charging per code unit. A rope's
+flat form is Latin-1 exactly when both pieces were. A
 string built a piece at a time in a loop therefore costs a copy every
 64 pieces; a growable flat form is a later part of "Performance and
 hardening".
@@ -1127,6 +1130,12 @@ As built:
   without closing. Argument errors close even before reading `next`.
   Following the pinned suite, `take` and `drop` reject finite limits
   above 2⁵³ − 1 while accepting positive infinity.
+  The iterator extensions include eager consumers `includes` and `join`.
+  `Iterator.concat` captures iterable methods eagerly but opens and
+  closes only the current iterator. `chunks` and `windows` allocate
+  incrementally. Overlapping windows keep a private traced buffer and
+  yield fresh arrays. Only the initial undersized window can be
+  returned with `"allow-partial"`.
 - **Asynchronous iteration** (§7.4, §27.1.3–4) first tries
   `@@asyncIterator`. If absent or null, an adapter holds the synchronous
   iterator and its cached `next`. Its `next`, `throw` and `return` methods

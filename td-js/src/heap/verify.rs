@@ -629,8 +629,11 @@ impl Heap {
             Class::IteratorHelper(helper) => {
                 if let Some(helper) = helper {
                     if helper.inner.is_some()
-                        && (!matches!(helper.transform, super::iterator::Transform::FlatMap(_))
-                            || helper.state == super::iterator::State::Start)
+                        && (!matches!(
+                            helper.transform,
+                            super::iterator::Transform::FlatMap(_)
+                                | super::iterator::Transform::Concat
+                        ) || helper.state == super::iterator::State::Start)
                     {
                         return fail("unexpected inner iterator", index);
                     }

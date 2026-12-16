@@ -20,16 +20,18 @@ impl Engine {
             .map_err(Into::into)
     }
 
-    /// The caller roots s through flattening and output growth.
+    /// The caller roots s through output growth.
     pub(super) fn append_string(&mut self, h: &mut dyn Host, out: &mut Text, s: StrRef) -> X<()> {
         let len = self.heap.string_len(s)?;
-        self.heap.flatten(s)?;
         self.text_room(out, len)?;
-        for i in 0..len {
-            self.charge(h, 1)?;
-            let unit = self.unit_at(s, i)?;
-            out.push_within_capacity(unit)
-                .map_err(|_| super::super::fault())?;
+        let mut i = 0;
+        while i < len {
+            for unit in self.heap.string_chunk(s, i)?.units() {
+                Self::charge_work(h, &mut self.fuel, &mut self.countdown, 1)?;
+                out.push_within_capacity(unit)
+                    .map_err(|_| super::super::fault())?;
+                i += 1;
+            }
         }
         Ok(())
     }

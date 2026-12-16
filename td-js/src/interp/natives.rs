@@ -86,6 +86,11 @@ natives! {
     AsyncFromSyncReturn = "return", 0, false;
     AsyncFromSyncThrow = "throw", 0, false;
     IteratorCtor = "Iterator", 0, true;
+    IteratorConcat = "concat", 0, false;
+    IteratorIncludes = "includes", 1, false;
+    IteratorChunks = "chunks", 1, false;
+    IteratorWindows = "windows", 1, false;
+    IteratorJoin = "join", 1, false;
     IteratorFrom = "from", 1, false;
     IteratorGetConstructor = "get constructor", 0, false;
     IteratorSetConstructor = "set constructor", 1, false;
@@ -769,6 +774,11 @@ impl Engine {
             | N::PromiseOnValue
             | N::PromiseOnReason => self.promise_builtin(host, n, &a),
             N::IteratorCtor
+            | N::IteratorConcat
+            | N::IteratorIncludes
+            | N::IteratorChunks
+            | N::IteratorWindows
+            | N::IteratorJoin
             | N::IteratorFrom
             | N::IteratorGetConstructor
             | N::IteratorSetConstructor
