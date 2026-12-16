@@ -8,7 +8,10 @@
 //! `x='a b'; f $x` and `f "$x"` both wrong.
 
 use crate::allocation;
-use crate::ast::{Elem, Param, ParamOp, Seg, Subscript, Word};
+use crate::ast::{
+    compound_operand, is_assignment_builtin, CommandField, Elem, Param, ParamOp, Seg, Subscript,
+    Word,
+};
 use crate::exec::{command_subst, Shell, Sig, R};
 use crate::pattern;
 use crate::{arith, exec};
@@ -19,7 +22,7 @@ use crate::pattern::QChar;
 /// Full expansion of one word in an argument position: splitting and pathname
 /// expansion included.
 pub fn expand_fields(sh: &mut Shell, w: &Word) -> R<Vec<String>> {
-    let fields = expand_raw(sh, w, false, true)?;
+    let fields = expand_raw(sh, &w.0, false, true)?;
     let split = split_fields(&sh.allowance, ifs_text(sh), fields).map_err(exec::oom)?;
     let mut out = Vec::new();
     for field in split {
@@ -36,35 +39,6 @@ pub fn expand_word_list(sh: &mut Shell, words: &[Word]) -> R<Vec<String>> {
         out.extend(expand_fields(sh, w)?);
     }
     Ok(out)
-}
-
-/// Split a word at the `name=` its RAW text begins with. ash decides this on the
-/// unexpanded text (`isassignment`, ash.c:6180), so a quote anywhere in the
-/// prefix disqualifies it -- `export "n"=$x` and `export n"="$x` are ordinary
-/// words that field-split, and only a bare `Lit` can carry the name.
-fn assignment_split(w: &Word) -> Option<(String, Word)> {
-    let Some(Seg::Lit(first)) = w.0.first() else {
-        return None;
-    };
-    let eq = first.bytes().position(|b| b == b'=')?;
-    let name = first.get(..eq)?;
-    if !crate::ast::is_name(name) {
-        return None;
-    }
-    let mut rest = Vec::new();
-    match first.get(eq + 1..) {
-        Some(tail) if !tail.is_empty() => rest.push(Seg::Lit(tail.to_string())),
-        _ => {}
-    }
-    rest.extend(w.0.iter().skip(1).cloned());
-    Some((format!("{name}="), Word(rest)))
-}
-
-/// The builtins whose assignment-form operands are expanded as assignments:
-/// ash's `BUILTIN_ASSIGN` table entries (ash.c:10160), the only ones for which
-/// `pseudovarflag` is set.
-fn is_assignment_builtin(word: &str) -> bool {
-    matches!(word, "export" | "readonly" | "local" | "alias")
 }
 
 /// Expand words until at least one field exists, as ash's `fill_arglist`
@@ -105,19 +79,16 @@ fn command_operand(
         let Some(field) = argv.get(i) else {
             return Ok(None);
         };
-        match field.as_bytes().split_first() {
-            Some((b'-', opts)) if !opts.is_empty() => {
-                if opts == b"-" {
-                    if argv.get(i + 1).is_none() && !fill_fields(sh, argv, words)? {
-                        return Ok(None);
-                    }
-                    return Ok(Some(i + 1));
-                }
-                if opts.iter().any(|&c| c != b'p') {
+        match crate::ast::command_field(field) {
+            CommandField::EndOptions => {
+                if argv.get(i + 1).is_none() && !fill_fields(sh, argv, words)? {
                     return Ok(None);
                 }
+                return Ok(Some(i + 1));
             }
-            _ => return Ok(Some(i)),
+            CommandField::Next => {}
+            CommandField::Builtin => return Ok(None),
+            CommandField::Operand => return Ok(Some(i)),
         }
     }
 }
@@ -183,9 +154,11 @@ pub fn expand_command_words(sh: &mut Shell, words: &[Word]) -> R<(Vec<String>, D
             continue;
         }
         if protect {
-            if let Some((name, value)) = assignment_split(w) {
-                let value = expand_assign(sh, &value)?;
-                argv.push(format!("{name}{value}"));
+            if let Some((prefix, tail)) = crate::ast::assignment_prefix(w) {
+                let value = assignment_value(sh, tail, w.0.get(1..).unwrap_or_default())?;
+                let arg = allocation::format_in(&sh.allowance, format_args!("{prefix}{value}"))
+                    .map_err(|_| Sig::Allocation)?;
+                allocation::push_in(&sh.allowance, &mut argv, arg).map_err(exec::oom)?;
                 continue;
             }
         }
@@ -219,7 +192,11 @@ pub fn expand_pattern(sh: &mut Shell, w: &Word) -> R<Vec<QChar>> {
 /// Expand and flatten to a single run of characters, joining the fields that a
 /// `$@` may have produced on IFS's first character.
 fn expand_chars(sh: &mut Shell, w: &Word, force_quoted: bool, splitting: bool) -> R<Vec<QChar>> {
-    let fields = expand_raw(sh, w, force_quoted, splitting)?;
+    let fields = expand_raw(sh, &w.0, force_quoted, splitting)?;
+    join_fields(sh, fields)
+}
+
+fn join_fields(sh: &Shell, fields: Vec<Field>) -> R<Vec<QChar>> {
     // The fields a `$@` made are rejoined on IFS's first character, as `$*`'s
     // are, and on nothing when IFS is empty: ash's `s="$@"` at `IFS=:` is
     // `x:y z` (`word-split::IFS and joining arrays by assignments`), where
@@ -231,7 +208,7 @@ fn expand_chars(sh: &mut Shell, w: &Word, force_quoted: bool, splitting: bool) -
     // `Break`, which this would otherwise close up on nothing.
     let sep = match fields.len() {
         0 | 1 => None,
-        _ => ifs_value(sh).chars().next(),
+        _ => ifs_text(sh).chars().next(),
     };
     let mut out: Vec<QChar> = Vec::new();
     for (i, f) in fields.iter().enumerate() {
@@ -257,20 +234,25 @@ fn expand_chars(sh: &mut Shell, w: &Word, force_quoted: bool, splitting: bool) -
 
 /// Expand a word to its fields-before-splitting. More than one field can come
 /// out already: `"$@"` produces one per positional parameter.
-fn expand_raw(sh: &mut Shell, w: &Word, force_quoted: bool, splitting: bool) -> R<Vec<Field>> {
+fn expand_raw<'a>(
+    sh: &mut Shell,
+    segments: impl IntoIterator<Item = &'a Seg>,
+    force_quoted: bool,
+    splitting: bool,
+) -> R<Vec<Field>> {
     let mut done: Vec<Field> = Vec::new();
     let mut cur = Field::default();
-    for (i, seg) in w.0.iter().enumerate() {
+    for (i, seg) in segments.into_iter().enumerate() {
         match seg {
             Seg::Lit(s) => {
                 // A tilde only expands at the very start of a word, and what it
                 // expands to is not itself a pattern or split candidate.
                 let (home, rest) = if i == 0 {
-                    tilde_split(sh, s)
+                    crate::ast::tilde_split(sh.vars.get("HOME").and_then(|v| v.value.as_deref()), s)
                 } else {
-                    (String::new(), s.as_str())
+                    ("", s.as_str())
                 };
-                cur.push_text(&sh.allowance, &home, true, false)
+                cur.push_text(&sh.allowance, home, true, false)
                     .map_err(exec::oom)?;
                 cur.push_text(&sh.allowance, rest, force_quoted, false)
                     .map_err(exec::oom)?;
@@ -984,19 +966,6 @@ pub struct Decl {
     pub after_builtin: bool,
 }
 
-/// The parts of a `name=(…)` or `name+=(…)` word.
-fn compound_operand(w: &Word) -> Option<(&str, bool, &[Elem])> {
-    let shape = crate::ast::assignment_shape(&w.0)?;
-    match w.0.as_slice() {
-        [Seg::Lit(head), Seg::Array(elems)]
-            if shape.index_end.is_none() && shape.value_byte == head.len() =>
-        {
-            Some((shape.name, shape.append, elems))
-        }
-        _ => None,
-    }
-}
-
 /// Append a `-` or `+` operator's word to the field being built, keeping the
 /// field breaks a `"$@"` inside it makes: the word is expanded as a word, so
 /// `${1+"$@"}` is the positionals one field each, which every autoconf
@@ -1016,7 +985,7 @@ fn push_word(
             .map_err(exec::oom)?;
         return Ok(());
     }
-    let mut fields = expand_raw(sh, word, quoted, splitting)?.into_iter();
+    let mut fields = expand_raw(sh, &word.0, quoted, splitting)?.into_iter();
     if let Some(first) = fields.next() {
         cur.append(&sh.allowance, &first, quoted)
             .map_err(exec::oom)?;
@@ -1140,27 +1109,6 @@ pub fn lookup(sh: &mut Shell, name: &str) -> Option<String> {
     }
 }
 
-/// Split a literal into (substituted home, remainder). `~` and `~/...` only:
-/// `~user` needs the passwd database, which `std` does not expose, so it is left
-/// as written — which is also what POSIX says to do for an unknown user.
-fn tilde_split<'a>(sh: &Shell, s: &'a str) -> (String, &'a str) {
-    let Some(rest) = s.strip_prefix('~') else {
-        return (String::new(), s);
-    };
-    if !(rest.is_empty() || rest.starts_with('/')) {
-        return (String::new(), s);
-    }
-    match sh.get_var("HOME") {
-        Some(home) => (home, rest),
-        None => (String::new(), s),
-    }
-}
-
-fn tilde_expand(sh: &Shell, s: &str) -> String {
-    let (home, rest) = tilde_split(sh, s);
-    format!("{home}{rest}")
-}
-
 /// IFS as every reader of it must see it: UNSET is the default set, while
 /// SET-and-empty is the request that nothing be split or separated.
 pub fn ifs_value(sh: &Shell) -> String {
@@ -1208,35 +1156,33 @@ fn glob_field(sh: &Shell, field: &[QChar]) -> R<Vec<String>> {
 /// Assignment values take tilde expansion after `=` and after every unquoted
 /// `:` — the `PATH=~/bin:~/sbin` idiom.
 pub fn expand_assign(sh: &mut Shell, w: &Word) -> R<String> {
-    let mut segs: Vec<Seg> = Vec::new();
-    let mut at_start = true;
-    for seg in &w.0 {
-        match seg {
-            Seg::Lit(s) if at_start || s.contains(':') => {
-                segs.push(Seg::Lit(tilde_after_colons(sh, s, at_start)));
-            }
-            other => segs.push(other.clone()),
-        }
-        at_start = false;
-    }
-    expand_single(sh, &Word(segs))
+    assignment_value(sh, "", &w.0)
 }
 
-fn tilde_after_colons(sh: &Shell, s: &str, at_start: bool) -> String {
-    let mut out = String::new();
-    let mut first = true;
-    for part in s.split(':') {
-        if !first {
-            out.push(':');
-        }
-        if first && !at_start {
-            out.push_str(part);
-        } else {
-            out.push_str(&tilde_expand(sh, part));
-        }
-        first = false;
+fn assignment_value(sh: &mut Shell, tail: &str, rest: &[Seg]) -> R<String> {
+    use std::borrow::Cow;
+    // Resolve every eligible tilde before any substitution can change HOME.
+    let home = sh.vars.get("HOME").and_then(|v| v.value.as_deref());
+    let literal = |text: &str, start| {
+        let mut out = String::new();
+        crate::ast::assignment_literal(&sh.allowance, home, text, start, &mut out)
+            .map_err(exec::oom)?;
+        Ok::<_, Sig>(Cow::Owned(Seg::Lit(out)))
+    };
+    let mut segs = Vec::new();
+    if !tail.is_empty() {
+        allocation::push_in(&sh.allowance, &mut segs, literal(tail, true)?).map_err(exec::oom)?;
     }
-    out
+    for seg in rest {
+        let item = match seg {
+            Seg::Lit(s) if segs.is_empty() || s.contains(':') => literal(s, segs.is_empty())?,
+            other => Cow::Borrowed(other),
+        };
+        allocation::push_in(&sh.allowance, &mut segs, item).map_err(exec::oom)?;
+    }
+    let fields = expand_raw(sh, segs.iter().map(|s| s.as_ref()), false, false)?;
+    let chars = join_fields(sh, fields)?;
+    QChar::text(&sh.allowance, &chars).map_err(exec::oom)
 }
 
 impl Shell {
@@ -1265,6 +1211,36 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assignment_scratch_refuses_before_returning_a_partial_operand() {
+        let value = Word(vec![
+            Seg::Lit("~:~/bin".into()),
+            Seg::Quoted(" tail".into()),
+        ]);
+        let mut sh = sh_with(&[("HOME", "/h")]);
+        let mut passed = false;
+        for attempts in 0..64 {
+            sh.allowance =
+                exec::ShellAllowance(Some(std::sync::Arc::new(allocation::Alloc::new(attempts))));
+            match expand_assign(&mut sh, &value) {
+                Err(Sig::Allocation) => {}
+                Ok(text) => {
+                    assert!(attempts > 0);
+                    assert_eq!(text, "/h:/h/bin tail");
+                    passed = true;
+                    break;
+                }
+                _ => panic!("unexpected assignment refusal"),
+            }
+        }
+        assert!(passed);
+        sh.allowance = exec::ShellAllowance::default();
+        assert_eq!(
+            expand_assign(&mut sh, &value).ok().as_deref(),
+            Some("/h:/h/bin tail")
+        );
+    }
 
     fn sh_with(pairs: &[(&str, &str)]) -> Shell {
         let mut sh = Shell::new_for_test();

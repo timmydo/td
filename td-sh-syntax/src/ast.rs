@@ -673,3 +673,124 @@ pub fn is_name(s: &str) -> bool {
     }
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
+
+/// Split a word at the `name=` its RAW text begins with. ash decides this on the
+/// unexpanded text (`isassignment`, ash.c:6180), so a quote anywhere in the
+/// prefix disqualifies it -- `export "n"=$x` and `export n"="$x` are ordinary
+/// words that field-split, and only a bare `Lit` can carry the name.
+pub fn assignment_prefix(w: &Word) -> Option<(&str, &str)> {
+    let Some(Seg::Lit(first)) = w.0.first() else {
+        return None;
+    };
+    let eq = first.bytes().position(|b| b == b'=')?;
+    let name = first.get(..eq)?;
+    if !is_name(name) {
+        return None;
+    }
+    Some((first.get(..=eq)?, first.get(eq + 1..)?))
+}
+
+/// The builtins whose assignment-form operands are expanded as assignments:
+/// ash's `BUILTIN_ASSIGN` table entries (ash.c:10160), the only ones for which
+/// `pseudovarflag` is set.
+pub fn is_assignment_builtin(word: &str) -> bool {
+    matches!(word, "export" | "readonly" | "local" | "alias")
+}
+
+/// The parts of a `name=(…)` or `name+=(…)` word.
+pub fn compound_operand(w: &Word) -> Option<(&str, bool, &[Elem])> {
+    let shape = assignment_shape(&w.0)?;
+    match w.0.as_slice() {
+        [Seg::Lit(head), Seg::Array(elems)]
+            if shape.index_end.is_none() && shape.value_byte == head.len() =>
+        {
+            Some((shape.name, shape.append, elems))
+        }
+        _ => None,
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum CommandField {
+    Operand,
+    Next,
+    EndOptions,
+    Builtin,
+}
+
+pub fn command_field(field: &str) -> CommandField {
+    match field.as_bytes().split_first() {
+        Some((b'-', b"-")) => CommandField::EndOptions,
+        Some((b'-', opts)) if !opts.is_empty() => {
+            if opts.iter().all(|&c| c == b'p') {
+                CommandField::Next
+            } else {
+                CommandField::Builtin
+            }
+        }
+        _ => CommandField::Operand,
+    }
+}
+
+/// Split a literal into (substituted home, remainder). `~` and `~/...` only:
+/// `~user` needs the passwd database, which `std` does not expose, so it is left
+/// as written — which is also what POSIX says to do for an unknown user.
+pub fn tilde_split<'a>(home: Option<&'a str>, s: &'a str) -> (&'a str, &'a str) {
+    let Some(rest) = s.strip_prefix('~') else {
+        return ("", s);
+    };
+    if !(rest.is_empty() || rest.starts_with('/')) {
+        return ("", s);
+    }
+    match home {
+        Some(home) => (home, rest),
+        None => ("", s),
+    }
+}
+
+pub fn assignment_literal(
+    a: &impl Reservations,
+    home: Option<&str>,
+    s: &str,
+    at_start: bool,
+    out: &mut String,
+) -> Result<(), crate::allocation::Error> {
+    let before = out.len();
+    let result = (|| {
+        for (i, part) in s.split(':').enumerate() {
+            if i != 0 {
+                crate::allocation::push_str_in(a, out, ":")?;
+            }
+            let (prefix, rest) = if i == 0 && !at_start {
+                ("", part)
+            } else {
+                tilde_split(home, part)
+            };
+            crate::allocation::push_str_in(a, out, prefix)?;
+            crate::allocation::push_str_in(a, out, rest)?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        out.truncate(before);
+    }
+    result
+}
+
+#[cfg(test)]
+mod operand_tests {
+    use super::*;
+    #[test]
+    fn only_bare_names_and_command_path_flags_are_special() {
+        let plain = Word(vec![Seg::Lit("x=y=z".into())]);
+        assert_eq!(assignment_prefix(&plain), Some(("x=", "y=z")));
+        assert_eq!(
+            assignment_prefix(&Word(vec![Seg::Quoted("x=".into())])),
+            None
+        );
+        assert_eq!(command_field("-"), CommandField::Operand);
+        assert_eq!(command_field("-pp"), CommandField::Next);
+        assert_eq!(command_field("--"), CommandField::EndOptions);
+        assert_eq!(command_field("-pv"), CommandField::Builtin);
+    }
+}
