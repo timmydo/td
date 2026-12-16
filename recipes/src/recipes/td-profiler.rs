@@ -52,7 +52,11 @@ fn declared_modules() -> Vec<&'static str> {
 pub fn recipe() -> Recipe {
     let rustc = "{in:rust-toolchain}/bin/rustc";
 
+    let [power_source, power_library] =
+        crate::shared::direct_td_power(rustc, include_str!("../../../td-power/src/lib.rs"));
     let mut steps = vec![
+        power_source,
+        power_library,
         Step::MkDir {
             path: "{out}/bin".into(),
         },
@@ -74,6 +78,8 @@ pub fn recipe() -> Recipe {
             "{src}",
             rustc,
             &[
+                "--extern",
+                "td_power={src}/libtd_power.rlib",
                 "--edition",
                 "2021",
                 "-C",

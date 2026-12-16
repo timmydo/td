@@ -15,6 +15,9 @@ clippy-all-targets = true
 name = "td-profiler"
 path = "src/main.rs"
 
+[dependencies]
+td-power = { path = "../td-power" }
+
 [dev-dependencies]
 td-fs = { path = "../td-fs" }
 

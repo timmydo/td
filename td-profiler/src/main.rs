@@ -144,6 +144,10 @@ fn evidence_command(arguments: &[OsString]) -> Result<(), String> {
 }
 
 fn parse_collect(arguments: &[OsString]) -> Result<collector::Config, String> {
+    collect_options(arguments, td_power::t14s())
+}
+
+fn collect_options(arguments: &[OsString], t14s: bool) -> Result<collector::Config, String> {
     let (current_uid, current_gid) = current_credentials()?;
     let mut config = collector::Config {
         root: PathBuf::from(collector::DEFAULT_ROOT),
@@ -154,7 +158,7 @@ fn parse_collect(arguments: &[OsString]) -> Result<collector::Config, String> {
         profiler_build: option_env!("CARGO_PKG_VERSION").unwrap_or("0.1.0").into(),
         uid: current_uid,
         gid: current_gid,
-        rate_hz: collector::DEFAULT_RATE_HZ,
+        rate_hz: if t14s { 19 } else { collector::DEFAULT_RATE_HZ },
         duration: Duration::from_secs(collector::DEFAULT_DURATION_SECS),
         once: false,
     };
@@ -378,7 +382,7 @@ mod confinement {
 }
 
 #[cfg(test)]
-mod index_arguments {
+mod arguments {
     #![allow(clippy::unwrap_used)]
 
     use super::index_exclusions;
@@ -387,6 +391,15 @@ mod index_arguments {
 
     fn args(values: &[&str]) -> Vec<OsString> {
         values.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn laptop_sampling_can_still_be_overridden() {
+        for (t14s, rate) in [(true, 19), (false, 99)] {
+            assert_eq!(super::collect_options(&[], t14s).unwrap().rate_hz, rate);
+            let explicit = args(&["--rate-hz", "37"]);
+            assert_eq!(super::collect_options(&explicit, t14s).unwrap().rate_hz, 37);
+        }
     }
 
     #[test]

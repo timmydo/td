@@ -17,7 +17,7 @@ even when the machine has all its drivers.
 | Device power | PCIe ASPM follows firmware defaults. USB has a two-second autosuspend delay. Per-device runtime policy, active audio streams, display links and device interrupts can still prevent deep idle. Check actual runtime status before changing policy. |
 | Audio | `SND_HDA_POWER_SAVE_DEFAULT=0` disables automatic HDA power saving. Check both open PCM handles and runtime suspend residency. |
 | Workqueues | `WQ_POWER_EFFICIENT_DEFAULT` is off. Measure CPU placement and latency before changing where eligible kernel work runs. |
-| Profiling | The [profiler](td-profiler/DESIGN.md) samples at 99 Hz per online CPU. Waiting for ring notifications reduces collector activity. Per-CPU sampling still uses timers. |
+| Profiling | The [profiler](td-profiler/DESIGN.md) samples at 19 Hz per online CPU on the T14s Gen 4 AMD type 21F9, 99 Hz elsewhere. Check timer interrupts separately from collector scheduling. |
 
 The [upstream x86-64 defaults](https://github.com/torvalds/linux/blob/master/arch/x86/configs/x86_64_defconfig)
 request tickless operation and high-resolution timers.
@@ -29,6 +29,14 @@ The [idle governor guide](https://docs.kernel.org/admin-guide/pm/cpuidle.html)
 describes how idle state selection and tick suppression interact.
 
 ## Follow-up checks
+
+With tickless idle on `60cac11f5` the T14s still saw about 1,880 local
+timer interrupts per second with the screen asleep. At 99 Hz, 16
+software CPU clocks request 1,584 expirations per second. At 19 Hz they
+request 304. Expirations may share an interrupt. Compare actual counts,
+idle state duration and battery drain under matching conditions. Check
+the configured rate and coverage in a full capture before comparing
+sample counts. Use `--rate-hz 99` for a focused high-detail run.
 
 On the T14s at `5ac1e9383`, `amd-pstate-epp` and `acpi_idle` were
 active with the ladder governor. Both HDA controllers reported active

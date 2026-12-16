@@ -480,6 +480,7 @@ const TARGET_STATIC_RECIPES: &[(&str, &str)] = &[
     ),
     ("recipes/src/probes", "recipes/src/recipes/td-link-test.rs"),
     ("td-profiler/src", "recipes/src/recipes/td-profiler.rs"),
+    ("td-power/src", "recipes/src/recipes/td-profiler.rs"),
     ("td-seatd/src", "recipes/src/recipes/td-seatd.rs"),
     ("td-std/src", "recipes/src/recipes/td-seatd.rs"),
     ("td-vm-guest/src", "recipes/src/recipes/td-vm-guest.rs"),
@@ -1770,6 +1771,7 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
     // td-test-compositor, the native harness, is a dev-dependency only, but
     // cargo reads it to resolve the lock, so the same recipes stage it.
     const SHARED_LIBRARIES: &[&str] = &[
+        "td-power/",
         "td-adblock/",
         "td-alloc/",
         "td-alloc-std/",
@@ -3074,6 +3076,8 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     assert_target!("td-audio/src/main.rs", "check");
     assert_target!("td-audio/src/main.rs", "recipe-checks");
     assert_target!("td-audio/Cargo.lock", "recipe-checks");
+    assert_preflight!("td-power/src/lib.rs", "cargo-test");
+    assert_target!("td-power/src/lib.rs", "recipe-checks");
     assert_preflight!("td-profiler/src/main.rs", "cargo-test");
     assert_preflight!("td-profiler/src/perf.rs", "cargo-test");
     assert_preflight!("td-profiler/src/raw.rs", "cargo-test");

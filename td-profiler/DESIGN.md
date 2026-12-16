@@ -388,10 +388,14 @@ instant. A late notification invalidates the active capture conservatively;
 it cannot revise an already published capture or assign exact online/offline
 intervals to it. Reports preserve the configured CPU roster and notification
 loss explicitly. Exact hotplug timing is outside this measurement contract.
-Sampling
-defaults to 99 Hz per online CPU so periodic work is less likely to phase-lock
-with the profiler. The rate and configured CPU mask are recorded in every capture
-manifest.
+Sampling defaults to 99 Hz per online CPU. On the AMD ThinkPad T14s
+Gen 4 type 21F9 it defaults to 19 Hz to reduce per-CPU timer interrupts.
+The collector reads the vendor, product version and machine type from
+sysfs at startup. Missing or unrecognized identities keep 99 Hz.
+Both rates avoid exact multiples of common periodic work. The laptop
+trades detail in short bursts for longer idle intervals. An explicit
+`--rate-hz` overrides either default. The rate stays fixed for the
+observation and every capture manifest records it and the CPU mask.
 
 ## 4. Address ownership and symbols
 

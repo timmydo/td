@@ -25,6 +25,41 @@ fn td_std_sources() -> [Step; 2] {
     ]
 }
 
+/// The same read-only machine selection for directly compiled consumers.
+pub fn direct_td_power(rustc: &str, source: &str) -> [Step; 2] {
+    [
+        Step::WriteFile {
+            path: "{src}/td_power.rs".into(),
+            content: source.into(),
+            exec: false,
+        },
+        target_rustc(
+            "{src}",
+            rustc,
+            &[
+                "--edition",
+                "2021",
+                "--crate-type",
+                "rlib",
+                "--crate-name",
+                "td_power",
+                "--target",
+                "x86_64-unknown-linux-gnu",
+                "-C",
+                "opt-level=s",
+                "-C",
+                "target-feature=+crt-static",
+                "-C",
+                "relocation-model=static",
+                "-o",
+                "{src}/libtd_power.rlib",
+                "{src}/td_power.rs",
+            ],
+        )
+        .env("SOURCE_DATE_EPOCH", "1"),
+    ]
+}
+
 /// Build the heap facade for mounted modules in both target binaries
 /// and unwinding test harnesses.
 pub fn direct_td_std(rustc: &str) -> [Step; 3] {
