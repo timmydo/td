@@ -274,8 +274,31 @@ fn verify() -> io::Result<()> {
 
 fn main() -> io::Result<()> {
     let mut args = std::env::args().skip(1);
-    if args.next().as_deref() == Some("check") {
-        return verify_bundle(&args.next().ok_or_else(invalid)?);
+    match args.next().as_deref() {
+        Some("check") => return verify_bundle(&args.next().ok_or_else(invalid)?),
+        Some("gateway") => {
+            let result = Command::new(args.next().ok_or_else(invalid)?)
+                .args([
+                    "forge.example.invalid",
+                    "operator@example.invalid",
+                    "https://ca.example.invalid/directory",
+                    "/account",
+                    "/public.sock",
+                    "127.0.0.1:8080",
+                    "127.0.0.1:8443",
+                ])
+                .output()?;
+            return check(
+                result.status.code() == Some(1)
+                    && result.stdout.is_empty()
+                    && result.stderr.starts_with(b"td-https: usage: td-https ")
+                    && result
+                        .stderr
+                        .windows(b"--accept-terms".len())
+                        .any(|s| s == b"--accept-terms"),
+            );
+        }
+        _ => {}
     }
     std::env::set_current_dir("/var/home/grace")?;
     if std::path::Path::new("result").try_exists()? {

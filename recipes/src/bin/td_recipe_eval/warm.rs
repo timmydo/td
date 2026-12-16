@@ -230,13 +230,12 @@ fn cold_vendor_jobs(root: &Path, graph: &[RecipeNode]) -> Result<Vec<VendorJob>,
 /// td-feed skips a complete vendor itself, so a caller that decides nothing
 /// cannot disagree with what the recipes declare.
 pub fn vendor_warm_args_cli(args: &[String]) -> Result<(), String> {
-    const STEM: &str = "system-x86-64";
     // Arity before the stem lookup: `vendor-warm-args a b` is a usage error, not
     // a report that `a' is an unknown recipe.
     if args.get(1).is_some() {
         return Err("usage: vendor-warm-args [TARGET]".to_string());
     }
-    for line in vendor_warm_args_for(args.first().map(String::as_str).unwrap_or(STEM))? {
+    for line in vendor_warm_args_for(args.first().map(String::as_str))? {
         println!("{line}");
     }
     Ok(())
@@ -245,11 +244,23 @@ pub fn vendor_warm_args_cli(args: &[String]) -> Result<(), String> {
 /// The lines `vendor_warm_args_cli` prints, so the derivation is testable
 /// without capturing stdout -- a CLI whose body is only reachable through
 /// `println!` can be gutted to `Ok(())` with the suite still green.
-fn vendor_warm_args_for(stem: &str) -> Result<Vec<String>, String> {
-    if catalog::lookup(stem).is_none() {
-        return Err(format!("unknown recipe stem '{stem}' (try `list`)"));
+fn vendor_warm_args_for(stem: Option<&str>) -> Result<Vec<String>, String> {
+    if let Some(stem) = stem {
+        if catalog::lookup(stem).is_none() {
+            return Err(format!("unknown recipe stem '{stem}' (try `list`)"));
+        }
+        return vendor_warm_lines(&recipe_closure(&[stem])?);
     }
-    vendor_warm_lines(&recipe_closure(&[stem])?)
+    // The builder and feed ask for every lock, including server-only
+    // binaries and checks outside the desktop's closure.
+    use td_engine::allocation::{self, Alloc};
+    let mut locked = Vec::new();
+    for (name, recipe) in catalog::all() {
+        if recipe.cargo_lock.is_some() {
+            allocation::push_in(&Alloc::UNLIMITED, &mut locked, name).map_err(|_| String::new())?;
+        }
+    }
+    vendor_warm_lines(&recipe_closure(&locked)?)
 }
 
 /// The printable form, split out so a test can assert the derivation without
@@ -657,26 +668,26 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// The default target's graph derives a vendor warm for every rung that
-    /// declares a committed lock.
+    /// The default vendor plan includes every committed recipe lock.
     ///
     /// This is the property `td-builder check`'s prelude now depends on: it asks
     /// for this list rather than restating it, so a rung that falls out of the
     /// derivation silently stops being warmed, and `provision_auto_vendor`
     /// reports it much later as a vendor dir that is simply absent.
     #[test]
-    fn the_default_target_derives_a_vendor_warm_for_every_locked_rung() {
-        let graph = recipe_closure(&["system-x86-64"]).unwrap();
-        let locked: Vec<&str> = graph
-            .iter()
-            .filter(|node| node.recipe.cargo_lock.is_some())
-            .map(|node| node.stem.as_str())
+    fn the_default_plan_derives_a_vendor_warm_for_every_locked_rung() {
+        let locked: Vec<&str> = catalog::all()
+            .into_iter()
+            .filter_map(|(stem, recipe)| recipe.cargo_lock.is_some().then_some(stem))
             .collect();
         assert!(
             locked.contains(&"uutils"),
             "uutils declares a committed lock but is not in the default graph: {locked:?}"
         );
-        let lines = vendor_warm_lines(&graph).unwrap();
+        let lines = vendor_warm_args_for(None).unwrap();
+        assert!(lines
+            .iter()
+            .any(|line| line == "warm\tcrate-local\ttd-mta\ttd-https\ttd-mta/Cargo.lock"));
         assert!(
             lines
                 .iter()
@@ -728,14 +739,15 @@ mod tests {
     /// The entry point, not just the derivation behind it.
     #[test]
     fn the_vendor_warm_args_verb_checks_its_arguments_and_derives_lines() {
-        let lines = vendor_warm_args_for("system-x86-64").unwrap();
+        let lines = vendor_warm_args_for(Some("system-x86-64")).unwrap();
+        assert!(!lines.iter().any(|line| line.contains("\ttd-https\t")));
         assert!(
             lines
                 .iter()
                 .any(|line| line == "warm\tcrate-local\tnet\ttd-net\tnet/Cargo.lock"),
             "the default target derives no td-net warm: {lines:?}"
         );
-        assert!(vendor_warm_args_for("no-such-recipe-stem").is_err());
+        assert!(vendor_warm_args_for(Some("no-such-recipe-stem")).is_err());
         let two = [s("system-x86-64"), s("extra")];
         assert!(vendor_warm_args_cli(&two).is_err(), "arity is unchecked");
     }

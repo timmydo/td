@@ -1579,18 +1579,21 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
         sel.add_target("recipe-checks");
         return;
     }
-    if pattern_matches("td-mta/*|td-mta-schema/*|td-mta-pg2db/*", p) && !p.contains("..") {
+    if pattern_matches("td-mta-schema/*|td-mta-pg2db/*", p) && !p.contains("..") {
         sel.add_preflight("cargo-test");
         return;
     }
 
-    // These recipe-free shared crates route through their readers. Std crates
-    // use ordinary Cargo; only the admitted crates use `crypto-cargo`, which
-    // enforces pinned manifests, locks, Cargo config and backend features.
-    if (p.starts_with("td-crypto/") || p.starts_with("td-header/") || p.starts_with("td-mime/"))
-        && !p.contains("..")
+    // The gateway ships from the admitted mail crate. Its local source
+    // stages the same path dependencies as the host crypto policy.
+    if pattern_matches(
+        "td-mta/*|td-crypto/*|td-header/*|td-mime/*|td-postgres/*",
+        p,
+    ) && !p.contains("..")
     {
         sel.add_preflight("cargo-test");
+        sel.add_target("check");
+        sel.add_target("recipe-checks");
         return;
     }
 
@@ -6638,43 +6641,23 @@ impl ReaderGraphMemo {
 /// `host_only_sources_are_not_reachable_from_the_engine`.
 const HOST_ONLY_ENGINE_SOURCES: &[&str] = &["builder/src/ready.rs"];
 
-/// The roster crates a confined diff may test without the builder, recipes
-/// and engine workspace pass, each with the exact set of roster crates it
-/// reads (its outgoing edges in `crate_readers`), sorted. No recipe and no
-/// seed roster names any of them, which
-/// `workspace_exemption_requires_no_distribution_recipe` holds, and a crate
-/// leaves the list in the landing that makes a recipe name it; a crate that
-/// gains a reader is no longer alone after reader closure, so it takes the
-/// whole list without the list changing, except where the first hop is
-/// precise: td-mta-schema reads only the migrations it names, so a change
-/// to td-mta's other existing `src` or `tests` `.rs` files leaves td-mta
-/// alone, and any other td-mta change takes td-mta-schema, its reader
-/// td-mta-pg2db, and the list. td-mta-pg2db reads td-mta's sources only
-/// at run time, through the variable its integration step sets, so that
-/// first hop stays precise.
-/// td-mta reads td-alloc, td-civil, td-crypto, td-header, td-html, td-json,
-/// td-mime, td-nfc and td-postgres directly, td-fs for fixtures, and td-mail
-/// through its native read fixture and td-mta-schema through its deployment
-/// test. td-agent left the list with its
-/// packaging (td-agent/DESIGN.md §17).
-const WORKSPACE_EXEMPT: &[(&str, &[&str])] = &[(
-    "td-mta",
-    &[
-        "td-alloc",
-        "td-calendar",
-        "td-civil",
-        "td-crypto",
-        "td-fs",
-        "td-header",
-        "td-html",
-        "td-json",
-        "td-mail",
-        "td-mime",
-        "td-mta-schema",
-        "td-nfc",
-        "td-postgres",
-    ],
-)];
+// Keep the mail graph pin even though the gateway recipe now requires
+// workspace checks. A graph change still restores the full Cargo pass.
+const MAIL_EDGES: &[&str] = &[
+    "td-alloc",
+    "td-calendar",
+    "td-civil",
+    "td-crypto",
+    "td-fs",
+    "td-header",
+    "td-html",
+    "td-json",
+    "td-mail",
+    "td-mime",
+    "td-mta-schema",
+    "td-nfc",
+    "td-postgres",
+];
 
 // The forge reads td-git. Keep both sides pinned even when the
 // change only selects the consumer.
@@ -6762,12 +6745,12 @@ fn cargo_test_cmds(
 /// The subset of the derived command list a diff over `changed` can actually
 /// invalidate.
 ///
-/// The workspace commands run unless reader closure leaves an exempt
-/// crate or the forge group with exactly the pinned dependencies.
+/// The workspace commands run unless reader closure leaves only the
+/// forge group with exactly the pinned dependencies.
 /// A source change that alters that graph must still reach the
 /// workspace's exact graph assertions, which name the crate once it reads
 /// another. Otherwise `recipes` embeds target crate sources and can be redded,
-/// and the builder's own tests name the one crate no recipe embeds. A path
+/// and the builder's tests read pinned source rosters. A path
 /// names the roster crate whose directory holds it; that crate's commands
 /// run, and so do those of every crate that READS it — closed transitively,
 /// since a reader of a reader saw the change too. Flat recipe definitions and
@@ -6805,16 +6788,9 @@ fn narrow_cargo_commands(
     }
     let readers = &graph.readers;
     close_over_changed_readers(root, roster, &mut selected, readers, changed)?;
-    // A design or workspace path still owes the workspace legs.
-    let workspace = changed
-        .iter()
-        .any(|p| workspace_only_change(p) || p.ends_with("/DESIGN.md"));
-    let exempt = match selected.as_slice() {
-        [only] if !workspace => WORKSPACE_EXEMPT.iter().find(|(name, _)| name == only),
-        _ => None,
-    };
+    let mail = matches!(selected.as_slice(), [only] if only == "td-mta");
     let forge = forge_only(root, changed, &selected);
-    if exempt.is_some_and(|(name, pinned)| !pinned_edges(readers, name, pinned))
+    if (mail && !pinned_edges(readers, "td-mta", MAIL_EDGES))
         || (forge
             && (graph.recipe_definitions
                 || graph
@@ -6837,7 +6813,7 @@ fn narrow_cargo_commands(
         .iter()
         .filter(|cmd| match cmd_manifest_crate(cmd) {
             Some(c) => selected.iter().any(|s| s == c),
-            None => (exempt.is_none() && !forge) || is_format_check(cmd),
+            None => !forge || is_format_check(cmd),
         })
         .cloned()
         .collect();
@@ -11375,8 +11351,7 @@ mod tests {
     /// The allocation debt inventory is read by the guard alone, which the
     /// cargo-test preflight runs before any cargo command: on its own it
     /// selects that preflight, no target and no crate legs, and beside a
-    /// crate's change it changes nothing: not its legs, td-mta's workspace
-    /// exemption included, and not its recipe-checks scope.
+    /// crate's change it changes nothing: not its legs and not its recipe-checks scope.
     #[test]
     fn the_debt_inventory_selects_the_guard_and_no_crate_legs() {
         let root = repo_root();
@@ -12219,12 +12194,12 @@ mod tests {
     }
 
     /// A td-crypto change selects the cargo-test preflight over td-crypto
-    /// and its consumer td-mta, both through `crypto-cargo`, and no target
+    /// and its consumer td-mta, both through `crypto-cargo`, and the target
     /// gate; a document there selects nothing, as any other; a path that
     /// only looks like td-crypto's, or leaves it by `..`, keeps the full
     /// check.
     #[test]
-    fn crypto_only_changes_run_crate_and_consumer_tests_without_distro_checks() {
+    fn crypto_only_changes_run_crate_and_consumer_tests_and_the_https_recipe() {
         let root = repo_root();
         let Ok(roster) = discover_gate_crates(&root) else {
             eprintln!("SKIP: no roster crates (builder-only sandbox)");
@@ -12253,8 +12228,11 @@ mod tests {
                     assert!(commands.iter().any(|c| c.contains(&leg)), "{path}: {leg}");
                 }
             }
-            assert!(!output.contains("td-builder check"), "{path}: {output}");
-            assert!(!output.contains("recipe-checks scope"), "{path}: {output}");
+            assert!(
+                output.contains("td-builder check check recipe-checks"),
+                "{path}: {output}"
+            );
+            assert!(output.contains("recipe-checks scope"), "{path}: {output}");
             assert!(!output.contains("discovered crate"), "{path}: {output}");
         }
         let docs = path_output(&root, "td-crypto/TLS.md");
@@ -12520,7 +12498,7 @@ mod tests {
     }
 
     #[test]
-    fn header_lexical_changes_run_shared_crate_and_mail_without_distro_checks() {
+    fn header_lexical_changes_run_shared_crate_and_mail_and_the_https_recipe() {
         let root = repo_root();
         let Ok(roster) = discover_gate_crates(&root) else {
             return;
@@ -12550,16 +12528,17 @@ mod tests {
                     );
                 }
             }
-            // Reader closure contains both the shared crate and its consumer;
-            // the single-crate workspace exemption deliberately does not apply.
             assert!(
                 commands
                     .iter()
                     .any(|command| command.contains("--workspace")),
                 "{path}"
             );
-            assert!(!output.contains("td-builder check"), "{path}: {output}");
-            assert!(!output.contains("recipe-checks scope"), "{path}: {output}");
+            assert!(
+                output.contains("td-builder check check recipe-checks"),
+                "{path}: {output}"
+            );
+            assert!(output.contains("recipe-checks scope"), "{path}: {output}");
         }
         assert!(path_output(&root, "td-header/DESIGN.md").contains("Selected checks: none"));
         for path in ["td-header-x/src/lib.rs", "td-header/../td-sh/src/main.rs"] {
@@ -12772,7 +12751,7 @@ mod tests {
     }
 
     #[test]
-    fn mime_paths_run_shared_and_mail_consumers_without_distro_checks() {
+    fn mime_paths_run_shared_and_mail_consumers_and_the_https_recipe() {
         let root = repo_root();
         if !root.join("td-mime/Cargo.toml").is_file() {
             return;
@@ -12792,8 +12771,11 @@ mod tests {
                 ))));
             }
             let output = path_output(&root, path);
-            assert!(!output.contains("td-builder check"), "{output}");
-            assert!(!output.contains("recipe-checks scope"), "{output}");
+            assert!(
+                output.contains("td-builder check check recipe-checks"),
+                "{output}"
+            );
+            assert!(output.contains("recipe-checks scope"), "{output}");
         }
         assert!(path_output(&root, "td-mime/DESIGN.md").contains("Selected checks: none"));
         for path in ["td-mime-extra/src/lib.rs", "td-mime/../td-sh/src/main.rs"] {
@@ -12825,7 +12807,7 @@ mod tests {
     }
 
     #[test]
-    fn mail_only_changes_run_own_tests_and_lints_without_distro_checks() {
+    fn mail_only_changes_run_own_tests_and_lints_and_the_https_recipe() {
         let root = repo_root();
         let Ok(roster) = discover_gate_crates(&root) else {
             eprintln!("SKIP: no roster crates (builder-only sandbox)");
@@ -12835,14 +12817,23 @@ mod tests {
             return;
         }
         // td-mta-schema reads only the migrations it names, so a source or
-        // integration-test change elsewhere in td-mta is td-mta's alone.
+        // integration-test change elsewhere still selects just its crate
+        // alongside the workspace and static checks.
         for path in [
+            "td-mta/src/bin/td-https.rs",
             "td-mta/src/format/mod.rs",
             "td-mta/src/lib.rs",
             "td-mta/tests/rust_alloc_probe.rs",
         ] {
             let commands = cargo_test_cmds(&root, &[path.to_string()]).unwrap();
-            assert_eq!(commands.len(), 3, "{path}: {commands:?}");
+            assert_eq!(
+                commands
+                    .iter()
+                    .filter_map(|cmd| cmd_manifest_crate(cmd))
+                    .count(),
+                2,
+                "{path}: {commands:?}"
+            );
             assert!(commands.first().is_some_and(|c| is_format_check(c)));
             for action in ["test", "clippy"] {
                 assert!(commands.iter().any(|c| c.contains(&format!(
@@ -12851,8 +12842,11 @@ mod tests {
             }
             let output = path_output(&root, path);
             assert!(output.contains("--manifest-path td-mta/Cargo.toml"));
-            assert!(!output.contains("--workspace"), "{output}");
-            assert!(!output.contains("td-builder check"), "{output}");
+            assert!(output.contains("--workspace"), "{output}");
+            assert!(
+                output.contains("td-builder check check recipe-checks"),
+                "{output}"
+            );
             assert!(!output.contains("discovered crate"), "{output}");
         }
         // The deployment test reads both parts of the live schema.
@@ -12888,7 +12882,10 @@ mod tests {
             assert!(commands.iter().any(|c| is_workspace_cmd(c)), "{path}");
             assert_ne!(commands, gate_cmds(), "{path}");
             let output = path_output(&root, path);
-            assert!(!output.contains("td-builder check"), "{output}");
+            assert!(
+                output.contains("td-builder check check recipe-checks"),
+                "{output}"
+            );
             assert!(!output.contains("discovered crate"), "{output}");
         }
         for path in ["td-mta-extra/src/main.rs", "td-mta/../td-sh/src/main.rs"] {
@@ -12915,7 +12912,7 @@ mod tests {
     }
 
     #[test]
-    fn mail_source_graph_changes_restore_workspace_coverage() {
+    fn mail_source_graph_changes_restore_all_coverage() {
         let _root_cleanup = crate::test_temp::TempDir::new("td-mail-graph").unwrap();
         let root = _root_cleanup.join("fixture");
         std::fs::remove_dir_all(&root).ok();
@@ -12958,7 +12955,9 @@ mod tests {
         .unwrap();
         let changed = ["td-mta/src/lib.rs".to_string()];
         let all = cargo_test_cmds_all(&root).unwrap();
-        assert_eq!(cargo_test_cmds(&root, &changed).unwrap().len(), 3);
+        let narrow = cargo_test_cmds(&root, &changed).unwrap();
+        assert!(narrow.iter().any(|cmd| is_workspace_cmd(cmd)));
+        assert_ne!(narrow, all);
         // A diagnostic string also counts as an edge in the conservative graph.
         std::fs::write(
             root.join("td-mta/src/lib.rs"),
@@ -13050,36 +13049,67 @@ mod tests {
     }
 
     #[test]
-    fn workspace_exemption_requires_no_distribution_recipe() {
+    fn postgres_paths_reach_the_mail_consumers_and_gateway() {
         let root = repo_root();
-        let mut recipes = Vec::new();
-        collect_rs_recursive(&root.join("recipes/src"), &mut recipes);
-        assert!(!recipes.is_empty());
-        let roster = std::fs::read_to_string(root.join("seed/local-source-roster.txt")).unwrap();
-        let names: Vec<&str> = WORKSPACE_EXEMPT.iter().map(|(name, _)| *name).collect();
-        assert_eq!(names, ["td-mta"]);
-        let texts: Vec<(PathBuf, String)> = recipes
-            .into_iter()
-            .map(|path| {
-                let text = std::fs::read_to_string(&path).unwrap();
-                (path, text)
-            })
-            .collect();
-        // These crates share the recipe-free routing arm until packaging gains
-        // a consumer. Any such admission must revisit that arm too.
-        for name in names.into_iter().chain(["td-header", "td-mime"]) {
-            for (path, text) in &texts {
+        if !root.join("td-postgres/Cargo.toml").is_file() {
+            return;
+        }
+        for path in [
+            "td-postgres/src/lib.rs",
+            "td-postgres/Cargo.toml",
+            "td-postgres/Cargo.lock",
+        ] {
+            let commands = cargo_test_cmds(&root, &[path.into()]).unwrap();
+            for name in ["td-postgres", "td-mta", "td-mta-pg2db"] {
                 assert!(
-                    !text.contains(name),
-                    "{} names {name}; revisit its affected-check mapping",
-                    path.display()
+                    commands.iter().any(|c| cmd_manifest_crate(c) == Some(name)),
+                    "{path} missing {name}"
                 );
             }
-            assert!(!roster.contains(name), "{name} now enters a recipe closure");
+            let output = path_output(&root, path);
+            assert!(
+                output.contains("td-builder check check recipe-checks"),
+                "{output}"
+            );
+        }
+        assert!(path_output(&root, "td-postgres/DESIGN.md").contains("Selected checks: none"));
+        for path in [
+            "td-postgres-extra/src/lib.rs",
+            "td-postgres/../td-sh/src/main.rs",
+        ] {
+            assert!(path_output(&root, path).contains("td-builder check"));
+        }
+    }
+
+    #[test]
+    fn gateway_source_inputs_reach_the_static_check() {
+        let root = repo_root();
+        let roster = std::fs::read_to_string(root.join("seed/local-source-roster.txt")).unwrap();
+        let trees = roster
+            .lines()
+            .find_map(|line| line.strip_prefix("td-https-source td-mta "))
+            .expect("the gateway must use the admitted mail tree");
+        for tree in trees.split(',').chain(["td-mta"]) {
+            let path = format!("{tree}/Cargo.toml");
+            let selection = compute_selection(&root, &[path.clone()]);
+            assert!(selection.targets.iter().any(|t| t == "check"), "{path}");
+            assert!(
+                selection.preflights.iter().any(|p| p == "cargo-test"),
+                "{path}"
+            );
+            assert!(
+                selection.targets.iter().any(|t| t == "recipe-checks"),
+                "{path}"
+            );
         }
         if let Ok(roster) = discover_gate_crates(&root) {
             if roster.iter().any(|krate| krate.name == "td-header") {
                 let readers = crate_readers(&root, &roster).unwrap();
+                let clients = readers
+                    .iter()
+                    .find(|(name, _)| name == "td-postgres")
+                    .unwrap();
+                assert_eq!(clients.1, ["td-mta", "td-mta-pg2db"]);
                 let consumers = readers
                     .iter()
                     .find(|(name, _)| name == "td-header")
@@ -13152,10 +13182,6 @@ mod tests {
             }
         } else {
             eprintln!("SKIP: builder-only sandbox has no mail sources");
-        }
-        // Each pinned edge set is sorted, as the comparison reads it.
-        for (name, edges) in WORKSPACE_EXEMPT {
-            assert!(edges.windows(2).all(|w| w[0] < w[1]), "{name}: {edges:?}");
         }
     }
 

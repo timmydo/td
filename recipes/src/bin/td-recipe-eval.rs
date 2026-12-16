@@ -58,8 +58,8 @@
 //!                         runtime edge through the registered store closure
 //!   vendor-warm-args [TARGET]
 //!                         print the `td-feed warm ...` argv that vendors each
-//!                         locked rung of TARGET's graph, one tab-separated
-//!                         argv per line (the recipe stem last)
+//!                         locked rung in TARGET's graph or the whole catalog
+//!                         by default, one tab-separated line with lock last
 //!   source-pins           print recipe-owned fixed-output source pins as:
 //!                         <key>\t<url>\t<sha256>\t<file>
 //!   source-watches        print where upstream announces each pin's

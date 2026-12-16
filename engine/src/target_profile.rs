@@ -114,6 +114,7 @@ pub const RUST_PROFILED_RECIPES: &[&str] = &[
     "td-firstboot",
     "td-forge",
     "td-forge-test",
+    "td-https",
     "td-init",
     "td-install",
     "td-install-vm-test",
