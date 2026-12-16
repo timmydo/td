@@ -1752,7 +1752,13 @@ the login tree without touching the boot path at all.
 ### Profiles
 
 The system recipe generates a desktop or server table. The
-desktop (`system-x86-64`) is everything above. The server
+desktop (`system-x86-64`) is everything above. Its `forge-worker`
+daemon runs `td-forge worker serve` via `td-login exec-primary` in
+the session cgroup after seat and netup. It starts on every boot,
+requires seat and td-firstboot and restarts on exit. Only explicit
+enrollment in the primary user's home enables outbound check work
+([worker lifecycle](../td-forge/DESIGN.md#desktop-worker)).
+The server
 (`server-x86-64`) runs the same supervisor and boot path, and the same
 inittab but for `run`'s Ctrl-Alt-Del option, which it leaves at the
 ordered reboot (§9). Its
@@ -2304,7 +2310,7 @@ workload delegation (`td-user-*`, `td-app-*`, `td-workload-*`,
   watcher, in the account's session leaf, then drains and removes it;
 - a leaf named `session`, any account's, never whole: it holds the
   human's terminal and every `cgroup=session` unit (`terminal`, `fetchd`,
-  `egressd`, `vm-guest`, `media-watch` for the human; an application
+  `egressd`, `vm-guest`, `forge-worker`, `media-watch` for the human; an application
   account's `mail-fetch`, `news-fetch`, `web-fetch`) and td-jail's stage
   1 and cleanup watcher. Its candidate is its largest process alone,
   ranked by that process's `RssAnon`, `RssShmem` and `VmSwap`, since that

@@ -1064,6 +1064,34 @@ forge supplies the original pass only for a clean replay under the
 same check context. A standalone deployment shares the trusted
 report directory between workers. Keep it private and back it up.
 
+### Desktop worker
+
+Run a single foreground `td-forge worker serve` per builder account.
+The td desktop starts it as the primary user. Any Linux supervisor
+can start the same command. Enrollment is local and opt-in, independent
+of server-side authorization, priority and capacity. Keep the validated
+profile in a private `$HOME/.td-forge-worker/enabled` file with one
+literal command argument per line. Only the trusted account configures
+tools or transport. Never accept these from the scheduler.
+
+Hold an exclusive directory lock across all active slots. Offer one
+outbound ready daemon per configured slot (1–16), including on battery.
+Disabling removes the profile. Exit idle sessions at the next heartbeat
+and finish assignments already in flight. Require transport timeouts
+for stalled connections. Wait for the lock to clear before re-enrolling.
+
+Persist a slot marker on a nonempty offer, initially `unknown`, then
+the exact job ID before executing it. Clear it only after receipt and
+successful transport exit. If the first marker write fails, attempt
+to withdraw enrollment. A fatal error stops that slot until disable
+or service restart, even when storage refuses all writes. Retry only
+the ready protocol's transient idle failures within a session.
+On restart skip marked slots until the
+operator drains, reconciles with the forge and acknowledges the matching
+slot and job locally. Other slots stay available. A disconnect before
+an offer reaches the worker can still leave an outstanding attempt on
+the forge. The job log remains authoritative.
+
 ### Shared ready reports
 
 Use a uniform pool for a ready suite. Bind each authenticated

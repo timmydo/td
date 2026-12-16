@@ -130,6 +130,7 @@ enum Runner {
 
 #[derive(Default)]
 struct Connection {
+    mode: managed::Mode,
     live: bool,
     daemon: bool,
     backoff: u64,
@@ -168,6 +169,7 @@ fn exchange(
         let n = usize::from(u16::from_be_bytes(receive(&mut input)?));
         if n != 0 {
             connection.assigned = true;
+            connection.mode.started()?;
             break n;
         }
         if !connection.live {
@@ -176,6 +178,9 @@ fn exchange(
             return Ok(None);
         }
         connection.backoff = 1;
+        if !connection.mode.enabled()? {
+            return Err(io::Error::from(io::ErrorKind::ConnectionAborted).into());
+        }
         output.write_all(b"+")?;
         output.flush()?;
     };
@@ -187,6 +192,7 @@ fn exchange(
         .ok_or_else(invalid)?;
     input.read_exact(line)?;
     let id = header(line, suite)?;
+    connection.mode.assigned(id)?;
     let report = match runner {
         Runner::Ready(config) if connection.daemon => config
             .exchange(admission, line, size, &mut input, &mut output)
@@ -271,6 +277,7 @@ fn poll(
         });
     }
     if let Some((id, report)) = response {
+        connection.mode.confirmed()?;
         report
             .send(id, out)
             .map_err(|e| Failure::CheckDelivered(id, e))?;
@@ -336,6 +343,7 @@ pub(crate) fn worker(
     suite: &std::ffi::OsStr,
     mut args: impl Iterator<Item = OsString>,
     mut out: impl Write,
+    control: managed::Mode,
 ) -> Result<(), Failure> {
     let suite_name = suite;
     let suite = checks::digest(arg(suite)?)?;
@@ -359,9 +367,13 @@ pub(crate) fn worker(
     }
     let spec = args.by_ref().take_while(|a| a != "--connect");
     let runner = if ready {
-        let mut config = ready::Config::parse(suite_name, spec)?;
+        let mut config =
+            ready::Config::parse(suite_name, spec, !matches!(control, managed::Mode::Manual))?;
         if daemon {
             config.enable_sync()?;
+            if !matches!(control, managed::Mode::Manual) {
+                config.check_tools()?;
+            }
         }
         Runner::Ready(config)
     } else {
@@ -371,13 +383,23 @@ pub(crate) fn worker(
     program_words(args, |a| {
         td_alloc::push_in(admission, &mut transport, a).map_err(|_| refs::Error::Allocation.into())
     })?;
+    if !matches!(control, managed::Mode::Manual) {
+        managed::executable(Path::new(transport.first().ok_or(Failure::Usage)?))?;
+        if matches!(control, managed::Mode::Validate) {
+            return Ok(());
+        }
+    }
     let mut connection = Connection {
+        mode: control,
         live: live || ready,
         daemon,
         backoff: 1,
         assigned: false,
     };
     loop {
+        if !control.enabled()? {
+            return Ok(());
+        }
         if gate.available()? {
             let result = poll(
                 admission,
@@ -387,6 +409,9 @@ pub(crate) fn worker(
                 &mut connection,
                 &mut out,
             );
+            if !connection.assigned && !control.enabled()? {
+                return Ok(());
+            }
             match result {
                 Err(Failure::Io(e)) if connection.reconnect(&e) => {
                     let backoff = connection.backoff;
@@ -394,7 +419,12 @@ pub(crate) fn worker(
                         io::stderr().lock(),
                         "td-forge: idle transport failed ({e}), reconnecting in {backoff}s"
                     )?;
-                    std::thread::sleep(std::time::Duration::from_secs(backoff));
+                    for _ in 0..backoff {
+                        if !control.enabled()? {
+                            return Ok(());
+                        }
+                        std::thread::sleep(std::time::Duration::from_secs(1));
+                    }
                     connection.backoff = (backoff * 2).min(60);
                     continue;
                 }
@@ -434,6 +464,7 @@ mod tests {
     #[test]
     fn reconnect_only_before_assignment() {
         let mut connection = Connection {
+            mode: managed::Mode::Manual,
             live: true,
             daemon: true,
             backoff: 60,

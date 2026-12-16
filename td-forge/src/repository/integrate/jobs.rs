@@ -1,6 +1,7 @@
 //! Only the trusted operator can claim or attest check work.
 use super::*;
 mod bridge;
+pub(crate) mod managed;
 mod pull;
 pub(crate) mod ready;
 pub(crate) use pull::worker;

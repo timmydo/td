@@ -917,3 +917,182 @@ fn daemon_rejects_bad_mirrors_and_stops_after_missing_base() {
         "{log}"
     );
 }
+
+fn managed(f: &Fixture, op: &str) -> Command {
+    let mut cmd = f.command(&["worker", op]);
+    cmd.env("HOME", f.scratch.path());
+    cmd
+}
+
+fn enable(f: &Fixture, paths: &[String; 6], slots: &str) -> std::process::Output {
+    let repo = f.scratch.join("repo");
+    managed(f, "enable")
+        .args([slots, SUITE])
+        .args(paths)
+        .args([
+            "--connect",
+            SERVER,
+            "serve-ready",
+            repo.to_str().unwrap(),
+            "laptop",
+            "Scheduler <s@example.test>",
+            SUITE,
+        ])
+        .output()
+        .unwrap()
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn managed_worker_enrollment_drain_and_interrupted_restart() {
+    use std::os::unix::fs::PermissionsExt;
+    let (f, _) = start("sha1", "candidate");
+    let (_guard, mut paths) = inputs(&f);
+    let cmd = |op: &str| managed(&f, op);
+    let status = || {
+        let output = cmd("status").output().unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert_eq!(status(), "disabled\n");
+    let state = f.scratch.join(".td-forge-worker");
+    for op in ["enable", "status", "disable", "serve", "acknowledge"] {
+        let error = cmd(op).arg("extra").output().unwrap();
+        assert!(!error.status.success() && error.stderr.starts_with(b"usage:"));
+    }
+    assert!(!state.exists());
+    let enroll = |paths: &[String; 6]| enable(&f, paths, "2");
+    for path in [&paths[4], &paths[5]] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    assert!(!enroll(&paths).status.success());
+    mirror::bare(&f, "trusted", "sha1");
+    mirror::bare(&f, "empty", "sha1");
+    f.git(&[
+        "-C",
+        "trusted",
+        "remote",
+        "add",
+        "origin",
+        f.scratch.join("empty").to_str().unwrap(),
+    ]);
+    paths[1] = f
+        .scratch
+        .join("trusted/objects")
+        .to_str()
+        .unwrap()
+        .to_string();
+    fs::set_permissions(&paths[5], fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!enroll(&paths).status.success());
+    fs::set_permissions(&paths[5], fs::Permissions::from_mode(0o700)).unwrap();
+    let mut bad = paths.clone();
+    bad[0] = paths[4].clone();
+    assert!(!enroll(&bad).status.success());
+    let result = enroll(&paths);
+    assert!(result.status.success(), "{result:?}");
+    assert!(!enroll(&paths).status.success());
+    assert_eq!(status(), "enabled\n");
+    f.run(&["set-builder", "repo", "laptop", "0", "10", "2"]);
+    let serve = || schedule::Service(cmd("serve").spawn().unwrap());
+    let worker = serve();
+    wait_for(|| f.run(&["builder-status", "repo"]).contains("laptop 2 0"));
+    assert_eq!(status(), "running\n");
+    assert!(cmd("disable").status().unwrap().success());
+    wait_for(|| status() == "disabled\n");
+    drop(worker);
+    fs::remove_dir(&state).unwrap();
+    assert!(enable(&f, &paths, "1").status.success());
+    fs::write(state.join("slot-1"), b"unknown").unwrap();
+    let worker = serve();
+    wait_for(|| status() == "running\nslot 1 unknown\n");
+    assert!(cmd("disable").status().unwrap().success());
+    wait_for(|| status() == "disabled\nslot 1 unknown\n");
+    assert!(cmd("acknowledge")
+        .args(["1", "unknown"])
+        .status()
+        .unwrap()
+        .success());
+    fs::remove_dir(&state).unwrap();
+    docs(&f, true);
+    assert!(enroll(&paths).status.success());
+    wait_for(|| status().split_whitespace().last().unwrap().len() == 64);
+    let before = status();
+    drop(worker);
+    let _worker = serve();
+    wait_for(|| f.run(&["builder-status", "repo"]).contains("laptop 1 0"));
+    assert_eq!(status(), before);
+    assert!(cmd("disable").status().unwrap().success());
+    wait_for(|| status().starts_with("disabled\n"));
+    let mut fields = before.split_whitespace().skip(2);
+    let slot = fields.next().unwrap();
+    let job = fields.next().unwrap();
+    assert_eq!(job.len(), 64);
+    assert!(!enroll(&paths).status.success());
+    assert!(!cmd("acknowledge")
+        .args([slot, SUITE])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(cmd("acknowledge")
+        .args([slot, job])
+        .status()
+        .unwrap()
+        .success());
+    assert_eq!(status(), "disabled\n");
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn managed_worker_drain_and_persistence_failure() {
+    use std::os::unix::fs::PermissionsExt;
+    for fail in [false, true] {
+        let (f, _) = start("sha1", "candidate");
+        let (_guard, mut paths) = inputs(&f);
+        for path in [&paths[4], &paths[5]] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        mirror::bare(&f, "trusted", "sha1");
+        f.git(&[
+            "-C",
+            "trusted",
+            "remote",
+            "add",
+            "origin",
+            f.scratch.path().to_str().unwrap(),
+        ]);
+        paths[1] = f
+            .scratch
+            .join("trusted/objects")
+            .to_str()
+            .unwrap()
+            .to_owned();
+        f.run(&["set-builder", "repo", "laptop", "0", "10", "1"]);
+        assert!(enable(&f, &paths, "1").status.success());
+        let _worker = schedule::Service(managed(&f, "serve").spawn().unwrap());
+        wait_for(|| f.run(&["builder-status", "repo"]).contains("laptop 1 0"));
+        let state = f.scratch.join(".td-forge-worker");
+        let slot = state.join("slot-1");
+        if fail {
+            fs::create_dir(&slot).unwrap();
+        }
+        let lock = File::open(f.scratch.join("trusted")).unwrap();
+        lock.lock().unwrap();
+        let tip = docs(&f, true);
+        let status = || managed(&f, "status").output().unwrap().stdout;
+        if fail {
+            wait_for(|| !state.join("enabled").exists());
+            fs::remove_dir(&slot).unwrap();
+        } else {
+            wait_for(|| fs::metadata(&slot).is_ok_and(|m| m.len() == 64));
+            assert!(managed(&f, "disable").status().unwrap().success());
+            assert!(status().starts_with(b"draining\nslot 1 "));
+        }
+        drop(lock);
+        wait_for(|| status() == b"disabled\n");
+        let plan = schedule::latest(&f, &format!("3:{tip}"));
+        assert!(plan
+            .status(&f)
+            .starts_with(if fail { "running " } else { "pass " }));
+    }
+}

@@ -22,6 +22,18 @@ pub(super) struct Config {
 }
 
 impl Config {
+    pub(super) fn check_tools(&self) -> Result<(), Failure> {
+        managed::executable(Path::new(&self.builder))?;
+        for name in ["bin/rustc", "bin/cargo"] {
+            managed::executable(child_path(Path::new(&self.tools), name, &mut [0; 4096])?)?;
+        }
+        td_fs::check_private_dir(Path::new(&self.scratch))?;
+        for name in ["cp", "git"] {
+            td_fs::executable_on_path(name).ok_or(io::Error::from(io::ErrorKind::NotFound))?;
+        }
+        Ok(())
+    }
+
     fn mirror(&self) -> Result<&Path, Failure> {
         let path = Path::new(&self.objects);
         if path.file_name() != Some(std::ffi::OsStr::new("objects")) {
@@ -96,6 +108,7 @@ impl Config {
     pub(super) fn parse(
         suite: &std::ffi::OsStr,
         mut args: impl Iterator<Item = OsString>,
+        managed: bool,
     ) -> Result<Self, Failure> {
         let (
             Some(builder),
@@ -140,6 +153,9 @@ impl Config {
         let suite = checks::digest(arg(suite)?)?;
         for dir in [&objects, &sources, &tools, &scratch] {
             directory(Path::new(dir))?;
+        }
+        if managed {
+            td_fs::check_private_dir(Path::new(&reports))?;
         }
         sandbox::vendor_present(Path::new(&sources))?;
         // Check the backing directory even when configured via a symlink.
@@ -286,7 +302,7 @@ pub(crate) fn runner(
     args: impl Iterator<Item = OsString>,
     out: impl Write,
 ) -> Result<(), Failure> {
-    let config = Config::parse(suite, args)?;
+    let config = Config::parse(suite, args, false)?;
     let mut input = io::stdin().lock();
     let mut buf = [0; pull::HEADER];
     for n in 0..buf.len() {

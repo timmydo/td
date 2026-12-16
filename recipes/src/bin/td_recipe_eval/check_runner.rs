@@ -8149,6 +8149,7 @@ mod tests {
                 "td-dua",
                 "td-editor",
                 "td-firstboot",
+                "td-forge",
                 "td-init",
                 "td-install",
                 "td-jail",

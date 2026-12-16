@@ -1721,6 +1721,7 @@ const TD_SVC_UNITS: &[&str] = &[
     "seat-watch",
     "vm-power",
     "vm-guest",
+    "forge-worker",
     "audio",
     "netup",
     "network",
@@ -2421,6 +2422,15 @@ fn build_desktop_td_svc_conf() -> String {
          requires=seat,td-firstboot\n\
          restart=always\n\
          log=/var/log/svc/td-vm-guest.log\n\
+         \n\
+         [forge-worker]\n\
+         type=daemon\n\
+         cgroup=session\n\
+         exec=/bin/td-login exec-primary -- /bin/td-forge worker serve\n\
+         after=seat,netup\n\
+         requires=seat,td-firstboot\n\
+         restart=always\n\
+         log=/var/log/svc/forge-worker.log\n\
          \n\
          # The service-only audio identity owns the playback PCMs and daemon\n\
          # socket. A live connect is required before applications may launch.\n\
@@ -6096,30 +6106,25 @@ fn collect_root_steps(
         from: "{in:td-update}".into(),
         dest: "{root}/real-root{in:td-update}".into(),
     })?;
+    if sys.desktop() || sys.forge() {
+        add(Step::CopyTree {
+            from: "{in:td-forge}".into(),
+            dest: "{root}/real-root{in:td-forge}".into(),
+        })?;
+        add(Step::Symlink {
+            target: "{in:td-forge}/bin/td-forge".into(),
+            link: "{root}/real-root/bin/td-forge".into(),
+        })?;
+    }
     if sys.forge() {
-        for (from, dest, target, link) in [
-            (
-                "{in:td-forge}",
-                "{root}/real-root{in:td-forge}",
-                "{in:td-forge}/bin/td-forge",
-                "{root}/real-root/bin/td-forge",
-            ),
-            (
-                "{in:td-db-server}",
-                "{root}/real-root{in:td-db-server}",
-                "{in:td-db-server}/bin/td-db-server",
-                "{root}/real-root/bin/td-db-server",
-            ),
-        ] {
-            add(Step::CopyTree {
-                from: from.into(),
-                dest: dest.into(),
-            })?;
-            add(Step::Symlink {
-                target: target.into(),
-                link: link.into(),
-            })?;
-        }
+        add(Step::CopyTree {
+            from: "{in:td-db-server}".into(),
+            dest: "{root}/real-root{in:td-db-server}".into(),
+        })?;
+        add(Step::Symlink {
+            target: "{in:td-db-server}/bin/td-db-server".into(),
+            link: "{root}/real-root/bin/td-db-server".into(),
+        })?;
         for (path, content) in [
             (
                 "{root}/real-root/etc/forge-db.conf",
@@ -7314,11 +7319,8 @@ fn profile_inputs(sys: &SystemDef, inputs: &[&'static str]) -> Vec<&'static str>
         .iter()
         .copied()
         .filter(|input| sys.desktop() || !DESKTOP_INPUTS.contains(input))
-        .chain(
-            ["td-forge", "td-db-server"]
-                .into_iter()
-                .filter(|_| sys.forge()),
-        )
+        .chain((sys.desktop() || sys.forge()).then_some("td-forge"))
+        .chain(sys.forge().then_some("td-db-server"))
         .collect()
 }
 
@@ -10928,7 +10930,33 @@ mod tests {
         assert_eq!(unit_key("vm-guest", "restart").as_deref(), Some("always"));
         assert!(ordered_before("seat", "vm-guest"));
         assert!(ordered_before("netup", "vm-guest"));
+        assert_eq!(
+            unit_key("forge-worker", "exec").as_deref(),
+            Some("/bin/td-login exec-primary -- /bin/td-forge worker serve")
+        );
+        assert_eq!(
+            unit_key("forge-worker", "cgroup").as_deref(),
+            Some("session")
+        );
+        assert_eq!(
+            unit_key("forge-worker", "restart").as_deref(),
+            Some("always")
+        );
+        assert!(ordered_before("netup", "forge-worker"));
+        assert!(ordered_before("seat", "forge-worker"));
+        assert_eq!(
+            unit_key("forge-worker", "requires").as_deref(),
+            Some("seat,td-firstboot")
+        );
         let steps = recipe().steps.unwrap();
+        assert!(steps
+            .iter()
+            .any(|step| matches!(step, Step::Symlink { target, link }
+            if target == "{in:td-forge}/bin/td-forge" && link == "{root}/real-root/bin/td-forge")));
+        assert!(steps
+            .iter()
+            .any(|step| matches!(step, Step::CopyTree { from, dest }
+            if from == "{in:td-forge}" && dest == "{root}/real-root{in:td-forge}")));
         assert!(steps.iter().any(|step| matches!(step, Step::Symlink { target, link }
             if target == "{in:td-vm-guest}/bin/td-vm-guest" && link == "{root}/real-root/bin/td-vm-guest")));
         assert!(steps.iter().any(|step| matches!(step, Step::Symlink { target, link }
@@ -10980,6 +11008,7 @@ mod tests {
             ("seat", vec!["rootcheck"]),
             ("seat-watch", vec!["seat"]),
             ("vm-guest", vec!["seat", "netup"]),
+            ("forge-worker", vec!["seat", "netup"]),
             ("vm-power", vec!["seat"]),
             ("audio", vec!["seat"]),
             ("netup", vec!["rootcheck"]),
@@ -19584,9 +19613,12 @@ mod server_tests {
         for kept in ["td-ssh", "td-svc", "td-netd", "td-jail", "td-term-terminfo"] {
             assert!(server_inputs.iter().any(|name| name == kept), "{kept}");
         }
+        // The worker binary is shared only with the forge appliance.
+        assert!(desktop_inputs.iter().any(|name| name == "td-forge"));
+        assert!(!desktop_inputs.iter().any(|name| name == "td-db-server"));
         assert_eq!(
             desktop_inputs.len() - DESKTOP_INPUTS.len(),
-            server_inputs.len()
+            server_inputs.len() + 1
         );
         // An allowlist over the denylist above: a package newly added to
         // the shared inputs reaches the server only by being named here.
@@ -19912,9 +19944,10 @@ mod server_tests {
         assert!(passwd.contains("td-publish:!td-service:981:981:"));
         for sys in [&SERVER, &SYSTEM] {
             assert!(!build_passwd(sys).contains("td-git:"));
-            assert!(!build_td_svc_conf(sys).contains("td-forge"));
+            assert!(!build_td_svc_conf(sys).contains("td-forge appliance"));
             assert!(!build_deployment_init(sys).contains("--forge"));
         }
+        assert!(!build_td_svc_conf(&SERVER).contains("td-forge"));
         let table = build_td_svc_conf(&FORGE);
         assert!(table.starts_with(&build_td_svc_conf(&SERVER)));
         assert_eq!(table.matches("exec-service-as td-publish").count(), 2);

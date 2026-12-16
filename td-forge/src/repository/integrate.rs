@@ -2,7 +2,7 @@
 use super::*;
 mod builders;
 mod jobs;
-pub(crate) use jobs::{ready, worker};
+pub(crate) use jobs::{managed, ready, worker};
 mod land;
 mod mirror;
 pub(super) use mirror::check_name;

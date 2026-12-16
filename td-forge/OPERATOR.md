@@ -397,6 +397,55 @@ cp -a --reflink=auto -- "$HOME/.td/sources/." "$sources/"
 cp -a --reflink=auto -- .td-build-cache/crate-vendor "$sources/"
 ```
 
+### Enable a desktop worker
+
+The td desktop includes Git, SSH, td-forge and an idle supervisor.
+Use the on-demand Rust launchers once from a trusted checkout to
+prepare the sysroot and build the host control plane. Keep this
+checkout separate from agent work and refresh it with the suite.
+The image does not bake in a full toolchain or source cache.
+
+```sh
+tools=$(rustc --print sysroot)
+cargo build --release --locked --manifest-path builder/Cargo.toml
+builder="$PWD/target/release/td-builder"
+mkdir -m 700 "$scratch" "$reports"
+git clone --bare --single-branch --branch main --no-tags "$main_url" "$mirror"
+td-forge worker enable 1 "$suite" "$builder" "$mirror/objects" "$sources" \
+    "$tools" "$scratch" "$reports" --connect /bin/ssh -T -oBatchMode=yes laptop ready
+td-forge worker status
+```
+
+Use absolute paths, with executable `bin/cargo` and `bin/rustc`
+under `tools`. Give the mirror a separate reader identity. Pin
+the host keys and configure unattended SSH access and timeouts for
+both identities without a login session. Use the authorized builder
+alias for `laptop`. Never put secrets in transport arguments.
+
+Set 1–16 local slots. Match the server's capacity and choose priority
+with `set-builder`. The primary user's service reads the private
+`~/.td-forge-worker` enrollment within a few seconds and on reboot.
+It offers slots on battery too. On other Linux systems supervise
+`td-forge worker serve` under the same unprivileged account with a
+trusted HOME and PATH. Monitor `builder-status` on the forge for
+connected slots. Local `running` only indicates supervision. On a
+fatal slot error inspect the service log and reconcile work before
+disabling and re-enabling. If an assignment marker could not be saved,
+the worker tries to disable the entire enrollment. Check the server
+log even when there is no local marker.
+
+Run `td-forge worker disable` to withdraw idle slots and finish work
+already offered. Wait for `worker status` to show `disabled` before
+changing inputs. For strict cutoffs first set server capacity to zero.
+Each remaining `slot N JOB` line blocks reuse after an interruption.
+Inspect the server job log and reports, reconcile any outstanding
+attempt as described above, then run `td-forge worker acknowledge N JOB`
+while disabled. If the header broke before giving a job ID, inspect
+all assignments to this machine and use the displayed `unknown`.
+Acknowledgment only clears the local marker. Re-enable explicitly.
+
+### Run an individual worker manually
+
 Start a worker from the prepared inputs.
 
 ```sh

@@ -1,0 +1,318 @@
+//! Optional per-user supervisor for the existing outbound ready protocol.
+use super::*;
+use std::fs::{self, TryLockError};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::thread;
+use std::time::Duration;
+
+const STATE: &str = ".td-forge-worker";
+const PROFILE: &str = "./enabled";
+const MAX: usize = 48 * 1024;
+const LIMIT: u8 = 16;
+const TICK: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Default)]
+pub(crate) enum Mode {
+    #[default]
+    Manual,
+    Validate,
+    Slot(u8),
+}
+
+fn marker(slot: u8, buf: &mut [u8; 32]) -> io::Result<&Path> {
+    Ok(Path::new(
+        format_into(buf, format_args!("./slot-{slot}")).map_err(|_| invalid())?,
+    ))
+}
+
+fn remove(path: &Path) -> io::Result<()> {
+    fs::remove_file(path)?;
+    match File::open(".")?.sync_all() {
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => Ok(()),
+        result => result,
+    }
+}
+
+fn enabled() -> io::Result<bool> {
+    let current = fs::metadata(".")?;
+    let named = match fs::symlink_metadata("../.td-forge-worker") {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        result => result?,
+    };
+    Ok(named.dev() == current.dev()
+        && named.ino() == current.ino()
+        && named.mode() & 0o077 == 0
+        && Path::new(PROFILE).try_exists()?)
+}
+
+impl Mode {
+    pub(super) fn started(self) -> io::Result<()> {
+        if let Self::Slot(slot) = self {
+            if let Err(error) = td_fs::replace(marker(slot, &mut [0; 32])?, b"unknown", 0o600) {
+                // Without a durable fence, withdraw the entire enrollment.
+                let _ = remove(Path::new(PROFILE));
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn enabled(self) -> io::Result<bool> {
+        Ok(!matches!(self, Self::Slot(_)) || enabled()?)
+    }
+
+    pub(super) fn assigned(self, id: Id) -> io::Result<()> {
+        if let Self::Slot(slot) = self {
+            let mut buf = [0; 64];
+            let id = format_into(&mut buf, format_args!("{id}")).map_err(|_| invalid())?;
+            td_fs::replace(marker(slot, &mut [0; 32])?, id.as_bytes(), 0o600)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn confirmed(self) -> io::Result<()> {
+        if let Self::Slot(slot) = self {
+            remove(marker(slot, &mut [0; 32])?)?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn executable(path: &Path) -> io::Result<()> {
+    let meta = path.metadata()?;
+    if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
+fn slot_number(text: &str) -> Result<u8, Failure> {
+    text.parse::<u8>()
+        .ok()
+        .filter(|n| (1..=LIMIT).contains(n))
+        .ok_or(Failure::Usage)
+}
+
+fn parse(data: &[u8]) -> Result<(u8, &str), Failure> {
+    let (count, profile) = std::str::from_utf8(data)
+        .map_err(|_| invalid())?
+        .split_once('\n')
+        .ok_or(Failure::Usage)?;
+    Ok((slot_number(count)?, profile))
+}
+
+fn work(profile: &str, mode: Mode) -> Result<(), Failure> {
+    let admission = td_alloc::Alloc::UNLIMITED;
+    let (suite, rest) = profile.split_once('\n').ok_or(Failure::Usage)?;
+    let mut args = Vec::new();
+    for word in std::iter::once("daemon").chain(rest.lines()) {
+        if word.is_empty() || word.len() > 1024 || args.len() >= 42 || word.contains(['\0', '\r']) {
+            return Err(Failure::Usage);
+        }
+        let arg = td_alloc::string_in(&admission, word).map_err(|_| refs::Error::Allocation)?;
+        td_alloc::push_in(&admission, &mut args, OsString::from(arg))
+            .map_err(|_| refs::Error::Allocation)?;
+    }
+    pull::worker(
+        &admission,
+        true,
+        suite.as_ref(),
+        args.into_iter(),
+        io::sink(),
+        mode,
+    )
+}
+
+fn pending(slot: u8) -> io::Result<Option<Vec<u8>>> {
+    let mut buf = [0; 32];
+    let path = marker(slot, &mut buf)?;
+    let id = match td_fs::read_bounded_real_file(path, "worker assignment", 64) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        other => other?,
+    };
+    if id != b"unknown" && (id.len() != 64 || !id.iter().all(u8::is_ascii_hexdigit)) {
+        return Err(invalid());
+    }
+    Ok(Some(id))
+}
+
+fn supervise() -> Result<(), Failure> {
+    let guard = directory(Path::new("."))?;
+    guard.lock()?;
+    if !enabled()? {
+        return Ok(());
+    }
+    let bytes =
+        match td_fs::read_bounded_real_file(Path::new(PROFILE), "worker profile", MAX as u64) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            other => other?,
+        };
+    let (count, profile) = parse(&bytes)?;
+    thread::scope(|scope| -> io::Result<()> {
+        for slot in 1..=count {
+            thread::Builder::new().spawn_scoped(scope, move || {
+                let result = match pending(slot) {
+                    Ok(None) => work(profile, Mode::Slot(slot)),
+                    Ok(Some(_)) => return,
+                    Err(e) => Err(e.into()),
+                };
+                if let Err(error) = result {
+                    let reason = match error {
+                        Failure::Io(e) => e.kind(),
+                        Failure::Usage => io::ErrorKind::InvalidInput,
+                        _ => io::ErrorKind::Other,
+                    };
+                    let _ = writeln!(
+                        io::stderr().lock(),
+                        "td-forge: slot {slot} stopped ({reason}), inspect assignments"
+                    );
+                }
+            })?;
+        }
+        Ok(())
+    })?;
+    // A failed slot never re-enters the pool on the same enrollment,
+    // even if the filesystem refused both marker and profile writes.
+    while enabled()? {
+        thread::sleep(TICK)
+    }
+    Ok(())
+}
+
+fn serve(home: &Path) -> Result<(), Failure> {
+    loop {
+        std::env::set_current_dir(home)?;
+        let state = Path::new(STATE);
+        match td_fs::check_private_dir(state) {
+            Ok(()) => {
+                std::env::set_current_dir(state)?;
+                td_fs::check_private_dir(Path::new("."))?;
+                if Path::new(PROFILE).try_exists()? {
+                    supervise()?;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+        thread::sleep(TICK);
+    }
+}
+
+fn active(dir: &File) -> io::Result<bool> {
+    match dir.try_lock_shared() {
+        Ok(()) => {
+            dir.unlock()?;
+            Ok(false)
+        }
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(e)) => Err(e),
+    }
+}
+
+fn lock(dir: &File) -> io::Result<bool> {
+    match dir.try_lock() {
+        Ok(()) => Ok(true),
+        Err(TryLockError::WouldBlock) => Ok(false),
+        Err(TryLockError::Error(e)) => Err(e),
+    }
+}
+
+pub(crate) fn run(op: &str, mut args: impl Iterator<Item = OsString>) -> Result<(), Failure> {
+    let home = std::env::var_os("HOME")
+        .filter(|h| Path::new(h).is_absolute())
+        .ok_or(Failure::Usage)?;
+    if op == "serve" && args.next().is_none() {
+        return serve(Path::new(&home));
+    }
+    std::env::set_current_dir(home)?;
+    let state = Path::new(STATE);
+    let enabled = Path::new(PROFILE);
+    if op == "enable" {
+        let mut data = [0; MAX];
+        let mut tail = &mut data[..];
+        for word in args {
+            let s = arg(&word)?;
+            if s.is_empty() || s.contains(['\n', '\r']) || s.len() > 1024 {
+                return Err(Failure::Usage);
+            }
+            writeln!(tail, "{s}")?;
+        }
+        let n = MAX - tail.len();
+        let data = data.get(..n).ok_or_else(invalid)?;
+        let (_, profile) = parse(data)?;
+        work(profile, Mode::Validate)?;
+        td_fs::private_dir(state)?;
+        std::env::set_current_dir(state)?;
+        let dir = directory(Path::new("."))?;
+        if !lock(&dir)? || enabled.try_exists()? {
+            return Err(io::Error::other("disable and drain before enrolling").into());
+        }
+        for slot in 1..=LIMIT {
+            if pending(slot)?.is_some() {
+                return Err(
+                    io::Error::other("inspect job-log and acknowledge interrupted work").into(),
+                );
+            }
+        }
+        td_fs::replace(enabled, data, 0o600)?;
+        return Ok(());
+    }
+    let request = (op, args.next(), args.next(), args.next());
+    match &request {
+        ("status" | "disable", None, None, None) => match td_fs::check_private_dir(state) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if op == "status" {
+                    writeln!(io::stdout().lock(), "disabled")?;
+                }
+                return Ok(());
+            }
+            other => other?,
+        },
+        ("acknowledge", Some(_), Some(_), None) => td_fs::check_private_dir(state)?,
+        _ => return Err(Failure::Usage),
+    }
+    std::env::set_current_dir(state)?;
+    let dir = directory(Path::new("."))?;
+    match request {
+        ("disable", None, None, None) => {
+            match remove(enabled) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                other => other?,
+            }
+            Ok(())
+        }
+        ("status", None, None, None) => {
+            let active = active(&dir)?;
+            let mut out = io::stdout().lock();
+            let state = match (enabled.try_exists()?, active) {
+                (true, true) => "running",
+                (true, false) => "enabled",
+                (false, true) => "draining",
+                (false, false) => "disabled",
+            };
+            writeln!(out, "{state}")?;
+            for slot in 1..=LIMIT {
+                if let Some(id) = pending(slot)? {
+                    writeln!(
+                        out,
+                        "slot {slot} {}",
+                        std::str::from_utf8(&id).map_err(|_| invalid())?
+                    )?;
+                }
+            }
+            Ok(())
+        }
+        ("acknowledge", Some(slot), Some(job), None) => {
+            let slot = slot_number(arg(&slot)?)?;
+            if !lock(&dir)?
+                || enabled.try_exists()?
+                || pending(slot)?.as_deref() != Some(arg(&job)?.as_bytes())
+            {
+                return Err(invalid().into());
+            }
+            remove(marker(slot, &mut [0; 32])?)?;
+            Ok(())
+        }
+        _ => Err(Failure::Usage),
+    }
+}
