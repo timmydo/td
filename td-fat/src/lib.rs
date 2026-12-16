@@ -28,8 +28,6 @@ pub use td_fat_format::{
     MIN_CLUSTERS, STAGED_INITRD, STAGED_KERNEL,
 };
 
-const CHUNK: usize = 1 << 20;
-
 /// Positioned I/O on the device that holds the ESP. Every call is whole:
 /// a short read or write is an error.
 pub trait Device {
@@ -244,7 +242,7 @@ impl<D: Device> Esp<D> {
         let chain = self.chain(file.first_cluster)?;
         let mut left = u64::from(file.size);
         let mut buf = Vec::new();
-        for (offset, len) in self.runs(&chain)? {
+        for (offset, len) in self.geo.runs(&chain)? {
             if left == 0 {
                 break;
             }
@@ -498,7 +496,7 @@ impl<D: Device> Esp<D> {
     fn write_data(&mut self, chain: &[u32], len: u64, reader: &mut dyn Read) -> Result<()> {
         let mut left = len;
         let mut buf = Vec::new();
-        for (offset, run) in self.runs(chain)? {
+        for (offset, run) in self.geo.runs(chain)? {
             let size = to_usize_u64(run)?;
             buf.clear();
             buf.resize(size, 0);
@@ -519,29 +517,6 @@ impl<D: Device> Esp<D> {
                 Err(e) => return Err(Error::Io(e)),
             }
         }
-    }
-
-    /// Contiguous runs of `chain` as (volume offset, bytes), each at most
-    /// one MiB.
-    fn runs(&self, chain: &[u32]) -> Result<Vec<(u64, u64)>> {
-        let cb = u64::from(self.geo.cluster_bytes());
-        let mut runs: Vec<(u64, u64)> = Vec::new();
-        for &c in chain {
-            let offset = self
-                .geo
-                .cluster_offset(c)
-                .ok_or(Error::Damaged("a cluster lies outside the volume"))?;
-            match runs.last_mut() {
-                Some((start, len))
-                    if start.checked_add(*len) == Some(offset)
-                        && len.saturating_add(cb) <= CHUNK as u64 =>
-                {
-                    *len += cb;
-                }
-                _ => runs.push((offset, cb)),
-            }
-        }
-        Ok(runs)
     }
 
     fn at(&self, offset: u64) -> Result<u64> {

@@ -8,8 +8,8 @@ commits a pair or deletes a staged one with one write of the `EFI/BOOT`
 directory's first sector. AGENTS.md principle 2 puts code two crates
 need in one sibling crate. The allocation-free `no_std` crate
 `td-fat-format` owns the volume geometry, FSInfo and directory validation,
-FAT entry encoding, chain checks, slot selection and sector edits. It
-works on borrowed bytes and fixed-size records. Both crates forbid
+FAT entry encoding, chain checks, cluster run planning, slot selection
+and sector edits. It works on borrowed bytes and fixed-size records. Both crates forbid
 `unsafe`. The adapter retains traversal buffers and write ordering. Its I/O is
 std's positioned reads and writes and `fsync` on a file the caller
 holds. It formats nothing; td-install formats the ESP with the engine's

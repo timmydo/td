@@ -109,6 +109,29 @@ impl Geometry {
             .checked_add(u64::from(index).checked_mul(u64::from(self.cluster_bytes()))?)
     }
 
+    /// Validate the entire chain before exposing any run for I/O. Adjacent
+    /// clusters can share a transfer up to one MiB.
+    pub fn runs<'a>(&'a self, chain: &'a [u32]) -> Result<impl Iterator<Item = (u64, u64)> + 'a> {
+        for &c in chain {
+            self.cluster_offset(c)
+                .ok_or(Error::Damaged("a cluster lies outside the volume"))?;
+        }
+        let cb = u64::from(self.cluster_bytes());
+        let mut offsets = chain.iter().map(|&c| self.cluster_offset(c)).peekable();
+        Ok(core::iter::from_fn(move || {
+            let start = offsets.next()??;
+            let mut len = cb;
+            while let Some(&Some(next)) = offsets.peek() {
+                if len.saturating_add(cb) > 1 << 20 || start.checked_add(len) != Some(next) {
+                    break;
+                }
+                offsets.next();
+                len += cb;
+            }
+            Some((start, len))
+        }))
+    }
+
     pub fn last_cluster(&self) -> u32 {
         self.clusters.saturating_add(1)
     }
@@ -510,6 +533,32 @@ fn four(b: &[u8]) -> Result<[u8; 4]> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn runs_preserve_chain_order_and_limit_each_transfer() {
+        let geo = Geometry {
+            bps: 4096,
+            spc: 8,
+            reserved: 32,
+            fat_sectors: 1,
+            clusters: 40,
+            root: 2,
+        };
+        let mut chain = [0; 34];
+        for (c, n) in chain.iter_mut().zip(2u32..) {
+            *c = n;
+        }
+        let base = 34 * 4096;
+        let cb = 32768;
+        assert!(geo
+            .runs(&chain)
+            .unwrap()
+            .eq([(base, 1 << 20), (base + (1 << 20), 2 * cb)]));
+        assert!(geo
+            .runs(&[4, 2, 3])
+            .unwrap()
+            .eq([(base + 2 * cb, cb), (base, 2 * cb)]));
+        assert!(geo.runs(&[2, 3, 42]).is_err());
+    }
     #[test]
     fn fat_entries_preserve_reserved_bits_and_check_both_copies() {
         let mut first = [0u8; 12];
