@@ -12,6 +12,7 @@ use std::sync::{
     Mutex, PoisonError,
 };
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use td_charset::Encoding;
 use td_html::{document::NodeId, html5::MAX_TREE_BYTES};
 use td_js::{Binding, BindingError, EngineOptions, Host, Reply, StrView};
 use td_js_web::{Session, StoredSession};
@@ -92,6 +93,7 @@ pub type Live = BudgetShared<Mutex<Running>>;
 pub struct Running {
     // The window must not free a module graph when it drops a request.
     transfer: Option<BudgetShared<Exchange>>,
+    encoding: Encoding,
     grant: Grant,
     session: StoredSession,
     cookies: cookie::Document,
@@ -132,7 +134,7 @@ pub(super) fn prepare(
     let mut host = Clock::new(Instant::now(), stopped);
     let document = crate::blocking::page_text(url, &budget).ok()?;
     let mut prepared =
-        Session::prepare_module_graph(markup, &budget, &mut host, url.https, &document).ok()??;
+        Session::prepare_async_scripts(markup, &budget, &mut host, url.https, &document).ok()??;
     if url.https && !prepared.has_external() {
         prepared.enable_dynamic_import(crate::subresource::MAX_SOURCES);
     }
@@ -145,6 +147,7 @@ pub(super) fn start(
     stopped: &AtomicBool,
     grant: Grant,
     url: &td_url::Url,
+    encoding: Encoding,
 ) -> Option<(Script, BudgetShared<Tree>)> {
     let budget = prepared.budget().try_clone().ok()?;
     let options = EngineOptions {
@@ -170,11 +173,12 @@ pub(super) fn start(
     drop(host);
     let tree = snapshot(&mut session, page)?;
     let next = session.next_timer_ms();
-    let request = Request::take(&mut session, false)?;
+    let request = Request::take(&mut session, false, encoding)?;
     let live = BudgetShared::new(
         &budget,
         Mutex::new(Running {
             transfer: request.as_ref().map(Request::retain).transpose().ok()?,
+            encoding,
             grant,
             session,
             cookies,
@@ -346,6 +350,7 @@ impl Task {
         let mut live = self.live.lock().ok()?;
         let Running {
             transfer,
+            encoding,
             grant,
             session,
             cookies,
@@ -406,7 +411,7 @@ impl Task {
         let next = session.next_timer_ms();
         let request = if self.take_request {
             let import_first = matches!(&self.event, Event::Request(r) if r.was_fetch());
-            let request = Request::take(session, import_first)?;
+            let request = Request::take(session, import_first, *encoding)?;
             *transfer = request.as_ref().map(Request::retain).transpose().ok()?;
             request
         } else {

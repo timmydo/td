@@ -1,4 +1,4 @@
-//! Gather scripts on the navigation thread or a dynamic import worker.
+//! Gather scripts on the navigation thread or an import worker.
 use super::{
     blocking, cookies, fetch, Ask, Blocking, Kind, Reference, Screen, Site, Slots, Tally, Url, TICK,
 };
@@ -73,10 +73,11 @@ struct Loader<'a> {
     fetcher: &'a dyn fetch::Fetcher,
     cookies: &'a cookies::Cookies,
     site: &'a Site,
-    // A dynamic import worker already holds one slot for its graph.
+    // An import worker already holds one slot for its graph.
     slots: Option<&'a Slots>,
     origin: &'a str,
     base: Option<&'a Url>,
+    encoding: Encoding,
     deadline: Instant,
     stopped: &'a AtomicBool,
     attempts: usize,
@@ -126,6 +127,23 @@ impl Loader<'_> {
         let text = source(&loaded.reply, encoding)?;
         (!self.cancelled()).then(|| supply(&loaded.url, text))
     }
+
+    fn copy(
+        &mut self,
+        url: &str,
+        encoding: Encoding,
+        final_url: &mut BudgetString,
+        body: &mut BudgetString,
+    ) -> bool {
+        let Ok(url) = Url::parse(url) else {
+            return false;
+        };
+        self.load(url, encoding, |at, text| {
+            body.clear();
+            serialize(at, final_url) && body.try_push_str(text).is_ok()
+        })
+        .unwrap_or(false)
+    }
 }
 
 fn serialize(url: &Url, out: &mut BudgetString) -> bool {
@@ -172,14 +190,16 @@ impl ModuleSource for Loader<'_> {
     }
 
     fn fetch(&mut self, url: &str, final_url: &mut BudgetString, body: &mut BudgetString) -> bool {
-        let Ok(url) = Url::parse(url) else {
-            return false;
-        };
-        self.load(url, Encoding::Utf8, |at, text| {
-            body.clear();
-            serialize(at, final_url) && body.try_push_str(text).is_ok()
-        })
-        .unwrap_or(false)
+        self.copy(url, Encoding::Utf8, final_url, body)
+    }
+
+    fn fetch_classic(
+        &mut self,
+        url: &str,
+        final_url: &mut BudgetString,
+        body: &mut BudgetString,
+    ) -> bool {
+        self.copy(url, self.encoding, final_url, body)
     }
 }
 
@@ -228,6 +248,7 @@ pub(super) fn gather(
         slots: Some(slots),
         origin: page.origin(),
         base,
+        encoding,
         deadline,
         stopped,
         attempts: 0,
@@ -260,6 +281,7 @@ pub(super) fn import(
     request: &mut ImportRequest,
     page: &Url,
     text: &str,
+    encoding: Encoding,
     blocking: &Blocking,
     tally: &Tally,
     fetcher: &fetch::Shared,
@@ -289,6 +311,7 @@ pub(super) fn import(
             slots: None,
             origin: page.origin(),
             base,
+            encoding,
             deadline,
             stopped,
             attempts: 0,

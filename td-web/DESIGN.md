@@ -21,7 +21,8 @@ what a replacement would need.
 td-web shows documents: HTML, plain text and images reached by
 `http` and `https`. Script is off by default. The developer switch
 `td-web --script` enables inline classic and module JavaScript and
-same-origin HTTPS sources, including static and dynamic imports,
+same-origin HTTPS sources, including static and dynamic imports
+and parser-inserted async scripts,
 in this window (§10, "Page scripts"). It also
 grants in-memory Web Storage and a same-origin HTTPS subset of Fetch.
 The application entry never passes it. Script runs
@@ -1948,9 +1949,10 @@ exceptions, DOMContentLoaded and promise checkpoints. If admission,
 execution or the first snapshot fails, the ordinary parse still has
 the original source. A failure after admission uses embedded styles.
 
-Modules without `async` run in the same queue as classics, in
-document order and with distinct module scopes. Top-level await can
-resume in another task, including a Fetch or import reply. The queue moves on
+Modules and external classics without `async` run in the same queue
+as inline classics, in document order. Modules have distinct scopes.
+Top-level await can resume in another task, including a Fetch or import reply.
+The queue moves on
 after the current job checkpoint. All grants including Fetch and
 Web Storage follow the same rules as for classics.
 
@@ -1963,15 +1965,25 @@ module resolves its own imports against its final response URL.
 Each hop must match the document's scheme, host and effective port.
 It uses the subresource cookie rules, sends no referrer and applies
 the redirect and blocking checks to every source as a script.
-An unsupported integrity or charset attribute on an external source,
-an async script and a script created by the page make no request.
+An external script with an integrity or charset attribute and any
+script created by the page make no request.
+
+On HTTPS, parser-inserted `async` external classics and `async`
+modules, including inline modules, run as later tasks. They use the
+import worker and its admission checks below, in document order after
+`DOMContentLoaded` and ahead of dynamic imports. The window can
+show the first layout and run timers while a script loads. An inline
+classic ignores `async`.
 
 An external module is identified by its resolved request URL, shared
 across the page. Inline modules remain distinct. `import.meta.url`
 gives the final URL of the module or, for an inline module, the
 document. It includes the query and excludes the fragment. A module
 reference naming a fragment, bare specifiers and import maps are
-unsupported. On HTTP only self-contained inline modules can run.
+unsupported. The same resolver refuses a fragment on an async
+classic URL. A synchronous classic strips it before fetching.
+HTTP admits inline classics and self-contained non-async inline
+modules only.
 
 An admitted HTTPS page can request more modules with `import()`.
 An inline script resolves against the original document base. An
@@ -2014,9 +2026,9 @@ late or malformed responses reject with a network error. See
 td-js-web/DESIGN.md, "Asynchronous Fetch", for the JS surface.
 
 The renderer hands the window one request at a time, alternating
-between Fetch and imports when both queues have work. The window
-starts a subresource worker when a slot is free. An import lends the
-worker the module map. One slot covers gathering the entire new
+between Fetch and the import worker when both queues have work.
+The window starts a subresource worker when a slot is free. An
+import lends the worker the module map. One slot covers the new
 subgraph, including all static dependencies. Only the renderer
 evaluates the result and resumes the promise.
 Queue storage and the copy waiting for delivery share the script
@@ -2960,10 +2972,11 @@ Script sources count with pictures and fonts toward `PICTURE_SLOTS`.
 Each navigation worker asks for one at a time, at most four across
 the window. Each request has at most 4 MiB of response body. The
 window attempts at most 32 same-origin sources on a page, counting
-classics, module entries and all imports together. The initial queue
-has one 30-second deadline and each later import has its own 30-second
-deadline, including slot waits and redirects. The graph
-also has td-js-web's own bounds on external text and edges. Stopping
+classics, module entries and all imports, including async sources.
+The initial queue has one 30-second deadline and each later import
+or async entry has its own 30-second deadline, including slot waits
+and redirects. The graph also has td-js-web's own bounds on external
+text and edges. Stopping
 a navigation discards outstanding work and prevents execution.
 Script Fetch requests share those four slots with sources
 (`SCRIPT_SLOTS`). Each takes one of the six non-sheet slots too,

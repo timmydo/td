@@ -710,17 +710,26 @@ fn script_admission_precedes_every_external_request() {
         let (_, table) = visit(enabled, status, headers, &format!("{markup}{tail}"));
         assert_eq!(table.urls(), [HERE]);
     }
-    let (_, table) = visit(
+    let (mut app, table) = visit(
         true,
         200,
         HTML,
-        r#"<script type=module async src=/x></script>
+        r#"<script type=module async integrity=missing src=/x></script>
         <script type=module integrity=missing src=/x></script>
         <script type=module charset=utf-8 src=/x></script>
-        <script integrity=missing src=/x></script><script async src=/x></script>
+        <script integrity=missing src=/x></script><script async charset=latin1 src=/x></script>
         <script charset=latin1 src=/x></script><script nomodule src=/x></script>
         <script>const s=document.createElement('script');s.textContent='throw 1';document.body.appendChild(s)</script>"#,
     );
+    wait(&mut app, |app| {
+        app.current.task.is_none()
+            && app
+                .current
+                .doc
+                .script
+                .as_ref()
+                .is_none_or(|s| s.request.is_none())
+    });
     assert_eq!(table.urls(), [HERE]);
     let table = Arc::new(Table::default().page("http://example.org/script", "text/html", markup));
     let mut app = app_over(table.clone());

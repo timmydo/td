@@ -651,11 +651,12 @@ impl Gathered {
         let mut measure = measure_for(fonts, want, &budget);
         let tree = match draft {
             Draft::Tree(tree) => tree,
-            Draft::Scripts(prepared, _, grant) => {
+            Draft::Scripts(prepared, encoding, grant) => {
                 if stopped.load(Ordering::SeqCst) {
                     return None;
                 }
-                let Some((script, tree)) = script::start(prepared, &budget, stopped, grant, &url)
+                let Some((script, tree)) =
+                    script::start(prepared, &budget, stopped, grant, &url, encoding)
                 else {
                     if stopped.load(Ordering::SeqCst) {
                         return None;

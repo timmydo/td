@@ -1832,8 +1832,9 @@ full scheduler land, the host stops the whole session on deadline or
 cancellation. It uses UTC and disables string compilation. Scripted
 pages run inline classics and modules. On HTTPS the navigation thread
 also gathers same-origin external scripts and static module dependencies
-before code runs. Dynamic imports share its page-wide limit and
-module map. Browser Fetch admits same-origin public HTTPS GET.
+before code runs for the initial queue. Dynamic imports and parser
+async scripts use later worker tasks with the same page-wide limit
+and module map. Browser Fetch admits same-origin public HTTPS GET.
 Kept pages freeze immediately while parked, pending the measured
 background throttle. The browser declines CSP before running code.
 

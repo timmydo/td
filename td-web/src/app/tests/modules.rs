@@ -50,7 +50,6 @@ fn modules_interleave_with_classics_at_the_final_document_url() {
 fn missing_static_dependencies_and_dynamic_imports_do_not_execute() {
     let markup = r#"<p id=x>.</p>
         <script type=module src=/external.js>document.getElementById('x').textContent+='fallback'</script>
-        <script type=module async>document.getElementById('x').textContent+='async'</script>
         <script type=module>import './missing.js';document.getElementById('x').textContent+='linked'</script>
         <script type=module>
             const x=document.getElementById('x');

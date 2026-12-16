@@ -10,6 +10,7 @@ use std::sync::{
     Arc, Mutex, OnceLock,
 };
 use std::time::{Duration, Instant};
+use td_charset::Encoding;
 use td_js::Host;
 use td_js_web::{
     FetchCredentials, FetchMethod, FetchReply, FetchRequest, ImportRequest, Storage, StoredSession,
@@ -38,7 +39,7 @@ enum Job {
     Fetch(FetchRequest),
     // The worker borrows the module map. The render lane takes it back
     // only after the worker has answered, including on cancellation.
-    Import(Mutex<Option<ImportRequest>>),
+    Import(Mutex<Option<ImportRequest>>, Encoding),
 }
 
 enum Response {
@@ -88,12 +89,13 @@ impl Exchange {
     ) -> Option<Response> {
         let doc = Url::parse(page).ok()?;
         let req = match &self.request {
-            Job::Import(request) => {
+            Job::Import(request, encoding) => {
                 let mut request = request.try_lock().ok()?;
                 scripts::import(
                     request.as_mut()?,
                     &doc,
                     page,
+                    *encoding,
                     blocking,
                     tally,
                     fetcher,
@@ -165,7 +167,11 @@ impl Request {
     }
 
     // Alternate when both queues are ready so neither can starve the other.
-    pub fn take(session: &mut StoredSession, import_first: bool) -> Option<Option<Self>> {
+    pub fn take(
+        session: &mut StoredSession,
+        import_first: bool,
+        encoding: Encoding,
+    ) -> Option<Option<Self>> {
         let mut request = None;
         let mut refused = false;
         for import in [import_first, !import_first] {
@@ -173,7 +179,7 @@ impl Request {
                 if let Some(r) = session.take_import().ok()? {
                     refused = r.is_rejected();
                     let budget = r.budget().try_clone().ok()?;
-                    request = Some((budget, Job::Import(Mutex::new(Some(r)))));
+                    request = Some((budget, Job::Import(Mutex::new(Some(r)), encoding)));
                     break;
                 }
             } else if let Some(r) = session.take_fetch() {
@@ -304,7 +310,7 @@ impl Request {
         let stopped = self.exchange.stopped.load(Ordering::SeqCst);
         let answer = self.exchange.answer.get();
         let req = match &self.exchange.request {
-            Job::Import(request) => {
+            Job::Import(request, _) => {
                 let mut request = request.try_lock().ok()?.take()?;
                 if stopped || !matches!(answer, Some(Some(Response::Import))) {
                     request.reject();

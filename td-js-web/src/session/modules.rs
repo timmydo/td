@@ -440,7 +440,7 @@ pub struct ImportRequest {
 impl ImportRequest {
     /// Before gathering, a rejected reference needs no host resource.
     pub fn is_rejected(&self) -> bool {
-        self.reference.is_none() && self.target.is_none()
+        self.reference.is_none() && self.target.is_none() && self.classic.is_none()
     }
 
     pub fn budget(&self) -> &Budget {
