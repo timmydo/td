@@ -332,9 +332,13 @@ install-apps`,
 
 Every tracked Rust file is in rustfmt's default style for its manifest's
 edition; there is no `rustfmt.toml`. The `cargo-test` and `net-test`
-preflights run the check over the whole repository whatever the branch
-touched, `cargo-test` beside its other groups and `net-test` ahead of its
-tests:
+preflights require one format check over the whole repository whatever
+the branch touched. It runs beside the other Cargo groups. When both
+preflights are selected, the network tests wait for Cargo to pass,
+including its format verdict. Without `cargo-test`, the dispatcher
+checks formatting separately before the network tests.
+
+To check or format the tree directly, run
 
 ```text
 td-builder gate-crates fmt --all

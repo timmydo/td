@@ -165,6 +165,19 @@ fn push_unique(v: &mut Vec<String>, x: &str) {
 }
 
 impl Selection {
+    /// Cargo always checks formatting, even for a narrowed roster. Wait
+    /// for that verdict before net-test regardless of changed-path order.
+    fn preflight_steps(&self) -> impl Iterator<Item = &str> {
+        let cargo = self.preflights.iter().any(|p| p == "cargo-test");
+        let net = self.preflights.iter().any(|p| p == "net-test");
+        self.preflights
+            .iter()
+            .map(String::as_str)
+            .filter(|&p| p != "net-test")
+            .chain((net && !cargo).then_some("format"))
+            .chain(net.then_some("net-test"))
+    }
+
     fn add_preflight(&mut self, x: &str) {
         push_unique(&mut self.preflights, x);
     }
@@ -1978,7 +1991,7 @@ fn command_path<'a>(admission: &allocation::Alloc, binary: &'a Path) -> Result<&
         })
 }
 
-/// Format the repository, then run the native network gate when selected.
+/// Run either the repository format check or the native network gate.
 fn gate_command(admission: &allocation::Alloc, net_test: bool) -> Result<String, String> {
     let binary = gate_executable(admission)?;
     render_gate_command(admission, &binary, net_test)
@@ -1991,26 +2004,15 @@ fn render_gate_command(
 ) -> Result<String, String> {
     let path = command_path(admission, binary)?;
     let mut cmd = String::new();
-    const FORMAT: &str = "' gate-crates fmt --all";
-    const NET: &str = "' gate-crates net-test";
-    let first = 1 + path.len() + FORMAT.len();
-    let second = if net_test {
-        " && '".len() + path.len() + NET.len()
+    let suffix = if net_test {
+        "' gate-crates net-test"
     } else {
-        0
+        "' gate-crates fmt --all"
     };
-    allocation::reserve_string_in(
-        admission,
-        &mut cmd,
-        first.checked_add(second).ok_or_else(String::new)?,
-    )
-    .map_err(|_| String::new())?;
-    allocation::write_fmt_in(admission, &mut cmd, format_args!("'{path}{FORMAT}"))
+    allocation::reserve_string_in(admission, &mut cmd, 1 + path.len() + suffix.len())
         .map_err(|_| String::new())?;
-    if net_test {
-        allocation::write_fmt_in(admission, &mut cmd, format_args!(" && '{path}{NET}"))
-            .map_err(|_| String::new())?;
-    }
+    allocation::write_fmt_in(admission, &mut cmd, format_args!("'{path}{suffix}"))
+        .map_err(|_| String::new())?;
     Ok(cmd)
 }
 
@@ -2089,9 +2091,8 @@ fn preflight_cmd(
             Err(e) => Some(format!("  cargo-test: UNAVAILABLE — {e}")),
         },
         // Named as the other lines name it; the run spells out this binary.
-        "net-test" => {
-            Some("  td-builder gate-crates fmt --all && td-builder gate-crates net-test".into())
-        }
+        "format" => Some("  td-builder gate-crates fmt --all".into()),
+        "net-test" => Some("  td-builder gate-crates net-test".into()),
         "affected-self-test" => Some("  td-builder affected-checks --self-test".to_string()),
         "local-source-roster" => Some("  td-recipe-eval local-source-roster --check".to_string()),
         _ => None,
@@ -2205,7 +2206,7 @@ fn format_output(
         o.push_str("Selected checks: none (docs-only or ignored local metadata)\n");
     } else {
         o.push_str("Selected checks:\n");
-        for pre in &sel.preflights {
+        for pre in sel.preflight_steps() {
             if let Some(cmd) = preflight_cmd(admission, memo.as_deref_mut(), root, pre, changed) {
                 o.push_str(&cmd);
                 o.push('\n');
@@ -2982,7 +2983,7 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     assert_no_preflight!("net/Cargo.lock", "local-source-roster");
     assert_contains!(
         "net/src/ostree.rs",
-        "td-builder gate-crates fmt --all && td-builder gate-crates net-test"
+        "td-builder gate-crates fmt --all\n  td-builder gate-crates net-test"
     );
     // td-kexec/src is include_str!'d into the target artifact, so a helper-source edit
     // rides the host cargo preflight AND is recorded against recipe-checks,
@@ -7083,10 +7084,14 @@ const RECIPE_SOURCES: &str = "recipes/";
 const SCOPE_PATHS_MAX: usize = 32 * 1024;
 
 /// The crate a `--manifest-path <crate>/Cargo.toml` command names; None for the
-/// `--workspace` ones, which belong to no single crate.
+/// workspace and format checks, which belong to no single crate.
 fn cmd_manifest_crate(cmd: &str) -> Option<&str> {
     // The quoted gate executable path may itself contain this flag's text.
-    Some(cmd.rsplit_once("--manifest-path ")?.1.split_once('/')?.0)
+    let args = match cmd.strip_prefix('\'') {
+        Some(quoted) => quoted.split_once('\'')?.1,
+        None => cmd,
+    };
+    Some(args.rsplit_once("--manifest-path ")?.1.split_once('/')?.0)
 }
 
 /// What the `cargo-test` preflight runs, in order: the format check, then
@@ -7510,7 +7515,7 @@ pub(crate) fn run_preflight(
             }
             run_cargo_groups(admission, root, &cmds)
         }
-        "net-test" => match gate_command(admission, true) {
+        "format" | "net-test" => match gate_command(admission, name == "net-test") {
             Ok(cmd) => run_shell(root, &cmd),
             Err(e) => {
                 eprintln!("affected-checks: {e}");
@@ -7736,7 +7741,7 @@ pub(crate) fn run_selected(root: &Path, args: &[String], defer_checks: bool) -> 
 
     drop(selection);
     // --- execute ---
-    for pre in &sel.preflights {
+    for pre in sel.preflight_steps() {
         let _span = start(Phase::Preflight);
         let code = run_preflight(admission, root, pre, &changed);
         if code != 0 {
@@ -10888,7 +10893,10 @@ mod tests {
     #[test]
     fn gate_commands_reserve_once_and_quote_the_whole_executable() {
         let path = Path::new("/tools/td builder");
-        let cases = [(false, "'/tools/td builder' gate-crates fmt --all"), (true, "'/tools/td builder' gate-crates fmt --all && '/tools/td builder' gate-crates net-test")];
+        let cases = [
+            (false, "'/tools/td builder' gate-crates fmt --all"),
+            (true, "'/tools/td builder' gate-crates net-test"),
+        ];
         for (net, expected) in cases {
             assert!(render_gate_command(&allocation::Alloc::new(0), path, net)
                 .unwrap_err()
@@ -10927,20 +10935,78 @@ mod tests {
         assert_eq!(cargo_status("cargo clippy", 0, b""), 0);
     }
 
-    /// Both preflights start with format.
+    #[test]
+    fn mixed_preflights_format_once_before_network_tests() {
+        let root = repo_root();
+        for paths in [
+            &["engine/src/embed_scan.rs"][..],
+            &["td-url/src/lib.rs"],
+            &["net/src/main.rs", "td-std/src/lib.rs"],
+            &["td-std/src/lib.rs", "net/src/main.rs"],
+        ] {
+            let changed: Vec<_> = paths.iter().map(|p| p.to_string()).collect();
+            let sel = compute_selection(&root, &changed);
+            let commands = cargo_test_cmds(&root, &changed).unwrap();
+            if paths == ["td-url/src/lib.rs"] {
+                assert!(commands.len() < gate_cmds().len());
+            }
+            assert_eq!(
+                commands.iter().filter(|cmd| is_format_check(cmd)).count(),
+                1
+            );
+            let header = Header {
+                explicit: true,
+                base: "origin/main",
+                merge_base: "",
+            };
+            let output = format_output(
+                &allocation::Alloc::UNLIMITED,
+                None,
+                &root,
+                &header,
+                &changed,
+                &sel,
+                false,
+            );
+            let (before, after) = output
+                .split_once("td-builder gate-crates net-test")
+                .unwrap();
+            assert_eq!(before.matches("rustfmt --check").count(), 1, "{paths:?}");
+            assert!(!output.contains("gate-crates fmt --all"), "{paths:?}");
+            assert!(!after.contains("gate-crates net-test"));
+        }
+    }
+
+    #[test]
+    fn formatting_has_no_manifest_even_when_the_binary_path_names_one() {
+        let fmt = render_gate_command(
+            &allocation::Alloc::UNLIMITED,
+            Path::new("/tools/--manifest-path td-dua/td-builder"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(cmd_manifest_crate(&fmt), None);
+        assert_eq!(
+            cmd_manifest_crate("'/tools/--manifest-path td-dua/td-builder' no-std --manifest-path td-js/Cargo.toml"),
+            Some("td-js")
+        );
+    }
+
+    /// A network-only selection still checks the entire repository.
     #[test]
     fn the_format_check_runs_first_and_host_side_only() {
         let root = repo_root();
-        let Ok(cmds) = cargo_test_cmds_all(&root) else {
-            eprintln!("SKIP: no roster crates (builder-only sandbox)");
-            return;
-        };
+        let cmds = gate_cmds();
         let fmt = gate_command(&allocation::Alloc::UNLIMITED, false).unwrap();
         assert_eq!(cmds.first(), Some(&fmt));
         assert_eq!(cmds.iter().filter(|c| **c == fmt).count(), 1);
-        assert!(gate_command(&allocation::Alloc::UNLIMITED, true)
-            .unwrap()
-            .starts_with(&format!("{fmt} && ")));
+        let net = compute_selection(&root, &["net/src/main.rs".into()]);
+        assert!(net.preflight_steps().eq(["format", "net-test"]));
+        let network = gate_command(&allocation::Alloc::UNLIMITED, true).unwrap();
+        assert_eq!(
+            network,
+            fmt.replace("' gate-crates fmt --all", "' gate-crates net-test")
+        );
     }
 
     /// The format check runs as a group of its own, beside the workspace's

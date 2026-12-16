@@ -181,8 +181,13 @@ CARGO_PROFILE_DEV_DEBUG=2 CARGO_PROFILE_DEV_INCREMENTAL=true td-builder ready
 ```
 
 These defaults override Cargo config files. Explicit environment values
-take precedence and enter the Cargo groups' host key. `net-test` runs
-separately and does not use the verdict journal.
+take precedence and enter the Cargo groups' host key. The network tests
+run separately and do not use the verdict journal. When a selection
+includes both `cargo-test` and `net-test`, the dispatcher runs the
+network tests after a successful Cargo preflight. Its repository-wide
+format verdict covers both, including when reused. A forced run executes
+the format check once. A selection with only `net-test` still runs its
+own format check.
 
 ## Preflight verdict journal
 
