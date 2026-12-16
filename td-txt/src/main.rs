@@ -30,6 +30,8 @@ mod grep;
 mod listing;
 #[path = "../../td-txt-model/src/options.rs"]
 mod options;
+#[path = "../../td-txt-model/src/replacement.rs"]
+mod replacement;
 #[path = "../../td-txt-model/src/selection.rs"]
 mod selection;
 // The engine is the td-regex crate's code, shared with td-mail; it names
@@ -202,6 +204,7 @@ mod tests {
             "../td-alloc/src/lib.rs",
             "../td-txt-model/src/options.rs",
             "../td-txt-model/src/address.rs",
+            "../td-txt-model/src/replacement.rs",
             "../td-txt-model/src/selection.rs",
             "../td-txt-model/src/listing.rs",
             "../td-txt-model/src/escapes.rs",

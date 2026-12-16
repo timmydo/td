@@ -3991,12 +3991,11 @@ td-txt/src/lib.rs	unchecked-growth-or-clone	62
 td-txt/src/main.rs	allocating-conversion	5
 td-txt/src/main.rs	allocation-macro	1
 td-txt/src/main.rs	unchecked-growth-or-clone	1
-td-txt/src/sed.rs	allocating-constructor	1
 td-txt/src/sed.rs	allocating-conversion	80
 td-txt/src/sed.rs	allocation-macro	28
 td-txt/src/sed.rs	direct-reservation	1
 td-txt/src/sed.rs	heap-owner	1
-td-txt/src/sed.rs	unchecked-growth-or-clone	99
+td-txt/src/sed.rs	unchecked-growth-or-clone	83
 td-txt/src/util.rs	allocating-constructor	2
 td-txt/src/util.rs	allocating-conversion	12
 td-txt/src/util.rs	allocation-macro	2

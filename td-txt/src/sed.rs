@@ -33,9 +33,11 @@ use std::io::{Read, Seek, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use crate::escapes::{escape_byte, normalize_buffer, normalize_regex, BracketScan, Esc};
+use crate::allocation;
+use crate::escapes::{normalize_buffer, normalize_regex, BracketScan};
 use crate::listing::{cols_line_wrap, line_length_arg, list, list_width};
-use crate::regex::{Captures, Options, Regex};
+use crate::regex::{Options, Regex};
+use crate::replacement::{compile_replacement, expand, max_group, CompileError, Repl};
 use crate::util::{errmsg, number, posixly_correct, print_line, Input, Out, Records, VERSION};
 
 const USAGE: &str =
@@ -57,23 +59,6 @@ struct Subst {
     print: bool,
     occurrence: u64,
     wfile: Option<FileTarget>,
-}
-
-/// One piece of an `s///` replacement.
-#[derive(Debug)]
-enum Repl {
-    Literal(Vec<u8>),
-    Group(usize),
-    Case(CaseOp),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CaseOp {
-    Upper,
-    Lower,
-    UpperOne,
-    LowerOne,
-    End,
 }
 
 /// A branch destination: a label name until `resolve_labels` turns it into a
@@ -992,7 +977,14 @@ impl ScriptParser<'_> {
         // escape there outranks both an unknown flag and a bad PATTERN, and is
         // reported before the terminator the flag loop goes on to consume:
         // `s/a/\c\q/x` is `char 9` and `s/\(a/\c\q/` names the replacement.
-        let replacement = compile_replacement(&raw_repl, self.posix())?;
+        let mut replacement = Vec::new();
+        let a = allocation::Alloc::UNLIMITED;
+        compile_replacement(&a, &raw_repl, self.posix(), &mut replacement).map_err(
+            |err| match err {
+                CompileError::Syntax(s) => Fatal::from(s.to_string()),
+                CompileError::Memory => Fatal::runtime_msg(Vec::new()),
+            },
+        )?;
         let mut global = false;
         let mut print = false;
         let mut icase = false;
@@ -1195,82 +1187,6 @@ impl ScriptParser<'_> {
 /// newline.
 fn text_body(text: &[u8]) -> &[u8] {
     text.split_last().map_or(&[], |(_, body)| body)
-}
-
-/// Split a replacement into literals, group references and case operators.
-/// `posix` drops the five case operators, GNU's third `--posix` rule after the
-/// compiler's and `normalize_regex`'s (the fourth is at the caller, where an
-/// out-of-range group reference stops being an error): each becomes the LITERAL letter,
-/// so `s/a/\Ux/` yields `Ux`. Nothing else in a replacement moves -- `\1`, `&`,
-/// `\&`, the `\x`/`\o`/`\d` bytes and `\n` are the same either way -- and the
-/// five need no arm of their own here, an unknown escape ALREADY shedding its
-/// backslash and keeping its letter, which is exactly the answer.
-fn compile_replacement(raw: &[u8], posix: bool) -> Result<Vec<Repl>, String> {
-    let mut out: Vec<Repl> = Vec::new();
-    let mut lit: Vec<u8> = Vec::new();
-    fn flush(lit: &mut Vec<u8>, out: &mut Vec<Repl>) {
-        if !lit.is_empty() {
-            out.push(Repl::Literal(std::mem::take(lit)));
-        }
-    }
-    let mut i = 0usize;
-    while let Some(b) = raw.get(i).copied() {
-        i += 1;
-        match b {
-            b'&' => {
-                flush(&mut lit, &mut out);
-                out.push(Repl::Group(0));
-            }
-            b'\\' => {
-                let Some(n) = raw.get(i).copied() else {
-                    lit.push(b'\\');
-                    break;
-                };
-                match n {
-                    b'0'..=b'9' => {
-                        i += 1;
-                        flush(&mut lit, &mut out);
-                        out.push(Repl::Group(usize::from(n - b'0')));
-                    }
-                    b'U' | b'L' | b'u' | b'l' | b'E' if !posix => {
-                        i += 1;
-                        flush(&mut lit, &mut out);
-                        out.push(Repl::Case(match n {
-                            b'U' => CaseOp::Upper,
-                            b'L' => CaseOp::Lower,
-                            b'u' => CaseOp::UpperOne,
-                            b'l' => CaseOp::LowerOne,
-                            _ => CaseOp::End,
-                        }));
-                    }
-                    // Unlike a pattern, a decoded byte lands here as a LITERAL:
-                    // `\x26` is an ampersand that does not stand for the match,
-                    // which is how the corpus's amp-escape case writes one.
-                    _ => match escape_byte(raw, &mut i)? {
-                        Esc::Byte(c) => lit.push(c),
-                        Esc::Other => {
-                            lit.push(n); // `\&`, `\\` and `\<newline>` shed the backslash
-                            i += 1;
-                        }
-                        Esc::Bare => lit.push(b'\\'),
-                    },
-                }
-            }
-            _ => lit.push(b),
-        }
-    }
-    flush(&mut lit, &mut out);
-    Ok(out)
-}
-
-/// The highest `\N` a replacement names, for validation against the pattern.
-fn max_group(repl: &[Repl]) -> Option<usize> {
-    repl.iter()
-        .filter_map(|r| match r {
-            Repl::Group(n) if *n > 0 => Some(*n),
-            _ => None,
-        })
-        .max()
 }
 
 /// The record separator `-z` selects. `M` needs it at PARSE time (it decides what
@@ -2430,55 +2346,6 @@ impl Sed {
     }
 }
 
-/// `\U`/`\L` set a run; `\u`/`\l` apply to the next byte only; `\E` clears both.
-#[derive(Default)]
-struct CaseState {
-    run: Option<CaseOp>,
-    once: Option<CaseOp>,
-}
-
-fn push_cased(bytes: &[u8], state: &mut CaseState, out: &mut Vec<u8>) {
-    for b in bytes {
-        let mut c = *b;
-        if let Some(one) = state.once.take() {
-            c = if one == CaseOp::UpperOne {
-                c.to_ascii_uppercase()
-            } else {
-                c.to_ascii_lowercase()
-            };
-        } else if let Some(run) = state.run {
-            c = if run == CaseOp::Upper {
-                c.to_ascii_uppercase()
-            } else {
-                c.to_ascii_lowercase()
-            };
-        }
-        out.push(c);
-    }
-}
-
-/// Expand one `s///` replacement against a match.
-fn expand(repl: &[Repl], hay: &[u8], caps: &Captures, out: &mut Vec<u8>) {
-    let mut state = CaseState::default();
-    for piece in repl {
-        match piece {
-            Repl::Literal(text) => push_cased(text, &mut state, out),
-            Repl::Group(n) => {
-                if let Some((s, e)) = caps.group(*n) {
-                    let text = hay.get(s..e).unwrap_or_default().to_vec();
-                    push_cased(&text, &mut state, out);
-                }
-            }
-            Repl::Case(CaseOp::End) => state = CaseState::default(),
-            Repl::Case(op @ (CaseOp::Upper | CaseOp::Lower)) => {
-                state.run = Some(*op);
-                state.once = None;
-            }
-            Repl::Case(op) => state.once = Some(*op),
-        }
-    }
-}
-
 /// One `-e`/`-f` fragment of the script, and where in `source` it ends. GNU
 /// numbers `-e` parts and NAMES `-f` ones, and the counter does not advance for
 /// a file -- `sed -f s.sed -e Z` is `expression #1`.
@@ -2684,7 +2551,12 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
             // having one IS the condition: a runtime failure — an unopenable
             // `-f' file, an unresolvable label (exit 4) — is not about a place
             // in the script and GNU reports it bare.
-            diag_at(f.locus.as_deref(), &f.msg);
+            // An empty runtime error carries allocation refusal without a heap message.
+            if f.status == 4 && f.msg.is_empty() {
+                let _ = std::io::stderr().write_all(b"sed: memory exhausted\n");
+            } else {
+                diag_at(f.locus.as_deref(), &f.msg);
+            }
             f.status
         }
     }
@@ -4553,71 +4425,99 @@ impl Sed {
         };
 
         let hay = std::mem::take(&mut self.pattern);
-        let mut out: Vec<u8> = Vec::with_capacity(hay.len());
-        let mut pos = 0usize;
-        let mut count: u64 = 0;
-        let mut changed = false;
-        let mut last_end: Option<usize> = None;
-        loop {
-            // A SUBSTITUTION is confined to one segment under `M` with a
-            // non-newline separator; an address is not. See `search_subst`.
-            //
-            // And an ADDRESS regex reused by `s//…/` is one GNU RECOMPILES
-            // before this call, so it reads the delimiter as the RUN has it.
-            let found = match re.no_sub {
-                true => re.search_subst_recompiled(&hay, pos),
-                false => re.search_subst(&hay, pos),
-            };
-            let caps = match found {
-                Ok(Some(c)) => c,
-                Ok(None) => break,
-                Err(e) => {
-                    self.pattern = hay;
-                    return Err(e.msg.into_bytes());
+        let a = allocation::Alloc::UNLIMITED;
+        let mut out = Vec::new();
+        let apply = (|| {
+            allocation::reserve_vec_exact(&a, &mut out, hay.len()).map_err(|_| Vec::new())?;
+            let mut pos = 0usize;
+            let mut count: u64 = 0;
+            let mut changed = false;
+            let mut last_end: Option<usize> = None;
+            loop {
+                // A SUBSTITUTION is confined to one segment under `M` with a
+                // non-newline separator; an address is not. See `search_subst`.
+                //
+                // And an ADDRESS regex reused by `s//…/` is one GNU RECOMPILES
+                // before this call, so it reads the delimiter as the RUN has it.
+                let found = match re.no_sub {
+                    true => re.search_subst_recompiled(&hay, pos),
+                    false => re.search_subst(&hay, pos),
+                };
+                let caps = match found {
+                    Ok(Some(c)) => c,
+                    Ok(None) => break,
+                    Err(e) => {
+                        return Err(e.msg.into_bytes());
+                    }
+                };
+                let (s, e) = (caps.start(), caps.end());
+                // An empty match abutting the previous one is not a new occurrence:
+                // `s/a*/X/g` on `baac` gives `XbXcX`, and `s/a*/x/3` on `bac` counts
+                // the empty match at end-of-line as the third — which is why this
+                // must not depend on whether the previous match was REPLACED.
+                if e == s && last_end == Some(s) {
+                    allocation::extend_from_slice_in(
+                        &a,
+                        &mut out,
+                        hay.get(pos..s).unwrap_or_default(),
+                    )
+                    .map_err(|_| Vec::new())?;
+                    if let Some(b) = hay.get(s) {
+                        allocation::push_in(&a, &mut out, *b).map_err(|_| Vec::new())?;
+                    }
+                    pos = s + 1;
+                    if pos > hay.len() {
+                        break;
+                    }
+                    continue;
                 }
-            };
-            let (s, e) = (caps.start(), caps.end());
-            // An empty match abutting the previous one is not a new occurrence:
-            // `s/a*/X/g` on `baac` gives `XbXcX`, and `s/a*/x/3` on `bac` counts
-            // the empty match at end-of-line as the third — which is why this
-            // must not depend on whether the previous match was REPLACED.
-            if e == s && last_end == Some(s) {
-                out.extend_from_slice(hay.get(pos..s).unwrap_or_default());
-                if let Some(b) = hay.get(s) {
-                    out.push(*b);
+                count += 1;
+                let replace_this = count >= occurrence && (global || count == occurrence);
+                allocation::extend_from_slice_in(&a, &mut out, hay.get(pos..s).unwrap_or_default())
+                    .map_err(|_| Vec::new())?;
+                if replace_this {
+                    expand(&a, &sub.replacement, &hay, |n| caps.group(n), &mut out)
+                        .map_err(|_| Vec::new())?;
+                    changed = true;
+                } else {
+                    allocation::extend_from_slice_in(
+                        &a,
+                        &mut out,
+                        hay.get(s..e).unwrap_or_default(),
+                    )
+                    .map_err(|_| Vec::new())?;
                 }
-                pos = s + 1;
+                last_end = Some(e);
+                if e == s {
+                    if let Some(b) = hay.get(e) {
+                        allocation::push_in(&a, &mut out, *b).map_err(|_| Vec::new())?;
+                    }
+                    pos = e + 1;
+                } else {
+                    pos = e;
+                }
                 if pos > hay.len() {
                     break;
                 }
-                continue;
-            }
-            count += 1;
-            let replace_this = count >= occurrence && (global || count == occurrence);
-            out.extend_from_slice(hay.get(pos..s).unwrap_or_default());
-            if replace_this {
-                expand(&sub.replacement, &hay, &caps, &mut out);
-                changed = true;
-            } else {
-                out.extend_from_slice(hay.get(s..e).unwrap_or_default());
-            }
-            last_end = Some(e);
-            if e == s {
-                if let Some(b) = hay.get(e) {
-                    out.push(*b);
+                if !global && count >= occurrence {
+                    break;
                 }
-                pos = e + 1;
-            } else {
-                pos = e;
             }
-            if pos > hay.len() {
-                break;
+            allocation::extend_from_slice_in(
+                &a,
+                &mut out,
+                hay.get(pos.min(hay.len())..).unwrap_or_default(),
+            )
+            .map_err(|_| Vec::new())?;
+            Ok(changed)
+        })();
+        let changed = match apply {
+            Ok(c) => c,
+            Err(e) => {
+                self.pattern = hay;
+                return Err(e);
             }
-            if !global && count >= occurrence {
-                break;
-            }
-        }
-        out.extend_from_slice(hay.get(pos.min(hay.len())..).unwrap_or_default());
+        };
         self.pattern = if changed { out } else { hay };
         Ok((changed, print, wfile))
     }

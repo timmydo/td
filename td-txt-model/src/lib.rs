@@ -15,3 +15,5 @@ pub mod escapes;
 pub mod options;
 
 pub mod address;
+
+pub mod replacement;
