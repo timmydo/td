@@ -448,7 +448,7 @@ impl Session {
             .ok_or("Directory revision exhausted")?;
         let selected = old.entry(row);
         let mut snapshot = old.clone();
-        snapshot.arrange(sort, reverse);
+        snapshot.arrange(sort, reverse)?;
         let caret = selected.as_ref().map_or(0, |path| snapshot.offset(path));
         ui.dispatch(Event::Open(td_ui::editor_model::Open {
             source: Some(point),
@@ -721,7 +721,7 @@ impl Session {
                                     old.entry(row)
                                 };
                                 let mut next = fresh.clone();
-                                next.arrange(old.sort, old.reverse);
+                                next.arrange(old.sort, old.reverse)?;
                                 let caret = selected.as_ref().map_or(0, |path| next.offset(path));
                                 ui.refresh_directory(point, next.text.as_bytes(), caret)
                                     .map_err(|e| e.to_string())?;
@@ -770,7 +770,7 @@ impl Session {
                                     .count();
                                 let selected = old.entry(row);
                                 let mut next = fresh.clone();
-                                next.arrange(old.sort, old.reverse);
+                                next.arrange(old.sort, old.reverse)?;
                                 let caret = selected.as_ref().map_or(0, |path| next.offset(path));
                                 ui.refresh_directory(point, next.text.as_bytes(), caret)
                                     .map_err(|e| e.to_string())?;
@@ -842,7 +842,7 @@ impl Session {
                                         .count();
                                     let mut selected = old.entry(row);
                                     let mut next = fresh.clone();
-                                    next.arrange(old.sort, old.reverse);
+                                    next.arrange(old.sort, old.reverse)?;
                                     if selected.as_ref() == Some(&result.from) {
                                         selected =
                                             if result.to.parent() == Some(next.path.as_path()) {
@@ -927,7 +927,7 @@ impl Session {
                 let replaced = source.as_ref().map(|point| point.tab());
                 if let (Some(tab), Completion::Directory(snapshot)) = (replaced, &mut completion) {
                     if let Some(old) = self.directory(tab) {
-                        snapshot.arrange(old.sort, old.reverse);
+                        snapshot.arrange(old.sort, old.reverse)?;
                     }
                 }
                 let (bytes, missing, directory, existing) = match &completion {

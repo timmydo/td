@@ -21,7 +21,7 @@ pub(crate) struct Snapshot {
     parent_identity: (u64, u64),
 }
 
-use td_editor_model::directory::{compare, permissions, Key};
+use td_editor_model::directory::{compare, row_bound, Key, Row};
 pub(crate) use td_editor_model::menu::Sort;
 impl Entry {
     fn key(&self) -> Key<'_> {
@@ -74,7 +74,10 @@ impl Snapshot {
     /// Holds a far side's listing to the bounds a local one meets, and each
     /// name to what a directory can hold: a name is joined to the path and
     /// sent back as one, so it may not climb out or carry a separator.
-    pub(crate) fn decode(r: &mut Reader<'_>) -> Result<Self, td_remote::Error> {
+    pub(crate) fn decode(
+        r: &mut Reader<'_>,
+        admission: &td_alloc::Alloc,
+    ) -> Result<Result<Self, String>, td_remote::Error> {
         let refuse = |detail: &str| td_remote::Error::Protocol(format!("a listing's {detail}"));
         let path = crate::remote::get_path(r)?;
         let parent_identity = (r.u64()?, r.u64()?);
@@ -120,8 +123,11 @@ impl Snapshot {
             reverse: false,
             parent_identity,
         };
-        snapshot.arrange(Sort::Name, false);
-        Ok(snapshot)
+        // The listing can be stale even though its accompanying edit succeeded.
+        Ok(snapshot
+            .arrange_in(admission, Sort::Name, false)
+            .map(|()| snapshot)
+            .map_err(|_| String::new()))
     }
 
     pub(crate) fn creation_source(&self) -> crate::files::DirectorySource {
@@ -141,8 +147,14 @@ impl Snapshot {
             .entries
             .get_mut(row)
             .ok_or("No directory entry selected")?;
+        let previous = entry.delete;
         entry.delete = delete;
-        self.arrange(self.sort, self.reverse);
+        if let Err(e) = self.arrange(self.sort, self.reverse) {
+            if let Some(entry) = self.entries.get_mut(row) {
+                entry.delete = previous;
+            }
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -190,36 +202,44 @@ impl Snapshot {
         self.entries.len()
     }
 
-    pub(crate) fn arrange(&mut self, sort: Sort, reverse: bool) {
+    pub(crate) fn arrange(&mut self, sort: Sort, reverse: bool) -> Result<(), String> {
+        let a = td_alloc::Alloc::UNLIMITED;
+        self.arrange_in(&a, sort, reverse)
+            .map_err(|_| String::new())
+    }
+
+    fn arrange_in(
+        &mut self,
+        admission: &td_alloc::Alloc,
+        sort: Sort,
+        reverse: bool,
+    ) -> Result<(), td_alloc::Error> {
+        // Reserve before changing the order that actions index by row.
+        let capacity = self.entries.iter().fold(0usize, |n, e| {
+            n.saturating_add(row_bound(e.name.as_bytes()))
+        });
+        let extra = capacity.saturating_sub(self.text.len());
+        td_alloc::reserve_string_in(admission, &mut self.text, extra)?;
         self.sort = sort;
         self.reverse = reverse;
         self.entries
             .sort_by(|a, b| compare(a.key(), b.key(), sort, reverse));
         self.text.clear();
         for entry in &self.entries {
-            if !self.text.is_empty() {
-                self.text.push('\n');
-            }
-            self.text.push_str(&format!(
-                "{}{} {:>3} {:>5} {:>5} {:>10} {} ",
-                if entry.delete { "D " } else { "  " },
-                permissions(entry.kind, entry.mode),
-                entry.links,
-                entry.uid,
-                entry.gid,
-                entry.size,
-                timestamp(entry.modified.0)
-            ));
-            // Display is escaped ASCII; actions retain literal OS bytes.
-            for byte in entry.name.as_bytes() {
-                for escaped in std::ascii::escape_default(*byte) {
-                    self.text.push(char::from(escaped));
-                }
-            }
-            if entry.kind == 'd' {
-                self.text.push('/');
-            }
+            let row = Row {
+                key: entry.key(),
+                timestamp: timestamp(entry.modified.0),
+                marked: entry.delete,
+                mode: entry.mode,
+                links: entry.links,
+                uid: entry.uid,
+                gid: entry.gid,
+            };
+            let sep = if self.text.is_empty() { "" } else { "\n" };
+            td_alloc::write_fmt_in(admission, &mut self.text, format_args!("{sep}{row}"))
+                .map_err(|_| td_alloc::Error)?;
         }
+        Ok(())
     }
 
     pub(crate) fn offset(&self, path: &Path) -> usize {
@@ -239,18 +259,17 @@ impl Snapshot {
 
 /// A modification time to the minute in UTC, or question marks for a year
 /// a four-digit field cannot show.
-fn timestamp(seconds: i64) -> String {
-    match td_civil::unix_to_civil_utc_checked(seconds) {
-        Some(c) if (0..=9999).contains(&c.year) => {
-            format!(
-                "{} {:02}:{:02}Z",
-                td_civil::format_ymd(&c),
-                c.hour,
-                c.minute
-            )
-        }
-        _ => "????-??-?? ??:??Z".into(),
-    }
+fn timestamp(seconds: i64) -> impl std::fmt::Display {
+    std::fmt::from_fn(
+        move |f| match td_civil::unix_to_civil_utc_checked(seconds) {
+            Some(c) if (0..=9999).contains(&c.year) => write!(
+                f,
+                "{:04}-{:02}-{:02} {:02}:{:02}Z",
+                c.year, c.month, c.day, c.hour, c.minute
+            ),
+            _ => f.write_str("????-??-?? ??:??Z"),
+        },
+    )
 }
 
 /// None delegates to the existing regular/missing-file adapter. Final symlinks
@@ -338,7 +357,7 @@ pub(crate) fn read(path: &Path) -> Result<Option<Snapshot>, String> {
         reverse: false,
         parent_identity: (before.dev(), before.ino()),
     };
-    snapshot.arrange(Sort::Name, false);
+    snapshot.arrange(Sort::Name, false)?;
     Ok(Some(snapshot))
 }
 
@@ -352,6 +371,7 @@ fn title(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use td_editor_model::directory::permissions;
 
     #[test]
     fn permission_special_bits_and_signed_utc_dates_are_exact() {
@@ -359,12 +379,12 @@ mod tests {
         assert_eq!(permissions('d', 0o3770).to_string(), "drwxrws--T");
         assert_eq!(permissions('-', 0o7000).to_string(), "---S--S--T");
         assert_eq!(permissions('l', 0o777).to_string(), "lrwxrwxrwx");
-        assert_eq!(timestamp(0), "1970-01-01 00:00Z");
-        assert_eq!(timestamp(-1), "1969-12-31 23:59Z");
-        assert_eq!(timestamp(951_782_400), "2000-02-29 00:00Z");
-        assert_eq!(timestamp(4_107_542_400), "2100-03-01 00:00Z");
-        assert_eq!(timestamp(i64::MIN), "????-??-?? ??:??Z");
-        assert_eq!(timestamp(i64::MAX), "????-??-?? ??:??Z");
+        assert_eq!(timestamp(0).to_string(), "1970-01-01 00:00Z");
+        assert_eq!(timestamp(-1).to_string(), "1969-12-31 23:59Z");
+        assert_eq!(timestamp(951_782_400).to_string(), "2000-02-29 00:00Z");
+        assert_eq!(timestamp(4_107_542_400).to_string(), "2100-03-01 00:00Z");
+        assert_eq!(timestamp(i64::MIN).to_string(), "????-??-?? ??:??Z");
+        assert_eq!(timestamp(i64::MAX).to_string(), "????-??-?? ??:??Z");
     }
 
     #[test]
@@ -396,7 +416,18 @@ mod tests {
                 entry(b"same", '-', 99, (0, 1)),
             ],
         };
-        snapshot.arrange(Sort::Name, false);
+        let mut refused = snapshot.clone();
+        assert_eq!(
+            refused.arrange_in(&td_alloc::Alloc::new(0), Sort::Size, true),
+            Err(td_alloc::Error)
+        );
+        assert!(refused.text.is_empty());
+        assert_eq!(refused.entry(0), snapshot.entry(0));
+        refused
+            .arrange_in(&td_alloc::Alloc::new(1), Sort::Name, false)
+            .unwrap();
+        snapshot.arrange(Sort::Name, false).unwrap();
+        assert_eq!(refused.text, snapshot.text);
         assert_eq!(snapshot.entry(0), Some(PathBuf::from("/browse/folder")));
         assert_eq!(snapshot.entry(1), Some(PathBuf::from("/browse/a")));
         assert!(snapshot
@@ -406,12 +437,12 @@ mod tests {
             .unwrap()
             .contains("-rw-r-----   2    12    34          1 1970-01-01 00:00Z a"));
         assert!(snapshot.text.ends_with(" z\\xff\\n"));
-        snapshot.arrange(Sort::Size, false);
+        snapshot.arrange(Sort::Size, false).unwrap();
         assert_eq!(snapshot.entry(1), Some(PathBuf::from("/browse/same")));
         assert_eq!(snapshot.entry(3), Some(PathBuf::from("/browse/a")));
-        snapshot.arrange(Sort::Modified, false);
+        snapshot.arrange(Sort::Modified, false).unwrap();
         assert_eq!(snapshot.entry(1), Some(PathBuf::from("/browse/a")));
-        snapshot.arrange(Sort::Modified, true);
+        snapshot.arrange(Sort::Modified, true).unwrap();
         assert_eq!(snapshot.entry(0), Some(PathBuf::from("/browse/folder")));
         assert_eq!(snapshot.entry(3), Some(PathBuf::from("/browse/a")));
         let offset = snapshot.offset(Path::new("/browse/a"));

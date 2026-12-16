@@ -9825,7 +9825,9 @@ mod tests {
         }
         assert_eq!(snapshot.marked(), 64);
         assert!(snapshot.mark(64, true).is_err());
-        snapshot.arrange(crate::directory::Sort::Name, true);
+        snapshot
+            .arrange(crate::directory::Sort::Name, true)
+            .unwrap();
         assert_eq!(snapshot.marked(), 64);
         assert!(snapshot.text.lines().next().unwrap().starts_with("  "));
         let review = DeletePrompt {

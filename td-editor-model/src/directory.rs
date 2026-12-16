@@ -43,9 +43,74 @@ pub fn permissions(kind: char, mode: u32) -> impl fmt::Display {
     })
 }
 
+/// Directory listing text. File operations use the original name bytes.
+pub struct Row<'a, T> {
+    pub key: Key<'a>,
+    pub timestamp: T,
+    pub marked: bool,
+    pub mode: u32,
+    pub links: u64,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+impl<T: fmt::Display> fmt::Display for Row<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}{} {:>3} {:>5} {:>5} {:>10} {} ",
+            if self.marked { "D " } else { "  " },
+            permissions(self.key.kind, self.mode),
+            self.links,
+            self.uid,
+            self.gid,
+            self.key.size,
+            self.timestamp
+        )?;
+        for byte in self.key.name {
+            for escaped in core::ascii::escape_default(*byte) {
+                f.write_char(char::from(escaped))?;
+            }
+        }
+        if self.key.kind == 'd' {
+            f.write_char('/')?;
+        }
+        Ok(())
+    }
+}
+
+/// Upper bound including the newline. The fixed part covers two mark
+/// bytes, permissions, four decimal fields (20+10+10+20), six spaces,
+/// a 17-byte UTC date, a directory slash and the line separator.
+pub fn row_bound(name: &[u8]) -> usize {
+    97usize.saturating_add(name.len().saturating_mul(4))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn directory_rows_escape_names_and_fit_the_bound() {
+        let name = b"\xff\n";
+        let row = Row {
+            key: Key {
+                name,
+                kind: 'd',
+                size: u64::MAX,
+                modified: (0, 0),
+            },
+            timestamp: "1970-01-01 00:00Z",
+            marked: true,
+            mode: 0o755,
+            links: u64::MAX,
+            uid: u32::MAX,
+            gid: u32::MAX,
+        };
+        let text = row.to_string();
+        assert!(text.starts_with("D drwxr-xr-x "));
+        assert!(text.ends_with("Z \\xff\\n/"));
+        assert!(text.len() < row_bound(name));
+    }
     #[test]
     fn reverse_keeps_directories_first_and_uses_unescaped_name_ties() {
         let key = |kind, name| Key {

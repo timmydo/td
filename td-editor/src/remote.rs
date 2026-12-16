@@ -354,12 +354,13 @@ fn put_listing(w: &mut Writer, listing: &Result<Option<crate::directory::Snapsho
 }
 
 fn get_listing(
+    admission: &td_alloc::Alloc,
     r: &mut Reader<'_>,
 ) -> std::result::Result<Result<Option<crate::directory::Snapshot>>, LinkError> {
     match r.u8()? {
         0 => Ok(Err(get_text(r)?)),
         1 => Ok(Ok(None)),
-        2 => Ok(Ok(Some(crate::directory::Snapshot::decode(r)?))),
+        2 => Ok(crate::directory::Snapshot::decode(r, admission)?.map(Some)),
         tag => Err(LinkError::Protocol(format!("a listing's tag {tag}"))),
     }
 }
@@ -434,13 +435,21 @@ fn encode_completion(result: &Result<Completion>) -> Vec<u8> {
 }
 
 fn decode_completion(bytes: &[u8]) -> std::result::Result<Result<Completion>, LinkError> {
+    let admission = td_alloc::Alloc::UNLIMITED;
+    decode_completion_in(bytes, &admission)
+}
+
+fn decode_completion_in(
+    bytes: &[u8],
+    admission: &td_alloc::Alloc,
+) -> std::result::Result<Result<Completion>, LinkError> {
     let mut r = Reader::new(bytes);
     let done = match r.u8()? {
         DONE_FAILED => Err(get_text(&mut r)?),
         DONE_CREATED => Ok(Completion::CreatedPath {
             path: get_path(&mut r)?,
             notice: get_text(&mut r)?,
-            listing: get_listing(&mut r)?,
+            listing: get_listing(admission, &mut r)?,
         }),
         DONE_DELETED => Ok(Completion::Deleted {
             result: crate::files::Deleted {
@@ -449,12 +458,12 @@ fn decode_completion(bytes: &[u8]) -> std::result::Result<Result<Completion>, Li
                 parent: get_path(&mut r)?,
                 failure: get_option_text(&mut r)?,
             },
-            listing: get_listing(&mut r)?,
+            listing: get_listing(admission, &mut r)?,
         }),
         DONE_OPEN => Ok(Completion::Open(get_loaded(&mut r)?)),
-        DONE_DIRECTORY => Ok(Completion::Directory(crate::directory::Snapshot::decode(
-            &mut r,
-        )?)),
+        DONE_DIRECTORY => {
+            crate::directory::Snapshot::decode(&mut r, admission)?.map(Completion::Directory)
+        }
         DONE_RENAMED => {
             let result = crate::files::Renamed {
                 from: get_path(&mut r)?,
@@ -464,7 +473,7 @@ fn decode_completion(bytes: &[u8]) -> std::result::Result<Result<Completion>, Li
             let count = r.count(2)?;
             let mut listings = Vec::with_capacity(count);
             for _ in 0..count {
-                listings.push(get_listing(&mut r)?);
+                listings.push(get_listing(admission, &mut r)?);
             }
             Ok(Completion::Renamed { result, listings })
         }
@@ -2449,6 +2458,37 @@ mod tests {
             w.i64(0);
         }
         w.into_bytes()
+    }
+
+    #[test]
+    fn confirmed_rename_survives_listing_reservation_failure() {
+        let Ok(Completion::Directory(snapshot)) =
+            decode_completion(&listing(b"new", u32::from('-'))).unwrap()
+        else {
+            panic!("missing listing");
+        };
+        let mut bytes = encode_completion(&Ok(Completion::Renamed {
+            result: crate::files::Renamed {
+                from: "/there/old".into(),
+                to: "/there/new".into(),
+                warning: None,
+            },
+            listings: vec![Ok(Some(snapshot)), Ok(None)],
+        }));
+        let deny = td_alloc::Alloc::new(0);
+        let Ok(Completion::Renamed { result, listings }) =
+            decode_completion_in(&bytes, &deny).unwrap()
+        else {
+            panic!("lost rename");
+        };
+        assert_eq!(result.from, PathBuf::from("/there/old"));
+        assert_eq!(result.to, PathBuf::from("/there/new"));
+        assert!(matches!(listings.as_slice(), [Err(_), Ok(None)]));
+        assert!(
+            matches!(decode_completion(&bytes).unwrap(), Ok(Completion::Renamed { listings,.. }) if matches!(listings.as_slice(), [Ok(Some(_)), Ok(None)]))
+        );
+        bytes.push(0);
+        assert!(decode_completion_in(&bytes, &deny).is_err());
     }
 
     #[test]
