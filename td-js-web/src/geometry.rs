@@ -26,6 +26,50 @@ pub struct LayoutVersion {
     canvas: u64,
 }
 
+impl LayoutVersion {
+    /// Compare to a clean snapshot in the same session with fixed host
+    /// inputs. Canvas dimensions are DOM attributes, so changing them
+    /// also changes the record count.
+    pub fn only_canvas_changed(self, clean: Self) -> bool {
+        clean.records == 0
+            && self.canvas != clean.canvas
+            && self
+                == Self {
+                    canvas: self.canvas,
+                    ..clean
+                }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn only_canvas_changed_requires_a_clean_baseline_and_no_other_change() {
+    let clean = LayoutVersion {
+        epoch: 1,
+        nodes: 2,
+        records: 0,
+        writes: 3,
+        canvas: 4,
+    };
+    let next = LayoutVersion { canvas: 5, ..clean };
+    assert!(next.only_canvas_changed(clean));
+    assert!(!clean.only_canvas_changed(clean));
+    for other in [
+        LayoutVersion { epoch: 2, ..next },
+        LayoutVersion { nodes: 3, ..next },
+        LayoutVersion { records: 1, ..next },
+        LayoutVersion { writes: 4, ..next },
+    ] {
+        assert!(!other.only_canvas_changed(clean));
+    }
+    assert!(
+        !LayoutVersion { records: 1, ..next }.only_canvas_changed(LayoutVersion {
+            records: 1,
+            ..clean
+        })
+    );
+}
+
 pub struct LayoutSource<'a>(pub(crate) &'a Dom);
 
 impl<'a> LayoutSource<'a> {

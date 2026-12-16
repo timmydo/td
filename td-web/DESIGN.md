@@ -2119,8 +2119,29 @@ sheet and image inputs and the same canvas revisions. The renderer
 checks the page and only then acknowledges the snapshot. It reuses
 the same tree, cascade and geometry. Each task holds its own fixed
 font, picture and style inputs throughout. Startup, disabled author
-styles and any failed comparison take the usual snapshot path.
+styles and unsupported changes take the usual snapshot path.
 A changed viewport still triggers the window's ordinary relayout.
+
+When there is no final measurement and the task changed only canvas
+pixels, the render worker may instead refresh the displayed layout
+with `pipeline::canvas_page`. The task must start at the session's
+clean published version. Only the canvas revision may differ at the
+end. The displayed author layout must match the tree, page budget,
+viewport, scale, body face and page fonts. A picture set or any
+picture candidate, even a skipped inline SVG, rules out refresh.
+An intervening detached draw that changed the version also requires
+one regular snapshot before refresh can resume.
+The worker checks each canvas's identity and dimensions, shares
+the immutable document, cascade and geometry, then fits and publishes
+the new bitmaps. It acknowledges only a complete refresh against the
+exact final version. A failed check or refusal takes the normal
+snapshot path. Cancellation suppresses publication.
+
+The ignored release test `measure_canvas_refit` pairs identical
+300 by 150 canvas draws on pages of 32 and 1024 rows. It alternates
+the order of a forced full update and a refresh over 20 pairs,
+checking geometry reuse and pixels. It times the click through
+publication, excluding navigation and compositor paint.
 
 `getComputedStyle` reads that same private layout. The host lends
 the first box's computed declaration when td-page retains one.

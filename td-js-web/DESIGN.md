@@ -1178,7 +1178,7 @@ intrinsic size for one live node. LayoutSource::canvas_size reads
 just the dimensions without searching the backing buffers.
 Empty bytes mean transparent.
 An untouched backing has revision zero. Pixel writes change the
-revision and invalidate layout reuse. The host compares node
+revision and invalidate reuse of an entire snapshot. The host compares node
 identity, dimensions and revision within a session. Attached pixel
 writes also require publication without synthesizing a DOM mutation.
 Only successful publication clears that dirty flag.
@@ -1206,8 +1206,14 @@ reclaimed slots. This includes detached allocation and slot reuse
 without a mutation record. Overflow or counter exhaustion disables
 reuse. A completed task exposes its version before publication.
 
+For a clean published document, `LayoutVersion::only_canvas_changed`
+identifies a later version differing only in the bitmap revision.
+With all geometry inputs fixed, a host can reuse the published
+geometry after refreshing each canvas from the same session and
+checking its dimensions. Width or height writes are DOM edits.
+
 The host may call `acknowledge_layout` on Session or StoredSession
-after accepting a measurement from that session for display.
+after accepting a measurement or refreshed snapshot for display.
 Only a matching current version clears the pending publication
 records, including control and bitmap changes. A mismatch leaves
 all changes available for a normal snapshot.

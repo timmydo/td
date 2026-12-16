@@ -163,7 +163,7 @@ fn measured_layout_in_a_module_matches_the_linked_sheet() {
     }
 }
 
-fn poll_until_idle(app: &mut App) {
+pub(super) fn poll_until_idle(app: &mut App) {
     let deadline = Instant::now() + WAIT;
     loop {
         app.poll(0);

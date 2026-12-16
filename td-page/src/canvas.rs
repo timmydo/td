@@ -77,21 +77,55 @@ impl Tree {
         page: &Budget,
         previous: Option<&Tree>,
         work: u64,
-        mut read: impl FnMut(NodeId) -> Option<Canvas<'a>>,
+        read: impl FnMut(NodeId) -> Option<Canvas<'a>>,
     ) -> Result<Self, BudgetError> {
-        let mut sizes = BudgetVec::new(page)?;
-        let mut shown = BudgetVec::new(page)?;
         let old = previous.and_then(|t| t.canvases.as_deref());
         // Neither foreign content nor canvas fallback children are laid.
         let mut next = Some(self.document().root());
-        while let Some(id) = next {
+        let ids = core::iter::from_fn(|| loop {
+            let id = next?;
             let element = self.document().node(id).and_then(|n| n.element());
             let foreign = element.is_some_and(|e| e.namespace != Namespace::Html);
             let canvas = !foreign && element.is_some_and(|e| e.name == "canvas");
             next = self.next(id, foreign || canvas);
-            if !canvas {
-                continue;
+            if canvas {
+                return Some(id);
             }
+        });
+        self.canvases = Surfaces::project(page, ids, old, work, read)?;
+        Ok(self)
+    }
+
+    pub(crate) fn refresh_pixels<'a>(
+        &self,
+        page: &Budget,
+        work: u64,
+        mut read: impl FnMut(NodeId) -> Option<Canvas<'a>>,
+    ) -> Result<Self, BudgetError> {
+        let old = self.canvases.as_ref().ok_or(BudgetError::Limit)?;
+        let mut tree = self.without_canvases()?;
+        let ids = old.sizes.iter().map(|e| e.id);
+        tree.canvases = Surfaces::project(page, ids, Some(old), work, |id| {
+            let canvas = read(id)?;
+            (old.entry(id)?.dimensions == (canvas.width, canvas.height)
+                && (canvas.revision == 0 || !canvas.rgba.is_empty()))
+            .then_some(canvas)
+        })?;
+        Ok(tree)
+    }
+}
+
+impl Surfaces {
+    fn project<'a>(
+        page: &Budget,
+        ids: impl Iterator<Item = NodeId>,
+        old: Option<&Self>,
+        work: u64,
+        mut read: impl FnMut(NodeId) -> Option<Canvas<'a>>,
+    ) -> Result<Option<BudgetShared<Self>>, BudgetError> {
+        let mut sizes = BudgetVec::new(page)?;
+        let mut shown = BudgetVec::new(page)?;
+        for id in ids {
             let canvas = read(id).ok_or(BudgetError::Limit)?;
             if !canvas.rgba.is_empty() {
                 let (w, h) = (canvas.width, canvas.height);
@@ -120,18 +154,17 @@ impl Tree {
             }
             sizes.try_push(entry)?;
         }
-        self.canvases = None;
-        if !sizes.is_empty() {
-            sizes.sort_unstable_by_key(|entry| entry.id.index());
-            let painted = if shown.is_empty() {
-                None
-            } else {
-                let term = page.child((16 << 20) + Budget::metadata_bytes())?;
-                Some(Set::new(shown, &term, work)?)
-            };
-            self.canvases = Some(BudgetShared::new(page, Surfaces { sizes, painted })?);
+        if sizes.is_empty() {
+            return Ok(None);
         }
-        Ok(self)
+        sizes.sort_unstable_by_key(|entry| entry.id.index());
+        let painted = if shown.is_empty() {
+            None
+        } else {
+            let term = page.child((16 << 20) + Budget::metadata_bytes())?;
+            Some(Set::new(shown, &term, work)?)
+        };
+        BudgetShared::new(page, Surfaces { sizes, painted }).map(Some)
     }
 }
 
@@ -179,6 +212,40 @@ mod tests {
         assert_eq!(image(&changed).picture().bgra, [60, 40, 20, 255]);
         let clear = project(&page, Some(&changed), 0, &[0; 4]).unwrap();
         assert!(clear.canvases.as_ref().unwrap().painted.is_none());
+    }
+
+    #[test]
+    fn pixel_refresh_requires_complete_same_size_surfaces() {
+        let page = Budget::new(32 << 20).unwrap();
+        let old = project(&page, None, 1, &[2, 4, 6, 128]).unwrap();
+        let before = page.used();
+        let changed = |width, rgba: &'static [u8]| {
+            Some(Canvas {
+                width,
+                height: 1,
+                revision: 2,
+                rgba,
+            })
+        };
+        assert!(old.refresh_pixels(&page, 128, |_| None).is_err());
+        assert!(old
+            .refresh_pixels(&page, 128, |_| changed(2, &[0; 8]))
+            .is_err());
+        assert!(old.refresh_pixels(&page, 128, |_| changed(1, &[])).is_err());
+        let tiny = page.child(512).unwrap();
+        let used = tiny.used();
+        assert!(old
+            .refresh_pixels(&tiny, 128, |_| changed(1, &[0; 4]))
+            .is_err());
+        assert_eq!(tiny.used(), used);
+        drop(tiny);
+        assert_eq!(page.used(), before);
+        let new = old
+            .refresh_pixels(&page, 128, |_| changed(1, &[20, 40, 60, 255]))
+            .unwrap();
+        assert!(core::ptr::eq(old.document(), new.document()));
+        assert_eq!(image(&old).picture().bgra, [3, 2, 1, 128]);
+        assert_eq!(image(&new).picture().bgra, [60, 40, 20, 255]);
     }
 
     #[test]

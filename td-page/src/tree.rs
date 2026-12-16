@@ -37,6 +37,11 @@ pub enum Source {
 pub struct Tree {
     document: BudgetShared<Document>,
     pub(crate) scripting: bool,
+    tables: BudgetShared<Tables>,
+    pub(crate) canvases: Option<BudgetShared<crate::canvas::Surfaces>>,
+}
+
+struct Tables {
     source: Source,
     /// Each node's place in tree order, by its index.
     rank: BudgetVec<u32>,
@@ -62,7 +67,6 @@ pub struct Tree {
     named: BudgetVec<Named>,
     /// Live input values for painting and editing, sorted by rank.
     public: BudgetVec<(u32, Display)>,
-    pub(crate) canvases: Option<BudgetShared<crate::canvas::Surfaces>>,
 }
 
 enum Display {
@@ -616,9 +620,7 @@ impl Tree {
         if !named.is_empty() {
             resolve_owners(&document, &mut named, page)?;
         }
-        Ok(Self {
-            document,
-            scripting,
+        let tables = Tables {
             source,
             rank,
             link,
@@ -631,6 +633,20 @@ impl Tree {
             title: text,
             named,
             public,
+        };
+        Ok(Self {
+            document,
+            scripting,
+            tables: BudgetShared::new(page, tables)?,
+            canvases: None,
+        })
+    }
+
+    pub(crate) fn without_canvases(&self) -> Result<Self, BudgetError> {
+        Ok(Self {
+            document: self.shared()?,
+            scripting: self.scripting,
+            tables: self.tables.try_clone()?,
             canvases: None,
         })
     }
@@ -638,8 +654,12 @@ impl Tree {
     /// The projected input value, if supplied for this connected node.
     pub fn public(&self, id: NodeId) -> Option<Public<'_>> {
         let rank = self.rank(id);
-        let at = self.public.binary_search_by_key(&rank, |(r, _)| *r).ok()?;
-        Some(match &self.public.get(at)?.1 {
+        let at = self
+            .tables
+            .public
+            .binary_search_by_key(&rank, |(r, _)| *r)
+            .ok()?;
+        Some(match &self.tables.public.get(at)?.1 {
             Display::Text(s) => Public::Text(s.as_str()),
             Display::Checkbox(b) => Public::Checkbox(*b),
         })
@@ -667,7 +687,7 @@ impl Tree {
     }
 
     pub fn source(&self) -> Source {
-        self.source
+        self.tables.source
     }
 
     /// `id`'s place in tree order; `NONE` outside the tree.
@@ -675,7 +695,7 @@ impl Tree {
         if self.document.node(id).is_none() {
             return NONE;
         }
-        self.rank.get(id.index()).copied().unwrap_or(NONE)
+        self.tables.rank.get(id.index()).copied().unwrap_or(NONE)
     }
 
     /// The last node of `id`'s subtree in tree order, `id` itself for a
@@ -687,20 +707,24 @@ impl Tree {
     /// The link `id` lies in, itself included.
     pub fn link(&self, id: NodeId) -> Option<NodeId> {
         self.document.node(id)?;
-        self.link.get(id.index()).copied().flatten()
+        self.tables.link.get(id.index()).copied().flatten()
     }
 
     /// The form control `id`'s `form` attribute places it in, if it has
     /// one: `Some(None)` when that names no form.
     pub fn named_owner(&self, id: NodeId) -> Option<Option<NodeId>> {
         let rank = self.rank(id);
-        let at = self.named.binary_search_by_key(&rank, |n| n.rank).ok()?;
-        self.named.get(at).map(|n| n.owner)
+        let at = self
+            .tables
+            .named
+            .binary_search_by_key(&rank, |n| n.rank)
+            .ok()?;
+        self.tables.named.get(at).map(|n| n.owner)
     }
 
     /// The form controls with a `form` attribute, in tree order.
     pub fn named(&self) -> &[Named] {
-        &self.named
+        &self.tables.named
     }
 
     /// Whether a disabled `fieldset` above `id` disables it: `id` lies
@@ -708,6 +732,7 @@ impl Tree {
     pub fn fieldset_disabled(&self, id: NodeId) -> bool {
         self.document.node(id).is_some()
             && self
+                .tables
                 .fieldset
                 .get(id.index())
                 .is_some_and(|&bits| bits & OFF != 0)
@@ -729,25 +754,25 @@ impl Tree {
 
     /// The first `<base href>`, as written.
     pub fn base(&self) -> Option<&str> {
-        html_element(&self.document, self.base?)?.attribute("href")
+        html_element(&self.document, self.tables.base?)?.attribute("href")
     }
 
     /// The first `title` element's text, its spaces collapsed.
     pub fn title(&self) -> &str {
-        self.title.as_str()
+        self.tables.title.as_str()
     }
 
     /// The `style` elements whose type is CSS's and the style sheet
     /// `link`s, in tree order.
     pub fn sheets(&self) -> &[NodeId] {
-        self.sheets.as_slice()
+        self.tables.sheets.as_slice()
     }
 
     /// The `img` elements that name a picture to fetch (a `src`, a
     /// `srcset`, or a `source` of its `picture` with one), and the inline
     /// drawings (`drawing`), in tree order, at most `MAX_PICTURES`.
     pub fn pictures(&self) -> &[NodeId] {
-        self.pictures.as_slice()
+        self.tables.pictures.as_slice()
     }
 
     /// Image choices retained by a script host that does not paint
@@ -775,7 +800,7 @@ impl Tree {
     /// How many `img` elements that name a picture, and inline drawings,
     /// are past `MAX_PICTURES`.
     pub fn past(&self) -> usize {
-        self.past
+        self.tables.past
     }
 
     /// An `img`'s `src`, as written, its ASCII white space trimmed: never
@@ -829,9 +854,13 @@ impl Tree {
             let href = element.attribute("href")?;
             return Some(Sheet::Linked { href, media });
         }
-        if !self.joined.is_empty() {
-            if let Ok(i) = self.joined.binary_search_by_key(&self.rank(id), |v| v.0) {
-                let text = self.joined.get(i)?.1.as_str();
+        if !self.tables.joined.is_empty() {
+            if let Ok(i) = self
+                .tables
+                .joined
+                .binary_search_by_key(&self.rank(id), |v| v.0)
+            {
+                let text = self.tables.joined.get(i)?.1.as_str();
                 return Some(Sheet::Inline { text, media });
             }
         }
@@ -1282,7 +1311,7 @@ pub(crate) mod tests {
             });
             let done = match result {
                 Ok(tree) => {
-                    assert_eq!(tree.public.len(), 3);
+                    assert_eq!(tree.tables.public.len(), 3);
                     drop(tree);
                     true
                 }

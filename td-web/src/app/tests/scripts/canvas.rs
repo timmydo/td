@@ -121,3 +121,176 @@ fn zero_sized_canvases_have_no_intrinsic_ratio() {
     assert_eq!(page_text(&app).trim(), "0:80:70:23");
     assert!(images(&mut app).is_empty());
 }
+
+#[test]
+fn pixel_updates_share_geometry_and_survive_resize() {
+    let (mut app, _) = visit(
+        true,
+        200,
+        HTML,
+        r#"<p>click</p><canvas id=c width=6 height=4 style="width:7px;height:5px"></canvas>
+        <script>
+        const c=document.getElementById("c"),p=c.getContext("2d");
+        let clicks=0;
+        document.addEventListener("click",()=>{
+          if (clicks===2 && c.offsetWidth!==7) throw 1;
+          if (++clicks===2) p.clearRect(0,0,6,4);
+          else {
+            p.fillStyle=clicks===1?"red":"blue";
+            p.fillRect(0,0,6,4);
+          }
+        });
+        </script>"#,
+    );
+    let c = by_id(&app, "c");
+    let first = app.current.laid().unwrap().try_clone().unwrap();
+    assert!(first.fit_box(c).is_none());
+    for pixel in [[0, 0, 255, 255], [0; 4], [255, 0, 0, 255]] {
+        dispatch(&mut app);
+        assert!(std::ptr::eq(&first.layout, &laid(&app).layout));
+        assert_eq!(laid(&app).fit_box(c), Some((7, 5)));
+        assert_eq!(at(drawn(&app).0, 0, 0), pixel);
+    }
+    assert!(first.fit_box(c).is_none());
+    resize(&mut app, 820);
+    relaid(&mut app);
+    assert_eq!(at(drawn(&app).0, 0, 0), [255, 0, 0, 255]);
+}
+
+#[test]
+fn a_refused_fit_publishes_the_full_snapshot_then_resumes_refitting() {
+    let (mut app, _) = visit(
+        true,
+        200,
+        HTML,
+        r#"<p>click</p>
+        <canvas id=c width=6 height=4 style="width:7px;height:5px"></canvas>
+        <script>
+        const p=document.getElementById("c").getContext("2d");
+        let n=0;
+        document.addEventListener("click",()=>{
+          p.fillStyle=++n===1?"red":"blue";
+          p.fillRect(0,0,6,4)
+        })</script>"#,
+    );
+    let before = app.current.laid().unwrap().try_clone().unwrap();
+    app.current.doc.script.as_mut().unwrap().canvas_work = Some(0);
+    dispatch(&mut app);
+    let next = app.current.laid().unwrap().try_clone().unwrap();
+    assert!(!std::ptr::eq(&before.layout, &next.layout));
+    assert_eq!(at(drawn(&app).0, 0, 0), [0, 0, 255, 255]);
+    app.current.doc.script.as_mut().unwrap().canvas_work = Some(crate::pictures::FIT_WORK);
+    dispatch(&mut app);
+    assert!(std::ptr::eq(&next.layout, &laid(&app).layout));
+    assert_eq!(at(drawn(&app).0, 0, 0), [255, 0, 0, 255]);
+}
+
+#[test]
+fn mixed_tasks_or_missing_style_inputs_take_the_full_path() {
+    for edit in [
+        "c.width=6",
+        "Promise.resolve().then(()=>c.style.width='20px')",
+        "document.getElementById('field').value='edited'",
+        "globalThis.detached=document.createElement('p')",
+        "disabled",
+        "picture",
+    ] {
+        let script = match edit {
+            "picture" | "disabled" => "",
+            script => script,
+        };
+        let picture = if edit == "picture" {
+            "<img src='/a.png'>"
+        } else {
+            ""
+        };
+        let html = format!(
+            r#"<p>click</p><input id=field><canvas id=c width=6 height=4></canvas>
+        {picture}
+        <script>
+        const c=document.getElementById('c'),p=c.getContext('2d');
+        document.addEventListener('click',()=>{{
+            {script};
+            p.fillStyle='red'; p.fillRect(0,0,6,4)
+        }})</script>"#
+        );
+        let (mut app, _) = visit(true, 200, HTML, &html);
+        if edit == "disabled" {
+            key(&mut app, "F9");
+            relaid(&mut app);
+        }
+        let old = app.current.laid().unwrap().try_clone().unwrap();
+        dispatch(&mut app);
+        assert!(!std::ptr::eq(&old.layout, &laid(&app).layout), "{edit}");
+        assert_eq!(at(drawn(&app).0, 0, 0), [0, 0, 255, 255], "{edit}");
+    }
+}
+
+#[test]
+fn cancelled_drawing_task_leaves_the_shown_bitmap_intact() {
+    let (mut app, _) = visit(
+        true,
+        200,
+        HTML,
+        r#"<p>click</p><canvas id=c></canvas>
+        <script>
+        const p=document.getElementById('c').getContext('2d');
+        p.fillStyle='red'; p.fillRect(0,0,10,10);
+        document.addEventListener('click',()=>{
+            p.fillStyle='blue';while(true)p.fillRect(0,0,10,10)
+        })</script>"#,
+    );
+    app.click_at(point(&app, 0, 1), 5000);
+    assert!(app.current.task.is_some());
+    key(&mut app, "Escape");
+    drained(&app.renderer);
+    app.poll(0);
+    assert_eq!(at(drawn(&app).0, 0, 0), [0, 0, 255, 255]);
+    assert!(!app.current.doc.script.as_ref().unwrap().running());
+}
+
+#[test]
+#[ignore = "host measurement: run alone, release build"]
+fn measure_canvas_refit() {
+    for rows in [32, 1024] {
+        let content = "<div class='row'>item</div>".repeat(rows);
+        let html = format!(
+            r#"<style>.row{{padding:3px}}</style>
+            <p>click</p><canvas id=c width=300 height=150></canvas>{content}
+            <script>
+            const p=document.getElementById("c").getContext("2d");
+            p.fillStyle="red";p.fillRect(0,0,300,150);
+            document.addEventListener("click",()=>{{
+                p.fillStyle="blue";p.fillRect(0,0,300,150)
+            }})</script>"#
+        );
+        let mut times = [[Duration::ZERO; 2]; 20];
+        for (i, pair) in times.iter_mut().enumerate() {
+            for order in [i % 2, 1 - i % 2] {
+                let (mut app, _) = visit(true, 200, HTML, &html);
+                let old = app.current.laid().unwrap().try_clone().unwrap();
+                if order == 0 {
+                    app.current.doc.script.as_mut().unwrap().canvas_work = None;
+                }
+                let click = point(&app, 0, 1);
+                let before = Instant::now();
+                app.click_at(click, 5000);
+                super::computed::poll_until_idle(&mut app);
+                pair[order] = before.elapsed();
+                assert_eq!(std::ptr::eq(&old.layout, &laid(&app).layout), order == 1);
+                assert_eq!(at(drawn(&app).0, 299, 149), [255, 0, 0, 255]);
+                assert_eq!(at(old.fitted_by(0).unwrap().0, 299, 149), [0, 0, 255, 255]);
+            }
+        }
+        for order in [0, 1] {
+            let mut samples = times.map(|pair| pair[order]);
+            samples.sort_unstable();
+            println!(
+                "{rows} rows, refit {}, 20 clicks, p50 / p95 {:.2?} / {:.2?}",
+                order == 1,
+                samples[9],
+                samples[18]
+            );
+        }
+    }
+}

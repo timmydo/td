@@ -55,11 +55,7 @@ pub struct Want {
 /// td-web's tables over its boxes.
 pub struct Styled {
     tree: BudgetShared<Tree>,
-    styled: StyledDocument<'static>,
-    /// Each node's first box, by node index; `NONE` for none.
-    node_box: BudgetVec<u32>,
-    /// Each box's text decorations, its own and its ancestors'.
-    decorations: BudgetVec<u8>,
+    cascade: BudgetShared<Cascade>,
     /// Laid with the page's own sheets and attributes.
     pub own: bool,
     pub omitted: Omitted,
@@ -68,6 +64,14 @@ pub struct Styled {
     /// Some box is less than opaque (`opacity`), so paint composes every
     /// colour through the groups it lies in.
     pub translucent: bool,
+}
+
+struct Cascade {
+    styled: StyledDocument<'static>,
+    /// Each node's first box, by node index; `NONE` for none.
+    node_box: BudgetVec<u32>,
+    /// Each box's text decorations, its own and its ancestors'.
+    decorations: BudgetVec<u8>,
     /// Each sheet of its style set's base, by index, for the URLs its
     /// background images name.
     bases: BudgetVec<SheetBase>,
@@ -213,21 +217,26 @@ impl Styled {
         }
         Ok(Self {
             tree,
-            styled,
-            node_box,
-            decorations,
+            cascade: BudgetShared::new(
+                page,
+                Cascade {
+                    styled,
+                    node_box,
+                    decorations,
+                    bases,
+                    rules,
+                },
+            )?,
             own,
             omitted,
             coloured,
             translucent,
-            bases,
-            rules,
         })
     }
 
     /// The `@font-face` rules of its sheets with a source td reads.
     pub fn font_rules(&self) -> &[FontFace] {
-        &self.rules
+        &self.cascade.rules
     }
 
     pub fn tree(&self) -> &Tree {
@@ -235,28 +244,28 @@ impl Styled {
     }
 
     pub fn styled(&self) -> &StyledDocument<'static> {
-        &self.styled
+        &self.cascade.styled
     }
 
     pub fn style(&self, id: StyleId) -> Option<&ComputedStyle> {
-        self.styled.style(id)
+        self.cascade.styled.style(id)
     }
 
     /// A box by its index.
     pub fn node_of(&self, index: usize) -> Option<&BoxNode> {
-        self.styled.boxes().get(index)
+        self.cascade.styled.boxes().get(index)
     }
 
     /// `node`'s first box's index.
     pub fn box_of(&self, node: NodeId) -> Option<usize> {
         self.tree().document().node(node)?;
-        let at = *self.node_box.get(node.index())?;
+        let at = *self.cascade.node_box.get(node.index())?;
         (at != NONE).then_some(at as usize)
     }
 
     /// The decorations a box's text draws.
     pub fn decorations(&self, index: usize) -> u8 {
-        self.decorations.get(index).copied().unwrap_or(0)
+        self.cascade.decorations.get(index).copied().unwrap_or(0)
     }
 
     /// A box's part in a table: a block whose display names one.
@@ -273,10 +282,10 @@ impl Styled {
 
     /// The declared styled charge and td-web's own tables beside it.
     pub fn bytes(&self) -> usize {
-        self.styled.charges().styled.saturating_add(
-            (self.node_box.capacity() * 4)
-                .saturating_add(self.decorations.capacity())
-                .saturating_add(self.bases.capacity() * core::mem::size_of::<SheetBase>()),
+        self.cascade.styled.charges().styled.saturating_add(
+            (self.cascade.node_box.capacity() * 4)
+                .saturating_add(self.cascade.decorations.capacity())
+                .saturating_add(self.cascade.bases.capacity() * core::mem::size_of::<SheetBase>()),
         )
     }
 
@@ -285,7 +294,7 @@ impl Styled {
     /// the document's).
     pub fn sheet_base(&self, sheet: Option<usize>) -> SheetBase {
         sheet
-            .and_then(|at| self.bases.get(at).copied())
+            .and_then(|at| self.cascade.bases.get(at).copied())
             .unwrap_or(SheetBase::Document)
     }
 }
@@ -462,8 +471,29 @@ impl Bounds {
 /// A layout and what td-web indexes over it.
 pub struct Laid {
     styled: BudgetShared<Styled>,
+    geometry: BudgetShared<Geometry>,
+    /// The containing lines and paragraph joins for nested lines.
+    nesting: Option<BudgetShared<crate::text::Nesting>>,
+    /// Its paint layers by stacking, on a page with a positioned or
+    /// translucent box (`stack`).
+    stacked: Option<BudgetShared<Stacked>>,
+    /// Each inline picture laid, fitted to its box, by node index.
+    fits: BudgetVec<Fit>,
+    /// The pictures whose copy was refused, for room or for `FIT_WORK`,
+    /// by node index: each node's index, its box's size in device pixels
+    /// and in CSS px. Each keeps its placeholder.
+    short: BudgetVec<Short>,
+    /// Its background pictures' layers laid, by geometry and layer, and
+    /// the copies they are drawn from, for a later layout to share.
+    tiles: BudgetVec<backdrop::Tile>,
+    made: BudgetVec<backdrop::Made>,
+}
+
+/// Immutable layout and indices shared between canvas frames.
+pub struct Geometry {
     pub layout: Layout,
     pub want: Want,
+    other_pictures: bool,
     /// Spans of the lines' ink, `CHUNK` lines each.
     line_spans: BudgetVec<Span>,
     /// Geometry in tree order, a parent before its children, with floats
@@ -489,32 +519,19 @@ pub struct Laid {
     /// Its links and its laid form controls, in tree order, each with
     /// its first line: td-web's focus ring.
     focusables: BudgetVec<(NodeId, u32)>,
-    /// Each line's index among the lines, or `NONE`, of the line it lies
-    /// within: a float's lines lie within the line it was met in, an
-    /// inline-block's within the line holding it.
-    outer: BudgetVec<u32>,
-    /// Each line's lines before and after it in its paragraph, or `NONE`,
-    /// on a page with floats or inline-blocks, whose lines can lie between
-    /// two of a paragraph's (`text::joined_before`).
-    joins: BudgetVec<(u32, u32)>,
-    /// Its paint layers by stacking, on a page with a positioned or
-    /// translucent box (`stack`).
-    stacked: Option<Stacked>,
-    /// Each inline picture laid, fitted to its box, by node index.
-    fits: BudgetVec<Fit>,
-    /// The pictures whose copy was refused, for room or for `FIT_WORK`,
-    /// by node index: each node's index, its box's size in device pixels
-    /// and in CSS px. Each keeps its placeholder.
-    short: BudgetVec<Short>,
-    /// Its background pictures' layers laid, by geometry and layer, and
-    /// the copies they are drawn from, for a later layout to share.
-    tiles: BudgetVec<backdrop::Tile>,
-    made: BudgetVec<backdrop::Made>,
     /// The box whose background the canvas takes, by computed values.
     canvas: Option<backdrop::Canvas>,
     /// The page's own fonts it was measured with (td-web/DESIGN.md,
     /// "Web fonts"), which a paint of it draws with.
     fonts: Option<BudgetShared<PageFonts>>,
+}
+
+impl core::ops::Deref for Laid {
+    type Target = Geometry;
+
+    fn deref(&self) -> &Geometry {
+        &self.geometry
+    }
 }
 
 /// Where layer `layer` starts in `starts`, past the last its end.
@@ -1200,6 +1217,72 @@ fn ancestry(
 }
 
 impl Laid {
+    /// Restrict a pixel refresh to author layouts with no ordinary
+    /// picture candidates or host-supplied picture set.
+    pub fn can_refit_canvases(&self) -> bool {
+        self.tree().scripting
+            && self.styled.own
+            && self.want.styles
+            && self.tree().canvases.is_some()
+            && self.tree().pictures().is_empty()
+            && !self.other_pictures
+            && self.want.pictures == 0
+    }
+
+    /// Only the bitmap set changes. Keep all fits within this frame's
+    /// own term, including copies for canvases that did not change.
+    pub(crate) fn refit_canvases<'a>(
+        &self,
+        page: &Budget,
+        cancel: &AtomicBool,
+        work: u64,
+        read: impl FnMut(NodeId) -> Option<crate::canvas::Canvas<'a>>,
+    ) -> Result<Self, Error> {
+        if !self.can_refit_canvases() {
+            return Err(Error::Invalid);
+        }
+        let tree = self.tree().refresh_pixels(page, work, read)?;
+        let surfaces = tree.canvases.as_ref().ok_or(Error::Invalid)?;
+        let scale = f64::from(self.want.scale.max(1));
+        let (fits, short, _) = match surfaces.painted.as_ref() {
+            Some(set) => fit(&self.layout, (set, None), None, scale, cancel, page)?,
+            None => (BudgetVec::new(page)?, BudgetVec::new(page)?, 0),
+        };
+        if !short.is_empty() {
+            return Err(Error::Limit("canvas fit"));
+        }
+        let styled = Styled {
+            tree: BudgetShared::new(page, tree)?,
+            cascade: self.styled.cascade.try_clone()?,
+            own: self.styled.own,
+            omitted: self.styled.omitted,
+            coloured: self.styled.coloured,
+            translucent: self.styled.translucent,
+        };
+        Ok(Self {
+            styled: BudgetShared::new(page, styled)?,
+            geometry: self.geometry.try_clone()?,
+            nesting: self
+                .nesting
+                .as_ref()
+                .map(BudgetShared::try_clone)
+                .transpose()?,
+            stacked: self
+                .stacked
+                .as_ref()
+                .map(BudgetShared::try_clone)
+                .transpose()?,
+            fits,
+            short,
+            tiles: BudgetVec::new(page)?,
+            made: BudgetVec::new(page)?,
+        })
+    }
+
+    pub(crate) fn tree_ref(&self) -> &BudgetShared<Tree> {
+        &self.styled.tree
+    }
+
     /// `styled` laid out for `want` with `measure`, its output charged to
     /// `memory` beside `retained` bytes of output kept; `pictures` laid at
     /// their size and fitted to their boxes, the copies `reuse` made of
@@ -1391,10 +1474,10 @@ impl Laid {
             kept += 1;
         }
         focusables.truncate(kept);
-        let mut laid = Self {
-            styled,
+        let geometry = Geometry {
             layout,
             want,
+            other_pictures: pictures.is_some(),
             line_spans,
             painted,
             box_spans,
@@ -1406,21 +1489,30 @@ impl Laid {
             pseudo_geometry,
             links,
             focusables,
-            outer: BudgetVec::new(memory)?,
-            joins: BudgetVec::new(memory)?,
+            canvas,
+            fonts: measure.fonts().map(BudgetShared::try_clone).transpose()?,
+        };
+        let mut laid = Self {
+            styled,
+            geometry: BudgetShared::new(memory, geometry)?,
+            nesting: None,
+            stacked: None,
             fits,
             short,
             tiles,
             made,
-            canvas,
-            stacked: None,
-            fonts: measure.fonts().map(BudgetShared::try_clone).transpose()?,
         };
         if laid.styled.styled().has_nested_lines() {
-            (laid.outer, laid.joins) = crate::text::nesting(&laid, memory)?;
+            laid.nesting = Some(BudgetShared::new(
+                memory,
+                crate::text::nesting(&laid, memory)?,
+            )?);
         }
         if let Some(layers) = layers {
-            laid.stacked = Some(Stacked::new(&laid, layers, measure, scale, memory)?);
+            laid.stacked = Some(BudgetShared::new(
+                memory,
+                Stacked::new(&laid, layers, measure, scale, memory)?,
+            )?);
         }
         Ok(laid)
     }
@@ -1428,7 +1520,7 @@ impl Laid {
     /// Line `line`'s lines before and after it in its paragraph, where
     /// the page keeps them (one with floats or inline-blocks).
     pub fn joins(&self, line: usize) -> Option<(Option<usize>, Option<usize>)> {
-        let &(before, after) = self.joins.get(line)?;
+        let &(before, after) = self.nesting.as_ref()?.1.get(line)?;
         let line = |at: u32| (at != NONE).then_some(at as usize);
         Some((line(before), line(after)))
     }
@@ -1437,7 +1529,9 @@ impl Laid {
     /// it is was met in, or the one holding an inline-block whose line it
     /// is.
     pub fn outer(&self, line: usize) -> Option<usize> {
-        self.outer
+        self.nesting
+            .as_ref()?
+            .0
             .get(line)
             .filter(|&&at| at != NONE)
             .map(|&at| at as usize)
@@ -2407,13 +2501,14 @@ impl Laid {
                     + self.pseudo_geometry.capacity() * core::mem::size_of::<PseudoGeometry>()
                     + (self.links.capacity() + self.focusables.capacity())
                         * core::mem::size_of::<(NodeId, u32)>()
-                    + self.outer.capacity() * 4
-                    + self.joins.capacity() * 8
+                    + self.nesting.as_deref().map_or(0, |(outer, joins)| {
+                        outer.capacity() * 4 + joins.capacity() * 8
+                    })
                     + self.fits.capacity() * core::mem::size_of::<Fit>()
                     + self.short.capacity() * core::mem::size_of::<Short>()
                     + self.tiles.capacity() * core::mem::size_of::<backdrop::Tile>()
                     + self.made.capacity() * core::mem::size_of::<backdrop::Made>()
-                    + self.stacked.as_ref().map_or(0, Stacked::bytes),
+                    + self.stacked.as_deref().map_or(0, Stacked::bytes),
             )
     }
 }

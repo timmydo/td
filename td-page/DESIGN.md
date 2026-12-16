@@ -239,6 +239,18 @@ smaller work allowance, charging canvas fits to a 16 MiB child of
 the page per snapshot. Clear canvases and refused fits are transparent.
 Canvases themselves never enter the image candidate list.
 
+`pipeline::canvas_page` can refresh just the pixels of a scripted
+author layout with no picture candidates and no host picture set.
+The caller checks that
+only canvas pixels changed in the same session and holds all host
+inputs fixed. The tree shares its document and tables, the styled
+document its cascade and the layout its geometry, nesting and
+stacking. Each frame reads every previously attached canvas by node
+identity, checks its dimensions and fits the resulting set anew under
+the same limits. A missing surface, size change or refused fit rejects
+the refresh. The previous frame stays immutable. A later relayout
+reads the new pixels from the new tree.
+
 `Sheets::for_script` collects same-origin styles and their imports for
 the caller's own network checks. It omits data URLs and links with
 integrity attributes. The caller decides whether an inline element

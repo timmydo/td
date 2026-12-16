@@ -133,6 +133,7 @@ impl Host for Clock<'_> {
 pub type Live = BudgetShared<Mutex<Running>>;
 
 pub struct Running {
+    published: Option<td_js_web::LayoutVersion>,
     // The window must not free a module graph when it drops a request.
     transfer: Option<BudgetShared<Exchange>>,
     worker_turn: bool,
@@ -148,6 +149,16 @@ fn next_task(session: &StoredSession) -> Option<u64> {
     } else {
         session.next_timer_ms()
     }
+}
+
+fn surface(session: &StoredSession, id: NodeId) -> Option<td_page::canvas::Canvas<'_>> {
+    let bitmap = session.canvas(id)?;
+    Some(td_page::canvas::Canvas {
+        width: bitmap.width,
+        height: bitmap.height,
+        revision: bitmap.revision,
+        rgba: bitmap.rgba,
+    })
 }
 
 fn snapshot(
@@ -170,15 +181,7 @@ fn snapshot(
         page,
         previous,
         |id| session.control(id),
-        |id| {
-            let bitmap = session.canvas(id)?;
-            Some(td_page::canvas::Canvas {
-                width: bitmap.width,
-                height: bitmap.height,
-                revision: bitmap.revision,
-                rgba: bitmap.rgba,
-            })
-        },
+        |id| surface(session, id),
     )
 }
 
@@ -204,6 +207,8 @@ fn project<'a>(
 }
 
 pub struct Script {
+    #[cfg(test)]
+    pub canvas_work: Option<u64>,
     pub activity: BudgetShared<Activity>,
     // A stopped document keeps its restrictions, even after giving up
     // the engine. Its snapshots can no longer be used to post a task.
@@ -309,6 +314,7 @@ pub(super) fn start(
     let live = BudgetShared::new(
         &budget,
         Mutex::new(Running {
+            published: session.layout_version(),
             worker_turn: true,
             transfer: request.as_ref().map(Request::retain).transpose().ok()?,
             encoding,
@@ -320,6 +326,8 @@ pub(super) fn start(
     .ok()?;
     Some((
         Script {
+            #[cfg(test)]
+            canvas_work: Some(crate::pictures::FIT_WORK),
             activity,
             sockets,
             socket_last: false,
@@ -426,6 +434,7 @@ impl Pending {
 }
 
 pub struct Task {
+    refit: Option<(BudgetShared<td_page::page::Laid>, u64)>,
     live: Live,
     sockets: Sockets,
     history: Option<BudgetShared<history::Cursor>>,
@@ -454,6 +463,33 @@ impl Drop for Script {
 }
 
 impl Script {
+    fn refit_source(
+        &self,
+        page: &Page,
+        want: Want,
+        fonts: Option<&BudgetShared<td_page::faces::PageFonts>>,
+    ) -> Option<(BudgetShared<td_page::page::Laid>, u64)> {
+        #[cfg(test)]
+        let work = self.canvas_work?;
+        #[cfg(not(test))]
+        let work = crate::pictures::FIT_WORK;
+        let old = page.laid.as_ref()?;
+        if page.rung != pipeline::Rung::Own
+            || !old.can_refit_canvases()
+            || old.want != want
+            || !std::ptr::eq(old.tree(), page.tree.as_ref())
+            || !old.budget().ptr_eq(&page.budget)
+        {
+            return None;
+        }
+        match (old.fonts(), fonts) {
+            (None, None) => (),
+            (Some(a), Some(b)) if BudgetShared::ptr_eq(a, b) => (),
+            _ => return None,
+        }
+        Some((old.try_clone().ok()?, work))
+    }
+
     pub fn timer_wait(&self) -> Option<u64> {
         self.next
             .map(|deadline| deadline.saturating_sub(elapsed(self.epoch)))
@@ -495,6 +531,11 @@ impl Script {
         let cancel = BudgetShared::new(&page.budget, AtomicBool::new(false)).ok()?;
         let answer = BudgetShared::new(&page.budget, Mutex::new(None)).ok()?;
         let task = Task {
+            refit: if images.is_none() {
+                self.refit_source(page, want, fonts.and_then(crate::fonts::Fonts::fonts))
+            } else {
+                None
+            },
             sockets: self.sockets.try_clone()?,
             history: self
                 .history
@@ -555,6 +596,7 @@ impl Task {
         let mut sockets = std::mem::take(&mut self.sockets);
         let mut live = self.live.lock().ok()?;
         let Running {
+            published,
             transfer,
             worker_turn,
             encoding,
@@ -562,6 +604,7 @@ impl Task {
             session,
             cookies,
         } = &mut *live;
+        let clean = published.filter(|v| !session.dirty() && session.layout_version() == Some(*v));
         let stopped = &self.pending.cancel;
         let mut host = Clock::new(self.epoch, stopped, &grant.activity);
         host.layout = Some(Layout::for_task(self));
@@ -668,9 +711,31 @@ impl Task {
                 request,
             });
         }
+        let candidate = measured.or_else(|| {
+            let (old, work) = self.refit.as_ref()?;
+            let version = session.layout_version()?;
+            if !version.only_canvas_changed(clean?) {
+                return None;
+            }
+            let page = pipeline::canvas_page(
+                old,
+                Some(self.markup.try_clone().ok()?),
+                self.sheets
+                    .as_ref()
+                    .map(BudgetShared::try_clone)
+                    .transpose()
+                    .ok()?,
+                stopped,
+                *work,
+                |id| surface(session, id),
+            )
+            .ok()?;
+            Some((version, page))
+        });
         if let Some((_, page)) =
-            measured.filter(|(version, _)| session.acknowledge_layout(*version))
+            candidate.filter(|(version, _)| session.acknowledge_layout(*version))
         {
+            *published = session.layout_version();
             return Some(Update {
                 history,
                 sockets,
@@ -686,6 +751,7 @@ impl Task {
             return None;
         }
         let tree = snapshot(session, &self.page, Some(&self.previous))?;
+        *published = session.layout_version();
         drop(live);
         let images_changed = !self.previous.same_images(&tree);
         let sheets_changed = !Sheets::same_sources(&self.previous, &tree);

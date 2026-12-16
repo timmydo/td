@@ -1029,8 +1029,8 @@ impl Session {
         self.exceptions.saturating_add(self.page.listener_errors())
     }
 
-    /// Acknowledge an immutable snapshot this host took for measurement
-    /// in this session and has now accepted for publication.
+    /// Acknowledge an immutable snapshot the host measured or refreshed
+    /// with this session's canvas pixels and accepted for publication.
     pub fn acknowledge_layout(&mut self, version: crate::LayoutVersion) -> bool {
         if self.layout_version() != Some(version) {
             return false;

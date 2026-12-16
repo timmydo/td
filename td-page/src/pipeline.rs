@@ -305,6 +305,31 @@ pub fn measure_layout(
     lay(styled, measure, want, 0, cancel, page, pictures, None)
 }
 
+/// Republish a script layout with new canvas pixels. The caller must
+/// verify that only pixels changed in the same session, with the same
+/// markup, sheets, viewport and fonts and no other picture sources.
+pub fn canvas_page<'a>(
+    old: &BudgetShared<Laid>,
+    markup: Option<BudgetShared<BudgetString>>,
+    sheets: Option<BudgetShared<Sheets>>,
+    cancel: &AtomicBool,
+    work: u64,
+    mut read: impl FnMut(td_html::document::NodeId) -> Option<crate::canvas::Canvas<'a>>,
+) -> Result<Page, Refusal> {
+    let page = old.budget();
+    let refreshed = old.refit_canvases(page, cancel, work, |id| {
+        if cancel.load(Ordering::SeqCst) {
+            return None;
+        }
+        read(id)
+    });
+    if cancel.load(Ordering::SeqCst) {
+        return Err(Refusal::Cancelled);
+    }
+    let laid = BudgetShared::new(page, refreshed?)?;
+    measured_page(laid.tree_ref().try_clone()?, laid, markup, sheets, cancel)
+}
+
 /// Publish a measured author layout. The caller must supply the exact
 /// sheets and markup used in measurement and verify the host inputs.
 pub fn measured_page(
@@ -954,6 +979,98 @@ pub(crate) mod tests {
         });
         assert!(matches!(result, Err(Refusal::Cancelled)));
         assert_eq!(steps, [Step::Compile, Step::Cascade]);
+    }
+
+    #[test]
+    fn canvas_publication_keeps_layers_and_returns_every_refused_reservation() {
+        use crate::canvas::Canvas;
+        let budget = Budget::new(64 << 20).unwrap();
+        let text="<div style='position:relative;z-index:1'>text <span style='display:inline-block'>inside</span><canvas style='width:7px;height:5px'></canvas><img></div>";
+        let doc = td_html::document::parse(text).unwrap();
+        let read = |_| {
+            Some(Canvas {
+                width: 2,
+                height: 2,
+                revision: 1,
+                rgba: &[255; 16],
+            })
+        };
+        let tree = Tree::from_snapshot(doc, &budget)
+            .unwrap()
+            .with_canvases(&budget, None, 1024, |_| {
+                Some(Canvas {
+                    width: 2,
+                    height: 2,
+                    revision: 0,
+                    rgba: &[],
+                })
+            })
+            .unwrap();
+        let tree = BudgetShared::new(&budget, tree).unwrap();
+        let cancel = AtomicBool::new(false);
+        let layout = |pictures| {
+            measure_layout(
+                &tree,
+                text.len(),
+                None,
+                WANT,
+                &mut measure(WANT),
+                &cancel,
+                &budget,
+                || false,
+                pictures,
+            )
+            .unwrap()
+        };
+        let image = tree
+            .document()
+            .nodes()
+            .find(|(_, n)| n.element().is_some_and(|e| e.name == "img"))
+            .unwrap()
+            .0;
+        let pictures = crate::inline::tests::set_of(image, &budget);
+        assert!(!layout(Some(&pictures)).can_refit_canvases());
+        let old = layout(None);
+        assert!(old.layer_count() > 1 && old.styled().styled().has_nested_lines());
+        let before = budget.used();
+        assert!(matches!(
+            canvas_page(&old, None, None, &cancel, 0, read),
+            Err(Refusal::Limit("canvas fit"))
+        ));
+        assert!(matches!(
+            canvas_page(&old, None, None, &cancel, 1024, |id| {
+                cancel.store(true, Ordering::SeqCst);
+                read(id)
+            }),
+            Err(Refusal::Cancelled)
+        ));
+        cancel.store(false, Ordering::SeqCst);
+        assert_eq!(budget.used(), before);
+        let mut accepted = false;
+        for attempts in 0..64 {
+            let memory = budget
+                .child_with_reservation_limit(32 << 20, attempts)
+                .unwrap();
+            let used = memory.used();
+            match old.refit_canvases(&memory, &cancel, 1024, read) {
+                Ok(laid) => {
+                    drop(laid);
+                    accepted = true
+                }
+                Err(e) => assert!(matches!(e, Error::Memory(_) | Error::Limit("canvas fit"))),
+            }
+            assert_eq!(memory.used(), used);
+            if accepted {
+                break;
+            }
+        }
+        assert!(accepted);
+        let (updated, steps) = passing(|| canvas_page(&old, None, None, &cancel, 1024, read));
+        assert!(steps.is_empty());
+        let new = updated.unwrap().laid.unwrap();
+        assert!(core::ptr::eq(&old.layout, &new.layout));
+        assert_eq!(old.layer_count(), new.layer_count());
+        assert!(old.fitted_by(0).is_none() && new.fitted_by(0).is_some());
     }
 
     #[test]
