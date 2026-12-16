@@ -10,7 +10,7 @@ the starting point for successive agents; the root `AGENTS.md` and
 ## Status and scope
 
 The `no_std` library td-editor-model owns menu state and painting, directory
-sort choices, named commands, numeric entry, literal search
+sort choices, literal completion navigation, named commands, numeric entry, literal search
 and replacement prompts, dictionary parsing, incremental scans and
 report validity. It retains bounded job outcomes. It tracks input and redraw generations and captures
 frame snapshots. It uses the same td-widgets document types that

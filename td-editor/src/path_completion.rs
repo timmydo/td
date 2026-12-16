@@ -7,117 +7,32 @@ type Result<T> = std::result::Result<T, String>;
 const PATH_BYTES: usize = 4096;
 const ENTRIES: usize = 4096;
 const NAME_BYTES: usize = 1024 * 1024;
-pub(crate) const PAGE_ROWS: usize = 12;
+pub(crate) use td_editor_model::completion::{Matches, PAGE_ROWS};
 
-pub(crate) struct Matches {
-    paths: Vec<String>,
-    selected: Option<usize>,
-    skipped: usize,
+pub(crate) fn encode(matches: &Matches, w: &mut td_remote::codec::Writer) {
+    w.count(matches.paths().len());
+    for path in matches.paths() {
+        w.bytes(path.as_bytes());
+    }
+    w.u64(u64::try_from(matches.skipped()).unwrap_or(u64::MAX));
 }
 
-impl Matches {
-    pub(crate) fn encode(&self, w: &mut td_remote::codec::Writer) {
-        w.count(self.paths.len());
-        for path in &self.paths {
-            w.bytes(path.as_bytes());
+pub(crate) fn decode(
+    r: &mut td_remote::codec::Reader<'_>,
+) -> std::result::Result<Matches, td_remote::Error> {
+    let count = r.count(ENTRIES)?;
+    let mut paths = Vec::with_capacity(count);
+    let mut names = 0usize;
+    for _ in 0..count {
+        let path = r.text(PATH_BYTES)?;
+        names = names.saturating_add(path.len());
+        if names > ENTRIES.saturating_mul(PATH_BYTES) || path.contains('\0') {
+            return Err(td_remote::Error::Protocol("a completion's path".into()));
         }
-        w.u64(u64::try_from(self.skipped).unwrap_or(u64::MAX));
+        paths.push(path.to_string());
     }
-
-    pub(crate) fn decode(
-        r: &mut td_remote::codec::Reader<'_>,
-    ) -> std::result::Result<Self, td_remote::Error> {
-        let count = r.count(ENTRIES)?;
-        let mut paths = Vec::with_capacity(count);
-        let mut names = 0usize;
-        for _ in 0..count {
-            let path = r.text(PATH_BYTES)?;
-            names = names.saturating_add(path.len());
-            if names > ENTRIES.saturating_mul(PATH_BYTES) || path.contains('\0') {
-                return Err(td_remote::Error::Protocol("a completion's path".into()));
-            }
-            paths.push(path.to_string());
-        }
-        let skipped = usize::try_from(r.u64()?).unwrap_or(usize::MAX);
-        Ok(Self {
-            paths,
-            selected: None,
-            skipped,
-        })
-    }
-
-    /// Whether these could be completions of `text`, as a local scan's always
-    /// are: a far side's replace what the person typed.
-    pub(crate) fn complete(&self, text: &str) -> bool {
-        !self.paths.is_empty() && self.paths.iter().all(|path| path.starts_with(text))
-    }
-
-    pub(crate) fn prefix(&self) -> &str {
-        let Some(first) = self.paths.first() else {
-            return "";
-        };
-        let mut end = first.len();
-        for path in self.paths.iter().skip(1) {
-            end = end.min(
-                first
-                    .bytes()
-                    .zip(path.bytes())
-                    .take_while(|(a, b)| a == b)
-                    .count(),
-            );
-        }
-        while !first.is_char_boundary(end) {
-            end = end.saturating_sub(1);
-        }
-        first.get(..end).unwrap_or_default()
-    }
-
-    pub(crate) fn cycle(&mut self, backward: bool) -> Option<&str> {
-        let count = self.paths.len();
-        if count == 0 {
-            return None;
-        }
-        let index = match self.selected {
-            None if backward => count - 1,
-            None => 0,
-            Some(index) if backward => (index + count - 1) % count,
-            Some(index) => (index + 1) % count,
-        };
-        self.selected = Some(index);
-        self.paths.get(index).map(String::as_str)
-    }
-
-    pub(crate) fn descend(&self, text: &str) -> bool {
-        self.paths.len() == 1 && text.ends_with('/')
-    }
-
-    pub(crate) fn page_by(&mut self, backward: bool, rows: usize) -> Option<&str> {
-        let rows = rows.clamp(1, PAGE_ROWS);
-        let last = self.paths.len().checked_sub(1)?;
-        let current = self.selected.unwrap_or(0);
-        let next = if backward {
-            current.saturating_sub(rows)
-        } else {
-            current.saturating_add(rows).min(last)
-        };
-        self.selected = Some(next);
-        self.paths.get(next).map(String::as_str)
-    }
-
-    pub(crate) fn count(&self) -> usize {
-        self.paths.len()
-    }
-
-    fn page(&self, rows: usize) -> impl Iterator<Item = (usize, &str)> {
-        let rows = rows.clamp(1, PAGE_ROWS);
-        let start = self.selected.unwrap_or(0) / rows * rows;
-        self.paths
-            .iter()
-            .enumerate()
-            .skip(start)
-            .take(rows)
-            .map(|(n, p)| (n, p.as_str()))
-    }
+    let skipped = usize::try_from(r.u64()?).unwrap_or(usize::MAX);
+    Ok(Matches::new(paths, skipped))
 }
 
 #[derive(Default)]
@@ -143,8 +58,8 @@ impl State {
                     "{}-{} / {} matches; PgUp/PgDn; {} non-UTF-8 omitted",
                     matches.page(rows).next().map_or(0, |(i, _)| i + 1),
                     matches.page(rows).last().map_or(0, |(i, _)| i + 1),
-                    matches.paths.len(),
-                    matches.skipped
+                    matches.paths().len(),
+                    matches.skipped()
                 );
                 for (index, path) in matches.page(rows) {
                     let leaf = Path::new(path)
@@ -154,7 +69,7 @@ impl State {
                     let name: String = leaf.chars().flat_map(char::escape_debug).take(60).collect();
                     text.push_str(&format!(
                         "\n{} {}{}",
-                        if matches.selected == Some(index) {
+                        if matches.selected() == Some(index) {
                             ">"
                         } else {
                             " "
@@ -194,7 +109,7 @@ impl State {
             }
             Self::Ready(matches) => {
                 write!(out, "completion=ready\tcompletion-count={}\tcompletion-skipped={}\tcompletion-selected={}\tcompletion-page-size={}",
-                    matches.paths.len(), matches.skipped, Optional(matches.selected), rows.clamp(1, PAGE_ROWS))?;
+                    matches.paths().len(), matches.skipped(), Optional(matches.selected()), rows.clamp(1, PAGE_ROWS))?;
                 for (index, path) in matches.page(rows) {
                     write!(
                         out,
@@ -335,11 +250,7 @@ pub(crate) fn scan(text: &str) -> Result<Matches> {
     if paths.is_empty() {
         return Err(format!("no matches ({skipped} non-UTF-8 names omitted)"));
     }
-    Ok(Matches {
-        paths,
-        selected: None,
-        skipped,
-    })
+    Ok(Matches::new(paths, skipped))
 }
 
 #[cfg(test)]
@@ -416,17 +327,13 @@ mod tests {
             scan(&directory.prefix("alpé")).unwrap().prefix(),
             directory.prefix("alpé")
         );
-        assert_eq!(scan(&directory.prefix("alp")).unwrap().paths.len(), 4);
-        assert_eq!(scan(&directory.prefix(".")).unwrap().paths.len(), 1);
+        assert_eq!(scan(&directory.prefix("alp")).unwrap().paths().len(), 4);
+        assert_eq!(scan(&directory.prefix(".")).unwrap().paths().len(), 1);
         let state = State::Ready(matches);
         assert!(state.fields(3).contains("completion-count=4"));
         assert_eq!(state.fields(3).matches("completion-item=").count(), 3);
         assert!(state.notice(3).contains("alpé"));
-        let unicode = Matches {
-            paths: vec!["é".into(), "ê".into()],
-            selected: None,
-            skipped: 0,
-        };
+        let unicode = Matches::new(vec!["é".into(), "ê".into()], 0);
         assert_eq!(unicode.prefix(), "");
     }
 
@@ -444,9 +351,9 @@ mod tests {
         )
         .unwrap();
         let matches = scan(&directory.prefix("")).unwrap();
-        assert_eq!(matches.skipped, 1);
+        assert_eq!(matches.skipped(), 1);
         assert_eq!(
-            matches.paths,
+            matches.paths(),
             vec![directory.prefix("dir/"), directory.prefix("link")]
         );
         let one = scan(&directory.prefix("di")).unwrap();
@@ -489,9 +396,12 @@ mod tests {
         for _ in 0..12 {
             matches.page_by(false, 12);
         }
-        assert_eq!(matches.selected, Some(128));
+        assert_eq!(matches.selected(), Some(128));
         assert_eq!(matches.page(12).last().unwrap().0, 128);
-        assert_eq!(scan(&directory.prefix("item0000")).unwrap().paths.len(), 1);
+        assert_eq!(
+            scan(&directory.prefix("item0000")).unwrap().paths().len(),
+            1
+        );
         for index in 129..4097 {
             std::fs::write(directory.0.join(format!("item{index:04}")), b"").unwrap();
         }

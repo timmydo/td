@@ -485,7 +485,7 @@ fn decode_matches(bytes: &[u8]) -> std::result::Result<Result<Matches>, LinkErro
     let mut r = Reader::new(bytes);
     let done = match r.u8()? {
         0 => Err(get_text(&mut r)?),
-        1 => Ok(Matches::decode(&mut r)?),
+        1 => Ok(crate::path_completion::decode(&mut r)?),
         tag => return Err(LinkError::Protocol(format!("a completion's tag {tag}"))),
     };
     r.finish()?;
@@ -501,7 +501,7 @@ fn encode_matches(result: &Result<Matches>) -> Vec<u8> {
         }
         Ok(matches) => {
             w.u8(1);
-            matches.encode(&mut w);
+            crate::path_completion::encode(matches, &mut w);
         }
     }
     w.into_bytes()
