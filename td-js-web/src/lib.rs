@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 mod blob;
+pub mod content;
 mod dom;
 mod fetch;
 mod geometry;

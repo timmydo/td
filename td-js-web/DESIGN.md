@@ -5,6 +5,50 @@ This crate implements the first page bindings of td-js/DESIGN.md,
 on the caller's content thread. It has no system, network, profile
 or window access.
 
+## Content channel
+
+`content` defines window-owned routing and a bounded protocol for
+separate site processes. It starts no processes by itself. The
+window supplies the launcher, process owner, memory budget and
+measured process limit (at most 32). The owner ends its child on
+drop. The window must clear the pool at either privacy transition.
+
+Choose the site from the admitted document's final canonical URL,
+matching scheme and host across ports. Every launch gets a fresh
+connection identity held on the window side. Each document has
+one route with one outstanding task or paint. Document and request
+numbers are nonzero. Loads, clicks, timers and paints use fresh
+numbers that never wrap. Stop and release name the most recent
+request, even on an idle route. At capacity drop the
+least recently shown site before launching another. Background work
+never refreshes this order. A failed launch leaves the slot empty.
+On disconnection retire that peer and all its routes. Reloading
+starts a fresh instance. No heap state is recovered.
+
+TDC1 uses 32 header bytes in little-endian order. Four magic bytes
+precede a u32 tag, u64 document and request numbers, and two u32
+arguments. Load (1) prefixes the final URL and decoded markup with
+their byte lengths, limited by td-url and 2 MiB respectively.
+Click (2) carries signed pane coordinates. Timer (3), paint (4),
+stop (5) and release (6) have no arguments. Stop invalidates a
+pending reply. Release consumes the route. Site replies are a slow
+warning (7), task completion (8), paint (9) or failure (10).
+Completion bits 0 and 1 say dirty and default prevented. Bit 2
+enables the second word as milliseconds until the next wakeup.
+Only paint carries a reply body, a TDP1 stream with length in the
+first word from 16 bytes through 9 MiB. Unused fields are zero.
+
+Write each packet as a unit. Read exactly one header, validate
+direction and lengths, then use the parsed header for routing and
+Sites::admit before buffering a reply body. On stale replies, drain
+exactly the declared bytes under a deadline or disconnect. Use the
+connection's original Peer and Sites::accept on the complete reply.
+Never select a peer by a number from the wire.
+The caller still owns admission and resource limits, a read deadline,
+termination of a misbehaving peer, and td-page paint validation with
+the window's request number and pane. This initial channel has no
+authority to request network, storage or window operations.
+
 ## Admission and tasks
 
 The browser admits the reply, including its provenance, media type
