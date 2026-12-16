@@ -77,6 +77,8 @@ mod portal_intake;
 mod profile;
 mod reader;
 mod save;
+#[cfg(test)]
+pub mod sites;
 mod submit;
 mod subresource;
 mod suggest;
