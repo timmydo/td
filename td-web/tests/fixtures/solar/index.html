@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Solar planner</title>
+<style>
+  body { margin: 0; background: #edf2f8; color: #142d51 }
+  button { width: 100%; height: 120px; background: #183963; color: white; font-size: 22px }
+  main { max-width: 320px; margin: 24px auto; padding: 24px; background: white }
+  h1 { font-size: 20px }
+  #total { font-size: 28px; font-weight: bold }
+  canvas { display: block; background: #f5f8fc }
+</style>
+<button type="button">Add a panel</button>
+<main>
+  <h1>Solar planner</h1>
+  <p id="total">Loading last estimate</p>
+  <canvas width="240" height="128">Hourly energy production</canvas>
+  <p>Four hours of sunshine, from 10 am to 2 pm</p>
+  <p id="status"></p>
+</main>
+<script type="module" src="planner.js"></script>
+</html>

@@ -682,3 +682,135 @@ fn shopping_basket_shares_a_model_across_external_modules() {
     assert!(web.finish(), "td-web did not close well");
     compositor.stop();
 }
+
+const BASELINE: [u8; 3] = [214, 231, 248];
+const RESTORED: [u8; 3] = [19, 128, 89];
+
+fn solar_chart(pixels: &[[u8; 3]], width: usize, panels: usize, ink: [u8; 3]) -> bool {
+    if panels == 0 {
+        // Wait for the empty chart's baseline before testing for absence.
+        return pixels.iter().filter(|px| **px == ink).count() == 240 * 2
+            && !pixels.contains(&BLUE)
+            && !pixels.contains(&RESTORED);
+    }
+    let Some(bottom) = pixels.iter().rposition(|px| *px == ink) else {
+        return false;
+    };
+    if pixels.contains(&BASELINE) || ink == RESTORED && pixels.contains(&BLUE) {
+        return false;
+    }
+    let row = bottom / width;
+    let Some(left) = pixels
+        .chunks_exact(width)
+        .nth(row)
+        .and_then(|line| line.iter().position(|px| *px == ink))
+    else {
+        return false;
+    };
+    // A 40 px bar every 60 px, six rows per watt-hour.
+    let heights = [2, 5, 4, 3].map(|wh| wh * 6 * panels);
+    if left + 220 > width || heights.iter().any(|h| row + 1 < *h) {
+        return false;
+    }
+    pixels.iter().enumerate().all(|(i, pixel)| {
+        let height = (i % width)
+            .checked_sub(left)
+            .filter(|dx| dx % 60 < 40)
+            .and_then(|dx| heights.get(dx / 60))
+            .copied()
+            .unwrap_or(0);
+        let in_bar = row.checked_sub(i / width).is_some_and(|dy| dy < height);
+        (*pixel == ink) == in_bar
+    })
+}
+
+/// A worker computes hourly output. Only a read in a new transaction
+/// after the write commits can update the chart. Reload with no worker.
+#[test]
+#[ignore = "ready supplies the disposable native compositor"]
+fn a_solar_plan_round_trips_through_a_worker_indexeddb_and_canvas() {
+    use td_fs::TempDir;
+    const HOME: &str = "https://example.org/solar/";
+    const MODULE: &str = "https://example.org/solar/planner.js";
+    const WORKER: &str = "https://example.org/solar/estimate.js";
+    let server = TempDir::new_in(Path::new("/dev/shm"), "td-solar-seat").unwrap();
+    let mut compositor = Compositor::start(
+        server.path(),
+        Controls {
+            capture: true,
+            clipboard: false,
+        },
+    );
+    let runtime = TempDir::new_in(Path::new("/dev/shm"), "td-solar").unwrap();
+    let service = MockFetch::start(
+        runtime.path(),
+        vec![
+            (
+                HOME,
+                "text/html",
+                include_bytes!("../fixtures/solar/index.html").to_vec(),
+            ),
+            (
+                MODULE,
+                "text/javascript",
+                include_bytes!("../fixtures/solar/planner.js").to_vec(),
+            ),
+            (
+                WORKER,
+                "text/javascript",
+                include_bytes!("../fixtures/solar/estimate.js").to_vec(),
+            ),
+        ],
+    );
+    let web = Web::launch(runtime.path(), &compositor.display(), HOME, true);
+    let place = web.placement(&compositor);
+    web.until(&[("loading", "none"), ("title", "No panels yet - td-web")]);
+    assert_eq!(service.asked(), [HOME, MODULE]);
+    let verify_chart = |compositor: &Compositor, panels: usize, ink| {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let tile = compositor.tile(&place);
+            let pixels = tile.as_chunks::<3>().0;
+            if solar_chart(pixels, place.width, panels, ink) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "missing chart for {panels} panels, {} pixels of {ink:?}; td-web said: {}",
+                pixels.iter().filter(|px| **px == ink).count(),
+                web.stderr()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    verify_chart(&compositor, 0, BASELINE);
+    for (panels, total) in [
+        (1, "14 Wh / 1 panel"),
+        (2, "28 Wh / 2 panels"),
+        (3, "42 Wh / 3 panels"),
+        (4, "56 Wh / 4 panels"),
+        (1, "14 Wh / 1 panel"),
+        (2, "28 Wh / 2 panels"),
+    ] {
+        compositor.click(place.x + place.width / 2, place.y + 85);
+        web.until(&[("title", &format!("{total} - td-web"))]);
+        let text = web.text();
+        assert!(
+            text.contains(total) && text.contains("Saved estimate"),
+            "{text}"
+        );
+        verify_chart(&compositor, panels, BLUE);
+    }
+    web.request(&["action", "reload"]);
+    web.until(&[
+        ("loading", "none"),
+        ("title", "Restored 28 Wh / 2 panels - td-web"),
+    ]);
+    assert!(web.text().contains("Restored estimate"));
+    // Loading frames still showing the old blue bars cannot satisfy this.
+    verify_chart(&compositor, 2, RESTORED);
+    assert_eq!(service.asked(), [HOME, MODULE, WORKER, HOME, MODULE]);
+    web.request(&["action", "close"]);
+    assert!(web.finish(), "td-web did not close well");
+    compositor.stop();
+}
