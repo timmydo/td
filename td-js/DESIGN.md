@@ -1903,6 +1903,11 @@ script from another site running in the page reads the page's cookies,
 as the page's own does, and its requests to its own site send and keep
 none ("Fetch").
 
+The td-web host grants this binding on admitted documents under
+`--script`. Script writes use the same line budget as the cookie
+header and take effect in the live jar. The host batches profile
+changes per script queue or task (td-web/DESIGN.md §6).
+
 ### Storage
 
 `sessionStorage` is per tab and origin, in memory, gone with the tab.

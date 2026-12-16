@@ -44,11 +44,18 @@ pub struct Prepared {
     cursor: usize,
     requested: Option<usize>,
     external: bool,
+    document_cookie: bool,
 }
 
 impl Prepared {
     pub fn budget(&self) -> &Budget {
         self.doc.budget()
+    }
+
+    /// Grant document.cookie through the host's private "cookie"
+    /// binding on this page and every later event or completion task.
+    pub fn enable_document_cookie(&mut self) {
+        self.document_cookie = true;
     }
 
     /// Unresolved, untrusted base reference from the original document.
@@ -284,6 +291,7 @@ impl Session {
             cursor: 0,
             requested: None,
             external: has_external,
+            document_cookie: false,
         }))
     }
 
@@ -299,10 +307,11 @@ impl Session {
             limits,
             sources,
             module_url,
+            document_cookie,
             ..
         } = page;
         let mut session = Session {
-            page: Page::new_inner(doc, limits, options, host, storage, fetch)?,
+            page: Page::new_inner(doc, limits, options, host, storage, fetch, document_cookie)?,
             exceptions: 0,
         };
         // Pending resource errors still target the original script

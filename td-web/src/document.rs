@@ -655,8 +655,7 @@ impl Gathered {
                 if stopped.load(Ordering::SeqCst) {
                     return None;
                 }
-                let Some((script, tree)) =
-                    script::start(prepared, &budget, stopped, grant, url.origin())
+                let Some((script, tree)) = script::start(prepared, &budget, stopped, grant, &url)
                 else {
                     if stopped.load(Ordering::SeqCst) {
                         return None;

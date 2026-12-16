@@ -508,3 +508,93 @@ fn reset_requires_the_original_tab_grant() {
     );
     assert!(page.control(q).is_none());
 }
+
+#[test]
+fn storage_grant_alone_never_exposes_cookies() {
+    let session = open(
+        &mut storage(),
+        A,
+        0,
+        "<script>if ('cookie' in document) throw 1;</script>",
+    );
+    assert_eq!(session.errors(), 0);
+}
+
+#[test]
+fn cookie_grant_forwards_only_checked_reads_and_writes() {
+    use td_js::{Binding, BindingError, Reply};
+
+    #[derive(Default)]
+    struct Cookies {
+        reads: u32,
+        writes: u32,
+    }
+    impl Host for Cookies {
+        fn allow_compile_strings(&self) -> bool {
+            false
+        }
+        fn random_u64(&mut self) -> u64 {
+            4
+        }
+        fn print(&mut self, _: StrView<'_>) {}
+        fn wall_time_ms(&mut self) -> i64 {
+            0
+        }
+        fn now(&mut self) -> u64 {
+            0
+        }
+        fn deadline(&self) -> Option<u64> {
+            None
+        }
+        fn cancelled(&self) -> bool {
+            false
+        }
+        fn binding(&mut self, call: &mut Binding<'_>) -> Result<Reply<'_>, BindingError> {
+            assert!(call.text(0)?.same(StrView::Latin1(b"cookie")));
+            if call.number(1)? == 0.0 {
+                self.reads += 1;
+                return Ok(Reply::Text("a=one"));
+            }
+            assert_eq!(call.number(1)?, 1.0);
+            assert!(call.text(2)?.same(StrView::Latin1(b"a=two")));
+            self.writes += 1;
+            Ok(Reply::Undefined)
+        }
+    }
+
+    for with_storage in [false, true] {
+        let b = Budget::new(48 << 20).unwrap();
+        let mut h = Cookies::default();
+        let mut prepared = Session::prepare(
+            r#"<script>
+            const prop=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(document),'cookie');
+            let n=0;
+            try{prop.get.call({});}catch(e){if(e instanceof TypeError)n++;}
+            try{prop.set.call(document.body,'bad');}catch(e){if(e instanceof TypeError)n++;}
+            if(n!==2||document.cookie!=='a=one')throw 1;
+            document.cookie={toString(){return 'a=two';}};
+        </script>"#,
+            &b,
+            &mut h,
+        )
+        .unwrap()
+        .unwrap();
+        prepared.enable_document_cookie();
+        let options = EngineOptions {
+            hash_key: [5, 6],
+            stress: false,
+            verify: false,
+            print: false,
+        };
+        let errors = if with_storage {
+            storage()
+                .start(A, 0, prepared, options, &mut h)
+                .unwrap()
+                .unwrap()
+                .errors()
+        } else {
+            prepared.start(options, &mut h).unwrap().errors()
+        };
+        assert_eq!((errors, h.reads, h.writes), (0, 1, 1));
+    }
+}

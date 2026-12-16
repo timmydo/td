@@ -4,6 +4,7 @@ use super::{
     measure_for, Budget, BudgetShared, BudgetString, Cancel, Lane, Page, Renderer, SharedFonts,
     Want,
 };
+use crate::cookies::script as cookie;
 use crate::subresource::request::Request;
 use std::hash::{BuildHasher, RandomState};
 use std::sync::{
@@ -12,7 +13,7 @@ use std::sync::{
 };
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use td_html::{document::NodeId, html5::MAX_TREE_BYTES};
-use td_js::{EngineOptions, Host, StrView};
+use td_js::{Binding, BindingError, EngineOptions, Host, Reply, StrView};
 use td_js_web::{Session, StoredSession};
 use td_page::{
     pipeline,
@@ -33,6 +34,7 @@ struct Clock<'a> {
     epoch: Instant,
     deadline: u64,
     stopped: &'a AtomicBool,
+    cookie: Option<cookie::Access<'a>>,
 }
 impl<'a> Clock<'a> {
     fn new(epoch: Instant, stopped: &'a AtomicBool) -> Self {
@@ -40,6 +42,7 @@ impl<'a> Clock<'a> {
             epoch,
             deadline: elapsed(epoch).saturating_add(DEADLINE_MS),
             stopped,
+            cookie: None,
         }
     }
 }
@@ -48,6 +51,22 @@ impl Host for Clock<'_> {
         false
     }
     fn print(&mut self, _: StrView<'_>) {}
+    fn binding(&mut self, call: &mut Binding<'_>) -> Result<Reply<'_>, BindingError> {
+        let denied = || BindingError::Type("Binding unavailable");
+        if !call.text(0)?.same(StrView::Latin1(b"cookie")) {
+            return Err(denied());
+        }
+        let (epoch, stopped, deadline) = (self.epoch, self.stopped, self.deadline);
+        self.cookie.as_mut().ok_or_else(denied)?.binding(call, || {
+            if stopped.load(Ordering::SeqCst) {
+                return Err(td_js::Termination::Cancelled);
+            }
+            if elapsed(epoch) >= deadline {
+                return Err(td_js::Termination::Deadline);
+            }
+            Ok(())
+        })
+    }
     fn random_u64(&mut self) -> u64 {
         RandomState::new().hash_one("random")
     }
@@ -73,6 +92,7 @@ pub type Live = BudgetShared<Mutex<Running>>;
 pub struct Running {
     grant: Grant,
     session: StoredSession,
+    cookies: cookie::Document,
 }
 
 fn snapshot(session: &mut StoredSession, page: &Budget) -> Option<BudgetShared<Tree>> {
@@ -115,11 +135,11 @@ pub(super) fn prepare(
 }
 
 pub(super) fn start(
-    prepared: td_js_web::Prepared,
+    mut prepared: td_js_web::Prepared,
     page: &Budget,
     stopped: &AtomicBool,
     grant: Grant,
-    origin: &str,
+    url: &td_url::Url,
 ) -> Option<(Script, BudgetShared<Tree>)> {
     let budget = prepared.budget().try_clone().ok()?;
     let options = EngineOptions {
@@ -129,19 +149,32 @@ pub(super) fn start(
         print: false,
     };
     let epoch = Instant::now();
+    let mut cookies = cookie::Document::new(url, &budget).ok()?;
     let mut host = Clock::new(epoch, stopped);
+    host.cookie = Some(cookies.access(&grant.cookies));
+    prepared.enable_document_cookie();
+    let origin = url.origin();
     let mut session = grant.with(|storage, tab| {
-        if origin.starts_with("https://") {
+        if url.https {
             storage.start_with_fetch(origin, tab, prepared, options, &mut host, &budget)
         } else {
             storage.start(origin, tab, prepared, options, &mut host)
         }
         .ok()?
     })?;
+    drop(host);
     let tree = snapshot(&mut session, page)?;
     let next = session.next_timer_ms();
     let request = Request::take(&mut session)?;
-    let live = BudgetShared::new(&budget, Mutex::new(Running { grant, session })).ok()?;
+    let live = BudgetShared::new(
+        &budget,
+        Mutex::new(Running {
+            grant,
+            session,
+            cookies,
+        }),
+    )
+    .ok()?;
     Some((
         Script {
             live: Some(live),
@@ -305,12 +338,17 @@ impl Script {
 impl Task {
     fn execute(&self) -> Option<Update> {
         let mut live = self.live.lock().ok()?;
-        let Running { grant, session } = &mut *live;
+        let Running {
+            grant,
+            session,
+            cookies,
+        } = &mut *live;
         let stopped = &self.pending.cancel;
         let mut host = Clock::new(self.epoch, stopped);
         if host.cancelled() {
             return None;
         }
+        host.cookie = Some(cookies.access(&grant.cookies));
         let prevented = grant.with(|storage, _| match &self.event {
             Event::Click(target) => session.click(storage, &mut host, *target).ok(),
             Event::Key(target, key) => session
@@ -357,6 +395,7 @@ impl Task {
                 .ok()
                 .map(|_| false),
         })?;
+        drop(host);
         let next = session.next_timer_ms();
         let request = if self.take_request {
             Request::take(session)?

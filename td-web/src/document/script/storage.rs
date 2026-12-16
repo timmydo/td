@@ -22,6 +22,7 @@ impl Drop for Tab {
 }
 
 pub struct Grant {
+    pub(super) cookies: crate::cookies::Shared,
     tab: BudgetShared<AtomicBool>,
     backend: BudgetShared<Backend>,
 }
@@ -37,7 +38,12 @@ struct Data {
 }
 
 impl Window {
-    pub fn grant(&mut self, root: &Budget, tab: &mut Option<Tab>) -> Option<Grant> {
+    pub fn grant(
+        &mut self,
+        root: &Budget,
+        tab: &mut Option<Tab>,
+        cookies: &crate::cookies::Shared,
+    ) -> Option<Grant> {
         if self.active.is_none() {
             let b = root.child(STORAGE).ok()?;
             let storage = Storage::new(&b).ok()?;
@@ -64,6 +70,7 @@ impl Window {
             .ok()?));
         }
         Some(Grant {
+            cookies: cookies.try_clone().ok()?,
             backend: backend.try_clone().ok()?,
             tab: tab.as_ref()?.0.try_clone().ok()?,
         })
@@ -125,6 +132,7 @@ impl Backend {
 impl Grant {
     pub(super) fn try_clone(&self) -> Option<Self> {
         Some(Self {
+            cookies: self.cookies.try_clone().ok()?,
             tab: self.tab.try_clone().ok()?,
             backend: self.backend.try_clone().ok()?,
         })
@@ -160,7 +168,9 @@ mod tests {
         let root = Budget::new(64 << 20).unwrap();
         let mut window = Window::default();
         let mut tab = None;
-        let grant = window.grant(&root, &mut tab).unwrap();
+        let grant = window
+            .grant(&root, &mut tab, &crate::fetch::tests::jar())
+            .unwrap();
         let b = grant.backend.budget();
         let _held = b.charge(b.limit() - b.used()).unwrap();
         let doc = crate::document::Document::from_reply(
@@ -187,10 +197,14 @@ mod tests {
         let root = Budget::new(32 << 20).unwrap();
         let mut window = Window::default();
         let mut tab = None;
-        let stale = window.grant(&root, &mut tab).unwrap();
+        let stale = window
+            .grant(&root, &mut tab, &crate::fetch::tests::jar())
+            .unwrap();
         assert_eq!(stale.with(|_, id| Some(id)), Some(0));
         tab = None;
-        let live = window.grant(&root, &mut tab).unwrap();
+        let live = window
+            .grant(&root, &mut tab, &crate::fetch::tests::jar())
+            .unwrap();
         assert_eq!(live.with(|_, id| Some(id)), Some(0));
         assert_eq!(stale.with(|_, id| Some(id)), None);
     }

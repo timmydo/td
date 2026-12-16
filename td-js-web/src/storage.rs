@@ -417,6 +417,9 @@ impl Host for Access<'_> {
         self.host.allow_compile_strings()
     }
     fn binding(&mut self, call: &mut Binding<'_>) -> Result<Reply<'_>, BindingError> {
+        if call.text(0)?.same(StrView::Latin1(b"cookie")) {
+            return self.host.binding(call);
+        }
         let area = if call.number(1)? == 0.0 {
             &mut *self.local
         } else {

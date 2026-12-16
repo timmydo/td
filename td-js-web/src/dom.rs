@@ -26,6 +26,7 @@ pub(super) struct Dom {
     timer_origin: Option<u64>,
     pub next_timer: Option<u64>,
     pub timer_level: u32,
+    pub document_cookie: bool,
     pub fetch: Option<super::fetch::Queue>,
 }
 
@@ -122,6 +123,7 @@ impl Dom {
             next_timer: None,
             timer_level: 0,
             fetch: None,
+            document_cookie: false,
         })
     }
 
@@ -403,7 +405,10 @@ impl Host for Environment<'_> {
                 .ok_or(BindingError::Type("Fetch unavailable"))?;
             return queue.call(self.host, call);
         }
-        if is(b"storage") {
+        if is(b"cookieEnabled") {
+            return Ok(Reply::Bool(dom.document_cookie));
+        }
+        if is(b"storage") || (dom.document_cookie && is(b"cookie")) {
             return self.host.binding(call);
         }
         if is(b"timerLevel") {

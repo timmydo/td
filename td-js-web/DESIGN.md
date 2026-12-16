@@ -179,6 +179,18 @@ wire and decoded body bounds before delivery. Binary and streaming
 bodies, Request objects and author-constructed Responses remain to
 come.
 
+## Document cookies
+
+Only a caller that opts in with `Prepared::enable_document_cookie`
+gets the `document.cookie` accessor. It checks a Document receiver
+and converts assignments to strings before invoking the private
+host binding. The operation name is `cookie`, with a second argument
+of 0 for a read or 1 for a write followed by the value. Each task
+must supply the same grant through its host. The storage wrapper
+forwards this operation without touching either storage area.
+The browser owns the document URL, jar, size limits, non-HTTP
+filtering and private-window policy (td-web/DESIGN.md §6, "Cookies").
+
 ## Web Storage
 
 Ordinary pages and sessions have no storage globals. For a storage

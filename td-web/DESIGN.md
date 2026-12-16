@@ -921,8 +921,7 @@ specifies one, with the four decisions the user took:
   protection alone ("The profile", "At rest").
 - **No third-party cookies.** Navigations carry the jar's cookies, and
   so do subresources of the page's own site; a subresource of another
-  site sends none and keeps none of its `set-cookie`. Script changes
-  none of it (to come, td-js/DESIGN.md, "Cookies"): a page's script
+  site sends none and keeps none of its `set-cookie`. A page's script
   reads and writes only the page's site's cookies, and its requests to
   another origin send and keep none, so a third party's cookie serves
   nothing in td-web, script or not.
@@ -952,13 +951,19 @@ as browsers keep it; and the `__Secure-` and `__Host-` prefixes in any
 case, a nameless value taking neither, and `__Host-` asking `Path=/`
 written and no `Domain`, an empty one neither, which is stricter than
 6265bis. The jar keeps `HttpOnly` on session and persistent cookies.
-Only HTTP has access to the jar. A future `document.cookie` API
-will show the page's site's cookies as a same-site
-request carries them, but the `HttpOnly` ones, and a cookie it writes
-is read by this parser and kept under these caps, as a `set-cookie`
-line of the page's site is, but by 6265bis's non-HTTP path, never
-setting or replacing an `HttpOnly` cookie (to come, td-js/DESIGN.md,
-"Cookies"). A `cookie` header lists the cookies a request matches,
+
+Under `--script` each admitted document gets the navigation's jar,
+including the separate private jar when private. Its final scheme,
+host and request path fix the scope, independently of the HTML base.
+The `document.cookie` getter uses the same-site header algorithm
+below, skipping `HttpOnly` before applying the size limit. The setter
+takes one UTF-8 line up to `MAX_HEADER` bytes, ignoring longer lines,
+and applies the same parser and bounds via 6265bis's non-HTTP path.
+An `HttpOnly` attribute disallows the write. An existing, unexpired
+`HttpOnly` cookie of the same name, domain and path cannot be replaced
+or expired by script. See td-js/DESIGN.md, "Cookies".
+
+A `cookie` header lists the cookies a request matches,
 longer paths first, then the earlier created; a cookie that
 would take it past the fetch service's 8 KiB head line is left out,
 and a shorter one after it is still sent; which requests send `Strict`
@@ -1045,6 +1050,19 @@ jar's lock, so the jar and its mirror change in one order. Rows expired
 since they were written are removed at the next answer's commit, or at
 startup.
 
+Script reads and writes take the same jar lock. They check for
+cancellation and timeout while waiting and once more after taking
+it. The lock is released before returning to JavaScript. The script
+budget pays for the scope and one reusable `MAX_HEADER` buffer.
+Script changes take effect in memory
+immediately. At the end of the initial script queue or a later task,
+including on termination, the renderer reconciles persistent changes
+with the profile in at most one commit. It takes the jar lock again,
+removes stale rows and puts only persistent cookies still marked
+as script edits. Intervening HTTP writes, evictions and clears
+supersede those edits. Only explicit expiry of a cookie already held
+on disk asks for a logout rewrite. A private jar has no profile.
+
 The table holds at most `MAX_COOKIES` (1,000) rows and 768 KiB, its
 share of the profile (`profile::COOKIES`). Past either, the commit lets
 rows go in the jar's own order of eviction, every non-Secure row before
@@ -1054,10 +1072,11 @@ commit itself puts, new or again, and the jar keeps those let go for
 the session. A commit refused, by the disk or past those bounds, keeps
 nothing new between runs and changes nothing in the jar; the status row
 says so once a run (`some cookies are kept for this run only: ...`),
-and the next answer's commit makes it good: rows the jar does not hold
-go and those it holds are put again, but for rows the table holds as
-they are, which stay the commit's to let go to fit, so a cookie expired
-meanwhile does not return at the next start.
+and the next answer or script commit retries the write. Rows the jar
+no longer holds go. A cookie omitted to fit the profile stays marked
+in memory and is never proposed again until replaced. An unchanged
+row stays available for eviction during recovery. Script edits still
+in progress wait for the task's own commit.
 
 At startup, before any request, the jar takes the profile's rows in key
 order, each keeping its expiry, attributes and creation, so the order a
@@ -1959,8 +1978,9 @@ A scripting session, including its live document, has a 32 MiB
 child of the page budget inside `PAGES`. Each snapshot has a fresh
 tree term. The host uses UTC, millisecond clocks and separate keyed
 hashes for engine keys and random words. It disables compilation of
-strings and printing. The window grants storage (§6) alongside DOM
-and events. There is no direct script access to cookies, private form edits,
+strings and printing. The window grants storage and cookies (§6)
+alongside DOM and events. There is no direct script access to
+private form edits, the profile,
 files, navigation, windows or clipboard. On a scripted
 page only embedded styles apply. Even after stopping script, the page
 requests no sheets, fonts or pictures.

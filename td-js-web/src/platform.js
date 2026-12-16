@@ -607,6 +607,13 @@
         getElementById(id) {state(this,Document);return wrap(native("id",string(id)));}
         get body() {state(this,Document);return wrap(native("body"));}
     }
+    if(native("cookieEnabled")) {
+        define(Document.prototype,"cookie",{
+            configurable:true, enumerable:true,
+            get(){state(this,Document);return native("cookie",0);},
+            set(value){state(this,Document);native("cookie",1,string(value));}
+        });
+    }
     const document=create(Document.prototype);
     register(document,root,Document);
     register(window,null,EventTarget);

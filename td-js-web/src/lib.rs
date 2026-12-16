@@ -70,7 +70,7 @@ impl Page {
         options: EngineOptions,
         host: &mut dyn Host,
     ) -> Result<Self, Termination> {
-        Self::new_inner(doc, limits, options, host, false, None)
+        Self::new_inner(doc, limits, options, host, false, None, false)
     }
 
     fn new_inner(
@@ -80,10 +80,12 @@ impl Page {
         host: &mut dyn Host,
         storage: bool,
         fetch: Option<&Budget>,
+        document_cookie: bool,
     ) -> Result<Self, Termination> {
         dom::check(host)?;
         let mut engine = Engine::new(doc.budget(), options)?;
         let mut dom = Dom::new(doc, limits)?;
+        dom.document_cookie = document_cookie;
         let mut env = Environment {
             dom: &mut dom,
             host,

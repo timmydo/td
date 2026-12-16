@@ -2551,7 +2551,7 @@ impl App {
         if self.script && sheets.held.is_none() && !source && encoding.is_none() {
             sheets.script = self
                 .storage
-                .grant(self.renderer.budget(), &mut self.tab)
+                .grant(self.renderer.budget(), &mut self.tab, &sheets.cookies)
                 .and_then(|grant| self.script_sites.permit(grant));
         }
         let (send, answer) = mpsc::channel();
@@ -7211,6 +7211,7 @@ fn run_window(
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
+    mod document_cookie;
     mod keys;
     mod modules;
     mod requests;

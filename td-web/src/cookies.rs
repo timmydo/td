@@ -2,7 +2,7 @@
 //! algorithm (§5.6, §5.7) and the `cookie` header it builds (§5.8.3),
 //! held in memory for the session within the caller's `Budget`. A
 //! `Domain` attribute is clamped to the host that set it because td
-//! has no public suffix list. HTTP is the only cookie API.
+//! has no public suffix list. A script never sees an HttpOnly cookie.
 
 use core::cmp::Ordering;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::SeqCst};
@@ -13,6 +13,26 @@ use td_alloc::{Budget, BudgetError, BudgetShared, BudgetString, BudgetVec};
 use td_url::Url;
 
 use crate::profile::{self, Forgetting, Profile, Writing};
+
+pub mod script;
+
+#[derive(Clone, Copy)]
+struct Scope<'a> {
+    host: &'a str,
+    path: &'a str,
+    https: bool,
+    script: bool,
+}
+impl<'a> Scope<'a> {
+    fn http(url: &'a Url) -> Self {
+        Self {
+            host: &url.destination.host,
+            path: request_path(url),
+            https: url.https,
+            script: false,
+        }
+    }
+}
 
 /// The most bytes of a cookie's name and value together (6265bis §5.6):
 /// a longer one is ignored.
@@ -89,6 +109,15 @@ pub enum Set {
     Ignored,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Persistence {
+    Ordinary,
+    ScriptEdit,
+    // Still live for this session. Never volunteer this row again
+    // during reconciliation unless a later write replaces it.
+    Omitted,
+}
+
 /// A cookie kept: its name, value, domain and path, one after another in
 /// one string, with the bookkeeping 6265bis §5.7 keeps.
 struct Cookie {
@@ -108,6 +137,7 @@ struct Cookie {
     /// Whether the header being built sends it: marked used only once
     /// the header is whole.
     sending: bool,
+    persistence: Persistence,
 }
 
 impl Cookie {
@@ -200,19 +230,19 @@ impl Jar {
     /// returned before any cookie is removed: the jar is as it was.
     #[cfg(test)]
     pub fn store(&mut self, url: &Url, line: &str, now: u64) -> Result<Set, BudgetError> {
-        self.store_noting(url, line, now, &mut |_| {})
+        self.store_noting(Scope::http(url), line, now, &mut |_| {})
     }
 
     /// `store`, telling `note` of each cookie it removes, and of the one
     /// it keeps, as the profile mirrors them (DESIGN.md §6, "Cookies").
     fn store_noting(
         &mut self,
-        url: &Url,
+        url: Scope<'_>,
         line: &str,
         now: u64,
         note: &mut dyn FnMut(Note<'_>),
     ) -> Result<Set, BudgetError> {
-        let host = url.destination.host.as_str();
+        let host = url.host;
         let Some(cookie) = parse(url, line, now) else {
             return Ok(Set::Ignored);
         };
@@ -232,6 +262,16 @@ impl Jar {
         let same = |old: &Cookie| {
             old.name() == cookie.name && old.domain() == host && old.path() == cookie.path
         };
+        // Check the old identity before either replacement or expiry.
+        if url.script
+            && (cookie.http_only
+                || self
+                    .cookies
+                    .iter()
+                    .any(|old| old.http_only && !old.expired(now) && same(old)))
+        {
+            return Ok(Set::Ignored);
+        }
         if cookie.expires.is_some_and(|at| at <= now) {
             self.purge(now, note);
             if let Some(at) = self.cookies.iter().position(same) {
@@ -268,8 +308,18 @@ impl Jar {
             created,
             accessed: self.clock,
             sending: false,
+            persistence: if url.script {
+                Persistence::ScriptEdit
+            } else {
+                Persistence::Ordinary
+            },
         };
         if let Some(old) = self.cookies.iter_mut().find(|old| same(old)) {
+            // A script task reconciles persistent rows once when it ends.
+            // Tell it when a session cookie displaced a persistent row.
+            if url.script && old.expires.is_some() && new.expires.is_none() {
+                note(Note::Gone(old));
+            }
             *old = new;
         } else if self.cookies.push_within_capacity(new).is_err() {
             // No more than `MAX_COOKIES` are kept between stores, and
@@ -314,16 +364,27 @@ impl Jar {
         now: u64,
         out: &mut BudgetString,
     ) -> Result<(), BudgetError> {
+        self.header_for(Scope::http(url), context, now, out)
+    }
+
+    fn header_for(
+        &mut self,
+        url: Scope<'_>,
+        context: Context,
+        now: u64,
+        out: &mut BudgetString,
+    ) -> Result<(), BudgetError> {
         out.clear();
         self.purge(now, &mut |_| {});
         self.cookies.sort_unstable_by(Cookie::order);
-        let host = url.destination.host.as_str();
-        let path = request_path(url);
+        let host = url.host;
+        let path = url.path;
         // Which are sent, and the header's length, before any is reserved.
         let mut length = 0usize;
         for cookie in self.cookies.iter_mut() {
             cookie.sending = false;
-            let matches = cookie.domain() == host
+            let matches = (!url.script || !cookie.http_only)
+                && cookie.domain() == host
                 && path_match(path, cookie.path())
                 && (url.https || !cookie.secure)
                 && match context {
@@ -461,6 +522,7 @@ impl Jar {
             created: row.created,
             accessed: row.created,
             sending: false,
+            persistence: Persistence::Ordinary,
         };
         if self.cookies.len() >= MAX_COOKIES || self.cookies.push_within_capacity(cookie).is_err() {
             return false;
@@ -781,12 +843,25 @@ impl Cookies {
         if lines.peek().is_none() {
             return;
         }
+        self.keep_lines(
+            Scope::http(url),
+            lines.map(|(_, line)| line.as_str()),
+            false,
+        );
+    }
+
+    fn keep_lines<'a>(
+        &self,
+        url: Scope<'_>,
+        lines: impl Iterator<Item = &'a str>,
+        mut expired: bool,
+    ) {
         let Ok(mut jar) = self.jar.lock() else {
             return;
         };
         let now = now();
         let Some(profile) = self.profile.get() else {
-            for (_, line) in lines {
+            for line in lines {
                 // A refused reservation leaves the jar as it was: the
                 // cookie is not kept.
                 let _ = jar.store_noting(url, line, now, &mut |_| {});
@@ -795,22 +870,31 @@ impl Cookies {
         };
         let mut writing = profile.writing();
         let owed = self.owed.swap(false, SeqCst);
-        if owed {
-            // What a refused write left: rows the jar does not hold go,
-            // and those it holds are put again.
+        if owed || url.script {
+            // A refused HTTP write or a batch of script edits. Reconcile
+            // from the current jar, including any intervening clear.
             writing.retain(&profile::COOKIES, |key, value| {
                 read_row(key, value).is_some_and(|row| jar.holds(&row))
             });
-            for cookie in jar.cookies.iter() {
-                mirror(&mut writing, Note::Kept(cookie));
+            for cookie in jar.cookies.iter_mut() {
+                let needs_write = match cookie.persistence {
+                    Persistence::ScriptEdit => url.script,
+                    Persistence::Ordinary => owed,
+                    Persistence::Omitted => false,
+                };
+                if needs_write {
+                    mirror(&mut writing, Note::Kept(cookie));
+                    // This task has finished even if the commit cannot fit.
+                    // A later HTTP response can now retry this edit too.
+                    cookie.persistence = Persistence::Ordinary;
+                }
             }
         }
         // Whether a site expired a cookie the profile held before this
         // answer: a logout, whose value should leave the file soon, not at
         // td-kv's own rewrite. A row this answer put and then expired was
         // never written.
-        let mut expired = false;
-        for (_, line) in lines {
+        for line in lines {
             let mut removed = false;
             let set = jar.store_noting(url, line, now, &mut |note| {
                 removed |= mirror(&mut writing, note);
@@ -823,7 +907,27 @@ impl Cookies {
         }
         // Past its bounds the profile lets its oldest rows go, which the
         // jar keeps for the session; a write refused keeps none.
-        let kept = writing.fit(&profile::COOKIES, row_order) && writing.commit().is_ok();
+        let fitted = writing.fit(&profile::COOKIES, row_order);
+        if fitted {
+            // An omitted row stays in the jar. Re-putting it on the next
+            // write would protect it from fit and evict another site.
+            let mut key = [0u8; KEY_MOST];
+            for cookie in jar.cookies.iter_mut() {
+                if cookie.expires.is_none() || cookie.persistence == Persistence::ScriptEdit {
+                    continue;
+                }
+                let present = row_key(cookie, &mut key)
+                    .is_some_and(|key| writing.get(&profile::COOKIES, key).is_some());
+                cookie.persistence = if present {
+                    Persistence::Ordinary
+                } else {
+                    Persistence::Omitted
+                };
+            }
+            key.fill(0);
+            core::hint::black_box(&key);
+        }
+        let kept = fitted && writing.commit().is_ok();
         if !kept {
             self.owed.store(true, SeqCst);
             let _ = self
@@ -953,7 +1057,7 @@ fn text(budget: &Budget, parts: &[&str]) -> Result<BudgetString, BudgetError> {
 
 /// `line` as 6265bis §5.6 reads it from `url`'s answer at `now`, and
 /// none when §5.7 would not keep it.
-fn parse<'a>(url: &'a Url, line: &'a str, now: u64) -> Option<Parsed<'a>> {
+fn parse<'a>(url: Scope<'a>, line: &'a str, now: u64) -> Option<Parsed<'a>> {
     // Control characters but a tab ignore the line whole.
     if line
         .bytes()
@@ -1029,7 +1133,7 @@ fn parse<'a>(url: &'a Url, line: &'a str, now: u64) -> Option<Parsed<'a>> {
         Some(Some(age)) => Some(now.saturating_add(age.min(MAX_AGE))),
         None => expires.map(|at: i64| u64::try_from(at).map_or(0, |at| at.min(latest))),
     };
-    let host = url.destination.host.as_str();
+    let host = url.host;
     // A domain the host is not within ignores the cookie; one it is
     // within is clamped to the host, which keeps it host-only.
     if domain.is_some_and(|domain| !domain_match(host, domain)) {
@@ -1038,7 +1142,7 @@ fn parse<'a>(url: &'a Url, line: &'a str, now: u64) -> Option<Parsed<'a>> {
     let path_named = path;
     let path = match path {
         Some(path) if path.starts_with('/') => path,
-        _ => default_path(url),
+        _ => default_path(url.path),
     };
     // A host or a default path past an attribute's bound ignores the
     // cookie, which keeps its text within `MAX_TEXT`.
@@ -1220,8 +1324,7 @@ fn request_path(url: &Url) -> &str {
 
 /// The path a cookie with none takes (6265bis §5.1.4): the request's up
 /// to its last `/`, or `/`.
-fn default_path(url: &Url) -> &str {
-    let path = request_path(url);
+fn default_path(path: &str) -> &str {
     match path.rfind('/') {
         Some(at) if at > 0 && path.starts_with('/') => path.get(..at).unwrap_or("/"),
         _ => "/",
@@ -2582,5 +2685,40 @@ mod tests {
             "the logout reached the profile"
         );
         assert!(!cookies.unkept_once(), "no commit refused");
+    }
+
+    #[test]
+    fn a_finished_script_write_is_retried_by_http_after_a_fit_refusal() {
+        let dir = td_fs::TempDir::new("td-web-cookie-retry").unwrap();
+        let (cookies, profile, _) = restored(&dir);
+        let home = url("https://example.org/");
+        let scope = Scope {
+            script: true,
+            ..Scope::http(&home)
+        };
+        // As after a run of refused writes, more is owed than fits.
+        {
+            let value = "v".repeat(4050);
+            let mut jar = cookies.jar.lock().unwrap();
+            let now = now();
+            for i in 0..4 {
+                let site = url(&format!("https://s{i}.example/"));
+                for j in 0..MAX_PER_SITE {
+                    jar.store(&site, &format!("k{j}={value}; Max-Age=3600"), now)
+                        .unwrap();
+                }
+            }
+            jar.store_noting(scope, "task=1; Max-Age=3600", now, &mut |_| {})
+                .unwrap();
+        }
+        cookies.owe();
+        cookies.keep_lines(scope, std::iter::empty(), false);
+        assert!(cookies.unkept_once());
+        let remove: Vec<_> = (0..MAX_PER_SITE)
+            .map(|j| ("set-cookie".into(), format!("k{j}=; Max-Age=0")))
+            .collect();
+        cookies.keep(&url("https://s0.example/"), &remove);
+        assert!(!cookies.owed.load(SeqCst));
+        assert!(rows(&profile).iter().any(|row| row == "task=1"));
     }
 }
