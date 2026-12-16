@@ -39,6 +39,7 @@ pub(super) struct Dom {
     pub document_cookie: bool,
     pub history: Option<super::history::History>,
     pub address: Option<BudgetString>,
+    pub sockets: Option<super::socket::Queue>,
     pub workers: Option<super::workers::Pool>,
     pub fetch: Option<super::fetch::Queue>,
 }
@@ -174,6 +175,7 @@ impl Dom {
             strings: true,
             dynamic_import: false,
             fetch: None,
+            sockets: None,
             workers: None,
             document_cookie: false,
             history: None,
@@ -575,6 +577,13 @@ impl Host for Environment<'_> {
         }
         if is(b"url") {
             return super::url::call(self.host, call, &mut dom.scratch);
+        }
+        if is(b"socket") {
+            return dom
+                .sockets
+                .as_mut()
+                .ok_or(BindingError::Type("Socket unavailable"))?
+                .call(self.host, call);
         }
         if is(b"fetch") {
             let queue = dom

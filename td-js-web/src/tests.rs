@@ -1752,3 +1752,4 @@ mod clone_data;
 mod history;
 
 mod canvas;
+mod sockets;

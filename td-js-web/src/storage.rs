@@ -424,6 +424,26 @@ impl StoredSession {
         self.inner.deliver_import(&mut access, request)
     }
 
+    pub fn take_socket(&mut self) -> Option<super::SocketRequest> {
+        self.inner.take_socket()
+    }
+    pub fn take_socket_write(
+        &mut self,
+        ticket: &super::SocketTicket,
+    ) -> Option<super::SocketWrite> {
+        self.inner.take_socket_write(ticket)
+    }
+    pub fn deliver_socket(
+        &mut self,
+        storage: &mut Storage,
+        host: &mut dyn PageHost,
+        ticket: &super::SocketTicket,
+        event: super::SocketEvent<'_>,
+    ) -> Result<bool, Termination> {
+        let mut access = self.access(storage, host)?;
+        self.inner.deliver_socket(&mut access, ticket, event)
+    }
+
     /// Take one pending request under a combined storage and fetch grant.
     pub fn take_fetch(&mut self) -> Option<super::FetchRequest> {
         self.inner.take_fetch()

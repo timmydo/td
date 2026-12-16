@@ -1,6 +1,5 @@
 // Closed over the binding, before any page code runs.
-// The fourth installer slot is reserved for the Fetch extension.
-((native, root, codec, installFetch, indexed) => {
+((native, root, codec, installFetch, indexed, installSocket) => {
     "use strict";
     const window = globalThis, create = Object.create, stringify = String;
     const apply = Reflect.apply, BadReceiver = TypeError, Invalid = SyntaxError;
@@ -1697,10 +1696,12 @@
     }
     const reply=installFetch && installFetch({
         __proto__:null,EventTarget,register,handlerProperty,constant,post,
-        emit(target,type){dispatch(target,new Event(type),true);}
-    });
+        emit(target,type){dispatch(target,new Event(type),true);},
+        Event,dispatch
+    },installSocket);
     return (type,id,payload,code,flags)=>{
-        if(typeof type==="number") return reply(type,id,payload,code,flags);
+        if(typeof type==="number") return reply.fetch(type,id,payload,code,flags);
+        if(type==="socket") return reply.socket(id,payload,code,flags);
         if(type==="worker") return workerReply(id,payload);
         if(type==="fragment" || type==="traverse") return moveHistory(type,id);
         if(type==="timer") return fireTimer();

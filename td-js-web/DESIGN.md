@@ -434,10 +434,46 @@ The script budget covers pair lists, wrappers, string conversions
 and output buffers. Only the bounded call into td-url uses its
 existing temporary parser storage. No parser object survives a call.
 
+## WebSocket host interface
+
+A prepared HTTPS page without a response or meta policy can be
+granted a WebSocket outbox with `enable_sockets`. It requires a
+Fetch grant as well. No td-web path enables this outbox. It opens
+no network connection and consumes no Fetch slot.
+
+The constructor takes one URL and no protocols. Relative references
+use the current base. Only WSS and its HTTPS spelling with the
+document's origin and no fragment qualify. Trim leading and trailing
+ASCII controls and spaces. The input and its HTTPS spelling must
+each fit the URL limit. Two live channels per
+session each queue 32 whole messages totaling at most 1 MiB, plus a
+close with at most 123 bytes of UTF-8 reason. Validate the code
+and reason even when closing. Omission of the status code queues
+a bodyless close. A send requires OPEN
+and copies text, a fixed buffer source or Blob. Exceeding an outbox
+limit throws RangeError. bufferedAmount counts bytes waiting for
+the host, dropping to zero on closure.
+
+`take_socket` hands out one canonical URL and a ticket. Any real
+host must enforce the page's origin, public reach, blocking, TLS,
+the opening handshake and independent deadlines and concurrency
+limits before connecting. There is no permission for redirects,
+cookies, subprotocols or extensions. Use `take_socket_write` only
+when ready to transmit. Service cancellation and closing even while
+opening. Stop when the ticket is cancelled.
+
+`deliver_socket` takes one whole event per task. Text is UTF-8,
+binary data becomes a Blob or ArrayBuffer according to binaryType.
+A message over 1 MiB or an invalid close fails the connection.
+Failure emits error followed by close with 1006. Messages after a
+local close and late or foreign tickets do nothing. Storage grants
+are rechecked before events run. Ending the session cancels all
+tickets.
+
 ## Asynchronous Fetch
 
-Only `Session::load_with_fetch` and `Storage::start_with_fetch`
-install `fetch`. They grant a queue on a caller-supplied budget,
+`Session::load_with_fetch`, `Prepared::start_with_fetch` and
+`Storage::start_with_fetch` install `fetch`. They grant a queue on a caller-supplied budget,
 with at most four pending requests including handed-off requests.
 The combined grant revalidates the storage identity before running
 each completion task. There is no socket, network client or

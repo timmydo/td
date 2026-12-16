@@ -2043,6 +2043,13 @@ The same grant includes the in-memory IndexedDB subset
 lifetime and the origin's existing quota. One content-thread
 task runs one transaction, with changes staged until commit.
 
+### WebSocket
+
+td-js-web has an optional same-origin WSS outbox for an embedding.
+It requires HTTPS, no CSP and both the Fetch and WebSocket grants.
+The browser does not grant it. A live transport needs a separate
+network policy and resource budget before use.
+
 ### Fetch
 
 `fetch` and `XMLHttpRequest` go through td-web's fetch threads and its

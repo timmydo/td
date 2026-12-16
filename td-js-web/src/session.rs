@@ -53,9 +53,23 @@ pub struct Prepared {
     inline_imports: bool,
     workers: Option<workers::Pool>,
     has_policy: bool,
+    sockets: Option<super::socket::Queue>,
 }
 
 impl Prepared {
+    /// Allow the WebSocket outbox alongside an explicit Fetch grant.
+    /// The host must enforce network and page policy independently.
+    pub fn enable_sockets(&mut self) -> Result<bool, Termination> {
+        let Some(address) = self.address.as_deref() else {
+            return Ok(false);
+        };
+        if self.has_policy || !self.connect || self.sockets.is_some() {
+            return Ok(false);
+        }
+        self.sockets = super::socket::Queue::new(self.doc.budget(), address)?;
+        Ok(self.sockets.is_some())
+    }
+
     /// Grant a fixed catalog of host-admitted classic worker scripts.
     /// Requires a matching HTTPS document and no CSP. No network
     /// request is made. A refusal leaves any prior grant intact.
@@ -164,6 +178,17 @@ impl Prepared {
         true
     }
 
+    /// Grant Fetch on a prepared document without also granting storage.
+    /// The host must enforce network policy separately on every hop.
+    pub fn start_with_fetch(
+        self,
+        options: EngineOptions,
+        host: &mut dyn PageHost,
+        queue: &Budget,
+    ) -> Result<Session, Termination> {
+        Session::start(self, options, host, false, Some(queue))
+    }
+
     /// Execute the prepared script list without fetch or storage grants.
     pub fn start(
         self,
@@ -258,6 +283,41 @@ impl Session {
         Self::prepare(markup, script, host)?
             .map(|page| Self::start(page, options, host, false, Some(queue)))
             .transpose()
+    }
+
+    /// A request must pass host policy before opening a transport.
+    pub fn take_socket(&mut self) -> Option<super::SocketRequest> {
+        self.page.dom.sockets.as_mut()?.take()
+    }
+    /// Accept one queued message or closing request for transmission.
+    pub fn take_socket_write(
+        &mut self,
+        ticket: &super::SocketTicket,
+    ) -> Option<super::SocketWrite> {
+        self.page.dom.sockets.as_mut()?.write(ticket)
+    }
+    /// Deliver one complete transport event as a new page task.
+    pub fn deliver_socket(
+        &mut self,
+        host: &mut dyn PageHost,
+        ticket: &super::SocketTicket,
+        event: super::SocketEvent<'_>,
+    ) -> Result<bool, Termination> {
+        if let Some(t) = self.page.stopped {
+            return Err(t);
+        }
+        let Some(args) = self
+            .page
+            .dom
+            .sockets
+            .as_mut()
+            .and_then(|q| q.event(ticket, event))
+        else {
+            return Ok(false);
+        };
+        let out = self.page.step(host, Task::Reply(&args), SLICE)?;
+        self.dispatched(host, out)?;
+        Ok(true)
     }
 
     /// Take one untrusted request. Resolve the reference against this
@@ -551,6 +611,7 @@ impl Session {
             doc.hide_nonces()?;
         }
         Ok(Some(Prepared {
+            sockets: None,
             workers: None,
             has_policy,
             strings: policies.iter().flatten().all(|p| p.strings()),
@@ -588,6 +649,7 @@ impl Session {
             doc,
             limits,
             sources,
+            sockets,
             mut workers,
             address,
             document_cookie,
@@ -607,6 +669,7 @@ impl Session {
                 host,
                 super::Grants {
                     storage,
+                    sockets,
                     workers,
                     fetch,
                     document_cookie,
@@ -680,6 +743,7 @@ impl Session {
 
     pub(super) fn stop(&mut self, reason: Termination) -> Termination {
         self.page.dom.fetch = None;
+        self.page.dom.sockets = None;
         self.page.dom.workers = None;
         *self.page.stopped.get_or_insert(reason)
     }

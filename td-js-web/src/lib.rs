@@ -31,6 +31,8 @@ pub use fetch::{FetchBody, FetchCredentials, FetchMethod, FetchReply, FetchReque
 pub use geometry::{Geometry, LayoutSource, LayoutVersion, PageHost, ResolvedStyle};
 pub mod script;
 mod session;
+mod socket;
+pub use socket::{SocketEvent, SocketRequest, SocketTicket, SocketWrite};
 mod storage;
 mod url;
 mod workers;
@@ -63,6 +65,7 @@ pub enum TaskPhase {
 struct Grants<'a> {
     storage: bool,
     workers: Option<workers::Pool>,
+    sockets: Option<socket::Queue>,
     fetch: Option<&'a Budget>,
     document_cookie: bool,
     address: Option<td_alloc::BudgetString>,
@@ -96,13 +99,13 @@ enum Task<'a> {
 const SETUP: &[u8] = include_bytes!("platform.js");
 const CODEC: &[u8] = concat!("(", include_str!("codec.js"), ")(native)").as_bytes();
 const FETCH: &[u8] = concat!(
-    "events=>(",
+    "(events,socket)=>(",
     include_str!("fetch.js"),
     ")(native,(",
     include_str!("blob.js"),
     ")(native),events,(",
     include_str!("xhr.js"),
-    "))"
+    "),socket)"
 )
 .as_bytes();
 
@@ -132,6 +135,12 @@ fn platform(
         b",",
         if storage {
             include_bytes!("indexed.js")
+        } else {
+            b"undefined"
+        },
+        b",",
+        if env.dom.sockets.is_some() {
+            include_bytes!("socket.js")
         } else {
             b"undefined"
         },
@@ -210,6 +219,7 @@ impl Page {
             install(&mut engine, &mut env, include_bytes!("storage.js"))?;
         }
         if let Some(budget) = grants.fetch {
+            env.dom.sockets = grants.sockets;
             env.dom.fetch = Some(fetch::Queue::new(budget)?);
         } else {
             install(&mut engine, &mut env, include_bytes!("blob.js"))?;
@@ -388,6 +398,7 @@ impl Page {
         self.stopped = result.err();
         if self.stopped.is_some() {
             self.dom.fetch = None;
+            self.dom.sockets = None;
             self.dom.workers = None;
             self.dom.discard_sweep();
         }

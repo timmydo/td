@@ -1,5 +1,5 @@
 // Only an explicitly granted session installs this closure.
-((native,blobs,events,installXHR) => {
+((native,blobs,events,installXHR,socket) => {
     "use strict";
     const create=Object.create, define=Object.defineProperty, apply=Reflect.apply, keys=Object.keys;
     const Bad=TypeError, Failure=Error, make=Promise, parse=JSON.parse;
@@ -174,11 +174,12 @@
     expose("AbortSignal",AbortSignal);
     expose("Response",Response);
     installXHR(events,blobs,request,cancel,methodId,string,expose);
-    return (id,status,url,bytes,flags)=>{
+    const answer=(id,status,url,bytes,flags)=>{
         const entry=pending[id];
         delete pending[id];
         if(entry.done) return entry.done(status,url,bytes);
         if(status<=0) entry.reject(status<0 ? aborted() : new Bad("Fetch failed"));
         else entry.resolve(response({status,url,redirected:!!(flags&1),empty:!!(flags&2)},bytes));
     };
+    return {__proto__:null,fetch:answer,socket:socket && socket(native,events,blobs,string,expose)};
 })
