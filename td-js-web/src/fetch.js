@@ -1,5 +1,5 @@
 // Only an explicitly granted session installs this closure.
-((native) => {
+((native,blobs) => {
     "use strict";
     const create=Object.create, define=Object.defineProperty, apply=Reflect.apply, keys=Object.keys;
     const Bad=TypeError, Failure=Error, make=Promise, parse=JSON.parse;
@@ -54,21 +54,21 @@
             }
         }
     }
-    function response(data,text) {
+    function response(data,bytes) {
         const r=create(Response.prototype);
-        apply(set,replies,[r,{data,text,used:false}]);
+        apply(set,replies,[r,{data,bytes,used:false}]);
         return r;
     }
-    function consume(object,json) {
+    function consume(object,mode) {
         return new make(resolve=>{
             const s=state(replies,object);
             if(s.used) throw new Bad("Body already used");
-            const text=s.text;
+            const bytes=s.bytes;
             if(!s.data.empty) {
                 s.used=true;
-                s.text="";
+                s.bytes=undefined;
             }
-            resolve(json ? parse(text) : text);
+            resolve(mode==="json" ? parse(blobs.readBytes(bytes,"text")) : blobs.readBytes(bytes,mode));
         });
     }
     class Response {
@@ -84,10 +84,13 @@
         clone(){
             const s=state(replies,this);
             if(s.used) throw new Bad("Body already used");
-            return response(s.data,s.text);
+            return response(s.data,s.bytes);
         }
-        text(){return consume(this,false);}
-        json(){return consume(this,true);}
+        text(){return consume(this,"text");}
+        json(){return consume(this,"json");}
+        arrayBuffer(){return consume(this,"buffer");}
+        bytes(){return consume(this,"bytes");}
+        blob(){return consume(this,"blob");}
     }
     const fetch={
         fetch(input,init=undefined) {
@@ -111,16 +114,34 @@
            (redirects!==undefined && redirects!=="error" && redirects!=="follow") ||
            options.headers!==undefined || options.integrity!==undefined)
             throw new Bad("Unsupported fetch option");
-        const body=options.body;
-        if(body!=null && (method<=1 || typeof body!=="string" || body.length>1048576))
-            throw new Bad("Invalid body");
-        const signal=options.signal;
-        if(signal!=null) {
-            const s=state(signals,signal);
-            if(s.aborted) throw s.reason;
+        let body=options.body, type="", kind=0;
+        if(body!=null) {
+            if(method<=1) throw new Bad("Invalid body");
+            if(typeof body==="string") {
+                kind=1;
+                if(body.length>1048576) throw new Bad("Invalid body");
+            } else {
+                kind=2;
+                const blob=blobs.lookup(body);
+                if(blob) {
+                    kind=3;
+                    body=blob.bytes;
+                    type=blob.type;
+                    if(type.length>2048) throw new Bad("Invalid type");
+                }
+            }
         }
-        const flags=(c==="omit"?1:0)+(mode==="same-origin"?2:0)+(redirects==="error"?4:0)+(body!=null?8:0);
-        const id=native("fetch",0,method,flags,url,body);
+        const signal=options.signal;
+        const abort=signal==null ? null : state(signals,signal);
+        // A signal getter may have detached the source. Validate the
+        // final visible range before honoring a prior abort.
+        if(kind>=2) {
+            const size=native("blob","size",body);
+            if(size===null || size>1048576) throw new Bad("Invalid body");
+        }
+        if(abort && abort.aborted) throw abort.reason;
+        const flags=(c==="omit"?1:0)+(mode==="same-origin"?2:0)+(redirects==="error"?4:0)+(kind<<3);
+        const id=native("fetch",0,method,flags,url,body,type);
         if(id===null) throw new Bad("Fetch failed");
         pending[id]={resolve,reject,signal};
     });
@@ -131,10 +152,10 @@
     expose("AbortController",AbortController);
     expose("AbortSignal",AbortSignal);
     expose("Response",Response);
-    return (id,status,url,text,flags)=>{
+    return (id,status,url,bytes,flags)=>{
         const entry=pending[id];
         delete pending[id];
         if(status<=0) entry.reject(status<0 ? aborted() : new Bad("Fetch failed"));
-        else entry.resolve(response({status,url,redirected:!!(flags&1),empty:!!(flags&2)},text));
+        else entry.resolve(response({status,url,redirected:!!(flags&1),empty:!!(flags&2)},bytes));
     };
 })

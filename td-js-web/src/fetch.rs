@@ -8,6 +8,7 @@ use td_js::{Argument, Binding, BindingError, Host, Reply, StrView, Termination};
 const SLOTS: usize = 4;
 const MAX_URL: usize = 2048;
 const MAX_BODY: usize = 1 << 20;
+const MAX_TYPE: usize = 2048;
 const MAX_RESPONSE: usize = 4 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,14 +39,41 @@ impl FetchTicket {
     }
 }
 
+/// Page-supplied request bodies. Metadata must undergo the same
+/// policy checks as other page-controlled request inputs.
+pub enum FetchBody {
+    Text(BudgetString),
+    Bytes(td_alloc::Buffer<u8>),
+    Blob {
+        bytes: td_alloc::Buffer<u8>,
+        media_type: BudgetString,
+    },
+}
+
+impl FetchBody {
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Text(text) => text.as_bytes(),
+            Self::Bytes(bytes) | Self::Blob { bytes, .. } => bytes,
+        }
+    }
+
+    pub fn content_type(&self) -> Option<&str> {
+        match self {
+            Self::Text(_) => Some("text/plain;charset=UTF-8"),
+            Self::Blob { media_type, .. } if !media_type.is_empty() => Some(media_type),
+            _ => None,
+        }
+    }
+}
+
 pub struct FetchRequest {
     pub ticket: FetchTicket,
     /// Untrusted page input, possibly relative. Resolve against the
     /// browser's document URL. Never pass this directly to a transport.
     pub reference: BudgetString,
     pub method: FetchMethod,
-    /// String uploads use text/plain;charset=UTF-8.
-    pub body: Option<BudgetString>,
+    pub body: Option<FetchBody>,
     pub credentials: FetchCredentials,
     pub same_origin_only: bool,
     pub reject_redirects: bool,
@@ -57,7 +85,7 @@ pub enum FetchReply<'a> {
     Response {
         url: &'a str,
         status: u16,
-        body: &'a str,
+        body: &'a [u8],
         redirected: bool,
     },
     NetworkError,
@@ -104,7 +132,7 @@ impl Queue {
             .iter()
             .position(|p| p.request.is_none() && BudgetShared::ptr_eq(&p.identity, &ticket.0))?;
         let p = self.pending.remove(pos)?;
-        let (status, url, body, flags) = match reply {
+        let (status, url, body, flags): (i32, &str, &[u8], u8) = match reply {
             FetchReply::Response {
                 status,
                 url,
@@ -119,18 +147,18 @@ impl Queue {
                 (
                     i32::from(status),
                     url,
-                    if empty { "" } else { body },
+                    if empty { &[] } else { body },
                     u8::from(redirected) + 2 * u8::from(empty),
                 )
             }
-            FetchReply::Abort => (-1, "", "", 0),
-            _ => (0, "", "", 0),
+            FetchReply::Abort => (-1, "", &[], 0),
+            _ => (0, "", &[], 0),
         };
         Some([
             Argument::Number(f64::from(p.id)),
             Argument::Number(f64::from(status)),
             Argument::Text(url),
-            Argument::Text(body),
+            Argument::Bytes(body),
             Argument::Number(f64::from(flags)),
         ])
     }
@@ -171,12 +199,32 @@ impl Queue {
         let reject_redirects = flags & 4 != 0;
         let b = self.pending.budget();
         let reference = text(b, host, call.text(4)?, MAX_URL)?;
-        let body = if flags & 8 != 0 {
-            Some(text(b, host, call.text(5)?, MAX_BODY)?)
-        } else {
-            None
+        let body = match flags >> 3 {
+            0 => None,
+            1 => Some(FetchBody::Text(text(b, host, call.text(5)?, MAX_BODY)?)),
+            kind @ (2 | 3) => {
+                let source = call.buffer_source(5)?.ok_or_else(refused)?;
+                if source.len() > MAX_BODY {
+                    return Err(refused());
+                }
+                let mut bytes =
+                    td_alloc::BudgetVec::with_capacity(b, source.len()).map_err(|_| refused())?;
+                for chunk in source.chunks(4096) {
+                    check(host)?;
+                    bytes.try_extend_from_slice(chunk).map_err(|_| refused())?;
+                }
+                call.charge(bytes.len() as u32);
+                let bytes = bytes.freeze();
+                Some(if kind == 2 {
+                    FetchBody::Bytes(bytes)
+                } else {
+                    let media_type = text(b, host, call.text(6)?, MAX_TYPE)?;
+                    FetchBody::Blob { bytes, media_type }
+                })
+            }
+            _ => return Err(refused()),
         };
-        let sent = body.as_ref().map_or(0, |s| s.len());
+        let sent = body.as_ref().map_or(0, |s| s.as_bytes().len());
         let identity = BudgetShared::new(b, AtomicBool::new(false)).map_err(|_| refused())?;
         let ticket = FetchTicket(identity.try_clone().map_err(|_| refused())?);
         let request = FetchRequest {

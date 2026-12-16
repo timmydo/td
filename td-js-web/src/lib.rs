@@ -8,7 +8,7 @@ mod dom;
 mod fetch;
 mod geometry;
 pub use dom::controls::{Control, KeyEvent, KeyKind};
-pub use fetch::{FetchCredentials, FetchMethod, FetchReply, FetchRequest, FetchTicket};
+pub use fetch::{FetchBody, FetchCredentials, FetchMethod, FetchReply, FetchRequest, FetchTicket};
 pub use geometry::{Geometry, LayoutSource, LayoutVersion, PageHost, ResolvedStyle};
 pub mod script;
 mod session;
@@ -58,6 +58,16 @@ enum Task<'a> {
 }
 
 const SETUP: &[u8] = include_bytes!("platform.js");
+// Pass the private Blob operations directly between the trusted
+// installers, without ever publishing them on a page-visible object.
+const WITH_FETCH: &[u8] = concat!(
+    "((native)=>(",
+    include_str!("fetch.js"),
+    ")(native,(",
+    include_str!("blob.js"),
+    ")(native)))"
+)
+.as_bytes();
 
 fn install(
     engine: &mut Engine,
@@ -109,13 +119,13 @@ impl Page {
         }
         let reply = if let Some(budget) = grants.fetch {
             env.dom.fetch = Some(fetch::Queue::new(budget)?);
-            install(&mut engine, &mut env, include_bytes!("fetch.js"))?;
+            install(&mut engine, &mut env, WITH_FETCH)?;
             Some(engine.retain_callback()?.ok_or(Fault::Corrupt)?)
         } else {
+            install(&mut engine, &mut env, include_bytes!("blob.js"))?;
             None
         };
         install(&mut engine, &mut env, include_bytes!("url.js"))?;
-        install(&mut engine, &mut env, include_bytes!("blob.js"))?;
         install(&mut engine, &mut env, SETUP)?;
         let dispatch = engine.retain_callback()?.ok_or(Fault::Corrupt)?;
         Ok(Self {

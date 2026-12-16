@@ -389,12 +389,22 @@ error for denial or timeout. Under `--script` td-web grants a
 same-origin public HTTPS GET subset (§10 of td-web/DESIGN.md).
 
 Request inputs support a URL string, the seven script methods,
-UTF-8 string uploads as text/plain;charset=UTF-8, credentials capped
-at same-origin, cors or same-origin mode, follow or error redirects
-and AbortSignal. Unsupported methods, request headers and integrity
-options reject. The reference is bounded to 2048 bytes and the upload
-to 1 MiB. A full queue or a refused request allocation rejects too.
+credentials capped at same-origin, cors or same-origin mode, follow
+or error redirects and AbortSignal. Unsupported methods, request
+headers and integrity options reject. The reference is bounded to
+2048 bytes and the upload to 1 MiB. A full queue or a refused request
+allocation rejects too.
 Only uppercase PATCH is supported for that method.
+
+An upload can be a UTF-8 string, a fixed buffer source, a Blob or
+a File. The queue copies the bytes before returning to page code.
+A view contributes only its visible bytes, with the same detached
+and resizable rules as Blob. Strings carry text/plain;charset=UTF-8,
+buffers have no type and a Blob supplies its nonempty type label
+up to 2048 bytes. A longer label rejects. File names and times stay
+private. The host treats this label as untrusted input and must
+apply its request policy before using it. The browser still rejects
+every upload.
 
 The host checks `ticket.cancelled()` to stop work on abort, page
 termination or session destruction. It returns one policy-filtered
@@ -405,16 +415,21 @@ Script abort rejects with the signal reason, host abort with an error
 named AbortError. Abort event listeners remain to come.
 
 The host supplies the final URL (at most 2048 bytes), HTTP status,
-redirect flag and UTF-8 text body. No raw headers cross the boundary.
-A reply and the request's retained upload together have at most 4 MiB.
-A script sees a Response with url, status, ok, redirected, clone,
-bodyUsed, text and json. Clones share the immutable text. A read
-releases that response's reference to the text, including on invalid
-JSON. An HTTP error status resolves normally. Network errors reject
-with TypeError. The host owns decoding and must apply the
-wire and decoded body bounds before delivery. Binary and streaming
-bodies, Request objects and author-constructed Responses remain to
-come.
+redirect flag and body bytes after transport decoding. No raw
+headers cross the boundary. A reply and the request's retained
+upload together have at most 4 MiB. The host enforces the wire
+and decoded size limits before delivery. An HTTP error status
+resolves normally. Network errors reject with TypeError.
+
+A Response exposes url, status, ok, redirected, clone, bodyUsed and
+one-shot body reads. Clones share private bytes. A read releases
+that response's reference even on invalid JSON. HEAD and null-body
+statuses give repeatable empty reads. text() and json() decode as
+UTF-8 with replacement and strip one leading BOM. arrayBuffer() and
+bytes() give fresh mutable copies. blob() shares the private snapshot
+with a Blob whose type is empty because the host passes no response
+headers. Streams, Request objects and author-constructed Responses
+remain to come.
 
 ## Document cookies
 

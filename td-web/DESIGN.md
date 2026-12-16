@@ -2089,8 +2089,10 @@ Credentials default to same-origin. Omit sends and keeps no cookies.
 The host follows at most five redirects and rejects a redirect with
 multiple locations. In error mode it rejects any redirect status,
 even without a Location (Fetch §4.4). It sends no referrer.
-No headers reach script. The host accepts only valid UTF-8 responses,
-stripping a leading BOM. HTTP error statuses resolve normally. Denied,
+No headers reach script. The host delivers the bounded body bytes
+unchanged. Text and JSON reads decode UTF-8, replacing malformed
+sequences and stripping one leading BOM. Binary and Blob reads keep
+every byte. HTTP error statuses resolve normally. Denied,
 late or malformed responses reject with a network error. See
 td-js-web/DESIGN.md, "Asynchronous Fetch", for the JS surface.
 

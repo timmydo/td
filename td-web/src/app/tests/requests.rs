@@ -79,14 +79,15 @@ fn only_same_origin_public_https_get() {
           const failed=p=>p.then(()=>0,e=>e instanceof TypeError?1:0);
           Promise.all([failed(fetch('https://example.org:444/api')),
              failed(fetch('http://example.org/api')),
-             failed(fetch('api',{method:'POST',body:'no'})),
+             failed(fetch('api',{method:'POST',body:'no'})).then(a=>
+                failed(fetch('api',{method:'POST',body:new Blob(['no'])})).then(b=>a+b)),
              failed(fetch('api'))]).then(a=>x.textContent=a.join(''));
           </script>"#,
             )
             .redirect(API, OTHER)
             .page(OTHER, "text/plain", "no"),
     );
-    wait(&mut app, "1111");
+    wait(&mut app, "1121");
     assert_eq!(
         table.sent(),
         [(DOC.into(), "".into()), (API.into(), "".into())]
@@ -145,7 +146,7 @@ fn http_has_no_queue() {
 }
 
 #[test]
-fn blocked_redirect_invalid_utf8_and_ambiguous_location() {
+fn blocked_redirect_binary_reply_and_ambiguous_location() {
     let table = Arc::new(
         site()
             .page(
@@ -153,12 +154,17 @@ fn blocked_redirect_invalid_utf8_and_ambiguous_location() {
                 "text/html",
                 r#"<p id=x>before</p><script>
         const failed=p=>p.then(()=>0,e=>e instanceof TypeError?1:0);
-        Promise.all([failed(fetch('api')),failed(fetch('/text')),failed(fetch('/ambiguous'))])
+        const bytes=fetch('/text').then(async r=>{
+            const raw=await r.clone().bytes(), blob=await r.clone().blob();
+            if(raw.join()!=='239,187,191,255' || blob.size!==4 || await r.text()!=='\ufffd') return 0;
+            return 2;
+        });
+        Promise.all([failed(fetch('api')),bytes,failed(fetch('/ambiguous'))])
             .then(a=>document.getElementById('x').textContent=a.join(''));
         </script>"#,
             )
             .redirect(API, ALT)
-            .reply("https://example.org/text", 200, &[], b"\xff")
+            .reply("https://example.org/text", 200, &[], b"\xef\xbb\xbf\xff")
             .reply(
                 "https://example.org/ambiguous",
                 302,
@@ -171,7 +177,7 @@ fn blocked_redirect_invalid_utf8_and_ambiguous_location() {
     app.script = true;
     app.open(DOC);
     settle(&mut app);
-    wait(&mut app, "111");
+    wait(&mut app, "121");
     assert_eq!(app.current.tally.as_ref().unwrap().count(), 1);
     assert_eq!(table.sent().len(), 4);
 }

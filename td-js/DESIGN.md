@@ -1459,7 +1459,11 @@ A host may retain a completed task's plain function or arrow as a
 `Callback` and invoke it as a new task. It is rooted on its own heap
 until release. Callbacks enter the same interpreter, fuel, suspension,
 termination and promise job machinery as scripts. The host passes
-numbers and strings directly, without building source. Only trusted
+numbers, strings and byte sequences directly, without building source.
+`Argument::Bytes` copies a borrowed slice into a fresh fixed
+ArrayBuffer before the callback starts. The engine charges the
+copy and checks cancellation in chunks. Going past the ArrayBuffer
+capacity bound is a host contract fault. Only trusted
 setup code receives the optional native function that calls
 `Host::binding`. No global name publishes it. The binding reads
 numbers, UTF-16 text and fixed buffer sources without calling script,

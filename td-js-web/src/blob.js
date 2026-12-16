@@ -93,15 +93,20 @@
         const lo=floor(n), i=n-lo===0.5 && lo%2===0?lo:round(n);
         return i<0?max(size+i,0):min(i,size);
     }
+    function wrap(bytes,size,type) {
+        const result=create(Blob.prototype);
+        apply(put,state,[result,{bytes,size,type,name:undefined,time:undefined}]);
+        return result;
+    }
+    function readBytes(bytes,mode) {
+        if(mode==="text") return native("blob","text",bytes);
+        const size=native("blob","size",bytes);
+        if(mode==="blob") return wrap(bytes,size,"");
+        const copy=native("blob","copy",bytes,0,size);
+        return mode==="bytes"?new Bytes(copy):copy;
+    }
     function read(object,mode) {
-        return new make(resolve=>{
-            const s=data(object);
-            if(mode==="text") resolve(native("blob","text",s.bytes));
-            else {
-                const copy=native("blob","copy",s.bytes,0,s.size);
-                resolve(mode==="bytes"?new Bytes(copy):copy);
-            }
-        });
+        return new make(resolve=>resolve(readBytes(data(object).bytes,mode)));
     }
     class Blob {
         constructor(parts=undefined,options=undefined){init(this,parts,options,false);}
@@ -111,9 +116,7 @@
             const s=data(this), a=relative(start,s.size);
             const b=end===undefined?s.size:relative(end,s.size);
             const type=mime(contentType), size=max(b-a,0);
-            const bytes=native("blob","copy",s.bytes,a,size), result=create(Blob.prototype);
-            apply(put,state,[result,{bytes,size,type,name:undefined,time:undefined}]);
-            return result;
+            return wrap(native("blob","copy",s.bytes,a,size),size,type);
         }
         text(){return read(this,"text");}
         arrayBuffer(){return read(this,"buffer");}
@@ -137,4 +140,6 @@
         define(proto,Symbol.toStringTag,{value:type.name,configurable:true});
         define(globalThis,type.name,{value:type,writable:true,configurable:true});
     }
+    // Only the trusted Fetch installer receives the private operations.
+    return {readBytes,lookup(value){return apply(get,state,[value]);}};
 })

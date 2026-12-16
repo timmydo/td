@@ -13,6 +13,8 @@ pub struct Callback(Rooted);
 pub enum Argument<'a> {
     Number(f64),
     Text(&'a str),
+    /// Copy into a fresh fixed ArrayBuffer before the callback starts.
+    Bytes(&'a [u8]),
     /// Grants access to Host::binding. Pass only to trusted setup code.
     Binding,
 }
@@ -50,6 +52,11 @@ pub struct Binding<'a> {
     heap: &'a mut Heap,
     args: &'a Args,
     work: u32,
+}
+
+fn byte_storage(heap: &mut Heap, size: usize) -> Result<td_alloc::BudgetVec<u8>, Termination> {
+    heap.safepoint()?;
+    heap.retry(|heap| Ok(td_alloc::BudgetVec::with_capacity(heap.budget(), size)?))
 }
 
 impl Binding<'_> {
@@ -109,10 +116,7 @@ impl Binding<'_> {
         if size > crate::heap::binary::MAX_BUFFER {
             return Err(BindingError::Range("Invalid buffer length"));
         }
-        self.heap.safepoint()?;
-        Ok(self
-            .heap
-            .retry(|heap| Ok(td_alloc::BudgetVec::with_capacity(heap.budget(), size)?))?)
+        Ok(byte_storage(self.heap, size)?)
     }
 
     /// Allocate UTF-8 scratch for Reply::Text, retrying after collection.
@@ -214,6 +218,20 @@ impl Engine {
         Ok(self.heap.alloc_str(text)?.into())
     }
 
+    fn host_buffer(&mut self, bytes: td_alloc::BudgetVec<u8>) -> X<Value> {
+        use crate::heap::binary::{Buffer, MAX_BUFFER};
+        if !bytes.budget().ptr_eq(self.heap.budget()) || bytes.capacity() > MAX_BUFFER {
+            return Err(Termination::Fault(Fault::Bound).into());
+        }
+        let proto = self.intr_obj(super::I::ArrayBufferProto)?;
+        let class = Class::ArrayBuffer(Buffer {
+            bytes: Some(bytes),
+            max: None,
+            immutable: false,
+        });
+        Ok(self.heap.alloc_class(Some(proto), class)?.into())
+    }
+
     pub(super) fn binding(&mut self, host: &mut dyn Host, a: &Args) -> X<Value> {
         self.check_host(host)?;
         let mut call = Binding {
@@ -233,18 +251,8 @@ impl Engine {
                 self.host_text(text)
             }
             Ok(Reply::ArrayBuffer(bytes)) => {
-                use crate::heap::binary::{Buffer, MAX_BUFFER};
-                if !bytes.budget().ptr_eq(self.heap.budget()) || bytes.capacity() > MAX_BUFFER {
-                    return Err(Termination::Fault(Fault::Bound).into());
-                }
-                work = work.saturating_add(bytes.len() as u32);
-                let proto = self.intr_obj(super::I::ArrayBufferProto)?;
-                let class = Class::ArrayBuffer(Buffer {
-                    bytes: Some(bytes),
-                    max: None,
-                    immutable: false,
-                });
-                Ok(self.heap.alloc_class(Some(proto), class)?.into())
+                work = work.saturating_add(u32::try_from(bytes.len()).unwrap_or(u32::MAX));
+                self.host_buffer(bytes)
             }
             Ok(Reply::Utf16(units)) => {
                 work = work.saturating_add(u32::try_from(units.len()).unwrap_or(u32::MAX));
@@ -348,6 +356,19 @@ impl Engine {
             let v = match *arg {
                 Argument::Number(n) => Value::number(n),
                 Argument::Binding => self.new_native(Native::HostBinding)?.into(),
+                Argument::Bytes(input) => {
+                    if input.len() > crate::heap::binary::MAX_BUFFER {
+                        return Err(Termination::Fault(Fault::Bound).into());
+                    }
+                    let mut bytes = byte_storage(&mut self.heap, input.len())?;
+                    for part in input.chunks(super::CHECK_EVERY as usize) {
+                        self.charge(host, part.len() as u32)?;
+                        bytes
+                            .try_extend_from_slice(part)
+                            .map_err(Termination::from)?;
+                    }
+                    self.host_buffer(bytes)?
+                }
                 Argument::Text(s) => {
                     self.charge(host, u32::try_from(s.len()).unwrap_or(u32::MAX))?;
                     self.host_text(s)?

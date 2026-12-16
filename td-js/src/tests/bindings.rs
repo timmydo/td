@@ -387,3 +387,71 @@ fn buffer_reply_rejects_unused_excess_capacity() {
     );
     e.release_callback(cb).unwrap();
 }
+
+#[test]
+fn byte_callback_arguments_copy_sync_and_survive_suspension() {
+    let (_, mut e) = engine(Opts {
+        stress: true,
+        verify: true,
+        ..Opts::default()
+    });
+    let mut page = Page::default();
+    assert_eq!(
+        e.run_script(&mut page,br#"((b,n)=>{
+            if(!(b instanceof ArrayBuffer) || b.resizable || b.immutable || b.byteLength!==n) throw 1;
+            const a=new Uint8Array(b);
+            if(a[0]!==255 || a[n-1]!==1) throw 2;
+            a[0]=2;
+        })"#,u64::MAX),
+        Ok(Outcome::Normal)
+    );
+    let cb = e.retain_callback().unwrap().unwrap();
+    let mut bytes = [255; 8193];
+    *bytes.last_mut().unwrap() = 1;
+    let result = e
+        .run_callback(
+            &mut page,
+            &cb,
+            &[
+                Argument::Bytes(&bytes),
+                Argument::Number(bytes.len() as f64),
+            ],
+            1,
+        )
+        .unwrap();
+    assert_eq!(result, Outcome::Suspended);
+    bytes.fill(0);
+    assert_eq!(complete(&mut e, &mut page, result), Outcome::Normal);
+    e.release_callback(cb).unwrap();
+}
+
+#[test]
+fn byte_argument_deadline_releases_the_partial_copy_and_excess_input_faults() {
+    let (budget, mut e) = engine(Opts::default());
+    let mut host = super::run::TestHost::default();
+    assert_eq!(
+        e.run_script(&mut host, b"b=>print(b.byteLength)", u64::MAX),
+        Ok(Outcome::Normal)
+    );
+    let cb = e.retain_callback().unwrap().unwrap();
+    let input = [0; 8193];
+    host.deadline = Some(host.clock + 3);
+    assert_eq!(
+        e.run_callback(&mut host, &cb, &[Argument::Bytes(&input)], u64::MAX),
+        Err(Termination::Deadline)
+    );
+    assert!(host.out.is_empty());
+    host.deadline = None;
+    assert_eq!(
+        e.run_callback(&mut host, &cb, &[Argument::Bytes(&input)], u64::MAX),
+        Ok(Outcome::Normal)
+    );
+    assert_eq!(host.out, "8193\n");
+    let large =
+        td_alloc::BudgetVec::filled(&budget, crate::heap::binary::MAX_BUFFER + 1, 0u8).unwrap();
+    assert_eq!(
+        e.run_callback(&mut host, &cb, &[Argument::Bytes(&large)], u64::MAX),
+        Err(Termination::Fault(Fault::Bound))
+    );
+    e.release_callback(cb).unwrap();
+}

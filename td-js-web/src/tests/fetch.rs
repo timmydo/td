@@ -50,7 +50,7 @@ fn promise_completes_after_delivery() {
             FetchReply::Response {
                 url: "https://t.example/data",
                 status: 200,
-                body: r#"{"key":"B"}"#,
+                body: b"\xef\xbb\xbf{\"key\":\"B\"}",
                 redirected: false
             }
         )
@@ -68,7 +68,7 @@ fn response(status: u16, body: &str) -> FetchReply<'_> {
     FetchReply::Response {
         url: "https://t.example/",
         status,
-        body,
+        body: body.as_bytes(),
         redirected: false,
     }
 }
@@ -98,7 +98,9 @@ fn explicit_queue_and_policy_inputs() {
     let second = s.take_fetch().unwrap();
     assert_eq!(first.reference.as_str(), "submit");
     assert_eq!(first.method, FetchMethod::Post);
-    assert_eq!(first.body.as_deref(), Some("x\u{fffd}"));
+    let text = first.body.as_ref().unwrap();
+    assert_eq!(text.as_bytes(), "x\u{fffd}".as_bytes());
+    assert_eq!(text.content_type(), Some("text/plain;charset=UTF-8"));
     assert_eq!(first.credentials, FetchCredentials::Omit);
     assert!(first.same_origin_only && first.reject_redirects);
     assert_eq!(second.credentials, FetchCredentials::SameOrigin);
@@ -114,7 +116,7 @@ fn explicit_queue_and_policy_inputs() {
             FetchReply::Response {
                 url: "https://t.example/new",
                 status: 200,
-                body: "withheld",
+                body: b"withheld",
                 redirected: true
             }
         )
@@ -233,8 +235,11 @@ fn budget_refusal_and_combined_body_cap() {
     let mut h = Clock::default();
     let mut small = Session::load_with_fetch(
         r#"<p id=x>.</p><script>
-        fetch("/post",{method:"POST",body:"x".repeat(8192)})
-            .catch(e=>document.getElementById('x').textContent+=e.name);
+        const input=new Uint8Array(8192);
+        for(const body of ['x'.repeat(8192), input, new Blob([input])]){
+            fetch("/post",{method:"POST",body})
+                .catch(e=>document.getElementById('x').textContent+=e.name);
+        }
     </script>"#,
         &Budget::new(16 << 20).unwrap(),
         EngineOptions {
@@ -249,7 +254,7 @@ fn budget_refusal_and_combined_body_cap() {
     .unwrap()
     .unwrap();
     assert!(small.take_fetch().is_none());
-    assert_timer_text(&mut small, ".TypeError");
+    assert_timer_text(&mut small, ".TypeErrorTypeErrorTypeError");
     let mut s = session(
         r#"<p id=x>.</p><script>
         fetch("/post",{method:"POST",body:"x".repeat(1<<20)})
@@ -257,7 +262,7 @@ fn budget_refusal_and_combined_body_cap() {
     </script>"#,
     );
     let req = s.take_fetch().unwrap();
-    assert_eq!(req.body.as_deref().unwrap().len(), 1 << 20);
+    assert_eq!(req.body.as_ref().unwrap().as_bytes().len(), 1 << 20);
     let body =
         td_alloc::BudgetVec::filled(&Budget::new(4 << 20).unwrap(), (3 << 20) + 1, b'z').unwrap();
     assert!(s
@@ -366,4 +371,178 @@ fn cancellation_between_fetch_and_edit_retires_ticket() {
         Err(Termination::Cancelled)
     );
     assert!(req.ticket.cancelled());
+}
+
+#[test]
+fn binary_reads_are_independent_and_never_lend_the_reply() {
+    let mut s = session(
+        r#"<p id=x>.</p><script>
+        const n=document.getElementById('x');
+        fetch('/bytes').then(async r=>{
+            const a=r.clone(), b=r.clone(), c=r.clone(), d=r.clone();
+            const buf=await r.arrayBuffer();
+            if(!(buf instanceof ArrayBuffer) || !r.bodyUsed || a.bodyUsed) throw 1;
+            const expected='239,187,191,0,255,65';
+            if(new Uint8Array(buf).join()!==expected) throw 2;
+            new Uint8Array(buf).fill(0);
+            const bytes=await a.bytes();
+            if(!(bytes instanceof Uint8Array) || bytes.join()!==expected) throw 3;
+            bytes.fill(42);
+            const blob=await b.blob();
+            if(!(blob instanceof Blob) || blob.type!=='' || blob.size!==6 ||
+               (await blob.bytes()).join()!==expected) throw 4;
+            if(await c.text()!=='\0�A' || await blob.text()!=='\0�A') throw 5;
+            try{await d.json();throw 6}catch(e){if(!(e instanceof SyntaxError)) throw e}
+            for(const resp of [r,a,b,c,d]){
+                if(!resp.bodyUsed) throw 7;
+                try{await resp.bytes();throw 8}catch(e){if(!(e instanceof TypeError))throw e}
+                try{resp.clone();throw 9}catch(e){if(!(e instanceof TypeError))throw e}
+            }
+            n.textContent='ok';
+        }).catch(()=>n.textContent='failed');
+        </script>"#,
+    );
+    let req = s.take_fetch().unwrap();
+    assert!(s
+        .deliver_reply(
+            &mut Clock::default(),
+            &req.ticket,
+            FetchReply::Response {
+                status: 200,
+                url: "https://t.example/bytes",
+                redirected: false,
+                body: b"\xef\xbb\xbf\x00\xffA"
+            }
+        )
+        .unwrap());
+    assert_timer_text(&mut s, "ok");
+}
+
+#[test]
+fn null_and_zero_length_bodies_have_distinct_consumption_rules() {
+    let mut s = session(
+        r#"<p id=x>.</p><script>
+        const n=document.getElementById('x');
+        fetch('/empty').then(async r=>{
+            if((await r.blob()).size || (await r.bytes()).length ||
+               (await r.arrayBuffer()).byteLength || await r.text()!=='' || r.bodyUsed) throw 1;
+            n.textContent+='null';
+        });
+        fetch('/zero').then(async r=>{
+            if((await r.blob()).size!==0 || !r.bodyUsed) throw 2;
+            n.textContent+='zero';
+        });
+        </script>"#,
+    );
+    for (status, text) in [(204, "ignored"), (200, "")] {
+        let req = s.take_fetch().unwrap();
+        assert!(s
+            .deliver_reply(&mut Clock::default(), &req.ticket, response(status, text))
+            .unwrap());
+    }
+    assert_timer_text(&mut s, ".nullzero");
+}
+
+#[test]
+fn buffer_and_blob_uploads_snapshot_visible_bytes_and_metadata() {
+    let mut s = session(
+        r#"<script>
+        const bytes=new Uint8Array([0,128,255,65,0]);
+        const file=new File([bytes.subarray(1,4)],'name',{type:'Text/PLAIN'});
+        const trap=()=>{throw 1};
+        Object.defineProperty(file,'type',{get:trap});
+        Object.defineProperty(file,'size',{get:trap});
+        Blob.prototype.arrayBuffer=WeakMap.prototype.get=Uint8Array.prototype.slice=trap;
+        fetch('/a',{method:'POST',body:file});
+        const view=new DataView(bytes.buffer,2,2);
+        Object.defineProperty(view,'byteLength',{get:trap});
+        fetch('/b',{method:'PUT',body:view});
+        fetch('/c',{method:'DELETE',body:bytes.subarray(1,2)});
+        fetch('/d',{method:'PATCH',body:bytes.buffer});
+        bytes.fill(0);
+        bytes.buffer.transfer();
+        </script>"#,
+    );
+    for (bytes, mime) in [
+        (&[128, 255, 65][..], Some("text/plain")),
+        (&[255, 65][..], None),
+        (&[128][..], None),
+        (&[0, 128, 255, 65, 0][..], None),
+    ] {
+        let req = s.take_fetch().unwrap();
+        let body = req.body.as_ref().unwrap();
+        assert_eq!(body.as_bytes(), bytes);
+        assert_eq!(body.content_type(), mime);
+    }
+}
+
+#[test]
+fn invalid_binary_bodies_and_combined_reply_bound() {
+    let mut s = session(
+        r#"<p id=x>.</p><script>
+        const n=document.getElementById('x');
+        function failed(e){if(e instanceof TypeError)n.textContent+='x'}
+        const big=new Uint8Array((1<<20)+1);
+        fetch('/a',{method:'POST',body:big}).catch(failed);
+        fetch('/b',{method:'POST',body:new Blob([big])}).catch(failed);
+        fetch('/c',{method:'POST',body:new ArrayBuffer(0,{maxByteLength:1})}).catch(failed);
+        fetch('/d',{method:'HEAD',body:new Blob()}).catch(failed);
+        fetch('/e',{method:'POST',body:new Proxy(big,{})}).catch(failed);
+        fetch('/f',{method:'POST',body:new Blob([],{type:'a'.repeat(2049)})}).catch(failed);
+        fetch('/ok',{method:'POST',body:new Blob([big.subarray(1)])}).catch(failed);
+        </script>"#,
+    );
+    assert_timer_text(&mut s, ".xxxxxx");
+    let req = s.take_fetch().unwrap();
+    assert_eq!(req.reference.as_str(), "/ok");
+    assert_eq!(req.body.as_ref().unwrap().as_bytes().len(), 1 << 20);
+    let bytes =
+        td_alloc::BudgetVec::filled(&Budget::new(4 << 20).unwrap(), (3 << 20) + 1, 255).unwrap();
+    assert!(s
+        .deliver_reply(
+            &mut Clock::default(),
+            &req.ticket,
+            FetchReply::Response {
+                status: 200,
+                url: "https://t.example/upload",
+                redirected: false,
+                body: &bytes
+            }
+        )
+        .unwrap());
+    assert_timer_text(&mut s, ".xxxxxxx");
+}
+
+#[test]
+fn validate_binary_body_before_reporting_abort() {
+    let mut s = session(
+        r#"<p id=x>.</p><script>
+        const n=document.getElementById('x'), control=new AbortController();
+        control.abort('stopped');
+        const big=new Uint8Array((1<<20)+1);
+        for(const body of [{}, new Proxy(big,{}), new ArrayBuffer(0,{maxByteLength:1}),
+                big, new Blob([big]), big.subarray(1)]) {
+            fetch('/x',{method:'POST',body,signal:control.signal})
+                .catch(e=>n.textContent+=e instanceof TypeError?'x':e);
+        }
+        </script>"#,
+    );
+    assert!(s.take_fetch().is_none());
+    assert_timer_text(&mut s, ".xxxxxstopped");
+}
+
+#[test]
+fn upload_snapshots_follow_argument_getters_and_ignore_detached_bytes() {
+    let mut s = session(
+        r#"<script>
+        const body=new Uint8Array([1,2]);
+        fetch('/a',{method:'POST',body,get signal(){body.buffer.transfer()}});
+        fetch('/b',{method:'POST',body});
+        fetch('/c',{method:'POST',body:body.buffer});
+        </script>"#,
+    );
+    for _ in 0..3 {
+        let req = s.take_fetch().unwrap();
+        assert!(req.body.unwrap().as_bytes().is_empty());
+    }
 }

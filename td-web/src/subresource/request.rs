@@ -50,7 +50,7 @@ enum Response {
 struct Fetched {
     url: BudgetString,
     status: u16,
-    body: BudgetString,
+    body: td_alloc::Buffer<u8>,
     redirected: bool,
 }
 
@@ -145,11 +145,10 @@ impl Exchange {
         if self.gone() || loaded.reply.body.len() as u64 > MAX_BODY {
             return None;
         }
-        let text = std::str::from_utf8(&loaded.reply.body).ok()?;
         Some(Response::Fetch(Fetched {
             url: blocking::page_text(&loaded.url, budget).ok()?,
             status: loaded.reply.status,
-            body: BudgetString::copy(budget, text.strip_prefix('\u{feff}').unwrap_or(text)).ok()?,
+            body: td_alloc::Buffer::copy(budget, &loaded.reply.body).ok()?,
             redirected,
         }))
     }
@@ -326,7 +325,7 @@ impl Request {
             Some(Some(Response::Fetch(r))) if !stopped => FetchReply::Response {
                 url: r.url.as_str(),
                 status: r.status,
-                body: r.body.as_str(),
+                body: &r.body,
                 redirected: r.redirected,
             },
             _ => FetchReply::NetworkError,
