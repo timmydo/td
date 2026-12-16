@@ -2043,8 +2043,9 @@ bounded by `MAX_TREE_BYTES` plus metadata holds the sequence of
 immutable snapshots. A task borrows the displayed document through
 a shared handle. A new snapshot reuses unchanged node blocks from
 that document on the same budget, without retaining the previous
-snapshot. Each version has its own tree tables and public control
-values. The host uses UTC, millisecond clocks and separate keyed
+snapshot. A changed document gets new tree tables and projected
+controls. Paint-only refreshes can share the immutable tables.
+The host uses UTC, millisecond clocks and separate keyed
 hashes for engine keys and random words. It disables compilation of
 strings and printing. The window grants storage and cookies (§6)
 alongside DOM and events. There is no direct script access to
@@ -2152,6 +2153,23 @@ The ignored release test `measure_canvas_refit` pairs identical
 the order of a forced full update and a refresh over 20 pairs,
 checking geometry reuse and pixels. It times the click through
 publication, excluding navigation and compositor paint.
+
+A task that only changes live text, search or checkbox values
+can publish through `pipeline::control_page`. It requires the
+same clean baseline, matching author layout and fixed inputs as
+for canvas updates. It also requires the absence of canvases.
+Only the control write count may change. The worker reads each
+public input again by full node identity. The display values live
+apart from the markup used for selectors, intrinsic sizes and
+layout. They share the document, tree tables, cascade and geometry.
+A refusal falls back to a full snapshot. Cancellation and the
+final version check apply before publication.
+
+The ignored release test `measure_control_refresh` alternates 20
+pairs of clicks changing a text field and checkbox with and
+without reuse, on pages of 32 and 1024 rows. As with canvas it
+times through publication. Separate tests compare rendered pixels
+with a full snapshot, including after resize.
 
 `getComputedStyle` reads that same private layout. The host lends
 the first box's computed declaration when td-page retains one.

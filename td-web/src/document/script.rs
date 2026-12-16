@@ -186,6 +186,14 @@ fn snapshot(
     )
 }
 
+fn public(control: td_js_web::Control<'_>) -> td_page::controls::Public<'_> {
+    use td_page::controls::Public;
+    match control {
+        td_js_web::Control::Text(t) => Public::Text(t),
+        td_js_web::Control::Checkbox(b) => Public::Checkbox(b),
+    }
+}
+
 fn project<'a>(
     document: Document,
     page: &Budget,
@@ -193,14 +201,8 @@ fn project<'a>(
     mut control: impl FnMut(NodeId) -> Option<td_js_web::Control<'a>>,
     surface: impl FnMut(NodeId) -> Option<td_page::canvas::Canvas<'a>>,
 ) -> Option<BudgetShared<Tree>> {
-    use td_page::controls::Public;
-    let tree = Tree::from_snapshot_with_controls(document, page, |id| {
-        control(id).map(|v| match v {
-            td_js_web::Control::Text(t) => Public::Text(t),
-            td_js_web::Control::Checkbox(b) => Public::Checkbox(b),
-        })
-    })
-    .ok()?;
+    let tree =
+        Tree::from_snapshot_with_controls(document, page, |id| control(id).map(public)).ok()?;
     let tree = tree
         .with_canvases(page, previous, crate::pictures::FIT_WORK, surface)
         .ok()?;
@@ -210,7 +212,7 @@ fn project<'a>(
 pub struct Script {
     pub site: Option<crate::sites::Document>,
     #[cfg(test)]
-    pub canvas_work: Option<u64>,
+    pub refit_work: Option<u64>,
     pub activity: BudgetShared<Activity>,
     // A stopped document keeps its restrictions, even after giving up
     // the engine. Its snapshots can no longer be used to post a task.
@@ -349,7 +351,7 @@ pub(super) fn start(
         Script {
             site,
             #[cfg(test)]
-            canvas_work: Some(crate::pictures::FIT_WORK),
+            refit_work: Some(crate::pictures::FIT_WORK),
             activity,
             sockets,
             socket_last: false,
@@ -492,12 +494,12 @@ impl Script {
         fonts: Option<&BudgetShared<td_page::faces::PageFonts>>,
     ) -> Option<(BudgetShared<td_page::page::Laid>, u64)> {
         #[cfg(test)]
-        let work = self.canvas_work?;
+        let work = self.refit_work?;
         #[cfg(not(test))]
         let work = crate::pictures::FIT_WORK;
         let old = page.laid.as_ref()?;
         if page.rung != pipeline::Rung::Own
-            || !old.can_refit_canvases()
+            || !(old.can_refit_canvases() || old.can_refresh_controls())
             || old.want != want
             || !std::ptr::eq(old.tree(), page.tree.as_ref())
             || !old.budget().ptr_eq(&page.budget)
@@ -743,21 +745,27 @@ impl Task {
         let candidate = measured.or_else(|| {
             let (old, work) = self.refit.as_ref()?;
             let version = session.layout_version()?;
-            if !version.only_canvas_changed(clean?) {
+            let clean = clean?;
+            let controls = version.only_controls_changed(clean) && old.can_refresh_controls();
+            if !(controls || version.only_canvas_changed(clean) && old.can_refit_canvases()) {
                 return None;
             }
-            let page = pipeline::canvas_page(
-                old,
-                Some(self.markup.try_clone().ok()?),
-                self.sheets
-                    .as_ref()
-                    .map(BudgetShared::try_clone)
-                    .transpose()
-                    .ok()?,
-                stopped,
-                *work,
-                |id| surface(session, id),
-            )
+            let markup = Some(self.markup.try_clone().ok()?);
+            let sheets = self
+                .sheets
+                .as_ref()
+                .map(BudgetShared::try_clone)
+                .transpose()
+                .ok()?;
+            let page = if controls {
+                pipeline::control_page(old, markup, sheets, stopped, |id| {
+                    session.control(id).map(public)
+                })
+            } else {
+                pipeline::canvas_page(old, markup, sheets, stopped, *work, |id| {
+                    surface(session, id)
+                })
+            }
             .ok()?;
             Some((version, page))
         });

@@ -489,7 +489,7 @@ pub struct Laid {
     made: BudgetVec<backdrop::Made>,
 }
 
-/// Immutable layout and indices shared between canvas frames.
+/// Immutable layout and indices shared across paint-only updates.
 pub struct Geometry {
     pub layout: Layout,
     pub want: Want,
@@ -1217,16 +1217,35 @@ fn ancestry(
 }
 
 impl Laid {
-    /// Restrict a pixel refresh to author layouts with no ordinary
-    /// picture candidates or host-supplied picture set.
-    pub fn can_refit_canvases(&self) -> bool {
+    /// Restrict refreshes to author layouts with no ordinary picture
+    /// candidates or host-supplied picture set.
+    fn can_refresh(&self) -> bool {
         self.tree().scripting
             && self.styled.own
             && self.want.styles
-            && self.tree().canvases.is_some()
             && self.tree().pictures().is_empty()
             && !self.other_pictures
             && self.want.pictures == 0
+    }
+
+    pub fn can_refit_canvases(&self) -> bool {
+        self.can_refresh() && self.tree().canvases.is_some()
+    }
+
+    pub fn can_refresh_controls(&self) -> bool {
+        self.can_refresh() && self.tree().canvases.is_none() && self.tree().has_public_inputs()
+    }
+
+    pub(crate) fn refresh_controls<'a>(
+        &self,
+        page: &Budget,
+        read: impl FnMut(NodeId) -> Option<crate::controls::Public<'a>>,
+    ) -> Result<Self, Error> {
+        if !self.can_refresh_controls() {
+            return Err(Error::Invalid);
+        }
+        let tree = self.tree().refresh_controls(page, read)?;
+        self.with_geometry(page, tree, BudgetVec::new(page)?)
     }
 
     /// Only the bitmap set changes. Keep all fits within this frame's
@@ -1251,6 +1270,15 @@ impl Laid {
         if !short.is_empty() {
             return Err(Error::Limit("canvas fit"));
         }
+        self.with_geometry(page, tree, fits)
+    }
+
+    fn with_geometry(
+        &self,
+        page: &Budget,
+        tree: Tree,
+        fits: BudgetVec<Fit>,
+    ) -> Result<Self, Error> {
         let styled = Styled {
             tree: BudgetShared::new(page, tree)?,
             cascade: self.styled.cascade.try_clone()?,
@@ -1273,7 +1301,7 @@ impl Laid {
                 .map(BudgetShared::try_clone)
                 .transpose()?,
             fits,
-            short,
+            short: BudgetVec::new(page)?,
             tiles: BudgetVec::new(page)?,
             made: BudgetVec::new(page)?,
         })

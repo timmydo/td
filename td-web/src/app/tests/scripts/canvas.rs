@@ -174,12 +174,12 @@ fn a_refused_fit_publishes_the_full_snapshot_then_resumes_refitting() {
         })</script>"#,
     );
     let before = app.current.laid().unwrap().try_clone().unwrap();
-    app.current.doc.script.as_mut().unwrap().canvas_work = Some(0);
+    app.current.doc.script.as_mut().unwrap().refit_work = Some(0);
     dispatch(&mut app);
     let next = app.current.laid().unwrap().try_clone().unwrap();
     assert!(!std::ptr::eq(&before.layout, &next.layout));
     assert_eq!(at(drawn(&app).0, 0, 0), [0, 0, 255, 255]);
-    app.current.doc.script.as_mut().unwrap().canvas_work = Some(crate::pictures::FIT_WORK);
+    app.current.doc.script.as_mut().unwrap().refit_work = Some(crate::pictures::FIT_WORK);
     dispatch(&mut app);
     assert!(std::ptr::eq(&next.layout, &laid(&app).layout));
     assert_eq!(at(drawn(&app).0, 0, 0), [255, 0, 0, 255]);
@@ -270,7 +270,7 @@ fn measure_canvas_refit() {
                 let (mut app, _) = visit(true, 200, HTML, &html);
                 let old = app.current.laid().unwrap().try_clone().unwrap();
                 if order == 0 {
-                    app.current.doc.script.as_mut().unwrap().canvas_work = None;
+                    app.current.doc.script.as_mut().unwrap().refit_work = None;
                 }
                 let click = point(&app, 0, 1);
                 let before = Instant::now();

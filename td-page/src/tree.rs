@@ -38,6 +38,7 @@ pub struct Tree {
     document: BudgetShared<Document>,
     pub(crate) scripting: bool,
     tables: BudgetShared<Tables>,
+    public: Option<BudgetShared<Inputs>>,
     pub(crate) canvases: Option<BudgetShared<crate::canvas::Surfaces>>,
 }
 
@@ -65,9 +66,11 @@ struct Tables {
     /// The form controls with a `form` attribute, in tree order, each
     /// with the form it names (`Tree::named_owner`).
     named: BudgetVec<Named>,
-    /// Live input values for painting and editing, sorted by rank.
-    public: BudgetVec<(u32, Display)>,
 }
+
+/// The sparse display values in tree order. Keep full identities to
+/// refresh them from the same live document without walking it again.
+type Inputs = BudgetVec<(u32, NodeId, Display)>;
 
 enum Display {
     Text(BudgetString),
@@ -559,7 +562,7 @@ impl Tree {
                 match name {
                     "input" if scripting => {
                         if let Some(value) = Display::copy(element, page, || values(id))? {
-                            public.try_push((order.saturating_sub(1), value))?;
+                            public.try_push((order.saturating_sub(1), id, value))?;
                         }
                     }
                     "a" | "area" if href.is_some() => own = Some(id),
@@ -632,12 +635,16 @@ impl Tree {
             base,
             title: text,
             named,
-            public,
         };
         Ok(Self {
             document,
             scripting,
             tables: BudgetShared::new(page, tables)?,
+            public: if public.is_empty() {
+                None
+            } else {
+                Some(BudgetShared::new(page, public)?)
+            },
             canvases: None,
         })
     }
@@ -647,19 +654,52 @@ impl Tree {
             document: self.shared()?,
             scripting: self.scripting,
             tables: self.tables.try_clone()?,
+            public: self
+                .public
+                .as_ref()
+                .map(BudgetShared::try_clone)
+                .transpose()?,
             canvases: None,
+        })
+    }
+
+    pub(crate) fn has_public_inputs(&self) -> bool {
+        self.public.is_some()
+    }
+
+    /// Only values changed. A missing or differently typed projection
+    /// refuses this update so the caller can take a complete snapshot.
+    pub(crate) fn refresh_controls<'a>(
+        &self,
+        page: &Budget,
+        mut read: impl FnMut(NodeId) -> Option<Public<'a>>,
+    ) -> Result<Self, BudgetError> {
+        let old = self.public.as_deref().ok_or(BudgetError::Limit)?;
+        let mut public = td_alloc::BudgetVec::with_capacity(page, old.len())?;
+        for &(rank, id, _) in old.iter() {
+            let element = html_element(self.document(), id).ok_or(BudgetError::Limit)?;
+            let value = Display::copy(element, page, || read(id))?.ok_or(BudgetError::Limit)?;
+            public.try_push((rank, id, value))?;
+        }
+        Ok(Self {
+            document: self.shared()?,
+            scripting: self.scripting,
+            tables: self.tables.try_clone()?,
+            public: Some(BudgetShared::new(page, public)?),
+            canvases: self
+                .canvases
+                .as_ref()
+                .map(BudgetShared::try_clone)
+                .transpose()?,
         })
     }
 
     /// The projected input value, if supplied for this connected node.
     pub fn public(&self, id: NodeId) -> Option<Public<'_>> {
         let rank = self.rank(id);
-        let at = self
-            .tables
-            .public
-            .binary_search_by_key(&rank, |(r, _)| *r)
-            .ok()?;
-        Some(match &self.tables.public.get(at)?.1 {
+        let inputs = self.public.as_ref()?;
+        let at = inputs.binary_search_by_key(&rank, |(r, _, _)| *r).ok()?;
+        Some(match &inputs.get(at)?.2 {
             Display::Text(s) => Public::Text(s.as_str()),
             Display::Checkbox(b) => Public::Checkbox(*b),
         })
@@ -1311,7 +1351,7 @@ pub(crate) mod tests {
             });
             let done = match result {
                 Ok(tree) => {
-                    assert_eq!(tree.tables.public.len(), 3);
+                    assert_eq!(tree.public.as_ref().unwrap().len(), 3);
                     drop(tree);
                     true
                 }

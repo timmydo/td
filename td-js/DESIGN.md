@@ -1824,9 +1824,12 @@ synchronously. A task can publish its final measurement when the
 tree, controls, canvas and renderer inputs still match. A canvas-only
 update can fit new pixels to the displayed layout when the published
 version and host inputs match and there are no other pictures or
-picture candidates. Other visible changes still run a full style and
-layout pass. Incremental subtree layout and production site isolation
-remain ahead.
+picture candidates. With unchanged markup and renderer inputs and
+no canvases or other pictures, public input edits can reuse the
+published cascade and geometry. The renderer refreshes just the
+projected controls. Other visible changes still run a full style
+and layout pass. Incremental subtree layout and production site
+isolation remain ahead.
 
 ### Measuring the process boundary
 

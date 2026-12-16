@@ -273,6 +273,21 @@ values through `controls::State` can distinguish the person's edits
 from script values with `user_edit`, keeping length constraints specific
 to user edits.
 
+`pipeline::control_page` refreshes a scripted author layout after
+public value writes alone. The caller must keep the same document,
+control membership, session and rendering inputs. A canvas, ordinary
+picture candidate or host picture set rules out this path. Only
+text, search and checkbox values qualify. Their intrinsic sizes
+depend on the control kind, size and font metrics. The cascade
+reads markup, including checked and value attributes. None of
+these inputs changes with a display value. The layout therefore
+keeps its document, lookup tables, cascade, geometry, nesting and
+stacking. It replaces only the sparse projection in tree order,
+reading the full node identities of the previous projection and
+applying the same privacy and text limits. Missing or incompatible
+values, cancellation and reservation failures refuse the refresh
+without changing the previous snapshot.
+
 `View::node_at` reports the snapshot node at a window point, including
 text outside a link, controls and the empty area of a block. The
 caller routes that identity to its live document. `View::link_at`

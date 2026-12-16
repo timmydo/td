@@ -305,6 +305,30 @@ pub fn measure_layout(
     lay(styled, measure, want, 0, cancel, page, pictures, None)
 }
 
+/// Republish live controls from the same session. The caller must
+/// verify that only input values changed and the same public controls,
+/// markup, sheets, viewport, fonts and picture inputs still apply.
+pub fn control_page<'a>(
+    old: &BudgetShared<Laid>,
+    markup: Option<BudgetShared<BudgetString>>,
+    sheets: Option<BudgetShared<Sheets>>,
+    cancel: &AtomicBool,
+    mut read: impl FnMut(td_html::document::NodeId) -> Option<crate::controls::Public<'a>>,
+) -> Result<Page, Refusal> {
+    let page = old.budget();
+    let refreshed = old.refresh_controls(page, |id| {
+        if cancel.load(Ordering::SeqCst) {
+            return None;
+        }
+        read(id)
+    });
+    if cancel.load(Ordering::SeqCst) {
+        return Err(Refusal::Cancelled);
+    }
+    let laid = BudgetShared::new(page, refreshed?)?;
+    measured_page(laid.tree_ref().try_clone()?, laid, markup, sheets, cancel)
+}
+
 /// Republish a script layout with new canvas pixels. The caller must
 /// verify that only pixels changed in the same session, with the same
 /// markup, sheets, viewport and fonts and no other picture sources.
@@ -979,6 +1003,102 @@ pub(crate) mod tests {
         });
         assert!(matches!(result, Err(Refusal::Cancelled)));
         assert_eq!(steps, [Step::Compile, Step::Cascade]);
+    }
+
+    #[test]
+    fn control_only_publication_preserves_layers_defaults_and_identity() {
+        use crate::controls::Public;
+        let page = Budget::new(64 << 20).unwrap();
+        let text = "<div style='position:relative;z-index:1'>text <span style='display:inline-block'>inside</span><input id=q value=default><input id=c type=checkbox><input id=p type=password><input id=f type=file><input id=a autocomplete=email></div>";
+        let doc = td_html::document::parse(text).unwrap();
+        let c = doc
+            .nodes()
+            .find(|(_, node)| {
+                node.element()
+                    .is_some_and(|element| element.attribute("id") == Some("c"))
+            })
+            .unwrap()
+            .0;
+        let tree = Tree::from_snapshot_with_controls(doc, &page, |id| {
+            Some(if id == c {
+                Public::Checkbox(false)
+            } else {
+                Public::Text("old")
+            })
+        })
+        .unwrap();
+        let tree = BudgetShared::new(&page, tree).unwrap();
+        let cancel = AtomicBool::new(false);
+        let q = tree.target("q").unwrap();
+        let old = measure_layout(
+            &tree,
+            text.len(),
+            None,
+            WANT,
+            &mut measure(WANT),
+            &cancel,
+            &page,
+            || false,
+            None,
+        )
+        .unwrap();
+        assert!(old.can_refresh_controls());
+        let updated = |id| {
+            Some(if id == q {
+                Public::Text("new\r\nline")
+            } else {
+                assert_eq!(id, c);
+                Public::Checkbox(true)
+            })
+        };
+        let before = page.used();
+        assert!(control_page(&old, None, None, &cancel, |_| None).is_err());
+        assert!(control_page(&old, None, None, &cancel, |_| Some(Public::Text("wrong"))).is_err());
+        assert!(matches!(
+            control_page(&old, None, None, &cancel, |id| {
+                cancel.store(true, Ordering::SeqCst);
+                updated(id)
+            }),
+            Err(Refusal::Cancelled)
+        ));
+        assert_eq!(page.used(), before);
+        cancel.store(false, Ordering::SeqCst);
+        let mut passed = false;
+        for attempts in 0..64 {
+            let memory = page
+                .child_with_reservation_limit(32 << 20, attempts)
+                .unwrap();
+            let start = memory.used();
+            match old.refresh_controls(&memory, updated) {
+                Ok(laid) => {
+                    drop(laid);
+                    passed = true;
+                }
+                Err(error) => assert!(matches!(error, Error::Memory(_))),
+            }
+            assert_eq!(memory.used(), start);
+            if passed {
+                break;
+            }
+        }
+        assert!(passed);
+        let (result, steps) = passing(|| control_page(&old, None, None, &cancel, updated));
+        assert!(steps.is_empty());
+        let result = result.unwrap();
+        let new = result.laid.unwrap();
+        assert!(core::ptr::eq(&old.layout, &new.layout));
+        assert!(core::ptr::eq(old.tree().document(), new.tree().document()));
+        assert!(core::ptr::eq(old.styled().styled(), new.styled().styled()));
+        assert_eq!(old.layer_count(), new.layer_count());
+        assert_eq!(old.tree().public(q), Some(Public::Text("old")));
+        assert_eq!(old.tree().public(c), Some(Public::Checkbox(false)));
+        assert_eq!(new.tree().public(q), Some(Public::Text("newline")));
+        assert_eq!(new.tree().public(c), Some(Public::Checkbox(true)));
+        assert_eq!(new.tree().attribute(q, "value"), Some("default"));
+        assert_eq!(new.tree().attribute(c, "checked"), None);
+        for id in ["p", "f", "a"] {
+            assert_eq!(new.tree().public(new.tree().target(id).unwrap()), None);
+        }
     }
 
     #[test]

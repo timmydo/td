@@ -1043,7 +1043,8 @@ impl Session {
     }
 
     /// Acknowledge an immutable snapshot the host measured or refreshed
-    /// with this session's canvas pixels and accepted for publication.
+    /// with this session's canvas pixels or live control values, then
+    /// accepted for publication.
     pub fn acknowledge_layout(&mut self, version: crate::LayoutVersion) -> bool {
         if self.layout_version() != Some(version) {
             return false;

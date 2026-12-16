@@ -27,6 +27,19 @@ pub struct LayoutVersion {
 }
 
 impl LayoutVersion {
+    /// Given a clean snapshot of this session with unchanged host inputs,
+    /// only public control writes occurred. Registering a new input or
+    /// changing its markup also changes the tree version.
+    pub fn only_controls_changed(self, clean: Self) -> bool {
+        clean.records == 0
+            && self.writes != clean.writes
+            && self
+                == Self {
+                    writes: self.writes,
+                    ..clean
+                }
+    }
+
     /// Compare to a clean snapshot in the same session with fixed host
     /// inputs. Canvas dimensions are DOM attributes, so changing them
     /// also changes the record count.
@@ -43,7 +56,7 @@ impl LayoutVersion {
 
 #[cfg(test)]
 #[test]
-fn only_canvas_changed_requires_a_clean_baseline_and_no_other_change() {
+fn paint_only_versions_require_a_clean_baseline_and_no_other_change() {
     let clean = LayoutVersion {
         epoch: 1,
         nodes: 2,
@@ -51,6 +64,31 @@ fn only_canvas_changed_requires_a_clean_baseline_and_no_other_change() {
         writes: 3,
         canvas: 4,
     };
+    let edited = LayoutVersion { writes: 4, ..clean };
+    assert!(edited.only_controls_changed(clean));
+    assert!(!clean.only_controls_changed(clean));
+    for other in [
+        LayoutVersion { epoch: 2, ..edited },
+        LayoutVersion { nodes: 3, ..edited },
+        LayoutVersion {
+            records: 1,
+            ..edited
+        },
+        LayoutVersion {
+            canvas: 5,
+            ..edited
+        },
+    ] {
+        assert!(!other.only_controls_changed(clean));
+    }
+    assert!(!LayoutVersion {
+        records: 1,
+        ..edited
+    }
+    .only_controls_changed(LayoutVersion {
+        records: 1,
+        ..clean
+    }));
     let next = LayoutVersion { canvas: 5, ..clean };
     assert!(next.only_canvas_changed(clean));
     assert!(!clean.only_canvas_changed(clean));

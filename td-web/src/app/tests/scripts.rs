@@ -1,6 +1,7 @@
 use super::*;
 mod canvas;
 mod computed;
+mod controls;
 mod geometry;
 mod resources;
 mod sheets;

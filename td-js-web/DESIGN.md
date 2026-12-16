@@ -1247,6 +1247,13 @@ With all geometry inputs fixed, a host can reuse the published
 geometry after refreshing each canvas from the same session and
 checking its dimensions. Width or height writes are DOM edits.
 
+`LayoutVersion::only_controls_changed` requires the same clean
+baseline. Only the control write count may change, so the caller
+can refresh the previously projected public controls by node
+identity. A DOM edit, canvas draw or missing version precludes
+that shortcut. Hosts must still check rendering inputs and ensure
+their style and layout do not depend on live values.
+
 The host may call `acknowledge_layout` on Session or StoredSession
 after accepting a measurement or refreshed snapshot for display.
 Only a matching current version clears the pending publication
