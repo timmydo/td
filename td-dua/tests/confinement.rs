@@ -10,7 +10,7 @@ fn root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
 }
 
-const MODEL: &[&str] = &["lib.rs", "tree.rs", "treemap.rs"];
+const MODEL: &[&str] = &["lib.rs", "report.rs", "tree.rs", "treemap.rs"];
 
 fn source(name: &str) -> String {
     std::fs::read_to_string(root().join("src").join(name)).unwrap()

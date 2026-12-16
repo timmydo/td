@@ -249,7 +249,8 @@ lies outside the refreshed directory is counted again there.
 
 ## Tree
 
-The `no_std` td-dua-model keeps the arena generic over entry names.
+The `no_std` td-dua-model keeps the arena generic over entry names and
+classifies reporting thresholds and cleanup names.
 td-dua supplies Unix names and root paths, reconstructs paths for the
 worker and keeps the extension and frame hash maps. The model divides
 the rectangles and rounds their edges with td-math. If a layout

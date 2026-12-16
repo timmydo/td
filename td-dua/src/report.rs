@@ -11,71 +11,8 @@ use td_json::Json;
 use crate::tree::{Kind, Measure, NodeId, Tree, MAX_NODES, ROOT};
 use crate::view;
 
-/// The most entries one section may list.
-pub const MAX_TOP: usize = 10_000;
-
-const DAY: i64 = 24 * 60 * 60;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Options {
-    /// Entries per section.
-    pub top: usize,
-    /// A file unmodified for this many days is stale.
-    pub stale_days: u64,
-    /// The smallest file the file sections list.
-    pub min_size: u64,
-    pub measure: Measure,
-}
-
-impl Default for Options {
-    fn default() -> Self {
-        Options {
-            top: 20,
-            stale_days: 365,
-            min_size: 1024 * 1024,
-            measure: Measure::Allocated,
-        }
-    }
-}
-
-/// Why a directory is a cleanup candidate: each names content its owner
-/// usually recreates or has already discarded. They are heuristics, by
-/// name or tag, for a reader to check before deleting.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub enum Reason {
-    /// Holds a `CACHEDIR.TAG` with the standard signature (Cargo's
-    /// `target`, pytest's and mypy's caches, ccache among others).
-    CacheTag,
-    NodeModules,
-    PyCache,
-    /// A directory named `.cache` at any depth, the XDG cache home among
-    /// them.
-    CacheDir,
-    /// The XDG trash at its default place, `.local/share/Trash`.
-    Trash,
-}
-
-impl Reason {
-    pub fn key(self) -> &'static str {
-        match self {
-            Reason::CacheTag => "cachedir-tag",
-            Reason::NodeModules => "node-modules",
-            Reason::PyCache => "pycache",
-            Reason::CacheDir => "cache-dir",
-            Reason::Trash => "trash",
-        }
-    }
-
-    pub fn why(self) -> &'static str {
-        match self {
-            Reason::CacheTag => "marked a cache by CACHEDIR.TAG; its owner rebuilds it",
-            Reason::NodeModules => "npm packages; an install recreates them unless vendored",
-            Reason::PyCache => "Python bytecode; Python recreates it",
-            Reason::CacheDir => "named .cache; programs usually refill it",
-            Reason::Trash => "the desktop trash; already discarded",
-        }
-    }
-}
+use td_dua_model::report::{kind_name, measure_name, named};
+pub use td_dua_model::report::{parse_size, Options, Reason, MAX_TOP};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Entry {
@@ -204,14 +141,8 @@ fn reason(tree: &Tree, id: NodeId, tagged: &mut dyn FnMut(&Path) -> bool) -> Opt
     if node.kind != Kind::Dir || id == ROOT {
         return None;
     }
-    if node.name == "node_modules" {
-        return Some(Reason::NodeModules);
-    }
-    if node.name == "__pycache__" {
-        return Some(Reason::PyCache);
-    }
-    if node.name == ".cache" {
-        return Some(Reason::CacheDir);
+    if let Some(reason) = named(node.name.as_encoded_bytes()) {
+        return Some(reason);
     }
     if is_trash(tree, id) {
         return Some(Reason::Trash);
@@ -265,10 +196,7 @@ pub fn build(
 ) -> Report {
     let measure = options.measure;
     let top = options.top.min(MAX_TOP);
-    let stale_before = i64::try_from(options.stale_days)
-        .unwrap_or(i64::MAX)
-        .saturating_mul(DAY);
-    let stale_before = now.saturating_sub(stale_before);
+    let stale_before = options.stale_before(now);
     let mut candidates = Largest::new(top);
     let mut largest = Largest::new(top);
     let mut stale = Largest::new(top);
@@ -371,45 +299,12 @@ pub fn build(
     }
 }
 
-/// A size argument: a whole number of bytes, or of KiB, MiB, GiB or TiB
-/// with the suffix `K`, `M`, `G` or `T`.
-pub fn parse_size(text: &str) -> Option<u64> {
-    let (digits, shift) = match text.char_indices().last()? {
-        (at, 'K' | 'k') => (text.get(..at)?, 10),
-        (at, 'M' | 'm') => (text.get(..at)?, 20),
-        (at, 'G' | 'g') => (text.get(..at)?, 30),
-        (at, 'T' | 't') => (text.get(..at)?, 40),
-        _ => (text, 0),
-    };
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    digits.parse::<u64>().ok()?.checked_mul(1u64 << shift)
-}
-
-fn kind_name(kind: Kind) -> &'static str {
-    match kind {
-        Kind::File => "file",
-        Kind::Dir => "directory",
-        Kind::Symlink => "symlink",
-        Kind::Other => "other",
-        Kind::Mount => "mount",
-    }
-}
-
 /// `n thing` or `n things`, `directory` taking `directories`.
 fn count(n: u64, thing: &str) -> String {
     match (n, thing.strip_suffix('y')) {
         (1, _) => format!("1 {thing}"),
         (_, Some(stem)) => format!("{n} {stem}ies"),
         (_, None) => format!("{n} {thing}s"),
-    }
-}
-
-fn measure_name(measure: Measure) -> &'static str {
-    match measure {
-        Measure::Allocated => "allocated",
-        Measure::Apparent => "apparent",
     }
 }
 
