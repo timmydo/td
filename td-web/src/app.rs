@@ -1197,22 +1197,18 @@ fn arrive(
             )?;
             let mut doc = match made {
                 Ok(Made::Document(doc)) => doc,
-                Ok(Made::Styles(styling)) => {
-                    if styling.wanted().is_some() {
-                        let _ = told.styles.send(());
-                    }
-                    subresource::gather(
-                        &sheets.blocking,
-                        &sheets.tally,
-                        &sheets.fetcher,
-                        &sheets.cookies,
-                        renderer,
-                        &sheets.slots,
-                        styling,
-                        came + sheets.wait,
-                        stopped,
-                    )?
-                }
+                Ok(Made::Styles(styling)) => subresource::gather(
+                    &sheets.blocking,
+                    &sheets.tally,
+                    &sheets.fetcher,
+                    &sheets.cookies,
+                    renderer,
+                    &sheets.slots,
+                    styling,
+                    &told.styles,
+                    came + sheets.wait,
+                    stopped,
+                )?,
                 Err(retry) => {
                     // The window lets the page shown go before it answers.
                     let released = told.room.send(()).is_ok() && told.released.recv() == Ok(true);

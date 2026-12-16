@@ -145,6 +145,7 @@ pub struct Sheets {
     encoding: Encoding,
     /// The page is `https`: an `http` sheet under it is mixed content.
     https: bool,
+    origin: Option<BudgetString>,
     /// The sheets linked and imported so far.
     taken: usize,
     tally: Tally,
@@ -170,12 +171,48 @@ impl Sheets {
         encoding: Encoding,
         page: &Budget,
     ) -> Result<Self, BudgetError> {
+        Self::collect(tree, url, encoding, page, false, true)
+    }
+
+    /// Collect same-origin links and imports only. A scripted host
+    /// checks every URL again before fetching, including redirects.
+    pub fn for_script(
+        tree: &Tree,
+        url: &Url,
+        encoding: Encoding,
+        page: &Budget,
+        inline_imports: bool,
+    ) -> Result<Self, BudgetError> {
+        Self::collect(tree, url, encoding, page, true, inline_imports)
+    }
+
+    /// Equality of all inputs taken from a snapshot during collection.
+    pub fn same_sources(old: &Tree, new: &Tree) -> bool {
+        old.base() == new.base()
+            && old.sheets() == new.sheets()
+            && old.sheets().iter().all(|&id| {
+                old.sheet(id) == new.sheet(id)
+                    && old.attribute(id, "integrity") == new.attribute(id, "integrity")
+            })
+    }
+
+    fn collect(
+        tree: &Tree,
+        url: &Url,
+        encoding: Encoding,
+        page: &Budget,
+        network_only: bool,
+        inline_imports: bool,
+    ) -> Result<Self, BudgetError> {
         let base = tree.base().and_then(|href| Url::join(url, href).ok());
         let base = base.as_ref().unwrap_or(url);
         let texts = page.child(MAX_HELD.saturating_add(Budget::metadata_bytes()))?;
         let mut sheets = Self {
             entries: td_alloc::BudgetVec::with_capacity(&texts, MAX_ENTRIES)?,
             imports: td_alloc::BudgetVec::with_capacity(&texts, MAX_SHEET_FETCHES)?,
+            origin: network_only
+                .then(|| BudgetString::copy(&texts, url.origin()))
+                .transpose()?,
             texts,
             page: page.try_clone()?,
             encoding,
@@ -191,6 +228,10 @@ impl Sheets {
             match tree.sheet(id) {
                 // One that imports nothing is read from the tree.
                 Some(Sheet::Inline { text, .. }) if imports_in(text) > 0 => {
+                    if !inline_imports {
+                        sheets.tally.skipped += imports_in(text) + unapplied_in(text);
+                        continue;
+                    }
                     // Past the count, read from the tree, its imports
                     // left out.
                     let made = (sheets.taken < MAX_SHEET_FETCHES)
@@ -214,6 +255,10 @@ impl Sheets {
                     );
                 }
                 Some(Sheet::Linked { href, .. }) => {
+                    if sheets.origin.is_some() && tree.attribute(id, "integrity").is_some() {
+                        sheets.refuse(Refused::Skipped);
+                        continue;
+                    }
                     sheets.take(Some(id), None, 0, media, href, Some(base), encoding)?;
                 }
                 // Read from the tree, its imports td-css does not apply
@@ -306,7 +351,12 @@ impl Sheets {
             return Ok(());
         }
         self.taken += 1;
-        if let Some(data) = data_url(href, &self.page) {
+        let data = self
+            .origin
+            .is_none()
+            .then(|| data_url(href, &self.page))
+            .flatten();
+        if let Some(data) = data {
             let data = match data {
                 Ok(Some(data)) if data.css => data,
                 // Not CSS, or not decoded.
@@ -340,6 +390,14 @@ impl Sheets {
                 return Ok(());
             }
         };
+        if self
+            .origin
+            .as_ref()
+            .is_some_and(|origin| url.origin() != origin.as_str())
+        {
+            self.refuse(Refused::Failed);
+            return Ok(());
+        }
         let https = url.https;
         let text = url.text();
         drop(url);
@@ -1400,6 +1458,45 @@ mod tests {
         let url = Url::parse(url).unwrap();
         let sheets = Sheets::new(&tree, &url, Encoding::Utf8, &budget).unwrap();
         (tree, sheets, budget)
+    }
+
+    #[test]
+    fn a_scripted_tree_never_waits_on_a_foreign_sheet() {
+        let b = Budget::new(64 << 20).unwrap();
+        let url = Url::parse("https://example.org/").unwrap();
+        let markup = "<link rel=stylesheet href='https://example.org:444/sheet'>
+            <style>@import 'https://example.com/sheet';</style>
+            <link rel=stylesheet href='/only.css'>";
+        let tree = Tree::parse(markup, Source::Markup, &b).unwrap();
+        let mut sheets = Sheets::for_script(&tree, &url, Encoding::Utf8, &b, true).unwrap();
+        assert_eq!(sheets.wanted().unwrap().1, "https://example.org/only.css");
+        reply(
+            &mut sheets,
+            "https://example.org/only.css",
+            "@import 'https://example.com/imported';",
+        );
+        assert!(!sheets.unsettled());
+        assert_eq!(sheets.tally().failed, 3);
+    }
+
+    #[test]
+    fn reuse_requires_the_same_sheet_inputs_and_order() {
+        let b = Budget::new(64 << 20).unwrap();
+        let parse = |markup| Tree::parse(markup, Source::Markup, &b).unwrap();
+        let first = parse("<base href=/><link rel=stylesheet href=a><style>p{}</style><p>old");
+        let same = parse("<base href=/><link rel=stylesheet href=a><style>p{}</style><p>new");
+        assert!(Sheets::same_sources(&first, &same));
+        for other in [
+            "<base href=/x><link rel=stylesheet href=a><style>p{}</style>",
+            "<base href=/><link rel=stylesheet href=b><style>p{}</style>",
+            "<base href=/><link rel=stylesheet href=a media=print><style>p{}</style>",
+            "<base href=/><link rel=stylesheet href=a integrity=bad><style>p{}</style>",
+            "<base href=/><link rel=stylesheet href=a disabled><style>p{}</style>",
+            "<base href=/><link rel=stylesheet href=a><style>q{}</style>",
+            "<base href=/><style>p{}</style><link rel=stylesheet href=a>",
+        ] {
+            assert!(!Sheets::same_sources(&first, &parse(other)), "{other}");
+        }
     }
 
     fn order(tree: &Tree, sheets: &Sheets) -> Vec<(String, Vec<String>)> {

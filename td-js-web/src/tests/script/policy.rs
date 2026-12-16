@@ -30,6 +30,27 @@ fn prepare(html: &str, fields: &[&str]) -> Option<Prepared> {
 }
 
 #[test]
+fn sheet_requests_need_the_style_and_connection_grants() {
+    let source = "<script>1</script>";
+    let page = prepare(source, &[]).unwrap();
+    assert!(page.stylesheet_requests() && page.inline_style_imports());
+    let page = prepare(source, &["style-src 'none'; style-src-elem 'self'"]).unwrap();
+    assert!(page.stylesheet_requests() && !page.inline_style_imports());
+    for policy in [
+        "style-src 'none'",
+        "style-src-elem 'none'; style-src 'self'",
+        "connect-src 'none'",
+        "default-src 'none'; script-src 'unsafe-inline'; connect-src 'self'",
+    ] {
+        let page = prepare(source, &["style-src 'self'", policy]).unwrap();
+        assert!(
+            !page.stylesheet_requests() && !page.inline_style_imports(),
+            "{policy}"
+        );
+    }
+}
+
+#[test]
 fn intersect_headers_meta_and_nonce_before_network_or_code() {
     let html = r#"<p id=x></p>
        <script id=s nonce="Ab+" >document.getElementById('x').textContent='['+document.getElementById('s').getAttribute('nonce')+']'</script>

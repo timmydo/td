@@ -2029,9 +2029,29 @@ hashes for engine keys and random words. It disables compilation of
 strings and printing. The window grants storage and cookies (§6)
 alongside DOM and events. There is no direct script access to
 private form edits, the profile,
-files, navigation, windows or clipboard. On a scripted
-page only embedded styles apply. Even after stopping script, the page
-requests no sheets, fonts or pictures.
+files, navigation, windows or clipboard.
+
+A scripted HTTPS page may gather stylesheets once. After synchronous
+startup and before any later task, the first snapshot supplies the
+base and the sheet list. Each linked or imported sheet requires both
+connection and style permissions (td-js-web/DESIGN.md, "Policy-aware
+admission"). Imports from inline style elements also require no
+effective style directive. This includes style text set by startup
+scripts. Skip links with integrity attributes and all data URLs.
+Off-origin sheets take no slot. Every hop stays on the HTTPS
+origin and uses public reach, stylesheet
+blocking and the ordinary subresource cookies. Require a 200 response,
+no Content-Range and one explicit text/css type. Use the stylesheet
+count and byte limits below and the original STYLE_WAIT deadline,
+including time already spent on script.
+
+An edit reuses the collected sheets only while the base and all
+sheet inputs remain unchanged (`Sheets::same_sources`). A change
+to the list or those inputs drops the collected set for the rest
+of the document's lifetime. Suppressing author styles with F9 keeps
+an unchanged set across edits. Embedded styles still update. There are
+no further sheet requests and no font or picture requests, even after
+the script stops.
 
 Scripts can read the final fetched address after redirects through
 document.URL, document.documentURI and the shared window and document
@@ -2845,7 +2865,8 @@ a choice worth asking over the picture shown. One refused is asked
 again only by a choice that would be asked over it, one refused by
 td's bounds past `MAX_FALLBACKS` or `Escape` stopped only by a reload.
 
-**Requests.** Each is a GET sent `public`, following redirects as a
+**Requests.** Scripted pages have the additional restrictions in
+"Page scripts". Each is a GET sent `public`, following redirects as a
 navigation does (§4). A subresource from another site is taken, as
 pages' sheets and pictures so often are; an `http` one under an
 `https` page is refused at whichever hop it appears, as browsers

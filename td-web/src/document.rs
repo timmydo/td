@@ -391,7 +391,7 @@ impl Document {
                                 if wait {
                                     return Some(Err(gathered));
                                 }
-                                return gathered.styled(fonts, stopped).map(Ok);
+                                return gathered.advance(fonts, stopped, false);
                             }
                             if stopped.load(Ordering::SeqCst) {
                                 return None;
@@ -412,17 +412,13 @@ impl Document {
                                 status,
                                 note,
                                 want,
-                                draft: Draft::Tree(tree),
+                                draft: Draft::Tree(tree, None),
                                 markup,
                                 sheets,
                                 budget: memory,
                             };
-                            // Its sheets fetched first, then styled.
-                            if gathered.sheets().is_some_and(Sheets::unsettled) {
-                                return Some(Err(gathered));
-                            }
                             drop(measure);
-                            return gathered.styled(fonts, stopped).map(Ok);
+                            return gathered.advance(fonts, stopped, false);
                         }
                         Err(refusal) => Err(refusal),
                     }
@@ -608,7 +604,7 @@ impl Retry {
 // The worker mailboxes carry the document by value.
 #[allow(clippy::large_enum_variant)]
 enum Draft {
-    Tree(BudgetShared<td_page::tree::Tree>),
+    Tree(BudgetShared<td_page::tree::Tree>, Option<script::Script>),
     Scripts(td_js_web::Prepared, Encoding, script::Grant),
 }
 
@@ -633,6 +629,56 @@ pub struct Gathered {
 }
 
 impl Gathered {
+    /// Start script exactly once. Gather styles from the first
+    /// publication before the window may run further tasks.
+    fn advance(
+        mut self,
+        fonts: Option<&FontData>,
+        stopped: &AtomicBool,
+        finish: bool,
+    ) -> Option<Result<Document, Self>> {
+        if let Draft::Scripts(prepared, encoding, grant) = self.draft {
+            if stopped.load(Ordering::SeqCst) {
+                return None;
+            }
+            let allowed = self.url.https && prepared.stylesheet_requests();
+            let inline = prepared.inline_style_imports();
+            let Some((script, tree)) =
+                script::start(prepared, &self.budget, stopped, grant, &self.url, encoding)
+            else {
+                if stopped.load(Ordering::SeqCst) {
+                    return None;
+                }
+                let mut measure = measure_for(fonts, self.want, &self.budget);
+                let made = pipeline::markup_page(
+                    self.markup,
+                    self.want,
+                    &mut measure,
+                    stopped,
+                    &self.budget,
+                );
+                return Document::of_page(made, self.url, self.status, self.note).map(Ok);
+            };
+            if allowed && Sheets::needed(&tree) {
+                self.sheets = Some(Sheets::for_script(
+                    &tree,
+                    &self.url,
+                    encoding,
+                    &self.budget,
+                    inline,
+                ));
+            }
+            self.draft = Draft::Tree(tree, Some(script));
+        }
+        if stopped.load(Ordering::SeqCst) {
+            return None;
+        }
+        if !finish && self.sheets().is_some_and(Sheets::unsettled) {
+            return Some(Err(self));
+        }
+        self.styled(fonts, stopped).map(Ok)
+    }
+
     /// The page styled with the sheets that came, the rest late, laid
     /// for its `want` on this thread; none once `stopped` is seen.
     fn styled(self, fonts: Option<&FontData>, stopped: &AtomicBool) -> Option<Document> {
@@ -649,38 +695,8 @@ impl Gathered {
                 recorder: _recorder,
         } = self;
         let mut measure = measure_for(fonts, want, &budget);
-        let tree = match draft {
-            Draft::Tree(tree) => tree,
-            Draft::Scripts(prepared, encoding, grant) => {
-                if stopped.load(Ordering::SeqCst) {
-                    return None;
-                }
-                let Some((script, tree)) =
-                    script::start(prepared, &budget, stopped, grant, &url, encoding)
-                else {
-                    if stopped.load(Ordering::SeqCst) {
-                        return None;
-                    }
-                    let made = pipeline::markup_page(markup, want, &mut measure, stopped, &budget);
-                    return Document::of_page(made, url, status, note);
-                };
-                let made = pipeline::styled_page(
-                    tree,
-                    Some(markup),
-                    None,
-                    want,
-                    &mut measure,
-                    stopped,
-                    &budget,
-                );
-                let mut doc = Document::of_page(made, url, status, note)?;
-                if doc.page().is_some_and(|p| {
-                    p.tree.source() == td_page::tree::Source::Markup && p.markup.is_some()
-                }) {
-                    doc.script = Some(script);
-                }
-                return Some(doc);
-            }
+        let Draft::Tree(tree, script) = draft else {
+            return None;
         };
         let sheets = sheets
             .map(|sheets| {
@@ -718,7 +734,14 @@ impl Gathered {
             }
         };
         drop(measure);
-        Document::of_page(made, url, status, note)
+        let mut doc = Document::of_page(made, url, status, note)?;
+        if doc
+            .page()
+            .is_some_and(|p| p.tree.source() == td_page::tree::Source::Markup && p.markup.is_some())
+        {
+            doc.script = script;
+        }
+        Some(doc)
     }
 
     fn sheets_mut(&mut self) -> Option<&mut Sheets> {
@@ -741,11 +764,16 @@ pub struct Styling {
 impl Styling {
     pub fn scripts(&mut self) -> Option<(&Url, &mut td_js_web::Prepared, Encoding)> {
         match &mut self.gathered.draft {
-            Draft::Tree(_) => None,
+            Draft::Tree(..) => None,
             Draft::Scripts(prepared, encoding, _) => {
                 Some((&self.gathered.url, prepared, *encoding))
             }
         }
+    }
+
+    /// Every sheet hop on a scripted document stays on this origin.
+    pub fn sheet_origin(&self) -> Option<&str> {
+        matches!(self.gathered.draft, Draft::Tree(_, Some(_))).then(|| self.url().origin())
     }
 
     /// The first sheet still to be fetched, and its URL's text.
@@ -874,7 +902,11 @@ fn render_styles(mut styling: Styling, arrived: Arrivals, finish: bool) -> Optio
             break;
         };
         let reply = &arrived.loaded.reply;
-        let content_type = reply.header("content-type");
+        let content_type = reply
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            .map(|(_, value)| value.as_str());
         if sheets
             .arrived(arrived.at, &arrived.loaded.url, content_type, &reply.body)
             .is_err()
@@ -885,19 +917,23 @@ fn render_styles(mut styling: Styling, arrived: Arrivals, finish: bool) -> Optio
     if styling.stopped.load(Ordering::SeqCst) {
         return None;
     }
-    if !finish && styling.unsettled() {
-        return Some(Made::Styles(styling));
-    }
     let Styling {
         gathered,
         fonts,
         stopped,
     } = styling;
-    let made = gathered.styled(fonts.as_ref().as_ref(), &stopped)?;
+    let made = gathered.advance(fonts.as_ref().as_ref(), &stopped, finish)?;
     if stopped.load(Ordering::SeqCst) {
         return None;
     }
-    Some(Made::Document(made))
+    Some(match made {
+        Ok(doc) => Made::Document(doc),
+        Err(gathered) => Made::Styles(Styling {
+            gathered,
+            fonts,
+            stopped,
+        }),
+    })
 }
 
 fn render_reply(reply: Reply, memory: &Budget) -> Rendered {

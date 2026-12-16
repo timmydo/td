@@ -275,12 +275,39 @@ pub(crate) fn acceptable(loaded: &Loaded) -> bool {
     (200..300).contains(&loaded.reply.status) && css
 }
 
+fn complete_css(loaded: &Loaded) -> bool {
+    let reply = &loaded.reply;
+    if reply.status != 200 {
+        return false;
+    }
+    let mut css = false;
+    for (name, value) in &reply.headers {
+        if name.eq_ignore_ascii_case("content-range") {
+            return false;
+        }
+        if name.eq_ignore_ascii_case("content-type") {
+            if css
+                || value.contains(',')
+                || !value
+                    .split(';')
+                    .next()
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("text/css"))
+            {
+                return false;
+            }
+            css = true;
+        }
+    }
+    css
+}
+
 /// What a sheet's fetch thread is given: where it is fetched from, its
 /// page's site, whether another site's sheet imports it, the jar, its
 /// deadline, its navigation's stop flag, and where it answers.
 struct Asked {
     at: usize,
     url: BudgetString,
+    origin: Option<BudgetString>,
     site: Site,
     foreign: bool,
     /// The page's URL, the window's blocking and the page's tally the
@@ -314,6 +341,7 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
             let Asked {
                 at,
                 url,
+                origin,
                 site,
                 foreign,
                 page,
@@ -341,13 +369,28 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
             let fetched = match Url::parse(url.as_str()) {
                 Ok(url) => {
                     let fetcher = fetcher.as_ref();
-                    fetch::subresource(&screen, fetcher, &cookies, &site, foreign, url, ask, &gone)
+                    fetch::subresource_bound(
+                        &screen,
+                        fetcher,
+                        &cookies,
+                        &site,
+                        foreign,
+                        url,
+                        ask,
+                        &gone,
+                        origin.as_ref().map(BudgetString::as_str),
+                    )
                 }
                 Err(_) => Err(Failure::Fetch),
             };
             drop((url, site, page, blocking, tally, cookies));
+            let accept = if origin.is_some() {
+                complete_css
+            } else {
+                acceptable
+            };
             let answer = match fetched {
-                Ok(loaded) if acceptable(&loaded) => Answer::Came(Arrived {
+                Ok(loaded) if accept(&loaded) => Answer::Came(Arrived {
                     at,
                     loaded,
                     _slot: slot,
@@ -383,6 +426,7 @@ pub fn gather(
     renderer: &Renderer,
     slots: &Slots,
     styling: Styling,
+    waiting: &std::sync::mpsc::Sender<()>,
     deadline: Instant,
     stopped: &AtomicBool,
 ) -> Option<Document> {
@@ -391,10 +435,13 @@ pub fn gather(
         scripts::gather(
             blocking, tally, fetcher, cookies, slots, page, queue, encoding, stopped,
         );
-        return finished(
-            renderer,
-            renderer.styles(styling, Default::default(), true)?,
-        );
+        match renderer.styles(styling, Default::default(), Instant::now() >= deadline)? {
+            Made::Document(document) => return Some(document),
+            Made::Styles(next) => styling = next,
+        }
+    }
+    if Instant::now() < deadline && styling.wanted().is_some() {
+        let _ = waiting.send(());
     }
     let mailbox = Mailbox {
         answers: Mutex::new(Default::default()),
@@ -431,6 +478,10 @@ pub fn gather(
                 Ok::<_, BudgetError>(Asked {
                     at,
                     url: BudgetString::copy(budget, url)?,
+                    origin: styling
+                        .sheet_origin()
+                        .map(|s| BudgetString::copy(budget, s))
+                        .transpose()?,
                     site: Site::of(styling.url(), budget)?,
                     foreign: styling.is_foreign(at),
                     page: blocking::page_text(styling.url(), budget)?,
@@ -545,6 +596,7 @@ mod tests {
             let root = Budget::with_reservation_limit(1 << 20, attempts).unwrap();
             let mailbox = BudgetShared::new(&fixture, mailbox()).unwrap();
             let asked = Asked {
+                origin: None,
                 at: 0,
                 url: BudgetString::copy(&root, &url.text()).unwrap(),
                 site: Site::of(&url, &fixture).unwrap(),
@@ -609,6 +661,7 @@ mod tests {
         let mailbox = BudgetShared::new(&budget, mailbox).unwrap();
         let url = Url::parse(at).unwrap();
         let asked = Asked {
+            origin: None,
             at: 0,
             url: BudgetString::copy(&budget, at).unwrap(),
             site: Site::of(&url, &budget).unwrap(),

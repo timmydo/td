@@ -72,7 +72,7 @@ fn placement(
 }
 
 // Do not introduce navigation, subresource or form-routing attributes.
-// Scripted pages have only embedded CSS. Handlers and script are inert.
+// The host checks style imports at startup. Handlers and script are inert.
 fn allowed(e: &Element) -> bool {
     if e.namespace == Namespace::Html && e.name == "form" {
         return false;

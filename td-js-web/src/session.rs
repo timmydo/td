@@ -47,9 +47,22 @@ pub struct Prepared {
     document_cookie: bool,
     strings: bool,
     connect: bool,
+    styles: bool,
+    inline_imports: bool,
 }
 
 impl Prepared {
+    /// Whether the policy-aware host may request stylesheets on the
+    /// document's HTTPS origin. The host must check every hop.
+    pub fn stylesheet_requests(&self) -> bool {
+        self.connect && self.styles
+    }
+
+    /// Whether inline style elements may initiate such requests too.
+    pub fn inline_style_imports(&self) -> bool {
+        self.stylesheet_requests() && self.inline_imports
+    }
+
     pub fn budget(&self) -> &Budget {
         self.doc.budget()
     }
@@ -460,6 +473,8 @@ impl Session {
         Ok(Some(Prepared {
             strings: policies.iter().flatten().all(|p| p.strings()),
             connect: policies.iter().flatten().all(|p| p.connect()),
+            styles: digest.is_some() && external && policies.iter().flatten().all(|p| p.styles()),
+            inline_imports: policies.iter().flatten().all(|p| p.inline_imports()),
             doc,
             limits,
             sources,

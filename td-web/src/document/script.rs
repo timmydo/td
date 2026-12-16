@@ -20,6 +20,7 @@ use td_html::{
 use td_js::{Binding, BindingError, EngineOptions, Host, Reply, StrView};
 use td_js_web::{Session, StoredSession};
 use td_page::{
+    gather::Sheets,
     pipeline,
     tree::{Source, Tree},
 };
@@ -309,7 +310,8 @@ impl Pending {
 
 pub struct Task {
     live: Live,
-    previous: BudgetShared<Document>,
+    previous: BudgetShared<Tree>,
+    sheets: Option<BudgetShared<Sheets>>,
     event: Event,
     take_request: bool,
     epoch: Instant,
@@ -355,7 +357,13 @@ impl Script {
         let answer = BudgetShared::new(&page.budget, Mutex::new(None)).ok()?;
         let task = Task {
             live: self.live.as_ref()?.try_clone().ok()?,
-            previous: page.tree.shared().ok()?,
+            previous: page.tree.try_clone().ok()?,
+            sheets: page
+                .sheets
+                .as_ref()
+                .map(BudgetShared::try_clone)
+                .transpose()
+                .ok()?,
             event,
             take_request: self.request.is_none(),
             epoch: self.epoch,
@@ -455,13 +463,24 @@ impl Task {
                 request,
             });
         }
-        let tree = snapshot(session, &self.page, Some(&self.previous))?;
+        let tree = snapshot(session, &self.page, Some(self.previous.document()))?;
         drop(live);
+        let mut sheets = self
+            .sheets
+            .as_ref()
+            .filter(|_| Sheets::same_sources(&self.previous, &tree))
+            .map(BudgetShared::try_clone)
+            .transpose()
+            .ok()?;
         let mut measure = measure_for(self.fonts.as_ref().as_ref(), self.want, &self.page);
         let mut page = pipeline::styled_page(
             tree,
             Some(self.markup.try_clone().ok()?),
-            None,
+            if self.want.styles {
+                sheets.take()
+            } else {
+                None
+            },
             self.want,
             &mut measure,
             stopped,
@@ -475,6 +494,8 @@ impl Task {
             && page.notes.styles.is_none()
         {
             page.rung = self.rung;
+            page.notes.late = sheets.as_ref().map_or(0, |s| s.tally().late);
+            page.sheets = sheets;
         }
         (page.tree.source() == Source::Markup).then_some(Update {
             page: Some(page),

@@ -14,6 +14,8 @@ pub struct Policy {
     keys_left: usize,
     strings: bool,
     connect: bool,
+    styles: bool,
+    inline_imports: bool,
     hashes: bool,
 }
 
@@ -59,6 +61,8 @@ impl Policy {
             keys_left: MAX_KEYS,
             strings: true,
             connect: true,
+            styles: true,
+            inline_imports: true,
             hashes: false,
         })
     }
@@ -101,6 +105,8 @@ impl Policy {
         let mut script = None;
         let mut element = None;
         let mut connect = None;
+        let mut style = None;
+        let mut style_element = None;
         if policy.split(';').all(|s| s.trim().is_empty()) {
             return None;
         }
@@ -121,6 +127,10 @@ impl Policy {
                 element.get_or_insert(list);
             } else if name.eq_ignore_ascii_case("connect-src") {
                 connect.get_or_insert(list);
+            } else if name.eq_ignore_ascii_case("style-src") {
+                style.get_or_insert(list);
+            } else if name.eq_ignore_ascii_case("style-src-elem") {
+                style_element.get_or_insert(list);
             } else if name.eq_ignore_ascii_case("sandbox") && !meta
                 || [
                     "require-trusted-types-for",
@@ -141,6 +151,12 @@ impl Policy {
             .or(default)
             .is_none_or(|list| has(list, "'unsafe-eval'"));
         self.connect &= connect.or(default).is_none_or(same_origin);
+        if let Some(list) = style_element.or(style).or(default) {
+            self.styles &= same_origin(list);
+            // Do not authorize imports on behalf of an inline element
+            // until the host can verify that element's inline policy.
+            self.inline_imports = false;
+        }
 
         let b = self.rules.budget();
         let mut rule = Rule {
@@ -204,6 +220,12 @@ impl Policy {
     }
     pub(crate) fn connect(&self) -> bool {
         self.valid && self.connect
+    }
+    pub(crate) fn styles(&self) -> bool {
+        self.valid && self.styles
+    }
+    pub(crate) fn inline_imports(&self) -> bool {
+        self.valid && self.inline_imports
     }
     pub(crate) fn hashes(&self) -> bool {
         self.hashes

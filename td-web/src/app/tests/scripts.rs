@@ -1,4 +1,5 @@
 use super::*;
+mod sheets;
 
 const HERE: &str = "https://example.org/script";
 const MARKUP: &str =
@@ -86,7 +87,7 @@ fn inline_tasks_update_text_and_style_without_requests() {
         200,
         HTML,
         r#"
-        <link rel=stylesheet href="/theme">
+        <link rel=stylesheet href="https://elsewhere.example/theme">
         <style>.hide{display:none} p{background-image:url(/bg)}</style>
         <p id=t>before</p><p id=u>visible</p><img src=/image>
         <script src=https://elsewhere.example/external></script>

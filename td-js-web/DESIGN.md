@@ -168,6 +168,16 @@ page. A script can change the link base even when no base element
 exists at startup. A meta sandbox is ignored. Unsupported syntax can refuse the
 page. Other directives do not supply script permissions.
 
+`Prepared::stylesheet_requests` lets this host gather startup sheets
+on the page's HTTPS origin when every policy permits both a connection
+and stylesheet access on that origin. For stylesheet requests the first
+style-src-elem wins, falling back to style-src then default-src. Self,
+wildcard and the HTTPS scheme can grant this access. An effective
+stylesheet directive also disables imports from inline style elements.
+`Prepared::inline_style_imports` reports that narrower permission.
+These checks apply to requests. Local styling of the document remains
+independent of policy.
+
 The header and meta sets each admit at most 32 policies, 64 KiB of
 ASCII input and 256 nonce or SHA-256 keys. A refusal is sticky and
 prevents the whole scripting parse from being used.
@@ -603,10 +613,11 @@ contents, before a single checked tree edit. It rejects the whole
 fragment with TypeError for an HTML form or a resource, navigation
 or form-routing attribute listed in `dom/markup.rs`. This includes
 href, src, srcset, XLink href, http-equiv, action, form and
-formaction. It does not examine CSS for URLs. Style elements and
-style attributes rely on the browser's scripted-page restriction
-to embedded styles, with no sheet, picture or font requests
-(td-web/DESIGN.md, "Page scripts"). Script elements and handler
+formaction. It does not examine CSS for URLs. The browser restricts
+stylesheet requests to its startup pass over the first snapshot.
+Style elements in that snapshot can import CSS only under the same
+policy as other inline elements. Style attributes issue no requests.
+See td-web/DESIGN.md, "Page scripts". Script elements and handler
 attributes are inert, even if moved. Only the original queue runs.
 
 As for other structural edits, removing a node or changing which
