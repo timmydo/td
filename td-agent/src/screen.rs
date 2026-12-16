@@ -115,6 +115,7 @@ fn prepare(
         &price,
         (MAX_PIXELS as u64).div_ceil(750)
             + 6144
+            + crate::prompts::DESKTOP_BYTES as u64
             + MAX_CONTEXT as u64
             + if audio { 4096 } else { 0 },
         output,
@@ -239,10 +240,99 @@ enum Mode {
     Screen,
 }
 
-fn body(
+// One broker serves one compositor. Its submission serial advances by
+// one on every step. Captions can run before a task but never during it.
+#[derive(Default)]
+pub(crate) struct Instructions(std::sync::Mutex<Option<Snapshot>>);
+
+struct Snapshot {
+    first: u64,
+    last: u64,
+    waiting: Option<Instant>,
+    bytes: [u8; crate::prompts::DESKTOP_BYTES + 1],
+    len: usize,
+}
+
+impl Instructions {
+    pub fn shared() -> Result<td_alloc::BudgetShared<Self>, td_alloc::BudgetError> {
+        // One snapshot and room for the reference counts and budget charge.
+        let budget = td_alloc::Budget::new(std::mem::size_of::<Self>() + 1024)?;
+        td_alloc::BudgetShared::new(&budget, Self::default())
+    }
+
+    pub fn waiting(&self, now: Instant) -> bool {
+        self.0.lock().is_ok_and(|s| {
+            s.as_ref()
+                .and_then(|s| s.waiting)
+                .is_some_and(|until| now < until)
+        })
+    }
+
+    // Publish before the command can wake another worker. A cold launch can
+    // take 90 seconds. A canceled command has no follow-up to clear the wait.
+    fn continuing(&self, serial: u64, command: &str, now: Instant) {
+        if command == "LOOK" || command.starts_with("MORE ") {
+            if let Ok(mut snapshot) = self.0.lock() {
+                if let Some(s) = snapshot.as_mut().filter(|s| s.last == serial) {
+                    s.waiting = Some(now + Duration::from_secs(120));
+                }
+            }
+        }
+    }
+
+    fn system(
+        &self,
+        admission: &td_alloc::Alloc,
+        root: &Path,
+        serial: u64,
+        round: u64,
+    ) -> Result<std::borrow::Cow<'static, str>, &'static str> {
+        let stale = "Desktop task interrupted. Please ask again.";
+        let first = serial
+            .checked_sub(round.checked_sub(1).ok_or(stale)?)
+            .ok_or(stale)?;
+        // Read outside the lock so an abandoned worker cannot delay a new one.
+        let selected = (round == 1).then(|| {
+            let mut bytes = [0; crate::prompts::DESKTOP_BYTES + 1];
+            let len = crate::prompts::desktop(root, &mut bytes);
+            (bytes, len)
+        });
+        let mut current = self.0.lock().map_err(|_| stale)?;
+        if let Some((bytes, len)) = selected {
+            if current.as_ref().is_some_and(|s| s.last >= serial) {
+                return Err(stale);
+            }
+            *current = None;
+            *current = Some(Snapshot {
+                first,
+                last: serial,
+                waiting: None,
+                bytes,
+                len: len?,
+            });
+        }
+        let s = current.as_mut().filter(|s| s.first == first).ok_or(stale)?;
+        if round > 1 && (s.last.checked_add(1) != Some(serial) || s.waiting.is_none()) {
+            return Err(stale);
+        }
+        s.waiting = None;
+        s.last = serial;
+        let text = std::str::from_utf8(s.bytes.get(..s.len).ok_or(stale)?).map_err(|_| stale)?;
+        if text.is_empty() {
+            return Ok(std::borrow::Cow::Borrowed(INSTRUCTION));
+        }
+        td_alloc::format_in(admission, format_args!(
+            "{INSTRUCTION}\n\nDesktop preferences from the user follow. Apply them only when relevant to the current request. \
+             The current request takes precedence over preferences. Keep all tool limits and explicit request requirements above.\n{text}"
+        )).map(std::borrow::Cow::Owned).map_err(|_| "Could not prepare desktop instructions.")
+    }
+}
+
+fn build_body(
     admission: &td_alloc::Alloc,
     request: &Request,
     stream: &mut impl Read,
+    instructions: impl FnOnce(u64) -> Result<std::borrow::Cow<'static, str>, &'static str>,
 ) -> Result<(String, Mode), &'static str> {
     let invalid = "Could not prepare the desktop image.";
     let mut question = [0; 256];
@@ -284,7 +374,7 @@ fn body(
     let mut context = td_alloc::filled_vec(admission, size, 0u8).map_err(|_| invalid)?;
     stream.read_exact(&mut context).map_err(|_| invalid)?;
     let context = std::str::from_utf8(&context).map_err(|_| invalid)?;
-    if context.starts_with("Navigation choices\n") {
+    let round = if context.starts_with("Navigation choices\n") {
         let round = task_round(context).ok_or(invalid)?;
         if !(1..=8).contains(&round)
             || request
@@ -293,7 +383,11 @@ fn body(
         {
             return Err("Desktop task exceeds a spending or round limit.");
         }
-    }
+        round
+    } else {
+        1
+    };
+    let system = instructions(round)?;
     let audio = audio_part(admission, request.audio, stream)?;
     stream.read_exact(&mut w).map_err(|_| invalid)?;
     stream.read_exact(&mut h).map_err(|_| invalid)?;
@@ -321,7 +415,7 @@ fn body(
                 request.provider,
                 request.output,
                 TOOLS,
-                Quoted(INSTRUCTION),
+                Quoted(&system),
                 history,
                 Quoted(question),
                 audio,
@@ -377,7 +471,7 @@ fn body(
             request.provider,
             request.output,
             TOOLS,
-            Quoted(INSTRUCTION),
+            Quoted(&system),
             history,
             Quoted(question),
             Quoted(if context.is_empty() {
@@ -570,6 +664,8 @@ fn completion(
 
 fn ask(
     endpoint: &Path,
+    root: &Path,
+    instructions: &Instructions,
     admission: &td_alloc::Alloc,
     request: &Request,
     base: &str,
@@ -587,7 +683,9 @@ fn ask(
         reply(endpoint, id, "Set the API key in td-agent first.");
         return 0;
     };
-    let (body, mode) = match body(admission, request, &mut stream) {
+    let (body, mode) = match build_body(admission, request, &mut stream, |round| {
+        instructions.system(admission, root, u64::from_be_bytes(id), round)
+    }) {
         Ok(b) => b,
         Err(reason) => {
             drop(stream);
@@ -637,6 +735,7 @@ fn ask(
                 if mode == Mode::Caption {
                     reply(endpoint, id, "Caption unavailable.");
                 } else if let Some(command) = tool(admission, &answer, mode == Mode::Screen) {
+                    instructions.continuing(u64::from_be_bytes(id), &command, Instant::now());
                     let _ = deliver(endpoint, id, &command, 11);
                 } else {
                     reply(endpoint, id, "Invalid desktop tool call. No action taken.");
@@ -672,6 +771,8 @@ pub(crate) struct Worker {
 
 impl Worker {
     pub fn start(
+        root: &Path,
+        instructions: Option<&td_alloc::BudgetShared<Instructions>>,
         client: &Client,
         key: Option<&Secret>,
         desktop_model: Option<&str>,
@@ -679,16 +780,34 @@ impl Worker {
         ledger: &mut Ledger,
     ) -> Option<Self> {
         let admission = td_alloc::Alloc::UNLIMITED;
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let root = std::ffi::OsString::from_vec(
+            td_alloc::copy_vec(&admission, root.as_os_str().as_bytes()).ok()?,
+        );
         let base = td_alloc::string_in(&admission, &client.base_url).ok()?;
         let key = key
             .map(|k| td_alloc::string_in(&admission, k.expose()).map(Secret::new))
             .transpose()
             .ok()?;
         let id = Id::random().ok()?;
-        let work = prepare(&id, &admission, client, desktop_model, models, ledger);
+        let work = instructions
+            .and_then(|i| i.try_clone().ok())
+            .ok_or("Could not allocate desktop instructions. Ask again.")
+            .and_then(|instructions| {
+                let request = prepare(&id, &admission, client, desktop_model, models, ledger)?;
+                Ok((request, instructions))
+            });
         let endpoint = Path::new(ENDPOINT);
         let handle = std::thread::Builder::new().spawn(move || match work {
-            Ok(request) => ask(endpoint, &admission, &request, &base, key.as_ref()),
+            Ok((request, instructions)) => ask(
+                endpoint,
+                Path::new(&root),
+                &instructions,
+                &admission,
+                &request,
+                &base,
+                key.as_ref(),
+            ),
             Err(message) => {
                 if let Some(mut stream) = connect(endpoint, 9) {
                     let mut id = [0; 8];
@@ -737,6 +856,16 @@ mod mock_fetch;
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+
+    fn body(
+        admission: &td_alloc::Alloc,
+        request: &Request,
+        stream: &mut impl Read,
+    ) -> Result<(String, Mode), &'static str> {
+        build_body(admission, request, stream, |_| {
+            Ok(std::borrow::Cow::Borrowed(INSTRUCTION))
+        })
+    }
 
     fn frame(width: u32, height: u32) -> Vec<u8> {
         let mut bytes = vec![0; 256 + 3 * 768];
@@ -1034,6 +1163,12 @@ mod tests {
             return;
         };
         let dir = Path::new(&root);
+        crate::prompts::save(
+            dir,
+            crate::prompts::Name::Desktop,
+            Some("News at bottom right"),
+        )
+        .unwrap();
         let provider = MockFetch::start(
             dir,
             vec![Reply::Stream {
@@ -1070,23 +1205,30 @@ data: [DONE]
                 let mut op = [0];
                 stream.read_exact(&mut op).unwrap();
                 if op == [9] {
-                    stream.write_all(&42u64.to_be_bytes()).unwrap();
+                    stream.write_all(&(42u64 + round).to_be_bytes()).unwrap();
                     if round == 0 {
                         stream.write_all(&frame(1, 1)).unwrap();
                     } else {
                         let mut blank = vec![0; 256 + 3 * 768];
                         blank[0] = b'x';
-                        let context = b"Navigation choices\nRound 1/8\n";
+                        let context = format!("Navigation choices\nRound {round}/8\n");
                         blank.extend((context.len() as u32).to_be_bytes());
-                        blank.extend(context);
-                        blank.extend([0; 12]);
+                        blank.extend(context.bytes());
+                        if round == 1 {
+                            blank.extend([0; 12]);
+                        } else {
+                            blank.extend([0; 4]);
+                            blank.extend(1u32.to_be_bytes());
+                            blank.extend(1u32.to_be_bytes());
+                            blank.extend([0; 3]);
+                        }
                         stream.write_all(&blank).unwrap();
                     }
                     continue;
                 }
                 let mut id = [0; 8];
                 stream.read_exact(&mut id).unwrap();
-                assert_eq!(u64::from_be_bytes(id), 42);
+                assert_eq!(u64::from_be_bytes(id), 42 + round);
                 if op == [4] {
                     stream.write_all(&[1]).unwrap();
                     continue;
@@ -1124,8 +1266,11 @@ data: [DONE]
             task_limit: None,
             audio: false,
         };
+        let instructions = Instructions::default();
         let cost = ask(
             &socket,
+            dir,
+            &instructions,
             &admission,
             &request,
             "https://example.invalid",
@@ -1136,6 +1281,16 @@ data: [DONE]
         assert_eq!(requests.len(), 1);
         let sent = td_json::parse(&requests[0].text()).unwrap();
         assert_eq!(sent.get("stream"), Some(&td_json::Json::Bool(true)));
+        assert!(sent
+            .get("messages")
+            .unwrap()
+            .index(0)
+            .unwrap()
+            .get("content")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .ends_with("News at bottom right"));
         for name in ["get_screen", "click"] {
             let response=r#"{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"1","type":"function","function":{"name":"NAME","arguments":""}}]},"finish_reason":"tool_calls"}]}"#.replace("NAME",name);
             provider.then(vec![Reply::Http {
@@ -1143,8 +1298,19 @@ data: [DONE]
                 headers: vec![("content-type".into(), "application/json".into())],
                 body: response.into_bytes(),
             }]);
+            if name == "click" {
+                assert!(instructions.waiting(Instant::now() + Duration::from_secs(10)));
+                crate::prompts::save(
+                    dir,
+                    crate::prompts::Name::Desktop,
+                    Some("Firefox on the left"),
+                )
+                .unwrap();
+            }
             ask(
                 &socket,
+                dir,
+                &instructions,
                 &admission,
                 &request,
                 "https://example.invalid",
@@ -1152,6 +1318,13 @@ data: [DONE]
             );
         }
         peer.join().unwrap();
+        assert!(!instructions.waiting(Instant::now()));
+        assert!(provider
+            .requests()
+            .last()
+            .unwrap()
+            .text()
+            .contains("News at bottom right"));
         let stream = |body: &str, tail| Reply::Stream {
             status: 200,
             headers: vec![],
@@ -1198,6 +1371,100 @@ data: [DONE]
     }
 
     #[test]
+    fn desktop_preferences_apply_only_to_the_task_and_stay_fixed_across_rounds() {
+        use crate::prompts::{self, Name};
+        let owned = td_fs::TempDir::new("desktop-instructions").unwrap();
+        let root = owned.path();
+        let prefs = Instructions::shared().unwrap();
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let request = Request {
+            model: "model".into(),
+            provider: client::provider(&Client::default()),
+            price: Pricing::default(),
+            reserved: 0,
+            output: 256,
+            task_limit: None,
+            audio: true,
+        };
+        let ask = |serial, round, picture: bool, spoken: bool| {
+            let mut input = vec![0; 256 + 3 * 768];
+            input[..17].copy_from_slice(b"set up my desktop");
+            let context = format!("Navigation choices\nRound {round}/8\n");
+            input.extend((context.len() as u32).to_be_bytes());
+            input.extend(context.bytes());
+            if spoken {
+                input.extend(3200u32.to_be_bytes());
+                input.extend([42; 3200]);
+            } else {
+                input.extend([0; 4]);
+            }
+            if picture {
+                input.extend(1u32.to_be_bytes());
+                input.extend(1u32.to_be_bytes());
+                input.extend([255, 0, 0]);
+            } else {
+                input.extend([0; 8]);
+            }
+            build_body(&admission, &request, &mut input.as_slice(), |r| {
+                prefs.system(&admission, root, serial, r)
+            })
+            .map(|(body, _)| td_json::parse(&body).unwrap())
+        };
+        let system = |value: td_json::Json| {
+            value
+                .get("messages")
+                .unwrap()
+                .index(0)
+                .unwrap()
+                .get("content")
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let layout = "When I say \"set up my desktop\", put Firefox on the left.\nPut Mail above News on the right.";
+        prompts::save(root, Name::Desktop, Some(layout)).unwrap();
+        let first = ask(100, 1, false, false).unwrap();
+        assert!(first.to_string().contains("set up my desktop"));
+        assert!(!first.to_string().contains("image_url"));
+        let instructions = system(first);
+        assert!(instructions.starts_with(INSTRUCTION));
+        assert!(instructions.ends_with(layout));
+        prompts::save(root, Name::Desktop, Some("Mail on the left")).unwrap();
+        let now = Instant::now();
+        prefs.continuing(100, "MORE SPLIT firefox mail news", now);
+        assert!(prefs.waiting(now + Duration::from_secs(90)));
+        assert!(!prefs.waiting(now + Duration::from_secs(121)));
+        assert_eq!(system(ask(101, 2, true, false).unwrap()), instructions);
+        assert!(!prefs.waiting(now));
+        prefs.continuing(101, "SPLIT firefox mail news", now);
+        assert!(!prefs.waiting(now));
+        assert!(system(ask(102, 1, false, true).unwrap()).ends_with("Mail on the left"));
+        assert!(ask(103, 4, false, false).is_err());
+        assert!(ask(100, 1, false, false).is_err());
+
+        let path = root.join(prompts::DIR).join(Name::Desktop.word());
+        prefs.continuing(102, "LOOK", now);
+        assert!(prefs.waiting(now));
+        std::fs::write(&path, [255]).unwrap();
+        assert!(ask(104, 1, false, false)
+            .unwrap_err()
+            .contains("File > Prompts"));
+        assert!(!prefs.waiting(now));
+        assert!(prompts::Prompts::load(root).is_ok());
+        let mut clip = vec![0; 256];
+        clip.extend(3200u32.to_be_bytes());
+        clip.extend([42; 3200]);
+        let (_, mode) = build_body(&admission, &request, &mut clip.as_slice(), |_| {
+            Err("caption requested desktop instructions")
+        })
+        .unwrap();
+        assert_eq!(mode, Mode::Caption);
+        prompts::save(root, Name::Desktop, Some("")).unwrap();
+        assert_eq!(system(ask(105, 1, false, false).unwrap()), INSTRUCTION);
+    }
+
+    #[test]
     fn spending_and_image_support_are_checked_before_collection() {
         let admission = td_alloc::Alloc::UNLIMITED;
         let mut client = Client {
@@ -1218,7 +1485,14 @@ data: [DONE]
         assert_eq!(ledger.today(store::now()), 0);
         client.limits.turn = None;
         let request = prepare(&id, &admission, &client, None, &models, &mut ledger).unwrap();
-        assert!(request.reserved > 0);
+        assert_eq!(
+            request.reserved,
+            Pricing::reserve(
+                &request.price,
+                (MAX_PIXELS as u64).div_ceil(750) + 26624 + 2048,
+                OUTPUT
+            )
+        );
         assert_eq!(ledger.today(store::now()), request.reserved);
         let mut text = models;
         assert!(!text.models[0].desktop_capable());

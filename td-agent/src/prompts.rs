@@ -1,5 +1,5 @@
 //! The prompts the person may replace (DESIGN.md §13, "The person's
-//! prompts"): the system prompt, the reasoning stage's two policies and
+//! prompts"): the system prompt, desktop preferences, the two policies and
 //! Jev's four questions. Each replaced one is a file of its own under the
 //! state directory's `prompts`, read as a request is made, so an edit holds
 //! from the next one; no file means the shipped text. A file that cannot be
@@ -12,6 +12,7 @@ use std::path::Path;
 pub const DIR: &str = "prompts";
 /// The most a prompt may be.
 pub const MAX_BYTES: usize = 64 * 1024;
+pub(crate) const DESKTOP_BYTES: usize = 2048;
 
 /// One prompt the person may replace.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -23,6 +24,7 @@ pub enum Name {
     JevDiscloses,
     JevRequestUnconfined,
     JevDisclosesUnconfined,
+    Desktop,
 }
 
 /// Every one, in the order the window lists them.
@@ -34,6 +36,7 @@ pub const NAMES: &[Name] = &[
     Name::JevDiscloses,
     Name::JevRequestUnconfined,
     Name::JevDisclosesUnconfined,
+    Name::Desktop,
 ];
 
 impl Name {
@@ -41,6 +44,7 @@ impl Name {
     pub fn word(self) -> &'static str {
         match self {
             Self::System => "system",
+            Self::Desktop => "desktop.txt",
             Self::Classifier => "classifier",
             Self::ClassifierUnconfined => "classifier-unconfined",
             Self::JevRequest => "jev-request",
@@ -58,6 +62,7 @@ impl Name {
     pub fn title(self) -> &'static str {
         match self {
             Self::System => "System prompt",
+            Self::Desktop => "Desktop instructions",
             Self::Classifier => "Classifier policy",
             Self::ClassifierUnconfined => "Classifier policy, unconfined",
             Self::JevRequest => "Jev: does the person ask for it",
@@ -70,6 +75,7 @@ impl Name {
     pub fn shipped(self) -> &'static str {
         match self {
             Self::System => crate::prompt::CONVERSATION,
+            Self::Desktop => "",
             Self::Classifier => crate::classifier::POLICY,
             Self::ClassifierUnconfined => crate::classifier::UNCONFINED_POLICY,
             Self::JevRequest => include_str!("../prompt/jev-request.txt"),
@@ -82,6 +88,7 @@ impl Name {
     /// What the window says of its form above the text.
     pub fn form(self) -> &'static str {
         match self {
+            Self::Desktop => "Sent to the desktop model with each Super+A or F7 task. Describe your preferred layout here. Limit 2048 bytes.",
             Self::System => {
                 "Sent first in every conversation's requests; {tools} is where the paragraph on its workspace goes."
             }
@@ -102,7 +109,7 @@ impl Name {
         match self {
             Self::JevRequest | Self::JevRequestUnconfined => &["matches", "exceeds", "unrelated"],
             Self::JevDiscloses | Self::JevDisclosesUnconfined => &["true", "false"],
-            Self::System | Self::Classifier | Self::ClassifierUnconfined => &[],
+            Self::Desktop | Self::System | Self::Classifier | Self::ClassifierUnconfined => &[],
         }
     }
 }
@@ -157,22 +164,36 @@ fn question(name: Name, text: &str) -> Result<Question, String> {
     })
 }
 
+fn invalid_control(text: &str) -> bool {
+    text.chars()
+        .any(|c| (c.is_control() && c != '\n' && c != '\t') || c == '\u{feff}')
+}
+
+pub(crate) fn cleared(name: Name, text: &str) -> bool {
+    name == Name::Desktop
+        && text.len() <= DESKTOP_BYTES
+        && text.trim().is_empty()
+        && !invalid_control(text)
+}
+
 /// Why `text` cannot be `name`, if it cannot.
 pub fn check(name: Name, text: &str) -> Result<(), String> {
-    if text.trim().is_empty() {
+    if name != Name::Desktop && text.trim().is_empty() {
         return Err(
             "it is empty; Shipped text in File > Prompts\u{2026} brings back what td-agent ships"
                 .to_string(),
         );
     }
-    if text.len() > MAX_BYTES {
-        return Err(format!("it is past {MAX_BYTES} bytes"));
+    let limit = if name == Name::Desktop {
+        DESKTOP_BYTES
+    } else {
+        MAX_BYTES
+    };
+    if text.len() > limit {
+        return Err(format!("it is past {limit} bytes"));
     }
     // The editor takes no others, and a text it cannot open it cannot repair.
-    if text
-        .chars()
-        .any(|c| (c.is_control() && c != '\n' && c != '\t') || c == '\u{feff}')
-    {
+    if invalid_control(text) {
         return Err("it holds a control character other than a tab or a new line".to_string());
     }
     if !name.options().is_empty() {
@@ -193,6 +214,10 @@ impl Prompts {
     pub fn load(root: &Path) -> Result<Self, String> {
         let mut custom = Vec::new();
         for name in NAMES {
+            // A broken desktop preference cannot block regular conversations.
+            if *name == Name::Desktop {
+                continue;
+            }
             if let Some(text) = read(root, *name)? {
                 check(*name, &text).map_err(|why| file_trouble(root, *name, &why))?;
                 custom.push((*name, text));
@@ -248,6 +273,48 @@ fn read(root: &Path, name: Name) -> Result<Option<String>, String> {
         .map_err(|_| file_trouble(root, name, "it is not UTF-8"))
 }
 
+pub(crate) fn desktop(
+    root: &Path,
+    buffer: &mut [u8; DESKTOP_BYTES + 1],
+) -> Result<usize, &'static str> {
+    use std::io::{Read, Write};
+    use std::os::unix::ffi::OsStrExt;
+    let error = "Check Desktop instructions in File > Prompts... in td-agent.";
+    let mut path = [0u8; 4096];
+    let mut out = path.as_mut_slice();
+    for part in [
+        root.as_os_str().as_bytes(),
+        b"/",
+        DIR.as_bytes(),
+        b"/",
+        Name::Desktop.word().as_bytes(),
+    ] {
+        out.write_all(part).map_err(|_| error)?;
+    }
+    let used = 4096 - out.len();
+    let file = std::ffi::OsStr::from_bytes(path.get(..used).ok_or(error)?);
+    let mut input = match std::fs::File::open(file) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(_) => return Err(error),
+    };
+    let mut rest = buffer.as_mut_slice();
+    while !rest.is_empty() {
+        match input.read(rest) {
+            Ok(0) => break,
+            Ok(n) => rest = rest.get_mut(n..).ok_or(error)?,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(error),
+        }
+    }
+    let n = DESKTOP_BYTES + 1 - rest.len();
+    let text = std::str::from_utf8(buffer.get(..n).ok_or(error)?).map_err(|_| error)?;
+    if n > DESKTOP_BYTES || invalid_control(text) {
+        return Err(error);
+    }
+    Ok(if text.trim().is_empty() { 0 } else { n })
+}
+
 /// Each one under the state directory `root` as the window shows it, file by
 /// file, so one that cannot be taken hides no other and can be replaced.
 pub fn listing(root: &Path) -> Vec<Entry> {
@@ -263,6 +330,7 @@ pub fn listing(root: &Path) -> Vec<Entry> {
             match read(root, *name) {
                 Ok(None) => shipped(false, None),
                 Err(why) => shipped(true, Some(why)),
+                Ok(Some(text)) if cleared(*name, &text) => shipped(false, None),
                 Ok(Some(text)) => {
                     let trouble = check(*name, &text)
                         .err()
@@ -285,7 +353,7 @@ pub struct Entry {
     pub name: Name,
     pub text: String,
     pub custom: bool,
-    /// Why its file cannot be taken, which stops turns until it is replaced.
+    /// Why its file cannot be taken, which stops requests that need it.
     pub trouble: Option<String>,
 }
 
@@ -293,7 +361,7 @@ pub struct Entry {
 /// back to the shipped text: with none, or `text` being it.
 pub fn save(root: &Path, name: Name, text: Option<&str>) -> Result<(), String> {
     let dir = root.join(DIR);
-    let Some(text) = text.filter(|text| *text != name.shipped()) else {
+    let Some(text) = text.filter(|text| *text != name.shipped() && !cleared(name, text)) else {
         return match std::fs::remove_file(dir.join(name.word())) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
             _ => Ok(()),
@@ -325,6 +393,41 @@ mod tests {
                 assert_eq!(shipped.criteria.len(), name.options().len());
             }
         }
+    }
+
+    #[test]
+    fn desktop_prompt_has_its_own_limit_and_reset() {
+        let owned = td_fs::TempDir::new("desktop-prompt").unwrap();
+        let root = owned.path();
+        assert!(check(Name::Desktop, &" ".repeat(DESKTOP_BYTES + 1))
+            .unwrap_err()
+            .contains("2048"));
+        assert!(check(Name::Desktop, "\r\n")
+            .unwrap_err()
+            .contains("control character"));
+        let full = "x".repeat(DESKTOP_BYTES);
+        save(root, Name::Desktop, Some(&full)).unwrap();
+        assert!(save(root, Name::Desktop, Some(&"x".repeat(DESKTOP_BYTES + 1))).is_err());
+        let mut bytes = [0; DESKTOP_BYTES + 1];
+        assert_eq!(desktop(root, &mut bytes).unwrap(), DESKTOP_BYTES);
+        assert_eq!(&bytes[..DESKTOP_BYTES], full.as_bytes());
+        assert!(listing(root)
+            .iter()
+            .any(|e| e.name == Name::Desktop && e.custom && e.text == full));
+        assert_eq!(Prompts::load(root).unwrap(), Prompts::default());
+        save(root, Name::Desktop, Some("")).unwrap();
+        assert!(!root.join(DIR).join("desktop.txt").exists());
+        assert_eq!(desktop(root, &mut bytes).unwrap(), 0);
+        let path = root.join(DIR).join("desktop.txt");
+        std::fs::write(&path, [b'x'; DESKTOP_BYTES + 1]).unwrap();
+        assert!(desktop(root, &mut bytes).is_err());
+        std::fs::write(&path, "\n").unwrap();
+        assert_eq!(desktop(root, &mut bytes).unwrap(), 0);
+        assert!(listing(root)
+            .iter()
+            .any(|e| e.name == Name::Desktop && !e.custom && e.trouble.is_none()));
+        save(root, Name::Desktop, Some(" \n")).unwrap();
+        assert!(!path.exists());
     }
 
     #[test]

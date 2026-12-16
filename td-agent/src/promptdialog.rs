@@ -533,6 +533,22 @@ mod tests {
     }
 
     #[test]
+    fn desktop_instructions_open_empty_and_save_without_a_tools_placeholder() {
+        let mut dialog = open(Name::Desktop);
+        assert!(dialog.text().is_empty());
+        let preference = "Put Mail above News on the right.";
+        dialog.paste(preference);
+        assert_eq!(
+            key(&mut dialog, "C-s"),
+            Reply::Save {
+                name: Name::Desktop,
+                from: String::new(),
+                text: preference.to_string(),
+            }
+        );
+    }
+
+    #[test]
     fn it_opens_on_the_text_and_saves_what_was_typed() {
         let mut dialog = open(Name::Classifier);
         assert_eq!(dialog.text(), Name::Classifier.shipped());

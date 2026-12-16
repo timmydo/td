@@ -248,7 +248,7 @@ impl Picker {
             entries,
             left_out,
             first,
-            "what you save holds from each conversation's next request",
+            "Changes apply to the next request or desktop task",
         )
         .map_err(|e| format!("the prompt chooser: {e}"))
     }

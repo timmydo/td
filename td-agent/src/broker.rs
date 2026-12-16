@@ -739,9 +739,14 @@ impl Session {
             .iter()
             .filter(|why| !self.prompt_troubles.contains(why))
         {
-            let said = format!(
-                "turns stop until File > Prompts\u{2026} replaces a prompt that cannot be used: {why}"
-            );
+            let affected = if entries.iter().any(|entry| {
+                entry.name == crate::prompts::Name::Desktop && entry.trouble.as_ref() == Some(why)
+            }) {
+                "Desktop tasks"
+            } else {
+                "Conversation turns"
+            };
+            let said = format!("{affected} stop until File > Prompts\u{2026} replaces a prompt that cannot be used. {why}");
             logged!("td-agent: {said}");
             self.view.note(said);
         }
@@ -756,6 +761,11 @@ impl Session {
         // show; a save made again after a lost answer finds its own text there.
         let listed = crate::prompts::listing(self.state.root());
         let now = listed.iter().find(|entry| entry.name == name);
+        let text = if crate::prompts::cleared(name, text) {
+            ""
+        } else {
+            text
+        };
         if now.is_some_and(|entry| entry.text != from && entry.text != text) {
             self.send_prompts();
             return self.view.prompt_refused(ask, format!(
@@ -769,8 +779,13 @@ impl Session {
                 self.view.prompt_saved(
                     ask,
                     format!(
-                        "{} saved; it holds from each conversation's next request",
-                        name.title()
+                        "{} saved for {}.",
+                        name.title(),
+                        if name == crate::prompts::Name::Desktop {
+                            "the next desktop task"
+                        } else {
+                            "each conversation's next request"
+                        }
                     ),
                 );
             }
@@ -2855,6 +2870,7 @@ impl Session {
         let mut screen_requested = false;
         // Allow a replacement question while a canceled POST finishes.
         let mut workers = [None, None];
+        let mut instructions = None;
         loop {
             for slot in &mut workers {
                 if let Err(e) = crate::screen::Worker::settle(slot, &mut self.ledger) {
@@ -2882,7 +2898,12 @@ impl Session {
             {
                 if let Some(slot) = workers.iter_mut().find(|slot| slot.is_none()) {
                     screen_requested = false;
+                    if instructions.is_none() {
+                        instructions = crate::screen::Instructions::shared().ok();
+                    }
                     *slot = crate::screen::Worker::start(
+                        self.state.root(),
+                        instructions.as_ref(),
                         &self.client,
                         self.supervisor.screen_key(),
                         self.desktop_model.as_deref(),
@@ -2975,6 +2996,9 @@ impl Session {
                 }
             }
             if workers.iter().any(Option::is_some)
+                || instructions
+                    .as_ref()
+                    .is_some_and(|i| i.waiting(Instant::now()))
                 || screen_requested
                 || window.is_some()
                 || greeting > 0

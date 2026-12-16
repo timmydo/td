@@ -1049,6 +1049,38 @@ fn a_far_window_attaches_and_a_second_takes_over_and_the_broker_ends_with_the_la
         .join("prompts")
         .join("classifier");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "MY POLICY");
+    let desktop = file.with_file_name("desktop.txt");
+    for (id, from, text) in [
+        (21, "", "Firefox on the left"),
+        (22, "Firefox on the left", " \n"),
+        (23, "Firefox on the left", " \n"),
+    ] {
+        ask(
+            &first,
+            &Request::SetPrompt {
+                ask: id,
+                name: td_agent::prompts::Name::Desktop,
+                from: from.into(),
+                text: text.into(),
+            },
+        );
+        told_until(
+            &first,
+            |view| matches!(view, View::PromptSaved(n, said) if *n == id && said.contains("next desktop task")),
+        );
+        if text.trim().is_empty() {
+            assert!(!desktop.exists());
+        } else {
+            assert_eq!(std::fs::read_to_string(&desktop).unwrap(), text);
+        }
+    }
+    std::fs::write(&desktop, [255]).unwrap();
+    ask(&first, &Request::ListPrompts);
+    told_until(
+        &first,
+        |view| matches!(view, View::Note(said) if said.contains("Desktop tasks stop")),
+    );
+    std::fs::remove_file(&desktop).unwrap();
     std::fs::write(&file, "BY HAND").unwrap();
     ask(
         &first,

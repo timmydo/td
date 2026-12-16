@@ -888,6 +888,33 @@ the model must be able to read an image if it requests the screen.
 Both typed questions and recordings receive text replies on the card.
 These exchanges stay out of the saved conversation list.
 
+Use **File → Prompts… → Desktop instructions** to set preferences on
+the machine that answers. Save with Ctrl+S. For example, enter
+
+> When I ask you to set up my desktop, put Firefox on the left, Mail
+> at the top right and News at the bottom right.
+
+After login, type or say “set up my desktop” in Super+A. The model can
+use one `SPLIT firefox mail news` call to open missing apps and arrange
+them. Nothing runs at login. These instructions go to the desktop model
+on every task, including follow-ups with images. Keep secrets out.
+The model is asked to honor the current request over saved preferences.
+The built-in tool instructions and compositor limits still apply.
+
+Save up to 2048 bytes in `prompts/desktop.txt` under the state directory.
+Empty or whitespace-only input and Shipped text restore the empty default. Load only
+for desktop tasks. Regular conversations and microphone captions ignore
+even an unreadable desktop file. An invalid file stops the next desktop
+task with a message on the card. The answering broker holds a snapshot
+across the rounds of one task. The compositor assigns consecutive serials
+within a task, so subtracting the number of prior rounds identifies
+its first submission. A stale or missing snapshot stops a continuation.
+Before sending a command that needs another step, keep the broker alive
+for up to two minutes so an app launch can finish without an attached
+window. Selecting instructions for a new task or resuming the old task
+clears this wait. Cancellation or a request refused before selection
+can leave the broker idle for the remainder of that interval.
+
 The submitted audio travels
 directly as base64 WAV in an `input_audio` part. Each follow-up model
 call receives the same clip. Audio stays in memory for the task and
@@ -968,7 +995,8 @@ should wake the broker, using the one-use launch indication in
 td-compositor/DESIGN.md. This wake carries no content and takes over
 no window. Each step reserves one turn against the desktop model's
 listed prices and all three spending limits, using the maximum desktop
-pixel count divided by 750 plus 26624 input tokens and at most 1024 output
+pixel count divided by 750 plus 28672 input tokens (including 2048 for
+desktop preferences) and at most 1024 output
 tokens, capped by the model. Models listing audio input reserve another
 4096 prompt tokens for a possible clip. This is an estimate. Separate
 provider audio charges can differ. For a task both the turn and conversation
@@ -7435,7 +7463,8 @@ not written once.
 Titles come from a cheap model (`title_model`) after the first exchange,
 reserved like any request; the first line of the task stands until then.
 
-**The person's prompts.** The person may replace the system prompt
+**The person's prompts.** Alongside Desktop instructions (§2), which
+supplement only desktop requests, the person may replace the system prompt
 (`prompt/conversation.txt`), the reasoning stage's two policies and Jev's four
 questions (`prompt/jev-*.txt`, each `instructions:` and one line per option,
 which are the keys its answers are read by, so they stay). A replaced one is a
