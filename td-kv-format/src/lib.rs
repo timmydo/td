@@ -124,6 +124,62 @@ impl Entry<'_> {
     }
 }
 
+pub const MIN_COMPACT_BYTES: u64 = 1 << 20;
+const COMPACT_CHUNK: usize = 4 << 20;
+
+pub fn should_compact(end: u64, live: u64) -> bool {
+    end >= MIN_COMPACT_BYTES && end > live.saturating_mul(2)
+}
+
+/// A commit starts with space for its header and entry count. A refused
+/// growth leaves this state and the previous entries usable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecordPlan {
+    count: u32,
+    bytes: usize,
+}
+
+impl Default for RecordPlan {
+    fn default() -> Self {
+        Self {
+            count: 0,
+            bytes: HEADER_LEN + 4,
+        }
+    }
+}
+impl RecordPlan {
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+    pub fn chunk_full(&self) -> bool {
+        self.bytes - HEADER_LEN >= COMPACT_CHUNK
+    }
+    pub fn next_len(&self, entry: Entry<'_>) -> Result<usize, EncodeError> {
+        let size = entry.append_len(self.bytes - HEADER_LEN)?;
+        self.bytes.checked_add(size).ok_or(EncodeError::Oversize)
+    }
+    pub fn encode_next(&mut self, entry: Entry<'_>, buf: &mut [u8]) -> Result<(), EncodeError> {
+        let next = self.next_len(entry)?;
+        if next != buf.len() {
+            return Err(EncodeError::Framing);
+        }
+        let count = self.count.checked_add(1).ok_or(EncodeError::Oversize)?;
+        entry.encode(buf.get_mut(self.bytes..).ok_or(EncodeError::Framing)?)?;
+        self.bytes = next;
+        self.count = count;
+        Ok(())
+    }
+    pub fn finish(self, buf: &mut [u8]) -> Result<(), EncodeError> {
+        if self.bytes != buf.len() {
+            return Err(EncodeError::Framing);
+        }
+        finish(buf, self.count)
+    }
+}
+
 /// Patch the reserved count and header once all entries are encoded.
 pub fn finish(buf: &mut [u8], count: u32) -> Result<(), EncodeError> {
     write_at(buf, HEADER_LEN, &count.to_le_bytes())?;
@@ -288,6 +344,45 @@ impl Frame {
 mod tests {
     use super::*;
 
+    #[test]
+    fn snapshot_chunk_threshold_counts_payload_only() {
+        let mut plan = RecordPlan {
+            bytes: HEADER_LEN + COMPACT_CHUNK - 1,
+            count: 1,
+        };
+        assert!(!plan.chunk_full());
+        plan.bytes += 1;
+        assert!(plan.chunk_full());
+    }
+    #[test]
+    fn append_is_atomic_on_a_short_buffer() {
+        let entry = Entry {
+            table: "t",
+            key: b"k",
+            value: None,
+        };
+        let mut plan = RecordPlan::default();
+        let mut buf = [0; 64];
+        let end = plan.next_len(entry).unwrap();
+        assert_eq!(
+            plan.encode_next(entry, &mut buf[..end - 1]),
+            Err(EncodeError::Framing)
+        );
+        assert_eq!(plan, RecordPlan::default());
+        assert_eq!(buf, [0; 64]);
+        plan.encode_next(entry, &mut buf[..end]).unwrap();
+        plan.finish(&mut buf[..end]).unwrap();
+        let mut n = 0;
+        visit(&buf[HEADER_LEN..end], |e| {
+            assert_eq!(e, entry);
+            n += 1;
+        })
+        .unwrap();
+        assert_eq!(n, 1);
+        assert!(!should_compact(MIN_COMPACT_BYTES, MIN_COMPACT_BYTES / 2));
+        assert!(should_compact(MIN_COMPACT_BYTES, MIN_COMPACT_BYTES / 2 - 1));
+        assert!(!should_compact(u64::MAX, u64::MAX));
+    }
     #[test]
     fn repairs_only_a_torn_tail() {
         let mut record = [0; HEADER_LEN + 4];

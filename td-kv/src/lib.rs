@@ -58,8 +58,8 @@ use td_kv_format::{self as log, entry_size, HeaderError, HEADER_LEN};
 #[cfg(test)]
 use td_kv_format::{crc32, RECORD_MAGIC};
 
-const COMPACT_CHUNK: usize = 4 << 20;
-const MIN_COMPACT_BYTES: u64 = 1 << 20;
+#[cfg(test)]
+use td_kv_format::MIN_COMPACT_BYTES;
 const TMP_SUFFIX: &str = ".compact";
 const REOPEN_ATTEMPTS: usize = 8;
 // What a filesystem with no directory fsync answers (Linux values).
@@ -173,43 +173,34 @@ fn allocation_error(_: td_alloc::Error) -> Error {
 struct RecordBuilder<'a> {
     admission: &'a dyn td_alloc::Reservations,
     buf: &'a mut Vec<u8>,
-    count: u32,
+    plan: log::RecordPlan,
 }
 
 impl<'a> RecordBuilder<'a> {
     fn new(admission: &'a dyn td_alloc::Reservations, buf: &'a mut Vec<u8>) -> Result<Self, Error> {
         // finish overwrites all header bytes, including the count.
-        td_alloc::resize_in(admission, buf, HEADER_LEN + 4, 0).map_err(allocation_error)?;
+        let plan = log::RecordPlan::default();
+        td_alloc::resize_in(admission, buf, plan.bytes(), 0).map_err(allocation_error)?;
         Ok(Self {
             admission,
             buf,
-            count: 0,
+            plan,
         })
-    }
-
-    fn is_empty(&self) -> bool {
-        self.count == 0
-    }
-
-    fn body_len(&self) -> usize {
-        self.buf.len().saturating_sub(HEADER_LEN)
     }
 
     fn push(&mut self, table: &str, key: &[u8], value: Option<&[u8]>) -> Result<(), Error> {
         let entry = log::Entry { table, key, value };
-        let size = entry.append_len(self.body_len())?;
-        let at = self.buf.len();
-        let end = at.checked_add(size).ok_or_else(oversize_err)?;
+        let end = self.plan.next_len(entry)?;
+        let size = end.checked_sub(self.buf.len()).ok_or_else(framing_err)?;
         // Reserve geometrically across entries, then fill only the new bytes.
         td_alloc::reserve_vec(self.admission, self.buf, size).map_err(allocation_error)?;
         td_alloc::resize_in(self.admission, self.buf, end, 0).map_err(allocation_error)?;
-        entry.encode(self.buf.get_mut(at..).ok_or_else(framing_err)?)?;
-        self.count = self.count.checked_add(1).ok_or_else(oversize_err)?;
+        self.plan.encode_next(entry, self.buf)?;
         Ok(())
     }
 
     fn finish(self) -> Result<&'a [u8], Error> {
-        log::finish(self.buf, self.count)?;
+        self.plan.finish(self.buf)?;
         Ok(self.buf)
     }
 }
@@ -469,7 +460,7 @@ impl Writer {
     }
 
     fn should_compact(&self) -> bool {
-        self.end >= MIN_COMPACT_BYTES && self.end > self.live.saturating_mul(2)
+        log::should_compact(self.end, self.live)
     }
 
     /// Rewrite the live state to a temp file and rename it over the log. The
@@ -526,7 +517,7 @@ impl Writer {
             for (key, value) in map.iter() {
                 record.push(name, key, Some(value))?;
                 live = live.saturating_add(entry_size(name, key, value));
-                if record.body_len() >= COMPACT_CHUNK {
+                if record.plan.chunk_full() {
                     let bytes = record.finish()?;
                     file.write_all(bytes)?;
                     end = end.saturating_add(as_u64(bytes.len()));
@@ -534,7 +525,7 @@ impl Writer {
                 }
             }
         }
-        if !record.is_empty() {
+        if !record.plan.is_empty() {
             let bytes = record.finish()?;
             file.write_all(bytes)?;
             end = end.saturating_add(as_u64(bytes.len()));
