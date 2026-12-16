@@ -22,6 +22,7 @@ pub(super) struct Graph {
     key: [u64; 2],
     units: BudgetVec<Unit>,
     pub(super) external: bool,
+    pub(super) dependencies: bool,
     bytes_left: usize,
     shared: bool,
     requests_left: usize,
@@ -80,6 +81,7 @@ impl Graph {
             key,
             units: BudgetVec::new(b)?,
             external,
+            dependencies: true,
             bytes_left: MAX_BYTES,
             shared: false,
             requests_left: MAX_REQUESTS,
@@ -253,7 +255,7 @@ impl Graph {
         entry: bool,
     ) -> Result<Option<usize>, Termination> {
         check(source)?;
-        if reference.len() > MAX_URL {
+        if (!entry && !self.dependencies) || reference.len() > MAX_URL {
             return Ok(None);
         }
         let b = self.document.budget();
@@ -381,11 +383,11 @@ impl Prepared {
 
 impl Graph {
     pub(super) fn retained(&self, id: usize) -> bool {
-        self.dynamic() && self.units.get(id).is_some_and(|u| u.request.is_some())
+        self.active() && self.units.get(id).is_some_and(|u| u.request.is_some())
     }
 
     pub(super) fn dynamic(&self) -> bool {
-        self.attempts.is_some() && self.requests_left > 0
+        self.dependencies && self.attempts.is_some() && self.requests_left > 0
     }
 
     pub(super) fn active(&self) -> bool {
@@ -402,7 +404,7 @@ impl Graph {
     }
 
     pub(super) fn set_base(&mut self, base: Option<&str>) -> Result<(), Termination> {
-        if self.dynamic() {
+        if self.active() {
             self.base = base
                 .map(|s| BudgetString::copy(self.document.budget(), s))
                 .transpose()?;
@@ -581,7 +583,7 @@ impl Session {
                 .step(host, Task::Import(&request.graph, request.target), SLICE)?;
             self.finish(host, out)?;
         }
-        self.page.dom.dynamic_import = request.graph.requests_left > 0;
+        self.page.dom.dynamic_import = request.graph.dynamic();
         self.graph = Some(request.graph);
         Ok(true)
     }

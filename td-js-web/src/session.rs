@@ -2,7 +2,7 @@
 //! first task so DOM changes cannot add code to this queue.
 use super::{
     dom,
-    script::{classify, trim, Kind},
+    script::{classify, trim, Kind, Policy},
     Control, KeyEvent, Page, Task,
 };
 use td_alloc::{Budget, BudgetString, BudgetVec};
@@ -15,6 +15,16 @@ use td_js::{EngineOptions, Fault, Host, Outcome, Termination};
 mod modules;
 use modules::Graph;
 pub use modules::ImportRequest;
+
+type Digest = fn(&[u8], &mut [u8; 44]) -> bool;
+
+#[derive(Clone, Copy)]
+enum Admission<'a> {
+    Inline,
+    Static,
+    Async,
+    Enforced(Option<&'a Policy>, Digest),
+}
 
 enum Source {
     Ready(BudgetString, Option<usize>),
@@ -35,6 +45,8 @@ pub struct Prepared {
     requested: Option<usize>,
     external: bool,
     document_cookie: bool,
+    strings: bool,
+    connect: bool,
 }
 
 impl Prepared {
@@ -205,7 +217,7 @@ impl Session {
         host: &mut dyn Host,
         external: bool,
     ) -> Result<Option<Prepared>, Termination> {
-        Self::collect(markup, script, host, external, None, false, false)
+        Self::collect(markup, script, host, external, None, Admission::Inline)
     }
 
     /// Include inline non-async modules. Only classics may be external.
@@ -224,8 +236,7 @@ impl Session {
             host,
             external,
             Some(document_url),
-            false,
-            false,
+            Admission::Inline,
         )
     }
 
@@ -246,8 +257,7 @@ impl Session {
             host,
             external,
             Some(document_url),
-            external,
-            false,
+            Admission::Static,
         )
     }
 
@@ -266,8 +276,30 @@ impl Session {
             host,
             external,
             Some(document_url),
+            Admission::Async,
+        )
+    }
+
+    /// Apply the enforcing response fields and all document policies
+    /// before exposing a source. The caller confines every external hop
+    /// to the document's HTTPS origin and writes a padded base64 digest
+    /// of the given UTF-8 bytes into the callback's output.
+    pub fn prepare_with_policy(
+        markup: &str,
+        script: &Budget,
+        host: &mut dyn Host,
+        external: bool,
+        document_url: &str,
+        policy: Option<&Policy>,
+        sha256: Digest,
+    ) -> Result<Option<Prepared>, Termination> {
+        Self::collect(
+            markup,
+            script,
+            host,
             external,
-            external,
+            Some(document_url),
+            Admission::Enforced(policy, sha256),
         )
     }
 
@@ -277,28 +309,36 @@ impl Session {
         host: &mut dyn Host,
         external: bool,
         url: Option<&str>,
-        external_modules: bool,
-        asynchronous: bool,
+        admission: Admission<'_>,
     ) -> Result<Option<Prepared>, Termination> {
         dom::check(host)?;
         if url.is_some_and(|s| !super::url::document_address(s)) {
             return Ok(None);
         }
+        let external_modules = external && !matches!(admission, Admission::Inline);
+        let asynchronous =
+            external && matches!(admission, Admission::Async | Admission::Enforced(..));
         let mut graph = None;
         let limits = ParseLimits::default();
         let (parsed, _) =
             parse_with_options(markup, limits, script, ParseOptions { scripting: true });
-        let doc = match parsed {
+        let mut doc = match parsed {
             Ok(d) => d,
             Err(ParseError::Bytes | ParseError::Allocation) => {
                 return Err(Termination::OutOfMemory)
             }
             Err(_) => return Ok(None),
         };
-        let mut sources = BudgetVec::new(script)?;
+        let (header, digest) = match admission {
+            Admission::Enforced(policy, digest) => (policy, Some(digest)),
+            _ => (None, None),
+        };
+        if header.is_some_and(|p| !p.valid()) {
+            return Ok(None);
+        }
+        let mut meta = Policy::new(script)?;
         let mut has_base = false;
-        let mut has_external = false;
-        for (id, node) in dom::descendants(&doc, doc.root()) {
+        for (_, node) in dom::descendants(&doc, doc.root()) {
             dom::check(host)?;
             let Some(e) = node.element().filter(|e| e.namespace == Namespace::Html) else {
                 continue;
@@ -306,10 +346,24 @@ impl Session {
             if e.name.as_str() == "meta"
                 && e.attribute("http-equiv")
                     .is_some_and(|s| trim(s).eq_ignore_ascii_case("content-security-policy"))
+                && (digest.is_none() || !meta.meta(e.attribute("content").unwrap_or_default()))
             {
                 return Ok(None);
             }
             has_base |= e.name.as_str() == "base";
+        }
+        let base = if has_base {
+            dom::page_base(&doc, host, |_| {})?.map(|(id, _)| id)
+        } else {
+            None
+        };
+        let policies = [header, Some(&meta)];
+        let hashes = policies.iter().flatten().any(|p| p.hashes());
+        let mut sources = BudgetVec::new(script)?;
+        let mut has_external = false;
+        for (id, node) in dom::descendants(&doc, doc.root()) {
+            dom::check(host)?;
+            let Some(e) = node.element() else { continue };
             let Some(candidate) = classify(e) else {
                 continue;
             };
@@ -319,10 +373,12 @@ impl Session {
             {
                 continue;
             }
+            let nonce = e.script_nonce();
             if candidate.src.is_some()
                 && (!external
                     || e.attribute("integrity").is_some()
-                    || e.attribute("charset").is_some())
+                    || e.attribute("charset").is_some()
+                    || !policies.iter().flatten().all(|p| p.external(nonce)))
             {
                 continue;
             }
@@ -358,6 +414,15 @@ impl Session {
                 }
             }
             if !body.is_empty() {
+                let mut hash = [0; 44];
+                let hash = if hashes && digest.is_some_and(|f| f(body.as_bytes(), &mut hash)) {
+                    Some(&hash)
+                } else {
+                    None
+                };
+                if !policies.iter().flatten().all(|p| p.inline(nonce, hash)) {
+                    continue;
+                }
                 if candidate.asynchronous {
                     graph
                         .as_mut()
@@ -386,12 +451,15 @@ impl Session {
                 )?);
             }
         }
-        let base = if has_base {
-            dom::page_base(&doc, host, |_| {})?.map(|(id, _)| id)
-        } else {
-            None
-        };
+        if let Some(graph) = &mut graph {
+            graph.dependencies = policies.iter().flatten().all(|p| p.external(None));
+        }
+        if digest.is_some() {
+            doc.hide_nonces();
+        }
         Ok(Some(Prepared {
+            strings: policies.iter().flatten().all(|p| p.strings()),
+            connect: policies.iter().flatten().all(|p| p.connect()),
             doc,
             limits,
             sources,
@@ -423,8 +491,11 @@ impl Session {
             sources,
             address,
             document_cookie,
+            strings,
+            connect,
             ..
         } = page;
+        let fetch = fetch.filter(|_| connect);
         let mut session = Session {
             page: Page::new_inner(
                 doc,
@@ -442,6 +513,7 @@ impl Session {
             importing: None,
             exceptions: 0,
         };
+        session.page.dom.strings = strings;
         session.page.dom.dynamic_import = graph.as_ref().is_some_and(Graph::dynamic);
         if let Some(loader) = graph.as_ref().filter(|g| g.active()) {
             loader.retain_targets(&mut session.page.dom.pending_scripts)?;

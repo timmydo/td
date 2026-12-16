@@ -121,6 +121,44 @@ Pending targets root their detached component and its listeners until
 dispatch. A removed element can still receive its resource event.
 No document load event is implied by an element load.
 
+## Policy-aware admission
+
+`Session::prepare_with_policy` extends the async entry point. The
+browser passes all enforcing response fields to `script::Policy` and
+confines every request and redirect to the document's HTTPS origin.
+The binding intersects the fields and every HTML meta policy in the
+parsed document before releasing any script reference. Other entry
+points still decline any meta policy. The host never supplies
+report-only fields. A response field may contain a list. Each meta
+value accepts HTML whitespace and must contain a single policy.
+
+For [CSP3 script checks](https://www.w3.org/TR/CSP3/#directive-script-src),
+the first occurrence of a directive wins within a policy. The element
+list falls back to script-src and then default-src. A same-origin
+HTTPS request can match self, wildcard or the HTTPS scheme. A script
+element may also present a matching nonce under td-html's start tag
+checks. Inline text may match a SHA-256 source. The host callback
+writes the standard padded base64 digest of the exact UTF-8 bytes to
+be executed. Other hashes and host patterns never grant access.
+Nonces, hashes and strict-dynamic disable unsafe-inline. Strict-dynamic
+also disables URL matches. The binding grants no transitive trust.
+An element nonce cannot by itself admit any dependency. The document
+blanks nonce values before scripts or snapshots can see them.
+
+A denied element stays out of both queues. If connect-src or its
+default disallows the origin, no Fetch binding is installed. String
+compilation requires the host grant and unsafe-eval when script-src
+or its default is present. A base-uri rule, a sandbox header,
+Trusted Types, form-action, require-sri-for or a
+transport upgrade or mixed-content rule disables script for this
+page. A script can change the link base even when no base element
+exists at startup. A meta sandbox is ignored. Unsupported syntax can refuse the
+page. Other directives do not supply script permissions.
+
+The header and meta sets each admit at most 32 policies, 64 KiB of
+ASCII input and 256 nonce or SHA-256 keys. A refusal is sticky and
+prevents the whole scripting parse from being used.
+
 ## Script elements and response types
 
 `script::classify` takes an HTML element and returns a borrowed

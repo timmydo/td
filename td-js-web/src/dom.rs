@@ -29,6 +29,7 @@ pub(super) struct Dom {
     pub next_timer: Option<u64>,
     pub timer_level: u32,
     pub pending_scripts: BudgetVec<NodeId>,
+    pub strings: bool,
     pub dynamic_import: bool,
     pub document_cookie: bool,
     pub address: Option<BudgetString>,
@@ -160,6 +161,7 @@ impl Dom {
             next_timer: None,
             timer_level: 0,
             pending_scripts,
+            strings: true,
             dynamic_import: false,
             fetch: None,
             document_cookie: false,
@@ -466,7 +468,7 @@ impl Host for Environment<'_> {
         self.dom.dynamic_import
     }
     fn allow_compile_strings(&self) -> bool {
-        self.host.allow_compile_strings()
+        self.dom.strings && self.host.allow_compile_strings()
     }
 
     fn binding(&mut self, call: &mut Binding<'_>) -> Result<Reply<'_>, BindingError> {

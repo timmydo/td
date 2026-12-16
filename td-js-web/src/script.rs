@@ -1,7 +1,9 @@
 //! Classify parser-inserted scripts and check response media types.
-//! The caller still owns all policy and authority to fetch and execute.
+//! The caller supplies policy fields and owns all network authority.
 use td_h1::{is_forbidden_control, is_token, trim_ows};
 use td_html::document::{Element, Namespace};
+mod policy;
+pub use policy::Policy;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {

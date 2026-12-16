@@ -1003,3 +1003,5 @@ fn async_element_load_does_not_bubble_or_require_normal_completion() {
     assert_eq!(session.errors(), 1);
     assert_timer_text(&mut session, "leic");
 }
+
+mod policy;
