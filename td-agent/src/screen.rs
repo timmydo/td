@@ -93,6 +93,7 @@ struct Request {
     provider: td_json::Json,
     price: Pricing,
     reserved: u64,
+    speech_reserve: u64,
     output: u64,
     task_limit: Option<u64>,
 }
@@ -100,6 +101,7 @@ struct Request {
 type Work = Result<Request, &'static str>;
 
 fn prepare(
+    speech_cost: u64,
     id: &Id,
     admission: &td_alloc::Alloc,
     client: &Client,
@@ -142,7 +144,20 @@ fn prepare(
         .and_then(|()| cost::within("conversation", limits.conversation, 0, reserved))
         .map_err(|_| refused)?;
     let model = td_alloc::string_in(admission, &model.id).map_err(|_| refused)?;
-    Ledger::reserve(ledger, id, 1, reserved, store::now()).map_err(|_| refused)?;
+    let task_limit = limits.turn.into_iter().chain(limits.conversation).min();
+    let speech_reserve = if speech_cost > reserved
+        && task_limit.is_none_or(|cap| speech_cost <= cap)
+        && Ledger::reserve(ledger, id, 1, speech_cost, store::now()).is_ok()
+    {
+        speech_cost
+    } else {
+        Ledger::reserve(ledger, id, 1, reserved, store::now()).map_err(|_| refused)?;
+        if speech_cost <= reserved {
+            speech_cost
+        } else {
+            0
+        }
+    };
     Ok(Request {
         audio,
         model,
@@ -150,7 +165,8 @@ fn prepare(
         price,
         reserved,
         output,
-        task_limit: limits.turn.into_iter().chain(limits.conversation).min(),
+        task_limit,
+        speech_reserve,
     })
 }
 
@@ -220,17 +236,17 @@ fn lift_quiet_pcm(pcm: &mut [u8]) {
     }
 }
 
-fn audio_part(
+fn wave_file(
     admission: &td_alloc::Alloc,
     supported: bool,
     stream: &mut impl Read,
-) -> Result<String, &'static str> {
+) -> Result<Vec<u8>, &'static str> {
     let invalid = "Could not prepare the voice clip.";
     let mut size = [0; 4];
     stream.read_exact(&mut size).map_err(|_| invalid)?;
     let n = u32::from_be_bytes(size);
     if n == 0 {
-        return Ok(String::new());
+        return Ok(Vec::new());
     }
     if !(3200..=384000).contains(&n) || n % 2 != 0 {
         return Err(invalid);
@@ -258,6 +274,19 @@ fn audio_part(
     }
     stream.read_exact(writer).map_err(|_| invalid)?;
     lift_quiet_pcm(writer);
+    Ok(wav)
+}
+
+fn audio_part(
+    admission: &td_alloc::Alloc,
+    supported: bool,
+    stream: &mut impl Read,
+) -> Result<String, &'static str> {
+    let invalid = "Could not prepare the voice clip.";
+    let wav = wave_file(admission, supported, stream)?;
+    if wav.is_empty() {
+        return Ok(String::new());
+    }
     let mut bytes =
         td_alloc::filled_vec(admission, wav.len().div_ceil(3) * 4, 0u8).map_err(|_| invalid)?;
     let used = td_encoding::base64_into(&wav, &mut bytes).ok_or(invalid)?;
@@ -910,6 +939,184 @@ fn transcript<'a>(finish: &str, content: Option<&'a str>) -> Result<&'a str, &'s
     Ok(text)
 }
 
+fn stereo<'a>(pcm: &[u8], out: &'a mut [u8]) -> Option<&'a [u8]> {
+    let (samples, rest) = pcm.as_chunks::<2>();
+    if !rest.is_empty() {
+        return None;
+    }
+    let bytes = out.get_mut(..samples.len().checked_mul(8)?)?;
+    let mut w = &mut *bytes;
+    for sample in samples {
+        for _ in 0..4 {
+            w.write_all(sample).ok()?;
+        }
+    }
+    Some(bytes)
+}
+
+fn audio_bytes(response: &td_fetch_client::Response) -> Option<&[u8]> {
+    let mime = response.header("content-type")?.split(';').next()?.trim();
+    ([
+        "audio/pcm",
+        "audio/pcm16",
+        "audio/raw",
+        "application/octet-stream",
+    ]
+    .iter()
+    .any(|m| m.eq_ignore_ascii_case(mime))
+        && !response.body.is_empty()
+        && response.body.len().is_multiple_of(2))
+    .then_some(response.body.as_slice())
+}
+
+fn speech_done(endpoint: &Path, id: [u8; 8], ok: bool) {
+    if let Some(mut socket) = connect(endpoint, 15) {
+        let _ = socket
+            .write_all(&id)
+            .and_then(|_| socket.write_all(&[u8::from(ok)]));
+    }
+}
+
+fn speak(endpoint: &Path, id: [u8; 8], pcm: &[u8]) -> Option<()> {
+    use td_pulse::{client::Client, socket::UnixSocket, tag};
+    let mut transport = UnixSocket::connect(Path::new("/run/td-audio/native")).ok()?;
+    transport.deadline_in(Duration::from_secs(2));
+    let mut client = Client::connect(transport, "td-agent").ok()?;
+    let stream = client
+        .create_playback(
+            tag::SampleSpec {
+                format: tag::SAMPLE_S16LE,
+                channels: 2,
+                rate: 48000,
+            },
+            &[
+                td_pulse::proto::format::FRONT_LEFT,
+                td_pulse::proto::format::FRONT_RIGHT,
+            ],
+            &[tag::text_property("application.name", "td-agent")],
+        )
+        .ok()?;
+    let start = Instant::now();
+    let mut buffer = [0; 19200];
+    for (n, chunk) in pcm.chunks(4800).enumerate() {
+        // Limit queued speech so a new utterance can interrupt playback.
+        if n > 1 {
+            std::thread::sleep(
+                (start + Duration::from_millis(100 * (n as u64 - 1)))
+                    .saturating_duration_since(Instant::now()),
+            );
+        }
+        speech_live(endpoint, id)?;
+        client.transport_mut().deadline_in(Duration::from_secs(2));
+        client
+            .write_all(&stream, stereo(chunk, &mut buffer)?)
+            .ok()?;
+    }
+    client.transport_mut().deadline_in(Duration::from_secs(4));
+    client.drain(&stream).ok()?;
+    client.delete_playback(stream).ok()
+}
+
+fn speech_live(endpoint: &Path, id: [u8; 8]) -> Option<()> {
+    let mut live = connect(endpoint, 4)?;
+    let mut active = [0];
+    live.write_all(&id).ok()?;
+    live.read_exact(&mut active).ok()?;
+    (active == [1]).then_some(())
+}
+
+fn speech_request(
+    (endpoint, id): (&Path, [u8; 8]),
+    admission: &td_alloc::Alloc,
+    speech: &crate::config::Speech,
+    (base, key): (&str, Option<&Secret>),
+    speaking: bool,
+    input: &mut UnixStream,
+) -> Option<bool> {
+    let override_key = speech
+        .key_file
+        .as_deref()
+        .map(|path| crate::key::read(Path::new(path)))
+        .transpose()
+        .ok()?;
+    let (base, key) = match (&speech.base, &override_key) {
+        (Some(url), Some(secret)) => (url.as_str(), secret),
+        (None, None) => (base, key?),
+        _ => return None,
+    };
+    let mut headers = client::headers(key.expose());
+    let route = if speaking { "speech" } else { "transcriptions" };
+    let url = td_alloc::format_in(admission, format_args!("{base}/audio/{route}")).ok()?;
+    let (body, limit) = if speaking {
+        let mut bytes = [0; 512];
+        input.read_exact(&mut bytes).ok()?;
+        let text = std::str::from_utf8(&bytes).ok()?.trim_end_matches('\0');
+        if text.is_empty() {
+            return None;
+        }
+        let model = speech.output.as_deref().unwrap_or("gpt-4o-mini-tts");
+        let voice = speech.voice.as_deref().unwrap_or("alloy");
+        (
+            td_alloc::format_in(
+                admission,
+                format_args!(
+                    r#"{{"model":{},"voice":{},"input":{},"response_format":"pcm"}}"#,
+                    Quoted(model),
+                    Quoted(voice),
+                    Quoted(text)
+                ),
+            )
+            .ok()?
+            .into_bytes(),
+            1_440_000,
+        )
+    } else {
+        let model = speech.transcription.as_deref()?;
+        let wav = wave_file(admission, true, input).ok()?;
+        if wav.is_empty() {
+            return None;
+        }
+        let nonce = Id::random().ok()?;
+        let boundary = nonce.as_str();
+        let mut body=td_alloc::format_in(admission,format_args!("--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"prompt.wav\"\r\nContent-Type: audio/wav\r\n\r\n")).ok()?.into_bytes();
+        for bytes in [wav.as_slice(), b"\r\n--", boundary.as_bytes(), b"--\r\n"] {
+            td_alloc::extend_from_slice_in(admission, &mut body, bytes).ok()?;
+        }
+        headers.iter_mut().find(|(k, _)| *k == "content-type")?.1 = td_alloc::format_in(
+            admission,
+            format_args!("multipart/form-data; boundary={boundary}"),
+        )
+        .ok()?;
+        (body, 16384)
+    };
+    let mut fields = [("", ""); 4];
+    for (field, (key, value)) in fields.iter_mut().zip(&headers) {
+        *field = (key, value.as_str());
+    }
+    speech_live(endpoint, id)?;
+    let Ok(response) = td_fetch_client::post(&url, &fields, &body, Some(limit)) else {
+        return Some(false);
+    };
+    let success = (|| -> Option<()> {
+        if response.status != 200 {
+            return None;
+        }
+        if speaking {
+            speak(endpoint, id, audio_bytes(&response)?)?;
+        } else {
+            let parsed = td_json::parse(std::str::from_utf8(&response.body).ok()?).ok()?;
+            match transcript("stop", Some(parsed.get("text")?.as_str()?)) {
+                Ok(text) => {
+                    deliver(endpoint, id, text, 3);
+                }
+                Err(message) => reply(endpoint, id, message),
+            }
+        }
+        Some(())
+    })();
+    Some(success.is_some())
+}
+
 fn ask(
     endpoint: &Path,
     root: &Path,
@@ -917,7 +1124,7 @@ fn ask(
     admission: &td_alloc::Alloc,
     request: &Request,
     base: &str,
-    key: Option<&Secret>,
+    (key, speech): (Option<&Secret>, &crate::config::Speech),
 ) -> u64 {
     let Some(mut stream) = connect(endpoint, 9) else {
         return 0;
@@ -926,6 +1133,39 @@ fn ask(
     if stream.read_exact(&mut id).is_err() {
         return 0;
     }
+    let mut marker = [0; 256];
+    if stream.read_exact(&mut marker).is_err() {
+        return 0;
+    }
+    if marker == [255; 256] || (marker == [0; 256] && speech.transcription.is_some()) {
+        let speaking = marker == [255; 256];
+        let sent = if request.speech_reserve == 0 {
+            None
+        } else {
+            speech_request(
+                (endpoint, id),
+                admission,
+                speech,
+                (base, key),
+                speaking,
+                &mut stream,
+            )
+        };
+        // An early refusal can leave more PCM than the socket can buffer.
+        // Release the compositor writer before opening the reply connection.
+        drop(stream);
+        if speaking {
+            speech_done(endpoint, id, sent == Some(true));
+        } else if sent != Some(true) {
+            reply(endpoint, id, "Transcription failed. Check speech settings.");
+        }
+        return if sent.is_some() {
+            request.speech_reserve
+        } else {
+            0
+        };
+    }
+    let mut stream = marker.as_slice().chain(stream);
     let Some(key) = key else {
         drop(stream);
         reply(endpoint, id, "Set the API key in td-agent first.");
@@ -1056,7 +1296,7 @@ impl Worker {
         instructions: Option<&td_alloc::BudgetShared<Instructions>>,
         client: &Client,
         key: Option<&Secret>,
-        desktop_model: Option<&str>,
+        (desktop_model, speech): (Option<&str>, &crate::config::Speech),
         models: &Models,
         ledger: &mut Ledger,
     ) -> Option<Self> {
@@ -1066,6 +1306,7 @@ impl Worker {
             td_alloc::copy_vec(&admission, root.as_os_str().as_bytes()).ok()?,
         );
         let base = td_alloc::string_in(&admission, &client.base_url).ok()?;
+        let speech = speech.copy_in(&admission)?;
         let key = key
             .map(|k| td_alloc::string_in(&admission, k.expose()).map(Secret::new))
             .transpose()
@@ -1075,7 +1316,15 @@ impl Worker {
             .and_then(|i| i.try_clone().ok())
             .ok_or("Could not allocate desktop instructions. Ask again.")
             .and_then(|instructions| {
-                let request = prepare(&id, &admission, client, desktop_model, models, ledger)?;
+                let request = prepare(
+                    speech.charge.unwrap_or(cost::ONE / 100),
+                    &id,
+                    &admission,
+                    client,
+                    desktop_model,
+                    models,
+                    ledger,
+                )?;
                 Ok((request, instructions))
             });
         let endpoint = Path::new(ENDPOINT);
@@ -1087,14 +1336,21 @@ impl Worker {
                 &admission,
                 &request,
                 &base,
-                key.as_ref(),
+                (key.as_ref(), &speech),
             ),
             Err(message) => {
                 if let Some(mut stream) = connect(endpoint, 9) {
                     let mut id = [0; 8];
                     if stream.read_exact(&mut id).is_ok() {
+                        let mut marker = [0; 256];
+                        let speaking =
+                            stream.read_exact(&mut marker).is_ok() && marker == [255; 256];
                         drop(stream);
-                        reply(endpoint, id, message);
+                        if speaking {
+                            speech_done(endpoint, id, false);
+                        } else {
+                            reply(endpoint, id, message);
+                        }
                     }
                 }
                 0
@@ -1161,6 +1417,22 @@ mod tests {
         bytes
     }
 
+    #[test]
+    fn desktop_playback_doubles_rate_and_duplicates_channels() {
+        let mut response = td_fetch_client::Response {
+            status: 200,
+            headers: vec![("content-type".into(), "audio/pcm; rate=24000".into())],
+            body: vec![123, 7, 9, 10],
+        };
+        let mut buf = [0; 16];
+        assert_eq!(
+            stereo(audio_bytes(&response).unwrap(), &mut buf).unwrap(),
+            &[123, 7, 123, 7, 123, 7, 123, 7, 9, 10, 9, 10, 9, 10, 9, 10]
+        );
+        assert!(stereo(&[0], &mut buf).is_none());
+        response.headers[0].1 = "application/json".into();
+        assert!(audio_bytes(&response).is_none());
+    }
     #[test]
     fn captions_accept_silence_but_never_submit_partial_or_lossy_text() {
         assert_eq!(transcript("stop", None), Ok(""));
@@ -1299,6 +1571,7 @@ mod tests {
     fn requested_image_and_escaped_followup_with_tools() {
         let admission = td_alloc::Alloc::UNLIMITED;
         let request = Request {
+            speech_reserve: 0,
             model: "model".into(),
             provider: client::provider(&Client::default()),
             price: Pricing::default(),
@@ -1425,6 +1698,7 @@ mod tests {
             );
         }
         let request = Request {
+            speech_reserve: 0,
             task_limit: Some(8),
             ..uncapped
         };
@@ -1612,6 +1886,7 @@ data: [DONE]
         });
         let admission = td_alloc::Alloc::UNLIMITED;
         let request = Request {
+            speech_reserve: 0,
             model: "test".into(),
             provider: client::provider(&Client::default()),
             price: Pricing::default(),
@@ -1628,7 +1903,10 @@ data: [DONE]
             &admission,
             &request,
             "https://example.invalid",
-            Some(&Secret::new("test".into())),
+            (
+                Some(&Secret::new("test".into())),
+                &crate::config::Speech::default(),
+            ),
         );
         assert_eq!(cost, crate::cost::ONE / 1000);
         let requests = provider.requests();
@@ -1668,7 +1946,10 @@ data: [DONE]
                 &admission,
                 &request,
                 "https://example.invalid",
-                Some(&Secret::new("test".into())),
+                (
+                    Some(&Secret::new("test".into())),
+                    &crate::config::Speech::default(),
+                ),
             );
         }
         peer.join().unwrap();
@@ -1679,6 +1960,79 @@ data: [DONE]
             .unwrap()
             .text()
             .contains("News at bottom right"));
+        let path = dir.join("speech");
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let speech_peer = std::thread::spawn(move || {
+            let end = Instant::now() + Duration::from_secs(5);
+            for op in [4, 3, 4] {
+                let mut socket = loop {
+                    if let Ok((s, _)) = listener.accept() {
+                        break s;
+                    }
+                    assert!(Instant::now() < end);
+                    std::thread::sleep(Duration::from_millis(2));
+                };
+                let mut header = [0; 9];
+                socket.read_exact(&mut header).unwrap();
+                assert_eq!(header[0], op);
+                if op == 4 {
+                    socket.write_all(&[1]).unwrap();
+                } else {
+                    let mut words = [0; 512];
+                    socket.read_exact(&mut words).unwrap();
+                    assert!(words.starts_with(b"hi"));
+                }
+            }
+        });
+        provider.then(vec![
+            Reply::Http {
+                status: 200,
+                headers: vec![],
+                body: br#"{"text":"hi"}"#.to_vec(),
+            },
+            Reply::Http {
+                status: 200,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: b"{}".to_vec(),
+            },
+        ]);
+        let settings = crate::config::Speech {
+            transcription: Some("demo".into()),
+            ..Default::default()
+        };
+        let (mut input, mut writer) = UnixStream::pair().unwrap();
+        writer.write_all(&3200u32.to_be_bytes()).unwrap();
+        writer.write_all(&[3; 3200]).unwrap();
+        let key = Secret::new("test".into());
+        for speaking in [false, true] {
+            if speaking {
+                writer.write_all(&[b'a'; 512]).unwrap();
+            }
+            assert_eq!(
+                speech_request(
+                    (&path, [2; 8]),
+                    &admission,
+                    &settings,
+                    ("https://speech.example/v1", Some(&key)),
+                    speaking,
+                    &mut input
+                ),
+                Some(!speaking)
+            );
+        }
+        speech_peer.join().unwrap();
+        let requests = provider.requests();
+        let tts = requests.last().unwrap();
+        let stt = &requests[requests.len() - 2];
+        assert!(stt.url.ends_with("/audio/transcriptions"));
+        assert!(stt
+            .header("content-type")
+            .unwrap()
+            .starts_with("multipart/form-data; boundary="));
+        assert!(stt.body.windows(4).any(|w| w == b"RIFF"));
+        assert!(tts.url.ends_with("/audio/speech"));
+        assert!(tts.text().contains("\"response_format\":\"pcm\""));
         let stream = |body: &str, tail| Reply::Stream {
             status: 200,
             headers: vec![],
@@ -1732,6 +2086,7 @@ data: [DONE]
         let prefs = Instructions::shared().unwrap();
         let admission = td_alloc::Alloc::UNLIMITED;
         let request = Request {
+            speech_reserve: 0,
             model: "model".into(),
             provider: client::provider(&Client::default()),
             price: Pricing::default(),
@@ -1835,10 +2190,10 @@ data: [DONE]
         .unwrap();
         let mut ledger = Ledger::load(None, None, store::now());
         client.limits.turn = Some(0);
-        assert!(prepare(&id, &admission, &client, None, &models, &mut ledger).is_err());
+        assert!(prepare(0, &id, &admission, &client, None, &models, &mut ledger).is_err());
         assert_eq!(ledger.today(store::now()), 0);
         client.limits.turn = None;
-        let request = prepare(&id, &admission, &client, None, &models, &mut ledger).unwrap();
+        let request = prepare(0, &id, &admission, &client, None, &models, &mut ledger).unwrap();
         assert_eq!(
             request.reserved,
             Pricing::reserve(
@@ -1848,9 +2203,28 @@ data: [DONE]
             )
         );
         assert_eq!(ledger.today(store::now()), request.reserved);
+        let mut other = Ledger::load(None, None, store::now());
+        let speech = prepare(
+            cost::ONE,
+            &id,
+            &admission,
+            &client,
+            None,
+            &models,
+            &mut other,
+        )
+        .unwrap();
+        assert_eq!(speech.speech_reserve, cost::ONE);
+        assert_eq!(other.today(store::now()), cost::ONE);
+        let mut low = Ledger::load(None, Some(request.reserved), store::now());
+        let refused =
+            prepare(cost::ONE, &id, &admission, &client, None, &models, &mut low).unwrap();
+        assert_eq!(refused.speech_reserve, 0);
+        assert_eq!(low.today(store::now()), request.reserved);
         let mut text = models;
         assert!(!text.models[0].desktop_capable());
         assert!(prepare(
+            0,
             &id,
             &admission,
             &client,
@@ -1879,6 +2253,7 @@ data: [DONE]
         };
         let mut chosen = Ledger::load(None, None, store::now());
         let desktop = prepare(
+            0,
             &id,
             &admission,
             &another,
@@ -1899,25 +2274,25 @@ data: [DONE]
             client.limits.turn = turn;
             client.limits.conversation = conversation;
             let mut ledger = Ledger::load(None, None, store::now());
-            let voice = prepare(&id, &admission, &client, None, &text, &mut ledger).unwrap();
+            let voice = prepare(0, &id, &admission, &client, None, &text, &mut ledger).unwrap();
             assert!(voice.audio && voice.reserved > request.reserved);
             assert_eq!(voice.task_limit, limit);
         }
         text.models[0].max_completion_tokens = Some(128);
         assert_eq!(
-            prepare(&id, &admission, &client, None, &text, &mut ledger)
+            prepare(0, &id, &admission, &client, None, &text, &mut ledger)
                 .unwrap()
                 .output,
             128
         );
         text.models[0].supported_parameters = vec!["max_tokens".into()];
         assert_eq!(
-            prepare(&id, &admission, &client, None, &text, &mut ledger).err(),
+            prepare(0, &id, &admission, &client, None, &text, &mut ledger).err(),
             Some("Model lacks tools. In td-agent, use Conversation > Desktop model...")
         );
         text.models[0].supported_parameters = vec!["tools".into()];
         assert_eq!(
-            prepare(&id, &admission, &client, None, &text, &mut ledger).err(),
+            prepare(0, &id, &admission, &client, None, &text, &mut ledger).err(),
             Some("Model lacks max_tokens. In td-agent, use Conversation > Desktop model...")
         );
         text.models[0]
@@ -1925,7 +2300,7 @@ data: [DONE]
             .push("max_tokens".into());
         text.models[0].input_modalities = vec!["text".into()];
         assert_eq!(
-            prepare(&id, &admission, &client, None, &text, &mut ledger).err(),
+            prepare(0, &id, &admission, &client, None, &text, &mut ledger).err(),
             Some("Model cannot read images. In td-agent, use Conversation > Desktop model...")
         );
     }

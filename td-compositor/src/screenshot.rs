@@ -45,6 +45,7 @@ pub enum ScreenshotAction {
     Delete,
     CopyAnswer,
     VoiceMode,
+    HandsFree,
     Type(u8),
     Backspace,
     Submit,
@@ -592,7 +593,62 @@ pub(crate) fn quiet_clip(pcm: &[u8]) -> bool {
     peak(pcm) < 64
 }
 
+#[derive(Default)]
+pub(crate) struct Activity {
+    sound: u8,
+    quiet: u8,
+    pub speaking: bool,
+}
+impl Activity {
+    fn observe(&mut self, levels: &[u16]) {
+        if levels.iter().filter(|v| **v >= 384).count() >= 2 {
+            self.sound = self.sound.saturating_add(1);
+            self.quiet = 0;
+            self.speaking |= self.sound >= 2;
+        } else {
+            self.sound = 0;
+            self.quiet = self.quiet.saturating_add(1);
+        }
+    }
+
+    pub fn ended(&self) -> bool {
+        self.speaking && self.quiet >= 4
+    }
+}
+
+pub(crate) struct ViewerAnswer {
+    pub socket: UnixStream,
+    pub bytes: [u8; 512],
+    pub used: usize,
+    pub until: Instant,
+}
+impl ViewerAnswer {
+    pub fn poll(&mut self) -> Result<Option<[u8; 512]>, ()> {
+        use std::io::{ErrorKind, Read};
+        if Instant::now() >= self.until {
+            return Err(());
+        }
+        self.socket.set_nonblocking(true).map_err(|_| ())?;
+        match self.socket.read(self.bytes.get_mut(self.used..).ok_or(())?) {
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                Ok(None)
+            }
+            Err(_) | Ok(0) => Err(()),
+            Ok(n) => {
+                self.used += n;
+                Ok((self.used == self.bytes.len()).then_some(self.bytes))
+            }
+        }
+    }
+}
+pub(crate) struct Speech {
+    pub id: u64,
+    pub pending: bool,
+    pub until: Instant,
+}
+
 pub(crate) struct Recording {
+    pub activity: Activity,
     pub as_text: bool,
     pub transcribing: bool,
     meter: Receiver<[u16; WAVE_POINTS]>,
@@ -665,6 +721,7 @@ impl Recording {
             as_text: true,
             transcribing: false,
             meter,
+            activity: Activity::default(),
             wave: [0; WAVE_LENGTH],
             received: false,
             submitting: false,
@@ -774,6 +831,7 @@ impl Recording {
     pub fn update_wave(&mut self) -> bool {
         let mut changed = false;
         while let Ok(block) = self.meter.try_recv() {
+            self.activity.observe(&block);
             self.wave.rotate_left(WAVE_POINTS);
             if let Some(tail) = self.wave.last_chunk_mut::<WAVE_POINTS>() {
                 *tail = block;
@@ -894,6 +952,11 @@ impl Recording {
 
 /// The prompt owns one submission. The pixels leave it at most once.
 pub(crate) struct Prompt {
+    pub hands_free: bool,
+    pub remote: Option<ViewerAnswer>,
+    pub forwarded: bool,
+    pub speech: Option<Speech>,
+    pub speech_failed: bool,
     pub session: Option<[u8; 32]>,
     pub receipt: Option<([u8; 32], UnixStream)>,
     pub spoken: [u8; 512],
@@ -925,6 +988,11 @@ impl Prompt {
             recording: None,
             local_mic: false,
             session: None,
+            hands_free: false,
+            remote: None,
+            forwarded: false,
+            speech: None,
+            speech_failed: false,
             receipt: None,
             spoken: [0; 512],
             viewer: Ok(None),
@@ -1060,6 +1128,9 @@ impl Prompt {
     }
 
     pub fn finish(&mut self, answer: &[u8]) {
+        if !answer.is_empty() {
+            self.hands_free = false;
+        }
         self.end_turn(answer, false);
     }
 
@@ -1093,6 +1164,8 @@ impl Prompt {
         } else {
             self.question
         };
+        self.speech = None;
+        self.remote = None;
         self.recording = None;
         self.audio = Vec::new();
         self.task = None;
@@ -1188,7 +1261,7 @@ impl Prompt {
         let rows = self.draft.as_ref().map_or_else(
             || {
                 if self.recording.is_some() {
-                    4 + words.len().div_ceil(columns)
+                    4 + words.len().div_ceil(columns) + answer.len().div_ceil(columns)
                 } else {
                     question.len().div_ceil(columns).max(1) + answer.len().div_ceil(columns)
                 }
@@ -1260,7 +1333,11 @@ impl Prompt {
         if let Some(recording) = &self.recording {
             line(
                 0,
-                if recording.viewer.is_some() {
+                if self.hands_free && recording.viewer.is_some() {
+                    "Remote desktop   Hands-free   Ctrl+H off"
+                } else if self.hands_free {
+                    "TD-AGENT   Hands-free   Ctrl+H off"
+                } else if recording.viewer.is_some() {
                     "TD-AGENT   Remote desktop"
                 } else {
                     "TD-AGENT"
@@ -1305,8 +1382,12 @@ impl Prompt {
                     "Esc discard"
                 } else if recording.failed {
                     "Captions unavailable   Type for text   Esc discard"
+                } else if self.hands_free && self.speech_failed {
+                    "Voice playback unavailable   Ctrl+H off"
+                } else if self.hands_free {
+                    "Pause to send   Speak to interrupt   Esc end"
                 } else {
-                    "Provider captions   Type for text   Esc discard"
+                    "Provider captions   Ctrl+H hands-free   Esc end"
                 },
                 accent,
             );
@@ -1315,6 +1396,13 @@ impl Prompt {
                     row + 5,
                     std::str::from_utf8(chunk).unwrap_or_default(),
                     accent,
+                );
+            }
+            for (row, chunk) in answer.chunks(columns).enumerate() {
+                line(
+                    row + 5 + words.len().div_ceil(columns),
+                    std::str::from_utf8(chunk).unwrap_or_default(),
+                    [255, 255, 255, 0],
                 );
             }
             let span = w.saturating_sub(24);
@@ -1622,6 +1710,19 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
             let launch = runtime.lock().map_err(|_| String::new())?.agent_launch();
             return crate::control::write_answer(&mut stream, &[launch], deadline);
         }
+        [15] => {
+            let mut id = [0; 8];
+            let mut ok = [0];
+            stream
+                .read_exact(&mut id)
+                .and_then(|_| stream.read_exact(&mut ok))
+                .map_err(|_| String::new())?;
+            runtime
+                .lock()
+                .map_err(|_| String::new())?
+                .speech_finished(u64::from_be_bytes(id), ok == [1]);
+            return Ok(());
+        }
         [9] => {}
         [12] | [13] => {
             let mut session = [0; 32];
@@ -1686,6 +1787,7 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
                     rt.layout_live(u64::from_be_bytes(id))
                 } else {
                     rt.agent_live(u64::from_be_bytes(id))
+                        || rt.playback_live(u64::from_be_bytes(id))
                 };
                 drop(rt);
                 return crate::control::write_answer(&mut stream, &[u8::from(live)], deadline);
@@ -1725,6 +1827,12 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
             );
         }
         _ => return Ok(()),
+    }
+    let speech = runtime.lock().map_err(|_| String::new())?.take_speech();
+    if let Some((id, answer)) = speech {
+        crate::control::write_answer(&mut stream, &id.to_be_bytes(), deadline)?;
+        crate::control::write_answer(&mut stream, &[255; 256], deadline)?;
+        return crate::control::write_answer(&mut stream, &answer, deadline);
     }
     let caption = runtime.lock().map_err(|_| String::new())?.take_caption();
     if let Some((id, pcm)) = caption {
@@ -1862,6 +1970,23 @@ fn save(home: &Path, stamp: &str, png: &[u8]) -> Result<String, String> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+
+    #[test]
+    fn desktop_hands_free_requires_sustained_sound_and_a_pause() {
+        let mut a = Activity::default();
+        a.observe(&[500; 8]);
+        a.observe(&[0; 8]);
+        assert!(!a.speaking);
+        for _ in 0..2 {
+            a.observe(&[500; 8]);
+        }
+        assert!(a.speaking);
+        for _ in 0..4 {
+            assert!(!a.ended());
+            a.observe(&[0; 8]);
+        }
+        assert!(a.ended());
+    }
 
     #[test]
     fn desktop_wave_measures_signed_pcm_and_quiet_clips() {

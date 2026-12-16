@@ -120,6 +120,13 @@ prompt. Already sent caption audio cannot be recalled. The host's
 td-agent handles the request and can ask for the host screen.
 F7 also works from a foreign Wayland viewer for typed prompts.
 
+With a version 7 host, Ctrl+H inside Super+A toggles hands-free
+submission and spoken replies. The viewer polls for the submitted
+turn's final text and reads it using the viewer's configured speech
+provider. No playback audio, viewer credentials or clipboard are
+exchanged. Escape closes the viewer prompt and requests cancellation.
+A failed turn or an older host stops hands-free conversation.
+
 By default `td-desktop HOST` matches the ordinary desktop to the viewer's
 content area. After a resize settles for 150 ms the next frame requests its
 pixel dimensions. Applications receive new layout configures. An unlocked
@@ -133,6 +140,10 @@ picture to fit the window. Both modes start the same SSH helper,
 The `td-desktop-protocol` codec uses `core` alone. Its encoders lend the
 validated fields, including the original text or pixel slice, to the
 transport in wire order. The transport owns framing, allocation and I/O.
+Version 7 adds request 13 followed by one byte, 0 to poll for a
+forwarded desktop answer and 1 to cancel. Applied means pending.
+Text carries one successful answer up to 512 bytes. Unavailable ends
+polling. Only the control stream carries these messages.
 Version 5 uses request 10 with mode byte 1 preceding 3200 to 384000
 bytes of 16 kHz mono signed 16-bit little-endian PCM, always whole
 samples. Request 11 carries 1 to 256 printable ASCII bytes including

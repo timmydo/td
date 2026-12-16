@@ -18,6 +18,7 @@ dependencies = [
  "td-json",
  "td-markdown",
  "td-png",
+ "td-pulse",
  "td-remote",
  "td-sandbox",
  "td-test-compositor",
@@ -187,6 +188,20 @@ dependencies = [
 [[package]]
 name = "td-pty"
 version = "0.1.0"
+
+[[package]]
+name = "td-pulse"
+version = "0.1.0"
+dependencies = [
+ "td-pulse-protocol",
+]
+
+[[package]]
+name = "td-pulse-protocol"
+version = "0.1.0"
+dependencies = [
+ "td-std",
+]
 
 [[package]]
 name = "td-remote"

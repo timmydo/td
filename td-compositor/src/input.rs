@@ -3664,6 +3664,7 @@ pub(crate) fn prompt_action(code: u16, shift: bool, control: bool) -> Option<Scr
             KEY_C => Some(ScreenshotAction::CopyAnswer),
             KEY_T => Some(ScreenshotAction::Review),
             KEY_M => Some(ScreenshotAction::VoiceMode),
+            KEY_H => Some(ScreenshotAction::HandsFree),
             _ => None,
         };
     }
@@ -9853,6 +9854,7 @@ mod tests {
         for (code, action) in [
             (KEY_T, ScreenshotAction::Review),
             (KEY_M, ScreenshotAction::VoiceMode),
+            (KEY_H, ScreenshotAction::HandsFree),
             (KEY_C, ScreenshotAction::CopyAnswer),
         ] {
             let decision = bindings.feed(key(code, KEY_PRESS));

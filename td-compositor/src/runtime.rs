@@ -1007,6 +1007,8 @@ pub struct Runtime {
     agent_capture_enabled: bool,
     agent_serial: u64,
     voice_as_text: bool,
+    #[cfg(test)]
+    next_mic: Option<std::os::unix::net::UnixStream>,
     agent_launch: Option<Instant>,
     /// The volume keys' queue to the audio control thread, while it runs.
     audio: Option<SyncSender<crate::audio::Key>>,
@@ -1381,6 +1383,8 @@ impl Runtime {
             agent_capture_enabled: false,
             agent_serial: 0,
             voice_as_text: true,
+            #[cfg(test)]
+            next_mic: None,
             agent_launch: None,
             audio: None,
             audio_shown: None,
@@ -7474,6 +7478,117 @@ impl Runtime {
         }
     }
 
+    fn listen_again(&mut self) {
+        let Some(p) = self.scene.screenshot.prompt.as_ref().filter(|p| {
+            p.hands_free
+                && !p.paused
+                && p.task.is_none()
+                && p.pending.is_none()
+                && p.question == [0; 256]
+        }) else {
+            return;
+        };
+        let viewer = p.viewer;
+        if !self.agent_scene_available() || viewer.is_err() || self.voice_destination() != viewer {
+            if let Some(p) = self.prompt_mut() {
+                p.hands_free = false;
+                p.speech = None;
+            }
+            return;
+        }
+        let mut mic = viewer.ok().and_then(|v| {
+            #[cfg(test)]
+            if let Some(stream) = self.next_mic.take() {
+                return crate::screenshot::Recording::begin(&self.admission, v, move || {
+                    Some(stream)
+                });
+            }
+            crate::screenshot::Recording::start(&self.admission, v)
+        });
+        if let Some(r) = &mut mic {
+            r.as_text = self.voice_as_text;
+        }
+        if let Some(p) = self.prompt_mut() {
+            if mic.is_none() {
+                p.speech = None;
+                p.hands_free = false;
+            }
+            p.recording = mic;
+        }
+    }
+
+    fn speak_reply(&mut self) {
+        let destination = self.voice_destination();
+        if !self.agent_scene_available()
+            || destination.is_err()
+            || self
+                .scene
+                .screenshot
+                .prompt
+                .as_ref()
+                .is_some_and(|p| p.viewer != destination)
+        {
+            if let Some(p) = self.scene.screenshot.prompt.as_mut() {
+                p.hands_free = false;
+                p.speech = None;
+            }
+            return;
+        }
+        if !self.scene.screenshot.prompt.as_ref().is_some_and(|p| {
+            p.hands_free
+                && !p.paused
+                && p.success
+                && !p.answer().is_empty()
+                && p.recording.is_none()
+        }) {
+            return;
+        }
+        let Some(id) = self
+            .agent_serial
+            .checked_add(1)
+            .filter(|_| self.wake_agent())
+        else {
+            if let Some(p) = self.prompt_mut() {
+                p.speech_failed = true;
+            }
+            self.listen_again();
+            return;
+        };
+        self.agent_serial = id;
+        if let Some(p) = self.prompt_mut() {
+            p.speech_failed = false;
+            p.speech = Some(crate::screenshot::Speech {
+                id,
+                pending: true,
+                until: Instant::now() + Duration::from_secs(45),
+            });
+        }
+        self.listen_again();
+    }
+
+    pub(crate) fn take_speech(&mut self) -> Option<(u64, [u8; 512])> {
+        self.live_speech().filter(|s| s.pending)?;
+        let p = self.scene.screenshot.prompt.as_mut()?;
+        let mut text = [0; 512];
+        crate::screenshot::Prompt::display(&mut text, p.answer());
+        let s = p.speech.as_mut()?;
+        s.pending = false;
+        Some((s.id, text))
+    }
+
+    pub(crate) fn speech_finished(&mut self, id: u64, ok: bool) {
+        if let Some(p) = self
+            .scene
+            .screenshot
+            .prompt
+            .as_mut()
+            .filter(|p| p.speech.as_ref().is_some_and(|s| s.id == id && !s.pending))
+        {
+            p.speech = None;
+            p.speech_failed = !ok;
+            let _ = self.repaint();
+        }
+    }
     fn poll_voice_delivery(&mut self) -> bool {
         if let Some(rx) = &self.voice_delivery {
             use std::sync::mpsc::TryRecvError;
@@ -7500,7 +7615,7 @@ impl Runtime {
             .screenshot
             .prompt
             .as_ref()
-            .is_some_and(|p| p.recording.is_some())
+            .is_some_and(|p| p.recording.is_some() || p.remote.is_some() || p.speech.is_some())
         {
             return false;
         }
@@ -7510,11 +7625,73 @@ impl Runtime {
         true
     }
 
+    fn viewer_answer(&mut self) -> bool {
+        if self.voice_delivery.is_some() {
+            return false;
+        }
+        let Some(p) = self
+            .scene
+            .screenshot
+            .prompt
+            .as_mut()
+            .filter(|p| p.remote.is_some())
+        else {
+            return false;
+        };
+        let viewer = p.viewer;
+        let result = p.remote.as_mut().ok_or(()).and_then(|r| r.poll());
+        if matches!(result, Ok(None)) {
+            return false;
+        }
+        let valid = self.agent_scene_available() && self.voice_destination() == viewer;
+        if let Some(p) = self.scene.screenshot.prompt.as_mut() {
+            if let Some(answer) = result.ok().flatten().filter(|_| valid) {
+                p.complete(&answer);
+                self.speak_reply();
+            } else {
+                p.hands_free = false;
+                p.finish(b"Remote voice unavailable. Check viewer and host or use F7.");
+            }
+        }
+        true
+    }
     fn advance_voice(&mut self) -> bool {
-        self.poll_voice_delivery() | self.poll_recording() | self.queue_caption()
+        let mut changed = false;
+        if let Some(p) = self.scene.screenshot.prompt.as_mut() {
+            if let Some(s) = &p.speech {
+                if Instant::now() >= s.until {
+                    p.speech_failed = true;
+                    p.speech = None;
+                    changed = true;
+                }
+            }
+        }
+        changed
+            | self.poll_voice_delivery()
+            | self.viewer_answer()
+            | self.poll_recording()
+            | self.queue_caption()
     }
 
     fn queue_caption(&mut self) -> bool {
+        if self.scene.screenshot.prompt.as_ref().is_some_and(|p| {
+            p.hands_free
+                && p.recording
+                    .as_ref()
+                    .is_some_and(|r| r.held.is_some() && !r.activity.speaking)
+        }) {
+            return false;
+        }
+        if self
+            .scene
+            .screenshot
+            .prompt
+            .as_ref()
+            .and_then(|p| p.speech.as_ref())
+            .is_some_and(|s| s.pending)
+        {
+            return false;
+        }
         let Some(r) = self
             .scene
             .screenshot
@@ -7585,6 +7762,23 @@ impl Runtime {
             p.finish(b"Transcription timed out. Enter to record again.");
             return true;
         }
+        if p.hands_free && valid {
+            if let Some(r) = p.recording.as_mut() {
+                if r.activity.speaking {
+                    p.speech = None;
+                }
+                if !r.submitting
+                    && (r.activity.ended() || (r.held.is_some() && r.activity.speaking))
+                {
+                    r.stop();
+                }
+                if r.held.is_some() && !r.submitting {
+                    p.recording = None;
+                    self.listen_again();
+                    return true;
+                }
+            }
+        }
         let result = if valid {
             p.recording.as_mut().ok_or(()).and_then(|r| r.poll())
         } else {
@@ -7596,7 +7790,13 @@ impl Runtime {
                     || (!held && p.recording.as_ref().is_some_and(|r| r.held.is_some()))
             }
             Err(()) => {
-                p.finish(b"Recording unavailable. Type a prompt or check the microphone.");
+                if p.hands_free && p.success {
+                    p.hands_free = false;
+                    p.recording = None;
+                    p.speech = None;
+                } else {
+                    p.finish(b"Recording unavailable. Type a prompt or check the microphone.");
+                }
                 return true;
             }
             Ok(Some(clip)) => clip,
@@ -7648,12 +7848,30 @@ impl Runtime {
         pcm: Vec<u8>,
         spoken: Option<[u8; 512]>,
     ) {
+        let hands = self
+            .scene
+            .screenshot
+            .prompt
+            .as_ref()
+            .is_some_and(|p| p.hands_free);
+        let mut response = None;
         let (delivered, result) = std::sync::mpsc::sync_channel(1);
         let sent = self
             .client_resources
             .get_mut(&target.key.client)
             .and_then(|r| r.2.take())
             .is_some_and(|mut stream| {
+                if hands {
+                    let Ok(socket) = stream.try_clone() else {
+                        return false;
+                    };
+                    response = Some(crate::screenshot::ViewerAnswer {
+                        socket,
+                        used: 0,
+                        bytes: [0; 512],
+                        until: Instant::now() + Duration::from_secs(3610),
+                    });
+                }
                 std::thread::Builder::new()
                     .spawn(move || {
                         use std::io::Write;
@@ -7664,7 +7882,9 @@ impl Runtime {
                             .as_ref()
                             .map_or(&[] as &[u8], |words| words.as_slice());
                         let mode = if spoken.is_some() { 3 } else { mode };
-                        stream.write_all(&[mode]).ok()?;
+                        stream
+                            .write_all(&[if hands { mode | 128 } else { mode }])
+                            .ok()?;
                         stream
                             .write_all(&((pcm.len() + label.len()) as u32).to_be_bytes())
                             .ok()?;
@@ -7676,6 +7896,14 @@ impl Runtime {
             });
         if sent {
             self.voice_delivery = Some(result);
+            if hands {
+                if let Some(p) = self.prompt_mut() {
+                    p.finish(&[]);
+                    p.preview(b"Waiting for remote td-agent... Esc to cancel.");
+                    p.remote = response;
+                }
+                return;
+            }
             self.scene.screenshot.close();
             let _ = self.chooser_closed();
         } else if let Some(p) = self.prompt_mut() {
@@ -7706,6 +7934,46 @@ impl Runtime {
     }
 
     fn prompt_action(&mut self, action: ScreenshotAction) -> Result<(), String> {
+        if self.prompt_mut().is_some_and(|p| p.remote.is_some()) {
+            return Ok(());
+        }
+        if action == ScreenshotAction::HandsFree {
+            let destination = self.voice_destination();
+            if !self.desktop.attached && destination.is_ok() && self.agent_scene_available() {
+                if let Some(p) = self.prompt_mut().filter(|p| {
+                    p.viewer == destination
+                        && p.pending.is_none()
+                        && p.choices.is_none()
+                        && p.apps.is_none()
+                        && p.page.is_none()
+                        && !p.paused
+                        && p.task.is_none()
+                        && p.question == [0; 256]
+                        && p.draft.is_none()
+                }) {
+                    p.hands_free = !p.hands_free;
+                    if !p.hands_free {
+                        p.speech = None;
+                    } else if p.recording.is_none() {
+                        self.begin_voice();
+                    }
+                }
+            }
+            return Ok(());
+        }
+        if matches!(
+            action,
+            ScreenshotAction::Pause
+                | ScreenshotAction::Tab
+                | ScreenshotAction::Type(_)
+                | ScreenshotAction::Backspace
+                | ScreenshotAction::PointerPress
+        ) {
+            if let Some(p) = self.prompt_mut() {
+                p.hands_free = false;
+                p.speech = None;
+            }
+        }
         if action == ScreenshotAction::VoiceMode {
             if let Some(r) = self
                 .prompt_mut()
@@ -7742,6 +8010,7 @@ impl Runtime {
         if let Some(p) = self.prompt_mut().filter(|p| p.recording.is_some()) {
             match action {
                 ScreenshotAction::Submit => {
+                    p.speech = None;
                     if let Some(r) = p.recording.as_mut() {
                         r.stop();
                     }
@@ -7870,6 +8139,9 @@ impl Runtime {
                 p.finish(b"Desktop unavailable.");
             }
             return Ok(());
+        }
+        if let Some(p) = self.desktop.prompt.as_mut().filter(|p| p.task.is_none()) {
+            p.forwarded = false;
         }
         let Some((mut choices, mut header)) = self.navigation_choices() else {
             if let Some(p) = self.prompt_mut() {
@@ -8092,6 +8364,9 @@ impl Runtime {
     }
 
     fn agent_waiting(&mut self) -> bool {
+        if self.live_speech().is_some_and(|s| s.pending) {
+            return true;
+        }
         if self.caption().is_some_and(|c| c.pcm.is_some()) {
             return true;
         }
@@ -8254,6 +8529,20 @@ impl Runtime {
         Some(capture)
     }
 
+    fn live_speech(&self) -> Option<&crate::screenshot::Speech> {
+        let p = self.scene.screenshot.prompt.as_ref()?;
+        let speech = p.speech.as_ref()?;
+        (p.hands_free
+            && !p.paused
+            && Instant::now() < speech.until
+            && p.viewer.is_ok()
+            && self.agent_scene_available()
+            && self.voice_destination() == p.viewer)
+            .then_some(speech)
+    }
+    pub(crate) fn playback_live(&self, id: u64) -> bool {
+        self.live_speech().is_some_and(|s| s.id == id && !s.pending)
+    }
     pub(crate) fn agent_live(&mut self, id: u64) -> bool {
         if self
             .caption()
@@ -8328,6 +8617,7 @@ impl Runtime {
                 r.transcript(if success { answer } else { b"" }, true);
             } else if success {
                 p.complete(answer);
+                self.speak_reply();
             } else {
                 p.finish(answer);
             }
@@ -8837,6 +9127,7 @@ impl Runtime {
             | ScreenshotAction::Right
             | ScreenshotAction::Delete
             | ScreenshotAction::CopyAnswer
+            | ScreenshotAction::HandsFree
             | ScreenshotAction::VoiceMode
             | ScreenshotAction::Type(_)
             | ScreenshotAction::Backspace
@@ -10385,6 +10676,31 @@ impl Runtime {
         Ok(())
     }
 
+    pub(crate) fn desktop_agent_answer(
+        &mut self,
+        cancel: bool,
+        out: &mut [u8; 512],
+    ) -> Option<bool> {
+        if !self.desktop_available() {
+            return None;
+        }
+        let p = self.desktop.prompt.as_mut().filter(|p| p.forwarded)?;
+        if cancel {
+            p.forwarded = false;
+            p.finish(b"Remote request canceled.");
+            let _ = self.repaint();
+            return None;
+        }
+        if p.pending.is_some() || p.task.is_some() || p.apps.is_some() {
+            return Some(false);
+        }
+        p.forwarded = false;
+        if !p.success || p.answer().is_empty() {
+            return None;
+        }
+        crate::screenshot::Prompt::display(out, p.answer());
+        Some(true)
+    }
     pub(crate) fn desktop_input(
         &mut self,
         admission: &impl crate::allocation::Reservations,
@@ -10448,6 +10764,9 @@ impl Runtime {
                         .ok_or_else(String::new)?
                         .copy_from_slice(&clip);
                     self.submit_prompt(false)?;
+                }
+                if let Some(p) = self.desktop.prompt.as_mut() {
+                    p.forwarded = true;
                 }
             }
             Request::Key { code, down }
@@ -13487,6 +13806,69 @@ mod tests {
     }
 
     #[test]
+    fn desktop_hands_free_viewer_returns_only_its_answer_and_escape_revokes_speech() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        use ScreenshotAction::*;
+        let (mut rt, _) = recorded(false);
+        let queue = app_launcher(&mut rt);
+        app_window(&mut rt, 1, "td-desktop");
+        rt.register_client_resources(1, Arc::new(ClientResourceHighWater::default()))
+            .unwrap();
+        let (server, mut viewer) = UnixStream::pair().unwrap();
+        viewer
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        rt.client_resources.get_mut(&1).unwrap().2 = Some(server);
+        rt.screenshot(Ask).unwrap();
+        let target = rt.voice_destination().unwrap().unwrap();
+        let _mic = test_microphone(&mut rt, Some(target));
+        rt.screenshot(HandsFree).unwrap();
+        let (client, mut listening) = UnixStream::pair().unwrap();
+        listening
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        rt.next_mic = Some(client);
+        rt.forward_prompt(target, 2, b"hi".to_vec(), None);
+        let mut frame = [0; 7];
+        viewer.read_exact(&mut frame).unwrap();
+        assert_eq!(frame, [130, 0, 0, 0, 2, b'h', b'i']);
+        let (next, _viewer) = UnixStream::pair().unwrap();
+        rt.client_resources.get_mut(&1).unwrap().2 = Some(next);
+        viewer.write_all(b"hello").unwrap();
+        rt.advance_voice();
+        assert!(rt.prompt_mut().unwrap().remote.is_some());
+        viewer.write_all(&[0; 507]).unwrap();
+        let until = Instant::now() + Duration::from_secs(2);
+        while rt.prompt_mut().unwrap().remote.is_some() {
+            rt.advance_voice();
+            assert!(Instant::now() < until);
+        }
+        assert_eq!(rt.prompt_mut().unwrap().answer(), b"hello");
+        assert!(queue.program().is_some());
+        rt.prompt_mut().unwrap().paused = true;
+        assert!(rt.take_speech().is_none());
+        assert!(!rt.agent_waiting());
+        rt.prompt_mut().unwrap().paused = false;
+        let until = rt.prompt_mut().unwrap().speech.as_ref().unwrap().until;
+        rt.prompt_mut().unwrap().speech.as_mut().unwrap().until = Instant::now();
+        assert!(rt.take_speech().is_none());
+        assert!(!rt.agent_waiting());
+        rt.prompt_mut().unwrap().speech.as_mut().unwrap().until = until;
+        assert!(rt.agent_waiting());
+        let (id, text) = rt.take_speech().unwrap();
+        assert_eq!(&text[..5], b"hello");
+        assert!(rt.playback_live(id));
+        assert!(!rt.agent_live(id));
+        rt.answer_agent(id, b"failure", false).unwrap();
+        assert_eq!(rt.prompt_mut().unwrap().answer(), b"hello");
+        let mut control = [0];
+        listening.read_exact(&mut control).unwrap();
+        assert_eq!(control, [3]);
+        rt.screenshot(Cancel).unwrap();
+        assert!(!rt.playback_live(id));
+    }
+    #[test]
     fn desktop_voice_transcription_forwards_only_final_text_to_the_viewer() {
         use std::io::Read;
         use ScreenshotAction::*;
@@ -13629,7 +14011,16 @@ mod tests {
                 let mut ack = [0];
                 receiver.read_exact(&mut ack).unwrap();
                 assert_eq!(ack, [1]);
+                let mut returned = [0; 512];
+                if remote {
+                    assert_eq!(rt.desktop_agent_answer(false, &mut returned), Some(false));
+                }
                 rt.answer_agent(id, b"Heard", true).unwrap();
+                if remote {
+                    assert_eq!(rt.desktop_agent_answer(false, &mut returned), Some(true));
+                    assert_eq!(&returned[..5], b"Heard");
+                    assert_eq!(rt.desktop_agent_answer(false, &mut returned), None);
+                }
                 let mut record = [0; 1057];
                 receiver.read_exact(&mut record).unwrap();
                 assert_eq!(record[0], 3);

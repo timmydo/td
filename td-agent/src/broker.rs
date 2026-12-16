@@ -304,6 +304,7 @@ pub struct Session {
     screen_models: Models,
     desktop_model: Option<String>,
     desktop_limits: crate::config::DesktopLimits,
+    speech: crate::config::Speech,
     models_loading: bool,
     fetcher: Option<Fetcher>,
     client: Client,
@@ -2958,7 +2959,7 @@ impl Session {
                         instructions.as_ref(),
                         &self.client,
                         self.supervisor.screen_key(),
-                        self.desktop_model.as_deref(),
+                        (self.desktop_model.as_deref(), &self.speech),
                         &self.screen_models,
                         &mut self.ledger,
                     );
@@ -3230,7 +3231,7 @@ type TasksRead = (Id, Result<Vec<store::TaskStart>, String>);
 /// there is none, which every turn then says; `key_path` is where the key
 /// dialog stores one.
 pub fn run(
-    config: Config,
+    mut config: Config,
     key: Result<Secret, String>,
     key_path: Option<PathBuf>,
     state: StateDir,
@@ -3506,6 +3507,7 @@ pub fn run(
         skills: crate::skills::dir(),
         fetch_interval: config.fetch_interval(),
         desktop_limits: config.desktop_limits,
+        speech: std::mem::take(&mut config.speech),
         next_refresh: Instant::now(),
         refreshing: Vec::new(),
         pushes: Vec::new(),

@@ -895,6 +895,46 @@ In td-agent, use **Conversation → Desktop model…** on each machine.
 A text-only default cannot handle even a typed desktop question because
 the model must be able to read an image if it requests the screen.
 Both typed questions and recordings receive text replies on the card.
+Ctrl+H inside Super+A enables hands-free turns until you toggle it off,
+type, pause or close the prompt. Speak, then pause briefly to submit.
+After a successful reply the viewer listens again and reads the answer
+aloud. Speaking again interrupts playback. This uses an audio level
+threshold, so background noise and speaker echo can trigger a turn.
+Use headphones. Quiet recordings rotate after about 12 seconds. The
+same clip limit applies to speech. There is no microphone capture
+during reasoning. A failure may need Enter to restart recording.
+
+The viewer uses its ordinary td-agent provider by default. Captions
+and final transcription use the selected audio-capable desktop chat
+model unless you select a dedicated transcription endpoint. To use a
+separate OpenAI-compatible service, put the settings in the viewer's
+td-agent configuration. For example
+
+```toml
+speech_base_url = "https://api.openai.com/v1"
+speech_key_file = "/home/me/.config/td-agent/speech-key"
+speech_transcription_model = "whisper-1"
+speech_output_model = "gpt-4o-mini-tts"
+speech_voice = "alloy"
+speech_request_cost = "0.01"
+```
+
+The URL and absolute key path go together. Apply the normal key file
+checks. A transcription model selects multipart WAV POSTs to
+`/audio/transcriptions`. Only hands-free replies go to `/audio/speech`
+for up to 30 seconds of 24 kHz mono signed 16-bit little-endian PCM.
+The last three settings show their defaults. The speech endpoints
+may omit usage. Set the fixed cost in credits high enough for one such
+request at your provider's rates, including failed or interrupted
+requests. Before collection reserve the larger of the desktop and speech
+amounts. If only the smaller desktop amount fits, allow ordinary chat
+and refuse speech. The ledger records the configured amount for each
+speech POST, not a measured bill. Chat uses normal usage accounting.
+Duplicate each sample into two stereo frames for the 48 kHz mixer.
+Playback goes through td-pulse from the human's td-agent process.
+Check compositor liveness before dispatch and every 100 ms of playback.
+The viewer needs a usable desktop model for the normal reservation.
+
 Look in the conversation list on the answering machine for **▣ Desktop**
 followed by your first question. Each completed exchange appends the
 question and final displayed answer or status to that conversation.
@@ -8006,7 +8046,9 @@ default; `jev_threshold`'s is calibrated (§11):
   always the human's (§9); default `["main", "master"]`. The list
   replaces the default, and each workspace's bases on a remote are
   protected beside it whatever it says
-- `desktop_rounds` and `desktop_timeout` as in “Desktop questions”
+- `desktop_rounds`, `desktop_timeout`, `speech_base_url`, `speech_key_file`,
+  `speech_transcription_model`, `speech_output_model`, `speech_voice` and
+  `speech_request_cost` as in “Desktop questions”
 - `fetch_interval`, a whole number of seconds from 60 to 86,400, and
   `fetch_concurrency`; defaults 600 (ten minutes) and 4
 - `max_background`, a whole number from 1 to 16, and

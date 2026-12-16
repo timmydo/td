@@ -1055,6 +1055,12 @@ const KEYS: &[(&str, Use)] = &[
     ("protected_branches", Use::Read),
     ("fetch_interval", Use::Read),
     ("desktop_rounds", Use::Read),
+    ("speech_base_url", Use::Read),
+    ("speech_key_file", Use::Read),
+    ("speech_transcription_model", Use::Read),
+    ("speech_output_model", Use::Read),
+    ("speech_voice", Use::Read),
+    ("speech_request_cost", Use::Read),
     ("desktop_timeout", Use::Read),
     ("fetch_concurrency", Use::Later),
     ("max_background", Use::Read),
@@ -1101,10 +1107,40 @@ impl Default for DesktopLimits {
     }
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Speech {
+    pub charge: Option<u64>,
+    pub base: Option<String>,
+    pub key_file: Option<String>,
+    pub transcription: Option<String>,
+    pub output: Option<String>,
+    pub voice: Option<String>,
+}
+
+impl Speech {
+    pub fn copy_in(&self, admission: &td_alloc::Alloc) -> Option<Self> {
+        let copy = |s: &Option<String>| {
+            s.as_deref()
+                .map(|v| td_alloc::string_in(admission, v))
+                .transpose()
+                .ok()
+        };
+        Some(Self {
+            charge: self.charge,
+            base: copy(&self.base)?,
+            key_file: copy(&self.key_file)?,
+            transcription: copy(&self.transcription)?,
+            output: copy(&self.output)?,
+            voice: copy(&self.voice)?,
+        })
+    }
+}
+
 /// The configuration td-agent uses.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Config {
     pub desktop_limits: DesktopLimits,
+    pub speech: Speech,
     pub mode: Mode,
     pub client: Client,
     /// The `model` key as the file gives it, none when it is left out:
@@ -2177,6 +2213,34 @@ pub fn parse(text: &str) -> Result<Config, String> {
     };
     let text = |key: &str| table.optional_str(key).map_err(|e| e.to_string());
     let client = &mut config.client;
+    let speech = &mut config.speech;
+    if let Some(amount) = text("speech_request_cost")? {
+        speech.charge = Some(
+            crate::cost::parse(amount, true)
+                .filter(|n| *n > 0)
+                .ok_or("speech_request_cost needs a positive amount in credits")?,
+        );
+    }
+    speech.base = text("speech_base_url")?
+        .map(|s| base_url(s).map_err(|_| "speech_base_url must be an HTTPS API base"))
+        .transpose()?;
+    if let Some(path) = text("speech_key_file")? {
+        if !Path::new(path).is_absolute() {
+            return Err("speech_key_file requires an absolute path".into());
+        }
+        let admission = td_alloc::Alloc::UNLIMITED;
+        speech.key_file = Some(td_alloc::string_in(&admission, path).map_err(|_| String::new())?);
+    }
+    if speech.base.is_some() != speech.key_file.is_some() {
+        return Err("Set speech_base_url and speech_key_file together".into());
+    }
+    for (name, slot) in [
+        ("speech_transcription_model", &mut speech.transcription),
+        ("speech_output_model", &mut speech.output),
+        ("speech_voice", &mut speech.voice),
+    ] {
+        *slot = text(name)?.map(|s| model_id(name, s)).transpose()?;
+    }
     if let Some(url) = text("base_url")? {
         client.base_url = base_url(url)?;
     }
@@ -2851,6 +2915,22 @@ mod tests {
             .contains("`auto_compact` is `true` or `false`"));
     }
 
+    #[test]
+    fn desktop_speech_endpoints_require_their_own_key() {
+        assert!(parse("speech_request_cost='0'").is_err());
+        assert_eq!(
+            parse("speech_request_cost='0.03'").unwrap().speech.charge,
+            Some(30_000_000_000)
+        );
+        assert!(parse("speech_base_url='https://voice.example/v1'").is_err());
+        assert!(parse("speech_key_file='/home/test/key'").is_err());
+        assert!(parse(
+            "speech_base_url='http://voice.example/v1'\nspeech_key_file='/home/test/key'"
+        )
+        .is_err());
+        let c=parse("speech_base_url='https://voice.example/v1/'\nspeech_key_file='/home/test/key'\nspeech_voice='alloy'").unwrap();
+        assert_eq!(c.speech.base.as_deref(), Some("https://voice.example/v1"));
+    }
     #[test]
     fn desktop_limits_are_bounded() {
         assert_eq!(

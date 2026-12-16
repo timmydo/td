@@ -35,6 +35,8 @@ fn input_transitions_and_clipboard_round_trip() {
         },
         Request::ReleaseAll,
         Request::ReadText,
+        Request::AgentAnswer { cancel: false },
+        Request::AgentAnswer { cancel: true },
         Request::PrepareText,
         Request::WriteText {
             revision: 123,

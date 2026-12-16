@@ -22,15 +22,26 @@ use td_ui::wire::{Cursor, Message};
 
 type Result<T> = std::result::Result<T, String>;
 
+use std::os::unix::net::UnixStream;
+#[derive(Clone, Copy, PartialEq)]
+enum Agent {
+    Other,
+    Submit,
+    Poll,
+}
+struct ReturnPath {
+    stream: UnixStream,
+    next: Option<u64>,
+}
 struct Command {
     bytes: Vec<u8>,
     copy: Option<u32>,
-    voice: bool,
+    voice: Agent,
 }
 enum Update {
     Connected(Link),
-    Prompt(u8, Vec<u8>),
-    Reply(u32, Option<u32>, bool, Vec<u8>),
+    Prompt(u8, Vec<u8>, Option<UnixStream>),
+    Reply(u32, Option<u32>, Agent, Vec<u8>),
     End(String),
 }
 
@@ -46,7 +57,8 @@ fn listen_voice(updates: td_alloc::BudgetShared<SyncSender<Update>>) -> Option<(
         stream.write_all(&[10]).ok()?;
         let mut header = [0; 5];
         stream.read_exact(&mut header).ok()?;
-        let [mode, a, b, c, d] = header;
+        let [flags, a, b, c, d] = header;
+        let mode = flags & 127;
         let len = u32::from_be_bytes([a, b, c, d]) as usize;
         if !matches!(mode, 1..=3)
             || (mode == 3 && !td_desktop_protocol::valid_voice(len.saturating_sub(512)))
@@ -58,7 +70,14 @@ fn listen_voice(updates: td_alloc::BudgetShared<SyncSender<Update>>) -> Option<(
         let mut pcm = td_alloc::filled_vec(updates.budget(), len, 0u8).ok()?;
         stream.set_read_timeout(Some(Duration::from_secs(4))).ok()?;
         stream.read_exact(&mut pcm).ok()?;
-        updates.send(Update::Prompt(mode, pcm)).ok()?;
+        stream.set_nonblocking(true).ok()?;
+        updates
+            .send(Update::Prompt(
+                mode,
+                pcm,
+                (flags & 128 != 0).then_some(stream),
+            ))
+            .ok()?;
     }
 }
 
@@ -78,6 +97,7 @@ fn connect(
             td_desktop_protocol::SIZED_VERSION,
             td_desktop_protocol::VOICE_VERSION,
             td_desktop_protocol::PROMPT_VERSION,
+            td_desktop_protocol::CAPTION_VERSION,
         ],
     )
     .map_err(diagnostic)?;
@@ -188,6 +208,7 @@ impl View {
 }
 
 struct Viewer {
+    answer: Option<ReturnPath>,
     voice: Option<td_alloc::BudgetShared<SyncSender<Update>>>,
     title: String,
     paused: bool,
@@ -246,6 +267,7 @@ pub fn run(host: Host, match_size: bool) -> Result<()> {
         })
         .map_err(diagnostic)?;
     let mut viewer = Viewer {
+        answer: None,
         voice,
         title,
         paused: false,
@@ -369,10 +391,11 @@ impl Viewer {
         };
         sender
             .try_send(Command {
-                voice: matches!(
-                    request,
-                    Request::Voice(_) | Request::Spoken(..) | Request::Prompt(_)
-                ),
+                voice: match request {
+                    Request::Voice(_) | Request::Spoken(..) | Request::Prompt(_) => Agent::Submit,
+                    Request::AgentAnswer { cancel: false } => Agent::Poll,
+                    _ => Agent::Other,
+                },
                 bytes: transport::encode(&self.budget, request)?,
                 copy,
             })
@@ -519,21 +542,29 @@ impl Viewer {
 
     fn update(&mut self, update: Update) -> Result<()> {
         match update {
-            Update::Prompt(mode, data) => {
+            Update::Prompt(mode, data, stream) => {
+                if self.answer.is_some()
+                    || (stream.is_some()
+                        && !self
+                            .link
+                            .as_ref()
+                            .is_some_and(|l| l.version() >= td_desktop_protocol::VERSION))
+                {
+                    return Ok(());
+                }
                 // The local prompt owns keyboard focus until it hands us
                 // the request. The compositor has checked the selected tile.
                 if self.shown.is_some() && !self.paused {
                     self.client.set_title(&self.title)?;
+                    self.answer = stream.map(|stream| ReturnPath { stream, next: None });
                     self.submit(
                         if mode == 3 {
                             let Some((words, clip)) = data.split_first_chunk::<512>() else {
                                 return Ok(());
                             };
-                            if self
-                                .link
-                                .as_ref()
-                                .is_some_and(|l| l.version() == td_desktop_protocol::VERSION)
-                            {
+                            if self.link.as_ref().is_some_and(|l| {
+                                l.version() >= td_desktop_protocol::CAPTION_VERSION
+                            }) {
                                 Request::Spoken(words, clip)
                             } else {
                                 Request::Voice(clip)
@@ -567,7 +598,34 @@ impl Viewer {
             Update::End(why) => return Err(why),
             Update::Reply(channel, serial, voice, bytes) => {
                 let reply = Reply::decode(&bytes).map_err(diagnostic)?;
-                if voice && reply == Reply::Unavailable {
+                if voice != Agent::Other {
+                    if let Some(path) = self.answer.as_mut() {
+                        self.controls_pending = self.controls_pending.saturating_sub(1);
+                        match reply {
+                            Reply::Applied => path.next = Some(self.clock.saturating_add(300)),
+                            Reply::Text(s)
+                                if voice == Agent::Poll && (1..=512).contains(&s.len()) =>
+                            {
+                                use std::io::Write;
+                                let mut answer = [0; 512];
+                                let _ = answer.as_mut_slice().write_all(s.as_bytes());
+                                if path
+                                    .stream
+                                    .set_write_timeout(Some(Duration::from_millis(50)))
+                                    .and_then(|_| path.stream.set_nonblocking(false))
+                                    .and_then(|_| path.stream.write_all(&answer))
+                                    .is_err()
+                                {
+                                    eprintln!("td-desktop: viewer closed before speech reply");
+                                }
+                                self.answer = None;
+                            }
+                            _ => self.answer = None,
+                        }
+                        return Ok(());
+                    }
+                }
+                if voice == Agent::Submit && reply == Reply::Unavailable {
                     self.client
                         .set_title("td-desktop — prompt unavailable on remote desktop")?;
                 }
@@ -669,6 +727,19 @@ impl App for Viewer {
     fn descriptor_wait(&mut self) {}
     fn tick(&mut self, now: u64) -> Result<()> {
         self.clock = now;
+        if let Some(path) = self
+            .answer
+            .as_mut()
+            .filter(|p| p.next.is_some_and(|due| now >= due))
+        {
+            use std::io::Read;
+            path.next = None;
+            let cancel = !matches!(path.stream.read(&mut [0]),Err(e) if matches!(e.kind(),std::io::ErrorKind::WouldBlock|std::io::ErrorKind::Interrupted));
+            if cancel {
+                self.answer = None;
+            }
+            self.submit(Request::AgentAnswer { cancel }, None)?;
+        }
         Ok(())
     }
     fn event(&mut self, message: Message) -> Result<()> {

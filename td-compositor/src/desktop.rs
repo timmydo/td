@@ -262,6 +262,23 @@ pub(crate) fn session(
                     previous = Some(image);
                 }
             }
+            Request::AgentAnswer { cancel } => {
+                let mut data = [0; 512];
+                let result = runtime
+                    .lock()
+                    .map_err(|_| error_in(admission, "runtime lock poisoned"))?
+                    .desktop_agent_answer(cancel, &mut data);
+                let reply = match result {
+                    Some(true) => Reply::Text(
+                        std::str::from_utf8(&data)
+                            .unwrap_or_default()
+                            .trim_end_matches('\0'),
+                    ),
+                    Some(false) => Reply::Applied,
+                    None => Reply::Unavailable,
+                };
+                answer(admission, &mut stream, reply)?;
+            }
             Request::ReadText => {
                 let revision = runtime
                     .lock()

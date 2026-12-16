@@ -778,6 +778,18 @@ question uses the displayed caption in saved history, falling back to
 `[Voice request]` if absent. The rolling three-turn context also uses
 the marker if the caption exceeds 256 bytes.
 
+Ctrl+H toggles hands-free submission on the physical seat inside the
+prompt. Start disabled. Two consecutive 200 ms blocks with at least
+two peaks of magnitude 384 and then four quiet blocks submit a turn.
+Restart after a silent clip or a successful answer. Preserve the text.
+Give the local agent a speech serial on collection with a 256-byte
+all-255 marker and 512 padded answer bytes. Opcode 15 reports completion
+with the serial and one success byte. Revoke playback on speech, typing,
+toggle off, dismiss or expiry. The agent checks via opcode 4.
+A remote viewer receives the mode with bit 7 set and returns one
+512-byte padded successful answer over that same connection. Check
+the destination again before speaking or starting the next recording.
+
 When the focused tile identifies as td-desktop, require a viewer
 connection registered through agent-picture opcode 10. If unavailable,
 show a notice with no editor. Escape, Tab or Super+A closes it so the

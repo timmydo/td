@@ -3,7 +3,8 @@ pub const NATIVE_VERSION: u32 = 2;
 pub const SIZED_VERSION: u32 = 3;
 pub const VOICE_VERSION: u32 = 4;
 pub const PROMPT_VERSION: u32 = 5;
-pub const VERSION: u32 = 6;
+pub const CAPTION_VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 
 pub fn valid_prompt(text: &[u8]) -> bool {
     (1..=256).contains(&text.len())
@@ -81,6 +82,9 @@ pub enum Request<'a> {
         height: u16,
     },
     ReleaseAll,
+    AgentAnswer {
+        cancel: bool,
+    },
     ReadText,
     PrepareText,
     WriteText {
@@ -196,6 +200,13 @@ impl<'a> Request<'a> {
                 y: i16::from_be_bytes(take(&mut bytes)?),
             },
             [5] => Self::ReleaseAll,
+            [13] => Self::AgentAnswer {
+                cancel: match take(&mut bytes)? {
+                    [0] => false,
+                    [1] => true,
+                    _ => return Err(Invalid),
+                },
+            },
             [6] => Self::ReadText,
             [7] => Self::PrepareText,
             [8] => {
@@ -244,6 +255,7 @@ impl<'a> Request<'a> {
                 emit(&[&[4], &serial, &px, &py, &x.to_be_bytes(), &y.to_be_bytes()])
             }
             Self::ReleaseAll => emit(&[&[5]]),
+            Self::AgentAnswer { cancel } => emit(&[&[13, u8::from(cancel)]]),
             Self::ReadText => emit(&[&[6]]),
             Self::PrepareText => emit(&[&[7]]),
             Self::WriteText { revision, text } if text.len() <= MAX_TEXT => {
