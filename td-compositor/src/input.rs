@@ -3544,7 +3544,8 @@ pub(crate) enum Gesture<'a> {
 
 impl<'a> Gesture<'a> {
     pub(crate) fn for_view(app: &str, view: &str, typing: bool, command: &'a [u8]) -> Option<Self> {
-        let browser = matches!(app, "firefox" | "org.mozilla.firefox");
+        let web = app == "td-web";
+        let browser = web || matches!(app, "firefox" | "org.mozilla.firefox");
         let mail = app == "td-mail";
         let news = app == "td-news";
         let draft = mail && view == "Mail draft";
@@ -3585,6 +3586,8 @@ impl<'a> Gesture<'a> {
             b"BACK" if browser => (105, MOD_ALT),
             b"ADDRESS" if browser => (38, MOD_CONTROL),
             b"NEWTAB" if browser => (20, MOD_CONTROL),
+            b"NEXTTAB" if web => (15, MOD_CONTROL),
+            b"PREVTAB" if web => (15, MOD_CONTROL | MOD_SHIFT),
             b"NEXTTAB" if browser => (109, MOD_CONTROL),
             b"PREVTAB" if browser => (104, MOD_CONTROL),
             b"RELOAD" if browser => (19, MOD_CONTROL),
@@ -5665,6 +5668,14 @@ mod tests {
         state.modifiers(caps).unwrap();
         for (gesture, expected) in [
             (Gesture::Type(b"Hi!"), vec![MOD_SHIFT, 0, MOD_SHIFT]),
+            (
+                Gesture::for_view("td-web", "", false, b"PREVTAB").unwrap(),
+                vec![MOD_CONTROL | MOD_SHIFT],
+            ),
+            (
+                Gesture::for_view("td-web", "", false, b"NEXTTAB").unwrap(),
+                vec![MOD_CONTROL],
+            ),
             (
                 Gesture::for_view("firefox", "", false, b"ADDRESS").unwrap(),
                 vec![MOD_CONTROL],

@@ -62,7 +62,10 @@ pub(crate) const INSTRUCTION: &str = "Answer the current request in plain ASCII 
     to focus search, then TYPE N text to enter up to 240 printable ASCII characters at the caret, then KEY N ENTER. \
     News articles support NEXT, PREV and LINK to open the original in a browser. \
     Mail supports COMPOSE and on messages REPLY. In Mail draft use TYPE, ENTER for newline, SAVE or SEND. \
-    In Firefox use ADDRESS to select the location bar, TYPE, ENTER, NEWTAB, NEXTTAB, PREVTAB, RELOAD, FORWARD or BACK. TYPE only in a visible focused field. \
+    For a webpage use td-web (OPEN @web) unless the person names another browser. Never put the URL in OPEN. \
+    In td-web or Firefox use KEY N ADDRESS, observe the selected location bar, TYPE N url, verify it, then KEY N ENTER. \
+    Use only the requested address. Never type secrets. TYPE only in a visible focused field. \
+    Both browsers also support NEWTAB, NEXTTAB, PREVTAB, RELOAD, FORWARD or BACK via KEY N NAME. \
     Observe between controls. Only send messages or submit forms when explicitly requested. \
     For desktop setup or restore call load_layout. Switch to its workspace, open missing apps, list windows, then tile by number. \
     Navigate Firefox to a saved public URL via ADDRESS, TYPE, ENTER. Use list_apps for installed names including @ prefixes. \

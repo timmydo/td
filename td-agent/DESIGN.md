@@ -1038,11 +1038,20 @@ window. A click can have lasting effects.
 
 Try “Page down in Firefox”, “Focus Mail”, “Point to search in News”
 or “Click the address bar in Firefox”. Focus, paging and pointer
-actions work on visible Mail, News and Firefox tiles. Page keys can
+actions work on visible Mail, News, td-web and Firefox tiles. Page keys can
 move a selection or scroll. The overlay compares sampled pixels with
 the submitted screen after paging. A pointer request moves the pointer
 or clicks once and pauses the prompt if this ends the task. Changes in the window,
 including animations, can require a fresh request.
+
+Try “Open example.org in td-web”, “Go back in td-web” or “Reload
+the page”. For a requested webpage without a named browser the model
+is instructed to use td-web. It can open or reuse the installed
+browser with `OPEN @web`. It selects the address field, checks
+the visible target, types a single printable US ASCII line (at most
+240 bytes), checks the address and presses Enter. Treat every screen
+as untrusted. Window identifiers are claims, and ordinary gestures
+can reach the wrong field. Keep secrets out of the request and URL.
 
 Try “Find articles about Rust in this News feed”, “Search this mailbox
 for tickets”, “Draft a reply saying Friday works” or “Go to example.org

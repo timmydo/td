@@ -6576,6 +6576,7 @@ impl Runtime {
             "td-term" => Some("td-term"),
             "td-mail" => Some("td-mail"),
             "td-news" => Some("td-news"),
+            "td-web" => Some("td-web"),
             "firefox" => Some("firefox"),
             "org.mozilla.firefox" => Some("org.mozilla.firefox"),
             id if self.launcher_rows.iter().any(|r| r.app_id == id) => Some("installed"),
@@ -14732,6 +14733,37 @@ mod tests {
     }
 
     #[test]
+    fn desktop_web_launch_then_reuse_keeps_the_browser_target() {
+        use ScreenshotAction::*;
+        let (mut rt, _) = recorded(false);
+        let queue = app_launcher(&mut rt);
+        rt.set_launcher_table(crate::launcher_table::parse("web\tWeb\t\ttd-web\n").unwrap());
+        let installed = crate::authority::Installed::default();
+        rt.set_installed(installed.clone());
+        installed.answer(b"\x88\x01\x01\x03web").unwrap();
+        let term = app_window(&mut rt, 1, "td-term");
+        rt.screenshot(Ask).unwrap();
+        let choices = rt.navigation_choices().unwrap().0;
+        rt.run_desktop_action(choices, b"OPEN @web").unwrap();
+        assert_eq!(
+            queue.supervised(),
+            Some(crate::authority::Supervised::Start("web".into()))
+        );
+        let window = app_window(&mut rt, 2, "td-web");
+        rt.set_status("tick".into()).unwrap();
+        let tile = rt.prompt_tiles().find(|tile| tile.app == "td-web").unwrap();
+        assert_eq!(tile.app, "td-web");
+        assert_eq!(tile.registry, crate::screenshot::App::installed("web"));
+        rt.control_focus(term).unwrap();
+        assert_eq!(rt.scene.focused(), Some(term));
+        let choices = rt.navigation_choices().unwrap().0;
+        rt.run_desktop_action(choices, b"OPEN @web").unwrap();
+        rt.set_status("tick".into()).unwrap();
+        assert_eq!(rt.scene.focused(), Some(window));
+        assert_eq!(queue.supervised(), None);
+    }
+
+    #[test]
     fn desktop_installed_windows_use_live_app_ids() {
         let (mut rt, _) = recorded(false);
         let _queue = app_launcher(&mut rt);
@@ -15302,6 +15334,23 @@ mod tests {
                 vec![30, 57, 48],
             ),
             ("firefox", "", "KEY 1 ADDRESS", false, vec![38]),
+            ("td-web", "", "KEY 1 ADDRESS", false, vec![38]),
+            (
+                "td-web",
+                "",
+                "TYPE 1 td.org",
+                false,
+                vec![20, 32, 52, 24, 19, 34],
+            ),
+            ("td-web", "", "KEY 1 ENTER", false, vec![28]),
+            ("td-web", "", "KEY 1 NEWTAB", false, vec![20]),
+            ("td-web", "", "KEY 1 NEXTTAB", false, vec![15]),
+            ("td-web", "", "KEY 1 PREVTAB", false, vec![15]),
+            ("td-web", "", "KEY 1 BACK", false, vec![105]),
+            ("td-web", "", "KEY 1 FORWARD", false, vec![106]),
+            ("td-web", "", "KEY 1 RELOAD", false, vec![19]),
+            ("td-web", "", "KEY 1 SEND", false, vec![]),
+            ("td-web", "", "TYPE 1 td.org", true, vec![]),
             ("firefox", "", "TYPE 1 ab\n", true, vec![]),
             ("firefox", "", "TYPE 1 a\nb", false, vec![]),
             ("firefox", "", "KEY 1 SEND", false, vec![]),

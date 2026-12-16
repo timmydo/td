@@ -848,7 +848,7 @@ It sends only the round and current step result in the header.
 Observation also works on a workspace without any eligible targets.
 The compositor numbers up to eight
 visible, mapped, focusable tiles at least 64 by 48 pixels that identify
-as `td-mail`, `td-news`, `firefox`, `org.mozilla.firefox` or `td-term`.
+as `td-mail`, `td-news`, `td-web`, `firefox`, `org.mozilla.firefox` or `td-term`.
 Terminals come last and are excluded from ordinary gestures. It keeps
 each surface generation, rectangle and app ID with the request.
 These IDs are client claims. They cannot authenticate a window.
@@ -911,8 +911,8 @@ labels in Mail omit the entry and editor text. NEXT, PREV and ENTER
 navigate lists. BACK returns from messages or articles and their lists.
 SEARCH opens search in a message or article list. LINK opens a News
 article in the browser. Mail supports COMPOSE and REPLY, plus SAVE and
-SEND in the draft. Firefox supports ADDRESS, BACK, ENTER and tab navigation. TYPE
-accepts one line of up to 240 printable US ASCII bytes in Firefox,
+SEND in the draft. Firefox and td-web support ADDRESS, BACK, ENTER and tab navigation. TYPE
+accepts one line of up to 240 printable US ASCII bytes in either browser,
 a search field or a draft. ENTER also works in these fields.
 Queue the complete gesture as one delivery with paired keys and
 temporary modifier changes. Delivery can race a client view change
@@ -1028,8 +1028,10 @@ string. Request 1 returns the serial and up to 4096 UTF-8 bytes.
 Only accept a response from the expected client for a live query,
 on the same tile. Wait at most eight seconds. Keep bounded results
 as untrusted task context. All observations count against the round
-limit. Firefox supports NEWTAB, NEXTTAB, PREVTAB, RELOAD and FORWARD
-through the same checked key path as ADDRESS.
+limit. Firefox and td-web support NEWTAB, NEXTTAB, PREVTAB, RELOAD
+and FORWARD through the same checked key path as ADDRESS. For td-web
+NEXTTAB and PREVTAB use Ctrl+Tab and Ctrl+Shift+Tab. The installed
+launcher name remains `@web`. URLs travel as visible keystrokes.
 Opcode 14 rechecks the active workspace, task budget and idle seat
 before a saved layout operation. Opcode 4 with that number checks
 that the collected request is still active before dispatch, returning
