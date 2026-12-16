@@ -1,5 +1,6 @@
-//! One CGI invocation serves one request for a fixed public store.
+//! CGI and persistent SCGI share one public, read-only dispatcher.
 use super::*;
+pub(crate) mod scgi;
 mod smart;
 use std::env;
 use td_git::{
@@ -207,27 +208,69 @@ fn method_error(mut out: impl Write, allowed: &str) -> Result<(), Failure> {
     Ok(out.flush()?)
 }
 
+#[derive(Default)]
+struct Request<'a> {
+    info: &'a str,
+    method: &'a str,
+    query: &'a str,
+    length: &'a str,
+    content: &'a str,
+    encoding: &'a str,
+    protocol: &'a str,
+}
+
 pub(crate) fn run(
     admission: &impl Reservations,
     path: &Path,
     out: impl Write,
 ) -> Result<(), Failure> {
-    let info = env::var_os("PATH_INFO").unwrap_or_default();
+    let values = [
+        "PATH_INFO",
+        "REQUEST_METHOD",
+        "QUERY_STRING",
+        "CONTENT_LENGTH",
+        "CONTENT_TYPE",
+        "HTTP_CONTENT_ENCODING",
+        "HTTP_GIT_PROTOCOL",
+    ]
+    .map(|name| env::var_os(name).unwrap_or_default());
+    let [info, method, query, length, content, encoding, protocol] =
+        values.each_ref().map(|v| v.to_str().unwrap_or("\0"));
+    dispatch(
+        admission,
+        path,
+        Request {
+            info,
+            method,
+            query,
+            length,
+            content,
+            encoding,
+            protocol,
+        },
+        None,
+        out,
+    )
+}
+
+fn dispatch(
+    admission: &impl Reservations,
+    path: &Path,
+    req: Request<'_>,
+    input: Option<Vec<u8>>,
+    out: impl Write,
+) -> Result<(), Failure> {
+    let info = req.info;
     if info == "/info/refs" || info == "/git-upload-pack" {
-        return smart::run(admission, path, info == "/info/refs", out);
+        return smart::run(admission, path, info == "/info/refs", req, input, out);
     }
-    if env::var("REQUEST_METHOD").as_deref() != Ok("GET") {
+    if req.method != "GET" {
         return method_error(out, "GET");
     }
     if !info.is_empty() && info != "/" {
         return respond(out, "404 Not Found", b"Unknown route.");
     }
-    let query = env::var_os("QUERY_STRING").unwrap_or_default();
-    let result = query
-        .to_str()
-        .ok_or(Failure::Usage)
-        .and_then(|q| render(admission, path, q));
-    match result {
+    match render(admission, path, req.query) {
         Ok(page) => respond(out, "200 OK", &page),
         Err(Failure::Usage) => respond(out, "400 Bad Request", b"Invalid request."),
         Err(Failure::StaleTip) => respond(

@@ -1484,6 +1484,24 @@ untrusted and discard incomplete output.
 
 ### Public browser
 
+`public-scgi DIR RUN` serves the same read-only routes on
+`RUN/public.sock`. Give it an existing private runtime directory
+dedicated to this service. The handler holds its lock, replaces only a
+stale socket, and runs up to four concurrent requests with 30 second
+socket inactivity limits. Each pins the published snapshot independently.
+Only the public gateway should connect. It supplies a bounded SCGI/1
+netstring (32 KiB maximum) with decimal CONTENT_LENGTH first, SCGI=1,
+REQUEST_METHOD, PATH_INFO, QUERY_STRING and optional CONTENT_TYPE,
+HTTP_CONTENT_ENCODING and HTTP_GIT_PROTOCOL. Duplicate and unknown
+fields refuse. A connection carries one request and CGI response.
+There is no process-global request environment and no private dispatcher.
+
+On a local warm release build, 1,000 sequential GETs of an unpublished
+root after 50 warmups took 469 µs median and 742 µs p95 for a fresh
+CGI process, versus 16 µs and 26 µs on a fresh connection to the
+persistent handler. Both returned 404. This measures local dispatch
+including process or socket setup, excluding TLS and network traffic.
+
 `public-cgi DIR` serves one CGI request for a fixed, read-only
 public store. For browser requests pass an empty PATH_INFO or `/`
 and the raw QUERY_STRING. Use GET without a query for the current

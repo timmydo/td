@@ -202,6 +202,8 @@ fn relay(f: &Fixture, mut stream: std::net::TcpStream) {
     assert!(size <= 64 * 1024);
     let mut body = vec![0; size];
     reader.read_exact(&mut body).unwrap();
+    let headers = format!("CONTENT_TYPE\0{content}\0HTTP_GIT_PROTOCOL\0{protocol}\0HTTP_CONTENT_ENCODING\0{encoding}\0");
+    let persistent = scgi(f, method, path, query, &headers, &body);
     let mut child = cgi(f, method, path, query)
         .env("CONTENT_TYPE", content)
         .env("HTTP_GIT_PROTOCOL", protocol)
@@ -214,6 +216,7 @@ fn relay(f: &Fixture, mut stream: std::net::TcpStream) {
     child.stdin.take().unwrap().write_all(&body).unwrap();
     let result = child.wait_with_output().unwrap();
     assert!(result.status.success());
+    assert_eq!(persistent, result.stdout);
     let response = result.stdout.strip_prefix(b"Status: ").unwrap();
     if !response.starts_with(b"200 ") {
         eprintln!(
@@ -247,6 +250,7 @@ fn smart_http_public_clone_and_fetch() {
         let p = next(&f, &base, 3, "first");
         f.run(&["init-public", "site"]);
         f.run(&publish(&p, "-"));
+        let _handler = handler(&f);
         over_http(&f, |url| {
             vec!["clone".into(), "--bare".into(), url.into(), "buyer".into()]
         });
@@ -415,4 +419,116 @@ fn smart_routes_before_publication() {
                     .starts_with(format!("Status: {status} ").as_bytes())
         );
     }
+}
+
+struct Handler(std::process::Child);
+impl Drop for Handler {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+fn handler(f: &Fixture) -> Handler {
+    let run = f.scratch.join("web");
+    td_fs::private_dir(&run).unwrap();
+    let mut child = Handler(f.command(&["public-scgi", "site", "web"]).spawn().unwrap());
+    for _ in 0..500 {
+        assert!(child.0.try_wait().unwrap().is_none());
+        if connect(f).is_ok() {
+            return child;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(connect(f).is_ok(), "handler did not start");
+    child
+}
+
+fn connect(f: &Fixture) -> std::io::Result<std::os::unix::net::UnixStream> {
+    use std::os::{fd::AsRawFd, unix::net::UnixStream};
+    let dir = fs::File::open(f.scratch.join("web"))?;
+    UnixStream::connect(format!("/proc/self/fd/{}/public.sock", dir.as_raw_fd()))
+}
+
+fn scgi(f: &Fixture, method: &str, path: &str, query: &str, headers: &str, body: &[u8]) -> Vec<u8> {
+    use std::io::{Read, Write};
+    let mut client = connect(f).unwrap();
+    client
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let head = format!("CONTENT_LENGTH\0{}\0SCGI\x001\0REQUEST_METHOD\0{method}\0PATH_INFO\0{path}\0QUERY_STRING\0{query}\0{headers}",body.len());
+    write!(client, "{}:{head},", head.len()).unwrap();
+    client.write_all(body).unwrap();
+    let mut bytes = Vec::new();
+    client.read_to_end(&mut bytes).unwrap();
+    bytes
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn persistent_handler_pins_each_request() {
+    let (f, p) = files("sha1");
+    let _handler = handler(&f);
+    assert!(!f
+        .command(&["public-scgi", "site", "web"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let get = |query: &str| scgi(&f, "GET", "/", query, "", &[]);
+    assert_eq!(get(""), cgi(&f, "GET", "/", "").output().unwrap().stdout);
+    assert!(scgi(&f, "POST", "/", "", "", &vec![42; 512 * 1024]).starts_with(b"Status: 405"));
+    assert!(scgi(&f, "POST", "/git-upload-pack", "", "", b"abc").starts_with(b"Status: 400"));
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| assert!(get("").starts_with(b"Status: 200")));
+        }
+    });
+    let bad = scgi(&f, "GET", "/", "", "REQUEST_METHOD\0POST\0", &[]);
+    assert!(bad.is_empty());
+    assert!(scgi(&f, "GET", "/review", "", "", &[]).starts_with(b"Status: 404"));
+    let later = next(&f, &p.tip, 5, "later");
+    f.run(&publish(&later, &p.tip));
+    assert!(get(&format!("tree={}", p.tip)).starts_with(b"Status: 409"));
+    assert_eq!(get(""), cgi(&f, "GET", "/", "").output().unwrap().stdout);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn public_runtime_ownership() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let (f, _) = files("sha1");
+    let run = f.scratch.join("web");
+    let socket = run.join("public.sock");
+    let refuses = |site: &str, name: &str| {
+        assert!(!f
+            .command(&["public-scgi", site, name])
+            .output()
+            .unwrap()
+            .status
+            .success())
+    };
+    refuses("site", "web");
+    td_fs::private_dir(&run).unwrap();
+    refuses("missing", "web");
+    refuses("site", "site");
+    symlink(&run, f.scratch.join("link")).unwrap();
+    refuses("site", "link");
+    fs::set_permissions(&run, fs::Permissions::from_mode(0o755)).unwrap();
+    refuses("site", "web");
+    fs::set_permissions(&run, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(&socket, b"keep").unwrap();
+    refuses("site", "web");
+    assert_eq!(fs::read(&socket).unwrap(), b"keep");
+    fs::remove_file(&socket).unwrap();
+    symlink("missing", &socket).unwrap();
+    refuses("site", "web");
+    assert!(socket.is_symlink());
+    fs::remove_file(&socket).unwrap();
+    drop(handler(&f));
+    let _handler = handler(&f);
+    assert!(scgi(&f, "GET", "/", "", "", &[]).starts_with(b"Status: 200"));
+    assert_eq!(
+        socket.metadata().unwrap().permissions().mode() & 0o777,
+        0o600
+    );
 }

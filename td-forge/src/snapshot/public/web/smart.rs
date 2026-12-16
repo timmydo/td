@@ -2,25 +2,31 @@
 use super::*;
 use td_git::v2::{self, Response};
 
-const LIMIT: usize = 16 << 20;
+pub(super) const LIMIT: usize = 16 << 20;
 
-fn request(admission: &impl Reservations, mut input: impl Read) -> Result<Vec<u8>, Failure> {
-    let size = env::var("CONTENT_LENGTH")
-        .ok()
+fn request(
+    admission: &impl Reservations,
+    req: &Request,
+    input: Option<Vec<u8>>,
+) -> Result<Vec<u8>, Failure> {
+    let size = Some(req.length)
         .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|n| (1..=LIMIT).contains(n))
         .ok_or(Failure::Usage)?;
-    let value = env::var_os("HTTP_CONTENT_ENCODING").unwrap_or_default();
-    let encoding = value.to_str().ok_or(Failure::Usage)?;
+    let encoding = req.encoding;
     let gzip = encoding.eq_ignore_ascii_case("gzip");
     if !gzip && !encoding.is_empty() && !encoding.eq_ignore_ascii_case("identity") {
         return Err(Failure::Usage);
     }
-    read_body(admission, &mut input, size, gzip)
+    match input {
+        Some(bytes) if bytes.len() == size => decode_body(admission, bytes, gzip),
+        Some(_) => Err(Failure::Usage),
+        None => read_body(admission, io::stdin().lock(), size, gzip),
+    }
 }
 
-fn read_body(
+pub(super) fn read_body(
     admission: &impl Reservations,
     mut input: impl Read,
     size: usize,
@@ -38,6 +44,13 @@ fn read_body(
             Err(e) => return Err(e.into()),
         }
     }
+    decode_body(admission, bytes, gzip)
+}
+fn decode_body(
+    admission: &impl Reservations,
+    bytes: Vec<u8>,
+    gzip: bool,
+) -> Result<Vec<u8>, Failure> {
     if !gzip {
         return Ok(bytes);
     }
@@ -70,10 +83,11 @@ pub(super) fn run(
     admission: &impl Reservations,
     path: &Path,
     discovery: bool,
+    req: Request,
+    input: Option<Vec<u8>>,
     mut out: impl Write,
 ) -> Result<(), Failure> {
-    let method = env::var_os("REQUEST_METHOD").unwrap_or_default();
-    let query = env::var_os("QUERY_STRING").unwrap_or_default();
+    let Request { method, query, .. } = req;
     let allowed = if discovery { "GET" } else { "POST" };
     if method != allowed {
         return method_error(out, allowed);
@@ -81,19 +95,20 @@ pub(super) fn run(
     if discovery && query != "service=git-upload-pack" {
         return respond(out, "404 Not Found", b"Unknown service.");
     }
-    if env::var("HTTP_GIT_PROTOCOL").as_deref() != Ok("version=2") {
+    if req.protocol != "version=2" {
         return respond(out, "400 Bad Request", b"Protocol v2 required.");
     }
     let body = if discovery {
         None
     } else {
         if !query.is_empty()
-            || !env::var("CONTENT_TYPE")
-                .is_ok_and(|s| s.eq_ignore_ascii_case("application/x-git-upload-pack-request"))
+            || !req
+                .content
+                .eq_ignore_ascii_case("application/x-git-upload-pack-request")
         {
             return respond(out, "400 Bad Request", b"Invalid request.");
         }
-        match request(admission, io::stdin().lock()) {
+        match request(admission, &req, input) {
             Ok(bytes) => Some(bytes),
             Err(Failure::Usage) => return respond(out, "400 Bad Request", b"Invalid request."),
             Err(_) => return respond(out, "500 Internal Server Error", b"Service unavailable."),
