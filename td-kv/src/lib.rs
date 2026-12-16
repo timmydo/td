@@ -54,9 +54,9 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
+use td_kv_format::{self as log, entry_size, HeaderError, HEADER_LEN};
 #[cfg(test)]
-use td_kv_format::RECORD_MAGIC;
-use td_kv_format::{self as log, crc32, entry_size, Header, HeaderError, HEADER_LEN};
+use td_kv_format::{crc32, RECORD_MAGIC};
 
 const COMPACT_CHUNK: usize = 4 << 20;
 const MIN_COMPACT_BYTES: u64 = 1 << 20;
@@ -285,8 +285,15 @@ fn replay(file: &File) -> Result<Replayed, Error> {
     let file_len = file.metadata()?.len();
     let mut cursor = file;
     cursor.seek(SeekFrom::Start(0))?;
-    let mut reader = BufReader::new(cursor);
+    let admission = td_alloc::Alloc::UNLIMITED;
+    replay_records(BufReader::new(cursor), file_len, &admission)
+}
 
+fn replay_records(
+    mut reader: impl Read,
+    file_len: u64,
+    admission: &impl td_alloc::Reservations,
+) -> Result<Replayed, Error> {
     let mut tables = Tables::new();
     let mut live = 0u64;
     let mut pos = 0u64;
@@ -298,39 +305,37 @@ fn replay(file: &File) -> Result<Replayed, Error> {
         if read == 0 {
             break;
         }
-        if read < HEADER_LEN {
-            repaired = true; // partial header: a crash mid-append
-            break;
-        }
-        let Header { body_len: len, crc } =
-            Header::parse(&header).map_err(|error| match error {
-                HeaderError::Magic => Error::Corrupt(format!("bad record magic at offset {}", pos)),
-                HeaderError::Oversize(len) => {
-                    Error::Corrupt(format!("record at offset {} declares {} bytes", pos, len))
-                }
-            })?;
-        let body_start = pos.saturating_add(as_u64(HEADER_LEN));
-        if u64::from(len) > file_len.saturating_sub(body_start) {
-            repaired = true; // payload runs past end-of-file
-            break;
-        }
-        let size = usize::try_from(len).map_err(|_| framing_err())?;
-        let mut payload = vec![0u8; size];
-        if read_fill(&mut reader, &mut payload)? < size {
+        let Some(frame) = log::Frame::plan(
+            header.get(..read).ok_or_else(framing_err)?,
+            pos,
+            file_len,
+        )
+        .map_err(|error| match error {
+            HeaderError::Magic => Error::Corrupt(format!("bad record magic at offset {}", pos)),
+            HeaderError::Oversize(len) => {
+                Error::Corrupt(format!("record at offset {} declares {} bytes", pos, len))
+            }
+        })?
+        else {
             repaired = true;
             break;
-        }
-        let record_end = body_start.saturating_add(u64::from(len));
-        if crc32(&payload) != crc {
-            if record_end == file_len {
-                repaired = true; // torn final record
+        };
+        let size = usize::try_from(frame.body_len()).map_err(|_| framing_err())?;
+        let mut payload = td_alloc::filled_vec(admission, size, 0u8).map_err(allocation_error)?;
+        let got = read_fill(&mut reader, &mut payload)?;
+        match frame.verify(payload.get(..got).ok_or_else(framing_err)?) {
+            log::Checksum::Valid => {}
+            log::Checksum::RepairTail => {
+                repaired = true;
                 break;
             }
-            return Err(Error::Corrupt(format!("crc mismatch at offset {}", pos)));
+            log::Checksum::Corrupt => {
+                return Err(Error::Corrupt(format!("crc mismatch at offset {}", pos)))
+            }
         }
         apply_payload(&payload, &mut tables, &mut live)
             .map_err(|msg| Error::Corrupt(format!("record at offset {}: {}", pos, msg)))?;
-        pos = record_end;
+        pos = frame.end();
     }
 
     Ok(Replayed {
@@ -1235,6 +1240,34 @@ mod tests {
         assert_eq!(get(&store, "t", b"k4").as_deref(), Some(&b"v4"[..]));
     }
 
+    #[test]
+    fn replay_refusal_is_not_repair() {
+        let unlimited = td_alloc::Alloc::UNLIMITED;
+        let mut bytes = Vec::new();
+        for key in [b"a", b"b"] {
+            let mut buf = Vec::new();
+            let mut record = RecordBuilder::new(&unlimited, &mut buf).unwrap();
+            record.push("t", key, Some(b"value")).unwrap();
+            bytes.extend_from_slice(record.finish().unwrap());
+        }
+        let original = bytes.clone();
+        let len = bytes.len() as u64;
+        for n in 0..=2 {
+            let result = replay_records(bytes.as_slice(), len, &td_alloc::Alloc::new(n));
+            if n < 2 {
+                assert!(matches!(result,Err(Error::Io(e)) if e.kind()==io::ErrorKind::OutOfMemory));
+            } else {
+                let state = result.unwrap();
+                assert_eq!(state.end, len);
+                assert!(!state.repaired);
+            }
+            assert_eq!(bytes, original);
+        }
+        let state = replay_records(bytes.as_slice(), len, &unlimited).unwrap();
+        assert_eq!(state.end, len);
+        assert!(!state.repaired);
+        assert_eq!(state.tables.get("t").unwrap().len(), 2);
+    }
     #[test]
     fn partial_header_tail_is_repaired() {
         let dir = TempDir::new("partialhdr");

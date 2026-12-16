@@ -1,5 +1,5 @@
 //! TDKVLOG1 commit records. See td-kv/src/lib.rs for the disk format.
-//! The caller supplies storage and decides when a damaged tail is repairable.
+//! The caller supplies storage and applies the recovery decision.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -231,10 +231,79 @@ pub fn visit<'a>(payload: &'a [u8], mut apply: impl FnMut(Entry<'a>)) -> Result<
     Ok(())
 }
 
+/// A complete header whose payload fits inside the observed file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Frame {
+    header: Header,
+    end: u64,
+    last: bool,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum Checksum {
+    Valid,
+    RepairTail,
+    Corrupt,
+}
+
+impl Frame {
+    /// A short header or payload can only be a tail. Reject bad magic and
+    /// impossible lengths before requesting any payload storage.
+    pub fn plan(bytes: &[u8], pos: u64, file_len: u64) -> Result<Option<Self>, HeaderError> {
+        let Some(raw) = bytes.first_chunk::<HEADER_LEN>() else {
+            return Ok(None);
+        };
+        let header = Header::parse(raw)?;
+        let Some(end) = pos
+            .checked_add(as_u64(HEADER_LEN))
+            .and_then(|start| start.checked_add(u64::from(header.body_len)))
+            .filter(|&end| end <= file_len)
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            header,
+            end,
+            last: end == file_len,
+        }))
+    }
+    pub fn body_len(&self) -> u32 {
+        self.header.body_len
+    }
+    pub fn end(&self) -> u64 {
+        self.end
+    }
+    pub fn verify(&self, payload: &[u8]) -> Checksum {
+        match as_u64(payload.len()).cmp(&u64::from(self.header.body_len)) {
+            core::cmp::Ordering::Less => Checksum::RepairTail,
+            core::cmp::Ordering::Greater => Checksum::Corrupt,
+            core::cmp::Ordering::Equal if crc32(payload) == self.header.crc => Checksum::Valid,
+            core::cmp::Ordering::Equal if self.last => Checksum::RepairTail,
+            _ => Checksum::Corrupt,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn repairs_only_a_torn_tail() {
+        let mut record = [0; HEADER_LEN + 4];
+        finish(&mut record, 0).unwrap();
+        let end = record.len() as u64;
+        for cut in 0..record.len() {
+            assert_eq!(Frame::plan(&record[..cut], 0, cut as u64), Ok(None));
+        }
+        let tail = Frame::plan(&record, 0, end).unwrap().unwrap();
+        assert_eq!(tail.verify(&[0; 4]), Checksum::Valid);
+        assert_eq!(tail.verify(&[0; 3]), Checksum::RepairTail);
+        assert_eq!(tail.verify(&[1; 4]), Checksum::RepairTail);
+        let inner = Frame::plan(&record, 0, end * 2).unwrap().unwrap();
+        assert_eq!(inner.verify(&[1; 4]), Checksum::Corrupt);
+        assert_eq!(Frame::plan(&record, u64::MAX - 1, u64::MAX), Ok(None));
+    }
     #[test]
     fn exact_record_and_every_payload_cut() {
         let mut bytes = [0; 36];
