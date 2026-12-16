@@ -174,6 +174,63 @@ pub fn printable(text: &str) -> String {
         .collect()
 }
 
+/// Whether `/proc/self/status` shows a process with no root uid or gid in any
+/// column and no permitted, effective or ambient capability. The worker asks
+/// before it reads a byte, so a launch that kept privilege refuses rather than
+/// parses as root.
+pub fn unprivileged(status: &str) -> bool {
+    let field = |name: &str| {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))
+    };
+    let clear = |name: &str| {
+        field(name).is_some_and(|ids| {
+            let mut columns = ids.split_whitespace();
+            (0..4).all(|_| columns.next().is_some_and(|id| id != "0")) && columns.next().is_none()
+        })
+    };
+    clear("Uid")
+        && clear("Gid")
+        && ["CapPrm", "CapEff", "CapAmb"].into_iter().all(|name| {
+            field(name).is_some_and(|set| set.trim().bytes().all(|digit| digit == b'0'))
+        })
+}
+
+/// The owner's name and primary group from `/etc/passwd`.
+pub fn owner(passwd: &str, uid: u32) -> Option<(&str, u32)> {
+    passwd.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        let name = fields.next()?;
+        let parsed: u32 = fields.nth(1)?.parse().ok()?;
+        let gid: u32 = fields.next()?.parse().ok()?;
+        (parsed == uid
+            && name.chars().any(|c| c.is_ascii_alphanumeric())
+            && label_chars(name).eq(name.chars()))
+        .then_some((name, gid))
+    })
+}
+
+/// A private group must have a matching record and no alias for its gid.
+pub fn private_group(group: &str, user: &str, gid: u32) -> bool {
+    let mut found = false;
+    for line in group.lines() {
+        let mut fields = line.split(':');
+        let name = fields.next();
+        if fields.nth(1).and_then(|g| g.parse::<u32>().ok()) != Some(gid) {
+            continue;
+        }
+        if name != Some(user) {
+            return false;
+        }
+        found |= fields
+            .next()
+            .is_some_and(|members| members.split(',').all(|m| m.is_empty() || m == user))
+            && fields.next().is_none();
+    }
+    found
+}
+
 /// A label as a mount-point name: `[A-Za-z0-9._-]`, at most 32, never
 /// starting with `.` or `-`.
 pub fn label_name(label: &str) -> Option<String> {
@@ -307,6 +364,33 @@ pub fn step(
 #[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+    #[test]
+    fn account_names_must_survive_label_mapping_unchanged() {
+        for name in [
+            "",
+            "___",
+            ".hidden",
+            "-dash",
+            "a/b",
+            "é",
+            "123456789012345678901234567890123",
+        ] {
+            assert_eq!(owner(&format!("{name}:x:42:7:"), 42), None);
+        }
+        assert_eq!(owner("short:x:42\n_a-1.b:x:42:7", 42), Some(("_a-1.b", 7)));
+    }
+
+    #[test]
+    fn private_group_checks_aliases_even_after_a_valid_entry() {
+        let good = "me:x:7:me,\n";
+        assert!(private_group(good, "me", 7));
+        for alias in ["other:x:7", "other:x:7:", "other:x:7::extra"] {
+            assert!(!private_group(&format!("{good}{alias}"), "me", 7));
+        }
+        assert!(!private_group("me:x:7::extra", "me", 7));
+        assert!(!private_group("me:x:7", "me", 7));
+    }
+
     fn boot(kind: &[u8], at: usize, label: &[u8], label_at: usize) -> Vec<u8> {
         let mut sector = vec![0u8; 512];
         sector[11..13].copy_from_slice(&512u16.to_le_bytes());

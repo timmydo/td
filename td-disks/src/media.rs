@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 use td_disks_model::media::MAX_LABEL;
 use td_disks_model::media::{self as model, printable, trimmed, Check, Request};
 pub use td_disks_model::media::{
-    exfat, ext4_refusal, fat, iso9660, label_name, lock_reply, media_name, parse_identity, step,
-    udf, Lock, Media,
+    exfat, ext4_refusal, fat, iso9660, label_name, lock_reply, media_name, parse_identity,
+    private_group, step, udf, unprivileged, Lock, Media,
 };
 
 const NOFOLLOW_NONBLOCK: i32 = 0o400000 | 0o4000;
@@ -95,29 +95,6 @@ pub fn identity_line(found: &io::Result<Option<(Media, Option<String>)>>) -> Str
         },
         Err(error) => format!("error {}\n", printable(&error.to_string())),
     }
-}
-
-/// Whether `/proc/self/status` shows a process with no root uid or gid in any
-/// column and no permitted, effective or ambient capability. The worker asks
-/// before it reads a byte, so a launch that kept privilege refuses rather than
-/// parses as root.
-pub fn unprivileged(status: &str) -> bool {
-    let field = |name: &str| {
-        status
-            .lines()
-            .find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))
-    };
-    let clear = |name: &str| {
-        field(name).is_some_and(|ids| {
-            let columns: Vec<&str> = ids.split_whitespace().collect();
-            columns.len() == 4 && columns.iter().all(|id| *id != "0")
-        })
-    };
-    clear("Uid")
-        && clear("Gid")
-        && ["CapPrm", "CapEff", "CapAmb"].into_iter().all(|name| {
-            field(name).is_some_and(|set| set.trim().bytes().all(|digit| digit == b'0'))
-        })
 }
 
 /// The `media-identify` worker: identify the device on stdin and print
@@ -235,38 +212,30 @@ pub const SOCKET: &str = "/run/td-disks/media";
 
 /// The owner's name and primary group from `/etc/passwd`.
 pub fn account(passwd: &str, uid: u32) -> Option<(String, u32)> {
-    passwd.lines().find_map(|line| {
-        let fields: Vec<&str> = line.split(':').collect();
-        let name = fields.first()?;
-        let parsed: u32 = fields.get(2)?.parse().ok()?;
-        let gid: u32 = fields.get(3)?.parse().ok()?;
-        (parsed == uid && label_name(name).as_deref() == Some(*name))
-            .then(|| ((*name).to_string(), gid))
-    })
+    let admission = td_alloc::Alloc::UNLIMITED;
+    account_in(&admission, passwd, uid).ok().flatten()
 }
 
-/// Whether `gid` is `user`'s own group: named for it, with no other
-/// member, so a 0750 directory in it admits only the owner.
-pub fn private_group(group: &str, user: &str, gid: u32) -> bool {
-    group.lines().any(|line| {
-        let fields: Vec<&str> = line.split(':').collect();
-        fields.len() == 4
-            && fields.first() == Some(&user)
-            && fields.get(2).and_then(|g| g.parse::<u32>().ok()) == Some(gid)
-            && fields
-                .get(3)
-                .is_some_and(|members| members.split(',').all(|m| m.is_empty() || m == user))
-    }) && !group.lines().any(|line| {
-        let fields: Vec<&str> = line.split(':').collect();
-        fields.first() != Some(&user)
-            && fields.get(2).and_then(|g| g.parse::<u32>().ok()) == Some(gid)
-    })
+fn account_in(
+    admission: &td_alloc::Alloc,
+    passwd: &str,
+    uid: u32,
+) -> Result<Option<(String, u32)>, td_alloc::Error> {
+    model::owner(passwd, uid)
+        .map(|(name, gid)| Ok((td_alloc::string_in(admission, name)?, gid)))
+        .transpose()
 }
 
 impl Serve {
     pub fn system(uid: u32) -> Result<Self, String> {
         let passwd = fs::read_to_string("/etc/passwd").map_err(|e| format!("/etc/passwd: {e}"))?;
-        let (user, gid) = account(&passwd, uid).ok_or("the media owner has no account")?;
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let (user, gid) = account_in(&admission, &passwd, uid)
+            .map_err(|_| {
+                let _ = io::stderr().write_all(b"td-disks: media owner storage refused\n");
+                String::new()
+            })?
+            .ok_or("the media owner has no account")?;
         let group = fs::read_to_string("/etc/group").map_err(|e| format!("/etc/group: {e}"))?;
         if !private_group(&group, &user, gid) {
             return Err("the media owner's primary group is not its own".into());
@@ -1006,6 +975,15 @@ mod tests {
     #[test]
     fn the_owner_is_read_from_passwd() {
         let passwd = "root:x:0:0::/root:/bin/sh\ntester:x:1000:100::/home/tester:/bin/sh\n";
+        assert_eq!(
+            account_in(&td_alloc::Alloc::new(0), passwd, 1000),
+            Err(td_alloc::Error)
+        );
+        assert_eq!(account_in(&td_alloc::Alloc::new(0), passwd, 1001), Ok(None));
+        assert_eq!(
+            account_in(&td_alloc::Alloc::new(1), passwd, 1000),
+            Ok(Some(("tester".into(), 100)))
+        );
         assert_eq!(account(passwd, 1000), Some(("tester".into(), 100)));
         assert_eq!(account(passwd, 1001), None);
         assert_eq!(account("../x:x:1000:1::/:/bin/sh\n", 1000), None);
