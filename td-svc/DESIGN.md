@@ -1019,6 +1019,11 @@ the other has already moved. The queue and its writer are created on first
 spawn and reused; each new instance's drains push into the queue already
 there. Drains ARE per instance and end at EOF.
 
+An idle writer waits on its queue's condition variable without a timer.
+Enqueue, a drop on an empty queue and stop update the predicate under
+the queue mutex and notify the writer. A stop before a wait stays visible.
+The supervisor retains its separate deadline for closing files.
+
 Rotation is by size, `MAX_BYTES` (256 KiB) × `GENERATIONS` (4), a ceiling of
 1.25 MiB per service. `/var` is a persistent Btrfs volume and an unbounded log
 is a way to fill it — at which point every service that writes anywhere stops

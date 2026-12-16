@@ -80,9 +80,6 @@ pub const CAPACITY_BYTES: usize = 1024 * 1024;
 /// allocates without bound on output nobody framed.
 const MAX_LINE: usize = 8 * 1024;
 
-/// How often an idle writer wakes to re-check for a stop it may have missed.
-const WRITER_TICK: Duration = Duration::from_millis(200);
-
 /// Log files can carry anything a service prints, including material that was
 /// only ever meant for root. td-svc inherits PID 1's umask, which PID 1 never
 /// sets, so the mode has to be stated rather than left to it.
@@ -182,6 +179,9 @@ impl Capture {
         if queue.lines.len() >= CAPACITY || queue.bytes.saturating_add(line.len()) > CAPACITY_BYTES
         {
             queue.dropped = queue.dropped.saturating_add(1);
+            if queue.lines.is_empty() {
+                self.wake.notify_all();
+            }
             return;
         }
         queue.bytes = queue.bytes.saturating_add(line.len());
@@ -441,17 +441,13 @@ fn writer(capture: &Arc<Capture>, mut sink: Sink) {
         let mut dropped: u64 = 0;
         let stopping;
         {
-            let mut queue = lock(&capture.queue);
-            while queue.lines.is_empty() && !queue.stopping {
-                let (next, _) = capture
-                    .wake
-                    .wait_timeout(queue, WRITER_TICK)
-                    .unwrap_or_else(|poisoned| {
-                        let (guard, timeout) = poisoned.into_inner();
-                        (guard, timeout)
-                    });
-                queue = next;
-            }
+            // Both push and stop change this predicate under the same lock.
+            let mut queue = capture
+                .wake
+                .wait_while(lock(&capture.queue), |q| {
+                    q.lines.is_empty() && q.dropped == 0 && !q.stopping
+                })
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             batch.extend(queue.lines.drain(..));
             queue.bytes = 0;
             dropped = dropped.saturating_add(queue.dropped);
@@ -632,18 +628,51 @@ mod tests {
         line.split_whitespace().nth(2).unwrap().parse().unwrap()
     }
 
+    #[test]
+    fn stop_before_start_and_stop_while_idle_need_no_log_line() {
+        let dir = td_fs::TempDir::new("td-svc-log-stop").unwrap();
+        let path = dir.path().join("a.log");
+        let sink = || Sink::new("a", path.to_str().unwrap(), None);
+        let capture = Arc::new(Capture {
+            queue: Mutex::new(Queue::default()),
+            wake: Condvar::new(),
+            closed: AtomicBool::new(false),
+            name: "a".to_string(),
+        });
+        capture.stop();
+        writer(&capture, sink());
+        assert!(capture.is_closed());
+        let idle = start("a", sink()).unwrap();
+        assert!(close_all(&[idle], Duration::from_secs(5)).is_empty());
+        assert!(!path.exists());
+    }
+
     /// Lines reach the file, in order.
     #[test]
     fn captured_lines_reach_the_log() {
-        let dir = scratch("basic");
-        let path = format!("{dir}/a.log");
-        let capture = start("a", Sink::new("a", &path, None)).unwrap();
-        capture.push("first".to_string());
-        capture.push("second".to_string());
+        let dir = td_fs::TempDir::new("td-svc-log-wake").unwrap();
+        let path = dir.path().join("a.log");
+        let path = path.to_str().unwrap();
+        let capture = start("a", Sink::new("a", path, None)).unwrap();
+        // Neither another push nor a stop should be needed for progress.
+        for (line, expected) in [
+            ("first".to_string(), "first\n"),
+            ("second".to_string(), "first\nsecond\n"),
+            (
+                "x".repeat(CAPACITY_BYTES + 1),
+                "first\nsecond\n... 1 lines dropped\n",
+            ),
+        ] {
+            capture.push(line);
+            let start = Instant::now();
+            while read(path) != expected && start.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(read(path), expected);
+        }
         let left = close_all(&[Arc::clone(&capture)], Duration::from_secs(5));
         assert!(left.is_empty(), "the writer did not close: {left:?}");
-        assert_eq!(read(&path), "first\nsecond\n");
-        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(read(path), "first\nsecond\n... 1 lines dropped\n");
     }
 
     /// A full queue drops lines and SAYS so. A silent gap is indistinguishable
