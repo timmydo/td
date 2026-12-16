@@ -932,6 +932,16 @@ As built:
   pinned suite's `getOrInsert` and `getOrInsertComputed` are supported
   beyond ES2024. The computed form checks callability even on a hit
   and looks up the slot again after the callback.
+- **Set operations** (ES2025 §24.2.4). `union`, `intersection`,
+  `difference`, `symmetricDifference`, `isSubsetOf`, `isSupersetOf` and
+  `isDisjointFrom` require a Set receiver. They read the other object's
+  `size`, `has` and `keys` in order, even when size decides the result.
+  Composition creates an ordinary Set directly. `difference` takes a
+  copy before any membership or iterator call. `union` and
+  `symmetricDifference` copy after obtaining the iterator and before
+  advancing it. Membership tests on the receiver and walks over its
+  entries stay live across callbacks. A relationship test that ends
+  iteration early closes the iterator.
 - **Number** (§21.1) also has its constants, predicates, formatting
   methods and `parseInt` and `parseFloat`, the same functions as the
   globals. The global `isNaN` and `isFinite` coerce their arguments.

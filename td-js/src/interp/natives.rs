@@ -151,6 +151,13 @@ natives! {
     SetForEach = "forEach", 1, false;
     SetHas = "has", 1, false;
     SetValues = "values", 0, false;
+    SetDifference = "difference", 1, false;
+    SetIntersection = "intersection", 1, false;
+    SetIsDisjointFrom = "isDisjointFrom", 1, false;
+    SetIsSubsetOf = "isSubsetOf", 1, false;
+    SetIsSupersetOf = "isSupersetOf", 1, false;
+    SetSymmetricDifference = "symmetricDifference", 1, false;
+    SetUnion = "union", 1, false;
     MapGroupBy = "groupBy", 2, false;
     ArrayCtor = "Array", 1, true;
     ArraySpecies = "get [Symbol.species]", 0, false;
@@ -365,6 +372,13 @@ impl Engine {
         use Native as N;
         let n = native(id)?;
         match n {
+            N::SetDifference
+            | N::SetIntersection
+            | N::SetIsDisjointFrom
+            | N::SetIsSubsetOf
+            | N::SetIsSupersetOf
+            | N::SetSymmetricDifference
+            | N::SetUnion => self.set_method(host, n, &a),
             N::MapCtor
             | N::MapNext
             | N::MapSize

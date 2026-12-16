@@ -19,6 +19,7 @@ mod iterator_helpers;
 mod mutator;
 mod promises;
 pub(crate) mod run;
+mod set_methods;
 #[path = "../../../td-unicode/examples/support/unicode_inputs.rs"]
 pub(crate) mod unicode_inputs;
 use unicode_inputs::sha256;

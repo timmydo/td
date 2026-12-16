@@ -17,6 +17,7 @@ mod numeric;
 mod object;
 mod primitive;
 mod promise;
+mod set_methods;
 mod string;
 mod text;
 mod unicode;

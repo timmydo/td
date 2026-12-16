@@ -548,18 +548,18 @@ test/built-ins/Set/prototype/add PP PP PP PP PP FF PP PP PP PP PP PP PP PP PP PP
 test/built-ins/Set/prototype/clear PP PP PP PP PP PP PP PP FF PP PP PP PP PP PP PP PP PP PP
 test/built-ins/Set/prototype/constructor PP PP
 test/built-ins/Set/prototype/delete PP PP PP PP PP PP PP PP FF PP PP PP PP PP PP PP PP PP PP PP
-test/built-ins/Set/prototype/difference FF FF FF PP FF UU FF FF FF FF FF FF FF PP PP FF FF FF PP UU FF FF FF FF UU FF FF FF
+test/built-ins/Set/prototype/difference PP PP PP PP PP UU PP PP PP PP PP PP PP PP PP PP PP PP PP UU PP PP PP PP UU PP PP PP
 test/built-ins/Set/prototype/entries PP PP PP PP FF PP PP PP PP PP PP PP PP PP PP PP PP
 test/built-ins/Set/prototype/forEach PP PP PP PP PP PP PP PP PP PP FF PP PP PP PP PP PP PP PP PP PP PP PP PP P PP PP PP PP PP PP P PP
 test/built-ins/Set/prototype/has PP PP PP PP FF PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP
-test/built-ins/Set/prototype/intersection FF FF FF PP FF UU FF FF FF FF FF FF PP FF PP FF FF FF PP UU FF FF FF FF UU FF FF FF
-test/built-ins/Set/prototype/isDisjointFrom FF FF PP FF UU FF FF FF FF FF FF PP FF PP FF FF FF PP UU FF FF FF FF UU FF
-test/built-ins/Set/prototype/isSubsetOf FF FF PP FF UU FF FF FF FF FF PP FF PP FF FF FF PP UU FF FF FF UU FF
-test/built-ins/Set/prototype/isSupersetOf FF FF PP FF UU FF FF FF FF FF FF PP FF PP FF FF FF PP UU FF FF FF FF UU FF
+test/built-ins/Set/prototype/intersection PP PP PP PP PP UU PP PP PP PP PP PP PP PP PP PP PP PP PP UU PP PP PP PP UU PP PP PP
+test/built-ins/Set/prototype/isDisjointFrom PP PP PP PP UU PP PP PP PP PP PP PP PP PP PP PP PP PP UU PP PP PP PP UU PP
+test/built-ins/Set/prototype/isSubsetOf PP PP PP PP UU PP PP PP PP PP PP PP PP PP PP PP PP UU PP PP PP UU PP
+test/built-ins/Set/prototype/isSupersetOf PP PP PP PP UU PP PP PP PP PP PP PP PP PP PP PP PP PP UU PP PP PP PP UU PP
 test/built-ins/Set/prototype/keys PP
 test/built-ins/Set/prototype/size PP PP PP PP PP PP
-test/built-ins/Set/prototype/symmetricDifference FF FF FF PP FF UU FF FF FF FF FF FF PP PP FF FF FF PP UU FF FF FF FF UU FF FF FF FF
-test/built-ins/Set/prototype/union FF FF FF FF PP FF UU FF FF FF FF FF FF PP PP FF FF FF PP UU FF FF FF FF UU FF FF FF FF
+test/built-ins/Set/prototype/symmetricDifference PP PP PP PP PP UU PP PP PP PP PP PP PP PP PP PP PP PP UU PP PP PP PP UU PP PP PP PP
+test/built-ins/Set/prototype/union PP PP PP PP PP PP UU PP PP PP PP PP PP PP PP PP PP PP PP UU PP PP PP PP UU PP PP PP PP
 test/built-ins/Set/prototype/values PP PP PP PP FF PP PP PP PP PP PP PP PP PP PP PP PP PP
 test/built-ins/SetIteratorPrototype PP
 test/built-ins/SetIteratorPrototype/next PP PP PP PP PP PP PP PP PP PP
