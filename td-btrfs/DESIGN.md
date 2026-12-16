@@ -16,7 +16,8 @@ It checks inline reference lengths,
 including the shared references the checker reports as unsupported.
 Device checks compare the caller's stripe and extent lists in place,
 including duplicate entries, device bounds and used bytes.
-Free space checks merge the caller's ranges in place and stream
+Free space checks bound each item by its group, stream one range per
+contiguous run of set bits and merge the caller's ranges in place and stream
 differences to the first missing and extra ranges. The library takes
 heap types from `td-std` and returns typed errors.
 `td-btrfs` maps these failures to `InvalidData` at the I/O boundary

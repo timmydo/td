@@ -604,62 +604,34 @@ fn check_free_space(
     excused: &Ranges,
     report: &mut Report,
 ) -> io::Result<()> {
-    let sector = u64::from(SECTORSIZE);
     let mut infos: BTreeMap<u64, (u64, u32, u32)> = BTreeMap::new();
     let mut free: Vec<(u64, u64)> = Vec::new();
     let mut counted: BTreeMap<u64, u32> = BTreeMap::new();
-    let mut current: Option<(u64, u64)> = None;
+    use td_btrfs_format::ranges::{FreeItem, FreeSpace};
+    let mut state = FreeSpace::default();
     for item in items {
         let key = item.key;
-        // Every free space key is a range; one that overflows bounds nothing.
-        // Past this, each sum below stays at or under `end`.
-        let Some(end) = key.objectid.checked_add(key.offset) else {
-            report.error(format!("free space item {key:?} overflows"));
-            continue;
-        };
-        match key.kind {
-            FREE_SPACE_INFO => {
-                infos.insert(
-                    key.objectid,
-                    (
-                        key.offset,
-                        get32(&item.data, 0).map_err(format_error)?,
-                        get32(&item.data, 4).map_err(format_error)?,
-                    ),
-                );
-                current = Some((key.objectid, end));
+        match state
+            .visit(key, &item.data, |span| free.push(span))
+            .map_err(format_error)?
+        {
+            FreeItem::Info { count, flags } => {
+                infos.insert(key.objectid, (key.offset, count, flags));
             }
-            FREE_SPACE_EXTENT | FREE_SPACE_BITMAP => {
-                let Some((start, _)) = current.filter(|(s, e)| key.objectid >= *s && end <= *e)
-                else {
-                    report.error(format!(
-                        "free space item {key:?} is outside its block group"
-                    ));
-                    continue;
-                };
-                if key.kind == FREE_SPACE_EXTENT {
-                    free.push((key.objectid, end));
-                    *counted.entry(start).or_default() += 1;
-                } else {
-                    let bits = key.offset / sector;
-                    if item.data.len() as u64 != bits.div_ceil(8) {
-                        report.error(format!("free space bitmap {key:?} has the wrong size"));
-                        continue;
-                    }
-                    for bit in 0..bits {
-                        let byte = item
-                            .data
-                            .get((bit / 8) as usize)
-                            .copied()
-                            .unwrap_or_default();
-                        if byte & (1 << (bit % 8)) != 0 {
-                            let at = key.objectid + bit * sector;
-                            free.push((at, at + sector));
-                        }
-                    }
-                }
+            FreeItem::Extent { group } => {
+                *counted.entry(group).or_default() += 1;
             }
-            _ => report.error(format!("unexpected free space tree item {key:?}")),
+            FreeItem::Bitmap => {}
+            FreeItem::Overflow => report.error(format!("free space item {key:?} overflows")),
+            FreeItem::Outside => report.error(format!(
+                "free space item {key:?} is outside its block group"
+            )),
+            FreeItem::WrongSize => {
+                report.error(format!("free space bitmap {key:?} has the wrong size"))
+            }
+            FreeItem::Unexpected => {
+                report.error(format!("unexpected free space tree item {key:?}"))
+            }
         }
     }
     let free = Ranges::from(free);

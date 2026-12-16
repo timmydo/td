@@ -67,6 +67,81 @@ pub fn check_device(
     }
 }
 
+/// The current free space header bounds subsequent extents and bitmaps.
+#[derive(Default)]
+pub struct FreeSpace {
+    group: Option<Span>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum FreeItem {
+    Info { count: u32, flags: u32 },
+    Extent { group: u64 },
+    Bitmap,
+    Overflow,
+    Outside,
+    WrongSize,
+    Unexpected,
+}
+impl FreeSpace {
+    /// Emit complete runs of free sectors only after validating the item.
+    pub fn visit(
+        &mut self,
+        key: Key,
+        data: &[u8],
+        mut free: impl FnMut(Span),
+    ) -> crate::Result<FreeItem> {
+        use crate::format::{
+            get32, FREE_SPACE_BITMAP, FREE_SPACE_EXTENT, FREE_SPACE_INFO, SECTORSIZE,
+        };
+        let Some(end) = key.objectid.checked_add(key.offset) else {
+            return Ok(FreeItem::Overflow);
+        };
+        match key.kind {
+            FREE_SPACE_INFO => {
+                let info = FreeItem::Info {
+                    count: get32(data, 0)?,
+                    flags: get32(data, 4)?,
+                };
+                self.group = Some((key.objectid, end));
+                Ok(info)
+            }
+            FREE_SPACE_EXTENT | FREE_SPACE_BITMAP => {
+                let Some((group, _)) = self.group.filter(|(s, e)| key.objectid >= *s && end <= *e)
+                else {
+                    return Ok(FreeItem::Outside);
+                };
+                if key.kind == FREE_SPACE_EXTENT {
+                    free((key.objectid, end));
+                    return Ok(FreeItem::Extent { group });
+                }
+                let sector = u64::from(SECTORSIZE);
+                let bits = key.offset / sector;
+                if data.len() as u64 != bits.div_ceil(8) {
+                    return Ok(FreeItem::WrongSize);
+                }
+                let mut start = None;
+                // Every boundary, including the sentinel closing the last run,
+                // lies at or before the checked end of the item.
+                for bit in 0..=bits {
+                    let set = bit < bits
+                        && data
+                            .get((bit / 8) as usize)
+                            .is_some_and(|b| b & (1 << (bit % 8)) != 0);
+                    let at = key.objectid + bit * sector;
+                    if set {
+                        start.get_or_insert(at);
+                    } else if let Some(first) = start.take() {
+                        free((first, at));
+                    }
+                }
+                Ok(FreeItem::Bitmap)
+            }
+            _ => Ok(FreeItem::Unexpected),
+        }
+    }
+}
+
 type Span = (u64, u64);
 
 #[derive(Debug, Default, Eq, PartialEq)]
@@ -151,6 +226,41 @@ fn minus(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bitmap_runs_cross_bytes_but_never_the_declared_end() {
+        use crate::format::{FREE_SPACE_BITMAP, FREE_SPACE_EXTENT, FREE_SPACE_INFO, SECTORSIZE};
+        let s = u64::from(SECTORSIZE);
+        let mut state = FreeSpace::default();
+        let mut spans = Vec::new();
+        let key = Key::new(2 * s, FREE_SPACE_BITMAP, 10 * s);
+        assert_eq!(
+            state.visit(key, &[], |r| spans.push(r)),
+            Ok(FreeItem::Outside)
+        );
+        assert_eq!(
+            state.visit(Key::new(s, FREE_SPACE_INFO, 11 * s), &[0; 8], |r| spans
+                .push(r)),
+            Ok(FreeItem::Info { count: 0, flags: 0 })
+        );
+        assert!(state
+            .visit(Key::new(0, FREE_SPACE_INFO, 1), &[], |r| spans.push(r))
+            .is_err());
+        assert_eq!(
+            state.visit(key, &[1], |r| spans.push(r)),
+            Ok(FreeItem::WrongSize)
+        );
+        assert_eq!(
+            state.visit(Key::new(u64::MAX, FREE_SPACE_EXTENT, 1), &[], |r| spans
+                .push(r)),
+            Ok(FreeItem::Overflow)
+        );
+        assert!(spans.is_empty());
+        assert_eq!(
+            state.visit(key, &[0xc3, 0xff], |r| spans.push(r)),
+            Ok(FreeItem::Bitmap)
+        );
+        assert_eq!(spans, [(2 * s, 4 * s), (8 * s, 12 * s)]);
+    }
     #[test]
     fn device_extents_preserve_multiplicity_and_report_independent_failures() {
         use DeviceIssue::*;
