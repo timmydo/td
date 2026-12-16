@@ -1002,10 +1002,17 @@ workspace and close duplicates.
 
 While waiting, Backspace or a mouse press cancels the action and
 keeps the request for editing. Tab cancels and pauses. Escape ends the
-session. Apps already started can still open. A task ends within five
-minutes and eight model requests. Repeating the same command against
+session. Apps already started can still open. A task ends after 48 model requests
+or 20 minutes by default. Set top-level `desktop_rounds` (2–96)
+and `desktop_timeout` (30–3600 seconds) to adjust these bounds.
+Spending limits still apply. WAIT N with more set checks for a window
+update without input. Local feedback distinguishes a changed target,
+an unchanged one and a skipped step. Repeating the same command against
 an unchanged target stops the task. Only the final text answer and
 original question enter the session history.
+
+Quiet PCM with a peak between 64 and 4095 gets up to 8× gain before
+encoding. The recording card warns of peaks at or above 32000.
 
 Each round is a fresh Chat Completions request. Offer `get_screen`,
 `move_mouse`, `click` and `desktop_action` as function tools. Accept
@@ -7971,6 +7978,7 @@ default; `jev_threshold`'s is calibrated (§11):
   always the human's (§9); default `["main", "master"]`. The list
   replaces the default, and each workspace's bases on a remote are
   protected beside it whatever it says
+- `desktop_rounds` and `desktop_timeout` as in “Desktop questions”
 - `fetch_interval`, a whole number of seconds from 60 to 86,400, and
   `fetch_concurrency`; defaults 600 (ten minutes) and 4
 - `max_background`, a whole number from 1 to 16, and

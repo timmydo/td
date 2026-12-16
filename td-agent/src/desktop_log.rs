@@ -19,10 +19,12 @@ pub(crate) struct Receipt {
 }
 
 impl Receipt {
-    pub(crate) fn watch() -> Option<Self> {
+    pub(crate) fn watch(limits: crate::config::DesktopLimits) -> Option<Self> {
         let proposed = Id::random().ok()?;
         let mut socket = connect(Path::new(ENDPOINT), 12)?;
         socket.write_all(proposed.as_str().as_bytes()).ok()?;
+        let [hi, lo] = limits.seconds.to_be_bytes();
+        socket.write_all(&[limits.rounds, hi, lo]).ok()?;
         // A caption wake must not occupy the next task's subscription.
         let mut accepted = [0];
         socket.read_exact(&mut accepted).ok()?;
@@ -34,7 +36,7 @@ impl Receipt {
             socket,
             bytes: [0; RECORD],
             used: 0,
-            until: Instant::now() + Duration::from_secs(310),
+            until: Instant::now() + Duration::from_secs(u64::from(limits.seconds) + 10),
         })
     }
 

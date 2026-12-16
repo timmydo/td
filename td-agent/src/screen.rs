@@ -22,7 +22,7 @@ const MAX_CONTEXT: usize = 20480;
 const OUTPUT: u64 = 1024;
 const TOOLS: &str = r#"[
 {"type":"function","function":{"name":"get_screen","description":"Request one current screenshot of the entire visible desktop and numbered window descriptions when needed. No arguments.","parameters":{"type":"object","properties":{},"required":[],"additionalProperties":false}}},
-{"type":"function","function":{"name":"desktop_action","description":"Perform one OPEN, SPLIT, FOCUS, DOWN, UP, KEY or TYPE command. Set more to true only if the task needs another step.","parameters":{"type":"object","properties":{"command":{"type":"string"},"more":{"type":"boolean"}},"required":["command","more"],"additionalProperties":false}}},
+{"type":"function","function":{"name":"desktop_action","description":"Perform one WAIT, OPEN, SPLIT, FOCUS, DOWN, UP, KEY or TYPE command. Set more to true only if the task needs another step.","parameters":{"type":"object","properties":{"command":{"type":"string"},"more":{"type":"boolean"}},"required":["command","more"],"additionalProperties":false}}},
 {"type":"function","function":{"name":"move_mouse","description":"Move the pointer to a visible target inside a numbered window. Coordinates are entire screenshot pixels.","parameters":{"type":"object","properties":{"window":{"type":"integer"},"x":{"type":"integer"},"y":{"type":"integer"},"more":{"type":"boolean"}},"required":["window","x","y","more"],"additionalProperties":false}}},
 {"type":"function","function":{"name":"click","description":"Left-click one visible target inside a numbered window in entire screenshot pixels.","parameters":{"type":"object","properties":{"window":{"type":"integer"},"x":{"type":"integer"},"y":{"type":"integer"},"more":{"type":"boolean"}},"required":["window","x","y","more"],"additionalProperties":false}}}
 ]"#;
@@ -35,8 +35,8 @@ pub(crate) const INSTRUCTION: &str = "Answer the current request in plain ASCII 
     after get_screen. Do not assume an old image is current. Call get_screen before using a window number. \
     Point only when asked to point and click only on explicit request. Never guess coordinates. \
     Use desktop_action for a single command. Set more if more work remains. After a command the next round has no image. \
-    Never repeat a failed or unchanged action. Finish within 8 rounds including get_screen. \
-    Use FOCUS N, DOWN N or UP N to focus, page down or page up in window N. \
+    Never repeat a failed or unchanged action. Finish within the stated round budget including get_screen. \
+    With more=true use WAIT N for a slow window to change. Use FOCUS N, DOWN N or UP N to focus, page down or page up in window N. \
     Use KEY N NAME for one control. Mail and News lists support NEXT, PREV and ENTER to open the selection. \
     Use BACK from an article, article list, email or email list. In Mail email_list or News ArticleList use SEARCH \
     to focus search, then TYPE N text to enter up to 240 printable ASCII characters at the caret, then KEY N ENTER. \
@@ -179,11 +179,32 @@ fn task_round(context: &str) -> Option<u64> {
         .split("\n\n")
         .next()?;
     header.lines().find_map(|line| {
-        line.strip_prefix("Round ")?
-            .strip_suffix("/8")?
-            .parse()
-            .ok()
+        let (n, max) = line.strip_prefix("Round ")?.split_once('/')?;
+        let max = max.parse::<u64>().ok()?;
+        let n = n.parse::<u64>().ok()?;
+        Some(if (2..=96).contains(&max) && n <= max {
+            n
+        } else {
+            0
+        })
     })
+}
+
+fn lift_quiet_pcm(pcm: &mut [u8]) {
+    let (samples, _) = pcm.as_chunks_mut::<2>();
+    let peak = samples
+        .iter()
+        .map(|b| i16::from_le_bytes(*b).unsigned_abs())
+        .max()
+        .unwrap_or(0);
+    if (64..4096).contains(&peak) {
+        let gain = (8192 / peak).min(8) as i16;
+        for sample in samples {
+            *sample = i16::from_le_bytes(*sample)
+                .saturating_mul(gain)
+                .to_le_bytes();
+        }
+    }
 }
 
 fn audio_part(
@@ -223,6 +244,7 @@ fn audio_part(
         writer.write_all(field).map_err(|_| invalid)?;
     }
     stream.read_exact(writer).map_err(|_| invalid)?;
+    lift_quiet_pcm(writer);
     let mut bytes =
         td_alloc::filled_vec(admission, wav.len().div_ceil(3) * 4, 0u8).map_err(|_| invalid)?;
     let used = td_encoding::base64_into(&wav, &mut bytes).ok_or(invalid)?;
@@ -379,7 +401,7 @@ fn build_body(
     let context = std::str::from_utf8(&context).map_err(|_| invalid)?;
     let round = if context.starts_with("Navigation choices\n") {
         let round = task_round(context).ok_or(invalid)?;
-        if !(1..=8).contains(&round)
+        if !(1..=96).contains(&round)
             || request
                 .task_limit
                 .is_some_and(|cap| request.reserved > cap / round)
@@ -524,10 +546,12 @@ fn tool(
         "desktop_action" if fields == 2 => {
             let cmd = args.get("command")?.as_str()?;
             let (verb, _) = cmd.split_once(' ')?;
-            if cmd.len() > 260
+            if (verb == "WAIT" && more.is_empty())
+                || cmd.len() > 260
                 || !cmd.bytes().all(|b| (32..127).contains(&b))
                 || !(matches!(verb, "OPEN" | "SPLIT")
-                    || observed && matches!(verb, "FOCUS" | "UP" | "DOWN" | "KEY" | "TYPE"))
+                    || observed
+                        && matches!(verb, "WAIT" | "FOCUS" | "UP" | "DOWN" | "KEY" | "TYPE"))
             {
                 return None;
             }
@@ -936,6 +960,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn desktop_bounded_gain_and_long_rounds() {
+        for (level, expected) in [
+            (0i16, 0i16),
+            (63, 63),
+            (-100, -800),
+            (3000, 6000),
+            (32000, 32000),
+            (i16::MIN, i16::MIN),
+        ] {
+            let mut pcm = level.to_le_bytes();
+            lift_quiet_pcm(&mut pcm);
+            assert_eq!(i16::from_le_bytes(pcm), expected);
+        }
+        assert_eq!(task_round("Navigation choices\nRound 48/48\n"), Some(48));
+        assert_eq!(task_round("Navigation choices\nRound 49/48\n"), Some(0));
+    }
     #[test]
     fn only_complete_single_tool_calls_can_act() {
         let admission = td_alloc::Alloc::UNLIMITED;

@@ -826,7 +826,7 @@ The model can choose a wrong target even on an unchanged desktop.
 
 The window context for this mode begins with `Navigation choices`
 on its own line, one line per choice (one-based number, app ID,
-x, y, width and height), a `Round N/8` line and a `Ran COMMAND` line per
+x, y, width and height), a `Round N/limit` line and a `Ran COMMAND` line per
 preceding action, then a blank line before the usual window data.
 Without an observation omit choices and window data. Only a completed
 successful tool call for a live request can act. Accept
@@ -847,8 +847,12 @@ without guaranteeing the application has finished. Each step gets
 a new single-use submission. Stop before repeating a command with
 the same target digest and position on the same workspace. For
 application commands compare all listed tiles. Retain the command
-log and signatures only for this task. Allow at most seven intermediate
-actions, eight model requests and five minutes including waits.
+signatures and a rolling command log only for this task. Default to
+48 rounds and 1200 seconds including waits. Reserve the final round
+for completion. For intermediate window actions, wait up to two
+additional seconds for a surface update and report the observed change
+by comparing local digests. WAIT N uses this path without sending
+input. A stale target can be inspected again after a skipped step.
 An intermediate pointer move places the cursor. The local modal
 prompt takes pointer focus back immediately, whereas the remote
 seat can retain hover. Do not rely on observing a tooltip.
@@ -960,7 +964,10 @@ without committing history, acting or enabling copy. It returns the same livenes
 byte as opcode 4. Closing the session rejects later previews.
 
 Opcodes 12 and 13 take a 32-byte lowercase hexadecimal conversation ID.
-With 12 the broker proposes a fresh ID and waits on the socket for the
+With 12 the broker proposes a fresh ID followed by the round limit
+(u8, 2–96) and task timeout (big-endian u16 seconds, 30–3600).
+Apply limits before the first collection, measured from submission.
+The broker waits on the socket for the
 current task's final answer or status. Reply immediately with 1 to
 accept a subscriber or 0 to decline. Keep one subscriber for all
 rounds. On completion write a flags byte (bit 0 creates a log, bit 1

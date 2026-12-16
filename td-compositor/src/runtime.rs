@@ -4094,6 +4094,9 @@ impl Runtime {
         let mut painted = false;
         let mut aimed = false;
         let attached = contents.is_some();
+        if attached {
+            self.desktop_redraw(key);
+        }
         let measured_application_content = self.application_content_of(key, contents.as_ref());
         let mut application_content = None;
         let mut refilled = None;
@@ -4165,6 +4168,9 @@ impl Runtime {
             match contents {
                 Contents::Copied(surface) => self.scene.commit_subsurface(key, surface)?,
                 Contents::Refilled(damage) => refilled = Some(damage),
+            }
+            if let Some(root) = self.scene.subsurface_root(key) {
+                self.desktop_redraw(root);
             }
             application_content =
                 self.application_content_committed(key, measured_application_content);
@@ -6511,6 +6517,7 @@ impl Runtime {
     pub(crate) fn set_description(&mut self, key: SurfaceKey, text: Option<String>) {
         if let Some(surface) = self.scene.surface_mut(key) {
             surface.description = text;
+            self.desktop_redraw(key);
         }
     }
 
@@ -6844,6 +6851,14 @@ impl Runtime {
         Ok(())
     }
 
+    fn desktop_redraw(&mut self, key: SurfaceKey) {
+        if let Some(t) = self.prompt_mut().and_then(|p| p.task.as_mut()) {
+            if t.watch.is_some_and(|(tile, _)| tile.surface.key == key) {
+                t.redrawn = true;
+            }
+        }
+    }
+
     fn advance_desktop_task(&mut self, now: Instant) -> bool {
         let Some(task) = self.prompt_mut().and_then(|p| p.task.as_ref()) else {
             return false;
@@ -6853,11 +6868,33 @@ impl Runtime {
         if !expired && ready.is_none_or(|(at, _)| at > now) {
             return false;
         }
+        let watch = task.watch;
+        let prior = task.feedback;
+        if !expired
+            && watch.is_some()
+            && !task.redrawn
+            && ready.is_some_and(|(at, _)| now < at + Duration::from_secs(2))
+        {
+            return false;
+        }
         let clear = !expired
             && self.agent_scene_available()
             && self.desktop_action_idle()
             && ready
                 .is_some_and(|(_, workspace)| workspace == self.scene.layout().active_workspace());
+        let feedback = if let Some((tile, before)) = watch.filter(|_| clear) {
+            if !self.prompt_tiles().any(|t| t == tile) {
+                "Target moved or closed. Inspect again.\n"
+            } else {
+                match self.current_digest(tile) {
+                    Some(after) if after == before => "Target unchanged. Do not repeat.\n",
+                    Some(_) => "Target changed. Verify before claiming success.\n",
+                    None => "Could not verify the result.\n",
+                }
+            }
+        } else {
+            prior
+        };
         let Some(p) = self.prompt_mut() else {
             return false;
         };
@@ -6871,6 +6908,8 @@ impl Runtime {
         }
         if let Some(task) = &mut p.task {
             task.ready = None;
+            task.watch = None;
+            task.feedback = feedback;
         }
         p.page = None;
         if self.submit_prompt(false).is_err() {
@@ -6879,6 +6918,17 @@ impl Runtime {
             }
         }
         true
+    }
+
+    fn skipped_step(&mut self, workspace: u8, reason: &[u8]) {
+        if let Some(p) = self.prompt_mut() {
+            if let Some(t) = &mut p.task {
+                t.skipped();
+                p.performed(workspace, reason);
+            } else {
+                p.finish(reason);
+            }
+        }
     }
 
     fn run_desktop_action(
@@ -6890,6 +6940,12 @@ impl Runtime {
         let text = crate::screenshot::action_text(answer).unwrap_or_default();
         let more = text.strip_prefix(b"MORE ");
         let command = more.unwrap_or(text).trim_ascii();
+        if more.is_none() && command.starts_with(b"WAIT ") {
+            if let Some(p) = self.prompt_mut() {
+                p.finish(b"Waiting requires a follow-up round.");
+            }
+            return Ok(());
+        }
         let Some(mut action) = DesktopAction::parse(choices, command) else {
             if let Some(p) = self.prompt_mut() {
                 p.finish(b"No action taken. Try a window, app or layout.");
@@ -6933,14 +6989,21 @@ impl Runtime {
             DesktopAction::Window(target, step) => (target, step),
         };
         if !self.prompt_tiles().any(|now| now == target) {
-            if let Some(p) = self.prompt_mut() {
-                p.finish(b"Window changed or unavailable. Ask again.");
-            }
+            self.skipped_step(
+                choices.workspace,
+                b"Window changed or unavailable. Ask again.",
+            );
             return Ok(());
         }
         let key = target.surface.key;
         use crate::input::Gesture;
         let (keys, page) = match step {
+            crate::screenshot::Step::Wait => {
+                if let Some(p) = self.prompt_mut() {
+                    p.performed(choices.workspace, b"Waiting for a window update...");
+                }
+                return Ok(());
+            }
             crate::screenshot::Step::Focus => (None, None),
             crate::screenshot::Step::Page { down, baseline } => (
                 Some(Gesture::Stroke(if down { 109 } else { 104 }, 0)),
@@ -6960,18 +7023,17 @@ impl Runtime {
                 let Some(gesture) = Gesture::for_view(target.app, view, typing, command)
                     .filter(|_| self.current_digest(target) == Some(digest))
                 else {
-                    if let Some(p) = self.prompt_mut() {
-                        p.finish(b"Window changed or command unavailable here. Ask again.");
-                    }
+                    self.skipped_step(
+                        choices.workspace,
+                        b"Window changed or command unavailable here. Ask again.",
+                    );
                     return Ok(());
                 };
                 (Some(gesture), None)
             }
             crate::screenshot::Step::Pointer(aim) => {
                 let Some(point) = self.pointer_hit(key, aim) else {
-                    if let Some(p) = self.prompt_mut() {
-                        p.finish(b"Pointer target unavailable. Ask again.");
-                    }
+                    self.skipped_step(choices.workspace, b"Pointer target unavailable. Ask again.");
                     return Ok(());
                 };
                 return self.send_pointer_action(target, aim, point);
@@ -7055,9 +7117,10 @@ impl Runtime {
         // Check live pixels under the same runtime lock as the hit test
         // and input delivery, even between viewer frames.
         if !available || self.current_digest(tile) != Some(aim.digest) {
-            if let Some(p) = self.prompt_mut() {
-                p.finish(b"Pointer unavailable or window changed. Ask again.");
-            }
+            self.skipped_step(
+                self.scene.layout().active_workspace(),
+                b"Pointer unavailable or window changed. Ask again.",
+            );
             return Ok(());
         }
         let time = self.desktop.time();
@@ -7688,7 +7751,13 @@ impl Runtime {
             if crate::allocation::write_fmt_in(
                 &self.admission,
                 &mut header,
-                format_args!("Round {}/8\n{}", task.steps + 1, task.log),
+                format_args!(
+                    "Round {}/{}\n{}{}",
+                    task.steps + 1,
+                    task.limit,
+                    task.log,
+                    task.feedback
+                ),
             )
             .is_err()
             {
@@ -7808,17 +7877,55 @@ impl Runtime {
         &mut self,
         proposed: [u8; 32],
         mut stream: std::os::unix::net::UnixStream,
+        [rounds, hi, lo]: [u8; 3],
     ) {
         use std::io::Write;
         let available = self.agent_scene_available();
-        let Some(p) = self.prompt_mut().filter(|p| {
-            available && p.task.is_some() && p.pending.is_some() && p.receipt.is_none()
-        }) else {
+        let seconds = u16::from_be_bytes([hi, lo]);
+        let Some(p) = self
+            .desktop
+            .prompt
+            .as_mut()
+            .or(self.scene.screenshot.prompt.as_mut())
+            .filter(|p| {
+                (2..=96).contains(&rounds)
+                    && (30..=3600).contains(&seconds)
+                    && available
+                    && p.task.is_some()
+                    && p.pending.is_some()
+                    && p.receipt.is_none()
+            })
+        else {
             let _ = stream.write_all(&[0]);
             return;
         };
+        if let (Some(task), Some((_, until, Some(_)))) = (&mut p.task, &mut p.pending) {
+            if task.steps == 0 {
+                task.limit = usize::from(rounds);
+                task.until = task.started + Duration::from_secs(seconds.into());
+                *until = (*until).min(task.until);
+                p.context.clear();
+                if crate::allocation::write_fmt_in(
+                    &self.admission,
+                    &mut p.context,
+                    format_args!("Navigation choices\nRound 1/{rounds}\n"),
+                )
+                .is_err()
+                {
+                    p.finish(b"Could not apply desktop limits.");
+                    let _ = stream.write_all(&[0]);
+                    if self.asking() {
+                        let _ = self.repaint();
+                    }
+                    return;
+                }
+            }
+        }
         if stream.write_all(&[1]).is_ok() {
             p.receipt = Some((proposed, stream));
+            if self.asking() {
+                let _ = self.repaint();
+            }
         }
     }
 
@@ -8023,7 +8130,7 @@ impl Runtime {
         let result = if p.paused || choices.workspace != workspace || Instant::now() >= task.until {
             p.finish(b"Desktop changed or task expired.");
             Ok(())
-        } else if command == b"LOOK" && !task.observed && task.steps < 7 {
+        } else if command == b"LOOK" && !task.observed && task.can_continue() {
             task.steps += 1;
             self.submit_prompt(true)
         } else if task.observed
@@ -12274,7 +12381,14 @@ mod tests {
             }
             client
         };
-        let mut receipt = request(12, b'a', &[]);
+        let mut receipt = request(12, b'a', &[9, 0, 90]);
+        assert!(runtime
+            .lock()
+            .unwrap()
+            .prompt_mut()
+            .unwrap()
+            .context
+            .contains("Round 1/9"));
         let mut record = [0; 1057];
         {
             let mut rt = runtime.lock().unwrap();
@@ -12299,7 +12413,7 @@ mod tests {
         assert_eq!(resume(b'a'), 1);
         assert_eq!(resume(b'a'), 0);
         assert!(queue.program().is_some());
-        let mut receipt = request(12, b'b', &[]);
+        let mut receipt = request(12, b'b', &[9, 0, 90]);
         {
             let mut rt = runtime.lock().unwrap();
             assert!(rt.asking());
@@ -12316,7 +12430,7 @@ mod tests {
         assert_eq!(&record[1..33], &[b'a'; 32]);
         assert_eq!(&record[545..551], b"second");
         assert_eq!(resume(b'a'), 1);
-        let mut canceled = request(12, b'b', &[]);
+        let mut canceled = request(12, b'b', &[9, 0, 90]);
         runtime.lock().unwrap().screenshot(Cancel).unwrap();
         assert_eq!(canceled.read(&mut [0]).unwrap(), 0);
         runtime.lock().unwrap().desktop.protected = 1;
@@ -12517,7 +12631,7 @@ mod tests {
                 observe(&mut rt);
             }
             if last {
-                rt.prompt_mut().unwrap().task.as_mut().unwrap().steps = 7;
+                rt.prompt_mut().unwrap().task.as_mut().unwrap().steps = 47;
             }
             let (id, ..) = rt.take_agent_capture().unwrap();
             rt.tool_agent(id, command.as_bytes()).unwrap();
@@ -12843,7 +12957,7 @@ mod tests {
                 assert_eq!(!image.pixels.is_empty(), look);
                 assert_eq!(rt.agent_audio().unwrap(), pcm);
                 let (server, mut receiver) = std::os::unix::net::UnixStream::pair().unwrap();
-                rt.watch_desktop([b'a'; 32], server);
+                rt.watch_desktop([b'a'; 32], server, [48, 4, 176]);
                 let mut ack = [0];
                 receiver.read_exact(&mut ack).unwrap();
                 assert_eq!(ack, [1]);
@@ -12964,8 +13078,8 @@ mod tests {
         for (claimed, seconds, reason) in [
             (false, 91, "td-agent did not collect"),
             (true, 91, "No answer from td-agent"),
-            (false, 301, "Task timed out."),
-            (true, 301, "Task timed out."),
+            (false, 1201, "Task timed out."),
+            (true, 1201, "Task timed out."),
         ] {
             let (mut rt, frames) = recorded(false);
             let queue = app_launcher(&mut rt);
@@ -13014,7 +13128,7 @@ mod tests {
             assert!(queue.program().is_some());
             assert_eq!(rt.agent_launch(), 1);
             let (first, question, original, _, context) = rt.take_agent_capture().unwrap();
-            assert!(context.contains("Round 1/8"));
+            assert!(context.contains("Round 1/48"));
             rt.tool_agent(first, b"MORE OPEN news").unwrap();
             assert_eq!(
                 queue.supervised(),
@@ -13037,7 +13151,7 @@ mod tests {
             assert_eq!(rt.agent_launch(), 1);
             let (second, _, image, _, shown) = rt.take_agent_capture().unwrap();
             assert!(!image.pixels.is_empty() && shown.contains("td-news"));
-            assert!(context.contains("Round 2/8\nRan OPEN news\n"));
+            assert!(context.contains("Round 2/48\nRan OPEN news\n"));
             assert_eq!(history, [[0; 768]; 3]);
             rt.tool_agent(first, b"OPEN mail").unwrap();
             assert!(rt.agent_live(second));
@@ -13076,6 +13190,53 @@ mod tests {
     }
 
     #[test]
+    fn desktop_skipped_step_keeps_feedback_on_resubmission() {
+        use ScreenshotAction::*;
+        let (mut rt, _) = recorded(false);
+        let queue = app_launcher(&mut rt);
+        app_window(&mut rt, 1, "td-news");
+        for action in [Ask, Type(b'x'), Submit] {
+            rt.screenshot(action).unwrap();
+        }
+        assert!(queue.program().is_some());
+        observe(&mut rt);
+        let (id, ..) = rt.take_agent_capture().unwrap();
+        rt.tool_agent(id, b"MORE KEY 1 BAD").unwrap();
+        assert!(rt.advance_desktop_task(Instant::now() + Duration::from_secs(1)));
+        let (_, _, _, _, ctx) = rt.take_agent_capture().unwrap();
+        assert!(ctx.contains("No input sent.") && !ctx.contains("Ran KEY"));
+    }
+    #[test]
+    fn desktop_wait_requires_another_round_and_wakes_on_update() {
+        use ScreenshotAction::*;
+        for more in [false, true] {
+            let (mut rt, _) = recorded(false);
+            let queue = app_launcher(&mut rt);
+            let key = app_window(&mut rt, 1, "td-news");
+            for action in [Ask, Type(b'x'), Submit] {
+                rt.screenshot(action).unwrap();
+            }
+            assert!(queue.program().is_some());
+            observe(&mut rt);
+            let (id, ..) = rt.take_agent_capture().unwrap();
+            rt.tool_agent(id, if more { b"MORE WAIT 1" } else { b"WAIT 1" })
+                .unwrap();
+            if more {
+                let at = Instant::now() + Duration::from_secs(1);
+                assert!(!rt.advance_desktop_task(at));
+                rt.set_description(key, Some("updated".into()));
+                assert!(rt.advance_desktop_task(at));
+            } else {
+                assert!(rt
+                    .prompt_mut()
+                    .unwrap()
+                    .answer()
+                    .starts_with(b"Waiting requires"));
+            }
+        }
+    }
+
+    #[test]
     fn desktop_task_stops_on_cancel_timeout_or_an_unchanged_step() {
         use ScreenshotAction::*;
         for case in 0..5 {
@@ -13110,10 +13271,16 @@ mod tests {
                     rt.screenshot(PointerPress).unwrap();
                 }
                 3 => {
-                    rt.advance_desktop_task(Instant::now() + Duration::from_secs(301));
+                    rt.advance_desktop_task(Instant::now() + Duration::from_secs(1201));
                 }
                 _ => {
-                    assert!(rt.advance_desktop_task(Instant::now() + Duration::from_secs(1)));
+                    assert!(!rt.advance_desktop_task(Instant::now() + Duration::from_secs(1)));
+                    assert!(rt.advance_desktop_task(Instant::now() + Duration::from_secs(3)));
+                    assert!(rt
+                        .prompt_mut()
+                        .unwrap()
+                        .context
+                        .contains("Target unchanged"));
                     assert!(queue.program().is_some());
                     observe(&mut rt);
                     let (next, ..) = rt.take_agent_capture().unwrap();

@@ -234,7 +234,7 @@ pub(crate) fn action_text(answer: &[u8]) -> Option<&[u8]> {
     Some(answer.get(..end)?.trim_ascii())
 }
 
-/// Up to seven intermediate actions and a final answer or action.
+/// Reserve the last round for a final answer or action.
 /// A task retains no pictures between submissions.
 pub(crate) struct Task {
     pub until: Instant,
@@ -242,19 +242,42 @@ pub(crate) struct Task {
     pub log: String,
     pub steps: usize,
     pub observed: bool,
-    seen: [[u8; 32]; 7],
+    seen: Vec<[u8; 32]>,
+    pub started: Instant,
+    pub limit: usize,
+    pub watch: Option<(PromptTile, [u8; 32])>,
+    pub redrawn: bool,
+    pub feedback: &'static str,
 }
 
 impl Task {
     pub fn new() -> Self {
+        let started = Instant::now();
         Self {
-            until: Instant::now() + Duration::from_secs(300),
+            started,
+            limit: 48,
+            watch: None,
+            redrawn: false,
+            feedback: "",
+            until: started + Duration::from_secs(1200),
             ready: None,
             log: String::new(),
             steps: 0,
             observed: false,
-            seen: [[0; 32]; 7],
+            seen: Vec::new(),
         }
+    }
+
+    pub fn skipped(&mut self) {
+        let start = self.log.trim_end().rfind('\n').map_or(0, |i| i + 1);
+        self.log.truncate(start);
+        self.seen.pop();
+        self.watch = None;
+        self.feedback = "No input sent. Target changed or unavailable. Inspect again.\n";
+    }
+
+    pub fn can_continue(&self) -> bool {
+        self.steps + 1 < self.limit
     }
 
     pub fn record(
@@ -281,14 +304,33 @@ impl Task {
             }
         }
         let signature = hash.finalize();
-        if self.seen.iter().take(self.steps).any(|s| *s == signature) {
+        if self.seen.contains(&signature) && !matches!(action, DesktopAction::Window(_, Step::Wait))
+        {
             return Err(b"Stopped before repeating a step on an unchanged target.");
         }
         if more {
-            let Some(slot) = self.seen.get_mut(self.steps) else {
+            if !self.can_continue() {
                 return Err(b"Task reached its step limit. Ask again to continue.");
-            };
-            *slot = signature;
+            }
+            crate::allocation::push_in(admission, &mut self.seen, signature)
+                .map_err(|_| b"Could not keep task progress.".as_slice())?;
+            if self.log.len() > 3500 {
+                if let Some(split) = self.log.get(1000..).and_then(|s| s.find('\n')) {
+                    self.log.drain(..1001 + split);
+                }
+            }
+            self.feedback = "";
+            if let DesktopAction::Window(target, _) = action {
+                self.watch =
+                    choices
+                        .tiles
+                        .iter()
+                        .zip(choices.digests)
+                        .find_map(|(tile, digest)| {
+                            (tile.as_ref() == Some(target)).then_some((*target, digest?))
+                        });
+                self.redrawn = false;
+            }
             crate::allocation::write_fmt_in(
                 admission,
                 &mut self.log,
@@ -308,6 +350,7 @@ pub(crate) enum DesktopAction<'a> {
 
 pub(crate) enum Step<'a> {
     Focus,
+    Wait,
     Keys {
         typing: bool,
         command: &'a [u8],
@@ -357,6 +400,7 @@ impl<'a> DesktopAction<'a> {
         }
         let step = match action {
             b"FOCUS" => Step::Focus,
+            b"WAIT" => Step::Wait,
             b"UP" | b"DOWN" => Step::Page {
                 down: action == b"DOWN",
                 baseline: (*choices.samples.get(slot)?)?,
@@ -1158,6 +1202,8 @@ impl Prompt {
                     "MIC OFF   Recording ready"
                 } else if !recording.received {
                     "MIC ON   Waiting for sound..."
+                } else if recording.wave.iter().any(|p| *p >= 32000) {
+                    "MIC ON   Clipping   Lower input volume"
                 } else if recording.wave.iter().all(|p| *p < 64) {
                     "MIC ON   Very quiet   Check microphone"
                 } else {
@@ -1267,14 +1313,17 @@ impl Prompt {
         let mut progress = [0u8; 64];
         if let Some(task) = &self.task {
             let _ = progress.as_mut_slice().write_fmt(format_args!(
-                "TD-AGENT   Step {} of 8   {}",
+                "TD-AGENT   Step {} of {}   {}",
                 task.steps + 1,
+                task.limit,
                 if self
                     .pending
                     .as_ref()
                     .is_some_and(|(_, _, capture)| capture.is_some())
                 {
                     "Waiting for td-agent..."
+                } else if task.ready.is_some() {
+                    "Waiting for the desktop..."
                 } else if task.observed {
                     "Sharing requested screen"
                 } else {
@@ -1286,9 +1335,7 @@ impl Prompt {
             0usize,
             if self.apps.is_some() {
                 "TD-AGENT   Opening windows..."
-            } else if self.task.as_ref().is_some_and(|task| task.ready.is_some()) {
-                "TD-AGENT   Waiting for the desktop..."
-            } else if self.choices.is_some() {
+            } else if self.task.is_some() {
                 std::str::from_utf8(&progress)
                     .unwrap_or_default()
                     .trim_end_matches('\0')
@@ -1525,11 +1572,13 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
                 return Ok(());
             }
             if request == [12] {
+                let mut limits = [0; 3];
+                receive(&mut limits)?;
                 stream.set_nonblocking(true).map_err(|_| String::new())?;
                 runtime
                     .lock()
                     .map_err(|_| String::new())?
-                    .watch_desktop(session, stream);
+                    .watch_desktop(session, stream, limits);
                 return Ok(());
             }
             let mut question = [0; 256];
@@ -1920,10 +1969,11 @@ mod tests {
         };
         let admission = crate::allocation::Alloc::UNLIMITED;
         let action = DesktopAction::parse(choices, b"OPEN news").unwrap();
-        for round in 1..=7 {
+        for round in 1..task.limit {
+            assert!(task.log.len() < 3800);
             task.record(
                 &admission,
-                &format!("command {round}"),
+                &format!("command {round:0100}"),
                 &choices,
                 &action,
                 true,

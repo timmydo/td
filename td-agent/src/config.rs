@@ -1054,6 +1054,8 @@ const KEYS: &[(&str, Use)] = &[
     ("network_allowlist", Use::Read),
     ("protected_branches", Use::Read),
     ("fetch_interval", Use::Read),
+    ("desktop_rounds", Use::Read),
+    ("desktop_timeout", Use::Read),
     ("fetch_concurrency", Use::Later),
     ("max_background", Use::Read),
     ("host_commands", Use::Read),
@@ -1084,9 +1086,25 @@ const REFUSED: &[(&str, &str)] = &[(
     "there is no `limits` key until resource limits land (DESIGN.md §8, §15)",
 )];
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DesktopLimits {
+    pub rounds: u8,
+    pub seconds: u16,
+}
+
+impl Default for DesktopLimits {
+    fn default() -> Self {
+        Self {
+            rounds: 48,
+            seconds: 1200,
+        }
+    }
+}
+
 /// The configuration td-agent uses.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Config {
+    pub desktop_limits: DesktopLimits,
     pub mode: Mode,
     pub client: Client,
     /// The `model` key as the file gives it, none when it is left out:
@@ -2236,6 +2254,22 @@ pub fn parse(text: &str) -> Result<Config, String> {
             })
             .collect::<Result<_, String>>()?;
     }
+    if let Some(value) = table.get("desktop_rounds") {
+        config.desktop_limits.rounds = match value {
+            Toml::Int(n) => u8::try_from(*n).ok(),
+            _ => None,
+        }
+        .filter(|n| (2..=96).contains(n))
+        .ok_or("desktop_rounds must be an integer from 2 to 96")?;
+    }
+    if let Some(value) = table.get("desktop_timeout") {
+        config.desktop_limits.seconds = match value {
+            Toml::Int(n) => u16::try_from(*n).ok(),
+            _ => None,
+        }
+        .filter(|n| (30..=3600).contains(n))
+        .ok_or("desktop_timeout must be 30 to 3600 seconds")?;
+    }
     if let Some(value) = table.get("fetch_interval") {
         config.fetch_interval = Some(
             match value {
@@ -2817,6 +2851,34 @@ mod tests {
             .contains("`auto_compact` is `true` or `false`"));
     }
 
+    #[test]
+    fn desktop_limits_are_bounded() {
+        assert_eq!(
+            parse("").unwrap().desktop_limits,
+            DesktopLimits {
+                rounds: 48,
+                seconds: 1200
+            }
+        );
+        assert_eq!(
+            parse("desktop_rounds=96\ndesktop_timeout=30")
+                .unwrap()
+                .desktop_limits,
+            DesktopLimits {
+                rounds: 96,
+                seconds: 30
+            }
+        );
+        for invalid in [
+            "desktop_rounds=1",
+            "desktop_rounds=97",
+            "desktop_timeout=29",
+            "desktop_timeout=3601",
+            "desktop_timeout=true",
+        ] {
+            assert!(parse(invalid).is_err());
+        }
+    }
     #[test]
     fn the_fetch_interval_is_whole_seconds_within_its_bounds() {
         assert_eq!(

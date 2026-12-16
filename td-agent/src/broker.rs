@@ -303,6 +303,7 @@ pub struct Session {
     ledger: Ledger,
     screen_models: Models,
     desktop_model: Option<String>,
+    desktop_limits: crate::config::DesktopLimits,
     models_loading: bool,
     fetcher: Option<Fetcher>,
     client: Client,
@@ -2934,7 +2935,7 @@ impl Session {
             }
             if wake {
                 if receipt.is_none() {
-                    receipt = crate::screen::log::Receipt::watch();
+                    receipt = crate::screen::log::Receipt::watch(self.desktop_limits);
                 }
                 screen_requested = true;
                 if !self.models_loading && self.screen_models.find(self.screen_id()).is_none() {
@@ -3504,6 +3505,7 @@ pub fn run(
         .and_then(|file| file.parent().map(|dir| dir.join(crate::commands::DIR))),
         skills: crate::skills::dir(),
         fetch_interval: config.fetch_interval(),
+        desktop_limits: config.desktop_limits,
         next_refresh: Instant::now(),
         refreshing: Vec::new(),
         pushes: Vec::new(),
