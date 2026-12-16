@@ -1,4 +1,5 @@
 //! Dynamic import. Only the host can admit bytes, on a later task.
+use super::props::{Keys, Own};
 use super::*;
 use crate::heap::promise::Reaction;
 use td_alloc::Budget;
@@ -48,11 +49,55 @@ impl Imports {
 }
 
 impl Engine {
+    fn import_options(&mut self, h: &mut dyn Host, options: Value) -> X<()> {
+        if options.is_undefined() {
+            return Ok(());
+        }
+        if options.object().is_none() {
+            return Err(self.type_error("Expected import options object"));
+        }
+        let with = self.heap.intern_str("with")?;
+        self.tpush(with.into())?;
+        let attrs = self.get(h, options, Key::Prop(PropertyKey::String(with)))?;
+        if attrs.is_undefined() {
+            return Ok(());
+        }
+        let Some(obj) = attrs.object() else {
+            return Err(self.type_error("Expected import attributes object"));
+        };
+        self.tpush(attrs)?;
+        let keys = self.own_keys_list(h, obj, Keys::Strings)?;
+        self.tpush(keys.into())?;
+        let mut invalid = false;
+        let mut any = false;
+        // EnumerableOwnProperties reads every value before validation.
+        for i in 0..self.elements_len(keys)? {
+            self.charge(h, 1)?;
+            let key = Self::key_from_list(self.element(keys, i)?)?;
+            match self.get_own_property(h, obj, key)? {
+                Own::Data(_, a) | Own::Accessor(_, _, a) if a.has(Attrs::ENUMERABLE) => {
+                    any = true;
+                    invalid |= self.get(h, attrs, key)?.string().is_none();
+                }
+                _ => (),
+            }
+        }
+        if invalid {
+            return Err(self.type_error("Expected string import attribute"));
+        }
+        if any {
+            return Err(self.type_error("Unsupported module attribute"));
+        }
+        Ok(())
+    }
+
     pub(super) fn request_import(
         &mut self,
         h: &mut dyn Host,
         referrer: Option<usize>,
         v: Value,
+        options: Value,
+        op: Op,
     ) -> X<ObjRef> {
         self.rooted(|e| {
             let p = e.pending_promise()?;
@@ -60,8 +105,23 @@ impl Engine {
             let queued = (|| {
                 let name = e.string_of(h, v)?;
                 e.tpush(name.into())?;
+                e.import_options(h, options)?;
+                if op == Op::ImportDefer {
+                    return Err(e.type_error("Deferred evaluation unavailable"));
+                }
+                if !h.allow_dynamic_import() {
+                    return Err(e.type_error("Module import refused"));
+                }
+                // This host is JavaScript-only. No supported module has a
+                // source object, so never request an evaluation graph.
+                if op == Op::ImportSource {
+                    return Err(e.throw(
+                        ErrorKind::Syntax,
+                        &[Piece::S("No source object for JavaScript module")],
+                    ));
+                }
                 e.heap.flatten(name)?;
-                if !h.allow_dynamic_import() || e.imports.queue.len() >= 1024 {
+                if e.imports.queue.len() >= 1024 {
                     return Err(e.type_error("Module import refused"));
                 }
                 e.heap.retry(|_| Ok(e.imports.queue.try_reserve(1)?))?;

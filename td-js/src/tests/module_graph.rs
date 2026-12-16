@@ -724,3 +724,43 @@ fn classic_dynamic_import_keeps_the_defining_script_referrer() {
     assert_eq!(id, Some(123));
     assert!(name.units().eq("item".encode_utf16()));
 }
+
+#[test]
+fn dynamic_import_options_and_phases() {
+    let (_, mut e) = engine(Opts {
+        stress: true,
+        verify: true,
+        ..Opts::default()
+    });
+    let mut h = TestHost {
+        imports: true,
+        ..Default::default()
+    };
+    let script = br#"
+        let src={toString(){print('spec');return 'lib'}};
+        function opts(){print('options');return {get with(){print('get');return {}}}}
+        import(src,opts(),).then(m=>print(m.x));
+        import.source('fresh').catch(e=>print(e.name));
+        import.defer('lib').catch(e=>print(e.name));
+        import.defer({toString(){throw 'defer'}}).catch(print);
+        import('lib',{with:{get bad(){throw 7}}}).catch(print);
+        import('lib',{with:{type:'text'}}).catch(e=>print(e.name));
+    "#;
+    assert_eq!(e.run_script(&mut h, script, 10000), Ok(Outcome::Normal));
+    assert_eq!(
+        h.out,
+        "options\nspec\nget\nSyntaxError\nTypeError\ndefer\n7\nTypeError\n"
+    );
+    let graph = Graph(&[
+        ("lib", "print('body'); export let x=3;"),
+        ("fresh", "print('unexpected')"),
+    ]);
+    let (_, name) = e.pending_import().unwrap().unwrap();
+    assert!(name.units().eq("lib".encode_utf16()));
+    assert_eq!(
+        e.run_import(&mut h, &graph, Some(0), 10000),
+        Ok(Outcome::Normal)
+    );
+    assert!(e.pending_import().unwrap().is_none());
+    assert!(h.out.ends_with("body\n3\n"));
+}

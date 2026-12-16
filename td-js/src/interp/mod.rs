@@ -2134,6 +2134,8 @@ impl Engine {
             | Op::RestProps
             | Op::CopyProps
             | Op::Import
+            | Op::ImportSource
+            | Op::ImportDefer
             | Op::Await
             | Op::GeneratorStart
             | Op::Yield
@@ -2617,9 +2619,10 @@ impl Engine {
                     .ok_or_else(fault)?;
                 self.make_closure(base, a(0)?, child)?;
             }
-            Op::Import => {
+            Op::Import | Op::ImportSource | Op::ImportDefer => {
                 let specifier = self.reg(base, a(0)?)?;
-                let promise = self.request_import(host, code.referrer, specifier)?;
+                let options = self.reg(base, a(1)?)?;
+                let promise = self.request_import(host, code.referrer, specifier, options, op)?;
                 self.set_reg(base, a(0)?, promise.into())?;
             }
             Op::Await => {

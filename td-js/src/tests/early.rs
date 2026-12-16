@@ -785,14 +785,6 @@ fn for_await_heads() {
     }
 }
 
-// The syntax a later stage parses is refused by name.
-#[test]
-fn refusals_name_their_feature() {
-    let e = parse("import('a', {})").err().unwrap();
-    assert_eq!(e.kind, K::NotSupported(Feature::ImportAttributes));
-    assert!(e.kind.message().ends_with("not supported yet"));
-}
-
 // Every error kind has its own message.
 #[test]
 fn every_error_has_a_message() {

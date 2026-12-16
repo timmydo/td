@@ -312,14 +312,20 @@ UTF-16 order, reject assignment and allow only compatible
 definitions. Bodies run in depth-first postorder as a resumable
 task.
 
-`import(specifier)` evaluates its argument, converts it to a string
-and returns a promise. Conversion errors and denied requests reject
+`import(specifier, options)` evaluates its arguments in order before
+converting the specifier to a string and collecting the enumerable
+own string keys and values of `options.with` when supplied.
+Conversion errors and denied requests reject
 the promise. A host must explicitly enable dynamic imports and
 service the bounded queue. After a task it reads `pending_import`,
 resolves the specifier relative to its referring module or script,
 and calls `run_import` with an admitted identity and
 loader or a refusal. Each reply starts another resumable task. The
-engine never performs I/O. Import attributes remain unsupported.
+engine never performs I/O. Hosts admit only JavaScript. Nonempty
+attributes and requests for deferred evaluation (`import.defer`)
+reject with TypeError. With imports enabled, `import.source`
+rejects with SyntaxError before host resolution or fetching.
+No supported module format provides a module source object.
 `run_script_at` lets a host associate a classic script with a stable
 referrer. Nested code inherits the referrer of its defining source.
 `run_script` leaves it absent for the default script base.
@@ -357,7 +363,7 @@ the same name, preserving conflicts with enclosing lexical names.
 In sloppy code a single `var` identifier in a `for`-`in` head may run
 an initializer before the right operand.
 
-Import attributes are refused as "not supported yet" with their
+Static import attributes are refused as "not supported yet" with their
 span (`Feature`). A strict `with` is always an early syntax error.
 Direct eval inherits its caller's
 strictness, private scope and permissions for `new.target`, `super`

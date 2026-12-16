@@ -2,7 +2,7 @@
 //! and the goal symbols, each fixture citing its section of ECMA-262.
 
 use super::{err, expr, tree};
-use crate::{Feature, ParseErrorKind as K};
+use crate::ParseErrorKind as K;
 
 // §13.2 PrimaryExpression.
 #[test]
@@ -179,10 +179,13 @@ fn member_call_and_new() {
     for src in ["import()", "import(...xs)", "new import(x)", "import?.(x)"] {
         assert_eq!(err(src), K::Unexpected, "{src}");
     }
-    assert_eq!(
-        err("import('a', {})"),
-        K::NotSupported(Feature::ImportAttributes)
-    );
+    assert_eq!(expr("import(a,b,)"), "(import a b)");
+    assert_eq!(expr("import.source(a)"), "(import.source a)");
+    assert_eq!(expr("import.defer(a,b)"), "(import.defer a b)");
+    for src in ["import(a,b,c)", "import.defer()", "new import.defer(a)"] {
+        assert_eq!(err(src), K::Unexpected, "{src}");
+    }
+    assert_eq!(err("import.source"), K::UnexpectedEnd);
     assert_eq!(err("import.meta"), K::Unexpected);
 }
 

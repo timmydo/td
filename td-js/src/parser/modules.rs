@@ -61,6 +61,10 @@ impl Parser<'_, '_> {
         }
         let t = self.peek(DIV)?;
         let request = self.quoted_atom(&t)?;
+        let next = self.peek(DIV)?;
+        if is_word(&next, Word::With) && !next.newline_before {
+            return Err(Self::not_supported(Feature::ImportAttributes, next.span));
+        }
         self.linkage()?.requests.try_push(request)?;
         Ok(request)
     }

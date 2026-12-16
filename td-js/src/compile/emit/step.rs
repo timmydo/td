@@ -1346,9 +1346,24 @@ impl Emitter<'_> {
                 let b = self.node_ref(node)?;
                 self.load(b, atom.0, dst)?;
             }
-            Kind::ImportCall(argument) => {
+            Kind::ImportCall {
+                phase,
+                argument,
+                options,
+            } => {
+                let t = self.temp()?;
                 self.add(W::Expr(argument, dst))?;
-                self.add_op(Op::Import, &[dst])?;
+                match options {
+                    Some(options) => self.add(W::Expr(options, t))?,
+                    None => self.add_op(Op::LoadUndef, &[t])?,
+                }
+                let op = match phase {
+                    crate::ImportPhase::Evaluation => Op::Import,
+                    crate::ImportPhase::Source => Op::ImportSource,
+                    crate::ImportPhase::Defer => Op::ImportDefer,
+                };
+                self.add_op(op, &[dst, t])?;
+                self.add(W::FreeTo(base))?;
             }
             Kind::ImportMeta => {
                 let a = ast

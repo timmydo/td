@@ -35,6 +35,13 @@ pub struct Node {
     pub span: Span,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportPhase {
+    Evaluation,
+    Source,
+    Defer,
+}
+
 /// What a node is. Statements, expressions and the pieces of both;
 /// `Paren` keeps a parenthesized expression's parentheses, which early
 /// errors and `Function.prototype.toString` need and the compiler looks
@@ -271,7 +278,11 @@ pub enum Kind {
     Chain(NodeId),
     NewTarget,
     ImportMeta,
-    ImportCall(NodeId),
+    ImportCall {
+        phase: ImportPhase,
+        argument: NodeId,
+        options: Option<NodeId>,
+    },
     Yield {
         value: Option<NodeId>,
         delegate: bool,

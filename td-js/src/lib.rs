@@ -32,7 +32,7 @@ mod tests;
 
 pub use ast::{
     AssignOp, Ast, Atom, BinaryOp, DeclKind, Export, ExportBinding, Function, FunctionKind, Import,
-    Kind, List, Module, Node, NodeId, PropertyKind, Text, UnaryOp, UpdateOp,
+    ImportPhase, Kind, List, Module, Node, NodeId, PropertyKind, Text, UnaryOp, UpdateOp,
 };
 pub use bytecode::{MAX_BYTECODE, MAX_CONSTANTS, MAX_ENV_SLOTS, MAX_REGISTERS};
 pub use compile::CompileError;

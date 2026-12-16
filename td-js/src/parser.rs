@@ -19,8 +19,8 @@ mod classes;
 mod modules;
 mod pattern;
 use crate::ast::{
-    AssignOp, Ast, Atom, BinaryOp, DeclKind, Function, FunctionKind, Kind, List, Node, NodeId,
-    PropertyKind, Text, UnaryOp, UpdateOp,
+    AssignOp, Ast, Atom, BinaryOp, DeclKind, Function, FunctionKind, ImportPhase, Kind, List, Node,
+    NodeId, PropertyKind, Text, UnaryOp, UpdateOp,
 };
 use crate::lexer::{Checkpoint, Goal, Lexer, Options};
 use crate::scope::{
@@ -474,9 +474,12 @@ pub(crate) enum Frame {
     },
     ImportCall {
         start: u32,
+        phase: ImportPhase,
     },
     ImportOptions {
-        span: Span,
+        start: u32,
+        phase: ImportPhase,
+        argument: NodeId,
     },
     SuffixPrimary {
         news_base: u32,
@@ -1022,24 +1025,46 @@ impl Parser<'_, '_> {
                 self.done(Kind::Assign { op, target, value }, start)
             }
             Frame::Prefix { start, op } => self.resume_prefix(start, op, value),
-            Frame::ImportCall { start } => {
+            Frame::ImportCall { start, phase } => {
                 if is_punct(&self.peek(DIV)?, Punct::Comma) {
                     self.bump();
                     let next = self.peek(REGEXP)?;
                     if !is_punct(&next, Punct::RParen) {
-                        self.push_frame(Frame::ImportOptions { span: next.span })?;
+                        self.push_frame(Frame::ImportOptions {
+                            start,
+                            phase,
+                            argument: value,
+                        })?;
                         return Ok(Step::Start(Want::Assign { no_in: false }));
                     }
                 }
                 self.expect(Punct::RParen, DIV)?;
-                self.done(Kind::ImportCall(value), start)
+                self.done(
+                    Kind::ImportCall {
+                        phase,
+                        argument: value,
+                        options: None,
+                    },
+                    start,
+                )
             }
-            Frame::ImportOptions { span } => {
+            Frame::ImportOptions {
+                start,
+                phase,
+                argument,
+            } => {
                 if is_punct(&self.peek(DIV)?, Punct::Comma) {
                     self.bump();
                 }
                 self.expect(Punct::RParen, DIV)?;
-                Err(Self::not_supported(Feature::ImportAttributes, span))
+                self.done(
+                    Kind::ImportCall {
+                        phase,
+                        argument,
+                        options: Some(value),
+                    },
+                    start,
+                )
             }
             Frame::SuffixPrimary { news_base } => self.suffix_loop(Suffix {
                 news_base,
@@ -2399,22 +2424,33 @@ impl Parser<'_, '_> {
                             // Only a module admits the meta-property.
                             self.bump();
                             let next = self.peek(DIV)?;
-                            if self.eval.module && is_punct(&next, Punct::Dot) {
+                            let phase = if is_punct(&next, Punct::Dot) {
                                 self.bump();
-                                let meta = self.peek(DIV)?;
-                                if matches!(meta.kind, TokenKind::Name { escaped: true, .. }) {
-                                    let name = self.intern(&meta)?;
-                                    if self.atom_is(name, "meta") {
-                                        return Self::fail(K::EscapedKeyword, meta.span);
+                                let name = self.peek(DIV)?;
+                                if self.eval.module
+                                    && matches!(name.kind, TokenKind::Name { escaped: true, .. })
+                                {
+                                    let atom = self.intern(&name)?;
+                                    if self.atom_is(atom, "meta") {
+                                        return Self::fail(K::EscapedKeyword, name.span);
                                     }
                                 }
-                                if self.lexer.text(meta.span) != "meta" {
-                                    return Err(self.unexpected(&meta));
-                                }
+                                let phase = match self.lexer.text(name.span) {
+                                    "meta" if self.eval.module => {
+                                        self.bump();
+                                        self.mark_meta()?;
+                                        return self.done(Kind::ImportMeta, t.span.start);
+                                    }
+                                    "source" => ImportPhase::Source,
+                                    "defer" => ImportPhase::Defer,
+                                    _ => return Err(self.unexpected(&name)),
+                                };
                                 self.bump();
-                                self.mark_meta()?;
-                                return self.done(Kind::ImportMeta, t.span.start);
-                            }
+                                phase
+                            } else {
+                                ImportPhase::Evaluation
+                            };
+                            let next = self.peek(DIV)?;
                             if is_punct(&next, Punct::LParen) {
                                 if matches!(self.s.frames.last(), Some(Frame::SuffixPrimary { news_base })
                                     if self.s.news.len() > *news_base as usize)
@@ -2423,6 +2459,7 @@ impl Parser<'_, '_> {
                                 }
                                 self.bump();
                                 self.push_frame(Frame::ImportCall {
+                                    phase,
                                     start: t.span.start,
                                 })?;
                                 return Ok(Step::Start(Want::Assign { no_in: false }));

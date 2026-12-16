@@ -194,12 +194,14 @@ fn push_children(ast: &Ast, node: NodeId, stack: &mut BudgetVec<Item>) -> R<()> 
     let mut list = crate::ast::List::default();
     match kind(ast, node)? {
         Kind::Spread { argument: e, .. }
-        | Kind::ImportCall(e)
         | Kind::Await(e)
         | Kind::Expression(e)
         | Kind::Throw(e)
         | Kind::Paren(e)
         | Kind::Chain(e) => kids[0] = Some(e),
+        Kind::ImportCall {
+            argument, options, ..
+        } => kids = [Some(argument), options, None, None],
         Kind::Return(e) | Kind::Yield { value: e, .. } => kids[0] = e,
         Kind::If {
             test,

@@ -257,7 +257,9 @@ opcodes! {
     AsyncDelegateResult = [Reg, Reg],
     /// Operand and result, kind of the incoming completion.
     Await = [Reg, Reg],
-    Import = [Reg],
+    Import = [Reg,Reg],
+    ImportSource = [Reg,Reg],
+    ImportDefer = [Reg,Reg],
     Return = [Reg],
     Throw = [Reg],
     /// The exception a handler caught.

@@ -185,7 +185,19 @@ pub(crate) fn dump(p: &Parsed, id: NodeId) -> String {
         | Kind::Private(_)
         | Kind::Super => source(p, node.span).to_string(),
         Kind::ImportMeta => "import.meta".into(),
-        Kind::ImportCall(e) => format!("(import {})", dump(p, e)),
+        Kind::ImportCall {
+            phase,
+            argument,
+            options,
+        } => {
+            let name = match phase {
+                crate::ImportPhase::Evaluation => "import",
+                crate::ImportPhase::Source => "import.source",
+                crate::ImportPhase::Defer => "import.defer",
+            };
+            let opts = options.map_or(String::new(), |id| format!(" {}", dump(p, id)));
+            format!("({name} {}{opts})", dump(p, argument))
+        }
         Kind::This => "this".into(),
         Kind::Null => "null".into(),
         Kind::Boolean(b) => b.to_string(),
@@ -600,9 +612,21 @@ fn expr(p: &Parsed, id: NodeId, out: &mut String) {
             expr(p, argument, out);
         }
         Kind::ImportMeta => out.push_str("import.meta"),
-        Kind::ImportCall(e) => {
-            out.push_str("import(");
-            expr(p, e, out);
+        Kind::ImportCall {
+            phase,
+            argument,
+            options,
+        } => {
+            out.push_str(match phase {
+                crate::ImportPhase::Evaluation => "import(",
+                crate::ImportPhase::Source => "import.source(",
+                crate::ImportPhase::Defer => "import.defer(",
+            });
+            expr(p, argument, out);
+            if let Some(id) = options {
+                out.push(',');
+                expr(p, id, out);
+            }
             out.push(')');
         }
         Kind::This => out.push_str("this"),
@@ -975,7 +999,19 @@ pub(crate) fn same(a: &Parsed, x: NodeId, b: &Parsed, y: NodeId) -> bool {
                 delegate: e,
             },
         ) => d == e && opts(x, y),
-        (K::ImportCall(x), K::ImportCall(y)) | (K::Await(x), K::Await(y)) => same(a, x, b, y),
+        (
+            K::ImportCall {
+                phase: p,
+                argument: x,
+                options: s,
+            },
+            K::ImportCall {
+                phase: q,
+                argument: y,
+                options: t,
+            },
+        ) => p == q && same(a, x, b, y) && opts(s, t),
+        (K::Await(x), K::Await(y)) => same(a, x, b, y),
         (K::Return(x), K::Return(y)) => opts(x, y),
         (
             K::Try {

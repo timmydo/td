@@ -14,6 +14,16 @@ fn parse(src: &str) -> Result<Ast, ParseErrorKind> {
 }
 
 #[test]
+fn static_attributes_name_their_feature() {
+    let err = parse("import 'a' with {}").err().unwrap();
+    assert_eq!(
+        err,
+        ParseErrorKind::NotSupported(crate::Feature::ImportAttributes)
+    );
+    assert!(err.message().ends_with("not supported yet"));
+}
+
+#[test]
 fn static_linkage() {
     let src = r#"import "./effect";
         import main, {x as other, "z-z" as z, default as again} from "./lib";
