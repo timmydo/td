@@ -316,4 +316,35 @@
     define(URL,"parse",{enumerable:true});
     expose(URL);
     expose(URLSearchParams);
+    const address=native("documentURL");
+    if(address!==null) {
+        class Location {
+            constructor(){throw new Bad("Illegal constructor");}
+        }
+        define(Location.prototype,Symbol.toStringTag,{value:"Location",configurable:true});
+        const location=create(Location.prototype), u=parts(address);
+        const components={
+            href:address, origin:u.origin, protocol:u.protocol, host:u.host,
+            hostname:u.hostname, port:u.port, pathname:u.path,
+            search:u.query.length>1?u.query:"", hash:""
+        };
+        for(const name of ownKeys(components)) {
+            define(location,name,{enumerable:true,get(){
+                if(this!==location) throw new Bad("Illegal invocation");
+                return components[name];
+            }});
+        }
+        define(location,"toString",{enumerable:true,value:{
+            toString() {
+                if(this!==location) throw new Bad("Illegal invocation");
+                return address;
+            }
+        }.toString});
+        define(globalThis,"Location",{value:Location,writable:true,configurable:true});
+        const realm=globalThis;
+        define(realm,"location",{enumerable:true,get(){
+            if(this!==realm) throw new Bad("Illegal invocation");
+            return location;
+        }});
+    }
 })

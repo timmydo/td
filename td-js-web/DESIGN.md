@@ -214,6 +214,33 @@ from timer handles. The current scheduler drains microtasks after
 the batch and has no display refresh signal. Ordinary timer and
 event tasks can still publish independently between frames.
 
+## Document address and link base
+
+`Session::prepare_scripts` and `Session::prepare_module_graph` accept
+the host's final fetched URL as the document address. Supply td-url's
+canonical HTTP(S) origin, path and query, at most 2048 bytes. An
+invalid or noncanonical input, credentials or a fragment declines the
+session before script collection. The script budget owns the address.
+Without a supplied address the following bindings are absent.
+
+Classic scripts and modules see the same address on document.URL,
+document.documentURI and the read-only Location shared by window and
+document. Location exposes the string, origin, protocol, host,
+hostname, port, pathname, query and an empty hash. It cannot navigate,
+replace or reload. The document referrer is empty.
+
+Node.baseURI, including on the document and detached nodes, uses
+the current document tree. As for td-web links, take the first HTML
+base with href outside foreign subtrees, ignoring detached template
+contents. Both the original script queue and the live base getter use
+this selection rule. For baseURI, join the reference against the
+fetched address with td-url's Url::join. A missing or invalid
+reference, or either input or serialization over 2048 bytes,
+gives the document address.
+The walk charges the engine and checks host cancellation. The base
+does not change the fetched address, the fixed script queue, or any
+authority over storage, cookies and network requests.
+
 ## URLs and query parameters
 
 Each page has URL and URLSearchParams. Parsing grants no access to

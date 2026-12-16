@@ -7,6 +7,40 @@ use td_url::{Reference, Url, MAX_URL};
 
 const COMPONENT: usize = 64 << 10;
 
+// The final fetch address is host-supplied. Reject ambiguous spellings,
+// credentials and fragments before copying anything into the page.
+pub(super) fn document_address(value: &str) -> bool {
+    value.len() <= MAX_URL
+        && Url::parse(value)
+            .is_ok_and(|url| value.strip_prefix(url.origin()) == Some(url.path_and_query()))
+}
+
+// Match td-web's link base. A bad first base falls back to the document
+// URL without considering later elements.
+pub(super) fn base<'a>(
+    address: &'a str,
+    href: &str,
+    call: &mut Binding<'_>,
+    out: &'a mut BudgetString,
+) -> Result<Reply<'a>, BindingError> {
+    if href.len() > MAX_URL {
+        return Ok(Reply::Text(address));
+    }
+    call.charge((address.len() + href.len()) as u32);
+    let Ok(url) = Url::parse(address).and_then(|doc| Url::join(&doc, href)) else {
+        return Ok(Reply::Text(address));
+    };
+    // Normalization can add a slash before a query.
+    if url.origin().len() + url.path_and_query().len() > MAX_URL {
+        return Ok(Reply::Text(address));
+    }
+    out.clear();
+    out.try_push_str(url.origin()).map_err(Termination::from)?;
+    out.try_push_str(url.path_and_query())
+        .map_err(Termination::from)?;
+    Ok(Reply::Text(out))
+}
+
 pub(super) fn call<'a>(
     host: &mut dyn Host,
     call: &mut Binding<'_>,

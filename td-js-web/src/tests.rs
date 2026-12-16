@@ -1232,6 +1232,7 @@ fn character_data_and_element_names() {
     );
 }
 
+mod address;
 mod attributes;
 mod events;
 mod markup;

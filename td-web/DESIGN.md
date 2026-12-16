@@ -2012,6 +2012,13 @@ files, navigation, windows or clipboard. On a scripted
 page only embedded styles apply. Even after stopping script, the page
 requests no sheets, fonts or pictures.
 
+Scripts can read the final fetched address after redirects through
+document.URL, document.documentURI and the shared window and document
+location. The address includes the query and omits the fragment.
+The referrer is empty. Location is read-only and cannot navigate.
+Node.baseURI follows the live link base below. See td-js-web/DESIGN.md,
+"Document address and link base".
+
 Only an admitted HTTPS page gets `fetch`. Its references resolve
 against the final document URL, independently of the element base.
 Each GET stays on that scheme, host and port, uses public reach and

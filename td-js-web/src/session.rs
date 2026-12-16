@@ -29,6 +29,7 @@ pub struct Prepared {
     limits: ParseLimits,
     sources: BudgetVec<Source>,
     graph: Option<Graph>,
+    address: Option<BudgetString>,
     base: Option<NodeId>,
     cursor: usize,
     requested: Option<usize>,
@@ -208,6 +209,8 @@ impl Session {
     }
 
     /// Include inline non-async modules. Only classics may be external.
+    /// As with prepare_module_graph, scripts can read the supplied
+    /// canonical final fetch address.
     pub fn prepare_scripts(
         markup: &str,
         script: &Budget,
@@ -227,7 +230,9 @@ impl Session {
     }
 
     /// Include non-async modules. With external admission the host can
-    /// provide the graph through Prepared::gather_modules.
+    /// provide the graph through Prepared::gather_modules. Supply the
+    /// canonical final fetch URL, including the query and no fragment.
+    /// The document and its scripts can read this address.
     pub fn prepare_module_graph(
         markup: &str,
         script: &Budget,
@@ -276,6 +281,9 @@ impl Session {
         asynchronous: bool,
     ) -> Result<Option<Prepared>, Termination> {
         dom::check(host)?;
+        if url.is_some_and(|s| !super::url::document_address(s)) {
+            return Ok(None);
+        }
         let mut graph = None;
         let limits = ParseLimits::default();
         let (parsed, _) =
@@ -288,7 +296,7 @@ impl Session {
             Err(_) => return Ok(None),
         };
         let mut sources = BudgetVec::new(script)?;
-        let mut base = None;
+        let mut has_base = false;
         let mut has_external = false;
         for (id, node) in dom::descendants(&doc, doc.root()) {
             dom::check(host)?;
@@ -301,9 +309,7 @@ impl Session {
             {
                 return Ok(None);
             }
-            if base.is_none() && e.name.as_str() == "base" && e.attribute("href").is_some() {
-                base = Some(id);
-            }
+            has_base |= e.name.as_str() == "base";
             let Some(candidate) = classify(e) else {
                 continue;
             };
@@ -380,11 +386,17 @@ impl Session {
                 )?);
             }
         }
+        let base = if has_base {
+            dom::page_base(&doc, host, |_| {})?.map(|(id, _)| id)
+        } else {
+            None
+        };
         Ok(Some(Prepared {
             doc,
             limits,
             sources,
             graph,
+            address: url.map(|s| BudgetString::copy(script, s)).transpose()?,
             base,
             cursor: 0,
             requested: None,
@@ -409,11 +421,23 @@ impl Session {
             doc,
             limits,
             sources,
+            address,
             document_cookie,
             ..
         } = page;
         let mut session = Session {
-            page: Page::new_inner(doc, limits, options, host, storage, fetch, document_cookie)?,
+            page: Page::new_inner(
+                doc,
+                limits,
+                options,
+                host,
+                super::Grants {
+                    storage,
+                    fetch,
+                    document_cookie,
+                    address,
+                },
+            )?,
             graph: None,
             importing: None,
             exceptions: 0,

@@ -31,6 +31,7 @@ pub(super) struct Dom {
     pub pending_scripts: BudgetVec<NodeId>,
     pub dynamic_import: bool,
     pub document_cookie: bool,
+    pub address: Option<BudgetString>,
     pub fetch: Option<super::fetch::Queue>,
 }
 
@@ -162,6 +163,7 @@ impl Dom {
             dynamic_import: false,
             fetch: None,
             document_cookie: false,
+            address: None,
         })
     }
 
@@ -376,23 +378,63 @@ pub(super) fn descendants(
     doc: &Document,
     root: NodeId,
 ) -> impl Iterator<Item = (NodeId, &td_html::document::Node)> {
+    walk(doc, root, false)
+}
+
+// td-page ignores even HTML descendants of a foreign subtree when it
+// picks the page base. DOM operations still see those nodes.
+fn walk(
+    doc: &Document,
+    root: NodeId,
+    html_only: bool,
+) -> impl Iterator<Item = (NodeId, &td_html::document::Node)> {
     let mut next = doc.node(root).and_then(|n| n.first_child());
     core::iter::from_fn(move || {
         let id = next?;
         let node = doc.node(id)?;
-        next = node.first_child().or_else(|| {
-            let mut at = id;
-            while at != root {
-                let n = doc.node(at)?;
-                if let Some(s) = n.next_sibling() {
-                    return Some(s);
+        next = node
+            .first_child()
+            .filter(|_| {
+                !html_only
+                    || node
+                        .element()
+                        .is_none_or(|e| e.namespace == Namespace::Html)
+            })
+            .or_else(|| {
+                let mut at = id;
+                while at != root {
+                    let n = doc.node(at)?;
+                    if let Some(s) = n.next_sibling() {
+                        return Some(s);
+                    }
+                    at = n.parent()?;
                 }
-                at = n.parent()?;
-            }
-            None
-        });
+                None
+            });
         Some((id, node))
     })
+}
+
+pub(super) fn page_base<'d>(
+    doc: &'d Document,
+    host: &mut dyn Host,
+    mut charge: impl FnMut(u32),
+) -> Result<Option<(NodeId, &'d str)>, Termination> {
+    for (id, node) in walk(doc, doc.root(), true) {
+        charge(1);
+        check(host)?;
+        let Some(e) = node
+            .element()
+            .filter(|e| e.namespace == Namespace::Html && e.name.as_str() == "base")
+        else {
+            continue;
+        };
+        charge(e.attributes.len() as u32);
+        if let Some(href) = e.attribute("href") {
+            return Ok(Some((id, href)));
+        }
+    }
+    Ok(None)
 }
 
 impl Host for Environment<'_> {
@@ -434,6 +476,19 @@ impl Host for Environment<'_> {
         let is = |name: &[u8]| op.same(StrView::Latin1(name));
         if is(b"sweep") {
             return dom.sweep_call(self.host, call);
+        }
+        if is(b"documentURL") {
+            return Ok(dom.address.as_deref().map_or(Reply::Null, Reply::Text));
+        }
+        if is(b"baseURI") {
+            let Some(address) = dom.address.as_deref() else {
+                return Ok(Reply::Null);
+            };
+            if let Some((_, href)) = page_base(dom.tree.document(), self.host, |n| call.charge(n))?
+            {
+                return super::url::base(address, href, call, &mut dom.scratch);
+            }
+            return Ok(Reply::Text(address));
         }
         if is(b"url") {
             return super::url::call(self.host, call, &mut dom.scratch);

@@ -22,6 +22,14 @@ use td_html::document::{mutable::MutationError, Document, NodeId};
 use td_html::html5::ParseLimits;
 use td_js::{Argument, Callback, Engine, EngineOptions, Fault, Host, Outcome, Termination};
 
+#[derive(Default)]
+struct Grants<'a> {
+    storage: bool,
+    fetch: Option<&'a Budget>,
+    document_cookie: bool,
+    address: Option<td_alloc::BudgetString>,
+}
+
 pub struct Page {
     engine: Engine,
     dispatch: Callback,
@@ -73,7 +81,7 @@ impl Page {
         options: EngineOptions,
         host: &mut dyn Host,
     ) -> Result<Self, Termination> {
-        Self::new_inner(doc, limits, options, host, false, None, false)
+        Self::new_inner(doc, limits, options, host, Grants::default())
     }
 
     fn new_inner(
@@ -81,23 +89,22 @@ impl Page {
         limits: ParseLimits,
         options: EngineOptions,
         host: &mut dyn Host,
-        storage: bool,
-        fetch: Option<&Budget>,
-        document_cookie: bool,
+        grants: Grants<'_>,
     ) -> Result<Self, Termination> {
         dom::check(host)?;
         let mut engine = Engine::new(doc.budget(), options)?;
         let mut dom = Dom::new(doc, limits)?;
-        dom.document_cookie = document_cookie;
+        dom.document_cookie = grants.document_cookie;
+        dom.address = grants.address;
         let mut env = Environment {
             dom: &mut dom,
             host,
         };
         // Only the fixed setup programs receive the native binding.
-        if storage {
+        if grants.storage {
             install(&mut engine, &mut env, include_bytes!("storage.js"))?;
         }
-        let reply = if let Some(budget) = fetch {
+        let reply = if let Some(budget) = grants.fetch {
             env.dom.fetch = Some(fetch::Queue::new(budget)?);
             install(&mut engine, &mut env, include_bytes!("fetch.js"))?;
             Some(engine.retain_callback()?.ok_or(Fault::Corrupt)?)

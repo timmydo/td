@@ -952,6 +952,24 @@
     register(document,root,Document);
     register(window,null,EventTarget);
     apply(put,wrappers,[root,document]);
+    const address=native("documentURL");
+    if(address!==null) {
+        const location=window.location;
+        define(document,"location",{enumerable:true,get(){
+            state(this,Document);
+            return location;
+        }});
+        for(const name of ["URL","documentURI","referrer"]) {
+            define(Document.prototype,name,{enumerable:true,configurable:true,get(){
+                state(this,Document);
+                return name==="referrer"?"":address;
+            }});
+        }
+        define(Node.prototype,"baseURI",{enumerable:true,configurable:true,get(){
+            nodeId(this);
+            return native("baseURI");
+        }});
+    }
     window.window=window;
     window.document=document;
     Object.setPrototypeOf(window,EventTarget.prototype);
