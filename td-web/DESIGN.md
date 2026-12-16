@@ -825,9 +825,10 @@ the jail is the account's own (§3). `profile.rs` holds it:
   td-web that finds the profile held, or has no absolute data
   directory, runs on keeping nothing between runs, and its status row
   says so once at startup (`nothing is kept between runs: ...`).
-- **Versioned.** A `meta` table holds `version`, `1`. A new store is
-  stamped with it. A store of another version, or one holding tables
-  but no version, is not used and is otherwise left as it is (td-kv
+- **Versioned.** A `meta` table holds `version`, `2`. A new store is
+  stamped with it. Version 1 is upgraded at startup under "Cookies",
+  "Kept between runs". A store of any other version, or one holding
+  tables but no version, is not used and is left as it is (td-kv
   opening it cuts a torn tail, as it does any): a later format migrates
   its own predecessor, and an earlier td-web never writes over a later
   one's entries.
@@ -946,9 +947,9 @@ or `None`, another or none read as `Lax`, `None` kept only `Secure`,
 as browsers keep it; and the `__Secure-` and `__Host-` prefixes in any
 case, a nameless value taking neither, and `__Host-` asking `Path=/`
 written and no `Domain`, an empty one neither, which is stricter than
-6265bis. `HttpOnly` hides a cookie from script: with no script
-running no API but HTTP's shows a cookie, and once script runs
-`document.cookie` shows the page's site's cookies as a same-site
+6265bis. The jar keeps `HttpOnly` on session and persistent cookies.
+Only HTTP has access to the jar. A future `document.cookie` API
+will show the page's site's cookies as a same-site
 request carries them, but the `HttpOnly` ones, and a cookie it writes
 is read by this parser and kept under these caps, as a `set-cookie`
 line of the page's site is, but by 6265bis's non-HTTP path, never
@@ -1022,11 +1023,13 @@ and keeping nothing more for the session, its state not to be trusted.
 persistent cookies, one row each: its key the domain's and the path's
 lengths in two bytes each, the domain, the path and the name; its value
 when it expires and its creation in eight bytes each, a byte of flags
-(`Secure`, then `SameSite` in two bits) and the value's text. To come
-before any script runs: the jar keeps `HttpOnly`, and the flags byte
-a bit for it, in a profile version of its own that migrates this one
-taking every row it holds as `HttpOnly`, since this format did not
-record it, so no cookie a site meant for HTTP alone reaches script
+(`Secure`, then `SameSite` in two bits, then one for a cookie without
+`HttpOnly`) and the value's text. That bit is clear in every
+valid version 1 row. Upgrading the profile therefore protects all
+those cookies as `HttpOnly`, including those set without that
+attribute, until the site replaces them. A version 1 row with a
+missing flags byte or reserved bits is removed in the same commit as
+the version change, after the profile passes its size checks
 (td-js/DESIGN.md, "Cookies"). While the jar keeps an answer's
 `set-cookie` lines it tells the profile of each
 cookie it keeps and each it removes, expired, evicted or expired by its

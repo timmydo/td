@@ -20,7 +20,7 @@ pub const FILE: &str = "td-web/profile.tdkv";
 /// any set aside before.
 pub const SET_ASIDE: &str = "td-web/profile.tdkv.damaged";
 /// The format the profile's tables are written in.
-pub const VERSION: &[u8] = b"1";
+pub const VERSION: &[u8] = b"2";
 /// The table the version is kept in, under `VERSION_KEY`.
 const META: &str = "meta";
 const VERSION_KEY: &[u8] = b"version";
@@ -264,35 +264,45 @@ fn kv_unkept(error: KvError) -> Unkept {
 }
 
 impl Profile {
-    /// Stamps a new store with `VERSION`; refuses one of another version,
-    /// or one holding tables but no version, or past `BUDGET`.
+    /// Stamp a new profile or upgrade version 1 before using its rows.
     fn admit(&self) -> Result<(), Unkept> {
         let read = self.store.read();
-        match read.table(META).and_then(|meta| meta.get(VERSION_KEY)) {
-            Some(version) if version == VERSION => {}
+        let version = read.table(META).and_then(|meta| meta.get(VERSION_KEY));
+        match version {
+            Some(VERSION | b"1") => {}
             Some(_) => return Err(Unkept::Version),
             None if read.tables().next().is_some() => return Err(Unkept::Version),
-            None => {
-                let mut write = self.store.write();
-                write.insert(META, VERSION_KEY, VERSION);
-                write.commit().map_err(|_| Unkept::Io)?;
-            }
+            None => {}
         }
-        let (rows, bytes) = self.usage();
+        let (rows, bytes) = Self::usage(&read);
         if rows > MAX_ROWS || bytes > BUDGET {
             return Err(Unkept::TooLarge);
+        }
+        if version != Some(VERSION) {
+            let mut write = self.store.write();
+            // Old rows encode HttpOnly by default. Discard malformed
+            // flags before the new reader can interpret a reserved bit.
+            if let Some(table) = read.table(COOKIES.name) {
+                for (key, value) in table.iter() {
+                    if !crate::cookies::legacy_flags(value) {
+                        write.remove(COOKIES.name, key);
+                    }
+                }
+            }
+            drop(read);
+            write.insert(META, VERSION_KEY, VERSION);
+            write.commit().map_err(|_| Unkept::Io)?;
         }
         Ok(())
     }
 
     /// The bytes its entries hold, as `BUDGET` counts them.
     pub fn bytes(&self) -> usize {
-        self.usage().1
+        Self::usage(&self.store.read()).1
     }
 
     /// Its entries and their bytes.
-    fn usage(&self) -> (usize, usize) {
-        let read = self.store.read();
+    fn usage(read: &ReadTxn) -> (usize, usize) {
         let (mut rows, mut bytes) = (0usize, 0usize);
         for name in read.tables() {
             let Some(table) = read.table(name) else {
@@ -686,6 +696,42 @@ mod tests {
         assert!(open_in(&dir).is_ok());
     }
 
+    #[test]
+    fn version_one_protects_old_rows_and_rejects_reserved_flags() {
+        let dir = TempDir::new("td-web-profile").unwrap();
+        let (file, _) = paths(&dir);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        {
+            let store = Store::open(&file).unwrap();
+            let mut write = store.write();
+            write.insert(META, VERSION_KEY, b"1");
+            write.insert(BOOKMARKS.name, b"k", b"v");
+            write.insert(COOKIES.name, b"ok", &[0; 17]);
+            let mut malformed = [0; 17];
+            malformed[16] = 8;
+            write.insert(COOKIES.name, b"bad", &malformed);
+            malformed[16] = 128;
+            write.insert(COOKIES.name, b"high", &malformed);
+            write.insert(COOKIES.name, b"short", &malformed[..16]);
+            write.commit().unwrap();
+        }
+        let opened = open_in(&dir).unwrap();
+        let read = opened.profile.store.read();
+        assert_eq!(
+            read.table(META).unwrap().get(VERSION_KEY),
+            Some(b"2".as_slice())
+        );
+        assert_eq!(
+            read.table(BOOKMARKS.name).unwrap().get(b"k"),
+            Some(b"v".as_slice())
+        );
+        let rows = read.table(COOKIES.name).unwrap();
+        assert_eq!(rows.get(b"ok"), Some([0; 17].as_slice()));
+        assert!(rows.get(b"bad").is_none());
+        assert!(rows.get(b"high").is_none());
+        assert!(rows.get(b"short").is_none());
+    }
+
     /// A store of another version, or one with tables and no version, is
     /// not used, and left as it was.
     #[test]
@@ -696,7 +742,7 @@ mod tests {
         {
             let store = Store::open(&file).unwrap();
             let mut write = store.write();
-            write.insert(META, VERSION_KEY, b"2");
+            write.insert(META, VERSION_KEY, b"3");
             write.commit().unwrap();
         }
         let before = std::fs::read(&file).unwrap();
@@ -732,11 +778,13 @@ mod tests {
         {
             let store = Store::open(&file).unwrap();
             let mut write = store.write();
-            write.insert(META, VERSION_KEY, VERSION);
+            write.insert(META, VERSION_KEY, b"1");
             write.insert("history", b"k", &vec![0u8; BUDGET]);
             write.commit().unwrap();
         }
+        let before = std::fs::read(&file).unwrap();
         assert!(matches!(open_in(&dir), Err(Unkept::TooLarge)));
+        assert_eq!(std::fs::read(&file).unwrap(), before);
         std::fs::remove_file(&file).unwrap();
         let rows = |count: usize| {
             let store = Store::open(&file).unwrap();

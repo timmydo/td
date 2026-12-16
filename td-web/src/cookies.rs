@@ -1,11 +1,8 @@
 //! The cookie jar (DESIGN.md §6, "Cookies"): RFC 6265bis's `set-cookie`
 //! algorithm (§5.6, §5.7) and the `cookie` header it builds (§5.8.3),
-//! held in memory for the session within the caller's `Budget`. Two
-//! departures, both toward sending less: a `Domain` attribute is clamped
-//! to the host that set it, which keeps the cookie host-only, as td has
-//! no public suffix list to tell a site from a suffix; and `HttpOnly` is
-//! read and kept nowhere, td-web having no API but HTTP's to show a
-//! cookie to.
+//! held in memory for the session within the caller's `Budget`. A
+//! `Domain` attribute is clamped to the host that set it because td
+//! has no public suffix list. HTTP is the only cookie API.
 
 use core::cmp::Ordering;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::SeqCst};
@@ -103,6 +100,7 @@ struct Cookie {
     /// When it expires, in seconds since the epoch; none for the session.
     expires: Option<u64>,
     secure: bool,
+    http_only: bool,
     same_site: SameSite,
     /// The jar's clock when it was first kept, and when last sent or set.
     created: u64,
@@ -163,6 +161,7 @@ struct Parsed<'a> {
     path: &'a str,
     expires: Option<u64>,
     secure: bool,
+    http_only: bool,
     same_site: SameSite,
 }
 
@@ -264,6 +263,7 @@ impl Jar {
             domain,
             expires: cookie.expires,
             secure: cookie.secure,
+            http_only: cookie.http_only,
             same_site: cookie.same_site,
             created,
             accessed: self.clock,
@@ -456,6 +456,7 @@ impl Jar {
             domain,
             expires: Some(row.expires),
             secure: row.secure,
+            http_only: row.http_only,
             same_site: row.same_site,
             created: row.created,
             accessed: row.created,
@@ -491,7 +492,8 @@ enum Note<'c> {
 /// A cookie as the profile keeps it: its key, the length of its domain
 /// and of its path, each as two bytes, its domain, its path and its name;
 /// its value, when it expires and its creation, each eight bytes, a byte
-/// of flags (`Secure`, then `SameSite` in two bits) and its value's text.
+/// of flags (`Secure`, `SameSite` in two bits and non-`HttpOnly`) and
+/// its value's text.
 struct Row<'a> {
     domain: &'a str,
     path: &'a str,
@@ -500,7 +502,16 @@ struct Row<'a> {
     expires: u64,
     created: u64,
     secure: bool,
+    http_only: bool,
     same_site: SameSite,
+}
+
+// An unset bit protects the cookie. Every valid version 1 row has
+// this bit clear. Only a new HTTP header can grant visibility.
+const NON_HTTP_ONLY: u8 = 1 << 3;
+
+pub(super) fn legacy_flags(value: &[u8]) -> bool {
+    value.get(16).is_some_and(|flags| *flags < NON_HTTP_ONLY)
 }
 
 /// The most bytes of a row's key and value.
@@ -537,7 +548,8 @@ fn row_value<'o>(cookie: &Cookie, out: &'o mut [u8; VALUE_MOST]) -> Option<&'o [
         SameSite::None => 2,
         SameSite::Default => 3,
     };
-    let flags = u8::from(cookie.secure) | same_site << 1;
+    let flags =
+        u8::from(cookie.secure) | same_site << 1 | if cookie.http_only { 0 } else { NON_HTTP_ONLY };
     let mut at = 0;
     put_bytes(out, &mut at, &expires.to_be_bytes())?;
     put_bytes(out, &mut at, &cookie.created.to_be_bytes())?;
@@ -571,7 +583,7 @@ fn read_row<'a>(key: &'a [u8], value: &'a [u8]) -> Option<Row<'a>> {
     let name = core::str::from_utf8(key.get(at..)?).ok()?;
     let expires = u64::from_be_bytes(<[u8; 8]>::try_from(value.get(..8)?).ok()?);
     let flags = *value.get(16)?;
-    let same_site = match flags >> 1 {
+    let same_site = match (flags & !NON_HTTP_ONLY) >> 1 {
         0 => SameSite::Strict,
         1 => SameSite::Lax,
         2 => SameSite::None,
@@ -586,6 +598,7 @@ fn read_row<'a>(key: &'a [u8], value: &'a [u8]) -> Option<Row<'a>> {
         expires,
         created: row_created(value),
         secure: flags & 1 == 1,
+        http_only: flags & NON_HTTP_ONLY == 0,
         same_site,
     })
 }
@@ -968,6 +981,7 @@ fn parse<'a>(url: &'a Url, line: &'a str, now: u64) -> Option<Parsed<'a>> {
     let mut domain_named = false;
     let mut path = None;
     let mut secure = false;
+    let mut http_only = false;
     let mut same_site = SameSite::Default;
     for attribute in attributes.split(';') {
         let (key, text) = attribute.split_once('=').unwrap_or((attribute, ""));
@@ -993,6 +1007,8 @@ fn parse<'a>(url: &'a Url, line: &'a str, now: u64) -> Option<Parsed<'a>> {
             path = Some(text);
         } else if key.eq_ignore_ascii_case("secure") {
             secure = true;
+        } else if key.eq_ignore_ascii_case("httponly") {
+            http_only = true;
         } else if key.eq_ignore_ascii_case("samesite") {
             same_site = if text.eq_ignore_ascii_case("strict") {
                 SameSite::Strict
@@ -1058,6 +1074,7 @@ fn parse<'a>(url: &'a Url, line: &'a str, now: u64) -> Option<Parsed<'a>> {
         path,
         expires,
         secure,
+        http_only,
         same_site,
     })
 }
@@ -2179,6 +2196,96 @@ mod tests {
             all.push(format!("{}={}", row.name, row.value));
         });
         all
+    }
+
+    #[test]
+    fn http_only_survives_reload_until_the_server_replaces_it() {
+        let dir = td_fs::TempDir::new("td-web-cookies").unwrap();
+        let home = "https://example.org/";
+        let protected = |cookies: &Cookies, name: &str| {
+            cookies
+                .jar
+                .lock()
+                .unwrap()
+                .cookies
+                .iter()
+                .find(|c| c.name() == name)
+                .unwrap()
+                .http_only
+        };
+        {
+            let (cookies, _, _) = restored(&dir);
+            cookies.keep(
+                &url(home),
+                &lines(&[
+                    "a=1; Max-Age=3600; Secure; HttpOnly; SameSite=None",
+                    "b=2; Max-Age=3600; SameSite=Strict",
+                    "c=3; hTtPoNlY=ignored",
+                ]),
+            );
+            assert!(protected(&cookies, "a"));
+            assert!(!protected(&cookies, "b"));
+            assert!(protected(&cookies, "c"));
+            assert_eq!(sent_by(&cookies, home, Context::SameSite), "a=1; b=2; c=3");
+        }
+        {
+            let (cookies, _, count) = restored(&dir);
+            assert_eq!(count, 2);
+            assert!(protected(&cookies, "a"));
+            assert!(!protected(&cookies, "b"));
+            cookies.keep(
+                &url(home),
+                &lines(&["a=4; Max-Age=3600", "b=5; Max-Age=3600; HttpOnly"]),
+            );
+        }
+        let (cookies, _, count) = restored(&dir);
+        assert_eq!(count, 2);
+        assert!(!protected(&cookies, "a"));
+        assert!(protected(&cookies, "b"));
+        assert_eq!(sent_by(&cookies, home, Context::SameSite), "a=4; b=5");
+    }
+
+    #[test]
+    fn legacy_cookies_restore_as_http_only() {
+        let key = b"\0\x0bexample.org\0\x01/a";
+        let mut value = [0; 18];
+        value[..8].copy_from_slice(&(now() + 3600).to_be_bytes());
+        value[17] = b'1';
+        for flags in 0..8 {
+            value[16] = flags;
+            assert!(legacy_flags(&value));
+            let row = read_row(key, &value).unwrap();
+            let mut jar = jar();
+            assert!(jar.restore(&row, now()));
+            assert!(jar.cookies[0].http_only);
+            let (secure, same_site) = (row.secure, row.same_site);
+            value[16] |= NON_HTTP_ONLY;
+            let ordinary = read_row(key, &value).unwrap();
+            assert!(!ordinary.http_only);
+            assert_eq!((ordinary.secure, ordinary.same_site), (secure, same_site));
+        }
+        assert!(!legacy_flags(&value[..16]));
+        for flags in 8..=255 {
+            value[16] = flags;
+            assert!(!legacy_flags(&value));
+            assert_eq!(read_row(key, &value).is_some(), flags < 16);
+        }
+        let dir = td_fs::TempDir::new("td-web-cookies").unwrap();
+        std::fs::create_dir_all(dir.path().join("td-web")).unwrap();
+        {
+            let store = td_kv::Store::open(dir.path().join("td-web/profile.tdkv")).unwrap();
+            let mut write = store.write();
+            write.insert("meta", b"version", b"1");
+            value[16] = 0;
+            write.insert("cookies", key, &value);
+            value[16] = NON_HTTP_ONLY;
+            write.insert("cookies", b"\0\x0bexample.org\0\x01/b", &value);
+            write.commit().unwrap();
+        }
+        let (cookies, profile, kept) = restored(&dir);
+        assert_eq!(kept, 1);
+        assert_eq!(rows(&profile), ["a=1"]);
+        assert!(cookies.jar.lock().unwrap().cookies[0].http_only);
     }
 
     /// A cookie with an expiry outlives the run, its attributes and its
