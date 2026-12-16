@@ -2937,6 +2937,8 @@ lends it a `FrameText` during `paint_described` only when the compositor
 offers td_visible_text_v1 and the key list is closed. An application
 using the client directly may call `present_described`. A successful
 paint can provide up to 4096 bytes of UTF-8 for the new surface buffer.
+The no_std registry binds the optional interface once on demand. A
+withdrawn binding stays disabled even if the server reuses its name.
 The client sends the description immediately before wl_surface.commit.
 A failed or deferred paint publishes nothing. The compositor keeps this
 text alongside the buffer even outside a question session. Reuse the

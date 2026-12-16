@@ -112,7 +112,6 @@ pub type DescribedPaint<'a> =
 pub struct Client<T: Tag> {
     connection: Connection,
     protocol: Protocol<T, Buffer>,
-    visible_text: Option<(u32, u32)>,
     frame_text: FrameText,
     temporary: PathBuf,
     pool_diagnostics: td_alloc::Alloc,
@@ -298,7 +297,6 @@ impl<T: Tag> Client<T> {
         Ok(Self {
             connection: Connection::new(stream)?,
             protocol: Protocol::new_in(&EVENT_STORAGE)?,
-            visible_text: None,
             frame_text: FrameText::default(),
             pool_diagnostics,
             frame_retry: PoolRetry::default(),
@@ -824,24 +822,12 @@ impl<T: Tag> Client<T> {
         tag: Option<T>,
         paint: &mut DescribedPaint<'_>,
     ) -> Result<bool> {
-        const NAME: &str = "td_visible_text_v1";
-        let mut enabled = None;
-        if let (Some(tag), Some((global, _))) = (tag, self.find_global(NAME, 1)) {
-            if self.visible_text.is_none() {
-                let object = self.allocate(tag)?;
-                Stream(&mut self.connection).request(Request::Bind {
-                    global,
-                    name: NAME,
-                    version: 1,
-                    id: object,
-                })?;
-                self.visible_text = Some((global, object));
-            }
-            enabled = self
-                .visible_text
-                .filter(|(bound, _)| *bound == global)
-                .map(|(_, object)| object);
-        }
+        let enabled = self.protocol.globals.description_in(
+            &EVENT_STORAGE,
+            &mut self.protocol.objects,
+            tag,
+            |request| Stream(&mut self.connection).request(request),
+        )?;
         self.present_frame(width, height, (width, height), enabled, paint)
     }
 
@@ -1463,7 +1449,7 @@ mod tests {
                     Ok(Changed::All)
                 })
                 .unwrap());
-            let id = client.visible_text.map(|(_, object)| object);
+
             if offered {
                 let mut body = Builder::new();
                 body.u32(13);
@@ -1495,6 +1481,18 @@ mod tests {
             }
             let commit = requests.last().unwrap();
             assert_eq!((commit.object, commit.opcode), (SURFACE, 6));
+            let id = requests
+                .iter()
+                .find(|r| r.object == REGISTRY && r.opcode == 0)
+                .map(|r| {
+                    let mut args = crate::wire::Cursor::new(&r.payload);
+                    assert_eq!(args.u32().unwrap(), 13);
+                    assert_eq!(args.string_ref().unwrap(), "td_visible_text_v1");
+                    assert_eq!(args.u32().unwrap(), 1);
+                    let id = args.u32().unwrap();
+                    args.finish().unwrap();
+                    id
+                });
             assert_eq!(id.is_some(), offered);
             if let Some(id) = id {
                 assert_eq!(

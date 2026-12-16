@@ -764,9 +764,21 @@ impl Request<'_> {
     }
 }
 
+#[derive(Debug, Default)]
+enum Description {
+    #[default]
+    Unbound,
+    Bound {
+        global: u32,
+        object: u32,
+    },
+    Withdrawn,
+}
+
 /// A registry is ordered by numeric name, even for out-of-order announcements.
 #[derive(Debug, Default)]
 pub struct Globals {
+    visible_text: Description,
     entries: Vec<(u32, String, u32)>,
     required: Vec<u32>,
     wants_primary: bool,
@@ -813,6 +825,41 @@ impl Globals {
             .map_err(|_| String::new())?;
         self.entries.sort_unstable_by_key(|entry| entry.0);
         Ok(())
+    }
+
+    /// Optional, one binding per client. Never send descriptions to an
+    /// object bound for a different global, even after a replacement.
+    pub fn description_in<T: Tag>(
+        &mut self,
+        admission: &dyn td_alloc::Reservations,
+        objects: &mut Objects<T>,
+        tag: Option<T>,
+        bind: impl FnOnce(Request<'static>) -> Result<(), String>,
+    ) -> Result<Option<u32>, String> {
+        const NAME: &str = "td_visible_text_v1";
+        let (Some(tag), Some((global, _))) = (tag, self.find(NAME, 1)) else {
+            return Ok(None);
+        };
+        match self.visible_text {
+            Description::Withdrawn => return Ok(None),
+            Description::Bound {
+                global: bound,
+                object,
+            } => return Ok((bound == global).then_some(object)),
+            Description::Unbound => {}
+        }
+
+        let id = objects
+            .allocate(Kind::App(tag))
+            .map_err(|why| td_alloc::string_in(admission, why).unwrap_or_default())?;
+        bind(Request::Bind {
+            global,
+            name: NAME,
+            version: 1,
+            id,
+        })?;
+        self.visible_text = Description::Bound { global, object: id };
+        Ok(Some(id))
     }
 
     /// Prefer wl_compositor v6 only when scale events were requested.
@@ -985,6 +1032,9 @@ impl Globals {
     }
 
     pub fn remove(&mut self, id: u32) {
+        if matches!(self.visible_text,Description::Bound{global,..} if global==id) {
+            self.visible_text = Description::Withdrawn;
+        }
         self.required.retain(|global| *global != id);
         self.entries.retain(|(key, _, _)| *key != id);
     }
@@ -2466,6 +2516,62 @@ mod tests {
         assert!(Request::Words(8, 6, &vec![1; 16384])
             .encode_in(&storage)
             .is_err());
+    }
+
+    #[test]
+    fn descriptions_follow_the_bound_optional_global() {
+        let storage = Alloc::UNLIMITED;
+        let mut globals = Globals::default();
+        let mut objects = Objects::default();
+        let mut sent = Vec::new();
+        let mut try_bind = |globals: &mut Globals, tag| {
+            globals.description_in(&storage, &mut objects, tag, |request| {
+                sent.push(request);
+                Ok(())
+            })
+        };
+        assert_eq!(try_bind(&mut globals, Some(false)), Ok(None));
+        globals
+            .announce_in(&storage, &global(14, "td_visible_text_v1", 2))
+            .unwrap();
+        assert_eq!(try_bind(&mut globals, None), Ok(None));
+        let id = try_bind(&mut globals, Some(false)).unwrap().unwrap();
+        assert_eq!(try_bind(&mut globals, Some(false)), Ok(Some(id)));
+        assert_eq!(try_bind(&mut globals, None), Ok(None));
+        assert!(!globals.withdrawn(14));
+        assert_eq!(try_bind(&mut globals, Some(false)), Ok(None));
+        globals
+            .announce_in(&storage, &global(25, "td_visible_text_v1", 1))
+            .unwrap();
+        assert_eq!(try_bind(&mut globals, Some(false)), Ok(None));
+        globals
+            .announce_in(&storage, &global(14, "td_visible_text_v1", 1))
+            .unwrap();
+        assert_eq!(try_bind(&mut globals, Some(false)), Ok(None));
+        assert_eq!(
+            sent,
+            [Request::Bind {
+                global: 14,
+                name: "td_visible_text_v1",
+                version: 1,
+                id
+            }]
+        );
+        assert_eq!(objects.get(id), Some(Kind::App(false)));
+    }
+
+    #[test]
+    fn failed_description_bind_never_enables_the_object() {
+        let storage = Alloc::UNLIMITED;
+        let mut globals = Globals::default();
+        globals
+            .announce_in(&storage, &global(14, "td_visible_text_v1", 1))
+            .unwrap();
+        let result = globals.description_in(&storage, &mut Objects::default(), Some(false), |_| {
+            Err("disconnected".into())
+        });
+        assert_eq!(result, Err("disconnected".into()));
+        assert!(matches!(globals.visible_text, Description::Unbound));
     }
 
     #[test]
