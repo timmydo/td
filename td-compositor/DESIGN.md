@@ -5477,7 +5477,7 @@ The `syscall5` body carries:
   unknown driver's ioctl could not promise;
 - ioctl(2), for the two pinned `EVIOCGABS` requests that read an absolute
   pointer's declared axis range and resolution, EVIOCSCLOCKID fixed to
-  CLOCK_MONOTONIC, the twenty-three DRM requests below, and
+  CLOCK_MONOTONIC, the twenty-five DRM requests below, and
   `DMA_BUF_IOCTL_EXPORT_SYNC_FILE`, which the server issues on a client's
   dmabuf for the commit fence waiter and pre-submission recheck;
 - poll(2), from `fence.rs` alone — the waiter's wait over held sync
@@ -5487,7 +5487,7 @@ The `syscall5` body carries:
 - munmap(2), for an owned dumb-buffer mapping. The six-argument body carries
   only mmap(2), pinned to that buffer's shared read/write mapping.
 
-The DRM twenty-three are reached only from `drm.rs`.
+The DRM twenty-five are reached only from `drm.rs`.
 
 - **Four read the card**: `DRM_IOCTL_VERSION`, `MODE_GETRESOURCES`,
   `MODE_GETCONNECTOR` and `MODE_GETENCODER`.
@@ -5498,7 +5498,7 @@ The DRM twenty-three are reached only from `drm.rs`.
   `DROP_MASTER`, `MODE_GETCRTC`, which saves the CRTC and reads a modeset
   back, and `MODE_ADDFB2` and `MODE_RMFB`.
 - **Three commit**: `MODE_ATOMIC` makes a modeset, queues a frame or a
-  cursor change, turns the CRTC off or tests cursor and overlay images,
+  cursor change, turns the CRTC off or tests primary, cursor and overlay images,
   with flags chosen by `AtomicMode`. `MODE_CREATEPROPBLOB` and
   `MODE_DESTROYPROPBLOB` hold the mode a CRTC's `MODE_ID` names.
 - **Six read planes and properties**: `SET_CLIENT_CAP` (atomic, and a
@@ -5512,6 +5512,9 @@ The DRM twenty-three are reached only from `drm.rs`.
 - **One monitors resets** on amdgpu only. `DRM_IOCTL_AMDGPU_CTX`
   allocates an idle context on the card and queries it through that
   quiet loop. The context ends with the open file description.
+- **Two manage private compute outputs** in the amdgpu diagnostic.
+  `AMDGPU_GEM_CREATE` and `GEM_CLOSE` use `ioctl_checked` directly
+  without retry.
 
 The confinement test names `MODE_SETPLANE`, and the legacy `MODE_SETCRTC`,
 `MODE_PAGE_FLIP`, `MODE_CURSOR` and `MODE_CURSOR2`, as absent.
@@ -6073,10 +6076,10 @@ matrix also rejects a wrong-family call from an otherwise admitted module,
 and aliases cannot bypass it. The extracted connection is crate-visible,
 so its naming roster is separately pinned to `client.rs` and `conn.rs`.
 
-`ioctl(2)` carries twenty-seven value-pinned requests. One allow-list refuses
-any other value before the ordinary, bounded-retry or quiet DRM entry point
-issues the syscall. Tests pin each value, the shared guard, all three entry
-points, and each wrapper's operand shape. Two values also pin a length: the
+`ioctl(2)` carries twenty-nine value-pinned requests. One allow-list refuses
+any other value before issuing the syscall. Tests pin each value, the
+shared guard, the entry points, and each wrapper's operand shape.
+Two values also pin a length: the
 size field of an evdev request encodes `sizeof(struct input_absinfo)`, so
 `EVIOCGABS`'s 0x8018 prefix and the crate's 24-byte buffer express the same
 size. A test holds them together because shortening the buffer without
@@ -6832,8 +6835,7 @@ properties. It retains the front slot for watchdog recovery. Only a
 matching cookie and still-valid front allow completion or a blocking
 restore of that same framebuffer and cursor. A reset requires fresh CPU
 displacement instead. Cursor motion never retires a compute slot.
-Compute framebuffer registration and submission stay out of the live
-display path.
+Compute framebuffer registration and submission stay out of the live display path.
 
 ### Offscreen GPU diagnostic
 
@@ -6857,6 +6859,18 @@ kernel operation can delay that reap and retain the card. The fixed
 [diagnostic](../td-gpu/DESIGN.md#offscreen-diagnostic) uses private
 offscreen storage and reports its result in the log. It never paints,
 flips, imports client buffers or changes the renderer selection.
+
+After a successful helper exit the worker tests a separate pair of
+private linear XRGB8888 framebuffers for compute output. It requests
+write-combined GTT storage using the driven mode and CPU stride.
+The worker neither maps these objects nor writes to them. Both registrations
+stay live while each is tested as the primary plane's sole `FB_ID`
+change with `TEST_ONLY`. The plane, property, dimensions and stride
+come from the session modeset. The worker drops both before logging
+success and unwinds on failure. This checks acceptance of the layout
+without pinning the objects for a live flip or changing the display.
+The test runs outside the runtime lock and can
+fail independently, including when the output is asleep.
 
 ### One line in, one answer out
 

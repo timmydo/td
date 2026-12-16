@@ -1433,7 +1433,12 @@ type Card = Arc<File>;
 /// XRGB8888 and nothing else.
 const KMS_FORMATS: [Fourcc; 1] = [DRM_FORMAT_XRGB8888];
 
-/// One dumb buffer's GEM handle and, once registered, its framebuffer id,
+enum Release {
+    Dumb,
+    Gem,
+}
+
+/// One GEM handle and, once registered, its framebuffer id,
 /// released framebuffer first and handle second.
 ///
 /// One guard rather than two because the two ids are only ever released as a
@@ -1442,6 +1447,7 @@ const KMS_FORMATS: [Fourcc; 1] = [DRM_FORMAT_XRGB8888];
 struct Registration {
     card: Card,
     handle: u32,
+    release: Release,
     /// Zero until `ADDFB2` answers. Zero is never a registered id --
     /// `drm_add_fb` refuses one -- so it doubles as "not registered yet".
     fb_id: u32,
@@ -1452,7 +1458,25 @@ impl Drop for Registration {
         if self.fb_id != 0 {
             let _ = sys::drm_rm_fb(&*self.card, self.fb_id);
         }
-        let _ = sys::drm_destroy_dumb(&*self.card, self.handle);
+        match self.release {
+            Release::Dumb => {
+                let _ = sys::drm_destroy_dumb(&*self.card, self.handle);
+            }
+            Release::Gem => sys::drm_gem_close(&*self.card, self.handle),
+        }
+    }
+}
+
+impl Registration {
+    fn register(
+        &mut self,
+        format: sys::FbFormat,
+        width: u32,
+        height: u32,
+        pitch: u32,
+    ) -> Result<(), String> {
+        self.fb_id = sys::drm_add_fb(&*self.card, format, (width, height), pitch, self.handle)?;
+        Ok(())
     }
 }
 
@@ -1489,12 +1513,13 @@ impl ScanoutBuffer {
         let mut registration = Registration {
             card: Arc::clone(card),
             handle: buffer.handle,
+            release: Release::Dumb,
             fb_id: 0,
         };
         buffer_covers_scanout(buffer.pitch, width, height, buffer.size)?;
         let region = sys::drm_map_dumb(&**card, &buffer)?;
-        let (pitch, handle) = (buffer.pitch, buffer.handle);
-        registration.fb_id = sys::drm_add_fb(&**card, format, (width, height), pitch, handle)?;
+        let pitch = buffer.pitch;
+        registration.register(format, width, height, pitch)?;
         Ok((
             ScanoutBuffer {
                 region,
@@ -1505,23 +1530,73 @@ impl ScanoutBuffer {
     }
 }
 
-/// What a swap chain writes a frame into and names to its CRTC.
-///
-/// A trait so the chain's bookkeeping -- which buffer is on glass, which rows
-/// a copy owes, what a completion means -- is tested against memory a test
-/// owns rather than only against a card.
-pub trait ScanoutMemory {
-    fn bytes_mut(&mut self) -> &mut [u8];
+/// A framebuffer ID held for the lifetime of the registration.
+pub trait Registered {
     fn fb_id(&self) -> u32;
+}
+
+impl Registered for Registration {
+    fn fb_id(&self) -> u32 {
+        self.fb_id
+    }
+}
+
+/// The CPU swap chain also needs writable pixels.
+pub trait ScanoutMemory: Registered {
+    fn bytes_mut(&mut self) -> &mut [u8];
 }
 
 impl ScanoutMemory for ScanoutBuffer {
     fn bytes_mut(&mut self) -> &mut [u8] {
         self.region.bytes_mut()
     }
+}
 
+impl Registered for ScanoutBuffer {
     fn fb_id(&self) -> u32 {
         self.registration.fb_id
+    }
+}
+
+/// A separate pair of linear XRGB framebuffers. Keep both registrations
+/// alive together for every test and for as long as either ID is in use.
+struct ComputePair<M> {
+    first: M,
+    second: M,
+}
+
+impl<M: Registered> ComputePair<M> {
+    #[cfg(test)]
+    fn fb_id(&self, slot: td_gpu::frames::Slot) -> u32 {
+        match slot {
+            td_gpu::frames::Slot::First => self.first.fb_id(),
+            td_gpu::frames::Slot::Second => self.second.fb_id(),
+        }
+    }
+
+    fn register(
+        mut allocate: impl FnMut() -> Result<M, String>,
+        mut test: impl FnMut(u32) -> Result<(), sys::DrmFailure>,
+    ) -> Result<Self, String> {
+        let pair = Self {
+            first: allocate()?,
+            second: allocate()?,
+        };
+        if pair.first.fb_id() == pair.second.fb_id()
+            || pair.first.fb_id() == 0
+            || pair.second.fb_id() == 0
+        {
+            return Err(refused(
+                "register compute pair",
+                sys::DrmFailure::Refused {
+                    operation: "COMPUTE_LAYOUT",
+                },
+            ));
+        }
+        for fb in [pair.first.fb_id(), pair.second.fb_id()] {
+            test(fb).map_err(|error| refused("test compute primary", error))?;
+        }
+        Ok(pair)
     }
 }
 
@@ -2047,8 +2122,99 @@ pub type Kms = SwapChain<CardCrtc, ScanoutBuffer>;
 impl Kms {
     /// Only amdgpu has a reset context. Reopening the card would lose
     /// the authentication needed for command submission.
-    pub(crate) fn diagnostic_card(&self) -> Option<Arc<File>> {
-        self.crtc.reset_context.map(|_| Arc::clone(&self.crtc.card))
+    pub(crate) fn diagnostic_card(&self) -> Option<Diagnostic> {
+        self.crtc.reset_context.map(|_| Diagnostic {
+            card: Arc::clone(&self.crtc.card),
+            width: self.crtc.mode.hdisplay,
+            height: self.crtc.mode.vdisplay,
+            stride: self.stride,
+            plane: self.crtc.controls.primary.id,
+            property: self.crtc.controls.primary.fb_id,
+        })
+    }
+}
+
+/// Fixed by the session modeset. No control request supplies an ID or size.
+pub(crate) struct Diagnostic {
+    pub card: Card,
+    width: u16,
+    height: u16,
+    stride: usize,
+    plane: u32,
+    property: u32,
+}
+
+impl Diagnostic {
+    fn request(&self, fb: u32) -> Result<sys::AtomicRequest, sys::DrmFailure> {
+        let mut request = sys::AtomicRequest::new();
+        request.set(self.plane, self.property, u64::from(fb))?;
+        Ok(request)
+    }
+
+    fn layout(&self) -> Result<(u32, u64), String> {
+        let invalid = || {
+            refused(
+                "compute output",
+                sys::DrmFailure::Refused {
+                    operation: "COMPUTE_LAYOUT",
+                },
+            )
+        };
+        let pitch = u32::try_from(self.stride).map_err(|_| invalid())?;
+        if !pitch.is_multiple_of(4) {
+            return Err(invalid());
+        }
+        let size = crate::framebuffer::validate_geometry(
+            usize::from(self.width),
+            usize::from(self.height),
+            self.stride,
+        )?;
+        let bytes = (size as u64)
+            .checked_next_multiple_of(4096)
+            .ok_or_else(invalid)?;
+        Ok((pitch, bytes))
+    }
+
+    pub fn test_primary(&self) -> Result<(), String> {
+        let (width, height) = (u32::from(self.width), u32::from(self.height));
+        let (pitch, bytes) = self.layout()?;
+        let pair = ComputePair::register(
+            || {
+                let handle = sys::drm_amdgpu_output(&*self.card, bytes)
+                    .map_err(|error| refused("allocate compute output", error))?;
+                let mut registration = Registration {
+                    card: Arc::clone(&self.card),
+                    handle,
+                    release: Release::Gem,
+                    fb_id: 0,
+                };
+                registration.register(sys::FbFormat::Xrgb8888, width, height, pitch)?;
+                Ok(registration)
+            },
+            |fb| {
+                let mut request = self.request(fb)?;
+                sys::drm_atomic_commit(&*self.card, &mut request, sys::AtomicMode::Test)
+            },
+        )?;
+        let (first, second) = (pair.first.fb_id(), pair.second.fb_id());
+        drop(pair);
+        eprintln!(
+            "TD-GPU-PRIMARY PASS {width}x{height} pitch={pitch} plane={} fb={first},{second}",
+            self.plane
+        );
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn standin(card: Card) -> Self {
+        Self {
+            card,
+            width: 64,
+            height: 32,
+            stride: 256,
+            plane: 32,
+            property: 100,
+        }
     }
 }
 
@@ -3197,7 +3363,7 @@ fn idle_sleep(driver: &str) -> Option<Duration> {
 /// asked, for tests of the chain and of the runtime driving it.
 #[cfg(test)]
 pub(crate) mod testing {
-    use super::{CursorState, ScanoutCrtc, ScanoutMemory, SwapChain};
+    use super::{CursorState, Registered, ScanoutCrtc, ScanoutMemory, SwapChain};
     use crate::output::{
         CursorPlaneSize, Output, OutputDimensions, OutputId, OutputScale, OutputTransform,
     };
@@ -3336,7 +3502,9 @@ pub(crate) mod testing {
         fn bytes_mut(&mut self) -> &mut [u8] {
             &mut self.view
         }
+    }
 
+    impl Registered for TestMemory {
         fn fb_id(&self) -> u32 {
             self.fb_id
         }
@@ -3454,8 +3622,7 @@ mod compute {
         chain: SwapChain<C, M>,
         compute: ComputeOutput<N>,
         eligible: Option<Job>,
-        first: u32,
-        second: u32,
+        pair: ComputePair<M>,
     }
 
     impl<C: ScanoutCrtc + 'static, M: ScanoutMemory + 'static, const N: usize> Display<C, M, N> {
@@ -3483,10 +3650,7 @@ mod compute {
             if self.compute.idle_front() != Some(front) {
                 return Err("compute front invalidated".into());
             }
-            let fb = match front {
-                ComputeSlot::First => self.first,
-                ComputeSlot::Second => self.second,
-            };
+            let fb = self.pair.fb_id(front);
             let cursor = self.chain.set_with_cursor(fb, queued.cursor)?;
             self.chain.queued = None;
             if let Some(images) = self.chain.cursor.as_mut() {
@@ -3540,10 +3704,7 @@ mod compute {
                 if chain.queued.is_some() || chain.dark || chain.unfolded {
                     return Err(Failure::Refused);
                 }
-                let fb = match slot {
-                    ComputeSlot::First => self.first,
-                    ComputeSlot::Second => self.second,
-                };
+                let fb = self.pair.fb_id(slot);
                 let touched = draw(slot)?;
                 let primary = Primary::Compute(job);
                 let cursor = chain
@@ -3683,8 +3844,10 @@ mod compute {
                     chain,
                     compute,
                     eligible: None,
-                    first: 61,
-                    second: 62,
+                    pair: ComputePair {
+                        first: testing::memory(61, 8192),
+                        second: testing::memory(62, 8192),
+                    },
                 },
                 log,
             )
@@ -5817,9 +5980,79 @@ mod tests {
         );
     }
 
+    #[test]
+    fn diagnostic_changes_only_the_driven_primary_framebuffer() {
+        let card = Arc::new(File::open("/dev/null").unwrap());
+        let mut diagnostic = Diagnostic::standin(card);
+        assert_eq!(diagnostic.layout().unwrap(), (256, 8192));
+        diagnostic.stride = 260;
+        assert_eq!(diagnostic.layout().unwrap(), (260, 12288));
+        for stride in [0, 252, 257, usize::MAX] {
+            diagnostic.stride = stride;
+            assert!(diagnostic.layout().is_err());
+        }
+        diagnostic.stride = 256;
+        for fb in [61, 62] {
+            let request = diagnostic.request(fb).unwrap();
+            assert_eq!(
+                request.entries().collect::<Vec<_>>(),
+                [(32, 100, u64::from(fb))]
+            );
+        }
+    }
+
+    #[test]
+    fn compute_pair_holds_both_registrations_until_tests_finish() {
+        use std::cell::Cell;
+        struct Guard<'a>(u32, &'a Cell<u32>);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.1.set(self.1.get() - 1);
+            }
+        }
+        impl Registered for Guard<'_> {
+            fn fb_id(&self) -> u32 {
+                self.0
+            }
+        }
+        for (second_id, fail, expected) in [
+            (Some(62), None, 2),
+            (None, None, 0),
+            (Some(0), None, 0),
+            (Some(61), None, 0),
+            (Some(62), Some(61), 1),
+            (Some(62), Some(62), 2),
+        ] {
+            let live = Cell::new(0);
+            let mut ids = Vec::new();
+            let pair = ComputePair::register(
+                || {
+                    let id = if live.get() == 0 {
+                        61
+                    } else {
+                        second_id.ok_or("allocation refused")?
+                    };
+                    live.set(live.get() + 1);
+                    Ok(Guard(id, &live))
+                },
+                |fb| {
+                    assert_eq!(live.get(), 2);
+                    ids.push(fb);
+                    if fail == Some(fb) {
+                        return Err(sys::DrmFailure::Refused { operation: "TEST" });
+                    }
+                    Ok(())
+                },
+            );
+            assert_eq!(ids, [61, 62][..expected]);
+            assert_eq!(pair.is_ok(), expected == 2 && fail.is_none());
+            drop(pair);
+            assert_eq!(live.get(), 0);
+        }
+    }
+
     /// A frame changes the primary plane's framebuffer and nothing else
-    /// unless it carries a cursor change: then the cursor plane's whole
-    /// placement, unscaled at its corner, and its hotspot, or its clear.
+    /// unless it carries a cursor change, including a cursor clear.
     #[test]
     fn a_flip_names_the_primary_framebuffer_and_any_cursor_change() {
         let mut request = sys::AtomicRequest::new();

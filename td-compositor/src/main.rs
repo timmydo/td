@@ -2153,7 +2153,7 @@ unsafe impl Send for MappedRegion {}"#;
     }
 
     /// `ioctl(2)`'s request number chooses the operation, so the roster is the
-    /// confinement: these twenty-seven values and one allow-list.
+    /// confinement: these twenty-nine values and one allow-list.
     ///
     /// Four DRM numbers READ a card. `DROP_MASTER` releases authority that
     /// opening a primary node granted without being asked, and `SET_MASTER`
@@ -2173,7 +2173,7 @@ unsafe impl Send for MappedRegion {}"#;
     /// landing that grows the roster hands the role to something it does not
     /// issue.
     #[test]
-    fn the_ioctl_surface_is_twenty_seven_pinned_requests() {
+    fn the_ioctl_surface_is_twenty_nine_pinned_requests() {
         // The fence export: its value, its one fixed flag, its operand, and
         // the one call, through `ioctl_checked`; and `poll`'s one call over
         // the caller's slice and its length, each descriptor asked POLLIN.
@@ -2218,6 +2218,8 @@ unsafe impl Send for MappedRegion {}"#;
             "const DRM_IOCTL_MODE_OBJ_GETPROPERTIES: usize = 0xc020_64b9;",
             "const DRM_IOCTL_GET_CAP: usize = 0xc010_640c;",
             "const DRM_IOCTL_AMDGPU_CTX: usize = 0xc010_6442;",
+            "const DRM_IOCTL_AMDGPU_GEM_CREATE: usize = 0xc020_6440;",
+            "const DRM_IOCTL_GEM_CLOSE: usize = 0x4008_6409;",
         ] {
             assert!(SYS.contains(request), "{request}");
         }
@@ -2235,6 +2237,10 @@ unsafe impl Send for MappedRegion {}"#;
             "Self::Query2(id) => [4, 0, id, 0],",
             "let mut request = op.request();",
             "DRM_IOCTL_AMDGPU_CTX,\n        std::ptr::from_mut(&mut request) as usize,",
+            "let mut request = [bytes, 4096, 2, 1 | 4];",
+            "let mut request = [handle, 0u32];",
+            "DRM_IOCTL_AMDGPU_GEM_CREATE,\n        request.as_mut_ptr() as usize,",
+            "DRM_IOCTL_GEM_CLOSE,\n        request.as_mut_ptr() as usize,",
         ] {
             assert_eq!(occurrences(production_sys, contract), 1, "{contract:?}");
         }
@@ -2292,7 +2298,7 @@ unsafe impl Send for MappedRegion {}"#;
             assert!(!production(SYS).contains(number), "{number}");
         }
         assert_eq!(occurrences(SYS, "const EVIOCGABS"), 2);
-        assert_eq!(occurrences(SYS, "const DRM_IOCTL_"), 23);
+        assert_eq!(occurrences(SYS, "const DRM_IOCTL_"), 25);
         // The legacy modeset, flip and cursor requests and `SETPLANE`, which
         // overlay placement would add, are not DECLARED, and none of their
         // numbers appears at all. The declaration is the thing to forbid
@@ -2359,6 +2365,8 @@ unsafe impl Send for MappedRegion {}"#;
             | DRM_IOCTL_MODE_OBJ_GETPROPERTIES
             | DRM_IOCTL_GET_CAP
             | DRM_IOCTL_AMDGPU_CTX
+            | DRM_IOCTL_AMDGPU_GEM_CREATE
+            | DRM_IOCTL_GEM_CLOSE
             | DMA_BUF_IOCTL_EXPORT_SYNC_FILE
     ) {"#;
         assert_eq!(occurrences(SYS, guard), 1);
@@ -2386,7 +2394,8 @@ unsafe impl Send for MappedRegion {}"#;
         // Both entry points reach the SAME allow-list, and it is defined once.
         // This is the assertion that stops a second `syscall5(SYS_IOCTL, ..)`
         // growing beside the roster instead of behind it.
-        assert_eq!(occurrences(production_sys, "ioctl_checked("), 6);
+        // GEM creation and close use the same entry without retry.
+        assert_eq!(occurrences(production_sys, "ioctl_checked("), 8);
         // The quiet loop: one definition, plane discovery's seven calls (the
         // blob asks its length first), the atomic three, GET_CAP and
         // AMDGPU_CTX. It issues through `ioctl_checked`, so it shares the one
@@ -2527,7 +2536,7 @@ unsafe impl Send for MappedRegion {}"#;
         assert_eq!(occurrences(production(DRM), "OpenOptions::new()"), 1);
         // And the policy module DECLARES no request of its own: the ABI lives
         // in `sys.rs`, so the only requests `drm.rs` can cause are the
-        // twenty-three DRM requests the allow-list admits, reached through the
+        // twenty-five DRM requests the allow-list admits, reached through the
         // calls pinned above. It may still NAME one in prose, so the claim is
         // about a declaration.
         assert!(!production(DRM).contains("const DRM_IOCTL"));
@@ -2723,8 +2732,11 @@ unsafe impl Send for MappedRegion {}"#;
         let destroy = released
             .find("sys::drm_destroy_dumb(&*self.card, self.handle)")
             .expect("Registration no longer frees its handle");
+        let close = released
+            .find("sys::drm_gem_close(&*self.card, self.handle)")
+            .expect("Registration no longer closes its compute handle");
         assert!(
-            unregister < destroy,
+            unregister < destroy && unregister < close,
             "Registration frees the handle before unregistering the framebuffer on it"
         );
     }
@@ -3076,7 +3088,18 @@ pub struct MappedRegion {
             "let saved = sys::drm_get_crtc(&card, scanout.crtc_id)?;",
             "let buffer = sys::drm_create_dumb(&**card, width, height)?;",
             "let region = sys::drm_map_dumb(&**card, &buffer)?;",
-            "registration.fb_id = sys::drm_add_fb(&**card, format, (width, height), pitch, handle)?;",
+            "self.fb_id = sys::drm_add_fb(&*self.card, format, (width, height), pitch, self.handle)?;",
+            "registration.register(format, width, height, pitch)?;",
+            "registration.register(sys::FbFormat::Xrgb8888, width, height, pitch)?;",
+            "sys::drm_amdgpu_output(&*self.card, bytes)",
+            "Release::Gem => sys::drm_gem_close(&*self.card, self.handle),",
+            "self.crtc.reset_context.map(|_| Diagnostic {",
+            "card: Arc::clone(&self.crtc.card),",
+            "width: self.crtc.mode.hdisplay,",
+            "height: self.crtc.mode.vdisplay,",
+            "stride: self.stride,",
+            "plane: self.crtc.controls.primary.id,",
+            "property: self.crtc.controls.primary.fb_id,",
             "let _ = sys::drm_rm_fb(&*self.card, self.fb_id);",
             "let _ = sys::drm_destroy_dumb(&*self.card, self.handle);",
             "id: sys::drm_create_mode_blob(&**card, mode)?,",
@@ -3084,6 +3107,7 @@ pub struct MappedRegion {
             "self.commit(request, sys::AtomicMode::Flip { user_data: cookie })",
             "self.commit(request, sys::AtomicMode::Test)",
             "sys::drm_atomic_commit(&*self.card, &mut request, mode)",
+            "sys::drm_atomic_commit(&*self.card, &mut request, sys::AtomicMode::Test)",
             "let live = sys::drm_get_crtc(&*self.card, self.controls.crtc.id)?;",
             "sys::drm_atomic_commit(&*self.card, &mut self.restore, sys::AtomicMode::Modeset)",
             "let _ = sys::drm_drop_master(&*self.card);",
@@ -3106,7 +3130,8 @@ pub struct MappedRegion {
         ] {
             assert!(drm.contains(call), "drm.rs no longer spells `{call}`");
         }
-        // Thirty-five calls, including reset setup and polling. Nine are discovery's and
+        // Thirty-eight calls including reset setup and polling, diagnostic
+        // GEM creation and close, and the primary test. Nine are discovery's and
         // the open's: `drop_master` once in `open_card`; `drm_resources`,
         // `drm_connector` and `drm_encoder` read twice for two different
         // questions -- "what could be driven" for discovery and "what is being
@@ -3123,25 +3148,24 @@ pub struct MappedRegion {
         // the unwind a property of field order rather than of a path some
         // early return can miss. Plane discovery adds seven reads and the
         // property lookup two, and the cursor plane's two extents two.
-        assert_eq!(occurrences(drm, "sys::drm_"), 35);
+        assert_eq!(occurrences(drm, "sys::drm_"), 38);
         // `drm_add_fb` is pinned by COUNT as well as by spelling, because it
         // is the worst of these to get wrong: four bare `u32`s in a row, so
         // swapping width for height, or pitch for handle, type-checks, passes
         // this whole suite, and fails only on a real card. The backend
-        // registers each buffer once, at allocation, and flips between the
-        // two registrations for its life.
+        // registers each buffer once, at allocation.
         assert_eq!(occurrences(drm, "sys::drm_add_fb("), 1);
         assert_eq!(occurrences(drm, "sys::drm_resources("), 2);
-        // Two commit sites: `CardCrtc::commit`, through which a frame, a
-        // modeset, an off and a test go, and the restore. Each request is
-        // built by `KmsControls` for the backend's one CRTC.
-        assert_eq!(occurrences(drm, "sys::drm_atomic_commit("), 2);
+        // Runtime commits, restore, and the diagnostic's test-only
+        // primary change from the driven plane's stored property.
+        assert_eq!(occurrences(drm, "sys::drm_atomic_commit("), 3);
         assert_eq!(occurrences(drm, "self.commit(request, "), 4);
         assert!(drm.contains("chain.crtc.test(request)"));
         assert!(drm
             .contains(r#"Some(probe) if discovery.driver == "amdgpu" => controls.probe_overlay("#));
         assert_eq!(occurrences(drm, ".test(request)"), 2);
-        assert_eq!(occurrences(drm, "sys::AtomicMode::Test"), 1);
+        assert_eq!(occurrences(drm, "sys::AtomicMode::Test"), 2);
+        assert!(drm.contains("request.set(self.plane, self.property, u64::from(fb))?;"));
         let production_main = production(MAIN);
         let bar = production(include_str!("bar.rs"));
         assert_eq!(occurrences(bar, "sys::"), 1);

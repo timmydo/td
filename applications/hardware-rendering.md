@@ -1047,6 +1047,11 @@ overwrite a frame on glass.
   Move and Desktop verification, both 120-sample latency summaries
   and a final `PASS`. Each readback must agree exactly with the
   scalar reference. A command acknowledgement alone cannot establish that.
+  Check separately for `TD-GPU-PRIMARY PASS` with the display dimensions,
+  pitch, primary plane and two framebuffer IDs. This proves KMS accepted
+  both private amdgpu GEM objects in primary-plane tests. The requested
+  layout uses write-combined GTT and the CPU chain's pitch. Actual
+  placement, GPU writes and live flips require separate verification.
 
 ## Firefox
 

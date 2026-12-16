@@ -194,6 +194,8 @@ const DRM_IOCTL_MODE_OBJ_GETPROPERTIES: usize = 0xc020_64b9;
 /// cursor plane itself is driven by its own properties in atomic commits.
 const DRM_IOCTL_GET_CAP: usize = 0xc010_640c;
 const DRM_IOCTL_AMDGPU_CTX: usize = 0xc010_6442;
+const DRM_IOCTL_AMDGPU_GEM_CREATE: usize = 0xc020_6440;
+const DRM_IOCTL_GEM_CLOSE: usize = 0x4008_6409;
 
 /// `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` (0xc008_6202, 8-byte
 /// `dma_buf_export_sync_file`): the fences a client's dmabuf carries when
@@ -493,8 +495,8 @@ pub fn sealed_table(contents: &[u8]) -> Result<File, String> {
 /// without amending both this list and the confinement tests that pin it.
 ///
 /// Evdev failures propagate to their caller, including interrupted
-/// clock selection. DRM operations use the bounded `drm_ioctl` retry loop
-/// below; retry behavior belongs to the operation.
+/// clock selection. Most DRM operations use a bounded retry loop.
+/// Diagnostic GEM handle creation and close each issue once.
 fn ioctl_checked(
     fd: RawFd,
     request: usize,
@@ -529,6 +531,8 @@ fn ioctl_checked(
             | DRM_IOCTL_MODE_OBJ_GETPROPERTIES
             | DRM_IOCTL_GET_CAP
             | DRM_IOCTL_AMDGPU_CTX
+            | DRM_IOCTL_AMDGPU_GEM_CREATE
+            | DRM_IOCTL_GEM_CLOSE
             | DMA_BUF_IOCTL_EXPORT_SYNC_FILE
     ) {
         return Err(format!(
@@ -542,7 +546,7 @@ fn ioctl_checked(
 }
 
 /// The `ioctl(2)` entry point the axes see; the clock calls `ioctl_checked`
-/// itself to keep its errno, and DRM goes through `drm_ioctl`.
+/// itself to keep its errno.
 fn ioctl(fd: RawFd, request: usize, argument: usize, operation: &str) -> Result<usize, String> {
     errno_result(ioctl_checked(fd, request, argument, operation)?, operation)
 }
@@ -2472,6 +2476,45 @@ pub fn drm_amdgpu_ctx(card: &impl AsRawFd, op: AmdgpuCtx) -> Result<u32, DrmFail
     Ok(op.answer(request))
 }
 
+/// One CPU-accessible, write-combined GTT object. Never retry a handle
+/// mutation after an ambiguous return, especially a close on a shared fd.
+pub fn drm_amdgpu_output(card: &impl AsRawFd, bytes: u64) -> Result<u32, DrmFailure> {
+    const OP: &str = "AMDGPU_GEM_CREATE";
+    if bytes == 0 || bytes > 64 * 1024 * 1024 || !bytes.is_multiple_of(4096) {
+        return Err(DrmFailure::Refused { operation: OP });
+    }
+    let mut request = [bytes, 4096, 2, 1 | 4];
+    let raw = ioctl_checked(
+        card.as_raw_fd(),
+        DRM_IOCTL_AMDGPU_GEM_CREATE,
+        request.as_mut_ptr() as usize,
+        OP,
+    )
+    .map_err(|_| DrmFailure::Refused { operation: OP })?;
+    let [answer, ..] = request;
+    let handle = answer as u32;
+    if raw < 0 {
+        return Err(DrmFailure::Errno {
+            operation: OP,
+            errno: i32::try_from(raw.saturating_neg()).unwrap_or(i32::MAX),
+        });
+    }
+    if raw != 0 || handle == 0 {
+        return Err(DrmFailure::Refused { operation: OP });
+    }
+    Ok(handle)
+}
+
+pub fn drm_gem_close(card: &impl AsRawFd, handle: u32) {
+    let mut request = [handle, 0u32];
+    let _ = ioctl_checked(
+        card.as_raw_fd(),
+        DRM_IOCTL_GEM_CLOSE,
+        request.as_mut_ptr() as usize,
+        "GEM_CLOSE",
+    );
+}
+
 pub fn write_peer_disconnected(error: &io::Error) -> bool {
     matches!(
         error.kind(),
@@ -2859,6 +2902,8 @@ mod tests {
             DRM_IOCTL_MODE_OBJ_GETPROPERTIES,
             DRM_IOCTL_GET_CAP,
             DRM_IOCTL_AMDGPU_CTX,
+            DRM_IOCTL_AMDGPU_GEM_CREATE,
+            DRM_IOCTL_GEM_CLOSE,
         ] {
             let error = drm_ioctl(-1, request, 0, "pinned").unwrap_err();
             assert!(error.contains("invalid descriptor -1"), "{error}");
@@ -2974,6 +3019,8 @@ mod tests {
             ),
             (DRM_IOCTL_GET_CAP, std::mem::size_of::<DrmGetCap>()),
             (DRM_IOCTL_AMDGPU_CTX, std::mem::size_of::<DrmAmdgpuCtx>()),
+            (DRM_IOCTL_AMDGPU_GEM_CREATE, std::mem::size_of::<[u64; 4]>()),
+            (DRM_IOCTL_GEM_CLOSE, std::mem::size_of::<[u32; 2]>()),
         ] {
             assert_eq!(argument_size(request), size, "{request:#x}");
         }
@@ -3028,6 +3075,23 @@ mod tests {
         assert_eq!(std::mem::size_of::<DrmModeDestroyBlob>(), 4);
         // `GET_CAP`: two `__u64`.
         assert_eq!(std::mem::size_of::<DrmGetCap>(), 16);
+    }
+
+    #[test]
+    fn compute_output_checks_page_size_and_cap_before_the_ioctl() {
+        let null = File::open("/dev/null").unwrap();
+        for bytes in [0, 4095, 4097, 64 * 1024 * 1024 + 4096] {
+            assert!(matches!(
+                drm_amdgpu_output(&null, bytes),
+                Err(DrmFailure::Refused { .. })
+            ));
+        }
+        for bytes in [4096, 64 * 1024 * 1024] {
+            assert!(matches!(
+                drm_amdgpu_output(&null, bytes),
+                Err(DrmFailure::Errno { errno: 25, .. })
+            ));
+        }
     }
 
     #[test]

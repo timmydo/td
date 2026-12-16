@@ -1144,7 +1144,7 @@ pub struct Runtime {
     /// a render node; with none, `zwp_linux_dmabuf_v1` is not advertised.
     dmabuf_feedback: Option<Arc<crate::dmabuf::Feedback>>,
     dmabuf_test_mode: bool,
-    pub(crate) diagnostic_card: Option<Arc<std::fs::File>>,
+    pub(crate) diagnostic_card: Option<crate::drm::Diagnostic>,
     /// Copy destinations to refuse, as an exhausted host would.
     #[cfg(test)]
     refused_destinations: usize,

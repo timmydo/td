@@ -1594,7 +1594,7 @@ fn apply_parsed(
     }
 }
 
-fn take_diagnostic_card(runtime: &mut Runtime) -> Option<Arc<std::fs::File>> {
+fn take_diagnostic_card(runtime: &mut Runtime) -> Option<crate::drm::Diagnostic> {
     if runtime.session_locked() {
         return None;
     }
@@ -1602,13 +1602,13 @@ fn take_diagnostic_card(runtime: &mut Runtime) -> Option<Arc<std::fs::File>> {
 }
 
 /// No runtime lock or client data reaches the process supervisor.
-fn gpu_selftest(card: &std::fs::File) -> std::io::Result<()> {
+fn gpu_selftest(display: &crate::drm::Diagnostic) -> std::io::Result<()> {
     use std::process::{Command, Stdio};
     let mut path = std::env::current_exe()?;
     path.set_file_name("td-gpu-selftest");
     let mut child = Command::new(path)
         .env_clear()
-        .stdin(Stdio::from(card.try_clone()?))
+        .stdin(Stdio::from(display.card.try_clone()?))
         .stdout(Stdio::piped())
         .spawn()?;
     let start = Instant::now();
@@ -1617,6 +1617,8 @@ fn gpu_selftest(card: &std::fs::File) -> std::io::Result<()> {
             Ok(Some(status)) => {
                 if !status.success() {
                     eprintln!("TD-GPU-SELFTEST FAIL helper exited {status}");
+                } else if let Err(error) = display.test_primary() {
+                    eprintln!("TD-GPU-PRIMARY FAIL {error}");
                 }
                 return Ok(());
             }
@@ -3313,13 +3315,13 @@ mod tests {
             Ok(Answer::GpuUnavailable)
         ));
         let standin = Arc::new(std::fs::File::open(&path).unwrap());
-        runtime.diagnostic_card = Some(Arc::clone(&standin));
+        runtime.diagnostic_card = Some(crate::drm::Diagnostic::standin(Arc::clone(&standin)));
         assert!(Arc::ptr_eq(
-            &take_diagnostic_card(&mut runtime).unwrap(),
+            &take_diagnostic_card(&mut runtime).unwrap().card,
             &standin
         ));
         assert!(take_diagnostic_card(&mut runtime).is_none());
-        runtime.diagnostic_card = Some(standin);
+        runtime.diagnostic_card = Some(crate::drm::Diagnostic::standin(standin));
         runtime.enable_attention(true);
         runtime.lock_session(&crate::input::test_origin()).unwrap();
         assert!(take_diagnostic_card(&mut runtime).is_none());

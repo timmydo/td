@@ -184,7 +184,9 @@ SCREEN (applications/hardware-rendering.md, "Atomic KMS and planes").
   each frame and each cursor change committed alone; and `Test`,
   `TEST_ONLY` alone, which tests the cursor image and, on amdgpu,
   the cursor together with the compositor's spare dumb buffer on a
-  cleared overlay plane. No caller composes another flag, so
+  cleared overlay plane. The offscreen diagnostic worker also tests
+  the primary plane with each of two private amdgpu GEM objects using its
+  saved framebuffer property and `Test` alone. No caller composes another flag, so
   `PAGE_FLIP_ASYNC` arrives by amendment. The kernel only READS the three arrays and the
   per-object counts it points at, and it reads as many properties as the
   counts add up to: `AtomicRequest` holds all four in fixed storage (32
@@ -333,6 +335,21 @@ one context belongs to this DRM file until last close
 (`amdgpu_kms.c`, `amdgpu_ctx_mgr_fini`). Tests pin the driver check,
 request number, storage, input words, result fields and call sites.
 
+The offscreen diagnostic worker alone may allocate compute output
+objects on that same card, after reset context admission. It issues
+`DRM_IOCTL_AMDGPU_GEM_CREATE` (0xc020_6440) with the 32-byte union
+from that header. Four initialized u64 words give the page-rounded
+size (one page through 64 MiB), 4096 alignment, domain GTT (2) and
+CPU access required plus GTT USWC (1 | 4). Linux 7.3.1's
+`amdgpu_display_supported_domains` requires USWC for GTT scanout.
+The handle is the first u32 on x86-64. No mapping or GPU access is
+requested for these two objects. Each guard owns a fresh handle,
+attempts `MODE_RMFB` if registered, then `DRM_IOCTL_GEM_CLOSE`
+(0x4008_6409, `drm.h`, two u32 words for the handle and zero pad).
+Both handle operations use `ioctl_checked` directly, once each, so an
+ambiguous result cannot replay a mutation on the shared descriptor.
+Failed cleanup can leave a resource until the card's last close.
+
 `MODE_SETPLANE`, and the legacy `MODE_SETCRTC`, `MODE_PAGE_FLIP`,
 `MODE_CURSOR` and `MODE_CURSOR2`, hold the ABSENT role: a request named
 "not ours" after it is admitted asserts nothing while still passing, so
@@ -373,7 +390,7 @@ rather than believed, since the kernel copies a connector's mode and encoder
 arrays all-or-nothing.
 
 The request roster is enforced in code, not only in a test — one
-allow-list refuses anything outside the twenty-seven before any entry
+allow-list refuses anything outside the twenty-nine before any entry
 point issues the syscall. Received Wayland descriptors preserve the
 exact open-file description installed by SCM_RIGHTS. Reopening a regular
 file checks inode permissions again and can fail across the
@@ -559,7 +576,7 @@ with a zero timeout. The compute tests also poll a fresh sync file
 with zero timeout and require POLLIN alone for a read.
 
 Commit and the pre-submission check export a client dmabuf's fences
-with the twenty-sixth request,
+with
 `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` (0xc008_6202), through `ioctl_checked`
 on the dmabuf's own plane descriptor, with an 8-byte
 `dma_buf_export_sync_file` (`u32` flags fixed to `DMA_BUF_SYNC_READ`, `i32`
