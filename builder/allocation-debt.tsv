@@ -4083,9 +4083,9 @@ td-util/src/printf.rs	allocating-conversion	4
 td-util/src/printf.rs	allocation-macro	1
 td-util/src/printf.rs	unchecked-growth-or-clone	11
 td-util/src/procfs.rs	allocation-macro	1
-td-util/src/ps.rs	allocating-conversion	15
-td-util/src/ps.rs	allocation-macro	18
-td-util/src/ps.rs	unchecked-growth-or-clone	12
+td-util/src/ps.rs	allocating-conversion	10
+td-util/src/ps.rs	allocation-macro	13
+td-util/src/ps.rs	unchecked-growth-or-clone	11
 td-util/src/sleep.rs	allocating-conversion	1
 td-util/src/sleep.rs	allocation-macro	3
 td-util/src/sleep.rs	unchecked-growth-or-clone	1

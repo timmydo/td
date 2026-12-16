@@ -90,6 +90,8 @@ mod hwcheck;
 mod less;
 #[path = "../../td-util-model/src/model_memory.rs"]
 mod model_memory;
+#[path = "../../td-util-model/src/model_process.rs"]
+mod model_process;
 mod od;
 mod printf;
 mod procfs;
@@ -405,6 +407,10 @@ mod confinement {
     /// The sibling files this crate compiles by `#[path]`, and the squeezed
     /// attribute that reaches each. Nothing else may leave `src/`.
     const ENGINE: &[(&str, &str)] = &[
+        (
+            "model_process.rs",
+            concat!("#[", "path=\"../../td-util-model/src/model_process.rs\"]"),
+        ),
         (
             "model_memory.rs",
             concat!("#[", "path=\"../../td-util-model/src/model_memory.rs\"]"),
