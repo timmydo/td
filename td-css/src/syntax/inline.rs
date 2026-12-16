@@ -351,3 +351,200 @@ impl Writer<'_> {
         }
     }
 }
+
+// Serialize the cascade's typed values. Used lengths come from the
+// layout caller, which alone knows the percentage basis and box type.
+impl crate::ComputedStyle {
+    pub fn write_property(
+        &self,
+        property: crate::Property,
+        used_px: Option<f64>,
+        out: &mut BudgetString,
+    ) -> Result<(), Error> {
+        use crate::values::{ComputedValue as V, Family, Length};
+        out.clear();
+        let mut w = Writer(out);
+        if let Some(n) = used_px {
+            if n.abs() > f64::from(u32::MAX) {
+                return Err(Error::InvalidContext);
+            }
+            return w.px(n);
+        }
+        match self.get(property).ok_or(Error::InvalidContext)? {
+            V::Keyword(s) => w.emit(s),
+            V::Number(n) if property == crate::Property::LineHeight => {
+                w.px((*n * self.font_size()).min(crate::values::MAX_ABSOLUTE_VALUE))
+            }
+            V::Number(n) => w.decimal(*n, 6),
+            V::Weight(n) => w.decimal(f64::from(*n), 6),
+            V::Length(Length::Px(n)) => w.px(*n),
+            V::Length(Length::Auto) => w.emit("auto"),
+            V::Length(Length::Percent(n)) => {
+                w.decimal(*n, 6)?;
+                w.emit("%")
+            }
+            V::Length(Length::Calc {
+                px,
+                percent,
+                non_negative,
+            }) => w.dimension(*px, *percent, *non_negative, false),
+            V::Color(c) => {
+                let mut buf = [0; 32];
+                let name = if c.alpha == 255 { "rgb" } else { "rgba" };
+                w.emit(
+                    td_alloc::format_into(
+                        &mut buf,
+                        format_args!("{name}({}, {}, {}", c.red, c.green, c.blue),
+                    )
+                    .map_err(|_| Error::InvalidContext)?,
+                )?;
+                if c.alpha != 255 {
+                    w.emit(", ")?;
+                    let hundredths = (u32::from(c.alpha) * 100 + 127) / 255;
+                    let alpha = if (hundredths * 255 + 50) / 100 == u32::from(c.alpha) {
+                        f64::from(hundredths) / 100.0
+                    } else {
+                        f64::from(c.alpha) / 255.0
+                    };
+                    w.decimal(alpha, 3)?;
+                }
+                w.emit(")")
+            }
+            V::FontFamily(families) => {
+                for (i, family) in families.iter().enumerate() {
+                    if i != 0 {
+                        w.emit(", ")?
+                    }
+                    match family {
+                        Family::Generic(g) => w.emit(g)?,
+                        Family::Named(name) => w.quoted(name, false)?,
+                    }
+                }
+                Ok(())
+            }
+            V::Spacing {
+                horizontal,
+                vertical,
+            } => {
+                w.px(*horizontal)?;
+                w.emit(" ")?;
+                w.px(*vertical)
+            }
+            V::Corner(c) => {
+                w.dimension(
+                    c.horizontal.px.into(),
+                    c.horizontal.percent.into(),
+                    true,
+                    true,
+                )?;
+                if c.horizontal != c.vertical {
+                    let end = w.0.len();
+                    w.emit(" ")?;
+                    w.dimension(c.vertical.px.into(), c.vertical.percent.into(), true, true)?;
+                    // Distinct axes can coincide after clamping or rounding.
+                    if w.0.get(..end) == w.0.get(end + 1..) {
+                        w.0.truncate(end);
+                    }
+                }
+                Ok(())
+            }
+            V::Decoration(d) => {
+                for (set, word) in [
+                    (d.underline, "underline"),
+                    (d.overline, "overline"),
+                    (d.line_through, "line-through"),
+                ] {
+                    if set {
+                        if !w.0.is_empty() {
+                            w.emit(" ")?
+                        }
+                        w.emit(word)?;
+                    }
+                }
+                if w.0.is_empty() {
+                    w.emit("none")?
+                }
+                Ok(())
+            }
+            V::GridTracks(_)
+            | V::GridAreas(_)
+            | V::GridLine(_)
+            | V::Content(_)
+            | V::Shadows(_)
+            | V::Images(_)
+            | V::Placements(_) => Ok(()),
+        }
+    }
+
+    pub fn write_custom_property(&self, name: &str, out: &mut BudgetString) -> Result<(), Error> {
+        out.clear();
+        if name.len() <= MAX_TOKEN_BYTES {
+            if let Some(parts) = self.custom_property(name) {
+                Writer(out).components(parts)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Writer<'_> {
+    fn decimal(&mut self, n: f64, precision: usize) -> Result<(), Error> {
+        if precision == 0 || !n.is_finite() {
+            return Err(Error::InvalidContext);
+        }
+        let mut buf = [0; 48];
+        let digits = td_alloc::format_into(&mut buf, format_args!("{n:.precision$}"))
+            .map_err(|_| Error::InvalidContext)?;
+        let s = digits.trim_end_matches('0').trim_end_matches('.');
+        self.emit(if s == "-0" { "0" } else { s })
+    }
+
+    fn px(&mut self, n: f64) -> Result<(), Error> {
+        self.decimal(n, 6)?;
+        self.emit("px")
+    }
+
+    fn coefficient(&mut self, n: f64, radius: bool) -> Result<(), Error> {
+        if radius && (n as f32).is_finite() {
+            let mut buf = [0; 64];
+            let s = td_alloc::format_into(&mut buf, format_args!("{}", n as f32))
+                .map_err(|_| Error::InvalidContext)?;
+            if s.split_once('.')
+                .is_none_or(|(_, fraction)| fraction.len() <= 6)
+            {
+                return self.emit(s);
+            }
+        }
+        self.decimal(n, 6)
+    }
+
+    fn dimension(
+        &mut self,
+        px: f64,
+        percent: f64,
+        non_negative: bool,
+        radius: bool,
+    ) -> Result<(), Error> {
+        let rounded = |n: f64| if n.abs() <= 0.0000005 { 0.0 } else { n };
+        let px = rounded(px);
+        let percent = rounded(percent);
+        if non_negative && percent <= 0.0 && px <= 0.0 {
+            return self.emit("0px");
+        }
+        if percent == 0.0 {
+            self.coefficient(px, radius)?;
+            return self.emit("px");
+        }
+        if px != 0.0 {
+            self.emit("calc(")?
+        }
+        self.coefficient(percent, radius)?;
+        self.emit("%")?;
+        if px != 0.0 {
+            self.emit(if px < 0.0 { " - " } else { " + " })?;
+            self.coefficient(px.abs(), radius)?;
+            self.emit("px)")?;
+        }
+        Ok(())
+    }
+}

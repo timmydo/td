@@ -1284,6 +1284,21 @@ Parsing and output use the syntax input and nesting limits above.
 A list write counts tokens again because separators can add tokens.
 Callers discard partial output on refusal.
 
+A caller reading the cascade can supply a BudgetString to
+`ComputedStyle::write_property` for one longhand. The caller can
+supply an already resolved length in CSS px where layout determines
+the used value. This length must be finite with magnitude at most
+u32::MAX. Without it, lengths retain unresolved percentages. Lengths
+constrained to nonnegative values clamp when both terms are nonpositive.
+Unitless line heights use the computed font size and clamp at
+MAX_ABSOLUTE_VALUE. Numbers round to
+six decimals and sRGB alpha to at most three. The writer handles
+keywords, colours, weights, decorations, families, numbers, lengths,
+spacing and corner radii. Compound grid, content, shadow and image
+values and layer lists give empty text. `write_custom_property` uses
+the declaration token writer on substituted tokens. As with inline
+declarations, discard partial output on refusal.
+
 `selectors::SelectorList::parse` and
 `matching_specificity` return a parsed list and `Result<Option<Specificity>>`,
 and `matching_pseudo_specificity` that for a `selectors::PseudoElement`

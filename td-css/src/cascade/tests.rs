@@ -1518,3 +1518,88 @@ fn viewport_units_compute_against_the_environment() {
         );
     }
 }
+
+#[test]
+fn resolved_text_uses_typed_values_and_preserves_custom_boundaries() {
+    use crate::Property::*;
+    let s = compute(
+        "",
+        r#"
+        --Name: 3; --x:var(--Name)px; color:#1238; background-color:rgba(0,0,0,0.5);
+        font-family:"A\" B", monospace; line-height:1.25; font-size:12px;
+        width:calc(50% - 3px); font-weight:bold; letter-spacing:-0px;
+        border-radius:5% / 1em; text-decoration:line-through underline;
+        border-spacing: 2px 4px; margin-top:10%; background-image:url(secret);
+    "#,
+    );
+    let b = crate::memory().unwrap();
+    let mut out = td_alloc::BudgetString::new(&b).unwrap();
+    for (p, want) in [
+        (Color, "rgba(17, 34, 51, 0.533)"),
+        (BackgroundColor, "rgba(0, 0, 0, 0.5)"),
+        (FontFamily, r#""A\" B", monospace"#),
+        (FontWeight, "700"),
+        (FontSize, "12px"),
+        (LineHeight, "15px"),
+        (Width, "calc(50% - 3px)"),
+        (Height, "auto"),
+        (BorderTopLeftRadius, "5% 12px"),
+        (TextDecoration, "underline line-through"),
+        (LetterSpacing, "0px"),
+        (MarginTop, "10%"),
+        (BorderSpacing, "2px 4px"),
+        (BackgroundImage, ""),
+    ] {
+        s.write_property(p, None, &mut out).unwrap();
+        assert_eq!(out.as_str(), want, "{p:?}");
+    }
+    s.write_property(Width, Some(21.5), &mut out).unwrap();
+    assert_eq!(out.as_str(), "21.5px");
+    assert!(s
+        .write_property(Width, Some(f64::INFINITY), &mut out)
+        .is_err());
+    s.write_custom_property("--x", &mut out).unwrap();
+    assert_eq!(out.as_str(), "3/**/px");
+    s.write_custom_property("--name", &mut out).unwrap();
+    assert_eq!(out.as_str(), "");
+    let mut empty = td_alloc::BudgetString::new(&b).unwrap();
+    let _full = b.charge(b.limit() - b.used()).unwrap();
+    assert!(matches!(
+        s.write_property(FontFamily, None, &mut empty),
+        Err(Error::Memory(_))
+    ));
+}
+
+#[test]
+fn computed_text_preserves_zero_units_and_clamps_constrained_lengths() {
+    use crate::Property::*;
+    let s = compute(
+        "",
+        "color:red;line-height:1000000;width:0%;height:calc(0% - 5px);\
+        margin-top:calc(0% - 5px);padding-top:calc(-10% + 0px);\
+        border-radius:16.2px 33.3%;top:calc(50% - 0.0000001px);\
+        border-bottom-left-radius:calc(0% - 5px) 0px;\
+        border-bottom-right-radius:calc(50% - 0.0000001px) 50%",
+    );
+    let mut out = td_alloc::BudgetString::new(&crate::memory().unwrap()).unwrap();
+    for (p, expected) in [
+        (Color, "rgb(255, 0, 0)"),
+        (LineHeight, "1000000px"),
+        (Width, "0%"),
+        (Height, "0px"),
+        (MarginTop, "-5px"),
+        (PaddingTop, "0px"),
+        (BorderTopLeftRadius, "16.2px"),
+        (BorderTopRightRadius, "33.3%"),
+        (BorderBottomLeftRadius, "0px"),
+        (BorderBottomRightRadius, "50%"),
+        (Top, "50%"),
+        (BorderSpacing, "0px 0px"),
+    ] {
+        s.write_property(p, None, &mut out).unwrap();
+        assert_eq!(out.as_str(), expected, "{p:?}");
+    }
+    for n in [f64::NAN, f64::MAX] {
+        assert!(s.write_property(Width, Some(n), &mut out).is_err());
+    }
+}
