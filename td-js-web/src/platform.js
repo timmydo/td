@@ -182,6 +182,62 @@
     window.clearTimeout=id=>clear(id);
     window.clearInterval=id=>clear(id);
 
+    // One private deadline per pending frame. Detach the batch before
+    // invoking script so reentrant requests target the next frame.
+    const frames=new Map();
+    let nextFrame=null, lastFrameId=0;
+    native("timerNow");
+    const performance={now(){
+        if(this!==performance) throw new BadReceiver("Illegal invocation");
+        return native("timerNow");
+    }};
+    window.performance=performance;
+    function dropFrame(entry) {
+        const batch=entry.batch;
+        if(entry.prev) entry.prev.next=entry.next;
+        else batch.head=entry.next;
+        if(entry.next) entry.next.prev=entry.prev;
+        else batch.tail=entry.prev;
+        apply(erase,frames,[entry.id]);
+        if(!batch.head && nextFrame===batch) {
+            unlink(batch);
+            nextFrame=null;
+        }
+    }
+    function paintFrame() {
+        const batch=nextFrame, time=native("timerNow");
+        nextFrame=null;
+        while(batch.head) {
+            const entry=batch.head;
+            dropFrame(entry);
+            try {apply(entry.callback,undefined,[time]);}
+            catch(e) {native("error");}
+        }
+    }
+    window.requestAnimationFrame=callback=>{
+        if(typeof callback!=="function") throw new BadReceiver("Expected a callback");
+        if(!nextFrame) {
+            nextFrame={head:null,tail:null,handler:paintFrame,args:[],id:0,level:0,
+                repeat:false,due:native("timerNow")+16,order:++order,index:-1};
+            repair(heap.length,nextFrame);
+        }
+        do { lastFrameId=(lastFrameId+1)>>>0; }
+        while(!lastFrameId || apply(get,frames,[lastFrameId]));
+        const entry={callback,batch:nextFrame,id:lastFrameId,prev:nextFrame.tail,next:null};
+        apply(put,frames,[entry.id,entry]);
+        if(entry.prev) entry.prev.next=entry;
+        else nextFrame.head=entry;
+        nextFrame.tail=entry;
+        return entry.id;
+    };
+    window.cancelAnimationFrame={
+        cancelAnimationFrame(id) {
+            if(!arguments.length) throw new BadReceiver("Missing frame id");
+            const entry=apply(get,frames,[id>>>0]);
+            if(entry) dropFrame(entry);
+        }
+    }.cancelAnimationFrame;
+
     function remove(s, entry) {
         if (entry.previous) entry.previous.next = entry.next;
         else s.head = entry.next;

@@ -119,6 +119,17 @@ the original reaction method and a private fulfilled promise with
 an own undefined constructor to bypass page species hooks. Callback
 errors count with listener errors and leave subsequent tasks runnable.
 
+The dispatcher schedules animation frames through that same
+deadline heap. The first request sets a wakeup 16 ms later. A batch
+runs before publication as one task with a shared timestamp from
+the same whole-millisecond clock as `performance.now()`, relative to
+platform setup. Removing the last callback withdraws the wakeup.
+A callback can cancel another in the running batch. A new request
+inside one always goes to the next batch. Frame handles are separate
+from timer handles. The current scheduler drains microtasks after
+the batch and has no display refresh signal. Ordinary timer and
+event tasks can still publish independently between frames.
+
 ## Asynchronous Fetch
 
 Only `Session::load_with_fetch` and `Storage::start_with_fetch`

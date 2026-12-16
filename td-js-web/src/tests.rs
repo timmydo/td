@@ -497,6 +497,102 @@ fn microtask_order_and_errors() {
 }
 
 #[test]
+fn animation_frame_batch_and_time() {
+    let mut h = Clock {
+        ms: 500,
+        ..Clock::default()
+    };
+    let mut s = load(
+        r#"<p id=x>.</p><script>
+      const n=document.getElementById('x');
+      n.textContent+=performance.now();
+      const frame=requestAnimationFrame(function(now){
+        "use strict";
+        if(this!==undefined) throw 1;
+        n.textContent+='A'+now;
+        cancelAnimationFrame(later);
+        requestAnimationFrame(t=>n.textContent+='C'+t);
+        throw 2;
+      });
+      clearTimeout(frame);
+      clearTimeout(setTimeout(()=>{},0));
+      const tid=setTimeout(()=>n.textContent+='t', 1);
+      cancelAnimationFrame(tid);
+      const later=requestAnimationFrame(()=>n.textContent+='bad');
+      requestAnimationFrame(function(t){
+        if(this!==window) throw 3;
+        n.textContent+='B'+t+':'+performance.now();
+      });
+      const gone=requestAnimationFrame(()=>n.textContent+='bad');
+      cancelAnimationFrame(gone);
+      Map.prototype.get=Map.prototype.delete=Map.prototype.set=()=>{throw 1};
+    </script>"#,
+        &mut h,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(s.errors(), 0);
+    assert_eq!(s.next_timer_ms(), Some(501));
+    h.ms = 501;
+    assert!(s.run_due_timer(&mut h).unwrap());
+    assert_eq!(s.next_timer_ms(), Some(516));
+    h.ms = 515;
+    assert!(!s.run_due_timer(&mut h).unwrap());
+    h.ms = 520;
+    assert!(s.run_due_timer(&mut h).unwrap());
+    assert_timer_text(&mut s, ".0tA20B20:20");
+    assert_eq!(s.errors(), 1);
+    assert_eq!(s.next_timer_ms(), Some(536));
+    h.ms = 536;
+    assert!(s.run_due_timer(&mut h).unwrap());
+    assert_timer_text(&mut s, ".0tA20B20:20C36");
+    assert_eq!(s.next_timer_ms(), None);
+}
+
+#[test]
+fn animation_frame_cancel_last() {
+    let mut h = Clock::default();
+    let mut s = load(
+        r#"<p id=x>.</p><script>
+      const f=requestAnimationFrame(()=>{});
+      cancelAnimationFrame(f);cancelAnimationFrame(f);
+      for(const call of [()=>cancelAnimationFrame(),()=>cancelAnimationFrame(Symbol()),
+                        ()=>performance.now.call({}),performance.now]) {
+        try{call();throw 1}catch(e){if(!(e instanceof TypeError))throw e}
+      }
+      try{requestAnimationFrame({})}catch(e){document.getElementById('x').textContent=e.name}
+    </script>"#,
+        &mut h,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(s.errors(), 0);
+    assert_eq!(s.next_timer_ms(), None);
+    assert_timer_text(&mut s, "TypeError");
+}
+
+#[test]
+fn animation_frame_clock_starts_at_platform_setup() {
+    let mut h = Clock {
+        ms: 77,
+        ..Clock::default()
+    };
+    let mut s = load(
+        r#"<p id=x>.</p><script>
+      const n=document.getElementById('x');
+      n.addEventListener('click',()=>n.textContent=performance.now());
+    </script>"#,
+        &mut h,
+    )
+    .unwrap()
+    .unwrap();
+    let doc = s.snapshot(&Budget::new(2 << 20).unwrap()).unwrap();
+    h.ms = 101;
+    s.click(&mut h, by_id(&doc, "x")).unwrap();
+    assert_timer_text(&mut s, "24");
+}
+
+#[test]
 fn timer_registration() {
     let mut p = page("<p id=x>start</p>", true);
     run(
