@@ -661,3 +661,157 @@ fn timer_heap_and_slices() {
     assert!(seen.eq(expected));
     assert_eq!(s.errors(), 0);
 }
+
+#[test]
+fn selectors_over_the_live_tree() {
+    for stress in [false, true] {
+        let mut p = page(
+            "<template><b>hidden</b></template><main><div id=target><i>one</i> <!--c--><b class='go'>two</b><i>three</i></div><b>later</b></main>",
+            stress,
+        );
+        run(
+            &mut p,
+            r##"
+            const div=document.querySelector("#target"), b=document.querySelector("b");
+            if(div!==document.getElementById("target") || b.textContent!=="two") throw 1;
+            if(document.querySelector(":scope > body")!==document.body) throw 2;
+            if(div.querySelector(":scope, #target, body, main>b")!==null) throw 3;
+            if(div.querySelector("body > main :scope > i + b")!==b) throw 4;
+            if(!b.matches(".go:nth-child(2):scope") || b.matches(":visited")) throw 5;
+            if(b.closest(":scope")!==b || b.closest("body, div")!==div) throw 6;
+            if(b.closest("main:scope")!==null || !b.closest(":root")) throw 7;
+            const list=div.querySelectorAll(".go, i, b, ::before");
+            if(list.length!==3 || list[1]!==b || list.item(1)!==b || list.item(3)!==null) throw 8;
+            let out="";
+            for(const x of list) out+=x.textContent;
+            if(out!=="onetwothree" || [...list.keys()].join()!=="0,1,2") throw 9;
+            list.forEach((x,i,self)=>{if(self!==list || list[i]!==x) throw 10});
+            if([...list.values()][1]!==b || [...list.entries()][1][1]!==b) throw 11;
+            b.className="new";
+            if(div.querySelector(".go")!==null || div.querySelector(".new")!==b) throw 12;
+            document.body.textContent="";
+            if(document.querySelector("#target")!==null || list[1]!==b || b.closest("#target")!==div) throw 13;
+            if(div.querySelector(":scope > .new")!==b || b.closest(":root")) throw 14;
+            div.textContent="done";
+            if(div.querySelectorAll("*").length || !b.matches(":scope.go, b.new") || b.closest("div")) throw 15;
+            if(list[1]!==b || list.length!==3) throw 16;
+        "##,
+        );
+    }
+}
+
+#[test]
+fn selector_conversion_failures_and_private_intrinsics() {
+    let mut p = page(
+        "<main><a href=x>link</a></main><svg id=s><rect id=r /></svg><math id=m></math>",
+        false,
+    );
+    run(
+        &mut p,
+        r#"
+        const main=document.querySelector("main");
+        const a=main.querySelector({toString(){main.className="now";return "main.now > :link"}});
+        if(!a || a.textContent!=="link" || document.querySelector("rect")) throw 1;
+        const drawing=document.getElementById("s");
+        if(drawing.querySelectorAll("*").length || drawing.closest("body")!==document.body) throw 5;
+        for(const id of ["m","r"]) {
+            const excluded=document.getElementById(id);
+            if(excluded.querySelector("body") || excluded.querySelectorAll("*").length ||
+                excluded.closest("body") || excluded.matches("*")) throw 6;
+        }
+        function fails(f,T) {
+            try {f()} catch(e){if(e instanceof T) return}
+            throw 2;
+        }
+        fails(()=>a.matches("a, #"),SyntaxError);
+        fails(()=>a.closest(":not("),SyntaxError);
+        fails(()=>main.querySelectorAll(""),SyntaxError);
+        fails(()=>document.querySelector(),TypeError);
+        fails(()=>a.closest(Symbol()),TypeError);
+        fails(()=>main.querySelector.call(document,"main"),TypeError);
+        fails(()=>document.querySelector.call(main,"main"),TypeError);
+        fails(()=>a.matches.call({}, {toString(){throw 0}}),TypeError);
+        const nodes=main.querySelectorAll("*");
+        fails(()=>nodes.item(),TypeError);
+        fails(()=>nodes.item.call({},0),TypeError);
+        fails(()=>new nodes.constructor(),TypeError);
+        if(Reflect.set(nodes,"0",null) || nodes[0]!==a) throw 7;
+        if(nodes.values!==nodes[Symbol.iterator] || nodes.values!==Array.prototype.values ||
+           nodes.forEach!==Array.prototype.forEach) throw 8;
+        String.prototype.charCodeAt=Object.defineProperty=Reflect.apply=()=>{throw 3};
+        Object.prototype.get=1;
+        let list=document.querySelectorAll("a, svg");
+        if(list[0]!==a || list.length!==2 || !list[1].matches("svg")) throw 4;
+    "#,
+    );
+}
+
+#[test]
+fn query_limits_and_large_node_ids() {
+    let budget = Budget::new(16 << 10).unwrap();
+    let mut markup = td_alloc::BudgetString::new(&budget).unwrap();
+    markup.try_push_str("<main>").unwrap();
+    for _ in 0..620 {
+        markup.try_push_str("<i></i>").unwrap();
+    }
+    markup.try_push_str("<b>last</b></main>").unwrap();
+    let mut p = page(&markup, false);
+    run(
+        &mut p,
+        r#"
+        let found=document.querySelectorAll("b");
+        if(found.length!==1 || found.item(0).textContent!=="last") throw 1;
+        function refused(f) {
+            try {f()} catch(e){if(e instanceof RangeError) return}
+            throw 2;
+        }
+        refused(()=>document.querySelectorAll(":nth-child(1)"));
+        refused(()=>document.body.matches("i,".repeat(257)+"b"));
+        if(document.querySelector("b")!==found[0]) throw 3;
+    "#,
+    );
+}
+
+#[test]
+fn a_query_hits_its_deadline_between_candidates() {
+    struct Ticks(u64);
+    impl Host for Ticks {
+        fn now(&mut self) -> u64 {
+            self.0 += 1;
+            self.0
+        }
+        fn deadline(&self) -> Option<u64> {
+            Some(2000)
+        }
+        fn cancelled(&self) -> bool {
+            false
+        }
+        fn wall_time_ms(&mut self) -> i64 {
+            0
+        }
+        fn print(&mut self, _: StrView<'_>) {}
+        fn random_u64(&mut self) -> u64 {
+            42
+        }
+        fn allow_compile_strings(&self) -> bool {
+            false
+        }
+    }
+    let b = Budget::new(64 << 10).unwrap();
+    let mut markup = td_alloc::BudgetString::new(&b).unwrap();
+    for _ in 0..2400 {
+        markup.try_push_str("<br>").unwrap();
+    }
+    let mut p = page(&markup, false);
+    let mut h = Ticks(0);
+    assert_eq!(
+        p.run_script(&mut h, b"document.querySelector('br')", u64::MAX),
+        Ok(Outcome::Normal)
+    );
+    h.0 = 0;
+    assert_eq!(
+        p.run_script(&mut h, b"document.querySelector('i')", u64::MAX),
+        Err(Termination::Deadline)
+    );
+    assert_eq!(p.snapshot(&b).err(), Some(MutationError::State));
+}

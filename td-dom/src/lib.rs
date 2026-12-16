@@ -1,8 +1,9 @@
-//! HTML-only selector navigation over an immutable td-html document.
+//! HTML selector navigation over a borrowed td-html document.
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 use td_alloc::{Budget, BudgetError, BudgetVec};
 use td_css::selectors::{Element, State};
+use td_html::document::mutable::MutableDocument;
 use td_html::document::{AttributeNamespace, Document, Namespace, NodeId, NodeKind};
 pub const MAX_INDEX_NODES: usize = td_html::html5::MAX_NODES;
 pub const MAX_INDEX_WORK: usize = MAX_INDEX_NODES * 2;
@@ -51,11 +52,15 @@ struct Links {
     /// A drawing, a leaf, holds an element: not `:empty`.
     holds: bool,
 }
-struct Work {
+struct Work<'a> {
     left: usize,
+    cancelled: &'a mut dyn FnMut() -> bool,
 }
-impl Work {
+impl Work<'_> {
     fn step(&mut self) -> Result<(), Error> {
+        if self.left.is_multiple_of(1024) && (self.cancelled)() {
+            return Err(Error::Work);
+        }
         self.left = self.left.checked_sub(1).ok_or(Error::Work)?;
         Ok(())
     }
@@ -77,6 +82,8 @@ pub struct HtmlTree<'d> {
     links: BudgetVec<Links>,
     order: BudgetVec<NodeId>,
     state: &'d dyn StateProvider,
+    scope: Option<NodeId>,
+    descendants: core::ops::Range<usize>,
 }
 impl<'d> HtmlTree<'d> {
     pub fn new(document: &'d Document) -> Result<Self, Error> {
@@ -94,20 +101,63 @@ impl<'d> HtmlTree<'d> {
         state: &'d dyn StateProvider,
         budget: &Budget,
     ) -> Result<Self, Error> {
+        Self::index(document, state, budget, document.root(), None, &mut || {
+            false
+        })
+    }
+    /// Borrow the live tree for one query. Retain the receiver's context,
+    /// even after detachment. A cancelled build returns Error::Work.
+    pub fn for_query(
+        live: &'d MutableDocument,
+        receiver: NodeId,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<Self, Error> {
+        let document = live.document();
+        let scope = (receiver != document.root()).then_some(receiver);
+        if scope.is_some() && document.node(receiver).and_then(|n| n.element()).is_none() {
+            return Err(Error::InvalidTree);
+        }
+        let mut root = receiver;
+        let mut left = td_html::html5::MAX_DEPTH;
+        while let Some(parent) = document.node(root).ok_or(Error::InvalidTree)?.parent() {
+            left = left.checked_sub(1).ok_or(Error::InvalidTree)?;
+            root = parent;
+        }
+        Self::index(
+            document,
+            &NO_STATE,
+            document.budget(),
+            root,
+            scope,
+            cancelled,
+        )
+    }
+    fn index(
+        document: &'d Document,
+        state: &'d dyn StateProvider,
+        budget: &Budget,
+        root: NodeId,
+        scope: Option<NodeId>,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<Self, Error> {
         check_size(document.len())?;
         let mut tree = Self {
             document,
             links: BudgetVec::filled(budget, document.len(), Links::default())?,
             order: td_alloc::BudgetVec::with_capacity(budget, document.len())?,
             state,
+            scope,
+            descendants: 0..0,
         };
         let mut work = Work {
             left: MAX_INDEX_WORK,
+            cancelled,
         };
-        let mut next = document
-            .node(document.root())
-            .ok_or(Error::InvalidTree)?
-            .first_child();
+        let mut next = if root == document.root() {
+            document.node(root).ok_or(Error::InvalidTree)?.first_child()
+        } else {
+            document.node(root).and_then(|n| n.element()).map(|_| root)
+        };
         while let Some(id) = next {
             work.step()?;
             let n = document.node(id).ok_or(Error::InvalidTree)?;
@@ -145,6 +195,9 @@ impl<'d> HtmlTree<'d> {
                     tree.order
                         .push_within_capacity(id)
                         .map_err(|_| Error::InvalidTree)?;
+                    if scope == Some(id) {
+                        tree.descendants.start = tree.order.len();
+                    }
                     // A drawing is a leaf: what it holds counts only
                     // against `:empty`.
                     if e.namespace != Namespace::Html {
@@ -177,6 +230,14 @@ impl<'d> HtmlTree<'d> {
             }
             let mut current = id;
             loop {
+                if scope == Some(current)
+                    && tree
+                        .links
+                        .get(current.index())
+                        .is_some_and(|link| link.eligible)
+                {
+                    tree.descendants.end = tree.order.len();
+                }
                 let node = document.node(current).ok_or(Error::InvalidTree)?;
                 if let Some(sibling) = node.next_sibling() {
                     next = Some(sibling);
@@ -194,7 +255,18 @@ impl<'d> HtmlTree<'d> {
                 }
             }
         }
+        if scope.is_none() {
+            tree.descendants.end = tree.order.len();
+        }
         Ok(tree)
+    }
+    /// Projected strict descendants of the query receiver in tree order.
+    pub fn candidates(&self) -> impl Iterator<Item = ElementRef<'_, 'd>> {
+        self.order
+            .get(self.descendants.start..self.descendants.end)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|id| self.element(*id))
     }
     pub fn document(&self) -> &'d Document {
         self.document
@@ -266,6 +338,16 @@ impl<'t, 'd> Element for ElementRef<'t, 'd> {
         self.tree
             .element(self.tree.links.get(self.id.index())?.parent?)
     }
+    fn is_root(&self) -> bool {
+        let doc = self.tree.document;
+        doc.node(self.id)
+            .is_some_and(|node| node.parent() == Some(doc.root()))
+    }
+    fn is_scope(&self) -> bool {
+        self.tree
+            .scope
+            .map_or_else(|| self.is_root(), |id| self.id == id)
+    }
     fn previous_sibling(&self) -> Option<Self> {
         self.tree
             .element(self.tree.links.get(self.id.index())?.previous?)
@@ -310,7 +392,7 @@ fn drawing(e: &td_html::document::Element) -> bool {
 fn holds(
     document: &Document,
     n: &td_html::document::Node,
-    work: &mut Work,
+    work: &mut Work<'_>,
 ) -> Result<(bool, bool), Error> {
     let (mut text, mut element) = (false, false);
     let mut child = n.first_child();

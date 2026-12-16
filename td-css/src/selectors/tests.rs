@@ -62,6 +62,7 @@ fn attribute_names_fold_only_for_html_elements() {
 #[test]
 fn structural_pseudos_count_elements_and_types() {
     assert_eq!(matching(":root"), [0]);
+    assert_eq!(matching(":sCoPe"), [0]);
     assert_eq!(matching("div > :first-child"), [3]);
     assert_eq!(matching("div > :last-child"), [5]);
     assert_eq!(matching("p:only-child"), [8]);
@@ -367,6 +368,25 @@ fn matching_budgets_bound_cycles_and_large_attributes() {
     let mut budget = MatchBudget::new();
     assert!(budget.charge(MAX_MATCH_STEPS).is_ok());
     assert_eq!(budget.step(), Err(Error::Limit("MAX_MATCH_STEPS")));
+}
+
+#[test]
+fn query_budget_charges_every_member_until_the_first_match() {
+    let nodes = tree();
+    let root = Handle {
+        nodes: &nodes,
+        index: 0,
+    };
+    let list = SelectorList::parse("::before, *, div").unwrap();
+    let mut budget = MatchBudget::default();
+    assert_eq!(list.test(&root, &mut budget), Ok(true));
+    assert_eq!(budget.used(), 3);
+    budget.charge(MAX_MATCH_STEPS - 5).unwrap();
+    assert_eq!(
+        list.test(&root, &mut budget),
+        Err(Error::Limit("MAX_MATCH_STEPS"))
+    );
+    assert_eq!(budget.used(), MAX_MATCH_STEPS);
 }
 
 #[test]

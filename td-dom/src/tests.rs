@@ -265,7 +265,10 @@ fn index_budget_edges_and_dense_documents() {
             }
         );
     }
-    let mut work = Work { left: 1 };
+    let mut work = Work {
+        left: 1,
+        cancelled: &mut || false,
+    };
     assert_eq!(work.step(), Ok(()));
     assert_eq!(work.step(), Err(Error::Work));
     let doc = td_html::document::parse(&"<br>".repeat(MAX_INDEX_NODES - 4)).unwrap();
@@ -343,4 +346,82 @@ fn page_budget_keeps_overlapping_indexes_admitted() {
     drop(second);
     drop(replacement);
     assert_eq!(root.used(), metadata);
+}
+
+#[test]
+fn live_queries_keep_scope_separate_from_the_document_root() {
+    use td_html::document::mutable::Fuel;
+    let doc =
+        td_html::document::parse("<main id=m><i></i><div id=d><b></b><p></p></div><a></a></main>")
+            .unwrap();
+    let tree = HtmlTree::new(&doc).unwrap();
+    let main = subject(&tree, "m").node_id();
+    let div = subject(&tree, "d").node_id();
+    drop(tree);
+    let mut live = MutableDocument::new(doc, Default::default()).unwrap();
+    let baseline = live.document().budget().used();
+    assert!(matches!(
+        HtmlTree::for_query(&live, div, &mut || true),
+        Err(Error::Work)
+    ));
+    assert_eq!(live.document().budget().used(), baseline);
+    let mut fuel = Fuel::new(10000);
+    for attached in [true, false] {
+        let tree = HtmlTree::for_query(&live, div, &mut || false).unwrap();
+        assert!(tree.element(div).unwrap().is_scope());
+        assert!(!tree.element(main).unwrap().is_scope());
+        assert!(tree
+            .candidates()
+            .map(|e| e.tag_name() == "b")
+            .eq([true, false]));
+        assert_eq!(tree.elements().any(|e| e.is_root()), attached);
+        assert_eq!(
+            tree.element(div)
+                .unwrap()
+                .previous_sibling()
+                .unwrap()
+                .tag_name(),
+            "i"
+        );
+        drop(tree);
+        if attached {
+            let body = live.node(main).unwrap().parent().unwrap();
+            live.remove_child(body, main, &mut fuel).unwrap();
+        }
+    }
+    live.free(div).unwrap();
+    assert!(matches!(
+        HtmlTree::for_query(&live, div, &mut || false),
+        Err(Error::InvalidTree)
+    ));
+}
+
+#[test]
+fn query_candidates_exclude_foreign_receivers_and_template_contents() {
+    let doc = td_html::document::parse(
+        "<p>text</p><math id=m></math><svg><g id=g></g></svg><template><i id=i></i></template>",
+    )
+    .unwrap();
+    let live = MutableDocument::new(doc, Default::default()).unwrap();
+    for name in ["m", "g", "i"] {
+        let id = live
+            .document()
+            .nodes()
+            .find(|(_, n)| n.element().and_then(|e| e.attribute("id")) == Some(name))
+            .unwrap()
+            .0;
+        let tree = HtmlTree::for_query(&live, id, &mut || false).unwrap();
+        assert_eq!(tree.candidates().count(), 0, "{name}");
+        assert!(tree.element(id).is_none());
+    }
+    let text = live
+        .document()
+        .nodes()
+        .find(|(_, n)| n.text().is_some())
+        .unwrap()
+        .0;
+    assert!(matches!(
+        HtmlTree::for_query(&live, text, &mut || false),
+        Err(Error::InvalidTree)
+    ));
 }

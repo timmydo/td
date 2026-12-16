@@ -39,6 +39,14 @@ pub trait Element: Copy {
         0
     }
     fn parent(&self) -> Option<Self>;
+    /// The document element. A detached tree can have no document element.
+    fn is_root(&self) -> bool {
+        self.parent().is_none()
+    }
+    /// A query's fixed scoping element, by default the document element.
+    fn is_scope(&self) -> bool {
+        self.is_root()
+    }
     fn previous_sibling(&self) -> Option<Self>;
     fn next_sibling(&self) -> Option<Self>;
     fn first_child(&self) -> Option<Self>;
@@ -123,6 +131,7 @@ enum Simple {
     Class(Text),
     Attribute(Attribute),
     Root,
+    Scope,
     Empty,
     Link,
     Visited,
@@ -225,9 +234,16 @@ pub(crate) const ATTRIBUTES_PER_STEP: usize = 4;
 /// the byte charge every inspected string takes.
 pub(crate) const FOLDED_SEARCH_BYTES_PER_STEP: usize = 4;
 
-pub(crate) struct MatchBudget {
+/// Share one match limit across all elements of a DOM query.
+pub struct MatchBudget {
     remaining: usize,
     bytes: usize,
+}
+
+impl Default for MatchBudget {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl MatchBudget {
@@ -257,7 +273,7 @@ impl MatchBudget {
         Ok(())
     }
 
-    pub(crate) fn used(&self) -> usize {
+    pub fn used(&self) -> usize {
         MAX_MATCH_STEPS - self.remaining
     }
 
@@ -350,6 +366,18 @@ impl SelectorList {
 
     pub fn specificities(&self) -> impl Iterator<Item = Specificity> + '_ {
         self.selectors.iter().map(|s| s.specificity)
+    }
+
+    /// Test an element in a query. Stop after the first matching member.
+    pub fn test<E: Element>(&self, element: &E, budget: &mut MatchBudget) -> Result<bool, Error> {
+        for selector in &self.selectors {
+            if selector.pseudo.is_some() {
+                budget.step()?;
+            } else if matches_complex(&selector.parts, element, budget)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The greatest specificity of the members matching `element` itself;
@@ -657,6 +685,7 @@ fn pseudo_class(
                 name,
                 &[
                     "root",
+                    "scope",
                     "empty",
                     "link",
                     "visited",
@@ -674,6 +703,7 @@ fn pseudo_class(
             .ok_or(Error::InvalidSelector)?;
             Ok(match name {
                 "root" => Simple::Root,
+                "scope" => Simple::Scope,
                 "empty" => Simple::Empty,
                 "link" => Simple::Link,
                 "visited" => Simple::Visited,
@@ -1058,7 +1088,11 @@ fn matches_simple<E: Element>(
         }
         Simple::Root => {
             budget.step()?;
-            element.parent().is_none()
+            element.is_root()
+        }
+        Simple::Scope => {
+            budget.step()?;
+            element.is_scope()
         }
         Simple::Empty => {
             budget.step()?;

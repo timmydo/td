@@ -1454,11 +1454,11 @@ kept, the rest dropped. `innerHTML`, `outerHTML` and
 same bounds as a document's parse. A tree edit that would take a node
 past td-html's `MAX_DEPTH` (256) is refused with `HierarchyRequestError`
 (a documented departure: browsers nest deeper), as a parse past it is
-refused. Selector matching for `querySelector`, `matches` and `closest`
-uses td-css's matcher over the live tree, through a second td-dom
-adapter over the mutable document (td-dom/DESIGN.md, "Projection and
-API"); it is bounded by td-css's matching steps, charged to the task's
-fuel.
+refused. Selector matching for `querySelector`, `querySelectorAll`,
+`matches` and `closest` uses td-css's matcher over the live tree
+through td-dom's query adapter (td-dom/DESIGN.md, "Projection and
+API"). Matching is bounded by td-css's matching steps, charged to
+the task's fuel.
 
 ### Script execution
 

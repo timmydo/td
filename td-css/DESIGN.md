@@ -87,9 +87,12 @@ child, adjacent-sibling and subsequent-sibling combinators; `:root`,
 forms with the Syntax §6 An+B grammar (no `of <selector>` clause).
 `:empty` follows Level 3: any nonempty text, including whitespace,
 prevents a match; comments do not. Structural positions count only
-elements; a root is an only child in the matching model.
+elements. A root is an only child in the matching model. The host
+identifies the document element through `Element::is_root` (by default
+the parentless element) and a query's fixed scope through `is_scope`
+(by default the document element).
 
-The named Level 4 subset is `:is()`, `:where()`, selector-list `:not()`
+The named Level 4 subset is `:scope`, `:is()`, `:where()`, selector-list `:not()`
 and attribute `i`/`s`. `:is` and `:where` discard invalid list members;
 `:not` and ordinary lists are strict. Forgiving functions still require
 Syntax's `<any-value>`: bad strings, bad URLs and unmatched closers,
@@ -1260,7 +1263,10 @@ Syntax objects expose immutable views; parsing never accepts an arbitrary
 caller-constructed recursive AST. `selectors::SelectorList::parse` and
 `matching_specificity` return a parsed list and `Result<Option<Specificity>>`,
 and `matching_pseudo_specificity` that for a `selectors::PseudoElement`
-("Pseudo-elements").
+("Pseudo-elements"). For a DOM query, `SelectorList::test` stops at
+the first matching member. A shared `MatchBudget::default()` bounds
+the whole query to MAX_MATCH_STEPS, including one step per skipped
+pseudo-element member. `used()` reports the consumed steps.
 `StyleSet::new` compiles ordered `(Origin, &str)` sheets, and
 `from_sheets` ordered `Sheet`s (`Sheet::new(origin, text)`, then
 `with_media(lists)`; the type is non-exhaustive so later fields do not

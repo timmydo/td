@@ -1,8 +1,8 @@
 # td-js-web
 
 This crate implements the first page bindings of td-js/DESIGN.md,
-"Web bindings". It uses td-js and td-html on the caller's content
-thread. It has no system, network, profile or window access.
+"Web bindings". It uses td-js, td-html, td-dom and td-css on the
+caller's content thread. It has no system, network, profile or window access.
 
 ## Admission and tasks
 
@@ -84,6 +84,33 @@ A text hit goes to its nearest element, a stale or detached hit to
 the document. The binding exposes window, document, body, lookup
 by id, parentElement, textContent, className and a live classList
 with value, contains, add, remove and toggle.
+
+Document and elements have querySelector and querySelectorAll.
+Elements also have matches and closest. They use td-css's selector
+subset and td-dom's live query projection, with foreign descendants
+and template contents excluded and no interaction state. The element
+receiver stays the scope even for closest. Matches include the
+receiver itself for closest, and only strict descendants for the
+two lookup methods. Each query sees the current tree, including
+changes made while converting the selector to a string.
+
+querySelectorAll returns a static NodeList with read-only indexed
+entries, length, item, forEach, keys, values, entries and iteration.
+It uses ordinary objects with a shared prototype and no global
+constructor. The binding copies the ordered slots to the setup
+closure in pairs of nine-bit units, preserving td-html's full
+18-bit slot range. Only that closure unpacks them and retrieves the
+corresponding wrappers.
+
+Invalid or unsupported selectors outside forgiving lists throw
+SyntaxError. A td-css resource limit throws RangeError and allocation
+failure terminates the task. Each query charges input conversion and
+parsing by string length, four steps per document slot to cover
+initialization, the root walk and index construction, and the steps
+actually used from one td-css MAX_MATCH_STEPS allowance shared by
+all candidates. A native query checks for cancellation during input
+conversion, after parsing, during indexing and between matches.
+Suspension happens at the engine boundary.
 
 Window, document and elements accept listeners. Dispatch fixes the path
 before capture, then visits the target and bubbles up the same path.

@@ -1,6 +1,6 @@
 # HTML documents as CSS subjects
 
-td-dom connects td-html's immutable document tree to td-css's selector
+td-dom connects td-html's borrowed document tree to td-css's selector
 boundary. It is a standalone `no_std` library (`td-std/DESIGN.md`)
 depending only on those two crates and td-alloc. td-web consumes it
 through td-layout (td-web/DESIGN.md §10). It fetches nothing, performs
@@ -26,13 +26,21 @@ formatting repair. Handles are cheap `Copy` values borrowing the index and
 original element. IDs remain local to their document. The document and
 state provider must outlive the index; the API exposes no mutation.
 
-To come with td-web's script (td-js/DESIGN.md, "Rendering updates";
-td-html/DESIGN.md, "Mutable document"): the document indexed is still
-immutable, a parse's or a snapshot td-html's mutable document copies
-at a rendering update or a forced layout, sharing that document's ids,
-never the live tree script mutates. Selector matching over the live
-tree, for `querySelector` and its kin, is a second adapter of this
-crate over the mutable document, with the same projection and bounds.
+Rendering indexes a parse or a snapshot (td-js/DESIGN.md, "Rendering
+updates"). For script queries `HtmlTree::for_query` borrows the live
+mutable document until matching ends, with the default state provider,
+the same projection and the document's budget. Its receiver must be
+the document or a live element. The index starts at the root found by
+walking at most td-html's MAX_DEPTH parents. It can see ancestors and
+siblings outside the receiver, even in a detached subtree. Template
+contents remain excluded. The index records the contiguous range of
+the receiver's strict descendants in tree order for `candidates()`.
+An excluded receiver has none. The element receiver remains `:scope`
+for every candidate. For a document query and during styling, `:scope`
+is the document element, also the only element matching `:root`.
+A detached tree has no document element. A query can stop index
+construction through its cancellation callback, polled before the
+first step and every 1,024 steps thereafter (`Error::Work`).
 
 The projection excludes foreign elements and their entire subtrees,
 including HTML descendants of foreign integration points, but for an

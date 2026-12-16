@@ -1,6 +1,8 @@
 //! Only document and element identities cross the binding. No parsed
 //! numeric value is ever used to construct a NodeId.
 use td_alloc::{BudgetString, BudgetVec};
+use td_css::selectors::{Element, MatchBudget, SelectorList};
+use td_dom::HtmlTree;
 use td_html::document::{
     mutable::{Fuel, MutableDocument, MutationError},
     Document, Namespace, NodeId,
@@ -65,6 +67,22 @@ pub(super) fn check(host: &mut dyn Host) -> Result<(), Termination> {
         return Err(Termination::Deadline);
     }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum Query {
+    First,
+    All,
+    Matches,
+    Closest,
+}
+
+fn css_error(error: td_css::Error) -> BindingError {
+    match error {
+        td_css::Error::Memory(e) => Termination::from(e).into(),
+        td_css::Error::Limit(_) => BindingError::Range("Selector limit exceeded"),
+        _ => Termination::Fault(Fault::Corrupt).into(),
+    }
 }
 
 impl Dom {
@@ -173,6 +191,93 @@ impl Dom {
             }
         }
         Ok(Reply::Null)
+    }
+
+    fn select(
+        &mut self,
+        host: &mut dyn Host,
+        call: &mut Binding<'_>,
+        query: Query,
+        id: NodeId,
+    ) -> Result<Reply<'_>, BindingError> {
+        let input = call.text(2)?;
+        if input.len() > td_css::MAX_INPUT_BYTES {
+            return Err(BindingError::Range("Selector limit exceeded"));
+        }
+        string(host, &mut self.scratch, input)?;
+        let doc = self.tree.document();
+        call.charge(self.scratch.len() as u32);
+        let slots = doc.len();
+        let parsed = SelectorList::parse_with_budget(self.scratch.as_str(), doc.budget());
+        self.scratch.clear();
+        self.trim();
+        check(host)?;
+        let selector = match parsed {
+            Err(td_css::Error::InvalidSelector) => return Ok(Reply::Undefined),
+            result => result.map_err(css_error)?,
+        };
+        // Fund slot initialization, finding the root and two visits per node.
+        call.charge(4 * slots as u32);
+        let mut stopped = None;
+        let tree = HtmlTree::for_query(&self.tree, id, &mut || {
+            stopped = check(host).err();
+            stopped.is_some()
+        })
+        .map_err(|err| match err {
+            td_dom::Error::Memory(e) => Termination::from(e),
+            _ => stopped.unwrap_or(Termination::Fault(Fault::Corrupt)),
+        })?;
+        check(host)?;
+        let mut work = MatchBudget::default();
+        let mut matches = |element| {
+            let before = work.used();
+            let result = selector.test(&element, &mut work);
+            call.charge((work.used() - before) as u32);
+            check(host)?;
+            result.map_err(css_error)
+        };
+        match query {
+            Query::Matches => Ok(Reply::Bool(
+                tree.element(id)
+                    .map(&mut matches)
+                    .transpose()?
+                    .unwrap_or(false),
+            )),
+            Query::Closest => {
+                let mut current = tree.element(id);
+                while let Some(element) = current {
+                    if matches(element)? {
+                        return Ok(Reply::Number(element.node_id().index() as f64));
+                    }
+                    current = element.parent();
+                }
+                Ok(Reply::Null)
+            }
+            Query::First | Query::All => {
+                for element in tree.candidates() {
+                    if matches(element)? {
+                        let slot = element.node_id().index();
+                        if matches!(query, Query::First) {
+                            return Ok(Reply::Number(slot as f64));
+                        }
+                        // A parsed slot fits in two nine-bit UTF-16 units.
+                        if slot >= (1 << 18) {
+                            return Err(Termination::Fault(Fault::Corrupt).into());
+                        }
+                        for part in [slot >> 9, slot & 511] {
+                            let unit = char::from_u32(part as u32)
+                                .ok_or(Termination::Fault(Fault::Corrupt))?;
+                            self.scratch.try_push(unit).map_err(Termination::from)?;
+                        }
+                    }
+                }
+                if matches!(query, Query::All) {
+                    Ok(Reply::Text(self.scratch.as_str()))
+                } else {
+                    Ok(Reply::Null)
+                }
+            }
+        }
     }
 
     fn set_text(&mut self, id: NodeId, fuel: &mut Fuel) -> Result<(), MutationError> {
@@ -295,6 +400,21 @@ impl Host for Environment<'_> {
             let found = dom.find(self.host, call);
             dom.trim();
             return found;
+        }
+        let query = if is(b"first") {
+            Some(Query::First)
+        } else if is(b"all") {
+            Some(Query::All)
+        } else if is(b"matches") {
+            Some(Query::Matches)
+        } else if is(b"closest") {
+            Some(Query::Closest)
+        } else {
+            None
+        };
+        if let Some(query) = query {
+            let id = dom.resolve(call.number(1)?)?;
+            return dom.select(self.host, call, query, id);
         }
         let (parent, get_text, set_text, get_class, set_class) = (
             is(b"parent"),

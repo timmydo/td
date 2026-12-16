@@ -220,8 +220,53 @@
         set value(v) {native("setClass",state(this,TokenList).id,string(v));}
         toString() {return this.value;}
     }
+    const listLengths=new WeakMap(), define=Object.defineProperty;
+    const charCode=String.prototype.charCodeAt;
+    function lengthOf(list) {
+        const n=apply(weakGet,listLengths,[list]);
+        if (n===undefined) throw new BadReceiver("Illegal invocation");
+        return n;
+    }
+    class NodeList {
+        constructor() {throw new BadReceiver("Illegal constructor");}
+        get length() {return lengthOf(this);}
+        item(index) {
+            const n=lengthOf(this);
+            if(!arguments.length) throw new BadReceiver("Expected an index");
+            index=index>>>0;
+            return index<n ? this[index] : null;
+        }
+    }
+    // Web IDL value iterables use these exact Array methods.
+    NodeList.prototype.forEach=Array.prototype.forEach;
+    NodeList.prototype.keys=Array.prototype.keys;
+    NodeList.prototype.values=Array.prototype.values;
+    NodeList.prototype.entries=Array.prototype.entries;
+    define(NodeList.prototype,Symbol.iterator,{
+        value:Array.prototype.values,writable:true,configurable:true
+    });
+    function select(op,id,args) {
+        if(!args.length) throw new BadReceiver("Expected a selector");
+        const result=native(op,id,string(args[0]));
+        if(result===undefined) throw new Invalid("Invalid selector");
+        if(op==="matches") return result;
+        if(op!=="all") return wrap(result);
+        const list=create(NodeList.prototype), descriptor=create(null);
+        descriptor.enumerable=true;
+        for(let i=0; i<result.length; i+=2) {
+            const slot=apply(charCode,result,[i])*512+apply(charCode,result,[i+1]);
+            descriptor.value=wrap(slot);
+            define(list,i/2,descriptor);
+        }
+        apply(weakSet,listLengths,[list,result.length/2]);
+        return list;
+    }
     class Element extends EventTarget {
         constructor() {throw new BadReceiver("Illegal constructor");}
+        matches(selector) {return select("matches",receiver(this),arguments);}
+        closest(selector) {return select("closest",receiver(this),arguments);}
+        querySelector(selector) {return select("first",receiver(this),arguments);}
+        querySelectorAll(selector) {return select("all",receiver(this),arguments);}
         get textContent() {return native("text",receiver(this));}
         set textContent(value) {native("setText",receiver(this),value==null?"":string(value));}
         get className() {return native("class",receiver(this)) ?? "";}
@@ -241,6 +286,8 @@
     }
     class Document extends EventTarget {
         constructor() {throw new BadReceiver("Illegal constructor");}
+        querySelector(selector) {return select("first",state(this,Document).id,arguments);}
+        querySelectorAll(selector) {return select("all",state(this,Document).id,arguments);}
         getElementById(id) {state(this,Document);return wrap(native("id",string(id)));}
         get body() {state(this,Document);return wrap(native("body"));}
     }

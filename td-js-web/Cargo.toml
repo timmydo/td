@@ -27,5 +27,7 @@ indexing_slicing = "deny"
 
 [dependencies]
 td-alloc = { path = "../td-alloc" }
+td-css = { path = "../td-css" }
+td-dom = { path = "../td-dom" }
 td-html = { path = "../td-html" }
 td-js = { path = "../td-js" }
