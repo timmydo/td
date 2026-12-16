@@ -1147,6 +1147,11 @@ As built:
   incrementally. Overlapping windows keep a private traced buffer and
   yield fresh arrays. Only the initial undersized window can be
   returned with `"allow-partial"`.
+  `Iterator.zip` and `Iterator.zipKeyed` acquire all sources eagerly.
+  Each step produces a fresh array or null-prototype record. Shortest,
+  longest with padding, and strict length modes share the same traced
+  list of open sources. Closing visits live iterators in reverse order
+  and preserves the first exception.
 - **Asynchronous iteration** (§7.4, §27.1.3–4) first tries
   `@@asyncIterator`. If absent or null, an adapter holds the synchronous
   iterator and its cached `next`. Its `next`, `throw` and `return` methods

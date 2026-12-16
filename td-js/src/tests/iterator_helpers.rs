@@ -80,3 +80,17 @@ fn iterator_buffering_and_short_circuits() {
          "get\nget\nstart\nrun\ndone\n9 true true\n"),
     ]);
 }
+
+#[test]
+fn zip_closure_and_padding() {
+    super::run::cases(&[
+        ("let z=Iterator.zip([[1,2],[3],[]],{mode:'longest',padding:[8,9,10]});print(JSON.stringify(z.toArray()));let k=Symbol();let r=Iterator.zipKeyed({a:[1],b:undefined,[k]:[2,3]},{mode:'longest',padding:{a:9}}).toArray();print(Object.getPrototypeOf(r[0])===null,Object.keys(r[0]),r[1].a,r[1][k])",
+         "[[1,3,10],[2,9,10]]\ntrue a 9 3\n"),
+        ("function it(n){return {next(){return {value:n}},return(){print('close',n);throw n}}}let z=Iterator.zip([it(1),it(2)]);try{z.return()}catch(e){print(e)};print(z.next().done);try{Iterator.zip([it(3),1])}catch(e){print(e.name)}",
+         "close 2\nclose 1\n2\ntrue\nclose 3\nTypeError\n"),
+        ("function *f(n){try{yield n;yield n+1}finally{print('close',n)}}let z=Iterator.zip([f(1),[4],f(5)],{mode:'strict'});print(z.next().value);try{z.next()}catch(e){print(e.name)}print(z.next().done)",
+         "1,4,5\nclose 5\nclose 1\nTypeError\ntrue\n"),
+        ("let z=Iterator.zip([[],{next(){return {get value(){throw 4}}},return(){print('close');return {}}}],{mode:'strict'});try{z.next()}catch(e){print(e.name)}",
+         "close\nTypeError\n"),
+    ]);
+}

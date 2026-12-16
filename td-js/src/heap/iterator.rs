@@ -39,8 +39,16 @@ pub(crate) enum State {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) enum ZipMode {
+    Shortest,
+    Longest,
+    Strict,
+}
+
+#[derive(Clone, Copy)]
 pub(crate) enum Transform {
     Concat,
+    Zip { keyed: bool, mode: ZipMode },
     Chunks,
     Windows { buffer: ObjRef, partial: bool },
     Drop,

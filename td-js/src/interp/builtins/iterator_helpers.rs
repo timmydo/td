@@ -1,4 +1,5 @@
 //! The Iterator constructor, helpers and wrappers (ECMA-262 2025 §27.1).
+mod zip;
 use super::super::natives::{Args, Native as N};
 use super::{fault, Abrupt, Class, Engine, ErrorKind, Host, ObjRef, Own, Piece, Value, I, X};
 use crate::heap::iterator::{Helper, Record, State, Transform};
@@ -18,6 +19,7 @@ impl Engine {
                 )
             }
             N::IteratorConcat => e.iterator_concat(h, a),
+            N::IteratorZip | N::IteratorZipKeyed => e.iterator_zip(h, a, n == N::IteratorZipKeyed),
             N::IteratorFrom => e.iterator_from(h, e.arg(a, 0)?),
             N::IteratorWrapperNext | N::IteratorWrapperReturn => {
                 e.wrapper_resume(h, a.this, n == N::IteratorWrapperReturn)
@@ -449,9 +451,7 @@ impl Engine {
             let it = data.source.iterator.into();
             self.tpush(it)?;
             self.store_helper(obj, None)?;
-            if !matches!(data.transform, Transform::Concat) {
-                self.iterator_close(h, it, false)?;
-            }
+            self.helper_close(h, &data)?;
             return self.iterator_result(h, U, true);
         }
         data.state = State::Executing;
@@ -478,6 +478,9 @@ impl Engine {
     }
 
     fn helper_close(&mut self, h: &mut dyn Host, data: &Helper) -> X<()> {
+        if matches!(data.transform, Transform::Zip { .. }) {
+            return self.zip_close(h, data.source.iterator, false);
+        }
         if matches!(data.transform, Transform::Concat) {
             if let Some(inner) = data.inner {
                 self.iterator_close(h, inner.iterator.into(), false)?;
@@ -587,6 +590,9 @@ impl Engine {
         let next = data.source.next;
         let f = match data.transform {
             Transform::Concat => return self.concat_step(h, obj, data),
+            Transform::Zip { keyed, mode } => {
+                return self.zip_step(h, data.source.iterator, keyed, mode)
+            }
             Transform::Windows { .. } | Transform::Chunks => return self.grouped_step(h, data),
             Transform::Take => {
                 if data.count == 0 {

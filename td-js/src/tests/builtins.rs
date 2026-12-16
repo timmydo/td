@@ -376,7 +376,8 @@ fn number_and_string_wrappers() {
 #[test]
 fn budget_stepping_through_builtins() {
     let src = "var o = Object.defineProperties({}, {a: {value: 1, enumerable: true}, b: {get() { return 2 }, enumerable: true}}); var e = Object.entries(Object.freeze(o)); var b = function (x, y) { return x + y }.bind(null, 'p'); print(e, b.call(null, 'q'), String(new TypeError('t', {cause: 1})), Symbol.for('s').description, Object.getOwnPropertyNames('ab'))";
-    let expected = run(src).out;
+    let src = format!("{src};try{{Iterator.zip([[],[1]],{{mode:'strict'}}).next()}}catch(e){{if(!(e instanceof TypeError))throw e}}");
+    let expected = run(&src).out;
     assert_eq!(expected, "a,1,b,2 pq TypeError: t s 0,1,length\n");
     let mut refusals = 0;
     for attempts in 0.. {

@@ -1081,6 +1081,13 @@ impl Engine {
         self.put_native(ctor, key, Native::IteratorFrom, METHOD)?;
         let key = self.key(K::Str("concat"))?;
         self.put_native(ctor, key, Native::IteratorConcat, METHOD)?;
+        for (name, n) in [
+            ("zip", Native::IteratorZip),
+            ("zipKeyed", Native::IteratorZipKeyed),
+        ] {
+            let key = self.key(K::Str(name))?;
+            self.put_native(ctor, key, n, METHOD)?;
+        }
 
         let key = PropertyKey::String(self.intr_atom(I::Constructor)?);
         self.put_accessor(

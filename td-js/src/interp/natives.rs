@@ -90,6 +90,8 @@ natives! {
     AsyncFromSyncThrow = "throw", 0, false;
     IteratorCtor = "Iterator", 0, true;
     IteratorConcat = "concat", 0, false;
+    IteratorZip = "zip", 1, false;
+    IteratorZipKeyed = "zipKeyed", 1, false;
     IteratorIncludes = "includes", 1, false;
     IteratorChunks = "chunks", 1, false;
     IteratorWindows = "windows", 1, false;
@@ -782,6 +784,8 @@ impl Engine {
             | N::PromiseOnReason => self.promise_builtin(host, n, &a),
             N::IteratorCtor
             | N::IteratorConcat
+            | N::IteratorZip
+            | N::IteratorZipKeyed
             | N::IteratorIncludes
             | N::IteratorChunks
             | N::IteratorWindows
