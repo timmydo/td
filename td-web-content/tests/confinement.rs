@@ -11,7 +11,7 @@ fn reviewed_sources() {
     let src = root.join("src");
     let audited: &[(&str, u64)] = &[
         ("filter.rs", 0xc1fac6de81530e84),
-        ("lib.rs", 0x20da7b3590672f8b),
+        ("lib.rs", 0xa66e860d82afca93),
         ("sys.rs", 0x6d6373e76852eed5),
     ];
     assert_eq!(fs::read_dir(&src).unwrap().count(), audited.len());
@@ -130,4 +130,35 @@ fn only_pinned_operations_are_issued() {
     for call in calls {
         assert_eq!(flat.matches(call).count(), 1, "{call}");
     }
+}
+
+#[test]
+fn halves_keep_the_original_stream_and_only_the_parent_sets_timeouts() {
+    let caller = include_str!("../src/lib.rs");
+    for declaration in [
+        "pub struct Channel(Reader, Writer);",
+        "pub struct Reader(());",
+        "pub struct Writer(());",
+        "pub fn split(self) -> (Reader, Writer)",
+        "impl Read for Reader",
+        "impl Write for Writer",
+        "endpoint.set_read_timeout(Some(interval))?",
+    ] {
+        assert_eq!(caller.matches(declaration).count(), 1);
+    }
+    for forbidden in [
+        "Clone",
+        "Copy",
+        "impl Write for Reader",
+        "impl Read for Writer",
+    ] {
+        assert!(!caller.contains(forbidden));
+    }
+    assert_eq!(caller.matches("try_clone()").count(), 2);
+    assert_eq!(caller.matches("sys::receive(").count(), 1);
+    assert_eq!(caller.matches("sys::send(").count(), 1);
+    let (_, setup) = caller.split_once("fn confine()").unwrap();
+    let (setup, _) = setup.split_once("pub fn enter(").unwrap();
+    assert!(!setup.contains("set_read_timeout"));
+    assert_eq!(setup.matches("channel.handshake(").count(), 2);
 }

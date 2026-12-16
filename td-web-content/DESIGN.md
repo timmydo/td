@@ -38,9 +38,31 @@ the same socket, and the ordinary zero personality to exclude
 implicit execute permission. It disables dumping and reads that
 back, then installs a computation-only seccomp filter on this sole
 thread. Threads created afterward inherit it. Any failure exits
-before the callback. The callback owns a blocking `Channel` with
-unbuffered reads and writes on descriptors 0 and 1 and returns
-the process exit code.
+before the callback. The callback owns a `Channel` with unbuffered
+reads and writes on descriptors 0 and 1 and returns the process
+exit code.
+
+## Control thread
+
+`Process::spawn` leaves the child channel blocking. The alternative
+`Process::spawn_with_poll` takes a positive read interval up to one
+second for the control thread (td-js/DESIGN.md, “Bounded work”).
+The parent sets a receive timeout on the child's endpoint before
+launch. It affects neither direction of the parent's stream nor
+the child's writes. Startup retries timeouts on its two one-byte
+reads so a short interval cannot race the handshake. The parent
+owns the handshake timeout and shuts down the pair on failure.
+
+`Channel::split` consumes the channel and hands out one `Reader`
+and one `Writer`. They can move to different threads. Splitting
+creates no descriptors, and dropping either half leaves the
+socket open. The reader owns frame assembly. Use `read` and retain
+any received prefix across WouldBlock or TimedOut. Retrying
+`read_exact` on a whole frame could discard a partial message.
+Check cancellation and elapsed time on progress too. Socket timeouts
+bound individual waits subject to kernel rounding and scheduling.
+If both threads write, serialize each whole message through one
+writer. The embedding owns the queue and the EOF exit policy.
 
 ## Lifetime
 
@@ -98,4 +120,7 @@ argument cases, pins the source and runs a real child. It checks
 argument and environment refusals, memory exhaustion, refusal of
 files, socket pairs and stderr on the initial and a new thread,
 a clean EOF, a held child killed through its descriptor while a
-sibling remains alive, and the grace period on drop.
+sibling remains alive, and the grace period on drop. A confined
+reader thread waits through a timeout in the middle of a frame
+while the other thread acknowledges the timeout to the parent.
+The test completes the frame and checks the prefix survived.

@@ -16,9 +16,11 @@ errno values.
 
 - read (0) on descriptor zero and write (1) on descriptor one
   transfer the exact caller slice length through a mutable or
-  shared borrow respectively. Only the child channel uses
-  these wrappers after confinement. The kernel completes the
-  transfer before the slice borrow ends.
+  shared borrow respectively. The child channel's Reader and
+  Writer use these wrappers after confinement. Consuming the
+  channel can move them to different threads. Neither can be
+  cloned and neither holds a raw handle. The kernel completes
+  each transfer before the slice borrow ends.
 - prctl (157) selects only PR_SET_DUMPABLE (4) with zero,
   PR_GET_DUMPABLE (3), PR_SET_NO_NEW_PRIVS (38) with one or
   PR_GET_NO_NEW_PRIVS (39). All trailing arguments are zero.
@@ -48,7 +50,9 @@ allocation or locks. Standard-library spawn reports failure before
 the endpoint can be used. The third adopts the fresh nonnegative
 pidfd_open result once into OwnedFd. No raw descriptor or pointer
 crosses the crate boundary. Standard library types own the pair,
-parent I/O, timeouts, waits and descriptor closure.
+parent I/O, timeouts, waits and descriptor closure. Only the
+parent can configure the child endpoint's read timeout, before
+exec. No socket option call runs under the child filter.
 
 Confinement tests pin the entire source inventory and fingerprints
 including the only caller, the three allowance sites and the

@@ -28,16 +28,67 @@ const VERB: &str = "--td-web-content-child";
 const READY: &[u8; 8] = b"\0td-site";
 const KILL_GRACE: Duration = Duration::from_secs(1);
 
-/// Child end of the single inherited stream. Read and write only.
-pub struct Channel(());
+/// Child end of the single inherited stream.
+pub struct Channel(Reader, Writer);
+
+/// Sole read half of a child channel. Preserve the filled prefix of a
+/// partial frame across poll timeouts.
+pub struct Reader(());
+
+/// Sole write half of a child channel. Serialize whole frames if shared.
+pub struct Writer(());
+
+impl Channel {
+    /// Give the two directions to separate threads without duplicating
+    /// any descriptor. Dropping a half does not shut down the socket.
+    pub fn split(self) -> (Reader, Writer) {
+        (self.0, self.1)
+    }
+
+    fn handshake(&mut self, expected: u8) -> io::Result<()> {
+        // Startup bytes are atomic. Only the parent times out setup.
+        let mut byte = [0];
+        loop {
+            match self.read_exact(&mut byte) {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue
+                }
+                result => {
+                    result?;
+                    return require(byte == [expected]);
+                }
+            }
+        }
+    }
+}
 
 impl Read for Channel {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl Write for Channel {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.1.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.1.flush()
+    }
+}
+
+impl Read for Reader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         sys::receive(buf)
     }
 }
 
-impl Write for Channel {
+impl Write for Writer {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         sys::send(buf)
     }
@@ -73,13 +124,10 @@ fn confine() -> io::Result<Channel> {
     require(&personality == b"00000000")?;
     sys::protect()?;
     filter::program(process::id(), sys::install)?;
-    let mut channel = Channel(());
-    let mut byte = [0];
-    channel.read_exact(&mut byte)?;
-    require(byte == [1])?;
+    let mut channel = Channel(Reader(()), Writer(()));
+    channel.handshake(1)?;
     channel.write_all(READY)?;
-    channel.read_exact(&mut byte)?;
-    require(byte == [2])?;
+    channel.handshake(2)?;
     Ok(channel)
 }
 
@@ -139,8 +187,25 @@ impl Process {
     /// Re-exec this binary with a private stream. Permanently disables
     /// dumpability of this parent. Leave child reaping to this handle.
     pub fn spawn() -> io::Result<Self> {
+        Self::start(None)
+    }
+
+    /// As [Self::spawn], with a positive child read timeout of at most
+    /// one second. A timeout returns WouldBlock or TimedOut. Use read
+    /// and track progress when a frame spans multiple reads.
+    pub fn spawn_with_poll(interval: Duration) -> io::Result<Self> {
+        if interval.is_zero() || interval > Duration::from_secs(1) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Self::start(Some(interval))
+    }
+
+    fn start(poll: Option<Duration>) -> io::Result<Self> {
         sys::protect()?;
         let (mut pair, endpoint) = UnixStream::pair()?;
+        if let Some(interval) = poll {
+            endpoint.set_read_timeout(Some(interval))?;
+        }
         let mut child = launch(endpoint)?;
         match confirm(&child, &mut pair) {
             Ok(descriptor) => Ok(Self {

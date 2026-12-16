@@ -21,9 +21,57 @@ fn denied() -> bool {
             == Some(38)
 }
 
+fn poll(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
+}
+
+fn split(channel: Channel) -> io::Result<i32> {
+    let (mut reader, mut writer) = channel.split();
+    let (tick, ready) = std::sync::mpsc::sync_channel(1);
+    let control = std::thread::Builder::new().spawn(move || -> io::Result<[u8; 4]> {
+        assert!(denied());
+        let mut frame = [0; 4];
+        let mut filled = 0;
+        let mut sent = false;
+        while filled < frame.len() {
+            match reader.read(frame.get_mut(filled..).unwrap()) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => filled += n,
+                Err(error) if poll(&error) => {
+                    if filled == 2 && !sent {
+                        tick.send(()).unwrap();
+                        sent = true;
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(frame)
+    })?;
+    ready.recv().unwrap();
+    writer.write_all(b"tick")?;
+    writer.write_all(&control.join().unwrap()?)?;
+    Ok(0)
+}
+
 fn child(mut channel: Channel) -> io::Result<i32> {
     let mut command = [0];
-    channel.read_exact(&mut command)?;
+    loop {
+        match channel.read_exact(&mut command) {
+            Err(e) if poll(&e) => continue,
+            result => {
+                result?;
+                break;
+            }
+        }
+    }
+    if command == [2] {
+        return split(channel);
+    }
     if command == [1] {
         channel.write_all(&[1])?;
         std::thread::sleep(Duration::from_secs(4));
@@ -69,6 +117,31 @@ fn main() -> io::Result<()> {
         }
         assert_eq!(command.status()?.code(), Some(126));
     }
+    for invalid in [
+        Duration::ZERO,
+        Duration::from_secs(1) + Duration::from_nanos(1),
+    ] {
+        assert!(
+            matches!(Process::spawn_with_poll(invalid), Err(e) if e.kind() == io::ErrorKind::InvalidInput)
+        );
+    }
+    for interval in [
+        Duration::from_nanos(1),
+        Duration::from_millis(20),
+        Duration::from_secs(1),
+    ] {
+        let mut process = Process::spawn_with_poll(interval)?;
+        process.set_timeout(Duration::from_secs(5))?;
+        process.write_all(&[2, b'a', b'b'])?;
+        let mut frame = [0; 4];
+        process.read_exact(&mut frame)?;
+        assert_eq!(&frame, b"tick");
+        process.write_all(b"cd")?;
+        process.read_exact(&mut frame)?;
+        assert_eq!(&frame, b"abcd");
+        assert!(process.finish()?.success());
+    }
+
     let mut page = Process::spawn()?;
     page.set_timeout(Duration::from_secs(5))?;
     page.write_all(&[0])?;
