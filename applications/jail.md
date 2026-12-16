@@ -1080,6 +1080,11 @@ records the content processes' program here and in `unsafe/td-jail.md`
 or the surface that installs it, and proves it with the probe's
 witnesses as the others are.
 
+The host-only [td-web-content prototype](../td-web-content/DESIGN.md)
+exercises the child filter and launch protocol in a test executable.
+No shipped allowlist changes. The realized browser and its outer
+filter still require the separate derivation and witnesses above.
+
 ## Firefox's nested sandbox
 
 Firefox runs under the one standard deny filter; there is no

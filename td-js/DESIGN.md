@@ -1868,6 +1868,12 @@ is read as, and recorded as the person's:
   narrower program beside it (applications/jail.md, "Per-application
   allowlists").
 
+The host-only [td-web-content prototype](../td-web-content/DESIGN.md)
+exercises a restricted child, a hard address-space limit and
+descriptor-based teardown. Its launch harness runs outside the
+browser. Browser site ownership and the measured jail changes
+remain separate work.
+
 **Staging.** Until the per-site processes land, script runs in td-web's
 own process, on the content thread, and only behind a developer flag
 (`td-web --script`), which the `web` application's entry never passes:

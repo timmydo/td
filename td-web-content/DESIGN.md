@@ -1,0 +1,101 @@
+# td-web content process launcher
+
+This is a Linux x86-64 host prototype of td-js/DESIGN.md, “Process
+model”. No image recipe or browser executable depends on it. See
+[the raw boundary](../unsafe/td-web-content.md) for every direct
+syscall and [the jail](../applications/jail.md) for the conditions
+on a future rollout. Enabling the browser still requires the outer
+jail's measured syscall and task limits, site isolation, validated
+messages, scheduling and resource accounting.
+
+## Launch
+
+Use this only from a trusted executable that calls `enter` first
+in main, before any threads. The executable, loader and procfs
+are trusted. The embedding owns its children exclusively and must
+keep the process non-dumpable after spawn. It must leave the
+standard streams to this protocol in the child. The private role
+is a dispatch convention. All authority in either direction comes
+from the fresh connected stream. No script or page-controlled input
+is processed until the child completes setup.
+
+`Process::spawn` disables dumping for the parent, even on subsequent
+launch failure. It re-execs /proc/self/exe with a constant argv,
+empty environment and / as the working directory. Standard streams
+all refer to the child endpoint of a private Unix stream pair. After
+stdio setup the pre-exec hook marks every higher descriptor
+close-on-exec including any inherited without that flag, leaving
+the standard library's spawn error pipe usable until exec. It sets
+both address-space limits to the lower of 512 MiB and the inherited
+soft limit, then sets no-new-privileges. This startup uses std's
+fixed command, process, procfs and stream operations. No request
+length controls a launch allocation.
+
+A private role or verb requires both, exactly two arguments and no
+environment. The child reads back the limits and no-new-privileges,
+checks a single task, exactly three descriptors all identifying
+the same socket, and the ordinary zero personality to exclude
+implicit execute permission. It disables dumping and reads that
+back, then installs a computation-only seccomp filter on this sole
+thread. Threads created afterward inherit it. Any failure exits
+before the callback. The callback owns a blocking `Channel` with
+unbuffered reads and writes on descriptors 0 and 1 and returns
+the process exit code.
+
+## Lifetime
+
+After spawn the parent opens a process descriptor. Only then does
+it write the challenge byte. The trusted child can send the exact
+ready word only after confinement and after receiving this byte.
+Thus a child gone before pidfd_open could never have queued a
+successful answer, even if its numerical pid had been reused.
+The parent waits up to five seconds per handshake read. It clears
+the timeout and sends a final byte authorizing the callback.
+On failure it shuts down the pair and waits for trusted startup to
+exit without a signal. This assumes setup progresses through exec
+and its local checks. A stopped process or a blocked kernel call can
+delay that wait.
+
+The parent `Process` offers blocking reads and writes and optional
+per-operation timeouts. An embedding must separately bound message
+sizes and elapsed time across operations. On finish or drop the
+parent shuts down the pair and polls for exit. After one second it
+requests SIGKILL through the confirmed process descriptor only and
+waits for exit. The grace period bounds polling. It cannot bound
+kernel teardown. `finish` reports errors and the exit status.
+The caller must leave reaping to this handle. The child callback
+owns observing EOF and ending all work if the parent disappears.
+
+## Computation filter
+
+The exact native x86-64 program in `src/filter.rs` kills for a
+different architecture or x32 entry and returns ENOSYS on all
+unlisted calls, including clone3 and the -1 probe. ENOSYS permits
+glibc's thread startup to use its checked clone fallback.
+
+- Only read on 0 and write on 1. Descriptor 2 cannot write.
+- mmap only private anonymous, mprotect, both without PROT_EXEC.
+  Require zero upper words on protection and mapping flags.
+  Also brk, munmap, madvise and futex.
+- clock_gettime and clock_nanosleep only for realtime or monotonic.
+  Also nanosleep and getrandom.
+- clone only with exactly 0x003d0f00 across both words, sharing
+  VM, files, filesystem state, signal handlers, thread group and
+  SysV semaphore adjustments, with TLS, parent-settid and
+  child-cleartid. Thread startup and teardown also use rseq,
+  set_robust_list, rt_sigaction, rt_sigprocmask and sigaltstack.
+- tgkill only with this process's thread group ID, rt_sigreturn,
+  exit and exit_group.
+
+No path, network, descriptor transfer, process creation, exec,
+prctl, seccomp or resource-limit operation remains. The stock
+application jail must still surround the eventual shipped
+executable. This host experiment alone supplies no aggregate
+thread limit, browser profile boundary or script admission policy.
+
+The suite interprets the emitted program over syscall numbers and
+argument cases, pins the source and runs a real child. It checks
+argument and environment refusals, memory exhaustion, refusal of
+files, socket pairs and stderr on the initial and a new thread,
+a clean EOF, a held child killed through its descriptor while a
+sibling remains alive, and the grace period on drop.

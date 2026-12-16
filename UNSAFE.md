@@ -108,6 +108,10 @@ Per crate:
   read-only mapping of a client dmabuf that lends no slice: it copies
   out through raw pointers and SSE4.1 streaming loads.
 
+The host-only [`td-web-content`](unsafe/td-web-content.md) launcher
+prototype has one syscall instruction, one private pre-exec hook and
+one adoption of a freshly opened process descriptor.
+
 The host-only `td-vm-registrar` binary in `td-vm` has one separately
 recorded account-authentication surface,
 `unsafe/td-vm-registrar.md`. The `td-review`, `td-vm` and `td-vm-git`
@@ -261,8 +265,9 @@ one.
 | [`td-dmabuf-copy`](unsafe/td-dmabuf-copy.md) | `write(2)` on its socket, `recvmsg(2)`, `mmap(2)`/`munmap(2)` pinned to a read-only shared mapping of a received dmabuf, `ioctl(2)` with one value-pinned request (`DMA_BUF_IOCTL_SYNC`), `prctl(2)` pinned to `PR_SET_NO_NEW_PRIVS`, `seccomp(2)` with one operation and no flags; plus one received-descriptor adoption, one read-only mapping that lends no slice, and SSE4.1 streaming loads through it |
 
 Each surface's full record is its own file under `unsafe/`, named for
-its crate. The host-only records are `unsafe/td-vm-registrar.md` and
-`unsafe/td-vmm.md` (including KVM vCPU IDs zero through seven). The test-only records are
+its crate. The host-only records are `unsafe/td-vm-registrar.md`,
+`unsafe/td-vmm.md` (including KVM vCPU IDs zero through seven) and
+[`unsafe/td-web-content.md`](unsafe/td-web-content.md). The test-only records are
 `unsafe/td-mta-allocation-probe.md`,
 `unsafe/td-mta-termination-sender.md`,
 `unsafe/td-secret-pty-fixture.md`, `unsafe/td-cloud-fixture.md` and
@@ -349,4 +354,3 @@ execution; optional host exposures are detached on failure. Linux 5.12 or
 newer with this operation allowed is required; no weaker fallback is used.
 Tests pin the syscall and flag values, C layout, zero clear/propagation/ID
 fields, one raw call site, and the payload restriction's caller path.
-
