@@ -808,7 +808,13 @@ A database holds up to 64 stores with up to 512 rows each.
 One transaction accepts 256 requests. Each value and the complete
 snapshot, including encoded values, must fit both the codec limits
 and 262,144 UTF-16 units of serialized text. Script memory bounds
-temporary copies. Indexes, cursors, ranges, compound keys, blocking
+temporary copies. IDBKeyRange restricts reads, counts, deletion and
+object-store cursors. Value and key cursors visit primary keys in
+either direction. An advance or continuation reuses the request and
+counts against the transaction limit. Seek from the prior key after
+each queued update or deletion, so shifts in row positions do not
+skip or repeat records. Value cursor writes use the existing
+transaction and require the original primary key. Indexes, compound keys, blocking
 other connections on upgrade, error bubbling, a separate task for
 each request are outside this subset.
 

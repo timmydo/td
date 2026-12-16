@@ -24,7 +24,8 @@
     }
     function expose(type,state,open=false) {
         const obj=create((open?IDBOpenDBRequest:type).prototype);
-        if(type!==IDBObjectStore && type!==IDBFactory) register(obj,null,open?IDBOpenDBRequest:type);
+        if(type!==IDBObjectStore && type!==IDBFactory && type!==IDBCursor && type!==IDBKeyRange)
+            register(obj,null,open?IDBOpenDBRequest:type);
         state.type=type;
         state.object=obj;
         apply(put,slots,[obj,state]);
@@ -359,7 +360,130 @@
             t.committing=true;
         }
     }
-    function enqueue(object,op,k,value,count) {
+    function within(r,k) {
+        if(r.lower!==undefined) {
+            const n=cmp(k,r.lower);
+            if(n<0 || (n===0 && r.lowerOpen))return false;
+        }
+        if(r.upper!==undefined) {
+            const n=cmp(k,r.upper);
+            if(n>0 || (n===0 && r.upperOpen))return false;
+        }
+        return true;
+    }
+    function range(lower,upper,lowerOpen,upperOpen) {
+        if(lower!==undefined && upper!==undefined) {
+            const n=cmp(lower,upper);
+            if(n>0 || (n===0 && (lowerOpen || upperOpen)))throw failure("DataError");
+        }
+        const state={__proto__:null,lower,upper,lowerOpen:!!lowerOpen,upperOpen:!!upperOpen};
+        return expose(IDBKeyRange,state);
+    }
+    class IDBKeyRange {
+        constructor(){throw new Bad("Illegal constructor")}
+        static only(k){return range(key(k),key(k),false,false)}
+        static lowerBound(k,open=false){return range(key(k),undefined,open,true)}
+        static upperBound(k,open=false){return range(undefined,key(k),true,open)}
+        static bound(a,b,lo=false,hi=false){return range(key(a),key(b),lo,hi)}
+        get lower(){return slot(this,IDBKeyRange).lower}
+        get upper(){return slot(this,IDBKeyRange).upper}
+        get lowerOpen(){return slot(this,IDBKeyRange).lowerOpen}
+        get upperOpen(){return slot(this,IDBKeyRange).upperOpen}
+        includes(k){return within(slot(this,IDBKeyRange),key(k))}
+    }
+    function query(k) {
+        if(k===undefined)return null;
+        const r=apply(get,slots,[k]);
+        if(r && r.type===IDBKeyRange)return r;
+        return {__proto__:null,lower:key(k),upper:k,lowerOpen:false,upperOpen:false};
+    }
+    function startCursor(source,k,direction,keys) {
+        const s=slot(source,IDBObjectStore), t=s.t;
+        direction=string(direction);
+        if(direction!=="next" && direction!=="nextunique" && direction!=="prev" && direction!=="prevunique")
+            throw new Bad("Invalid cursor direction");
+        active(t);
+        if(s.info.deleted)throw failure("InvalidStateError");
+        const r=request(t.object,source), c={__proto__:null,s,r,direction,keys,
+            reverse:direction==="prev" || direction==="prevunique",
+            range:query(k===null?undefined:k),positioned:false,k:undefined,value:undefined};
+        const obj=expose(IDBCursor,c);
+        if(!keys)plain(obj,IDBCursorWithValue.prototype);
+        schedule(c,undefined,1);
+        return r.object;
+    }
+    function schedule(c,target,n) {
+        const t=c.s.t;
+        if(t.requests.length>=maxRequests)throw failure("QuotaExceededError");
+        c.positioned=false;
+        c.r.done=false;
+        c.r.result=undefined;
+        t.requests[t.requests.length]={__proto__:null,r:c.r,info:c.s.info,op:"cursor",c,target,n};
+    }
+    function stepCursor(p,rows) {
+        const c=p.c, step=c.reverse?-1:1;
+        let left=p.n;
+        // Re-seek by primary key. Earlier requests may have changed the rows.
+        for(let i=c.reverse?rows.length-1:0;i>=0 && i<rows.length;i+=step) {
+            const row=rows[i], k=row[0];
+            if(c.range && !within(c.range,k))continue;
+            if(c.k!==undefined && cmp(k,c.k)*step<=0)continue;
+            if(p.target!==undefined && cmp(k,p.target)*step<0)continue;
+            if(--left)continue;
+            c.k=k;
+            c.value=c.keys?undefined:codec.decode(row[1]);
+            c.positioned=true;
+            return c.object;
+        }
+        c.k=undefined;
+        c.value=undefined;
+        return null;
+    }
+    function ready(c,write=false) {
+        active(c.s.t);
+        if(write && c.s.t.mode==="readonly")throw failure("ReadOnlyError");
+        if(c.s.info.deleted || !c.positioned || (write && c.keys))throw failure("InvalidStateError");
+    }
+    class IDBCursor {
+        constructor(){throw new Bad("Illegal constructor")}
+        get source(){return slot(this,IDBCursor).s.object}
+        get request(){return slot(this,IDBCursor).r.object}
+        get direction(){return slot(this,IDBCursor).direction}
+        get key(){return slot(this,IDBCursor).k}
+        get primaryKey(){return slot(this,IDBCursor).k}
+        continue(target=undefined) {
+            const c=slot(this,IDBCursor);
+            ready(c);
+            if(target!==undefined && cmp(key(target),c.k)*(c.reverse?-1:1)<=0)throw failure("DataError");
+            schedule(c,target,1);
+        }
+        advance(n) {
+            const c=slot(this,IDBCursor);
+            n=floor(+n);
+            if(!(n>0 && n<=4294967295))throw new Bad("Invalid advance count");
+            ready(c);
+            schedule(c,undefined,n);
+        }
+        update(value) {
+            const c=slot(this,IDBCursor);
+            if(!arguments.length)throw new Bad("Expected a value");
+            ready(c,true);
+            return enqueue(c.s.object,"put",c.s.info.path===null?c.k:undefined,value,undefined,c);
+        }
+        delete() {
+            const c=slot(this,IDBCursor);
+            ready(c,true);
+            return enqueue(c.s.object,"delete",c.k,undefined,undefined,c);
+        }
+    }
+    class IDBCursorWithValue extends IDBCursor {
+        get value(){
+            const c=slot(this,IDBCursor);
+            if(c.keys)throw new Bad("Expected value cursor");
+            return c.value;
+        }
+    }
+    function enqueue(object,op,k,value,count,cursor=undefined) {
         const s=slot(object,IDBObjectStore), t=s.t, info=s.info;
         active(t);
         if(info.deleted)throw failure("InvalidStateError");
@@ -368,7 +492,9 @@
             throw failure("ReadOnlyError");
         if(write) {
             if(info.path!==null && k!==undefined)throw failure("DataError");
-            value=codec.encode(value,undefined,dataRecord);
+            t.active=false;
+            try {value=codec.encode(value,undefined,dataRecord);}
+            finally {t.active=true;}
             if(value.length>maxWire)throw failure("QuotaExceededError");
             if(info.path!==null) {
                 const item=codec.decode(value);
@@ -384,18 +510,24 @@
                 if(!(count>=0 && count<=4294967295))throw new Bad("Invalid count");
             }
         } else if(op!=="clear" && k===undefined)throw failure("DataError");
-        if(k!==undefined)k=key(k);
+        const range=write?null:query(k);
+        if(write && k!==undefined)k=key(k);
+        if(cursor) {
+            ready(cursor,true);
+            if(k!==cursor.k)throw failure("DataError");
+        }
         active(t);
         if(info.deleted)throw failure("InvalidStateError");
         if(t.requests.length>=maxRequests)throw failure("QuotaExceededError");
-        const r=request(t.object,object);
-        t.requests[t.requests.length]={__proto__:null,op,info,k,value,count,r};
+        const r=request(t.object,cursor?cursor.object:object);
+        t.requests[t.requests.length]={__proto__:null,op,info,k,value,count,r,range};
         return r.object;
     }
     function execute(data,p) {
         if(p.info.deleted)throw failure("InvalidStateError");
         const store=data.stores[find(data.stores,p.info.name)], rows=store.rows, op=p.op;
         if(op==="clear"){rows.length=0;return;}
+        if(op==="cursor")return stepCursor(p,rows);
         let k=p.k, value=p.value;
         if((op==="put"||op==="add") && k===undefined) {
             k=store.next;
@@ -407,15 +539,9 @@
             }
         }
         let at=0;
-        if(k!==undefined)while(at<rows.length && cmp(rows[at][0],k)<0)at++;
-        const found=at<rows.length && rows[at][0]===k;
-        if(op==="get")return found?codec.decode(rows[at][1]):undefined;
-        if(op==="getKey")return found?k:undefined;
-        if(op==="delete") {
-            if(found)remove(rows,at);
-            return;
-        }
         if(op==="put"||op==="add") {
+            while(at<rows.length && cmp(rows[at][0],k)<0)at++;
+            const found=at<rows.length && rows[at][0]===k;
             if(found && op==="add")throw failure("ConstraintError");
             if(!found && rows.length>=maxRows)throw failure("QuotaExceededError");
             if(store.auto && typeof k==="number" && k>=store.next)store.next=floor(k)+1;
@@ -423,7 +549,18 @@
             else insert(rows,at,[k,value]);
             return k;
         }
-        const n=k===undefined?rows.length:found?1:0;
+        const r=p.range;
+        if(r)while(at<rows.length && !within(r,rows[at][0]))at++;
+        if(op==="get")return at<rows.length?codec.decode(rows[at][1]):undefined;
+        if(op==="getKey")return at<rows.length?rows[at][0]:undefined;
+        let end=at;
+        while(end<rows.length && (!r || within(r,rows[end][0])))end++;
+        const n=end-at;
+        if(op==="delete") {
+            for(let i=end;i<rows.length;i++)rows[i-n]=rows[i];
+            rows.length-=n;
+            return;
+        }
         if(op==="count")return n;
         const values=[];
         for(let i=0;i<n && (!p.count || i<p.count);i++) {
@@ -450,6 +587,8 @@
         getKey(query){return enqueue(this,"getKey",query)}
         delete(query){return enqueue(this,"delete",query)}
         clear(){return enqueue(this,"clear")}
+        openCursor(query=undefined,direction="next"){return startCursor(this,query,direction,false)}
+        openKeyCursor(query=undefined,direction="next"){return startCursor(this,query,direction,true)}
         count(query=undefined){return enqueue(this,"count",query)}
         getAll(query=undefined,count=undefined){return enqueue(this,"getAll",query,undefined,count)}
         getAllKeys(query=undefined,count=undefined){return enqueue(this,"getAllKeys",query,undefined,count)}
@@ -466,5 +605,8 @@
     install(IDBDatabase,["error","abort","versionchange","close"]);
     install(IDBTransaction,["abort","complete","error"]);
     install(IDBObjectStore,[]);
+    install(IDBKeyRange,[]);
+    install(IDBCursor,[]);
+    install(IDBCursorWithValue,[]);
     define(globalThis,"indexedDB",{value:expose(IDBFactory,{__proto__:null}),enumerable:true,configurable:true});
 })

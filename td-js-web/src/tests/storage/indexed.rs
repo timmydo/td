@@ -1,5 +1,96 @@
 use super::*;
 
+#[test]
+fn ranged_cursor_reads_its_own_writes_and_commits_together() {
+    run(
+        &mut storage(),
+        A,
+        1,
+        r#"
+        let log="", same;
+        const r=indexedDB.open("tasks");
+        r.onupgradeneeded=()=>{
+            const s=r.result.createObjectStore("tasks",{keyPath:"k"});
+            for(let i=1;i<=5;i++)s.add({k:i,v:"V"+i});
+        };
+        r.onsuccess=()=>{
+            const t=r.result.transaction("tasks","readwrite"), s=t.objectStore("tasks");
+            const range=IDBKeyRange.bound(1,5,true,true);
+            if(range.includes(5) || !range.includes(2) || range.lower!==1)throw 1;
+            const scan=s.openCursor(range);
+            scan.onsuccess=()=>{
+                const c=scan.result;
+                if(!c){log+="end";return}
+                if(c.request!==scan || c.source!==s || c.key!==c.primaryKey ||
+                    !(c instanceof IDBCursorWithValue) || (same && same!==c))throw 2;
+                same=c;
+                log+=c.value.v;
+                if(c.key===2) {
+                    const req=c.update({k:2,get v(){
+                        try{s.clear();throw 5}catch(e){if(e.name!=="TransactionInactiveError")throw e}
+                        return "B";
+                    }});
+                    if(req.source!==c)throw 3;
+                    c.continue(4);
+                    if(scan.readyState!=="pending")throw 4;
+                    try{c.continue();throw 5}catch(e){if(e.name!=="InvalidStateError")throw e}
+                } else {c.delete();c.continue()}
+            };
+            t.oncomplete=()=>{
+                const read=r.result.transaction("tasks").objectStore("tasks");
+                const rev=read.openKeyCursor(IDBKeyRange.lowerBound(2),"prev");
+                rev.onsuccess=()=>{
+                    const c=rev.result;
+                    if(c) {
+                        try{c.delete();throw 6}catch(e){if(e.name!=="ReadOnlyError")throw e}
+                        log+=c.key;c.advance(2);
+                    }
+                    else x.textContent=log;
+                };
+                const values=read.getAll(IDBKeyRange.upperBound(3));
+                values.onsuccess=()=>{for(const row of values.result)log+=row.v};
+            };
+        };
+    "#,
+        "V2V4end5V1BV32",
+    );
+}
+
+#[test]
+fn range_deletes_and_aborted_cursors_never_publish_partial_edits() {
+    run(
+        &mut storage(),
+        A,
+        1,
+        r#"
+        const r=indexedDB.open("items");
+        r.onupgradeneeded=()=>{
+            const s=r.result.createObjectStore("items");
+            for(const k of [1,2,3,"a","b"])s.put(k,k);
+        };
+        r.onsuccess=()=>{
+            const t=r.result.transaction("items","readwrite"), s=t.objectStore("items");
+            try{IDBKeyRange.bound("a",1);throw 1}catch(e){if(e.name!=="DataError")throw e}
+            s.delete(IDBKeyRange.bound(2,"a"));
+            const found=s.getAllKeys();
+            found.onsuccess=()=>{if(found.result.join(",")!=="1,b")throw 2};
+            const scan=s.openCursor();
+            let applied=false;
+            scan.onsuccess=()=>{
+                const change=scan.result.update("changed");
+                change.onsuccess=()=>{applied=true;t.abort()};
+            };
+            t.onabort=()=>{
+                if(!applied)throw 3;
+                const req=r.result.transaction("items").objectStore("items").getAll();
+                req.onsuccess=()=>x.textContent=req.result.join(",");
+            };
+        };
+    "#,
+        "1,2,3,a,b",
+    );
+}
+
 fn run(store: &mut Storage, origin: &str, tab: u64, script: &str, expected: &str) {
     let markup = format!(
         "<p id=x>before</p><script>const x=document.getElementById('x'); {script}</script>"
