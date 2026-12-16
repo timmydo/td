@@ -714,7 +714,9 @@ fn script_admission_precedes_every_external_request() {
         true,
         200,
         HTML,
-        r#"<script type=module src=/x></script>
+        r#"<script type=module async src=/x></script>
+        <script type=module integrity=missing src=/x></script>
+        <script type=module charset=utf-8 src=/x></script>
         <script integrity=missing src=/x></script><script async src=/x></script>
         <script charset=latin1 src=/x></script><script nomodule src=/x></script>
         <script>const s=document.createElement('script');s.textContent='throw 1';document.body.appendChild(s)</script>"#,

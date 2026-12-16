@@ -1511,10 +1511,10 @@ uses the usual budgeted UTF-16 buffer and string length bound.
 
 ## Web bindings
 
-The classic and inline module queue, DOM bindings, event dispatch
+The classic and module queue, DOM bindings, event dispatch
 and snapshot API are built. td-js-web/DESIGN.md defines their current
 scope. td-web/DESIGN.md, "Page scripts", narrows external sources
-to same-origin HTTPS classics in developer mode. The rest of this
+to same-origin HTTPS in developer mode. The rest of this
 section describes the target platform.
 
 td-js-web gives a page's script the platform it expects, over the
@@ -1827,10 +1827,10 @@ timer tasks and Fetch replies with a provisional two-second deadline
 each. Sessions use 50,000 fuel per slice. Until the slow-task UI and
 full scheduler land, the host stops the whole session on deadline or
 cancellation. It uses UTC and disables string compilation. Scripted
-pages run inline classics, admitted same-origin HTTPS classic sources
-gathered before code runs and self-contained inline modules. Module
-dependencies and dynamic imports need a host loader that the browser
-does not supply. Browser Fetch admits same-origin public HTTPS GET.
+pages run inline classics and modules. On HTTPS the navigation thread
+also gathers same-origin external scripts and static module dependencies
+before code runs. Dynamic imports reject. Browser Fetch admits
+same-origin public HTTPS GET.
 Kept pages freeze immediately while parked, pending the measured
 background throttle. The browser declines CSP before running code.
 

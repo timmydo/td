@@ -104,7 +104,7 @@ impl Slots {
         }
     }
 
-    /// Classic sources and Fetch share four of the non-sheet slots.
+    /// Script sources and Fetch share four of the non-sheet slots.
     fn take_script(&self) -> Option<Slot> {
         let mut slot = self.take_within(crate::pictures::PICTURE_SLOTS)?;
         self.0

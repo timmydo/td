@@ -21,7 +21,8 @@ what a replacement would need.
 td-web shows documents: HTML, plain text and images reached by
 `http` and `https`. Script is off by default. The developer switch
 `td-web --script` enables inline classic and module JavaScript and
-same-origin HTTPS classic sources in this window (§10, "Page scripts"). It also
+same-origin HTTPS sources, including static module dependencies,
+in this window (§10, "Page scripts"). It also
 grants in-memory Web Storage and a same-origin HTTPS subset of Fetch.
 The application entry never passes it. Script runs
 in td-web's process through td-js, td's own interpreter. Enabling it
@@ -452,8 +453,9 @@ by who chose them:
   network. Without script td-web makes no request the person did not
   cause by navigating. A `<meta http-equiv=refresh>` is neither
   followed nor shown.
-- A parser-inserted **script source** (§10, "Page scripts") stays on
-  the HTTPS origin of the final document at every hop. It always
+- A parser-inserted **script source** or any of its static imports
+  (§10, "Page scripts") stays on the HTTPS origin of the final
+  document at every hop. It always
   uses `public` reach, even on a local page.
 - A **script's request** uses the same HTTPS origin and `public`
   restriction at every hop. Only GET is admitted. The broader reach
@@ -1946,32 +1948,40 @@ exceptions, DOMContentLoaded and promise checkpoints. If admission,
 execution or the first snapshot fails, the ordinary parse still has
 the original source. A failure after admission uses embedded styles.
 
-Self-contained inline modules without `async` run in the same queue
-as classics, in document order and with distinct module scopes.
-`import.meta.url` gives the final document URL as fetched, including
-the query and excluding any fragment. A document base does not affect
-it. Top-level await can resume in another task, including a Fetch
-reply. The queue moves on after the current job checkpoint.
-There is no module dependency loading. Static imports that require
-another module fail linking and dynamic imports reject. All grants
-including Fetch and Web Storage follow the same rules as for classics.
+Modules without `async` run in the same queue as classics, in
+document order and with distinct module scopes. Top-level await can
+resume in another task, including a Fetch reply. The queue moves on
+after the current job checkpoint. All grants including Fetch and
+Web Storage follow the same rules as for classics.
 
 On HTTPS, after the policy check and before executing any code, the
-navigation thread gathers non-async external classics for the parsed
-queue. It resolves the original references against the first HTML
-base href, or the final document URL. An invalid base precludes
-external sources. Each hop must match the document's scheme, host
-and effective port. It uses the subresource cookie rules, sends no
-referrer and takes the same redirect and blocking checks as a sheet.
-An unsupported integrity or charset attribute, an async script,
-a module and a script created by the page make no request.
+navigation thread gathers non-async external classics, then the
+module graph for the parsed queue. It resolves script sources and
+inline static imports against the first HTML base href or the final
+document URL. An invalid base precludes external sources. An external
+module resolves its own imports against its final response URL.
+Each hop must match the document's scheme, host and effective port.
+It uses the subresource cookie rules, sends no referrer and applies
+the redirect and blocking checks to every source as a script.
+An unsupported integrity or charset attribute on an external source,
+an async script and a script created by the page make no request.
+
+An external module is identified by its resolved request URL, shared
+across the page. Inline modules remain distinct. `import.meta.url`
+gives the final URL of the module or, for an inline module, the
+document. It includes the query and excludes the fragment. A module
+reference naming a fragment is unsupported. Bare specifiers, import
+maps and dynamic imports supply no new sources. Dynamic imports
+reject. On HTTP only self-contained inline modules can run.
 
 Only a complete 200 with a single JavaScript MIME type qualifies.
 The strict response check in td-js-web/DESIGN.md applies. The only
-accepted media parameter is a UTF-8 charset. Require valid UTF-8
-with that label, a UTF-8 BOM or a UTF-8 document. Also accept ASCII
-under the Windows-1252 fallback. A missing or refused source queues
-an error on that element and its inline text never runs. The script
+accepted media parameter is a UTF-8 charset. Require valid UTF-8.
+For a classic also require that label, a UTF-8 BOM, a UTF-8 document
+or ASCII under the Windows-1252 fallback. A missing or refused source
+or dependency queues an error on the affected script element and its
+inline text never runs. If discovery terminates, the renderer uses
+the ordinary markup fallback before any execution. The script
 budget holds admitted text until the queue runs on the render thread.
 
 A scripting session, including its live document, has a 32 MiB
@@ -2932,8 +2942,10 @@ bound above gives them.
 Script sources count with pictures and fonts toward `PICTURE_SLOTS`.
 Each navigation worker asks for one at a time, at most four across
 the window. Each request has at most 4 MiB of response body. The
-window attempts at most 32 same-origin sources on a page within a single
-30-second deadline including slot waits and redirects. Stopping
+window attempts at most 32 same-origin sources on a page, counting
+classics, module entries and static dependencies together, within a
+single 30-second deadline including slot waits and redirects. The graph
+also has td-js-web's own bounds on external text and edges. Stopping
 a navigation discards outstanding work and prevents execution.
 Script Fetch requests share those four slots with sources
 (`SCRIPT_SLOTS`). Each takes one of the six non-sheet slots too,

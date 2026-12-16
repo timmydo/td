@@ -130,7 +130,7 @@ pub(super) fn prepare(
     let mut host = Clock::new(Instant::now(), stopped);
     let document = crate::blocking::page_text(url, &budget).ok()?;
     let prepared =
-        Session::prepare_scripts(markup, &budget, &mut host, url.https, &document).ok()??;
+        Session::prepare_module_graph(markup, &budget, &mut host, url.https, &document).ok()??;
     Some((prepared, grant.try_clone()?))
 }
 

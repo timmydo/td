@@ -574,3 +574,61 @@ fn an_inline_module_drives_study_cards_across_site_switches() {
     assert!(web.finish(), "td-web did not close well");
     compositor.stop();
 }
+
+/// Two modules import the same mutable model by different relative paths.
+/// The view must see the click handler's updates through its live import.
+#[test]
+#[ignore = "ready supplies the disposable native compositor"]
+fn shopping_basket_shares_a_model_across_external_modules() {
+    use td_fs::TempDir;
+    const HOME: &str = "https://example.org/basket/";
+    const MAIN: &str = "https://example.org/basket/main.js";
+    const MODEL: &str = "https://example.org/basket/model.js";
+    const TOTAL: &str = "https://example.org/basket/components/total.js";
+    let server = TempDir::new_in(Path::new("/dev/shm"), "td-basket-seat").unwrap();
+    let mut compositor = Compositor::start(server.path(), Controls::default());
+    let runtime = TempDir::new_in(Path::new("/dev/shm"), "td-basket").unwrap();
+    let service = MockFetch::start(
+        runtime.path(),
+        vec![
+            (
+                HOME,
+                "text/html",
+                include_bytes!("../fixtures/basket/index.html").to_vec(),
+            ),
+            (
+                MAIN,
+                "text/javascript",
+                include_bytes!("../fixtures/basket/main.js").to_vec(),
+            ),
+            (
+                MODEL,
+                "text/javascript",
+                include_bytes!("../fixtures/basket/model.js").to_vec(),
+            ),
+            (
+                TOTAL,
+                "text/javascript",
+                include_bytes!("../fixtures/basket/components/total.js").to_vec(),
+            ),
+        ],
+    );
+    let web = Web::launch(runtime.path(), &compositor.display(), HOME, true);
+    let place = web.placement(&compositor);
+    web.until(&[("loading", "none"), ("title", "0 pears / $0.00 - td-web")]);
+    for total in ["1 pear / $0.65", "2 pears / $1.30"] {
+        compositor.click(place.x + place.width / 2, place.y + 85);
+        web.until(&[("title", &format!("{total} - td-web"))]);
+        let text = web.text();
+        assert!(
+            text.contains(total) && text.contains("Add one pear"),
+            "{text}"
+        );
+    }
+    let mut urls = service.asked();
+    urls.sort();
+    assert_eq!(urls, [HOME, TOTAL, MAIN, MODEL]);
+    web.request(&["action", "close"]);
+    assert!(web.finish(), "td-web did not close well");
+    compositor.stop();
+}
