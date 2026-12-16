@@ -17,11 +17,11 @@ use td_ui::{CELL_HEIGHT, CELL_WIDTH};
 use crate::grants::{self, Access, Grant};
 use crate::registry::Application;
 use crate::snapshot::{
-    Failure, Operation, Part, Progress, Record, Snapshot, Stage,
-    ViewGeneration as GenerationStatus, ViewStatus as Status,
+    Failure, Operation, Record, Snapshot, ViewGeneration as GenerationStatus, ViewStatus as Status,
 };
 use crate::worker::{Job, Reply};
-use td_software_model::transfer::{Rate, Transfer};
+pub use td_software_model::transfer::{count, size};
+use td_software_model::transfer::{Detail, Transfer};
 
 pub use crate::snapshot::{POLL_ACTIVE_MS, POLL_IDLE_MS, POLL_IMAGE_MS, POLL_RETRY_MS};
 
@@ -1434,24 +1434,13 @@ impl App {
                         INK,
                     )?;
                 }
-                progressing(admission, &mut line, transfer.progress())?;
-                let elapsed = transfer.elapsed_seconds(self.now_ms);
-                if transfer.progress().stage == Stage::Fetch {
-                    let rate = std::fmt::from_fn(|f| match transfer.rate(self.now_ms) {
-                        Rate::Waiting => f.write_str("waiting for download progress"),
-                        Rate::Observed(rate) => write!(f, "{}/s observed", size(rate)),
-                        Rate::Measuring => f.write_str("measuring download speed"),
-                    });
-                    line(
-                        display_text(admission, format_args!("{rate}; {elapsed}s in this stage.")),
-                        INK,
-                    )?;
-                } else {
-                    line(
-                        display_text(admission, format_args!("{elapsed}s in this stage.")),
-                        LINE_NUMBER,
-                    )?;
-                }
+                transfer.details(self.now_ms, |args, tone| {
+                    let color = match tone {
+                        Detail::Normal => INK,
+                        Detail::Note => LINE_NUMBER,
+                    };
+                    line(display_text(admission, args), color)
+                })?;
             }
         } else if installing {
             line(
@@ -1580,35 +1569,6 @@ fn when(seconds: u64) -> impl std::fmt::Display {
     })
 }
 
-/// Bytes in decimal units, as a download is sized.
-pub fn size(bytes: u64) -> impl std::fmt::Display {
-    std::fmt::from_fn(move |f| {
-        if bytes < 1000 {
-            return write!(f, "{bytes} bytes");
-        }
-        let mut value = bytes as f64 / 1000.0;
-        for unit in ["kB", "MB", "GB"] {
-            if value < 1000.0 {
-                return write!(f, "{value:.1} {unit}");
-            }
-            value /= 1000.0;
-        }
-        write!(f, "{value:.1} TB")
-    })
-}
-
-/// A count with its thousands apart.
-pub fn count(value: u64) -> impl std::fmt::Display {
-    fn grouped(f: &mut std::fmt::Formatter<'_>, value: u64) -> std::fmt::Result {
-        if value < 1000 {
-            return write!(f, "{value}");
-        }
-        grouped(f, value / 1000)?;
-        write!(f, ",{:03}", value % 1000)
-    }
-    std::fmt::from_fn(move |f| grouped(f, value))
-}
-
 fn measured(bytes: Option<u64>) -> impl std::fmt::Display {
     std::fmt::from_fn(move |f| match bytes {
         Some(n) => write!(f, "{}", size(n)),
@@ -1683,94 +1643,7 @@ fn generation(
     Ok(())
 }
 
-fn progressing(
-    admission: &td_alloc::Alloc,
-    line: &mut impl FnMut(String, u32) -> Result<(), td_alloc::Error>,
-    progress: &Progress,
-) -> Result<(), td_alloc::Error> {
-    let doing = match progress.stage {
-        Stage::Busy => "Starting",
-        Stage::Resolve => "Asking Flathub what to fetch",
-        Stage::Fetch => "Fetching",
-        Stage::Materialize => "Writing the files",
-        Stage::Validate => "Checking the files",
-        Stage::Publish => "Publishing",
-        Stage::Collect => "Collecting old versions",
-        Stage::Revalidate => "Checking the files it has again",
-        Stage::Remove => "Removing",
-        Stage::DeleteData => "Deleting its data",
-    };
-    let part = match progress.part {
-        Some(Part::Application) => " the application",
-        Some(Part::Runtime) => " the runtime",
-        None => "",
-    };
-    line(
-        display_text(admission, format_args!("Working: {doing}{part}.")),
-        INK,
-    )?;
-    if progress.objects_known > 0 || progress.bytes > 0 {
-        line(
-            display_text(
-                admission,
-                format_args!(
-                    "{} downloaded; {} of {} objects found so far completed.",
-                    size(progress.bytes),
-                    count(progress.objects),
-                    count(progress.objects_known),
-                ),
-            ),
-            INK,
-        )?;
-    }
-    if progress.stage == Stage::Fetch {
-        line(
-            display_text(
-                admission,
-                format_args!("Total download size is unknown; more objects may be discovered."),
-            ),
-            LINE_NUMBER,
-        )?;
-    }
-    Ok(())
-}
-
-/// `text` cut into lines of at most `columns` characters, at spaces where
-/// it has them.
-fn wrap(text: &str, columns: usize) -> Vec<String> {
-    let columns = columns.max(1);
-    let mut lines = Vec::new();
-    let mut current = String::new();
-    for word in text.split(' ') {
-        let mut word = word.to_string();
-        loop {
-            let used = current.chars().count();
-            let length = word.chars().count();
-            let gap = usize::from(used > 0);
-            if used + gap + length <= columns {
-                if gap == 1 {
-                    current.push(' ');
-                }
-                current.push_str(&word);
-                break;
-            }
-            if used > 0 {
-                lines.push(std::mem::take(&mut current));
-                continue;
-            }
-            let head: String = word.chars().take(columns).collect();
-            word = word.chars().skip(columns).collect();
-            lines.push(head);
-            if word.is_empty() {
-                break;
-            }
-        }
-    }
-    if !current.is_empty() {
-        lines.push(current);
-    }
-    lines
-}
+use td_software_model::snapshot::wrap;
 
 struct Frame<'a> {
     app: &'a App,

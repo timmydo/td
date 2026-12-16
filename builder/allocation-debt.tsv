@@ -3746,9 +3746,9 @@ td-software-model/src/grants.rs	unchecked-growth-or-clone	2
 td-software-model/src/registry.rs	allocating-conversion	3
 td-software-model/src/snapshot.rs	allocating-conversion	2
 td-software-model/src/snapshot.rs	allocation-macro	1
-td-software/src/app.rs	allocating-conversion	11
+td-software/src/app.rs	allocating-conversion	8
 td-software/src/app.rs	allocation-macro	37
-td-software/src/app.rs	unchecked-growth-or-clone	38
+td-software/src/app.rs	unchecked-growth-or-clone	33
 td-software/src/main.rs	allocating-conversion	4
 td-software/src/window.rs	allocating-conversion	1
 td-software/src/window.rs	allocation-macro	2

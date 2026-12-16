@@ -456,7 +456,8 @@ can be installed at every commit.
    model parses the registry, launcher, grants and status replies using
    td-app's shared record from `engine/src/flathub_app.rs`. The model
    tracks status requests and refreshes, measures transfer rates from
-   samples timed by the window and derives standing, actions and
+   samples timed by the window, formats progress lines into the caller’s
+   sink and derives standing, actions and
    confirmation identity from borrowed records. The window
    reads the image's registry and
    launcher table (bounded to the builder's 1 MiB each) and lists every

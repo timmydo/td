@@ -70,10 +70,136 @@ impl Transfer {
     }
 }
 
+/// Bytes in decimal units, as a download is sized.
+pub fn size(bytes: u64) -> impl core::fmt::Display {
+    core::fmt::from_fn(move |f| {
+        if bytes < 1000 {
+            return write!(f, "{bytes} bytes");
+        }
+        let mut value = bytes as f64 / 1000.0;
+        for unit in ["kB", "MB", "GB"] {
+            if value < 1000.0 {
+                return write!(f, "{value:.1} {unit}");
+            }
+            value /= 1000.0;
+        }
+        write!(f, "{value:.1} TB")
+    })
+}
+
+/// A count with its thousands apart.
+pub fn count(value: u64) -> impl core::fmt::Display {
+    fn grouped(f: &mut core::fmt::Formatter<'_>, value: u64) -> core::fmt::Result {
+        if value < 1000 {
+            return write!(f, "{value}");
+        }
+        grouped(f, value / 1000)?;
+        write!(f, ",{:03}", value % 1000)
+    }
+    core::fmt::from_fn(move |f| grouped(f, value))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Detail {
+    Normal,
+    Note,
+}
+
+impl Transfer {
+    /// Emit only observed progress. Object counts can grow while fetching.
+    pub fn details<E>(
+        &self,
+        now: u64,
+        mut line: impl FnMut(core::fmt::Arguments<'_>, Detail) -> Result<(), E>,
+    ) -> Result<(), E> {
+        use crate::snapshot::{Part, Stage};
+        use Detail::{Normal, Note};
+        let progress = self.progress();
+        let doing = match progress.stage {
+            Stage::Busy => "Starting",
+            Stage::Resolve => "Asking Flathub what to fetch",
+            Stage::Fetch => "Fetching",
+            Stage::Materialize => "Writing the files",
+            Stage::Validate => "Checking the files",
+            Stage::Publish => "Publishing",
+            Stage::Collect => "Collecting old versions",
+            Stage::Revalidate => "Checking the files it has again",
+            Stage::Remove => "Removing",
+            Stage::DeleteData => "Deleting its data",
+        };
+        let part = match progress.part {
+            Some(Part::Application) => " the application",
+            Some(Part::Runtime) => " the runtime",
+            None => "",
+        };
+
+        line(format_args!("Working: {doing}{part}."), Normal)?;
+        if progress.objects_known > 0 || progress.bytes > 0 {
+            line(
+                format_args!(
+                    "{} downloaded; {} of {} objects found so far completed.",
+                    size(progress.bytes),
+                    count(progress.objects),
+                    count(progress.objects_known)
+                ),
+                Normal,
+            )?;
+        }
+        let elapsed = self.elapsed_seconds(now);
+        if progress.stage == Stage::Fetch {
+            line(
+                format_args!("Total download size is unknown; more objects may be discovered."),
+                Note,
+            )?;
+            let rate = core::fmt::from_fn(|f| match self.rate(now) {
+                Rate::Waiting => f.write_str("waiting for download progress"),
+                Rate::Observed(rate) => write!(f, "{}/s observed", size(rate)),
+                Rate::Measuring => f.write_str("measuring download speed"),
+            });
+
+            line(format_args!("{rate}; {elapsed}s in this stage."), Normal)
+        } else {
+            line(format_args!("{elapsed}s in this stage."), Note)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::snapshot::{Part, Stage};
+
+    #[test]
+    fn progress_lines_follow_the_samples_and_stop_at_a_refusal() {
+        let mut progress = Progress::idle(Stage::Fetch);
+        progress.part = Some(Part::Runtime);
+        progress.objects_known = 12345;
+        let transfer = Transfer::observe(None, progress, 0);
+        let mut lines = Vec::new();
+        assert_eq!(
+            transfer.details(6000, |text, tone| {
+                lines.push((text.to_string(), tone));
+                Ok::<_, ()>(())
+            }),
+            Ok(())
+        );
+        assert_eq!(lines.len(), 4);
+        assert!(lines.iter().map(|(text, _)| text.as_str()).eq([
+            "Working: Fetching the runtime.",
+            "0 bytes downloaded; 0 of 12,345 objects found so far completed.",
+            "Total download size is unknown; more objects may be discovered.",
+            "waiting for download progress; 6s in this stage."
+        ]));
+        let mut visits = 0;
+        assert_eq!(
+            transfer.details(0, |_, _| {
+                visits += 1;
+                Err(())
+            }),
+            Err(())
+        );
+        assert_eq!(visits, 1);
+    }
 
     #[test]
     fn duplicates_do_not_extend_the_rate_and_a_new_part_resets_it() {

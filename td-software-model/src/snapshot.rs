@@ -352,9 +352,36 @@ pub fn parse(name: &str, body: &str) -> Result<Snapshot, String> {
     })
 }
 
+/// Wrap details on ASCII spaces, splitting longer words at scalar
+/// boundaries. Stop scanning when the visible rows are full.
+pub fn wrap(mut text: &str, columns: usize) -> impl Iterator<Item = &str> {
+    let columns = columns.max(1);
+    core::iter::from_fn(move || {
+        text = text.trim_start_matches(' ');
+        if text.is_empty() {
+            return None;
+        }
+        let end = match text.char_indices().nth(columns) {
+            None => text.len(),
+            Some((i, ' ')) => i,
+            Some((i, _)) => text.get(..i)?.rfind(' ').unwrap_or(i),
+        };
+        let (line, rest) = text.split_at_checked(end)?;
+        text = rest;
+        Some(line)
+    })
+}
+
 #[cfg(test)]
 mod poll_tests {
     use super::*;
+    #[test]
+    fn detail_rows_preserve_internal_spaces_and_split_long_words() {
+        assert!(wrap("  a  b ccccé", 4).eq(["a  b", "cccc", "é"]));
+        assert!(wrap("éßa  b ", 0).eq(["é", "ß", "a", "b"]));
+        assert!(wrap("a   b ", 3).eq(["a  ", "b "]));
+        assert_eq!(wrap("   ", 3).next(), None);
+    }
     #[test]
     fn requests_never_overlap_and_runtime_demand_shortens_a_retry() {
         let mut poll = Poll::default();
