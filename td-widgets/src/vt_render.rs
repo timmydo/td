@@ -560,6 +560,15 @@ impl<'a> Snapshot<'a> {
     }
 }
 
+pub fn search_scalar(cell: Cell, palette: &Palette) -> char {
+    let ink = Ink::new(&cell.attributes, palette);
+    if ink.foreground != ink.background && crate::reportable::reportable(cell.scalar) {
+        cell.scalar
+    } else {
+        ' '
+    }
+}
+
 /// Resolved ink for one cell: what the renditions decided, before any
 /// glyph bit is looked at.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

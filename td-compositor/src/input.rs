@@ -3584,6 +3584,11 @@ impl<'a> Gesture<'a> {
             }
             b"BACK" if browser => (105, MOD_ALT),
             b"ADDRESS" if browser => (38, MOD_CONTROL),
+            b"NEWTAB" if browser => (20, MOD_CONTROL),
+            b"NEXTTAB" if browser => (109, MOD_CONTROL),
+            b"PREVTAB" if browser => (104, MOD_CONTROL),
+            b"RELOAD" if browser => (19, MOD_CONTROL),
+            b"FORWARD" if browser => (106, MOD_ALT),
             b"SEARCH" if messages => (31, 0),
             b"SEARCH" if articles => (53, 0),
             b"LINK" if article || articles => (24, 0),

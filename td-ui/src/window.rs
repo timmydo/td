@@ -82,7 +82,7 @@ impl Device for Client<Object> {
     }
 }
 
-/// Optional client requests have no events.
+/// Optional visible text and desktop search requests.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Object {
     VisibleText,
@@ -299,6 +299,14 @@ impl<H: Handler> App for Window<'_, H> {
     }
 
     fn event(&mut self, message: Message) -> Result<()> {
+        if matches!(
+            self.session.client.kind(message.object),
+            Ok(crate::client::Kind::App(Object::VisibleText))
+        ) {
+            return self.session.client.answer_search(&message, |query, out| {
+                self.session.handler.desktop_search(query, out)
+            });
+        }
         self.session.dispatch(&message, Client::handle)
     }
 

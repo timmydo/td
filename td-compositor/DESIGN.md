@@ -819,7 +819,8 @@ It sends only the round and any previous actions in the header.
 Observation also works on a workspace without any eligible targets.
 The compositor numbers up to eight
 visible, mapped, focusable tiles at least 64 by 48 pixels that identify
-as `td-mail`, `td-news`, `firefox` or `org.mozilla.firefox`. It keeps
+as `td-mail`, `td-news`, `firefox`, `org.mozilla.firefox` or `td-term`.
+Terminals come last and are excluded from ordinary gestures. It keeps
 each surface generation, rectangle and app ID with the request.
 These IDs are client claims. They cannot authenticate a window.
 The model can choose a wrong target even on an unchanged desktop.
@@ -842,7 +843,7 @@ An action alone ends the task. A `MORE ` prefix on an action
 requests another decision after successful dispatch, including
 any wait for windows to map. The first status tick at least 350 ms
 later rechecks the seat and expected workspace and submits progress without pixels.
-Only a fresh LOOK command supplies another public scene and tile numbers. This delay allows a redraw,
+Only LOOK or CROP supplies fresh pixels. This delay allows a redraw,
 without guaranteeing the application has finished. Each step gets
 a new single-use submission. Stop before repeating a command with
 the same target digest and position on the same workspace. For
@@ -877,7 +878,7 @@ labels in Mail omit the entry and editor text. NEXT, PREV and ENTER
 navigate lists. BACK returns from messages or articles and their lists.
 SEARCH opens search in a message or article list. LINK opens a News
 article in the browser. Mail supports COMPOSE and REPLY, plus SAVE and
-SEND in the draft. Firefox supports ADDRESS, BACK and ENTER. TYPE
+SEND in the draft. Firefox supports ADDRESS, BACK, ENTER and tab navigation. TYPE
 accepts one line of up to 240 printable US ASCII bytes in Firefox,
 a search field or a draft. ENTER also works in these fields.
 Queue the complete gesture as one delivery with paired keys and
@@ -951,8 +952,19 @@ and up to 20480 bytes of UTF-8 window context, a u32 clip length (zero
 for text), the mono PCM bytes, then u32 width and height and packed
 RGB. Width and height are both zero before a requested capture.
 Opcode 11 takes the number and a 512-byte zero-padded tool command.
-LOOK requests one screen for the next round. Before LOOK only
-named app plans are eligible. LOOK counts against the round limit.
+LOOK requests one screen for the next round. LIST requests numbered
+windows without pixels. READ N returns a description and CROP N a
+single rectangle with its desktop origin. Check the listed tile's
+generation and placement again. Restrict gestures after a crop to
+its target. SEARCH N query sends up to 128 printable bytes to the
+selected native app's td_visible_text_v1 object on the seat queue.
+Event 0 carries the submission serial (high then low u32) and query
+string. Request 1 returns the serial and up to 4096 UTF-8 bytes.
+Only accept a response from the expected client for a live query,
+on the same tile. Wait at most eight seconds. Keep bounded results
+as untrusted task context. All observations count against the round
+limit. Firefox supports NEWTAB, NEXTTAB, PREVTAB, RELOAD and FORWARD
+through the same checked key path as ADDRESS.
 Opcode 4 with that number checks
 that the collected request is still active before dispatch, returning
 one byte, 1 or 0. Opcode 3 takes the number and 512 zero-padded answer

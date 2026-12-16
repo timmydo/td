@@ -22,6 +22,52 @@ fn encode<T: ToJson + ?Sized>(value: &T) -> Vec<u8> {
     value.to_json().to_vec()
 }
 
+pub(crate) const SEARCH_HTML: td_html::Limits = td_html::Limits {
+    input: 8192,
+    output: 32768,
+};
+fn search_body(
+    mail: &Email,
+    query: &str,
+    out: &mut td_ui::window::FrameText,
+    until: std::time::Instant,
+) -> Result<bool, ()> {
+    // Account workers share one small rendering allowance.
+    static RENDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    for (parts, html) in [(&mail.text_body, false), (&mail.html_body, true)] {
+        for part in parts.iter().flatten() {
+            if std::time::Instant::now() >= until {
+                return Err(());
+            }
+            let Some(body) = mail.body_values.get(&part.part_id) else {
+                continue;
+            };
+            if html
+                || part
+                    .r#type
+                    .as_deref()
+                    .is_some_and(|t| t.eq_ignore_ascii_case("text/html"))
+                || crate::compose::looks_like_html(&body.value)
+            {
+                let _guard = RENDER.lock().map_err(|_| ())?;
+                if std::time::Instant::now() >= until {
+                    return Err(());
+                }
+                let rendered = td_html::to_text_within(body.value.as_bytes(), 200, SEARCH_HTML);
+                if out.excerpt(
+                    query,
+                    rendered.trim_end().trim_end_matches(td_html::CUT_NOTICE),
+                ) {
+                    return Ok(true);
+                }
+            } else if out.excerpt(query, &body.value) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn decode_email(bytes: &[u8]) -> Option<Email> {
     Email::from_json(&td_json::parse_slice(bytes).ok()?).ok()
 }
@@ -228,6 +274,74 @@ impl Cache {
         txn.insert(MAILBOXES, &Key::from_str(MAILBOXES_ROW), &encode(mailboxes));
         if let Err(e) = txn.commit() {
             log_warn!("[Cache] failed to commit mailboxes: {}", e);
+        }
+    }
+
+    pub fn desktop_search(
+        &self,
+        query: &str,
+        out: &mut td_ui::window::FrameText,
+        until: std::time::Instant,
+    ) {
+        use std::fmt::Write;
+        let txn = self.store.read();
+        let Some(table) = txn.table(EMAILS) else {
+            return;
+        };
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let mut latest = Vec::new();
+        let mut item = td_ui::window::FrameText::default();
+        let mut excerpt = td_ui::window::FrameText::default();
+        for (_, value) in table.iter() {
+            if std::time::Instant::now() >= until {
+                let _ = writeln!(out, "Partial results. Search timed out.");
+                break;
+            }
+            let Some(mail) = decode_email(value) else {
+                continue;
+            };
+            excerpt.clear();
+            let fields = mail.subject.iter().chain(mail.preview.iter()).chain(
+                mail.from
+                    .iter()
+                    .chain(mail.to.iter())
+                    .flatten()
+                    .flat_map(|a| a.name.iter().chain(a.email.iter())),
+            );
+            if fields.into_iter().any(|s| excerpt.excerpt(query, s))
+                || match search_body(&mail, query, &mut excerpt, until) {
+                    Ok(found) => found,
+                    Err(()) => {
+                        let _ = writeln!(out, "Partial results. Search timed out.");
+                        break;
+                    }
+                }
+            {
+                item.clear();
+                let _ = writeln!(
+                    item,
+                    "{} {} {}",
+                    mail.received_at.as_deref().unwrap_or_default(),
+                    mail.from
+                        .iter()
+                        .flatten()
+                        .find_map(|a| a.email.as_deref())
+                        .unwrap_or_default(),
+                    mail.subject.as_deref().unwrap_or_default()
+                );
+                item.search_result(excerpt.as_str(), 512);
+                let Ok(entry) = td_alloc::string_in(&admission, item.as_str()) else {
+                    break;
+                };
+                if td_alloc::push_in(&admission, &mut latest, (mail.received_at, entry)).is_err() {
+                    break;
+                }
+                latest.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                latest.truncate(16);
+            }
+        }
+        for (_, text) in latest {
+            out.search_result(&text, 4096);
         }
     }
 
@@ -826,9 +940,44 @@ mod tests {
         assert!(cache.get_mailbox_emails("mbx1").is_none());
 
         // Store emails and index
-        let e1 = make_test_email("e1");
+        let mut e1 = make_test_email("e1");
         let e2 = make_test_email("e2");
+        e1.html_body = Some(vec![crate::jmap::types::BodyPart {
+            part_id: "a".into(),
+            blob_id: None,
+            r#type: Some("text/html".into()),
+            name: None,
+            size: None,
+            cid: None,
+        }]);
+        e1.body_values.insert(
+            "a".into(),
+            crate::jmap::types::BodyValue {
+                value: format!(
+                    "<div class='bogusmatch'>visibleword</div>{}",
+                    " ".repeat(8300)
+                ),
+                is_encoding_problem: false,
+                is_truncated: false,
+            },
+        );
         cache.put_emails(&[e1.clone(), e2.clone()]);
+        let mut results = td_ui::window::FrameText::default();
+        let now = std::time::Instant::now();
+        assert!(super::search_body(&e1, "visibleword", &mut results, now).is_err());
+        cache.desktop_search("visibleword", &mut results, now);
+        assert!(results.as_str().contains("Partial results"));
+        results.clear();
+        let until = now + std::time::Duration::from_secs(10);
+        cache.desktop_search("too large to render", &mut results, until);
+        assert!(results.as_str().is_empty());
+        cache.desktop_search("bogusmatch", &mut results, until);
+        assert!(results.as_str().is_empty());
+        cache.desktop_search("visibleword", &mut results, until);
+        assert!(results.as_str().contains("visibleword"));
+        results.clear();
+        cache.desktop_search("test", &mut results, until);
+        assert!(results.as_str().contains("Test e1") && results.as_str().contains("Test e2"));
         cache.put_mailbox_index("mbx1", &["e1".into(), "e2".into()]);
 
         let cached = cache.get_mailbox_emails("mbx1").unwrap();

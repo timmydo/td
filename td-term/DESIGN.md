@@ -377,7 +377,9 @@ bounded text from the snapshot that the renderer draws. Row numbers
 count from the top. Reading bottom first keeps recent output when the
 description fills. It includes selection coordinates and status row
 replacement and omits clipped cells and identical ink and background.
-Only the current viewport contributes. There is no separate PTY,
+Only the current viewport contributes to a frame. An explicit desktop
+search also checks retained history and live rows, newest first. Return
+bounded excerpts without moving the viewport or writing to the child. There is no separate PTY,
 directory, shell or Codex integration. A working directory must be
 visible in the prompt or title. See td-ui/DESIGN.md, "Widget window".
 

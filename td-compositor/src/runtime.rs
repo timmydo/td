@@ -437,6 +437,7 @@ impl KeyboardSubscriptionStop {
 
 #[derive(Clone)]
 struct KeyboardSender {
+    reader: Option<u32>,
     channel: Arc<Mutex<KeyboardChannel>>,
     keyboard_active: Arc<AtomicBool>,
     pointer_active: Arc<AtomicBool>,
@@ -444,6 +445,11 @@ struct KeyboardSender {
 }
 
 pub enum KeyboardDelivery {
+    Search {
+        object: u32,
+        serial: u64,
+        query: String,
+    },
     Event(RoutedKeyboardEvent),
     /// Keep the press and release together even at queue capacity.
     Keys(Vec<RoutedKeyboardEvent>),
@@ -6631,7 +6637,9 @@ impl Runtime {
             crate::allocation::string_in(&self.admission, "Navigation choices\n").ok()?;
         let windows = self
             .prompt_tiles()
-            .filter(|t| t.app != "td-term" && t.rect.width >= 64 && t.rect.height >= 48);
+            .filter(|t| t.app != "td-term")
+            .chain(self.prompt_tiles().filter(|t| t.app == "td-term"))
+            .filter(|t| t.rect.width >= 64 && t.rect.height >= 48);
         for (i, (slot, t)) in choices.iter_mut().zip(windows).enumerate() {
             *slot = Some(t);
             crate::allocation::write_fmt_in(
@@ -6906,13 +6914,21 @@ impl Runtime {
             });
             return true;
         }
+        let list = p
+            .task
+            .as_ref()
+            .is_some_and(|t| t.listed && (t.query.is_some() || t.feedback == "Search complete.\n"));
         if let Some(task) = &mut p.task {
             task.ready = None;
             task.watch = None;
-            task.feedback = feedback;
+            task.feedback = if task.query.take().is_some() {
+                "Search timed out.\n"
+            } else {
+                feedback
+            };
         }
         p.page = None;
-        if self.submit_prompt(false).is_err() {
+        if self.request_view(false, None, list).is_err() {
             if let Some(p) = self.prompt_mut() {
                 p.finish(b"Could not continue the task.");
             }
@@ -7723,6 +7739,15 @@ impl Runtime {
     }
 
     fn submit_prompt(&mut self, observe: bool) -> Result<(), String> {
+        self.request_view(observe, None, false)
+    }
+
+    fn request_view(
+        &mut self,
+        observe: bool,
+        crop: Option<crate::screenshot::PromptTile>,
+        list: bool,
+    ) -> Result<(), String> {
         if !self.agent_scene_available() {
             if let Some(p) = self.prompt_mut() {
                 p.finish(b"Desktop unavailable.");
@@ -7735,10 +7760,36 @@ impl Runtime {
             }
             return Ok(());
         };
-        // Keep app identities local for OPEN/SPLIT. No geometry or visible
-        // content leaves the compositor until the model calls get_screen.
-        if !observe {
-            header.truncate("Navigation choices\n".len());
+        let prefix = "Navigation choices\n";
+        let mut names = String::new();
+        if list {
+            names = std::mem::take(&mut header);
+            crate::allocation::push_str_in(&self.admission, &mut header, prefix)
+                .map_err(|_| String::new())?;
+        } else if !observe || crop.is_some() {
+            header.truncate(prefix.len());
+            if let Some(target) = crop {
+                let index = choices
+                    .tiles
+                    .iter()
+                    .position(|v| *v == Some(target))
+                    .ok_or_else(String::new)?;
+                let r = target.rect;
+                crate::allocation::write_fmt_in(
+                    &self.admission,
+                    &mut header,
+                    format_args!(
+                        "{} {} x={} y={} width={} height={}\n",
+                        index + 1,
+                        target.app,
+                        r.x,
+                        r.y,
+                        r.width,
+                        r.height
+                    ),
+                )
+                .map_err(|_| String::new())?;
+            }
         }
         if let Some(p) = self
             .desktop
@@ -7748,15 +7799,18 @@ impl Runtime {
         {
             let task = p.task.get_or_insert_with(crate::screenshot::Task::new);
             task.observed = observe;
+            task.listed = observe || list;
+
             if crate::allocation::write_fmt_in(
                 &self.admission,
                 &mut header,
                 format_args!(
-                    "Round {}/{}\n{}{}",
+                    "Round {}/{}\n{}{}{}",
                     task.steps + 1,
                     task.limit,
                     task.log,
-                    task.feedback
+                    std::mem::take(&mut task.feedback),
+                    task.evidence
                 ),
             )
             .is_err()
@@ -7764,6 +7818,15 @@ impl Runtime {
                 p.finish(b"Could not prepare task context.");
                 return Ok(());
             }
+        }
+        if list {
+            let names = names.strip_prefix(prefix).unwrap_or_default();
+            crate::allocation::write_fmt_in(
+                &self.admission,
+                &mut header,
+                format_args!("\n{names}"),
+            )
+            .map_err(|_| String::new())?;
         }
         let (capture, context) = if observe {
             let size = self.desktop_dimensions();
@@ -7786,14 +7849,48 @@ impl Runtime {
                     })
             });
             choices.samples = choices.tiles.map(|tile| tile?.sample(&pixels, width * 4));
-            (
-                Capture {
-                    width,
-                    height,
-                    pixels,
-                },
-                self.scene.describe_windows(width, height, header),
-            )
+            if let Some(target) = crop {
+                if !choices.tiles.contains(&Some(target)) {
+                    return Err(String::new());
+                }
+                for slot in &mut choices.tiles {
+                    if *slot != Some(target) {
+                        *slot = None;
+                    }
+                }
+                let r = target.rect;
+                if r.x.saturating_add(r.width) > width || r.y.saturating_add(r.height) > height {
+                    return Err(String::new());
+                }
+                for y in 0..r.height {
+                    let src = ((y + r.y) * width + r.x) * 4;
+                    pixels.copy_within(src..src + r.width * 4, y * r.width * 4);
+                }
+                pixels.truncate(r.width * r.height * 4);
+                crate::allocation::write_fmt_in(
+                    &self.admission,
+                    &mut header,
+                    format_args!("\nWindow crop {} origin x={} y={}\n", target.app, r.x, r.y),
+                )
+                .map_err(|_| String::new())?;
+                (
+                    Capture {
+                        width: r.width,
+                        height: r.height,
+                        pixels,
+                    },
+                    header,
+                )
+            } else {
+                (
+                    Capture {
+                        width,
+                        height,
+                        pixels,
+                    },
+                    self.scene.describe_windows(width, height, header),
+                )
+            }
         } else {
             (
                 Capture {
@@ -8109,6 +8206,156 @@ impl Runtime {
         Ok(())
     }
 
+    pub(crate) fn register_reader(&mut self, client: u64, object: u32) {
+        if let Some(sender) = self.keyboard_subscribers.get_mut(&client) {
+            sender.reader = Some(object);
+        }
+    }
+
+    fn keep_result(&mut self, label: &str, text: &str) -> Result<(), String> {
+        self.desktop
+            .prompt
+            .as_mut()
+            .or(self.scene.screenshot.prompt.as_mut())
+            .and_then(|p| p.task.as_mut())
+            .ok_or_else(String::new)?
+            .remember(&self.admission, label, text)
+    }
+
+    pub(crate) fn search_reply(&mut self, client: u64, serial: u64, text: &str) {
+        let Some((tile, expected)) = self.prompt_mut().and_then(|p| p.task.as_ref()?.query) else {
+            return;
+        };
+        if client != tile.surface.key.client
+            || serial != expected
+            || !self.prompt_tiles().any(|t| t == tile)
+        {
+            return;
+        }
+        let workspace = self.scene.layout().active_workspace();
+        if !self.prompt_mut().is_some_and(|p| {
+            !p.paused
+                && p.task.as_ref().is_some_and(|t| {
+                    t.ready
+                        .is_some_and(|(at, w)| w == workspace && Instant::now() < at)
+                })
+        }) {
+            return;
+        }
+        let ok = self
+            .keep_result(
+                tile.app,
+                if text.is_empty() {
+                    "No matches in local history."
+                } else {
+                    text
+                },
+            )
+            .is_ok();
+        if let Some(p) = self.prompt_mut() {
+            if !ok {
+                p.finish(b"Could not prepare search results.");
+            } else if let Some(task) = &mut p.task {
+                task.query = None;
+                task.feedback = "Search complete.\n";
+                task.ready = Some((Instant::now(), workspace));
+            }
+        }
+    }
+
+    fn inspect_window(
+        &mut self,
+        choices: crate::screenshot::Choices,
+        op: &[u8],
+    ) -> Result<(), String> {
+        let listed = self
+            .prompt_mut()
+            .and_then(|p| p.task.as_ref())
+            .is_some_and(|t| t.listed);
+        if op == b"LIST" {
+            return self.request_view(false, None, true);
+        }
+        if !matches!(op,[b'R',b'E',b'A',b'D',b' ',b'1'..=b'8'] | [b'C',b'R',b'O',b'P',b' ',b'1'..=b'8'])
+            && !op.strip_prefix(b"SEARCH ").is_some_and(|rest|matches!(rest,[b'1'..=b'8',b' ',query @ ..] if (1..=128).contains(&query.len()) && query.iter().any(u8::is_ascii_graphic) && query.iter().all(|b|(32..=126).contains(b)))){
+            return Err(String::new());
+        }
+        let target = op
+            .split(|b| *b == b' ')
+            .nth(1)
+            .and_then(|word| {
+                let [digit] = word else {
+                    return None;
+                };
+                choices
+                    .tiles
+                    .get(usize::from(digit.checked_sub(b'1')?))
+                    .copied()
+                    .flatten()
+            })
+            .filter(|t| listed && self.prompt_tiles().any(|now| now == *t));
+        if let Some(tile) = target {
+            if let Some(query) = op
+                .strip_prefix(b"SEARCH ")
+                .and_then(|arg| arg.get(2..))
+                .and_then(|q| std::str::from_utf8(q).ok())
+                .filter(|q| (1..=128).contains(&q.len()) && !q.chars().any(char::is_control))
+            {
+                let serial = self.agent_serial;
+                let query = crate::allocation::string_in(&self.admission, query)
+                    .map_err(|_| String::new())?;
+                if self
+                    .keyboard_subscribers
+                    .get(&tile.surface.key.client)
+                    .is_some_and(|sender| {
+                        sender.reader.is_some_and(|object| {
+                            matches!(
+                                sender.try_send_transient(KeyboardDelivery::Search {
+                                    object,
+                                    serial,
+                                    query
+                                }),
+                                KeyboardQueueResult::Sent
+                            )
+                        })
+                    })
+                {
+                    if let Some(task) = self.prompt_mut().and_then(|p| p.task.as_mut()) {
+                        task.query = Some((tile, serial));
+                        task.ready =
+                            Some((Instant::now() + Duration::from_secs(8), choices.workspace));
+                    }
+                    return Ok(());
+                }
+                self.keep_result(
+                    tile.app,
+                    "Search unavailable. Check that the app supports search.",
+                )?;
+                return self.request_view(false, None, true);
+            }
+            if op.starts_with(b"CROP ") {
+                return self.request_view(true, Some(tile), false);
+            }
+        }
+        let (label, text) = if let Some(tile) = target {
+            (
+                tile.app,
+                self.scene
+                    .surface(tile.surface.key)
+                    .and_then(|s| {
+                        self.scene
+                            .eligible_description(tile.surface.key, tile.rect, s)
+                    })
+                    .unwrap_or("Text unavailable. Request window pixels if needed."),
+            )
+        } else {
+            ("Unavailable", "List windows again.")
+        };
+        let text =
+            crate::allocation::string_in(&self.admission, text).map_err(|_| String::new())?;
+        self.keep_result(label, &text)?;
+        self.request_view(false, None, true)
+    }
+
     pub(crate) fn tool_agent(&mut self, id: u64, answer: &[u8]) -> Result<(), String> {
         if !self.agent_live(id) {
             return Ok(());
@@ -8130,6 +8377,14 @@ impl Runtime {
         let result = if p.paused || choices.workspace != workspace || Instant::now() >= task.until {
             p.finish(b"Desktop changed or task expired.");
             Ok(())
+        } else if task.can_continue()
+            && (operation == b"LIST"
+                || operation.starts_with(b"SEARCH ")
+                || operation.starts_with(b"READ ")
+                || operation.starts_with(b"CROP "))
+        {
+            task.steps += 1;
+            self.inspect_window(choices, operation)
         } else if command == b"LOOK" && !task.observed && task.can_continue() {
             task.steps += 1;
             self.submit_prompt(true)
@@ -10108,6 +10363,7 @@ impl Runtime {
         }
         let (sender, receiver) = mpsc::sync_channel(MAX_PENDING_KEYBOARD_DELIVERIES);
         let sender = KeyboardSender {
+            reader: None,
             channel: Arc::new(Mutex::new(KeyboardChannel::Open(sender))),
             keyboard_active,
             pointer_active,
@@ -11777,7 +12033,9 @@ mod tests {
     fn taken_event(receiver: &Receiver<KeyboardDelivery>) -> KeyboardEvent {
         match receiver.try_recv() {
             Ok(KeyboardDelivery::Event(event)) => event.event,
-            Ok(KeyboardDelivery::Keys(_)) => panic!("unexpected page key"),
+            Ok(KeyboardDelivery::Keys(_) | KeyboardDelivery::Search { .. }) => {
+                panic!("unexpected page key")
+            }
             Ok(KeyboardDelivery::Pointer(frame)) => {
                 panic!("unexpected pointer frame for client {}", frame.client)
             }
@@ -11803,7 +12061,9 @@ mod tests {
     fn recv_event(receiver: &Receiver<KeyboardDelivery>) -> RoutedKeyboardEvent {
         match receiver.recv().unwrap() {
             KeyboardDelivery::Event(event) => event,
-            KeyboardDelivery::Keys(_) => panic!("unexpected page key"),
+            KeyboardDelivery::Keys(_) | KeyboardDelivery::Search { .. } => {
+                panic!("unexpected page key")
+            }
             KeyboardDelivery::Pointer(frame) => {
                 panic!("unexpected pointer frame for client {}", frame.client);
             }
@@ -11834,7 +12094,9 @@ mod tests {
             .expect("expected a pointer delivery")
         {
             KeyboardDelivery::Pointer(frame) => frame,
-            KeyboardDelivery::Keys(_) => panic!("unexpected page key"),
+            KeyboardDelivery::Keys(_) | KeyboardDelivery::Search { .. } => {
+                panic!("unexpected page key")
+            }
             KeyboardDelivery::Event(event) => {
                 panic!("unexpected keyboard event revision {}", event.revision);
             }
@@ -12614,6 +12876,61 @@ mod tests {
     }
 
     #[test]
+    fn desktop_native_search_and_crop_keep_other_windows_private() {
+        use ScreenshotAction::*;
+        let (mut rt, _frames) = recorded(false);
+        let launcher = app_launcher(&mut rt);
+        let mail = app_window(&mut rt, 1, "td-mail");
+        let term = app_window(&mut rt, 2, "td-term");
+        rt.set_description(mail, Some("private mail".into()));
+        rt.set_description(term, Some("Codex public line".into()));
+        let (events, _stop) = rt.subscribe_keyboard(2).unwrap().split();
+        rt.register_reader(2, 17);
+        for action in [Ask, Type(b'x'), Submit] {
+            rt.screenshot(action).unwrap();
+        }
+        let take = |rt: &mut Runtime| {
+            assert!(launcher.program().is_some());
+            assert_eq!(rt.agent_launch(), 1);
+            rt.take_agent_capture().unwrap()
+        };
+        let (id, _, _, _, ctx) = take(&mut rt);
+        assert!(!ctx.contains("td-mail"));
+        rt.tool_agent(id, b"MORE LIST").unwrap();
+        let (id, _, frame, _, ctx) = take(&mut rt);
+        assert!(
+            frame.pixels.is_empty() && ctx.contains("2 td-term") && !ctx.contains("private mail")
+        );
+        rt.tool_agent(id, b"MORE READ 2").unwrap();
+        let (id, _, frame, _, ctx) = take(&mut rt);
+        assert!(
+            frame.pixels.is_empty()
+                && ctx.contains("Codex public line")
+                && !ctx.contains("private mail")
+        );
+        rt.tool_agent(id, b"MORE SEARCH 2 build").unwrap();
+        assert!(events.try_iter().any(|ev|matches!(ev,KeyboardDelivery::Search{object:17,serial,query} if serial==id && query=="build")));
+        rt.search_reply(1, id, "wrong client");
+        rt.search_reply(2, id - 1, "wrong serial");
+        rt.search_reply(2, id, "build successful");
+        assert!(rt.advance_desktop_task(Instant::now()));
+        let (id, _, frame, _, ctx) = take(&mut rt);
+        assert!(
+            frame.pixels.is_empty() && ctx.contains("build successful") && !ctx.contains("wrong")
+        );
+        rt.tool_agent(id, b"MORE LIST").unwrap();
+        let (id, ..) = take(&mut rt);
+        rt.tool_agent(id, b"MORE CROP 2").unwrap();
+        let (_, _, frame, _, ctx) = take(&mut rt);
+        let r = rt.prompt_tiles().find(|t| t.app == "td-term").unwrap().rect;
+        assert_eq!(
+            (frame.width, frame.height, frame.pixels.len()),
+            (r.width, r.height, r.width * r.height * 4)
+        );
+        assert!(!ctx.contains("private mail"));
+    }
+
+    #[test]
     fn desktop_unobserved_target_or_repeated_or_last_round_look_stops() {
         use ScreenshotAction::*;
         for (look, last, command) in [
@@ -13203,8 +13520,11 @@ mod tests {
         let (id, ..) = rt.take_agent_capture().unwrap();
         rt.tool_agent(id, b"MORE KEY 1 BAD").unwrap();
         assert!(rt.advance_desktop_task(Instant::now() + Duration::from_secs(1)));
-        let (_, _, _, _, ctx) = rt.take_agent_capture().unwrap();
+        let (id, _, _, _, ctx) = rt.take_agent_capture().unwrap();
         assert!(ctx.contains("No input sent.") && !ctx.contains("Ran KEY"));
+        rt.tool_agent(id, b"MORE LIST").unwrap();
+        let (_, _, _, _, ctx) = rt.take_agent_capture().unwrap();
+        assert!(!ctx.contains("No input sent."));
     }
     #[test]
     fn desktop_wait_requires_another_round_and_wakes_on_update() {
@@ -13976,7 +14296,7 @@ mod tests {
             let (id, _, _, _, context) = rt.take_agent_capture().unwrap();
             let (choices, windows) = context.split_once("\n\n").unwrap();
             assert!(choices.starts_with(&format!("Navigation choices\n1 {app} ")));
-            assert!(!choices.contains("td-term") && windows.contains("td-term"));
+            assert!(choices.contains("td-term") && windows.contains("td-term"));
             assert!(rt.preview_agent(id, reply).unwrap());
             for action in [Submit, Review, CopyAnswer] {
                 rt.screenshot(action).unwrap();
@@ -18493,6 +18813,7 @@ mod tests {
     fn a_full_transient_transfer_queue_does_not_poison_the_source_channel() {
         let (sender, receiver) = mpsc::sync_channel(1);
         let sender = KeyboardSender {
+            reader: None,
             channel: Arc::new(Mutex::new(KeyboardChannel::Open(sender))),
             keyboard_active: Arc::new(AtomicBool::new(false)),
             pointer_active: Arc::new(AtomicBool::new(false)),
@@ -18525,6 +18846,7 @@ mod tests {
         let (sender, _receiver) = mpsc::sync_channel(1);
         sender.send(KeyboardDelivery::DeleteId(7)).unwrap();
         let sender = KeyboardSender {
+            reader: None,
             channel: Arc::new(Mutex::new(KeyboardChannel::Open(sender))),
             keyboard_active: Arc::new(AtomicBool::new(false)),
             pointer_active: Arc::new(AtomicBool::new(false)),
@@ -25852,6 +26174,7 @@ mod tests {
             .filter_map(|delivery| match delivery {
                 KeyboardDelivery::Event(event) => Some(event),
                 KeyboardDelivery::Keys(_)
+                | KeyboardDelivery::Search { .. }
                 | KeyboardDelivery::Pointer(_)
                 | KeyboardDelivery::DeleteId(_)
                 | KeyboardDelivery::PopupDone { .. }

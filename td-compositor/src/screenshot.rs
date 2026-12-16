@@ -242,6 +242,9 @@ pub(crate) struct Task {
     pub log: String,
     pub steps: usize,
     pub observed: bool,
+    pub listed: bool,
+    pub query: Option<(PromptTile, u64)>,
+    pub evidence: String,
     seen: Vec<[u8; 32]>,
     pub started: Instant,
     pub limit: usize,
@@ -264,6 +267,9 @@ impl Task {
             log: String::new(),
             steps: 0,
             observed: false,
+            listed: false,
+            query: None,
+            evidence: String::new(),
             seen: Vec::new(),
         }
     }
@@ -274,6 +280,24 @@ impl Task {
         self.seen.pop();
         self.watch = None;
         self.feedback = "No input sent. Target changed or unavailable. Inspect again.\n";
+    }
+
+    pub fn remember(
+        &mut self,
+        admission: &impl crate::allocation::Reservations,
+        label: &str,
+        text: &str,
+    ) -> Result<(), String> {
+        while self.evidence.len() > 7800 {
+            let end = self.evidence.ceil_char_boundary(4096);
+            self.evidence.drain(..end);
+        }
+        crate::allocation::write_fmt_in(
+            admission,
+            &mut self.evidence,
+            format_args!("\nUntrusted result from {label}\n{text}\n"),
+        )
+        .map_err(|_| String::new())
     }
 
     pub fn can_continue(&self) -> bool {
@@ -382,6 +406,9 @@ impl<'a> DesktopAction<'a> {
         let [index] = words.next()? else { return None };
         let slot = usize::from(index.checked_sub(b'1')?);
         let target = (*choices.tiles.get(slot)?)?;
+        if target.app == "td-term" {
+            return None;
+        }
         if matches!(action, b"KEY" | b"TYPE") {
             let command = answer.get(action.len() + 3..)?;
             if !(1..=240).contains(&command.len())

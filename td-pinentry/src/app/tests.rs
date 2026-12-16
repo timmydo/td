@@ -440,6 +440,14 @@ fn td_ui_still_begins_every_keyboard_notice_with_the_prefix() {
     assert_eq!(view.matches("KeyboardEvent::Keymap(Err(").count(), 1);
     assert!(window.contains(
         r#"fn event(&mut self, message: Message) -> Result<()> {
+        if matches!(
+            self.session.client.kind(message.object),
+            Ok(crate::client::Kind::App(Object::VisibleText))
+        ) {
+            return self.session.client.answer_search(&message, |query, out| {
+                self.session.handler.desktop_search(query, out)
+            });
+        }
         self.session.dispatch(&message, Client::handle)
     }"#
     ));

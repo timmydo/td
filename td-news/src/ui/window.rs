@@ -28,7 +28,87 @@ struct Session<'a> {
     resp_rx: &'a mpsc::Receiver<BackendResponse>,
 }
 
+impl Session<'_> {
+    fn search_until(
+        &self,
+        query: &str,
+        out: &mut td_ui::window::FrameText,
+        until: std::time::Instant,
+    ) {
+        use std::fmt::Write;
+        let mut timed_out = false;
+        let feeds = self.cache.list_feed_urls();
+        let limit = (4000 / feeds.len().max(1)).max(128);
+        let mut matches = td_ui::window::FrameText::default();
+        let mut excerpt = td_ui::window::FrameText::default();
+        for url in feeds {
+            // A result needs at least one byte plus its newline.
+            if out.as_str().len() >= 3999 {
+                break;
+            }
+            if std::time::Instant::now() >= until {
+                timed_out = true;
+                break;
+            }
+            matches.clear();
+            for hash in self.cache.get_feed_index(&url).unwrap_or_default() {
+                if std::time::Instant::now() >= until {
+                    timed_out = true;
+                    break;
+                }
+                let Some(a) = self.cache.get_article(&hash) else {
+                    continue;
+                };
+                excerpt.clear();
+                if excerpt.excerpt(query, &a.title)
+                    || excerpt.excerpt(query, &a.link)
+                    || [&a.description, &a.content].iter().any(|s| {
+                        !s.is_empty()
+                            && excerpt.excerpt(
+                                query,
+                                td_html::to_text_within(
+                                    s.as_bytes(),
+                                    200,
+                                    td_html::Limits {
+                                        input: 8192,
+                                        output: 32768,
+                                    },
+                                )
+                                .trim_end()
+                                .trim_end_matches(td_html::CUT_NOTICE),
+                            )
+                    })
+                {
+                    let _ = writeln!(matches, "{} {}", a.title, a.link);
+                    matches.search_result(excerpt.as_str(), 512);
+                    if matches.as_str().len() >= limit {
+                        break;
+                    }
+                };
+            }
+            out.search_result(
+                matches.as_str(),
+                limit.min(4000usize.saturating_sub(out.as_str().len())),
+            );
+            if timed_out {
+                break;
+            }
+        }
+        if timed_out {
+            let _ = writeln!(out, "Partial results. Search timed out.");
+        }
+    }
+}
+
 impl Handler for Session<'_> {
+    fn desktop_search(&mut self, query: &str, out: &mut td_ui::window::FrameText) {
+        self.search_until(
+            query,
+            out,
+            std::time::Instant::now() + std::time::Duration::from_millis(350),
+        );
+    }
+
     fn app_id(&self) -> &str {
         "td-news"
     }
@@ -125,6 +205,30 @@ mod tests {
             cmd_tx: &cmd_tx,
             resp_rx: &resp_rx,
         };
+        let mut results = td_ui::window::FrameText::default();
+        let mut article = cache.list_all_articles().pop().unwrap();
+        article.content = format!("<p class='bogusmatch'>content</p>{}", " ".repeat(8200));
+        cache.put_articles(&[article]);
+        results.search_result(&"x".repeat(4096), 3998);
+        session.desktop_search("content", &mut results);
+        assert_eq!(results.as_str().len(), 4000);
+        results.clear();
+        results.search_result(&"x".repeat(4096), 3999);
+        session.search_until("content", &mut results, std::time::Instant::now());
+        assert_eq!(results.as_str().len(), 3999);
+        results.clear();
+        results.search_result(&"x".repeat(4096), 3998);
+        session.search_until("content", &mut results, std::time::Instant::now());
+        assert!(results
+            .as_str()
+            .ends_with("Partial results. Search timed out.\n"));
+        results.clear();
+        session.desktop_search("too large to render", &mut results);
+        assert!(results.as_str().is_empty());
+        session.desktop_search("bogusmatch", &mut results);
+        assert!(results.as_str().is_empty());
+        session.desktop_search("CONTENT", &mut results);
+        assert!(results.as_str().contains("content"));
         let mut board = Board::default();
         let key = |session: &mut Session<'_>, chord: &str, board: &mut Board| {
             session.input(

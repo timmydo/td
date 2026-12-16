@@ -191,6 +191,41 @@ impl td_draw::Composition for Visible<'_> {
 }
 
 impl FrameText {
+    pub fn search_result(&mut self, text: &str, limit: usize) {
+        use core::fmt::Write;
+        if limit == 0 || text.is_empty() {
+            return;
+        }
+        let before = self.as_str().len();
+        for c in text
+            .get(..text.floor_char_boundary(text.len().min(limit - 1)))
+            .unwrap_or_default()
+            .chars()
+        {
+            if (c == '\n' || crate::reportable::reportable(c)) && self.write_char(c).is_err() {
+                break;
+            }
+        }
+        if self.as_str().len() > before && !self.as_str().ends_with('\n') {
+            let _ = self.write_char('\n');
+        }
+    }
+    pub fn excerpt(&mut self, query: &str, text: &str) -> bool {
+        if query.is_empty() {
+            return false;
+        }
+        let Some(at) = text
+            .as_bytes()
+            .windows(query.len())
+            .position(|b| b.eq_ignore_ascii_case(query.as_bytes()))
+        else {
+            return false;
+        };
+        let begin = text.ceil_char_boundary(at.saturating_sub(96));
+        let end = text.floor_char_boundary((at + query.len() + 128).min(text.len()));
+        self.search_result(text.get(begin..end).unwrap_or_default(), 512);
+        true
+    }
     pub fn clear(&mut self) {
         self.len = 0;
     }
@@ -252,6 +287,7 @@ impl core::fmt::Write for FrameText {
 /// window's inputs, is polled each turn, and paints the surface when it
 /// says it must.
 pub trait Handler {
+    fn desktop_search(&mut self, _query: &str, _out: &mut FrameText) {}
     fn describes_frame(&self) -> bool {
         false
     }
@@ -1115,6 +1151,15 @@ mod tests {
         }
         let sample = Sample(Surface::new(160, 64, Default::default())?);
         let mut text = FrameText::default();
+        assert!(text.excerpt("word", "\0word\0"));
+        assert_eq!(text.as_str(), "word\n");
+        text.clear();
+        text.search_result("\r", 3);
+        assert!(text.as_str().is_empty());
+        text.search_result("abcde", 4);
+        text.search_result("xyz", 5);
+        assert_eq!(text.as_str(), "abc\nxyz\n");
+        text.clear();
         for admission in [td_alloc::Alloc::UNLIMITED, td_alloc::Alloc::new(0)] {
             text.clear();
             text.composition(&admission, &sample);

@@ -390,7 +390,7 @@ pub(crate) fn extract_body_text(email: &crate::jmap::types::Email) -> String {
 
 /// Heuristic check: does this text look like HTML rather than plain text?
 /// Checks for common HTML structural tags anywhere in the content.
-fn looks_like_html(text: &str) -> bool {
+pub(crate) fn looks_like_html(text: &str) -> bool {
     // Walk back to the nearest char boundary so multi-byte UTF-8 doesn't panic.
     let mut end = 2000.min(text.len());
     while end > 0 && !text.is_char_boundary(end) {
@@ -1089,7 +1089,9 @@ mod tests {
         let pictures = crate::ui::pictures::TERM
             + crate::ui::pictures::FITTED
             + 2 * crate::ui::pictures::MAX_ATTACHMENT_BODY as usize;
-        let total = BASELINE + glyphs + kept + rendering + page + LAYOUT + pictures;
+        let search =
+            100 * crate::cache::SEARCH_HTML.input + crate::cache::SEARCH_HTML.output * 5 / 4;
+        let total = BASELINE + glyphs + kept + rendering + page + LAYOUT + pictures + search;
         assert!(total < MEMORY_HIGH, "{total}");
         // At least 20 MB of room for what the terms leave out.
         assert!(MEMORY_HIGH - total > 20_000_000, "{total}");

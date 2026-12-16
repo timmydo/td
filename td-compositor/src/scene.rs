@@ -4226,28 +4226,38 @@ impl Scene {
                 text.truncate(before);
                 break;
             }
-            if let Some(content) = surface.description.as_ref().filter(|content| {
-                clear
-                    && text.len() + content.len() <= 20480
-                    && surface.width() <= r.width
-                    && surface.height() <= r.height
-                    // A dmabuf may still show the previous buffer's snapshot.
-                    && !surface.is_dmabuf()
-                    && self.crop_of(key, surface) == Crop::whole(surface)
-                    && {
-                        let mut single = true;
-                        self.visit_surface_layers(key, ImageRect::tile(r), &mut |layer| {
-                            single &= layer.key == key
-                        });
-                        single
-                    }
-            }) {
+            if let Some(content) = self
+                .eligible_description(key, r, surface)
+                .filter(|content| clear && text.len() + content.len() <= 20480)
+            {
                 if crate::allocation::push_str_in(&admission, &mut text, content).is_err() {
                     break;
                 }
             }
         }
         text
+    }
+
+    pub(crate) fn eligible_description<'a>(
+        &self,
+        key: SurfaceKey,
+        r: crate::layout::Rect,
+        surface: &'a Surface,
+    ) -> Option<&'a str> {
+        let content = surface.description.as_deref()?;
+        // A dmabuf may still show the previous buffer's snapshot.
+        if surface.width() > r.width
+            || surface.height() > r.height
+            || surface.is_dmabuf()
+            || self.crop_of(key, surface) != Crop::whole(surface)
+        {
+            return None;
+        }
+        let mut single = true;
+        self.visit_surface_layers(key, ImageRect::tile(r), &mut |layer| {
+            single &= layer.key == key
+        });
+        single.then_some(content)
     }
 
     /// What a screenshot shows: the ordinary render without the cursor or

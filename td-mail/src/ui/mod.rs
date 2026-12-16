@@ -2431,6 +2431,37 @@ fn fit_note(note: &str) -> String {
 }
 
 impl Handler for Session {
+    fn desktop_search(&mut self, query: &str, out: &mut td_ui::window::FrameText) {
+        use std::fmt::Write;
+        let scan_until = std::time::Instant::now() + std::time::Duration::from_millis(300);
+        let until = scan_until + std::time::Duration::from_millis(50);
+        let limit = (4096 / self.live.len().max(1)).saturating_sub(32);
+        let mut receivers = Vec::new();
+        for live in &self.live {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let Ok(q) = td_alloc::string_in(&self.admission, query) else {
+                break;
+            };
+            let _ = live
+                .cmd_tx
+                .send(BackendCommand::DesktopSearch(q, scan_until, tx));
+            if td_alloc::push_in(&self.admission, &mut receivers, rx).is_err() {
+                break;
+            }
+        }
+        for (i, rx) in receivers.into_iter().enumerate() {
+            match rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now())) {
+                Ok(text) if text.is_empty() => {}
+                Ok(text) => {
+                    let _ = writeln!(out, "Account {}", i + 1);
+                    out.search_result(&text, limit);
+                }
+                Err(_) => {
+                    let _ = writeln!(out, "Account {} unavailable", i + 1);
+                }
+            }
+        }
+    }
     fn retry_live_pool_writes(&self) -> bool {
         true
     }

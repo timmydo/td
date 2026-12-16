@@ -2204,6 +2204,24 @@ fn seat_worker(
                 one = [event];
                 one.as_slice()
             }
+            KeyboardDelivery::Search {
+                object,
+                serial,
+                query,
+            } => {
+                let mut event = wire::Builder::new();
+                event.u32((serial >> 32) as u32);
+                event.u32(serial as u32);
+                event.string(&query)?;
+                let mut connection = outbound
+                    .lock()
+                    .map_err(poisoned("Wayland outbound lock poisoned"))?;
+                connection.send(&event.message(object, 0)?)?;
+                if connection.disconnected {
+                    return Ok(());
+                }
+                continue;
+            }
             KeyboardDelivery::Keys(keys) => {
                 batch = keys;
                 batch.as_slice()
@@ -6795,6 +6813,19 @@ impl Client {
             Object::VisibleText => {
                 let admission = crate::allocation::Alloc::UNLIMITED;
                 let error = |why| crate::allocation::string_in(&admission, why).unwrap_or_default();
+                if message.opcode == 1 {
+                    let serial = (u64::from(args.u32()?) << 32) | u64::from(args.u32()?);
+                    let text = args.string_ref()?;
+                    args.finish()?;
+                    if text.len() > 4096 {
+                        return Err(error("oversized search response"));
+                    }
+                    self.runtime
+                        .lock()
+                        .map_err(poisoned("runtime"))?
+                        .search_reply(self.id, serial, text);
+                    return Ok(());
+                }
                 if message.opcode != 0 {
                     return Err(error("unsupported td_visible_text_v1 request"));
                 }
@@ -6814,6 +6845,10 @@ impl Client {
                 }
                 let owned =
                     crate::allocation::string_in(&admission, text).map_err(|_| String::new())?;
+                self.runtime
+                    .lock()
+                    .map_err(poisoned("runtime"))?
+                    .register_reader(self.id, message.object);
                 self.description = Some((id, owned));
                 Ok(())
             }

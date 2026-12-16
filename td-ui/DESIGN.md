@@ -2952,7 +2952,11 @@ A description error prevents that commit and callback publication.
 A failed or deferred paint publishes nothing. The compositor keeps this
 text alongside the buffer even outside a question session. Reuse the
 readback storage and skip invisible glyphs and formatting controls.
-See td-compositor/DESIGN.md for collection.
+See td-compositor/DESIGN.md for collection. A desktop search event
+on the same object asks the handler for a separate bounded response.
+Mail queries the live accounts' backend caches, News visits cached
+feeds and td-term searches retained lines. These calls do not change
+the displayed selection. Replies use the event's serial.
 
 Mail and News read back their clipped composition, including visible
 headers, message or article text and the position of a selected list

@@ -33,6 +33,7 @@ pub enum WriteState {
 
 /// Commands sent from the UI thread to the backend thread.
 pub enum BackendCommand {
+    DesktopSearch(String, std::time::Instant, mpsc::SyncSender<String>),
     RefreshMailboxes(MailboxRefresh),
     FetchMailboxes {
         origin: String,
@@ -1324,7 +1325,8 @@ fn handle_offline_command(
             return false;
         }
         // The loop takes the connection's decision before it gets here.
-        BackendCommand::Connect(_)
+        BackendCommand::DesktopSearch(..)
+        | BackendCommand::Connect(_)
         | BackendCommand::ConnectFailed(_)
         | BackendCommand::Connecting => {}
         // Offline mutations: queue and apply local projection.
@@ -2129,6 +2131,20 @@ fn backend_loop(
         // then on, replaying what the cache queued as a backend started
         // online replays it.
         match cmd {
+            BackendCommand::DesktopSearch(query, until, reply) => {
+                let mut out = td_ui::window::FrameText::default();
+                let text = if let Some(cache) = cache.as_ref() {
+                    cache.desktop_search(&query, &mut out, until);
+                    out.as_str()
+                } else {
+                    "Cache unavailable"
+                };
+                let admission = td_alloc::Alloc::UNLIMITED;
+                if let Ok(text) = td_alloc::string_in(&admission, text) {
+                    let _ = reply.try_send(text);
+                }
+                continue;
+            }
             BackendCommand::Connect(mut connected) => {
                 if let Some(watcher) = watcher.as_deref_mut() {
                     watcher.select(connected.events.take());
@@ -3197,7 +3213,8 @@ fn backend_loop(
                 let _ = resp_tx.send(BackendResponse::MessageClassified { id, result });
             }
             // The loop takes the connection's decision before it gets here.
-            BackendCommand::Connect(_)
+            BackendCommand::DesktopSearch(..)
+            | BackendCommand::Connect(_)
             | BackendCommand::ConnectFailed(_)
             | BackendCommand::Connecting => {}
             BackendCommand::Shutdown => {

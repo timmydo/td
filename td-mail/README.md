@@ -976,6 +976,10 @@ notice, so a body of many short lines, a string each in the view, costs
 no more. The CLI's `body` is the same text, cut the same way, and a cut
 one sets `body_truncated`, as `max_body_chars` does.
 
+Desktop search checks cached headers and previews first. Account workers
+share one additional small HTML rendering at a time, limited to 8 KiB
+of input and 32 KiB of output. A match past that cutoff can be missed.
+
 Measured on a development host, release build: td-mail started offline
 under a headless td-compositor with the pinned monospace face holds
 21 MB resident at 1920x1200 and 32 MB at 2880x1800, beside its window's

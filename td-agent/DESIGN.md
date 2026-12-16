@@ -1014,7 +1014,8 @@ original question enter the session history.
 Quiet PCM with a peak between 64 and 4095 gets up to 8× gain before
 encoding. The recording card warns of peaks at or above 32000.
 
-Each round is a fresh Chat Completions request. Offer `get_screen`,
+Each round is a fresh Chat Completions request. Offer `list_windows`, `read_window`, `search_history`, `get_window`,
+`get_screen`,
 `move_mouse`, `click` and `desktop_action` as function tools. Accept
 one complete call per step. A screen call supplies the next round's
 image and numbered windows. Pointer and key tools require that view.
@@ -1022,8 +1023,14 @@ Opening and arranging apps by name needs no screen. A tool requesting
 more work returns its command in the next round's progress log.
 Ordinary text is always an answer, including text resembling a command. The compositor checks
 the command and the live desktop locally (td-compositor/DESIGN.md,
-“Desktop questions”). There is no mailbox API, browser DOM, terminal
-scrollback, PTY input or automatic Codex submission. The model gets
+“Desktop questions”). A window list needs no image. A listed window can supply visible
+text or a cropped image. Native search covers cached messages across
+accounts, News feeds and terminal history in the selected app. Results
+are bounded excerpts. HTML search reads up to 8 KiB per part. News
+scans for up to 350 ms and Mail waits that long for account results.
+A busy or large cache may yield partial results. Server-only mail and evicted history may be
+absent. Firefox uses key gestures and pixels. There is no browser DOM,
+PTY input or automatic Codex submission. The model gets
 a separate instruction and the request, with no general agent tools,
 other chats, workspace, classifier or automatic retry.
 

@@ -351,6 +351,34 @@ struct Drawn {
     link: Option<render::Hover>,
 }
 
+fn desktop_search(t: &Terminal, query: &str, out: &mut td_ui::window::FrameText) {
+    use std::fmt::Write;
+    let mut row = td_ui::window::FrameText::default();
+    let palette = render::Palette::pinned();
+    let history = t.history_lines();
+    for line in (0..history + t.rows()).rev() {
+        row.clear();
+        for col in 0.. {
+            let Some(cell) = (if line < history {
+                t.history_cell(line, col)
+            } else {
+                t.cell(line - history, col)
+            }) else {
+                break;
+            };
+            if row
+                .write_char(render::search_scalar(cell, &palette))
+                .is_err()
+            {
+                break;
+            }
+        }
+        if out.excerpt(query, row.as_str().trim_end()) && out.as_str().len() >= 3800 {
+            break;
+        }
+    }
+}
+
 /// `link: ` and an OSC 8 link's URI, cut to `columns` so that where the
 /// link goes stays shown: the path first, then the authority's head,
 /// since a host's registrable name is its tail. The URI is printable
@@ -2592,6 +2620,14 @@ impl App for Window {
                 return Err("the compositor withdrew a global while it was in use".into())
             }
             Handled::Unhandled => match self.client.kind(message.object)? {
+                td_ui::client::Kind::App(Object::VisibleText) => {
+                    let model = self.model.as_ref();
+                    self.client.answer_search(&message, |q, out| {
+                        if let Some(t) = model {
+                            desktop_search(t, q, out);
+                        }
+                    })?;
+                }
                 td_ui::client::Kind::App(Object::Sync) if message.opcode == 0 => {
                     self.synced(message.object)?
                 }
@@ -6249,6 +6285,9 @@ mod tests {
     fn desktop_text_tracks_codex_viewport_selection_and_status() {
         let mut terminal = Terminal::new(3, 30).unwrap();
         terminal.feed(b"gone\r\nCodex\r\nTests pass\r\ncovered");
+        let mut results = td_ui::window::FrameText::default();
+        desktop_search(&terminal, "GONE", &mut results);
+        assert_eq!(results.as_str(), "gone\n");
         let snapshot = render::Snapshot::new(&terminal, false, false)
             .with_selection(Some(render::Selection {
                 anchor: (1, 0),

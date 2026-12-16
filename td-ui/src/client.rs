@@ -262,6 +262,30 @@ impl PoolRetry {
 }
 
 impl<T: Tag> Client<T> {
+    pub fn answer_search(
+        &mut self,
+        message: &Message,
+        search: impl FnOnce(&str, &mut FrameText),
+    ) -> Result<()> {
+        let mut args = crate::wire::Cursor::new(&message.payload);
+        let hi = args.u32()?;
+        let lo = args.u32()?;
+        let query = args.string_ref()?;
+        args.finish()?;
+        if message.opcode != 0
+            || !(1..=128).contains(&query.len())
+            || query.chars().any(char::is_control)
+        {
+            return Err(event_error("invalid desktop search"));
+        }
+        let mut text = FrameText::default();
+        search(query, &mut text);
+        let mut body = Builder::new();
+        body.u32(hi);
+        body.u32(lo);
+        body.string(text.as_str())?;
+        self.send(message.object, 1, body, None)
+    }
     /// Pool files are created in `temporary`, unlinked before use.
     pub fn new(stream: UnixStream, temporary: PathBuf) -> Result<Self> {
         Self::with_pool_diagnostics(stream, temporary, td_alloc::Alloc::UNLIMITED)
