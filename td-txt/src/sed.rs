@@ -34,10 +34,12 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use crate::allocation;
-use crate::escapes::{normalize_buffer, normalize_regex, BracketScan};
+use crate::escapes::{normalize_buffer, normalize_regex};
 use crate::listing::{cols_line_wrap, line_length_arg, list, list_width};
 use crate::regex::{Options, Regex};
-use crate::replacement::{compile_replacement, expand, max_group, CompileError, Repl};
+use crate::replacement::{
+    compile_replacement, expand, max_group, CompileError, Half, Repl, Translation,
+};
 use crate::util::{errmsg, number, posixly_correct, print_line, Input, Out, Records, VERSION};
 
 const USAGE: &str =
@@ -103,7 +105,7 @@ enum Kind {
     PrependFile(Vec<u8>),
     ReadLine(FileTarget),
     Subst(Subst),
-    Transliterate(Box<[u8; 256]>),
+    Transliterate(Translation),
     Write(FileTarget),
     WriteFirstLine(FileTarget),
     LineNumber,
@@ -140,6 +142,7 @@ struct Script {
 // ---- script parsing ------------------------------------------------------
 
 struct ScriptParser<'a> {
+    admission: &'a allocation::Alloc,
     src: &'a [u8],
     pos: usize,
     /// Where the command being parsed STARTED, which is what picks its part and
@@ -175,7 +178,15 @@ struct ScriptParser<'a> {
     rfiles: BTreeMap<FileTarget, RFile>,
 }
 
-impl ScriptParser<'_> {
+impl<'a> ScriptParser<'a> {
+    fn current_part(&self) -> &'a [u8] {
+        let end = self.parts.partition_point(|p| p.end < self.pos);
+        self.parts
+            .get(end)
+            .and_then(|p| self.src.get(..p.end))
+            .unwrap_or(self.src)
+    }
+
     /// The flags the part under `pos` was SCANNED with, plus any promotion the
     /// SCRIPT has made since (see the `v` fold at the end). GNU compiles each part
     /// inside the option loop, so this is a function of position rather than one
@@ -281,16 +292,6 @@ impl ScriptParser<'_> {
             Some(at) => Spot::Saved(at),
             None => Spot::Read(self.pos),
         }
-    }
-
-    /// Put the byte just read BACK, which is what GNU's `match_slash` does
-    /// before it reports an unterminated half — `savchar (ch); /* for proper
-    /// line number in error report */`. The position is where the diagnostic's
-    /// LINE, `char N` and `-e` part all come from, and a newline is exactly
-    /// where one part ends and the next begins, so keeping it reports the error
-    /// one line, or one `-e` argument, past the command that failed.
-    fn savchar(&mut self) {
-        self.pos = self.pos.saturating_sub(1);
     }
 
     /// What GNU skips where a COMMAND is expected: `;` plus its whole `ISSPACE`
@@ -447,8 +448,9 @@ impl ScriptParser<'_> {
     /// A `/re/` or `\cREc` address, consuming the blanks before an `I`/`M`
     /// modifier and the modifiers themselves -- except under `--posix`, which
     /// withdraws the modifiers but still crosses the blanks; see the body.
-    fn parse_regex_addr(&mut self, delim: u8) -> Result<AddrKind, String> {
-        let raw = self.read_delimited(delim, "unterminated address regex")?;
+    fn parse_regex_addr(&mut self, delim: u8) -> Result<AddrKind, Fatal> {
+        let mut raw = Vec::new();
+        self.read_half(delim, Half::Pattern, "unterminated address regex", &mut raw)?;
         let mut icase = false;
         let mut multiline = false;
         // GNU reads each modifier through `in_nonblank` and asks about
@@ -470,96 +472,23 @@ impl ScriptParser<'_> {
         Ok(AddrKind::Rx(self.add_regex(raw, icase, multiline)?))
     }
 
-    /// Text up to the next unescaped `delim`, every escape but `\delim` preserved
-    /// for the regex compiler. The order of the three tests below IS the rule GNU's
-    /// `match_slash` implements: a bare newline ends the half, then the delimiter,
-    /// then a backslash -- so `\<delim>` collapses whatever class the delimiter is,
-    /// and a `\` may itself delimit (`sed -n '\\^\p'`).
-    fn read_delimited(&mut self, delim: u8, unterminated: &str) -> Result<Vec<u8>, String> {
-        let mut out = Vec::new();
-        loop {
-            let Some(b) = self.bump() else {
-                return Err(unterminated.to_string());
-            };
-            if b == b'\n' {
-                self.savchar();
-                return Err(unterminated.to_string());
-            }
-            if b == delim {
-                return Ok(out);
-            }
-            if b == b'\\' {
-                // A part's closing newline is that part's end of input, so this
-                // backslash has nothing to escape and the half is unterminated
-                // — GNU compiled the part alone and ran out here. INSIDE one
-                // script the pair is an escaped newline, which is how a pattern
-                // carries one. `a`/`i`/`c` text is the deliberate exception and
-                // does cross the boundary; see `parse_text`.
-                if self.at_part_end() {
-                    return Err(unterminated.to_string());
-                }
-                let Some(n) = self.bump() else {
-                    return Err(unterminated.to_string());
-                };
-                if n == delim {
-                    out.push(n); // `\/` in a `/…/` is a literal delimiter
-                } else if n == b'\n' {
-                    out.push(b'\n');
-                } else {
-                    out.push(b'\\');
-                    out.push(n);
-                }
-                continue;
-            }
-            if b == b'[' {
-                out.push(b);
-                self.snarf_char_class(&mut out, unterminated)?;
-                out.push(b']');
-                continue;
-            }
-            out.push(b);
-        }
-    }
-
-    /// Where a bracket expression in a delimited half ends, so the delimiter
-    /// scan resumes past it. After the opening `[`, a leading `^` and then a
-    /// leading `]` are members, so `[]a]` and `[^]a]` are not empty. Then a
-    /// `[` followed by `.`, `:` or `=` opens a sub-expression, which only its
-    /// own character followed by `]` closes; a `]` outside a sub-expression
-    /// ends the bracket. A `[` inside a sub-expression keeps a pending close
-    /// pending, so `[[..[]]` ends where `[[...]]` runs off the end, as in GNU
-    /// sed. Only the extent is decided here: what the bracket holds is the
-    /// regex compiler's to accept, so `s/[[..[]]/X/` is `Unmatched [`, not
-    /// `unterminated`. Returns having consumed the `]`, which the caller
-    /// appends.
-    fn snarf_char_class(&mut self, out: &mut Vec<u8>, unterminated: &str) -> Result<(), String> {
-        let mut ch = self.class_byte(unterminated)?;
-        for leading in *b"^]" {
-            if ch == leading {
-                out.push(ch);
-                ch = self.class_byte(unterminated)?;
-            }
-        }
-        let mut at = BracketScan::Plain;
-        while let Some(next) = at.after(ch) {
-            at = next;
-            out.push(ch);
-            ch = self.class_byte(unterminated)?;
-        }
+    fn read_half(
+        &mut self,
+        delim: u8,
+        half: Half,
+        unterminated: &'static str,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Fatal> {
+        crate::replacement::scan_half(
+            self.admission,
+            self.current_part(),
+            &mut self.pos,
+            delim,
+            half,
+            unterminated,
+            out,
+        )?;
         Ok(())
-    }
-
-    /// One byte of a bracket expression. A bare newline ends the half here as it
-    /// does everywhere else in `read_delimited`, and so does end of input.
-    fn class_byte(&mut self, unterminated: &str) -> Result<u8, String> {
-        let Some(c) = self.bump() else {
-            return Err(unterminated.to_string());
-        };
-        if c == b'\n' {
-            self.savchar();
-            return Err(unterminated.to_string());
-        }
-        Ok(c)
     }
 
     /// The command spellings `--posix` withdraws, each then reported by the
@@ -580,7 +509,7 @@ impl ScriptParser<'_> {
         self.posix() && matches!(c, b'=' | b'a' | b'i' | b'l' | b'r')
     }
 
-    fn parse_addr_kind(&mut self) -> Result<Option<AddrKind>, String> {
+    fn parse_addr_kind(&mut self) -> Result<Option<AddrKind>, Fatal> {
         match self.peek() {
             Some(b'$') => {
                 self.pos += 1;
@@ -596,7 +525,7 @@ impl ScriptParser<'_> {
                 // part's end of input, so the refusal belongs to it and not to
                 // the part whose first byte would otherwise be the pattern.
                 if self.at_part_end() {
-                    return Err("unterminated address regex".to_string());
+                    return Err("unterminated address regex".to_string().into());
                 }
                 // GNU's wording for BOTH ways of running out here, and the two
                 // have to agree: a `\` with nothing after it is the same failure
@@ -621,7 +550,9 @@ impl ScriptParser<'_> {
                 self.skip_blank();
                 match self.parse_number().unwrap_or(0) {
                     0 => Ok(Some(AddrKind::Always)),
-                    _ => Err("invalid usage of +N or ~N as first address".to_string()),
+                    _ => Err("invalid usage of +N or ~N as first address"
+                        .to_string()
+                        .into()),
                 }
             }
             Some(b) if b.is_ascii_digit() => {
@@ -666,7 +597,7 @@ impl ScriptParser<'_> {
         }
     }
 
-    fn parse_addr(&mut self) -> Result<Addr, String> {
+    fn parse_addr(&mut self) -> Result<Addr, Fatal> {
         let mut addr = Addr {
             a1: self.parse_addr_kind()?,
             ..Addr::default()
@@ -695,7 +626,7 @@ impl ScriptParser<'_> {
                         if !self.at_part_end() {
                             let _ = self.bump();
                         }
-                        return Err("unexpected `,'".to_string());
+                        return Err("unexpected `,'".to_string().into());
                     };
                     addr.a2 = Some(Addr2::Kind(k));
                 }
@@ -732,7 +663,7 @@ impl ScriptParser<'_> {
             if !self.at_part_end() {
                 let _ = self.bump();
             }
-            return Err("invalid usage of line address 0".to_string());
+            return Err("invalid usage of line address 0".to_string().into());
         }
         // One `!` and no more: GNU refuses a second rather than toggling back,
         // having READ it -- `1!!p` is `char 3`.
@@ -740,7 +671,7 @@ impl ScriptParser<'_> {
             addr.negate = true;
             self.skip_blank();
             if self.eat(b'!') {
-                return Err("multiple `!'s".to_string());
+                return Err("multiple `!'s".to_string().into());
             }
         }
         Ok(addr)
@@ -970,21 +901,27 @@ impl ScriptParser<'_> {
         let delim = self
             .bump()
             .ok_or_else(|| "unterminated `s' command".to_string())?;
-        let pattern = self.read_delimited(delim, "unterminated `s' command")?;
-        let raw_repl = self.read_replacement(delim, "unterminated `s' command")?;
+        let mut pattern = Vec::new();
+        self.read_half(
+            delim,
+            Half::Pattern,
+            "unterminated `s' command",
+            &mut pattern,
+        )?;
+        let mut raw_repl = Vec::new();
+        self.read_half(
+            delim,
+            Half::Replacement,
+            "unterminated `s' command",
+            &mut raw_repl,
+        )?;
         // GNU decodes the replacement BEFORE it reads the flags
         // (`setup_replacement` precedes `mark_subst_opts` in compile.c), so a bad
         // escape there outranks both an unknown flag and a bad PATTERN, and is
         // reported before the terminator the flag loop goes on to consume:
         // `s/a/\c\q/x` is `char 9` and `s/\(a/\c\q/` names the replacement.
         let mut replacement = Vec::new();
-        let a = allocation::Alloc::UNLIMITED;
-        compile_replacement(&a, &raw_repl, self.posix(), &mut replacement).map_err(
-            |err| match err {
-                CompileError::Syntax(s) => Fatal::from(s.to_string()),
-                CompileError::Memory => Fatal::runtime_msg(Vec::new()),
-            },
-        )?;
+        compile_replacement(self.admission, &raw_repl, self.posix(), &mut replacement)?;
         let mut global = false;
         let mut print = false;
         let mut icase = false;
@@ -1111,72 +1048,12 @@ impl ScriptParser<'_> {
         })
     }
 
-    /// The replacement half of `s///`, and either half of `y///`: `read_delimited`'s
-    /// ordering over raw bytes, every other escape left for `compile_replacement`.
-    /// `unterminated` is the caller's diagnostic, `y` naming itself rather than `s`.
-    fn read_replacement(&mut self, delim: u8, unterminated: &str) -> Result<Vec<u8>, String> {
-        let mut out = Vec::new();
-        loop {
-            let Some(b) = self.bump() else {
-                return Err(unterminated.to_string());
-            };
-            if b == b'\n' {
-                self.savchar();
-                return Err(unterminated.to_string());
-            }
-            if b == delim {
-                return Ok(out);
-            }
-            if b == b'\\' {
-                // As in `read_delimited`: a part's closing newline is that
-                // part's end of input, so there is nothing here to escape.
-                if self.at_part_end() {
-                    return Err(unterminated.to_string());
-                }
-                let Some(n) = self.bump() else {
-                    return Err(unterminated.to_string());
-                };
-                // One exception to the collapse: an `&` delimiter keeps its
-                // backslash, `\&` being how a replacement says a literal ampersand.
-                if n == delim && delim != b'&' {
-                    out.push(n);
-                } else if n == b'\n' {
-                    // A continuation collapses before the decoder runs, which is
-                    // the only way `\c` can control a newline: `s/X/\c\<nl>/` is `J`.
-                    out.push(b'\n');
-                } else {
-                    out.push(b'\\');
-                    out.push(n);
-                }
-                continue;
-            }
-            out.push(b);
-        }
-    }
-
-    fn parse_transliterate(&mut self) -> Result<Box<[u8; 256]>, String> {
-        const UNTERM_Y: &str = "unterminated `y' command";
-        // As in `parse_subst`: a part's closing newline is its end of input, not
-        // a delimiter to be taken from the part after it.
-        if self.at_part_end() {
-            return Err(UNTERM_Y.to_string());
-        }
-        let delim = self.bump().ok_or_else(|| UNTERM_Y.to_string())?;
-        let from = normalize_buffer(self.read_replacement(delim, UNTERM_Y)?)?;
-        let to = normalize_buffer(self.read_replacement(delim, UNTERM_Y)?)?;
-        if from.len() != to.len() {
-            return Err("strings for `y' command are different lengths".to_string());
-        }
-        let mut table = Box::new([0u8; 256]);
-        for (i, slot) in table.iter_mut().enumerate() {
-            *slot = u8::try_from(i).unwrap_or(0);
-        }
-        for (f, t) in from.iter().zip(to.iter()) {
-            if let Some(slot) = table.get_mut(usize::from(*f)) {
-                *slot = *t;
-            }
-        }
-        Ok(table)
+    fn parse_transliterate(&mut self) -> Result<Translation, Fatal> {
+        Ok(Translation::parse(
+            self.admission,
+            self.current_part(),
+            &mut self.pos,
+        )?)
     }
 }
 
@@ -1203,12 +1080,14 @@ fn separator_for(null_data: bool) -> u8 {
 /// because opening those targets means a PARSE can now fail the way the filesystem
 /// does — exit 4, reported bare — and not only the way a bad script does.
 fn parse_script(
+    admission: &allocation::Alloc,
     src: &[u8],
     parts: Vec<Part>,
     fallback: Mode,
     inv: Invocation,
 ) -> Result<Script, Fatal> {
     let mut p = ScriptParser {
+        admission,
         src,
         pos: 0,
         cmd_start: 0,
@@ -2437,6 +2316,15 @@ struct Fatal {
     locus: Option<Vec<u8>>,
 }
 
+impl From<CompileError> for Fatal {
+    fn from(err: CompileError) -> Self {
+        match err {
+            CompileError::Syntax(s) => Self::from(s.to_string()),
+            CompileError::Memory => Self::runtime_msg(Vec::new()),
+        }
+    }
+}
+
 impl From<String> for Fatal {
     fn from(msg: String) -> Self {
         Self::from(msg.into_bytes())
@@ -2586,7 +2474,8 @@ fn compile_script(
     fallback: Mode,
     inv: Invocation,
 ) -> Result<Script, Fatal> {
-    let mut script = parse_script(src, parts, fallback, inv)?;
+    let a = allocation::Alloc::UNLIMITED;
+    let mut script = parse_script(&a, src, parts, fallback, inv)?;
     let labels = std::mem::take(&mut script.labels);
     resolve_labels(&mut script.cmds, &labels).map_err(|msg| Fatal {
         msg,
@@ -4361,14 +4250,7 @@ impl Sed {
                     sink.write(&buf)?;
                 }
                 Some(Kind::Zap) => self.pattern.clear(),
-                Some(Kind::Transliterate(table)) => {
-                    let table = table.clone();
-                    for b in self.pattern.iter_mut() {
-                        if let Some(mapped) = table.get(usize::from(*b)) {
-                            *b = *mapped;
-                        }
-                    }
-                }
+                Some(Kind::Transliterate(table)) => table.apply(&mut self.pattern),
                 Some(Kind::Subst(_)) => {
                     let (changed, print, wfile) = self.substitute(pc)?;
                     if changed {
@@ -4796,6 +4678,28 @@ mod tests {
     #[test]
     fn suppress_prints_only_what_p_selects() {
         assert_eq!(sed("2p", "a\nb\n", &["-n"]), b"b\n");
+    }
+
+    #[test]
+    fn half_refusal_reaches_the_script_boundary_without_a_diagnostic_allocation() {
+        let src = b"/foo/s/bar/baz/;y/ab/xy/";
+        let run = |a: &allocation::Alloc| match parse_script(a, src, Vec::new(), EXTENDED, PLAIN) {
+            Err(f) => {
+                assert_eq!(f.status, 4);
+                assert!(f.msg.is_empty() && f.locus.is_none());
+                false
+            }
+            Ok(script) => {
+                assert_eq!(script.cmds.len(), 2);
+                true
+            }
+        };
+        assert!(matches!(
+            (0..64).position(|n| run(&allocation::Alloc::new(n))),
+            Some(1..)
+        ));
+        let a = allocation::Alloc::UNLIMITED;
+        assert!(run(&a));
     }
 
     #[test]

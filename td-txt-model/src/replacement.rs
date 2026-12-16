@@ -15,6 +15,131 @@ impl From<allocation::Error> for CompileError {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Half {
+    Pattern,
+    Replacement,
+}
+
+/// Scan one delimited half within its script part. A syntax error leaves
+/// the cursor at the offending newline or EOF for diagnostics. Storage
+/// refusal leaves the cursor available for a retry.
+pub fn scan_half(
+    a: &impl Reservations,
+    part: &[u8],
+    pos: &mut usize,
+    delim: u8,
+    half: Half,
+    unterminated: &'static str,
+    out: &mut Vec<u8>,
+) -> Result<(), CompileError> {
+    let start = *pos;
+    let before = out.len();
+    let byte = |p: &mut usize| {
+        let b = part
+            .get(*p)
+            .copied()
+            .filter(|b| *b != b'\n')
+            .ok_or(CompileError::Syntax(unterminated))?;
+        *p += 1;
+        Ok::<_, CompileError>(b)
+    };
+    let result = (|| loop {
+        let b = byte(pos)?;
+        if b == delim {
+            return Ok(());
+        }
+        if b == b'\\' {
+            let next = *part.get(*pos).ok_or(CompileError::Syntax(unterminated))?;
+            *pos += 1;
+            // A replacement's escaped ampersand stays literal even when
+            // the ampersand itself delimits the command.
+            if next != b'\n' && (next != delim || (half == Half::Replacement && delim == b'&')) {
+                push_in(a, out, b'\\')?;
+            }
+            push_in(a, out, next)?;
+        } else {
+            push_in(a, out, b)?;
+            if b == b'[' && half == Half::Pattern {
+                let mut ch = byte(pos)?;
+                for leading in *b"^]" {
+                    if ch == leading {
+                        push_in(a, out, ch)?;
+                        ch = byte(pos)?;
+                    }
+                }
+                let mut state = crate::escapes::BracketScan::Plain;
+                while let Some(next) = state.after(ch) {
+                    state = next;
+                    push_in(a, out, ch)?;
+                    ch = byte(pos)?;
+                }
+                push_in(a, out, b']')?;
+            }
+        }
+    })();
+    if result.is_err() {
+        out.truncate(before);
+    }
+    if result == Err(CompileError::Memory) {
+        *pos = start;
+    }
+    result
+}
+
+/// A byte translation compiled once for every record the command selects.
+#[derive(Debug)]
+pub struct Translation(Vec<u8>);
+
+impl Translation {
+    pub fn parse(
+        a: &impl Reservations,
+        part: &[u8],
+        pos: &mut usize,
+    ) -> Result<Self, CompileError> {
+        const END: &str = "unterminated `y' command";
+        let start = *pos;
+        let result = (|| {
+            let delim = *part.get(*pos).ok_or(CompileError::Syntax(END))?;
+            *pos += 1;
+            let mut operand = || {
+                let mut bytes = Vec::new();
+                scan_half(a, part, pos, delim, Half::Replacement, END, &mut bytes)?;
+                crate::escapes::normalize_buffer(bytes).map_err(CompileError::Syntax)
+            };
+            let from = operand()?;
+            let to = operand()?;
+            if from.len() != to.len() {
+                return Err(CompileError::Syntax(
+                    "strings for `y' command are different lengths",
+                ));
+            }
+            let mut table = allocation::with_capacity_in(a, 256)?;
+            for byte in u8::MIN..=u8::MAX {
+                push_in(a, &mut table, byte)?;
+            }
+            for (source, target) in from.into_iter().zip(to) {
+                if let Some(slot) = table.get_mut(usize::from(source)) {
+                    *slot = target;
+                }
+            }
+            Ok(Self(table))
+        })();
+        if matches!(result, Err(CompileError::Memory)) {
+            *pos = start;
+        }
+        result
+    }
+
+    pub fn apply(&self, pattern: &mut [u8]) {
+        for b in pattern {
+            if let Some(mapped) = self.0.get(usize::from(*b)) {
+                *b = *mapped;
+            }
+        }
+    }
+}
+
 /// One piece of an `s///` replacement.
 #[derive(Debug)]
 pub enum Repl {
@@ -245,5 +370,91 @@ mod tests {
             }
         }
         assert!(succeeded);
+    }
+    #[test]
+    fn translation_retries_from_the_delimiter_and_reuses_the_map() {
+        let run = |a: &Alloc| {
+            let src = br"y/aa\xff/xy\x00/;";
+            let mut pos = 1;
+            match Translation::parse(a, src, &mut pos) {
+                Err(CompileError::Memory) => {
+                    assert_eq!(pos, 1);
+                    false
+                }
+                Err(e) => panic!("{e:?}"),
+                Ok(t) => {
+                    assert_eq!(pos, src.len() - 1);
+                    for _ in 0..2 {
+                        let mut data = *b"a\xffb\0";
+                        t.apply(&mut data);
+                        assert_eq!(&data, b"y\0b\0");
+                    }
+                    true
+                }
+            }
+        };
+        assert!(matches!(
+            (0..24).position(|n| run(&Alloc::new(n))),
+            Some(1..)
+        ));
+        let a = Alloc::UNLIMITED;
+        assert!(run(&a));
+        let mut pos = 0;
+        assert!(matches!(
+            Translation::parse(&a, b"/a/xy/", &mut pos),
+            Err(CompileError::Syntax(_))
+        ));
+        assert_eq!(pos, 6);
+    }
+
+    #[test]
+    fn bracket_subexpressions_escapes_and_refusals_share_a_cursor() {
+        for (half, src, delim, want) in [
+            (
+                Half::Pattern,
+                &b"[^]/[:digit:]]\\/a/"[..],
+                b'/',
+                &b"[^]/[:digit:]]/a"[..],
+            ),
+            (Half::Replacement, b"\\&\\\n[&", b'&', b"\\&\n["),
+        ] {
+            let run = |a: &Alloc| {
+                let mut buf = vec![0];
+                let mut pos = 0;
+                match scan_half(a, src, &mut pos, delim, half, "end", &mut buf) {
+                    Err(CompileError::Memory) => {
+                        assert_eq!(buf, [0]);
+                        assert_eq!(pos, 0);
+                        false
+                    }
+                    Ok(()) => {
+                        assert_eq!(pos, src.len());
+                        assert_eq!(&buf[1..], want);
+                        true
+                    }
+                    _ => panic!("unexpected syntax error"),
+                }
+            };
+            assert!(matches!(
+                (0..32).position(|n| run(&Alloc::new(n))),
+                Some(1..)
+            ));
+            let a = Alloc::UNLIMITED;
+            assert!(run(&a));
+        }
+    }
+    #[test]
+    fn a_part_boundary_and_a_bare_newline_keep_the_diagnostic_position() {
+        let a = Alloc::UNLIMITED;
+        for src in [&b"abc\\"[..], b"abc[\n]/"] {
+            let mut pos = 0;
+            let mut out = vec![1];
+            assert_eq!(
+                scan_half(&a, src, &mut pos, b'/', Half::Pattern, "missing", &mut out),
+                Err(CompileError::Syntax("missing"))
+            );
+            assert_eq!(pos, 4);
+            assert_eq!(out, [1]);
+        }
     }
 }
