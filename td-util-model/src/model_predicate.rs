@@ -1,4 +1,86 @@
 //! File age, byte counts and permission predicates for find, plus test expressions.
+use crate::model_glob as glob;
+use td_std::boxed::Box;
+#[derive(Debug)]
+pub enum Find<'a, T, A> {
+    And(Box<Self>, Box<Self>),
+    Or(Box<Self>, Box<Self>),
+    Not(Box<Self>),
+    Const(bool),
+    Name(&'a [u8], bool),
+    Path(&'a [u8], bool),
+    Type(u8),
+    Newer(T),
+    /// `-mtime`: whole days of age, rounded down.
+    Age {
+        cmp: Cmp,
+        n: u64,
+        unit_secs: u64,
+    },
+    /// `-mmin`: the exact age against N minutes, as GNU compares it: `N` is
+    /// over N-1 and at most N, `+N` over N, `-N` under N.
+    Minutes(Cmp, u64),
+    Size {
+        cmp: Cmp,
+        n: u64,
+        unit: u64,
+    },
+    Perm(Perm),
+    Links(Cmp, u64),
+    Action(A),
+}
+
+pub struct Facts<'a, T> {
+    pub path: &'a [u8],
+    pub kind: u8,
+    pub modified: Option<T>,
+    pub age_ns: i128,
+    pub size: u64,
+    pub mode: u32,
+    pub links: u64,
+}
+impl<T: Ord, A> Find<'_, T, A> {
+    /// None propagates a stopped walk through negation and either branch.
+    pub fn evaluate(
+        &self,
+        e: &Facts<'_, T>,
+        act: &mut impl FnMut(&A) -> Option<bool>,
+    ) -> Option<bool> {
+        Some(match self {
+            Self::And(a, b) => a.evaluate(e, act)? && b.evaluate(e, act)?,
+            Self::Or(a, b) => a.evaluate(e, act)? || b.evaluate(e, act)?,
+            Self::Not(a) => !a.evaluate(e, act)?,
+            Self::Const(v) => *v,
+            Self::Name(pat, fold) => glob::matches(pat, base_name(e.path), *fold),
+            Self::Path(pat, fold) => glob::matches(pat, e.path, *fold),
+            Self::Type(t) => e.kind == *t,
+            Self::Newer(t) => e.modified.as_ref().is_some_and(|m| m > t),
+            Self::Minutes(cmp, n) => cmp.minutes(e.age_ns, *n),
+            Self::Age { cmp, n, unit_secs } => {
+                let age = u64::try_from(e.age_ns.max(0) / 1_000_000_000).unwrap_or(u64::MAX);
+                cmp.holds(age.checked_div(*unit_secs)?, *n)
+            }
+            Self::Size { cmp, n, unit } => cmp.holds(
+                e.size.div_ceil(core::num::NonZeroU64::new(*unit)?.get()),
+                *n,
+            ),
+            Self::Perm(p) => p.holds(e.mode),
+            Self::Links(cmp, n) => cmp.holds(e.links, *n),
+            Self::Action(a) => return act(a),
+        })
+    }
+}
+/// The last component, ignoring trailing slashes (`find dir/ -name dir`).
+fn base_name(mut b: &[u8]) -> &[u8] {
+    while b.len() > 1 && b.last() == Some(&b'/') {
+        b = b.get(..b.len() - 1).unwrap_or(b);
+    }
+    match b.iter().rposition(|&c| c == b'/') {
+        Some(i) if b.len() > 1 => b.get(i + 1..).unwrap_or(b),
+        _ => b,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Cmp {
     Less,
@@ -162,6 +244,38 @@ fn binary<'a>(a: &'a str, op: &'a str, b: &'a str) -> Result<bool, TestError<'a>
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stopped_and_skipped_actions_do_not_reach_the_next_branch() {
+        use super::Find::*;
+        let facts = Facts {
+            path: b"a/b///",
+            kind: b'f',
+            modified: Some(0),
+            age_ns: -1,
+            size: 513,
+            mode: 0o640,
+            links: 2,
+        };
+        assert_eq!(base_name(facts.path), b"b");
+        assert_eq!(base_name(b"/"), b"/");
+        let mut calls = 0;
+        let mut act = |_: &()| {
+            calls += 1;
+            None
+        };
+        let expr = Or(Box::new(Name(b"B", true)), Box::new(Action(())));
+        assert_eq!(expr.evaluate(&facts, &mut act), Some(true));
+        let expr = And(Box::new(Not(Box::new(Action(())))), Box::new(Action(())));
+        assert_eq!(expr.evaluate(&facts, &mut act), None);
+        assert_eq!(calls, 1);
+        let size = Size {
+            cmp: Cmp::Exactly,
+            n: 2,
+            unit: 512,
+        };
+        assert_eq!(size.evaluate(&facts, &mut |_: &()| None), Some(true));
+    }
+
     use super::*;
     #[test]
     fn comparisons_and_errors_precede_negation() {

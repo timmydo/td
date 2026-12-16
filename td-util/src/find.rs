@@ -13,37 +13,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
 
-use crate::{allocation, glob};
+use crate::allocation;
 
 use crate::model_bytes::{exec_operands, PathBatch};
 use crate::model_predicate::{self, Cmp, Perm};
 
+type Node<'a> = model_predicate::Find<'a, SystemTime, Action<'a>>;
 #[derive(Debug)]
-enum Node<'a> {
-    And(Box<Node<'a>>, Box<Node<'a>>),
-    Or(Box<Node<'a>>, Box<Node<'a>>),
-    Not(Box<Node<'a>>),
-    Const(bool),
-    Name(&'a [u8], bool),
-    Path(&'a [u8], bool),
-    Type(u8),
-    Newer(SystemTime),
-    /// `-mtime`: whole days of age, rounded down.
-    Age {
-        cmp: Cmp,
-        n: u64,
-        unit_secs: u64,
-    },
-    /// `-mmin`: the exact age against N minutes, as GNU compares it: `N` is
-    /// over N-1 and at most N, `+N` over N, `-N` under N.
-    Minutes(Cmp, u64),
-    Size {
-        cmp: Cmp,
-        n: u64,
-        unit: u64,
-    },
-    Perm(Perm),
-    Links(Cmp, u64),
+enum Action<'a> {
     Empty,
     Print,
     Print0,
@@ -212,25 +189,25 @@ impl<'a> Parser<'a> {
                 let (cmp, n) = numeric(self.operand(tok)?)?;
                 Node::Links(cmp, n)
             }
-            "-empty" => Node::Empty,
+            "-empty" => Node::Action(Action::Empty),
             "-print" => {
                 self.has_action = true;
-                Node::Print
+                Node::Action(Action::Print)
             }
             "-print0" => {
                 self.has_action = true;
-                Node::Print0
+                Node::Action(Action::Print0)
             }
             "-prune" => {
                 self.saw_prune = true;
-                Node::Prune
+                Node::Action(Action::Prune)
             }
-            "-quit" => Node::Quit,
+            "-quit" => Node::Action(Action::Quit),
             "-delete" => {
                 self.has_action = true;
                 self.saw_delete = true;
                 self.opts.depth_first = true;
-                Node::Delete
+                Node::Action(Action::Delete)
             }
             "-exec" => {
                 self.has_action = true;
@@ -247,7 +224,7 @@ impl<'a> Parser<'a> {
                 if argv.is_empty() {
                     return Err("missing command for '-exec'".to_string());
                 }
-                Node::Exec { argv, batch }
+                Node::Action(Action::Exec { argv, batch })
             }
             "-maxdepth" | "-mindepth" => {
                 let v = self.operand(tok)?;
@@ -374,62 +351,57 @@ impl<'a> Walk<'a> {
         }
     }
 
-    fn eval(&mut self, node: &Node<'a>, e: &Entry) -> bool {
+    fn eval(&mut self, node: &Node<'a>, e: &Entry) {
+        let modified = e.meta.modified().ok();
+        let age_ns = match self
+            .now
+            .duration_since(modified.unwrap_or(SystemTime::UNIX_EPOCH))
+        {
+            Ok(d) => i128::try_from(d.as_nanos()).unwrap_or(i128::MAX),
+            Err(err) => -i128::try_from(err.duration().as_nanos()).unwrap_or(i128::MAX),
+        };
+        let facts = model_predicate::Facts {
+            path: e.path.as_os_str().as_bytes(),
+            kind: file_type(&e.meta),
+            modified,
+            age_ns,
+            size: e.meta.len(),
+            mode: e.meta.permissions().mode(),
+            links: e.meta.nlink(),
+        };
+        let _ = node.evaluate(&facts, &mut |action| {
+            let result = self.action(action, e);
+            (!self.quit).then_some(result)
+        });
+    }
+
+    fn action(&mut self, node: &Action<'a>, e: &Entry) -> bool {
         match node {
-            Node::And(a, b) => self.eval(a, e) && !self.quit && self.eval(b, e),
-            Node::Or(a, b) => self.eval(a, e) || (!self.quit && self.eval(b, e)),
-            Node::Not(a) => !self.eval(a, e),
-            Node::Const(v) => *v,
-            Node::Name(pat, fold) => glob::matches(pat, base_name(e.path), *fold),
-            Node::Path(pat, fold) => glob::matches(pat, e.path.as_os_str().as_bytes(), *fold),
-            Node::Type(t) => file_type(&e.meta) == *t,
-            Node::Newer(t) => e.meta.modified().is_ok_and(|m| m > *t),
-            Node::Minutes(cmp, n) => {
-                let m = e.meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-                // Signed nanoseconds, so a file from the future is a
-                // negative age rather than none.
-                let age: i128 = match self.now.duration_since(m) {
-                    Ok(d) => i128::try_from(d.as_nanos()).unwrap_or(i128::MAX),
-                    Err(err) => -i128::try_from(err.duration().as_nanos()).unwrap_or(i128::MAX),
-                };
-                cmp.minutes(age, *n)
-            }
-            Node::Age { cmp, n, unit_secs } => {
-                let m = e.meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-                let age = self.now.duration_since(m).map_or(0, |d| d.as_secs());
-                cmp.holds(age / unit_secs, *n)
-            }
-            Node::Size { cmp, n, unit } => {
-                let units = e.meta.len().div_ceil(*unit);
-                cmp.holds(units, *n)
-            }
-            Node::Perm(p) => p.holds(e.meta.permissions().mode()),
-            Node::Links(cmp, n) => cmp.holds(e.meta.nlink(), *n),
-            Node::Empty => {
+            Action::Empty => {
                 if e.meta.is_dir() {
                     std::fs::read_dir(e.access).is_ok_and(|mut d| d.next().is_none())
                 } else {
                     e.meta.is_file() && e.meta.len() == 0
                 }
             }
-            Node::Print | Node::Print0 => {
+            Action::Print | Action::Print0 => {
                 self.write(e.path.as_os_str().as_bytes());
-                self.write(if matches!(node, Node::Print) {
+                self.write(if matches!(node, Action::Print) {
                     b"\n"
                 } else {
                     b"\0"
                 });
                 true
             }
-            Node::Prune => {
+            Action::Prune => {
                 self.pruned = true;
                 true
             }
-            Node::Quit => {
+            Action::Quit => {
                 self.quit = true;
                 true
             }
-            Node::Delete => {
+            Action::Delete => {
                 if e.path == Path::new(".") {
                     return true;
                 }
@@ -449,7 +421,7 @@ impl<'a> Walk<'a> {
                     }
                 }
             }
-            Node::Exec { argv, batch: None } => {
+            Action::Exec { argv, batch: None } => {
                 let path = e.path.as_os_str();
                 let mut args = Vec::new();
                 let Ok(uses_path) = substitute(self.admission, argv, path, &mut args) else {
@@ -461,7 +433,7 @@ impl<'a> Walk<'a> {
                 (!uses_path || self.unchanged(e.path, e.identity))
                     && self.run(&args, &[]) == Some(0)
             }
-            Node::Exec {
+            Action::Exec {
                 argv,
                 batch: Some(id),
             } => {
@@ -727,18 +699,6 @@ fn substitute(
     Ok(uses_path)
 }
 
-/// The last component, ignoring trailing slashes (`find dir/ -name dir`).
-fn base_name(path: &Path) -> &[u8] {
-    let mut b = path.as_os_str().as_bytes();
-    while b.len() > 1 && b.last() == Some(&b'/') {
-        b = b.get(..b.len() - 1).unwrap_or(b);
-    }
-    match b.iter().rposition(|&c| c == b'/') {
-        Some(i) if b.len() > 1 => b.get(i + 1..).unwrap_or(b),
-        _ => b,
-    }
-}
-
 fn file_type(m: &Metadata) -> u8 {
     use std::os::unix::fs::FileTypeExt;
     let t = m.file_type();
@@ -811,7 +771,7 @@ pub fn run(admission: &allocation::Alloc, args: &[OsString]) -> Result<u8, Strin
     let expr = if p.has_action {
         expr
     } else {
-        Node::And(Box::new(expr), Box::new(Node::Print))
+        Node::And(Box::new(expr), Box::new(Node::Action(Action::Print)))
     };
     let opts = p.opts;
     let mut w = Walk {
@@ -893,8 +853,6 @@ mod tests {
         assert_eq!(numeric("3"), Ok((Cmp::Exactly, 3)));
         assert!(numeric("x").is_err());
         assert!(numeric("+").is_err());
-        assert_eq!(base_name(Path::new("a/b/")), b"b");
-        assert_eq!(base_name(Path::new("/")), b"/");
     }
 
     #[test]
