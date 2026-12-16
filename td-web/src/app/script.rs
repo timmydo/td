@@ -7,6 +7,12 @@ use crate::{
 };
 use td_page::{page::Laid, pipeline::Page};
 
+pub(super) fn cancel_request(doc: &super::Document) {
+    if let Some(request) = doc.script.as_ref().and_then(|s| s.request.as_ref()) {
+        request.cancel();
+    }
+}
+
 pub(super) fn admit(reply: &Reply) -> bool {
     let mut html = false;
     for (name, value) in &reply.headers {
@@ -38,8 +44,8 @@ pub(super) struct PageTask {
 
 enum Origin {
     Click(Hit),
-    // One pointer release can arrive while the timer is on the worker.
-    Timer(Option<Hit>),
+    // One pointer release can arrive during a timer or Fetch task.
+    Background(Option<Hit>),
 }
 
 struct Hit {
@@ -128,7 +134,7 @@ impl App {
             y,
         };
         if let Some(running) = self.current.task.as_mut() {
-            if let Origin::Timer(queued) = &mut running.origin {
+            if let Origin::Background(queued) = &mut running.origin {
                 *queued = Some(click);
             }
             return;
@@ -195,11 +201,11 @@ impl App {
         self.activate(click, x, y);
     }
 
-    // Ordinary input overtakes an old click. Let a running timer
-    // complete, discarding only any obsolete action queued behind it.
+    // Ordinary input overtakes an old click. Let a background task
+    // finish, discarding only any obsolete action queued behind it.
     pub(super) fn supersede_click(&mut self) {
         if let Some(PageTask {
-            origin: Origin::Timer(queued),
+            origin: Origin::Background(queued),
             ..
         }) = self.current.task.as_mut()
         {
@@ -240,23 +246,52 @@ impl App {
         {
             return None;
         }
-        script.timer_wait()
+        let next = script.timer_wait();
+        if script.request.is_some() {
+            Some(next.unwrap_or(u64::MAX).min(super::LOADING_WAIT_MS))
+        } else {
+            next
+        }
     }
 
     pub(super) fn schedule_timer(&mut self) {
-        if self.timer_wait() != Some(0) {
+        let Some(wait) = self.timer_wait() else {
             return;
-        }
+        };
+        let doc = &mut self.current.doc;
+        let Some(script) = doc.script.as_mut() else {
+            return;
+        };
+        let event = if script.request.as_mut().is_some_and(|request| {
+            request.ready(
+                doc.url.as_ref(),
+                &self.slots,
+                &self.fetcher,
+                &self.blocking,
+                self.current.tally.as_ref(),
+                &self.cookies,
+            )
+        }) {
+            script.request.take().map(|request| {
+                self.redraw |= request.tally_changed(self.current.tally.as_ref());
+                Event::Fetch(request)
+            })
+        } else {
+            (wait == 0).then_some(Event::Timer)
+        };
+        let Some(event) = event else {
+            return;
+        };
         let Some(script) = self.current.doc.script.as_ref() else {
             return;
         };
         let Some(page) = self.current.doc.page() else {
             return;
         };
-        if let Some(task) = script.dispatch(&self.renderer, page, self.want(), Event::Timer) {
+        if let Some(task) = script.dispatch(&self.renderer, page, self.want(), event) {
             self.current.task = Some(PageTask {
                 task,
-                origin: Origin::Timer(None),
+                origin: Origin::Background(None),
             });
         } else {
             self.stop_script();
@@ -282,6 +317,7 @@ impl App {
             page,
             prevented,
             next,
+            request,
         }) = made
         else {
             self.stop_task();
@@ -294,22 +330,25 @@ impl App {
         };
         if let Some(script) = self.current.doc.script.as_mut() {
             script.schedule(next);
+            if request.is_some() {
+                script.request = request;
+            }
         }
-        let timer = matches!(origin, Origin::Timer(_));
-        self.redraw |= page.is_some() || !timer;
+        let background = matches!(origin, Origin::Background(_));
+        self.redraw |= page.is_some() || !background;
         let click = match origin {
             Origin::Click(c) => Some(c),
-            Origin::Timer(queued) => queued,
+            Origin::Background(queued) => queued,
         };
         let safe = page.is_none_or(|page| {
             self.publish(
                 page,
                 click.as_ref().map_or(&Action::Plain, |c| &c.action),
-                timer,
+                background,
             )
         });
         if let Some(mut click) = click {
-            if timer {
+            if background {
                 if self.script_hit(click.x, click.y) == Some(click.target) {
                     if !safe {
                         click.action = Action::Plain;
@@ -322,9 +361,9 @@ impl App {
         }
     }
 
-    fn publish(&mut self, page: Page, action: &Action, timer: bool) -> bool {
+    fn publish(&mut self, page: Page, action: &Action, background: bool) -> bool {
         let pane = self.pane();
-        let focused = self.focused().filter(|_| timer);
+        let focused = self.focused().filter(|_| background);
         let Some(old) = self.current.doc.page_mut() else {
             self.renderer.let_go(Dropped::Page(page));
             return false;
@@ -360,7 +399,7 @@ impl App {
         self.current.doc.title = title;
         self.current.kept = false;
         self.current.measure = None;
-        if !timer || refresh_area {
+        if !background || refresh_area {
             self.current.field = None;
             self.current.forms.edit(None);
             self.current.picking = None;

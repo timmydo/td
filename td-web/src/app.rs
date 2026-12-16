@@ -1778,6 +1778,7 @@ impl App {
             None => shown,
         };
         self.stop_task();
+        script::cancel_request(&self.current.doc);
         let mut old = std::mem::replace(&mut self.current, Current::new(Document::blank(), None));
         let page = if keep {
             // The render thread lays no parked page; shown again, it is
@@ -2593,6 +2594,7 @@ impl App {
             return;
         }
         self.end_loading();
+        script::cancel_request(&self.current.doc);
         self.loading = Some(Loading {
             url,
             fragment,
@@ -3361,6 +3363,8 @@ impl App {
     /// The page shown and a relayout of it let go on the render thread,
     /// an answer the relayout already made among them.
     fn let_go_current(&self, old: Current) {
+        // The worker dropping the document may be busy with another page.
+        script::cancel_request(&old.doc);
         let Current {
             doc,
             task,
@@ -3426,7 +3430,7 @@ impl App {
             .doc
             .script
             .as_ref()
-            .is_some_and(|script| script.timer_wait().is_some())
+            .is_some_and(|script| script.timer_wait().is_some() || script.request.is_some())
         {
             self.stop_script();
             self.message = Some(Cow::Borrowed("script stopped"));
@@ -7142,6 +7146,7 @@ fn run_window(
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
+    mod requests;
     mod scripts;
     mod storage;
     static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;

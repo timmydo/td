@@ -393,6 +393,26 @@ pub fn subresource_bound(
     stopped: &dyn Fn() -> bool,
     origin: Option<&str>,
 ) -> Result<Loaded, Failure> {
+    subresource_get(
+        screen, fetcher, cookies, site, foreign, url, ask, stopped, origin, false,
+    )
+    .map(|(reply, _)| reply)
+}
+
+/// A subresource and whether reaching it followed any redirect.
+#[allow(clippy::too_many_arguments)]
+pub fn subresource_get(
+    screen: &Screen<'_>,
+    fetcher: &dyn Fetcher,
+    cookies: &Cookies,
+    site: &Site,
+    foreign: bool,
+    url: Url,
+    ask: Ask,
+    stopped: &dyn Fn() -> bool,
+    origin: Option<&str>,
+    reject_redirects: bool,
+) -> Result<(Loaded, bool), Failure> {
     let ask = Ask {
         public: true,
         ..ask
@@ -402,7 +422,7 @@ pub fn subresource_bound(
     // Taken only for a request of the page's site; refused past
     // `cookies::FETCHES` at once, no cookie is sent.
     let mut header = on_site.then(|| cookies.header_buffer().ok()).flatten();
-    for _ in 0..=MAX_REDIRECTS {
+    for hops in 0..=MAX_REDIRECTS {
         let late = ask
             .deadline
             .is_some_and(|deadline| Instant::now() >= deadline);
@@ -426,6 +446,9 @@ pub fn subresource_bound(
             }
             None => "",
         };
+        if origin.is_some() && stopped() {
+            return Err(Failure::Stopped);
+        }
         let reply = fetcher
             .get(&url.text(), ask, cookie)
             .map_err(|_| Failure::Fetch)?;
@@ -447,16 +470,24 @@ pub fn subresource_bound(
         if on_site && !stopped() {
             cookies.keep(&url, &reply.headers);
         }
+        // Fetch §4.4 checks error mode by status. Only follow mode
+        // reaches the missing-Location rule of HTTP-redirect fetch.
+        if reject_redirects && REDIRECTS.contains(&reply.status) {
+            return Err(Failure::Redirect);
+        }
         let location = match reply.header("location") {
             Some(location) if REDIRECTS.contains(&reply.status) => location,
             _ => {
-                return Ok(Loaded {
-                    url,
-                    fragment: None,
-                    reply,
-                    off_site: !on_site,
-                    posted: None,
-                })
+                return Ok((
+                    Loaded {
+                        url,
+                        fragment: None,
+                        reply,
+                        off_site: !on_site,
+                        posted: None,
+                    },
+                    hops > 0,
+                ))
             }
         };
         url = match td_url::resolve(&url, location) {

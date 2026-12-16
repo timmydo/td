@@ -124,7 +124,7 @@ pub(super) fn gather(
             if gone() {
                 return;
             }
-            if let Some(slot) = slots.take_within(crate::pictures::PICTURE_SLOTS) {
+            if let Some(slot) = slots.take_script() {
                 break slot;
             }
             std::thread::sleep(TICK);

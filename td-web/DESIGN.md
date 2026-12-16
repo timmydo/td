@@ -21,7 +21,8 @@ what a replacement would need.
 td-web shows documents: HTML, plain text and images reached by
 `http` and `https`. Script is off by default. The developer switch
 `td-web --script` enables inline classic JavaScript and same-origin
-HTTPS classic sources in this window (§10, "Page scripts").
+HTTPS classic sources in this window (§10, "Page scripts"). It also
+grants in-memory Web Storage and a same-origin HTTPS subset of Fetch.
 The application entry never passes it. Script runs
 in td-web's process through td-js, td's own interpreter. Enabling it
 by default requires a content process per site (td-js/DESIGN.md,
@@ -454,7 +455,9 @@ by who chose them:
 - A parser-inserted **script source** (§10, "Page scripts") stays on
   the HTTPS origin of the final document at every hop. It always
   uses `public` reach, even on a local page.
-- To come, a **script's request** is the document's choice too. A
+- A **script's request** uses the same HTTPS origin and `public`
+  restriction at every hop. Only GET is admitted. The broader reach
+  below requires service support that is still to come. A
   `fetch` or `XMLHttpRequest` and a navigation a
   script starts are sent `public`, but a page the fetch service reports
   was answered from a local-network address keeps that reach for its
@@ -501,7 +504,7 @@ frame and its `alt` text, counted not shown; a font blocked fails, as
 one that does not load, its text in the next source or td's faces
 ("Web fonts"). Each hop of a `<script src>` is checked as kind
 `script`. A blocked source dispatches an `error` on its element
-instead of running. Future script requests use `xmlhttprequest`
+instead of running. Script Fetch requests use `xmlhttprequest`
 (td-js/DESIGN.md, "Blocking"). A check td-adblock cannot decide
 within its bounds (td-adblock/DESIGN.md, "A check") lets the request
 go: a check past its bound errs toward allowing. A URL of 4,000 bytes
@@ -1930,12 +1933,38 @@ child of the page budget inside `PAGES`. Each snapshot has a fresh
 tree term. The host uses UTC, millisecond clocks and separate keyed
 hashes for engine keys and random words. It disables compilation of
 strings and printing. The window grants storage (§6) alongside DOM
-and events. There is no script access to cookies, form edits, files,
-network, navigation, windows or clipboard. On a scripted
+and events. There is no direct script access to cookies, form edits,
+files, navigation, windows or clipboard. On a scripted
 page only embedded styles apply. Even after stopping script, the page
 requests no sheets, fonts or pictures.
 
-The classic queue, each click and each timer task have a two-second
+Only an admitted HTTPS page gets `fetch`. Its references resolve
+against the final document URL, independently of the element base.
+Each GET stays on that scheme, host and port, uses public reach and
+passes the blocking check (§4). Userinfo and unsupported schemes fail.
+Credentials default to same-origin. Omit sends and keeps no cookies.
+The host follows at most five redirects and rejects a redirect with
+multiple locations. In error mode it rejects any redirect status,
+even without a Location (Fetch §4.4). It sends no referrer.
+No headers reach script. The host accepts only valid UTF-8 responses,
+stripping a leading BOM. HTTP error statuses resolve normally. Denied,
+late or malformed responses reject with a network error. See
+td-js-web/DESIGN.md, "Asynchronous Fetch", for the JS surface.
+
+The renderer hands the window one request at a time from the bounded
+outbox. The window starts a subresource worker when a slot is free.
+Queue storage and the copy waiting for delivery share the script
+budget. The raw response goes before its slot is released. Waiting
+for a slot and all redirects share a 30-second deadline. A pending
+request uses the loading poll. A reply posts a task under the same
+conditions as a timer, with the same layout and click handling.
+Escape, starting a navigation, parking, changing privacy mode and
+stopping a script cancel the current handoff immediately, even if
+the render lane is busy. The worker checks cancellation and script abort
+before each hop and on return. An outstanding service call keeps its
+slot until it returns. A cancelled handoff on a resumed page fails.
+
+The classic queue, each click, timer and Fetch task have a two-second
 deadline apiece. A pointer click posts the hit node's identity
 and generation to the render thread on the same lane
 as relayout. Only one task runs on a page at once. The window polls
@@ -1951,7 +1980,7 @@ A superseding key or press, wheel, paste, context action, cancelled
 gesture, navigation or tab switch cancels an outstanding click.
 Cancellation, termination or refusal to publish leaves the last
 layout in place and stops that session. The person can stop the
-load, click or timers with Escape.
+load, click, timers or Fetch with Escape.
 
 The window keeps the next timer deadline returned with each completed
 task, on the session's monotonic millisecond clock. It waits at most
@@ -2804,8 +2833,9 @@ the window. Each request has at most 4 MiB of response body. The
 window attempts at most 32 same-origin sources on a page within a single
 30-second deadline including slot waits and redirects. Stopping
 a navigation discards outstanding work and prevents execution.
-The same four slots will also cover script requests when enabled
-(td-js/DESIGN.md, "Fetch").
+Script Fetch requests share those four slots with sources
+(`SCRIPT_SLOTS`). Each takes one of the six non-sheet slots too,
+with the same 4 MiB body limit (td-js/DESIGN.md, "Fetch").
 
 **Waiting.** A page waits for its sheets, as browsers hold rendering
 for them, rather than being shown and restyled. The render thread

@@ -121,10 +121,11 @@ errors count with listener errors and leave subsequent tasks runnable.
 
 ## Asynchronous Fetch
 
-Only `Session::load_with_fetch` installs `fetch`. It grants a queue
-on a separate caller-supplied budget, with at most four pending
-requests including handed-off requests. The storage and fetch grants
-are separate entry points. There is no socket, network client or
+Only `Session::load_with_fetch` and `Storage::start_with_fetch`
+install `fetch`. They grant a queue on a caller-supplied budget,
+with at most four pending requests including handed-off requests.
+The combined grant revalidates the storage identity before running
+each completion task. There is no socket, network client or
 authority to apply credentials in this crate.
 
 `take_fetch` hands the caller one owned request. Its URL reference
@@ -136,7 +137,8 @@ cookie restrictions, no referrer, request blocking, the window-wide
 slot limit and the 30-second hop deadline. A same-origin-only request
 must fail on leaving the origin. A request with redirect mode error
 must fail before following any redirect. The host returns network
-error for denial or timeout. This bridge has no browser grant.
+error for denial or timeout. Under `--script` td-web grants a
+same-origin public HTTPS GET subset (§10 of td-web/DESIGN.md).
 
 Request inputs support a URL string, the seven script methods,
 UTF-8 string uploads as text/plain;charset=UTF-8, credentials capped

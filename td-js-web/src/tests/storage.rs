@@ -375,3 +375,56 @@ fn external_classics_use_the_explicit_storage_grant() {
         "<script>if(sessionStorage.getItem('source')!=='external')throw 1</script>",
     );
 }
+
+#[test]
+fn combined_grant_is_checked_again_on_fetch_delivery() {
+    let mut store = storage();
+    let mut h = Clock::default();
+    let b = Budget::new(48 << 20).unwrap();
+    let page = Session::prepare(
+        "<script>fetch('/x').then(()=>sessionStorage.reply='wrong')</script>",
+        &b,
+        &mut h,
+    )
+    .unwrap()
+    .unwrap();
+    let mut s = store
+        .start_with_fetch(
+            A,
+            1,
+            page,
+            EngineOptions {
+                hash_key: [1, 2],
+                stress: false,
+                verify: false,
+                print: false,
+            },
+            &mut h,
+            &b,
+        )
+        .unwrap()
+        .unwrap();
+    let request = s.take_fetch().unwrap();
+    store.close_tab(1);
+    let reopened = open(
+        &mut store,
+        A,
+        1,
+        "<script>sessionStorage.reply='new'</script>",
+    );
+    assert_eq!(reopened.errors(), 0);
+    assert!(s
+        .deliver_reply(
+            &mut store,
+            &mut h,
+            &request.ticket,
+            FetchReply::Response {
+                url: "https://a.example/x",
+                status: 200,
+                body: "",
+                redirected: false
+            }
+        )
+        .is_err());
+    assert!(request.ticket.cancelled());
+}

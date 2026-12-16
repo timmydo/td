@@ -111,6 +111,32 @@ impl Storage {
         options: EngineOptions,
         host: &mut dyn Host,
     ) -> Result<Option<StoredSession>, Termination> {
+        self.start_inner(origin, tab, page, options, host, None)
+    }
+
+    /// Grant storage and a bounded fetch outbox. The host remains
+    /// responsible for resolution, policy and transport on every hop.
+    pub fn start_with_fetch(
+        &mut self,
+        origin: &str,
+        tab: u64,
+        page: Prepared,
+        options: EngineOptions,
+        host: &mut dyn Host,
+        queue: &Budget,
+    ) -> Result<Option<StoredSession>, Termination> {
+        self.start_inner(origin, tab, page, options, host, Some(queue))
+    }
+
+    fn start_inner(
+        &mut self,
+        origin: &str,
+        tab: u64,
+        page: Prepared,
+        options: EngineOptions,
+        host: &mut dyn Host,
+        queue: Option<&Budget>,
+    ) -> Result<Option<StoredSession>, Termination> {
         check(host)?;
         if !valid_origin(origin) {
             return Ok(None);
@@ -136,7 +162,7 @@ impl Storage {
         }
         let o = self.origins.get_mut(i).ok_or(Fault::Corrupt)?;
         let previous = o.tabs.len();
-        let result = o.load(tab, page, options, host);
+        let result = o.load(tab, page, options, host, queue);
         // A stopped task may have written data that a later page should see.
         if result.is_err() {
             if o.tabs.len() > previous
@@ -220,6 +246,7 @@ impl Origin {
         page: Prepared,
         options: EngineOptions,
         host: &mut dyn Host,
+        queue: Option<&Budget>,
     ) -> Result<StoredSession, Termination> {
         let mut index = self.tabs.len();
         for (i, t) in self.tabs.iter().enumerate() {
@@ -245,7 +272,7 @@ impl Origin {
             session: &mut t.session,
             units: &mut self.units,
         };
-        let inner = Session::start(page, options, &mut access, true, None)?;
+        let inner = Session::start(page, options, &mut access, true, queue)?;
         Ok(StoredSession { inner, grant })
     }
 }
@@ -278,6 +305,23 @@ impl StoredSession {
     ) -> Result<bool, Termination> {
         let mut access = self.access(storage, host)?;
         self.inner.run_due_timer(&mut access)
+    }
+
+    /// Take one pending request under a combined storage and fetch grant.
+    pub fn take_fetch(&mut self) -> Option<super::FetchRequest> {
+        self.inner.take_fetch()
+    }
+
+    /// Revalidate the storage grant before running response handlers.
+    pub fn deliver_reply(
+        &mut self,
+        storage: &mut Storage,
+        host: &mut dyn Host,
+        ticket: &super::FetchTicket,
+        reply: super::FetchReply<'_>,
+    ) -> Result<bool, Termination> {
+        let mut access = self.access(storage, host)?;
+        self.inner.deliver_reply(&mut access, ticket, reply)
     }
 
     pub fn next_timer_ms(&self) -> Option<u64> {

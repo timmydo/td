@@ -21,6 +21,7 @@ use td_page::gather::{self, Refused, Sheets};
 use td_page::sheets::SheetBase;
 use td_url::{Reference, Url};
 
+pub mod request;
 mod scripts;
 
 /// The most subresource fetches out at once, across the window's pages.
@@ -46,15 +47,26 @@ pub(crate) const SHEET: Ask = Ask {
     deadline: None,
 };
 
+const SCRIPT_SLOTS: usize = 4;
+
+#[derive(Default)]
+struct Counts {
+    out: AtomicUsize,
+    scripts: AtomicUsize,
+}
+
 /// The window's subresource slots: how many fetches are out.
-pub struct Slots(BudgetShared<AtomicUsize>);
+pub struct Slots(BudgetShared<Counts>);
 
 /// One subresource fetch out, held until its body is let go.
-pub struct Slot(BudgetShared<AtomicUsize>);
+pub struct Slot {
+    counts: BudgetShared<Counts>,
+    script: bool,
+}
 
 impl Slots {
     pub fn new(memory: &Budget) -> Result<Self, BudgetError> {
-        BudgetShared::new(memory, AtomicUsize::new(0)).map(Self)
+        BudgetShared::new(memory, Counts::default()).map(Self)
     }
 
     pub fn try_clone(&self) -> Result<Self, BudgetError> {
@@ -71,30 +83,52 @@ impl Slots {
     pub(crate) fn take_within(&self, most: usize) -> Option<Slot> {
         let most = most.min(MAX_SUBRESOURCES);
         let out = self.0.try_clone().ok()?;
-        let mut held = self.0.load(Ordering::SeqCst);
+        let mut held = self.out();
         loop {
             if held >= most {
                 return None;
             }
             match self
                 .0
+                .out
                 .compare_exchange(held, held + 1, Ordering::SeqCst, Ordering::SeqCst)
             {
-                Ok(_) => return Some(Slot(out)),
+                Ok(_) => {
+                    return Some(Slot {
+                        counts: out,
+                        script: false,
+                    })
+                }
                 Err(now) => held = now,
             }
         }
     }
 
-    /// How many fetches are out, sheets' and pictures' together.
+    /// Classic sources and Fetch share four of the non-sheet slots.
+    fn take_script(&self) -> Option<Slot> {
+        let mut slot = self.take_within(crate::pictures::PICTURE_SLOTS)?;
+        self.0
+            .scripts
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < SCRIPT_SLOTS).then_some(n + 1)
+            })
+            .ok()?;
+        slot.script = true;
+        Some(slot)
+    }
+
+    /// How many fetches are out, all kinds together.
     pub fn out(&self) -> usize {
-        self.0.load(Ordering::SeqCst)
+        self.0.out.load(Ordering::SeqCst)
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        if self.script {
+            self.counts.scripts.fetch_sub(1, Ordering::SeqCst);
+        }
+        self.counts.out.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -479,6 +513,26 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
     use td_alloc::Budget;
+
+    #[test]
+    fn script_slots_are_shared_and_still_leave_room_for_sheets() {
+        let b = Budget::new(1 << 20).unwrap();
+        let slots = Slots::new(&b).unwrap();
+        let scripts: Vec<_> = (0..4).map(|_| slots.take_script().unwrap()).collect();
+        let other = slots.try_clone().unwrap();
+        assert!(other.take_script().is_none());
+        assert_eq!(other.out(), 4);
+        let pictures: Vec<_> = (0..2)
+            .map(|_| other.take_within(crate::pictures::PICTURE_SLOTS).unwrap())
+            .collect();
+        let sheets: Vec<_> = (0..2).map(|_| slots.take().unwrap()).collect();
+        assert!(other.take().is_none());
+        drop(scripts);
+        assert_eq!(slots.out(), 4);
+        assert!(other.take_script().is_some());
+        drop((pictures, sheets));
+        assert_eq!(slots.out(), 0);
+    }
 
     #[test]
     fn sheet_worker_names_use_the_page_root() {

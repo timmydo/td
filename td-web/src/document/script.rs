@@ -4,6 +4,7 @@ use super::{
     measure_for, Budget, BudgetShared, BudgetString, Cancel, Lane, Page, Renderer, SharedFonts,
     Want,
 };
+use crate::subresource::request::Request;
 use std::hash::{BuildHasher, RandomState};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -88,6 +89,7 @@ pub struct Script {
     live: Option<Live>,
     epoch: Instant,
     next: Option<u64>,
+    pub request: Option<Request>,
 }
 
 pub(super) fn prepare(
@@ -120,18 +122,23 @@ pub(super) fn start(
     let epoch = Instant::now();
     let mut host = Clock::new(epoch, stopped);
     let mut session = grant.with(|storage, tab| {
-        storage
-            .start(origin, tab, prepared, options, &mut host)
-            .ok()?
+        if origin.starts_with("https://") {
+            storage.start_with_fetch(origin, tab, prepared, options, &mut host, &budget)
+        } else {
+            storage.start(origin, tab, prepared, options, &mut host)
+        }
+        .ok()?
     })?;
     let tree = snapshot(&mut session, page)?;
     let next = session.next_timer_ms();
+    let request = Request::take(&mut session)?;
     let live = BudgetShared::new(&budget, Mutex::new(Running { grant, session })).ok()?;
     Some((
         Script {
             live: Some(live),
             epoch,
             next,
+            request,
         },
         tree,
     ))
@@ -140,6 +147,7 @@ pub(super) fn start(
 pub enum Event {
     Click(NodeId),
     Timer,
+    Fetch(Request),
 }
 
 /// A task updates the window's copy of the next deadline even if
@@ -148,6 +156,7 @@ pub struct Update {
     pub page: Option<Page>,
     pub prevented: bool,
     pub next: Option<u64>,
+    pub request: Option<Request>,
 }
 pub type Outcome = Result<Update, ()>;
 type Answer = BudgetShared<Mutex<Option<Outcome>>>;
@@ -183,6 +192,7 @@ impl Pending {
 pub struct Task {
     live: Live,
     event: Event,
+    take_request: bool,
     epoch: Instant,
     want: Want,
     markup: BudgetShared<BudgetString>,
@@ -209,6 +219,7 @@ impl Script {
 
     pub fn stop(&mut self, renderer: &Renderer) {
         self.next = None;
+        self.request = None;
         if let Some(live) = self.live.take() {
             renderer.let_go(super::Dropped::Session(live))
         }
@@ -226,6 +237,7 @@ impl Script {
         let task = Task {
             live: self.live.as_ref()?.try_clone().ok()?,
             event,
+            take_request: self.request.is_none(),
             epoch: self.epoch,
             want,
             markup: page.markup.as_ref()?.try_clone().ok()?,
@@ -252,19 +264,26 @@ impl Task {
         if host.cancelled() {
             return None;
         }
-        let prevented = grant.with(|storage, _| match self.event {
-            Event::Click(target) => session.click(storage, &mut host, target).ok(),
+        let prevented = grant.with(|storage, _| match &self.event {
+            Event::Click(target) => session.click(storage, &mut host, *target).ok(),
+            Event::Fetch(request) => request.deliver(session, storage, &mut host),
             Event::Timer => session
                 .run_due_timer(storage, &mut host)
                 .ok()
                 .map(|_| false),
         })?;
         let next = session.next_timer_ms();
+        let request = if self.take_request {
+            Request::take(session)?
+        } else {
+            None
+        };
         if !session.dirty() {
             return Some(Update {
                 page: None,
                 prevented,
                 next,
+                request,
             });
         }
         let tree = snapshot(session, &self.page)?;
@@ -292,6 +311,7 @@ impl Task {
             page: Some(page),
             prevented,
             next,
+            request,
         })
     }
 

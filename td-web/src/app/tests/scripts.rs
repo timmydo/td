@@ -92,7 +92,7 @@ fn inline_tasks_update_text_and_style_without_requests() {
         <script src=https://elsewhere.example/external></script>
         <script>
         const t=document.getElementById('t');
-        if(typeof fetch==='undefined' && typeof document.cookie==='undefined') {
+        if(typeof fetch==='function' && typeof document.cookie==='undefined') {
             Promise.resolve().then(()=>{t.textContent='ready'});
         }
         </script>
