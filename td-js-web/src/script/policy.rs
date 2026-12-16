@@ -18,14 +18,55 @@ pub struct Policy {
     fonts: bool,
     styles: bool,
     inline_imports: bool,
-    hashes: bool,
+    hashes: u8,
 }
 
 struct Rule {
     inline: bool,
     same_origin: bool,
     nonces: BudgetVec<BudgetString>,
-    digests: BudgetVec<[u8; 44]>,
+    digests: BudgetVec<InlineHash>,
+}
+
+#[derive(Eq, PartialEq, Ord, PartialOrd)]
+pub enum InlineHash {
+    Sha256([u8; 44]),
+    Sha384([u8; 64]),
+    Sha512([u8; 88]),
+}
+
+impl InlineHash {
+    fn bytes(&mut self) -> &mut [u8] {
+        match self {
+            Self::Sha256(b) => b,
+            Self::Sha384(b) => b,
+            Self::Sha512(b) => b,
+        }
+    }
+
+    fn flag(&self) -> u8 {
+        match self {
+            Self::Sha256(_) => 1,
+            Self::Sha384(_) => 2,
+            Self::Sha512(_) => 4,
+        }
+    }
+
+    pub(crate) fn compute(
+        mask: u8,
+        source: &[u8],
+        digest: Option<fn(&[u8], &mut Self) -> bool>,
+    ) -> [Option<Self>; 3] {
+        [
+            Self::Sha256([0; 44]),
+            Self::Sha384([0; 64]),
+            Self::Sha512([0; 88]),
+        ]
+        .map(|mut hash| {
+            (mask & hash.flag() != 0 && digest.is_some_and(|f| f(source, &mut hash)))
+                .then_some(hash)
+        })
+    }
 }
 
 impl Rule {
@@ -67,7 +108,7 @@ impl Policy {
             fonts: true,
             styles: true,
             inline_imports: true,
-            hashes: false,
+            hashes: 0,
         })
     }
 
@@ -198,23 +239,31 @@ impl Policy {
                     rule.nonces
                         .try_push(BudgetString::copy(b, value).ok()?)
                         .ok()?;
-                } else if kind.eq_ignore_ascii_case("sha256") {
+                } else {
+                    let mut digest = if kind.eq_ignore_ascii_case("sha256") {
+                        InlineHash::Sha256([0; 44])
+                    } else if kind.eq_ignore_ascii_case("sha384") {
+                        InlineHash::Sha384([0; 64])
+                    } else if kind.eq_ignore_ascii_case("sha512") {
+                        InlineHash::Sha512([0; 88])
+                    } else {
+                        continue;
+                    };
                     rule.inline = false;
-                    if let Ok(mut digest) = <[u8; 44]>::try_from(value.as_bytes()) {
-                        for byte in &mut digest {
-                            *byte = match *byte {
-                                b'-' => b'+',
-                                b'_' => b'/',
-                                other => other,
-                            };
-                        }
-                        self.keys_left = self.keys_left.checked_sub(1)?;
-                        rule.digests.try_push(digest).ok()?;
-                        self.hashes = true;
+                    let bytes = digest.bytes();
+                    if value.len() != bytes.len() {
+                        continue;
                     }
-                } else if kind.eq_ignore_ascii_case("sha384") || kind.eq_ignore_ascii_case("sha512")
-                {
-                    rule.inline = false;
+                    for (byte, encoded) in bytes.iter_mut().zip(value.bytes()) {
+                        *byte = match encoded {
+                            b'-' => b'+',
+                            b'_' => b'/',
+                            other => other,
+                        };
+                    }
+                    self.keys_left = self.keys_left.checked_sub(1)?;
+                    self.hashes |= digest.flag();
+                    rule.digests.try_push(digest).ok()?;
                 }
             }
             rule.nonces
@@ -245,18 +294,21 @@ impl Policy {
     pub(crate) fn inline_imports(&self) -> bool {
         self.valid && self.inline_imports
     }
-    pub(crate) fn hashes(&self) -> bool {
+    pub(crate) fn hashes(&self) -> u8 {
         self.hashes
     }
     pub(crate) fn external(&self, nonce: Option<&str>) -> bool {
         self.valid && self.rules.iter().all(|r| r.same_origin || r.nonce(nonce))
     }
-    pub(crate) fn inline(&self, nonce: Option<&str>, digest: Option<&[u8; 44]>) -> bool {
+    pub(crate) fn inline(&self, nonce: Option<&str>, digests: &[Option<InlineHash>]) -> bool {
         self.valid
             && self.rules.iter().all(|r| {
                 r.inline
                     || r.nonce(nonce)
-                    || digest.is_some_and(|d| r.digests.binary_search(d).is_ok())
+                    || digests
+                        .iter()
+                        .flatten()
+                        .any(|d| r.digests.binary_search(d).is_ok())
             })
     }
 }

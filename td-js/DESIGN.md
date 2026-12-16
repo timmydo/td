@@ -71,8 +71,8 @@ input:
   over td-css, `URL` over td-url, events, timers and the HTML event
   loop's data structures with time the caller supplies, and fetch,
   cookies, storage and navigation through a host trait td-web
-  implements, which also computes the SHA-256 digests a Content
-  Security Policy's hashes are compared with.
+  implements, which also computes SHA-256, SHA-384 and SHA-512
+  digests for Content Security Policy.
 - **`td-unicode`**: shared Unicode 17.0.0 tables. It supplies td-mime’s
   normalization and simple lowercase tables and td-js’s identifier,
   whitespace, case and normalization tables. It also supplies the
@@ -2159,7 +2159,7 @@ http-equiv>` policy and enforces, as CSP3 has them:
 - `script-src-elem` for script elements and `javascript:` URLs, and
   `script-src-attr` for inline event handlers, each falling back to
   `script-src`, then `default-src`;
-- `script-src` (nonces, SHA-256 hashes, `'unsafe-inline'`,
+- `script-src` (nonces, SHA-256, SHA-384 and SHA-512 hashes, `'unsafe-inline'`,
   `'unsafe-eval'`, `'strict-dynamic'`, and `'unsafe-hashes'`, which
   lets a hash allow a handler) for both, and for every string compiled
   as code: `eval`, `new Function`, and a string given to `setTimeout`
@@ -2214,9 +2214,6 @@ landing that builds its part:
   validation (`pattern`, `minlength`, `checkValidity()`, `validity`,
   `:valid`) and the selection and range APIs on the guarded field are
   to see the empty value too, only a submission reading the text.
-- CSP hash sources name SHA-256 alone; `'sha384-…'` and `'sha512-…'`
-  are to count too, so that a hash beside `'unsafe-inline'` makes it
-  ignored, as CSP3 has it, rather than failing open.
 
 ## Testing
 

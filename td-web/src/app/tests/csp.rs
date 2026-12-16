@@ -50,6 +50,52 @@ fn sha256_authorizes_only_the_exact_utf8_script_text() {
 }
 
 #[test]
+fn inline_hashes_must_match_each_algorithm_and_each_enforcing_field() {
+    use td_primitives::sha::{Digest, Sha384, Sha512};
+    let text = "document.getElementById('x').textContent='été'";
+    let mut b384 = [0; 64];
+    let mut b512 = [0; 88];
+    assert_eq!(
+        td_encoding::base64_into(&Sha384::digest(text.as_bytes()), &mut b384),
+        Some(64)
+    );
+    assert_eq!(
+        td_encoding::base64_into(&Sha512::digest(text.as_bytes()), &mut b512),
+        Some(88)
+    );
+    let a = format!(
+        "script-src 'unsafe-inline' 'sha384-{}'",
+        std::str::from_utf8(&b384).unwrap()
+    );
+    let b = format!(
+        "default-src 'sha512-{}'",
+        std::str::from_utf8(&b512)
+            .unwrap()
+            .replace('+', "-")
+            .replace('/', "_")
+    );
+    assert!(b.contains('-') && b.contains('_') && !b.contains(std::str::from_utf8(&b512).unwrap()));
+    let wrong_a = a.replace("sha384-5", "sha384-6");
+    let wrong_b = b.replace("sha512-4", "sha512-5");
+    assert_ne!(a, wrong_a);
+    assert_ne!(b, wrong_b);
+    let html = format!(
+        "<p id=x>.</p><script>{text}</script><script>document.getElementById('x').textContent='late';</script>"
+    );
+    for (first, second, expected) in [
+        (a.as_str(), b.as_str(), "été"),
+        (&wrong_a, &b, "."),
+        (&a, &wrong_b, "."),
+        (&a, "script-src 'sha512-AAA='", "."),
+        (&a, "script-src 'none'", "."),
+    ] {
+        let headers = [MIME, (CSP, first), (CSP, second)];
+        let (app, _) = visit(Table::default().reply(DOC, 200, &headers, html.as_bytes()));
+        assert_eq!(page_text(&app).trim(), expected);
+    }
+}
+
+#[test]
 fn every_enforced_field_and_late_meta_must_allow_the_script() {
     let html = br#"<p id=x>.</p>
         <script nonce=A>document.getElementById('x').textContent+='A'</script>

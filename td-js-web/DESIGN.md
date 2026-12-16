@@ -249,7 +249,9 @@ the first occurrence of a directive wins within a policy. The element
 list falls back to script-src and then default-src. A same-origin
 HTTPS request can match self, wildcard or the HTTPS scheme. A script
 element may also present a matching nonce under td-html's start tag
-checks. Inline text may match a SHA-256 source. The host callback
+checks. Inline text may match a SHA-256, SHA-384 or SHA-512 source.
+Compute each requested algorithm once per script across all active
+policies. Each policy must independently allow it. The host callback
 writes the standard padded base64 digest of the exact UTF-8 bytes to
 be executed. Other hashes and host patterns never grant access.
 Nonces, hashes and strict-dynamic disable unsafe-inline. Strict-dynamic
@@ -286,7 +288,7 @@ check `inline_style_imports`. The host restricts every hop to the
 document's HTTPS origin.
 
 The header and meta sets each admit at most 32 policies, 64 KiB of
-ASCII input and 256 nonce or SHA-256 keys. A refusal is sticky and
+ASCII input and 256 nonce or digest keys. A refusal is sticky and
 prevents the whole scripting parse from being used.
 
 ## Script elements and response types

@@ -238,9 +238,20 @@ pub struct Script {
     pub fonts: Option<Access>,
 }
 
-fn sha256(source: &[u8], out: &mut [u8; 44]) -> bool {
-    use td_primitives::sha::{Digest, Sha256};
-    td_encoding::base64_into(&Sha256::digest(source), out) == Some(out.len())
+fn inline_hash(source: &[u8], out: &mut td_js_web::script::InlineHash) -> bool {
+    use td_js_web::script::InlineHash;
+    use td_primitives::sha::{Digest, Sha256, Sha384, Sha512};
+    match out {
+        InlineHash::Sha256(buf) => {
+            td_encoding::base64_into(&Sha256::digest(source), buf) == Some(buf.len())
+        }
+        InlineHash::Sha384(buf) => {
+            td_encoding::base64_into(&Sha384::digest(source), buf) == Some(buf.len())
+        }
+        InlineHash::Sha512(buf) => {
+            td_encoding::base64_into(&Sha512::digest(source), buf) == Some(buf.len())
+        }
+    }
 }
 
 pub(super) fn prepare(
@@ -260,7 +271,7 @@ pub(super) fn prepare(
         url.https,
         &document,
         grant.policy.as_ref(),
-        sha256,
+        inline_hash,
     )
     .ok()??;
     if url.https && !prepared.has_external() {

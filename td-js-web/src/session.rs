@@ -2,7 +2,7 @@
 //! first task so DOM changes cannot add code to this queue.
 use super::{
     dom,
-    script::{classify, trim, Kind, Policy},
+    script::{classify, trim, InlineHash, Kind, Policy},
     workers, Control, KeyEvent, Page, PageHost, Task, WorkerScript,
 };
 use td_alloc::{Budget, BudgetString, BudgetVec};
@@ -16,7 +16,7 @@ pub(crate) mod modules;
 use modules::Graph;
 pub use modules::ImportRequest;
 
-type Digest = fn(&[u8], &mut [u8; 44]) -> bool;
+type Digest = fn(&[u8], &mut InlineHash) -> bool;
 
 #[derive(Clone, Copy)]
 enum Admission<'a> {
@@ -463,7 +463,7 @@ impl Session {
         external: bool,
         document_url: &str,
         policy: Option<&Policy>,
-        sha256: Digest,
+        hash: Digest,
     ) -> Result<Option<Prepared>, Termination> {
         Self::collect(
             markup,
@@ -471,7 +471,7 @@ impl Session {
             host,
             external,
             Some(document_url),
-            Admission::Enforced(policy, sha256),
+            Admission::Enforced(policy, hash),
         )
     }
 
@@ -533,7 +533,10 @@ impl Session {
             None
         };
         let policies = [header, Some(&meta)];
-        let hashes = policies.iter().flatten().any(|p| p.hashes());
+        let hashes = policies
+            .iter()
+            .flatten()
+            .fold(0, |mask, p| mask | p.hashes());
         let mut sources = BudgetVec::new(script)?;
         let mut has_external = false;
         for (id, node) in dom::descendants(&doc, doc.root()) {
@@ -589,13 +592,8 @@ impl Session {
                 }
             }
             if !body.is_empty() {
-                let mut hash = [0; 44];
-                let hash = if hashes && digest.is_some_and(|f| f(body.as_bytes(), &mut hash)) {
-                    Some(&hash)
-                } else {
-                    None
-                };
-                if !policies.iter().flatten().all(|p| p.inline(nonce, hash)) {
+                let hash = InlineHash::compute(hashes, body.as_bytes(), digest);
+                if !policies.iter().flatten().all(|p| p.inline(nonce, &hash)) {
                     continue;
                 }
                 if candidate.asynchronous {

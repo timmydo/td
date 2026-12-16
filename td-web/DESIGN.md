@@ -105,7 +105,7 @@ The `web` package copies the Unicode License V3 notice
 (td-mime/UNICODE.md, "Pinned license notice") from `td-charset-notice`
 to `files/share/licenses/td-unicode/LICENSE-UNICODE`. That recipe writes
 td-unicode's retained license byte for byte. Loading a zone for `Date`
-and checking hashes for Content Security Policy are future increments.
+is a future increment.
 
 ## 3. Account and confinement
 
@@ -1996,8 +1996,9 @@ browser sends no reports.
 
 The supported CSP subset is defined in td-js-web/DESIGN.md,
 "Policy-aware admission". For an inline hash check the browser takes
-SHA-256 of the exact UTF-8 source with td-primitives and writes its
-standard padded base64 with td-encoding into a 44-byte stack buffer.
+SHA-256, SHA-384 or SHA-512 of the exact UTF-8 source with td-primitives
+and writes standard padded base64 with td-encoding into a stack buffer
+of 44, 64 or 88 bytes respectively.
 The ordinary origin, redirect, blocking, MIME and decoding checks
 still apply. A policy cannot enable string compilation or override
 the site switch. An unsupported directive such as form-action can
