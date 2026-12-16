@@ -33,6 +33,8 @@ struct Times {
     host_key: u64,
     misses: Misses,
     forward: Duration,
+    plan_wait: Duration,
+    plan_grant_mib: u64,
     selection: Duration,
     preflight: Duration,
     cargo_setup: Duration,
@@ -64,6 +66,7 @@ pub(crate) fn db_times() -> DbTimes {
 
 pub(crate) enum Phase {
     Forward,
+    PlanWait,
     Selection,
     Preflight,
     CargoSetup,
@@ -85,6 +88,7 @@ impl Drop for Span {
         let mut times = TIMES.get();
         let slot = match self.0 {
             Phase::Forward => &mut times.forward,
+            Phase::PlanWait => &mut times.plan_wait,
             Phase::Selection => &mut times.selection,
             Phase::Preflight => &mut times.preflight,
             Phase::CargoSetup => &mut times.cargo_setup,
@@ -97,6 +101,12 @@ impl Drop for Span {
         *slot += self.1.elapsed();
         TIMES.set(times);
     }
+}
+
+pub(crate) fn plan_grant(bytes: u64) {
+    let mut times = TIMES.get();
+    times.plan_grant_mib = bytes / (1024 * 1024);
+    TIMES.set(times);
 }
 
 pub(crate) fn stage0(elapsed: Duration, source: &'static str) {
@@ -156,6 +166,7 @@ pub(crate) fn measure(verb: &str, run: impl FnOnce() -> ExitCode) -> ExitCode {
     );
     for (label, span) in [
         ("forward", t.forward),
+        ("plan-wait", t.plan_wait),
         ("selection", t.selection),
         ("preflight", t.preflight),
         ("cargo-setup", t.cargo_setup),
@@ -175,6 +186,9 @@ pub(crate) fn measure(verb: &str, run: impl FnOnce() -> ExitCode) -> ExitCode {
         if !source.is_empty() {
             let _ = write!(out, " {name}={}ms({source})", elapsed.as_millis());
         }
+    }
+    if t.plan_grant_mib > 0 {
+        let _ = write!(out, " plan-grant={}MiB", t.plan_grant_mib);
     }
     if t.cargo_selected > 0 {
         let _ = write!(
@@ -249,6 +263,7 @@ impl Row<'_> {
             format_args!(
                 "{{\"run\":\"{}\",\"at\":{},\"command\":\"{}\",\"role\":\"{}\",\"ok\":{},\
                  \"wall_ms\":{},\"forward_ms\":{},\"selection_ms\":{},\"preflight_ms\":{},\
+                 \"plan_wait_ms\":{},\"plan_grant_mib\":{},\
                  \"cargo_setup_ms\":{},\"cargo_workers_ms\":{},\"cargo_selected\":{},\"cargo_reused\":{},\
                 \"cargo_db_wait_ms\":{},\"cargo_db_run_ms\":{},\
                 \"cargo_host\":\"{:016x}\",\"cargo_misses\":{{\"forced\":{},\"unavailable\":{},\
@@ -257,6 +272,7 @@ impl Row<'_> {
                 \"targets_ms\":{},\"provision_ms\":{},\"warm_ms\":{},\"gates_ms\":{}}}\n",
                 self.id, self.at, self.verb, self.role, self.ok, self.elapsed.as_millis(),
                 t.forward.as_millis(), t.selection.as_millis(), t.preflight.as_millis(),
+                t.plan_wait.as_millis(), t.plan_grant_mib,
                 t.cargo_setup.as_millis(), t.cargo_workers.as_millis(), t.cargo_selected, t.cargo_reused,
                 t.db.wait.as_millis(), t.db.run.as_millis(),
                 t.host_key, m.forced, m.unavailable, m.empty, m.blocked, m.no_pass, m.not_compared, m.affected,
@@ -321,6 +337,8 @@ mod tests {
             ok: false,
             elapsed: Duration::from_millis(60),
             times: Times {
+                plan_wait: Duration::from_millis(4),
+                plan_grant_mib: 20480,
                 preflight: Duration::from_millis(50),
                 cargo_workers: Duration::from_millis(45),
                 db: DbTimes {
@@ -375,6 +393,8 @@ mod tests {
         assert_eq!(rows[0].get("run"), Some(&Json::Str(u128::MAX.to_string())));
         for (key, value) in [
             ("wall_ms", 60),
+            ("plan_wait_ms", 4),
+            ("plan_grant_mib", 20480),
             ("stage0_ms", 2),
             ("evaluator_ms", 3),
             ("preflight_ms", 50),

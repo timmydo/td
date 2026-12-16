@@ -484,11 +484,18 @@ pub(crate) fn should_forward_with_host_state(args: &[String], already_hosted: bo
 }
 
 pub(crate) fn timed_command(args: &[String]) -> Option<&'static str> {
-    if !should_forward_with_host_state(args, false) {
+    if args
+        .first()
+        .is_some_and(|verb| verb == "build-with-budget-hosted")
+    {
+        return Some("build-with-budget");
+    }
+    if !should_forward_with_host_state(args, false) || inherited_build_grant(args) {
         return None;
     }
     match args.first()?.as_str() {
         "ready" => Some("ready"),
+        "build-with-budget" => Some("build-with-budget"),
         "affected-checks" => Some("affected-checks"),
         "check" if args.iter().any(|a| a == "integration") => Some("check integration"),
         "check"
@@ -532,12 +539,18 @@ pub fn build_with_budget(args: &[String], acquire: bool) -> ExitCode {
             return Err("build-with-budget needs an absolute executable path".into());
         }
         let permit = acquire
-            .then(|| check_memory::plan_permit(&|| false))
+            .then(|| {
+                let _span = crate::check_timing::start(crate::check_timing::Phase::PlanWait);
+                check_memory::plan_permit(&|| false)
+            })
             .transpose()?;
         let grant = permit
             .as_ref()
-            .map(check_memory::MemoryPermit::bytes)
+            .map(check_memory::PlanGrant::bytes)
             .or_else(check_memory::request_job_budget);
+        if let Some(plan) = &permit {
+            crate::check_timing::plan_grant(plan.bytes());
+        }
         if grant.is_none() && (acquire || std::env::var_os(check_memory::HOST_CHILD_ENV).is_some())
         {
             return Err("missing inherited compiler memory grant".into());
@@ -4173,6 +4186,10 @@ mod tests {
 
     #[test]
     fn check_timing_only_tracks_actual_runs() {
+        assert_eq!(
+            timed_command(&["build-with-budget-hosted".into(), "/bin/program".into()]),
+            Some("build-with-budget")
+        );
         for args in [
             &["ready"][..],
             &["affected-checks", "--run"],

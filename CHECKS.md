@@ -59,6 +59,12 @@ client's wall time is the end-to-end measurement from dispatch, excluding
 any initial Cargo build of td-builder. Queries, help and record-only runs
 are excluded.
 
+Standalone `build-with-budget` runs use the same history. On the host,
+`plan_wait_ms` covers compiler grant acquisition after base admission
+and `plan_grant_mib` is the resulting compiler budget. Compare the host
+interval with gate waits to spot overlapping image builds. A nested
+wrapper reuses its parent's grant and adds no timing row.
+
 For history across worktrees use `tail -n 30 ~/.td/check-time.jsonl`.
 Each line carries the same run ID as stderr, the process start time
 (`at`, Unix seconds), command, role, success flag and timings. Group by
@@ -561,16 +567,28 @@ reads that tree. Recipe-checks still treats an evaluator path as a miss and list
 build-with-budget ABSOLUTE-PROGRAM [ARGUMENT...]`. The wrapper joins the
 per-user check host and claims available memory tokens before starting
 the child, hence before the evaluator takes its build-cache lock. It
-requests up to two GiB per available CPU, bounded by the pool's capacity
-after its base grant, and accepts a smaller grant when peers hold tokens,
-with two GiB as the minimum. It says when it starts waiting, and prints the
+uses two GiB per compiler job, up to the available CPU count.
+
+When the pool fits two base grants and a gate and the base covers at
+least one job, the image build uses its base and borrows extra tokens
+in pairs. The loan leaves a base and a gate free for another check.
+The loan calculation subtracts the compiler's share of the base from
+live memory headroom before rounding down to whole jobs.
+If busy peers or memory pressure prevent lending, the build runs on
+its admitted base. On a 32 GiB pool the build can use its four GiB
+base plus up to 16 GiB in loans for ten jobs, leaving 12 GiB free.
+Peers can still compete for that capacity.
+
+On smaller pools the build waits for a separate compiler grant of
+at least two GiB and takes up to two GiB per CPU from the remaining
+capacity. The wrapper says when it starts waiting and prints the
 compiler job count and grant. Where the client cannot size a host (fewer
 than three tokens, or unreadable memory figures), the wrapper runs its
 child unhosted with no grant, one compiler job, in a PID namespace that
 dies with the wrapper, and says why. An idle host lingers fifteen minutes
 and serves the account's later requests.
 The grant is held until the child exits; client loss cancels the hosted
-process tree. Waiting requests share the existing admission and
+process tree. Requests and loans share the existing admission and
 memory-pressure checks. The wrapper is recorded for `td-builder stop` in
 its checkout.
 

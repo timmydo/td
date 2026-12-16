@@ -243,6 +243,17 @@ impl TokenPool {
         leave_free: usize,
         aborted: &dyn Fn() -> bool,
     ) -> Result<Option<MemoryPermit>, String> {
+        self.admit_with_base(minimum, tokens, leave_free, 0, aborted)
+    }
+
+    fn admit_with_base(
+        &self,
+        minimum: usize,
+        tokens: usize,
+        leave_free: usize,
+        compiler_base: usize,
+        aborted: &dyn Fn() -> bool,
+    ) -> Result<Option<MemoryPermit>, String> {
         if minimum == 0 || minimum > tokens || tokens.saturating_add(leave_free) > self.count {
             return Err(format!(
                 "memory grant asks for {tokens} token(s) plus {leave_free} reserved from a {}-token pool",
@@ -293,7 +304,12 @@ impl TokenPool {
             let memory_tokens = memory_admission_bytes(self.reserve_bytes)
                 .map(|bytes| usize::try_from(bytes / TOKEN_BYTES).unwrap_or(usize::MAX))
                 .unwrap_or(0);
-            held.truncate(available.min(memory_tokens));
+            let width = if compiler_base == 0 {
+                available.min(memory_tokens)
+            } else {
+                plan_loan_tokens(available, memory_tokens, compiler_base)
+            };
+            held.truncate(width);
             let requested_bytes = (held.len() as u64).saturating_mul(TOKEN_BYTES);
             let pressure_ok = memory_psi_some_avg10()
                 .map(|pressure| pressure < MEMORY_PSI_LIMIT)
@@ -327,18 +343,75 @@ pub fn build_permit(aborted: &dyn Fn() -> bool) -> Result<MemoryPermit, String> 
     gate_permit(aborted)
 }
 
-/// A standalone plan holds the host's base permit while compiling. Claim
-/// spare tokens atomically, accepting a smaller grant when peers are busy.
-pub fn plan_permit(aborted: &dyn Fn() -> bool) -> Result<MemoryPermit, String> {
-    let pool = TokenPool::from_env()?;
-    let maximum = plan_grant_tokens(pool.count, parse_env_usize(BASE_TOKENS_ENV)?, nproc());
-    pool.acquire_range(2, maximum, 0, aborted)
+/// The host holds the base for the whole request. The wrapper holds the
+/// extra permit until the image child exits.
+pub struct PlanGrant {
+    base: usize,
+    extra: Option<MemoryPermit>,
 }
 
-fn plan_grant_tokens(count: usize, base: usize, cpus: usize) -> usize {
-    cpus.max(1)
-        .saturating_mul(2)
-        .min(count.saturating_sub(base))
+impl PlanGrant {
+    pub fn bytes(&self) -> u64 {
+        (self.base as u64)
+            .saturating_mul(TOKEN_BYTES)
+            .saturating_add(self.extra.as_ref().map_or(0, MemoryPermit::bytes))
+    }
+}
+
+pub fn plan_permit(aborted: &dyn Fn() -> bool) -> Result<PlanGrant, String> {
+    let pool = TokenPool::from_env()?;
+    pool.plan_grant(
+        parse_env_usize(BASE_TOKENS_ENV)?,
+        parse_env_usize(GATE_TOKENS_ENV)?,
+        nproc(),
+        aborted,
+    )
+}
+
+impl TokenPool {
+    fn plan_grant(
+        &self,
+        base: usize,
+        gate: usize,
+        cpus: usize,
+        aborted: &dyn Fn() -> bool,
+    ) -> Result<PlanGrant, String> {
+        let reserve = base.saturating_add(gate);
+        let maximum = cpus.max(1).saturating_mul(2);
+        if let Some(spare) = plan_spare_tokens(self.count, base, reserve, maximum) {
+            // Like Cargo, run on the admitted base even if no loan is
+            // available. Waiting for a loan could strand multiple bases.
+            let base = base.min(maximum);
+            let extra = if spare >= 2 {
+                self.admit_with_base(2, spare, reserve, base, aborted)?
+            } else {
+                None
+            };
+            return Ok(PlanGrant { base, extra });
+        }
+        // A small pool cannot fit a peer alongside this base. Keep the
+        // separate, blocking compiler grant, including on three-token hosts.
+        let limit = maximum.min(self.count.saturating_sub(base));
+        let permit = self.acquire_range(2, limit, 0, aborted)?;
+        Ok(PlanGrant {
+            base: 0,
+            extra: Some(permit),
+        })
+    }
+}
+
+// Token availability already excludes the base lock. Live headroom
+// does not account for the compiler jobs the base is about to fund.
+fn plan_loan_tokens(available: usize, memory_tokens: usize, base: usize) -> usize {
+    available.min(memory_tokens.saturating_sub(base)) / 2 * 2
+}
+
+fn plan_spare_tokens(count: usize, base: usize, reserve: usize, maximum: usize) -> Option<usize> {
+    if base < 2 {
+        return None;
+    }
+    let spare = count.checked_sub(base)?.checked_sub(reserve)?;
+    Some(spare.min(maximum.saturating_sub(base)))
 }
 
 /// Borrow `tokens` beyond a running gate's grant from tokens nothing holds,
@@ -853,10 +926,67 @@ mod tests {
 
     #[test]
     fn standalone_plan_jobs_follow_cpu_and_pool_capacity() {
-        assert_eq!(plan_grant_tokens(32, 4, 16), 28);
-        assert_eq!(plan_grant_tokens(32, 4, 4), 8);
-        assert_eq!(plan_grant_tokens(8, 2, 16), 6);
-        assert_eq!(plan_grant_tokens(3, 1, 16), 2);
+        assert_eq!(plan_spare_tokens(32, 4, 12, 32), Some(16));
+        assert_eq!(plan_spare_tokens(32, 4, 12, 8), Some(4));
+        assert_eq!(plan_spare_tokens(32, 4, 12, 2), Some(0));
+        assert_eq!(plan_spare_tokens(16, 4, 12, 32), Some(0));
+        assert_eq!(plan_spare_tokens(8, 2, 8, 32), None);
+        assert_eq!(plan_spare_tokens(3, 1, 3, 32), None);
+    }
+
+    #[test]
+    fn image_loan_counts_the_base_against_headroom_and_rounds_down() {
+        assert_eq!(plan_loan_tokens(16, 6, 4), 2);
+        assert_eq!(plan_loan_tokens(16, 7, 4), 2);
+        assert_eq!(plan_loan_tokens(3, 32, 4), 2);
+        assert_eq!(plan_loan_tokens(16, 3, 4), 0);
+        assert_eq!(plan_loan_tokens(16, 32, 4), 16);
+    }
+
+    #[test]
+    fn image_budget_on_one_cpu_uses_only_half_a_four_token_base() {
+        let temp = crate::test_temp::TempDir::new("td-plan-one-cpu").unwrap();
+        let budget = HostBudget::from_observed(64 * GIB, &[]).unwrap();
+        let pool = TokenPool::create(&temp, &budget).unwrap();
+        let plan = pool.plan_grant(4, 8, 1, &|| true).unwrap();
+        assert_eq!(plan.bytes(), BUILD_JOB_TOKEN_BYTES);
+    }
+
+    #[test]
+    fn image_build_leaves_a_request_and_its_gate_free() {
+        let temp = crate::test_temp::TempDir::new("td-plan-reserve").unwrap();
+        let budget = HostBudget {
+            work_bytes: 8 * TOKEN_BYTES,
+            reserve_bytes: 0,
+            token_count: 8,
+            base_tokens: 2,
+            gate_tokens: 2,
+        };
+        let pool = TokenPool::create(&temp, &budget).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let late = || std::time::Instant::now() > deadline;
+        let _base = base_permit(&pool, &budget, &late).unwrap();
+        let _busy = pool.acquire(2, 0, &late).unwrap();
+        let plan = pool.plan_grant(2, 2, 8, &late).unwrap();
+        assert_eq!(plan.bytes(), 2 * TOKEN_BYTES);
+        let _peer = base_permit(&pool, &budget, &late).unwrap();
+        let _gate = pool.acquire(2, 0, &late).unwrap();
+        drop((_busy, _peer, _gate, plan));
+        // The loan is optional and sibling forks can briefly retain locks.
+        let wide = loop {
+            let plan = pool.plan_grant(2, 2, 8, &late).unwrap();
+            if plan.bytes() > 2 * TOKEN_BYTES {
+                break plan;
+            }
+            assert!(!late(), "no compiler loan");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(wide.bytes(), 4 * TOKEN_BYTES);
+        let _peer = base_permit(&pool, &budget, &late).unwrap();
+        let _gate = pool.acquire(2, 0, &late).unwrap();
+        assert!(pool.admit(1, 1, 0, &late).unwrap().is_none());
+        drop(wide);
+        let _freed = pool.acquire(2, 0, &late).unwrap();
     }
 
     #[test]
@@ -891,6 +1021,9 @@ mod tests {
             }
         };
         let peer = pool.acquire(1, 0, &|| false).unwrap();
+        let small = pool.plan_grant(1, 2, 16, &|| false).unwrap();
+        assert_eq!(small.bytes(), 2 * TOKEN_BYTES);
+        drop(small);
         let plan = size(2, 3, 2);
         assert!(pool.acquire(1, 0, &|| true).is_err());
         drop(plan);
