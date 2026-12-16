@@ -1,5 +1,5 @@
 //! Report thresholds and cleanup hints. The caller checks trash locations and tags.
-use crate::tree::{Kind, Measure};
+use crate::tree::{Arena, Kind, Measure, NodeId, ROOT};
 /// The most entries one section may list.
 pub const MAX_TOP: usize = 10_000;
 
@@ -118,6 +118,34 @@ pub fn named(name: &[u8]) -> Option<Reason> {
     }
 }
 
+/// Prefer a known cleanup name to path and cache tag probes. Only a regular
+/// child can provide the tag. The host checks the path and tag contents.
+pub fn candidate<N: Clone + Default + Eq>(
+    arena: &Arena<N>,
+    id: NodeId,
+    bytes: impl Fn(&N) -> &[u8],
+    trash: impl FnOnce() -> bool,
+    tagged: impl FnOnce(NodeId) -> bool,
+) -> Option<Reason> {
+    let node = arena.get(id)?;
+    if id == ROOT || node.kind != Kind::Dir {
+        return None;
+    }
+    let name = bytes(&node.name);
+    if let Some(reason) = named(name) {
+        return Some(reason);
+    }
+    if name == b"Trash" && trash() {
+        return Some(Reason::Trash);
+    }
+    let tag = node.children.iter().copied().find(|&child| {
+        arena
+            .get(child)
+            .is_some_and(|c| c.kind == Kind::File && bytes(&c.name) == b"CACHEDIR.TAG")
+    })?;
+    tagged(tag).then_some(Reason::CacheTag)
+}
+
 #[derive(Default)]
 pub struct Totals {
     pub directories: u64,
@@ -182,9 +210,70 @@ impl<P> Rank<P> {
     }
 }
 
+impl<P: Ord> Rank<P> {
+    /// Avoid constructing a full path unless the offer can win. A tie at
+    /// the cutoff replaces the least entry only for an earlier path.
+    pub fn offer(
+        bytes: u64,
+        top: usize,
+        kept: usize,
+        least: Option<&Self>,
+        path: impl FnOnce() -> Option<P>,
+    ) -> Option<Self> {
+        if top == 0 {
+            return None;
+        }
+        if kept < top {
+            return Some(Self::new(bytes, path()?));
+        }
+        let cutoff = least?;
+        if bytes < cutoff.bytes() {
+            return None;
+        }
+        let rank = Self::new(bytes, path()?);
+        (rank > *cutoff).then_some(rank)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cutoff_avoids_losing_paths_and_orders_ties() {
+        let least = Rank::new(4, "b");
+        for (top, bytes) in [(0, 5), (1, 3)] {
+            assert!(Rank::offer(bytes, top, 1, Some(&least), || panic!("unneeded path")).is_none());
+        }
+        assert!(Rank::offer(4, 1, 1, Some(&least), || Some("b")).is_none());
+        assert!(Rank::offer(4, 1, 1, Some(&least), || Some("a")).is_some());
+        assert!(Rank::offer(3, 2, 1, Some(&least), || Some("z")).is_some());
+    }
+
+    #[test]
+    fn candidate_only_probes_tags_after_name_and_trash_checks() {
+        use crate::tree::{Identity, Node, Size};
+        let node = |name: &'static str, kind| {
+            Node::new(name, kind, Size::default(), 0, Identity::default())
+        };
+        let mut arena = Arena::new(node(".cache", Kind::Dir));
+        let trash = arena.push(ROOT, node("Trash", Kind::Dir)).unwrap();
+        let tag = arena.push(trash, node("CACHEDIR.TAG", Kind::File)).unwrap();
+        fn name<'a>(s: &'a &str) -> &'a [u8] {
+            s.as_bytes()
+        }
+        assert_eq!(
+            candidate(&arena, ROOT, name, || panic!(), |_| panic!()),
+            None
+        );
+        assert_eq!(
+            candidate(&arena, trash, name, || true, |_| panic!()),
+            Some(Reason::Trash)
+        );
+        assert_eq!(
+            candidate(&arena, trash, name, || false, |id| id == tag),
+            Some(Reason::CacheTag)
+        );
+    }
     #[test]
     fn largest_first_and_path_ascending_on_ties() {
         assert!(Rank::new(5, "a") > Rank::new(5, "b"));

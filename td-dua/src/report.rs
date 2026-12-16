@@ -12,7 +12,7 @@ use td_json::Json;
 use crate::tree::{Kind, Measure, NodeId, Tree, MAX_NODES, ROOT};
 use crate::view;
 
-use td_dua_model::report::{kind_name, measure_name, named};
+use td_dua_model::report::{kind_name, measure_name};
 pub use td_dua_model::report::{parse_size, Options, Reason, MAX_TOP};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -86,29 +86,23 @@ impl<T: Ord> Largest<T> {
     fn new(top: usize) -> Self {
         Largest {
             top,
-            heap: BinaryHeap::with_capacity(top.saturating_add(1)),
+            heap: BinaryHeap::with_capacity(top),
         }
     }
 
     fn offer(&mut self, bytes: u64, tree: &Tree, id: NodeId, value: T) {
-        if self.top == 0 {
-            return;
-        }
-        let full = self.heap.len() == self.top;
-        let least = self.heap.peek().map(|Reverse(item)| item);
-        if full && least.is_some_and(|least| bytes < least.0.bytes()) {
-            return;
-        }
-        let Some(path) = tree.path(id) else {
+        let least = self.heap.peek().map(|Reverse(item)| &item.0);
+        let Some(rank) = Rank::offer(bytes, self.top, self.heap.len(), least, || tree.path(id))
+        else {
             return;
         };
-        let rank = Rank::new(bytes, path);
-        if full && least.is_some_and(|least| rank <= least.0) {
-            return;
-        }
-        self.heap.push(Reverse((rank, id, value)));
-        if self.heap.len() > self.top {
-            self.heap.pop();
+        let entry = Reverse((rank, id, value));
+        if self.heap.len() == self.top {
+            if let Some(mut slot) = self.heap.peek_mut() {
+                *slot = entry;
+            }
+        } else {
+            self.heap.push(entry);
         }
     }
 
@@ -127,32 +121,17 @@ impl<T: Ord> Largest<T> {
     }
 }
 
-/// Whether `id` names `.local/share/Trash`, by its whole path, since the
-/// root node's name is the scanned path and may hold `.local` or `share`.
-fn is_trash(tree: &Tree, id: NodeId) -> bool {
-    tree.get(id).is_some_and(|node| node.name == "Trash")
-        && tree
-            .path(id)
-            .is_some_and(|path| path.ends_with(".local/share/Trash"))
-}
-
 fn reason(tree: &Tree, id: NodeId, tagged: &mut dyn FnMut(&Path) -> bool) -> Option<Reason> {
-    let node = tree.get(id)?;
-    if node.kind != Kind::Dir || id == ROOT {
-        return None;
-    }
-    if let Some(reason) = named(node.name.as_encoded_bytes()) {
-        return Some(reason);
-    }
-    if is_trash(tree, id) {
-        return Some(Reason::Trash);
-    }
-    let tag = node.children.iter().copied().find(|&child| {
-        tree.get(child)
-            .is_some_and(|c| c.kind == Kind::File && c.name == "CACHEDIR.TAG")
-    })?;
-    let path = tree.path(tag)?;
-    tagged(&path).then_some(Reason::CacheTag)
+    td_dua_model::report::candidate(
+        tree,
+        id,
+        |name| name.as_encoded_bytes(),
+        || {
+            tree.path(id)
+                .is_some_and(|path| path.ends_with(".local/share/Trash"))
+        },
+        |tag| tree.path(tag).is_some_and(|path| tagged(&path)),
+    )
 }
 
 /// The linked files and the mounts beneath a candidate.

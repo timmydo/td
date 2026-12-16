@@ -250,7 +250,9 @@ lies outside the refreshed directory is counted again there.
 ## Tree
 
 The `no_std` td-dua-model keeps the arena generic over entry names and
-classifies reporting thresholds and cleanup names. It iterates the outermost
+classifies report entries, selects cleanup candidates and ranks offers
+against each section's cutoff. The application provides paths, tag checks
+and the bounded heaps. It iterates the outermost
 live delete targets in queue order and totals them without scratch storage.
 td-dua supplies Unix names and root paths, reconstructs paths for the
 worker and keeps the extension and frame hash maps. The model divides
