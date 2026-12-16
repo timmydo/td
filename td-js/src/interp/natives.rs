@@ -289,6 +289,19 @@ natives! {
     MapGroupBy = "groupBy", 2, false;
     ArrayCtor = "Array", 1, true;
     ArraySpecies = "get [Symbol.species]", 0, false;
+    StringAnchor = "anchor", 1, false;
+    StringBig = "big", 0, false;
+    StringBlink = "blink", 0, false;
+    StringBold = "bold", 0, false;
+    StringFixed = "fixed", 0, false;
+    StringFontcolor = "fontcolor", 1, false;
+    StringFontsize = "fontsize", 1, false;
+    StringItalics = "italics", 0, false;
+    StringLink = "link", 1, false;
+    StringSmall = "small", 0, false;
+    StringStrike = "strike", 0, false;
+    StringSub = "sub", 0, false;
+    StringSup = "sup", 0, false;
     StringAt = "at", 1, false;
     StringLocaleCompare = "localeCompare", 1, false;
     StringCharAt = "charAt", 1, false;
@@ -822,6 +835,19 @@ impl Engine {
             | N::ArrayCtor
             | N::ArraySpecies => self.array_builtin(host, n, &a),
             N::StringAt
+            | N::StringAnchor
+            | N::StringBig
+            | N::StringBlink
+            | N::StringBold
+            | N::StringFixed
+            | N::StringFontcolor
+            | N::StringFontsize
+            | N::StringItalics
+            | N::StringLink
+            | N::StringSmall
+            | N::StringStrike
+            | N::StringSub
+            | N::StringSup
             | N::StringLocaleCompare
             | N::StringCharAt
             | N::StringCharCodeAt

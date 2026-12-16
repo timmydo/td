@@ -1369,3 +1369,26 @@ fn regexp_utf16_dynamic_sources_and_limits() {
         "RangeError: Regular expression limit exceeded",
     )]);
 }
+
+#[test]
+fn legacy_html_strings() {
+    cases(&[
+        (
+            r#"try{'x'.link(Symbol())}catch(e){print(e.name)}print('x'.bold(Symbol()));
+          try{String.prototype.link.call({toString(){throw 9}}, {toString(){print('arg')}})}catch(e){print(e)}"#,
+            "TypeError\n<b>x</b>\n9\n",
+        ),
+        (
+            r#"print('<b>&'.link('a"&"b'));print('x'.anchor());print('y'.fixed())"#,
+            "<a href=\"a&quot;&&quot;b\"><b>&</a>\n<a name=\"undefined\">x</a>\n<tt>y</tt>\n",
+        ),
+        (
+            r#"let arg={toString(){print('arg');return 4}};let s={toString(){print('receiver');return 'x'}};print(String.prototype.fontsize.call(s,arg));print('y'.bold(arg));try{String.prototype.link.call(null,arg)}catch(e){print(e.name)}"#,
+            "receiver\narg\n<font size=\"4\">x</font>\n<b>y</b>\nTypeError\n",
+        ),
+        (
+            r#"print('\uD800'.fontcolor('\uDC00')==='<font color="\uDC00">\uD800</font>')"#,
+            "true\n",
+        ),
+    ]);
+}

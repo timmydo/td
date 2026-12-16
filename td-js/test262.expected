@@ -15,26 +15,26 @@ test/annexB/built-ins/RegExp/named-groups PP PP
 test/annexB/built-ins/RegExp/prototype/Symbol.split PP PP
 test/annexB/built-ins/RegExp/prototype/compile PP FF PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP FF PP PP FF
 test/annexB/built-ins/RegExp/prototype/flags PP
-test/annexB/built-ins/String/prototype/anchor FF FF FF FF FF FF FF
-test/annexB/built-ins/String/prototype/big FF FF FF FF FF FF
-test/annexB/built-ins/String/prototype/blink FF FF FF FF FF FF
-test/annexB/built-ins/String/prototype/bold FF FF FF FF FF FF
-test/annexB/built-ins/String/prototype/fixed FF FF FF FF FF FF
-test/annexB/built-ins/String/prototype/fontcolor FF FF FF FF FF FF FF
-test/annexB/built-ins/String/prototype/fontsize FF FF FF FF FF FF FF
-test/annexB/built-ins/String/prototype/italics FF FF FF FF FF FF
-test/annexB/built-ins/String/prototype/link FF FF FF FF FF FF FF
+test/annexB/built-ins/String/prototype/anchor PP PP PP PP PP PP PP
+test/annexB/built-ins/String/prototype/big PP PP PP PP PP PP
+test/annexB/built-ins/String/prototype/blink PP PP PP PP PP PP
+test/annexB/built-ins/String/prototype/bold PP PP PP PP PP PP
+test/annexB/built-ins/String/prototype/fixed PP PP PP PP PP PP
+test/annexB/built-ins/String/prototype/fontcolor PP PP PP PP PP PP PP
+test/annexB/built-ins/String/prototype/fontsize PP PP PP PP PP PP PP
+test/annexB/built-ins/String/prototype/italics PP PP PP PP PP PP
+test/annexB/built-ins/String/prototype/link PP PP PP PP PP PP PP
 test/annexB/built-ins/String/prototype/match FF
 test/annexB/built-ins/String/prototype/matchAll FF
 test/annexB/built-ins/String/prototype/replace FF
 test/annexB/built-ins/String/prototype/replaceAll FF
 test/annexB/built-ins/String/prototype/search FF
-test/annexB/built-ins/String/prototype/small FF FF FF FF FF FF
+test/annexB/built-ins/String/prototype/small PP PP PP PP PP PP
 test/annexB/built-ins/String/prototype/split FF
-test/annexB/built-ins/String/prototype/strike FF FF FF FF FF FF
-test/annexB/built-ins/String/prototype/sub FF FF FF FF FF FF
+test/annexB/built-ins/String/prototype/strike PP PP PP PP PP PP
+test/annexB/built-ins/String/prototype/sub PP PP PP PP PP PP
 test/annexB/built-ins/String/prototype/substr PP PP PP PP PP PP PP PP PP LL PP PP PP PP PP
-test/annexB/built-ins/String/prototype/sup FF FF FF FF FF FF
+test/annexB/built-ins/String/prototype/sup PP PP PP PP PP PP
 test/annexB/built-ins/String/prototype/trimLeft PP PP PP PP
 test/annexB/built-ins/String/prototype/trimRight PP PP PP PP
 test/annexB/built-ins/TypedArrayConstructors/from FF

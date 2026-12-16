@@ -1158,8 +1158,9 @@ As built:
   normalization use td-unicode. Pattern methods dispatch through
   well-known symbols and the realm's RegExp intrinsics.
   `localeCompare` compares code points, and `trimLeft` and `trimRight`
-  alias `trimStart` and `trimEnd`. The Annex B HTML methods remain
-  with the rest of Annex B.
+  alias `trimStart` and `trimEnd`. Annex B HTML methods wrap the
+  receiver in markup, replacing double quotes in attribute values
+  with `&quot;` and preserving every other code unit.
 - **Promise** (§27.2) and **AggregateError** (§20.5.7). The constructor
   calls its executor synchronously. Each pair of resolving functions
   shares a slot consumed before reading a thenable's `then`. The

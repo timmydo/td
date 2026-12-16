@@ -133,6 +133,66 @@ impl Engine {
     pub(crate) fn string_builtin(&mut self, h: &mut dyn Host, n: N, a: &Args) -> X<Value> {
         self.rooted(|e| e.string_method(h, n, a))
     }
+    // Annex B CreateHTML escapes only quotes in the attribute.
+    fn html_method(
+        &mut self,
+        h: &mut dyn Host,
+        s: StrRef,
+        tag: &str,
+        attr: &str,
+        x: Value,
+    ) -> X<Value> {
+        // Both names are ASCII. Size the escaped attribute before
+        // reserving so the closing tag never doubles the buffer.
+        let mut size = self.heap.string_len(s)? + 2 * tag.len() + 5;
+        let attribute = if attr.is_empty() {
+            None
+        } else {
+            let value = self.flat_string(h, x)?;
+            size += attr.len() + 4;
+            for i in 0..self.heap.string_len(value)? {
+                self.charge(h, 1)?;
+                size = size.saturating_add(if self.unit_at(value, i)? == u16::from(b'"') {
+                    6
+                } else {
+                    1
+                });
+            }
+            Some(value)
+        };
+        let mut out = self.text_buffer()?;
+        self.text_room(&mut out, size)?;
+        let literal = |e: &mut Engine, t: &mut Text, text: &str| -> X<()> {
+            for u in text.encode_utf16() {
+                e.push_unit(t, u)?;
+            }
+            Ok(())
+        };
+        literal(self, &mut out, "<")?;
+        literal(self, &mut out, tag)?;
+        if let Some(value) = attribute {
+            literal(self, &mut out, " ")?;
+            literal(self, &mut out, attr)?;
+            literal(self, &mut out, "=\"")?;
+            for i in 0..self.heap.string_len(value)? {
+                self.charge(h, 1)?;
+                let u = self.unit_at(value, i)?;
+                if u == u16::from(b'"') {
+                    literal(self, &mut out, "&quot;")?;
+                } else {
+                    self.push_unit(&mut out, u)?;
+                }
+            }
+            literal(self, &mut out, "\"")?;
+        }
+        literal(self, &mut out, ">")?;
+        self.append_string(h, &mut out, s)?;
+        literal(self, &mut out, "</")?;
+        literal(self, &mut out, tag)?;
+        literal(self, &mut out, ">")?;
+        self.text_value(&out)
+    }
+
     fn string_method(&mut self, h: &mut dyn Host, n: N, a: &Args) -> X<Value> {
         use N::*;
         if matches!(n, StringFromCharCode | StringFromCodePoint | StringRaw) {
@@ -174,6 +234,25 @@ impl Engine {
             }
         }
         let s = self.flat_string(h, a.this)?;
+        let html = match n {
+            StringAnchor => Some(("a", "name")),
+            StringBig => Some(("big", "")),
+            StringBlink => Some(("blink", "")),
+            StringBold => Some(("b", "")),
+            StringFixed => Some(("tt", "")),
+            StringFontcolor => Some(("font", "color")),
+            StringFontsize => Some(("font", "size")),
+            StringItalics => Some(("i", "")),
+            StringLink => Some(("a", "href")),
+            StringSmall => Some(("small", "")),
+            StringStrike => Some(("strike", "")),
+            StringSub => Some(("sub", "")),
+            StringSup => Some(("sup", "")),
+            _ => None,
+        };
+        if let Some((tag, attr)) = html {
+            return self.html_method(h, s, tag, attr, x);
+        }
         let len = self.heap.string_len(s)?;
         let mut out = self.text_buffer()?;
         match n {
