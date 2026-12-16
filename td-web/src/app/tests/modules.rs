@@ -1,4 +1,4 @@
-//! The developer queue gathers static modules only on the page's HTTPS origin.
+//! The script queue gathers static modules only on the page's HTTPS origin.
 use super::*;
 
 const PAGE: &str = "https://example.org/demo?v=2";

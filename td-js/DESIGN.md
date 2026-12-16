@@ -1,9 +1,9 @@
 # td-js
 
 **Status.** The engine runs scripts and module graphs. The browser
-integration is opt-in with `td-web --script`. The shipped application
-runs with script off. This document describes the target design.
-"Process model", under "Staging", describes what a page can run now.
+runs scripts by default in isolated site processes. Start td-web
+with `--no-script` to disable scripting for the run. "Process model"
+describes the browser integration.
 td-js-web/DESIGN.md owns the binding surface and td-web/DESIGN.md
 §10, "Page scripts", owns browser admission and scheduling.
 
@@ -1561,7 +1561,7 @@ uses the usual budgeted UTF-16 buffer and string length bound.
 The classic and module queue, DOM bindings, event dispatch
 and snapshot API are built. td-js-web/DESIGN.md defines their current
 scope. td-web/DESIGN.md, "Page scripts", narrows external sources
-to same-origin HTTPS in developer mode. The rest of this
+to same-origin HTTPS. The rest of this
 section describes the target platform.
 
 td-js-web gives a page's script the platform it expects, over the
@@ -1733,7 +1733,7 @@ person did.
 The current td-js-web binding accepts host-admitted public page keys
 and edits to plain text, search and checkbox inputs. Its budgeted
 control table supplies the live value and checked state for script
-and live selectors. Under `--script`, td-web forwards these events
+and live selectors. On scripted pages td-web forwards these events
 and uses immutable copies of the public values for paint, validation
 and user-initiated submission. Private controls and the editor stay
 with the browser. td-js-web/DESIGN.md, "Page keys and public edits",
@@ -1799,10 +1799,7 @@ routes and end their children. The separate td-web-site harness
 exercises an alternative protocol with child-side layout and paint
 commands. It is not part of the browser.
 
-**Staging.** The application still requires the developer flag
-`td-web --script` until the isolated path passes the browser tests.
-
-The developer-only integration (td-web/DESIGN.md, "Page scripts")
+The browser integration (td-web/DESIGN.md, "Page scripts")
 runs the script queue, pointer clicks, public key presses and edits,
 timers, dedicated workers, Fetch, WebSocket and import replies.
 Page tasks use 50,000 fuel per slice. After ten seconds in a task
@@ -1831,8 +1828,7 @@ picture candidates. With unchanged markup and renderer inputs and
 no canvases or other pictures, public input edits can reuse the
 published cascade and geometry. The renderer refreshes just the
 projected controls. Other visible changes still run a full style
-and layout pass. Incremental subtree layout and production site
-isolation remain ahead.
+and layout pass. General incremental subtree layout remains ahead.
 
 ### Measuring the process boundary
 
@@ -1938,10 +1934,10 @@ already have, but what this section grants it.
   guard, as it is in every browser.
 - The scripting flag is off for a site the person turned script off
   for, its `noscript` content shown, as for every page while script is
-  off. In developer mode `Ctrl+Shift+J` changes that preference for
+  off. `Ctrl+Shift+J` changes that preference for
   the final scheme and host in the window's current mode
   (td-web/DESIGN.md, "Page scripts"). It cannot enable scripting in
-  an ordinary window.
+  a window started with `--no-script`.
 
 ### Navigation and windows
 
@@ -1978,8 +1974,8 @@ script from another site running in the page reads the page's cookies,
 as the page's own does, and its requests to its own site send and keep
 none ("Fetch").
 
-The td-web host grants this binding on admitted documents under
-`--script`. Script writes use the same line budget as the cookie
+The td-web host grants this binding on admitted scripted documents.
+Script writes use the same line budget as the cookie
 header and take effect in the live jar. The host batches profile
 changes per script queue or task (td-web/DESIGN.md §6).
 
@@ -2001,7 +1997,7 @@ The in-memory backend and bindings are available to a host granting
 the document its origin, tab and ordinary or private backend
 (td-js-web/DESIGN.md, "Web Storage"). They copy raw UTF-16 through
 the binding, independent of the DOM's UTF-8 conversion. The browser
-grants storage only under `--script`, using the final document
+grants storage to scripted pages, using the final document
 origin (td-web/DESIGN.md §6, "Storage").
 
 The same grant includes the IndexedDB subset
@@ -2012,7 +2008,7 @@ task runs one transaction, with changes staged until commit.
 
 ### WebSocket
 
-With `--script`, a scripted HTTPS page with the Fetch grant and no
+A scripted HTTPS page with the Fetch grant and no
 enforcing CSP may open same-origin WSS connections. Match the exact
 host and port, require public reach and check the socket URL against
 the page's blocking policy. Only the fetch service speaks to the peer.
@@ -2267,7 +2263,7 @@ of Rust with their tests; the mutable tree runs beside the first three:
   content thread, forced layout.
 - **Bindings and integration**, 35 to 60 thousand: td-js-web's DOM,
   events, timers, fetch, cookies, storage, CSP and blocking kinds in
-  td-web, behind the developer flag; a per-site script toggle
+  td-web, a per-site script toggle
   (`Ctrl+Shift+J`, for the session, as `Ctrl+Shift+B` turns blocking
   off), the key that stops a slow script, and the budget terms
   ("Memory").
@@ -2277,12 +2273,6 @@ of Rust with their tests; the mutable tree runs beside the first three:
   `IndexedDB` and the like), each its own amendment.
 - **Per-site processes**, 10 to 20 thousand ("Process model"),
   required before script is on by default.
-
-Before the bindings stage, a thin slice runs behind the developer flag
-once the core subset and the mutable tree have landed: `textContent`,
-`classList` and `addEventListener('click')` on a page's elements, so the
-whole path, a click to a listener to a mutation to a new layout, is
-proved early.
 
 ## Departures
 

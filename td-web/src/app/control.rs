@@ -235,7 +235,7 @@ pub const BINDINGS: &[Binding] = &[
         name: "site-script",
         chord: Some("C-S-j"),
         arguments: "",
-        help: "With --script, turn JavaScript off or on for this site and reload.",
+        help: "Toggle JavaScript for this site and reload unless started with --no-script.",
     },
     Binding {
         name: "body-face",

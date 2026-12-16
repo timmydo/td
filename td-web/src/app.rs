@@ -1493,7 +1493,8 @@ impl App {
             cookies,
             profile: Err(Unkept::Absent),
             private: false,
-            script: false,
+            // Unit fixtures opt in. The executable sets its policy before navigation.
+            script: !cfg!(test),
             slow: false,
             script_sites: script_sites::Choices::default(),
             storage: storage::Window::default(),
@@ -6724,7 +6725,7 @@ const BROWSER_KEYS: &[(&str, &str)] = &[
     ),
     (
         "Ctrl+Shift+J",
-        "with --script, turn JavaScript off or on for this site",
+        "toggle JavaScript for this site unless started with --no-script",
     ),
     ("F8", "body text in Sans or Serif"),
     ("F9", "the page without its own styles, or with them"),
@@ -7707,10 +7708,26 @@ mod tests {
         (0..count).map(|n| format!("<p>line {n}</p>")).collect()
     }
 
-    /// A link the portal handed td-web opens as a typed address does, but
-    /// for its cookies, which go as another site's link sends them; the
-    /// page it replaces kept in history; of two taken in one turn the
-    /// later is the navigation. Once the intake ends, none is taken.
+    #[test]
+    fn portal_links_obey_the_startup_policy() {
+        const URL: &str = "https://example.org/script";
+        for enabled in [true, false] {
+            let mut app = app(site().page(
+                URL,
+                "text/html",
+                "<p id=x>off</p><script>document.getElementById('x').textContent='on'</script>",
+            ));
+            app.script = enabled;
+            let (links, window) = mpsc::sync_channel(1);
+            app.links = Some(window);
+            links.send(URL.to_string()).unwrap();
+            settle(&mut app);
+            assert_eq!(page_text(&app).trim(), if enabled { "on" } else { "off" });
+        }
+    }
+
+    /// Portal navigation keeps history and uses cross-site cookie rules.
+    /// Intake closes with the sender and the last link of a turn wins.
     #[test]
     fn links_handed_to_td_web_open_in_the_window() {
         let mut app = app(site());

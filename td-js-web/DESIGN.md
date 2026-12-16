@@ -321,7 +321,7 @@ external sources must separately check policy including CSP,
 integrity, origin and every redirect, apply the byte limits, check
 completeness and decode the body. `script::check_strict_response`
 requires a JavaScript type even on classics. td-web uses this check
-for its developer mode (td-web/DESIGN.md, "Page scripts").
+for scripted pages (td-web/DESIGN.md, "Page scripts").
 
 `Session::prepare_classics` lets a caller explicitly include external
 classics in a `Prepared` queue. Meta policy checks precede handoff.
@@ -537,7 +537,7 @@ existing temporary parser storage. No parser object survives a call.
 A prepared HTTPS page without a response or meta policy can be
 granted a WebSocket outbox with `enable_sockets`. It requires a
 Fetch grant as well. td-web enables the outbox only for admitted
-`--script` pages and owns the transport (td-web/DESIGN.md §10,
+scripted pages and owns the transport (td-web/DESIGN.md §10,
 "Page scripts"). The binding opens no network connection itself.
 Socket workers consume no Fetch slot.
 
@@ -696,7 +696,7 @@ forgets its session data before the id can be reused. Local data
 survives. A revoked grant or substituted backend stops the session.
 `clear` forgets all data and keeps grants valid for live pages. The
 browser's clear-data operation clears each backend with its cookies
-under `--script` (td-web/DESIGN.md §6, "Storage").
+(td-web/DESIGN.md §6, "Storage").
 
 A private setup closure gives each area a stable Storage object. It
 supports length, key, getItem, setItem, removeItem, clear and named

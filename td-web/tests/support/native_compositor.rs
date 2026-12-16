@@ -34,15 +34,28 @@ struct Web {
 
 impl Web {
     fn start(runtime: &Directory, display: &Path, address: &str) -> Self {
-        Self::launch(&runtime.0, display, address, false)
+        Self::launch(&runtime.0, display, address, true)
     }
 
     fn launch(runtime: &Path, display: &Path, address: &str, script: bool) -> Self {
+        Self::launch_mode(runtime, display, address, script, false)
+    }
+
+    fn launch_mode(
+        runtime: &Path,
+        display: &Path,
+        address: &str,
+        script: bool,
+        private: bool,
+    ) -> Self {
         let log = runtime.join("stderr");
         let socket = runtime.join("control");
         let mut command = Command::new(env!("CARGO_BIN_EXE_td-web"));
-        if script {
-            command.arg("--script");
+        if private {
+            command.arg("--private");
+        }
+        if !script {
+            command.arg("--no-script");
         }
         let child = command
             .arg("--control-socket")
@@ -439,7 +452,7 @@ fn the_window_at_each_measured_output() {
     }
 }
 
-/// A normal window and a developer window load exactly the same document.
+/// The default window and --no-script load the same document.
 /// Drive the queue with the compositor's pointer.
 #[test]
 #[ignore = "ready supplies the disposable native compositor"]
@@ -512,6 +525,12 @@ fn inline_script_updates_the_reading_queue_only_when_enabled() {
             let text = web.text();
             assert!(text.contains("Waiting for script"), "{text}");
             assert!(!text.contains("The Arrival"), "{text}");
+            web.request(&["action", "site-script"]);
+            web.until(&[
+                ("title", expected),
+                ("line", "JavaScript disabled by --no-script"),
+            ]);
+            assert!(!web.text().contains("The Arrival"));
         }
         assert_eq!(service.asked(), [HOME]);
         web.request(&["action", "close"]);
@@ -930,4 +949,37 @@ fn a_public_script_post_uses_cors_without_cookies() {
     web.request(&["action", "close"]);
     assert!(web.finish(), "td-web did not close well");
     compositor.stop();
+}
+
+#[test]
+#[ignore = "ready supplies the disposable native compositor"]
+fn private_startup_uses_the_same_script_policy_without_a_profile() {
+    use td_fs::TempDir;
+    const HOME: &str = "https://example.org/private";
+    for script in [true, false] {
+        let server = TempDir::new_in(Path::new("/dev/shm"), "td-private-seat").unwrap();
+        let mut compositor = Compositor::start(server.path(), Controls::default());
+        let runtime = TempDir::new_in(Path::new("/dev/shm"), "td-private-window").unwrap();
+        let service = MockFetch::start(
+            runtime.path(),
+            vec![(
+                HOME,
+                "text/html",
+                b"<title>static</title><script>document.title='active'</script>".to_vec(),
+            )],
+        );
+        let web = Web::launch_mode(runtime.path(), &compositor.display(), HOME, script, true);
+        web.placement(&compositor);
+        let title = if script { "active" } else { "static" };
+        web.until(&[
+            ("private", "1"),
+            ("profile", "private"),
+            ("loading", "none"),
+            ("title", &format!("{title} - td-web (private)")),
+        ]);
+        assert_eq!(service.asked(), [HOME]);
+        web.request(&["action", "close"]);
+        assert!(web.finish());
+        compositor.stop();
+    }
 }

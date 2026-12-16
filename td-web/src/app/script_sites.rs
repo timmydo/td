@@ -101,7 +101,7 @@ fn shown(current: &Current) -> Option<&Url> {
 impl App {
     pub(super) fn toggle_site_scripts(&mut self) {
         if !self.script {
-            self.message = Some(Cow::Borrowed("JavaScript requires --script at startup"));
+            self.message = Some(Cow::Borrowed("JavaScript disabled by --no-script"));
             return;
         }
         let Some(url) = shown(&self.current) else {

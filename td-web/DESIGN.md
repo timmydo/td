@@ -8,8 +8,8 @@ normative; each item there is its own amendment.
 
 td-web is td's own web browser: a td-ui program, built from source in
 td's target graph, that reads documents on the web. It complements
-Firefox and does not replace it today. Firefox stays td's browser for
-the scripted web and stays the default handler for links other
+Firefox and does not replace it today. Firefox stays the default
+handler for links other
 programs open (`td-portal`'s OpenURI names it, §7); a program may ask
 the portal for td-web instead, link by link. td-web is designed
 so that it could later grow to replace Firefox; the decisions that keep
@@ -19,17 +19,18 @@ what a replacement would need.
 ## 1. Scope
 
 td-web shows documents: HTML, plain text and images reached by
-`http` and `https`. Script is off by default. The developer switch
-`td-web --script` enables inline classic and module JavaScript and
-same-origin HTTPS sources, including static and dynamic imports
-and parser-inserted async scripts and dedicated worker sources,
-in this window (§10, "Page scripts"). It also
-grants Web Storage, IndexedDB, public HTTPS Fetch with
-simple CORS and same-origin secure WebSockets.
-The application entry never passes it. Page scripts and workers run
+`http` and `https`. JavaScript is enabled by default in ordinary and
+private windows. `td-web --no-script` disables it for the entire
+run. The same startup policy applies to links received through the
+portal. A site can be disabled separately with `Ctrl+Shift+J`.
+The browser admits inline classics and modules and same-origin
+HTTPS sources, including imports, async scripts and dedicated
+workers (§10, "Page scripts"). It grants Web Storage, IndexedDB,
+public HTTPS Fetch with simple CORS and same-origin secure WebSockets.
+Page scripts and workers run
 in separate site processes through td-js, td's own interpreter
-(td-js/DESIGN.md, "Process model"). The sections below describe ordinary browsing unless
-they name script. td-js/DESIGN.md, "Security contract", governs each
+(td-js/DESIGN.md, "Process model").
+td-js/DESIGN.md, "Security contract", governs each
 new script facility. td-web never maps executable memory or carries a
 JIT (§2).
 
@@ -345,7 +346,7 @@ hold the window's thread, td-ui's, the render thread, `MAX_WORKERS`
 fetches and `MAX_SUBRESOURCES` subresource fetches (§10,
 "Subresources"), 15, and the link intake's thread with its passing
 connect thread (§7), 17, and while files are chosen the one chooser
-thread, which connects itself ("Form controls"), 18. With `--script`
+thread, which connects itself ("Form controls"), 18. When scripting is enabled
 there may be four additional socket workers (§10, "Page scripts"),
 22. Allow two threads each for up to four site processes, 30 in
 all, leaving 18 under 48. Leave this margin since
@@ -964,7 +965,7 @@ case, a nameless value taking neither, and `__Host-` asking `Path=/`
 written and no `Domain`, an empty one neither, which is stricter than
 6265bis. The jar keeps `HttpOnly` on session and persistent cookies.
 
-Under `--script` each admitted document gets the navigation's jar,
+Each script-enabled document gets the navigation's jar,
 including the separate private jar when private. Its final scheme,
 host and request path fix the scope, independently of the HTML base.
 The `document.cookie` getter uses the same-site header algorithm
@@ -1115,7 +1116,7 @@ bytes td-web writes are zeroed on its stack once
 written, behind `black_box` so the stores stand; td-kv's own copies are
 not.
 
-**Storage.** With `--script` the window grants admitted documents
+**Storage.** The window grants script-enabled documents
 Web Storage and the IndexedDB subset (td-js-web/DESIGN.md,
 "Web Storage" and "IndexedDB"). The origin is the
 final reply URL's origin. Neither the document base nor the URL that
@@ -1312,8 +1313,8 @@ Firefox remains `BROWSER` for td's applications and the OpenURI
 target by default (`td-portal/src/open_uri.rs`). td-web is started from
 its launcher card, as every service-account application is (it has no
 `/bin` name); the program takes an optional URL argument, `td-web
-[--control-socket PATH] [URL]`, which hosts and tests use (the socket is
-§8's "Driving").
+[--private] [--no-script] [--control-socket PATH] [URL]`, which hosts and
+tests use (the socket is §8's "Driving").
 
 A program may ask for td-web link by link: `td-open --with web LINK`
 sets the OpenURI request's `td.handler` option to `web`, and the portal
@@ -1417,7 +1418,7 @@ its URL, then ` - td-web`, and ` (private)` in a private window (§6,
 | `Ctrl+Shift+Backspace` | forget the history (§6, "History") |
 | `Ctrl+Shift+P` | make the window private, or not (§6, "Private windows") |
 | `Ctrl+Shift+B` | turn blocking off for the page's site for this session, or on again, and load the page again ("Blocking") |
-| `Ctrl+Shift+J` | with `--script`, turn scripting off for this site or allow it again and reload ("Page scripts") |
+| `Ctrl+Shift+J` | turn scripting off for this site or allow it again and reload ("Page scripts") |
 | `F8` | body text in Noto Sans or Noto Serif, for this run |
 | `F9` | the page without its own styles, or with them (§10, "Without the page's styles") |
 | `Ctrl+T` | a new tab with no page, shown, the address row focused ("Tabs") |
@@ -1939,7 +1940,7 @@ and shared (`Arc`) between the window thread, which paints, hit-tests,
 finds and copies from them, and the render thread, which lays them out
 again; a layout is replaced whole, never edited.
 
-**Page scripts.** With `--script`, the render thread can also hold a
+**Page scripts.** The render thread can hold a
 mutable document in td-js-web. It opens a route by final scheme and
 host inside one window's pool. Each task scopes dispatch to that
 route and its cancellation flag. The child executes only the page
@@ -1960,7 +1961,7 @@ as for Strict cookies. The worker checks this before the scripting
 parse and any external script request. A disabled site uses the
 ordinary parse, with `noscript` content. Scripting snapshots hide
 that content in the user-agent sheet (td-page/DESIGN.md).
-The key grants nothing without `--script` and overrides no policy.
+The key cannot override `--no-script` or a document policy.
 
 Changing the switch stops current tasks and any outstanding
 navigation, then reloads through the ordinary path including the
@@ -2643,7 +2644,7 @@ shared font data handle, each relayout's cancel flag and answer slot,
 the paint order's scratch (4.5 MiB taken at the first paint, grown to
 at most 18 MiB by a paint that fills it, "Painting" below) and the
 window's measure caches, a few MiB in all and about 20 once that
-scratch is grown, Web Storage under `--script` (§6), the history's
+scratch is grown, Web Storage on scripted pages (§6), the history's
 POST bodies, at most 1 MiB each for
 101 entries a tab (State), every tab's together held within the
 window's budget they are charged to, the page's chosen files, at most

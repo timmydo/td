@@ -1,6 +1,6 @@
 //! td-web, td's own document browser (td-web/DESIGN.md): HTML, text,
 //! PNG, JPEG, GIF, WebP and AVIF over `http` and `https`, fetched through td's fetch
-//! service and shown in a td-ui window. Script requires --script.
+//! service and shown in a td-ui window. Use --no-script to disable JavaScript.
 #![forbid(unsafe_code)]
 
 mod app;
@@ -105,15 +105,14 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: td-web [--private] [--script] [--control-socket PATH] [URL]
+const USAGE: &str = "usage: td-web [--private] [--no-script] [--control-socket PATH] [URL]
        td-web --help actions
 
 td's document browser: HTML, text, PNG, JPEG, GIF, WebP and AVIF over http and https,
-fetched through td's fetch service. Script is off by default.
---script enables experimental JavaScript with inline classics and modules
-and same-origin HTTPS sources including static and dynamic imports
-and parser-inserted async scripts.
-With --script, Ctrl+Shift+J toggles JavaScript for the current site and reloads.
+fetched through td's fetch service. JavaScript runs by default in isolated site processes.
+Ctrl+Shift+J toggles JavaScript for the current site and reloads.
+--no-script turns it off for all sites, including in private mode.
+The site toggle cannot override --no-script.
 An address without a scheme is taken as https. --control-socket serves
 td-ui's driven seam on a private socket at PATH, an absolute path in a
 directory of mode 0700. --private starts a private window, which reads
@@ -143,13 +142,13 @@ fn parse(args: Vec<OsString>) -> Option<Command> {
     let mut start = None;
     let mut control = None;
     let mut private = false;
-    let mut script = false;
+    let mut script = true;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         if arg == "--private" && !private {
             private = true;
-        } else if arg == "--script" && !script {
-            script = true;
+        } else if arg == "--no-script" && script {
+            script = false;
         } else if arg == "--control-socket" && control.is_none() {
             control = Some(PathBuf::from(args.next()?));
         } else if start.is_none() && !arg.to_str()?.starts_with('-') {
@@ -218,7 +217,7 @@ mod tests {
                 start,
                 control,
                 private: false,
-                script: false,
+                script: true,
             } => Some((start, control)),
             _ => panic!("not a run: {list:?}"),
         }
@@ -247,12 +246,24 @@ mod tests {
     }
 
     #[test]
-    fn script_is_an_explicit_developer_switch() {
+    fn scripts_default_on_and_can_be_disabled_for_the_run() {
+        for list in [
+            &["--private", "--no-script", "example.org"][..],
+            &["example.org", "--no-script"],
+            &["--no-script"],
+            &["--control-socket", "/run/s", "--no-script", "--private"],
+        ] {
+            assert!(matches!(
+                parse(args(list)),
+                Some(Command::Run { script: false, .. })
+            ));
+        }
         assert!(matches!(
-            parse(args(&["--private", "--script", "example.org"])),
+            parse(args(&["--private"])),
             Some(Command::Run { script: true, .. })
         ));
-        assert!(parse(args(&["--script", "--script"])).is_none());
+        assert!(parse(args(&["--no-script", "--no-script"])).is_none());
+        assert!(parse(args(&["--script"])).is_none());
     }
 
     /// `--private` asks a private window, once, anywhere on the line.
