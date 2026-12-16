@@ -1311,7 +1311,9 @@ process, and walking only the order would run `/etc/shutdown` while it held a
 filesystem open. Those go LAST in the captured walk, so the reverse pass
 reaches them FIRST: nothing still declared can depend on a unit that is no
 longer declared. A `reload` cannot change the walk underneath the teardown
-because `reload` is refused once the transition has begun.
+because `reload` is refused once the transition has begun. The service
+model walks the saved order backwards from the supervisor's cursor and
+asks about liveness only for units still ahead of it.
 
 Reload's other half of that bookkeeping: a removed unit that is NOT running is
 dropped immediately rather than kept as a corpse. Keeping it would leak a

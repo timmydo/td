@@ -221,9 +221,46 @@ pub fn dependency(
     }
 }
 
+/// Visit dependents before their prerequisites. The cursor counts entries
+/// already visited from the end, including any units skipped as down.
+pub fn next_to_stop(
+    order: &[usize],
+    cursor: usize,
+    mut live: impl FnMut(usize) -> bool,
+) -> Option<(usize, usize)> {
+    let remaining = order.get(..order.len().checked_sub(cursor)?)?;
+    remaining
+        .iter()
+        .rev()
+        .copied()
+        .enumerate()
+        .find_map(|(offset, index)| live(index).then_some((index, cursor + offset + 1)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn teardown_walks_the_plan_backwards_without_revisiting_units() {
+        let order = [7, 8, 9];
+        assert_eq!(next_to_stop(&order, 0, |_| true), Some((9, 1)));
+        assert_eq!(next_to_stop(&order, 1, |_| true), Some((8, 2)));
+        assert_eq!(next_to_stop(&order, 2, |_| true), Some((7, 3)));
+        assert_eq!(next_to_stop(&order, 0, |_| false), None);
+        let mut visited = Vec::new();
+        assert_eq!(
+            next_to_stop(&order, 1, |i| {
+                visited.push(i);
+                i != 8
+            }),
+            Some((7, 3))
+        );
+        assert_eq!(visited, [8, 7]);
+        assert_eq!(next_to_stop(&order, order.len(), |_| true), None);
+        assert_eq!(next_to_stop(&order, usize::MAX, |_| true), None);
+        assert_eq!(next_to_stop(&[], 0, |_| true), None);
+    }
 
     #[test]
     fn ordering_strict_edges_and_console_fallback() {

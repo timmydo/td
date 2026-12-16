@@ -471,29 +471,6 @@ fn packed_device(rdev: u64) -> Option<i32> {
     (packed != 0).then_some(packed)
 }
 
-/// The next service a teardown should stop, and the cursor to resume from.
-///
-/// REVERSE plan order, which is the only thing that makes the order mean
-/// anything: a dependent must be down before what it depends on, or the
-/// teardown pulls `netup` out from under an `sshd` that is still serving.
-///
-/// Split out from `advance_shutdown` so the direction is testable without
-/// live processes and a working `kill` — with those in the way, a walk that
-/// went forwards and a walk that went backwards leave the same wreckage.
-fn next_to_stop(order: &[usize], cursor: usize, live: &[bool]) -> Option<(usize, usize)> {
-    let mut cursor = cursor;
-    while cursor < order.len() {
-        let index = order.get(order.len() - 1 - cursor).copied();
-        cursor += 1;
-        if let Some(index) = index {
-            if live.get(index).copied().unwrap_or(false) {
-                return Some((index, cursor));
-            }
-        }
-    }
-    None
-}
-
 /// Record a shutdown in flight, durably enough for a REPLACEMENT to see it.
 ///
 /// Written to a temporary name and renamed, because a torn marker is worse
@@ -2461,7 +2438,6 @@ impl Runtime {
         };
         let power = state.power;
         let mut cursor = state.cursor;
-        let walk = state.walk.clone();
         // Still waiting on the service we asked to stop?
         if let Some((index, deadline)) = state.current {
             let done = self
@@ -2483,9 +2459,11 @@ impl Runtime {
                 state.current = None;
             }
         }
-        // Reverse plan order: a dependent is stopped before what it depends on.
-        let live: Vec<bool> = self.services.iter().map(Service::is_up).collect();
-        while let Some((index, next)) = next_to_stop(&walk, cursor, &live) {
+        while let Some((index, next)) = self.shutdown.as_ref().and_then(|state| {
+            ordering::next_to_stop(&state.walk, cursor, |index| {
+                self.services.get(index).is_some_and(Service::is_up)
+            })
+        }) {
             cursor = next;
             let Some(name) = self.services.get(index).map(|s| s.unit.name.clone()) else {
                 continue;
@@ -6455,53 +6433,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Services are stopped in REVERSE plan order.
-    ///
-    /// That is the only thing that makes the order mean anything: a dependent
-    /// has to be down before the thing it depends on. Stopping in plan order
-    /// would tear out `netup` while `sshd` is still serving on it.
-    ///
-    /// Driven through `next_to_stop` rather than real processes: signalling
-    /// needs `/bin/kill`, and with the signals failing a forwards walk and a
-    /// backwards walk leave exactly the same wreckage, so a state-based test
-    /// would pass either way.
-    #[test]
-    fn the_teardown_walks_the_plan_backwards() {
-        // Plan order is [first, second, third]; service indices need not match.
-        let order = vec![7, 8, 9];
-        let mut live = vec![false; 10];
-        for i in [7, 8, 9] {
-            live[i] = true;
-        }
-        let mut seen = Vec::new();
-        let mut cursor = 0;
-        while let Some((index, next)) = next_to_stop(&order, cursor, &live) {
-            seen.push(index);
-            cursor = next;
-        }
-        assert_eq!(
-            seen,
-            vec![9, 8, 7],
-            "the teardown did not walk the plan backwards"
-        );
-
-        // Units already down are skipped, and the cursor never revisits one.
-        live[8] = false;
-        let mut seen = Vec::new();
-        let mut cursor = 0;
-        while let Some((index, next)) = next_to_stop(&order, cursor, &live) {
-            seen.push(index);
-            cursor = next;
-        }
-        assert_eq!(seen, vec![9, 7], "a unit that was already down was stopped");
-
-        // Nothing live: the teardown is finished, which is what tells the loop
-        // to run /etc/shutdown and hand off.
-        assert_eq!(next_to_stop(&order, 0, &[false; 10]), None);
-        // And an exhausted cursor terminates rather than wrapping.
-        assert_eq!(next_to_stop(&order, order.len(), &live), None);
-    }
-
     /// The greeter is `restart=always` and its exit IS one of the shutdown's steps.
     ///
     /// `/etc/tty-session` ends by exec'ing `td-svc reboot`, so the process the
@@ -7797,7 +7728,7 @@ mod tests {
 
     /// The plan a real table produces is the one the reverse walk consumes.
     ///
-    /// `next_to_stop` is pinned on synthetic indices above; this is the other
+    /// `ordering::next_to_stop` is pinned in the model; this is the other
     /// half — that `order` really does run dependencies-first, so reversing it
     /// really does stop dependents first.
     #[test]
