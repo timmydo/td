@@ -106,13 +106,18 @@ const MODULES: &[(&str, &str)] = &[
     ("xargs", include_str!("../../../td-util/src/xargs.rs")),
 ];
 
-// The files main.rs reaches by `#[path]` (td-alloc's, td-inflate's and the
+// The files main.rs reaches by `#[path]` (td-util-model's, td-alloc's, td-inflate's and the
 // engine's): its CRC, inflater, gzip file read and SHA-256, the ones source
 // preparation trusts, the tar reader and writer, and td-alloc. Staged at the
 // checkout's own layout so the relative path resolves.
 // Each with its staged path spelled out: builder/src/affected.rs reads this
 // text for the destination of every `#[path]` include it routes here.
 const ENGINE: &[(&str, &str, &str)] = &[
+    (
+        "model_memory",
+        "{src}/td-util-model/src/model_memory.rs",
+        include_str!("../../../td-util-model/src/model_memory.rs"),
+    ),
     (
         "tar_extract",
         "{src}/engine/src/tar_extract.rs",
@@ -581,7 +586,9 @@ mod tests {
             }
         }
         for (name, path, source) in ENGINE {
-            let tree = if *name == "gzip" {
+            let tree = if name.starts_with("model_") {
+                "td-util-model"
+            } else if *name == "gzip" {
                 "td-inflate"
             } else {
                 "engine"

@@ -480,6 +480,7 @@ const TARGET_STATIC_RECIPES: &[(&str, &str)] = &[
     ("td-txt-model/src", "recipes/src/recipes/td-txt.rs"),
     ("td-regex/src", "recipes/src/recipes/td-txt.rs"),
     ("td-std/src", "recipes/src/recipes/td-txt.rs"),
+    ("td-util-model/src", "recipes/src/recipes/td-util.rs"),
     ("td-util/src", "recipes/src/recipes/td-util.rs"),
     ("td-primitives/src", "recipes/src/recipes/td-util.rs"),
     ("td-civil-std/src", "recipes/src/recipes/td-util.rs"),
@@ -1444,7 +1445,7 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
     // system-x86-64, serving the /bin diagnostics farm. Its RECIPE files under
     // recipes/src/recipes/ are routed by the recipes arm above, not here.
     if pattern_matches(
-        "td-util/*|td-util/src/*|td-util/Cargo.toml|td-util/Cargo.lock",
+        "td-util/*|td-util/src/*|td-util-model/*|td-util-model/src/*|td-util/Cargo.toml|td-util/Cargo.lock",
         p,
     ) {
         sel.add_preflight("cargo-test");
@@ -3171,6 +3172,8 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     assert_target!("td-txt/spec/grep-cli.test.txt", "check");
     assert_target!("td-txt/spec/gnu-sed/appquit.sed", "check");
     assert_target!("td-txt/spec/gnu-grep/bre.tests", "recipe-checks");
+    assert_target!("td-util-model/src/model_memory.rs", "check");
+    assert_target!("td-util-model/src/model_memory.rs", "recipe-checks");
     assert_target!("td-util/src/main.rs", "check");
     assert_target!("td-util/src/main.rs", "recipe-checks");
     assert_target!("td-util/src/ps.rs", "check");
@@ -8210,6 +8213,7 @@ mod tests {
         );
         assert_eq!(readers_of("td-sh-syntax"), ["td-sh"]);
         assert_eq!(readers_of("td-txt-model"), ["td-txt"]);
+        assert_eq!(readers_of("td-util-model"), ["td-util"]);
         assert!(readers_of("td-sh").is_empty(), "{readers:?}");
         for (read, its_readers) in &readers {
             assert!(!its_readers.contains(read), "{read} reads itself");

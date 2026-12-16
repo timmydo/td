@@ -71,18 +71,19 @@ The checksum applets link td-primitives as a library. Its public
 digest interface keeps SHA-256's CPU dispatch within the existing
 `unsafe/td-primitives.md` boundary. SHA-512 uses portable Rust.
 
-Six modules come from sibling sources. `main.rs` reaches td-alloc, the
+`main.rs` reaches the td-util-model applet algorithms, td-alloc, the
 engine's CRC, tar extractor, tar writer and bounded gzip file
 read, and td-inflate's decoder by
+`#[path = "../../td-util-model/src/model_memory.rs"]`,
 `#[path = "../../td-alloc/src/lib.rs"]`,
 `#[path = "../../engine/src/crc32.rs"]`,
 `#[path = "../../engine/src/tar_extract.rs"]`,
 `#[path = "../../engine/src/tar_write.rs"]`,
 `#[path = "../../engine/src/gzip_file.rs"]` and
-`#[path = "../../td-inflate/src/gzip.rs"]`. Those six attributes are the
+`#[path = "../../td-inflate/src/gzip.rs"]`. These attributes are the
 only decoupling constructs the confinement scan admits, each pinned
 verbatim and removed exactly once before the scan refuses the rest,
-and the engine files themselves are scanned: no `unsafe` and no
+and the sibling files themselves are scanned for `unsafe` and any
 decoupling construct of their own.
 
 The flock applet uses the same instruction for x86-64 flock (73) and

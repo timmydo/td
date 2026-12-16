@@ -4061,8 +4061,7 @@ td-util/src/find.rs	allocating-conversion	8
 td-util/src/find.rs	allocation-macro	14
 td-util/src/find.rs	heap-owner	7
 td-util/src/find.rs	unchecked-growth-or-clone	7
-td-util/src/free.rs	allocation-macro	11
-td-util/src/free.rs	unchecked-growth-or-clone	2
+td-util/src/free.rs	allocation-macro	2
 td-util/src/gen_init_cpio.rs	allocating-conversion	3
 td-util/src/gen_init_cpio.rs	allocation-macro	25
 td-util/src/gen_init_cpio.rs	unchecked-growth-or-clone	2

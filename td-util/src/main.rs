@@ -88,6 +88,8 @@ mod gzip;
 mod gzip_file;
 mod hwcheck;
 mod less;
+#[path = "../../td-util-model/src/model_memory.rs"]
+mod model_memory;
 mod od;
 mod printf;
 mod procfs;
@@ -400,9 +402,13 @@ mod confinement {
     /// the three call sites below are pinned whole and all three live there.
     const REFUSED: &[&str] = &["TCSETSW", "TCSETSF", "TIOCSWINSZ", "TIOCSTI", "TIOCSCTTY"];
 
-    /// The engine files this crate compiles by `#[path]`, and the squeezed
+    /// The sibling files this crate compiles by `#[path]`, and the squeezed
     /// attribute that reaches each. Nothing else may leave `src/`.
     const ENGINE: &[(&str, &str)] = &[
+        (
+            "model_memory.rs",
+            concat!("#[", "path=\"../../td-util-model/src/model_memory.rs\"]"),
+        ),
         (
             "allocation.rs",
             concat!("#[", "path=\"../../td-alloc/src/lib.rs\"]"),
@@ -453,7 +459,7 @@ mod confinement {
         }
     }
 
-    /// The engine files are compiled under this crate's `deny`, so an `allow`
+    /// The sibling files are compiled under this crate's `deny`, so an `allow`
     /// or an `unsafe` token in one would escape the `src/` scans: refuse both.
     #[test]
     fn the_engine_includes_are_pinned_and_hold_no_unsafe() {
@@ -463,6 +469,7 @@ mod confinement {
             let (tree, source_file) = match *file {
                 "allocation.rs" => ("td-alloc", "lib.rs"),
                 "gzip.rs" => ("td-inflate", *file),
+                name if name.starts_with("model_") => ("td-util-model", *file),
                 _ => ("engine", *file),
             };
             let path = Path::new(env!("CARGO_MANIFEST_DIR"))
