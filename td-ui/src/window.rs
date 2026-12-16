@@ -28,7 +28,7 @@ use crate::wire::Message;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
-use td_widgets::clipboard::{Access, Device, StartError, Transfers};
+use td_widgets::clipboard::{Access, Device, Transfers};
 use td_widgets::session::{Destination, Host, Reader, Session, Themes};
 use td_widgets::window::{Presenter, Submission, Turn, View};
 
@@ -64,24 +64,21 @@ impl Device for Client<Object> {
     fn publish(&mut self, serial: u32) -> Result<()> {
         self.offer_selection(serial).map(drop)
     }
-    fn request_text(
-        &mut self,
-        storage: &dyn td_alloc::Reservations,
-        now: u64,
-    ) -> std::result::Result<Incoming, StartError<PasteError>> {
-        let (incoming, peer) = Incoming::open_text(storage, now, crate::clipboard::MAX_BYTES)
-            .map_err(StartError::Endpoint)?;
-        self.receive(&peer).map_err(StartError::Transport)?;
-        Ok(incoming)
+    type Peer = std::fs::File;
+    fn begin_error(error: td_widgets::transfer::BeginError) -> PasteError {
+        error.into()
     }
-    fn request_image(
+    fn open(
         &mut self,
-        storage: &dyn td_alloc::Reservations,
-        now: u64,
-    ) -> std::result::Result<(Incoming, String), StartError<PasteError>> {
-        let (incoming, peer) = Incoming::open_image(storage, now).map_err(StartError::Endpoint)?;
-        let mime = self.receive_image(&peer).map_err(StartError::Transport)?;
-        Ok((incoming, mime))
+        receiver: td_widgets::transfer::Receiver,
+    ) -> std::result::Result<(Incoming, Self::Peer), PasteError> {
+        Incoming::with_receiver(receiver)
+    }
+    fn receive_text(&mut self, peer: &Self::Peer) -> Result<()> {
+        self.receive(peer)
+    }
+    fn receive_image(&mut self, peer: &Self::Peer) -> Result<String> {
+        Client::receive_image(self, peer)
     }
 }
 

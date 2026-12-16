@@ -3066,7 +3066,9 @@ initial title even when empty.
 The no_std `td-widgets::clipboard` module owns the text payload, its
 size bound, the clipboard trait, refusals and both the headless and
 window adapters. `WindowClipboard` borrows the transfers and the device
-for one callback. The host device opens endpoints and issues requests.
+for one callback. It admits the receiver before opening the pair and
+retains the reader only after a successful request. The host device
+opens endpoints and issues requests with the borrowed peer.
 The editor and rich text model use that same bound. The toolkit
 reexports these through `clipboard` and `window`. The window implements
 the transfer over its display connection, reached through the

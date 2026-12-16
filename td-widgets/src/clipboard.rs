@@ -1,6 +1,6 @@
 //! Clipboard requests independent of the display transport.
 pub use crate::clipboard_text::{OwnedText, TextError, MAX_BYTES};
-use crate::transfer::Source;
+use crate::transfer::{BeginError, Receiver, Source};
 use td_std::{string::String, sync::Arc, vec::Vec};
 
 /// Why the clipboard refused a copy or a paste; `Display` says it for a
@@ -621,16 +621,24 @@ pub trait Device {
     fn has_text(&self) -> bool;
     fn has_image(&self) -> bool;
     fn publish(&mut self, serial: u32) -> Result<(), String>;
-    fn request_text(
-        &mut self,
-        storage: &dyn td_alloc::Reservations,
-        now: u64,
-    ) -> Result<Self::Incoming, StartError<Self::Error>>;
-    fn request_image(
-        &mut self,
-        storage: &dyn td_alloc::Reservations,
-        now: u64,
-    ) -> Result<(Self::Incoming, String), StartError<Self::Error>>;
+    type Peer;
+    fn open(&mut self, receiver: Receiver) -> Result<(Self::Incoming, Self::Peer), Self::Error>;
+    fn begin_error(error: BeginError) -> Self::Error;
+    fn receive_text(&mut self, peer: &Self::Peer) -> Result<(), String>;
+    fn receive_image(&mut self, peer: &Self::Peer) -> Result<String, String>;
+}
+
+/// Only pass a peer to the transport after the receiver has admitted
+/// scratch and a deadline. Retain the reader only on successful send.
+fn receive<D: Device, M>(
+    device: &mut D,
+    receiver: Result<Receiver, BeginError>,
+    request: impl FnOnce(&mut D, &D::Peer) -> Result<M, String>,
+) -> Result<(D::Incoming, M), StartError<D::Error>> {
+    let receiver = receiver.map_err(|error| StartError::Endpoint(D::begin_error(error)))?;
+    let (incoming, peer) = device.open(receiver).map_err(StartError::Endpoint)?;
+    let metadata = request(device, &peer).map_err(StartError::Transport)?;
+    Ok((incoming, metadata))
 }
 
 /// The press serial and any deferred failure live for one callback.
@@ -693,12 +701,21 @@ impl<D: Device> Clipboard for WindowClipboard<'_, D> {
     }
     fn paste(&mut self) -> Result<(), Refusal> {
         self.callback.text(self.device.has_text(), || {
-            self.device.request_text(self.storage, self.now)
+            receive(
+                self.device,
+                Receiver::text_in(self.storage, self.now, MAX_BYTES),
+                D::receive_text,
+            )
+            .map(|(reader, ())| reader)
         })
     }
     fn paste_image(&mut self) -> Result<(), Refusal> {
         self.callback.image(self.device.has_image(), || {
-            self.device.request_image(self.storage, self.now)
+            receive(
+                self.device,
+                Receiver::image_in(self.storage, self.now),
+                D::receive_image,
+            )
         })
     }
 }
@@ -736,7 +753,8 @@ mod tests {
 
     #[derive(Default)]
     struct Selection {
-        opened: Vec<u64>,
+        opened: usize,
+        requests: usize,
         published: Vec<u32>,
     }
     impl Device for Selection {
@@ -759,22 +777,56 @@ mod tests {
             self.published.push(serial);
             Ok(())
         }
-        fn request_text(
-            &mut self,
-            _: &dyn td_alloc::Reservations,
-            now: u64,
-        ) -> Result<u64, StartError<Self::Error>> {
-            self.opened.push(now);
-            Err(StartError::Endpoint("unavailable"))
+        type Peer = ();
+        fn begin_error(_: BeginError) -> Self::Error {
+            "storage"
         }
-        fn request_image(
-            &mut self,
-            _: &dyn td_alloc::Reservations,
-            now: u64,
-        ) -> Result<(u64, String), StartError<Self::Error>> {
-            self.opened.push(now);
-            Ok((now, "image/png".into()))
+        fn open(&mut self, receiver: Receiver) -> Result<(u64, ()), Self::Error> {
+            self.opened += 1;
+            if self.opened == 2 {
+                return Err("unavailable");
+            }
+            assert!(!receiver.expired(5030));
+            assert!(receiver.expired(5031));
+            Ok((31, ()))
         }
+        fn receive_text(&mut self, _: &()) -> Result<(), String> {
+            self.requests += 1;
+            Ok(())
+        }
+        fn receive_image(&mut self, _: &()) -> Result<String, String> {
+            self.requests += 1;
+            Ok("image/png".into())
+        }
+    }
+
+    #[test]
+    fn endpoint_admission_precedes_open_and_transport() {
+        for allowance in [Some(0), Some(1), None] {
+            let policy = allowance
+                .map(td_alloc::Alloc::new)
+                .unwrap_or(td_alloc::Alloc::UNLIMITED);
+            let mut device = Selection::default();
+            let result = receive(
+                &mut device,
+                Receiver::text_in(&policy, 31, MAX_BYTES),
+                Selection::receive_text,
+            );
+            if allowance == Some(0) {
+                assert!(matches!(result, Err(StartError::Endpoint("storage"))));
+                assert_eq!((device.opened, device.requests), (0, 0));
+            } else {
+                assert!(result.is_ok());
+                assert_eq!((device.opened, device.requests), (1, 1));
+            }
+        }
+        let mut device = Selection::default();
+        let storage = td_alloc::Alloc::UNLIMITED;
+        let result = receive(&mut device, Receiver::image_in(&storage, 31), |_, _| {
+            Err::<(), _>("lost".into())
+        });
+        assert!(matches!(result,Err(StartError::Transport(s)) if s=="lost"));
+        assert_eq!(device.opened, 1);
     }
 
     #[test]
@@ -794,7 +846,7 @@ mod tests {
         assert_eq!(clipboard.copy("another".into()), Err(Refusal::NoSerial));
         assert_eq!(clipboard.paste(), Err(Refusal::NoEndpoint));
         clipboard.finish(|why| notices.push(String::from(why)))?;
-        assert_eq!(device.opened, [31, 49]);
+        assert_eq!((device.opened, device.requests), (2, 1));
         assert_eq!(device.published, [17]);
         assert_eq!(
             notices,

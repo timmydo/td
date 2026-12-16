@@ -388,8 +388,9 @@ impl<H: Handler, C: Host> TurnTarget for Session<'_, H, C> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::clipboard::{Access, StartError};
+    use crate::clipboard::Access;
     use crate::raster::{Raster, Surface};
+    use crate::transfer::{BeginError, Receiver};
 
     #[derive(Default)]
     struct Display {
@@ -425,19 +426,18 @@ mod tests {
             self.serials.push(serial);
             Ok(())
         }
-        fn request_text(
-            &mut self,
-            _: &dyn td_alloc::Reservations,
-            _: u64,
-        ) -> core::result::Result<Vec<u8>, StartError<Self::Error>> {
-            Ok(b"text".to_vec())
+        type Peer = ();
+        fn begin_error(_: BeginError) -> Self::Error {
+            "storage"
         }
-        fn request_image(
-            &mut self,
-            _: &dyn td_alloc::Reservations,
-            _: u64,
-        ) -> core::result::Result<(Vec<u8>, String), StartError<Self::Error>> {
-            Err(StartError::Endpoint("disabled"))
+        fn open(&mut self, _: Receiver) -> core::result::Result<(Vec<u8>, ()), Self::Error> {
+            Ok((b"text".to_vec(), ()))
+        }
+        fn receive_text(&mut self, _: &()) -> Result<()> {
+            Ok(())
+        }
+        fn receive_image(&mut self, _: &()) -> Result<String> {
+            Err("disabled".into())
         }
     }
     impl Control for Display {

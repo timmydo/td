@@ -199,6 +199,14 @@ impl From<&'static str> for PasteError {
     }
 }
 
+impl From<BeginError> for PasteError {
+    fn from(error: BeginError) -> Self {
+        match error {
+            BeginError::Clock => PasteError::Reason("clipboard clock exhausted"),
+            BeginError::Storage => PasteError::Io(io::ErrorKind::OutOfMemory.into()),
+        }
+    }
+}
 impl From<io::Error> for PasteError {
     fn from(error: io::Error) -> Self {
         Self::Io(error)
@@ -267,10 +275,10 @@ impl Incoming {
     }
 
     fn open(receiver: Result<Receiver, BeginError>) -> Result<(Self, File), PasteError> {
-        let receiver = receiver.map_err(|error| match error {
-            BeginError::Clock => PasteError::Reason("clipboard clock exhausted"),
-            BeginError::Storage => PasteError::Io(io::ErrorKind::OutOfMemory.into()),
-        })?;
+        let receiver = receiver.map_err(PasteError::from)?;
+        Self::with_receiver(receiver)
+    }
+    pub(crate) fn with_receiver(receiver: Receiver) -> Result<(Self, File), PasteError> {
         let (stream, peer) = UnixStream::pair()?;
         stream.set_nonblocking(true)?;
         Ok((Self { stream, receiver }, File::from(OwnedFd::from(peer))))
