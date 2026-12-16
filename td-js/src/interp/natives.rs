@@ -175,6 +175,8 @@ natives! {
     Uint32ArrayCtor = "Uint32Array", 3, true;
     Float16ArrayCtor = "Float16Array", 3, true;
     Float32ArrayCtor = "Float32Array", 3, true;
+    BigInt64ArrayCtor = "BigInt64Array", 3, true;
+    BigUint64ArrayCtor = "BigUint64Array", 3, true;
     Float64ArrayCtor = "Float64Array", 3, true;
     Uint8ClampedArrayCtor = "Uint8ClampedArray", 3, true;
     TypedFrom = "from", 1, false;
@@ -247,6 +249,10 @@ natives! {
     ViewSetFloat16 = "setFloat16", 2, false;
     ViewGetFloat32 = "getFloat32", 1, false;
     ViewSetFloat32 = "setFloat32", 2, false;
+    ViewGetBigInt64 = "getBigInt64", 1, false;
+    ViewSetBigInt64 = "setBigInt64", 2, false;
+    ViewGetBigUint64 = "getBigUint64", 1, false;
+    ViewSetBigUint64 = "setBigUint64", 2, false;
     ViewGetFloat64 = "getFloat64", 1, false;
     ViewSetFloat64 = "setFloat64", 2, false;
     MapCtor = "Map", 0, true;
@@ -574,6 +580,8 @@ impl Engine {
             | N::Uint32ArrayCtor
             | N::Float16ArrayCtor
             | N::Float32ArrayCtor
+            | N::BigInt64ArrayCtor
+            | N::BigUint64ArrayCtor
             | N::Float64ArrayCtor
             | N::Uint8ClampedArrayCtor
             | N::TypedFrom
@@ -646,6 +654,10 @@ impl Engine {
             | N::ViewSetFloat16
             | N::ViewGetFloat32
             | N::ViewSetFloat32
+            | N::ViewGetBigInt64
+            | N::ViewSetBigInt64
+            | N::ViewGetBigUint64
+            | N::ViewSetBigUint64
             | N::ViewGetFloat64
             | N::ViewSetFloat64 => self.binary_builtin(host, n, &a),
             N::RegExpCtor

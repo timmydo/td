@@ -785,6 +785,9 @@ impl Engine {
                 return Ok(e.number_of(h, v)? < 0.0);
             }
             if typed {
+                if x.bigint().is_some() {
+                    return Ok(e.compare_big(h, x, y)?.ok_or_else(fault)?.is_lt());
+                }
                 let a = x.as_number().ok_or_else(fault)?;
                 let b = y.as_number().ok_or_else(fault)?;
                 return Ok(!a.is_nan()

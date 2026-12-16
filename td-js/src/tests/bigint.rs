@@ -113,3 +113,22 @@ fn big_boundaries() {
         ("let x=String.fromCharCode(1,256);let o={[x]:true};let m=new Map([[1n,7],[x,8]]);print(o[x],typeof x,x===1n,m.size,m.get(1n),m.get(x));print(Reflect.construct(Object,[],BigInt) instanceof BigInt)","true string false 2 7 8\ntrue\n"),
     ]);
 }
+
+#[test]
+fn big_binary_views() {
+    cases(&[
+        ("let b=new ArrayBuffer(24),d=new DataView(b),a=new BigInt64Array(b),u=new BigUint64Array(b);d.setBigInt64(0,-2n,true);d.setBigUint64(9,'0x0102030405060708');print(a[0],u[0],d.getBigInt64(0,true),d.getBigUint64(9,true).toString(16),d.getUint8(9));u[1]=-1n;u[2]=(1n<<80n)+9n;print(a[1],a[2],a.BYTES_PER_ELEMENT)","-2 18446744073709551614 -2 807060504030201 1\n-1 9 8\n"),
+        ("let b=new ArrayBuffer(8,{maxByteLength:24});let a=new BigInt64Array(b),u=new BigUint64Array(b);a[0]=true;a[1]={valueOf(){b.resize(16);return -1n}};print(u.length,u[1],a.join());b.resize(7);print(a.length,u[0]);b.resize(24);print(a.join());for(let f of [()=>a[7]=2,()=>a.fill(1),()=>new DataView(b).setBigInt64(24,2),()=>a.set(new Uint8Array(0)),()=>new Uint8Array(a),()=>new BigInt64Array([undefined])])try{f()}catch(e){print(e.name)}","2 18446744073709551615 1,-1\n0 undefined\n1,0,0\nTypeError\nTypeError\nTypeError\nTypeError\nTypeError\nTypeError\n"),
+    ]);
+}
+
+#[test]
+fn big_typed_operations() {
+    cases(&[
+        ("let b=new ArrayBuffer(16,{maxByteLength:16}),a=new BigInt64Array(b);try{a.with(0,{valueOf(){b.resize(8);return 1n}})}catch(e){print(e.name)}print(0 in a,1 in a,Reflect.defineProperty(a,'0',{value:3n}),a[0])","TypeError\ntrue false true 3\n"),
+        ("class A extends BigInt64Array{static get [Symbol.species](){return BigUint64Array}}let s=A.of(-1n,3n).slice(); print(s instanceof BigUint64Array,s)","true 18446744073709551615,3\n"),
+        ("let a=BigInt64Array.of(-(1n<<63n),123456789n);let b=a.filter((x,i)=>{a[i]=0n;return true});print(a,b,BigUint64Array.of(-1n)[0]);let c=new BigInt64Array(b.buffer.transferToImmutable());print(Reflect.defineProperty(c, '0', {value:-(1n<<63n)}),Reflect.set(c,0,1n),c.at(-1))","0,0 -9223372036854775808,123456789 18446744073709551615\ntrue false 123456789\n"),
+        ("let a=BigInt64Array.of(9007199254740993n,-8n,-10n,9007199254740992n);print(a.toSorted(),a.map(x=>x*2n).filter(x=>x<0n),a.with(0,'7').at(0));print(a.reduce((x,y)=>x+y),Object.getOwnPropertyDescriptor(a,'0').value,[...a.entries()][2],a.includes(-8n),a.includes(-8));print(new BigUint64Array(a).slice(1,3));a.set(new BigUint64Array(a.buffer,0,3),1);print(a)","-10,-8,9007199254740992,9007199254740993 -16,-20 7\n18014398509481967 9007199254740993 2,-10 true false\n18446744073709551608,18446744073709551606\n9007199254740993,9007199254740993,-8,-10\n"),
+        ("class A extends BigInt64Array {static get [Symbol.species](){return Uint8Array}}let a=new A(0);for(let f of [()=>a.map(x=>x),()=>a.filter(x=>true),()=>a.slice(),()=>a.subarray()])try{f()}catch(e){print(e.name)}print(a.toReversed().constructor.name,BigUint64Array.from([1,2],BigInt))","TypeError\nTypeError\nTypeError\nTypeError\nBigInt64Array 1,2\n"),
+    ]);
+}

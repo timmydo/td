@@ -397,6 +397,10 @@ impl Engine {
             N::ViewSetFloat16 => (Element::Float16, true),
             N::ViewGetFloat32 => (Element::Float32, false),
             N::ViewSetFloat32 => (Element::Float32, true),
+            N::ViewGetBigInt64 => (Element::BigInt64, false),
+            N::ViewSetBigInt64 => (Element::BigInt64, true),
+            N::ViewGetBigUint64 => (Element::BigUint64, false),
+            N::ViewSetBigUint64 => (Element::BigUint64, true),
             N::ViewGetFloat64 => (Element::Float64, false),
             N::ViewSetFloat64 => (Element::Float64, true),
             _ => return Err(fault()),
@@ -406,7 +410,7 @@ impl Engine {
         }
         let at = self.buffer_index(h, self.arg(a, 0)?)?;
         let value = if write {
-            Some(self.number_of(h, self.arg(a, 1)?)?)
+            Some(self.element_value(h, kind, self.arg(a, 1)?)?)
         } else {
             None
         };
@@ -416,10 +420,10 @@ impl Engine {
         }
         let pos = v.offset.checked_add(at).ok_or_else(fault)?;
         if let Some(x) = value {
-            self.write_number(v.buffer, pos, kind, little, x)?;
+            self.write_element(v.buffer, pos, kind, little, x)?;
             Ok(Value::UNDEFINED)
         } else {
-            self.read_number(v.buffer, pos, kind, little)
+            self.read_element(v.buffer, pos, kind, little)
         }
     }
 
@@ -428,8 +432,16 @@ impl Engine {
             .ok_or_else(|| self.type_error("View is out of bounds"))
     }
 
-    pub(crate) fn read_number(
-        &self,
+    pub(crate) fn element_value(&mut self, h: &mut dyn Host, kind: Element, v: Value) -> X<Value> {
+        if kind.is_big() {
+            self.big_of(h, v, false)
+        } else {
+            Ok(Value::number(self.number_of(h, v)?))
+        }
+    }
+
+    pub(crate) fn read_element(
+        &mut self,
         b: ObjRef,
         pos: usize,
         kind: Element,
@@ -460,29 +472,37 @@ impl Engine {
             Element::Float16 => half_number(bits as u16),
             Element::Float32 => f64::from(f32::from_bits(bits as u32)),
             Element::Float64 => f64::from_bits(bits),
+            Element::BigInt64 | Element::BigUint64 => {
+                return self.big_from_bits(bits, kind == Element::BigInt64)
+            }
         }))
     }
 
-    pub(crate) fn write_number(
+    pub(crate) fn write_element(
         &mut self,
         b: ObjRef,
         pos: usize,
         kind: Element,
         little: bool,
-        x: f64,
+        v: Value,
     ) -> X<()> {
         let width = kind.width();
-        let bits = match kind {
-            Element::Uint8Clamped => {
-                let x = x.clamp(0.0, 255.0);
-                let n = x as u8;
-                let frac = x - f64::from(n);
-                u64::from(n) + u64::from(frac > 0.5 || (frac == 0.5 && n & 1 != 0))
+        let bits = if kind.is_big() {
+            self.big_bits(v)?
+        } else {
+            let x = v.as_number().ok_or_else(fault)?;
+            match kind {
+                Element::Uint8Clamped => {
+                    let x = x.clamp(0.0, 255.0);
+                    let n = x as u8;
+                    let frac = x - f64::from(n);
+                    u64::from(n) + u64::from(frac > 0.5 || (frac == 0.5 && n & 1 != 0))
+                }
+                Element::Float16 => u64::from(half_bits(x)),
+                Element::Float32 => u64::from((x as f32).to_bits()),
+                Element::Float64 => x.to_bits(),
+                _ => u64::from(to_uint32(x)),
             }
-            Element::Float16 => u64::from(half_bits(x)),
-            Element::Float32 => u64::from((x as f32).to_bits()),
-            Element::Float64 => x.to_bits(),
-            _ => u64::from(to_uint32(x)),
         };
         let mut bytes = bits.to_le_bytes();
         let src = bytes.get_mut(..width).ok_or_else(fault)?;

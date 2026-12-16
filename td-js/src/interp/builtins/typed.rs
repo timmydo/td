@@ -83,11 +83,12 @@ impl Engine {
                 let (index, value) = if replace {
                     let r = self.integer_of(h, x)?;
                     let at = if r < 0.0 { len as f64 + r } else { r };
-                    let number = self.number_of(h, y)?;
+                    let item = self.element_value(h, t.element, y)?;
+                    self.tpush(item)?;
                     if !(0.0..t.length(&self.heap)?.unwrap_or(0) as f64).contains(&at) {
                         return Err(self.buffer_range());
                     }
-                    (at as usize, Value::number(number))
+                    (at as usize, item)
                 } else {
                     (usize::MAX, Value::UNDEFINED)
                 };
@@ -185,6 +186,7 @@ impl Engine {
             Class::TypedArray(t) => {
                 let src = *t;
                 let size = self.typed_length(src)?;
+                self.match_content(src.element, element)?;
                 let out = self.typed_alloc(h, element, proto, size)?;
                 let dest = self.typed(out)?.ok_or_else(fault)?;
                 self.copy_typed(h, src, dest, 0, size)?;
@@ -235,6 +237,13 @@ impl Engine {
         Ok((out, t))
     }
 
+    fn match_content(&mut self, a: Element, b: Element) -> X<()> {
+        if a.is_big() != b.is_big() {
+            return Err(self.type_error("Incompatible typed array content types"));
+        }
+        Ok(())
+    }
+
     fn typed_species(
         &mut self,
         h: &mut dyn Host,
@@ -243,7 +252,9 @@ impl Engine {
         len: usize,
     ) -> X<(Value, Typed)> {
         let c = self.species_constructor(h, o, type_info(t.element)?.0)?;
-        self.typed_result(h, c, len)
+        let (out, dest) = self.typed_result(h, c, len)?;
+        self.match_content(t.element, dest.element)?;
+        Ok((out, dest))
     }
 
     // Iterable input is exhausted before construction or conversion.
@@ -334,7 +345,8 @@ impl Engine {
         offset: usize,
         len: usize,
     ) -> X<()> {
-        if src.element == dest.element {
+        self.match_content(src.element, dest.element)?;
+        if src.element == dest.element || src.element.is_big() {
             return self.copy_bytes(
                 h,
                 src.view.buffer,
@@ -350,7 +362,8 @@ impl Engine {
         if snapshot {
             for i in 0..len {
                 self.charge(h, 1)?;
-                self.tpush(self.typed_get(src, i)?.ok_or_else(fault)?)?;
+                let value = self.typed_get(src, i)?.ok_or_else(fault)?;
+                self.tpush(value)?;
             }
         }
         for i in 0..len {
@@ -396,6 +409,7 @@ impl Engine {
             return Err(self.type_error("Expected typed array result"));
         };
         self.typed_length(dest)?;
+        self.match_content(t.element, dest.element)?;
         Ok(out)
     }
 
@@ -415,7 +429,7 @@ impl Engine {
         let (out, dest) = self.typed_species(h, a.this, t, count)?;
         if count > 0 {
             let n = count.min(self.typed_length(t)?.saturating_sub(start));
-            if dest.element == t.element {
+            if dest.element == t.element || t.element.is_big() {
                 // A species constructor can return an overlapping view.
                 // Slice copies forwards, even across the overlap.
                 let size = n * t.element.width();
@@ -445,7 +459,8 @@ impl Engine {
             } else {
                 for i in 0..n {
                     self.charge(h, 1)?;
-                    self.typed_set(h, dest, i, self.typed_get(t, start + i)?.ok_or_else(fault)?)?;
+                    let value = self.typed_get(t, start + i)?.ok_or_else(fault)?;
+                    self.typed_set(h, dest, i, value)?;
                 }
             }
         }
@@ -474,15 +489,16 @@ impl Engine {
         for i in 0..len {
             self.charge(h, 1)?;
             let v = self.typed_get(t, i)?.unwrap_or(Value::UNDEFINED);
+            // A BigInt read allocates a value independent of the backing bytes.
+            let mark = self.tpush(v)?;
             let result = self.call(h, f, this, &[v, num(i), a.this])?;
             if let Some((_, dest)) = map {
-                self.rooted(|e| {
-                    e.tpush(result)?;
-                    e.typed_set(h, dest, i, result)
-                })?;
+                self.tpush(result)?;
+                self.typed_set(h, dest, i, result)?;
             } else if self.truthy(result)? {
-                self.tpush(v)?;
+                continue;
             }
+            self.trunc(mark);
         }
         if let Some((out, _)) = map {
             return Ok(out);
@@ -507,7 +523,8 @@ impl Engine {
         let x = self.arg(a, 0)?;
         let mut value = Value::UNDEFINED;
         let to = if fill {
-            value = Value::number(self.number_of(h, x)?);
+            value = self.element_value(h, t.element, x)?;
+            self.tpush(value)?;
             0
         } else {
             self.typed_relative(h, x, len)?

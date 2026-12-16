@@ -1016,8 +1016,8 @@ As built:
   resolving an unfinished `next` or `throw` value closes the source
   while preserving the rejection. A missing `throw` closes the source
   and rejects with TypeError if closing succeeds.
-- **Typed arrays** (§10.4.5, §23.2). The ten Number element kinds,
-  including the pinned suite's Float16Array, share the abstract
+- **Typed arrays** (§10.4.5, §23.2). The ten Number element kinds
+  (including Float16Array), BigInt64Array and BigUint64Array share the abstract
   TypedArray constructor and prototype. Their views use little-endian
   elements. Length-tracking views ignore an incomplete trailing element.
   Canonical numeric strings stop lookup even for an invalid index.
@@ -1032,15 +1032,18 @@ As built:
   `set` preserves the original elements across overlapping views.
   `slice` copies forwards even when the species result overlaps.
   Sorting is stable, with negative zero before positive zero and NaNs
-  last by default. BigInt element kinds remain to come.
+  last by default. BigInt elements compare exactly. Constructors,
+  `set` and species creation check the Number or BigInt content type
+  even for empty views. BigInt reads create primitive values whose
+  storage is independent of the backing bytes.
 - **ArrayBuffer and DataView** (§25). Fixed and resizable buffers
   support `isView`, slicing with species construction, resizing and
-  transfer. DataView reads and writes the Number element types in
+  transfer. DataView reads and writes Number and BigInt elements in
   either byte order at unaligned offsets. The pinned suite's extensions
   include immutable buffers, the detached getter, half precision
   (also `Math.f16round`) and zero byte offset and length for an
   out-of-bounds view. Element access on such a view throws TypeError.
-  BigInt accessors remain to come.
+  BigInt writes retain the low 64 bits in two's complement.
 - **Map and Set** (§24.1–2). Their constructors cache the receiver's
   adder before obtaining the iterator and close on entry or adder
   errors. Both provide size, insertion, membership, deletion, clearing,

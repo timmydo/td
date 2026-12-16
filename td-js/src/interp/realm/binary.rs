@@ -46,6 +46,10 @@ impl Engine {
             (view, "setFloat16", N::ViewSetFloat16),
             (view, "getFloat32", N::ViewGetFloat32),
             (view, "setFloat32", N::ViewSetFloat32),
+            (view, "getBigInt64", N::ViewGetBigInt64),
+            (view, "setBigInt64", N::ViewSetBigInt64),
+            (view, "getBigUint64", N::ViewGetBigUint64),
+            (view, "setBigUint64", N::ViewSetBigUint64),
             (view, "getFloat64", N::ViewGetFloat64),
             (view, "setFloat64", N::ViewSetFloat64),
         ] {

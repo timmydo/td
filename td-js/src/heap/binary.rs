@@ -74,15 +74,20 @@ pub(crate) enum Element {
     Float16,
     Float32,
     Float64,
+    BigInt64,
+    BigUint64,
 }
 
 impl Element {
+    pub(crate) fn is_big(self) -> bool {
+        matches!(self, Self::BigInt64 | Self::BigUint64)
+    }
     pub(crate) fn width(self) -> usize {
         match self {
             Self::Int8 | Self::Uint8 | Self::Uint8Clamped => 1,
             Self::Int16 | Self::Uint16 | Self::Float16 => 2,
             Self::Int32 | Self::Uint32 | Self::Float32 => 4,
-            Self::Float64 => 8,
+            Self::Float64 | Self::BigInt64 | Self::BigUint64 => 8,
         }
     }
 }

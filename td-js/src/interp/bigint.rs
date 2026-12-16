@@ -81,12 +81,36 @@ impl Engine {
         push(&mut d, sign)?;
         Ok(Value::from_bigint(self.heap.intern_units(&d)?))
     }
+    // BufferElement uses just the low 64 bits of the two's complement.
+    pub(super) fn big_bits(&self, v: Value) -> X<u64> {
+        let x = self.heap.big(v)?;
+        let bits = x
+            .mag
+            .iter()
+            .take(4)
+            .rev()
+            .fold(0u64, |a, &b| (a << 16) | u64::from(b));
+        Ok(if x.neg { bits.wrapping_neg() } else { bits })
+    }
+    pub(super) fn big_from_bits(&mut self, bits: u64, signed: bool) -> X<Value> {
+        let neg = signed && (bits as i64) < 0;
+        let mut m = if neg { bits.wrapping_neg() } else { bits };
+        // Fixed scratch avoids a second allocation on each indexed read.
+        let mut units = [0u16; 5];
+        let mut len = 0;
+        while m != 0 {
+            *units.get_mut(len).ok_or_else(fault)? = m as u16;
+            len += 1;
+            m >>= 16;
+        }
+        *units.get_mut(len).ok_or_else(fault)? = SIGN + u16::from(neg);
+        let atom = self
+            .heap
+            .intern_units(units.get(..=len).ok_or_else(fault)?)?;
+        Ok(Value::from_bigint(atom))
+    }
     fn big_constant(&mut self, n: i32) -> X<Value> {
-        let x = n.unsigned_abs();
-        let mut d = self.digits(2)?;
-        push(&mut d, x as u16)?;
-        push(&mut d, (x >> 16) as u16)?;
-        self.finish_big(d, n < 0)
+        self.big_from_bits(n as u64, true)
     }
     pub(super) fn big_of(&mut self, h: &mut dyn Host, v: Value, number: bool) -> X<Value> {
         let v = self.primitive_of(h, v, Hint::Number)?;

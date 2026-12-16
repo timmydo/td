@@ -376,11 +376,11 @@ impl Engine {
             if self.is_proxy(at)? {
                 return self.proxy_presence(host, at, key, false);
             }
+            if let Some((t, i)) = self.typed_index(at, key)? {
+                return Ok(i < t.length(&self.heap)?.unwrap_or(0));
+            }
             if !matches!(self.own(at, key)?, Own::None) {
                 return Ok(true);
-            }
-            if self.typed_index(at, key)?.is_some() {
-                return Ok(false);
             }
             match self.heap.proto(at)? {
                 Some(p) => at = p,
@@ -472,7 +472,7 @@ impl Engine {
                     self.typed_set(host, t, i, v)?;
                     return Ok(true);
                 }
-                if self.typed_get(t, i)?.is_none() {
+                if i >= t.length(&self.heap)?.unwrap_or(0) {
                     return Ok(true);
                 }
                 break;
@@ -687,7 +687,7 @@ impl Engine {
         let fixed_unit = match self.heap.class(o)? {
             Class::TypedArray(_) => {
                 if let Some((t, i)) = self.typed_index(o, key)? {
-                    self.typed_get(t, i)?.is_some()
+                    i < t.length(&self.heap)?.unwrap_or(0)
                 } else {
                     false
                 }

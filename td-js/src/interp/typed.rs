@@ -62,6 +62,20 @@ pub(super) const TYPES: &[(E, N, I, I, &str)] = &[
         "Float32Array",
     ),
     (
+        E::BigInt64,
+        N::BigInt64ArrayCtor,
+        I::BigInt64ArrayCtor,
+        I::BigInt64ArrayProto,
+        "BigInt64Array",
+    ),
+    (
+        E::BigUint64,
+        N::BigUint64ArrayCtor,
+        I::BigUint64ArrayCtor,
+        I::BigUint64ArrayProto,
+        "BigUint64Array",
+    ),
+    (
         E::Float64,
         N::Float64ArrayCtor,
         I::Float64ArrayCtor,
@@ -132,11 +146,11 @@ impl Engine {
         Ok(Some((*t, index)))
     }
 
-    pub(super) fn typed_get(&self, t: Typed, index: usize) -> X<Option<Value>> {
+    pub(super) fn typed_get(&mut self, t: Typed, index: usize) -> X<Option<Value>> {
         if index >= t.length(&self.heap)?.unwrap_or(0) {
             return Ok(None);
         }
-        Ok(Some(self.read_number(
+        Ok(Some(self.read_element(
             t.view.buffer,
             t.position(index)?,
             t.element,
@@ -152,9 +166,9 @@ impl Engine {
         v: Value,
     ) -> X<()> {
         // Conversion can detach or resize the buffer even for an invalid index.
-        let x = self.number_of(h, v)?;
+        let x = self.element_value(h, t.element, v)?;
         if index < t.length(&self.heap)?.unwrap_or(0) {
-            self.write_number(t.view.buffer, t.position(index)?, t.element, true, x)?;
+            self.write_element(t.view.buffer, t.position(index)?, t.element, true, x)?;
         }
         Ok(())
     }
@@ -166,9 +180,9 @@ impl Engine {
         index: usize,
         d: Desc,
     ) -> X<bool> {
-        let Some(old) = self.typed_get(t, index)? else {
+        if index >= t.length(&self.heap)?.unwrap_or(0) {
             return Ok(false);
-        };
+        }
         let mutable = !self.heap.buffer(t.view.buffer)?.immutable;
         if d.is_accessor()
             || d.enumerable == Some(false)
@@ -179,7 +193,8 @@ impl Engine {
         }
         if let Some(v) = d.value {
             if !mutable {
-                return self.same_value(old, v);
+                // Canonical numeric values have bitwise SameValue.
+                return Ok(self.typed_get(t, index)? == Some(v));
             }
             self.typed_set(h, t, index, v)?;
         }
