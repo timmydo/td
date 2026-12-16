@@ -7,6 +7,76 @@ use td_widgets::editor_model::{Editor, TabId};
 const RECORDS: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FileRefusal {
+    Disconnected,
+    Pending,
+    PathLength,
+    Document(Error),
+    Directory,
+    Stale,
+    MissingPath,
+}
+
+pub fn available(disconnected: bool, pending: bool) -> core::result::Result<(), FileRefusal> {
+    if disconnected {
+        Err(FileRefusal::Disconnected)
+    } else if pending {
+        Err(FileRefusal::Pending)
+    } else {
+        Ok(())
+    }
+}
+
+pub fn check_path(bytes: usize) -> core::result::Result<(), FileRefusal> {
+    if bytes > 4096 {
+        Err(FileRefusal::PathLength)
+    } else {
+        Ok(())
+    }
+}
+
+/// Check the same snapshot preconditions before queueing and before handoff.
+pub fn admit_save(
+    editor: &Editor,
+    tab: TabId,
+    revision: u64,
+    associated: bool,
+    path: Option<usize>,
+) -> core::result::Result<(), FileRefusal> {
+    if let Some(bytes) = path {
+        check_path(bytes)?;
+    }
+    let doc = editor.document(tab).map_err(FileRefusal::Document)?;
+    if doc.directory() {
+        return Err(FileRefusal::Directory);
+    }
+    if doc.revision() != revision {
+        return Err(FileRefusal::Stale);
+    }
+    if !associated && path.is_none() {
+        return Err(FileRefusal::MissingPath);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SaveFailure {
+    Unconfirmed,
+    Conflict,
+    Failed,
+}
+
+pub fn save_failure(may_have_published: bool, residual: bool, conflict: bool) -> SaveFailure {
+    if may_have_published {
+        SaveFailure::Unconfirmed
+    } else if !residual && conflict {
+        SaveFailure::Conflict
+    } else {
+        SaveFailure::Failed
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReloadOutcome {
     Complete,
     Cancelled,
@@ -556,6 +626,36 @@ mod tests {
         })
         .unwrap();
         assert!(!jobs.observe(ui.editor(), &spelling));
+    }
+
+    #[test]
+    fn save_admission_keeps_failure_precedence_and_observes_the_snapshot() {
+        let mut editor = Editor::default();
+        let tab = editor.load_bytes(b"initial").unwrap();
+        assert_eq!(available(true, true), Err(FileRefusal::Disconnected));
+        assert_eq!(available(false, true), Err(FileRefusal::Pending));
+        assert_eq!(
+            admit_save(&editor, tab, 0, false, None),
+            Err(FileRefusal::MissingPath)
+        );
+        assert_eq!(
+            admit_save(&editor, tab, 1, false, None),
+            Err(FileRefusal::Stale)
+        );
+        assert_eq!(admit_save(&editor, tab, 0, true, None), Ok(()));
+        assert_eq!(admit_save(&editor, tab, 0, false, Some(4096)), Ok(()));
+        editor.close_tab(tab, 0).unwrap();
+        assert_eq!(
+            admit_save(&editor, tab, 0, true, Some(4097)),
+            Err(FileRefusal::PathLength)
+        );
+        assert!(matches!(
+            admit_save(&editor, tab, 0, true, None),
+            Err(FileRefusal::Document(_))
+        ));
+        assert_eq!(save_failure(false, false, true), SaveFailure::Conflict);
+        assert_eq!(save_failure(false, true, true), SaveFailure::Failed);
+        assert_eq!(save_failure(true, true, true), SaveFailure::Unconfirmed);
     }
 
     #[test]

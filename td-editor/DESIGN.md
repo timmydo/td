@@ -12,7 +12,8 @@ the starting point for successive agents; the root `AGENTS.md` and
 The `no_std` library td-editor-model owns menu state and painting, directory
 sort choices and escaped listing rows, literal completion navigation, named commands, numeric entry, literal search
 and replacement prompts, dictionary parsing, incremental scans and
-report validity. It retains bounded job outcomes. It tracks input and redraw generations and captures
+report validity. It checks file-job availability, path lengths and save
+preconditions, classifies failed saves and retains bounded job outcomes. It tracks input and redraw generations and captures
 frame snapshots. It uses the same td-widgets document types that
 td-ui re-exports. The editor keeps file reads, replay requests and
 window events. The window supplies one fixed buffer for the active

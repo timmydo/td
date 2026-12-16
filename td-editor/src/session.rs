@@ -6,10 +6,26 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use td_editor_model::control_jobs::{self, FileRefusal, SaveFailure};
 use td_ui::editor::{Controller, Event, Outcome};
 use td_ui::editor_model::{SavePoint, TabId};
 
 type Result<T> = std::result::Result<T, String>;
+
+fn refusal(reason: FileRefusal) -> String {
+    match reason {
+        FileRefusal::Disconnected => "File worker disconnected; restart the editor",
+        FileRefusal::Pending => "File operation pending; wait before trying again",
+        FileRefusal::PathLength => "Path exceeds 4096 bytes",
+        FileRefusal::Document(e) => return e.to_string(),
+        FileRefusal::Directory => "Directory listings are read-only; nothing written",
+        FileRefusal::Stale => {
+            "Save refused: tab changed since the request; retry Save (stale-revision)"
+        }
+        FileRefusal::MissingPath => "Save As needs a path",
+    }
+    .into()
+}
 
 #[derive(Debug)]
 pub(crate) struct PollFailure {
@@ -183,13 +199,7 @@ impl Session {
     }
 
     fn available(&self) -> Result<()> {
-        if self.failed {
-            Err("File worker disconnected; restart the editor".into())
-        } else if self.busy() {
-            Err("File operation pending; wait before trying again".into())
-        } else {
-            Ok(())
-        }
+        control_jobs::available(self.failed, self.busy()).map_err(refusal)
     }
 
     fn submit(&mut self, operation: Operation, pending: Pending) -> Result<()> {
@@ -203,9 +213,7 @@ impl Session {
     }
 
     pub(crate) fn open(&mut self, path: PathBuf) -> Result<()> {
-        if path.as_os_str().as_bytes().len() > 4096 {
-            return Err("Path exceeds 4096 bytes".into());
-        }
+        control_jobs::check_path(path.as_os_str().as_bytes().len()).map_err(refusal)?;
         self.submit(Operation::Open(path), Pending::Open)
     }
 
@@ -229,9 +237,7 @@ impl Session {
         {
             return Err("Navigation needs a directory tab".into());
         }
-        if path.as_os_str().as_bytes().len() > 4096 {
-            return Err("Path exceeds 4096 bytes".into());
-        }
+        control_jobs::check_path(path.as_os_str().as_bytes().len()).map_err(refusal)?;
         self.submit(
             Operation::Open(path),
             if new_tab {
@@ -607,25 +613,15 @@ impl Session {
         path: &Option<PathBuf>,
     ) -> Result<Option<FileId>> {
         self.available()?;
-        if path
-            .as_ref()
-            .is_some_and(|p| p.as_os_str().as_bytes().len() > 4096)
-        {
-            return Err("Path exceeds 4096 bytes".into());
-        }
-        let doc = ui.editor().document(tab).map_err(|e| e.to_string())?;
-        if doc.directory() {
-            return Err("Directory listings are read-only; nothing written".into());
-        }
-        if doc.revision() != revision {
-            return Err(
-                "Save refused: tab changed since the request; retry Save (stale-revision)".into(),
-            );
-        }
         let file = self.associations.get(&tab).map(|a| a.file);
-        if file.is_none() && path.is_none() {
-            return Err("Save As needs a path".into());
-        }
+        control_jobs::admit_save(
+            ui.editor(),
+            tab,
+            revision,
+            file.is_some(),
+            path.as_ref().map(|p| p.as_os_str().as_bytes().len()),
+        )
+        .map_err(refusal)?;
         Ok(file)
     }
 
@@ -1270,21 +1266,19 @@ fn execute(files: &mut Files, known: &mut BTreeSet<FileId>, job: Job) -> Result<
 /// How a plain save's failure is told: only one that cannot have published is
 /// a conflict or a refusal, and one that may have leaves no state reading saved.
 fn failed_save(detail: crate::files::Failure) -> Result<Completion> {
-    let conflict = !detail.published
-        && !detail.publication_attempted
-        && detail.residual.is_none()
-        && matches!(
+    let status = control_jobs::save_failure(
+        detail.published || detail.publication_attempted,
+        detail.residual.is_some(),
+        matches!(
             detail.kind,
             crate::files::Kind::Conflict | crate::files::Kind::Exists
-        );
-    let unconfirmed = detail.published || detail.publication_attempted;
+        ),
+    );
     let detail = file_error(detail);
-    if conflict {
-        Ok(Completion::Conflict(detail))
-    } else if unconfirmed {
-        Ok(Completion::Unconfirmed(detail))
-    } else {
-        Err(detail)
+    match status {
+        SaveFailure::Conflict => Ok(Completion::Conflict(detail)),
+        SaveFailure::Unconfirmed => Ok(Completion::Unconfirmed(detail)),
+        SaveFailure::Failed => Err(detail),
     }
 }
 
