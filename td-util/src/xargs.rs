@@ -12,10 +12,7 @@ use std::process::Command;
 /// The default per-invocation argument budget, far under any ARG_MAX.
 const DEFAULT_SIZE: usize = 128 * 1024;
 
-enum Split {
-    Posix,
-    Delim(u8),
-}
+use crate::model_bytes::{arguments, Split, SplitError};
 
 struct Opts {
     split: Split,
@@ -96,9 +93,26 @@ pub fn run(args: &[String]) -> Result<u8, String> {
         .read_to_end(&mut input)
         .map_err(|e| format!("read stdin: {e}"))?;
 
+    let admission = crate::allocation::Alloc::UNLIMITED;
+    let mut items = Vec::new();
+    match arguments(&admission, &input, o.split, o.replace.is_some(), &mut items) {
+        Ok(()) => {}
+        Err(SplitError::Memory) => {
+            crate::emit_err("xargs: out of memory\n");
+            return Ok(1);
+        }
+        Err(SplitError::Quote(q)) => {
+            crate::emit_err(if q == b'\'' {
+                "xargs: unmatched single quote\n"
+            } else {
+                "xargs: unmatched double quote\n"
+            });
+            return Ok(1);
+        }
+    }
     if let Some(repl) = &o.replace {
         let mut status = 0u8;
-        for line in lines(&input, &o.split)? {
+        for line in items {
             let argv: Vec<OsString> = cmd
                 .iter()
                 .map(|a| OsString::from_vec(replace(a.as_bytes(), repl, &line)))
@@ -112,7 +126,6 @@ pub fn run(args: &[String]) -> Result<u8, String> {
         return Ok(status);
     }
 
-    let items = split(&input, &o.split)?;
     if items.is_empty() {
         if o.no_run_if_empty {
             return Ok(0);
@@ -187,124 +200,6 @@ fn delimiter(d: &str) -> Result<u8, String> {
     }
 }
 
-/// Split the input into arguments.
-fn split(input: &[u8], how: &Split) -> Result<Vec<Vec<u8>>, String> {
-    match how {
-        Split::Delim(d) => {
-            let mut items: Vec<Vec<u8>> = input.split(|b| b == d).map(<[u8]>::to_vec).collect();
-            // A trailing delimiter ends the last item rather than starting an empty one.
-            if items.last().is_some_and(Vec::is_empty) {
-                items.pop();
-            }
-            Ok(items)
-        }
-        Split::Posix => posix_split(input),
-    }
-}
-
-/// POSIX: blanks and newlines separate; `'...'` and `"..."` quote (not across
-/// a newline); `\` escapes the next byte.
-fn posix_split(input: &[u8]) -> Result<Vec<Vec<u8>>, String> {
-    let mut items = Vec::new();
-    let mut cur: Vec<u8> = Vec::new();
-    let mut in_item = false;
-    let mut quote: Option<u8> = None;
-    let mut iter = input.iter().copied();
-    while let Some(b) = iter.next() {
-        if let Some(q) = quote {
-            match b {
-                b'\n' => {
-                    return Err(format!(
-                        "unmatched {} quote",
-                        if q == b'\'' { "single" } else { "double" }
-                    ))
-                }
-                _ if b == q => quote = None,
-                _ => cur.push(b),
-            }
-            continue;
-        }
-        match b {
-            b' ' | b'\t' | b'\n' => {
-                if in_item {
-                    items.push(std::mem::take(&mut cur));
-                    in_item = false;
-                }
-            }
-            b'\'' | b'"' => {
-                quote = Some(b);
-                in_item = true;
-            }
-            b'\\' => {
-                if let Some(n) = iter.next() {
-                    cur.push(n);
-                }
-                in_item = true;
-            }
-            _ => {
-                cur.push(b);
-                in_item = true;
-            }
-        }
-    }
-    if let Some(q) = quote {
-        return Err(format!(
-            "unmatched {} quote",
-            if q == b'\'' { "single" } else { "double" }
-        ));
-    }
-    if in_item {
-        items.push(cur);
-    }
-    Ok(items)
-}
-
-/// `-I`'s units: delimited items, or whole lines with leading blanks dropped
-/// and quotes and backslashes still read, so a blank inside a line is kept
-/// rather than splitting it (GNU's reading).
-fn lines(input: &[u8], how: &Split) -> Result<Vec<Vec<u8>>, String> {
-    match how {
-        // An empty item between two delimiters is still an item, as GNU's -I
-        // runs it; only the trailing delimiter's empty remainder is not.
-        Split::Delim(_) => split(input, how),
-        Split::Posix => input
-            .split(|&b| b == b'\n')
-            .map(|l| {
-                let start = l
-                    .iter()
-                    .position(|&b| b != b' ' && b != b'\t')
-                    .unwrap_or(l.len());
-                l.get(start..).unwrap_or(&[])
-            })
-            .filter(|l| !l.is_empty())
-            .map(unquote_line)
-            .collect(),
-    }
-}
-
-/// One `-I` line with its quotes and backslashes resolved and its blanks kept.
-fn unquote_line(line: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(line.len());
-    let mut quote: Option<u8> = None;
-    let mut iter = line.iter().copied();
-    while let Some(b) = iter.next() {
-        match (quote, b) {
-            (Some(q), _) if b == q => quote = None,
-            (Some(_), _) => out.push(b),
-            (None, b'\'' | b'"') => quote = Some(b),
-            (None, b'\\') => out.extend(iter.next()),
-            (None, _) => out.push(b),
-        }
-    }
-    match quote {
-        Some(q) => Err(format!(
-            "unmatched {} quote",
-            if q == b'\'' { "single" } else { "double" }
-        )),
-        None => Ok(out),
-    }
-}
-
 fn replace(arg: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
     if from.is_empty() {
         return arg.to_vec();
@@ -376,34 +271,8 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
 
-    fn s(v: &[&str]) -> Vec<Vec<u8>> {
-        v.iter().map(|x| x.as_bytes().to_vec()).collect()
-    }
-
     #[test]
-    fn posix_splitting_honours_quotes_and_escapes() {
-        assert_eq!(posix_split(b"a b\n\tc").unwrap(), s(&["a", "b", "c"]));
-        assert_eq!(
-            posix_split(b"'a b' \"c d\" e\\ f").unwrap(),
-            s(&["a b", "c d", "e f"])
-        );
-        assert_eq!(posix_split(b"'' x").unwrap(), s(&["", "x"]));
-        assert!(posix_split(b"'open").is_err());
-        assert!(posix_split(b"\"a\nb\"").is_err());
-        assert!(posix_split(b"  \n ").unwrap().is_empty());
-    }
-
-    #[test]
-    fn delimited_splitting_and_lines() {
-        assert_eq!(
-            split(b"a b\0c\0", &Split::Delim(0)).unwrap(),
-            s(&["a b", "c"])
-        );
-        assert_eq!(
-            split(b"a,,b", &Split::Delim(b',')).unwrap(),
-            s(&["a", "", "b"])
-        );
-        assert_eq!(lines(b"  x y\n\nz\n", &Split::Posix), Ok(s(&["x y", "z"])));
+    fn delimiter_and_replacement() {
         assert_eq!(delimiter("\\n").unwrap(), b'\n');
         assert!(delimiter("ab").is_err());
         assert_eq!(replace(b"<{}>{}", b"{}", b"Q"), b"<Q>Q".to_vec());

@@ -4100,10 +4100,10 @@ td-util/src/uname.rs	unchecked-growth-or-clone	2
 td-util/src/which.rs	allocating-conversion	4
 td-util/src/which.rs	allocation-macro	1
 td-util/src/which.rs	unchecked-growth-or-clone	6
-td-util/src/xargs.rs	allocating-constructor	2
-td-util/src/xargs.rs	allocating-conversion	11
-td-util/src/xargs.rs	allocation-macro	13
-td-util/src/xargs.rs	unchecked-growth-or-clone	14
+td-util/src/xargs.rs	allocating-constructor	1
+td-util/src/xargs.rs	allocating-conversion	9
+td-util/src/xargs.rs	allocation-macro	10
+td-util/src/xargs.rs	unchecked-growth-or-clone	6
 td-vm-guest/src/development.rs	allocating-constructor	1
 td-vm-guest/src/development.rs	allocating-conversion	15
 td-vm-guest/src/development.rs	allocation-macro	4
