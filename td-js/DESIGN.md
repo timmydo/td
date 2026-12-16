@@ -1479,7 +1479,7 @@ uses the usual budgeted UTF-16 buffer and string length bound.
 
 ## Web bindings
 
-The classic script queue, DOM bindings, event dispatch
+The classic and inline module queue, DOM bindings, event dispatch
 and snapshot API are built. td-js-web/DESIGN.md defines their current
 scope. td-web/DESIGN.md, "Page scripts", narrows external sources
 to same-origin HTTPS classics in developer mode. The rest of this
@@ -1788,12 +1788,12 @@ the shipped td-web runs no script. Turning script on by default is the
 per-site processes' landing, and requires it.
 
 The developer-only integration (td-web/DESIGN.md, "Page scripts")
-runs the classic queue, pointer clicks and timer tasks with
+runs the script queue, pointer clicks, timers and Fetch replies with
 a provisional two-second deadline each. Until the slow-task UI and
 full scheduler land, the host stops the whole session on deadline or
 cancellation. It uses UTC and disables string compilation. Scripted
-pages load no subresources beyond the original same-origin HTTPS
-classic sources gathered before code runs. Kept pages freeze
+pages load only same-origin HTTPS classic sources gathered before
+code runs and the restricted Fetch requests described below. Kept pages freeze
 immediately while parked, pending the measured background throttle.
 The browser declines every policy before running code pending CSP
 support.

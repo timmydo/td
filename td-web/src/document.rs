@@ -371,7 +371,7 @@ impl Document {
                         Ok(markup) => {
                             if let Some((prepared, grant)) =
                                 script.filter(|_| run).and_then(|grant| {
-                                    script::prepare(&markup, &memory, stopped, url.https, grant)
+                                    script::prepare(&markup, &memory, stopped, &url, grant)
                                 })
                             {
                                 let wait = prepared.has_external();

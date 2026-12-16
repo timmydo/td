@@ -96,12 +96,14 @@ pub(super) fn prepare(
     markup: &str,
     page: &Budget,
     stopped: &AtomicBool,
-    external: bool,
+    url: &td_url::Url,
     grant: &Grant,
 ) -> Option<(td_js_web::Prepared, Grant)> {
     let budget = page.child(SCRIPT).ok()?;
     let mut host = Clock::new(Instant::now(), stopped);
-    let prepared = Session::prepare_classics(markup, &budget, &mut host, external).ok()??;
+    let document = crate::blocking::page_text(url, &budget).ok()?;
+    let prepared =
+        Session::prepare_scripts(markup, &budget, &mut host, url.https, &document).ok()??;
     Some((prepared, grant.try_clone()?))
 }
 

@@ -7164,6 +7164,7 @@ fn run_window(
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
+    mod modules;
     mod requests;
     mod script_sites;
     mod scripts;

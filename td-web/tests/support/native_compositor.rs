@@ -114,6 +114,21 @@ impl Web {
         Some(fields[3..].to_vec())
     }
 
+    fn placement(&self, compositor: &Compositor) -> td_test_compositor::Placement {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            if let Some(place) = compositor.focused_placement("td-web") {
+                return place;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no td-web window: {}",
+                self.stderr()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn state(&self) -> BTreeMap<String, String> {
         self.request(&["state"])
             .into_iter()
@@ -361,18 +376,7 @@ fn the_window_at_each_measured_output() {
         let service = MockFetch::start(&runtime.0, site());
         let started = Instant::now();
         let web = Web::start(&runtime, &compositor.display(), "https://example.org/");
-        let deadline = Instant::now() + TIMEOUT;
-        let place = loop {
-            if let Some(place) = compositor.focused_placement("td-web") {
-                break place;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "no td-web window; it said: {}",
-                web.stderr()
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        };
+        let place = web.placement(&compositor);
         let state = web.until(&[
             ("title", "Measured - td-web"),
             ("loading", "none"),
@@ -449,18 +453,7 @@ fn inline_script_updates_the_reading_queue_only_when_enabled() {
         let runtime = TempDir::new_in(Path::new("/dev/shm"), "td-queue").unwrap();
         let service = MockFetch::start(runtime.path(), vec![(HOME, "text/html", QUEUE.to_vec())]);
         let web = Web::launch(runtime.path(), &compositor.display(), HOME, script);
-        let deadline = Instant::now() + TIMEOUT;
-        let place = loop {
-            if let Some(place) = compositor.focused_placement("td-web") {
-                break place;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "no td-web window: {}",
-                web.stderr()
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        };
+        let place = web.placement(&compositor);
         let expected = if script {
             "3 chapters left - td-web"
         } else {
@@ -525,4 +518,59 @@ fn inline_script_updates_the_reading_queue_only_when_enabled() {
         assert!(web.finish(), "td-web did not close well");
         compositor.stop();
     }
+}
+
+/// An inline module waits for JSON, handles clicks, and resumes at the
+/// saved card after JavaScript is switched off and back on for the site.
+#[test]
+#[ignore = "ready supplies the disposable native compositor"]
+fn an_inline_module_drives_study_cards_across_site_switches() {
+    use td_fs::TempDir;
+    const KEY_J: u32 = 36;
+    const KEY_LEFTSHIFT: u32 = 42;
+    const HOME: &str = "https://example.org/cards";
+    const DATA: &str = "https://example.org/deck.json";
+    let markup = include_bytes!("../fixtures/study-cards.html");
+    let cards = br#"[{"english":"Cloud","spanish":"Nube"},{"english":"Book","spanish":"Libro"}]"#;
+    let server = TempDir::new_in(Path::new("/dev/shm"), "td-cards-seat").unwrap();
+    let mut compositor = Compositor::start(server.path(), Controls::default());
+    let runtime = TempDir::new_in(Path::new("/dev/shm"), "td-cards").unwrap();
+    let service = MockFetch::start(
+        runtime.path(),
+        vec![
+            (HOME, "text/html", markup.to_vec()),
+            (DATA, "application/json", cards.to_vec()),
+        ],
+    );
+    let web = Web::launch(runtime.path(), &compositor.display(), HOME, true);
+    let place = web.placement(&compositor);
+    web.until(&[("loading", "none"), ("title", "Cloud - td-web")]);
+    let text = web.text();
+    assert!(
+        text.contains("Show translation") && text.contains(&format!("Deck from {HOME}")),
+        "{text}"
+    );
+    let (x, y) = (place.x + place.width / 2, place.y + 85);
+    for title in ["Nube", "Book"] {
+        compositor.click(x, y);
+        web.until(&[("title", &format!("{title} - td-web"))]);
+        let text = web.text();
+        assert!(text.contains(title), "{text}");
+    }
+    compositor.chord(&[KEY_LEFTCTRL, KEY_LEFTSHIFT], KEY_J);
+    web.until(&[("loading", "none"), ("title", "Study cards - td-web")]);
+    let text = web.text();
+    assert!(
+        text.contains("Enable JavaScript") && !text.contains("Show translation"),
+        "{text}"
+    );
+    assert_eq!(service.asked(), [HOME, DATA, HOME]);
+    compositor.chord(&[KEY_LEFTCTRL, KEY_LEFTSHIFT], KEY_J);
+    web.until(&[("loading", "none"), ("title", "Book - td-web")]);
+    compositor.click(x, y);
+    web.until(&[("title", "Libro - td-web")]);
+    assert_eq!(service.asked(), [HOME, DATA, HOME, HOME, DATA]);
+    web.request(&["action", "close"]);
+    assert!(web.finish(), "td-web did not close well");
+    compositor.stop();
 }

@@ -194,7 +194,9 @@ fn escape_navigation_parking_and_abort_while_a_get_is_out() {
         }
     }
 
-    for stop in ["escape", "navigate", "park", "abort", "private", "own"] {
+    for stop in [
+        "escape", "navigate", "park", "abort", "toggle", "private", "own",
+    ] {
         let (asked, seen) = mpsc::channel();
         let (go, release) = mpsc::channel();
         let fixture = Arc::new(Slow {
@@ -237,6 +239,11 @@ fn escape_navigation_parking_and_abort_while_a_get_is_out() {
                 assert_eq!(page_text(&app).trim(), "next");
             }
             "park" => key(&mut app, "C-t"),
+            "toggle" => {
+                key(&mut app, "C-S-j");
+                settle(&mut app);
+                assert!(app.current.doc.script.is_none());
+            }
             "abort" => {
                 let at = point(&app, 0, 1);
                 app.click_at(at, 5000);
@@ -353,4 +360,27 @@ fn refused_worker_yields_to_a_due_timer() {
     assert_eq!(page_text(&app).trim(), ".AB");
     assert_eq!(table.sent().len(), 1);
     assert_eq!(app.slots.out(), 0);
+}
+
+#[test]
+fn awaiting_a_fetch_in_an_inline_module_uses_the_page_policy() {
+    let (mut app, table) = start(
+        Table::default()
+            .page(
+                DOC,
+                "text/html",
+                r#"<p id=x>before</p><script type=module>
+            const x=document.getElementById('x');
+            try {await fetch('https://example.org:444/api')}
+            catch(e){x.textContent=e.name}
+            const response=await fetch('api');
+            export const seen=await response.text();
+            sessionStorage.result=seen;
+            x.textContent+=':'+sessionStorage.result;
+            </script>"#,
+            )
+            .page(API, "text/plain", "answer"),
+    );
+    wait(&mut app, "TypeError:answer");
+    assert_eq!(table.urls(), [DOC, API]);
 }

@@ -20,8 +20,8 @@ what a replacement would need.
 
 td-web shows documents: HTML, plain text and images reached by
 `http` and `https`. Script is off by default. The developer switch
-`td-web --script` enables inline classic JavaScript and same-origin
-HTTPS classic sources in this window (§10, "Page scripts"). It also
+`td-web --script` enables inline classic and module JavaScript and
+same-origin HTTPS classic sources in this window (§10, "Page scripts"). It also
 grants in-memory Web Storage and a same-origin HTTPS subset of Fetch.
 The application entry never passes it. Script runs
 in td-web's process through td-js, td's own interpreter. Enabling it
@@ -1922,10 +1922,20 @@ Content-Range, no encoding override and a complete decode fits this
 path. Source, reader markup and td-web's own pages stay script-free.
 Any Content-Security-Policy or Content-Security-Policy-Report-Only
 header disables it, even empty. td-js-web declines meta CSP before
-running any code. See td-js-web/DESIGN.md for the classic queue,
+running any code. See td-js-web/DESIGN.md for the script queue,
 exceptions, DOMContentLoaded and promise checkpoints. If admission,
 execution or the first snapshot fails, the ordinary parse still has
 the original source. A failure after admission uses embedded styles.
+
+Self-contained inline modules without `async` run in the same queue
+as classics, in document order and with distinct module scopes.
+`import.meta.url` gives the final document URL as fetched, including
+the query and excluding any fragment. A document base does not affect
+it. Top-level await can resume in another task, including a Fetch
+reply. The queue moves on after the current job checkpoint.
+There is no module dependency loading. Static imports that require
+another module fail linking and dynamic imports reject. All grants
+including Fetch and Web Storage follow the same rules as for classics.
 
 On HTTPS, after the policy check and before executing any code, the
 navigation thread gathers non-async external classics for the parsed
@@ -1981,7 +1991,7 @@ the render lane is busy. The worker checks cancellation and script abort
 before each hop and on return. An outstanding service call keeps its
 slot until it returns. A cancelled handoff on a resumed page fails.
 
-The classic queue, each click, timer and Fetch task have a two-second
+The script queue, each click, timer and Fetch task have a two-second
 deadline apiece. A pointer click posts the hit node's identity
 and generation to the render thread on the same lane
 as relayout. Only one task runs on a page at once. The window polls
