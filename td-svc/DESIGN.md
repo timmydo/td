@@ -1298,7 +1298,10 @@ The teardown walks BACKWARDS, one unit at a time, through the ordinary
 retired, for its stop) — the same TERM, recorded
 containment, scheduled KILL and I4 sweep an operator's `stop` uses. A
 second teardown path would be a second set of bugs, and this one is
-already the harder-won code. A unit that will not go is waited for
+already the harder-won code. `td-svc-model/src/deadlines.rs` selects the
+next wake, prioritizes timeouts over escalation and bounds the shutdown
+wait. The host reads the clock and checks for a due sweep again after
+applying a timeout or escalation. A unit that will not go is waited for
 `stop-timeout`, doubled and with the sweep interval and a little slack
 added, and then left behind with a log line: a machine that refuses to
 power off because one service will not die is worse than one that powers

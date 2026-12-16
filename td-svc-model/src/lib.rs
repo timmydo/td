@@ -4,6 +4,8 @@
 
 pub mod backoff;
 
+pub mod deadlines;
+
 pub mod logs;
 
 pub mod pressure;

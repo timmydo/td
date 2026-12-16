@@ -52,13 +52,7 @@ use td_svc_model::ordering::{self, Dependency, CONSOLE_PATIENCE};
 /// standing condition rather than news, but never silent — see `run`.
 const SILENT_TABLE_COMPLAINT: Duration = Duration::from_secs(60);
 
-/// How often a stop whose containment is still occupied re-scans `/proc`.
-///
-/// Survivors are not td-svc's children, so their exit produces no event; this
-/// interval is the whole mechanism by which such a stop ever completes. Short
-/// enough that an operator's `status` catches up promptly, long enough that a
-/// wedged containment is not a `/proc` scan per loop pass.
-const STOP_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
+use td_svc_model::deadlines::{self, Action, Timers, STOP_SWEEP_INTERVAL};
 
 /// What the socket answers an unparseable request with.
 const CONTROL_USAGE: &str =
@@ -98,17 +92,6 @@ const EVICT_SETTLE: Duration = Duration::from_secs(2);
 /// The teardown script, run once every service is down and before the power
 /// applet. It is what actually syncs and unmounts.
 const SHUTDOWN_SCRIPT: &str = "/etc/shutdown";
-
-/// Extra time, beyond the unit's own `stop-timeout`, that a shutdown waits for
-/// one service before moving on.
-///
-/// A stop is TERM, wait `stop-timeout`, KILL — so a unit that ignores both
-/// needs a second `stop-timeout` for the KILL to land and the containment to
-/// drain, plus a sweep interval for the scan that proves it. Past that the
-/// shutdown proceeds anyway and says so: one service that will not die must
-/// not leave the machine up forever, which is the failure this bound exists to
-/// rule out.
-const SHUTDOWN_UNIT_SLACK: Duration = Duration::from_secs(2);
 
 fn unknown(name: &str) -> String {
     format!("error: no such service {name:?}\n")
@@ -381,6 +364,14 @@ impl Service {
     /// whether or not its leader is running?
     fn leaf_may_hold(&self) -> bool {
         self.unit.stop == Stop::Leaf && self.membership != Membership::Clear
+    }
+
+    fn timers(&self) -> Timers<Instant> {
+        Timers {
+            timeout: self.deadline,
+            escalate: self.kill_at,
+            sweep: self.next_sweep,
+        }
     }
 
     /// Is anything of this unit still up for a stop to end? What a reload
@@ -1728,18 +1719,7 @@ impl Runtime {
             .as_ref()
             .and_then(|s| s.current)
             .map(|(_, at)| at);
-        let timers = self
-            .services
-            .iter()
-            .flat_map(|s| [s.deadline, s.kill_at, s.next_sweep])
-            .chain([walk]);
-        for at in timers.flatten() {
-            next_wake = Some(match next_wake {
-                Some(w) if w < at => w,
-                _ => at,
-            });
-        }
-        next_wake
+        deadlines::next_wake(next_wake, walk, self.services.iter().map(Service::timers))
     }
 
     /// Stop any oneshot that has outrun its `timeout=`, and KILL any that has
@@ -1750,24 +1730,19 @@ impl Runtime {
     fn enforce_deadlines(&mut self) {
         let now = Instant::now();
         for index in 0..self.services.len() {
-            let due = self.services.get(index).map(|s| {
-                (
-                    s.deadline.is_some_and(|at| at <= now),
-                    s.kill_at.is_some_and(|at| at <= now),
-                )
-            });
-            match due {
-                Some((true, _)) => self.time_out(index),
-                Some((false, true)) => self.escalate(index),
-                _ => {}
+            match self.services.get(index).and_then(|s| s.timers().due(now)) {
+                Some(Action::TimeOut) => self.time_out(index),
+                Some(Action::Escalate) => self.escalate(index),
+                None => {}
             }
             // A stop whose leader is already reaped but whose containment was
             // still occupied. Nothing will wake td-svc when the last survivor
             // exits — survivors are not its children — so this timer is the
             // only path from `stopping` to `Stopped` for those units.
-            let sweep = self.services.get(index).is_some_and(|s| {
-                s.stopping && s.pid.is_none() && s.next_sweep.is_some_and(|at| at <= now)
-            });
+            let sweep = self
+                .services
+                .get(index)
+                .is_some_and(|s| s.timers().sweep_due(now, s.stopping, s.pid.is_some()));
             if sweep {
                 self.finish_stop(index);
             }
@@ -2481,13 +2456,7 @@ impl Runtime {
                 .get(index)
                 .map(|s| s.unit.stop_timeout)
                 .unwrap_or(crate::table::DEFAULT_STOP_TIMEOUT);
-            // `saturating_*` throughout: `Duration`'s `+` PANICS on overflow,
-            // and a deadline is not worth a panic in the one code path whose
-            // job is to end a boot cleanly.
-            let wait = bound
-                .saturating_mul(2)
-                .saturating_add(STOP_SWEEP_INTERVAL)
-                .saturating_add(SHUTDOWN_UNIT_SLACK);
+            let wait = deadlines::shutdown_wait(bound);
             // A deadline that will not fit means DO NOT WAIT, never wait
             // forever — and the cursor moves regardless, or the next pass
             // re-selects this same unit, re-sends TERM and resets the KILL it
