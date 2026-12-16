@@ -368,6 +368,56 @@ natives! {
     FunctionToString = "toString", 0, false;
     FunctionHasInstance = "[Symbol.hasInstance]", 1, false;
     // Boolean (§20.3).
+    DateCtor = "Date", 7, true;
+    DateNow = "now", 0, false;
+    DateParse = "parse", 1, false;
+    DateUTC = "UTC", 7, false;
+    DateGetTime = "getTime", 0, false;
+    DateValueOf = "valueOf", 0, false;
+    DateGetYear = "getYear", 0, false;
+    DateGetTimezoneOffset = "getTimezoneOffset", 0, false;
+    DateSetYear = "setYear", 1, false;
+    DateSetTime = "setTime", 1, false;
+    DateToString = "toString", 0, false;
+    DateToUTCString = "toUTCString", 0, false;
+    DateToISOString = "toISOString", 0, false;
+    DateToJSON = "toJSON", 1, false;
+    DateToDateString = "toDateString", 0, false;
+    DateToTimeString = "toTimeString", 0, false;
+    DateToLocaleString = "toLocaleString", 0, false;
+    DateToLocaleDateString = "toLocaleDateString", 0, false;
+    DateToLocaleTimeString = "toLocaleTimeString", 0, false;
+    DateToPrimitive = "[Symbol.toPrimitive]", 1, false;
+    DateGetFullYear = "getFullYear", 0, false;
+    DateSetFullYear = "setFullYear", 3, false;
+    DateGetUTCFullYear = "getUTCFullYear", 0, false;
+    DateSetUTCFullYear = "setUTCFullYear", 3, false;
+    DateGetMonth = "getMonth", 0, false;
+    DateSetMonth = "setMonth", 2, false;
+    DateGetUTCMonth = "getUTCMonth", 0, false;
+    DateSetUTCMonth = "setUTCMonth", 2, false;
+    DateGetDate = "getDate", 0, false;
+    DateSetDate = "setDate", 1, false;
+    DateGetUTCDate = "getUTCDate", 0, false;
+    DateSetUTCDate = "setUTCDate", 1, false;
+    DateGetDay = "getDay", 0, false;
+    DateGetUTCDay = "getUTCDay", 0, false;
+    DateGetHours = "getHours", 0, false;
+    DateSetHours = "setHours", 4, false;
+    DateGetUTCHours = "getUTCHours", 0, false;
+    DateSetUTCHours = "setUTCHours", 4, false;
+    DateGetMinutes = "getMinutes", 0, false;
+    DateSetMinutes = "setMinutes", 3, false;
+    DateGetUTCMinutes = "getUTCMinutes", 0, false;
+    DateSetUTCMinutes = "setUTCMinutes", 3, false;
+    DateGetSeconds = "getSeconds", 0, false;
+    DateSetSeconds = "setSeconds", 2, false;
+    DateGetUTCSeconds = "getUTCSeconds", 0, false;
+    DateSetUTCSeconds = "setUTCSeconds", 2, false;
+    DateGetMilliseconds = "getMilliseconds", 0, false;
+    DateSetMilliseconds = "setMilliseconds", 1, false;
+    DateGetUTCMilliseconds = "getUTCMilliseconds", 0, false;
+    DateSetUTCMilliseconds = "setUTCMilliseconds", 1, false;
     BooleanCtor = "Boolean", 1, true;
     BooleanToString = "toString", 0, false;
     BooleanValueOf = "valueOf", 0, false;
@@ -767,6 +817,56 @@ impl Engine {
             | N::FunctionCall
             | N::FunctionToString
             | N::FunctionHasInstance => self.function_builtin(host, n, &a),
+            N::DateCtor
+            | N::DateNow
+            | N::DateParse
+            | N::DateUTC
+            | N::DateGetTime
+            | N::DateValueOf
+            | N::DateGetYear
+            | N::DateGetTimezoneOffset
+            | N::DateSetYear
+            | N::DateSetTime
+            | N::DateToString
+            | N::DateToUTCString
+            | N::DateToISOString
+            | N::DateToJSON
+            | N::DateToDateString
+            | N::DateToTimeString
+            | N::DateToLocaleString
+            | N::DateToLocaleDateString
+            | N::DateToLocaleTimeString
+            | N::DateToPrimitive
+            | N::DateGetFullYear
+            | N::DateSetFullYear
+            | N::DateGetUTCFullYear
+            | N::DateSetUTCFullYear
+            | N::DateGetMonth
+            | N::DateSetMonth
+            | N::DateGetUTCMonth
+            | N::DateSetUTCMonth
+            | N::DateGetDate
+            | N::DateSetDate
+            | N::DateGetUTCDate
+            | N::DateSetUTCDate
+            | N::DateGetDay
+            | N::DateGetUTCDay
+            | N::DateGetHours
+            | N::DateSetHours
+            | N::DateGetUTCHours
+            | N::DateSetUTCHours
+            | N::DateGetMinutes
+            | N::DateSetMinutes
+            | N::DateGetUTCMinutes
+            | N::DateSetUTCMinutes
+            | N::DateGetSeconds
+            | N::DateSetSeconds
+            | N::DateGetUTCSeconds
+            | N::DateSetUTCSeconds
+            | N::DateGetMilliseconds
+            | N::DateSetMilliseconds
+            | N::DateGetUTCMilliseconds
+            | N::DateSetUTCMilliseconds => self.date_builtin(host, n, &a),
             N::BooleanCtor
             | N::BooleanToString
             | N::BooleanValueOf

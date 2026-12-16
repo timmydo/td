@@ -10,10 +10,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "td-calendar"
+version = "0.1.0"
+
+[[package]]
 name = "td-js"
 version = "0.1.0"
 dependencies = [
  "td-alloc",
+ "td-calendar",
  "td-math",
  "td-nfc",
  "td-unicode",

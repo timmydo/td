@@ -242,9 +242,11 @@ impl Heap {
         let class = &self.objects.live_at(index).ok_or(Fault::Corrupt)?.class;
         let (pair, len) = match class {
             Class::DataView(v) => ([v.buffer.into(), Value::UNDEFINED], 0),
-            Class::ArrayBuffer(_) | Class::Ordinary | Class::Native(_) | Class::Error => {
-                return Ok(())
-            }
+            Class::ArrayBuffer(_)
+            | Class::Ordinary
+            | Class::Native(_)
+            | Class::Date(_)
+            | Class::Error => return Ok(()),
             Class::Proxy {
                 target, handler, ..
             } => (

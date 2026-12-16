@@ -58,9 +58,10 @@ input:
   checks, the collector, and the language's built-in library. What it
   needs of the system it takes through its host trait ("The host"). It
   depends on td-ecma-regex, td-unicode, td-math (the `Math` functions,
-  so their results never depend on a platform library), td-civil
-  (`Date`'s calendar and a zone's TZif rules) and td-nfc (the engine
-  `normalize` runs, "Unicode tables"). td-math provides the arithmetic,
+  so their results never depend on a platform library), td-calendar
+  (`Date`'s Gregorian arithmetic, shared with td-civil) and td-nfc
+  (the engine `normalize` runs, "Unicode tables"). td-math provides
+  the arithmetic,
   trigonometric, hyperbolic, exponential and logarithmic functions
   (td-math/DESIGN.md).
 - **`td-ecma-regex`**: ECMAScript regular expressions ("Regular
@@ -583,13 +584,28 @@ integers, which exist for secrets: a page's numbers are no secret, and
 time proportional to their size is what script expects; each limb
 operation is charged fuel ("Bounded work").
 
-`Date` reckons civil time through td-civil, and its local time by the
-TZif rules of the session's zone, from the system's source-built
-tzdata (applications/app-environment.md), which td-web loads through
-td-civil-std's `local_zone` and hands td-js as the td-civil `Zone` it
-parsed, through its host ("The host"); with none, local time is UTC.
-`Date.now` and `new Date()` read the host's wall clock, coarsened
-("Timing").
+`Date` stores an invalid value or an integral Unix millisecond within
+100 million days of the epoch. td-calendar converts between signed
+days and Gregorian dates. The host supplies Unix milliseconds for
+`Date.now`, `Date()` and `new Date()`, coarsened to 1 ms ("Timing").
+The monotonic clock used for deadlines is separate.
+
+The session's zone comes from the system's source-built tzdata
+(applications/app-environment.md). td-web can load it through
+td-civil-std's `local_zone`. The host exposes the offset east of UTC
+in seconds at an instant, and a borrowed list of every possible offset
+for a variable zone, at most 256 TZif types plus two footer offsets.
+These rules stay with the host. The default zone is UTC. A local
+time repeated on a backward jump uses its earliest matching instant.
+For a skipped time the engine locates the jump by binary search and
+uses the preceding offset. Local conversion precedes TimeClip.
+
+`Date.parse` and construction from a string share a bounded parser
+for the Date Time String Format and the engine's English local and
+UTC forms. Without an offset, dates alone are UTC and dates with
+a time are local. Input outside 96 ASCII units is invalid. The three
+`toLocale*` methods use fixed en-US formats. Formatting uses inline
+scratch space and allocates the result on the script heap.
 
 ## Compiler
 
@@ -1235,7 +1251,7 @@ td-js asks nothing of the system; its host trait supplies:
 - module loading: the source of a module specifier resolved against its
   referrer, or a refusal, asynchronously;
 - a print sink, for the test runner's `print` and the console;
-- the session's zone, a td-civil `Zone`, for `Date`'s local time
+- offsets from the session's zone for `Date`'s local time
   ("Numbers, BigInt and Date");
 - the deadline and the cancel flag a task is checked against
   ("Bounded work").
@@ -1243,11 +1259,12 @@ td-js asks nothing of the system; its host trait supplies:
 td-js-web is that host for a page, and td-web, in turn, is td-js-web's
 ("Web bindings"); td-js's own test runner is another ("Testing").
 
-As built, the trait has the print sink, random bits, the monotonic clock, the
-deadline on it and the cancel flag; an engine takes its hash key when
-it is made, from the host's random bits. A task is a script run with
-some fuel: it ends normally (its completion value the engine's result),
-by an exception that escaped (the result the value thrown, a script
+As built, the trait has the print sink, random bits, wall time and zone
+offsets, the monotonic clock, its deadline and the cancel flag. An engine
+takes its hash key when it is made, from the host's random bits.
+A task runs a script with some fuel. It ends normally (its completion
+value the engine's result), by an exception that escaped (the result
+the value thrown, a script
 that never parsed or compiled throwing its SyntaxError), suspended
 (`resume` continues it with more fuel, and no other script runs
 meanwhile), or terminated: out of memory, an engine fault, past the
@@ -1256,8 +1273,8 @@ refuses every later task; after a deadline or a cancel it runs the
 next, dropping jobs still queued for the terminated task. The engine
 drains promise jobs before reporting the script's completion. An
 exception escaping a job leaves that completion unchanged. There is
-no host notification of unhandled rejections yet. The wall clock,
-host task queues and module loading join with the stages that use them.
+no host notification of unhandled rejections yet. Host task queues and
+module loading join with the stages that use them.
 
 ## Regular expressions
 

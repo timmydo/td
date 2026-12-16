@@ -626,6 +626,7 @@ impl Engine {
             } else {
                 match e.heap.class(o)? {
                     Class::Arguments { .. } => "Arguments",
+                    Class::Date(_) => "Date",
                     Class::Error => "Error",
                     Class::Primitive(v) if v.as_bool().is_some() => "Boolean",
                     Class::Primitive(v) if v.is_number() => "Number",

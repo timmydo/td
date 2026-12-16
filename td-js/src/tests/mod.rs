@@ -9,6 +9,7 @@ mod binary;
 mod builtins;
 mod classes;
 mod collections;
+mod date;
 mod early;
 mod exec;
 mod generate;

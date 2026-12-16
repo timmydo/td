@@ -44,6 +44,7 @@ const CONSTRUCTORS: &[(Native, I, &str)] = &[
     (Native::ArrayCtor, I::ArrayProto, "Array"),
     (Native::ObjectCtor, I::ObjectProto, "Object"),
     (Native::FunctionCtor, I::FunctionProto, "Function"),
+    (Native::DateCtor, I::DateProto, "Date"),
     (Native::BooleanCtor, I::BooleanProto, "Boolean"),
     (Native::NumberCtor, I::NumberProto, "Number"),
     (Native::StringCtor, I::StringProto, "String"),
@@ -318,6 +319,115 @@ const PROTO_METHODS: &[(I, K, Native)] = &[
         K::Str("toString"),
         Native::FunctionToString,
     ),
+    (I::DateProto, K::Str("getTime"), Native::DateGetTime),
+    (I::DateProto, K::Str("valueOf"), Native::DateValueOf),
+    (I::DateProto, K::Str("getYear"), Native::DateGetYear),
+    (
+        I::DateProto,
+        K::Str("getTimezoneOffset"),
+        Native::DateGetTimezoneOffset,
+    ),
+    (I::DateProto, K::Str("setYear"), Native::DateSetYear),
+    (I::DateProto, K::Str("setTime"), Native::DateSetTime),
+    (I::DateProto, K::Str("toString"), Native::DateToString),
+    (I::DateProto, K::Str("toUTCString"), Native::DateToUTCString),
+    (I::DateProto, K::Str("toISOString"), Native::DateToISOString),
+    (I::DateProto, K::Str("toJSON"), Native::DateToJSON),
+    (
+        I::DateProto,
+        K::Str("toDateString"),
+        Native::DateToDateString,
+    ),
+    (
+        I::DateProto,
+        K::Str("toTimeString"),
+        Native::DateToTimeString,
+    ),
+    (
+        I::DateProto,
+        K::Str("toLocaleString"),
+        Native::DateToLocaleString,
+    ),
+    (
+        I::DateProto,
+        K::Str("toLocaleDateString"),
+        Native::DateToLocaleDateString,
+    ),
+    (
+        I::DateProto,
+        K::Str("toLocaleTimeString"),
+        Native::DateToLocaleTimeString,
+    ),
+    (I::DateProto, K::Str("getFullYear"), Native::DateGetFullYear),
+    (I::DateProto, K::Str("setFullYear"), Native::DateSetFullYear),
+    (
+        I::DateProto,
+        K::Str("getUTCFullYear"),
+        Native::DateGetUTCFullYear,
+    ),
+    (
+        I::DateProto,
+        K::Str("setUTCFullYear"),
+        Native::DateSetUTCFullYear,
+    ),
+    (I::DateProto, K::Str("getMonth"), Native::DateGetMonth),
+    (I::DateProto, K::Str("setMonth"), Native::DateSetMonth),
+    (I::DateProto, K::Str("getUTCMonth"), Native::DateGetUTCMonth),
+    (I::DateProto, K::Str("setUTCMonth"), Native::DateSetUTCMonth),
+    (I::DateProto, K::Str("getDate"), Native::DateGetDate),
+    (I::DateProto, K::Str("setDate"), Native::DateSetDate),
+    (I::DateProto, K::Str("getUTCDate"), Native::DateGetUTCDate),
+    (I::DateProto, K::Str("setUTCDate"), Native::DateSetUTCDate),
+    (I::DateProto, K::Str("getDay"), Native::DateGetDay),
+    (I::DateProto, K::Str("getUTCDay"), Native::DateGetUTCDay),
+    (I::DateProto, K::Str("getHours"), Native::DateGetHours),
+    (I::DateProto, K::Str("setHours"), Native::DateSetHours),
+    (I::DateProto, K::Str("getUTCHours"), Native::DateGetUTCHours),
+    (I::DateProto, K::Str("setUTCHours"), Native::DateSetUTCHours),
+    (I::DateProto, K::Str("getMinutes"), Native::DateGetMinutes),
+    (I::DateProto, K::Str("setMinutes"), Native::DateSetMinutes),
+    (
+        I::DateProto,
+        K::Str("getUTCMinutes"),
+        Native::DateGetUTCMinutes,
+    ),
+    (
+        I::DateProto,
+        K::Str("setUTCMinutes"),
+        Native::DateSetUTCMinutes,
+    ),
+    (I::DateProto, K::Str("getSeconds"), Native::DateGetSeconds),
+    (I::DateProto, K::Str("setSeconds"), Native::DateSetSeconds),
+    (
+        I::DateProto,
+        K::Str("getUTCSeconds"),
+        Native::DateGetUTCSeconds,
+    ),
+    (
+        I::DateProto,
+        K::Str("setUTCSeconds"),
+        Native::DateSetUTCSeconds,
+    ),
+    (
+        I::DateProto,
+        K::Str("getMilliseconds"),
+        Native::DateGetMilliseconds,
+    ),
+    (
+        I::DateProto,
+        K::Str("setMilliseconds"),
+        Native::DateSetMilliseconds,
+    ),
+    (
+        I::DateProto,
+        K::Str("getUTCMilliseconds"),
+        Native::DateGetUTCMilliseconds,
+    ),
+    (
+        I::DateProto,
+        K::Str("setUTCMilliseconds"),
+        Native::DateSetUTCMilliseconds,
+    ),
     (I::BooleanProto, K::Str("toString"), Native::BooleanToString),
     (I::BooleanProto, K::Str("valueOf"), Native::BooleanValueOf),
     (I::NumberProto, K::Str("toString"), Native::NumberToString),
@@ -331,6 +441,9 @@ const PROTO_METHODS: &[(I, K, Native)] = &[
 ];
 
 const STATIC_METHODS: &[(&str, &str, Native)] = &[
+    ("Date", "now", Native::DateNow),
+    ("Date", "parse", Native::DateParse),
+    ("Date", "UTC", Native::DateUTC),
     ("Promise", "resolve", Native::PromiseResolve),
     ("Promise", "reject", Native::PromiseReject),
     ("Promise", "race", Native::PromiseRace),
@@ -435,6 +548,7 @@ impl Engine {
         for (slot, class) in [
             (I::ArrayBufferProto, Class::Ordinary),
             (I::DataViewProto, Class::Ordinary),
+            (I::DateProto, Class::Ordinary),
             (I::BooleanProto, Class::Primitive(Value::FALSE)),
             (I::NumberProto, Class::Primitive(Value::int(0))),
             (I::StringProto, Class::Primitive(empty)),
@@ -566,12 +680,19 @@ impl Engine {
             self.put_native(target, key, native, METHOD)?;
         }
         let strings = self.intr_obj(I::StringProto)?;
-        for (alias, original) in [("trimLeft", "trimStart"), ("trimRight", "trimEnd")] {
+        let date = self.intr_obj(I::DateProto)?;
+        let key = self.key(K::Sym(I::SymToPrimitive))?;
+        self.put_native(date, key, Native::DateToPrimitive, Attrs::CONFIGURABLE)?;
+        for (target, alias, original) in [
+            (strings, "trimLeft", "trimStart"),
+            (strings, "trimRight", "trimEnd"),
+            (date, "toGMTString", "toUTCString"),
+        ] {
             let key = self.key(K::Str(original))?;
-            let method = self.heap.get_own(strings, key)?.ok_or_else(super::fault)?.0;
+            let method = self.heap.get_own(target, key)?.ok_or_else(super::fault)?.0;
             let key = self.key(K::Str(alias))?;
             self.heap
-                .define_own(strings, key, method, Attrs::new(METHOD))?;
+                .define_own(target, key, method, Attrs::new(METHOD))?;
         }
         for &(owner, name, native) in STATIC_METHODS {
             let owner_key = self.key(K::Str(owner))?;

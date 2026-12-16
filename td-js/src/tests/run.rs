@@ -12,6 +12,8 @@ use td_alloc::Budget;
 pub(crate) struct TestHost {
     pub out: String,
     pub clock: u64,
+    pub wall_time: i64,
+    pub zone: Option<(i64, [i32; 2])>,
     pub random: u64,
     pub deadline: Option<u64>,
     pub cancel: bool,
@@ -39,6 +41,27 @@ impl Host for TestHost {
             if self.out.lines().count() >= n {
                 self.cancel = true;
             }
+        }
+    }
+    fn wall_time_ms(&mut self) -> i64 {
+        self.wall_time
+    }
+    fn utc_offset_seconds(&self, unix_seconds: i64) -> i32 {
+        match self.zone {
+            Some((at, [a, b])) => {
+                if unix_seconds < at {
+                    a
+                } else {
+                    b
+                }
+            }
+            None => 0,
+        }
+    }
+    fn time_zone_offsets(&self) -> &[i32] {
+        match &self.zone {
+            Some((_, offsets)) => offsets,
+            None => &[],
         }
     }
     fn now(&mut self) -> u64 {

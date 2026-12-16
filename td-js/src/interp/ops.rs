@@ -60,6 +60,16 @@ impl Engine {
             }
             return Ok(r);
         }
+        self.ordinary_primitive(host, v, hint)
+    }
+
+    /// OrdinaryToPrimitive (§7.1.1.1), also used by Date's @@toPrimitive.
+    pub(crate) fn ordinary_primitive(
+        &mut self,
+        host: &mut dyn Host,
+        v: Value,
+        hint: Hint,
+    ) -> X<Value> {
         let order = if hint == Hint::String {
             [I::ToString, I::ValueOf]
         } else {

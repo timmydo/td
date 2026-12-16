@@ -65,8 +65,7 @@ pub const FUEL_CALL: i64 = 16;
 pub const FUEL_BACK_EDGE: i64 = 4;
 
 /// What td-js asks of its host (td-js/DESIGN.md, "The host"). The host task
-/// queues, module loading and wall clock join with the
-/// stages that need them.
+/// queues and module loading join with the stages that need them.
 pub trait Host {
     /// Host policy for eval and the Function constructor.
     fn allow_compile_strings(&self) -> bool;
@@ -74,6 +73,17 @@ pub trait Host {
     fn random_u64(&mut self) -> u64;
     /// The test runner's `print` and the console: one line.
     fn print(&mut self, text: StrView<'_>);
+    /// Unix milliseconds at the host's wall clock resolution (1 ms).
+    fn wall_time_ms(&mut self) -> i64;
+    /// Seconds east of UTC for the session's zone at this Unix second.
+    fn utc_offset_seconds(&self, _unix_seconds: i64) -> i32 {
+        0
+    }
+    /// All possible offsets for a variable zone, at most 256 TZif
+    /// types and two footer offsets. A fixed offset needs no list.
+    fn time_zone_offsets(&self) -> &[i32] {
+        &[]
+    }
     /// The monotonic clock, in the host's own unit.
     fn now(&mut self) -> u64;
     /// When, on that clock, the task must end, if ever.
@@ -214,6 +224,7 @@ pub(crate) enum I {
     SyntaxErrorProto,
     EvalErrorProto,
     UriErrorProto,
+    DateProto,
     BooleanProto,
     NumberProto,
     StringProto,
@@ -243,6 +254,7 @@ pub(crate) enum I {
     Name,
     Message,
     ToJSON,
+    ToISOString,
     ToString,
     ValueOf,
     Undefined,
@@ -301,6 +313,7 @@ const ATOMS: &[(I, &str)] = &[
     (I::Name, "name"),
     (I::Message, "message"),
     (I::ToJSON, "toJSON"),
+    (I::ToISOString, "toISOString"),
     (I::ToString, "toString"),
     (I::ValueOf, "valueOf"),
     (I::Undefined, "undefined"),

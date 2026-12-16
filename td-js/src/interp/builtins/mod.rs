@@ -8,6 +8,7 @@ mod array;
 mod async_iterator;
 mod binary;
 mod collections;
+mod date;
 mod dynamic;
 mod error;
 mod function;

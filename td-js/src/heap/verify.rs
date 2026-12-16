@@ -360,7 +360,7 @@ impl Heap {
                     return fail("data view", index);
                 }
             }
-            Class::Ordinary | Class::Native(_) | Class::Error => {}
+            Class::Ordinary | Class::Native(_) | Class::Date(_) | Class::Error => {}
             Class::Proxy {
                 target, handler, ..
             } => {

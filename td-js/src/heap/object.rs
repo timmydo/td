@@ -87,6 +87,8 @@ pub(crate) struct Request {
 
 pub enum Class {
     Ordinary,
+    /// [[DateValue]] in clipped Unix milliseconds or NaN.
+    Date(Option<i64>),
     Proxy {
         target: Option<ObjRef>,
         handler: Option<ObjRef>,

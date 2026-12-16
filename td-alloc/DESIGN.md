@@ -211,10 +211,11 @@ and String diagnostics, recorded in that same inventory. It is an explicit
 bootstrap debt admission, not an allocation-safe runtime boundary; migrating
 it requires migrating that whole scanner operation and its error paths.
 
-A budget-only crate (`BUDGET_ONLY_CRATES` in the guard: td-js, td-math,
-td-nfc and td-unicode) names neither `std` nor `alloc` in production, so no std heap
-type, `vec!`, `format!`, `ToOwned` or `ToString` is in scope there. It
-still loads alloc through td-alloc, so alloc's inherent `[T]`, `str` and
+A budget-only crate (`BUDGET_ONLY_CRATES` in the guard) names neither
+`std` nor `alloc` in production, so no std heap type, `vec!`, `format!`,
+`ToOwned` or `ToString` is in scope there. td-calendar uses core alone.
+td-js, td-math, td-nfc and td-unicode can still load alloc through
+td-alloc, so alloc's inherent `[T]`, `str` and
 `CStr` methods (`to_vec`, `repeat`, `join`, `replace`, `concat`, `sort`,
 `to_string_lossy` and their kin, with their boxes' `into_vec`,
 `into_string` and `into_c_string`) stay reachable through any slice,
