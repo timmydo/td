@@ -6,6 +6,7 @@ use td_widgets::editor_error::{Error, Result};
 
 pub mod command;
 pub mod control_frame;
+pub mod control_jobs;
 pub mod menu;
 pub mod number;
 pub mod replace;

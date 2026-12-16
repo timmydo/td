@@ -5261,6 +5261,11 @@ pub fn file_window(options: FileWindowOptions) -> io::Result<()> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
+    fn control_jobs_fields(value: &crate::control_jobs::Jobs) -> crate::Result<String> {
+        let mut out = String::new();
+        value.write_fields(&mut crate::control::Reply::new(&mut out))?;
+        Ok(out)
+    }
     fn frames_fields(value: &crate::control_frame::Frames) -> crate::Result<String> {
         let mut out = String::new();
         value.write_fields(&mut crate::control::Reply::new(&mut out))?;
@@ -9494,7 +9499,9 @@ mod tests {
         decoded_key(&mut w, "C-s"); // Native Save, no remote job ID.
         finish_file(&mut w);
         assert_eq!(std::fs::read(destination).unwrap(), b"xy");
-        assert!(w.control_jobs.fields().unwrap().starts_with("job-last=1\t"));
+        assert!(control_jobs_fields(&w.control_jobs)
+            .unwrap()
+            .starts_with("job-last=1\t"));
         w.stop_control();
     }
 
@@ -9697,9 +9704,7 @@ mod tests {
         assert!(w.control_file_job.is_none());
         assert!(w.notice.as_ref().unwrap().contains("open directory"));
         assert!(dir.path("child").is_dir());
-        assert!(w
-            .control_jobs
-            .fields()
+        assert!(control_jobs_fields(&w.control_jobs)
             .unwrap()
             .contains("job=1,delete,3,1,0,error,unavailable"));
 
@@ -9740,9 +9745,7 @@ mod tests {
             .contains("directory entry changed"));
         assert!(w.notice.as_ref().unwrap().contains("entry 2/2"));
         assert!(w.notice.as_ref().unwrap().contains("name \"z\""));
-        assert!(w
-            .control_jobs
-            .fields()
+        assert!(control_jobs_fields(&w.control_jobs)
             .unwrap()
             .contains("job=1,delete,2,2,0,error,unavailable"));
         let doc = w.ui.editor().document(2).unwrap();
@@ -9937,9 +9940,7 @@ mod tests {
             assert!(w.prompt.is_none());
             finish_file(&mut w);
             assert!(!dir.path("file").exists());
-            assert!(w
-                .control_jobs
-                .fields()
+            assert!(control_jobs_fields(&w.control_jobs)
                 .unwrap()
                 .contains(&format!("job=1,delete,2,{revision},0,complete,-")));
             assert_eq!(w.files.as_ref().unwrap().directory(2).unwrap().marked(), 0);
@@ -10026,9 +10027,7 @@ mod tests {
             w.path_chord("Return", false);
             assert!(w.prompt.is_none());
             finish_file(&mut w);
-            assert!(w
-                .control_jobs
-                .fields()
+            assert!(control_jobs_fields(&w.control_jobs)
                 .unwrap()
                 .contains("job=1,copy,2,0,0,complete,-"));
             assert_eq!(std::fs::read(dir.path("n")).unwrap(), b"disk");
@@ -10037,9 +10036,7 @@ mod tests {
             w.prompt.as_mut().unwrap().text = "n".into();
             w.path_chord("Return", false);
             finish_file(&mut w);
-            assert!(w
-                .control_jobs
-                .fields()
+            assert!(control_jobs_fields(&w.control_jobs)
                 .unwrap()
                 .contains("job=2,copy,2,1,0,error,unavailable"));
             assert_eq!(w.ui.editor().document(2).unwrap().revision(), 1);
@@ -10075,9 +10072,7 @@ mod tests {
             assert!(w.notice.as_ref().unwrap().contains("new filename"));
             assert!(!w.files.as_ref().unwrap().busy());
             assert!(w.control_file_job.is_none());
-            assert!(w
-                .control_jobs
-                .fields()
+            assert!(control_jobs_fields(&w.control_jobs)
                 .unwrap()
                 .contains(&format!("job={id},copy,2,1,0,error,unavailable")));
         }
@@ -10148,9 +10143,7 @@ mod tests {
             assert!(w.prompt.is_none());
             finish_file(&mut w);
             assert!(dir.path("n").is_dir());
-            assert!(w
-                .control_jobs
-                .fields()
+            assert!(control_jobs_fields(&w.control_jobs)
                 .unwrap()
                 .contains("job=1,mkdir,2,0,0,complete,-"));
             assert!(w.ui.editor().document(2).unwrap().text().ends_with(" n/"));
@@ -10158,9 +10151,7 @@ mod tests {
             w.path_chord("n", false);
             w.path_chord("Return", false);
             finish_file(&mut w);
-            assert!(w
-                .control_jobs
-                .fields()
+            assert!(control_jobs_fields(&w.control_jobs)
                 .unwrap()
                 .contains("job=2,mkdir,2,1,0,error,unavailable"));
             assert_eq!(w.ui.editor().document(2).unwrap().revision(), 1);
@@ -10194,9 +10185,7 @@ mod tests {
             assert!(w.prompt.is_none());
             assert!(!w.files.as_ref().unwrap().busy());
             assert!(w.control_file_job.is_none());
-            assert!(w
-                .control_jobs
-                .fields()
+            assert!(control_jobs_fields(&w.control_jobs)
                 .unwrap()
                 .contains(&format!("job={id},mkdir,2,0,0,error,unavailable")));
         }
@@ -10217,9 +10206,7 @@ mod tests {
         w.path_chord("Return", false);
         assert!(!w.files.as_ref().unwrap().busy());
         assert!(w.control_file_job.is_none());
-        assert!(w
-            .control_jobs
-            .fields()
+        assert!(control_jobs_fields(&w.control_jobs)
             .unwrap()
             .contains("job=1,mkdir,3,0,0,error,unavailable"));
         assert!(w.notice.as_ref().unwrap().contains("open directory tab"));
@@ -10243,7 +10230,9 @@ mod tests {
         assert_eq!(w.prompt.as_ref().unwrap().text, "x".repeat(4096));
         assert!(w.notice.as_ref().unwrap().starts_with("Rename refused:"));
         assert!(!w.notice.as_ref().unwrap().contains("pending"));
-        assert!(!w.control_jobs.fields().unwrap().contains("job="));
+        assert!(!control_jobs_fields(&w.control_jobs)
+            .unwrap()
+            .contains("job="));
         assert!(dir.path("child").is_dir());
     }
 
@@ -10308,7 +10297,9 @@ mod tests {
                 w.path_chord("Return", false);
                 assert_eq!(w.prompt.as_ref().unwrap().text, invalid);
                 assert!(!w.files.as_ref().unwrap().busy());
-                assert!(!w.control_jobs.fields().unwrap().contains("job="));
+                assert!(!control_jobs_fields(&w.control_jobs)
+                    .unwrap()
+                    .contains("job="));
             }
             w.prompt.as_mut().unwrap().text = "n".into();
             w.control_file_job = Some(ControlFile::Rename(99));
@@ -10323,9 +10314,7 @@ mod tests {
             w.path_chord("Return", false);
             assert!(w.prompt.is_none());
             finish_file(&mut w);
-            assert!(w
-                .control_jobs
-                .fields()
+            assert!(control_jobs_fields(&w.control_jobs)
                 .unwrap()
                 .contains("job=1,rename,2,0,0,complete,-"));
             assert!(!dir.path("old").exists());
@@ -10473,7 +10462,7 @@ mod tests {
                 "scratch" => w.files = None,
                 "closed" => w.client.close(),
                 "counter" => w.ui.generation_for_test(u64::MAX),
-                "jobs" => w.control_jobs.exhaust_for_test(),
+                "jobs" => w.control_jobs = crate::control_jobs::Jobs::after(u64::MAX),
                 _ => panic!("unknown guard"),
             }
             let before = w.control_response(&state);
@@ -10718,7 +10707,7 @@ mod tests {
             match guard {
                 "scratch" => w.files = None,
                 "counter" => w.ui.generation_for_test(u64::MAX),
-                "jobs" => w.control_jobs.exhaust_for_test(),
+                "jobs" => w.control_jobs = crate::control_jobs::Jobs::after(u64::MAX),
                 "closed" => w.client.close(),
                 _ => panic!("unknown guard"),
             }
@@ -11078,7 +11067,7 @@ mod tests {
                 if guard == "generation" {
                     w.ui.generation_for_test(u64::MAX);
                 } else {
-                    w.control_jobs.exhaust_for_test();
+                    w.control_jobs = crate::control_jobs::Jobs::after(u64::MAX);
                 }
                 let state = crate::control::Request::parse(b"1\t0\tstate").unwrap();
                 let before = w.control_response(&state);
@@ -11443,7 +11432,7 @@ mod tests {
             if guard == "generation" {
                 w.ui.generation_for_test(u64::MAX);
             } else {
-                w.control_jobs.exhaust_for_test();
+                w.control_jobs = crate::control_jobs::Jobs::after(u64::MAX);
             }
             let before = job_request(&mut w, &peer, &socket, "1\t0\tstate");
             assert!(job_request(
@@ -11685,7 +11674,7 @@ mod tests {
             if guard == "generation" {
                 w.ui.generation_for_test(u64::MAX);
             } else {
-                w.control_jobs.exhaust_for_test();
+                w.control_jobs = crate::control_jobs::Jobs::after(u64::MAX);
             }
             let state = crate::control::Request::parse(b"1\t0\tstate").unwrap();
             let before = w.control_response(&state);
@@ -12437,7 +12426,7 @@ mod tests {
             assert_eq!(job_request(&mut w, &peer, &path, "1\t0\tstate"), before);
         }
         w.chord("C-x", false).unwrap();
-        w.control_jobs.exhaust_for_test();
+        w.control_jobs = crate::control_jobs::Jobs::after(u64::MAX);
         let before = job_request(&mut w, &peer, &path, "1\t0\tstate");
         assert!(
             job_request(&mut w, &peer, &path, "1\t12\tcheck-spelling\t2\t2")

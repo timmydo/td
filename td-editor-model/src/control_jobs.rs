@@ -2,13 +2,12 @@
 
 use crate::spelling::{ScanStatus, WindowState};
 use crate::{Error, Result};
-use std::collections::VecDeque;
-use td_ui::editor_model::{Editor, TabId};
+use td_widgets::editor_model::{Editor, TabId};
 
 const RECORDS: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ReloadOutcome {
+pub enum ReloadOutcome {
     Complete,
     Cancelled,
 }
@@ -45,52 +44,63 @@ struct Record {
     status: Status,
 }
 
-pub(crate) struct Jobs {
+pub struct Jobs {
     last: u64,
-    records: VecDeque<Record>,
+    records: [Option<Record>; RECORDS],
 }
 
 impl Default for Jobs {
     fn default() -> Self {
+        Self::after(0)
+    }
+}
+
+impl Jobs {
+    /// Start an empty history without reusing any ID through `last`.
+    pub fn after(last: u64) -> Self {
         Self {
-            last: 0,
-            records: VecDeque::with_capacity(RECORDS),
+            last,
+            records: [None; RECORDS],
         }
     }
 }
 
 impl Jobs {
     /// Reserve before invoking the shared action. Failure cannot evict history.
-    pub(crate) fn begin(&mut self, tab: TabId, revision: u64) -> Result<u64> {
-        self.reserve(Kind::Spelling, tab, revision)
+    pub fn begin(&mut self, tab: TabId, revision: u64) -> Result<u64> {
+        self.begin_job(Kind::Spelling, tab, revision)
     }
 
-    pub(crate) fn begin_open(&mut self) -> Result<u64> {
-        self.reserve(Kind::Open, 0, 0)
+    pub fn begin_open(&mut self) -> Result<u64> {
+        self.begin_job(Kind::Open, 0, 0)
     }
 
-    pub(crate) fn begin_reload(&mut self, tab: TabId, revision: u64) -> Result<u64> {
-        self.reserve(Kind::Reload, tab, revision)
+    pub fn begin_reload(&mut self, tab: TabId, revision: u64) -> Result<u64> {
+        self.begin_job(Kind::Reload, tab, revision)
     }
 
-    pub(crate) fn begin_dictionary(&mut self) -> Result<u64> {
-        self.reserve(Kind::Dictionary, 0, 0)
+    pub fn begin_dictionary(&mut self) -> Result<u64> {
+        self.begin_job(Kind::Dictionary, 0, 0)
     }
 
-    pub(crate) fn begin_rename(&mut self, tab: TabId, revision: u64) -> Result<u64> {
-        self.reserve(Kind::Rename, tab, revision)
+    pub fn begin_rename(&mut self, tab: TabId, revision: u64) -> Result<u64> {
+        self.begin_job(Kind::Rename, tab, revision)
     }
 
-    pub(crate) fn begin_copy(&mut self, tab: TabId, revision: u64) -> Result<u64> {
-        self.reserve(Kind::Copy, tab, revision)
+    pub fn begin_copy(&mut self, tab: TabId, revision: u64) -> Result<u64> {
+        self.begin_job(Kind::Copy, tab, revision)
     }
 
-    pub(crate) fn copied(&mut self, id: u64, result: Result<()>) -> Result<()> {
-        let record = self
-            .records
+    fn record_mut(&mut self, id: u64) -> Result<&mut Record> {
+        self.records
             .iter_mut()
+            .flatten()
             .find(|record| record.id == id)
-            .ok_or(Error::InvalidArgument)?;
+            .ok_or(Error::InvalidArgument)
+    }
+
+    pub fn copied(&mut self, id: u64, result: Result<()>) -> Result<()> {
+        let record = self.record_mut(id)?;
         if record.kind != Kind::Copy || record.status != Status::Pending {
             return Err(Error::InvalidArgument);
         }
@@ -101,16 +111,12 @@ impl Jobs {
         Ok(())
     }
 
-    pub(crate) fn begin_mkdir(&mut self, tab: TabId, revision: u64) -> Result<u64> {
-        self.reserve(Kind::Mkdir, tab, revision)
+    pub fn begin_mkdir(&mut self, tab: TabId, revision: u64) -> Result<u64> {
+        self.begin_job(Kind::Mkdir, tab, revision)
     }
 
-    pub(crate) fn created_directory(&mut self, id: u64, result: Result<()>) -> Result<()> {
-        let record = self
-            .records
-            .iter_mut()
-            .find(|record| record.id == id)
-            .ok_or(Error::InvalidArgument)?;
+    pub fn created_directory(&mut self, id: u64, result: Result<()>) -> Result<()> {
+        let record = self.record_mut(id)?;
         if record.kind != Kind::Mkdir || record.status != Status::Pending {
             return Err(Error::InvalidArgument);
         }
@@ -121,16 +127,12 @@ impl Jobs {
         Ok(())
     }
 
-    pub(crate) fn begin_delete(&mut self, tab: TabId, revision: u64) -> Result<u64> {
-        self.reserve(Kind::Delete, tab, revision)
+    pub fn begin_delete(&mut self, tab: TabId, revision: u64) -> Result<u64> {
+        self.begin_job(Kind::Delete, tab, revision)
     }
 
-    pub(crate) fn deleted(&mut self, id: u64, result: Result<()>) -> Result<()> {
-        let record = self
-            .records
-            .iter_mut()
-            .find(|record| record.id == id)
-            .ok_or(Error::InvalidArgument)?;
+    pub fn deleted(&mut self, id: u64, result: Result<()>) -> Result<()> {
+        let record = self.record_mut(id)?;
         if record.kind != Kind::Delete || record.status != Status::Pending {
             return Err(Error::InvalidArgument);
         }
@@ -141,12 +143,8 @@ impl Jobs {
         Ok(())
     }
 
-    pub(crate) fn renamed(&mut self, id: u64, result: Result<()>) -> Result<()> {
-        let record = self
-            .records
-            .iter_mut()
-            .find(|record| record.id == id)
-            .ok_or(Error::InvalidArgument)?;
+    pub fn renamed(&mut self, id: u64, result: Result<()>) -> Result<()> {
+        let record = self.record_mut(id)?;
         if record.kind != Kind::Rename || record.status != Status::Pending {
             return Err(Error::InvalidArgument);
         }
@@ -157,12 +155,8 @@ impl Jobs {
         Ok(())
     }
 
-    pub(crate) fn dictionary(&mut self, id: u64, result: Result<()>) -> Result<()> {
-        let record = self
-            .records
-            .iter_mut()
-            .find(|record| record.id == id)
-            .ok_or(Error::InvalidArgument)?;
+    pub fn dictionary(&mut self, id: u64, result: Result<()>) -> Result<()> {
+        let record = self.record_mut(id)?;
         if record.kind != Kind::Dictionary || record.status != Status::Pending {
             return Err(Error::InvalidArgument);
         }
@@ -173,12 +167,8 @@ impl Jobs {
         Ok(())
     }
 
-    pub(crate) fn reloaded(&mut self, id: u64, result: Result<ReloadOutcome>) -> Result<()> {
-        let record = self
-            .records
-            .iter_mut()
-            .find(|record| record.id == id)
-            .ok_or(Error::InvalidArgument)?;
+    pub fn reloaded(&mut self, id: u64, result: Result<ReloadOutcome>) -> Result<()> {
+        let record = self.record_mut(id)?;
         if record.kind != Kind::Reload || record.status != Status::Pending {
             return Err(Error::InvalidArgument);
         }
@@ -190,25 +180,30 @@ impl Jobs {
         Ok(())
     }
 
-    pub(crate) fn begin_save(&mut self, tab: TabId, revision: u64, save_as: bool) -> Result<u64> {
-        self.reserve(
+    pub fn begin_save(&mut self, tab: TabId, revision: u64, save_as: bool) -> Result<u64> {
+        self.begin_job(
             if save_as { Kind::SaveAs } else { Kind::Save },
             tab,
             revision,
         )
     }
 
-    fn reserve(&mut self, kind: Kind, tab: TabId, revision: u64) -> Result<u64> {
+    fn begin_job(&mut self, kind: Kind, tab: TabId, revision: u64) -> Result<u64> {
         let id = self.last.checked_add(1).ok_or(Error::Exhausted)?;
-        if self.records.len() == RECORDS {
+        // Keep the occupied prefix ordered, evicting only a terminal job.
+        let slot = if let Some(empty) = self.records.iter_mut().find(|row| row.is_none()) {
+            empty
+        } else {
             let terminal = self
                 .records
                 .iter()
-                .position(|job| job.status != Status::Pending)
+                .position(|row| row.is_some_and(|job| job.status != Status::Pending))
                 .ok_or(Error::Limit)?;
-            self.records.remove(terminal).ok_or(Error::Protocol)?;
-        }
-        self.records.push_back(Record {
+            let tail = self.records.get_mut(terminal..).ok_or(Error::Protocol)?;
+            tail.rotate_left(1);
+            tail.last_mut().ok_or(Error::Protocol)?
+        };
+        *slot = Some(Record {
             id,
             kind,
             tab,
@@ -220,12 +215,8 @@ impl Jobs {
         Ok(id)
     }
 
-    pub(crate) fn started(&mut self, id: u64, result: Result<Option<u64>>) -> Result<()> {
-        let record = self
-            .records
-            .iter_mut()
-            .find(|record| record.id == id)
-            .ok_or(Error::InvalidArgument)?;
+    pub fn started(&mut self, id: u64, result: Result<Option<u64>>) -> Result<()> {
+        let record = self.record_mut(id)?;
         if record.kind != Kind::Spelling
             || record.status != Status::Pending
             || record.scan.is_some()
@@ -241,16 +232,12 @@ impl Jobs {
         Ok(())
     }
 
-    pub(crate) fn opened(
+    pub fn opened(
         &mut self,
         id: u64,
-        result: Result<td_ui::editor_dialog::Target>,
+        result: Result<td_widgets::editor_dialog::Target>,
     ) -> Result<()> {
-        let record = self
-            .records
-            .iter_mut()
-            .find(|record| record.id == id)
-            .ok_or(Error::InvalidArgument)?;
+        let record = self.record_mut(id)?;
         if record.kind != Kind::Open || record.status != Status::Pending {
             return Err(Error::InvalidArgument);
         }
@@ -266,12 +253,8 @@ impl Jobs {
         Ok(())
     }
 
-    pub(crate) fn saved(&mut self, id: u64, result: Result<()>) -> Result<()> {
-        let record = self
-            .records
-            .iter_mut()
-            .find(|record| record.id == id)
-            .ok_or(Error::InvalidArgument)?;
+    pub fn saved(&mut self, id: u64, result: Result<()>) -> Result<()> {
+        let record = self.record_mut(id)?;
         if !matches!(record.kind, Kind::Save | Kind::SaveAs) || record.status != Status::Pending {
             return Err(Error::InvalidArgument);
         }
@@ -283,9 +266,9 @@ impl Jobs {
     }
 
     /// Terminal outcomes are historical facts, not promises of current marks.
-    pub(crate) fn observe(&mut self, editor: &Editor, spelling: &WindowState) -> bool {
+    pub fn observe(&mut self, editor: &Editor, spelling: &WindowState) -> bool {
         let mut changed = false;
-        for record in &mut self.records {
+        for record in self.records.iter_mut().flatten() {
             if record.kind != Kind::Spelling || record.status != Status::Pending {
                 continue;
             }
@@ -307,9 +290,9 @@ impl Jobs {
         changed
     }
 
-    pub(crate) fn write_fields(&self, fields: &mut crate::control::Reply<'_>) -> Result<()> {
+    pub fn write_fields(&self, fields: &mut td_widgets::control::Reply<'_>) -> Result<()> {
         write!(fields, "job-last={}", self.last)?;
-        for record in &self.records {
+        for record in self.records.iter().flatten() {
             let (status, error) = match record.status {
                 Status::Pending => ("pending", "-"),
                 Status::Complete => ("complete", "-"),
@@ -341,15 +324,10 @@ impl Jobs {
     }
 
     #[cfg(test)]
-    pub(crate) fn fields(&self) -> Result<String> {
+    pub fn fields(&self) -> Result<String> {
         let mut out = String::new();
-        self.write_fields(&mut crate::control::Reply::new(&mut out))?;
+        self.write_fields(&mut td_widgets::control::Reply::new(&mut out))?;
         Ok(out)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn exhaust_for_test(&mut self) {
-        self.last = u64::MAX;
     }
 }
 
@@ -357,8 +335,8 @@ impl Jobs {
 mod tests {
     use super::*;
     use crate::spelling::Dictionary;
-    use td_ui::editor::{Controller, Event};
-    use td_ui::editor_model::{Command, Selection};
+    use td_widgets::editor::{Controller, Event};
+    use td_widgets::editor_model::{Command, Selection};
 
     #[test]
     fn dictionary_jobs_are_global_historical_and_kind_bound() {
@@ -429,7 +407,7 @@ mod tests {
         assert_eq!(
             jobs.opened(
                 save,
-                Ok(td_ui::editor_dialog::Target {
+                Ok(td_widgets::editor_dialog::Target {
                     tab: 4,
                     revision: 8
                 })
@@ -470,7 +448,7 @@ mod tests {
         assert!(!jobs.observe(&Editor::default(), &WindowState::default()));
         jobs.opened(
             open,
-            Ok(td_ui::editor_dialog::Target {
+            Ok(td_widgets::editor_dialog::Target {
                 tab: 7,
                 revision: 8,
             }),
@@ -504,7 +482,7 @@ mod tests {
             .fields()
             .unwrap()
             .contains(&format!("job={pending},open,0,0,0,pending,-")));
-        jobs.exhaust_for_test();
+        jobs.last = u64::MAX;
         let before = jobs.fields().unwrap();
         assert_eq!(jobs.begin_open(), Err(Error::Exhausted));
         assert_eq!(jobs.fields().unwrap(), before);
@@ -614,19 +592,19 @@ mod tests {
         assert!(fields.contains("job=1,spelling,"));
         assert!(!fields.contains("job=2,spelling,"));
         assert!(fields.contains("job=65,spelling,"));
-        let mut line = String::with_capacity(crate::control::MAX_FRAME);
-        line.push_str(&"x".repeat(crate::control::MAX_FRAME - fields.len()));
+        let mut line = String::with_capacity(td_widgets::control::MAX_FRAME);
+        line.push_str(&"x".repeat(td_widgets::control::MAX_FRAME - fields.len()));
         let prior = line.len();
         let ptr = line.as_ptr();
-        jobs.write_fields(&mut crate::control::Reply::new(&mut line))
+        jobs.write_fields(&mut td_widgets::control::Reply::new(&mut line))
             .unwrap();
         assert_eq!(line.as_ptr(), ptr);
         assert_eq!(line.get(prior..), Some(fields.as_str()));
         assert_eq!(
-            jobs.write_fields(&mut crate::control::Reply::new(&mut line)),
+            jobs.write_fields(&mut td_widgets::control::Reply::new(&mut line)),
             Err(Error::Limit)
         );
-        jobs.exhaust_for_test();
+        jobs.last = u64::MAX;
         let before = jobs.fields().unwrap();
         assert_eq!(jobs.begin(4, 0), Err(Error::Exhausted));
         assert_eq!(jobs.fields().unwrap(), before);

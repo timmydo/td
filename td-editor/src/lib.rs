@@ -9,7 +9,7 @@ pub use td_ui::editor_error::{Error, Result};
 
 pub mod control;
 use td_editor_model::control_frame;
-mod control_jobs;
+use td_editor_model::control_jobs;
 mod directory;
 pub mod files;
 // The compositor's font and wire sources reach this crate through td-ui,
