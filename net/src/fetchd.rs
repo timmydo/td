@@ -46,7 +46,7 @@
 // twice by two parsers that could disagree. Counted requests negotiate gzip
 // and deflate; streaming requests use identity. It follows up to five
 // redirects for GET, fewer when the client's `redirects N` asks, none for
-// POST, dropping `authorization` and `cookie` on the way, so a
+// any other method, dropping `authorization` and `cookie` on the way, so a
 // client that must carry a credential across a redirect asks for none and
 // follows the `location` it is handed itself, a relative one joined against
 // its URL; and gives the whole exchange with the origin five minutes over
@@ -438,7 +438,12 @@ const LIMITS: Limits = Limits {
 enum Method {
     Transcribe,
     Get,
+    Head,
     Post,
+    Put,
+    Patch,
+    Delete,
+    Options,
 }
 
 impl Method {
@@ -446,7 +451,12 @@ impl Method {
         match self {
             Method::Transcribe => "TRANSCRIBE",
             Method::Get => "GET",
+            Method::Head => "HEAD",
             Method::Post => "POST",
+            Method::Put => "PUT",
+            Method::Patch => "PATCH",
+            Method::Delete => "DELETE",
+            Method::Options => "OPTIONS",
         }
     }
 }
@@ -858,7 +868,12 @@ fn http_request(first: Option<String>, reader: &mut impl BufRead) -> Result<Requ
                 method = Some(match value {
                     "TRANSCRIBE" => Method::Transcribe,
                     "GET" => Method::Get,
+                    "HEAD" => Method::Head,
                     "POST" => Method::Post,
+                    "PUT" => Method::Put,
+                    "PATCH" => Method::Patch,
+                    "DELETE" => Method::Delete,
+                    "OPTIONS" => Method::Options,
                     other => return Err(Fault::Malformed(format!("method {other:?}"))),
                 })
             }
@@ -952,6 +967,22 @@ fn http_request(first: Option<String>, reader: &mut impl BufRead) -> Result<Requ
             || !matches!(headers.as_slice(),[(name,value)] if name=="authorization"&&value.starts_with("Bearer ")&&value.bytes().all(|b|b==b' '||b.is_ascii_graphic())))
     {
         return Err(Fault::Refused("invalid transcription request".into()));
+    }
+    if matches!(
+        method,
+        Method::Head | Method::Put | Method::Patch | Method::Delete | Method::Options
+    ) && (!public
+        || !td_url::Url::parse_within(&url, MAX_LINE)
+            .map_err(|why| origin_fault(&url, transport::Error::Url(why)))?
+            .https
+        || redirects != Some(0)
+        || stream
+        || deadline.is_none()
+        || (method == Method::Head && body_len > 0))
+    {
+        return Err(Fault::Malformed(
+            "invalid script method or request scope".into(),
+        ));
     }
     if method == Method::Get && body_len > 0 {
         return Err(Fault::Malformed("a GET with a body".into()));
@@ -1122,7 +1153,7 @@ impl Timing {
 fn redirects(method: Method, asked: Option<u32>) -> transport::Redirects {
     let follow = match method {
         Method::Get => asked.unwrap_or(MAX_REDIRECTS),
-        Method::Post | Method::Transcribe => 0,
+        _ => 0,
     };
     transport::Redirects {
         follow,
@@ -1149,8 +1180,13 @@ fn perform_with_pool(
     let lease = pool.acquire(&request, policy, origin, Instant::now(), || {
         build_agent(&request, policy, timing, unix_sockets, Some(&pool.h2))
     })?;
+    let head_only = request.method == Method::Head;
     let ((status, mut headers), response) = send_origin(request, lease.agent(), timing)?;
-    let coding = content_coding(status, &headers)?;
+    let coding = if head_only {
+        Coding::Identity
+    } else {
+        content_coding(status, &headers)?
+    };
     let wire_limit = if coding == Coding::Identity {
         limit
     } else {
@@ -1411,8 +1447,10 @@ fn send_origin(
                 Method::Transcribe => {
                     return Err(Fault::Refused("transcription requires streaming".into()))
                 }
-                Method::Get => None,
-                Method::Post => Some(transport::Payload::Bytes(&request_body)),
+                Method::Get | Method::Head => None,
+                Method::Post | Method::Put | Method::Patch | Method::Delete | Method::Options => {
+                    Some(transport::Payload::Bytes(&request_body))
+                }
             },
         },
         timing.exchange(Instant::now()),
@@ -2665,6 +2703,41 @@ mod tests {
     }
 
     #[test]
+    fn script_verbs_require_public_https_without_automatic_redirects() {
+        for method in ["HEAD", "PUT", "DELETE", "PATCH", "OPTIONS"] {
+            let good =
+                format!("method {method}\nurl https://h/\npublic\nredirects 0\ndeadline 1000\n");
+            let request = parse(&request_bytes(&good, &[])).unwrap();
+            let invalid = good.replace("https://h/", "https://h:0/");
+            let error = parse(&request_bytes(&invalid, &[])).err().unwrap();
+            assert!(
+                error.starts_with("error transport: https://h:0/"),
+                "{error}"
+            );
+            assert!(parse(&request_bytes(&good.replace("https:", "hTtPs:"), &[])).is_ok());
+            assert_eq!(request.method.as_str(), method);
+            assert!(!fetch_pool::can_reuse(&request));
+            assert_eq!(redirects(request.method, Some(2)).follow, 0);
+            for bad in [
+                good.replace("public\n", ""),
+                good.replace("deadline 1000\n", ""),
+                good.replace("https:", "http:"),
+                good.replace("redirects 0\n", ""),
+                good.replace("redirects 0", "redirects 1"),
+                format!("{good}stream\n"),
+            ] {
+                assert!(parse(&request_bytes(&bad, &[])).is_err(), "{bad}");
+            }
+            let sent = parse(&request_bytes(&format!("{good}body 1\n"), b"x"));
+            if method == "HEAD" {
+                assert!(sent.is_err());
+            } else {
+                assert_eq!(sent.unwrap().body, b"x");
+            }
+        }
+    }
+
+    #[test]
     fn unix_grants_are_exact_and_connections_stay_with_their_endpoint() {
         let root = td_fs::TempDir::new("fetch-unix").unwrap();
         let pool = fetch_pool::Pool::default();
@@ -3486,6 +3559,28 @@ mod tests {
             reply.err().unwrap().line(),
             format!("error refused: response over {MAX_RESPONSE_BODY} bytes")
         );
+    }
+
+    #[test]
+    fn head_preserves_metadata_without_decoding_a_body() {
+        let response=b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Encoding: gzip\r\nContent-Length: 65536\r\n\r\n".to_vec();
+        let (port, server) = origin_bytes(1, vec![("/", response)]).unwrap();
+        let mut request = parse(&request_bytes(
+            &format!("method GET\nurl http://127.0.0.1:{port}/\n"),
+            b"",
+        ))
+        .unwrap();
+        // The wire parser refuses nonpublic HEAD. Exercise the origin
+        // side independently with this local fixture.
+        request.method = Method::Head;
+        let reply = perform(request, LENIENT, Duration::from_secs(5)).unwrap();
+        assert_eq!(reply.status, 200);
+        assert!(reply.body.is_empty());
+        assert!(reply
+            .headers
+            .iter()
+            .any(|(n, v)| n == "content-encoding" && v == "gzip"));
+        assert!(server.join().unwrap()[0].starts_with(b"HEAD / HTTP/1.1"));
     }
 
     #[test]

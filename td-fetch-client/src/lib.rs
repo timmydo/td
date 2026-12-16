@@ -138,7 +138,8 @@ impl Frames {
         // Whatever this frame turns out to be, nothing after a failed one
         // can be read as framing; a good one reopens the stream below.
         self.done = true;
-        let line = read_line(reader).map_err(|e| match e {
+        let mut scratch = [0; MAX_LINE];
+        let line = read_line(reader, &mut scratch).map_err(|e| match e {
             Error::Io(m) if m == NO_REPLY => Error::Io("the service closed mid-stream".into()),
             other => other,
         })?;
@@ -338,6 +339,44 @@ pub fn post_public_within(
         },
     )?;
     settle(read_reply(&mut reader, limit), written)
+}
+
+/// Staging space for a single reply. Callers may refuse either a
+/// header or the exact body size by returning None. Discard partial
+/// writes on any error, including an early EOF after the last header.
+pub trait ReplySink {
+    fn header(&mut self, name: &str, value: &str) -> Option<()>;
+    fn body(&mut self, len: usize) -> Option<&mut [u8]>;
+}
+
+/// Send one counted public request. The caller handles redirects and
+/// admission for each new hop. Returns the status only on completion.
+pub fn request_public_within(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+    limit: u64,
+    deadline: Duration,
+    storage: &mut impl ReplySink,
+) -> Result<u16, Error> {
+    let (mut reader, written) = send(
+        method,
+        url,
+        headers,
+        body,
+        limit,
+        Shape {
+            unix_socket: None,
+            tls_ca: None,
+            redirects: Some(0),
+            connect: None,
+            stream: false,
+            public: true,
+            deadline: Some(deadline),
+        },
+    )?;
+    settle(receive(&mut reader, limit, storage), written)
 }
 
 /// `get`, with the body handed over as the origin sends it, `limit`
@@ -564,6 +603,11 @@ struct Shape<'a> {
     deadline: Option<Duration>,
 }
 
+fn script_https(url: &str) -> bool {
+    url.get(.."https://".len())
+        .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+}
+
 /// Connect and write the request whole: the reader for the reply, and how
 /// the write went, which matters only if the reply says nothing.
 fn send(
@@ -574,8 +618,22 @@ fn send(
     limit: u64,
     shape: Shape,
 ) -> Result<(BufReader<UnixStream>, std::io::Result<()>), Error> {
-    if !(matches!(method, "GET" | "POST") || method == "TRANSCRIBE" && shape.stream) {
-        return Err(Error::Malformed("method must be GET or POST".into()));
+    let valid = match method {
+        "GET" => body.is_empty(),
+        "POST" => true,
+        "TRANSCRIBE" => shape.stream,
+        "HEAD" | "PUT" | "DELETE" | "PATCH" | "OPTIONS" => {
+            shape.public
+                && !shape.stream
+                && shape.deadline.is_some_and(|t| !t.is_zero())
+                && shape.redirects == Some(0)
+                && script_https(url)
+                && (method != "HEAD" || body.is_empty())
+        }
+        _ => false,
+    };
+    if !valid {
+        return Err(Error::Malformed("invalid method or request scope".into()));
     }
     let Shape {
         connect,
@@ -700,21 +758,27 @@ fn check_head(url: &str, headers: &[(&str, &str)]) -> Result<(), Error> {
     Ok(())
 }
 
-fn read_line(reader: &mut impl BufRead) -> Result<String, Error> {
-    let mut raw = Vec::with_capacity(128);
-    let read = reader
-        .by_ref()
-        .take(MAX_LINE as u64)
-        .read_until(b'\n', &mut raw)
-        .map_err(|e| Error::Io(format!("read: {e}")))?;
-    if read == 0 {
-        return Err(Error::Io(NO_REPLY.into()));
+fn read_line<'a>(
+    reader: &mut impl BufRead,
+    scratch: &'a mut [u8; MAX_LINE],
+) -> Result<&'a str, Error> {
+    let mut used = 0;
+    while let Some(byte) = scratch.get_mut(used) {
+        if let Err(e) = reader.read_exact(std::slice::from_mut(byte)) {
+            if e.kind() == std::io::ErrorKind::UnexpectedEof && used == 0 {
+                return Err(Error::Io(NO_REPLY.into()));
+            }
+            return Err(Error::Io(format!("read: {e}")));
+        }
+        if *byte == b'\n' {
+            return scratch
+                .get(..used)
+                .and_then(|s| std::str::from_utf8(s).ok())
+                .ok_or_else(|| Error::Io("a reply line that is not UTF-8".into()));
+        }
+        used += 1;
     }
-    if raw.last() != Some(&b'\n') {
-        return Err(Error::Io("a reply line past the bound".into()));
-    }
-    raw.pop();
-    String::from_utf8(raw).map_err(|_| Error::Io("a reply line that is not UTF-8".into()))
+    Err(Error::Io("a reply line past the bound".into()))
 }
 
 /// How a reply head said its body comes.
@@ -742,22 +806,25 @@ fn fault(value: &str) -> Error {
     }
 }
 
-fn read_head(reader: &mut impl BufRead) -> Result<Head, Error> {
-    let first = read_line(reader)?;
+fn parse_head(
+    reader: &mut impl BufRead,
+    mut header: impl FnMut(&str, &str) -> Option<()>,
+) -> Result<(u16, Framing), Error> {
+    let mut scratch = [0; MAX_LINE];
+    let first = read_line(reader, &mut scratch)?;
     if first != PROTOCOL {
         return Err(Error::Io(format!(
             "the reply began {first:?}, not {PROTOCOL:?}"
         )));
     }
     let mut status = None;
-    let mut headers = Vec::new();
     let mut framing = None;
     loop {
-        let line = read_line(reader)?;
+        let line = read_line(reader, &mut scratch)?;
         if line.is_empty() {
             break;
         }
-        let (key, value) = line.split_once(' ').unwrap_or((line.as_str(), ""));
+        let (key, value) = line.split_once(' ').unwrap_or((line, ""));
         match key {
             "status" => {
                 status = Some(
@@ -770,10 +837,8 @@ fn read_head(reader: &mut impl BufRead) -> Result<Head, Error> {
                 let (name, value) = value
                     .split_once(':')
                     .ok_or_else(|| Error::Io(format!("header line {value:?}")))?;
-                headers.push((
-                    name.to_string(),
-                    value.strip_prefix(' ').unwrap_or(value).to_string(),
-                ));
+                header(name, value.strip_prefix(' ').unwrap_or(value))
+                    .ok_or_else(|| Error::Io(String::new()))?;
             }
             "body" | "stream" if framing.is_some() => {
                 return Err(Error::Io("a reply framed twice".into()));
@@ -791,19 +856,23 @@ fn read_head(reader: &mut impl BufRead) -> Result<Head, Error> {
         }
     }
     let status = status.ok_or_else(|| Error::Io("a reply with no status".into()))?;
+    Ok((status, framing.unwrap_or(Framing::Body(0))))
+}
+
+fn read_head(reader: &mut impl BufRead) -> Result<Head, Error> {
+    let mut headers = Vec::new();
+    let (status, framing) = parse_head(reader, |name, value| {
+        headers.push((name.to_string(), value.to_string()));
+        Some(())
+    })?;
     Ok(Head {
         status,
         headers,
-        framing: framing.unwrap_or(Framing::Body(0)),
+        framing,
     })
 }
 
-fn read_reply(reader: &mut impl BufRead, limit: u64) -> Result<Response, Error> {
-    let Head {
-        status,
-        headers,
-        framing,
-    } = read_head(reader)?;
+fn body_size(framing: Framing, limit: u64) -> Result<usize, Error> {
     let Framing::Body(body_len) = framing else {
         return Err(Error::Io(
             "a streamed reply to a request for one body".into(),
@@ -816,11 +885,38 @@ fn read_reply(reader: &mut impl BufRead, limit: u64) -> Result<Response, Error> 
             "the service announced {body_len} bytes past the {limit} asked for"
         )));
     }
+    usize::try_from(body_len)
+        .map_err(|_| Error::Io(format!("a body of {body_len} bytes does not fit")))
+}
+
+fn receive(
+    reader: &mut impl BufRead,
+    limit: u64,
+    storage: &mut impl ReplySink,
+) -> Result<u16, Error> {
+    let (status, framing) = parse_head(reader, |name, value| storage.header(name, value))?;
+    let len = body_size(framing, limit)?;
+    let bytes = storage
+        .body(len)
+        .filter(|s| s.len() == len)
+        .ok_or_else(|| Error::Io(String::new()))?;
+    reader
+        .read_exact(bytes)
+        .map_err(|_| Error::Io(String::new()))?;
+    Ok(status)
+}
+
+fn read_reply(reader: &mut impl BufRead, limit: u64) -> Result<Response, Error> {
+    let Head {
+        status,
+        headers,
+        framing,
+    } = read_head(reader)?;
+    let room = body_size(framing, limit)?;
+    let body_len = room as u64;
     // Exactly the length announced, which the limit bounds: grown by
     // reading, a body at a power of two would keep twice its size.
     let mut body = Vec::new();
-    let room = usize::try_from(body_len)
-        .map_err(|_| Error::Io(format!("a body of {body_len} bytes does not fit")))?;
     body.try_reserve_exact(room)
         .map_err(|e| Error::Io(format!("no room for a body of {body_len} bytes: {e}")))?;
     reader
@@ -912,6 +1008,64 @@ mod tests {
     }
 
     #[test]
+    fn script_verbs_reject_invalid_scope_before_dialing() {
+        assert!(script_https("HTtpS://example.org/"));
+        assert!(!script_https("http://example.org/"));
+        let within = Duration::from_secs(3);
+        for method in ["HEAD", "PUT", "DELETE", "PATCH", "OPTIONS"] {
+            assert!(matches!(
+                request_public_within(
+                    method,
+                    "http://h/",
+                    &[],
+                    &[],
+                    1024,
+                    within,
+                    &mut Staging::default()
+                ),
+                Err(Error::Malformed(_))
+            ));
+            assert!(matches!(
+                request_public_within(
+                    method,
+                    "https://h/",
+                    &[],
+                    &[],
+                    1024,
+                    Duration::ZERO,
+                    &mut Staging::default()
+                ),
+                Err(Error::Malformed(_))
+            ));
+            assert!(matches!(
+                request_with_ca(method, "https://h/", &[], &[], None, None),
+                Err(Error::Malformed(_))
+            ));
+        }
+        for method in [
+            "HEAD",
+            "GET",
+            "CONNECT",
+            "TRACE",
+            "PATCH\npublic",
+            "TRANSCRIBE",
+        ] {
+            assert!(matches!(
+                request_public_within(
+                    method,
+                    "https://h/",
+                    &[],
+                    b"x",
+                    1024,
+                    within,
+                    &mut Staging::default()
+                ),
+                Err(Error::Malformed(_))
+            ));
+        }
+    }
+
+    #[test]
     fn custom_ca_request_refuses_invalid_inputs_before_connecting() {
         for method in ["PUT", "GET\npublic"] {
             assert!(matches!(
@@ -924,6 +1078,35 @@ mod tests {
                 request_with_ca("GET", "https://h/", &[], &[], None, Some(&pem)),
                 Err(Error::Malformed(_))
             ));
+        }
+    }
+
+    #[derive(Default)]
+    struct Staging {
+        one_header: bool,
+        bytes: [u8; 2],
+    }
+    impl ReplySink for Staging {
+        fn header(&mut self, name: &str, value: &str) -> Option<()> {
+            assert_eq!((name, value), ("x", "y"));
+            (!std::mem::replace(&mut self.one_header, true)).then_some(())
+        }
+        fn body(&mut self, len: usize) -> Option<&mut [u8]> {
+            self.bytes.get_mut(..len)
+        }
+    }
+
+    #[test]
+    fn caller_stages_headers_and_body_or_refuses_the_reply() {
+        let mut staging = Staging::default();
+        let wire = &b"td-fetch 1\nstatus 201\nheader x: y\nbody 2\n\nok"[..];
+        assert_eq!(receive(&mut &wire[..], 2, &mut staging).unwrap(), 201);
+        assert!(staging.one_header);
+        assert_eq!(staging.bytes, *b"ok");
+        assert!(receive(&mut &wire[..], 2, &mut staging).is_err());
+        for wire in ["body 3\n\nabc", "body 2\n\na", "stream\n\n"] {
+            let wire = format!("td-fetch 1\nstatus 201\n{wire}");
+            assert!(receive(&mut wire.as_bytes(), 10, &mut Staging::default()).is_err());
         }
     }
 

@@ -16,8 +16,8 @@ pub(super) fn can_reuse(request: &Request) -> bool {
         && !request.stream
         && match request.method {
             Method::Get => request.redirects == Some(0),
-            Method::Transcribe => false,
             Method::Post => !request.body.is_empty(),
+            _ => false,
         }
 }
 
@@ -50,7 +50,7 @@ impl Key {
             roots: request.tls_ca.clone(),
             redirects: match request.method {
                 Method::Get => request.redirects.unwrap_or(super::MAX_REDIRECTS),
-                Method::Post | Method::Transcribe => 0,
+                _ => 0,
             },
             loopback: policy.loopback_for(request.public),
             budget,

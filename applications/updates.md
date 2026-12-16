@@ -556,7 +556,8 @@ td-inflate for content decoding. So:
    the stream on completion. The stream's worker and memory limits
    apply. Each origin read or write waits at most 12 seconds.
 
-   The client writes `td-fetch 1`, `method GET`, `POST` or `TRANSCRIBE`, `url …`, zero
+   The client writes `td-fetch 1`, `method GET`, `POST`, `TRANSCRIBE`
+   or a script method below, `url …`, zero
    or more `header name: value` lines with the name in lower case and
    the spaces and tabs around the value not part of it, as in HTTP,
    `limit N` for the most response bytes it will take, `redirects N`
@@ -574,12 +575,14 @@ td-inflate for content decoding. So:
    response over the client's limit or 64 MiB; a response header over
    the line bound; and `redirects` over five, whatever the method. A
    `POST` asking for one to five is malformed: a redirected body is a
-   different request. Any other method is malformed. To come for
-   td-web's script (td-js/DESIGN.md, "Fetch"): `HEAD`, `PUT`, `DELETE`,
-   `PATCH` and `OPTIONS` as well, each asked with `redirects 0` as the
-   client follows its own, under the same bounds as `POST` for those
-   that carry a body, and `HEAD` answered with its head alone; and,
-   for a request not asked `public`, a reply line naming the address
+   different request. Script methods `HEAD`, `PUT`, `DELETE`, `PATCH` and
+   `OPTIONS` require counted `public` HTTPS requests with an explicit
+   deadline and `redirects 0`. The application must handle every hop.
+   `HEAD` takes no body and returns just the response head, retaining
+   representation metadata even for compressed content. The other
+   methods follow the same body limits as `POST`. All other methods
+   are malformed. A future extension for a request without `public`
+   would add a reply line naming the address
    it reached and whether a `public` request would have been refused
    it, with a request key asking that a request reach only a named
    address, so td-web can keep a page's local-network reach without a
@@ -602,7 +605,7 @@ td-inflate for content decoding. So:
    judged and returned; a URL td-url refuses is refused before anything
    is looked up, as a transport error naming the URL. It follows at
    most five redirects for `GET`, as many as asked when fewer, and none
-   for `POST`; beyond a count of one or more is a transport error,
+   for other methods. Beyond a count of one or more is a transport error,
    beyond none the `3xx` itself, and a redirect with several `location`
    fields, one from https to plain http, or one to another scheme is
    refused. It drops `authorization` and `cookie` on the way, so a
