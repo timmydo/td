@@ -195,7 +195,7 @@ fn dispatch(memory: &mut [u32], sh: &[Option<u32>], dimensions: &[u32]) -> usize
     hits.iter().filter(|&&hit| hit).count()
 }
 
-pub(super) fn run(memory: &mut Image, pass: Pass) -> usize {
+fn commands(page: &Page, pass: Pass) -> &[u32] {
     let [flags, address, bytes, target] = sys::ib_descriptor(pass);
     let len = pass.bytes();
     assert_eq!((flags, bytes, target), (1 << 38, (1 << 32) | len, 0));
@@ -204,19 +204,29 @@ pub(super) fn run(memory: &mut Image, pass: Pass) -> usize {
     word(address + len - 4, FETCH);
     let start = word(address, FETCH);
     let count = (bytes as u32 / 4) as usize;
-    let commands = memory[1];
-    let ib = &commands[start - 1024..start - 1024 + count];
-    if pass != Pass::Desktop {
-        return execute_ib(memory.as_flattened_mut(), ib);
-    }
-    let mut all = storage::desktop_image(memory);
-    let writes = execute_ib(&mut all, ib);
-    assert_eq!(writes, 1920 * 1080 + 1280 * 720 + 799 * 440 + 640 * 449);
+    &page[start - 1024..start - 1024 + count]
+}
+
+pub(super) fn run(memory: &mut Image, pass: Pass) -> usize {
+    let page = memory[1];
+    let ib = commands(&page, pass);
+    assert!(SINGLE.contains(&pass));
+    execute_ib(memory.as_flattened_mut(), ib)
+}
+
+fn desktop_pass(memory: &Image, all: &mut [u32], pass: Pass) {
+    let ib = commands(&memory[1], pass);
+    let count = if pass == Pass::Move {
+        974 * 449 + 671 * 185 + 30 * 440 + 640 * 449
+    } else {
+        1920 * 1080 + 1280 * 720 + 799 * 440 + 640 * 449
+    };
+    let writes = execute_ib(all, ib);
+    assert_eq!(writes, count);
     assert_eq!(&all[..4096], memory.as_flattened());
     for (i, &actual) in all[4096..].iter().enumerate() {
         assert_eq!(actual, desktop::expected(i, pass), "desktop word {i}");
     }
-    writes
 }
 
 fn execute_ib(memory: &mut [u32], mut packets: &[u32]) -> usize {
@@ -264,10 +274,15 @@ fn execute_ib(memory: &mut [u32], mut packets: &[u32]) -> usize {
 }
 
 #[test]
-fn desktop_on_gfx1151_matches_every_reference_word() {
-    let mut memory = [[0; 1024]; 4];
-    prepare(Chip::Gfx1151, &mut memory).unwrap();
-    run(&mut memory, Pass::Desktop);
+fn moving_the_popup_and_restoring_the_desktop_matches_every_reference_word() {
+    for chip in [Chip::Gfx1103, Chip::Gfx1151] {
+        let mut memory = [[0; 1024]; 4];
+        prepare(chip, &mut memory).unwrap();
+        let mut all = storage::desktop_image(&memory);
+        for pass in [Pass::Desktop, Pass::Move, Pass::Desktop] {
+            desktop_pass(&memory, &mut all, pass);
+        }
+    }
 }
 
 #[test]

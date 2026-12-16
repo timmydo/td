@@ -191,7 +191,7 @@ The command processor fetches the indirect buffer as instructions.
 Only the two output ranges are GPU-writable. All pixel data is
 non-executable. Each program
 has its own 256-byte slot padded with S_CODE_END. Three 256-byte IBs
-and one 768-byte IB each end with a type 3 NOP. Every IB starts by restoring compute
+and two 768-byte IBs each end with a type 3 NOP. Every IB starts by restoring compute
 resource limits, all eight static thread masks, scratch ring size,
 dispatch interleave and user accumulators to their reset values.
 This keeps scheduling independent of prior users of the shared queue.
@@ -205,13 +205,23 @@ readback. Any flags, error, timeout or mismatch end the test.
 Fill 65 by 4 pixels, copy an XRGB layer, then blend a different
 ARGB layer over it. Source and destination rows contain 72 and 80
 words respectively. Compare all six ranges against a scalar CPU
-reference after each pass, including the right edge, unused rows,
+reference after each initial pass, including the right edge, unused rows,
 input, code and commands. The fourth submission uses one batch for a
 1920×1080 fill, two placements of a 1280×720 opaque image and an
 overlapping 640×480 translucent popup. Clipping one placement at the
 left edge leaves 799 pixels and a partial final wave. Both that window
-and the popup extend below the output. Generate and compare the large
-ranges word by word.
+and the popup extend below the output. Move the popup from x=1103 to
+x=769 in a fifth pass, repainting only the 974×449 visible union.
+Generate and compare the large ranges word by word.
+
+After these checks, alternate 120 full repaints and 120 moves in
+that order with one submission in flight and no intervening readback.
+Verify all ranges after the last move and again after one final full
+repaint. Only these endpoints have pixel checks during the repeat
+test. Every submission requires its own clean completion. Report
+nearest-rank p50, p95, p99, maximum and count over one 60 Hz period
+for each set of 120 samples. These are offscreen latencies with no
+pacing, presentation or client work.
 Each reported time runs from before submission to observing a clean
 fence. It includes polling delay and excludes readback and comparison.
 Only a successful run unmaps and releases

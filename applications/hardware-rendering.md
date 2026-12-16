@@ -1042,10 +1042,11 @@ overwrite a frame on glass.
   or `td-ctl gpu-selftest` queues the diagnostic once. From SSH use
   `td-ctl --socket /run/td-compositor/1000/td-control gpu-selftest`
   for the default session. Check `/var/log/svc/wayland.log` for
-  `TD-GPU-SELFTEST` with the expected chip, four completed fences
-  (Fill, Copy, Over and the 1920×1080 Desktop batch) and a final
-  `PASS`. Each pass must agree exactly with the scalar
-  reference. A command acknowledgement alone cannot establish that.
+  `TD-GPU-SELFTEST` with the expected chip, five initial passes
+  (Fill, Copy, Over, 1920×1080 Desktop and a partial Move), final
+  Move and Desktop verification, both 120-sample latency summaries
+  and a final `PASS`. Each readback must agree exactly with the
+  scalar reference. A command acknowledgement alone cannot establish that.
 
 ## Firefox
 

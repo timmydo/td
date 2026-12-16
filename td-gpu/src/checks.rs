@@ -11,6 +11,9 @@ enum Fault {
     FailedWait,
     ReadMismatch,
     ResetAfterRead,
+    ResetDuringRun,
+    BadLastRead,
+    BadMoveRead,
 }
 struct Fake {
     image: RefCell<Image>,
@@ -27,6 +30,7 @@ impl Device for &Fake {
     }
     fn state(&self) -> Result<()> {
         if (self.fault == Fault::Reset && self.submits.get() > 0)
+            || (self.fault == Fault::ResetDuringRun && self.submits.get() == 70)
             || (self.fault == Fault::ResetAfterRead && self.reads.get() > 0)
         {
             Err(Error::Reset(5))
@@ -35,9 +39,23 @@ impl Device for &Fake {
         }
     }
     fn submit(&self, pass: Pass) -> Result<u64> {
-        assert_eq!(self.submits.get(), pass as usize);
-        self.submits.set(self.submits.get() + 1);
-        model::run(&mut self.image.borrow_mut(), pass);
+        let n = self.submits.get();
+        if n < 5 {
+            assert_eq!(n, pass as usize);
+            if n < 3 {
+                model::run(&mut self.image.borrow_mut(), pass);
+            }
+        } else {
+            assert_eq!(
+                pass,
+                if n % 2 == 1 {
+                    Pass::Desktop
+                } else {
+                    Pass::Move
+                }
+            );
+        }
+        self.submits.set(n + 1);
         Ok(self.submits.get() as u64)
     }
     fn done(&self, seq: u64) -> Result<bool> {
@@ -47,9 +65,25 @@ impl Device for &Fake {
         }
         Ok(self.fault != Fault::Busy)
     }
-    fn read(&self, image: &mut Image, _pass: Pass) -> Result<()> {
+    fn read(&self, image: &mut Image, pass: Pass) -> Result<()> {
         self.reads.set(self.reads.get() + 1);
-        if matches!(self.fault, Fault::ReadMismatch | Fault::ResetAfterRead) {
+        assert_eq!(
+            (self.submits.get(), pass),
+            match self.reads.get() {
+                1 => (1, Pass::Fill),
+                2 => (2, Pass::Copy),
+                3 => (3, Pass::Over),
+                4 => (4, Pass::Desktop),
+                5 => (5, Pass::Move),
+                6 => (245, Pass::Move),
+                7 => (246, Pass::Desktop),
+                _ => return Err(Error::Fence),
+            }
+        );
+        if matches!(self.fault, Fault::ReadMismatch | Fault::ResetAfterRead)
+            || (self.fault == Fault::BadMoveRead && self.reads.get() == 6)
+            || (self.fault == Fault::BadLastRead && self.reads.get() == 7)
+        {
             return Err(Error::Mismatch {
                 word: 4096,
                 expected: 5,
@@ -71,7 +105,26 @@ impl Device for &Fake {
 #[test]
 fn execution_requires_fence_and_clean_context_before_read_or_reuse() {
     for (fault, expected, reads) in [
-        (Fault::None, Ok(()), 4),
+        (Fault::None, Ok(()), 7),
+        (Fault::ResetDuringRun, Err(Error::Reset(5)), 5),
+        (
+            Fault::BadLastRead,
+            Err(Error::Mismatch {
+                word: 4096,
+                expected: 5,
+                actual: 7,
+            }),
+            7,
+        ),
+        (
+            Fault::BadMoveRead,
+            Err(Error::Mismatch {
+                word: 4096,
+                expected: 5,
+                actual: 7,
+            }),
+            6,
+        ),
         (Fault::Busy, Err(Error::Timeout), 0),
         (Fault::Reset, Err(Error::Reset(5)), 0),
         (Fault::ResetAfterRead, Err(Error::Reset(5)), 1),
@@ -108,9 +161,35 @@ fn execution_requires_fence_and_clean_context_before_read_or_reuse() {
         };
         assert_eq!(execute(&fake, image, budget), expected);
         assert_eq!(fake.reads.get(), reads);
-        assert_eq!(fake.submits.get(), if expected.is_ok() { 4 } else { 1 });
+        assert_eq!(
+            fake.submits.get(),
+            match fake.fault {
+                Fault::None | Fault::BadLastRead => 246,
+                Fault::BadMoveRead => 245,
+                Fault::ResetDuringRun => 70,
+                _ => 1,
+            }
+        );
         assert_eq!(fake.released.get(), expected.is_ok());
     }
+}
+
+#[test]
+fn nearest_rank_latency_counts_only_samples_past_one_refresh() {
+    let mut times = std::array::from_fn(|i| Duration::from_micros((120 - i) as u64));
+    times[0] = Duration::from_nanos(16_666_666);
+    times[1] = Duration::from_nanos(16_666_667);
+    times[2] = Duration::from_micros(20_000);
+    assert_eq!(
+        latency(&mut times).unwrap(),
+        Latency {
+            p50_us: 60,
+            p95_us: 114,
+            p99_us: 16666,
+            max_us: 20_000,
+            over_60hz: 2
+        }
+    );
 }
 
 #[test]
@@ -137,10 +216,10 @@ fn command_processor_and_shader_fetches_require_executable_pages() {
             // The command processor fetches the IB before shader launch.
             assert_eq!(access(ib), 2 | 8, "IB fetch at {ib:#x}");
             assert_eq!(access(ib + pass.bytes() - 1), 2 | 8);
-            if pass == Pass::Desktop {
-                assert_eq!(ib, IB + 768);
+            if matches!(pass, Pass::Desktop | Pass::Move) {
+                assert_eq!(ib, IB + if pass == Pass::Desktop { 768 } else { 1536 });
                 assert_eq!(pass.bytes(), 768);
-                assert!(image[1][384..].iter().all(|&w| w == 0));
+                assert!(image[1][576..].iter().all(|&w| w == 0));
                 assert!(image[0][192..].iter().all(|&w| w == 0xbf9f0000));
                 continue;
             }

@@ -6731,7 +6731,9 @@ a device, program or pixels from the
 requester.
 
 The supervisor holds no runtime lock while spawning or waiting. After
-five seconds it requests termination and reaps the child. A blocked
+fifteen seconds it requests termination and reaps the child. This allows
+time for 246 submissions and seven full readbacks while bounding a slow
+run independently of the per-fence timeout. A blocked
 kernel operation can delay that reap and retain the card. The fixed
 [diagnostic](../td-gpu/DESIGN.md#offscreen-diagnostic) uses private
 offscreen storage and reports its result in the log. It never paints,

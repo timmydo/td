@@ -14,7 +14,7 @@ pub(super) const WORDS: usize = INPUT_WORDS + OUTPUT_WORDS;
 const INPUT: u64 = OUTPUT + PAGE;
 const SCREEN: u64 = INPUT + 4 * INPUT_WORDS as u64;
 
-pub(super) fn encode(chip: Chip, image: &mut Image) -> Result<()> {
+pub(super) fn encode(chip: Chip, image: &mut Image, pass: Pass) -> Result<()> {
     let output = Target {
         base: SCREEN,
         bytes: 4 * OUTPUT_WORDS as u64,
@@ -51,7 +51,7 @@ pub(super) fn encode(chip: Chip, image: &mut Image) -> Result<()> {
         },
         Layer {
             source: popup,
-            x: 1103,
+            x: if pass == Pass::Move { 769 } else { 1103 },
             y: 631,
             mode: Blit::Over,
         },
@@ -62,21 +62,31 @@ pub(super) fn encode(chip: Chip, image: &mut Image) -> Result<()> {
         output,
         background: COLOR,
     };
-    let rect = Rect {
-        x: 0,
-        y: 0,
-        width: output.width,
-        height: output.height,
+    let rect = if pass == Pass::Move {
+        // Repaint the union of the old and new popup bounds.
+        Rect {
+            x: 769,
+            y: 631,
+            width: 974,
+            height: 449,
+        }
+    } else {
+        Rect {
+            x: 0,
+            y: 0,
+            width: output.width,
+            height: output.height,
+        }
     };
     let mut steps = [const { Step::Unused }; 4];
     let plan = scene
         .plan(rect, &layers, &mut steps)
         .map_err(|_| Error::Encoding)?;
     let [_, commands, ..] = image;
-    let start = Pass::Desktop.offset() as usize / 4;
+    let start = pass.offset() as usize / 4;
     let space = commands.get_mut(start..).ok_or(Error::Encoding)?;
     let ib = batch::encode(plan, space).map_err(|_| Error::Encoding)?;
-    if ib.len() != Pass::Desktop.bytes() as usize / 4 {
+    if ib.len() != pass.bytes() as usize / 4 {
         return Err(Error::Encoding);
     }
     Ok(())
@@ -104,7 +114,7 @@ pub(super) fn initial(i: usize) -> u32 {
 
 /// Destination coordinates, independent of the planner's intersections.
 pub(super) fn expected(i: usize, pass: Pass) -> u32 {
-    if i < INPUT_WORDS || pass != Pass::Desktop {
+    if i < INPUT_WORDS || !matches!(pass, Pass::Desktop | Pass::Move) {
         return initial(i);
     }
     let p = i - INPUT_WORDS;
@@ -116,8 +126,9 @@ pub(super) fn expected(i: usize, pass: Pass) -> u32 {
     } else {
         0x006723e1
     };
-    if (1103..1743).contains(&x) && y >= 631 {
-        rgb = over(rgb, popup((y - 631) * 640 + x - 1103));
+    let left = if pass == Pass::Move { 769 } else { 1103 };
+    if (left..left + 640).contains(&x) && y >= 631 {
+        rgb = over(rgb, popup((y - 631) * 640 + x - left));
     }
     rgb
 }

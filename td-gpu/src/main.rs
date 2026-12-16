@@ -48,16 +48,17 @@ enum Pass {
     Copy,
     Over,
     Desktop,
+    Move,
 }
 const SINGLE: &[Pass] = &[Pass::Fill, Pass::Copy, Pass::Over];
 
 fn passes() -> impl Iterator<Item = Pass> {
-    SINGLE.iter().copied().chain([Pass::Desktop])
+    SINGLE.iter().copied().chain([Pass::Desktop, Pass::Move])
 }
 
 impl Pass {
     fn bytes(self) -> u64 {
-        if self == Self::Desktop {
+        if matches!(self, Self::Desktop | Self::Move) {
             3 * SLOT
         } else {
             SLOT
@@ -70,6 +71,7 @@ impl Pass {
             Self::Copy => SLOT,
             Self::Over => 2 * SLOT,
             Self::Desktop => 3 * SLOT,
+            Self::Move => 6 * SLOT,
         }
     }
 
@@ -93,7 +95,7 @@ impl Pass {
             Self::Fill => store(self, image, chip.fill(program, target, COLOR)),
             Self::Copy => store(self, image, chip.blit(program, source, target, Blit::Copy)),
             Self::Over => store(self, image, chip.blit(program, source, target, Blit::Over)),
-            Self::Desktop => desktop::encode(chip, image),
+            Self::Desktop | Self::Move => desktop::encode(chip, image, self),
         }
     }
 }
@@ -162,7 +164,7 @@ fn over(dst: u32, src: u32) -> u32 {
 }
 
 fn reference(pass: Pass, image: &mut Image) {
-    if pass == Pass::Desktop {
+    if matches!(pass, Pass::Desktop | Pass::Move) {
         return;
     }
     let [_, _, input, output] = image;
@@ -181,7 +183,7 @@ fn reference(pass: Pass, image: &mut Image) {
                 Pass::Fill => u32::from_le_bytes([b, g, r, 0]),
                 Pass::Copy => s & 0xffffff,
                 Pass::Over => over(*d, s),
-                Pass::Desktop => return,
+                Pass::Desktop | Pass::Move => return,
             };
         }
     }
@@ -196,50 +198,108 @@ trait Device {
     fn release(self) -> Result<()>;
 }
 
+fn submit(device: &impl Device, pass: Pass, budget: Duration) -> Result<(u64, Duration)> {
+    device.state()?;
+    let start = Instant::now();
+    let submitted = device.submit(pass);
+    if submitted.is_err() {
+        device.state()?;
+    }
+    let seq = submitted?;
+    loop {
+        let done = device.done(seq);
+        device.state()?;
+        if done? {
+            break;
+        }
+        if start.elapsed() >= budget {
+            return Err(Error::Timeout);
+        }
+        std::thread::sleep(Duration::from_micros(100));
+    }
+    Ok((seq, start.elapsed()))
+}
+
+fn verify(device: &impl Device, pass: Pass, expected: &mut Image) -> Result<()> {
+    let mut actual = [[0; 1024]; 4];
+    let read = device.read(&mut actual, pass);
+    device.state()?;
+    read?;
+    reference(pass, expected);
+    for (word, (&expected, &actual)) in expected
+        .as_flattened()
+        .iter()
+        .zip(actual.as_flattened())
+        .enumerate()
+    {
+        if expected != actual {
+            return Err(Error::Mismatch {
+                word,
+                expected,
+                actual,
+            });
+        }
+    }
+    Ok(())
+}
+
+const SAMPLES: usize = 120;
+
+#[derive(Debug, PartialEq, Eq)]
+struct Latency {
+    p50_us: u128,
+    p95_us: u128,
+    p99_us: u128,
+    max_us: u128,
+    over_60hz: usize,
+}
+
+fn latency(samples: &mut [Duration; SAMPLES]) -> Result<Latency> {
+    samples.sort_unstable();
+    let percentile = |rank: usize| {
+        samples
+            .get((rank * SAMPLES).div_ceil(100).saturating_sub(1))
+            .map(Duration::as_micros)
+            .ok_or(Error::Encoding)
+    };
+    Ok(Latency {
+        p50_us: percentile(50)?,
+        p95_us: percentile(95)?,
+        p99_us: percentile(99)?,
+        max_us: percentile(100)?,
+        over_60hz: samples
+            .iter()
+            .filter(|t| t.as_nanos() * 60 > 1_000_000_000)
+            .count(),
+    })
+}
+
 fn execute(device: impl Device, mut expected: Image, budget: Duration) -> Result<()> {
     device.upload(&expected)?;
-    let mut actual = [[0; 1024]; 4];
     for pass in passes() {
-        device.state()?;
-        let start = Instant::now();
-        let submitted = device.submit(pass);
-        if submitted.is_err() {
-            device.state()?;
-        }
-        let seq = submitted?;
-        loop {
-            let done = device.done(seq);
-            device.state()?;
-            if done? {
-                break;
-            }
-            if start.elapsed() >= budget {
-                return Err(Error::Timeout);
-            }
-            std::thread::sleep(Duration::from_micros(100));
-        }
-        let elapsed = start.elapsed().as_micros();
-        let read = device.read(&mut actual, pass);
-        device.state()?;
-        read?;
-        reference(pass, &mut expected);
-        for (word, (&expected, &actual)) in expected
-            .as_flattened()
-            .iter()
-            .zip(actual.as_flattened())
-            .enumerate()
-        {
-            if expected != actual {
-                return Err(Error::Mismatch {
-                    word,
-                    expected,
-                    actual,
-                });
-            }
-        }
+        let (seq, elapsed) = submit(&device, pass, budget)?;
+        verify(&device, pass, &mut expected)?;
+        let elapsed = elapsed.as_micros();
         eprintln!("TD-GPU-SELFTEST {pass:?} ok fence={seq} submit_to_fence_us={elapsed}");
     }
-    device.release()
+    let mut full = [Duration::ZERO; SAMPLES];
+    let mut damage = [Duration::ZERO; SAMPLES];
+    let mut last = 0;
+    for (a, b) in full.iter_mut().zip(&mut damage) {
+        (_, *a) = submit(&device, Pass::Desktop, budget)?;
+        (last, *b) = submit(&device, Pass::Move, budget)?;
+    }
+    verify(&device, Pass::Move, &mut expected)?;
+    eprintln!("TD-GPU-SELFTEST final Move ok fence={last}");
+    let (seq, _) = submit(&device, Pass::Desktop, budget)?;
+    verify(&device, Pass::Desktop, &mut expected)?;
+    eprintln!("TD-GPU-SELFTEST final Desktop ok fence={seq}");
+    device.release()?;
+    for (pass, times) in [(Pass::Desktop, &mut full), (Pass::Move, &mut damage)] {
+        let stats = latency(times)?;
+        eprintln!("TD-GPU-SELFTEST {pass:?} samples={SAMPLES} submit_to_fence={stats:?}");
+    }
+    Ok(())
 }
 
 fn run() -> Result<()> {

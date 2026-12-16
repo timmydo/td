@@ -1620,7 +1620,7 @@ fn gpu_selftest(card: &std::fs::File) -> std::io::Result<()> {
                 }
                 return Ok(());
             }
-            Ok(None) if start.elapsed() < Duration::from_secs(5) => {
+            Ok(None) if start.elapsed() < Duration::from_secs(15) => {
                 std::thread::sleep(Duration::from_millis(20));
             }
             outcome => {
