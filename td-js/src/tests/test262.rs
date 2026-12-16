@@ -180,7 +180,56 @@ fn negative(e: &Engine, error: &str) -> bool {
     Some(e.intr_obj(expected).unwrap()) == proto
 }
 
-fn execute(src: &str, meta: &Meta, strict: bool, files: &Files) -> Result<char, Termination> {
+// Resolution is entirely within the digested corpus. Names, including
+// the entry, have a stable identity when a graph imports itself.
+struct Corpus<'a> {
+    files: &'a Files,
+    names: std::cell::RefCell<Vec<&'a str>>,
+    entry: &'a [u8],
+}
+impl crate::ModuleLoader for Corpus<'_> {
+    fn source(&self, id: usize) -> Option<&[u8]> {
+        if id == 0 {
+            return Some(self.entry);
+        }
+        self.files
+            .get(*self.names.borrow().get(id)?)
+            .map(Vec::as_slice)
+    }
+    fn url(&self, id: usize) -> Option<&str> {
+        self.names.borrow().get(id).copied()
+    }
+    fn resolve(&self, from: usize, specifier: &[u16]) -> Option<usize> {
+        let spec = String::from_utf16(specifier).ok()?;
+        let mut path = Path::new(self.url(from)?).parent()?.to_path_buf();
+        for part in Path::new(&spec).components() {
+            use std::path::Component::*;
+            match part {
+                CurDir => {}
+                ParentDir if path.pop() => {}
+                Normal(n) => path.push(n),
+                _ => return None,
+            }
+        }
+        let name = path.to_str()?;
+        let mut names = self.names.borrow_mut();
+        if let Some(i) = names.iter().position(|&n| n == name) {
+            return Some(i);
+        }
+        let (key, _) = self.files.get_key_value(name)?;
+        let id = names.len();
+        names.push(key);
+        Some(id)
+    }
+}
+
+fn execute(
+    name: &str,
+    src: &str,
+    meta: &Meta,
+    strict: bool,
+    files: &Files,
+) -> Result<char, Termination> {
     let module = meta.has("module");
     if module
         && meta.features.iter().any(|f| {
@@ -236,10 +285,11 @@ fn execute(src: &str, meta: &Meta, strict: bool, files: &Files) -> Result<char, 
                     _ => 'S',
                 });
             }
-            Ok(_) if module => return Ok(if meta.phase == "parse" { 'F' } else { 'M' }),
+            Ok(_) if module && meta.phase == "parse" => return Ok('F'),
             Ok(root) => match crate::compile::compile(&ast, root, &budget) {
                 Ok(_) if meta.phase == "parse" => return Ok('F'),
                 Ok(_) => {}
+                Err(crate::CompileError::Unsupported(_)) => return Ok('U'),
                 Err(crate::CompileError::Internal) => panic!("compiler internal error"),
                 Err(_) => return Ok('L'),
             },
@@ -267,27 +317,39 @@ fn execute(src: &str, meta: &Meta, strict: bool, files: &Files) -> Result<char, 
             }
         }
     }
-    Ok(
-        match e.run_script(&mut host, script.as_bytes(), 1_000_000)? {
-            Outcome::Normal if !meta.phase.is_empty() => 'F',
-            Outcome::Normal
-                if meta.has("async")
-                    && (host
-                        .out
-                        .lines()
-                        .filter(|s| *s == "Test262:AsyncTestComplete")
-                        .count()
-                        != 1
-                        || host.out.contains("Test262:AsyncTestFailure:")) =>
-            {
-                'A'
-            }
-            Outcome::Normal => 'P',
-            Outcome::Threw if meta.phase == "runtime" && negative(&e, meta.error) => 'P',
-            Outcome::Threw => 'F',
-            Outcome::Suspended => 'L',
-        },
-    )
+    let (out, link_error) = if module {
+        let loader = Corpus {
+            files,
+            names: std::cell::RefCell::new(vec![name]),
+            entry: script.as_bytes(),
+        };
+        e.run_graph(&mut host, &loader, 0, 1_000_000)?
+    } else {
+        (
+            e.run_script(&mut host, script.as_bytes(), 1_000_000)?,
+            false,
+        )
+    };
+    let expected_phase = if link_error { "resolution" } else { "runtime" };
+    Ok(match out {
+        Outcome::Normal if !meta.phase.is_empty() => 'F',
+        Outcome::Normal
+            if meta.has("async")
+                && (host
+                    .out
+                    .lines()
+                    .filter(|s| *s == "Test262:AsyncTestComplete")
+                    .count()
+                    != 1
+                    || host.out.contains("Test262:AsyncTestFailure:")) =>
+        {
+            'A'
+        }
+        Outcome::Normal => 'P',
+        Outcome::Threw if meta.phase == expected_phase && negative(&e, meta.error) => 'P',
+        Outcome::Threw => 'F',
+        Outcome::Suspended => 'L',
+    })
 }
 
 fn run(name: &str, bytes: &[u8], files: &Files) -> String {
@@ -307,7 +369,7 @@ fn run(name: &str, bytes: &[u8], files: &Files) -> String {
     }
     meta.modes()
         .iter()
-        .map(|&strict| match execute(src, &meta, strict, files) {
+        .map(|&strict| match execute(name, src, &meta, strict, files) {
             Ok(c) => c,
             Err(Termination::OutOfMemory | Termination::Deadline) => 'L',
             Err(t) => panic!("{name} strict={strict} {t:?}"),
@@ -463,7 +525,7 @@ fn host_and_modes() {
         case("/*---\nnegative:\n  phase: parse\n  type: SyntaxError\n---*/\nfunction* f(){}"),
         "FF"
     );
-    assert_eq!(case("/*---\nflags: [module]\n---*/"), "M");
+    assert_eq!(case("/*---\nflags: [module]\n---*/"), "P");
     assert_eq!(case("/*---\nfeatures: [Temporal]\n---*/"), "");
     assert_eq!(case("/*---\n---*/\nimplicit=42"), "PF");
 }

@@ -20,6 +20,7 @@ mod grammar;
 mod heap;
 mod interp;
 mod iterator_helpers;
+mod module_graph;
 mod modules;
 mod mutator;
 mod promises;

@@ -289,7 +289,27 @@ body and record the requested modules, local bindings, indirect
 exports, namespace exports and stars on the AST. Atom equality checks
 duplicate exports, including quoted names. Checking local exports
 at the end permits forward declarations. The parser does no loading
-or linking. Evaluation and dynamic import are still to come.
+or linking.
+
+`Engine::run_module` takes a closed graph from a synchronous
+`ModuleLoader`. The embedding supplies already admitted bytes, a URL
+for `import.meta` where available and stable identities. It owns
+resolution, fetching and policy. A graph lives for one entry run.
+Traversal compiles each identity once with an explicit stack. Named
+and star exports converge to direct bindings, with explicit exports
+taking precedence. Missing and ambiguous imports fail before any
+body runs. A graph admits at most 1024 modules and four million
+units of linkage work including lookups and ordering export names.
+These limits and the heap budget bound synchronous linking.
+
+Each body gets a private environment. Declaration prologues run
+first across the graph so cycles see hoisted functions and the
+temporal dead zone. Import cells refer to the exporting record and
+name. Namespace objects expose these cells as live properties in
+UTF-16 order, reject assignment and allow only compatible
+definitions. Bodies run in depth-first postorder as a resumable
+task. Promise jobs drain after evaluation. Dynamic import and
+evaluation of top-level await are still to come.
 
 To come, each with the stage that parses it, refused until then as
 "not supported yet" with its span (`Feature`): `import()`, the
@@ -1985,10 +2005,11 @@ do (td-html/DESIGN.md, "Test contract and work order").
   and `$262.gc`. `$262.detachArrayBuffer` detaches mutable ArrayBuffers
   and rejects other receivers. The async harness reports `$DONE` through print.
   The runner checks for one successful async completion after the
-  promise queue drains. For modules it checks syntax errors under the Module goal,
-  counting those still awaiting evaluation separately. Cases tagged for
+  promise queue drains. For modules it checks the Module goal, resolves
+  fixtures within the corpus and distinguishes resolution errors from
+  runtime errors. Cases tagged for
   deferred imports, import attributes, source phase imports or explicit
-  resource management remain in that separate count without parsing. It skips
+  resource management remain counted separately without parsing. It skips
   `intl402`, `staging` and the features excluded in "Scope". Each file and mode
   has a committed expectation. Both gains and losses fail the check
   until reviewed. An engine fault always fails it.

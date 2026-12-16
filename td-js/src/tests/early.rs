@@ -944,9 +944,8 @@ fn error_spans() {
     assert_eq!(span("`\\u{`"), "\\u{");
     assert_eq!(span("class A { #constructor }"), "#constructor");
     assert_eq!(span("-a ** b"), "-a");
-    // `import` begins ImportCall and ImportMeta in a Script (§13.3.10,
-    // §13.3.12), so what follows it is the first token no production
-    // takes, at a statement's start or inside an expression alike.
+    // A Script admits ImportCall but rejects ImportMeta and static
+    // declarations. Point to the first token outside the Script grammar.
     assert_eq!(span("import a from 'b';"), "a");
     assert_eq!(span("x = import a;"), "a");
     assert_eq!(err("x = import a;"), K::Unexpected);

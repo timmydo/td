@@ -238,6 +238,16 @@ impl Engine {
         };
         Ok(match self.heap.get_own(o, k)? {
             None => Own::None,
+            Some((v, _))
+                if matches!(k, PropertyKey::String(_))
+                    && matches!(self.heap.class(o)?, Class::ModuleNamespace) =>
+            {
+                let value = match self.module_binding(v)? {
+                    Some((names, key)) => self.module_get(names, key)?,
+                    None => v,
+                };
+                Own::Data(value, Attrs::new(Attrs::WRITABLE | Attrs::ENUMERABLE))
+            }
             Some((v, attrs)) if attrs.has(Attrs::ACCESSOR) => {
                 let pair = v.object().ok_or_else(fault)?;
                 match self.heap.class(pair)? {
@@ -379,6 +389,13 @@ impl Engine {
             if let Some((t, i)) = self.typed_index(at, key)? {
                 return Ok(i < t.length(&self.heap)?.unwrap_or(0));
             }
+            // [[HasProperty]] does not read an uninitialized export.
+            if matches!(self.heap.class(at)?, Class::ModuleNamespace) {
+                return match self.ordinary_key(key, false)? {
+                    Some(k) => Ok(self.heap.get_own(at, k)?.is_some()),
+                    None => Ok(false),
+                };
+            }
             if !matches!(self.own(at, key)?, Own::None) {
                 return Ok(true);
             }
@@ -464,6 +481,9 @@ impl Engine {
             if self.is_proxy(at)? {
                 return self.proxy_set(host, at, key, v, receiver);
             }
+            if matches!(self.heap.class(at)?, Class::ModuleNamespace) {
+                return Ok(false);
+            }
             if let Some((t, i)) = self.typed_index(at, key)? {
                 if self.heap.buffer(t.view.buffer)?.immutable {
                     return Ok(false);
@@ -500,7 +520,7 @@ impl Engine {
         let Some(o) = receiver.object() else {
             return Ok(false);
         };
-        if self.is_proxy(o)? {
+        if self.is_proxy(o)? || matches!(self.heap.class(o)?, Class::ModuleNamespace) {
             return self.rooted(|e| {
                 e.tpush(Self::key_value(key))?;
                 match e.get_own_property(host, o, key)? {
@@ -1145,6 +1165,24 @@ impl Engine {
         };
         let in_dense = matches!(key, Key::Index(i) if i < dense);
         let current = self.own(o, key)?;
+        if matches!(self.heap.class(o)?, Class::ModuleNamespace)
+            && !matches!(key, Key::Prop(PropertyKey::Symbol(_)))
+        {
+            let Own::Data(value, _) = current else {
+                return Ok(false);
+            };
+            if d.is_accessor()
+                || d.configurable == Some(true)
+                || d.enumerable == Some(false)
+                || d.writable == Some(false)
+            {
+                return Ok(false);
+            }
+            return match d.value {
+                None => Ok(true),
+                Some(v) => self.same_value(v, value),
+            };
+        }
         // A string wrapper's unit is a new string: rooted while compared.
         if let Own::Data(v, _) = current {
             self.tpush(v)?;
@@ -1403,6 +1441,26 @@ impl Engine {
         let mut out: BudgetVec<Value> = BudgetVec::new(&self.heap.budget).map_err(oom)?;
         let mut keys: BudgetVec<PropertyKey> = BudgetVec::new(&self.heap.budget).map_err(oom)?;
         self.heap.own_keys(o, &mut keys)?;
+        if matches!(self.heap.class(o)?, Class::ModuleNamespace) {
+            for &k in keys.iter() {
+                self.charge(host, 1)?;
+                let skip = match k {
+                    PropertyKey::String(_) => which == Keys::Symbols,
+                    PropertyKey::Symbol(_) => which == Keys::Strings,
+                };
+                if !skip {
+                    // Keep lexical ordering but normalize indices for
+                    // the same key identity as an ordinary object.
+                    let value = match k {
+                        PropertyKey::String(s) => index_of(self.heap.string(s)?)
+                            .map_or_else(|| k.value(), |i| Value::number(f64::from(i))),
+                        _ => k.value(),
+                    };
+                    out.try_push(value).map_err(oom)?;
+                }
+            }
+            return Ok(out);
+        }
         if which != Keys::Symbols {
             let leading = match self.heap.class(o)? {
                 Class::TypedArray(t) => t.length(&self.heap)?.unwrap_or(0),

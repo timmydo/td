@@ -42,9 +42,9 @@ pub use heap::{
     MIN_HEADROOM,
 };
 pub use interp::{
-    Argument, Binding, BindingError, Callback, Engine, EngineOptions, Host, Outcome, Reply,
-    CHECK_EVERY, FUEL_ALLOC, FUEL_BACK_EDGE, FUEL_CALL, FUEL_PLAIN, FUEL_PROPERTY, MAX_FRAMES,
-    MAX_NATIVE_DEPTH, SLICE_FUEL,
+    Argument, Binding, BindingError, Callback, Engine, EngineOptions, Host, ModuleLoader, Outcome,
+    Reply, CHECK_EVERY, FUEL_ALLOC, FUEL_BACK_EDGE, FUEL_CALL, FUEL_PLAIN, FUEL_PROPERTY,
+    MAX_FRAMES, MAX_NATIVE_DEPTH, SLICE_FUEL,
 };
 pub use lexer::{Checkpoint, Goal, Lexer, Options};
 pub use parser::{parse_module, parse_script, ParseOptions, Scratch, Work, MAX_NESTING};

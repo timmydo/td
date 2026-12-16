@@ -369,7 +369,16 @@ impl Heap {
                     return fail("data view", index);
                 }
             }
-            Class::Ordinary
+            Class::ModuleBinding { names, key } => {
+                self.live_value((*names).into(), "module record", index)?;
+                self.live_atom(*key, "module binding", index)?;
+                if !matches!(self.class(*names), Ok(Class::ModuleRecord)) {
+                    return fail("module record kind", index);
+                }
+            }
+            Class::ModuleRecord
+            | Class::ModuleNamespace
+            | Class::Ordinary
             | Class::Native(_)
             | Class::RegExp(_)
             | Class::Date(_)

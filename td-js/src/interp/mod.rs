@@ -20,6 +20,8 @@ mod builtins;
 mod classes;
 mod generators;
 pub(crate) use generators::Continuation;
+mod modules;
+pub use modules::ModuleLoader;
 mod natives;
 mod numconv;
 mod ops;

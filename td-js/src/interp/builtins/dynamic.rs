@@ -5,6 +5,7 @@ use super::super::{
 };
 use crate::ast::{Kind, NodeId};
 use crate::bytecode::{CodeKind, Op, REG_NEW_TARGET, REG_THIS};
+use crate::heap::object::Class;
 use crate::heap::{Attrs, PropertyKey};
 use crate::value::EnvRef;
 use crate::{ObjRef, StrView, Termination, Value};
@@ -223,6 +224,12 @@ impl Engine {
             while let Some(env) = cur {
                 e.charge(h, 1)?;
                 let record = e.heap.env(env)?;
+                if let Some(names) = record.names {
+                    if matches!(e.heap.class(names)?, Class::ModuleRecord) {
+                        context = Some((Value::UNDEFINED, Value::UNDEFINED));
+                        break;
+                    }
+                }
                 if let [Some(this), Some(target)] = record.context {
                     eval.target = true;
                     if let Some(method) = record.method {
@@ -372,6 +379,23 @@ impl Engine {
                     return Ok(true);
                 }
                 let names = names.ok_or_else(fault)?;
+                if let Some((record, name)) = self.module_binding(data)? {
+                    // A statically linked module import.
+                    match op {
+                        Op::GetGlobal | Op::TypeofGlobal => {
+                            let value = self.module_get(record, name)?;
+                            let value = if op == Op::TypeofGlobal {
+                                self.type_of(value)?
+                            } else {
+                                value
+                            };
+                            self.set_reg(base, a, value)?;
+                        }
+                        Op::DeleteGlobal => self.set_reg(base, a, Value::bool(false))?,
+                        _ => return Err(self.type_error("Cannot assign to import")),
+                    }
+                    return Ok(true);
+                }
                 let tag = if attrs.has(Attrs::ENUMERABLE) {
                     Some(data.as_number().ok_or_else(fault)? as u32)
                 } else {

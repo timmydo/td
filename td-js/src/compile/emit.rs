@@ -75,6 +75,7 @@ pub(crate) struct Unit {
 /// A script's units, the script first.
 pub(crate) struct Program {
     pub regexes: BudgetVec<td_alloc::BudgetShared<crate::ast::RegExp>>,
+    pub module_body: u32,
     pub source: Option<td_alloc::BudgetShared<BudgetVec<u8>>>,
     pub units: BudgetVec<Unit>,
 }
@@ -255,6 +256,7 @@ fn anonymous_function(ast: &Ast, node: NodeId) -> R<bool> {
 }
 
 struct Emitter<'a> {
+    module_body: u32,
     ast: &'a Ast,
     an: &'a Analysis,
     budget: &'a Budget,
@@ -302,6 +304,7 @@ struct Emitter<'a> {
 pub(crate) fn compile(ast: &Ast, root: NodeId, budget: &Budget) -> R<Program> {
     let an = analyze(ast, root, budget)?;
     let mut e = Emitter {
+        module_body: 0,
         ast,
         an: &an,
         budget,
@@ -353,6 +356,7 @@ pub(crate) fn compile(ast: &Ast, root: NodeId, budget: &Budget) -> R<Program> {
     }
     Ok(Program {
         regexes,
+        module_body: e.module_body,
         units: e.units,
         source: None,
     })
@@ -470,6 +474,12 @@ impl Emitter<'_> {
     }
 
     fn op(&mut self, op: Op, args: &[u32]) -> R<()> {
+        if self.unit == 0
+            && self.ast.module().is_some()
+            && matches!(op, Op::Await | Op::AsyncIterStart)
+        {
+            return Err(CompileError::Unsupported("top-level await"));
+        }
         let operands = op.operands();
         if operands.len() != args.len() {
             return Err(CompileError::Internal);
@@ -973,6 +983,9 @@ impl Emitter<'_> {
         // (§16.1.7).
         if ck == CodeKind::Script {
             self.global_declarations(scope)?;
+            if self.ast.module().is_some() {
+                self.module_body = len32(&self.ops)?;
+            }
             let cr = self.temp()?;
             self.op(Op::LoadUndef, &[cr])?;
             self.completion = cr;

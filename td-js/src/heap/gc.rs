@@ -244,6 +244,8 @@ impl Heap {
     fn trace_class(&mut self, index: u32) -> Result<(), Termination> {
         let class = &self.objects.live_at(index).ok_or(Fault::Corrupt)?.class;
         let (pair, len) = match class {
+            Class::ModuleRecord | Class::ModuleNamespace => return Ok(()),
+            Class::ModuleBinding { names, key } => ([(*names).into(), (*key).into()], 0),
             Class::TypedArray(a) => ([a.view.buffer.into(), Value::UNDEFINED], 0),
             Class::DataView(v) => ([v.buffer.into(), Value::UNDEFINED], 0),
             Class::ArrayBuffer(_)

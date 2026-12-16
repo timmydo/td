@@ -4,6 +4,11 @@ use super::*;
 use crate::ast::{Export, ExportBinding as Binding, Import, Module};
 
 impl Parser<'_, '_> {
+    pub(super) fn mark_meta(&mut self) -> R<()> {
+        let a = self.special_atom("*import.meta*")?;
+        self.linkage()?.meta = Some(a);
+        Ok(())
+    }
     fn linkage(&mut self) -> R<&mut Module> {
         let err = self.internal();
         self.ast.module.as_mut().ok_or(err)
@@ -272,7 +277,8 @@ impl Parser<'_, '_> {
     fn default_binding(&mut self, name: Option<Atom>, span: Span) -> R<Atom> {
         let local = match name {
             Some(name) => name,
-            None => self.special_atom("*default*")?,
+            // Unnameable as a binding. Also supplies the inferred name.
+            None => self.special_atom("default")?,
         };
         self.declare_lexical(local, LexKind::Let, span)?;
         let default = self.special_atom("default")?;

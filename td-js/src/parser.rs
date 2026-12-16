@@ -213,6 +213,7 @@ pub(crate) fn parse_dynamic(
                 m.requests.clear();
                 m.imports.clear();
                 m.exports.clear();
+                m.meta = None;
                 m
             }
             None => crate::ast::Module::new(ast.nodes.budget())?,
@@ -2352,6 +2353,7 @@ impl Parser<'_, '_> {
                                     return Err(self.unexpected(&meta));
                                 }
                                 self.bump();
+                                self.mark_meta()?;
                                 return self.done(Kind::ImportMeta, t.span.start);
                             }
                             if is_punct(&next, Punct::LParen) {

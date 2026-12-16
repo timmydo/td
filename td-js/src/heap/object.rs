@@ -87,6 +87,13 @@ pub(crate) struct Request {
 
 pub enum Class {
     Ordinary,
+    ModuleNamespace,
+    ModuleRecord,
+    /// Private indirection to a module's own lexical or var binding.
+    ModuleBinding {
+        names: ObjRef,
+        key: StrRef,
+    },
     /// [[DateValue]] in clipped Unix milliseconds or NaN.
     Date(Option<i64>),
     RegExp(BudgetShared<crate::ast::RegExp>),
@@ -558,6 +565,10 @@ impl Heap {
             Class::CollectionIterator { target, .. }
             | Class::ForIn { target, .. }
             | Class::Iterator { target, .. } => *first = Edge::Value(*target),
+            Class::ModuleBinding { names, key } => {
+                *first = Edge::Value((*names).into());
+                *second = Edge::Value((*key).into());
+            }
             Class::Bound { target, this, .. } => {
                 *first = Edge::Value(*target);
                 *second = Edge::Value(*this);

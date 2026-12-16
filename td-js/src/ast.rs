@@ -491,6 +491,7 @@ impl AssignOp {
 
 /// Static linkage attached to the strict body of a Module (§16.2).
 pub struct Module {
+    pub(crate) meta: Option<Atom>,
     pub(crate) requests: BudgetVec<Atom>,
     pub(crate) imports: BudgetVec<Import>,
     pub(crate) exports: BudgetVec<Export>,
@@ -499,6 +500,7 @@ pub struct Module {
 impl Module {
     pub(crate) fn new(budget: &Budget) -> Result<Self, BudgetError> {
         Ok(Self {
+            meta: None,
             requests: BudgetVec::new(budget)?,
             imports: BudgetVec::new(budget)?,
             exports: BudgetVec::new(budget)?,

@@ -266,7 +266,7 @@ impl Emitter<'_> {
             W::DeleteIn(n, dst) => self.delete(n, dst)?,
             W::Ret(t) => self.emit_return(t, self.ctl.len())?,
             W::End => {
-                if self.completion != NO_REG {
+                if self.completion != NO_REG && self.ast.module().is_none() {
                     self.op(Op::Return, &[self.completion])?;
                 } else {
                     let t = self.temp()?;
@@ -1239,6 +1239,14 @@ impl Emitter<'_> {
             Kind::Private(atom) | Kind::Identifier(atom) => {
                 let b = self.node_ref(node)?;
                 self.load(b, atom.0, dst)?;
+            }
+            Kind::ImportMeta => {
+                let a = ast
+                    .module()
+                    .and_then(|m| m.meta)
+                    .ok_or(CompileError::Internal)?;
+                let c = self.atom(a.0)?;
+                self.add_op(Op::GetGlobal, &[dst, c])?;
             }
             Kind::This | Kind::NewTarget => {
                 let b = self.node_ref(node)?;

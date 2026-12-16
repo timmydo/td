@@ -31,7 +31,11 @@ Each test runs in a fresh realm for each mode. Raw files skip the
 harness. Other files run assert.js, sta.js, the async completion
 helper when requested and the test's includes, each as a separate
 script. Parse negatives never execute. Runtime negatives require a
-matching exception prototype. The syntax and compilation precheck
+matching exception prototype. Modules resolve relative fixture names
+only inside the verified corpus, reusing the same identity for the
+entry and any self-import. Resolution negatives require a matching
+error during linking, before executing a module body.
+The syntax and compilation precheck
 and the executing realm get separate 64 MiB budgets. The script gets
 one million fuel units. The host deadline bounds work even during
 native callbacks. Worker order does not affect the ledger.
@@ -49,7 +53,7 @@ to see filenames and outcomes, including unchanged cases.
 | P | Met the test's expectation |
 | U | Unsupported syntax |
 | S | Unexpected syntax error |
-| M | Module support pending |
+| M | Deferred module proposal or feature |
 | H | Harness or include failed |
 | F | Failed execution or wrong negative outcome |
 | A | Missing, repeated or failed async completion |
