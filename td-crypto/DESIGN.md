@@ -1033,6 +1033,13 @@ native parsing still validates their semantics and protocol order. Refuse
 IP literals and malformed DNS with the existing name policy before native
 conversion can lose them. Accept absent SNI as absence, subject to routing.
 
+`ClientHelloName` exposes the same fixed scanner and record bounds for
+a pass-through router. Feed one complete plaintext handshake record at a
+time. Stop at the first complete ClientHello with a DNS name. A missing
+name, trailing handshake bytes in that record, malformed input or use
+after a terminal result fails. The name is an unauthenticated routing
+hint. The selected TLS server independently checks the entire handshake.
+
 Validate complete and fragmented initial/retry hellos. At most two ClientHellos
 are admitted, with identical folded name or absence on retry. The checker runs
 only after backpressure checks, so a Blocked record can be retried without

@@ -83,9 +83,11 @@ git -C check.git fsck --strict
 
 ## Private review deployment
 
-Use another hostname such as `review.example.org` on a separate address.
-Forward that address's ports 80 and 443 to private gateway ports 8081
-and 8444. Give it a separate service identity, checkpoint directory and
+Use another hostname such as `review.example.org`. Use the
+[shared address router](#shared-address) below or give the private
+gateway its own address. In the latter case forward that address's
+ports 80 and 443 to private gateway ports 8081 and 8444.
+Give it a separate service identity, checkpoint directory and
 listener pair. Authenticate the browser in the [review handler](../td-forge/DESIGN.md#paired-private-review).
 It needs the operator database role. The private gateway sees private
 traffic including the session cookie and is trusted for the integrity of
@@ -118,6 +120,56 @@ takes no body. Pass through the browser's Origin and Sec-Fetch-Site
 when present. Forward only the __Host-td-review cookie. Reject ambiguous
 cookie or metadata fields. Never synthesize an identity. The handler
 enforces pairing and validates form requests before acting.
+
+## Shared address
+
+Point both names to the same address and forward TCP 80 and 443 to
+the router's 8080 and 8443. Preserve Host and SNI. Keep the handlers
+as above. Use a third unprivileged service account for the router.
+Each gateway needs its own empty runtime directory, mode 2710, owned
+by that gateway with the router's dedicated group. Recreate them on
+boot under root-owned directories without group or world write access.
+Keep each absolute path plus `/http.sock` within 107 bytes. The gateway
+locks its runtime directory and publishes `http.sock` and `tls.sock`
+with mode 0660. A private same-UID fixture may instead use a 0700
+directory and gets 0600 sockets.
+
+Run each command as the corresponding service account. Use the same
+CA terms and checkpoint requirements as for direct binding.
+
+```sh
+td-https forge.example.org operator@example.org "$directory" \
+    /var/lib/td-https/account /run/forge-public/public.sock \
+    --routed /run/forge-ingress 443 --accept-terms
+td-https review.example.org operator@example.org "$directory" \
+    /var/lib/td-review-https/account /run/td-review/review.sock \
+    --routed /run/review-ingress 443 --accept-terms --review
+td-https --route 0.0.0.0:8080 0.0.0.0:8443 \
+    forge.example.org /run/forge-ingress review.example.org /run/review-ingress
+```
+
+The argument after each runtime directory in `--routed` is the client
+HTTPS port for Host validation. Use 443 for private review. The router
+can reach only the gateway sockets. Keep ACME accounts, certificate
+keys and SCGI sockets inaccessible to it. Trust it with traffic
+delivery and both HTTP-01 validations. Anyone who controls the challenge
+port could authorize new certificates. TLS terminates at the gateways.
+Each checks SNI and the decrypted Host independently.
+
+HTTP-01 has eight slots, two per source prefix and at most one per
+name and prefix. Headers have a 4096-byte limit. The deadline is
+five seconds. TLS routing admits eight pending
+ClientHellos, four per prefix, with five seconds and 68 KiB including
+record framing. Route only an explicit matching DNS name. Reject unknown
+or malformed names without a fallback. Forward the original bytes.
+Each origin has a further eight independent TLS slots, four per prefix.
+The router enforces these limits on actual peers before local forwarding.
+No client address or identity is asserted to a gateway. Local sockets
+allow four concurrent dials per origin, eight total, including helpers
+still blocked after a caller times out. Each TLS
+relay buffers 16 KiB per direction with a 40-second idle and 610-second
+total limit. Shared listener or router failure affects both origins.
+Losing one gateway never reroutes its traffic to the other.
 
 ## Certificate lifecycle
 

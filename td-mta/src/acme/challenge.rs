@@ -1,13 +1,14 @@
 //! Dedicated HTTP-01 responder: exact host/token on bounded, independently serviced peer slots.
 use super::Error;
 use crate::{
+    https_gateway::listen::{Client, Listener},
     network_wake::{Notifications, Receiver},
-    readiness_sys::{Connected, Interest, PollSet},
+    readiness_sys::{Interest, PollSet},
     smtp_rate::PeerKey,
 };
 use std::{
-    io::{self, Read, Write},
-    net::{TcpListener, TcpStream},
+    io::{self, Write},
+    net::TcpListener,
     sync::{
         atomic::{AtomicBool, Ordering},
         RwLock,
@@ -46,9 +47,15 @@ pub fn run(
     current: &RwLock<Current>,
     control: &Control,
 ) -> Result<(), Error> {
-    listener
-        .set_nonblocking(true)
-        .map_err(|_| Error::Transport)?;
+    serve(Listener::Direct(listener), current, control)
+}
+
+pub(crate) fn serve(
+    listener: Listener,
+    current: &RwLock<Current>,
+    control: &Control,
+) -> Result<(), Error> {
+    listener.nonblocking().map_err(|_| Error::Transport)?;
     let receiver = control.wake.attach().map_err(|_| Error::Transport)?;
     let mut slots: [Option<Slot>; PEER_SLOTS] = [const { None }; PEER_SLOTS];
     let mut accept_after = Instant::now();
@@ -66,9 +73,9 @@ pub fn run(
                 match listener.accept() {
                     Ok((stream, address)) => {
                         let now = Instant::now();
-                        let peer = PeerKey::from(address.ip());
+                        let peer = address.map(PeerKey::from);
                         if let Some(place) = available(&mut slots, peer, now) {
-                            if stream.set_nonblocking(true).is_ok() {
+                            if stream.nonblocking().is_ok() {
                                 *place = Some(Slot::new(stream, peer, now));
                             }
                         }
@@ -88,7 +95,7 @@ pub fn run(
 }
 
 fn wait(
-    listener: &TcpListener,
+    listener: &Listener,
     slots: &[Option<Slot>; PEER_SLOTS],
     receiver: &Receiver<'_>,
     accept_after: Instant,
@@ -98,23 +105,20 @@ fn wait(
     let mut until = if now < accept_after {
         accept_after
     } else {
-        poll.add_tcp_listener(listener)?;
+        listener.register(&mut poll)?;
         now + Duration::from_secs(3600)
     };
     for slot in slots.iter().flatten() {
         let read = matches!(slot.phase, Phase::Read);
-        poll.add_connected(
-            Connected::Tcp(&slot.stream),
-            Interest { read, write: !read },
-        )?;
+        poll.add_connected(slot.stream.connected(), Interest { read, write: !read })?;
         until = until.min(slot.opened + LIFETIME);
     }
     poll.wait(until)
 }
 
 struct Slot {
-    stream: TcpStream,
-    peer: PeerKey,
+    stream: Client,
+    peer: Option<PeerKey>,
     opened: Instant,
     progress: Instant,
     bytes: [u8; 4096],
@@ -130,8 +134,13 @@ enum Phase {
     Write(usize),
 }
 
-fn available(slots: &mut [Option<Slot>], peer: PeerKey, now: Instant) -> Option<&mut Option<Slot>> {
-    if slots.iter().flatten().any(|slot| slot.peer == peer) {
+fn available(
+    slots: &mut [Option<Slot>],
+    peer: impl Into<Option<PeerKey>>,
+    now: Instant,
+) -> Option<&mut Option<Slot>> {
+    let peer = peer.into();
+    if peer.is_some() && slots.iter().flatten().any(|slot| slot.peer == peer) {
         return None;
     }
     let index = slots.iter().position(Option::is_none).or_else(|| {
@@ -157,7 +166,7 @@ fn pending(error: &io::Error) -> bool {
 }
 
 impl Slot {
-    fn new(stream: TcpStream, peer: PeerKey, now: Instant) -> Self {
+    fn new(stream: Client, peer: Option<PeerKey>, now: Instant) -> Self {
         Self {
             stream,
             peer,
@@ -251,19 +260,38 @@ fn answer<'a>(request: &[u8], current: &'a Current, now: Instant) -> Option<&'a 
     if now >= current.expires || current.token.is_empty() || current.authorization.is_empty() {
         return None;
     }
+    let (host, target) = request_fields(request)?;
+    if target.strip_prefix("/.well-known/acme-challenge/")? != current.token
+        || !current
+            .names
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(host))
+    {
+        return None;
+    }
+    Some(&current.authorization)
+}
+
+pub(crate) fn request_fields(request: &[u8]) -> Option<(&str, &str)> {
     let request = std::str::from_utf8(request).ok()?;
-    let mut lines = request.split("\r\n");
+    let (head, _) = request.split_once("\r\n\r\n")?;
+    let mut lines = head.split("\r\n");
     let line = lines.next()?;
     let target = line.strip_prefix("GET ")?.strip_suffix(" HTTP/1.1")?;
-    if target.strip_prefix("/.well-known/acme-challenge/")? != current.token {
+    if !target.starts_with('/') || target.bytes().any(|b| !b.is_ascii_graphic()) {
         return None;
     }
     let mut host = None;
     for line in lines {
-        if line.is_empty() {
-            break;
-        }
         let (name, value) = line.split_once(':')?;
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+            || value.bytes().any(|b| b.is_ascii_control() && b != b'\t')
+        {
+            return None;
+        }
         if name.eq_ignore_ascii_case("host") {
             if host.is_some() {
                 return None;
@@ -278,25 +306,19 @@ fn answer<'a>(request: &[u8], current: &'a Current, now: Instant) -> Option<&'a 
     }
     let host = host?;
     let host = host.strip_suffix(":80").unwrap_or(host);
-    if !current
-        .names
-        .iter()
-        .any(|name| name.eq_ignore_ascii_case(host))
-    {
-        return None;
-    }
-    Some(&current.authorization)
+    Some((host, target))
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{io::Read, net::TcpStream};
     #[allow(clippy::unwrap_used)]
     fn connected(peer: PeerKey, now: Instant) -> (TcpStream, Slot) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (server, _) = listener.accept().unwrap();
         server.set_nonblocking(true).unwrap();
-        (client, Slot::new(server, peer, now))
+        (client, Slot::new(Client::Direct(server), Some(peer), now))
     }
 
     #[test]
@@ -320,7 +342,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .peer,
-            first
+            Some(first)
         );
         slots.iter_mut().flatten().next().unwrap().progress = idle;
         assert_eq!(
@@ -329,7 +351,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .peer,
-            second
+            Some(second)
         );
         assert!(available(&mut slots, second, idle).is_none());
     }
@@ -419,6 +441,7 @@ mod tests {
             expires: now + Duration::from_secs(60),
         });
         let mut slots = [const { None }; PEER_SLOTS];
+        let listener = Listener::Direct(listener);
         let mut clients = Vec::new();
         // Use loopback socket pairs with distinct validator identities.
         for id in 1..=8 {
@@ -458,6 +481,7 @@ mod tests {
         let control = Control::default();
         let receiver = control.wake.attach().unwrap();
         let mut slots = [const { None }; PEER_SLOTS];
+        let listener = Listener::Direct(listener);
         let first_retry = Instant::now() + ACCEPT_RETRY;
         wait(&listener, &slots, &receiver, first_retry).unwrap();
         assert!(Instant::now() >= first_retry);
@@ -475,6 +499,15 @@ mod tests {
         wait(&listener, &[const { None }; PEER_SLOTS], &receiver, retry).unwrap();
         assert!(control.stopped());
         assert!(Instant::now() < retry);
+    }
+
+    #[test]
+    fn require_complete_routing_header() {
+        assert!(request_fields(b"GET / HTTP/1.1\r\nHost: a.test\r\n").is_none());
+        assert_eq!(
+            request_fields(b"GET / HTTP/1.1\r\nHost: a.test\r\n\r\n"),
+            Some(("a.test", "/"))
+        );
     }
 
     #[test]

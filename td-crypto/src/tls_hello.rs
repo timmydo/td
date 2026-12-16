@@ -1,6 +1,44 @@
 //! Streaming raw ClientHello SNI checks before the backend discards IP literals.
 use crate::TlsError;
 
+/// Inspect the first plaintext handshake before forwarding the original
+/// records to a TLS server. This hint authenticates neither party.
+pub struct ClientHelloName(Option<RawHellos>);
+
+impl Default for ClientHelloName {
+    fn default() -> Self {
+        Self(Some(RawHellos::new()))
+    }
+}
+
+impl ClientHelloName {
+    /// Feed one complete TLSPlaintext record. An incomplete ClientHello
+    /// yields None. Stop at the first name or error. Reject missing SNI
+    /// and any other plaintext message in the same record.
+    pub fn record(&mut self, record: &[u8]) -> Result<Option<&str>, TlsError> {
+        let mut raw = self.0.take().ok_or(TlsError::Protocol)?;
+        use crate::tls_record::{Protection, Record};
+        let parsed = Record::parse(record, Protection::Plain, true)?;
+        if raw.first.is_some()
+            || parsed.kind != 22
+            || parsed.body.is_empty()
+            || !matches!(record, [22, 3, 1..=3, ..])
+        {
+            return Err(TlsError::Protocol);
+        }
+        raw.consume(parsed.body, true)?;
+        if raw.first.is_none() {
+            self.0 = Some(raw);
+            return Ok(None);
+        }
+        if raw.hellos != 1 || raw.header_len != 0 || raw.name()?.is_none() {
+            return Err(TlsError::Protocol);
+        }
+        self.0 = Some(raw);
+        self.0.as_ref().ok_or(TlsError::Crypto)?.name()
+    }
+}
+
 #[derive(Clone, Eq, PartialEq)]
 struct Name {
     bytes: [u8; 253],
@@ -46,7 +84,13 @@ impl RawHellos {
     /// Only plaintext handshake fragments enter here. The caller performs record
     /// framing and backpressure first, and feeds native state only after success.
     pub(super) fn feed(&mut self, bytes: &[u8]) -> Result<(), TlsError> {
+        self.consume(bytes, false)
+    }
+    fn consume(&mut self, bytes: &[u8], single: bool) -> Result<(), TlsError> {
         for &byte in bytes {
+            if single && self.first.is_some() {
+                return Err(TlsError::Protocol);
+            }
             if self.header_len < 4 {
                 *self
                     .header
@@ -357,6 +401,40 @@ mod tests {
         message.extend_from_slice(&body);
         message
     }
+    #[test]
+    fn inspect_plaintext_records_for_routing() {
+        let wrap = |data: &[u8]| {
+            let mut output = vec![22, 3, 1];
+            output.extend_from_slice(&u16::try_from(data.len()).unwrap().to_be_bytes());
+            output.extend_from_slice(data);
+            output
+        };
+        let hello_bytes = hello(Some(&sni(b"forge.test")));
+        for split in 1..hello_bytes.len() {
+            let mut probe = ClientHelloName::default();
+            assert_eq!(probe.record(&wrap(&hello_bytes[..split])), Ok(None));
+            assert_eq!(
+                probe.record(&wrap(&hello_bytes[split..])),
+                Ok(Some("forge.test"))
+            );
+            assert!(probe.record(&wrap(&hello_bytes)).is_err());
+        }
+        for bad in [
+            wrap(&hello(None)),
+            wrap(&[]),
+            vec![22, 3, 1, 0, 2, 1],
+            wrap(&hello(Some(&sni(b"forge.test").repeat(2)))),
+            wrap(&hello_bytes.repeat(2)),
+            wrap(&[hello_bytes.as_slice(), &[16, 0, 0, 0]].concat()),
+            wrap(&[hello_bytes.as_slice(), &[16, 0, 0, 3, 1, 2, 3]].concat()),
+            wrap(&[0; 16385]),
+        ] {
+            let mut probe = ClientHelloName::default();
+            assert!(probe.record(&bad).is_err());
+            assert!(probe.record(&wrap(&hello_bytes)).is_err());
+        }
+    }
+
     #[test]
     fn raw_hello_fragmentation_names_and_retry() {
         let bytes = hello(Some(

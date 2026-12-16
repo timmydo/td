@@ -11,14 +11,18 @@ at most 113 entries: one private Unix wake receiver, up to 16 listeners
 and up to 96 connected sockets, 64 ordinary HTTPS connections and 32 event
 streams; SMTP uses at most 64 of them. SMTP borrows TCP sockets. HTTPS also
 admits Unix sockets. The ACME HTTP-01 responder borrows a private stop
-receiver, at most one TCP listener and up to eight connected TCP sockets.
+receiver, at most one listener and up to eight connected sockets.
 Each td-https accept worker borrows one private Unix receiver and the
-shared TCP listener with a one-second timeout. Connected sockets use
-the existing single-socket transport wait for TCP read or write
+shared listener with a one-second timeout. Both use TCP for direct
+traffic and Unix sockets behind the router. Each router accept worker
+borrows a private receiver and a TCP listener. During relay its wait
+set has a private receiver, at most one TCP stream and at most one
+Unix stream. TLS and router prefix I/O use the existing single-socket
+transport wait for read or write
 readiness in slices of at most 250 ms.
 Only connected sockets can request writable
 readiness. The single-socket transport wait passes one connected TCP
-socket and no wake receiver; a PostgreSQL connection does not use
+or Unix socket and no wake receiver. A PostgreSQL connection does not use
 `ppoll`.
 All descriptors remain borrowed through the call. The syscall receives
 the length of the initialized slice and a mutable two-i64 timespec. Its

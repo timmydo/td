@@ -163,6 +163,21 @@ impl<T: Transport, B: TlsWireStorage> TlsIo<T, B> {
         Ok((input, output))
     }
 
+    pub(crate) fn transport_ref(&self) -> &T {
+        &self.transport
+    }
+
+    pub(crate) fn begin_turn(&mut self) -> BufferedState {
+        self.wire_turn = WireTurn::default();
+        self.buffered_state()
+    }
+    pub(crate) fn wire_turn(&self, before: BufferedState) -> WireTurn {
+        WireTurn {
+            moved: self.wire_turn.moved || self.buffered_state() != before,
+            ..self.wire_turn
+        }
+    }
+
     /// Local changes can enable the next driver poll without socket readiness.
     pub(crate) fn buffered_state(&self) -> BufferedState {
         (
@@ -365,17 +380,6 @@ impl<B: TlsWireStorage> TlsIo<crate::transport::TcpTransport, B> {
     pub(crate) fn socket(&self) -> Result<&std::net::TcpStream, Error> {
         self.transport.connected()
     }
-    pub(crate) fn begin_turn(&mut self) -> BufferedState {
-        self.wire_turn = WireTurn::default();
-        self.buffered_state()
-    }
-    pub(crate) fn wire_turn(&self, before: BufferedState) -> WireTurn {
-        WireTurn {
-            moved: self.wire_turn.moved || self.buffered_state() != before,
-            ..self.wire_turn
-        }
-    }
-
     /// Wait for more wire bytes only after an operational read reported Pending.
     /// Buffered TLS work must run before waiting on the socket.
     pub(crate) fn wait_input(&mut self, until: std::time::Instant) -> Result<bool, Error> {

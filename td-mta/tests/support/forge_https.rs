@@ -16,6 +16,9 @@ use td_mta::{
     transport::TcpTransport,
 };
 
+#[path = "shared_https.rs"]
+mod shared;
+
 const REVIEW: &str = "review.example.test";
 const TOPIC: &str = "refs/heads/work/topic";
 const MAIN: &str = "refs/heads/main";
@@ -61,36 +64,48 @@ struct Host {
     tls: SocketAddr,
     checkpoint: PathBuf,
     ca: PathBuf,
+    route: Option<PathBuf>,
 }
 
 impl Host {
     fn new(root: &Path, origin: &'static str) -> Self {
+        let host = Self::unissued(root, origin);
+        host.rotate();
+        host
+    }
+    fn unissued(root: &Path, origin: &'static str) -> Self {
         let dir = root.join(origin);
         td_fs::private_dir(&dir).unwrap();
         let http = TcpListener::bind("127.0.0.1:0").unwrap();
         let tls = TcpListener::bind("127.0.0.1:0").unwrap();
-        let host = Self {
+        Self {
             origin,
             http: http.local_addr().unwrap(),
             tls: tls.local_addr().unwrap(),
             checkpoint: dir.join("state"),
             ca: dir.join("root.pem"),
-        };
-        host.rotate();
-        host
+            route: None,
+        }
     }
     fn rotate(&self) {
         let mut state = State::initial().unwrap();
         let pair = issue_for(&state, self.origin);
         let key = state.certificate_key.clone();
-        let n = pair
-            .windows(27)
-            .enumerate()
-            .filter(|(_, s)| *s == b"-----BEGIN CERTIFICATE-----")
-            .nth(1)
-            .unwrap()
-            .0;
-        fs::write(&self.ca, &pair[n..]).unwrap();
+        state.expires_ms = 2051222400000;
+        state.next_ms = state.expires_ms - 86400000;
+        self.install(&state, Some((&pair, key.as_bytes())));
+    }
+    fn install(&self, state: &State, pair: Option<(&[u8], &[u8])>) {
+        if let Some((pair, _)) = pair {
+            let n = pair
+                .windows(27)
+                .enumerate()
+                .filter(|(_, s)| *s == b"-----BEGIN CERTIFICATE-----")
+                .nth(1)
+                .unwrap()
+                .0;
+            fs::write(&self.ca, &pair[n..]).unwrap();
+        }
         let settings = Settings {
             directory: "https://localhost/directory".into(),
             contact: "operator@example.test".into(),
@@ -106,14 +121,10 @@ impl Host {
         let mut file =
             td_mta::https_gateway::Account::open(&self.checkpoint, &settings, &current, &alloc)
                 .unwrap();
-        // A separate ACME test drives the real order exchanges. Keep this
-        // deployment offline and inside the fixture certificate's lifetime.
-        state.expires_ms = 2051222400000;
-        state.next_ms = state.expires_ms - 86400000;
-        file.save(&state, Some((&pair, key.as_bytes()))).unwrap();
+        file.save(state, pair).unwrap();
     }
 
-    fn gateway(&self, socket: &Path) -> Service {
+    fn command(&self, socket: &Path) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_td-https"));
         cmd.env_clear()
             .args([
@@ -122,13 +133,23 @@ impl Host {
                 "https://localhost/directory",
             ])
             .arg(&self.checkpoint)
-            .arg(socket)
-            .args([self.http.to_string(), self.tls.to_string()])
-            .arg("--accept-terms");
+            .arg(socket);
+        if let Some(path) = &self.route {
+            cmd.arg("--routed")
+                .arg(path)
+                .arg(self.tls.port().to_string());
+        } else {
+            cmd.args([self.http.to_string(), self.tls.to_string()]);
+        }
+        cmd.arg("--accept-terms");
         if self.origin == REVIEW {
             cmd.arg("--review");
         }
-        service(&mut cmd, || {
+        cmd
+    }
+
+    fn gateway(&self, socket: &Path) -> Service {
+        service(&mut self.command(socket), || {
             self.try_http("GET / HTTP/1.1\r\nHost: ", "", "").is_some()
         })
     }
@@ -175,6 +196,10 @@ impl Host {
     }
 
     fn try_http(&self, line: &str, headers: &str, body: &str) -> Option<String> {
+        self.request(self.origin, line, headers, body)
+    }
+
+    fn request(&self, authority: &str, line: &str, headers: &str, body: &str) -> Option<String> {
         let socket = TcpStream::connect_timeout(&self.tls, Duration::from_secs(1)).ok()?;
         let clock: Arc<dyn Clock> = Arc::new(RuntimeClock::new());
         let cap = Deadline::after(clock.monotonic().unwrap(), 30000).unwrap();
@@ -206,7 +231,7 @@ impl Host {
         }
         let request = format!(
             "{line}{}\r\n{headers}Content-Length: {}\r\n\r\n{body}",
-            self.origin,
+            authority,
             body.len()
         );
         let mut data = request.as_bytes();
@@ -350,8 +375,10 @@ fn exercise(format: &str) {
     f(&["protect-main", "repo", &base, "0", "candidate", SUITE]);
     f(&["fork-ref", "repo", MAIN, &base, TOPIC]);
     git(&["checkout", "-b", "work"]);
-    let review = Host::new(dir, REVIEW);
-    let public = Host::new(dir, "localhost");
+    let mut review = Host::new(dir, REVIEW);
+    let mut public = Host::new(dir, "localhost");
+    let _router = (std::env::var("TD_FORGE_HTTPS_SHARED").as_deref() == Ok("1"))
+        .then(|| shared::pair(dir, &mut public, &mut review));
     let private = dir.join("private/review.sock");
     let site = dir.join("public/public.sock");
     let _app = service(

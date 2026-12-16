@@ -5,16 +5,30 @@ use crate::{
     readiness_sys::{self, Connected, Interest},
     tls_io::{TlsIo, TLS_WIRE_BYTES},
     transport::TcpTransport,
+    unix_transport::UnixTransport,
 };
 use std::{
     io::{self, Read, Write},
-    net::TcpStream,
     sync::{Arc, RwLock},
     time::{Duration, Instant},
 };
 use td_crypto::{
     ClockHandle, IdentitySelection, ServerConfig, ServerIdentity, TlsProtocol, TlsSession,
 };
+
+pub(super) trait Socket: Transport {
+    fn connected_socket(&self) -> Result<Connected<'_>, crate::ports::Error>;
+}
+impl Socket for TcpTransport {
+    fn connected_socket(&self) -> Result<Connected<'_>, crate::ports::Error> {
+        self.connected().map(Connected::Tcp)
+    }
+}
+impl Socket for UnixTransport {
+    fn connected_socket(&self) -> Result<Connected<'_>, crate::ports::Error> {
+        self.connected().map(Connected::Unix)
+    }
+}
 
 struct Active {
     config: Arc<ServerConfig>,
@@ -77,12 +91,12 @@ impl Keys {
     }
     pub(super) fn serve(
         &self,
-        client: TcpStream,
+        client: impl Socket,
+        port: u16,
         name: &str,
         socket: super::Application<'_>,
         control: &Control,
     ) -> io::Result<()> {
-        let port = client.local_addr()?.port();
         let config = {
             let active = self.active.read().map_err(transport)?;
             let time = now().map_err(transport)? as u64 / 1000;
@@ -97,7 +111,7 @@ impl Keys {
         let handshake = Deadline::after(start, 10_000).map_err(transport)?;
         let (mut input, mut output) = ([0; TLS_WIRE_BYTES], [0; TLS_WIRE_BYTES]);
         let tls = TlsIo::new(
-            TcpTransport::from_stream(client).map_err(transport)?,
+            client,
             TlsSession::server(config).map_err(transport)?,
             Arc::clone(&self.clock),
             limit,
@@ -127,18 +141,18 @@ impl Keys {
 fn until() -> Instant {
     Instant::now() + Duration::from_secs(30)
 }
-type Session<'a> = TlsIo<TcpTransport, &'a mut [u8; TLS_WIRE_BYTES]>;
-struct Wire<'a> {
-    tls: Session<'a>,
+type Session<'a, T> = TlsIo<T, &'a mut [u8; TLS_WIRE_BYTES]>;
+struct Wire<'a, T: Socket> {
+    tls: Session<'a, T>,
     control: &'a Control,
     read_by: Instant,
 }
-impl<'a> Wire<'a> {
-    fn drive<T>(
+impl<'a, T: Socket> Wire<'a, T> {
+    fn drive<R>(
         &mut self,
         deadline: Instant,
-        mut step: impl FnMut(&mut Session<'a>) -> Result<Option<T>, crate::ports::Error>,
-    ) -> io::Result<T> {
+        mut step: impl FnMut(&mut Session<'a, T>) -> Result<Option<R>, crate::ports::Error>,
+    ) -> io::Result<R> {
         while Instant::now() < deadline {
             if self.control.stopped() {
                 return Err(transport(()));
@@ -154,9 +168,13 @@ impl<'a> Wire<'a> {
             if !turn.read_blocked && !turn.write_blocked {
                 return Err(transport(()));
             }
-            let socket = self.tls.socket().map_err(transport)?;
+            let socket = self
+                .tls
+                .transport_ref()
+                .connected_socket()
+                .map_err(transport)?;
             readiness_sys::wait(
-                Connected::Tcp(socket),
+                socket,
                 Interest {
                     read: turn.read_blocked && !turn.write_blocked,
                     write: turn.write_blocked,
@@ -167,7 +185,7 @@ impl<'a> Wire<'a> {
         Err(io::ErrorKind::TimedOut.into())
     }
 }
-impl Read for Wire<'_> {
+impl<T: Socket> Read for Wire<'_, T> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if out.is_empty() {
             return Ok(0);
@@ -181,7 +199,7 @@ impl Read for Wire<'_> {
         })
     }
 }
-impl Write for Wire<'_> {
+impl<T: Socket> Write for Wire<'_, T> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         if data.is_empty() {
             return Ok(0);

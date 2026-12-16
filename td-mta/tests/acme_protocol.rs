@@ -75,6 +75,7 @@ impl Persistence for Store {
     }
 }
 struct Ca {
+    host: &'static str,
     saved: Arc<Mutex<Saved>>,
     bad_nonce: bool,
     issued: Vec<u8>,
@@ -99,7 +100,7 @@ impl Ca {
                 "identifiers",
                 Json::Arr(vec![ObjectBuilder::new()
                     .set("type", "dns")
-                    .set("value", "localhost")
+                    .set("value", self.host)
                     .build()]),
             )
             .set(
@@ -178,7 +179,7 @@ impl Exchange for Ca {
                         "identifier",
                         ObjectBuilder::new()
                             .set("type", "dns")
-                            .set("value", "localhost")
+                            .set("value", self.host)
                             .build(),
                     )
                     .set(
@@ -212,8 +213,8 @@ impl Exchange for Ca {
                         .unwrap();
                     write!(
                         socket,
-                        "GET /.well-known/acme-challenge/{} HTTP/1.1\r\nHost: localhost\r\n\r\n",
-                        state.token
+                        "GET /.well-known/acme-challenge/{} HTTP/1.1\r\nHost: {}\r\n\r\n",
+                        state.token, self.host
                     )
                     .unwrap();
                     let mut response = String::new();
@@ -231,7 +232,9 @@ impl Exchange for Ca {
                 let payload = td_json::parse_slice(&payload).unwrap();
                 let csr = decode64(payload.get("csr").unwrap().as_str().unwrap());
                 assert_eq!(csr.first(), Some(&0x30));
-                assert!(csr.windows(9).any(|w| w == b"localhost"));
+                assert!(csr
+                    .windows(self.host.len())
+                    .any(|w| w == self.host.as_bytes()));
                 self.saved.lock().unwrap().finalized = true;
                 Ok(response(200, self.order()))
             }
@@ -281,6 +284,7 @@ fn setup() -> (Settings, State, Store, Ca) {
         state,
         store,
         Ca {
+            host: "localhost",
             saved,
             bad_nonce: true,
             issued,

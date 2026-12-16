@@ -36,7 +36,7 @@ pub use private_socket::{
     SocketPath,
 };
 pub use real_file::{open_real_file, read_bounded_real_file};
-pub use unix_connect::connect_until as unix_connect_until;
+pub use unix_connect::{connect_until as unix_connect_until, ConnectGroup as UnixConnectGroup};
 pub use unix_connect::{
     MAX_CONNECTORS as UNIX_CONNECTORS, STACK_BYTES as UNIX_CONNECT_STACK_BYTES,
 };

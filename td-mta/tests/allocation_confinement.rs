@@ -50,9 +50,14 @@ fn readiness_users(relative: &str, source: &str) {
         }
         "td-mta/src/https_gateway/tls.rs" => {
             let compact: String = source.split_whitespace().collect();
-            assert!(compact.contains("letsocket=self.tls.socket().map_err(transport)?;"));
-            assert!(compact.contains("readiness_sys::wait(Connected::Tcp(socket),Interest{read:turn.read_blocked&&!turn.write_blocked,write:turn.write_blocked,}"));
-            assert_eq!(words(source, "Connected"), 2);
+            assert!(compact.contains(
+                "letsocket=self.tls.transport_ref().connected_socket().map_err(transport)?;"
+            ));
+            assert!(compact.contains("self.connected().map(Connected::Tcp)"));
+            assert!(compact.contains("self.connected().map(Connected::Unix)"));
+            assert!(compact.contains("readiness_sys::wait(socket,Interest{read:turn.read_blocked&&!turn.write_blocked,write:turn.write_blocked,}"));
+            assert_eq!(words(source, "Connected"), 6);
+            assert_eq!(words(source, "connected_socket"), 4);
             2
         }
         "td-mta/src/https_gateway.rs" => {
@@ -60,16 +65,83 @@ fn readiness_users(relative: &str, source: &str) {
             for expected in [
                 "let(wake,_owner)=UnixStream::pair()?;",
                 "PollSet::new(&wake)",
-                "poll.add_tcp_listener(listener)",
+                "listener.register(&mutpoll)",
                 "poll.wait(Instant::now()+Duration::from_secs(1))",
             ] {
                 assert!(compact.contains(expected), "{relative}: {expected}");
             }
             for (token, count) in [
                 ("PollSet", 2),
+                ("register", 1),
+                ("add_tcp_listener", 0),
+                ("add_unix_listener", 0),
+                ("add_connected", 0),
+            ] {
+                assert_eq!(words(source, token), count, "{relative}: {token}");
+            }
+            1
+        }
+        "td-mta/src/https_gateway/listen.rs" => {
+            let compact: String = source.split_whitespace().collect();
+            for expected in [
+                "Self::Direct(s)=>set.add_tcp_listener(s)",
+                "Self::Routed(s)=>set.add_unix_listener(s)",
+                "Self::Direct(s)=>Connected::Tcp(s)",
+                "Self::Routed(s)=>Connected::Unix(s)",
+            ] {
+                assert!(compact.contains(expected), "{relative}: {expected}");
+            }
+            for (token, count) in [
+                ("PollSet", 2),
+                ("Connected", 4),
+                ("add_tcp_listener", 1),
+                ("add_unix_listener", 1),
+                ("add_connected", 0),
+            ] {
+                assert_eq!(words(source, token), count, "{relative}: {token}");
+            }
+            1
+        }
+        "td-mta/src/https_gateway/router.rs" => {
+            let compact: String = source.split_whitespace().collect();
+            for expected in [
+                "let(wake,_owner)=UnixStream::pair()?;",
+                "PollSet::new(&wake)",
+                "poll.add_tcp_listener(listener)",
+                "poll.wait(Instant::now()+Duration::from_secs(1))",
+                "wait_io(Connected::Tcp(source),true,",
+                "wait_io(Connected::Tcp(client),true,",
+                "wait_io(Connected::Unix(target),false,",
+                "readiness_sys::wait(matchsocket{Connected::Tcp(s)=>Connected::Tcp(s),Connected::Unix(s)=>Connected::Unix(s),}",
+            ] { assert!(compact.contains(expected),"{relative}: {expected}"); }
+            for (token, count) in [
+                ("PollSet", 2),
+                ("Connected", 9),
                 ("add_tcp_listener", 1),
                 ("add_unix_listener", 0),
                 ("add_connected", 0),
+            ] {
+                assert_eq!(words(source, token), count, "{relative}: {token}");
+            }
+            2
+        }
+        "td-mta/src/https_gateway/router/relay.rs" => {
+            let compact: String = source.split_whitespace().collect();
+            for expected in [
+                "let(wake,_owner)=UnixStream::pair()?;",
+                "PollSet::new(&wake)",
+                "poll.add_connected(Connected::Tcp(client),external)",
+                "poll.add_connected(Connected::Unix(backend),internal)",
+                "poll.wait(idle.min(Instant::now()+Duration::from_millis(250)))",
+            ] {
+                assert!(compact.contains(expected), "{relative}: {expected}");
+            }
+            for (token, count) in [
+                ("PollSet", 2),
+                ("Connected", 3),
+                ("add_tcp_listener", 0),
+                ("add_unix_listener", 0),
+                ("add_connected", 2),
             ] {
                 assert_eq!(words(source, token), count, "{relative}: {token}");
             }
@@ -79,8 +151,8 @@ fn readiness_users(relative: &str, source: &str) {
             let compact: String = source.split_whitespace().collect();
             for expected in [
                 "PollSet::new(&receiver.socket)",
-                "poll.add_tcp_listener(listener)",
-                "poll.add_connected(Connected::Tcp(&slot.stream),",
+                "listener.register(&mutpoll)",
+                "poll.add_connected(slot.stream.connected(),",
                 "slots:&[Option<Slot>;PEER_SLOTS]",
                 "constPEER_SLOTS:usize=8;",
             ] {
@@ -88,9 +160,10 @@ fn readiness_users(relative: &str, source: &str) {
             }
             for (token, count) in [
                 ("PollSet", 2),
-                ("Connected", 2),
+                ("Connected", 0),
+                ("register", 1),
                 ("add_connected", 1),
-                ("add_tcp_listener", 1),
+                ("add_tcp_listener", 0),
                 ("add_unix_listener", 0),
             ] {
                 assert_eq!(words(source, token), count, "{relative}: {token}");

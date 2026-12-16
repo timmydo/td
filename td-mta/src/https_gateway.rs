@@ -2,6 +2,12 @@
 mod certificates;
 pub use certificates::Account;
 mod limits;
+mod routed;
+mod router;
+pub use routed::run_routed;
+pub use router::{route, Routes};
+pub(crate) mod listen;
+use listen::{Client, Listener};
 mod proxy;
 mod tls;
 use crate::{
@@ -103,7 +109,8 @@ impl Drop for Stop<'_> {
 
 fn worker(
     limits: &limits::Limits,
-    listener: &TcpListener,
+    listener: &Listener,
+    port: u16,
     keys: &tls::Keys,
     name: &str,
     socket: Application<'_>,
@@ -113,16 +120,24 @@ fn worker(
     let (wake, _owner) = UnixStream::pair()?;
     while !control.stopped() {
         match listener.accept() {
-            Ok((client, addr)) => {
-                let Some(_permit) = limits.admit(addr.ip()) else {
+            Ok((Client::Direct(client), Some(ip))) => {
+                let Some(_permit) = limits.admit(ip) else {
                     continue;
                 };
-                let _ = keys.serve(client, name, socket, control);
+                if let Ok(io) = crate::transport::TcpTransport::from_stream(client) {
+                    let _ = keys.serve(io, port, name, socket, control);
+                }
             }
+            Ok((Client::Routed(client), None)) => {
+                if let Ok(io) = crate::unix_transport::UnixTransport::from_stream(client) {
+                    let _ = keys.serve(io, port, name, socket, control);
+                }
+            }
+            Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 let mut poll = PollSet::new(&wake);
-                poll.add_tcp_listener(listener)?;
+                listener.register(&mut poll)?;
                 poll.wait(Instant::now() + Duration::from_secs(1))?;
             }
             Err(e) if crate::transport::retry_accept(&e) => {
@@ -141,6 +156,27 @@ pub fn run(
     socket: Application<'_>,
     http: TcpListener,
     https: TcpListener,
+    control: &Control,
+) -> Result<(), Error> {
+    let port = https.local_addr().map_err(|_| Error::Transport)?.port();
+    serve(
+        settings,
+        state,
+        socket,
+        Listener::Direct(http),
+        Listener::Direct(https),
+        port,
+        control,
+    )
+}
+
+fn serve(
+    settings: &Settings,
+    state: &Path,
+    socket: Application<'_>,
+    http: Listener,
+    https: Listener,
+    port: u16,
     control: &Control,
 ) -> Result<(), Error> {
     let [name] = settings.names.as_slice() else {
@@ -163,19 +199,19 @@ pub fn run(
     let mut account = Account::open(state, settings, &current, &alloc)?;
     let keys = tls::Keys::new();
     let limits = limits::Limits::default();
-    https.set_nonblocking(true).map_err(|_| Error::Transport)?;
+    https.nonblocking().map_err(|_| Error::Transport)?;
     thread::scope(|scope| {
         let _stop = Stop(control);
         thread::Builder::new()
             .spawn_scoped(scope, || {
                 let _stop = Stop(control);
-                challenge::run(http, &current, control)
+                challenge::serve(http, &current, control)
             })
             .map_err(|_| Error::Capacity)?;
         for _ in 0..limits::WORKERS {
             thread::Builder::new()
                 .spawn_scoped(scope, || {
-                    worker(&limits, &https, &keys, name, socket, control)
+                    worker(&limits, &https, port, &keys, name, socket, control)
                 })
                 .map_err(|_| Error::Capacity)?;
         }

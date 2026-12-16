@@ -256,6 +256,11 @@ verifies both hash formats, explicit snapshot release, clone and fetch
 across certificate replacement and restart, strict fsck and session
 revocation. The other `acme_protocol` tests cover HTTP-01 issuance
 and renewal with a disposable issuer. No live CA or DNS is required.
+Repeat the command with `TD_FORGE_HTTPS_SHARED=1` to exercise a router
+and two independent gateways on the same HTTP and HTTPS ports.
+The ordinary `shared_origin_issuance_isolation_and_refusal` test routes
+two local issuer challenges and verifies the resulting TLS sessions,
+unknown and ambiguous names, mismatched Host and independent shutdown.
 
 ### SSH and recovery
 

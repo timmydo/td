@@ -1879,8 +1879,6 @@ td-fs/src/temp_dir.rs	allocating-conversion	3
 td-fs/src/temp_dir.rs	allocation-macro	2
 td-fs/src/temp_dir.rs	unchecked-growth-or-clone	3
 td-fs/src/unix_connect.rs	allocating-conversion	2
-td-fs/src/unix_connect.rs	heap-owner	1
-td-fs/src/unix_connect.rs	unchecked-growth-or-clone	1
 td-header/src/tests.rs	allocating-conversion	7
 td-header/src/tests.rs	allocation-macro	9
 td-header/src/tests.rs	unchecked-growth-or-clone	1

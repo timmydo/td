@@ -20,9 +20,12 @@ fn prefix(address: IpAddr) -> IpAddr {
 
 impl Limits {
     pub(super) fn admit(&self, address: IpAddr) -> Option<Permit<'_>> {
+        self.limited(address, PER_PEER)
+    }
+    pub(super) fn limited(&self, address: IpAddr, per_peer: usize) -> Option<Permit<'_>> {
         let peer = prefix(address);
         let mut entries = self.0.lock().ok()?;
-        if entries.iter().flatten().filter(|ip| **ip == peer).count() >= PER_PEER {
+        if entries.iter().flatten().filter(|ip| **ip == peer).count() >= per_peer {
             return None;
         }
         let (index, entry) = entries

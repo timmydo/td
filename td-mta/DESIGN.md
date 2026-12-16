@@ -10,6 +10,9 @@ The separate [td-https executable](HTTPS.md) reuses the service
 library for one SCGI origin per process. The public and paired review
 profiles use separate listeners, sockets and accounts. Each has a private
 ACME checkpoint and no access to the mail configuration or database.
+A separate optional router shares one public address across two gateways.
+It forwards HTTP-01 by Host and intact TLS records by SNI to protected
+local sockets. The gateways own all certificate and application state.
 
 The foreground service receives SMTP and serves the implemented td-mail JMAP
 flows from named database profiles. It retains fixed transport workers,
@@ -926,9 +929,12 @@ Linux descriptor readiness. The x86-64 and aarch64 `ppoll` wrapper in
 through each deadline-bounded wait. HTTPS and direct SMTP each wait on a
 fixed set sized for a private wake receiver, 16 listeners and 96 client slots.
 Single-connection transport waits use one entry. The dedicated
-HTTP-01 responder waits on its private stop receiver, one TCP listener and
-up to eight connected TCP sockets. Each td-https accept worker waits
-on a private receiver and one TCP listener. When blocked on TLS I/O,
+HTTP-01 responder waits on its private stop receiver, one listener and
+up to eight connected sockets. Each td-https accept worker waits
+on a private receiver and one listener. Direct listeners use TCP and
+routed gateways use Unix sockets. A router relay waits on its private
+receiver and at most one connected socket of each kind.
+When blocked on TLS I/O,
 it waits on that connection for at most 250 ms before checking the
 stop flag and deadline again. The shared ABI is recorded
 in [unsafe/td-mta.md](../unsafe/td-mta.md).
