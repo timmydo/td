@@ -29,7 +29,9 @@ state provider must outlive the index; the API exposes no mutation.
 Rendering indexes a parse or a snapshot (td-js/DESIGN.md, "Rendering
 updates"). For script queries `HtmlTree::for_query` borrows the live
 mutable document until matching ends, with the default state provider,
-the same projection and the document's budget. Its receiver must be
+the same projection and the document's budget. The
+`for_query_with_state` variant takes a provider for the same borrow,
+used for live checkbox states by td-js-web. Its receiver must be
 the document or a live element. The index starts at the root found by
 walking at most td-html's MAX_DEPTH parents. It can see ancestors and
 siblings outside the receiver, even in a detached subtree. For an

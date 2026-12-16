@@ -252,6 +252,15 @@ fn dynamic_states_are_caller_owned_and_visited_never_matches() {
             alpha: 255
         }))
     );
+    drop(tree);
+    drop(plain);
+    let live = MutableDocument::new(doc, Default::default()).unwrap();
+    let query =
+        HtmlTree::for_query_with_state(&live, state.checked, &state, &mut || false).unwrap();
+    assert!(subject(&query, "i").state(State::Checked));
+    assert!(subject(&query, "i").is_scope());
+    assert!(!subject(&query, "a").state(State::Checked));
+    assert!(subject(&query, "a").state(State::Focus));
 }
 #[test]
 fn index_budget_edges_and_dense_documents() {

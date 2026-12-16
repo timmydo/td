@@ -1591,6 +1591,14 @@ person did.
 
 ### Form state
 
+The current td-js-web binding accepts host-admitted public page keys
+and edits to plain text, search and checkbox inputs. Its budgeted
+control table supplies the live value and checked state for script
+and live selectors. The browser does not yet forward these events
+or use this table to paint or submit. td-js-web/DESIGN.md, "Page keys
+and public edits", defines this intermediate API and its exclusions.
+The full integration below includes replacing td-web's form state.
+
 A control's state (a field's value and its dirty flag, a box checked,
 an option chosen, the files chosen) moves into the tree, where
 script reads and sets it and td-page's controls read it to paint and

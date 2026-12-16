@@ -230,7 +230,8 @@ including TypeError for hierarchy, reference and name errors.
 Document and elements have querySelector and querySelectorAll.
 Elements also have matches and closest. They use td-css's selector
 subset and td-dom's live query projection, with foreign descendants
-and template contents excluded and no interaction state. The element
+and template contents excluded. Live checkboxes supply :checked.
+Other interaction states remain false. The element
 receiver stays the scope even for closest. Matches include the
 receiver itself for closest, and only strict descendants for the
 two lookup methods. Each query sees the current tree, including
@@ -262,6 +263,54 @@ passive, both propagation stops and click cancellation. Listener
 exceptions are counted. This first surface uses ordinary script
 objects for events and built-in errors for DOM errors. It has no
 synthetic dispatch API, inline handler attributes or custom event objects.
+
+## Page keys and public edits
+
+Session exposes an opt-in event API for the embedding host.
+td-web does not yet feed keyboard or form edits into it. The host
+admits only page keys, excluding its own shortcuts, prompts, private
+editor input and any credential or file data, regardless of transport.
+It owns focus, enabled state and default actions.
+
+`keyboard` accepts a target and a KeyEvent with key, code, modifiers,
+repeat and a down or up kind. It dispatches keydown or keyup through
+the ordinary listener path and returns whether the default action
+was cancelled. `input` accepts the complete post-edit Control value
+plus optional inserted text, applies the value and dispatches input.
+`change` dispatches change for the current state when the host commits
+the edit. Neither form event is cancelable, so both return false.
+Input data is null for checkboxes and for edits without inserted
+text. Each dispatch runs one task through its microtask checkpoint.
+
+The target must still be attached, with the same NodeId generation.
+The control API admits HTML input elements of type text (including
+a missing type), search and checkbox only. An autocomplete purpose
+other than on or off excludes the field. Password, file and other
+excluded inputs keep no host state, receive no key or edit events,
+read empty and unchecked, and ignore setter writes. Textarea,
+select and option targets also receive no keys. Public page keys
+can target the document or other HTML elements. The host must
+choose the actual target, without redirecting a private key to the
+document. These methods ignore unsupported targets and mismatched
+edits. They also ignore a key or code longer than 1,024 UTF-8 bytes
+or a value or inserted text longer than td-html's MAX_ATTRIBUTE_BYTES
+(1 MiB). The return value reports cancellation alone.
+
+A budgeted table indexed by slot checks the full NodeId on lookup.
+One record per supported field holds an independent text value or
+checkbox state. It starts from markup defaults and includes inputs
+created by script. Text strips CR and LF. Assignments to value or
+checked do not fire events. A checkbox's value reflects its value
+attribute and defaults to on. An oversized script value raises
+RangeError. Input type changes, other input modes, selections,
+validation, reset and form submission are outside this binding.
+
+A successful control edit marks the page dirty even without a tree
+mutation. Read `control` on Page or Session alongside a completed
+snapshot. The HTML copy retains default attributes, and a separate
+borrow gives the current edit state. A suspended or terminated page
+returns no control state. The unified tree state for painting and
+submission remains planned (td-js/DESIGN.md, "Form state").
 
 ## Publication
 

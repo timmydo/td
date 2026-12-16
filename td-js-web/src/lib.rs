@@ -5,6 +5,7 @@
 
 mod dom;
 mod fetch;
+pub use dom::controls::{Control, KeyEvent, KeyKind};
 pub use fetch::{FetchCredentials, FetchMethod, FetchReply, FetchRequest, FetchTicket};
 pub mod script;
 mod session;
@@ -31,6 +32,8 @@ pub struct Page {
 enum Task<'a> {
     Script(&'a [u8]),
     Dispatch(&'static str, NodeId),
+    Key(NodeId, KeyEvent<'a>),
+    Input(NodeId, Option<&'a str>),
     Timer,
     Reply(&'a [Argument<'a>]),
     Resume,
@@ -155,6 +158,28 @@ impl Page {
                     &[Argument::Text(name), Argument::Number(id.index() as f64)],
                     fuel,
                 ),
+                Task::Key(id, key) => self.engine.run_callback(
+                    &mut env,
+                    &self.dispatch,
+                    &[
+                        Argument::Text(key.name()),
+                        Argument::Number(id.index() as f64),
+                        Argument::Text(key.key),
+                        Argument::Text(key.code),
+                        Argument::Number(key.flags()),
+                    ],
+                    fuel,
+                ),
+                Task::Input(id, data) => self.engine.run_callback(
+                    &mut env,
+                    &self.dispatch,
+                    &[
+                        Argument::Text("input"),
+                        Argument::Number(id.index() as f64),
+                        data.map_or(Argument::Number(0.0), Argument::Text),
+                    ],
+                    fuel,
+                ),
                 Task::Timer => self.engine.run_callback(
                     &mut env,
                     &self.dispatch,
@@ -187,12 +212,22 @@ impl Page {
         self.engine.result().ok().and_then(|v| v.as_bool()) == Some(true)
     }
 
+    /// Read after a completed task along with the HTML snapshot.
+    pub fn control(&self, target: NodeId) -> Option<Control<'_>> {
+        if self.stopped.is_some() || self.engine.suspended() {
+            return None;
+        }
+        self.dom.controls.read(target)
+    }
+
     pub fn listener_errors(&self) -> u32 {
         self.dom.errors
     }
 
     pub fn dirty(&self) -> bool {
-        self.dom.tree.dropped_records() != 0 || self.dom.tree.records().next().is_some()
+        self.dom.controls.dirty
+            || self.dom.tree.dropped_records() != 0
+            || self.dom.tree.records().next().is_some()
     }
 
     /// Publish only a complete task. A refused snapshot leaves the
@@ -203,6 +238,7 @@ impl Page {
         }
         let doc = self.dom.tree.snapshot(memory)?;
         self.dom.tree.clear_records();
+        self.dom.controls.dirty = false;
         Ok(doc)
     }
 }

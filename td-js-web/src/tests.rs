@@ -1054,3 +1054,274 @@ mod storage;
 mod fetch;
 
 mod script;
+
+fn public_key(kind: KeyKind) -> KeyEvent<'static> {
+    KeyEvent {
+        kind,
+        key: "K",
+        code: "KeyK",
+        shift: true,
+        ctrl: true,
+        alt: false,
+        meta: true,
+        repeat: true,
+    }
+}
+
+#[test]
+fn page_keys_and_public_edits_reach_listeners_in_order() {
+    let mut h = Clock::default();
+    let mut session=load(r##"
+        <main>
+            <input type=search id=q value="initial">
+            <input type=checkbox id=c checked>
+            <output id=log></output>
+        </main>
+        <script>
+            const q=document.querySelector("#q"), c=document.querySelector("#c");
+            const log=document.querySelector("output");
+            if(q.value!=="initial" || !c.checked || c.value!=="on" || document.querySelector(":checked")!==c) throw 1;
+            document.addEventListener("keydown",e=>{
+                if(e.eventPhase!==1 || !e.bubbles || !e.cancelable || e.target!==q)throw 2;
+                if(e.key!=="K" || e.code!=="KeyK" || !e.shiftKey || !e.ctrlKey || e.altKey || !e.metaKey || !e.repeat)throw 3;
+                log.textContent+="A";
+            },true);
+            q.addEventListener("keydown",e=>{e.preventDefault();log.textContent+="B"},{passive:true});
+            document.addEventListener("keydown",e=>{
+                if(e.defaultPrevented)throw 4;
+                e.preventDefault();
+                log.textContent+="C";
+            });
+            q.addEventListener("keyup",e=>{if(!e.cancelable)throw 5;log.textContent+="D"});
+            document.addEventListener("input",e=>{
+                e.preventDefault();
+                if(e.cancelable || e.defaultPrevented || e.currentTarget!==document)throw 6;
+                if(e.target===q) {
+                    if(q.value!=="abc🍀" || e.data!=="🍀" || !q.matches("[value=initial]"))throw 7;
+                    Promise.resolve().then(()=>q.value=q.value.toUpperCase());
+                    log.textContent+="E";
+                } else {
+                    if(e.target!==c || e.data!==null || c.checked || c.matches(":checked") || !c.matches("[checked]"))throw 8;
+                    log.textContent+="G";
+                }
+            });
+            q.addEventListener("change",e=>{
+                if(e.cancelable || q.value!=="ABC🍀")throw 9;
+                log.textContent+="F";
+            });
+        </script>
+    "##,&mut h).unwrap().unwrap();
+    let memory = Budget::new(4 << 20).unwrap();
+    let before = session.snapshot(&memory).unwrap();
+    let q = by_id(&before, "q");
+    let c = by_id(&before, "c");
+    assert_eq!(session.control(c), Some(Control::Checkbox(true)));
+    assert_eq!(session.control(q), Some(Control::Text("initial")));
+    assert!(session
+        .keyboard(&mut h, q, public_key(KeyKind::Down))
+        .unwrap());
+    assert!(!session
+        .keyboard(&mut h, q, public_key(KeyKind::Up))
+        .unwrap());
+    assert!(!session
+        .input(&mut h, q, Control::Text("a\r\nbc🍀"), Some("🍀"))
+        .unwrap());
+    assert_eq!(session.control(q), Some(Control::Text("ABC🍀")));
+    assert!(!session.change(&mut h, q).unwrap());
+    assert!(!session
+        .input(&mut h, c, Control::Checkbox(false), Some("ignore"))
+        .unwrap());
+    let after = session.snapshot(&memory).unwrap();
+    assert_eq!(session.control(c), Some(Control::Checkbox(false)));
+    assert_eq!(first(&after, by_id(&before, "log")), "ABCDEFG");
+    assert_eq!(session.errors(), 0);
+    assert!(!session.dirty());
+}
+
+#[test]
+fn script_control_changes_do_not_dispatch_and_publish_only_at_rest() {
+    let mut p = page("<input id=c type=checkbox><input id=a value=one>", false);
+    let a = by_id(p.document(), "a");
+    let c = by_id(p.document(), "c");
+    let mut host = Clock::default();
+    let out = p
+        .run_script(
+            &mut host,
+            br#"
+        let a=document.getElementById("a"),c=document.getElementById("c");
+        document.addEventListener("input",()=>{throw 1});
+        a.value=null;
+        if(a.value!=="") throw 2;
+        a.value="a\nb\rc\ud800";
+        c.checked=true;
+        if(!c.checked || !c.matches(":checked") || c.matches("[checked]"))throw 3;
+    "#,
+            1,
+        )
+        .unwrap();
+    assert_eq!(out, Outcome::Suspended);
+    assert_eq!(p.control(a), None);
+    assert_eq!(finish(&mut p, &mut host, out), Outcome::Normal);
+    assert!(p.dirty());
+    assert_eq!(p.control(a), Some(Control::Text("abc�")));
+    assert_eq!(p.control(c), Some(Control::Checkbox(true)));
+    let memory = Budget::new(4 << 20).unwrap();
+    p.snapshot(&memory).unwrap();
+    assert!(!p.dirty());
+    run(
+        &mut p,
+        r#"
+        let n=document.createElement("INPUT");
+        n.id="new"; n.value="live";
+        document.body.appendChild(n);
+        if(document.getElementById("new").value!=="live") throw 4;
+        c.value="yes";
+        if(!c.matches("[value=yes]"))throw 5;
+        let descriptor=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(a),"value"), rejected=false;
+        try{descriptor.get.call(document.body)}catch(e){rejected=e instanceof TypeError}
+        if(!rejected)throw 6;
+        let converted=false;
+        rejected=false;
+        try{descriptor.set.call(document.body,{toString(){converted=true;return "no"}})}catch(e){rejected=e instanceof TypeError}
+        if(!rejected || converted)throw 7;
+    "#,
+    );
+    assert_eq!(
+        p.control(by_id(p.document(), "new")),
+        Some(Control::Text("live"))
+    );
+    assert_eq!(p.listener_errors(), 0);
+}
+
+#[test]
+fn private_or_detached_fields_receive_no_host_payload() {
+    let mut h = Clock::default();
+    let mut s=load(r#"
+        <input id=p type=PaSSword value="page">
+        <input id=f type=file>
+        <input id=t autocomplete="one-time-code">
+        <input id=u autocomplete=username>
+        <input id=n type=hidden>
+        <textarea id=a></textarea><select id=s><option id=o></option></select>
+        <svg id=g></svg>
+        <section><input id=gone></section>
+        <script>
+            document.querySelector("section").replaceChildren();
+            for(const field of document.querySelectorAll("input")){
+                field.value="ignored";
+                if(field.value!=="")throw 1;
+            }
+            for(const type of ["input","change","keydown","keyup"])document.addEventListener(type,()=>{throw 2});
+        </script>
+    "#,&mut h).unwrap().unwrap();
+    let doc = s.snapshot(&Budget::new(4 << 20).unwrap()).unwrap();
+    for field in ["p", "f", "t", "u", "n", "a", "s", "o", "g", "gone"] {
+        let id = by_id(&doc, field);
+        assert!(!s.keyboard(&mut h, id, public_key(KeyKind::Down)).unwrap());
+        assert!(!s
+            .input(&mut h, id, Control::Text("ignored"), Some("ignored"))
+            .unwrap());
+        assert!(!s.change(&mut h, id).unwrap());
+        assert_eq!(
+            s.control(id),
+            if field == "gone" {
+                Some(Control::Text(""))
+            } else {
+                None
+            }
+        );
+    }
+    assert_eq!(s.errors(), 0);
+    assert!(!s.dirty());
+    h.stop = true;
+    assert_eq!(
+        s.input(&mut h, by_id(&doc, "gone"), Control::Text("ignored"), None),
+        Err(Termination::Cancelled)
+    );
+    assert_eq!(s.control(by_id(&doc, "gone")), None);
+}
+
+#[test]
+fn public_edits_respect_payload_limits_and_reused_slots() {
+    let mut h = Clock::default();
+    let mut s = load(
+        r#"
+        <input id=a autocomplete=off><input type=checkbox id=b autocomplete=on><p id=p>old</p>
+        <script>
+            const p=document.getElementById("p"),a=document.getElementById("a");
+            p.addEventListener("click",()=>{
+                p.textContent="";
+                const n=document.createElement("input");
+                n.id="new";p.appendChild(n);
+            });
+            document.addEventListener("keydown",e=>e.preventDefault());
+            document.addEventListener("input",e=>{
+                if(e.data!==null || e.target!==a)throw 1;
+                a.value+="!";
+            });
+        </script>"#,
+        &mut h,
+    )
+    .unwrap()
+    .unwrap();
+    let memory = Budget::new(4 << 20).unwrap();
+    let doc = s.snapshot(&memory).unwrap();
+    let p = by_id(&doc, "p");
+    let old = doc.node(p).unwrap().first_child().unwrap();
+    let a = by_id(&doc, "a");
+    let b = by_id(&doc, "b");
+    let key = public_key(KeyKind::Down);
+    assert!(s.keyboard(&mut h, doc.root(), key).unwrap());
+    assert!(s.keyboard(&mut h, p, key).unwrap());
+    assert!(!s.keyboard(&mut h, old, key).unwrap());
+    let mut long = td_alloc::BudgetString::new(&memory).unwrap();
+    for _ in 0..342 {
+        long.try_push('界').unwrap();
+    }
+    let long = long.as_str();
+    for event in [
+        KeyEvent { key: long, ..key },
+        KeyEvent { code: long, ..key },
+    ] {
+        assert!(!s.keyboard(&mut h, p, event).unwrap());
+    }
+    assert_eq!(s.control(b), Some(Control::Checkbox(false)));
+    assert!(!s.input(&mut h, a, Control::Checkbox(true), None).unwrap());
+    assert!(!s.input(&mut h, b, Control::Text("x"), None).unwrap());
+    let mut text = td_alloc::BudgetString::new(&memory).unwrap();
+    while text.len() <= td_html::html5::MAX_ATTRIBUTE_BYTES {
+        text.try_push_str(long).unwrap();
+    }
+    let text = text.as_str();
+    assert!(!s.input(&mut h, a, Control::Text(text), None).unwrap());
+    assert!(!s.input(&mut h, a, Control::Text("x"), Some(text)).unwrap());
+    assert!(!s.dirty());
+    assert!(!s.input(&mut h, a, Control::Text("x"), None).unwrap());
+    assert_eq!(s.control(a), Some(Control::Text("x!")));
+    s.click(&mut h, p).unwrap();
+    let new = by_id(&s.snapshot(&memory).unwrap(), "new");
+    assert_eq!(old.index(), new.index());
+    assert_ne!(old.generation(), new.generation());
+    assert_eq!(s.control(old), None);
+    assert!(!s.keyboard(&mut h, old, key).unwrap());
+    assert!(!s.input(&mut h, old, Control::Text("x"), None).unwrap());
+    assert_eq!(s.control(new), Some(Control::Text("")));
+    assert_eq!(s.errors(), 0);
+}
+
+#[test]
+fn oversized_script_input_uses_the_encoded_byte_length() {
+    let mut p = page("<input id=a value=unchanged>", false);
+    run(
+        &mut p,
+        r#"
+        const a=document.getElementById("a");
+        for(const text of ["x".repeat(1048577),"界".repeat(349526)]) {
+            let rejected=false;
+            try { a.value=text }catch(e){rejected=e instanceof RangeError}
+            if(!rejected || a.value!=="unchanged")throw 1;
+        }
+    "#,
+    );
+    assert!(!p.dirty());
+}

@@ -15,11 +15,16 @@
         if (!s || (kind && s.kind !== kind)) throw new BadReceiver("Illegal invocation");
         return s;
     }
-    function register(object, id, kind) {
-        apply(weakSet, states, [object, {id, kind, head:null, tail:null, tokens:null}]);
+    function register(object, id, kind, input=false) {
+        apply(weakSet, states, [object, {id, kind, input, head:null, tail:null, tokens:null}]);
     }
     function receiver(object) {
         return state(object, Element).id;
+    }
+    function inputId(object) {
+        const s=state(object, Element);
+        if(!s.input) throw new BadReceiver("Expected an input");
+        return s.id;
     }
     function wrap(id) {
         if (id === null) return null;
@@ -27,8 +32,9 @@
             const type=native("kind",id);
             const kind=type===1 ? Element : type===3 ? Text : type===8 ? Comment
                 : type===10 ? DocumentType : DocumentFragment;
-            const node = create(kind.prototype);
-            register(node, id, kind);
+            const input=kind===Element && native("isInput",id);
+            const node = create(input ? HTMLInputElement.prototype : kind.prototype);
+            register(node, id, kind, input);
             wrappers[id] = node;
         }
         return wrappers[id];
@@ -376,6 +382,12 @@
             return s.tokens;
         }
     }
+    class HTMLInputElement extends Element {
+        get value() {return native("value",inputId(this));}
+        set value(value) {native("setValue",inputId(this),value===null?"":string(value));}
+        get checked() {return native("checked",inputId(this));}
+        set checked(value) {native("setChecked",inputId(this),value?1:0);}
+    }
     class Document extends ParentNode {
         constructor() {throw new BadReceiver("Illegal constructor");}
         createElement(name) {
@@ -402,7 +414,7 @@
     window.addEventListener=(type,callback,options)=>listen(window,type,callback,options,true);
     window.removeEventListener=(type,callback,options)=>listen(window,type,callback,options,false);
 
-    return (type,id)=>{
+    return (type,id,payload,code,flags)=>{
         if(type==="timer") return fireTimer();
         const path=create(null);
         let length=0, current=null, phase=0, cancelled=false, stop=false, immediate=false, passive=false;
@@ -411,18 +423,37 @@
             id=native("parent",id);
         }
         path[length++]=window;
+        const keyboard=type==="keydown" || type==="keyup";
+        const cancelable=keyboard || type==="click";
         const event={
             get target(){return path[0]},
             get currentTarget(){return current},
             get eventPhase(){return phase},
             get type(){return type},
             get bubbles(){return true},
-            get cancelable(){return type==="click"},
+            get cancelable(){return cancelable},
             get defaultPrevented(){return cancelled},
-            preventDefault(){if(!passive && type==="click") cancelled=true},
+            preventDefault(){if(!passive && cancelable) cancelled=true},
             stopPropagation(){stop=true},
             stopImmediatePropagation(){immediate=stop=true}
         };
+        function property(name,value) {
+            const descriptor=create(null);
+            descriptor.value=value;
+            descriptor.enumerable=true;
+            descriptor.configurable=true;
+            define(event,name,descriptor);
+        }
+        if(keyboard) {
+            property("key",payload);
+            property("code",code);
+            property("shiftKey",!!(flags&1));
+            property("ctrlKey",!!(flags&2));
+            property("altKey",!!(flags&4));
+            property("metaKey",!!(flags&8));
+            property("repeat",!!(flags&16));
+        }
+        if(type==="input") property("data",typeof payload==="string"?payload:null);
         function invoke(index,capture) {
             current=path[index];
             phase=index===0?2:capture?1:3;

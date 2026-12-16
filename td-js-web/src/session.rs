@@ -3,7 +3,7 @@
 use super::{
     dom,
     script::{classify, trim, Kind},
-    Page, Task,
+    Control, KeyEvent, Page, Task,
 };
 use td_alloc::{Budget, BudgetString, BudgetVec};
 use td_html::{
@@ -183,6 +183,84 @@ impl Session {
     /// Returns whether the dispatch cancelled the default action.
     pub fn click(&mut self, host: &mut dyn Host, target: NodeId) -> Result<bool, Termination> {
         let out = self.page.click(host, target, SLICE)?;
+        self.dispatched(host, out)
+    }
+
+    /// Current public edit state. HTML snapshots preserve default attributes.
+    pub fn control(&self, target: NodeId) -> Option<Control<'_>> {
+        self.page.control(target)
+    }
+
+    fn attached(&mut self, host: &mut dyn Host, target: NodeId) -> Result<bool, Termination> {
+        if let Some(t) = self.page.stopped {
+            return Err(t);
+        }
+        dom::check(host).map_err(|t| self.stop(t))?;
+        Ok(self.page.dom.event_target(target) == target)
+    }
+
+    /// Dispatch an admitted public page key. True cancels the default action.
+    pub fn keyboard(
+        &mut self,
+        host: &mut dyn Host,
+        target: NodeId,
+        key: KeyEvent<'_>,
+    ) -> Result<bool, Termination> {
+        if !self.attached(host, target)?
+            || key.key.len() > 1024
+            || key.code.len() > 1024
+            || !self
+                .page
+                .dom
+                .controls
+                .accepts_key(self.page.document(), target)
+        {
+            return Ok(false);
+        }
+        let out = self.page.step(host, Task::Key(target, key), SLICE)?;
+        self.dispatched(host, out)
+    }
+
+    /// Apply the full post-edit public value before firing input. The caller
+    /// supplies inserted data separately and never forwards private edits.
+    pub fn input(
+        &mut self,
+        host: &mut dyn Host,
+        target: NodeId,
+        value: Control<'_>,
+        data: Option<&str>,
+    ) -> Result<bool, Termination> {
+        if !self.attached(host, target)? {
+            return Ok(false);
+        }
+        let data = match value {
+            Control::Text(_) => data,
+            Control::Checkbox(_) => None,
+        };
+        if data.is_some_and(|s| s.len() > td_html::html5::MAX_ATTRIBUTE_BYTES) {
+            return Ok(false);
+        }
+        let changed = self
+            .page
+            .dom
+            .controls
+            .write(target, value)
+            .map_err(|t| self.stop(t))?;
+        if !changed {
+            return Ok(false);
+        }
+        let out = self.page.step(host, Task::Input(target, data), SLICE)?;
+        self.dispatched(host, out)
+    }
+
+    /// Commit the current edit, after any input events for that control.
+    pub fn change(&mut self, host: &mut dyn Host, target: NodeId) -> Result<bool, Termination> {
+        if !self.attached(host, target)? || self.control(target).is_none() {
+            return Ok(false);
+        }
+        let out = self
+            .page
+            .step(host, Task::Dispatch("change", target), SLICE)?;
         self.dispatched(host, out)
     }
 

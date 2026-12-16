@@ -353,3 +353,17 @@ fn invalid_json_consumes_the_body_under_gc_stress() {
         .unwrap());
     assert_timer_text(&mut s, "done");
 }
+#[test]
+fn cancellation_between_fetch_and_edit_retires_ticket() {
+    let mut h = Clock::default();
+    let mut s = session("<input id=x><script>fetch('/ticket')</script>");
+    let req = s.take_fetch().unwrap();
+    assert!(!req.ticket.cancelled());
+    let id = by_id(&s.snapshot(&Budget::new(2 << 20).unwrap()).unwrap(), "x");
+    h.stop = true;
+    assert_eq!(
+        s.input(&mut h, id, Control::Text("x"), Some("x")),
+        Err(Termination::Cancelled)
+    );
+    assert!(req.ticket.cancelled());
+}

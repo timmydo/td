@@ -1,6 +1,8 @@
 //! Numeric slots resolve through a checked table. Only the tree creates
 //! node identities, and a published identity survives detachment.
+pub(super) mod controls;
 mod nodes;
+use controls::{Controls, Field};
 use td_alloc::{BudgetString, BudgetVec};
 use td_css::selectors::{Element, MatchBudget, SelectorList};
 use td_dom::HtmlTree;
@@ -15,6 +17,7 @@ pub(super) struct Dom {
     pub tree: MutableDocument,
     ids: BudgetVec<Option<NodeId>>,
     scratch: BudgetString,
+    pub controls: Controls,
     pub errors: u32,
     timer_origin: Option<u64>,
     pub next_timer: Option<u64>,
@@ -91,7 +94,11 @@ fn css_error(error: td_css::Error) -> BindingError {
 impl Dom {
     pub fn new(doc: Document, limits: ParseLimits) -> Result<Self, Termination> {
         let mut ids = BudgetVec::filled(doc.budget(), doc.len(), None)?;
+        let mut controls = Controls::new(doc.budget())?;
         for (id, node) in doc.nodes() {
+            if let Some(e) = node.element() {
+                controls.register(id, e)?;
+            }
             if id == doc.root() || node.element().is_some() {
                 *ids.get_mut(id.index()).ok_or(Fault::Corrupt)? = Some(id);
             }
@@ -100,6 +107,7 @@ impl Dom {
         let tree = MutableDocument::new(doc, limits).map_err(refusal)?;
         Ok(Self {
             tree,
+            controls,
             ids,
             scratch,
             errors: 0,
@@ -223,7 +231,7 @@ impl Dom {
         // Slot initialization, template check, traversal and root search.
         call.charge((4 * slots + slots.min(td_html::html5::MAX_DEPTH)) as u32);
         let mut stopped = None;
-        let tree = HtmlTree::for_query(&self.tree, id, &mut || {
+        let tree = HtmlTree::for_query_with_state(&self.tree, id, &self.controls, &mut || {
             stopped = check(host).err();
             stopped.is_some()
         })
@@ -429,6 +437,23 @@ impl Host for Environment<'_> {
         if let Some(query) = query {
             let id = dom.resolve(call.number(1)?)?;
             return dom.select(self.host, call, query, id);
+        }
+        let field = if is(b"isInput") {
+            Some(Field::IsInput)
+        } else if is(b"value") {
+            Some(Field::Value)
+        } else if is(b"setValue") {
+            Some(Field::SetValue)
+        } else if is(b"checked") {
+            Some(Field::Checked)
+        } else if is(b"setChecked") {
+            Some(Field::SetChecked)
+        } else {
+            None
+        };
+        if let Some(field) = field {
+            let id = dom.resolve(call.number(1)?)?;
+            return dom.field(self.host, call, id, field);
         }
         let action = nodes::Action::parse(op)?;
         dom.node_call(self.host, call, action)

@@ -112,6 +112,15 @@ impl<'d> HtmlTree<'d> {
         receiver: NodeId,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<Self, Error> {
+        Self::for_query_with_state(live, receiver, &NO_STATE, cancelled)
+    }
+    /// As for_query with interaction state stable throughout the borrow.
+    pub fn for_query_with_state(
+        live: &'d MutableDocument,
+        receiver: NodeId,
+        state: &'d dyn StateProvider,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<Self, Error> {
         let document = live.document();
         let scope = (receiver != document.root()).then_some(receiver);
         if scope.is_some() && document.node(receiver).and_then(|n| n.element()).is_none() {
@@ -123,14 +132,7 @@ impl<'d> HtmlTree<'d> {
             left = left.checked_sub(1).ok_or(Error::InvalidTree)?;
             root = parent;
         }
-        Self::index(
-            document,
-            &NO_STATE,
-            document.budget(),
-            root,
-            scope,
-            cancelled,
-        )
+        Self::index(document, state, document.budget(), root, scope, cancelled)
     }
     fn index(
         document: &'d Document,

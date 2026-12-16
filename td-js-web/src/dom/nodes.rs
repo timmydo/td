@@ -230,7 +230,17 @@ impl Dom {
                 } else {
                     self.tree.create_text(self.scratch.as_str(), fuel)
                 };
-                return self.expose(fresh.map_err(edit)?);
+                let fresh = fresh.map_err(edit)?;
+                if let Some(e) = self
+                    .tree
+                    .node(fresh)
+                    .and_then(Node::element)
+                    .filter(|e| e.name.as_str() == "input")
+                {
+                    call.charge(self.controls.len() as u32);
+                    self.controls.register(fresh, e)?;
+                }
+                return self.expose(fresh);
             }
             Write(name) => self
                 .tree
