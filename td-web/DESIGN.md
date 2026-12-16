@@ -24,7 +24,7 @@ td-web shows documents: HTML, plain text and images reached by
 same-origin HTTPS sources, including static and dynamic imports
 and parser-inserted async scripts and dedicated worker sources,
 in this window (§10, "Page scripts"). It also
-grants in-memory Web Storage, IndexedDB, a same-origin HTTPS
+grants Web Storage, IndexedDB, a same-origin HTTPS
 subset of Fetch and same-origin secure WebSockets.
 The application entry never passes it. Page scripts and workers run
 in separate site processes through td-js, td's own interpreter
@@ -146,8 +146,8 @@ sockets=wayland;fetch
 org.td.web.*=own
 
 [Resources]
-memory-high=1442840576
-memory-max=1610612736
+memory-high=1451229184
+memory-max=1619001344
 pids-max=48
 cpu-max=100000 100000
 ```
@@ -205,8 +205,7 @@ pinned faces and the blank page holds 23 MB resident at 1920x1200, 34
 MB at 2880x1800 and 47 MB at 3840x2160, the largest output td
 supports, beside its window's shared-memory buffers, 9, 20 or 32 MB
 each, of which td-ui keeps up to three: 50, 95 or 144 MB in all, §10's
-window term. `memory-high` is 1,376 MiB and `memory-max` 1,536
-MiB. A test (`the_page_budgets_fit_the_jail`) holds §10's sum
+window term. `memory-high` is 1,384 MiB and `memory-max` 1,544 MiB. A test (`the_page_budgets_fit_the_jail`) holds §10's sum
 at least 20 MB under `memory-high`. Measured in-process over the
 pinned faces (`app::tests::measure_window`, one frame buffer and no
 fetch client, §10's "Increments"), the costliest page td-layout
@@ -839,16 +838,17 @@ the jail is the account's own (§3). `profile.rs` holds it:
   td-web that finds the profile held, or has no absolute data
   directory, runs on keeping nothing between runs, and its status row
   says so once at startup (`nothing is kept between runs: ...`).
-- **Versioned.** A `meta` table holds `version`, `2`. A new store is
-  stamped with it. Version 1 is upgraded at startup under "Cookies",
+- **Versioned.** A `meta` table holds `version`, `3`. A new store is
+  stamped with it. Version 2 retains its rows and gains the `indexed`
+  table on first use. Version 1 is upgraded at startup under "Cookies",
   "Kept between runs". A store of any other version, or one holding
   tables but no version, is not used and is left as it is (td-kv
   opening it cuts a torn tail, as it does any): a later format migrates
   its own predecessor, and an earlier td-web never writes over a later
   one's entries.
-- **Bounded.** At most `BUDGET` (1.5 MiB) of entries, as td-kv counts
+- **Bounded.** At most `BUDGET` (2.5 MiB) of entries, as td-kv counts
   one (its table's name, key and value and 13 bytes of framing), and
-  `MAX_ROWS` (4096) entries; a file past `MAX_FILE` (6 MiB) is not
+  `MAX_ROWS` (4096) entries; a file past `MAX_FILE` (10 MiB) is not
   read, one of exactly that size is. td-kv rewrites its log once it is
   past twice its live entries, so a file td-web writes stays under
   three times `BUDGET` and one commit. A profile past any of these is
@@ -905,10 +905,12 @@ Each table beside `meta` has its share of the bounds, the shares and
 `meta`'s two entries within `BUDGET` and `MAX_ROWS` (a test holds the sum),
 so a profile td-web wrote always opens again: `cookies`, 1,000 rows and
 768 KiB ("Cookies", "Kept between runs"), `history`, 1,000 rows and
-512 KiB ("History"), and `bookmarks`, 1,000 rows and 252 KiB
+512 KiB ("History"), `indexed`, 128 rows and 1 MiB ("Storage"),
+and `bookmarks`, 1,000 rows and 252 KiB
 ("Bookmarks"). A write to a table is one
 td-kv commit, fitted to its share before it is made, its oldest rows
-let go first, but for the bookmarks, which let nothing go.
+let go first for cookies and history. Bookmarks and databases refuse
+a write that would require eviction.
 
 **Cookies.** td-web keeps a cookie jar, `cookies.rs`, as RFC 6265bis
 specifies one, with the four decisions the user took:
@@ -1121,15 +1123,25 @@ started a redirect determines it. `localStorage` lasts the run and
 is shared across the window's tabs by origin. `sessionStorage` is per
 tab and origin, retained on reload, navigation and parking even when
 the page gives way. Closing a tab revokes its grants. Opening a closed
-tab again starts with empty session storage. IndexedDB follows
-localStorage's lifetime and origin, using the existing render
-tasks and cleared with the same backend. Nothing reaches the profile.
+tab again starts with empty session storage. IndexedDB shares that origin. In ordinary browsing it
+persists between runs when the cookie jar has a profile. The
+`indexed` table holds at most 128 origin rows in 1 MiB including
+framing. The key is the exact serialized origin. A full table
+refuses the write without evicting another origin. The renderer
+commits the replacement before exposing success. Private browsing
+and runs without a profile keep databases in memory.
 
 Changing mode closes every tab for storage too. Entering private mode
 sets aside the ordinary backend and starts a fresh one. Leaving drops
 the private one and restores the ordinary local data.
 `Ctrl+Shift+Delete` forgets every origin's storage with the cookies,
-including the ordinary backend set aside while private.
+including the ordinary backend set aside while private. The
+profile writer clears the database table in the cookie transaction.
+Both backends refuse new tasks during this operation. An old task
+taking the writer checks for clearing under the same lock. Even
+if the commit fails, disable database persistence for the rest of
+this run so later grants cannot restore the forgotten rows. The next
+cookie reconciliation retries the deletion and requests a rewrite.
 
 Each backend is created on demand under a 16 MiB child of `PAGES`
 (§10, "Memory"), including its table capacity and the window's tab
@@ -2808,7 +2820,7 @@ relayout does not fit beside it and lets the old layout go first.
   private jar of the window is made from one pair of those terms, so a
   private jar a fetch still holds after the window left private shares
   them with the next, never a third;
-- the profile's td-kv tables, 10.5 MB (§6, "The profile"): twice its
+- the profile's td-kv tables, 16.8 MB (§6, "The profile"): twice its
   `BUDGET` of entries with each of its `MAX_ROWS` entries' key and
   value allocations and map slot reckoned at 128 bytes, since a commit
   copies the tables a reader still holds, and the one record replaying
@@ -2826,8 +2838,8 @@ relayout does not fit beside it and lets the old layout go first.
   GitHub's sheets.
 
 With the root's `PAGES` (not td-ui's `prose::PAGES`) that is 145 +
-13.5 + 67.1 + 33.6 + 0.66 + 4.4 + 10.5 + 6.8 + 67.1 + 335.5 ≈ 684.2 MB,
-over 20 MB below 672 MiB. The jail also allows four site processes
+13.5 + 67.1 + 33.6 + 0.66 + 4.4 + 16.8 + 6.8 + 67.1 + 335.5 ≈ 690.5 MB,
+over 20 MB below 680 MiB. The jail also allows four site processes
 of 160 MiB each and 64 MiB for the renderer's transport. Each child gets a 128 MiB
 allocation root, leaving 32 MiB for executable pages, two thread
 stacks and allocator overhead. The channel term covers simultaneous
@@ -2841,7 +2853,7 @@ before script heaps and binding transfers approach their limits.
 These are planning terms under the aggregate jail limit. A child's
 512 MiB address-space limit also counts virtual mappings and does
 not guarantee a 160 MiB resident bound. The jail throttles at
-1,376 MiB and ends the workload at 1,536 MiB. A test,
+1,384 MiB and ends the workload at 1,544 MiB. A test,
 `the_page_budgets_fit_the_jail`, holds that sum at least 20 MB under
 `memory-high`, with the term ceilings summing to `PAGES` and the root's
 limit at `PAGES` and its control blocks, its terms taken from the

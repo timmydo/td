@@ -4,6 +4,10 @@ use td_alloc::{Budget, BudgetShared, BudgetString, BudgetVec};
 use td_html::document::{Document, NodeId};
 use td_js::{Binding, BindingError, EngineOptions, Fault, Host, Reply, StrView, Termination};
 
+mod durable;
+use durable::Commit;
+pub use durable::Databases;
+
 const MAX_UNITS: usize = (5 << 20) / 2;
 
 pub struct Storage {
@@ -43,6 +47,7 @@ pub struct StoredSession {
 }
 
 struct Access<'a> {
+    origin: &'a str,
     host: &'a mut dyn PageHost,
     local: &'a mut Area,
     databases: &'a mut Area,
@@ -157,12 +162,13 @@ impl Storage {
         let i = index.unwrap_or(self.origins.len());
         if new_origin {
             let b = self.origins.budget();
+            let (databases, generation) = durable::restore(b, origin, host)?;
             self.origins.try_push(Origin {
                 name: BudgetString::copy(b, origin)?,
-                units: 0,
+                units: databases.units,
                 local: Area::new(b)?,
-                databases: Area::new(b)?,
-                generation: 0,
+                databases,
+                generation,
                 tabs: BudgetVec::new(b)?,
             })?;
         }
@@ -238,6 +244,7 @@ impl Storage {
                 check(host)?;
                 if BudgetShared::ptr_eq(&t.grant, grant) {
                     return Ok(Access {
+                        origin: &o.name,
                         host,
                         local: &mut o.local,
                         databases: &mut o.databases,
@@ -280,6 +287,7 @@ impl Origin {
         let t = self.tabs.get_mut(index).ok_or(Fault::Corrupt)?;
         let grant = t.grant.try_clone()?;
         let mut access = Access {
+            origin: &self.name,
             host,
             local: &mut self.local,
             databases: &mut self.databases,
@@ -578,6 +586,7 @@ impl Host for Access<'_> {
         if call.text(0)?.same(StrView::Latin1(b"cookie")) {
             return self.host.binding(call);
         }
+        let mut commit = None;
         let area = match call.number(1)? {
             0.0 => &mut *self.local,
             1.0 => &mut *self.session,
@@ -591,11 +600,15 @@ impl Host for Access<'_> {
                     *self.generation += 1;
                     return Ok(Reply::Number(*self.generation as f64));
                 }
+                commit = Some(Commit {
+                    origin: self.origin,
+                    generation: *self.generation,
+                });
                 &mut *self.databases
             }
             _ => return Err(BindingError::Type("Unknown storage area")),
         };
-        area.call(self.host, self.units, call)
+        area.call(self.host, self.units, call, commit)
     }
 }
 
@@ -655,11 +668,12 @@ impl Area {
 
     fn set(
         &mut self,
-        host: &mut dyn Host,
+        host: &mut dyn PageHost,
         total: &mut usize,
         key: StrView<'_>,
         value: StrView<'_>,
         index: Option<usize>,
+        commit: Option<Commit<'_>>,
     ) -> Result<bool, Termination> {
         let old = index
             .and_then(|i| self.entries.get(i))
@@ -670,11 +684,37 @@ impl Area {
         }
         let b = self.entries.budget();
         let value = copy(host, b, value)?;
-        if let Some(i) = index {
-            self.entries.get_mut(i).ok_or(Fault::Corrupt)?.value = value;
+        let new_key = if index.is_none() {
+            let name = copy(host, b, key)?;
+            td_alloc::BudgetVec::try_reserve(&mut self.entries, 1)?;
+            Some(name)
         } else {
-            let key = copy(host, b, key)?;
-            self.entries.try_push(Entry { key, value })?;
+            None
+        };
+        if let Some(commit) = commit {
+            let name = match &new_key {
+                Some(k) => k,
+                None => {
+                    &self
+                        .entries
+                        .get(index.ok_or(Fault::Corrupt)?)
+                        .ok_or(Fault::Corrupt)?
+                        .key
+                }
+            };
+            if !commit.save(host, self, index, Some((name, &value)))? {
+                return Ok(false);
+            }
+        }
+        if let Some(key) = new_key {
+            self.entries
+                .push_within_capacity(Entry { key, value })
+                .map_err(|_| Fault::Corrupt)?;
+        } else {
+            self.entries
+                .get_mut(index.ok_or(Fault::Corrupt)?)
+                .ok_or(Fault::Corrupt)?
+                .value = value;
         }
         self.units = self.units - old + new;
         *total = *total - old + new;
@@ -683,9 +723,10 @@ impl Area {
 
     fn call(
         &mut self,
-        host: &mut dyn Host,
+        host: &mut dyn PageHost,
         total: &mut usize,
         call: &mut Binding<'_>,
+        commit: Option<Commit<'_>>,
     ) -> Result<Reply<'_>, BindingError> {
         let op = call.text(2)?;
         let is = |name: &[u8]| op.same(StrView::Latin1(name));
@@ -703,6 +744,9 @@ impl Area {
                 .map_or(Reply::Null, |e| Reply::Utf16(&e.key)));
         }
         if is(b"clear") {
+            if commit.is_some() {
+                return Err(BindingError::Type("Unsupported database operation"));
+            }
             call.charge(self.entries.len() as u32);
             self.clear(total);
             return Ok(Reply::Undefined);
@@ -711,7 +755,7 @@ impl Area {
         if is(b"set") {
             let (key, value) = call.texts(3, 4)?;
             let index = self.find(host, key, &mut work)?;
-            let result = self.set(host, total, key, value, index);
+            let result = self.set(host, total, key, value, index, commit);
             call.charge(work);
             return match result {
                 Ok(ok) => Ok(Reply::Bool(ok)),
@@ -727,6 +771,13 @@ impl Area {
         call.charge(work);
         if remove {
             if let Some(i) = index {
+                if let Some(commit) = commit {
+                    match commit.save(host, self, Some(i), None) {
+                        Ok(true) => {}
+                        Ok(false) | Err(Termination::OutOfMemory) => return Ok(Reply::Bool(false)),
+                        Err(t) => return Err(t.into()),
+                    }
+                }
                 call.charge((self.entries.len() - i) as u32);
                 let e = self
                     .entries
@@ -741,7 +792,11 @@ impl Area {
                     compact(&mut self.entries);
                 }
             }
-            return Ok(Reply::Undefined);
+            return Ok(if commit.is_some() {
+                Reply::Bool(true)
+            } else {
+                Reply::Undefined
+            });
         }
         Ok(index
             .and_then(|i| self.entries.get(i))

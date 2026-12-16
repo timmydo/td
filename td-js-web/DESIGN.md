@@ -701,9 +701,9 @@ and script allocation failure still terminate execution.
 
 ## IndexedDB
 
-The same grant gives the page an in-memory `indexedDB` factory.
+The same grant gives the page an `indexedDB` factory.
 A third area holds a database snapshot per name. It follows the
-local area's origin and lifetime rules and shares its quota.
+local area's origin rules and shares its quota.
 Calls on localStorage or sessionStorage cannot see or clear it.
 The host's clear operation forgets all three areas. Each upgrade
 or creation takes a fresh generation number from that origin.
@@ -740,7 +740,22 @@ snapshot, including encoded values, must fit both the codec limits
 and 262,144 UTF-16 units of serialized text. Script memory bounds
 temporary copies. Indexes, cursors, ranges, compound keys, blocking
 other connections on upgrade, error bubbling, a separate task for
-each request and persistent storage are outside this subset.
+each request are outside this subset.
+
+The host can grant a `Databases` store uniformly for the backend.
+Without it, database data lasts as long as local storage. The
+browser supplies the origin. Restore an image on first admission
+of the origin. A malformed envelope refuses admission. Before a
+mutation, reserve storage for the change and serialize its proposed
+result. Only a successful atomic host write publishes that change.
+Removing the final database removes the image. Outstanding grants
+keep the generation counter even then.
+
+An image contains ASCII IDB1, the origin's u64 generation counter
+below 2^53 and one to 256 pairs of database name and opaque graph.
+Names are unique. Each field is a u32 count of UTF-16 units followed
+by those units. All integers are little endian. The entire image
+is at most 1 MiB. Host quotas can be smaller.
 
 ## Cloning data
 

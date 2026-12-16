@@ -51,9 +51,9 @@ pub fn recipe() -> Recipe {
         return invalid_recipe("launcher");
     };
     // The fetch socket, its one way to the network (no `shared=network`),
-    // and the Wayland socket it draws in. No filesystem grant: it keeps
-    // nothing between runs. No terminal. One bus name, under `org.td.web.*`,
-    // where the portal finds td-web to hand it a link. Keep 672 MiB
+    // and the Wayland socket it draws in. Only the account's own home holds
+    // profile data. No terminal. One bus name, under `org.td.web.*`,
+    // where the portal finds td-web to hand it a link. Keep 680 MiB
     // for the existing window, page and resource terms. Allow four
     // 160 MiB site processes and one 64 MiB transport allowance.
     // td-web/DESIGN.md §10 and the_page_budgets_fit_the_jail own the
@@ -62,8 +62,8 @@ pub fn recipe() -> Recipe {
         .with_socket(PermissionSocket::Wayland)
         .and_then(|permissions| permissions.with_socket(PermissionSocket::Fetch))
         .and_then(|permissions| permissions.with_session_bus(LINKS_NAMES, BusAccess::Own))
-        .and_then(|permissions| permissions.with_memory_high(1376 * 1024 * 1024))
-        .and_then(|permissions| permissions.with_memory_max(1536 * 1024 * 1024))
+        .and_then(|permissions| permissions.with_memory_high(1384 * 1024 * 1024))
+        .and_then(|permissions| permissions.with_memory_max(1544 * 1024 * 1024))
         .and_then(|permissions| permissions.with_pids_max(48))
         .and_then(|permissions| permissions.with_cpu_max(100_000, 100_000))
     else {
@@ -180,7 +180,7 @@ mod tests {
         assert_eq!(permissions.session_bus().count(), 1);
         assert_eq!(
             permissions.to_keyfile(),
-            "format=2\n\n[Context]\nsockets=wayland;fetch\n\n[Session Bus Policy]\norg.td.web.*=own\n\n[Resources]\nmemory-high=1442840576\nmemory-max=1610612736\npids-max=48\ncpu-max=100000 100000\n"
+            "format=2\n\n[Context]\nsockets=wayland;fetch\n\n[Session Bus Policy]\norg.td.web.*=own\n\n[Resources]\nmemory-high=1451229184\nmemory-max=1619001344\npids-max=48\ncpu-max=100000 100000\n"
         );
         let steps = recipe.steps.as_ref().expect("steps");
         for (file, dest) in [

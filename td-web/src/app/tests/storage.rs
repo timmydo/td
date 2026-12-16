@@ -183,12 +183,16 @@ fn database_grants_follow_the_document_and_forget_both_scopes() {
         t.oncomplete=()=>document.getElementById('x').textContent=n;
     };
     </script>"#;
-    let mut app = app_over(Arc::new(
+    let dir = td_fs::TempDir::new("td-web-indexed").unwrap();
+    const DELETE: &str = "https://example.org/delete";
+    let pages = Arc::new(
         site()
             .page(FIRST, "text/html", counter)
             .page(SECOND, "text/html", counter)
+            .page(DELETE,"text/html",r#"<p id=x>wait</p><script>indexedDB.deleteDatabase("counter").onsuccess=()=>document.getElementById("x").textContent="done"</script>"#)
             .redirect(REDIRECT, FIRST),
-    ));
+    );
+    let mut app = app_with_profile(pages.clone(), &dir);
     visit(&mut app, FIRST, "off");
     app.script = true;
     let check = |app: &mut App, url: &str, expected: &str| {
@@ -211,10 +215,35 @@ fn database_grants_follow_the_document_and_forget_both_scopes() {
     check(&mut app, FIRST, "1");
     check(&mut app, SECOND, "1");
     check(&mut app, REDIRECT, "2");
+    drop(app);
+    let mut app = app_with_profile(pages.clone(), &dir);
+    app.script = true;
+    check(&mut app, FIRST, "3");
+    let profile = app.profile.as_ref().unwrap();
+    let image = profile.writing();
+    assert_eq!(
+        image
+            .get(&profile::DATABASES, b"https://example.org")
+            .unwrap()
+            .get(4..12),
+        Some(1u64.to_le_bytes().as_slice())
+    );
+    drop(image);
+    check(&mut app, DELETE, "done");
+    drop(app);
+    let mut app = app_with_profile(pages.clone(), &dir);
+    app.script = true;
+    check(&mut app, FIRST, "1");
+    check(&mut app, SECOND, "2");
     key(&mut app, "C-S-p");
     check(&mut app, FIRST, "1");
     key(&mut app, "C-S-Delete");
     check(&mut app, FIRST, "1");
     key(&mut app, "C-S-p");
     check(&mut app, FIRST, "1");
+    drop(app);
+    let mut app = app_with_profile(pages, &dir);
+    app.script = true;
+    check(&mut app, FIRST, "2");
+    check(&mut app, SECOND, "1");
 }

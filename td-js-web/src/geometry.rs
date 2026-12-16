@@ -181,6 +181,11 @@ impl ResolvedStyle<'_> {
 }
 
 pub trait PageHost: Host {
+    /// The same persistence policy applies to every session of a Storage.
+    fn databases(&self) -> Option<&dyn crate::Databases> {
+        None
+    }
+
     /// Publish a start before page code runs. Suspension leaves the
     /// same task active. Finish includes exceptions and termination.
     fn task_phase(&mut self, _phase: crate::TaskPhase) {}

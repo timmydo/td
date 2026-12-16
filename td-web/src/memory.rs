@@ -26,7 +26,7 @@ mod tests {
         // The window at 3840x2160, §3's measured 144 MB rounded up, and the
         // jail's memory-high and pids-max are copied by hand and reviewed.
         const WINDOW: usize = 145_000_000;
-        const MEMORY_HIGH: usize = 1376 << 20;
+        const MEMORY_HIGH: usize = 1384 << 20;
         const SITE_COUNT: usize = crate::sites::SITES;
         const CHILD: usize = crate::sites::SITE_BYTES + (32 << 20);
         const CHANNEL: usize = crate::realms::TRANSPORT;
@@ -79,7 +79,7 @@ mod tests {
             // The filter lists' index and the text it reads ("Blocking").
             + crate::blocking::MEMORY
             + root.limit();
-        assert!(total + 20_000_000 <= 672 << 20, "{total}");
+        assert!(total + 20_000_000 <= 680 << 20, "{total}");
         let all = total + SITE_COUNT * CHILD + CHANNEL;
         assert!(all + 20_000_000 <= MEMORY_HIGH, "{all}");
         const PIDS_MAX: usize = 48;

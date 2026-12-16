@@ -731,6 +731,7 @@ pub struct Cookies {
     /// Whether the profile may hold rows, or bytes in its log, the jar
     /// does not: a write or a rewrite it refused, made good at the next.
     owed: AtomicBool,
+    databases_disabled: AtomicBool,
 }
 
 /// No cookie the profile refused; one refused, not yet said; said.
@@ -765,6 +766,7 @@ impl Cookies {
             profile: OnceLock::new(),
             unkept: AtomicU8::new(UNKEPT_NONE),
             owed: AtomicBool::new(false),
+            databases_disabled: AtomicBool::new(false),
         };
         let shared = BudgetShared::new(term, cookies)?;
         if term.limit().saturating_sub(term.used()) < MAX_TEXT {
@@ -797,6 +799,13 @@ impl Cookies {
         }
     }
 
+    pub(crate) fn database_profile(&self) -> Option<(&Profile, &AtomicBool)> {
+        if self.databases_disabled.load(SeqCst) {
+            return None;
+        }
+        self.profile.get().map(|p| (&**p, &self.databases_disabled))
+    }
+
     /// Forgets every cookie the jar keeps (`Ctrl+Shift+Delete`), and the
     /// profile's, its log rewritten so their bytes leave the file: how
     /// many there were, and what the profile did. A jar a fetch left by a
@@ -818,10 +827,13 @@ impl Cookies {
             Some(profile) => {
                 let mut writing = profile.writing();
                 writing.clear(&profile::COOKIES);
+                writing.clear(&profile::DATABASES);
                 writing.commit_and_rewrite()
             }
         };
         if profile == Forgetting::Refused {
+            // A later grant must not reload an origin the user cleared.
+            self.databases_disabled.store(true, SeqCst);
             // Made good at the next answer's write; a rewrite refused is
             // the profile's to make (`Writing::commit`).
             self.owed.store(true, SeqCst);
@@ -870,6 +882,9 @@ impl Cookies {
         };
         let mut writing = profile.writing();
         let owed = self.owed.swap(false, SeqCst);
+        if owed && self.databases_disabled.load(SeqCst) {
+            writing.clear(&profile::DATABASES);
+        }
         if owed || url.script {
             // A refused HTTP write or a batch of script edits. Reconcile
             // from the current jar, including any intervening clear.
@@ -2653,14 +2668,21 @@ mod tests {
         {
             let mut writing = profile.writing();
             writing.clear(&profile::COOKIES);
+            writing.put(&profile::DATABASES, b"origin", b"stale");
             let stale = b"\xff\xff\xff\xff\xff\xff\xff\xff\0\0\0\0\0\0\0\x05\x06v";
             writing.put(&profile::COOKIES, b"\0\x0bexample.org\0\x01/stale", stale);
             writing.commit().unwrap();
         }
         assert_eq!(rows(&profile), ["stale=v"]);
         cookies.owe();
+        cookies.databases_disabled.store(true, SeqCst);
         cookies.keep(&home, &lines(&["other=2"]));
         assert_eq!(rows(&profile), ["kept=1"]);
+        assert!(profile
+            .writing()
+            .get(&profile::DATABASES, b"origin")
+            .is_none());
+        assert!(cookies.database_profile().is_none());
     }
 
     /// An owed write is made good with the jar's persistent cookies past

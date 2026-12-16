@@ -6085,7 +6085,7 @@ impl App {
 
     /// Forget cookies and Web Storage in both modes (DESIGN.md §6).
     fn forget_cookies(&mut self, admission: td_alloc::Alloc) {
-        self.storage.clear(&self.renderer);
+        self.storage.forgetting(true);
         let mut forgot = self.cookies.forget();
         // In a private window, the window's own jar and its profile too.
         if let Some(own) = &self.cookies_aside {
@@ -6093,6 +6093,8 @@ impl App {
             forgot.cookies = forgot.cookies.saturating_add(also.cookies);
             forgot.profile = forgot.profile.and(also.profile);
         }
+        self.storage.clear(&self.renderer);
+        self.storage.forgetting(false);
         self.message = match forgot.cookies {
             _ if forgot.profile == Forgetting::Refused => Some(Cow::Borrowed(FORGOT_IN_MEMORY)),
             _ if forgot.profile == Forgetting::Owed => Some(Cow::Borrowed(FORGOT_NOT_REWRITTEN)),

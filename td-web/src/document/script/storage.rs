@@ -36,6 +36,7 @@ pub struct Grant {
 
 pub struct Backend {
     clear: AtomicBool,
+    forgetting: AtomicBool,
     data: Mutex<Data>,
 }
 
@@ -70,6 +71,7 @@ impl Window {
                     &b,
                     Backend {
                         clear: AtomicBool::new(false),
+                        forgetting: AtomicBool::new(false),
                         data: Mutex::new(Data {
                             storage,
                             tabs: std::array::from_fn(|_| None),
@@ -105,6 +107,12 @@ impl Window {
     pub fn sweep(&self, renderer: &Renderer) {
         if let Some(backend) = self.active.as_ref().and_then(|b| b.try_clone().ok()) {
             renderer.let_go(Dropped::Storage(backend));
+        }
+    }
+
+    pub fn forgetting(&self, active: bool) {
+        for backend in self.active.iter().chain(self.aside.iter()) {
+            backend.forgetting.store(active, Ordering::Release);
         }
     }
 
@@ -144,6 +152,9 @@ impl Window {
 impl Backend {
     fn lock(&self) -> Option<std::sync::MutexGuard<'_, Data>> {
         let mut data = self.data.lock().ok()?;
+        if self.forgetting.load(Ordering::Acquire) {
+            return None;
+        }
         for i in 0..MAX_TABS {
             let slot = data.tabs.get_mut(i)?;
             if slot.as_ref().is_some_and(|t| !t.load(Ordering::Acquire)) {
@@ -162,7 +173,73 @@ impl Backend {
     }
 }
 
+pub(super) struct Disk<'a> {
+    disabled: &'a AtomicBool,
+    profile: &'a crate::profile::Profile,
+    backend: &'a Backend,
+}
+impl Disk<'_> {
+    fn clearing(&self) -> bool {
+        self.backend.forgetting.load(Ordering::Acquire)
+            || self.backend.clear.load(Ordering::Acquire)
+    }
+}
+
+impl td_js_web::Databases for Disk<'_> {
+    fn read(
+        &self,
+        origin: &str,
+        out: &mut td_alloc::BudgetVec<u8>,
+    ) -> Result<(), td_js::Termination> {
+        let txn = self.profile.writing();
+        if self.clearing() {
+            return Err(td_js::Termination::Cancelled);
+        }
+        if self.disabled.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if let Some(image) = txn.get(&crate::profile::DATABASES, origin.as_bytes()) {
+            out.try_extend_from_slice(image)?;
+        }
+        Ok(())
+    }
+    fn write(&self, origin: &str, image: &[u8]) -> bool {
+        let mut txn = self.profile.writing();
+        // Hold the same writer as Forget before checking the flags.
+        if self.clearing() {
+            return false;
+        }
+        if self.disabled.load(Ordering::Acquire) {
+            return true;
+        }
+        let table = &crate::profile::DATABASES;
+        let key = origin.as_bytes();
+        if image.is_empty() {
+            txn.remove(table, key);
+        } else {
+            if txn.get(table, key) == Some(image) {
+                return true;
+            }
+            txn.put(table, key, image);
+            let (n, bytes) = txn.usage(table);
+            if n > table.rows || bytes > table.bytes {
+                return false;
+            }
+        }
+        txn.commit().is_ok()
+    }
+}
+
 impl Grant {
+    pub(super) fn disk(&self) -> Option<Disk<'_>> {
+        let (profile, disabled) = self.cookies.database_profile()?;
+        Some(Disk {
+            profile,
+            disabled,
+            backend: &self.backend,
+        })
+    }
+
     pub(crate) fn enable_history(&mut self, budget: &Budget, fragment: Option<&str>) {
         if let Some(name) = fragment {
             if name.len() > td_url::MAX_URL {
@@ -224,6 +301,58 @@ impl Grant {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn database_writes_are_atomic_and_clearing_beats_an_old_grant() {
+        use td_js_web::Databases;
+        let dir = td_fs::TempDir::new("td-web-database").unwrap();
+        let profile =
+            crate::profile::open_at(&dir.path().join("profile"), &dir.path().join("aside"))
+                .unwrap()
+                .profile;
+        let b = Budget::new(16 << 20).unwrap();
+        let backend = Backend {
+            clear: AtomicBool::new(false),
+            forgetting: AtomicBool::new(false),
+            data: Mutex::new(Data {
+                storage: Storage::new(&b).unwrap(),
+                tabs: std::array::from_fn(|_| None),
+            }),
+        };
+        let disabled = AtomicBool::new(false);
+        let disk = Disk {
+            disabled: &disabled,
+            profile: &profile,
+            backend: &backend,
+        };
+        let origin = "https://a.test";
+        let mut out = td_alloc::BudgetVec::new(&b).unwrap();
+        assert!(disk.write(origin, b"first"));
+        assert!(!disk.write(origin, &vec![0; 1 << 20]));
+        assert!(disk.write("https://b.test", b"other"));
+        disk.read(origin, &mut out).unwrap();
+        assert_eq!(out.as_slice(), b"first");
+        backend.forgetting.store(true, Ordering::Release);
+        disabled.store(true, Ordering::Release);
+        assert!(disk.read(origin, &mut out).is_err());
+        assert!(!disk.write(origin, b"late"));
+        backend.clear.store(true, Ordering::Release);
+        backend.forgetting.store(false, Ordering::Release);
+        assert!(!disk.write(origin, b"late"));
+        backend.sweep();
+        disabled.store(true, Ordering::Release);
+        out.clear();
+        disk.read(origin, &mut out).unwrap();
+        assert!(out.is_empty());
+        assert!(disk.write(origin, b"lost"));
+        disabled.store(false, Ordering::Release);
+        disk.read(origin, &mut out).unwrap();
+        assert_eq!(out.as_slice(), b"first");
+        assert!(disk.write(origin, b""));
+        out.clear();
+        disk.read(origin, &mut out).unwrap();
+        assert!(out.is_empty());
+    }
 
     #[test]
     fn full_backend_falls_back_to_the_original_document() {

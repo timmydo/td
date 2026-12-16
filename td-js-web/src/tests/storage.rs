@@ -604,3 +604,81 @@ fn cookie_grant_forwards_only_checked_reads_and_writes() {
 }
 
 mod indexed;
+
+#[test]
+fn damaged_database_images_never_publish_partial_origins() {
+    struct Source(Vec<u8>);
+    impl Databases for Source {
+        fn read(&self, _: &str, out: &mut td_alloc::BudgetVec<u8>) -> Result<(), Termination> {
+            Ok(out.try_extend_from_slice(&self.0)?)
+        }
+        fn write(&self, _: &str, _: &[u8]) -> bool {
+            false
+        }
+    }
+    impl Host for Source {
+        fn print(&mut self, _: StrView<'_>) {}
+        fn utc_offset_seconds(&self, _: i64) -> i32 {
+            0
+        }
+        fn now(&mut self) -> u64 {
+            0
+        }
+        fn wall_time_ms(&mut self) -> i64 {
+            0
+        }
+        fn deadline(&self) -> Option<u64> {
+            None
+        }
+        fn cancelled(&self) -> bool {
+            false
+        }
+        fn random_u64(&mut self) -> u64 {
+            0
+        }
+        fn allow_compile_strings(&self) -> bool {
+            false
+        }
+    }
+    impl PageHost for Source {
+        fn databases(&self) -> Option<&dyn Databases> {
+            Some(self)
+        }
+    }
+    let mut store = storage();
+    let mut host = Source(b"IDB1".to_vec());
+    host.0.extend_from_slice(&1u64.to_le_bytes());
+    let record = b"\x01\0\0\0\x00\xd8\x01\0\0\0\x41\x00";
+    host.0.extend_from_slice(record);
+    let len = host.0.len();
+    let mut load = |host: &mut Source| {
+        store.load(
+            A,
+            1,
+            "<script>1</script>",
+            &Budget::new(32 << 20).unwrap(),
+            EngineOptions {
+                hash_key: [2, 3],
+                stress: false,
+                verify: false,
+                print: false,
+            },
+            host,
+        )
+    };
+    host.0.extend_from_slice(record);
+    assert!(load(&mut host).is_err());
+    host.0.truncate(len - 1);
+    assert!(load(&mut host).is_err());
+    host.0.push(0);
+    host.0
+        .get_mut(4..12)
+        .unwrap()
+        .copy_from_slice(&(1u64 << 53).to_le_bytes());
+    assert!(load(&mut host).is_err());
+    host.0
+        .get_mut(4..12)
+        .unwrap()
+        .copy_from_slice(&123u64.to_le_bytes());
+    assert!(load(&mut host).unwrap().is_some());
+}

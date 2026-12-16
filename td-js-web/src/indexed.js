@@ -137,7 +137,10 @@
             let data=load(name);
             const old=data?data.version:0;
             if(remove) {
-                storage("remove",name);
+                if(!storage("remove",name)) {
+                    finish(r,undefined,failure("QuotaExceededError"));
+                    return;
+                }
                 finish(r,undefined,null,null,versionEvent("success",old,null));
                 return;
             }

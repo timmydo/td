@@ -20,7 +20,7 @@ pub const FILE: &str = "td-web/profile.tdkv";
 /// any set aside before.
 pub const SET_ASIDE: &str = "td-web/profile.tdkv.damaged";
 /// The format the profile's tables are written in.
-pub const VERSION: &[u8] = b"2";
+pub const VERSION: &[u8] = b"3";
 /// The table the version is kept in, under `VERSION_KEY`.
 const META: &str = "meta";
 const VERSION_KEY: &[u8] = b"version";
@@ -31,7 +31,7 @@ const REWRITE_KEY: &[u8] = b"rewrite";
 pub const REWRITE_INTERVAL: u64 = 60;
 /// The most bytes the profile's entries hold together, as td-kv counts
 /// an entry: its table's name, key and value and 13 bytes of framing.
-pub const BUDGET: usize = 1536 << 10;
+pub const BUDGET: usize = 2560 << 10;
 /// The most entries it holds. td-kv keeps every entry in memory, each
 /// with its own allocations beside its bytes.
 pub const MAX_ROWS: usize = 4096;
@@ -39,7 +39,7 @@ pub const MAX_ROWS: usize = 4096;
 /// twice the entries it holds, so a file td-web wrote stays under three
 /// times `BUDGET` and one commit; replaying reads a record whole, so one
 /// past this is not read, and is left alone.
-pub const MAX_FILE: u64 = 6 << 20;
+pub const MAX_FILE: u64 = 10 << 20;
 /// The most bytes of a path the profile is opened at.
 const MAX_PATH: usize = 4096;
 /// What td-kv adds to an entry's table, key and value.
@@ -77,10 +77,17 @@ pub const BOOKMARKS: Table = Table {
     bytes: 252 << 10,
 };
 
+/// One versioned image per origin. A full table refuses new data.
+pub const DATABASES: Table = Table {
+    name: "indexed",
+    rows: 128,
+    bytes: 1 << 20,
+};
+
 /// Every table but `meta`, whose shares fit `BUDGET` and `MAX_ROWS` with
 /// `meta`'s two entries beside them.
 #[cfg(test)]
-const TABLES: &[&Table] = &[&COOKIES, &HISTORY, &BOOKMARKS];
+const TABLES: &[&Table] = &[&COOKIES, &HISTORY, &BOOKMARKS, &DATABASES];
 
 /// Why the profile is not kept this run: td-web runs on, keeping
 /// nothing between runs.
@@ -264,12 +271,12 @@ fn kv_unkept(error: KvError) -> Unkept {
 }
 
 impl Profile {
-    /// Stamp a new profile or upgrade version 1 before using its rows.
+    /// Stamp a new profile with the current format or upgrade versions 1 and 2 before using its rows.
     fn admit(&self) -> Result<(), Unkept> {
         let read = self.store.read();
         let version = read.table(META).and_then(|meta| meta.get(VERSION_KEY));
         match version {
-            Some(VERSION | b"1") => {}
+            Some(VERSION | b"1" | b"2") => {}
             Some(_) => return Err(Unkept::Version),
             None if read.tables().next().is_some() => return Err(Unkept::Version),
             None => {}
@@ -282,10 +289,12 @@ impl Profile {
             let mut write = self.store.write();
             // Old rows encode HttpOnly by default. Discard malformed
             // flags before the new reader can interpret a reserved bit.
-            if let Some(table) = read.table(COOKIES.name) {
-                for (key, value) in table.iter() {
-                    if !crate::cookies::legacy_flags(value) {
-                        write.remove(COOKIES.name, key);
+            if version == Some(b"1") {
+                if let Some(table) = read.table(COOKIES.name) {
+                    for (key, value) in table.iter() {
+                        if !crate::cookies::legacy_flags(value) {
+                            write.remove(COOKIES.name, key);
+                        }
                     }
                 }
             }
@@ -697,6 +706,27 @@ mod tests {
     }
 
     #[test]
+    fn version_two_rows_keep_their_flags() {
+        let dir = TempDir::new("td-web-v2").unwrap();
+        let (file, _) = paths(&dir);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        {
+            let store = Store::open(&file).unwrap();
+            let mut write = store.write();
+            write.insert(META, VERSION_KEY, b"2");
+            write.insert(COOKIES.name, b"key", b"as written");
+            write.commit().unwrap();
+        }
+        let opened = open_in(&dir).unwrap();
+        let read = opened.profile.store.read();
+        assert_eq!(read.table(META).unwrap().get(VERSION_KEY), Some(VERSION));
+        assert_eq!(
+            read.table(COOKIES.name).unwrap().get(b"key"),
+            Some(b"as written".as_slice())
+        );
+    }
+
+    #[test]
     fn version_one_protects_old_rows_and_rejects_reserved_flags() {
         let dir = TempDir::new("td-web-profile").unwrap();
         let (file, _) = paths(&dir);
@@ -717,10 +747,7 @@ mod tests {
         }
         let opened = open_in(&dir).unwrap();
         let read = opened.profile.store.read();
-        assert_eq!(
-            read.table(META).unwrap().get(VERSION_KEY),
-            Some(b"2".as_slice())
-        );
+        assert_eq!(read.table(META).unwrap().get(VERSION_KEY), Some(VERSION));
         assert_eq!(
             read.table(BOOKMARKS.name).unwrap().get(b"k"),
             Some(b"v".as_slice())
@@ -742,7 +769,7 @@ mod tests {
         {
             let store = Store::open(&file).unwrap();
             let mut write = store.write();
-            write.insert(META, VERSION_KEY, b"3");
+            write.insert(META, VERSION_KEY, b"4");
             write.commit().unwrap();
         }
         let before = std::fs::read(&file).unwrap();

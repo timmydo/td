@@ -75,6 +75,7 @@ struct Clock<'a> {
     activity: &'a Activity,
     stopped: &'a AtomicBool,
     cookie: Option<cookie::Access<'a>>,
+    disk: Option<storage::Disk<'a>>,
     layout: Option<Layout<'a>>,
     history: bool,
     fragment: Option<&'a str>,
@@ -86,6 +87,7 @@ impl<'a> Clock<'a> {
             activity,
             stopped,
             cookie: None,
+            disk: None,
             layout: None,
             history: false,
             fragment: None,
@@ -307,6 +309,7 @@ pub(super) fn start(
     host.history = grant.history;
     host.fragment = grant.fragment.as_deref();
     host.cookie = Some(cookies.access(&grant.cookies));
+    host.disk = grant.disk();
     if url.https {
         prepared.enable_worker_requests().ok()?;
         prepared.enable_sockets().ok()?;
@@ -643,6 +646,7 @@ impl Task {
             return None;
         }
         host.cookie = Some(cookies.access(&grant.cookies));
+        host.disk = grant.disk();
         let prevented = grant.with(|storage, _| match &self.event {
             Event::Click(target) => session.click(storage, &mut host, *target).ok(),
             Event::Key(target, key) => session

@@ -240,6 +240,9 @@ fn viewport(
 }
 
 impl PageHost for Clock<'_> {
+    fn databases(&self) -> Option<&dyn td_js_web::Databases> {
+        self.disk.as_ref().map(|d| d as &dyn td_js_web::Databases)
+    }
     fn task_phase(&mut self, phase: td_js_web::TaskPhase) {
         self.activity.phase(phase);
     }
