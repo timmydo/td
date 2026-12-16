@@ -11,7 +11,7 @@ pub mod script;
 mod session;
 mod storage;
 mod url;
-pub use session::{Prepared, Session};
+pub use session::{ImportRequest, Prepared, Session};
 pub use storage::{Storage, StoredSession};
 #[cfg(test)]
 mod tests;
@@ -34,7 +34,8 @@ pub struct Page {
 }
 
 enum Task<'a> {
-    Script(&'a [u8]),
+    Script(&'a [u8], Option<usize>),
+    Import(&'a dyn td_js::ModuleLoader, Option<usize>),
     Module(&'a dyn td_js::ModuleLoader, usize),
     Dispatch(&'static str, NodeId),
     Key(NodeId, KeyEvent<'a>),
@@ -129,7 +130,7 @@ impl Page {
         source: &[u8],
         fuel: u64,
     ) -> Result<Outcome, Termination> {
-        self.step(host, Task::Script(source), fuel)
+        self.step(host, Task::Script(source, None), fuel)
     }
 
     /// Link a closed, host-admitted module graph. Resume as for a script.
@@ -177,7 +178,8 @@ impl Page {
                 Task::Module(loader, entry) => {
                     self.engine.run_module(&mut env, loader, entry, fuel)
                 }
-                Task::Script(source) => self.engine.run_script(&mut env, source, fuel),
+                Task::Script(source, id) => self.engine.run_script_at(&mut env, source, id, fuel),
+                Task::Import(loader, id) => self.engine.run_import(&mut env, loader, id, fuel),
                 Task::Dispatch(name, id) => self.engine.run_callback(
                     &mut env,
                     &self.dispatch,

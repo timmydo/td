@@ -357,6 +357,21 @@ impl StoredSession {
         self.inner.run_due_timer(&mut access)
     }
 
+    pub fn take_import(&mut self) -> Result<Option<super::ImportRequest>, Termination> {
+        self.inner.take_import()
+    }
+
+    /// Revalidate the storage grant before running module code.
+    pub fn deliver_import(
+        &mut self,
+        storage: &mut Storage,
+        host: &mut dyn Host,
+        request: super::ImportRequest,
+    ) -> Result<bool, Termination> {
+        let mut access = self.access(storage, host)?;
+        self.inner.deliver_import(&mut access, request)
+    }
+
     /// Take one pending request under a combined storage and fetch grant.
     pub fn take_fetch(&mut self) -> Option<super::FetchRequest> {
         self.inner.take_fetch()

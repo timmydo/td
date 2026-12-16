@@ -14,9 +14,10 @@ use td_js::{EngineOptions, Fault, Host, Outcome, Termination};
 
 mod modules;
 use modules::Graph;
+pub use modules::ImportRequest;
 
 enum Source {
-    Ready(BudgetString),
+    Ready(BudgetString, Option<usize>),
     Module(NodeId, usize),
     RemoteModule(NodeId),
     Missing(NodeId),
@@ -74,6 +75,17 @@ impl Prepared {
     /// Supply the last requested source once. The caller must first
     /// check every request and response, its policy, size and decoding.
     pub fn supply(&mut self, node: NodeId, body: &str) -> bool {
+        self.supply_classic(node, body, None)
+    }
+
+    /// Also supply the admitted final URL as the base for import().
+    /// Requires an external module graph and a nonempty URL of at most
+    /// 2048 bytes. Each graph accepts at most 128 classic referrers.
+    pub fn supply_at(&mut self, node: NodeId, body: &str, url: &str) -> bool {
+        self.supply_classic(node, body, Some(url))
+    }
+
+    fn supply_classic(&mut self, node: NodeId, body: &str, url: Option<&str>) -> bool {
         let Some(slot) = self.requested.and_then(|i| self.sources.get_mut(i)) else {
             return false;
         };
@@ -83,8 +95,18 @@ impl Prepared {
         let Ok(body) = BudgetString::copy(self.doc.budget(), body) else {
             return false;
         };
+        let referrer = match (self.graph.as_mut(), url) {
+            (Some(graph), Some(url)) if graph.external => {
+                let Some(id) = graph.classic(url) else {
+                    return false;
+                };
+                Some(id)
+            }
+            (_, Some(_)) => return false,
+            _ => None,
+        };
         self.requested = None;
-        *slot = Source::Ready(body);
+        *slot = Source::Ready(body, referrer);
         true
     }
 
@@ -100,6 +122,8 @@ impl Prepared {
 
 pub struct Session {
     page: Page,
+    graph: Option<Graph>,
+    importing: Option<td_alloc::BudgetShared<()>>,
     exceptions: u32,
 }
 
@@ -288,12 +312,22 @@ impl Session {
                     let graph = graph.as_mut().ok_or(Fault::Corrupt)?;
                     sources.try_push(Source::Module(id, graph.inline(body)?))?;
                 } else {
-                    sources.try_push(Source::Ready(body))?;
+                    sources.try_push(Source::Ready(body, None))?;
                 }
             }
         }
         if sources.is_empty() {
             return Ok(None);
+        }
+        if graph.is_none() && external_modules {
+            if let Some(url) = url {
+                graph = Some(Graph::new(
+                    script,
+                    url,
+                    [host.random_u64(), host.random_u64()],
+                    true,
+                )?);
+            }
         }
         Ok(Some(Prepared {
             doc,
@@ -309,27 +343,31 @@ impl Session {
     }
 
     pub(super) fn start(
-        page: Prepared,
+        mut page: Prepared,
         options: EngineOptions,
         host: &mut dyn Host,
         storage: bool,
         fetch: Option<&Budget>,
     ) -> Result<Self, Termination> {
+        let mut graph = page.graph.take();
+        if let Some(loader) = &mut graph {
+            loader.check()?;
+            loader.set_base(page.base())?;
+        }
         let Prepared {
             doc,
             limits,
             sources,
-            graph,
             document_cookie,
             ..
         } = page;
-        if let Some(loader) = &graph {
-            loader.check()?;
-        }
         let mut session = Session {
             page: Page::new_inner(doc, limits, options, host, storage, fetch, document_cookie)?,
+            graph: None,
+            importing: None,
             exceptions: 0,
         };
+        session.page.dom.dynamic_import = graph.as_ref().is_some_and(Graph::dynamic);
         // Pending resource errors still target the original script
         // elements, including any detached by an earlier script.
         let last_error = sources
@@ -338,10 +376,11 @@ impl Session {
         for (i, src) in sources.into_iter().enumerate() {
             session.page.defer_collection = last_error.is_some_and(|last| i < last);
             match src {
-                Source::Ready(body) => {
-                    let out = session
-                        .page
-                        .run_script(host, body.as_str().as_bytes(), SLICE)?;
+                Source::Ready(body, referrer) => {
+                    let out =
+                        session
+                            .page
+                            .step(host, Task::Script(body.as_bytes(), referrer), SLICE)?;
                     drop(body);
                     session.finish(host, out)?;
                 }
@@ -359,10 +398,15 @@ impl Session {
             }
         }
         let page = &mut session.page;
-        page.engine.retain_modules(|_| false)?;
+        page.engine
+            .retain_modules(|id| graph.as_ref().is_some_and(|g| g.retained(id)))?;
         let root = page.document().root();
         let out = page.step(host, Task::Dispatch("DOMContentLoaded", root), SLICE)?;
         session.dispatched(host, out)?;
+        session.graph = graph.filter(Graph::dynamic);
+        if let Some(g) = &mut session.graph {
+            g.release_inline()?;
+        }
         Ok(session)
     }
 

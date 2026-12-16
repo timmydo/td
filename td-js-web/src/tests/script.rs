@@ -420,6 +420,15 @@ impl crate::script::ModuleSource for Modules {
         } else {
             assert!(name.starts_with("./"));
         }
+        if name == "./from-classic" {
+            assert_eq!(from, Some("https://app.test/pkg/classic"));
+        }
+        if name == "./main" && from.is_some() {
+            assert!(matches!(
+                from,
+                Some("https://app.test/assets/leaf" | "https://app.test/assets/from-classic")
+            ));
+        }
         if name == "./leaf" {
             assert_eq!(from, Some("https://app.test/assets/main"));
         }
@@ -450,6 +459,12 @@ impl crate::script::ModuleSource for Modules {
             }
             "direct"|"redirect"=>"if(import.meta.url!=='https://app.test/assets/direct')throw 1;output.textContent+='x'",
             "large"=>{body.try_push_str(&" ".repeat((4<<20)+1)).unwrap();return true},
+            "from-classic" => {
+                r#"const m=await import('./main');
+               if(m!==globalThis.ns) throw 2;
+               m.inc();
+               export const result=m.n"#
+            }
             "parent" => "import './child';throw 42",
             "child" => "import './parent';import './absent'",
             "syntax" => "import './unreachable';const =",
@@ -654,4 +669,159 @@ fn static_admission_bounds() {
     let mut source = Modules::default();
     queue.gather_modules(&mut source).unwrap();
     assert_eq!(source.requests, ["absent"]);
+}
+
+#[test]
+fn dynamic_import_reuses_static_namespace_and_tracks_referrers() {
+    let mut queue = module_queue(
+        r#"<base href=/base/><p id=x></p>
+        <script>let output=document.getElementById('x')</script>
+        <script type=module>
+           import * as ns from './main'; ns.inc();
+           globalThis.ns=ns;
+        </script>
+        <script src=classic></script>
+        <script>start()</script>"#,
+    );
+    let (node, _) = queue.next_source().unwrap();
+    assert!(queue.supply_at(
+        node,
+        r#"function start(){
+        import('./from-classic').then(m=>output.textContent+=m.result);
+    }"#,
+        "https://app.test/pkg/classic"
+    ));
+    let mut source = Modules::default();
+    queue.gather_modules(&mut source).unwrap();
+    queue.enable_dynamic_import(1);
+    let mut session = start_graph(queue).unwrap();
+    assert_timer_text(&mut session, "lm");
+    let mut host = Clock::default();
+    for _ in 0..2 {
+        let mut req = session.take_import().unwrap().unwrap();
+        assert_eq!(req.base(), Some("/base/"));
+        assert!(session.take_import().unwrap().is_none());
+        req.gather(&mut source).unwrap();
+        req.gather(&mut source).unwrap();
+        assert!(session.deliver_import(&mut host, req).unwrap());
+    }
+    assert_eq!(source.requests, ["main", "leaf", "from-classic"]);
+    assert!(session.take_import().unwrap().is_none());
+    assert_eq!(session.errors(), 0);
+    assert_timer_text(&mut session, "lm2");
+}
+
+#[test]
+fn dynamic_import_cancellation_does_not_refund_attempts() {
+    let mut queue = module_queue(
+        r#"<p id=x></p><script>
+      const output=document.getElementById('x');
+      for (const name of ['./main','./main','./main','package','./\ud800']) {
+        import(name).then(()=>output.textContent+='!',()=>output.textContent+='x')
+      }
+    </script>"#,
+    );
+    queue.enable_dynamic_import(3);
+    let mut session = start_graph(queue).unwrap();
+    let mut host = Clock::default();
+    let mut source = Modules {
+        cancel_after: Some(1),
+        ..Default::default()
+    };
+    for i in 0..5 {
+        let mut req = session.take_import().unwrap().unwrap();
+        if i == 0 {
+            assert_eq!(req.gather(&mut source), Err(Termination::Cancelled));
+            source.cancel_after = None;
+        } else {
+            req.gather(&mut source).unwrap();
+            if i == 1 {
+                req.reject();
+            }
+        }
+        assert!(session.deliver_import(&mut host, req).unwrap());
+    }
+    assert_eq!(source.requests, ["main", "main", "leaf"]);
+    assert_eq!(session.errors(), 0);
+    assert_timer_text(&mut session, "xxxxx");
+}
+
+#[test]
+fn dynamic_import_rejects_foreign_tickets_and_skipped_requests() {
+    let open = || {
+        let mut queue = module_queue(
+            r#"<p id=x></p>
+            <script>import('./main').catch(()=>document.getElementById('x').textContent='no')</script>"#,
+        );
+        queue.enable_dynamic_import(2);
+        start_graph(queue).unwrap()
+    };
+    let mut a = open();
+    let mut b = open();
+    let mut host = Clock::default();
+    let mine = a.take_import().unwrap().unwrap();
+    let other = b.take_import().unwrap().unwrap();
+    assert!(!a.deliver_import(&mut host, other).unwrap());
+    assert!(a.deliver_import(&mut host, mine).unwrap());
+    assert_timer_text(&mut a, "no");
+}
+
+#[test]
+fn dynamic_import_requires_original_storage_grant() {
+    let mut queue = module_queue("<script>import('./main').catch(()=>localStorage.x=1)</script>");
+    queue.enable_dynamic_import(1);
+    let mut storage = Storage::new(&Budget::new(2 << 20).unwrap()).unwrap();
+    let mut host = Clock::default();
+    let mut session = storage
+        .start(
+            "https://app.test",
+            1,
+            queue,
+            EngineOptions {
+                hash_key: [3, 4],
+                stress: false,
+                verify: true,
+                print: false,
+            },
+            &mut host,
+        )
+        .unwrap()
+        .unwrap();
+    let req = session.take_import().unwrap().unwrap();
+    storage.close_tab(1);
+    assert!(session
+        .deliver_import(&mut storage, &mut host, req)
+        .is_err());
+    assert!(session.take_import().is_err());
+}
+
+#[test]
+fn classic_referrer_limits_and_exhausted_import_budget() {
+    let html = "<script src=c></script>".repeat(129);
+    let mut queue = module_queue(&html);
+    for i in 0..129 {
+        let (node, _) = queue.next_source().unwrap();
+        assert!(!queue.supply_at(node, "", ""));
+        assert!(!queue.supply_at(node, "", &"a".repeat(2049)));
+        assert_eq!(queue.supply_at(node, "", "https://app.test/c"), i < 128);
+    }
+    let mut legacy = Session::prepare_classics(
+        &html,
+        &Budget::new(32 << 20).unwrap(),
+        &mut Clock::default(),
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    let (node, _) = legacy.next_source().unwrap();
+    assert!(!legacy.supply_at(node, "", "https://app.test/c"));
+    assert!(legacy.supply(node, ""));
+    let html = format!(
+        "{}<script>import('./main')</script>",
+        "<script type=module src=absent></script>".repeat(4096)
+    );
+    let mut queue = module_queue(&html);
+    queue.gather_modules(&mut Modules::default()).unwrap();
+    queue.enable_dynamic_import(32);
+    assert!(start_graph(queue).unwrap().take_import().unwrap().is_none());
 }

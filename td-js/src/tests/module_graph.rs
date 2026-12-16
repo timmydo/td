@@ -675,3 +675,28 @@ fn realm_cache_can_be_released_without_enabling_dynamic_imports() {
     );
     assert_eq!(host.out, "body\ndenied\n");
 }
+
+#[test]
+fn classic_dynamic_import_keeps_the_defining_script_referrer() {
+    let (_, mut e) = engine(Opts::default());
+    let mut h = TestHost {
+        imports: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        e.run_script_at(
+            &mut h,
+            b"function get(){eval(\"import('item')\")}",
+            Some(123),
+            u64::MAX
+        ),
+        Ok(Outcome::Normal)
+    );
+    assert_eq!(
+        e.run_script_at(&mut h, b"get()", Some(456), u64::MAX),
+        Ok(Outcome::Normal)
+    );
+    let (id, name) = e.pending_import().unwrap().unwrap();
+    assert_eq!(id, Some(123));
+    assert!(name.units().eq("item".encode_utf16()));
+}

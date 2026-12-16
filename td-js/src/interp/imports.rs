@@ -87,8 +87,8 @@ impl Engine {
         })
     }
 
-    /// The next import's referring module id (absent for classic
-    /// scripts) and exact UTF-16 specifier. Does not consume the request.
+    /// The next import's referring module or script id (if supplied)
+    /// and exact UTF-16 specifier. Does not consume the request.
     pub fn pending_import(&self) -> Result<Option<(Option<usize>, StrView<'_>)>, Termination> {
         self.idle()?;
         let Some(req) = self.imports.queue.first() else {

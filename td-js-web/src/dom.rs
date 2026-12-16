@@ -28,6 +28,7 @@ pub(super) struct Dom {
     timer_origin: Option<u64>,
     pub next_timer: Option<u64>,
     pub timer_level: u32,
+    pub dynamic_import: bool,
     pub document_cookie: bool,
     pub fetch: Option<super::fetch::Queue>,
 }
@@ -155,6 +156,7 @@ impl Dom {
             timer_origin: None,
             next_timer: None,
             timer_level: 0,
+            dynamic_import: false,
             fetch: None,
             document_cookie: false,
         })
@@ -415,9 +417,8 @@ impl Host for Environment<'_> {
     fn print(&mut self, s: StrView<'_>) {
         self.host.print(s)
     }
-    // The prepared graph is available only during startup.
     fn allow_dynamic_import(&self) -> bool {
-        false
+        self.dom.dynamic_import
     }
     fn allow_compile_strings(&self) -> bool {
         self.host.allow_compile_strings()

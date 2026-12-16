@@ -582,6 +582,18 @@ impl Engine {
         source: &[u8],
         fuel: u64,
     ) -> Result<Outcome, Termination> {
+        self.run_script_at(host, source, None, fuel)
+    }
+
+    /// Supply a stable script identity for import() in this source and
+    /// functions compiled from it. The identity only reaches pending_import.
+    pub fn run_script_at(
+        &mut self,
+        host: &mut dyn Host,
+        source: &[u8],
+        referrer: Option<usize>,
+        fuel: u64,
+    ) -> Result<Outcome, Termination> {
         self.idle()?;
         // Parsing, compiling and validating change nothing in the heap: a
         // refusal collects and runs them again once.
@@ -593,7 +605,7 @@ impl Engine {
             done => done,
         };
         match prepared {
-            Ok(Prepared::Program(program)) => self.start(host, program, fuel),
+            Ok(Prepared::Program(program)) => self.start(host, program, referrer, fuel),
             Ok(Prepared::EarlyError(message)) => self.early_error(message),
             Err(t) => self.finish(Err(Abrupt::Term(t))),
         }
@@ -685,9 +697,10 @@ impl Engine {
         &mut self,
         host: &mut dyn Host,
         program: Program,
+        referrer: Option<usize>,
         fuel: u64,
     ) -> Result<Outcome, Termination> {
-        let started = self.install(program);
+        let started = self.install_at(program, referrer);
         if let Err(e) = started {
             return self.finish(Err(e));
         }
@@ -724,7 +737,7 @@ impl Engine {
         program: Program,
         fuel: u64,
     ) -> Result<Outcome, Termination> {
-        self.start(host, program, fuel)
+        self.start(host, program, None, fuel)
     }
 
     /// Continues a suspended task with `fuel`.
@@ -845,13 +858,16 @@ impl Engine {
     /// Installs the units and pushes the script's frame, which roots its
     /// code before the scope rooting the new codes closes.
     fn install(&mut self, program: Program) -> X<()> {
+        self.install_at(
+            program,
+            self.heap.frames.last().and_then(|f| f.code.referrer),
+        )
+    }
+
+    fn install_at(&mut self, program: Program, referrer: Option<usize>) -> X<()> {
         let scope = self.heap.open_scope()?;
         let r = self
-            .install_in(
-                &program,
-                &scope,
-                self.heap.frames.last().and_then(|f| f.code.referrer),
-            )
+            .install_in(&program, &scope, referrer)
             .and_then(|code| self.push_script(code));
         let closed = self.heap.close_scope(&scope);
         r?;

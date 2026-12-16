@@ -34,7 +34,7 @@ The lower-level `Page` interface accepts already
 admitted source and lets the caller choose when to resume.
 `Page::run_module` borrows a closed, host-admitted module graph
 during linking. A suspended task needs only the page to resume.
-The environment refuses dynamic imports.
+A bare page refuses dynamic imports.
 
 A host can opt into modules with `Session::prepare_scripts`
 and supply the document URL for `import.meta.url`. The fixed queue
@@ -61,8 +61,9 @@ canonical request URL, including failed fetches. A work list follows
 parsed module requests, including re-exports. A load failure dispatches
 an error on every affected script element, including through cycles.
 Syntax, link and evaluation errors follow the engine path. The realm
-cache shares live bindings across entries. The queue releases these
-cache roots before DOMContentLoaded. Only classics can be external
+cache shares live bindings across entries. Before DOMContentLoaded the
+queue releases all cache roots except for externally addressable
+modules on pages with a dynamic import grant. Only classics can be external
 under the simpler `prepare_scripts` API. Cancellation or termination
 during gathering leaves the queue unexecutable.
 
@@ -71,6 +72,29 @@ The page admits 1024 identities including at most 128 external ones,
 bytes per reference and URL, and 4 MiB of decoded external modules.
 Excess inline identities terminate preparation. Other excess requests
 fail as resource errors. The host separately limits transfers.
+
+## Dynamic import
+
+After static gathering an embedding with external admission can call
+`Prepared::enable_dynamic_import` with its remaining fetch allowance.
+`Prepared::supply_at` requires external module admission and records
+up to 128 classic referrers. An empty final URL, one over 2048 bytes
+or a full table refuses the supply, leaving the request open. Inline
+sources and classics supplied without a URL use the initial document
+base. A module uses the same base as its static imports.
+
+The embedding takes the oldest pending import from the idle session
+and returns it in a later task. One opaque `ImportRequest` at a time
+owns the page's module map. The worker can extend it through the same
+`ModuleSource` checks, without access to the realm or live document.
+Only new modules require parsing here. New and cached imports count
+against the same page request limit as static imports. Only misses
+can spend a fetch. A skipped or refused request rejects the promise.
+Cancellation discards additions and keeps the spent attempts charged.
+An embedding must return the request even after failure, or drop the
+session. The session checks ticket identity and, when applicable, the
+original storage grant before it runs any code. Resolution, evaluation
+and promise handlers run on the realm thread.
 
 ## Script elements and response types
 

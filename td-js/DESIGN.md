@@ -317,10 +317,13 @@ task.
 and returns a promise. Conversion errors and denied requests reject
 the promise. A host must explicitly enable dynamic imports and
 service the bounded queue. After a task it reads `pending_import`,
-resolves the specifier relative to its referring module (or the
-script base), and calls `run_import` with an admitted identity and
+resolves the specifier relative to its referring module or script,
+and calls `run_import` with an admitted identity and
 loader or a refusal. Each reply starts another resumable task. The
 engine never performs I/O. Import attributes remain unsupported.
+`run_script_at` lets a host associate a classic script with a stable
+referrer. Nested code inherits the referrer of its defining source.
+`run_script` leaves it absent for the default script base.
 
 An opting-in host supplies stable module identities for the realm.
 At most 1024 pending imports and 1024 linked modules are retained,
