@@ -86,8 +86,6 @@ const MIN_SPOOL: usize = 4 * (MAX_LINE + SPOOL_READ);
 /// One read while walking a file, in either direction.
 const SCAN_BLOCK: usize = 4096;
 
-const TAB: usize = 8;
-
 /// A search pattern longer than this is not being typed by a person.
 const MAX_PATTERN: usize = 256;
 
@@ -105,8 +103,6 @@ const HELP: &str =
     "q quit  SPACE/b page  j/k line  d/u half  g/G ends  / ? search  n/N again  :n/:p file";
 
 const SPACES: &[u8] = b"        ";
-
-const HEX: &[u8] = b"0123456789ABCDEF";
 
 pub fn run(args: &[String]) -> Result<u8, String> {
     let admission = Alloc::UNLIMITED;
@@ -729,237 +725,9 @@ fn prev_start<R: Read>(
     Ok(Some(start + (tail - start) / piece * piece))
 }
 
-/// The bytes a line shows: without its newline, or the CR before one.
-/// A CR with no newline after it is not a line end, and is shown as `^M`.
-fn shown(line: &[u8]) -> &[u8] {
-    match line.strip_suffix(b"\n") {
-        Some(text) => text.strip_suffix(b"\r").unwrap_or(text),
-        None => line,
-    }
-}
-
-/// What one run of a line's bytes is on screen.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Piece {
-    /// A printable character, sent as is.
-    Text(usize),
-    Tab,
-    /// A C0 control byte, shown as `^` and a letter.
-    Caret,
-    /// A byte that is not a printable character — a C1 control, or not
-    /// well-formed UTF-8 — shown as `<9B>`.
-    Hex,
-    /// `ESC [ ... m`, a colour change: sent through, zero columns.
-    Sgr,
-}
-
-/// The piece starting at `i`, and how many bytes it spans.
-fn piece(text: &[u8], i: usize) -> (Piece, usize) {
-    match text.get(i).copied().unwrap_or(b' ') {
-        b'\t' => (Piece::Tab, 1),
-        0x1b => match sgr_len(text, i) {
-            Some(n) => (Piece::Sgr, n),
-            None => (Piece::Caret, 1),
-        },
-        0..=0x1f | 0x7f => (Piece::Caret, 1),
-        0x20..=0x7e => (Piece::Text(1), 1),
-        // U+0080..U+009F are the C1 controls: a terminal in UTF-8 mode takes
-        // U+009B as CSI exactly as it takes ESC [.
-        _ => match utf8(text, i) {
-            Some((n, c)) if c >= 0xa0 => (Piece::Text(1), n),
-            _ => (Piece::Hex, 1),
-        },
-    }
-}
-
-/// The well-formed UTF-8 sequence at `i`: its length and code point. Overlong
-/// forms, surrogates and code points past U+10FFFF are not.
-fn utf8(text: &[u8], i: usize) -> Option<(usize, u32)> {
-    let lead = *text.get(i)?;
-    let (len, mut c, low, high) = match lead {
-        0xc2..=0xdf => (2, u32::from(lead & 0x1f), 0x80, 0xbf),
-        0xe0 => (3, 0, 0xa0, 0xbf),
-        0xe1..=0xec | 0xee..=0xef => (3, u32::from(lead & 0x0f), 0x80, 0xbf),
-        0xed => (3, 0x0d, 0x80, 0x9f),
-        0xf0 => (4, 0, 0x90, 0xbf),
-        0xf1..=0xf3 => (4, u32::from(lead & 0x07), 0x80, 0xbf),
-        0xf4 => (4, 4, 0x80, 0x8f),
-        _ => return None,
-    };
-    for k in 1..len {
-        let b = *text.get(i + k)?;
-        let (min, max) = if k == 1 { (low, high) } else { (0x80, 0xbf) };
-        if !(min..=max).contains(&b) {
-            return None;
-        }
-        c = (c << 6) | u32::from(b & 0x3f);
-    }
-    Some((len, c))
-}
-
-/// The length of the colour sequence at `i`, if that is what is there. Bounded,
-/// so a stray `ESC [` before a run of digits is not read as one forever.
-fn sgr_len(text: &[u8], i: usize) -> Option<usize> {
-    if text.get(i + 1) != Some(&b'[') {
-        return None;
-    }
-    for j in i + 2..text.len().min(i + 64) {
-        match text.get(j)? {
-            b'0'..=b'9' | b';' | b':' => {}
-            b'm' => return Some(j - i + 1),
-            _ => return None,
-        }
-    }
-    None
-}
-
-/// Columns a piece takes at column `col` of a `cols`-wide row. A tab runs to the
-/// next stop but never past the edge; at the edge it takes a whole stop, which is
-/// what moves it to the next row.
-fn width(p: Piece, col: usize, cols: usize) -> usize {
-    match p {
-        Piece::Text(w) => w,
-        Piece::Tab if col >= cols => TAB,
-        Piece::Tab => (TAB - col % TAB).min(cols - col),
-        Piece::Caret => 2,
-        Piece::Hex => 4,
-        Piece::Sgr => 0,
-    }
-}
-
-/// Append a piece as it is shown. A tab is sent as a tab: where columns matter,
-/// `render_row` expands it.
-fn put_shown(admission: &Alloc, frame: &mut Vec<u8>, p: Piece, bytes: &[u8]) -> io::Result<()> {
-    let b = bytes.first().copied().unwrap_or(b'?');
-    match p {
-        Piece::Caret => put(admission, frame, &[b'^', b ^ 0x40]),
-        Piece::Hex => {
-            let digit = |n: u8| HEX.get(usize::from(n)).copied().unwrap_or(b'?');
-            put(
-                admission,
-                frame,
-                &[b'<', digit(b >> 4), digit(b & 0x0f), b'>'],
-            )
-        }
-        Piece::Text(_) | Piece::Tab | Piece::Sgr => put(admission, frame, bytes),
-    }
-}
-
-/// Where each screen row of `text` starts, wrapped at `cols`. Always at least one
-/// row: an empty line still takes one.
-///
-/// A character the terminal draws two columns wide is counted as one, so such a
-/// row can reach past the edge; the page is drawn with autowrap off, so it is cut
-/// there rather than pushing every row below it down.
-fn breaks(admission: &Alloc, text: &[u8], cols: usize, out: &mut Vec<usize>) -> io::Result<()> {
-    out.clear();
-    allocation::push_in(admission, out, 0).map_err(out_of_memory)?;
-    let (mut i, mut col) = (0usize, 0usize);
-    while i < text.len() {
-        let (p, n) = piece(text, i);
-        let w = width(p, col, cols);
-        if col > 0 && col + w > cols {
-            allocation::push_in(admission, out, i).map_err(out_of_memory)?;
-            col = 0;
-            continue;
-        }
-        col += w;
-        i += n;
-    }
-    Ok(())
-}
-
-/// `text` with its colour sequences taken out, which is what a search matches,
-/// and where each byte left came from.
-fn plain_text(
-    admission: &Alloc,
-    text: &[u8],
-    plain: &mut Vec<u8>,
-    map: &mut Vec<usize>,
-) -> io::Result<()> {
-    plain.clear();
-    map.clear();
-    let mut i = 0usize;
-    while i < text.len() {
-        let (p, n) = piece(text, i);
-        if p != Piece::Sgr {
-            for k in i..i + n {
-                allocation::push_in(admission, plain, text.get(k).copied().unwrap_or(b' '))
-                    .map_err(out_of_memory)?;
-                allocation::push_in(admission, map, k).map_err(out_of_memory)?;
-            }
-        }
-        i += n;
-    }
-    Ok(())
-}
-
-/// Every place `pattern` occurs in `text`, without overlaps. The pattern is
-/// literal text.
-fn find_all(
-    admission: &Alloc,
-    text: &[u8],
-    pattern: &[u8],
-    fold: bool,
-    out: &mut Vec<(usize, usize)>,
-) -> io::Result<()> {
-    out.clear();
-    if pattern.is_empty() {
-        return Ok(());
-    }
-    let mut i = 0usize;
-    while i + pattern.len() <= text.len() {
-        if same(text.get(i..i + pattern.len()), pattern, fold) {
-            allocation::push_in(admission, out, (i, i + pattern.len())).map_err(out_of_memory)?;
-            i += pattern.len();
-        } else {
-            i += 1;
-        }
-    }
-    Ok(())
-}
-
-/// The matches of the search in `text`, as ranges of `text`'s own bytes: found in
-/// the plain text, then mapped back, so a match that spans a colour change covers
-/// it.
-fn find_matches(
-    admission: &Alloc,
-    text: &[u8],
-    find: &Find,
-    plain: &mut Vec<u8>,
-    map: &mut Vec<usize>,
-    out: &mut Vec<(usize, usize)>,
-) -> io::Result<()> {
-    out.clear();
-    if find.pattern.is_empty() {
-        return Ok(());
-    }
-    plain_text(admission, text, plain, map)?;
-    find_all(admission, plain, &find.pattern, find.fold, out)?;
-    for m in out.iter_mut() {
-        let start = map.get(m.0).copied().unwrap_or(0);
-        let end = map.get(m.1.saturating_sub(1)).map_or(start, |e| e + 1);
-        *m = (start, end);
-    }
-    Ok(())
-}
-
-fn contains(text: &[u8], pattern: &[u8], fold: bool) -> bool {
-    !pattern.is_empty()
-        && text
-            .windows(pattern.len())
-            .any(|w| same(Some(w), pattern, fold))
-}
-
-fn same(window: Option<&[u8]>, pattern: &[u8], fold: bool) -> bool {
-    window.is_some_and(|w| {
-        if fold {
-            w.eq_ignore_ascii_case(pattern)
-        } else {
-            w == pattern
-        }
-    })
-}
+use crate::model_bytes::pager::{
+    breaks, contains, find_matches, piece, plain_text, put_shown, shown, width, Piece,
+};
 
 /// A place on the page: the line at byte offset `line`, from its `row`th screen
 /// row.
@@ -1024,7 +792,8 @@ fn layout<R: Read>(
     if next == at {
         return Ok(None);
     }
-    breaks(work.admission, shown(&work.line), cols, &mut work.breaks)?;
+    work.breaks.clear();
+    breaks(work.admission, shown(&work.line), cols, &mut work.breaks).map_err(out_of_memory)?;
     Ok(Some(next))
 }
 
@@ -1245,7 +1014,9 @@ fn search<R: Read>(
                 map,
                 ..
             } = &mut *work;
-            plain_text(admission, shown(line), plain, map)?;
+            plain.clear();
+            map.clear();
+            plain_text(admission, shown(line), plain, map).map_err(out_of_memory)?;
             if contains(plain, &find.pattern, find.fold) {
                 break;
             }
@@ -1334,7 +1105,8 @@ fn render_row(
         if p == Piece::Tab {
             put(admission, frame, SPACES.get(..w).unwrap_or(SPACES))?;
         } else {
-            put_shown(admission, frame, p, text.get(i..i + n).unwrap_or_default())?;
+            put_shown(admission, frame, p, text.get(i..i + n).unwrap_or_default())
+                .map_err(out_of_memory)?;
         }
         // The file's own reset must not end a match half way.
         if p == Piece::Sgr && lit {
@@ -1401,7 +1173,19 @@ fn render<R: Read, W: Write>(
             ..
         } = &mut *work;
         let text = shown(bytes);
-        find_matches(admission, text, find, plain, map, matches)?;
+        plain.clear();
+        map.clear();
+        matches.clear();
+        find_matches(
+            admission,
+            text,
+            &find.pattern,
+            find.fold,
+            plain,
+            map,
+            matches,
+        )
+        .map_err(out_of_memory)?;
         bottom = line;
         let mut r = row;
         while r < breaks.len() && drawn < page {
@@ -2247,6 +2031,7 @@ fn copy_clean<R: Read, W: Write>(
                 p,
                 text.get(i..i + n).unwrap_or_default(),
             )
+            .map_err(out_of_memory)
             .map_err(Fault::Session)?;
             i += n;
         }
@@ -2818,6 +2603,7 @@ mod tests {
             [0],
             "each stray byte takes the four columns it is shown in"
         );
+        at.clear();
         breaks(&UNLIMITED, b"\xff\xff\xff", 8, &mut at).unwrap();
         assert_eq!(at, [0, 2]);
     }
@@ -2849,6 +2635,7 @@ mod tests {
     fn a_line_wraps_by_the_columns_it_really_takes() {
         let mut at = Vec::new();
         let mut cut = |text: &[u8], cols: usize| {
+            at.clear();
             breaks(&UNLIMITED, text, cols, &mut at).unwrap();
             at.clone()
         };
@@ -2869,31 +2656,6 @@ mod tests {
         assert_eq!(cut(b"ab\x1b[1;31mcd", 4), [0]);
         // A one-column screen still makes progress.
         assert_eq!(cut(b"\x01\x01", 1), [0, 1]);
-    }
-
-    #[test]
-    fn colour_sequences_are_recognised_and_bounded() {
-        assert_eq!(sgr_len(b"\x1b[m", 0), Some(3));
-        assert_eq!(sgr_len(b"\x1b[1;38:5:208m", 0), Some(13));
-        assert_eq!(sgr_len(b"\x1b[2J", 0), None, "only colour passes");
-        assert_eq!(sgr_len(b"\x1b[", 0), None);
-        let mut long = b"\x1b[".to_vec();
-        long.extend_from_slice(&[b'1'; 100]);
-        long.push(b'm');
-        assert_eq!(sgr_len(&long, 0), None);
-    }
-
-    #[test]
-    fn utf8_is_decoded_strictly() {
-        assert_eq!(utf8("é".as_bytes(), 0), Some((2, 0xe9)));
-        assert_eq!(utf8("✓".as_bytes(), 0), Some((3, 0x2713)));
-        assert_eq!(utf8("\u{10FFFF}".as_bytes(), 0), Some((4, 0x10ffff)));
-        assert_eq!(utf8(b"\xc0\xaf", 0), None, "overlong");
-        assert_eq!(utf8(b"\xe0\x80\xaf", 0), None, "overlong");
-        assert_eq!(utf8(b"\xed\xa0\x80", 0), None, "a surrogate");
-        assert_eq!(utf8(b"\xf4\x90\x80\x80", 0), None, "past U+10FFFF");
-        assert_eq!(utf8(b"\xe2\x9c", 0), None, "cut short");
-        assert_eq!(utf8(b"\x9c", 0), None, "a continuation alone");
     }
 
     #[test]
