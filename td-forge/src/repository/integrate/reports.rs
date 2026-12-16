@@ -36,24 +36,9 @@ pub(super) fn retain(
     let digest = Sha256::digest(data);
     let mut buf = [0; 64];
     let name = schedule::hex(&mut buf, Id::Sha256(digest))?;
-    let result = td_fs::replace_stream(
-        dir,
-        name.as_ref(),
-        0o600,
-        |file| file.write_all(data),
-        |stage, dest| {
-            std::fs::hard_link(stage, dest)?;
-            std::fs::remove_file(stage)
-        },
-    );
-    match result {
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            load(admission, dir, &digest, data.len())?;
-        }
-        other => other?,
+    if objects::link_immutable(dir, name, |file| file.write_all(data), || Ok(()))?.is_none() {
+        load(admission, dir, &digest, data.len())?;
+        dir.sync_all()?;
     }
-    // replace_stream tolerates unsupported directory sync. Reports
-    // require durable publication, including on the existing-file path.
-    dir.sync_all()?;
     Ok(digest)
 }

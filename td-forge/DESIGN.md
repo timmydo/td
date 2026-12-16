@@ -328,6 +328,11 @@ under its lowercase SHA-256 in either Git format. Identical packs share
 one file. Writers sync the file before linking it without replacement,
 verify an existing file before reuse and sync the directory before
 committing any reference. Keep installed packs immutable.
+Packs and reports use `td_fs::replace_stream_strict`. One successful
+directory sync suffices after publication. Unsupported directory sync
+fails the operation. Only an existing destination at the hard link
+allows the race loser to verify the winner and sync the directory.
+An earlier failure with the same error code cannot establish reuse.
 
 For a complete pack of at least 1 MiB, a writer with spare parallelism
 can stage a private temporary file and sync it during verification.
@@ -2732,10 +2737,23 @@ transaction round trip, and command time covers the receiver. Sum
 repeated stages within a push. Only stages present every round
 have medians.
 
+Compare the maximum push wall time and round number on each side.
+At 21 or more trials, also report the nearest-rank 95th percentile.
+`slowest-stage` lines describe the single slowest forge push for that
+operation. Keep absent stages out of that breakdown. Independent stage
+maxima could describe unrelated stalls in different pushes.
+
 Root storage and verification can overlap. `store-root` measures
 storage wall time, including any `await-verification` before linking.
 An existing file or an I/O error can defer that wait until after the
 storage operation.
+
+For new packs, distinguish `pack-lookup`, `pack-write`, `pack-file-sync`,
+`object-link` (link and remove the temporary name) and
+`pack-directory-sync`. The sync measurements cover the blocking calls
+alone. Reuse includes verification in the lookup and a directory sync.
+A lost link race reports `pack-race-verify` and the winner's directory
+sync. Only successful new publications report the staged file sync.
 
 For pack indexing alone, substitute `perf::compare_index` for
 `perf::compare_git` in the same command. Build one self-contained

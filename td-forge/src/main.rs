@@ -19,23 +19,27 @@ mod scgi;
 mod snapshot;
 mod workers;
 
+static TIMINGS: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| env::var_os("TD_FORGE_TIMINGS").is_some());
+
 fn timed<T>(stage: &'static str, run: impl FnOnce() -> T) -> T {
-    if env::var_os("TD_FORGE_TIMINGS").is_none() {
+    if !*TIMINGS {
         return run();
     }
     let start = std::time::Instant::now();
     let result = run();
+    report_time(stage, start.elapsed());
+    result
+}
+
+fn report_time(stage: &'static str, elapsed: std::time::Duration) {
     // The Git client shares this pipe. Emit one complete timing record.
     if let Ok(line) = td_alloc::format_into(
         &mut [0; 128],
-        format_args!(
-            "td-forge-stage {stage} {} us\n",
-            start.elapsed().as_micros()
-        ),
+        format_args!("td-forge-stage {stage} {} us\n", elapsed.as_micros()),
     ) {
         let _ = io::stderr().lock().write_all(line.as_bytes());
     }
-    result
 }
 
 fn hash(format: Format, data: &[u8]) -> Id {

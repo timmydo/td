@@ -56,7 +56,7 @@ pub fn replace_with(
             file.write_all(bytes)
         },
         |temporary| std::fs::rename(temporary, path),
-        File::sync_all,
+        |file, point| point.if_supported(file.sync_all()),
     )
 }
 
@@ -70,13 +70,31 @@ fn named(path: &Path, stage: &str, error: io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("{}{stage}: {error}", path.display()))
 }
 
+pub(crate) enum SyncPoint {
+    File,
+    Directory,
+}
+
+impl SyncPoint {
+    pub(crate) fn if_supported(self, result: io::Result<()>) -> io::Result<()> {
+        match result {
+            Err(e)
+                if matches!(self, Self::Directory) && e.kind() == io::ErrorKind::InvalidInput =>
+            {
+                Ok(())
+            }
+            other => other,
+        }
+    }
+}
+
 pub(crate) fn stream_with_sync(
     directory: &File,
     path: &Path,
     mode: u32,
     write: impl FnOnce(&mut File) -> io::Result<()>,
     publish: impl FnOnce(&Path) -> io::Result<()>,
-    sync: impl Fn(&File) -> io::Result<()>,
+    mut sync: impl FnMut(&File, SyncPoint) -> io::Result<()>,
 ) -> io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let fail = |e| named(path, "", e);
@@ -118,7 +136,7 @@ pub(crate) fn stream_with_sync(
         Ok(())
     };
     let placed = write(&mut file)
-        .and_then(|()| sync(&file))
+        .and_then(|()| sync(&file, SyncPoint::File))
         .and_then(|()| same_file(&file))
         .and_then(|()| publish(&temporary));
     if let Err(error) = placed {
@@ -127,11 +145,8 @@ pub(crate) fn stream_with_sync(
         }
         return Err(fail(error));
     }
-    match sync(directory) {
-        // EINVAL: a filesystem with no directory sync, so nothing to wait for.
-        Err(error) if error.kind() == io::ErrorKind::InvalidInput => Ok(()),
-        synced => synced.map_err(|e| named(path, " published, directory sync failed", e)),
-    }
+    sync(directory, SyncPoint::Directory)
+        .map_err(|e| named(path, " published, directory sync failed", e))
 }
 
 #[cfg(test)]

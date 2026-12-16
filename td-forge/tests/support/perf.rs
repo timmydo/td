@@ -55,9 +55,16 @@ pub(super) fn compare_threaded_index(tip: td_git::Tip<'_>, input: &[u8]) {
     );
 }
 
+struct Peak {
+    wall: Duration,
+    round: usize,
+    stages: BTreeMap<String, Duration>,
+}
+
 #[derive(Default)]
 struct Samples {
     wall: BTreeMap<&'static str, Vec<Duration>>,
+    peaks: BTreeMap<&'static str, Peak>,
     stages: BTreeMap<(&'static str, String), Vec<Duration>>,
 }
 
@@ -83,8 +90,27 @@ impl Samples {
             *stages.entry(name.to_owned()).or_insert(Duration::ZERO) +=
                 Duration::from_micros(time.parse().unwrap());
         }
-        for (name, elapsed) in stages {
-            self.stages.entry((op, name)).or_default().push(elapsed);
+        self.record(op, stages);
+    }
+
+    fn record(&mut self, op: &'static str, stages: BTreeMap<String, Duration>) {
+        for (name, elapsed) in &stages {
+            self.stages
+                .entry((op, name.clone()))
+                .or_default()
+                .push(*elapsed);
+        }
+        let samples = self.wall.get(op).unwrap();
+        let wall = *samples.last().unwrap();
+        if self.peaks.get(op).is_none_or(|peak| wall > peak.wall) {
+            self.peaks.insert(
+                op,
+                Peak {
+                    wall,
+                    round: samples.len(),
+                    stages,
+                },
+            );
         }
     }
 
@@ -1198,6 +1224,36 @@ fn compare_ssh() {
     })
 }
 
+fn milliseconds(time: Duration) -> f64 {
+    time.as_secs_f64() * 1000.0
+}
+
+fn p95(sorted: &[Duration]) -> f64 {
+    milliseconds(*sorted.get((95 * sorted.len()).div_ceil(100) - 1).unwrap())
+}
+
+#[test]
+fn slowest_push_keeps_its_own_stage_breakdown() {
+    let mut samples = Samples::default();
+    for (wall, sync) in [(3, 2), (8, 1), (5, 4)] {
+        samples
+            .wall
+            .entry("push")
+            .or_default()
+            .push(Duration::from_millis(wall));
+        samples.record(
+            "push",
+            BTreeMap::from([("sync".to_owned(), Duration::from_millis(sync))]),
+        );
+    }
+    let peak = samples.peaks.get("push").unwrap();
+    assert_eq!(peak.round, 2);
+    assert_eq!(peak.wall, Duration::from_millis(8));
+    assert_eq!(peak.stages.get("sync"), Some(&Duration::from_millis(1)));
+    let series: Vec<_> = (1..=21).map(Duration::from_millis).collect();
+    assert_eq!(p95(&series), 20.0);
+}
+
 fn median(v: &mut [Duration], rounds: usize) -> f64 {
     assert_eq!(v.len(), rounds);
     v.sort_unstable();
@@ -1265,6 +1321,27 @@ fn compare(full: bool) {
             let git = median(samples, rounds);
             let td = median(forge.wall.get_mut(op).unwrap(), rounds);
             println!("{op} {git:.3} {td:.3} {:.2}x", td / git);
+        }
+        for (op, peak) in &forge.peaks {
+            let git = stock.peaks.get(op).unwrap();
+            println!(
+                "slowest {op} git {:.3} ms round {} forge {:.3} ms round {}",
+                milliseconds(git.wall),
+                git.round,
+                milliseconds(peak.wall),
+                peak.round
+            );
+            // These wall samples were sorted by median above.
+            if rounds >= 21 {
+                println!(
+                    "p95 {op} git {:.3} ms forge {:.3} ms",
+                    p95(stock.wall.get(op).unwrap()),
+                    p95(forge.wall.get(op).unwrap())
+                );
+            }
+            for (name, d) in &peak.stages {
+                println!("slowest-stage {op} {name} {:.3} ms", milliseconds(*d));
+            }
         }
         for ((op, name), samples) in &mut forge.stages {
             if samples.len() == rounds {

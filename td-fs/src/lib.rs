@@ -14,11 +14,11 @@
 #![deny(unsafe_code)]
 
 mod publication;
-#[cfg(target_os = "linux")]
-pub use publication::replace_stream;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use publication::{has_attributes, rename_entry};
 pub use publication::{replace, replace_with};
+#[cfg(target_os = "linux")]
+pub use publication::{replace_stream, replace_stream_strict, SyncTimes};
 
 mod bounded;
 mod on_path;
@@ -192,7 +192,7 @@ mod write_tests {
                 0o600,
                 |file| file.write_all(b"new"),
                 |stage| std::fs::rename(stage, &path),
-                |file| {
+                |file, _| {
                     if file.metadata()?.is_dir() == fail_directory {
                         Err(io::ErrorKind::StorageFull.into())
                     } else {
@@ -208,6 +208,53 @@ mod write_tests {
                 if fail_directory { b"new" } else { b"old" }
             );
             assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn unsupported_directory_sync_only_succeeds_under_portable_policy() {
+        use crate::publication::staging::{stream_with_sync, SyncPoint};
+        use std::io::Write;
+        let dir = TempDir::new("strict-sync").unwrap();
+        let path = dir.join("out");
+        let directory = std::fs::File::open(dir.path()).unwrap();
+        for strict in [true, false] {
+            let mut steps = Vec::new();
+            let seen = std::cell::Cell::new(false);
+            let result = stream_with_sync(
+                &directory,
+                &path,
+                0o600,
+                |file| file.write_all(b"complete"),
+                |stage| {
+                    std::fs::rename(stage, &path)?;
+                    seen.set(true);
+                    Ok(())
+                },
+                |file, point| {
+                    let is_dir = matches!(point, SyncPoint::Directory);
+                    assert_eq!(is_dir, file.metadata()?.is_dir());
+                    assert_eq!(is_dir, seen.get());
+                    steps.push(is_dir);
+                    let result = if is_dir {
+                        Err(io::ErrorKind::InvalidInput.into())
+                    } else {
+                        file.sync_all()
+                    };
+                    if strict {
+                        result
+                    } else {
+                        point.if_supported(result)
+                    }
+                },
+            );
+            assert_eq!(steps, [false, true]);
+            if strict {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+            } else {
+                result.unwrap();
+            }
+            assert_eq!(std::fs::read(&path).unwrap(), b"complete");
         }
     }
 

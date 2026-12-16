@@ -20,6 +20,31 @@ fn verify_root(
     })
 }
 
+/// None means a competing link won. Verify its bytes and sync the
+/// directory before using that name. No other failure permits reuse.
+pub(super) fn link_immutable(
+    dir: &File,
+    leaf: &str,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+    permit: impl FnOnce() -> io::Result<()>,
+) -> io::Result<Option<td_fs::SyncTimes>> {
+    let mut collision = false;
+    let result = td_fs::replace_stream_strict(dir, leaf.as_ref(), 0o600, write, |stage, dest| {
+        permit()?;
+        timed("object-link", || {
+            if let Err(e) = fs::hard_link(stage, dest) {
+                collision = e.kind() == io::ErrorKind::AlreadyExists;
+                return Err(e);
+            }
+            fs::remove_file(stage)
+        })
+    });
+    match result {
+        Err(_) if collision => Ok(None),
+        other => other.map(Some),
+    }
+}
+
 struct Hex<'a>(&'a [u8]);
 
 impl std::fmt::Display for Hex<'_> {
@@ -763,9 +788,9 @@ impl Objects {
             size: bytes.len() as u64,
             extension: None,
         };
-        match self.verified_size(&digest) {
+        match timed("pack-lookup", || self.verified_size(&digest)) {
             Ok(size) if size == pack.size => {
-                self.packs.sync_all()?;
+                timed("pack-directory-sync", || self.packs.sync_all())?;
                 return Ok((id, pack));
             }
             Ok(_) => return Err(invalid().into()),
@@ -775,37 +800,38 @@ impl Objects {
         let mut buf = [0; 64];
         let leaf =
             format_into(&mut buf, format_args!("{}", Hex(&digest))).map_err(|_| invalid())?;
-        let placed = td_fs::replace_stream(
+        let placed = link_immutable(
             &self.packs,
-            leaf.as_ref(),
-            0o600,
+            leaf,
             |f| {
-                if rejected.is_none() {
-                    return f.write_all(bytes);
-                }
-                for chunk in bytes.chunks(1 << 20) {
-                    f.write_all(chunk)?;
-                    cancelled()?;
-                }
-                Ok(())
+                timed("pack-write", || {
+                    if rejected.is_none() {
+                        return f.write_all(bytes);
+                    }
+                    for chunk in bytes.chunks(1 << 20) {
+                        f.write_all(chunk)?;
+                        cancelled()?;
+                    }
+                    Ok(())
+                })
             },
-            |stage, dest| {
-                permit()?;
-                fs::hard_link(stage, dest)?;
-                fs::remove_file(stage)
-            },
-        );
+            permit,
+        )?;
         match placed {
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                if self.verified_size(&digest)? != bytes.len() as u64 {
+            None => {
+                if timed("pack-race-verify", || self.verified_size(&digest))? != bytes.len() as u64
+                {
                     return Err(invalid().into());
                 }
+                timed("pack-directory-sync", || self.packs.sync_all())?;
             }
-            other => other?,
+            Some(times) => {
+                if *crate::TIMINGS {
+                    crate::report_time("pack-file-sync", times.file);
+                    crate::report_time("pack-directory-sync", times.directory);
+                }
+            }
         }
-        // Require directory sync even on filesystems where replace_stream
-        // would accept EINVAL, and after losing the link race.
-        self.packs.sync_all()?;
         Ok((id, pack))
     }
 
@@ -908,6 +934,26 @@ mod tests {
     use super::*;
     use td_alloc::Alloc;
     use td_fs::TempDir;
+
+    #[test]
+    fn only_a_link_collision_allows_reuse() {
+        let dir = TempDir::new("forge-link").unwrap();
+        let parent = File::open(dir.path()).unwrap();
+        let place = |bytes: &[u8]| {
+            link_immutable(&parent, "object", |file| file.write_all(bytes), || Ok(()))
+        };
+        assert!(place(b"first").unwrap().is_some());
+        assert!(place(b"second").unwrap().is_none());
+        let revoked = link_immutable(
+            &parent,
+            "object",
+            |file| file.write_all(b"third"),
+            || Err(io::ErrorKind::AlreadyExists.into()),
+        );
+        assert_eq!(revoked.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(dir.join("object")).unwrap(), b"first");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn staged_storage_error_then_success_and_reuse() {
