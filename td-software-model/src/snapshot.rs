@@ -174,6 +174,51 @@ pub const POLL_IDLE_MS: u64 = 15_000;
 pub const POLL_IMAGE_MS: u64 = 60_000;
 pub const POLL_RETRY_MS: u64 = 5_000;
 
+/// One outstanding request per application. Refreshes during a read coalesce.
+#[derive(Default)]
+pub struct Poll {
+    asking: bool,
+    next: u64,
+    last: u64,
+    again: bool,
+}
+
+impl Poll {
+    pub fn asking(&self) -> bool {
+        self.asking
+    }
+
+    pub fn begin(&mut self, now: u64, cached: bool, active_runtime: bool) -> bool {
+        if active_runtime {
+            self.next = self.next.min(self.last.saturating_add(POLL_ACTIVE_MS));
+        }
+        if !cached || self.asking || now < self.next {
+            return false;
+        }
+        self.asking = true;
+        self.last = now;
+        true
+    }
+
+    pub fn refresh(&mut self) {
+        self.next = 0;
+        self.again = self.asking;
+    }
+
+    pub fn schedule(&mut self, now: u64) {
+        self.next = now;
+    }
+
+    pub fn finish(&mut self, now: u64, snapshot: Option<&Snapshot>, pending: bool) {
+        self.asking = false;
+        let again = core::mem::take(&mut self.again);
+        self.next = match snapshot {
+            Some(snapshot) => snapshot.next_poll(now, again, pending),
+            None => now.saturating_add(POLL_RETRY_MS),
+        };
+    }
+}
+
 impl Snapshot {
     /// Next successful status deadline in the caller's millisecond clock.
     pub fn next_poll(&self, now: u64, again: bool, pending: bool) -> u64 {
@@ -310,6 +355,20 @@ pub fn parse(name: &str, body: &str) -> Result<Snapshot, String> {
 #[cfg(test)]
 mod poll_tests {
     use super::*;
+    #[test]
+    fn requests_never_overlap_and_runtime_demand_shortens_a_retry() {
+        let mut poll = Poll::default();
+        assert!(!poll.begin(10, false, true));
+        assert!(poll.begin(10, true, false));
+        poll.refresh();
+        assert!(!poll.begin(11, true, true));
+        poll.finish(11, None, false);
+        assert!(!poll.begin(10 + POLL_ACTIVE_MS, true, false));
+        assert!(poll.begin(10 + POLL_ACTIVE_MS, true, true));
+        poll.finish(u64::MAX - 1, None, false);
+        assert!(!poll.begin(u64::MAX - 1, true, false));
+        assert!(poll.begin(u64::MAX, true, false));
+    }
 
     #[test]
     fn an_explicit_refresh_takes_priority_and_deadlines_saturate() {

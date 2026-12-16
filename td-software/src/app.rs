@@ -175,10 +175,7 @@ struct Entry {
     known: Option<Status>,
     /// The last request's failure.
     error: Option<String>,
-    /// A status request is out.
-    asking: bool,
-    next_poll: u64,
-    last_poll: u64,
+    poll: crate::snapshot::Poll,
     transfer: Option<Transfer>,
     /// An operation asked for whose start no status has shown yet.
     pending: Option<Operation>,
@@ -187,8 +184,6 @@ struct Entry {
     /// The request for `pending` got no `ok` that said root did not act
     /// on it, so the next status decides whether it started.
     uncertain: bool,
-    /// Asked to read again while a status request was out.
-    again: bool,
     /// `last=` when `pending` was asked for, so an outcome an uncertain
     /// request did not cause is not taken for its own.
     last_before: Option<(Operation, Option<String>)>,
@@ -277,14 +272,11 @@ impl App {
                 snapshot: None,
                 known: None,
                 error: None,
-                asking: false,
-                next_poll: 0,
-                last_poll: 0,
+                poll: crate::snapshot::Poll::default(),
                 transfer: None,
                 pending: None,
                 started: false,
                 uncertain: false,
-                again: false,
                 last_before: None,
             })
             .collect::<Vec<_>>();
@@ -413,7 +405,7 @@ impl App {
         if self
             .entries
             .iter()
-            .any(|entry| entry.policy().busy() || entry.asking)
+            .any(|entry| entry.policy().busy() || entry.poll.asking())
             || self.folders.as_ref().is_some_and(Folders::busy)
         {
             100
@@ -467,20 +459,14 @@ impl App {
             }
         }
         for entry in &mut self.entries {
-            if runtimes
+            let active_runtime = runtimes
                 .iter()
                 .zip(td_software_model::FLATHUB_RUNTIMES)
-                .any(|(needed, runtime)| *needed && runtime.name == entry.application.name)
+                .any(|(needed, runtime)| *needed && runtime.name == entry.application.name);
+            if entry
+                .poll
+                .begin(now_ms, entry.application.flathub.is_some(), active_runtime)
             {
-                entry.next_poll = entry
-                    .next_poll
-                    .min(entry.last_poll.saturating_add(POLL_ACTIVE_MS));
-            }
-            // An application the image ships has no cache to read.
-            let flathub = entry.application.flathub.is_some();
-            if flathub && !entry.asking && now_ms >= entry.next_poll {
-                entry.asking = true;
-                entry.last_poll = now_ms;
                 self.jobs.push(Job::Status(entry.application.name.clone()));
             }
         }
@@ -488,8 +474,7 @@ impl App {
 
     fn refresh(&mut self) {
         for entry in &mut self.entries {
-            entry.next_poll = 0;
-            entry.again = entry.asking;
+            entry.poll.refresh();
         }
         self.tick(self.now_ms);
         self.say("Reading every status again");
@@ -509,7 +494,7 @@ impl App {
                 let Some(entry) = self.entry_mut(&name) else {
                     return;
                 };
-                entry.next_poll = now;
+                entry.poll.schedule(now);
                 match result {
                     Ok(()) => {
                         entry.started = true;
@@ -581,14 +566,12 @@ impl App {
         let Some(entry) = self.entry_mut(name) else {
             return;
         };
-        entry.asking = false;
-        let again = std::mem::take(&mut entry.again);
         let snapshot = match result {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 entry.error = Some(error);
                 entry.transfer = None;
-                entry.next_poll = now.saturating_add(POLL_RETRY_MS);
+                entry.poll.finish(now, None, false);
                 return;
             }
         };
@@ -625,7 +608,9 @@ impl App {
                 ended = snapshot.last.clone().filter(|(verb, _)| *verb == running);
             }
         }
-        entry.next_poll = snapshot.next_poll(now, again, entry.pending.is_some());
+        entry
+            .poll
+            .finish(now, Some(&snapshot), entry.pending.is_some());
         if let Some(status) = snapshot.status() {
             entry.known = Some(status.clone());
         }
