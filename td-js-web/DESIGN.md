@@ -922,6 +922,39 @@ borrow gives the current edit state. A suspended or terminated page
 returns no control state. The unified tree state for painting and
 submission remains planned (td-js/DESIGN.md, "Form state").
 
+## HTML canvas
+
+PageHost::has_canvas opts into a bitmap on HTML canvas elements.
+An element starts at 300 by 150 unless width and height attributes
+specify otherwise. Read the leading nonnegative decimal integer
+of up to 64 input bytes, allowing a leading + and ASCII whitespace.
+Clamp the exposed size to 4096 on either axis. Width and height
+attribute writes are admitted on these elements. A dimension write
+resets the pixels and context state even at the same size.
+
+The 2d context supports solid CSS fill colours, globalAlpha,
+save and restore (64 states), axis scaling, translation,
+resetTransform, fillRect and clearRect. Edges round to device
+pixels. There are no paths, gradients, fonts or external sources.
+ImageData holds a fixed-buffer Uint8ClampedArray. createImageData, getImageData
+and the three-argument putImageData use straight RGBA and ignore
+the transform. Reads outside the bitmap return transparent black.
+
+A context needs no more than 4096 on either axis and 2,097,152
+pixels. A document admits 128 live contexts and 4,194,304 pixels
+in all on its script budget. Unsupported or excessive contexts
+return null. Every pixel operation charges work and polls the host.
+Bitmap bytes count toward the detached sweep threshold. The sweep
+releases storage along with the owning node.
+
+Session, StoredSession and LayoutSource lend the pixel slice and
+intrinsic size for one live node. Empty bytes mean transparent.
+An untouched backing has revision zero. Pixel writes change the
+revision and invalidate layout reuse. The host compares node
+identity, dimensions and revision within a session. Attached pixel
+writes also require publication without synthesizing a DOM mutation.
+Only successful publication clears that dirty flag.
+
 ## Synchronous measurements
 
 A PageHost can opt in at setup to Element.getBoundingClientRect,

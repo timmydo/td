@@ -674,7 +674,11 @@ impl Session {
 
     fn discard_detached_edits(&mut self) {
         let dom = &mut self.page.dom;
-        if dom.controls.dirty || dom.tree.dropped_records() != 0 || dom.tree.record_count() == 0 {
+        if dom.controls.dirty
+            || dom.canvases.as_ref().is_some_and(|maps| maps.dirty)
+            || dom.tree.dropped_records() != 0
+            || dom.tree.record_count() == 0
+        {
             return;
         }
         // A later removal of a connected target leaves a record at
@@ -867,6 +871,10 @@ impl Session {
 
     pub fn layout_version(&self) -> Option<crate::LayoutVersion> {
         self.page.layout_version()
+    }
+
+    pub fn canvas(&self, node: NodeId) -> Option<crate::Canvas<'_>> {
+        self.page.canvas(node)
     }
 
     pub fn dirty(&self) -> bool {

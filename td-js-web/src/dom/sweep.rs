@@ -24,9 +24,10 @@ pub(super) fn threshold(tree: &MutableDocument) -> usize {
     live.saturating_add((live / 16).clamp(64, 1024).min((room / 2).max(1)))
 }
 
-pub(super) fn byte_threshold(tree: &MutableDocument, controls: &Controls) -> usize {
+pub(super) fn byte_threshold(tree: &MutableDocument, controls: &Controls, pixels: usize) -> usize {
     tree.live_bytes()
         .saturating_add(controls.bytes)
+        .saturating_add(pixels)
         .saturating_add(256 << 10)
 }
 
@@ -142,6 +143,10 @@ impl Sweep {
             if let Some(slot) = dom.ids.get_mut(id.index()) {
                 *slot = None;
             }
+            if let Some(maps) = &mut dom.canvases {
+                call.charge(128);
+                maps.forget(id);
+            }
             dom.tree.free(id).map_err(refusal)?;
             freed = true;
         }
@@ -151,7 +156,7 @@ impl Sweep {
             dom.controls.retain_live(dom.tree.document(), host)?;
         }
         dom.collect_at = threshold(&dom.tree);
-        dom.collect_bytes = byte_threshold(&dom.tree, &dom.controls);
+        dom.collect_bytes = byte_threshold(&dom.tree, &dom.controls, dom.bitmap_bytes());
         Ok(())
     }
 }
@@ -161,9 +166,18 @@ impl Dom {
         self.sweep = None;
     }
 
+    fn bitmap_bytes(&self) -> usize {
+        self.canvases.as_ref().map_or(0, canvas::Bitmaps::bytes)
+    }
+
     pub(crate) fn due(&self) -> bool {
         self.tree.live_nodes() >= self.collect_at
-            || self.tree.live_bytes().saturating_add(self.controls.bytes) >= self.collect_bytes
+            || self
+                .tree
+                .live_bytes()
+                .saturating_add(self.controls.bytes)
+                .saturating_add(self.bitmap_bytes())
+                >= self.collect_bytes
     }
     pub(super) fn sweep_call(
         &mut self,

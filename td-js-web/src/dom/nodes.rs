@@ -402,11 +402,21 @@ impl Dom {
                 if !matches!(action, RemoveAttribute) && !valid_attribute(name) {
                     return Err(BindingError::Type("InvalidCharacterError"));
                 }
-                if !writable(name) {
+                let canvas_size = matches!(name, "width" | "height")
+                    && self.canvases.is_some()
+                    && super::canvas::dimensions(self.tree.document(), id).is_some();
+                if !writable(name) && !canvas_size {
                     return Err(BindingError::Type("Unsupported attribute mutation"));
                 }
                 if matches!(action, RemoveAttribute) {
-                    self.tree.remove_attribute(id, name, fuel).map(|_| ())
+                    let removed = self.tree.remove_attribute(id, name, fuel).map_err(edit)?;
+                    if canvas_size && removed {
+                        self.canvases
+                            .as_mut()
+                            .ok_or(Termination::Fault(Fault::Corrupt))?
+                            .forget(id);
+                    }
+                    Ok(())
                 } else if matches!(action, Toggle) {
                     let e = self
                         .tree
@@ -422,6 +432,12 @@ impl Dom {
                     if had && !want {
                         self.tree.remove_attribute(id, name, fuel).map_err(edit)?;
                     }
+                    if canvas_size && had != want {
+                        self.canvases
+                            .as_mut()
+                            .ok_or(Termination::Fault(Fault::Corrupt))?
+                            .forget(id);
+                    }
                     return Ok(Reply::Bool(want));
                 } else {
                     if !bounded_string(
@@ -435,6 +451,14 @@ impl Dom {
                     call.charge(self.scratch.len() as u32);
                     self.tree
                         .set_attribute(id, name, self.scratch.as_str(), fuel)
+                        .map_err(edit)?;
+                    if canvas_size {
+                        self.canvases
+                            .as_mut()
+                            .ok_or(Termination::Fault(Fault::Corrupt))?
+                            .forget(id);
+                    }
+                    Ok(())
                 }
             }
             SetText => match self.tree.node(id).map(Node::kind) {

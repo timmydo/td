@@ -423,6 +423,10 @@ impl StoredSession {
         self.inner.layout_version()
     }
 
+    pub fn canvas(&self, node: NodeId) -> Option<crate::Canvas<'_>> {
+        self.inner.canvas(node)
+    }
+
     pub fn dirty(&self) -> bool {
         self.inner.dirty()
     }
@@ -443,6 +447,11 @@ impl crate::PageHost for Access<'_> {
     fn task_phase(&mut self, phase: crate::TaskPhase) {
         self.host.task_phase(phase);
     }
+
+    fn has_canvas(&self) -> bool {
+        self.host.has_canvas()
+    }
+
     fn has_computed_style(&self) -> bool {
         self.host.has_computed_style()
     }

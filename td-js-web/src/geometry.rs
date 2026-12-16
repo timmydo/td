@@ -22,6 +22,7 @@ pub struct LayoutVersion {
     epoch: u64,
     records: usize,
     writes: u64,
+    canvas: u64,
 }
 
 pub struct LayoutSource<'a>(pub(crate) &'a Dom);
@@ -40,6 +41,7 @@ impl<'a> LayoutSource<'a> {
             epoch: dom.epoch,
             records: dom.tree.record_count(),
             writes: dom.controls.writes,
+            canvas: dom.canvases.as_ref().map_or(0, |c| c.version()),
         })
     }
 
@@ -49,6 +51,10 @@ impl<'a> LayoutSource<'a> {
         previous: Option<&Document>,
     ) -> Result<Document, MutationError> {
         self.0.tree.snapshot_over(memory, previous)
+    }
+
+    pub fn canvas(&self, node: NodeId) -> Option<crate::Canvas<'a>> {
+        self.0.canvases.as_ref()?.read(self.0.tree.document(), node)
     }
 
     pub fn control(&self, node: NodeId) -> Option<Control<'a>> {
@@ -89,6 +95,11 @@ pub trait PageHost: Host {
     /// Publish a start before page code runs. Suspension leaves the
     /// same task active. Finish includes exceptions and termination.
     fn task_phase(&mut self, _phase: crate::TaskPhase) {}
+
+    /// Stable opt-in for HTML canvas at realm creation.
+    fn has_canvas(&self) -> bool {
+        false
+    }
 
     /// A stable decision made when the realm is created.
     fn has_computed_style(&self) -> bool {

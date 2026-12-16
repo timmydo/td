@@ -18,6 +18,14 @@ pub struct HistoryState<'a> {
     pub forward: usize,
     pub fragment_entry: bool,
 }
+/// Borrowed straight RGBA pixels. An empty slice is fully transparent.
+#[derive(Clone, Copy, Debug)]
+pub struct Canvas<'a> {
+    pub width: usize,
+    pub height: usize,
+    pub rgba: &'a [u8],
+    pub revision: u64,
+}
 pub use dom::controls::{Control, KeyEvent, KeyKind};
 pub use fetch::{FetchBody, FetchCredentials, FetchMethod, FetchReply, FetchRequest, FetchTicket};
 pub use geometry::{Geometry, LayoutSource, LayoutVersion, PageHost, ResolvedStyle};
@@ -132,6 +140,9 @@ impl Page {
         dom::check(host)?;
         let mut engine = Engine::new(doc.budget(), options)?;
         let mut dom = Dom::new(doc, limits)?;
+        if host.has_canvas() {
+            dom.canvases = Some(dom::canvas::Bitmaps::new(dom.tree.budget())?);
+        }
         dom.document_cookie = grants.document_cookie;
         dom.address = grants.address;
         if let Some(url) = dom.address.as_ref().filter(|_| host.has_history()) {
@@ -346,6 +357,13 @@ impl Page {
         self.dom.controls.read(target)
     }
 
+    pub fn canvas(&self, node: NodeId) -> Option<Canvas<'_>> {
+        if self.stopped.is_some() || self.engine.suspended() {
+            return None;
+        }
+        LayoutSource(&self.dom).canvas(node)
+    }
+
     pub fn listener_errors(&self) -> u32 {
         self.dom.errors
     }
@@ -358,7 +376,8 @@ impl Page {
     }
 
     pub fn dirty(&self) -> bool {
-        self.dom.controls.dirty
+        self.dom.canvases.as_ref().is_some_and(|c| c.dirty)
+            || self.dom.controls.dirty
             || self.dom.tree.dropped_records() != 0
             || self.dom.tree.records().next().is_some()
     }
@@ -390,6 +409,9 @@ impl Page {
         let doc = copy(&self.dom.tree)?;
         self.dom.clear_records();
         self.dom.controls.dirty = false;
+        if let Some(maps) = &mut self.dom.canvases {
+            maps.dirty = false
+        }
         Ok(doc)
     }
 }

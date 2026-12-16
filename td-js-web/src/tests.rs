@@ -8,8 +8,13 @@ struct Clock {
     stop: bool,
     ms: u64,
     strings: bool,
+    canvas: bool,
 }
-impl PageHost for Clock {}
+impl PageHost for Clock {
+    fn has_canvas(&self) -> bool {
+        self.canvas
+    }
+}
 impl Host for Clock {
     fn allow_dynamic_import(&self) -> bool {
         true
@@ -1744,3 +1749,5 @@ mod geometry;
 mod clone_data;
 
 mod history;
+
+mod canvas;

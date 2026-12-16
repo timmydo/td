@@ -36,7 +36,8 @@
             const kind=type===1 ? Element : type===3 ? Text : type===8 ? Comment
                 : type===10 ? DocumentType : DocumentFragment;
             const input=kind===Element && native("isInput",id);
-            node = create(input ? HTMLInputElement.prototype : kind.prototype);
+            const canvas=canvasEnabled && type===1 && native("canvas",id,"is");
+            node = create(canvas ? CanvasElement.prototype : input ? HTMLInputElement.prototype : kind.prototype);
             register(node, id, kind, input);
             apply(put,wrappers,[id,node]);
         }
@@ -1109,6 +1110,169 @@
         set value(value) {edit("setValue",inputId(this),value===null?"":string(value));}
         get checked() {return native("checked",inputId(this));}
         set checked(value) {native("setChecked",inputId(this),value?1:0);}
+    }
+    const canvasEnabled=native("canvasEnabled");
+    let CanvasElement;
+    if(canvasEnabled) {
+        const contexts=new WeakTable(), drawings=new WeakTable(), images=new WeakTable();
+        const finite=Number.isFinite, trunc=Math.trunc, round=Math.round;
+        const range=RangeError, clamped=Uint8ClampedArray;
+        const asText=Number.prototype.toString, hex=String.prototype.padStart;
+        const typed=Object.getPrototypeOf(clamped.prototype);
+        const count=readOwn(typed,"length").get, tag=readOwn(typed,Symbol.toStringTag).get;
+        function call(id,op,a,b,c,d,e) {return native("canvas",id,op,a,b,c,d,e);}
+        function canvasId(owner) {
+            const id=receiver(owner);
+            if(!call(id,"is")) throw new BadReceiver("Expected a canvas");
+            return id;
+        }
+        function size(w,h) {
+            if(w<=0 || h<=0 || w>4096 || h>4096 || w*h>2097152 || !finite(w*h))
+                throw new range("Invalid image size");
+        }
+        class ImageData {
+            constructor(data,width,height=undefined) {
+                let bytes,w,h;
+                if(data!=null && typeof data==="object" && apply(tag,data,[])==="Uint8ClampedArray") {
+                    w=width>>>0;
+                    const n=native("blob","size",data);
+                    h=height===undefined?n/(4*w):height>>>0;
+                    size(w,h);
+                    if(h!==trunc(h) || n!==4*w*h) throw new range("Image length mismatch");
+                    bytes=data;
+                } else {
+                    w=data>>>0;h=width>>>0;
+                    size(w,h);
+                    bytes=new clamped(4*w*h);
+                }
+                apply(weakSet,images,[this,{bytes,w,h}]);
+            }
+            get width(){return image(this).w;}
+            get height(){return image(this).h;}
+            get data(){return image(this).bytes;}
+        }
+        function image(object) {
+            const s=apply(weakGet,images,[object]);
+            if(!s) throw new BadReceiver("Expected ImageData");
+            return s;
+        }
+        function drawing(object) {
+            const s=apply(weakGet,drawings,[object]);
+            if(!s) throw new BadReceiver("Expected a context");
+            return s;
+        }
+        function context(object) {
+            const s=drawing(object);
+            const serial=call(s.id,"context");
+            if(!serial) throw new range("Canvas limit exceeded");
+            if(serial!==s.serial) {
+                s.serial=serial;
+                s.saved=nullArray([],null);
+                s.paint={fill:255,alpha:1,x:0,y:0,sx:1,sy:1};
+            }
+            return s;
+        }
+        function rectangle(object,clear,args) {
+            if(args.length<4) throw new BadReceiver("Missing coordinates");
+            const x=+args[0], y=+args[1], w=+args[2], h=+args[3];
+            const s=context(object), p=s.paint;
+            const left=x*p.sx+p.x,top=y*p.sy+p.y,right=left+w*p.sx,bottom=top+h*p.sy;
+            if(!finite(left) || !finite(top) || !finite(right) || !finite(bottom)) return;
+            const color=(p.fill>>>8)*256+round((p.fill&255)*p.alpha);
+            call(s.id,clear?"clear":"fill",round(left),round(top),round(right),round(bottom),color);
+        }
+        class CanvasRenderingContext2D {
+            constructor(){throw new BadReceiver("Illegal constructor");}
+            get canvas(){return drawing(this).owner;}
+            get fillStyle(){
+                const rgba=context(this).paint.fill, alpha=rgba&255;
+                if(alpha===255) return "#"+apply(hex,apply(asText,rgba>>>8,[16]),[6,"0"]);
+                return "rgba("+(rgba>>>24)+", "+((rgba>>>16)&255)+", "+((rgba>>>8)&255)+", "+round(alpha*1000/255)/1000+")";
+            }
+            set fillStyle(value) {
+                const text=string(value), s=context(this);
+                if(text.length>256) return;
+                const c=call(s.id,"color",text);
+                if(c!==null) s.paint.fill=c;
+            }
+            get globalAlpha(){return context(this).paint.alpha;}
+            set globalAlpha(value) {
+                const n=+value, s=context(this);
+                if(n>=0 && n<=1) s.paint.alpha=n;
+            }
+            save(){
+                const s=context(this), p=s.paint;
+                if(s.saved.length>=64) throw new range("Too many canvas states");
+                s.saved[s.saved.length]={fill:p.fill,alpha:p.alpha,x:p.x,y:p.y,sx:p.sx,sy:p.sy};
+            }
+            restore(){
+                const s=context(this), a=s.saved;
+                if(a.length){s.paint=a[a.length-1];a.length--;}
+            }
+            scale(x,y) {
+                x=+x;y=+y;
+                const p=context(this).paint;
+                if(finite(x) && finite(y)){p.sx*=x;p.sy*=y;}
+            }
+            translate(x,y) {
+                x=+x;y=+y;
+                const p=context(this).paint;
+                if(finite(x) && finite(y)){p.x+=p.sx*x;p.y+=p.sy*y;}
+            }
+            resetTransform(){
+                const p=context(this).paint;
+                p.x=0;p.y=0;p.sx=1;p.sy=1;
+            }
+            fillRect(x,y,w,h){rectangle(this,false,arguments);}
+            clearRect(x,y,w,h){rectangle(this,true,arguments);}
+            createImageData(w,h){
+                context(this);
+                if(arguments.length===1) {
+                    const a=image(w);
+                    return new ImageData(a.w,a.h);
+                }
+                return new ImageData(w>>>0,h>>>0);
+            }
+            getImageData(x,y,w,h){
+                x=x|0;y=y|0;w=w|0;h=h|0;
+                if(w<0){x+=w;w=-w;}
+                if(h<0){y+=h;h=-h;}
+                size(w,h);
+                const bytes=call(context(this).id,"read",x,y,w,h);
+                return new ImageData(new clamped(bytes),w,h);
+            }
+            putImageData(value,x,y){
+                if(arguments.length!==3) throw new BadReceiver("Expected image and position");
+                const a=image(value);
+                x=x|0;y=y|0;
+                if(apply(count,a.bytes,[])!==4*a.w*a.h) throw new BadReceiver("Detached ImageData");
+                call(context(this).id,"put",x,y,a.w,a.h,a.bytes);
+            }
+        }
+        class HTMLCanvasElement extends Element {
+            constructor(){throw new BadReceiver("Illegal constructor");}
+            get width(){return call(canvasId(this),"width");}
+            get height(){return call(canvasId(this),"height");}
+            set width(value){edit("setAttribute",canvasId(this),"width",stringify(value>>>0));}
+            set height(value){edit("setAttribute",canvasId(this),"height",stringify(value>>>0));}
+            getContext(type){
+                const id=canvasId(this);
+                if(!arguments.length) throw new BadReceiver("Expected context type");
+                if(string(type)!=="2d" || !call(id,"context")) return null;
+                let c=apply(weakGet,contexts,[this]);
+                if(!c) {
+                    c=create(CanvasRenderingContext2D.prototype);
+                    apply(weakSet,drawings,[c,{__proto__:null,id,owner:this,serial:0,paint:null,saved:null}]);
+                    apply(weakSet,contexts,[this,c]);
+                }
+                return c;
+            }
+        }
+        CanvasElement=HTMLCanvasElement;
+        for(const type of [HTMLCanvasElement,CanvasRenderingContext2D,ImageData]){
+            define(type.prototype,Symbol.toStringTag,{value:type.name,configurable:true});
+            define(window,type.name,{value:type,configurable:true,writable:true});
+        }
     }
     let readyState="interactive";
     class Document extends ParentNode {

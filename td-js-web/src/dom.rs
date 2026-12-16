@@ -1,5 +1,6 @@
 //! Numeric slots resolve through a checked table. Only the tree creates
 //! node identities, and a published identity survives detachment.
+pub(super) mod canvas;
 pub(super) mod controls;
 mod markup;
 mod nodes;
@@ -27,6 +28,7 @@ pub(super) struct Dom {
     scratch: BudgetString,
     attribute_name: BudgetString,
     pub controls: Controls,
+    pub canvases: Option<canvas::Bitmaps>,
     pub errors: u32,
     timer_origin: Option<u64>,
     pub next_timer: Option<u64>,
@@ -155,10 +157,11 @@ impl Dom {
             epoch: 0,
             geometry: crate::Geometry::default(),
             collect_at: sweep::threshold(&tree),
-            collect_bytes: sweep::byte_threshold(&tree, &controls),
+            collect_bytes: sweep::byte_threshold(&tree, &controls, 0),
             sweep: None,
             tree,
             controls,
+            canvases: None,
             ids,
             scratch,
             attribute_name,
@@ -492,6 +495,12 @@ impl Host for Environment<'_> {
         let is = |name: &[u8]| op.same(StrView::Latin1(name));
         if is(b"dataKind") {
             return Ok(call.data_kind(1)?.map_or(Reply::Null, Reply::Text));
+        }
+        if is(b"canvasEnabled") {
+            return Ok(Reply::Bool(dom.canvases.is_some()));
+        }
+        if is(b"canvas") {
+            return dom.canvas_call(self.host, call);
         }
         if is(b"hasGeometry") {
             return Ok(Reply::Bool(self.host.has_geometry()));
