@@ -1492,10 +1492,17 @@ and blend with globalAlpha. Snap a sample within 2⁻³² source pixels
 of an integer to that boundary, choosing the higher index for ties.
 Apply the same tolerance as a fraction of each destination extent
 when testing the inclusive start and exclusive end. Clamp accepted
-samples to the start before scaling to source pixels. Singular transforms
-and empty rectangles
-paint nothing. An empty or over-limit source raises RangeError. No
-smoothing, cross-document sources or network images are supported.
+samples to the start before scaling to source pixels. Singular
+transforms and empty rectangles paint nothing. An empty or over-limit
+source raises RangeError. No smoothing, cross-document sources or
+network images are supported.
+
+At extreme destination scales the relative tie tolerance can reach
+whole device pixels. Reflection can then change which edge pixels
+survive clipping. For example, drawing an opaque 1×1 canvas at
+(1, 0) with extent (2³², 1) on a 2×1 destination paints one pixel.
+Reflecting that draw across x = 1 can paint both. Pixel-exact
+symmetry at these scales remains unsupported.
 
 Distinct canvases borrow their backings in place. A self-copy snapshots
 the backing into caller-budgeted storage just before its first write
