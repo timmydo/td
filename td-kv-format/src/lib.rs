@@ -340,9 +340,104 @@ impl Frame {
     }
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub enum ReplayError<E> {
+    Source(E),
+    Buffer,
+    Header(u64, HeaderError),
+    Checksum(u64),
+    Payload(u64, PayloadError),
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct Replay {
+    pub end: u64,
+    pub repaired: bool,
+}
+
+/// Read to the last good record. The reader fills each slice up to EOF.
+/// Storage is requested only after checking the declared length against
+/// the file. On any error discard all visited entries and leave the log
+/// untouched.
+pub fn replay<B: AsMut<[u8]>, E>(
+    file_len: u64,
+    mut read: impl FnMut(&mut [u8]) -> Result<usize, E>,
+    mut storage: impl FnMut(u32) -> Result<B, E>,
+    mut apply: impl FnMut(Entry<'_>),
+) -> Result<Replay, ReplayError<E>> {
+    use ReplayError::{Buffer, Header, Payload, Source};
+    let mut end = 0;
+    let mut header = [0; HEADER_LEN];
+    let repaired = loop {
+        let count = read(&mut header).map_err(Source)?;
+        if count == 0 {
+            break end != file_len;
+        }
+        let Some(frame) = Frame::plan(header.get(..count).ok_or(Buffer)?, end, file_len)
+            .map_err(|e| Header(end, e))?
+        else {
+            break true;
+        };
+        let mut scratch = storage(frame.body_len()).map_err(Source)?;
+        let len = usize::try_from(frame.body_len()).map_err(|_| Buffer)?;
+        let body = scratch.as_mut().get_mut(..len).ok_or(Buffer)?;
+        let count = read(body).map_err(Source)?;
+        match frame.verify(body.get(..count).ok_or(Buffer)?) {
+            Checksum::Valid => {}
+            Checksum::RepairTail => break true,
+            Checksum::Corrupt => return Err(ReplayError::Checksum(end)),
+        }
+        visit(body, &mut apply).map_err(|e| Payload(end, e))?;
+        end = frame.end();
+    };
+    Ok(Replay { end, repaired })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_repairs_only_the_final_record() {
+        let mut bytes = [0; 2 * (HEADER_LEN + 4)];
+        let width = bytes.len() / 2;
+        for record in bytes.chunks_mut(width) {
+            finish(record, 0).unwrap();
+        }
+        fn run<const N: usize>(mut src: &[u8]) -> Result<Replay, ReplayError<()>> {
+            replay(
+                src.len() as u64,
+                |out| {
+                    let len = src.len().min(out.len());
+                    out[..len].copy_from_slice(&src[..len]);
+                    src = &src[len..];
+                    Ok::<_, ()>(len)
+                },
+                |_| Ok([0u8; N]),
+                |_| {},
+            )
+        }
+        for cut in 0..=bytes.len() {
+            assert_eq!(
+                run::<8>(&bytes[..cut]),
+                Ok(Replay {
+                    end: (cut / width * width) as u64,
+                    repaired: cut % width != 0
+                })
+            );
+        }
+        assert_eq!(run::<3>(&bytes), Err(ReplayError::Buffer));
+        bytes[width + HEADER_LEN] ^= 1;
+        assert_eq!(
+            run::<4>(&bytes),
+            Ok(Replay {
+                end: width as u64,
+                repaired: true
+            })
+        );
+        bytes[HEADER_LEN] ^= 1;
+        assert_eq!(run::<4>(&bytes), Err(ReplayError::Checksum(0)));
+    }
 
     #[test]
     fn snapshot_chunk_threshold_counts_payload_only() {

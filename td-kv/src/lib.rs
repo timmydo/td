@@ -54,7 +54,9 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
-use td_kv_format::{self as log, entry_size, HeaderError, HEADER_LEN};
+#[cfg(test)]
+use td_kv_format::HEADER_LEN;
+use td_kv_format::{self as log, entry_size, HeaderError};
 #[cfg(test)]
 use td_kv_format::{crc32, RECORD_MAGIC};
 
@@ -235,20 +237,6 @@ fn table_mut<'a>(tables: &'a mut Tables, name: &str) -> &'a mut TableMap {
     Arc::make_mut(slot)
 }
 
-fn apply_payload(
-    payload: &[u8],
-    tables: &mut Tables,
-    live: &mut u64,
-) -> Result<(), log::PayloadError> {
-    log::visit(payload, |log::Entry { table, key, value }| {
-        let map = table_mut(tables, table);
-        match value {
-            Some(bytes) => insert_entry(map, table, key.to_vec(), Arc::from(bytes), live),
-            None => remove_entry(map, table, key, live),
-        }
-    })
-}
-
 fn read_fill(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
     let mut filled = 0usize;
     while filled < buf.len() {
@@ -287,53 +275,40 @@ fn replay_records(
 ) -> Result<Replayed, Error> {
     let mut tables = Tables::new();
     let mut live = 0u64;
-    let mut pos = 0u64;
-    let mut repaired = false;
-    let mut header = [0u8; HEADER_LEN];
-
-    loop {
-        let read = read_fill(&mut reader, &mut header)?;
-        if read == 0 {
-            break;
+    let replay = log::replay(
+        file_len,
+        |buf| read_fill(&mut reader, buf).map_err(Error::from),
+        |len| {
+            let size = usize::try_from(len).map_err(|_| framing_err())?;
+            td_alloc::filled_vec(admission, size, 0u8).map_err(allocation_error)
+        },
+        |log::Entry { table, key, value }| {
+            let map = table_mut(&mut tables, table);
+            match value {
+                Some(bytes) => insert_entry(map, table, key.to_vec(), Arc::from(bytes), &mut live),
+                None => remove_entry(map, table, key, &mut live),
+            }
+        },
+    )
+    .map_err(|e| match e {
+        log::ReplayError::Source(e) => e,
+        log::ReplayError::Buffer => framing_err(),
+        log::ReplayError::Header(pos, HeaderError::Magic) => {
+            Error::Corrupt(format!("bad record magic at offset {pos}"))
         }
-        let Some(frame) = log::Frame::plan(
-            header.get(..read).ok_or_else(framing_err)?,
-            pos,
-            file_len,
-        )
-        .map_err(|error| match error {
-            HeaderError::Magic => Error::Corrupt(format!("bad record magic at offset {}", pos)),
-            HeaderError::Oversize(len) => {
-                Error::Corrupt(format!("record at offset {} declares {} bytes", pos, len))
-            }
-        })?
-        else {
-            repaired = true;
-            break;
-        };
-        let size = usize::try_from(frame.body_len()).map_err(|_| framing_err())?;
-        let mut payload = td_alloc::filled_vec(admission, size, 0u8).map_err(allocation_error)?;
-        let got = read_fill(&mut reader, &mut payload)?;
-        match frame.verify(payload.get(..got).ok_or_else(framing_err)?) {
-            log::Checksum::Valid => {}
-            log::Checksum::RepairTail => {
-                repaired = true;
-                break;
-            }
-            log::Checksum::Corrupt => {
-                return Err(Error::Corrupt(format!("crc mismatch at offset {}", pos)))
-            }
+        log::ReplayError::Header(pos, HeaderError::Oversize(len)) => {
+            Error::Corrupt(format!("record at offset {pos} declares {len} bytes"))
         }
-        apply_payload(&payload, &mut tables, &mut live)
-            .map_err(|msg| Error::Corrupt(format!("record at offset {}: {}", pos, msg)))?;
-        pos = frame.end();
-    }
-
+        log::ReplayError::Checksum(pos) => Error::Corrupt(format!("crc mismatch at offset {pos}")),
+        log::ReplayError::Payload(pos, msg) => {
+            Error::Corrupt(format!("record at offset {pos}: {msg}"))
+        }
+    })?;
     Ok(Replayed {
         tables,
         live,
-        end: pos,
-        repaired: repaired || pos != file_len,
+        end: replay.end,
+        repaired: replay.repaired,
     })
 }
 
