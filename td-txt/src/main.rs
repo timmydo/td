@@ -16,6 +16,8 @@
 //! driven by `../tests/conformance.rs`. That corpus, not this file, is the
 //! contract.
 
+#[path = "../../td-txt-model/src/address.rs"]
+mod address;
 #[allow(dead_code, reason = "shared fallible allocation helpers")]
 #[path = "../../td-alloc/src/lib.rs"]
 mod allocation;
@@ -199,6 +201,7 @@ mod tests {
             "../td-txt-model/src/glob.rs",
             "../td-alloc/src/lib.rs",
             "../td-txt-model/src/options.rs",
+            "../td-txt-model/src/address.rs",
             "../td-txt-model/src/selection.rs",
             "../td-txt-model/src/listing.rs",
             "../td-txt-model/src/escapes.rs",

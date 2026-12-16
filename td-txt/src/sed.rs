@@ -47,42 +47,7 @@ const DEFAULT_LINE_WRAP: usize = 70;
 
 // ---- script model --------------------------------------------------------
 
-#[derive(Debug)]
-enum AddrKind {
-    Line(u64),
-    Last,
-    /// Index into the script's regex table; `None` is the empty regex `//`.
-    Rx(Option<usize>),
-    Step {
-        first: u64,
-        step: u64,
-    },
-    /// `0` as the start of a range, so the end regex may match on line 1.
-    Zero,
-    /// What a `+`/`~` with a step of 0 leaves behind: an address that matches
-    /// every line, which is how `sed -n '+p'` prints all of them.
-    Always,
-}
-
-#[derive(Debug)]
-enum Addr2 {
-    Kind(AddrKind),
-    Plus(u64),
-    Multiple(u64),
-}
-
-#[derive(Debug, Default)]
-struct Addr {
-    a1: Option<AddrKind>,
-    a2: Option<Addr2>,
-    negate: bool,
-}
-
-impl Addr {
-    fn is_range(&self) -> bool {
-        self.a2.is_some()
-    }
-}
+use crate::address::{Addr, Addr2, AddrKind, Probe, RangeState};
 
 #[derive(Debug)]
 struct Subst {
@@ -185,19 +150,6 @@ struct Script {
     /// The `R` sources, ALREADY OPEN, for the same reason and by the same call:
     /// `get_openfile` serves both lists.
     rfiles: BTreeMap<FileTarget, RFile>,
-}
-
-/// GNU's tri-state. `Closed` is not `Inactive`: a range whose start address is a
-/// LINE NUMBER must not re-arm once it has closed, because `line >= start` would
-/// otherwise be true forever after.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum RangeState {
-    #[default]
-    Inactive,
-    /// Running; carries the line the range started on, which is what `+N`/`~N`
-    /// ends are measured from.
-    Active(u64),
-    Closed,
 }
 
 // ---- script parsing ------------------------------------------------------
@@ -1520,7 +1472,7 @@ fn parse_commands(p: &mut ScriptParser) -> Result<Script, Fatal> {
                     // the mode change is what puts the file before line 1's own
                     // output instead of on the queue behind it. This condition
                     // must stay `parse_addr`'s `prepends`: a `Zero` that is
-                    // admitted and NOT rewritten reaches `kind_matches`, which
+                    // admitted and NOT rewritten reaches `Addr::select`, which
                     // never matches it, so the drift is a silent no-op.
                     b'r' if matches!(addr.a1, Some(AddrKind::Zero)) && addr.a2.is_none() => {
                         addr.a1 = Some(AddrKind::Line(1));
@@ -2442,247 +2394,39 @@ struct Sed {
 /// directly, rather than special-casing line 1 in the start path (which a
 /// leading `n`/`N` would then skip past).
 fn seed_ranges(cmds: &[Cmd]) -> Vec<RangeState> {
-    cmds.iter()
-        .map(|c| match c.addr.a1 {
-            Some(AddrKind::Zero) if c.addr.is_range() => RangeState::Active(0),
-            _ => RangeState::Inactive,
-        })
-        .collect()
-}
-
-/// GNU's `addr,~N` end: the next multiple of N strictly greater than the start
-/// (`line + N - line % N`), so `4,~2` runs through 6.
-fn multiple_end(start: u64, n: u64) -> u64 {
-    if n == 0 {
-        return start;
-    }
-    // Saturating and wrapping cannot differ OBSERVABLY here, which is why `+N`'s
-    // end moved to wrapping and this did not. Overflow needs `n` past the start
-    // (or a start past 2^63, which no file reaches), and then `start % n` is
-    // `start`, so the end is `n` wrapping and `u64::MAX - start` saturating --
-    // both past any input. Changing it would be a rule no case could red.
-    start.saturating_add(n).saturating_sub(start % n)
-}
-
-fn kind_matches(
-    kind: &AddrKind,
-    regexes: &[Regex],
-    last_regex: Option<usize>,
-    // Regexes GNU has already recompiled -- see `NoSub`.
-    recompiled: &std::collections::BTreeSet<usize>,
-    pattern: &[u8],
-    line_number: u64,
-    stream: &mut Stream,
-) -> Result<(bool, Option<usize>), Vec<u8>> {
-    match kind {
-        AddrKind::Line(n) => Ok((line_number == *n, None)),
-        AddrKind::Zero => Ok((false, None)),
-        AddrKind::Always => Ok((true, None)),
-        // Asked HERE and nowhere else, because asking OPENS the next operand:
-        // a `$` that is never evaluated -- the end of a range that has not
-        // started -- must not open one. GNU's `match_address_p` reaches its
-        // `test_eof` on the same terms.
-        AddrKind::Last => Ok((stream.at_last(), None)),
-        // `step` is never 0 here: `first~0` is normalised to a plain line at
-        // parse time, so this arm is only ever a real stride.
-        AddrKind::Step { first, step } => Ok((
-            line_number >= *first && (line_number - *first).is_multiple_of(*step),
-            None,
-        )),
-        AddrKind::Rx(slot) => {
-            let idx = match slot {
-                Some(i) => *i,
-                None => last_regex.ok_or_else(|| NO_PREVIOUS_REGEX.to_string())?,
-            };
-            let re = regexes
-                .get(idx)
-                .ok_or_else(|| NO_PREVIOUS_REGEX.to_string())?;
-            // GNU's recompile mutates the regex, so an address use AFTER an
-            // `s//…/` reads the run's delimiter as that `s` did.
-            let hit = match recompiled.contains(&idx) {
-                true => re.is_match_recompiled(pattern),
-                false => re.is_match(pattern),
-            };
-            Ok((hit.map_err(|e| e.msg)?, Some(idx)))
-        }
-    }
+    cmds.iter().map(|c| c.addr.seed()).collect()
 }
 
 impl Sed {
-    /// Does the command at `idx` select this line? Advances the range state.
-    ///
-    /// Ranges behave as GNU sed's do, including their two asymmetries: a
-    /// LINE-NUMBER start is absolute — it fires on the first line at or past
-    /// it, so a start line consumed by `N`/`n`/`D` is not missed — and only
-    /// such a range is subject to the line-number end test on its own first
-    /// line. A range started by a regex always selects at least that line.
     fn addr_matches(&mut self, idx: usize, stream: &mut Stream) -> Result<bool, Vec<u8>> {
-        // The script is only read through raw pieces here so each borrow ends
-        // before the range state (or `last_regex`) is written.
         let Some(cmd) = self.script.cmds.get(idx) else {
             return Ok(false);
         };
-        let negate = cmd.addr.negate;
-        if cmd.addr.a1.is_none() {
-            return Ok(!negate);
-        }
-        if !cmd.addr.is_range() {
-            let hit = self.match_a1(idx, stream)?;
-            return Ok(hit != negate);
-        }
-        let a1_line = match cmd.addr.a1 {
-            Some(AddrKind::Line(n)) => Some(n),
-            _ => None,
-        };
-        let state = self.ranges.get(idx).copied().unwrap_or_default();
-
-        let hit = if let RangeState::Active(start) = state {
-            let (ends, select) = self.range_step(idx, start, stream)?;
-            if ends {
-                self.set_range(idx, RangeState::Closed);
-            }
-            select
-        } else {
-            let starts = match a1_line {
-                // Absolute, and never re-armed once closed.
-                Some(n) => state != RangeState::Closed && self.line_number >= n,
-                // `AddrKind::Zero` (`0,/re/`) never matches as a start: the
-                // range is seeded ACTIVE before the first cycle instead.
-                None => self.match_a1(idx, stream)?,
+        let mut fallback = RangeState::default();
+        let state = self.ranges.get_mut(idx).unwrap_or(&mut fallback);
+        let hit: Result<bool, String> = cmd.addr.select(state, self.line_number, |probe| {
+            let Probe::Regex(slot) = probe else {
+                return Ok(stream.at_last());
             };
-            if !starts {
-                false
+            let index = slot
+                .or(self.last_regex)
+                .ok_or_else(|| NO_PREVIOUS_REGEX.to_string())?;
+            let re = self
+                .script
+                .regexes
+                .get(index)
+                .ok_or_else(|| NO_PREVIOUS_REGEX.to_string())?;
+            // An address after s// reads the recompiled delimiter.
+            let hit = if self.recompiled.contains(&index) {
+                re.is_match_recompiled(&self.pattern)
             } else {
-                let start = self.line_number;
-                let (ends, select) = self.range_opens(idx, start, a1_line, stream)?;
-                self.set_range(
-                    idx,
-                    if ends {
-                        RangeState::Closed
-                    } else {
-                        RangeState::Active(start)
-                    },
-                );
-                select
+                re.is_match(&self.pattern)
             }
-        };
-        Ok(hit != negate)
-    }
-
-    fn set_range(&mut self, idx: usize, state: RangeState) {
-        if let Some(slot) = self.ranges.get_mut(idx) {
-            *slot = state;
-        }
-    }
-
-    /// The line a range STARTS on. A regex end is not tested here (GNU includes
-    /// at least two lines); a line-number end is, but only bars the line when the
-    /// start address was itself a line number.
-    fn range_opens(
-        &mut self,
-        idx: usize,
-        start: u64,
-        a1_line: Option<u64>,
-        stream: &mut Stream,
-    ) -> Result<(bool, bool), Vec<u8>> {
-        let line = self.line_number;
-        match self.script.cmds.get(idx).map(|c| &c.addr.a2) {
-            Some(Some(Addr2::Kind(AddrKind::Line(n)))) => {
-                let n = *n;
-                // An end already behind the start still yields ONE line when the
-                // range starts on its own start line (`3,1d` deletes line 3).
-                // It yields none when the start line was overshot — `N` jumping
-                // from line 1 to 3 past a `1,2` range.
-                let select = match a1_line {
-                    Some(a1) => line == a1 || line <= n,
-                    None => true,
-                };
-                Ok((line >= n, select))
-            }
-            // `$` is absolute like a line number: `1,$c\TEXT` on a one-line
-            // file must CLOSE on that line, or `c` never prints. So is a
-            // `first~step` end, which is why it is here and not below: GNU
-            // tests every NUMERIC end on the start line, and only a REGEX end
-            // gets its "at least two lines" rule. Untested, `1,1~0d` emptied
-            // the file -- the same shape as the address-0 bug, in the last
-            // numeric spelling.
-            // `+N` counts FROM the start line, so on that line the range ends
-            // only when N is 0. `line >= start + N` says the same thing for every
-            // N that does not overflow, and something else for one that does: an
-            // end that WRAPPED to before the start must still give the range its
-            // second line, which is what GNU does -- `1,+(2^64-1)` ends at line 0
-            // and selects lines 1 and 2, not line 1 alone.
-            Some(Some(Addr2::Plus(n))) => Ok((*n == 0, true)),
-            Some(Some(
-                Addr2::Multiple(_) | Addr2::Kind(AddrKind::Last | AddrKind::Step { .. }),
-            )) => {
-                let (ends, _) = self.range_step(idx, start, stream)?;
-                Ok((ends, true))
-            }
-            _ => Ok((false, true)),
-        }
-    }
-
-    /// A line INSIDE a running range: does it end here, and is it selected?
-    fn range_step(
-        &mut self,
-        idx: usize,
-        start: u64,
-        stream: &mut Stream,
-    ) -> Result<(bool, bool), Vec<u8>> {
-        let line = self.line_number;
-        let kind = match self.script.cmds.get(idx).map(|c| &c.addr.a2) {
-            // `start + N` WRAPS, as GNU's counter does: `1,+(2^64-1)` ends at
-            // line 0, so the range closes on the line after it opened rather
-            // than running to the end of input. Saturating made it run forever.
-            Some(Some(Addr2::Plus(n))) => return Ok((line >= start.wrapping_add(*n), true)),
-            Some(Some(Addr2::Multiple(n))) => return Ok((line >= multiple_end(start, *n), true)),
-            // Past the end line the range closes WITHOUT selecting: reachable
-            // when `b`/`t`/`N` jumped over the end.
-            // A second address of `0` arrives here as `Line(0)`, normalised at
-            // parse time: behind every start, so it closes at once and selects
-            // nothing past the start line. Untreated it fell through to
-            // `kind_matches`, never matched, never ended, and `1,0d` emptied
-            // the file.
-            Some(Some(Addr2::Kind(AddrKind::Line(n)))) => return Ok((line >= *n, line <= *n)),
-            Some(Some(Addr2::Kind(k))) => k,
-            _ => return Ok((true, true)),
-        };
-        let (hit, used) = kind_matches(
-            kind,
-            &self.script.regexes,
-            self.last_regex,
-            &self.recompiled,
-            &self.pattern,
-            line,
-            stream,
-        )?;
-        if let Some(i) = used {
-            self.last_regex = Some(i);
-        }
-        Ok((hit, true))
-    }
-
-    fn match_a1(&mut self, idx: usize, stream: &mut Stream) -> Result<bool, Vec<u8>> {
-        let kind = match self.script.cmds.get(idx).map(|c| &c.addr.a1) {
-            Some(Some(k)) => k,
-            _ => return Ok(false),
-        };
-        // `kind` borrows the script; `kind_matches` is free of `self` for that
-        // reason, and the one piece of state it can advance is returned.
-        let (hit, used) = kind_matches(
-            kind,
-            &self.script.regexes,
-            self.last_regex,
-            &self.recompiled,
-            &self.pattern,
-            self.line_number,
-            stream,
-        )?;
-        if let Some(i) = used {
-            self.last_regex = Some(i);
-        }
-        Ok(hit)
+            .map_err(|e| e.msg)?;
+            self.last_regex = Some(index);
+            Ok(hit)
+        });
+        Ok(hit?)
     }
 }
 
@@ -4788,11 +4532,11 @@ impl Sed {
         };
         let re_idx = match own_re.or(self.last_regex) {
             Some(i) => i,
-            None => return Err(NO_PREVIOUS_REGEX.as_bytes().to_vec()),
+            None => return Err(NO_PREVIOUS_REGEX.to_string().into_bytes()),
         };
         self.last_regex = Some(re_idx);
         let Some(re) = self.script.regexes.get(re_idx) else {
-            return Err(NO_PREVIOUS_REGEX.as_bytes().to_vec());
+            return Err(NO_PREVIOUS_REGEX.to_string().into_bytes());
         };
         // This use is the one that wants registers, so an address regex is
         // recompiled here and stays that way. Recorded BEFORE the match, since

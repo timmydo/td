@@ -71,6 +71,10 @@ const MODULES: &[(&str, &str)] = &[
         include_str!("../../../td-txt-model/src/options.rs"),
     ),
     (
+        "{src}/td-txt-model/src/address.rs",
+        include_str!("../../../td-txt-model/src/address.rs"),
+    ),
+    (
         "{src}/td-txt-model/src/selection.rs",
         include_str!("../../../td-txt-model/src/selection.rs"),
     ),
