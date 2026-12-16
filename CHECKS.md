@@ -264,9 +264,17 @@ each further lane borrows that lane's tokens, all or none and without
 waiting, from those no request holds beyond one base and one gate grant,
 and none under memory pressure. When the pool lends too little to beat
 the base grant split between lanes at a job each, the run takes that
-split. Each lane that finds no group left returns one borrowed grant, so
-the lanes still running hold what they need beyond the base. Groups a
-journaled pass answers in full take no lane. Nothing polices a lane's
+split. While more groups remain, a worker that ran a command returns
+one loan at the end of its group and tries to borrow it again if the
+current lane count exceeds the width that split could support.
+Groups answered entirely from the journal skip this step. The same
+reserve and pressure checks apply. If the pool cannot renew the loan
+immediately, the worker reports the return and retires for this
+preflight. Other workers finish the remaining groups with their
+existing job counts. Each lane that finds no group left returns one
+borrowed grant, so the lanes still running hold what they need beyond
+the base. Groups a journaled pass answers in full take no lane.
+Nothing polices a lane's
 memory but each test binary's cap (`TESTING.md`) and the host's emergency
 reserve. Groups start longest first, by each command's newest recorded
 wall time on this host (the journal's `durations` key, read and kept

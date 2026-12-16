@@ -4047,7 +4047,11 @@ fn run_cargo_groups(admission: &allocation::Alloc, root: &Path, cmds: &[String])
         cmds,
         std::env::var_os("TD_CHECK_FULL").is_none(),
         preflight_verdicts_dir().as_deref(),
-        crate::check_memory::request_job_budget(),
+        crate::check_memory::request_job_budget().map(|base| CargoHost {
+            base,
+            cpus: crate::check_memory::nproc(),
+            borrow: &crate::check_memory::borrow_spare,
+        }),
     )
 }
 
@@ -4206,17 +4210,41 @@ fn time_preflight<T>(
     (result, elapsed)
 }
 
-/// `run_cargo_groups_with`, and the hosted request's base grant in bytes,
+/// One lane runs on the base grant. Above the width a split of that
+/// grant could support, let a peer take the memory between groups.
+fn keep_cargo_lane<T>(
+    grants: &mut [Option<T>],
+    floor: usize,
+    renew: impl FnOnce() -> Option<T>,
+) -> bool {
+    let Some(slot) = grants
+        .iter_mut()
+        .filter(|g| g.is_some())
+        .nth(floor.saturating_sub(1))
+    else {
+        return true;
+    };
+    drop(slot.take());
+    *slot = renew();
+    slot.is_some()
+}
+
+struct CargoHost<'a> {
+    base: u64,
+    cpus: usize,
+    borrow: &'a (dyn Fn(usize) -> Option<crate::check_memory::MemoryPermit> + Sync),
+}
+
+/// `run_cargo_groups_with`, and the hosted request's budget,
 /// when it has one: its lanes beyond the first then borrow their own
-/// memory tokens (`hosted_lanes`), each returned as its lane runs out of
-/// groups, so a run's tail holds only what it still uses.
+/// memory tokens (`hosted_lanes`), returning them as lanes retire.
 fn run_cargo_groups_on(
     admission: &allocation::Alloc,
     root: &Path,
     cmds: &[String],
     reuse: bool,
     shared: Option<&Path>,
-    base: Option<u64>,
+    hosted: Option<CargoHost<'_>>,
 ) -> i32 {
     use crate::check_timing::{start, DbTimes, Phase};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4299,7 +4327,6 @@ fn run_cargo_groups_on(
     if groups.is_empty() {
         return 0;
     }
-    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
     let caller = std::env::var("CARGO_BUILD_JOBS")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
@@ -4319,11 +4346,12 @@ fn run_cargo_groups_on(
     let mut lane_grants: [Option<crate::check_memory::MemoryPermit>; MAX_CARGO_GROUPS] =
         Default::default();
     let mut borrowed = 0;
-    let (width, jobs) = match base {
-        Some(base) => {
+    let mut renewal = None;
+    let (width, jobs) = match hosted {
+        Some(CargoHost { base, cpus, borrow }) => {
             let (lanes, jobs, tokens) = hosted_lanes(to_run.max(1), cpus, base);
             for grant in lane_grants.iter_mut().take(lanes).skip(1) {
-                *grant = crate::check_memory::borrow_spare(tokens);
+                *grant = borrow(tokens);
                 if grant.is_none() {
                     break;
                 }
@@ -4339,17 +4367,20 @@ fn run_cargo_groups_on(
                 borrowed = 0;
                 floor
             } else {
+                if borrowed + 1 > floor.0 {
+                    renewal = Some((floor.0, tokens, borrow));
+                }
                 (borrowed + 1, jobs)
             }
         }
-        None => cargo_group_plan(groups.len(), cpus, caller),
+        None => cargo_group_plan(groups.len(), crate::check_memory::nproc(), caller),
     };
     if groups.len() > 1 {
         print!(
             "affected-checks: {} cargo groups, {width} at a time, {jobs} build job(s) each",
             groups.len()
         );
-        match (base, caller) {
+        match (hosted, caller) {
             (Some(_), _) if borrowed > 0 => print!(
                 " ({borrowed} lane(s) borrowed {} GiB each beside the request's grant)",
                 jobs.saturating_mul(2)
@@ -4401,6 +4432,7 @@ fn run_cargo_groups_on(
                         break;
                     };
                     let mut code = 0;
+                    let mut ran = false;
                     let mut passed: Vec<String> = Vec::new();
                     for cmd in list {
                         let line = canon(cmd);
@@ -4415,6 +4447,7 @@ fn run_cargo_groups_on(
                                 continue;
                             }
                         }
+                        ran = true;
                         // Owed here until it passes: a run that reds or is
                         // stopped leaves this content answered by no pass.
                         let failed = tree
@@ -4498,6 +4531,26 @@ fn run_cargo_groups_on(
                     }
                     if let Some(cell) = codes.get(i) {
                         *cell.lock().unwrap_or_else(PoisonError::into_inner) = Some(code);
+                    }
+                    let Some((floor, tokens, borrow)) = renewal else {
+                        continue;
+                    };
+                    if !ran {
+                        continue;
+                    }
+                    if next.load(Ordering::Relaxed) >= order.len() {
+                        break;
+                    }
+                    let mut grants = lane_grants.lock().unwrap_or_else(PoisonError::into_inner);
+                    if !keep_cargo_lane(&mut *grants, floor, || borrow(tokens)) {
+                        // Our loan is already back in the pool.
+                        drop(grants);
+                        let _held = pen.lock().unwrap_or_else(PoisonError::into_inner);
+                        println!(
+                            "affected-checks: returned a borrowed cargo lane \
+                             between groups ({tokens} GiB)"
+                        );
+                        return;
                     }
                 }
                 let mut grants = lane_grants.lock().unwrap_or_else(PoisonError::into_inner);
@@ -13912,6 +13965,104 @@ mod tests {
         assert_eq!(hosted_lanes(87, 4, 8 << 30), (1, 4, 8));
         assert_eq!(hosted_lanes(87, 16, 1 << 30), (4, 1, 2));
         assert_eq!(hosted_lanes(1, 1, 4 << 30), (1, 1, 2));
+    }
+
+    #[test]
+    fn cargo_lanes_restore_room_for_a_waiting_request_between_groups() {
+        use crate::check_memory::{HostBudget, TokenPool, TOKEN_BYTES};
+        let dir = crate::test_temp::TempDir::new("td-cargo-lanes").unwrap();
+        // Scale the pool to six tokens. One is the running request, two
+        // are loans, and a peer has since acquired a two-token gate.
+        let budget = HostBudget {
+            work_bytes: 6 * TOKEN_BYTES,
+            reserve_bytes: 0,
+            token_count: 6,
+            base_tokens: 1,
+            gate_tokens: 2,
+        };
+        let pool = TokenPool::create(&dir, &budget).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let late = || std::time::Instant::now() > deadline;
+        let _base = pool.acquire(1, 2, &late).unwrap();
+        let loan = || pool.acquire(1, 3, &late).unwrap();
+        let mut grants = [Some(loan()), Some(loan())];
+        assert!(keep_cargo_lane(&mut grants, 1, || Some(loan())));
+        let _gate = pool.acquire(2, 0, &late).unwrap();
+        assert!(pool.acquire(1, 2, &|| true).is_err());
+        assert!(!keep_cargo_lane(&mut grants, 1, || pool
+            .acquire(1, 3, &|| true)
+            .ok()));
+        assert_eq!(grants.iter().flatten().count(), 1);
+        assert!(pool.acquire(1, 2, &|| true).is_err());
+        assert!(!keep_cargo_lane(&mut grants, 1, || pool
+            .acquire(1, 3, &|| true)
+            .ok()));
+        let _peer = pool.acquire(1, 2, &late).unwrap();
+        assert!(keep_cargo_lane(&mut grants, 1, || panic!(
+            "base lane must keep running"
+        )));
+    }
+
+    #[test]
+    fn cargo_groups_drain_after_two_workers_return_loans() {
+        use crate::check_memory::{HostBudget, TokenPool, GIB};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = crate::test_temp::TempDir::new("td-cargo-drain").unwrap();
+        // Model a four-token loan with a single lock in the fixture.
+        let pool = TokenPool::create(
+            &dir.join("tokens"),
+            &HostBudget {
+                work_bytes: 3 * GIB,
+                reserve_bytes: 0,
+                token_count: 3,
+                base_tokens: 1,
+                gate_tokens: 2,
+            },
+        )
+        .unwrap();
+        let calls = AtomicUsize::new(0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let borrow = |tokens| {
+            assert_eq!(tokens, 4);
+            (calls.fetch_add(1, Ordering::Relaxed) < 3).then(|| {
+                pool.acquire(1, 0, &|| std::time::Instant::now() > deadline)
+                    .unwrap()
+            })
+        };
+        let cmds: Vec<_> = (0..12)
+            .map(|i| format!("touch ran-{i}; echo --manifest-path td-group-{i}/Cargo.toml"))
+            .collect();
+        let code = run_cargo_groups_on(
+            &allocation::Alloc::UNLIMITED,
+            &dir,
+            &cmds,
+            false,
+            None,
+            Some(CargoHost {
+                base: 4 * GIB,
+                cpus: 16,
+                borrow: &borrow,
+            }),
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            5,
+            "three loans and two refusals"
+        );
+        for i in 0..12 {
+            assert!(dir.join(format!("ran-{i}")).exists());
+        }
+    }
+
+    #[test]
+    fn cargo_lane_renewal_preserves_the_base_split_width() {
+        let mut grants = [None, Some(4), Some(4), Some(4)];
+        assert!(!keep_cargo_lane(&mut grants, 2, || None));
+        assert!(!keep_cargo_lane(&mut grants, 2, || None));
+        assert!(keep_cargo_lane(&mut grants, 2, || panic!("at floor")));
+        assert_eq!(grants.into_iter().flatten().sum::<usize>(), 4);
     }
 
     /// Groups start longest first by their commands' recorded times, one
