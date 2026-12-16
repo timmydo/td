@@ -298,6 +298,14 @@ directory behind.
 
 # Native mail fixtures
 
+The native td-mta wrapper uses `TD_TEST_TRUSTED_ROOT=mail`, the private
+root with the native mail test helpers. The routed gateway checks every
+socket ancestor. The host root has no mapped owner in the check host's
+user namespace. For test artifacts under `/tmp`, the fixture retains
+the TLS peer in the test executable's directory and the `td-mta` and
+`td-https` executables in the same Cargo profile. A separate target
+directory under `/tmp` therefore works without exposing its other files.
+
 Branch `ready` runs the database-independent td-postgres and td-mta
 suites, including the native TLS peer. Main's required `postgres-integration`
 step runs the td-postgres real-server test, the mail fixtures and the restore

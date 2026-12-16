@@ -277,6 +277,11 @@ fn run_inner(
                     &target,
                 )?,
             );
+            // Both routed gateway tests validate every socket ancestor.
+            // The check host maps only the caller, not the host root.
+            // Match Cargo's embedded CLI paths to the fixture's canonical ones.
+            cmd.env(crate::test_root::ENV, "mail")
+                .env("CARGO_TARGET_DIR", &target);
         } else {
             let mut build_mail = command("build", "td-mail/Cargo.toml");
             if inbox_perf {

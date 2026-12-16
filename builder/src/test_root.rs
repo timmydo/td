@@ -13,11 +13,17 @@ pub const ENV: &str = "TD_TEST_TRUSTED_ROOT";
 pub fn enabled(value: Option<&std::ffi::OsStr>) -> io::Result<bool> {
     match value {
         None => Ok(false),
-        Some(value) if value == "1" || value == "private" || value == "shell" || value == "kvm" => {
+        Some(value)
+            if value == "1"
+                || value == "private"
+                || value == "mail"
+                || value == "shell"
+                || value == "kvm" =>
+        {
             Ok(true)
         }
         Some(_) => Err(io::Error::other(
-            "TD_TEST_TRUSTED_ROOT must be absent or 1, private, shell, or kvm",
+            "TD_TEST_TRUSTED_ROOT must be absent or 1, private, mail, shell, or kvm",
         )),
     }
 }
@@ -115,9 +121,9 @@ fn temporary_source_root(cwd: &Path) -> io::Result<PathBuf> {
     Ok(cwd.to_owned())
 }
 
-fn bindings(
+fn bindings<'a>(
     cwd: &Path,
-    programs: &[PathBuf],
+    programs: impl IntoIterator<Item = &'a PathBuf>,
     temporary: &Path,
     shell: bool,
 ) -> io::Result<Vec<Bind>> {
@@ -168,6 +174,40 @@ fn bindings(
     Ok(binds)
 }
 
+// Cargo runs the tests and TLS peer from the same deps directory.
+// Integration tests also execute two binaries from the profile root.
+// Preserve just those files when a separate target is hidden by /tmp.
+fn mail_helpers(program: &Path, peer: PathBuf) -> io::Result<[PathBuf; 3]> {
+    let deps = program
+        .parent()
+        .ok_or_else(|| io::Error::other("missing test directory"))?;
+    let profile = deps
+        .parent()
+        .ok_or_else(|| io::Error::other("missing test profile"))?;
+    if !deps.ends_with("deps") || peer.parent() != Some(deps) {
+        return Err(io::Error::other("unexpected mail fixture directory"));
+    }
+    let profile = profile
+        .to_str()
+        .ok_or_else(|| io::Error::other("non-UTF-8 mail test profile"))?;
+    let binary = |name: &str| {
+        td_engine::allocation::format_in(
+            &td_engine::allocation::Alloc::UNLIMITED,
+            format_args!("{profile}/{name}"),
+        )
+        .map(PathBuf::from)
+        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))
+    };
+    let helpers = [peer, binary("td-mta")?, binary("td-https")?];
+    for path in &helpers {
+        let meta = path.symlink_metadata()?;
+        if !meta.is_file() || meta.mode() & 0o111 == 0 {
+            return Err(io::Error::other("invalid mail test helper"));
+        }
+    }
+    Ok(helpers)
+}
+
 pub fn run(program: &str, args: &[String]) -> io::Result<ExitStatus> {
     let cwd = std::env::current_dir()?;
     let program = fs::canonicalize(program)?;
@@ -182,9 +222,19 @@ pub fn run(program: &str, args: &[String]) -> io::Result<ExitStatus> {
     let temporary = backing.0.join("tmp");
     fs::create_dir(&temporary)?;
     fs::set_permissions(&temporary, fs::Permissions::from_mode(0o1777))?;
+    let mail = std::env::var_os(ENV).is_some_and(|value| value == "mail");
+    let helpers = if mail && program.starts_with("/tmp") {
+        let peer = std::env::var_os("TD_MTA_TEST_TLS_PEER")
+            .ok_or_else(|| io::Error::other("missing mail test peer"))?;
+        Some(mail_helpers(&program, PathBuf::from(peer))?)
+    } else {
+        None
+    };
     let binds = bindings(
         &cwd,
-        &[program.clone(), supervisor.clone()],
+        [&program, &supervisor]
+            .into_iter()
+            .chain(helpers.iter().flatten()),
         &temporary,
         std::env::var_os(ENV).as_deref() == Some("shell".as_ref()),
     )?;
@@ -202,7 +252,7 @@ pub fn run(program: &str, args: &[String]) -> io::Result<ExitStatus> {
         env.push((key, value));
     }
     let mut child_args = vec!["test-root-child".into()];
-    if std::env::var_os(ENV).is_some_and(|value| value == "private") {
+    if mail || std::env::var_os(ENV).is_some_and(|value| value == "private") {
         child_args.push("--private-directories".into());
     }
     child_args.push(text(&program)?);
@@ -282,6 +332,7 @@ mod tests {
         assert!(!enabled(None).unwrap());
         assert!(enabled(Some("1".as_ref())).unwrap());
         assert!(enabled(Some("private".as_ref())).unwrap());
+        assert!(enabled(Some("mail".as_ref())).unwrap());
         assert!(enabled(Some("shell".as_ref())).unwrap());
         assert!(enabled(Some("kvm".as_ref())).unwrap());
         for value in ["", "0", "true", "yes"] {
@@ -322,6 +373,32 @@ mod tests {
             .unwrap()
             .iter()
             .any(|b| b.src == "/tmp/artifacts/test"));
+    }
+
+    #[test]
+    fn mail_keeps_only_its_executable_helpers_in_a_separate_target() {
+        let target = crate::test_temp::TempDir::new_in(Path::new("/tmp"), "mail-helpers").unwrap();
+        let profile = target.path();
+        let deps = profile.join("deps");
+        fs::create_dir(&deps).unwrap();
+        let program = deps.join("test");
+        let peer = deps.join("crypto");
+        let cli = profile.join("td-mta");
+        let https = profile.join("td-https");
+        for path in [&peer, &cli, &https] {
+            fs::write(path, b"").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let helpers = mail_helpers(&program, peer.clone()).unwrap();
+        let binds = bindings(Path::new("/"), &helpers, Path::new("/tmp/private"), false).unwrap();
+        for path in [&peer, &cli, &https] {
+            assert!(binds.iter().any(|b| Path::new(&b.src) == path));
+        }
+        assert!(!binds.iter().any(|b| Path::new(&b.src) == profile));
+        assert!(mail_helpers(&program, cli.clone()).is_err());
+        fs::remove_file(&https).unwrap();
+        symlink(&cli, &https).unwrap();
+        assert!(mail_helpers(&program, peer).is_err());
     }
 
     #[test]
