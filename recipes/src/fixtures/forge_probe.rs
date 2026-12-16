@@ -284,10 +284,27 @@ fn integration() -> io::Result<()> {
     verify()
 }
 
+// A single handshake record with only the routing extension. The VM
+// has no CA, so the gateway cannot produce a certificate.
+fn client_hello(mut wire: impl Write, host: &str) -> io::Result<()> {
+    let n = u8::try_from(host.len())
+        .ok()
+        .filter(|n| *n < 128)
+        .ok_or_else(invalid)?;
+    wire.write_all(&[22, 3, 1, 0, 56 + n, 1, 0, 0, 52 + n, 3, 3])?;
+    wire.write_all(&[0; 32])?;
+    wire.write_all(&[0, 0, 2, 0xc0, 0x2b, 1, 0, 0, 9 + n])?;
+    wire.write_all(&[0, 0, 0, 5 + n, 0, 3 + n, 0, 0, n])?;
+    wire.write_all(host.as_bytes())
+}
+
 fn web() -> io::Result<()> {
     use std::net::TcpStream;
     use std::os::unix::{fs::MetadataExt, net::UnixStream};
     for (path, owner, group, mode) in [
+        ("/run/td-route", 977, 977, 0o700),
+        ("/run/td-public-ingress", 978, 977, 0o2710),
+        ("/run/td-review-ingress", 979, 977, 0o2710),
         ("/run/td-public", 982, 978, 0o2710),
         ("/run/td-review-web", 980, 979, 0o2710),
         ("/var/home/td-https", 978, 978, 0o700),
@@ -301,6 +318,12 @@ fn web() -> io::Result<()> {
         )?;
         check(matches!(fs::read_dir(path), Err(e) if e.kind() == io::ErrorKind::PermissionDenied))?;
     }
+    let ingress = &[
+        "/run/td-public-ingress/http.sock",
+        "/run/td-public-ingress/tls.sock",
+        "/run/td-review-ingress/http.sock",
+        "/run/td-review-ingress/tls.sock",
+    ];
     let start = Instant::now();
     loop {
         let table = fs::read_to_string("/proc/net/unix")?;
@@ -309,13 +332,17 @@ fn web() -> io::Result<()> {
         let listeners = listening_paths(&table)
             .filter(|path| path.starts_with("/proc/self/fd/") && path.ends_with("/.listener"))
             .count();
-        if listeners == 3 && operator(&["revoke-review"]).is_ok() {
+        let routed = ingress
+            .iter()
+            .filter(|p| listening_paths(&table).any(|v| v == **p))
+            .count();
+        if listeners == 3 && routed == 4 && operator(&["revoke-review"]).is_ok() {
             break;
         }
         if start.elapsed() > Duration::from_secs(20) {
             writeln!(
                 io::stderr(),
-                "forge-probe: forge SCGI or operator unavailable ({listeners} listeners)"
+                "forge-probe: forge services unavailable ({listeners} SCGI and control, {routed} ingress)"
             )?;
             return Err(invalid());
         }
@@ -325,44 +352,59 @@ fn web() -> io::Result<()> {
         "/run/td-public/public.sock",
         "/run/td-review-web/review.sock",
         "/run/td-review-web/operator/control.sock",
-    ] {
+    ]
+    .into_iter()
+    .chain(ingress.iter().copied())
+    {
         check(
             matches!(UnixStream::connect(path), Err(e) if e.kind() == io::ErrorKind::PermissionDenied),
         )?;
     }
-    for (host, http, https) in [
-        ("forge.example.invalid", 8080, 8443),
-        ("review.example.invalid", 8081, 8444),
-    ] {
-        let connect = |port| {
-            let start = Instant::now();
-            let stream = loop {
-                match TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)) {
-                    Err(e)
-                        if e.kind() == io::ErrorKind::ConnectionRefused
-                            && start.elapsed() < Duration::from_secs(20) =>
-                    {
-                        std::thread::sleep(Duration::from_millis(250));
-                    }
-                    value => break value?,
+    for port in [8081, 8444] {
+        check(
+            matches!(TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)), Err(e) if e.kind() == io::ErrorKind::ConnectionRefused),
+        )?;
+    }
+    let expect_closed = |mut stream: TcpStream| match stream.read(&mut [0; 1]) {
+        Ok(0) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::ConnectionReset => Ok(()),
+        _ => Err(invalid()),
+    };
+    let connect = |port| {
+        let start = Instant::now();
+        let stream = loop {
+            match TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)) {
+                Err(e)
+                    if e.kind() == io::ErrorKind::ConnectionRefused
+                        && start.elapsed() < Duration::from_secs(20) =>
+                {
+                    std::thread::sleep(Duration::from_millis(250));
                 }
-            };
-            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-            io::Result::Ok(stream)
+                value => break value?,
+            }
         };
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        io::Result::Ok(stream)
+    };
+    for host in ["forge.example.invalid", "review.example.invalid"] {
         writeln!(
             io::stdout(),
             "forge-probe: checking {host} HTTP-01 and TLS ports"
         )?;
-        let mut listener = connect(http)?;
+        let mut listener = connect(8080)?;
         write!(listener, "GET / HTTP/1.1\r\nHost: {host}\r\n\r\n")?;
         let mut response = [0; 12];
         listener.read_exact(&mut response)?;
         check(&response == b"HTTP/1.1 404")?;
-        // ACME has no issuer in the fixture. An unissued gateway accepts
-        // then closes the connection without serving plaintext.
-        check(connect(https)?.read(&mut [0; 1])? == 0)?;
+        // No issuer. This checks closure only. The loopback issuer
+        // fixture separately exercises successful TLS through the router.
+        let mut tls = connect(8443)?;
+        client_hello(&mut tls, host)?;
+        expect_closed(tls)?;
     }
+    let mut unknown = connect(8080)?;
+    unknown.write_all(b"GET / HTTP/1.1\r\nHost: unknown.example.invalid\r\n\r\n")?;
+    expect_closed(unknown)?;
     writeln!(io::stdout(), "TD-FORGE-ORIGINS")
 }
 
@@ -398,6 +440,7 @@ fn verify() -> io::Result<()> {
 fn disabled(forge: &str) -> io::Result<()> {
     for args in [
         ["worker", "serve"],
+        ["appliance", "https-router"],
         ["appliance", "public-https"],
         ["appliance", "public-scgi"],
         ["appliance", "review-https"],

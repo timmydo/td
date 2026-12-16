@@ -33,10 +33,12 @@ identity owns private submissions, checks, decisions and the database.
 The primary account has no implicit forge authority. UID/GID 981 is
 service-only and owns the outbound SSH keys. The Git account can
 request publication to the fixed peers and must be trusted with that
-authority. Three further accounts are service-only. The public reader
+authority. Four further accounts are service-only. The public reader
 (982) may read only explicitly published Git data. Its HTTPS gateway
 (978) and the paired review gateway (979) have separate persistent
-keys and can reach only their respective handler sockets. Trust the
+keys and can reach only their respective handler sockets. The router
+(977) shares one address across both gateways without their keys or
+handler access. Trust it with both HTTP-01 validations. Trust the
 review gateway with active review sessions. Only the handler running
 as the Git account can create the owner-only pairing control socket.
 See [forge deployment](../td-forge/DESIGN.md#td-server-profile).

@@ -139,19 +139,29 @@ The composer runs the packaged static `td-https --check` offline
 for each origin before creating the volume. This verifies syntax
 only. Rehearse against staging using a separate disposable disk.
 
-| File | Route TCP 80 to | Route TCP 443 to | Persistent checkpoint |
-| --- | --- | --- | --- |
-| `public` | VM port 8080 | VM port 8443 | `/var/home/td-https/account` |
-| `review` | VM port 8081 | VM port 8444 | `/var/home/td-review-https/account` |
+| Files present | Route TCP 80 to | Route TCP 443 to |
+| --- | --- | --- |
+| `public` alone | VM port 8080 | VM port 8443 |
+| `review` alone | VM port 8081 | VM port 8444 |
+| Both | VM port 8080 | VM port 8443 |
 
-Give each enabled name its own public address and forward the two
-ports to the VM over IPv4. Preserve HTTP Host and TLS SNI. Restrict
+Point both names at the same public address for a dual enrollment.
+Forward those two ports to the VM over IPv4. Preserve HTTP Host and
+TLS SNI. The [router](../td-mta/HTTPS.md#shared-address) forwards
+challenges and encrypted traffic to the respective gateways.
+Keep both persistent checkpoints, `/var/home/td-https/account` and
+`/var/home/td-review-https/account`, private to their own gateways.
+With both names active, ports 8081 and 8444 stay closed. Restrict
 direct access to the high ports. Advertise only routed addresses.
 Allow outbound DNS and HTTPS to the CA and check the VM clock.
 Builder machines need only their outbound SSH connection. The
 supervisor starts the enrolled gateways at boot. TLS connections
 close until issuance succeeds. Check `/var/log/svc/public-https.log`
 and `/var/log/svc/review-https.log` for issuance and renewal.
+For a shared address check `td-svc status https-router` for a running
+PID and inspect `/var/log/svc/https-router.log`. With review alone
+the router exits successfully and can show `ready pid=-`. In that
+case the review gateway owns its ports directly.
 
 For private review, initialize the repository first. Visit the
 review URL from your device and [pair it over SSH](#pair-a-browser-over-ssh).
@@ -1196,7 +1206,8 @@ For a dedicated public hostname follow the
 `td-forge public-scgi DIR RUN` continuously with automatic HTTP-01
 issuance and renewal at the gateway. The clone URL is the root of that
 hostname. Each enabled HTTPS origin needs DNS and inbound ports 80
-and 443. Use a separate address for paired review. Submissions and
+and 443. Paired review needs a separate hostname and can share the
+[public address](../td-mta/HTTPS.md#shared-address). Submissions and
 builders use SSH. Builders can connect outbound without public names.
 
 #### Using an existing CGI host

@@ -611,6 +611,9 @@ fn valid_home(uid: u32, home: &str) -> bool {
     if uid == 982 {
         return home == "/run/td-public";
     }
+    if uid == 977 {
+        return home == "/run/td-route";
+    }
     if uid == td_engine::flathub_app::RUNTIME_UID {
         return home == td_engine::flathub_app::RUNTIME_STORE;
     }
@@ -907,6 +910,14 @@ const FORGE: SystemDef = SystemDef {
             gid: 979,
             gecos: "Private Review HTTPS",
             home: "/home/td-review-https",
+            ..ADMIN_BUILD_ACCOUNT
+        },
+        User {
+            name: "td-route",
+            uid: 977,
+            gid: 977,
+            gecos: "Forge HTTPS Router",
+            home: "/run/td-route",
             ..ADMIN_BUILD_ACCOUNT
         },
     ],
@@ -1835,6 +1846,7 @@ fn td_svc_units(sys: &SystemDef) -> &'static [&'static str] {
             "public-https",
             "review-scgi",
             "review-https",
+            "https-router",
             "server-setup",
             "metadata",
             "hostname",
@@ -2074,6 +2086,16 @@ requires=td-firstboot
 restart=on-failure
 stop=leaf
 log=/var/log/svc/review-https.log
+
+[https-router]
+type=daemon
+condition-path=/var/lib/td/forge-review
+exec=/bin/td-login exec-service-as td-route -- /bin/td-forge appliance https-router
+after=hostname,td-firstboot,rootcheck,netup
+requires=td-firstboot
+restart=on-failure
+stop=leaf
+log=/var/log/svc/https-router.log
 ";
 
 /// `/etc/td-svc.conf` — the boot's ordering contract, as a graph rather than as line
@@ -3661,6 +3683,12 @@ fn build_deployment_init(sys: &SystemDef) -> String {
          /bin/td-util chown 982:978 /sysroot/run/td-public\n\
          /bin/td-util chown 980:979 /sysroot/run/td-review-web\n\
          /bin/td-util chmod 2710 /sysroot/run/td-public /sysroot/run/td-review-web\n\
+         /bin/td-util mkdir /sysroot/run/td-route /sysroot/run/td-public-ingress /sysroot/run/td-review-ingress\n\
+         /bin/td-util chown 977:977 /sysroot/run/td-route\n\
+         /bin/td-util chmod 0700 /sysroot/run/td-route\n\
+         /bin/td-util chown 978:977 /sysroot/run/td-public-ingress\n\
+         /bin/td-util chown 979:977 /sysroot/run/td-review-ingress\n\
+         /bin/td-util chmod 2710 /sysroot/run/td-public-ingress /sysroot/run/td-review-ingress\n\
          /bin/td-util mkdir -p /sysroot/var/lib/td/forge-snapshots\n\
          /bin/td-util chown 980:982 /sysroot/var/lib/td/forge-snapshots\n\
          /bin/td-util chmod 2750 /sysroot/var/lib/td/forge-snapshots\n",
@@ -20081,6 +20109,12 @@ mod server_tests {
         assert!(passwd.contains("td-public:!td-service:982:982:"));
         assert!(passwd.contains("td-https:!td-service:978:978:"));
         assert!(passwd.contains("td-review-https:!td-service:979:979:"));
+        assert!(passwd.contains("td-route:!td-service:977:977:"));
+        assert!(init.contains("chown 977:977 /sysroot/run/td-route"));
+        assert!(init.contains("chown 978:977 /sysroot/run/td-public-ingress"));
+        assert!(init.contains("chown 979:977 /sysroot/run/td-review-ingress"));
+        assert!(init
+            .contains("chmod 2710 /sysroot/run/td-public-ingress /sysroot/run/td-review-ingress"));
         assert!(init.contains("chown 982:978 /sysroot/run/td-public"));
         assert!(init.contains("chown 980:979 /sysroot/run/td-review-web"));
         assert!(init.contains("chmod 2710 /sysroot/run/td-public /sysroot/run/td-review-web"));
@@ -20094,6 +20128,7 @@ mod server_tests {
         for sys in [&SERVER, &SYSTEM] {
             assert!(!profile_inputs(sys, &[]).contains(&"td-https"));
             assert!(!build_passwd(sys).contains("td-https:"));
+            assert!(!build_passwd(sys).contains("td-route:"));
             assert!(!build_passwd(sys).contains("td-git:"));
             assert!(!build_td_svc_conf(sys).contains("td-forge appliance"));
             assert!(!build_deployment_init(sys).contains("--forge"));
@@ -20105,13 +20140,14 @@ mod server_tests {
         assert_eq!(table.matches("exec-as td-git -- /bin/td-forge").count(), 5);
         assert_eq!(
             table.matches("condition-path=/var/lib/td/forge-").count(),
-            4
+            5
         );
         for (identity, role, origin) in [
             ("exec-service-as td-public", "public-scgi", "public"),
             ("exec-service-as td-https", "public-https", "public"),
             ("exec-as td-git", "review-scgi", "review"),
             ("exec-service-as td-review-https", "review-https", "review"),
+            ("exec-service-as td-route", "https-router", "review"),
         ] {
             let unit = table.split_once(&format!("[{role}]\n")).unwrap().1;
             let unit = unit.split("\n\n").next().unwrap();

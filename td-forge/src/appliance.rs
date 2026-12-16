@@ -310,7 +310,9 @@ pub(super) fn service(role: &str) -> io::Result<()> {
                 .exec())
         }
         "primary" | "backup" => transport::connect(role),
-        "public-https" | "review-https" | "public-scgi" | "review-scgi" => web::service(role),
+        "https-router" | "public-https" | "review-https" | "public-scgi" | "review-scgi" => {
+            web::service(role)
+        }
         "serve-primary" | "serve-backup" => {
             transport::serve(role.strip_prefix("serve-").ok_or_else(invalid)?)
         }

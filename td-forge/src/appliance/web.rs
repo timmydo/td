@@ -12,6 +12,9 @@ const SNAPSHOT: &str = "/var/lib/td/forge-snapshots/main";
 const PUBLIC_RUN: &str = "/run/td-public";
 const REVIEW_RUN: &str = "/run/td-review-web";
 
+const PUBLIC_INGRESS: &str = "/run/td-public-ingress";
+const REVIEW_INGRESS: &str = "/run/td-review-ingress";
+
 struct Origin<'a> {
     host: &'a str,
     email: &'a str,
@@ -76,28 +79,44 @@ pub(super) fn operator(op: &str, mut words: std::str::Split<'_, char>) -> io::Re
     }
 }
 
-fn command(role: &str, origin: &Origin<'_>) -> io::Result<Command> {
+fn router(public: &Origin<'_>, review: &Origin<'_>) -> Command {
+    let mut cmd = Command::new("/bin/td-https");
+    cmd.args([
+        "--route",
+        "0.0.0.0:8080",
+        "0.0.0.0:8443",
+        public.host,
+        PUBLIC_INGRESS,
+        review.host,
+        REVIEW_INGRESS,
+    ]);
+    cmd
+}
+
+fn command(role: &str, origin: &Origin<'_>, shared: bool) -> io::Result<Command> {
     let mut cmd = Command::new("/bin/td-https");
     cmd.args([origin.host, origin.email, origin.directory]);
     match role {
         "public-https" => {
-            cmd.args([
-                "/var/home/td-https/account",
-                "/run/td-public/public.sock",
-                "0.0.0.0:8080",
-                "0.0.0.0:8443",
-                "--accept-terms",
-            ]);
+            cmd.args(["/var/home/td-https/account", "/run/td-public/public.sock"]);
+            if shared {
+                cmd.args(["--routed", PUBLIC_INGRESS, "443"]);
+            } else {
+                cmd.args(["0.0.0.0:8080", "0.0.0.0:8443"]);
+            }
+            cmd.arg("--accept-terms");
         }
         "review-https" => {
             cmd.args([
                 "/var/home/td-review-https/account",
                 "/run/td-review-web/review.sock",
-                "0.0.0.0:8081",
-                "0.0.0.0:8444",
-                "--accept-terms",
-                "--review",
             ]);
+            if shared {
+                cmd.args(["--routed", REVIEW_INGRESS, "443"]);
+            } else {
+                cmd.args(["0.0.0.0:8081", "0.0.0.0:8444"]);
+            }
+            cmd.args(["--accept-terms", "--review"]);
         }
         "public-scgi" => {
             cmd = Command::new(BIN);
@@ -117,17 +136,7 @@ pub(super) fn service(role: &str) -> io::Result<()> {
     let mut b = [0; 2049];
     let public = load(PUBLIC, &mut a)?;
     let review = load(REVIEW, &mut b)?;
-    if let (Some(p), Some(r)) = (&public, &review) {
-        if p.host.eq_ignore_ascii_case(r.host) {
-            return Err(invalid());
-        }
-    }
-    let selected = match role {
-        "public-https" | "public-scgi" => public,
-        "review-https" | "review-scgi" => review,
-        _ => return Err(invalid()),
-    };
-    let Some(origin) = selected else {
+    let Some(mut command) = select(role, public.as_ref(), review.as_ref())? else {
         return Ok(());
     };
     let required = match role {
@@ -140,7 +149,28 @@ pub(super) fn service(role: &str) -> io::Result<()> {
             std::thread::sleep(INTERVAL);
         }
     }
-    Err(command(role, &origin)?.exec())
+    Err(command.exec())
+}
+
+fn select(
+    role: &str,
+    public: Option<&Origin<'_>>,
+    review: Option<&Origin<'_>>,
+) -> io::Result<Option<Command>> {
+    if let (Some(p), Some(r)) = (public, review) {
+        if p.host.eq_ignore_ascii_case(r.host) {
+            return Err(invalid());
+        }
+    }
+    let selected = match role {
+        "https-router" => return Ok(public.zip(review).map(|(p, r)| router(p, r))),
+        "public-https" | "public-scgi" => public,
+        "review-https" | "review-scgi" => review,
+        _ => return Err(invalid()),
+    };
+    selected
+        .map(|origin| command(role, origin, public.is_some() && review.is_some()))
+        .transpose()
 }
 
 #[cfg(test)]
@@ -148,6 +178,73 @@ pub(super) fn service(role: &str) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_a_pair_enables_routing() {
+        let p = parse("forge.test ops@example.org https://ca.invalid/directory --accept-terms\n")
+            .unwrap();
+        let r = parse("review.test ops@example.org https://ca.invalid/directory --accept-terms\n")
+            .unwrap();
+        for (a, b) in [(None, None), (Some(&p), None), (None, Some(&r))] {
+            assert!(select("https-router", a, b).unwrap().is_none());
+        }
+        assert!(select("https-router", Some(&p), Some(&p)).is_err());
+        let alias = Origin {
+            host: "FORGE.TEST",
+            ..p
+        };
+        assert!(select("https-router", Some(&p), Some(&alias)).is_err());
+        assert!(select("public-https", None, Some(&r)).unwrap().is_none());
+        assert!(select("review-https", Some(&p), None).unwrap().is_none());
+        let args = |name| {
+            select(name, Some(&p), Some(&r))
+                .unwrap()
+                .unwrap()
+                .get_args()
+                .map(|s| s.to_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            args("https-router"),
+            [
+                "--route",
+                "0.0.0.0:8080",
+                "0.0.0.0:8443",
+                "forge.test",
+                "/run/td-public-ingress",
+                "review.test",
+                "/run/td-review-ingress"
+            ]
+        );
+        assert_eq!(
+            args("public-https"),
+            [
+                "forge.test",
+                "ops@example.org",
+                "https://ca.invalid/directory",
+                "/var/home/td-https/account",
+                "/run/td-public/public.sock",
+                "--routed",
+                "/run/td-public-ingress",
+                "443",
+                "--accept-terms"
+            ]
+        );
+        assert_eq!(
+            args("review-https"),
+            [
+                "review.test",
+                "ops@example.org",
+                "https://ca.invalid/directory",
+                "/var/home/td-review-https/account",
+                "/run/td-review-web/review.sock",
+                "--routed",
+                "/run/td-review-ingress",
+                "443",
+                "--accept-terms",
+                "--review"
+            ]
+        );
+    }
     #[test]
     fn fixed_origins_need_terms_and_disjoint_bindings() {
         let ok = "forge.test ops@example.org https://ca.invalid/directory --accept-terms\n";
@@ -162,12 +259,18 @@ mod tests {
             assert!(parse(&bad).is_err());
         }
         let origin = parse(ok).unwrap();
-        let args = |role| {
-            command(role, &origin)
-                .unwrap()
-                .get_args()
-                .map(|s| s.to_str().unwrap().to_string())
-                .collect::<Vec<_>>()
+        let args = |role: &str| {
+            let public = role.starts_with("public-");
+            select(
+                role,
+                public.then_some(&origin),
+                (!public).then_some(&origin),
+            )
+            .unwrap()
+            .unwrap()
+            .get_args()
+            .map(|s| s.to_str().unwrap().to_string())
+            .collect::<Vec<_>>()
         };
         assert_eq!(args("public-scgi"), ["public-scgi", SNAPSHOT, PUBLIC_RUN]);
         assert_eq!(

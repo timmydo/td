@@ -665,6 +665,7 @@ mod tests {
             "td-publish",
             "td-https",
             "td-review-https",
+            "td-route",
             "td-public",
         ] {
             assert!(ProvisionedAccount::new(stem, user, &key(1)).is_err());

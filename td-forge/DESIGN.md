@@ -2287,6 +2287,15 @@ activation use td's fixed paths.
   run unprivileged. The runtime directories are setgid mode 2710.
   Each handler owns its directory and grants its gateway group 0660
   on the application socket.
+* A single enrolled gateway listens directly on its assigned ports.
+  With both names enrolled, td-route (977) runs the
+  [shared address router](../td-mta/HTTPS.md#shared-address) on
+  TCP 8080 and 8443. Each gateway listens on local `http.sock` and
+  `tls.sock` in its own 2710 directory, `/run/td-public-ingress` or
+  `/run/td-review-ingress`. Group td-route can connect to those 0660
+  sockets. Trust the router with HTTP-01 validation and availability.
+  It has no access to certificate keys, application sockets or private
+  stores. Each gateway terminates TLS and enforces its own name.
 * Public HTTPS runs as td-https (978). Only td-public (982) serves
   the selected snapshot through `/run/td-public/public.sock`.
   The Git account writes the public data under
