@@ -1232,6 +1232,10 @@ As built:
   alias `trimStart` and `trimEnd`. Annex B HTML methods wrap the
   receiver in markup, replacing double quotes in attribute values
   with `&quot;` and preserving every other code unit.
+- **Error.isError** checks the internal error brand without invoking
+  traps or following prototypes. **SuppressedError** creates that
+  brand and defines non-enumerable `error` and `suppressed` fields
+  after any message, without processing cause options.
 - **Promise** (§27.2) and **AggregateError** (§20.5.7). The constructor
   calls its executor synchronously. Each pair of resolving functions
   shares a slot consumed before reading a thenable's `then`. The

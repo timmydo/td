@@ -232,6 +232,7 @@ pub(crate) enum I {
     PromiseProto,
     PromiseCtor,
     AggregateErrorProto,
+    SuppressedErrorProto,
     FirstJob,
     LastJob,
     Then,

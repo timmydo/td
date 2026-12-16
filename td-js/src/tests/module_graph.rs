@@ -726,6 +726,8 @@ fn classic_dynamic_import_keeps_the_defining_script_referrer() {
 }
 
 #[test]
+/// ECMA-262 sec-evaluate-import-call, including source-phase imports
+/// and deferred evaluation proposals under the JavaScript-only host.
 fn dynamic_import_options_and_phases() {
     let (_, mut e) = engine(Opts {
         stress: true,

@@ -11,6 +11,15 @@ impl Engine {
         let default = match n {
             Native::ErrorCtor => I::ErrorProto,
             Native::AggregateErrorCtor => I::AggregateErrorProto,
+            Native::SuppressedErrorCtor => I::SuppressedErrorProto,
+            Native::ErrorIsError => {
+                let class = self
+                    .arg(a, 0)?
+                    .object()
+                    .map(|o| self.heap.class(o))
+                    .transpose()?;
+                return Ok(Value::bool(matches!(class, Some(Class::Error))));
+            }
             Native::EvalErrorCtor => I::EvalErrorProto,
             Native::RangeErrorCtor => I::RangeErrorProto,
             Native::ReferenceErrorCtor => I::ReferenceErrorProto,
@@ -27,7 +36,11 @@ impl Engine {
             a.new_target
         };
         let o = self.construct_from(host, new_target, default, Class::Error)?;
-        let offset = u32::from(n == Native::AggregateErrorCtor);
+        let offset = match n {
+            Native::AggregateErrorCtor => 1,
+            Native::SuppressedErrorCtor => 2,
+            _ => 0,
+        };
         let message = self.arg(a, offset)?;
         let options = self.arg(a, offset + 1)?;
         self.rooted(|e| {
@@ -38,6 +51,14 @@ impl Engine {
                 e.tpush(s.into())?;
                 let key = PropertyKey::String(e.intr_atom(I::Message)?);
                 e.heap.define_own(o, key, s.into(), hidden)?;
+            }
+            if n == Native::SuppressedErrorCtor {
+                for (i, name) in [(0, "error"), (1, "suppressed")] {
+                    let key = e.heap.intern_str(name)?;
+                    e.heap
+                        .define_own(o, PropertyKey::String(key), e.arg(a, i)?, hidden)?;
+                }
+                return Ok(o.into());
             }
             // InstallErrorCause (§20.5.8.1).
             if let Some(opts) = options.object() {

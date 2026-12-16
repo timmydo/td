@@ -259,7 +259,7 @@ test/built-ins/DisposableStack/prototype/disposed FF FF FF FF FF FF FF
 test/built-ins/DisposableStack/prototype/move FF FF FF FF FF FF FF FF FF FF FF FF FF
 test/built-ins/DisposableStack/prototype/use FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF
 test/built-ins/Error PP PP PP PP PP PP PP PP PP PP PP PP FF PP PP PP
-test/built-ins/Error/isError FF FF FF FF FF FF FF FF FF FF FF FF
+test/built-ins/Error/isError PP PP FF PP PP PP PP FF PP PP PP PP
 test/built-ins/Error/prototype PP PP PP PP PP PP PP PP PP
 test/built-ins/Error/prototype/constructor PP PP
 test/built-ins/Error/prototype/message PP
@@ -611,8 +611,8 @@ test/built-ins/String/prototype/valueOf PP PP FF PP PP PP PP
 test/built-ins/String/raw PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP
 test/built-ins/StringIteratorPrototype PP PP
 test/built-ins/StringIteratorPrototype/next PP PP PP PP PP
-test/built-ins/SuppressedError FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF
-test/built-ins/SuppressedError/prototype FF FF FF FF FF FF
+test/built-ins/SuppressedError PP PP PP PP PP PP PP PP PP PP PP PP PP PP FF PP
+test/built-ins/SuppressedError/prototype PP PP PP PP PP PP
 test/built-ins/Symbol P P PP PP PP PP PP PP PP PP PP PP
 test/built-ins/Symbol/asyncDispose FF FF FF
 test/built-ins/Symbol/asyncIterator FF PP

@@ -46,6 +46,7 @@ fn iterator_consumers() {
 }
 
 #[test]
+/// Iterator joining proposal, sec-iterator.prototype.join.
 fn iterator_join_checks_length_before_copy() {
     use super::run::{run_opts, Opts};
     let r = run_opts(
@@ -60,6 +61,8 @@ fn iterator_join_checks_length_before_copy() {
 }
 
 #[test]
+/// Iterator proposals, sec-iterator.concat and
+/// sec-iterator.prototype.{chunks,windows,join,includes}.
 fn iterator_buffering_and_short_circuits() {
     cases(&[
         ("let h=[1,2,3,4,5].values().chunks(2);print(JSON.stringify(h.toArray()));let w=[1,2,3,4].values().windows(2);let first=w.next().value;first[1]=42;print(JSON.stringify(w.toArray()))",
@@ -82,6 +85,7 @@ fn iterator_buffering_and_short_circuits() {
 }
 
 #[test]
+/// Joint iteration proposal, sec-iterator.zip and sec-iterator.zipkeyed.
 fn zip_closure_and_padding() {
     super::run::cases(&[
         ("let z=Iterator.zip([[1,2],[3],[]],{mode:'longest',padding:[8,9,10]});print(JSON.stringify(z.toArray()));let k=Symbol();let r=Iterator.zipKeyed({a:[1],b:undefined,[k]:[2,3]},{mode:'longest',padding:{a:9}}).toArray();print(Object.getPrototypeOf(r[0])===null,Object.keys(r[0]),r[1].a,r[1][k])",

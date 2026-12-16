@@ -61,6 +61,8 @@ natives! {
     StringMatchAll = "matchAll", 1, false;
     StringSearch = "search", 1, false;
     AggregateErrorCtor = "AggregateError", 2, true;
+    SuppressedErrorCtor = "SuppressedError", 3, true;
+    ErrorIsError = "isError", 1, false;
     PromiseCtor = "Promise", 1, true;
     PromiseThen = "then", 2, false;
     PromiseCatch = "catch", 1, false;
@@ -1111,6 +1113,8 @@ impl Engine {
             | N::StringValueOf => self.primitive_builtin(host, n, &a),
             N::ErrorCtor
             | N::AggregateErrorCtor
+            | N::SuppressedErrorCtor
+            | N::ErrorIsError
             | N::EvalErrorCtor
             | N::RangeErrorCtor
             | N::ReferenceErrorCtor

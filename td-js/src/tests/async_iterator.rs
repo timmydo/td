@@ -91,6 +91,7 @@ fn adapter_protocol() {
 }
 
 #[test]
+/// ECMA-262 sec-array.fromasync.
 fn from_async_builds_in_sequence() {
     super::run::cases(&[
         ("let a=[1,Promise.resolve(3)]; Array.fromAsync(a,async function(v,k){print(v,k,this.n);return v+this.n},{n:1}).then(print);print('sync')",

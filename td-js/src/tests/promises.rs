@@ -188,6 +188,8 @@ fn job_termination() {
 }
 
 #[test]
+/// ECMA-262 sec-promise.try and the await-dictionary proposal,
+/// sec-promise.allkeyed and sec-promise.allsettledkeyed.
 fn keyed_combinations_and_try() {
     super::run::cases(&[
         ("let k=Symbol();let d=Promise.withResolvers();let src={a:d.promise,get b(){delete this.c;return 2},c:3,[k]:4};Promise.allKeyed(src).then(o=>print(Object.getPrototypeOf(o)===null,Object.keys(o),o.a,o.b,o[k])); d.resolve(1)",

@@ -1689,3 +1689,14 @@ fn chained_references() {
         ),
     ]);
 }
+
+#[test]
+/// ECMA-262 sec-error.iserror and sec-suppressederror-constructor.
+fn error_brand_and_suppressed() {
+    super::run::cases(&[
+        ("let e=Error('x'),p=Proxy.revocable(e,{});p.revoke();print(Error.isError(e),Error.isError(TypeError()),Error.isError(Object.create(e)),Error.isError(p.proxy),Error.isError(null)); Object.setPrototypeOf(e,null);print(Error.isError(e))",
+         "true true false false false\ntrue\n"),
+        ("let e=SuppressedError(1,2,'boom',{get cause(){throw 7}}); print(Error.isError(e),e+'' ,e.error,e.suppressed,'cause' in e,Object.keys(e).length);print(Object.getOwnPropertyNames(e));print(Object.getPrototypeOf(SuppressedError)===Error,new SuppressedError() instanceof Error)",
+         "true SuppressedError: boom 1 2 false 0\nmessage,error,suppressed\ntrue true\n"),
+    ]);
+}

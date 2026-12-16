@@ -59,6 +59,11 @@ const CONSTRUCTORS: &[(Native, I, &str)] = &[
     (Native::StringCtor, I::StringProto, "String"),
     (Native::SymbolCtor, I::SymbolProto, "Symbol"),
     (Native::ErrorCtor, I::ErrorProto, "Error"),
+    (
+        Native::SuppressedErrorCtor,
+        I::SuppressedErrorProto,
+        "SuppressedError",
+    ),
     (Native::EvalErrorCtor, I::EvalErrorProto, "EvalError"),
     (Native::RangeErrorCtor, I::RangeErrorProto, "RangeError"),
     (
@@ -511,6 +516,7 @@ const STATIC_METHODS: &[(&str, &str, Native)] = &[
     ("String", "raw", Native::StringRaw),
     ("Array", "from", Native::ArrayFrom),
     ("Array", "fromAsync", Native::ArrayFromAsync),
+    ("Error", "isError", Native::ErrorIsError),
     ("Array", "isArray", Native::ArrayIsArray),
     ("Array", "of", Native::ArrayOf),
     ("Object", "assign", Native::ObjectAssign),
@@ -647,6 +653,7 @@ impl Engine {
         for (slot, name) in [
             (I::ErrorProto, "Error"),
             (I::AggregateErrorProto, "AggregateError"),
+            (I::SuppressedErrorProto, "SuppressedError"),
             (I::EvalErrorProto, "EvalError"),
             (I::RangeErrorProto, "RangeError"),
             (I::ReferenceErrorProto, "ReferenceError"),
@@ -716,6 +723,7 @@ impl Engine {
             let is_native_error = matches!(
                 native,
                 Native::AggregateErrorCtor
+                    | Native::SuppressedErrorCtor
                     | Native::EvalErrorCtor
                     | Native::RangeErrorCtor
                     | Native::ReferenceErrorCtor
