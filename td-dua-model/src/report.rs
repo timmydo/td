@@ -118,9 +118,79 @@ pub fn named(name: &[u8]) -> Option<Reason> {
     }
 }
 
+#[derive(Default)]
+pub struct Totals {
+    pub directories: u64,
+    pub unreadable_count: u64,
+    pub mount_count: u64,
+    pub candidate_bytes: u64,
+    pub candidate_count: u64,
+}
+
+pub enum Section {
+    Directory(Option<Reason>),
+    File { stale: bool },
+    Mount,
+    Omit,
+}
+
+impl Totals {
+    /// Count the whole scan, but only ask about candidates outside an existing one.
+    pub fn observe<N>(
+        &mut self,
+        node: &crate::tree::Node<N>,
+        inside: bool,
+        options: Options,
+        stale_before: i64,
+        reason: impl FnOnce() -> Option<Reason>,
+    ) -> Section {
+        let bytes = node.total.get(options.measure);
+        match node.kind {
+            Kind::Dir => {
+                self.directories = self.directories.saturating_add(1);
+                self.unreadable_count = self
+                    .unreadable_count
+                    .saturating_add(u64::from(node.unreadable));
+                let candidate = if inside { None } else { reason() };
+                if candidate.is_some() {
+                    self.candidate_bytes = self.candidate_bytes.saturating_add(bytes);
+                    self.candidate_count = self.candidate_count.saturating_add(1);
+                }
+                Section::Directory(candidate)
+            }
+            Kind::Mount => {
+                self.mount_count = self.mount_count.saturating_add(1);
+                Section::Mount
+            }
+            Kind::File if !inside && bytes >= options.min_size => Section::File {
+                stale: node.modified < stale_before,
+            },
+            _ => Section::Omit,
+        }
+    }
+}
+
+/// Larger entries rank higher. Break ties by ascending path using the caller's ordering.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub struct Rank<P>(u64, core::cmp::Reverse<P>);
+impl<P> Rank<P> {
+    pub fn new(bytes: u64, path: P) -> Self {
+        Self(bytes, core::cmp::Reverse(path))
+    }
+    pub fn bytes(&self) -> u64 {
+        self.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn largest_first_and_path_ascending_on_ties() {
+        assert!(Rank::new(5, "a") > Rank::new(5, "b"));
+        assert!(Rank::new(6, "z") > Rank::new(5, "a"));
+    }
+
     #[test]
     fn exact_names_and_extreme_thresholds() {
         assert_eq!(named(b".cache"), Some(Reason::CacheDir));

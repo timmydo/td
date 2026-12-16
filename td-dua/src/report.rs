@@ -5,6 +5,7 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::path::{Path, PathBuf};
+use td_dua_model::report::{Rank, Section, Totals};
 
 use td_json::Json;
 
@@ -79,7 +80,7 @@ struct Largest<T> {
 
 /// An offered entry's size, path (reversed, so equal sizes order by path
 /// first), id and value.
-type Kept<T> = (u64, Reverse<PathBuf>, NodeId, T);
+type Kept<T> = (Rank<PathBuf>, NodeId, T);
 
 impl<T: Ord> Largest<T> {
     fn new(top: usize) -> Self {
@@ -95,18 +96,17 @@ impl<T: Ord> Largest<T> {
         }
         let full = self.heap.len() == self.top;
         let least = self.heap.peek().map(|Reverse(item)| item);
-        if full && least.is_some_and(|least| bytes < least.0) {
+        if full && least.is_some_and(|least| bytes < least.0.bytes()) {
             return;
         }
         let Some(path) = tree.path(id) else {
             return;
         };
-        if full
-            && least.is_some_and(|least| (bytes, Reverse(&path)) <= (least.0, Reverse(&least.1 .0)))
-        {
+        let rank = Rank::new(bytes, path);
+        if full && least.is_some_and(|least| rank <= least.0) {
             return;
         }
-        self.heap.push(Reverse((bytes, Reverse(path), id, value)));
+        self.heap.push(Reverse((rank, id, value)));
         if self.heap.len() > self.top {
             self.heap.pop();
         }
@@ -115,10 +115,10 @@ impl<T: Ord> Largest<T> {
     /// Largest first; equal sizes by path.
     fn into_sorted(self) -> Vec<(NodeId, T)> {
         let mut found: Vec<_> = self.heap.into_iter().map(|Reverse(item)| item).collect();
-        found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| (a.1).0.cmp(&(b.1).0)));
+        found.sort_by(|a, b| b.0.cmp(&a.0));
         found
             .into_iter()
-            .map(|(_, _, id, value)| (id, value))
+            .map(|(_, id, value)| (id, value))
             .collect()
     }
 
@@ -203,8 +203,7 @@ pub fn build(
     // Size plays no part in these two, so they keep the first paths.
     let mut unreadable = Largest::new(top);
     let mut mounts = Largest::new(top);
-    let (mut directories, mut unreadable_count, mut mount_count) = (0u64, 0u64, 0u64);
-    let (mut candidate_bytes, mut candidate_count) = (0u64, 0u64);
+    let mut totals = Totals::default();
 
     // Each entry carries whether a candidate lies at or above it: the walk
     // goes on beneath one for the counts, but lists nothing there.
@@ -214,40 +213,36 @@ pub fn build(
             continue;
         };
         let bytes = node.total.get(measure);
-        match node.kind {
-            Kind::Dir => {
-                directories = directories.saturating_add(1);
+        match totals.observe(node, inside, options, stale_before, || {
+            reason(tree, id, tagged)
+        }) {
+            Section::Directory(candidate) => {
                 if node.unreadable {
-                    unreadable_count = unreadable_count.saturating_add(1);
                     unreadable.offer(0, tree, id, ());
                 }
-                let mut inside = inside;
-                if !inside {
-                    if let Some(why) = reason(tree, id, tagged) {
-                        candidate_bytes = candidate_bytes.saturating_add(bytes);
-                        candidate_count = candidate_count.saturating_add(1);
-                        candidates.offer(bytes, tree, id, why);
-                        inside = true;
-                    }
+                if let Some(why) = candidate {
+                    candidates.offer(bytes, tree, id, why);
                 }
+                let inside = inside || candidate.is_some();
                 stack.extend(node.children.iter().map(|&child| (child, inside)));
             }
-            Kind::Mount => {
-                mount_count = mount_count.saturating_add(1);
-                mounts.offer(0, tree, id, ());
-            }
-            Kind::File if !inside => {
-                if bytes >= options.min_size {
-                    largest.offer(bytes, tree, id, ());
-                    if node.modified < stale_before {
-                        stale.offer(bytes, tree, id, ());
-                    }
+            Section::Mount => mounts.offer(0, tree, id, ()),
+            Section::File { stale: old } => {
+                largest.offer(bytes, tree, id, ());
+                if old {
+                    stale.offer(bytes, tree, id, ());
                 }
             }
-            Kind::File | Kind::Symlink | Kind::Other => {}
+            Section::Omit => {}
         }
     }
-
+    let Totals {
+        directories,
+        unreadable_count,
+        mount_count,
+        candidate_bytes,
+        candidate_count,
+    } = totals;
     let entries = |ids: Vec<NodeId>| -> Vec<Entry> {
         ids.into_iter()
             .filter_map(|id| entry(tree, id, measure))
