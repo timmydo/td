@@ -265,6 +265,55 @@ pub fn write(head: &Head<'_>, out: &mut [u8]) -> Result<usize, Error> {
     Ok(cursor.at)
 }
 
+/// The octets required by a WebSocket handshake.
+#[must_use]
+pub fn websocket_bound(target: &[u8], host: &[u8]) -> usize {
+    target
+        .len()
+        .saturating_add(host.len().saturating_mul(2))
+        .saturating_add(156)
+}
+
+/// Write a secure WebSocket handshake (RFC 6455, section 4.1).
+/// Supply the canonical HTTPS origin authority (no default port),
+/// the path and query of the same parsed URL, and
+/// the base64 encoding of 16 fresh random octets.
+pub fn websocket(
+    target: &[u8],
+    host: &[u8],
+    key: &[u8; 24],
+    out: &mut [u8],
+) -> Result<usize, Error> {
+    if !target.starts_with(b"/")
+        || !visible(target)
+        || !host_ok(host)
+        || host.ends_with(b":")
+        || host.ends_with(b":443")
+    {
+        return Err(Error::Field("invalid WebSocket target or host"));
+    }
+    if !key.strip_suffix(b"==").is_some_and(|digits| {
+        matches!(digits.last(), Some(b'A' | b'Q' | b'g' | b'w'))
+            && digits
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+    }) {
+        return Err(Error::Field("invalid WebSocket key"));
+    }
+    let parts: &[&[u8]] = &[
+        b"GET ", target, b" HTTP/1.1\r\nhost: ", host,
+        b"\r\norigin: https://", host,
+        b"\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-version: 13\r\nsec-websocket-key: ",
+        key, b"\r\n\r\n"
+    ];
+    if websocket_bound(target, host) > out.len() {
+        return Err(Error::TooSmall);
+    }
+    let mut cursor = Cursor { out, at: 0 };
+    cursor.put(parts)?;
+    Ok(cursor.at)
+}
+
 struct Cursor<'o> {
     out: &'o mut [u8],
     at: usize,
@@ -303,6 +352,40 @@ fn decimal(mut value: u64, digits: &mut [u8; 20]) -> &[u8] {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+
+    #[test]
+    fn secure_upgrade_derives_the_origin_and_forbids_extra_headers() {
+        let key = b"dGhlIHNhbXBsZSBub25jZQ==";
+        let mut out = [0u8; 512];
+        let used = websocket(b"/chat?q=42", b"example.org:8443", key, &mut out).unwrap();
+        assert_eq!(&out[..used], b"GET /chat?q=42 HTTP/1.1\r\nhost: example.org:8443\r\norigin: https://example.org:8443\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-version: 13\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n");
+        assert_eq!(websocket_bound(b"/chat?q=42", b"example.org:8443"), used);
+        assert!(websocket(b"/", b"[::1]:8443", key, &mut out).is_ok());
+        let mut bad = [b'!'; 512];
+        for host in [
+            b"user@host".as_slice(),
+            b"host:",
+            b"[::1]:",
+            b"host:443",
+            b"host\r\ncookie: a",
+        ] {
+            assert!(websocket(b"/", host, key, &mut bad).is_err());
+        }
+        for target in [b"/#f".as_slice(), b"/\r\n", b"http://h/", b"*"] {
+            assert!(websocket(target, b"h", key, &mut bad).is_err());
+        }
+        assert!(websocket(b"/", b"h", b"dGhlIHNhbXBsZSBub25jZR==", &mut bad).is_err());
+        assert!(websocket(b"/", b"h", b"dGhlIHNhbXBsZSBub25jZQ=x", &mut bad).is_err());
+        assert!(websocket(b"/", b"h", &[b'\r'; 24], &mut bad).is_err());
+        assert!(websocket(
+            b"/chat?q=42",
+            b"example.org:8443",
+            key,
+            &mut bad[..used - 1]
+        )
+        .is_err());
+        assert_eq!(bad, [b'!'; 512]);
+    }
 
     fn head<'a>(fields: &'a [(&'a [u8], &'a [u8])], body: Body) -> Head<'a> {
         Head {

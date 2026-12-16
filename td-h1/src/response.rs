@@ -107,6 +107,93 @@ fn parse_status_line(line: &[u8]) -> Result<(u8, u16), Error> {
     Ok((minor, status))
 }
 
+fn field(line: &[u8]) -> Result<(&[u8], &[u8]), Error> {
+    if matches!(line.first(), Some(b' ' | b'\t')) {
+        return Err(Error::Malformed("obsolete line folding"));
+    }
+    let colon = line
+        .iter()
+        .position(|&b| b == b':')
+        .ok_or(Error::Malformed("field line without a colon"))?;
+    let (name, value) = line.split_at(colon);
+    let value = trim_ows(value.get(1..).unwrap_or_default());
+    if !is_token(name) {
+        return Err(Error::Malformed("field name is not a token"));
+    }
+    if value.iter().any(|&b| is_forbidden_control(b)) {
+        return Err(Error::Malformed("control octet in a field value"));
+    }
+    Ok((name, value))
+}
+
+/// Check the first response to a WebSocket request with no extensions
+/// or subprotocols. Supply the expected base64 accept value computed
+/// from that request's key. Returns None for an incomplete head and
+/// the first frame's offset on success.
+pub fn websocket(input: &[u8], accept: &[u8; 28], limits: Limits) -> Result<Option<usize>, Error> {
+    let Some(head) = complete(input, limits.max_head)? else {
+        return Ok(None);
+    };
+    let bad = Error::Malformed("invalid WebSocket upgrade");
+    let mut lines = head
+        .split_inclusive(|&b| b == b'\n')
+        .map(|line| line.strip_suffix(b"\r\n").ok_or(bad));
+    if parse_status_line(lines.next().ok_or(bad)??)? != (1, 101) {
+        return Err(bad);
+    }
+    let (mut upgrade, mut connection, mut accepted) = (false, false, false);
+    for (index, line) in lines.enumerate() {
+        let line = line?;
+        if line.is_empty() {
+            break;
+        }
+        if index >= limits.max_fields {
+            return Err(Error::TooLarge("response fields"));
+        }
+        let (name, value) = field(line)?;
+        if name.eq_ignore_ascii_case(b"upgrade") {
+            if upgrade || !value.eq_ignore_ascii_case(b"websocket") {
+                return Err(bad);
+            }
+            upgrade = true;
+        } else if name.eq_ignore_ascii_case(b"connection") {
+            for token in value.split(|&b| b == b',').map(trim_ows) {
+                if token.is_empty() {
+                    continue;
+                }
+                if !is_token(token) || token.eq_ignore_ascii_case(b"close") {
+                    return Err(bad);
+                }
+                connection |= token.eq_ignore_ascii_case(b"upgrade");
+            }
+        } else if name.eq_ignore_ascii_case(b"sec-websocket-accept") {
+            if accepted || value != accept {
+                return Err(bad);
+            }
+            accepted = true;
+        } else if name.eq_ignore_ascii_case(b"content-length")
+            || name.eq_ignore_ascii_case(b"transfer-encoding")
+            || name.eq_ignore_ascii_case(b"sec-websocket-extensions")
+            || name.eq_ignore_ascii_case(b"sec-websocket-protocol")
+        {
+            return Err(bad);
+        }
+    }
+    if !upgrade || !connection || !accepted {
+        return Err(bad);
+    }
+    Ok(Some(head.len()))
+}
+
+fn complete(input: &[u8], max: usize) -> Result<Option<&[u8]>, Error> {
+    let window = input.get(..max).unwrap_or(input);
+    match head_end(window) {
+        Some(end) => Ok(window.get(..end)),
+        None if input.len() >= max => Err(Error::TooLarge("response head")),
+        None => Ok(None),
+    }
+}
+
 /// A `content-length` value: digits, or the same digits repeated in a
 /// comma-separated list.
 fn parse_length(value: &[u8], found: &mut Option<u64>) -> Result<(), Error> {
@@ -140,14 +227,10 @@ pub fn parse(
     limits: Limits,
     mut emit: impl FnMut(&[u8], &[u8]) -> Result<(), &'static str>,
 ) -> Result<Parsed, Error> {
-    let window = input.get(..limits.max_head).unwrap_or(input);
-    let Some(end) = head_end(window) else {
-        if input.len() >= limits.max_head {
-            return Err(Error::TooLarge("response head"));
-        }
+    let Some(head) = complete(input, limits.max_head)? else {
         return Ok(Parsed::Incomplete);
     };
-    let head = window.get(..end).unwrap_or_default();
+    let end = head.len();
     let mut lines = head
         .split(|&b| b == b'\n')
         .map(|line| line.strip_suffix(b"\r").unwrap_or(line));
@@ -165,21 +248,7 @@ pub fn parse(
         if line.is_empty() {
             break;
         }
-        if matches!(line.first(), Some(b' ' | b'\t')) {
-            return Err(Error::Malformed("obsolete line folding"));
-        }
-        let colon = line
-            .iter()
-            .position(|&b| b == b':')
-            .ok_or(Error::Malformed("field line without a colon"))?;
-        let (name, value) = line.split_at(colon);
-        let value = trim_ows(value.get(1..).unwrap_or_default());
-        if !is_token(name) {
-            return Err(Error::Malformed("field name is not a token"));
-        }
-        if value.iter().any(|&b| is_forbidden_control(b)) {
-            return Err(Error::Malformed("control octet in a field value"));
-        }
+        let (name, value) = field(line)?;
         fields += 1;
         if fields > limits.max_fields {
             return Err(Error::TooLarge("response fields"));
@@ -259,6 +328,94 @@ mod tests {
         max_head: 1024,
         max_fields: 8,
     };
+
+    #[test]
+    fn only_a_solicited_matching_upgrade_passes() {
+        let accept = b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
+        let good = "HTTP/1.1 101 Switching Protocols\r\nConnection: keep-alive, UpGrade\r\nuPgrAde: WebSocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n";
+        let complete = format!("{good}\r\nframes");
+        let input = complete.as_bytes();
+        assert!(parse(input, Asked::Other, LIMITS, |_, _| Ok(())).is_err());
+        assert_eq!(websocket(input, accept, LIMITS), Ok(Some(good.len() + 2)));
+        assert_eq!(
+            websocket(
+                input,
+                accept,
+                Limits {
+                    max_fields: 3,
+                    max_head: good.len() + 2
+                }
+            ),
+            Ok(Some(good.len() + 2))
+        );
+        let extra = format!(
+            "{}Server: example\r\n\r\n",
+            good.replace("UpGrade", ", UpGrade,")
+        );
+        assert_eq!(
+            websocket(extra.as_bytes(), accept, LIMITS),
+            Ok(Some(extra.len()))
+        );
+        assert!(websocket(format!("{good}\n").as_bytes(), accept, LIMITS).is_err());
+        for line in good.split_inclusive('\n').skip(1) {
+            assert!(websocket(complete.replace(line, "").as_bytes(), accept, LIMITS).is_err());
+        }
+        for n in 0..good.len() + 2 {
+            assert_eq!(websocket(&input[..n], accept, LIMITS), Ok(None));
+        }
+        assert!(websocket(
+            input,
+            accept,
+            Limits {
+                max_fields: 2,
+                ..LIMITS
+            }
+        )
+        .is_err());
+        assert!(websocket(
+            input,
+            accept,
+            Limits {
+                max_head: good.len(),
+                ..LIMITS
+            }
+        )
+        .is_err());
+        for (old, new) in [
+            ("101", "302"),
+            ("1.1", "1.0"),
+            ("UpGrade", "close"),
+            ("UpGrade", "upgrade foo"),
+            ("WebSocket\r\n", "WebSocket\n"),
+            ("UpGrade", "close, Upgrade"),
+            ("WebSocket", "other"),
+            ("s3p", "S3p"),
+            ("\r\n", "\n"),
+        ] {
+            let bad = complete.replace(old, new);
+            assert!(
+                websocket(bad.as_bytes(), accept, LIMITS).is_err(),
+                "{bad:?}"
+            );
+        }
+        for extra in [
+            "Transfer-Encoding: chunked",
+            "Content-Length: 0",
+            "Connection: close",
+            "Upgrade: websocket",
+            "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
+            "Sec-WebSocket-Extensions: x",
+            "Sec-WebSocket-Protocol: y",
+            " broken",
+            "X:\x07",
+        ] {
+            let bad = format!("{good}{extra}\r\n\r\n");
+            assert!(
+                websocket(bad.as_bytes(), accept, LIMITS).is_err(),
+                "{extra}"
+            );
+        }
+    }
 
     type Head = (Response, usize, Vec<(String, String)>);
 

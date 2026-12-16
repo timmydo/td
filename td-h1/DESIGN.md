@@ -50,8 +50,7 @@ malformed:
 
 - a status line other than `HTTP/1.1` or `HTTP/1.0` (so HTTP/1.x for x
   above 1 too), a space, a status from 100 to 599, and an optional
-  reason without control octets; and status 101, which no request here
-  asks for;
+  reason without control octets, and status 101 on ordinary requests.
 - obsolete line folding, a field line without a colon, a name that is not
   a token (so no whitespace before the colon), and a value holding a
   control octet other than HTAB; values are trimmed of surrounding SP and
@@ -75,6 +74,19 @@ to CONNECT, whatever it declares; none for a response to HEAD, 204 or
 closes. The connection is reusable only for HTTP/1.1 without
 `connection: close`, a delimited body that is not a tunnel, and not both
 `transfer-encoding` and `content-length`.
+
+## Secure WebSocket upgrade
+
+Only `request::websocket` writes a WebSocket upgrade. Its origin-form
+GET has a fixed set of fields and fits `request::websocket_bound`.
+The HTTPS origin uses the same canonical authority as Host with the
+default port omitted. The caller supplies a parsed URL and the base64 key
+for 16 fresh random bytes. Only `response::websocket` takes HTTP/1.1
+101, as the first head, with CRLF line endings. It applies the usual
+head and field limits, requires Upgrade and Connection and matches one
+Sec-WebSocket-Accept against the caller's expected value. It refuses
+connection close, body framing fields, extensions and subprotocols.
+The returned byte count leaves any first frames to the caller.
 
 ## Chunked bodies
 
